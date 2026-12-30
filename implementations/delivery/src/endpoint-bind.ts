@@ -55,6 +55,7 @@ import {
  *  `defs` only builds handlers: it installs nothing, so a candidate refused after its handlers were
  *  built leaves last-good exactly as it was (E19). */
 export interface DaemonServedEndpoint {
+  beginWork?: () => () => void;
   endpoint: string;
   cluster: { document: ClusterDocument; rootDigest: string; manifest: ContractClosureManifest; closureDigest: string };
   /** `stillOurs` throws once this bind's lease or incarnation ended. A stage that writes calls it
@@ -493,6 +494,7 @@ export class DaemonEndpointBinder {
       this.fence.check(generation, "the subscriptions are installed");
       handle = serveEndpoint(nc, this.opts.space, grant, this.opts.endpoint.defs(scope), { public: true }, {
         replyGate: this.replyGate(generation),
+        beginWork: this.opts.endpoint.beginWork,
         requests: { nc: opened, dataAccount, onStated: () => { proof.reached = true; }, onRefused: (command, reason) => this.onRefused(command, reason) },
         ...(live && liveCommands ? { dedicated: { nc: live.nc, commands: liveCommands } } : {}),
       });

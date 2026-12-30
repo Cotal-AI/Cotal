@@ -31,7 +31,7 @@ import {
   artifactAttachBucket, artifactPossessBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, decodeNatsJwt, deleteAcl, EP_UNANSWERED, EP_UNDECLARED_ARG, EpEnvelopeError, fenceAcl, fetchArtifact, idFromCreds, isReachable, listArtifacts,
   mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, nativeNkeySigner, newIdentity, principalKey, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig,
   setupSpaceStreams, shareArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactSource, type ArtifactsFetchBeginOutput, type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsShareRecipient, type ArtifactStoreSpace, type EpServeContext, type SecretStore,
-  giveArtifact,
+  giveArtifact, ReadRulesWork,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey, deliveryCredsKey,
@@ -59,7 +59,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 160;
+const EXPECTED_CELLS = 162;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -383,6 +383,20 @@ async function run(kind: Kind) {
   const scope = { generation: 0, fence: { check: () => {} } } as unknown as ServeScope;
   const as = (a: Agent) => ({ owner: a.who.owner, actor: a.who.actor, uid: a.who.lifecycleUid });
   const ctx = (a: Agent, args: object) => ({ identity: {}, subject: { caller: as(a) }, request: { args }, replyFits: () => true }) as unknown as EpServeContext;
+  {
+    const file = await put(ann, randomBytes(46)), { ref } = await share(ann, op(file, ben));
+    const reply: { prepare?: Parameters<NonNullable<EpServeContext["beforeReply"]>>[0] } = {};
+    const read: EpServeContext = { ...ctx(ben, { digest: file, ref }), beforeReply: check => { reply.prepare = check; } };
+    const checked = new ArtifactVerbs({ ...deps, readWork: new ReadRulesWork() });
+    await verbs.fetchBegin(scope)(read);
+    const absent = reply.prepare === undefined;
+    const data = await checked.fetchBegin(scope)(read);
+    const release = reply.prepare;
+    const before = release === undefined ? "missing check" : await refusal(release().then(guard => guard()));
+    await unshareArtifact(ann.ep, { digest: file, ref });
+    const after = release === undefined ? "missing check" : await refusal(release());
+    cell("a native fetch with read rules rechecks the share at reply time", absent && data.size === 46 && before === "ok" && after === closed("fetch-begin"), { absent, before, after });
+  }
   {
     const free = () => {}, second = await put(ann, randomBytes(46));
     // What a request says once it has written: the possession that goes while the share is made, and another daemon's

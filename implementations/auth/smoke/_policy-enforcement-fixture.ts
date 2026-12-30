@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as wait } from "node:timers/promises";
-import { mintLifecycleUid, permissionsFor, type KickTarget } from "@cotal-ai/core";
+import { ARTIFACTS_CAPABILITY, mintLifecycleUid, permissionsFor, type KickTarget } from "@cotal-ai/core";
 import { makeDeliveryAdminEvictor } from "../src/barrier-evict.js";
 import { policyEnforcer, type EnforcementDeps } from "../src/channel-tag-enforcement.js";
 import { logTime } from "../src/channel-tag-log-broker.js";
@@ -23,7 +23,7 @@ export type Root = { owner: string; actor: string; lifecycleUid: string; credent
 export type Evict = EnforcementDeps["evict"];
 
 export const deadlineMs = 2_000;
-export const fixtureCell = (run: (fixture: EnforcementFixture) => Promise<void>, { readAccess = false, pluginChannels = false, retires = true } = {}) => withWorld(async world => {
+export const fixtureCell = (run: (fixture: EnforcementFixture) => Promise<void>, { readAccess = false, pluginChannels = false, retires = true, artifacts = false } = {}) => withWorld(async world => {
   const owner = human(world, "enforcement"), other = human(world, "enforcement_control");
   await begin(world, [owner.owner, other.owner]);
   await write(world, setForbidMarker);
@@ -34,7 +34,8 @@ export const fixtureCell = (run: (fixture: EnforcementFixture) => Promise<void>,
     permissionsFor: readAccess ? (t, connId) => permissionsFor("agent", world.account.space, {
       owner: t.owner, actor: t.act.actor, connId, lifecycleUid: t.act.lifecycleUid,
     }, {
-      allowSubscribe: ["general", ...(pluginChannels ? ["ext.notes.read"] : [])], allowPublish: [], pluginChannelsEnabled: pluginChannels,
+      allowSubscribe: ["general", ...(pluginChannels ? ["ext.notes.read"] : [])], allowPublish: artifacts ? ["general"] : [], pluginChannelsEnabled: pluginChannels,
+      ...(artifacts ? { capabilities: [ARTIFACTS_CAPABILITY] } : {}),
     }) : undefined });
 }, { retires, pluginChannels });
 
@@ -77,7 +78,10 @@ async function openEnforcement(world: ReleaseWorld, broker: Broker, owner: Retur
     return { ...root, credentialId };
   };
   const cut = async (n: number, rows: readonly Root[], { at = logTime(store.log), readSteps = false } = {}) => {
-    const obligations = rows.map(item => ({ lifecycle: item.lifecycleUid, principal: entity(item.owner), superseded: [item.credentialId], replace: false, readSteps }));
+    // A change names one lifecycle once, with every root it takes away there.
+    const obligations = rows.filter((item, index) => rows.findIndex(other => other.lifecycleUid === item.lifecycleUid) === index).map(item => ({
+      lifecycle: item.lifecycleUid, principal: entity(item.owner), replace: false, readSteps,
+      superseded: rows.filter(other => other.lifecycleUid === item.lifecycleUid).map(other => other.credentialId) }));
     const commit = await preparePolicyCut(world, n, { obligations, at });
     const result = await commit(store);
     assert.equal(result.status, "landed");

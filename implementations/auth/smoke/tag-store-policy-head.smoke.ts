@@ -728,7 +728,7 @@ function dormancy() {
   const files = readdirSync(dir).filter(name => name.endsWith(".ts") && name !== "channel-tag-policy-head.ts");
   const text = new Map(files.map((name): [string, string] => [name, readFileSync(dir + name, "utf8")]));
   const mentions = files.filter(name => text.get(name)!.includes("policy-head")).sort();
-  assert.deepEqual(mentions, ["access-rule-policy.ts", "channel-tag-enforcement.ts", "channel-tag-log-broker.ts", "channel-tag-log-records.ts", "channel-tag-release.ts", "channel-tag-save-records.ts", "channel-tag-store.ts", "cut-agent-authority.ts", "cut-fence-reads.ts", "cut-standing.ts", "local-policy-socket.ts", "policy-head-room.ts", "policy-head-write.ts", "policy-store-broker.ts"], "control: the known importers are found");
+  assert.deepEqual(mentions, ["access-rule-policy.ts", "channel-tag-enforcement.ts", "channel-tag-log-broker.ts", "channel-tag-log-records.ts", "channel-tag-release.ts", "channel-tag-save-records.ts", "channel-tag-store.ts", "cut-agent-authority.ts", "cut-fence-reads.ts", "cut-standing.ts", "local-policy-socket.ts", "policy-head-room.ts", "policy-head-write.ts", "policy-reads.ts", "policy-store-broker.ts"], "control: the known importers are found");
   const names = (file: string) => [...text.get(file)!.matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/channel-tag-policy-head\.js"/g)]
     .flatMap(found => found[1]!.split(",").map(item => item.trim().replace(/^type\s+/, ""))).sort();
   assert.deepEqual(names("channel-tag-store.ts"), ["PolicyHeadState", "policyFieldsReadable"]);
@@ -740,7 +740,8 @@ function dormancy() {
   assert.deepEqual(names("cut-standing.ts"), ["PolicyChangeEntry", "changeKey"]);
   const importers = (module: string) => files.filter(name => text.get(name)!.includes(`"./${module}.js"`)).sort();
   assert.deepEqual(importers("policy-lifecycle-run"), ["channel-tag-enforcement.ts", "cut-standing.ts", "policy-store-broker.ts"]);
-  assert.deepEqual(importers("policy-head-write"), ["access-rule-policy.ts", "channel-tag-enforcement.ts", "channel-tag-release.ts"]);
+  assert.deepEqual(importers("policy-head-write"), ["access-rule-policy.ts", "channel-tag-enforcement.ts", "channel-tag-release.ts", "policy-reads.ts"]);
+  assert.deepEqual(importers("policy-reads"), []);
   assert.deepEqual(importers("channel-tag-enforcement"), []);
   assert.deepEqual(importers("policy-read-steps"), ["channel-tag-enforcement.ts"]);
   assert.deepEqual(importers("policy-store-broker"), ["local-policy-service.ts", "policy-head-write.ts", "policy-records.ts"]);
@@ -748,10 +749,10 @@ function dormancy() {
   assert.deepEqual(importers("cut-standing"), [], "no file under src imports the standing of a cut");
   for (const word of ["policy-head", "channel-tag", "tag-store"]) assert.ok(!text.get("service.ts")!.includes(word), `service.ts names no ${word} module`);
   const readers = files.filter(name => /\bhead\.(owners|cut)\b/.test(text.get(name)!)).sort();
-  assert.deepEqual(readers, ["access-rule-policy.ts", "channel-tag-enforcement.ts", "cut-agent-authority.ts", "cut-agent-request.ts", "cut-fence-reads.ts", "cut-standing.ts", "local-policy-service.ts", "policy-head-room.ts", "policy-head-write.ts", "policy-records.ts"]);
+  assert.deepEqual(readers, ["access-rule-policy.ts", "channel-tag-enforcement.ts", "cut-agent-authority.ts", "cut-agent-request.ts", "cut-fence-reads.ts", "cut-standing.ts", "local-policy-service.ts", "policy-head-room.ts", "policy-head-write.ts", "policy-reads.ts", "policy-records.ts"]);
   assert.ok(/\bhead\.(owners|cut)\b/.test(readFileSync(dir + "channel-tag-policy-head.ts", "utf8")), "control: the builders do read them");
   const fenceImport = /["']\.{1,2}\/(?:src\/)?cut-fence-reads\.js["']/;
-  assert.deepEqual(files.filter(name => fenceImport.test(text.get(name)!)).sort(), ["channel-tag-enforcement.ts", "channel-tag-release.ts"]);
+  assert.deepEqual(files.filter(name => fenceImport.test(text.get(name)!)).sort(), ["channel-tag-enforcement.ts", "channel-tag-release.ts", "policy-reads.ts"]);
   assert.ok(fenceImport.test(readFileSync(fileURLToPath(new URL("./cut-fence-reads.smoke.ts", import.meta.url)), "utf8")), "control: the same search finds the import in the fence reads smoke");
 
   const repo = fileURLToPath(new URL("../../../", import.meta.url));
@@ -789,7 +790,7 @@ function dormancy() {
   assert.deepEqual(shipped.filter(path => !definitions.has(relative(path)) && opener.test(readFileSync(path, "utf8"))).map(relative), [],
     "before shipped source can start tag-policy enablement, renewal of an interactive root must apply the membership check and the issuance fence, including rollback and overlap with an older binary");
   assert.deepEqual(shipped.filter(path => /from\s*["'][^"']*cut-fence-reads\.js["']/.test(readFileSync(path, "utf8"))).map(relative).sort(),
-    ["implementations/auth/src/channel-tag-enforcement.ts", "implementations/auth/src/channel-tag-release.ts"]);
+    ["implementations/auth/src/channel-tag-enforcement.ts", "implementations/auth/src/channel-tag-release.ts", "implementations/auth/src/policy-reads.ts"]);
   assert.deepEqual(shipped.filter(path => /\bpolicyRelease\s*\(/.test(readFileSync(path, "utf8"))).map(relative),
     ["implementations/auth/src/channel-tag-release.ts"], "no shipped caller constructs the release policy");
   const policyWiring = ["callout-authority.ts", "callout-lane.ts", "chat-session-authority.ts", "managed-attested-write.ts",

@@ -1305,6 +1305,7 @@
     "smoke:policy-release": "tsx implementations/auth/smoke/policy-release.smoke.ts",
     "smoke:policy-enforcement": "tsx implementations/auth/smoke/policy-enforcement.smoke.ts",
     "smoke:policy-read-steps": "tsx implementations/auth/smoke/policy-read-steps.smoke.ts",
+    "smoke:trusted-readers": "tsx implementations/auth/smoke/trusted-readers.smoke.ts",
     "smoke:policy-start": "tsx implementations/auth/smoke/policy-start.smoke.ts",
     "smoke:policy-change-documents": "tsx implementations/auth/smoke/policy-change-documents.smoke.ts",
     "smoke:channel-tag-log-checkpoint": "tsx implementations/auth/smoke/channel-tag-log-checkpoint.smoke.ts",

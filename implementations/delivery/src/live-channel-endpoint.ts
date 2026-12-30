@@ -1,7 +1,7 @@
 import {
   assertMediatedPostContent, authorizeLiveChannel, EpEnvelopeError, LIVE_CHANNEL_ENDPOINT, liveChannelContracts, MEDIATED_POST_MAX_PAYLOAD, mediatedPostMessage, principalKey,
   LIVE_RIGHTS_ASK_COMMAND, requireLiveChannelRight, type CotalEndpoint, type EpServeContext, type LiveChannelAdmission, type LiveRightsTarget,
-  type LiveRightsWireAsk, type LiveRightsWireQuery, type LiveRightsWireAuthority,
+  type LiveRightsWireAsk, type LiveRightsWireQuery, type LiveRightsWireAuthority, type ReadRulesWork,
 } from "@cotal-ai/core";
 import type { DaemonServedEndpoint, ServeScope } from "./endpoint-bind.js";
 import { LiveRightsRequests } from "./live-rights-requests.js";
@@ -14,7 +14,7 @@ type PostArgs = { channel: string; id: string; content: string };
 const key = (target: LiveRightsTarget) => `${principalKey(target.owner, target.actor).key}.${target.lifecycleUid}`;
 
 export function liveChannelEndpoint(
-  delivery: Delivery, admission: LiveChannelAdmission, options: { post?: true; rights?: LiveRightsWireAuthority; ask?: true } = {},
+  delivery: Delivery, admission: LiveChannelAdmission, options: { post?: true; rights?: LiveRightsWireAuthority; ask?: true; readWork?: ReadRulesWork } = {},
 ): DaemonServedEndpoint {
   if (options.ask && !options.rights?.ask) throw new Error("right requests require a trusted ask authority");
   const { cluster, contracts } = liveChannelContracts(options.post === true, options.ask === true);
@@ -115,7 +115,8 @@ export function liveChannelEndpoint(
     return { ...ack, message: wire };
   };
 
-  return { endpoint: LIVE_CHANNEL_ENDPOINT, cluster, close: async () => { rights?.close(); }, defs: (scope) => [
+  const { readWork } = options;
+  return { endpoint: LIVE_CHANNEL_ENDPOINT, cluster, ...(readWork ? { beginWork: () => readWork.begin() } : {}), close: async () => { rights?.close(); }, defs: (scope) => [
     { command: "join", contract: contracts.join!, handler: ctx => join(ctx, scope) },
     { command: "leave", contract: contracts.leave!, handler: ctx => leave(ctx, scope) },
     { command: "list", contract: contracts.list!, handler: ctx => list(ctx, scope) },

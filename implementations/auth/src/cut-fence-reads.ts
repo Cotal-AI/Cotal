@@ -106,6 +106,12 @@ const OPEN_KEY = "A membership end has not finished reading the person's lifecyc
 
 const sameEntity = (a: Principal, b: Principal): boolean => a.kind === b.kind && a.id === b.id;
 
+export function namesFenceSubject(name: Principal, who: Principal | undefined, owner: string | undefined, chain: readonly AgentChainEntry[]): boolean {
+  return (who !== undefined && sameEntity(name, who)) ||
+    (owner !== undefined && name.kind === "person" && name.id === owner) ||
+    chain.some(starter => sameEntity(name, starter));
+}
+
 function principalOf(subject: FenceSubject): Principal | undefined {
   switch (subject.kind) {
     case "person": return { kind: "person", id: subject.person };
@@ -227,9 +233,8 @@ export function issuanceFenceRead(snapshot: FenceSnapshot, documents: PolicyDocu
   const openKeys = changes.filter(document => document.kind !== "cut" && document.keys.some(key => key.open && key.person === owner)).map(document => document.changeId);
   const read = chainFor(head, subject, open.length > 0);
   const chain = "chain" in read ? read.chain : [];
-  const namesSubject = (name: Principal) => subject.kind === "unlinked-agent"
-    ? (name.kind === "person" && name.id === subject.owner) || chain.some(starter => sameEntity(name, starter))
-    : who !== undefined && sameEntity(name, who);
+  const unlinked = subject.kind === "unlinked-agent";
+  const namesSubject = (name: Principal) => namesFenceSubject(name, who, unlinked ? subject.owner : undefined, unlinked ? chain : []);
   const ends = changes.filter(document => document.kind === "end-membership" && document.unresolved.some(namesSubject)).map(document => document.changeId);
   const unresolvedIntents = plans.filter(([, , read]) => read.status === "read" && read.document.unresolved.some(namesSubject)).map(([key]) => key);
   if ("failure" in read) {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { AckPolicy, DeliverPolicy, jetstream, type JsMsg } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { channelRoute, chatHistDurable, dlvDurable, dlvDurableConfig, dlvStream, dlvSubject, isConsumerNotFound, isStreamNotFound,
+import { channelRoute, chatHistDurable, dlvDurable, dlvDurableConfig, dlvStream, dlvSubject, isConsumerNotFound, isStreamNotFound, principalKey,
   type CotalMessage } from "@cotal-ai/core";
 import { registryStores, readLifecycleHeadForOperation } from "../src/lifecycle-registry.js";
 import { chatHolderHash } from "../src/chat-session-authority.js";
@@ -63,7 +63,9 @@ export async function history(f: EnforcementFixture, row: Root, client: NatsConn
 export async function publishHistory(f: EnforcementFixture, channel: string, id: string) {
   const { space } = f.world.account;
   const { subject } = channelRoute(space, f.owner.owner, "poster", channel, "isolated");
-  await jetstream(f.world.tagged.writer.nc).publish(subject, JSON.stringify(post(space, id, channel)));
+  // A history reader drops a message whose sender is not the one its subject names.
+  const from = { id: principalKey(f.owner.owner, "poster").key, name: "poster" };
+  return jetstream(f.world.tagged.writer.nc).publish(subject, JSON.stringify({ ...post(space, id, channel), from }));
 }
 
 export function handoff(f: EnforcementFixture, row: Root) {

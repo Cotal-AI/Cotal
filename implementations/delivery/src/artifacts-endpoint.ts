@@ -43,9 +43,9 @@ import { attachmentKeyDigest, channelAttachmentsFilter, concreteChannel } from "
 import { ArtifactIndex } from "./artifact-index.js";
 import { IndexSeal, IndexTails, openIndex, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
 import { ownedGeneration } from "./artifact-direct.js";
-import type { GenerationRow } from "./artifact-direct-index.js";
+import type { DirectIndex, GenerationRow } from "./artifact-direct-index.js";
 import { DirectObjects } from "./artifact-direct-objects.js";
-import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals, lifecycleWith } from "./artifact-verbs.js";
+import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals, lifecycleWith, nativeArtifactBeforeReply } from "./artifact-verbs.js";
 import { readChatEntryForConfirm } from "./artifact-chat-read.js";
 import { startSweeps, transferOver, UnheldUploads } from "./artifact-sweep.js";
 import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-bind.js";
@@ -149,7 +149,7 @@ async function retireSet(old: StoreSet | undefined, next: StoreSet | undefined, 
 
 /** Build the `artifacts` served endpoint over its store material, with the artifact store the daemon
  *  resolved for this space. The store is required: this factory selects none. */
-export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: ArtifactStore, live?: LiveArtifactIngress): DaemonServedEndpoint {
+export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: ArtifactStore, live?: LiveArtifactIngress, readWork?: import("@cotal-ai/core").ReadRulesWork): DaemonServedEndpoint {
   if (live && (live.space !== ctx.space || typeof live.credential !== "function" || typeof live.serverIdFor !== "function" ||
       typeof live.authority?.resolveLiveRightsCaller !== "function" || typeof live.readAccess !== "function"))
     throw new Error("the dedicated file ingress needs complete authority for this space");
@@ -177,13 +177,15 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     admit: (caller, digest, size, begin) => admission.admit(caller, digest, size, begin),
     stores: () => installed,
     scan: () => installed?.sweepKv.attach,
-    fenceCaller: (caller, command) => fenceCallerWith((p) => ctx.delivery.aclForAlias(p), caller, command),
+    fenceCaller: (caller, command) => fenceCallerWith(
+      (p) => ctx.delivery.aclForAlias(p, command === "unshare" ? { withoutRules: true } : undefined), caller, command),
     liveLifecycle: (peer, command) => lifecycleWith((p) => ctx.delivery.aclForAlias(p), peer, command),
     mayReadChannel: (caller, channel, command) => assertMayReadChannel(ctx.delivery, caller, channel, command),
     authorizeChannelRead: ctx.authorizeChannelRead,
     readChatEntry: (seq) => readChatEntryForConfirm(ctx.deliveryJsm(), ctx.space, seq),
     locks,
     direct: () => directDepsOf(installed, direct),
+    readWork,
   });
   /** The scope of the bound generation the installed set was installed with: the sweep writes under
    *  its fence, so a quiesce or a lost lease ends every sweep write until the next bind. Set only by
@@ -264,13 +266,11 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
 
   const readServedIndex = <T extends object>(read: (kv: IndexSet) => Promise<T>) =>
     indexAnswer(ctx, store, installed?.sweepKv, () => openStoreConn(ctx, "artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND), read);
-  const list = listHandler(ctx, () => installed?.sweepKv.attach, async () => {
-    const d = directDepsOf(installed, direct);
-    if (d !== undefined) await ownedGeneration(d.index, "list");
-  });
+  const list = listHandler(ctx, () => installed?.sweepKv.attach, () => directDepsOf(installed, direct)?.index, readWork !== undefined);
 
   return {
     endpoint: ARTIFACTS_ENDPOINT,
+    ...(readWork ? { beginWork: () => readWork.begin() } : {}),
     cluster: artifactsClusterArtifacts(),
     stage,
     holders: () => readServedIndex(async (kv) => holdersOf(await readIndex(kv), Date.now())),
@@ -356,20 +356,24 @@ export function artifactsCommandDefs(
   });
 }
 
-/** The `list` handler: read gate first, then on a direct store that the index is still its own (`owned`),
+/** The `list` handler: read gate first, then on a direct store that the index is still its own,
  *  then a filtered scan of the channel's attachment rows on the sweeper connection, paged so the actual
  *  reply fits one broker message. */
-function listHandler(ctx: ServedEndpointContext, scan: () => IndexRows | undefined, owned: () => Promise<void>) {
+function listHandler(ctx: ServedEndpointContext, scan: () => IndexRows | undefined, directIndex: () => DirectIndex | undefined, recheck: boolean) {
   return (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsListOutput> => {
     const { generation, fence } = scope;
     const args = (sctx.request.args ?? {}) as unknown as ArtifactsListInput;
     let channel: string;
     try { channel = concreteChannel(args.channel); }
     catch (e) { throw notExecuted("bad-request", `list: ${(e as Error).message}`); }
-    if (!liveArtifactCheck(sctx) && !await ctx.authorizeChannelRead?.(sctx, channel, () => fence.check(generation, "the list reply")))
-      await assertMayReadChannel(ctx.delivery, sctx.subject.caller, channel, "list");
+    if (!liveArtifactCheck(sctx) && !await ctx.authorizeChannelRead?.(sctx, channel, () => fence.check(generation, "the list reply"))) {
+      const read = () => assertMayReadChannel(ctx.delivery, sctx.subject.caller, channel, "list");
+      await read();
+      if (recheck) nativeArtifactBeforeReply(scope, sctx, "list", read);
+    }
     fence.check(generation, "the attachment scan");
-    await owned();
+    const direct = directIndex();
+    if (direct !== undefined) await ownedGeneration(direct, "list");
     const kv = scan();
     if (kv === undefined) throw notExecuted("unavailable", "list: the artifacts store connection is not open; retry");
     if (!sctx.replyFits) throw notExecuted("unavailable", "list: this serving connection cannot measure a reply, so no page is sent");

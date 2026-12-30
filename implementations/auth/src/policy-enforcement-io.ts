@@ -64,16 +64,15 @@ export function enforcementIO(deps: { registry: LifecycleRegistry; evict: Return
     store, daemon,
     async target(lifecycleUid: string) {
       const reservation = await store("read UID reservation", () => readUidReservation(deps.registry, lifecycleUid));
-      if (!reservation) throw new Error("UID reservation missing");
-      return { ...reservation, lifecycleUid };
+      return reservation && { ...reservation, lifecycleUid };
     },
-    async rows(target: { owner: string; actor: string; lifecycleUid: string }, ids: readonly string[], revoke: boolean) {
-      const holder = `${target.owner}.${target.actor}`;
+    async rows(lifecycleUid: string, ids: readonly string[], revoke: boolean, target?: { owner: string; actor: string }) {
+      const holder = target && `${target.owner}.${target.actor}`;
       const results = await Promise.allSettled(ids.map(id => revokePlace(async () => {
-        const key = credRowKey(target.lifecycleUid, id);
+        const key = credRowKey(lifecycleUid, id);
         const entry = await store(`read ${key}`, () => authKv.get(key));
         const prior = credential(entry, key);
-        if (prior.holderPrincipal !== holder) throw new Error("credential holder differs from UID reservation");
+        if (holder !== undefined && prior.holderPrincipal !== holder) throw new Error("credential holder differs from UID reservation");
         if (revoke && prior.state === "active") await store(`revoke ${key}`, () => markLedgerRowRevoked(authKv, key, entry ?? undefined));
         const row = revoke ? credential(await store(`read back ${key}`, () => authKv.get(key)), key) : prior;
         if (row.state !== "revoked" || row.holderPrincipal !== prior.holderPrincipal) throw new Error(`revocation of ${key} did not read back`);

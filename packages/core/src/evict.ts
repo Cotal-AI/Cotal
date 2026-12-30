@@ -100,6 +100,8 @@ export interface EvictionResult {
 export interface EvictOptions {
   /** Restrict eviction to these broker-authenticated connection coordinates, in addition to principal. */
   connections?: readonly KickTarget[];
+  /** Exclude the current holder's own connections from a sweep of its service identity. */
+  keepConnections?: readonly KickTarget[];
   /** Restrict eviction to connections authenticated with one of these user keys, in addition to
    *  principal. A superseded credential and its successor share a principal; only the key tells them
    *  apart, so a takeover evicts by key and leaves the successor connected (SPEC 13.1). */
@@ -316,6 +318,11 @@ export async function evictDeniedPrincipals(
   principals: readonly string[],
   options: EvictOptions = {},
 ): Promise<EvictionResult[]> {
+  const { keepConnections } = options;
+  if (keepConnections && (principals.length !== 1 || options.userKeys?.length !== 1 || options.connections !== undefined || keepConnections.length === 0 ||
+      keepConnections.some((t) => !/^N[A-Z2-7]{55}$/.test(t.serverId) || !Number.isSafeInteger(t.cid) || t.cid < 1)))
+    throw new Error("evictDeniedPrincipals: a holder exclusion requires one principal, one user key and valid connection bindings");
+  const same = (a: KickTarget, b: KickTarget) => a.serverId === b.serverId && a.cid === b.cid;
   if (options.connections !== undefined && (options.connections.length === 0 || options.connections.length > 256 ||
     options.connections.some((t) => !t || !/^N[A-Z2-7]{55}$/.test(t.serverId) || !Number.isSafeInteger(t.cid) || t.cid <= 0)))
     throw new Error("evictDeniedPrincipals: exact connections must be non-empty serverId and positive cid pairs");
@@ -335,6 +342,7 @@ export async function evictDeniedPrincipals(
   const byPrincipal = (conns: LiveConn[], among: Iterable<string>) => {
     const m = new Map<string, LiveConn[]>([...among].map((p) => [p, []]));
     for (const c of conns) {
+      if (keepConnections?.some((t) => same(t, c))) continue;
       if (options.connections !== undefined && !options.connections.some((t) => t.serverId === c.serverId && t.cid === c.cid)) continue;
       if (options.userKeys !== undefined && (c.userNkey === undefined || !options.userKeys.includes(c.userNkey))) continue;
       m.get(c.principal)?.push(c);
@@ -347,6 +355,10 @@ export async function evictDeniedPrincipals(
     for (const p of set)
       out.set(p, { principal: p, kicked: 0, remaining: 0, verifiedGone: false, scanComplete: false, note: "CONNZ scan under-reported (no responder, truncation, API error, or malformed reply) - eviction UNKNOWN, not attempted" });
     return answer();
+  }
+  if (keepConnections && !keepConnections.every((t) => first.conns.some((c) => same(t, c) && set.includes(c.principal) &&
+      (options.userKeys === undefined || c.userNkey !== undefined && options.userKeys.includes(c.userNkey))))) {
+    return principals.map(principal => ({ principal, kicked: 0, remaining: 0, verifiedGone: false, scanComplete: true, note: "the holder was not seen in CONNZ" }));
   }
 
   // A complete scan that matches nothing is verified-gone on its own. The evictor supplier is not

@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { setTimeout as wait } from "node:timers/promises";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
-import { chatHistDurable, chatStream, CotalEndpoint, dinboxSubject, inboxStream, INBOX_READER_DURABLE, isStreamNotFound, mintCreds, mintLifecycleUid, newIdentity,
+import { chatHistDurable, chatStream, connectionRecordKey, CotalEndpoint, dinboxSubject, inboxStream, INBOX_READER_DURABLE, isStreamNotFound, mintCreds, mintLifecycleUid, newIdentity,
   pluginChannelStream, uidReservationKey, type Plane3Entry } from "@cotal-ai/core";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { admitMember, admitMemberDocuments, changeKey, ownerKey } from "../src/channel-tag-policy-head.js";
 import { credRowKey } from "../src/credential-ledger.js";
+import { listConnectionRecords } from "../src/connection-records.js";
 import { registryScanner, registryStores } from "../src/lifecycle-registry.js";
 import { readRemovalGrants, type ReadRemoval } from "../src/policy-read-steps.js";
 import { copyStore, finished, until, type EnforcementFixture, type Root, type Worker } from "./_policy-enforcement-fixture.js";
@@ -243,12 +244,18 @@ const ownership = readCell(async f => {
   const targets = [missing, broken, foreign];
   const { witness } = await provisionServiceCallout(f.world, f.owner.owner);
   const service = { ...witness.principal, credentialId: witness.rootCredentialId, scope: [] };
-  const readers = await Promise.all([...targets, control].map(async row => history(f, row, await f.dial(row))));
+  const clients = await Promise.all([...targets, control].map(f.dial));
+  const readers = await Promise.all([...targets, control].map((row, i) => history(f, row, clients[i]!)));
   const { recordsKv } = registryStores(f.registry), keys = targets.map(row => uidReservationKey(row.lifecycleUid));
   // The missing-UID arm has a root under a fresh UID for which no reservation was made.
   const missingUid = mintLifecycleUid(), source = await f.row(missing);
   assert(source);
   await f.authKv.create(credRowKey(missingUid, missing.credentialId), Buffer.from(JSON.stringify({ ...source, lifecycleUid: missingUid })));
+  const [pair] = await listConnectionRecords(registryScanner(f.registry), missing.lifecycleUid, missing.credentialId, f.registry.space);
+  assert(pair);
+  const connection = await f.authKv.get(connectionRecordKey(missing.lifecycleUid, missing.credentialId, pair.serverId, pair.cid));
+  assert(connection?.operation === "PUT");
+  await f.authKv.create(connectionRecordKey(missingUid, missing.credentialId, pair.serverId, pair.cid), connection.value);
   assert.equal(await recordsKv.get(uidReservationKey(missingUid)), null);
   await recordsKv.put(keys[1]!, Buffer.from("{"));
   await recordsKv.put(keys[2]!, Buffer.from(JSON.stringify({ owner: control.owner, actor: control.actor, mintedBy: "fixture" })));
@@ -257,7 +264,10 @@ const ownership = readCell(async f => {
   const id = await ended(f, 99, affected), worker = f.worker();
   await run(worker);
   assert.equal(worker.held().size, 4);
-  assert.match(worker.held().get(missingUid) ?? "", /UID reservation missing/);
+  assert.match(worker.held().get(missingUid) ?? "", /^consumer: UID reservation missing/);
+  await shut(f, affected[0]!);
+  await until(() => clients[0]!.isClosed() || undefined, "missing reservation's connection closed");
+  await Promise.all(clients.slice(1).map(client => client.flush()));
   assert.match(worker.held().get(broken.lifecycleUid) ?? "", /reservation|JSON/i);
   assert.match(worker.held().get(foreign.lifecycleUid) ?? "", /holder differs from UID reservation/);
   assert.match(worker.held().get(service.lifecycleUid) ?? "", /immutable service custody/);
@@ -419,9 +429,9 @@ export const readCells: readonly [string, ReleaseCell][] = [
   ["a remaining member loses their reader and holds at purge", memberReads],
   ["restarts from every durable step and after removal settle once", crashes],
   ["a growing purge record starts over and includes the second root", grows],
-  ["unproved lifecycle ownership never removes anything", ownership],
+  ["unproved lifecycle ownership leaves the streams untouched", ownership],
   ["refused or timed-out removal holds without delaying other lifecycles", brokerFailures],
-  ["the removal credential deletes its reader without gaining message access", grants],
+  ["the removal credential cannot read messages; its purge filter is enforced by code", grants],
   ["intent and ended exchanges refuse without issuing roots or bearers", noCredential],
   ["measure a 300-copy queue and an end with 20 lifecycles", cost],
   ["read removal and enforcement stay dormant", dormant],
