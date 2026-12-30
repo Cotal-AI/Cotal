@@ -46,16 +46,14 @@ function follows(next: string, had: string): boolean {
 
 interface Renewal { readonly had: string; readonly has: string }
 
-/** The system's Node that takes the place of a copy: the newest one that follows it, when that is another file. */
+/** The system's Node that takes the place of a copy: the newest one that follows it, when that is another file. The system can have two of one version.
+ *  A copy of the one isn't replaced by the other, or every update would change it again. */
 function renewed(state: string, copy: string, nodes: readonly string[]): { readonly from: string; readonly renewal: Renewal } | undefined {
   const had = nodes.length ? nodeVersion(copy) : undefined;
   if (!had) return undefined;
-  let best: { from: string; renewal: Renewal } | undefined;
-  for (const from of nodes) {
-    const has = nodeVersion(from);
-    if (has && follows(has, best?.renewal.has ?? had) && linuxServiceNodePath(state, from) !== copy) best = { from, renewal: { had, has } };
-  }
-  return best;
+  const next = nodes.flatMap(from => { const has = nodeVersion(from); return has && follows(has, had) ? [{ from, renewal: { had, has } }] : []; });
+  const own = next.some(({ from, renewal }) => renewal.has === had && linuxServiceNodePath(state, from) === copy);
+  return next.filter(({ renewal }) => !own || renewal.has !== had).reduce<typeof next[number] | undefined>((best, one) => best && follows(best.renewal.has, one.renewal.has) ? best : one, undefined);
 }
 
 interface Wanted {
@@ -167,7 +165,13 @@ export async function giveServiceOwnNode(paths: Pick<DaemonPaths, "state">, repo
  *  the service names it, while the service runs on that Node, and while a process was started from it. When one of these can't be read, all stay. */
 export async function removeOldServiceNodes(paths: Pick<DaemonPaths, "state">, running: () => Promise<RunningService | undefined>): Promise<void> {
   const { state } = paths, store = join(state, "service-node");
-  const copies = () => process.platform === "linux" && existsSync(store) ? readdirSync(store).filter(name => isLinuxServiceNode(state, join(store, name))) : [];
+  if (process.platform !== "linux" || !lstatSync(store, { throwIfNoEntry: false })?.isDirectory()) return;
+  // A copy that was cut short leaves its folder. Making one takes seconds, so after an hour nobody works on it.
+  for (const name of readdirSync(store).filter(name => /^\.node-\w{6}$/.test(name))) {
+    const folder = join(store, name), seen = lstatSync(folder);
+    if (seen.isDirectory() && seen.uid === process.getuid!() && Date.now() - seen.mtimeMs > 3_600_000) rmSync(folder, { recursive: true, force: true });
+  }
+  const copies = () => readdirSync(store).filter(name => isLinuxServiceNode(state, join(store, name)));
   if (copies().length < 2) return;
   const service = await running(), lock = acquireLock(join(state, "service-repair.lock"), { waitMs: 0, label: "service-repair" });
   try {

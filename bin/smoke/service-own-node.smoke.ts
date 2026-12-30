@@ -154,13 +154,13 @@ function kept(version: string, rest = ""): string {
   return path;
 }
 const emptied = () => { rmSync(store, { recursive: true, force: true }); rmSync(join(paths.state, "service-source-edit.json"), { force: true }); };
-interface Look { had?: string; has?: string; rest?: string; more?: string; running?: () => Promise<Running | undefined>; entry?: string; says?: string }
+interface Look { had?: string; has?: string; rest?: string; more?: string; moreRest?: string; running?: () => Promise<Running | undefined>; entry?: string; says?: string }
 /** One look at a service with a copy of `had` on a system that has `has`. */
-async function look({ had = "24.11.0", has, rest, more, running: runs = none, entry: program = entry, says: answer = "{}" }: Look) {
+async function look({ had = "24.11.0", has, rest, more, moreRest, running: runs = none, entry: program = entry, says: answer = "{}" }: Look) {
   emptied(); const copy = kept(had);
   older(copy, program); writeFileSync(answers, answer);
   if (has) writeFileSync(system, says(has, rest), { mode: 0o700 });
-  if (more) writeFileSync(another, says(more), { mode: 0o700 });
+  if (more) writeFileSync(another, says(more, moreRest), { mode: 0o700 });
   const unit = readFileSync(unitPath, "utf8"), said: string[] = [];
   const moved = await giveServiceOwnNode(paths, line => said.push(line), runs, () => [...has ? [system] : [], ...more ? [another] : []]);
   const now = readFileSync(unitPath, "utf8");
@@ -176,6 +176,14 @@ const repaired = await look({ had: "24.11.0", has: "24.11.0", rest: "# repaired\
 check("the system repaired its Node without another number: the service gets that one too", repaired.moved && repaired.now === copyOf("24.11.0", "# repaired\n"), repaired);
 const best = await look({ has: "24.12.0", more: "24.13.0" }), order = await look({ has: "24.13.0", more: "24.12.0" });
 check("of two, the newest is taken", best.now === copyOf("24.13.0") && order.now === copyOf("24.13.0"), [best.now, order.now]);
+const twins = [await look({ has: "24.11.0", more: "24.11.0", moreRest: "# another build\n" }), await look({ has: "24.11.0", rest: "# another build\n", more: "24.11.0" })];
+check("the system has two of one version, and the copy is of the one: it stays in either order, and nothing is said", twins.every(one => !one.moved && one.same && !one.said.length), twins);
+const above = await look({ has: "24.11.0", more: "24.12.0" });
+check("a newer one beside it still counts", above.moved && above.now === copyOf("24.12.0"), above);
+const beside = await look({ has: "24.11.0", rest: "# repaired\n", more: "24.11.0", moreRest: "# another build\n" }), later: string[] = [];
+const again = await giveServiceOwnNode(paths, line => later.push(line), none, () => [system, another]);
+check("a repaired Node beside another of the same version: the service gets the first one, and the next update leaves it there", beside.moved && beside.now === copyOf("24.11.0", "# repaired\n")
+  && !again && !later.length && recordedSystemdArgv(readFileSync(unitPath, "utf8"))[0] === beside.now, { beside, again, later });
 for (const [what, from] of [["the same file", { has: "24.11.0" }], ["an older version", { has: "24.10.9" }], ["an older version with a higher last number", { has: "24.9.12" }], ["another major version", { has: "26.1.0" }], ["no Node", {}]] as const) {
   const left = await look(from);
   check(`the system has ${what}: the service stays as it is, and nothing is said`, !left.moved && left.same && !left.said.length, left);
@@ -228,6 +236,10 @@ const serving = await left(() => { used = longer(); }, async () => ({ pid: proce
 check("the copy of the Node that the service runs on stays, and the other goes", existsSync(used) && !serving.old && serving.current, serving);
 const strange = await left(() => { writeFileSync(join(store, "notes"), "mine"); symlinkSync(own, join(store, `${"a".repeat(64)}-node`)); });
 check("other files in that folder stay", existsSync(join(store, "notes")) && strange.copies.includes(`${"a".repeat(64)}-node`) && !strange.old, strange);
+const cut = (name: string, hours: number) => { const folder = join(store, name), at = Date.now() / 1000 - hours * 3600; mkdirSync(folder, { mode: 0o700 }); writeFileSync(join(folder, "node"), "half", { mode: 0o700 }); fs.utimesSync(folder, at, at); };
+const halves = await left((current, old) => { rmSync(old); cut(".node-aB3xY9", 2); cut(".node-Zz01Qq", 0); cut("node-aB3xY9", 2); mkdirSync(join(root, "elsewhere")); symlinkSync(join(root, "elsewhere"), join(store, ".node-link00")); });
+check("an unfinished copy of two hours ago goes, also beside a single copy", halves.current && !halves.failed && !halves.copies.includes(".node-aB3xY9"), halves);
+check("one that is being made now stays, and so do a link and a folder with another name", [".node-Zz01Qq", "node-aB3xY9", ".node-link00"].every(name => halves.copies.includes(name)) && existsSync(join(root, "elsewhere")), halves);
 emptied(); const both = [kept("24.11.0"), kept("24.14.1")]; older();
 await removeOldServiceNodes(paths, none);
 check("a service that starts with another program: no copy goes", both.every(path => existsSync(path)), copies());
