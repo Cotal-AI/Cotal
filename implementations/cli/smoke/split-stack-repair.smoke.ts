@@ -500,6 +500,13 @@ async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli
     }
 
     live.notePids();
+    const refused = await live.update(join(scratchRoot, "no-such-folder"));
+    check(
+      `${name}-not-with-an-unusable-temporary-folder`,
+      refused.status === 0 && stripAnsi(`${refused.stdout}\n${refused.stderr}`).includes("was not repaired: TMPDIR is set to")
+      && pidfilePid(live.ws, REPAIR_SPACE, DELIVERY_PIDFILE) === splitPlain && livePidAlive(splitPlain),
+      `${control} · ${diagnosis(refused)}`,
+    );
     const update = await live.update();
     const output = stripAnsi(`${update.stdout}\n${update.stderr}`);
     // Read the records first: they settle with the start the update awaited, and nothing after

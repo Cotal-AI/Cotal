@@ -30,7 +30,8 @@
  *
  * THE UPDATE RUNS WITH A TEMPORARY FOLDER OF THE CALLER'S OWN. The replacement Manager and the
  * restarted delivery daemon outlive the command, and a Manager whose temporary folder is gone can
- * start no agent, so on Linux the cell reads the folder each of them was really given.
+ * start no agent, so on Linux the cell reads the folder each of them was really given. An update whose
+ * TMPDIR names no folder runs first and has to leave the Manager and the daemon as they are.
  *
  * Usage: pnpm exec tsx implementations/cli/smoke/status-row-after-cutover.smoke.ts
  */
@@ -611,6 +612,23 @@ async function runRecordCell(scratchRoot: string, sharedXdgHome: string): Promis
       record(name, false, `control-did-not-hold · ${control} · componentRow=${oneLine(beforeComponents?.join(" ") ?? null, 150)} · bareRow=${oneLine(beforeBare, 110)}`);
       return;
     }
+
+    const runningManager = livePidOf(live.ws, "manager");
+    const noFolder = join(scratchRoot, "no-such-folder");
+    const refused = await runCliAsync([distCli, "update", "--space", SPACE], {
+      cwd: live.ws,
+      env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1", TMPDIR: noFolder }),
+      timeoutMs: 300_000,
+    });
+    const refusedOut = `${refused.stdout}\n${refused.stderr}`;
+    const saysWhy = refusedOut.includes(`stays on ${SOURCE_VERSION}. TMPDIR is set to ${noFolder}, which is not a folder you can write to`);
+    const sameManager = livePidAlive(runningManager) && livePidOf(live.ws, "manager") === runningManager;
+    const sameDelivery = livePidAlive(live.deliveryPid) && livePidOf(live.ws, "delivery") === live.deliveryPid;
+    record(
+      "an-unusable-temporary-folder-stops-nothing",
+      refused.status === 1 && saysWhy && live.prepareCalls() === 0 && sameManager && sameDelivery,
+      `rc=${String(refused.status)} saysWhy=${saysWhy} prep=${live.prepareCalls()} sameManager=${sameManager} sameDelivery=${sameDelivery} · out=${oneLine(refusedOut.slice(-600), 400)}`,
+    );
 
     const callerTemp = join(scratchRoot, "caller-tmp");
     mkdirSync(callerTemp, { mode: 0o700 });

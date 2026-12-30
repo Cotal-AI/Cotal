@@ -1,3 +1,4 @@
+import { accessSync, constants, statSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import type { UpdateRuntime } from "./update.js";
 
@@ -45,6 +46,23 @@ async function withCallerTemp<T>(start: () => Promise<T>): Promise<T> {
     write(env, { TMPDIR: callerValue(before.TMPDIR), TMP: callerValue(before.TMP), TEMP: callerValue(before.TEMP) });
   try { return await start(); }
   finally { for (const { env, inside } of held) write(env, inside); }
+}
+
+/** Why no service can be started with the temporary folder this environment names, or nothing. Asked
+ *  inside {@link updateServices} before a running service is stopped: its replacement could not use
+ *  the folder either, so the running one stays. */
+export function unusableTempFolder(env: NodeJS.ProcessEnv = process.env): { problem: string; remedy: string } | undefined {
+  const variable = KEYS.find(key => env[key]);
+  if (!variable) return undefined;
+  const folder = env[variable]!;
+  try {
+    accessSync(folder, constants.W_OK | constants.X_OK);
+    if (statSync(folder).isDirectory()) return undefined;
+  } catch { /* A folder that is missing or closed to this account is the answer below. */ }
+  return {
+    problem: `${variable} is set to ${folder}, which is not a folder you can write to`,
+    remedy: `Set ${variable} to an existing folder you can write to, or unset it, then run \`cotal update\` again.`,
+  };
 }
 
 /** Every step of an update that starts a service, and the one place such a step belongs. False when
