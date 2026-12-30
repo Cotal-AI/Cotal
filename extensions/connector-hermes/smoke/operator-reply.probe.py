@@ -70,7 +70,8 @@ _cfg.Platform = Platform
 _cfg.PlatformConfig = PlatformConfig
 # Read for each saved response with text (streams.response_saved). No turn here streams.
 _context = types.ModuleType("gateway.session_context")
-_context.get_session_env = lambda name, default="": default
+_chat = {"id": ""}
+_context.get_session_env = lambda name, default="": _chat["id"] or default if name == "HERMES_SESSION_CHAT_ID" else default
 _consumer = types.ModuleType("gateway.stream_consumer")
 _consumer.GatewayStreamConsumer = type("GatewayStreamConsumer", (), {"_draft_id_counter": 0})
 
@@ -109,11 +110,16 @@ class Client:
     def __init__(self):
         self.replies = []
         self.checkpoint_hints = []
+        self.frames = []
 
     def refusal(self):
         return None
 
+    def turn_done(self, turn_id, outcome, session=None):
+        self.frames.append([turn_id, outcome, session])
+
     def busy(self, count, *, checkpoints_changed=False):
+        self.frames.append(count)
         if checkpoints_changed:
             self.checkpoint_hints.append(count)
 
@@ -141,6 +147,27 @@ async def turn(source, steps, message_id=None, outcome="success"):
     for step in steps:
         await step()
     await adapter.on_processing_complete(event, outcome)
+
+
+async def handed(steps, outcome="success"):
+    """A turn the sidecar handed over, processed as the gateway does."""
+    async def process(event):
+        await adapter.on_processing_start(event)
+        for step in steps:
+            await step()
+        await adapter.on_processing_complete(event, outcome)
+    adapter._message_handler = process
+    adapter.handle_message = process
+    await adapter._inject_turn("do it", [], "turn-7")
+
+
+def compacted(chat_id, session):
+    """Hermes compacted ``chat_id`` in the middle of a turn and asks its model again under a new session id."""
+    async def step():
+        _chat["id"] = chat_id
+        hooks.pre_api_request(platform="cotal", session_id=session)
+        _chat["id"] = ""
+    return step
 
 
 def session_of(sender):
@@ -218,6 +245,10 @@ SCENARIOS = {
         status("dm:u_peer.ada", "Provider temporarily unavailable, retrying"), status("channel:general", "Context compression deferred"), reply("dm:u_peer.ada", "hello ada"),
     ]),
     "operator_status": lambda: turn(OPERATOR, [model_started("operator"), status("operator", "API call failed after 3 retries")]),
+    "handed": lambda: handed([model_call("cotal", "operator", "done it")]),
+    "handed_no_model": lambda: handed([reply("operator", "Help text")]),
+    "handed_stopped": lambda: handed([model_started("operator", "checking")], outcome="cancelled"),
+    "handed_compacted": lambda: handed([model_started("operator", "checking"), compacted("dm:u_peer.ada", "s-peer-2"), compacted("operator", "s-op-2")]),
     "peer_answered": lambda: turn(OPERATOR, [
         model_started("operator"), model_call("cotal", "u_peer.ada", "peer work"), reply("operator", "API call failed"),
     ]),
@@ -228,11 +259,13 @@ for name, run in SCENARIOS.items():
     before = len(records())
     adapter._client.replies.clear()
     adapter._client.checkpoint_hints.clear()
+    adapter._client.frames.clear()
     asyncio.run(run())
     out[name] = {
         "records": [{k: r[k] for k in ("k", "content") if k in r} for r in records()[before:]],
         "mesh": list(adapter._client.replies),
         "checkpointHints": list(adapter._client.checkpoint_hints),
+        "frames": list(adapter._client.frames),
     }
 print("RESULT " + json.dumps(out))
 os.remove(journal_path)

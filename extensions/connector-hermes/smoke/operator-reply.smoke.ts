@@ -1,7 +1,8 @@
 /**
  * A reply in the gateway's operator chat that no model response carried, such as a slash command's
  * output, is written to the turn journal so the owner's turn shows it on the event plane. A reply the
- * model wrote is on the journal already as its responses, and is not written twice.
+ * model wrote is on the journal already as its responses, and is not written twice. A turn the sidecar
+ * handed over is told to it when it is done: how it ended, and the session its model ran in.
  *
  * The probe (operator-reply.probe.py) drives the real adapter, hooks and journal in the order the
  * gateway calls them, and prints each scenario's records. This side grades them.
@@ -30,7 +31,7 @@ const res = spawnSync(python, ["-I", probe, plugin], { encoding: "utf8", timeout
 const line = res.stdout.split("\n").find((l) => l.startsWith("RESULT "));
 if (res.status !== 0 || !line) throw new Error(`the probe did not run:\n${res.stdout}\n${res.stderr}`);
 
-type Scenario = { records: { k: string; content?: string }[]; mesh: { target: Record<string, string>; text: string }[]; checkpointHints: number[] };
+type Scenario = { records: { k: string; content?: string }[]; mesh: { target: Record<string, string>; text: string }[]; checkpointHints: number[]; frames: unknown[] };
 const out = JSON.parse(line.slice("RESULT ".length)) as Record<string, Scenario>;
 const kinds = (name: string): string => out[name]!.records.map((r) => (r.content === undefined ? r.k : `${r.k}:${r.content}`)).join(" | ");
 
@@ -54,6 +55,13 @@ check("a peer's answered run does not count as the operator's answer", kinds("pe
 check("no operator reply reaches the mesh with a target", Object.values(out).every((s) => s.mesh.every((m) => m.target.peerId === "u_peer.ada" || Object.keys(m.target).length === 0)));
 check("a completed operator turn sends one checkpoint hint with the new busy count", out.model!.checkpointHints.join() === "0");
 check("another chat and a cancelled operator turn send no checkpoint hint", !out.peer_chat!.checkpointHints.length && !out.cancelled!.checkpointHints.length);
+
+const told = (name: string): string => JSON.stringify(out[name]!.frames);
+check("the end of a turn the sidecar handed over names it, before the busy count without it", told("handed") === '[1,1,["turn-7","success","s-op"],0]', told("handed"));
+check("a turn that never called its model names no session", told("handed_no_model") === '[1,1,["turn-7","success",null],0]', told("handed_no_model"));
+check("a stopped turn is told as cancelled", told("handed_stopped") === '[1,1,["turn-7","cancelled","s-op"],0]', told("handed_stopped"));
+check("a turn whose chat was compacted names the session it went on in, and no other chat's", told("handed_compacted") === '[1,1,["turn-7","success","s-op-2"],0]', told("handed_compacted"));
+check("a message that is not such a turn tells no turn's end", ["model", "command", "peer_chat"].every((name) => out[name]!.frames.every((f) => typeof f === "number")), told("model"));
 
 console.log(`hermes operator reply: ${pass} passed, ${fail} failed`);
 console.log(`COTAL_SMOKE_SENTINEL cells=${pass + fail} passed=${pass} failed=${fail}`);

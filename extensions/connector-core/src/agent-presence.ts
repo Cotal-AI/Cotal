@@ -215,19 +215,25 @@ export class AgentPresence {
     this.ep.noteActivity(at);
   }
 
-  /** The working→idle boundary: yield every SURFACED turn (its payload was in the context of the
-   *  turn that just ended; ending without an explicit yield IS the signal), `done`, or `blocked`
-   *  with the failure as its note when the turn failed. Turns carrying an open `ask` or
-   *  `checkpoint` pause token are skipped on `done` so ending a host turn does not withdraw the
-   *  seat's pending-relay answer authorization on the Manager. The manager's notice for each
-   *  settled yield brings the next queued turn. Fire-and-forget from the presence path — a yield
-   *  must never block a status write. */
+  /** The working→idle boundary: end every run turn that was shown to the seat as a whole. */
   private onTurnBoundary(failure: string | undefined): void {
+    this.endRunTurns([...this.activeTurns.values()].filter((t) => !t.endsApart).map((t) => t.goalId), failure);
+  }
+
+  /** The host turn that `goalIds` were shown in is over: yield every SURFACED one of them (its
+   *  payload was in the context of the turn that just ended; ending without an explicit yield IS the
+   *  signal), `done`, or `blocked` with the failure as its note when the turn failed. Turns carrying
+   *  an open `ask` or `checkpoint` pause token are skipped on `done` so ending a host turn does not
+   *  withdraw the seat's pending-relay answer authorization on the Manager. The manager's notice for
+   *  each settled yield brings the next queued turn. Fire-and-forget from the presence path — a yield
+   *  must never block a status write. */
+  endRunTurns(goalIds: readonly string[], failure?: string): void {
     const status = failure === undefined ? "done" : "blocked";
     const note = failure?.slice(0, YIELD_NOTE_MAX);
     const now = Date.now();
-    for (const t of [...this.activeTurns.values()]) {
-      if (!t.surfaced) continue;
+    for (const id of goalIds) {
+      const t = this.activeTurns.get(id);
+      if (!t?.surfaced) continue;
       if (status === "done" && hasOpenPauseToken(t, now)) continue;
       void this.yieldTurn(status, { turn: t.goalId, ...(note !== undefined ? { note } : {}) })
         .then((r) => { if (!r.ok) this.log(`turn ${t.goalId} auto-yield: ${r.error ?? "refused"}`); })
