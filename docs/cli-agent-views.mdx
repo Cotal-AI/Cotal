@@ -491,6 +491,13 @@ On an open space a restarted Manager takes no agent back, tmux included. The age
 tab after both stops, so close that tab yourself. `team boot` names these agents there too, and asks
 each time.
 
+If you give an open space credentials later, an agent from before can still run. A
+`<name>.runtime-ref` file without a `<name>.json` beside it, in `.cotal/seat-records/<space>`, stands
+for such an agent, or for one whose record was lost. No Manager takes it back. `team boot` names the
+agent, its runtime and the file, and asks. Close the program first. After your yes the boot removes
+that file and starts the team. `--yes` says that the program is closed, and the boot then names the
+agent in an `AGENT_MAY_STILL_RUN` warning.
+
 The broker requires its kernel-exit receipt. Auth and delivery use their settled process
 stop and released custody; that is not proof of credential, lease or authority retirement. A generic
 process stop now records a `process-exit` receipt on the stopped instance when that stop signalled

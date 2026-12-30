@@ -1,7 +1,7 @@
-import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { ensureDirNoSymlink, realDirNoSymlink, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
-import { canonicalRoot, protectedLocalDirectory } from "@cotal-ai/workspace";
+import { CommandFailure, canonicalRoot, protectedLocalDirectory, readLocalRecordSource } from "@cotal-ai/workspace";
 import { z } from "zod";
 import type { StackMode } from "./stack-journal.js";
 
@@ -103,6 +103,36 @@ export function teamTabsToClose(inputs: FreshTeamInputs | undefined, mode: Stack
   return `this team's agents run in ${inputs.runtime} and can keep running in their own tabs after a stop, so close those tabs first: ${inputs.agents.join(", ")}`;
 }
 
+const REFERENCE = ".runtime-ref";
+/** The references among the space's seat records that have no seat record beside them. */
+const leftReferences = (files: readonly string[]) => files.filter((file) => file.endsWith(REFERENCE) && file !== REFERENCE && !files.includes(`${file.slice(0, -REFERENCE.length)}.json`));
+
+/** An agent that an earlier stop let go on, known only by the reference this stop wrote. */
+export interface LeftAgent { name: string; /** Where it ran, or undefined when the reference doesn't say. */ runtime: string | undefined; path: string; bytes: Buffer }
+
+/** The agents that an earlier stop let go on and that have no seat record. A folder that ran an open space can hold them, and
+ *  so can one that lost a seat record. No Manager takes such an agent back, and nothing shows that its program ended. A
+ *  reference that can't be read is refused by its path. */
+export function findLeftAgents(root: string, space: string): LeftAgent[] {
+  const dir = realDirNoSymlink(root, ".cotal", "seat-records", space);
+  return !dir ? [] : leftReferences(readdirSync(dir)).sort().flatMap((file) => {
+    const path = join(dir, file), bytes = readLocalRecordSource(path, MAX_BYTES, true);
+    if (!bytes) return [];
+    let kind: unknown;
+    try { kind = (JSON.parse(bytes.toString("utf8")) as { kind?: unknown } | null)?.kind; } catch { /* It names no runtime. */ }
+    return [{ name: file.slice(0, -REFERENCE.length), runtime: typeof kind === "string" && /^[\w.-]{1,64}$/.test(kind) ? kind : undefined, path, bytes }];
+  });
+}
+
+/** Remove the references of these agents, each one only while it still has the bytes it was found with. */
+export function removeLeftAgents(agents: readonly LeftAgent[]): void {
+  for (const { path, bytes } of agents) {
+    if (!readLocalRecordSource(path, MAX_BYTES, true)?.equals(bytes)) continue;
+    try { rmSync(path, { force: true }); }
+    catch (error) { throw new CommandFailure("refused", "PERMISSION_DENIED", `${path} could not be removed; nothing was started`, { cause: error, target: { path } }); }
+  }
+}
+
 /** The last whole-stack stop that ended every agent its manager had. It is a record of its own, because an earlier version
  *  refuses a stack journal that has a field it does not know. */
 const Stop = z.strictObject({ schemaVersion: z.literal(1), kind: z.literal("fresh-team-stop"), operation: z.string().min(1) });
@@ -110,12 +140,12 @@ const STOP_FILE = "team-boot-stopped.json";
 
 /** Record under a root with a team boot that stop `operation` left no agent its manager had. Anything still in the space's seat
  *  records speaks against it: a sleeping agent, which no stop plan names and the next Manager brings back, or a retirement that
- *  is not finished. On an open space nobody reads the reference of an agent that an earlier stop left running, and it stays
- *  there. {@link teamTabsToClose} makes the next boot ask about that agent instead. */
-export function recordFreshTeamStop(root: string, space: string, operation: string, mode: StackMode): void {
+ *  is not finished. A reference without its seat record does not count here, because no later stop would remove it: the next
+ *  boot finds that agent with {@link findLeftAgents} and asks. */
+export function recordFreshTeamStop(root: string, space: string, operation: string): void {
   if (!listFreshTeamAttempts(root).valid.length) return;
-  const seats = realDirNoSymlink(root, ".cotal", "seat-records", space);
-  if (seats && readdirSync(seats).some((name) => mode !== "open" || !name.endsWith(".runtime-ref"))) return;
+  const seats = realDirNoSymlink(root, ".cotal", "seat-records", space), files = seats ? readdirSync(seats) : [];
+  if (files.length > leftReferences(files).length) return;
   writeSecretFileAtomic(join(realDirNoSymlink(root, ".cotal")!, STOP_FILE), JSON.stringify(Stop.parse({ schemaVersion: 1, kind: "fresh-team-stop", operation }), null, 2) + "\n");
 }
 

@@ -20,9 +20,13 @@
  *  H. No Manager takes an agent back there. So after a stop a boot names the tabs of the last team's agents and asks each
  *     time, tmux included, and starts the team once the operator says yes. Agents of the built-in runtime end with the stop.
  *
+ * With `--open-first`:
+ *  I. The folder ran an open space and got credentials later. An agent of the open time left its reference there. A boot
+ *     names that agent and asks, and removes the reference once the operator says yes. Beside a seat record it still refuses.
+ *
  * COTAL_HOME is sandboxed, the child environment carries no variable of the runner for Cotal, cmux, Orca or Herdr, and the stack is stopped here.
  * Needs `nats-server` and `tmux` on PATH; its tmux server is a private one, and so is its Herdr session. Run: pnpm smoke:team-boot-again:live
- * or pnpm smoke:team-boot-again-open:live.
+ * or pnpm smoke:team-boot-again-open:live, or pnpm smoke:team-boot-open-first:live.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -206,10 +210,71 @@ async function onAnOpenSpace(): Promise<void> {
     { back: back.out.slice(-600), ended: ended.out.slice(-600), left: seatRecords(), blocked: blocked.out.slice(-900) });
 }
 
+/** The boots this folder has on record: which ones left an attempt, and which ones a summary. */
+const bootRecords = () => {
+  const ids = (folder: string, start: string) => { try { return readdirSync(join(project, ".cotal", folder)).filter((name) => name.startsWith(start) && name.endsWith(".json")).map((name) => name.slice(start.length, -5)).sort(); } catch { return []; } };
+  return { attempts: ids("", "team-boot-attempt-"), summaries: ids("team-summaries", "") };
+};
+const installPrograms = () => {
+  const installed = [join(WT, "extensions", "connector-jcode"), join(WT, "extensions", "tmux")].map((from) => cotal("ext", "add", from));
+  if (installed.some((run) => run.status !== 0)) throw new Error(installed.map((run) => run.out).join("\n"));
+  up = true;
+};
+/** Give the open folder credentials, start its team once and stop it. */
+const firstBoot = async () => {
+  const created = cotal("space", "create", SPACE);
+  manifest(["observer"]);
+  const first = boot(), one = await running("observer"), halted = await stop();
+  return { good: created.status === 0 && booted(first) && list(one) === "observer" && halted.status === 0,
+    said: { created: created.out.slice(-900), first: first.out.slice(-1_500), one: [...one ?? []], halted: halted.out.slice(-900) } };
+};
+
+/** I. A folder that ran an open space and got credentials later. No Manager reads the reference that an agent of the open time
+ *  left there, and it can stand for a program that still runs, so a boot names it and asks. */
+async function onAFolderThatWasOpenFirst(): Promise<void> {
+  const file = "left.runtime-ref";
+  persona("Respond only to test prompts.");
+  installPrograms();
+  const opened = cotal("up", "--open", "--detach", "--space", SPACE, "--server", SERVER);
+  const started = cotal("spawn", "--detach", "--agent", "jcode", "--model", "gpt-6.2-sol", "--name", "left", "--runtime", "tmux", "--space", SPACE);
+  const joined = await ready("left"), program = programs(), closed = cotal("down", "--yes"), left = seatRecords(), goesOn = programs();
+  check("control: an agent of the open space goes on in tmux after a plain cotal down, and leaves its reference and no seat record",
+    opened.status === 0 && started.status === 0 && onMesh(joined) && onlyOne(program) && closed.status === 0 && left.join() === file && goesOn === program,
+    { opened: opened.out.slice(-900), started: started.out.slice(-1_500), joined, program, closed: closed.out.slice(-900), left, goesOn });
+  const reference = left.includes(file) ? readFileSync(join(project, ".cotal", "seat-records", SPACE, file)) : undefined;
+  const { good, said } = await firstBoot(), records = bootRecords(), kept = seatRecords();
+  check("control: with credentials the same folder boots a team, and a plain cotal down ends it", good, said);
+  check("control: that boot is the only one on record and is settled, and the reference is the only file left", records.attempts.length === 1 && records.summaries.join() === records.attempts.join() && kept.join() === file, { records, kept });
+
+  const asked = boot(), message = envelope(asked)?.error?.message ?? "", after = seatRecords();
+  check("the next boot names that agent, its runtime and the file, asks, and starts and removes nothing", askedFor(asked, /tmux/) && message.includes("left") && message.includes(file) && after.join() === file,
+    { asked: asked.out.slice(-1_500), after });
+  const agreed = boot("--yes"), two = await running("observer");
+  check("once the operator says yes the team starts, and that file is gone", booted(agreed) && list(two) === "observer" && !seatRecords().includes(file), { agreed: agreed.out.slice(-1_500), two: [...two ?? []], files: seatRecords() });
+  check("with --yes the boot still names that agent and its file", envelope(agreed)?.warnings?.some((row) => row.code === "AGENT_MAY_STILL_RUN" && /the agent left go on in tmux/.test(row.message) && row.message.includes(file)) === true, { warnings: envelope(agreed)?.warnings, out: agreed.out.slice(-600) });
+  const halted = await stop(), third = boot(), fresh = await running("observer");
+  check("without that file the same boot starts the team without a question, with a new run of its agent",
+    halted.status === 0 && booted(third) && list(fresh) === "observer" && fresh?.get("observer") !== two?.get("observer") && !envelope(third)?.warnings?.some((row) => row.code === "AGENT_MAY_STILL_RUN"),
+    { halted: halted.out.slice(-600), third: third.out.slice(-1_500), two: [...two ?? []], fresh: [...fresh ?? []] });
+
+  // A reference beside its seat record is an agent that a Manager can still take back.
+  const folder = join(project, ".cotal", "seat-records", SPACE);
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  writeFileSync(join(folder, file), reference ?? "{}", { mode: 0o600 });
+  writeFileSync(join(folder, "left.json"), "{}", { mode: 0o600 });
+  const ended = await stop(), blocked = boot("--yes"), both = seatRecords();
+  check("a reference that has its seat record still blocks a boot, also with --yes, and both files stay", refusedFor(blocked, "`cotal up`", "`cotal down --with-agents`") && both.includes(file) && both.includes("left.json") && agents() === undefined,
+    { ended: ended.out.slice(-600), blocked: blocked.out.slice(-1_500), both });
+}
+
 let up = false;
 sections: try {
   if (OPEN) {
     await onAnOpenSpace();
+    break sections;
+  }
+  if (process.argv.includes("--open-first")) {
+    await onAFolderThatWasOpenFirst();
     break sections;
   }
   manifest(["observer"]);
