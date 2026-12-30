@@ -426,13 +426,20 @@ stand in this order:
 
 1. OpenCode's own rules.
 2. Yours, from your OpenCode config and the project's.
-3. Those your files give to one agent.
-4. The launch's `launchOptions.permission`.
+3. The launch's `launchOptions.tools` and `launchOptions.permission`, in that order.
+4. Rules on a specific OpenCode agent, including the launch options on the agent Cotal starts.
 
 Cotal adds no rule that allows every tool. In the first two groups it counts an `ask` as an `allow`,
-because nobody may be there to answer. It leaves the last two as they are. So a `deny` in your config
-or the project's holds, and so do the denials OpenCode gives its helper agents: `explore` can't edit
-a file. If you want questions, start the agent with `askPermissions` (see [prompts](#prompts)).
+because nobody may be there to answer. It leaves the last two as they are. A `deny` in your config
+or the project's holds unless a later rule matches. A launch that allows every tool also lets
+OpenCode's `explore` helper edit files. By default OpenCode's `explore` helper can't edit files. If
+you want questions, start the agent with `askPermissions` (see [prompts](#prompts)).
+
+A launch's `permission` rules and OpenCode's older `tools` form apply to the agent and the helpers
+it starts with OpenCode's subagent tool. An explicit `permission` wins over `tools` for the same
+tool. Existing rules still apply to tools the launch rules do not match. If your own helper
+definition allows a tool, that rule comes later and the helper keeps it. To stop the agent from
+starting helpers, deny `subagent` and `task`.
 
 - **Everything denied.** When your last rule for all tools is `"*": "deny"`, the agent keeps
   `cotal_inbox`, `cotal_dm`, `cotal_send` and `cotal_yield`, so it can read messages, answer, post

@@ -26,13 +26,31 @@ export const ASKING_PERMISSION = {
   "cotal_*": "allow",
 };
 
-/** The permission rules a launch writes. Without `askPermissions` that is only the mark the plugin edits the person's rules in front of
- *  (permission-rules.ts). An `askPermissions` launch may not also set `permission`. */
+const EDIT_TOOLS = new Set(["write", "edit", "patch", "multiedit"]);
+
+/** Convert OpenCode's `tools` booleans to rules. File-changing tools share the `edit` rule. */
+function toolRules(tools: unknown): Record<string, unknown> {
+  if (typeof tools !== "object" || tools === null || Array.isArray(tools)) return {};
+  return Object.fromEntries(Object.entries(tools).map(([tool, on]) => [EDIT_TOOLS.has(tool) ? "edit" : tool, on ? "allow" : "deny"]));
+}
+
+/** Helpers read the shared rules and their own agent's rules. The marker lets the plugin answer
+ *  earlier asks without changing the launch's rules. Only an explicit launch rule overrides an
+ *  earlier denial. */
 export function launchPermission(opts: LaunchOpts): unknown {
-  if (!opts.askPermissions) return { [RULES_END]: "allow" };
-  if (connectorLaunchOptions("opencode", opts.launchOptions).some(([k]) => k === "permission"))
-    throw new Error("opencode connector: askPermissions sets the permission rules, so the launch options may not set `permission` too");
-  return ASKING_PERMISSION;
+  const options = new Map(connectorLaunchOptions("opencode", opts.launchOptions));
+  if (opts.askPermissions) {
+    if (options.has("permission"))
+      throw new Error("opencode connector: askPermissions sets the permission rules, so the launch options may not set `permission` too");
+    return ASKING_PERMISSION;
+  }
+  const own = options.get("permission");
+  if (typeof own === "string") return { [RULES_END]: "allow", "*": own };
+  if (own !== undefined && (typeof own !== "object" || own === null || Array.isArray(own))) return own;
+  const rules = toolRules(options.get("tools"));
+  // An explicit permission keeps its position relative to the other permissions, including `*`.
+  for (const tool of Object.keys(own ?? {})) delete rules[tool];
+  return { [RULES_END]: "allow", ...rules, ...own };
 }
 
 /** The asking rules of an agent with a folder of skill links. OpenCode asks before a tool uses a file

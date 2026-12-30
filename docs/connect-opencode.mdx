@@ -147,7 +147,7 @@ See [Personal sessions](claude-connector-reference.mdx#personal-sessions) for ho
 - On 2.4.3 and 2.5.1, the owner can rename the seat's session and enable, disable, reconnect, or remove configured MCP servers in the seat's running OpenCode server. MCP changes are temporary; OpenCode reloads its configured servers on restart.
 - After connector 0.192.0, OpenCode 1.x and 2.x support continuing or reopening a recorded session and pausing and resuming mesh delivery. Sleeping or waking the seat's process also requires a manager with sleep and wake support. The checkpoint lives under `<workspace>/.cotal/opencode-sessions/`. On 1.x a `/new` cutover updates it. Continuing or reopening does not run the boot prompt again.
 - `connectors.opencode.mcpServers` is unsupported. Agents inherit the operator's MCP servers through the config merge, without a Cotal filter for selecting a subset.
-- Agents Cotal starts run tools without waiting for approval, unless the launch sets `askPermissions`. A `deny` rule in your OpenCode config or the project's holds, and an `ask` rule there counts as `allow`. An `ask` for a single agent, or in `launchOptions.permission`, still asks. See [Permissions](opencode-connector-reference.mdx#permissions).
+- Agents Cotal starts run tools without waiting for approval, unless the launch sets `askPermissions`. A `deny` rule in your OpenCode config or the project's holds unless a later rule matches, and an `ask` rule there counts as `allow`. An `ask` for a single agent, or in `launchOptions.permission`, still asks. See [Permissions](opencode-connector-reference.mdx#permissions).
 - OpenCode 2.x has no `/new` session handoff.
 
 ## Skill stacks [#skill-stacks]

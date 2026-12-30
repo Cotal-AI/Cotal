@@ -3,8 +3,8 @@
  * config it renders into `OPENCODE_CONFIG_CONTENT`, the only place OpenCode learns its permission
  * rules.
  *
- * Without `askPermissions` a launch writes no rule for any tool, only the mark the plugin finds the
- * person's rules by (`smoke:opencode-permission-rules` grades what it does with them).
+ * Without `askPermissions` a launch writes a mark the plugin finds the person's rules by, followed
+ * by any launch rules (`smoke:opencode-permission-rules` grades what the plugin does with the rules).
  *
  * `askPermissions` writes T3 Code's approval-required rules instead:
  * every tool asks, except the ones T3 always allows and the agent's own `cotal_*` tools, and reading
@@ -99,6 +99,33 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
     refusalFor({ launchOptions: { permission: "allow" } }) === null);
 }
 
+// OpenCode helpers use the shared rules and their own rules.
+{
+  const both = (permission: unknown) => {
+    const c = config({ launchOptions: { permission } });
+    return { top: c.permission, cotal: c.agent?.cotal?.permission };
+  };
+  const marked = (rules: Record<string, unknown>) => JSON.stringify({ [RULES_END]: "allow", ...rules });
+  const denied = { bash: "deny", skill: { "old-*": "deny" } };
+  const some = both(denied);
+  check("helpers:a launch's rules hold for helpers and add no blanket allow",
+    JSON.stringify(some.top) === marked(denied), some.top);
+  check("helpers:the cotal agent keeps the rules as the launch gave them",
+    JSON.stringify(some.cotal) === JSON.stringify(denied), some.cotal);
+  const closed = both({ read: "allow", "*": "deny", glob: "allow" });
+  check("helpers:a launch that brings its own catch-all keeps it, in its own order",
+    JSON.stringify(closed.top) === marked({ read: "allow", "*": "deny", glob: "allow" }), closed.top);
+  const deny = both("deny").top;
+  const ask = both("ask").top;
+  check("helpers:one action for every tool holds for the helpers too",
+    JSON.stringify(deny) === marked({ "*": "deny" }) && JSON.stringify(ask) === marked({ "*": "ask" }), [deny, ask]);
+  const older = config({ launchOptions: { tools: { bash: false, write: false, glob: true }, permission: { read: "allow", glob: "ask" } } });
+  check("helpers:the older `tools` form holds for them as well, and a `permission` for the same tool wins",
+    JSON.stringify(older.permission) === marked({ bash: "deny", edit: "deny", read: "allow", glob: "ask" }), older.permission);
+  check("control:other launch options leave the existing tool rules alone",
+    JSON.stringify(config({ launchOptions: { temperature: 0.2 } }).permission) === mark);
+}
+
 {
   const material = (extra: Record<string, unknown>) => {
     const env = opencodeConnector.buildLaunch({ space: "s", name: "seat", workspaceRoot: WS, creds: "creds", ...extra } as never).env as Record<string, string>;
@@ -130,7 +157,7 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
     { config: bare.config, model: bare.env.COTAL_MODEL });
 }
 
-const EXPECTED = process.platform === "win32" ? 21 : 22;
+const EXPECTED = process.platform === "win32" ? 27 : 28;
 check(`meta:every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 console.log(`opencode-launch-fields smoke: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
