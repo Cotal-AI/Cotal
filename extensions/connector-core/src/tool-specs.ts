@@ -700,8 +700,13 @@ export function cotalToolSpecs(
           .describe(
             'The names of agents who must act on this post, for example `mentions: ["reviewer"]`. Only this field counts. Writing @reviewer in the text is not a mention. A delivered mention can wake an agent even in dnd. On a durable channel, a reader who has not joined gets no mention copy. The sender gets no notice for that reader. A mention does not give the post to an agent who may not read the channel; on an authenticated mesh the delivery daemon then sends you a mention notice naming them, so reach them another way. A mention in thanks or a sign-off can start a wake-up loop.',
           ),
+        replyTo: z
+          .string()
+          .min(1, "replyTo must contain at least one character.")
+          .optional()
+          .describe("The id of the channel message this post answers. The message isn't looked up, so a wrong id gives a reply that points nowhere."),
       },
-      async run(agent, config, { text: msg, channel, mentions }: { text: string; channel?: string; mentions?: string[] }) {
+      async run(agent, config, { text: msg, channel, mentions, replyTo }: { text: string; channel?: string; mentions?: string[]; replyTo?: string }) {
         const refusal = channel === undefined ? undefined : sendChannelRefusal(channel);
         if (refusal !== undefined) return err(`Couldn't send: ${refusal}`);
         const rights = () => agent.settledChannelAccess().catch((e: unknown) => {
@@ -729,7 +734,7 @@ export function cotalToolSpecs(
           const now = await rights();
           if (!mediated && isAuthed(config) && !now.canPost(target, isolated))
             return err(`Can't post to #${target}: ${outsideChannelAccess("post", now)}. Nothing was sent.${channelAccessNotice(now)}`);
-          const m = await agent.send(msg, target, mentions);
+          const m = await agent.send(msg, target, mentions, replyTo);
           return ok(sendResult(m.channel ?? target, m.mentions ?? [], receipt, agent.channelInfo(m.channel ?? target).replay) + `\nmessage_id: ${m.id}`);
         } catch (e) {
           return err(`Couldn't send: ${(e as Error).message}`);

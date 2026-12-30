@@ -5,6 +5,7 @@
  * Cells:
  *  - C1 live-custodian-keeps-seat: `runtime.adopt` throws while the custodian answers -> no reap/signal, custodian and child stay live, seat record and `.runtime-ref` stay on disk.
  *  - C2 gone-custodian-reaped: custodian proved gone -> reaped as today, custody record removed, lifecycle retired.
+ *  - C3 to C6: an ended record holds its exact released seat until custody exit is proved and retirement is recorded.
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -14,7 +15,7 @@ import type { RuntimeReference } from "@cotal-ai/core";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { identityVerdict, readRecord, recordPath, SeatClient } from "@cotal-ai/seat";
 import { Preservation, type PreservationDeps } from "../src/preservation.js";
-import { readReleasedSeatReference, readSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
+import { checkSeatRecordLaunch, HeldSeatRecordError, readReleasedSeatReference, readSeatRecord, seatRecordPath, writeEndedSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
 import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
 import type { ManagerConfig } from "../src/manager-config.js";
 import type { ManagerStartState } from "../src/manager-start-state.js";
@@ -26,6 +27,10 @@ if (process.platform !== "linux") skipSuite("linux-only");
 const LINES = [
   "C1 live-custodian-keeps-seat",
   "C2 gone-custodian-reaped",
+  "C3 ended-record-keeps-unresolved-custody",
+  "C4 ended-record-retires-exact-proved-exit",
+  "C5 ended-record-leaves-other-lifecycle-alone",
+  "C6 ended-record-retries-when-custody-cannot-be-proved",
 ] as const;
 
 type Line = (typeof LINES)[number];
@@ -109,10 +114,116 @@ const wsRoot1 = mkdtempSync(join(tmpdir(), "cw-ag1-"));
 const wsRoot2 = mkdtempSync(join(tmpdir(), "cw-ag2-"));
 process.env.COTAL_SEAT_ROOT = seatRoot;
 
-const rt = new CustodialPtyRuntime(seatRoot);
+const rt = new CustodialPtyRuntime(seatRoot, { space: "demo", managerInstanceId: "inst" });
 const ownedRefs: RuntimeReference[] = [];
 const ownedPids: number[] = [];
 let fatal = false;
+
+function isHeld(run: () => void): boolean {
+  try { run(); return false; }
+  catch (error) { return error instanceof HeldSeatRecordError; }
+}
+
+async function checkEndedRelease() {
+  const root = wsRoot1, space = "demo", name = "endedSeat", instanceId = "inst";
+  const handle = rt.spawn(name, { command: process.execPath, args: ["-e", "setInterval(()=>{},1000)"], env: { PATH: process.env.PATH ?? "" } }, root);
+  const ref = handle.reference!;
+  ownedRefs.push(ref);
+  const custodyFile = recordPath(seatRoot, ref.id);
+  const custodyBytes = readFileSync(custodyFile);
+  const rec = readRecord(custodyFile);
+  ownedPids.push(rec.custodianPid, rec.childPid);
+  handle.release?.();
+
+  const agent = seatEntry(root, name, UID_LIVE);
+  const pointer = { version: "cotal-released-seat/v1" as const, lifecycleUid: UID_LIVE, kind: "pty", id: ref.id };
+  writeReleasedSeatReference(root, space, name, pointer);
+  writeEndedSeatRecord(root, instanceId, agent);
+  const path = seatRecordPath(root, space, name);
+  const endedBytes = readFileSync(path);
+  const pointerKept = () => readReleasedSeatReference(root, space, name)?.id === ref.id;
+
+  let adoptCalls = 0;
+  let reapCalls = 0;
+  let retirementAttempts = 0;
+  let journalAllowed = false;
+  let exactJournal = false;
+  const agents = new Map<string, ManagedAgent>();
+  const runtime = {
+    kind: "pty" as const,
+    adopt: () => { adoptCalls++; throw new Error("fixture does not adopt ended seats"); },
+    reap: () => { reapCalls++; throw new Error("fixture does not reap ended seats"); },
+  };
+  const config = { workspaceRoot: root, space, execution: "local" } as unknown as ManagerConfig;
+  const state = { managerInstanceId: instanceId, userMode: true } as ManagerStartState;
+  const deps = {
+    agents: () => agents,
+    runtimeFor: () => runtime,
+    retirementPending: () => false,
+    recordPendingRetirement: (target: { name: string; id: string; lifecycleUid: string }, exited: boolean) => {
+      retirementAttempts++;
+      exactJournal = target.name === name && target.id === `owner1.${name}` && target.lifecycleUid === UID_LIVE && exited && pointerKept();
+      return journalAllowed;
+    },
+  } as unknown as PreservationDeps;
+  async function scansAgain(): Promise<boolean> {
+    const preservation = new Preservation(config, deps, state, { seatStop: {} as never });
+    try {
+      const next = await preservation["scanReleasedSeats"](false);
+      return Number.isFinite(next) && preservation["releasedAdoptions"].has(name);
+    } finally { preservation.stopReleasedAdoptionRetry(); }
+  }
+
+  const liveRetry = await scansAgain();
+  const launchHeld = isHeld(() => checkSeatRecordLaunch(root, space, name));
+  const successor = { ...agent, identity: { ...agent.identity, lifecycleUid: UID_GONE } };
+  const liveWriteHeld = isHeld(() => writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId, crashes: [], agent: successor }));
+  writeFileSync(path, endedBytes, { mode: 0o600 });
+  const endedWriteHeld = isHeld(() => writeEndedSeatRecord(root, instanceId, successor));
+  writeFileSync(path, endedBytes, { mode: 0o600 });
+  const stillRunning = await custodianHealthy(seatRoot, ref.id);
+  grade(LINES[2], liveRetry && launchHeld && liveWriteHeld && endedWriteHeld && pointerKept() && stillRunning &&
+    adoptCalls === 0 && reapCalls === 0 && retirementAttempts === 0 && agents.size === 0,
+  { liveRetry, launchHeld, liveWriteHeld, endedWriteHeld, stillRunning, adoptCalls, reapCalls, retirementAttempts });
+
+  writeReleasedSeatReference(root, space, name, { ...pointer, lifecycleUid: UID_GONE });
+  const otherRetried = await scansAgain();
+  const otherKept = readReleasedSeatReference(root, space, name)?.lifecycleUid === UID_GONE;
+  grade(LINES[4], !otherRetried && otherKept && retirementAttempts === 0 && adoptCalls === 0 && reapCalls === 0,
+    { otherRetried, otherKept, retirementAttempts, adoptCalls, reapCalls });
+  writeReleasedSeatReference(root, space, name, pointer);
+
+  const foreignBoot = rec.bootId === "11111111-1111-4111-8111-111111111111"
+    ? "22222222-2222-4222-8222-222222222222" : "11111111-1111-4111-8111-111111111111";
+  rmSync(custodyFile);
+  try {
+    const missingRetry = await scansAgain();
+    writeFileSync(custodyFile, JSON.stringify({ ...rec, managerInstanceId: "another-manager" }), { mode: 0o600 });
+    const mismatchedCustodyRetry = await scansAgain();
+    writeFileSync(custodyFile, JSON.stringify({ ...rec, bootId: foreignBoot }), { mode: 0o600 });
+    const unverifiedBootRetry = await scansAgain();
+    const kept = pointerKept();
+    grade(LINES[5], missingRetry && mismatchedCustodyRetry && unverifiedBootRetry && kept && retirementAttempts === 0 && adoptCalls === 0 && reapCalls === 0,
+      { missingRetry, mismatchedCustodyRetry, unverifiedBootRetry, kept, retirementAttempts, adoptCalls, reapCalls });
+  } finally { writeFileSync(custodyFile, custodyBytes, { mode: 0o600 }); }
+
+  const ending = rt.adopt(ref);
+  ending.stop({ graceful: false });
+  await ending.waitForExit!();
+  ending.release?.();
+  const gone = await until(() => rec.custodianStart !== undefined && rec.childStart !== undefined &&
+    identityVerdict(rec.custodianPid, rec.custodianStart) === "gone" && identityVerdict(rec.childPid, rec.childStart) === "gone", 10_000);
+  const refusedRetry = await scansAgain();
+  const keptBeforeJournal = pointerKept();
+  journalAllowed = true;
+  const retriedAfterJournal = await scansAgain();
+  const pointerRemoved = readReleasedSeatReference(root, space, name) === undefined;
+  const endedRetained = readSeatRecord(root, space, name)?.state === "ended";
+  const reusable = !isHeld(() => checkSeatRecordLaunch(root, space, name));
+  grade(LINES[3], gone && refusedRetry && keptBeforeJournal && !retriedAfterJournal && exactJournal &&
+    retirementAttempts === 2 && pointerRemoved && endedRetained && reusable && adoptCalls === 0 && reapCalls === 0,
+  { gone, refusedRetry, keptBeforeJournal, retriedAfterJournal, exactJournal, retirementAttempts, pointerRemoved, endedRetained, reusable, adoptCalls, reapCalls });
+}
 
 try {
   // C1: runtime.adopt throws while the custodian answers -> no reap/signal, custodian and child stay live, record and .runtime-ref kept.
@@ -251,6 +362,7 @@ try {
       watchCalls,
     });
   }
+  await checkEndedRelease();
 } catch {
   fatal = true;
   console.log("FATAL adopt-failure-keeps-seat aborted");

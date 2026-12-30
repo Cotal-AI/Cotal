@@ -1,0 +1,2 @@
+# A signal to a foreground service start before its process is ready.
+smoke:foreground-start-stop

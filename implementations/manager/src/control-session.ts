@@ -3,6 +3,17 @@ import { controlCall, type ControlEndpoint } from "@cotal-ai/core";
 const TIMEOUT_MS = 2_000;
 const MAX_REPLY_BYTES = 16 * 1024;
 
+/** The live connector names its main chat and the store it started in, over per-seat control. */
+export async function savedChatAtStop(endpoint: ControlEndpoint, directory: string): Promise<{ sessionId: string; store: string } | undefined> {
+  try {
+    const text = await controlCall(endpoint, { op: "saved-chat", directory }, { timeoutMs: TIMEOUT_MS, maxReplyBytes: MAX_REPLY_BYTES });
+    const reply = JSON.parse(text) as { ok?: unknown; sessionId?: unknown; store?: unknown };
+    if (reply.ok === true && typeof reply.sessionId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(reply.sessionId) &&
+        typeof reply.store === "string" && /^[a-f0-9]{64}$/.test(reply.store)) return { sessionId: reply.sessionId, store: reply.store };
+  } catch { /* The stop does not depend on getting a chat reference. */ }
+  return undefined;
+}
+
 /**
  * Read the exact host session id from a managed connector's authenticated local control endpoint.
  *

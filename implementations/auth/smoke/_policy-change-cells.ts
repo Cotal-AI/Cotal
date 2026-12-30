@@ -107,7 +107,7 @@ function world(extra: Record<string, unknown> = {}) {
     extendEnd(head, held, { changeId: hex(n), token: nextToken(), ...edit });
   const resolve = (head: RegistrationHead, n: number, ...results: EndResult[]): RegistrationHead => landed(extended(head, n, { results }));
   const sweep = (head: RegistrationHead, n: number): RegistrationHead => landed(extended(head, n, { swept: true }));
-  const finishedEnd = (head: RegistrationHead, n: number): RegistrationHead => sweep(end(head, n, { person: person(n) }), n);
+  const finishedEnd = (head: RegistrationHead, n: number): RegistrationHead => sweep(end(readmitted(head, person(n)), n, { person: person(n) }), n);
   const runOf = (head: RegistrationHead, n: number, stored?: PolicyLifecycleRun, late: readonly string[] = []): PolicyLifecycleRun => completeRun(recordOf(head, lifecycle(n)), stored, late);
   const settled = (head: RegistrationHead, edit: Partial<Parameters<typeof settle>[2]>, held: PolicyDocumentBytes = documents): Built =>
     settle(head, held, { token: nextToken(), runs: [], ...edit });
@@ -250,7 +250,7 @@ function endCell(ck: Ck): void {
   ck.eq("a sweep takes a new lifecycle of an agent that the commit listed as a decision", sweepOf(decided, own), "next");
   const back = readmitted(all, bob);
   ck.eq("after a readmission a sweep adds nothing, and the end can still be marked swept", [sweepOf(back, own), w.extended(back, 1, { swept: true }).status], ["no-commit", "next"]);
-  const later = w.end(ended, 7);
+  const later = w.end(readmitted(ended, bob), 7);
   ck.eq("a later end of the same person marks the earlier one only", [w.entry(later, 1).later, w.entry(later, 7).later], [true, undefined]);
   ck.eq("the earlier end then adds nothing by its sweep, but takes the mark, and its results go on", [sweepOf(later, own), w.extended(later, 1, { swept: true }).status,
     w.extended(later, 1, { results: [narrowed(x, obligation(x, 2))] }).status], ["no-commit", "next", "next"]);
@@ -335,7 +335,7 @@ function restoredHeadCell(ck: Ck): void {
 
 function roomCell(ck: Ck): void {
   const w = world(), fillerId = (n: number): number => 1000 + n;
-  /** A head with `count` ends of Carol, the last `finished` of them finished. The first waits for its mark, the second for one run. No order of builders reaches 80 in a cell. */
+  /** A head with `count` ends of Carol and, independently, any number of cut entries. */
   const filled = (count: number, finished = 0): RegistrationHead => {
     const rows = range(count).map((n): [string, unknown] => {
       const id = hex(fillerId(n)), revision = String(n + 5), open = n <= count - finished, work = n === 2;
@@ -346,20 +346,17 @@ function roomCell(ck: Ck): void {
     });
     return readHead({ ...w.start, policy: { v: 1, revision: String(count + 5), assignments: [] }, cut: { ...EMPTY, changes: Object.fromEntries(rows) } });
   };
-  ck.eq("with 63 changes a cut commits and with 64 it is full", [w.cutBuilt(filled(63), 1).status, w.cutBuilt(filled(64), 1).status], ["next", "full"]);
+  const withCuts = (count: number): RegistrationHead => {
+    const head = filled(80), state = cutOf(head), changes = { ...state.changes };
+    for (const n of range(count)) changes[changeKey(hex(n + 10))] = { kind: "cut", revision: "5", document: INPUTS, open: false };
+    return readHead({ ...head, cut: { ...state, changes } });
+  };
+  ck.eq("with 63 cuts another cut commits and with 64 it is full, regardless of ends", [w.cutBuilt(withCuts(63), 1).status, w.cutBuilt(withCuts(64), 1).status], ["next", "full"]);
   const ending = (count: number, finished = 0): RegistrationHead => { const head = filled(count, finished); return w.opened(head, w.endRequest(head, 1)); };
   const ends = (head: RegistrationHead): Built => commitMembershipEnd(head, w.documents, w.endInput(1));
   ck.eq("with 64 and with 79 changes a membership ends", [ends(ending(64)).status, ends(ending(79)).status], ["next", "next"]);
-  const full = ending(80, 8), bytes = JSON.stringify(full);
-  ck.eq("with 80 changes the attempt still installs its intent, and the end is full", [Object.keys(cutOf(full).intents).length, ends(full).status], [1, "full"]);
-  ck.eq("a full answer leaves the head as it was, with the person still a member", [JSON.stringify(full) === bytes, typeof full.members[ownerKey(bob)]], [true, "string"]);
-  for (const [label, work, freed] of [["the swept mark", (head: RegistrationHead) => w.sweep(head, fillerId(1)), 1], ["a settled run", (head: RegistrationHead) => w.close(head, 50), 2]] as const) {
-    const finished = work(full);
-    ck.eq(`with 80 changes ${label} still lands, and the entry it finishes stays in that write`, [changesOf(finished), w.entry(finished, fillerId(freed)).open, ends(finished).status], [changesOf(full), false, "full"]);
-    const room = w.landed(w.settled(finished, {})), done = w.landed(ends(room));
-    ck.eq(`the next settle lets it leave after ${label}, also with nothing else to take in`, [changesOf(full).filter(key => !changesOf(room).includes(key)), changesOf(room).length, w.settled(room, {}).status], [keysOf(fillerId(freed)), 79, "unchanged"]);
-    ck.eq(`the end that was refused commits after ${label}`, done.members[ownerKey(bob)], null);
-  }
+  const full = ending(80, 8), done = w.landed(ends(full));
+  ck.eq("the 81st end commits without waiting for any older end to leave", [changesOf(done).length, done.members[ownerKey(bob)]], [81, null]);
   const eight = range(8).reduce((head, n) => w.cut(head, n), w.start), { rules, receipts } = cutOf(eight), firstReceipt = receiptKey(ALICE, "req-1");
   const ninth = (cut: Partial<PolicyHeadState>): string => w.cutBuilt(readHead({ ...eight, cut: { ...cutOf(eight), ...cut } }), 9).status;
   ck.eq("the ninth rule alone and the ninth receipt alone are full; with room in both the cut commits",
@@ -457,12 +454,15 @@ function oneDocumentCell(ck: Ck): void {
 }
 
 function fullTablesCell(ck: Ck): void {
-  const w = world(), request = (n: number): TestRequest => w.endRequest(w.start, n, { person: person(n) });
+  const w = world(), request = (n: number): TestRequest => w.cutRequest(w.start, n);
   const reserved = (count: number): RegistrationHead => range(count).reduce((head, n) => w.landed(w.reserve(head, request(n))), w.start), planned = range(8).reduce((head, n) => w.opened(head, request(n)), w.start);
   ck.eq("the eighth reservation is stored and the ninth is full", [w.reserve(reserved(7), request(8)).status, w.reserve(reserved(8), request(9)).status], ["next", "full"]);
   const waiting = w.landed(w.reserve(planned, request(9)));
   ck.eq("the ninth intent is full and its reservation stays", [w.install(waiting, request(9)).status, Object.keys(cutOf(waiting).reservations).length, Object.keys(cutOf(waiting).intents).length], ["full", 1, 8]);
   ck.eq("control: with eight intents an attempt still replaces its own", w.install(waiting, { ...request(8), altered: [TARGET] }).status, "next");
+  const ending = w.endRequest(waiting, 10);
+  const reservedEnd = w.landed(w.reserve(reserved(8), ending));
+  ck.eq("end reservations and intents are outside the cut counts", [Object.keys(cutOf(reservedEnd).reservations).length, w.install(w.landed(w.reserve(waiting, ending)), ending).status], [9, "next"]);
 }
 
 function ownStepsCell(ck: Ck): void {
@@ -551,13 +551,15 @@ function boundIntentCell(ck: Ck): void {
   const audit = { v: 1, seq: 1, op: "write", writer: ALICE, at: AT + 1, before: null, after: other };
   ck.ok("a commit with another rule than its intent's is refused", refused(() => commitCut(open, w.documents, { ...input, rule: other, audit })));
   ck.eq("control: with the intent's rule it commits", commitCut(open, w.documents, input).status, "next");
-  const request = w.endRequest(w.start, 2), ending = w.opened(w.start, request), another: TestRequest = { ...request, change: { kind: "end-membership", person: carol }, reach: [personOf(carol)] };
-  ck.eq("the same attempt never changes whom its intent ends, and the same person goes through", [w.install(ending, another).status, w.install(ending, request).status], ["no-commit", "next"]);
+  const request = w.endRequest(w.start, 2), ending = w.opened(w.start, request);
+  const another: TestRequest = { ...request, change: { kind: "end-membership", person: carol }, reach: [personOf(carol)] };
+  ck.eq("the same change cannot be reserved for another person, and a fresh plan keeps its person in the head",
+    [w.reserve(w.landed(w.reserve(w.start, request)), another).status, w.install(ending, request).status], ["no-commit", "next"]);
   const members = w.landed(commitMembershipEnd(ending, w.documents, w.endInput(2))).members;
   ck.eq("the end that commits ends the intent's person and nobody else", [members[ownerKey(bob)], members[ownerKey(carol)] === null], [null, false]);
   ck.eq("a second change id at one receipt key is refused for the attempt that holds it, and sends another attempt to the first", [
-    reserveChange(open, { v: 1, changeId: hex(3), attempt: "attempt-1", kind: "cut", receiptKey: receiptKey(ALICE, "req-1"), base: "5", deadline: AT }).status,
-    reserveChange(open, { v: 1, changeId: hex(3), attempt: "attempt-3", kind: "cut", receiptKey: receiptKey(ALICE, "req-1"), base: "5", deadline: AT }).status], ["no-commit", "replay"]);
+    reserveChange(open, { v: 1, changeId: hex(3), attempt: "attempt-1", kind: "cut", receiptKey: receiptKey(ALICE, "req-1"), base: "5", deadline: AT }, AT).status,
+    reserveChange(open, { v: 1, changeId: hex(3), attempt: "attempt-3", kind: "cut", receiptKey: receiptKey(ALICE, "req-1"), base: "5", deadline: AT }, AT).status], ["no-commit", "replay"]);
 }
 
 function waitedEndCell(ck: Ck): void {
@@ -589,11 +591,11 @@ function keptChainCell(ck: Ck): void {
 function leavingEndCell(ck: Ck): void {
   const w = world(), more = [11, 12, 13, 14, 15, 16, 17, 18], crowded = more.reduce(w.finishedEnd, w.end(w.start, 1));
   const dropped = (head: RegistrationHead): RegistrationHead => readHead({ ...head, cut: { ...cutOf(head), changes: without(cutOf(head).changes, changeKey(hex(1))) } });
-  ck.eq("an open end behind eight newer finished ones may not leave", [w.entry(crowded, 1).open, policyTransition(crowded, dropped(crowded))], [true, false]);
+  ck.eq("an open end behind eight newer finished ones may not leave", [w.entry(crowded, 1).open, policyTransition(crowded, dropped(crowded))], [true, undefined]);
   const finished = w.sweep(crowded, 1);
-  ck.eq("nor may it leave in the write that finishes it", [w.entry(finished, 1).open, changesOf(finished), policyTransition(crowded, finished), policyTransition(crowded, dropped(finished))], [false, keysOf(1, ...more), true, false]);
+  ck.eq("nor may it leave in the write that finishes it", [w.entry(finished, 1).open, changesOf(finished), policyTransition(crowded, finished), policyTransition(crowded, dropped(finished))], [false, keysOf(1, ...more), "end", undefined]);
   const later = w.landed(w.settled(finished, {}));
-  ck.eq("control: once the head says it is closed it leaves in the next one", [changesOf(later), policyTransition(finished, later)], [keysOf(...more), true]);
+  ck.eq("control: once the head says it is closed it leaves in the next one", [changesOf(later), policyTransition(finished, later)], [keysOf(...more), "end"]);
 }
 
 function sharedTokenCell(ck: Ck): void {
@@ -621,9 +623,9 @@ function laterSameTokenCell(ck: Ck): void {
 }
 
 function runSizeCell(ck: Ck): void {
-  const w = world(), changes = range(80), last = String(Number.MAX_SAFE_INTEGER);
-  // No order of builders reaches 80 open changes in a cell. The number at the end of each id is as long as a stored one can be.
-  const full = readHead({ ...w.start, policy: { v: 1, revision: "85", assignments: [] }, cut: { ...EMPTY, changes: Object.fromEntries(changes.map((n): [string, unknown] => {
+  const w = world(), changes = range(100), last = String(Number.MAX_SAFE_INTEGER);
+  // The number at the end of each id is as long as a stored one can be.
+  const full = readHead({ ...w.start, policy: { v: 1, revision: "105", assignments: [] }, cut: { ...EMPTY, changes: Object.fromEntries(changes.map((n): [string, unknown] => {
     const id = hex(n), revision = String(n + 5), document = encodePolicyChangeDocument({ v: 1, space: SPACE, incarnation: INCARNATION, changeId: id, kind: "end-membership", base: String(n + 4), revision, at: AT, affected: 1,
       obligations: [{ ...obligation(TARGET, 1), id: `${id}.${hex(3)}.${last}`, from: "commit", mark: { state: "open" } }], decisions: [], decisionsServed: true, unresolved: [], person: person(n), swept: false }, w.nextToken());
     w.documents[document.name] = document.bytes;
@@ -631,8 +633,21 @@ function runSizeCell(ck: Ck): void {
   })) } });
   const record = w.recordOf(full, lifecycle(1)), run = w.runOf(full, 1, undefined, record.ids), size = Buffer.byteLength(JSON.stringify(run)), entries = Buffer.byteLength(JSON.stringify(cutOf(full).changes));
   console.log(`RUN-SIZE changes=${record.ids.length} run=${size} entries=${entries} head=${sizeOf(full)}`);
-  ck.eq("a run names every open change of a full head, each of them also as missed", [run.ids.length, run.missed.length], [80, 80]);
+  ck.eq("a run names every open change, each of them also as missed", [run.ids.length, run.missed.length], [100, 100]);
   ck.ok("and it is shorter than the entries that the head holds for them", size < entries);
+}
+
+function noEndCount(ck: Ck): void {
+  const w = world(), people = range(100).map(person);
+  const head = people.reduce(readmitted, w.start);
+  const requests = people.map((id, index) => w.endRequest(head, index + 100, { person: id }));
+  const reserved = requests.reduce((current, request) => w.landed(w.reserve(current, request)), head);
+  const intended = requests.reduce((current, request) => w.landed(w.install(current, request)), reserved);
+  ck.eq("100 different memberships can hold reservations, then 100 intents", [Object.keys(cutOf(reserved).reservations).length,
+    Object.keys(cutOf(intended).reservations).length, Object.keys(cutOf(intended).intents).length], [100, 0, 100]);
+  const first = requests[0]!;
+  ck.eq("control: one membership still has only one attempt", w.reserve(reserved, { ...first, changeId: hex(300),
+    receiptKey: endKey(hex(300)), attempt: "second" }), { status: "attempted", changeId: first.changeId });
 }
 
 function replacementCell(ck: Ck): void {
@@ -669,7 +684,7 @@ export const policyChangeCells: readonly (readonly [string, (ck: Ck) => void])[]
   ["A finished cut gives the same answer again", repeatedAnswerCell],
   ["A document that is not exactly the one the head names is refused, never read as empty", damageCell],
   ["A run from before a restore is not resumed", restoredHeadCell],
-  ["Room in the head: cuts stop at 64 changes, ends at 80, and finished work makes room", roomCell],
+  ["Cut counts do not limit membership ends", roomCell],
   ["The fence for each kind of subject, its position and the release check", fenceSubjectsCell],
   ["A run takes each needed step once, with an acknowledgement and on a fresh read", runStepsCell],
   ["An attempt whose base moved plans again and commits", movedBaseCell],
@@ -677,7 +692,7 @@ export const policyChangeCells: readonly (readonly [string, (ck: Ck) => void])[]
   ["Every writer derives whether a change is open", openFlagCell],
   ["The last unresolved name of an end", lastResultCell],
   ["A settle writes only the documents it alters", oneDocumentCell],
-  ["The ninth reservation and the ninth intent are full", fullTablesCell],
+  ["The ninth cut reservation and cut intent are full", fullTablesCell],
   ["The steps a cut names for its own work", ownStepsCell],
   ["A cut on a shared lifecycle is pending at every step of the shared run", sharedStepsCell],
   ["A miss belongs to the change it was late for, before and after the settle", missedCell],
@@ -690,6 +705,7 @@ export const policyChangeCells: readonly (readonly [string, (ck: Ck) => void])[]
   ["An end leaves only after a stored head said that it is closed", leavingEndCell],
   ["One token on two lifecycles", sharedTokenCell],
   ["A later change with the same token never stands in for the earlier one", laterSameTokenCell],
-  ["The run of a full head is shorter than its entries", runSizeCell],
+  ["A run of 100 ends is shorter than its head entries", runSizeCell],
+  ["End attempts are limited by membership rather than the cut counts", noEndCount],
   ["A replacement is marked for exactly the close it belongs to", replacementCell],
 ];

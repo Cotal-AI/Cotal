@@ -389,12 +389,16 @@ export class CommandDispatch {
         throw new EpEnvelopeError("permission-denied", `${ctx.subject.command} is operator reach; the caller's current ledger grant does not carry "admin" (SPEC 13.2)`, undefined, "not-executed");
       return fn();
     };
-    const targetAgent = (ctx: EpServeContext): ManagedAgent => {
+    const targetAgent = (ctx: EpServeContext, allowFailedStop = false): ManagedAgent => {
       if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
       const t = ctx.request.target!; // targeted commands only: the serve boundary enforced body-target presence + fresh currency
       const a = this.findManagedByTarget(t);
-      if (!a) throw new EpEnvelopeError("expired", `target ${t.owner}.${t.actor} (lifecycle ${t.lifecycleUid}) is not a live managed agent of this manager`, undefined, "not-executed");
-      return a;
+      if (a) return a;
+      if (allowFailedStop) {
+        const failed = this.parts.seatStop.failedExplicitStop(t.owner, t.actor);
+        if (failed?.lifecycleUid === t.lifecycleUid && this.deps.resolveTarget(t)?.lifecycleUid === t.lifecycleUid) return failed;
+      }
+      throw new EpEnvelopeError("expired", `target ${t.owner}.${t.actor} (lifecycle ${t.lifecycleUid}) is not a live managed agent of this manager`, undefined, "not-executed");
     };
     return managerCommandDefs({
       agentApps: (ctx) => this.serveGated(ctx, () => this.serveAgentApps(ctx)),
@@ -509,10 +513,14 @@ export class CommandDispatch {
           ctx.subject.route, ctx.subject.caller, servedRequestSubject(this.config.space, ctx));
       }))),
       despawn: (ctx) => this.serveGated(ctx, async () => {
-        const a = targetAgent(ctx);
+        const a = targetAgent(ctx, true);
         const denied = await this.authorizeNamed(a, callerOf(ctx), await this.epAnyModeAdmin(ctx), ctx.subject.caller);
         if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
         return unwrap(await this.despawnAuthorized(a, args(ctx).graceful !== false, true, callerOf(ctx)));
+      }),
+      stopKeepChat: (ctx) => this.serveGated(ctx, () => {
+        if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+        return this.serveStopKeepChat(ctx, targetAgent(ctx, true));
       }),
       sleep: (ctx) => this.serveSleepWake(ctx, "sleep"),
       wake: (ctx) => this.serveSleepWake(ctx, "wake"),
@@ -613,6 +621,22 @@ export class CommandDispatch {
       resumePreserved: (ctx) => adminGated(ctx, async () => unwrap(await this.opResumePreserved(args(ctx)))),
       commitResume: (ctx) => adminGated(ctx, async () => unwrap(await this.opCommitResume(args(ctx)))),
       finalizeResume: (ctx) => adminGated(ctx, async () => unwrap(await this.opFinalizeResume(args(ctx)))),
+      ...this.workflowRunHandlers(args),
+      preparePreservation: (ctx) => adminGated(ctx, async () => unwrap(await this.opPreservationCtl("preparePreservation", args(ctx)))),
+      commitPreservation: (ctx) => adminGated(ctx, async () => unwrap(await this.opPreservationCtl("commitPreservation", args(ctx)))),
+      abortPreservation: (ctx) => adminGated(ctx, async () => unwrap(await this.opPreservationCtl("abortPreservation", args(ctx)))),
+      transcriptReceive: (ctx) => this.serveGated(ctx, () => adminGated(ctx, () => {
+        if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
+        if (!this.transcripts)
+          throw new EpEnvelopeError("failed-precondition", "transcript-receive: this manager does not receive carried transcripts (its remote authority issues no transfer reader)");
+        return this.transcripts.receive(args(ctx) as unknown as TranscriptReceiveInput);
+      })),
+    });
+  }
+
+  private workflowRunHandlers(args: (ctx: EpServeContext) => Record<string, unknown>): Pick<Parameters<typeof managerCommandDefs>[0],
+    "runStart" | "runStartKeyed" | "runSubmissionStatus" | "runResume" | "runCancel" | "runAnswer" | "runStatus" | "runPs"> {
+    return {
       // The workflow-run family (SPEC 14.3): the manager hosts the driver. Reach is the broker's
       // (`run` capability / privileged instrument rows); the serve gate is the maintenance fence.
       runStart: (ctx) => this.serveGated(ctx, () => this.runHost().start(ctx, args(ctx) as { source: string; file?: string; timeout?: string })),
@@ -633,16 +657,7 @@ export class CommandDispatch {
       }),
       runStatus: (ctx) => this.serveGated(ctx, () => this.runHost().status(args(ctx) as { runId: string; endpoint?: string; journal?: { offset: number }; outline?: boolean }, ctx)),
       runPs: (ctx) => this.serveGated(ctx, () => this.runHost().list(args(ctx) as { endpoint?: string; page?: { limit?: number; cursor?: string } }, ctx)),
-      preparePreservation: (ctx) => adminGated(ctx, async () => unwrap(await this.opPreservationCtl("preparePreservation", args(ctx)))),
-      commitPreservation: (ctx) => adminGated(ctx, async () => unwrap(await this.opPreservationCtl("commitPreservation", args(ctx)))),
-      abortPreservation: (ctx) => adminGated(ctx, async () => unwrap(await this.opPreservationCtl("abortPreservation", args(ctx)))),
-      transcriptReceive: (ctx) => this.serveGated(ctx, () => adminGated(ctx, () => {
-        if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
-        if (!this.transcripts)
-          throw new EpEnvelopeError("failed-precondition", "transcript-receive: this manager does not receive carried transcripts (its remote authority issues no transfer reader)");
-        return this.transcripts.receive(args(ctx) as unknown as TranscriptReceiveInput);
-      })),
-    });
+    };
   }
 
   private applyCurrentGrants(defs: ReturnType<typeof managerCommandDefs>, spawnAdmin: WeakMap<EpServeContext, boolean>): EpCommandDef[] {
@@ -660,6 +675,21 @@ export class CommandDispatch {
       const principal = principalKey(caller.owner, caller.actor).key;
       return helper?.spawner === principal && helper.spawnerLifecycleUid === caller.uid;
     });
+  }
+
+  private async serveStopKeepChat(ctx: EpServeContext, a: ManagedAgent): Promise<unknown> {
+    const epCaller = ctx.subject.caller;
+    const caller = principalKey(epCaller.owner, epCaller.actor).key;
+    const denied = await this.authorizeNamed(a, caller, await this.epAnyModeAdmin(ctx), epCaller);
+    if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
+    const owner = a.userOwner ?? (this.userMode ? undefined : DEV_OWNER);
+    const mayRead = epCaller.owner === owner && (this.userMode
+      ? ctx.subject.target?.mode === "owner" && this.config.remoteAuthority?.owner === owner : true);
+    const reply = await this.parts.seatStop.stopKeepingChat(a, caller, mayRead
+      ? chat => this.parts.seatLaunch.harnessSessions.offerStopped(epCaller, a.agent, a.launch.cwd, chat) : undefined);
+    if (!reply.ok) throw new EpEnvelopeError((reply.code ?? "failed-precondition") as EpErrorCode,
+      reply.error ?? "the requested running lifecycle is no longer available", reply.details, reply.outcome);
+    return reply.data;
   }
 
   private serveSleepWake(ctx: EpServeContext, command: "sleep" | "wake"): Promise<unknown> {

@@ -106,9 +106,11 @@ const { installUpdateNotice } = await import("./update-notice.js");
 // roots keep the explicit-import model.
 // The bundled app uses only stock daemon operations, never operator extension discovery or seeding.
 const desktopBridge = argv.length === 2 && argv[0] === "daemon" && argv[1] === "desktop";
+// A person's stop must not wait for an extension inventory that can't be read, or that others can change.
+const stopsService = argv[0] === "daemon" && argv[1] === "stop";
 // The bundled reference must open even when the extension inventory needs repair.
 await runCli(registry, argv, {
-  extensions: !desktopBridge && commandWord(argv) !== "docs",
+  extensions: !desktopBridge && !stopsService && commandWord(argv) !== "docs",
   ...(completes ? { completeSurface: importing(...(Object.keys(surfaces) as Surface[])) } : {}),
   async prepare(word, help) {
     // Keep the recovery message available even when a command surface cannot load.

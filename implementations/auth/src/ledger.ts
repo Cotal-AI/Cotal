@@ -72,9 +72,9 @@ import { grantCommandLine } from "./grant-command.js";
 import { ledgerRowFilename } from "./actor-row-filename.js";
 import { inheritedRestrictions, narrowedStandingGrant } from "./live-native-restriction.js";
 import { grantCovers } from "./live-rights-records.js";
-import { captureGrantOccurrence, clearGrantOccurrence, grantFileIdentity, recordGrantOccurrence } from "./managed-parent-admission.js";
+import { captureGrantOccurrence, clearGrantOccurrence, dropGrantOccurrence, grantFileIdentity, readGrantOccurrence, recordGrantOccurrence, type GrantOccurrence } from "./managed-parent-admission.js";
 import { assertManagedParentContinuity, assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
-import { assertAttestedRestriction, attestedGrantWithin, grantCutWithin, grantWithin, restrictAttestedGrant, type AttestedGrantRestriction } from "./managed-attested-restriction.js";
+import { assertAttestedRestriction, attestedGrantWithin, grantCutWithin, grantWithin, interactiveGrantWidens, restrictAttestedGrant, type AttestedGrantRestriction } from "./managed-attested-restriction.js";
 import { eventReadAcl } from "./managed-event-reads.js";
 import { assertRecordedStartChain, recordedStartChain, sameStartChain, type StartEntry } from "./spawner-chain.js";
 import { chatSessionAliasPresent } from "./chat-session-row.js";
@@ -413,9 +413,10 @@ export function findActorUnified(dir: string, owner: string, actor: string): (Ac
   return undefined;
 }
 
-function writeRow(dir: string, kind: ActorKind, row: ActorRow, authorityNeutral = false): void {
+function writeRow(dir: string, kind: ActorKind, row: ActorRow, keepOccurrence: boolean | GrantOccurrence = false): void {
   const path = rowPath(dir, kind, row.owner, row.actor);
-  const previous = authorityNeutral && row.lifecycleUid ? captureGrantOccurrence(dir, { owner: row.owner, actor: row.actor, uid: row.lifecycleUid }) : undefined;
+  const previous = typeof keepOccurrence === "object" ? keepOccurrence
+    : keepOccurrence && row.lifecycleUid ? captureGrantOccurrence(dir, { owner: row.owner, actor: row.actor, uid: row.lifecycleUid }) : undefined;
   mkSecretDir(dir);
   mkSecretDir(spaceDir(dir, kind));
   const tmp = `${path}.${process.pid}.tmp`;
@@ -430,10 +431,10 @@ function writeRow(dir: string, kind: ActorKind, row: ActorRow, authorityNeutral 
       ? prior.serviceTenure : randomBytes(16).toString("hex");
   }
   writeSecretFile(tmp, JSON.stringify(stored, null, 2));
-  if (!authorityNeutral) clearGrantOccurrence(dir, row.owner, row.actor);
+  if (!keepOccurrence) (row.originalDelegation ? clearGrantOccurrence : dropGrantOccurrence)(dir, row.owner, row.actor); // An attested start needs its own record and stops here.
   renameSync(tmp, path);
   if (previous) recordGrantOccurrence(dir, previous, path);
-  else if (!authorityNeutral && row.lifecycleUid) recordGrantOccurrence(dir, { owner: row.owner, actor: row.actor, lifecycleUid: row.lifecycleUid,
+  else if (!keepOccurrence && row.lifecycleUid) recordGrantOccurrence(dir, { owner: row.owner, actor: row.actor, lifecycleUid: row.lifecycleUid,
     grantOccurrence: row.originalDelegation?.grantOccurrence ?? randomBytes(16).toString("hex") }, path);
 }
 
@@ -515,6 +516,56 @@ export function grantActor(dir: string, row: ActorGrantInput, expected?: ActorRo
   return withManagedGrantTransaction(dir, (tx) => {
     assertStoredGrant(dir, "interactive", row, expected);
     return tx.grantInteractive(row);
+  });
+}
+
+/** The proposed grant is not a pure widening of the stored one, or the stored grant's occurrence is not confirmed.
+ *  Nothing was written; {@link grantActor} can still write the grant, as a new occurrence. */
+export class InteractiveGrantNotWidened extends Error {}
+
+/** Make a person's grant wider and keep its occurrence, so the agents it started keep the rights that rest on their
+ *  recorded parent link. Within one occurrence a grant only ever grows: an agent admitted under it can never be beyond
+ *  it later, and a cut always starts a new occurrence, so nothing from before the cut comes back. */
+export function widenInteractiveGrant(dir: string, row: ActorGrantInput, expected: ActorRow): ActorRow {
+  return withManagedGrantTransaction(dir, (tx) => {
+    assertRowInputs(row);
+    const stored = tx.read(row.owner, row.actor);
+    if (!expected || stored?.kind !== "interactive")
+      throw new StoredGrantChanged(`there is no interactive grant of ${row.owner}.${row.actor} as it was read, so nothing was written; read it again`);
+    const { kind: _kind, ...current } = stored;
+    assertStoredGrant(dir, "interactive", row, expected, current);
+    if (!interactiveGrantWidens(current, row))
+      throw new InteractiveGrantNotWidened(`the proposed grant of ${row.owner}.${row.actor} takes something away or changes more than its rights and label, so nothing was written`);
+    const occurrence = readGrantOccurrence(dir, { owner: row.owner, actor: row.actor, uid: current.lifecycleUid! });
+    if (!occurrence)
+      throw new InteractiveGrantNotWidened(`the occurrence of the stored grant of ${row.owner}.${row.actor} is not confirmed, so there is none to keep and nothing was written`);
+    const full: ActorRow = { ...row, grantedAt: new Date().toISOString() };
+    writeRow(dir, "interactive", full, occurrence);
+    return full;
+  });
+}
+
+/** True when the occurrence of a stored grant is confirmed. A stop between the two writes of a grant, a restored file or a
+ *  moved folder leaves a grant without one, and an agent started under it gets no recorded parent link. Throws when that
+ *  can't be read. It takes no lock, so only {@link confirmGrantOccurrence} may act on the answer. */
+export function grantOccurrenceConfirmed(dir: string, row: Pick<ActorRow, "owner" | "actor" | "lifecycleUid">): boolean {
+  return row.lifecycleUid !== undefined && readGrantOccurrence(dir, { owner: row.owner, actor: row.actor, uid: row.lifecycleUid }) !== undefined;
+}
+
+/** Write a person's grant again, unchanged and with a new occurrence, when the stored one is not confirmed. Decided and
+ *  written under the grant lock, so a grant that another process is still writing is never taken for one without an
+ *  occurrence. Nothing is written when the occurrence is confirmed, when the grant is not the one the caller read
+ *  ({@link StoredGrantChanged}), or when anything can't be read. */
+export function confirmGrantOccurrence(dir: string, expected: ActorRow): "confirmed" | "written" {
+  return withManagedGrantTransaction(dir, (tx) => {
+    const stored = tx.read(expected.owner, expected.actor);
+    if (stored?.kind !== "interactive" || stored.lifecycleUid === undefined)
+      throw new StoredGrantChanged(`there is no interactive grant of ${expected.owner}.${expected.actor} with a lifecycle, so nothing was written; read it again`);
+    const { kind: _kind, ...current } = stored;
+    assertStoredGrant(dir, "interactive", expected, expected, current);
+    if (grantOccurrenceConfirmed(dir, current)) return "confirmed";
+    tx.grantInteractive(current);
+    return "written";
   });
 }
 
@@ -1045,7 +1096,7 @@ function revokeIn(dir: string, kind: ActorKind, owner: string, actor: string, wr
     const row = findIn(dir, "managed-agent", owner, actor, true);
     if (row?.lifecycleUid) writeRevocationTombstone(dir, { owner, actor, lifecycleUid: row.lifecycleUid });
   }
-  clearGrantOccurrence(dir, owner, actor);
+  dropGrantOccurrence(dir, owner, actor);
   rmSync(p);
   return true;
 }

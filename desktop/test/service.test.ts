@@ -751,6 +751,8 @@ test("a service of the version before is brought up to date by itself only while
     ["no agent runs", working({ version: "0.229.0" }), 1], ["an agent runs", working({ version: "0.229.0", agents: [seats("acme", agent("writer"))] }), 0],
     ["the agents can't be read", working({ version: "0.229.0", agents: [{ space: "acme", state: "unreadable" }] }), 0], ["it changes over by itself", working({ version: "0.229.0", compatibleServiceVersion: true }), 0],
     ["it is this version", working(), 0],
+    ...["preparing", "switching", "worker-restarting"].map((state): [string, Record<string, unknown>, number] => [`it says ${state}`, working({ version: "0.229.0", generation: { state } }), 0]),
+    ["its own try failed", working({ version: "0.229.0", generation: { state: "attempt-failed" } }), 1],
   ];
   for (const [name, status, installs] of cases) {
     context.mock.timers.reset();
@@ -761,7 +763,59 @@ test("a service of the version before is brought up to date by itself only while
     await settle();
     assert.equal(it.sent("install").length, installs, name);
   }
-  assert.equal(cases.length, 5);
+  assert.equal(cases.length, 9);
+});
+
+test("a service that begins to change over by itself is left alone, and asked at once where that comes to nothing", async context => {
+  const it = stage(context, working({ version: "0.229.0" })), { service } = it.app, before = it.status as Record<string, unknown>;
+  it.app.facts.set({ version: VERSION });
+  const portrait = it.replies.service as Record<string, unknown>;
+  it.replies.service = undefined;
+  await service.read();
+  it.status = { ...before, generation: { state: "preparing" } };
+  await service.read();
+  it.last("service").answer(portrait);
+  await settle();
+  assert.deepEqual([it.sent("install"), it.state("service")], [[], undefined]);
+  it.replies.service = portrait;
+  it.status = { ...before, generation: { state: "attempt-failed" } };
+  await service.read();
+  await settle();
+  assert.equal(it.sent("install").length, 1);
+});
+
+test("a service that restarts by itself under the update is no failure", async context => {
+  const gone = refused("NOT_RUNNING", { detail: { installed: true } });
+  const it = stage(context, working({ version: "0.229.0" })), { service } = it.app;
+  it.app.facts.set({ version: VERSION });
+  it.replies.install = () => { it.status = gone; return refused("NOT_RUNNING"); };
+  await service.read();
+  await settle();
+  assert.equal(it.state("service"), "running", "it waits for the answer of the one that starts");
+  it.status = working();
+  await it.pass(500);
+  assert.deepEqual([it.state("service"), it.sent("install").length], [undefined, 1]);
+});
+
+test("an update of the service that failed is said until the service runs this version, however it got there", async context => {
+  const it = stage(context, working({ version: "0.229.0" })), { service } = it.app;
+  it.app.facts.set({ version: VERSION });
+  it.replies.install = refused("CONFLICT");
+  await service.read();
+  await settle();
+  assert.deepEqual([it.state("service"), it.app.operations.of("service")?.label], ["failed", "Updating the background service…"]);
+  await service.read();
+  assert.equal(it.state("service"), "failed", "control: it still runs the version before");
+  it.status = working();
+  await service.read();
+  assert.equal(it.state("service"), undefined);
+  it.replies.start = refused("CONFLICT");
+  it.status = stoppedByYou();
+  await service.read();
+  await service.start();
+  it.status = working();
+  await service.read();
+  assert.equal(it.state("service"), "failed", "a start that the person asked for keeps its own end");
 });
 
 test("bringing it up to date gives way to an agent that just started, and is not tried again at once", async context => {

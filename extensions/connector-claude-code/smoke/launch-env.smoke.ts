@@ -19,11 +19,12 @@
  *
  * Run: pnpm smoke:claude-launch-env
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { claudeConnector, CLAUDE_PROVIDER_KEYS } from "../src/extension.js";
+import { readRules, skillPluginArgs } from "../src/skill-plugins.js";
 
 // Each launch makes its private directories under the temp dir, and nothing here starts a child to
 // remove them, so they go in a scratch temp dir this suite removes.
@@ -306,6 +307,32 @@ if (process.platform !== "win32") {
   check("the model may read that folder without asking", rules.includes(`Read(/${dir}/**)`), rules);
   discardLaunchArtifacts(spec.artifacts ?? []);
   check("discarding the launch's artifacts removes the folder", !existsSync(dir));
+}
+
+// The rule that lets Claude Code read a chosen skill's folder names that folder and no other.
+{
+  const said = (folder: string, platform: NodeJS.Platform = "linux") => readRules([folder], platform);
+  check("a folder is named by its absolute path, spaces included", said("/home/a b/Finance 2024")[0] === "Read(//home/a b/Finance 2024/**)", said("/home/a b/Finance 2024"));
+  check("a bracket in a folder's name is a bracket and not a pattern", said("/home/x[1]")[0] === "Read(//home/x\\[1\\]/**)", said("/home/x[1]"));
+  check("a folder whose name can only be written as a pattern gets no rule", ["/home/a*", "/home/a?", "/home/a\\b"].every((folder) => said(folder).length === 0));
+  // Claude Code 2.1.358 ran a command without asking with the rule `Read(//…/x) Bash Read(y/**)`.
+  check("a folder whose name could end its rule and begin another gets none", ["/home/x) Bash Read(y", "/home/x),Bash,Read(y", "/home/x (1)", "/home/a, b", "/home/a\nb"].every((folder) => said(folder).length === 0));
+  check("a Windows folder is named by its drive letter and forward slashes", said("C:\\Users\\Alice Smith\\.cotal", "win32")[0] === "Read(//c/Users/Alice Smith/.cotal/**)", said("C:\\Users\\Alice Smith\\.cotal", "win32"));
+
+  const open = [["", "linux"], ["/", "linux"], ["//", "linux"], ["/home/..", "linux"], ["relative/dir", "linux"], ["C:\\", "win32"], ["C:relative", "win32"], ["\\dir", "win32"], ["\\\\server\\share\\dir", "win32"], ["", "win32"]] as const;
+  check("only a folder below the root or below a Windows drive gets a rule", open.every(([folder, platform]) => said(folder, platform).length === 0), open.map(([folder, platform]) => said(folder, platform)));
+
+  const base = mkdtempSync(join(managedRoot, "skills-"));
+  const [store, dir, elsewhere] = ["store", "seat", "elsewhere"].map((name) => join(base, name)) as [string, string, string];
+  for (const folder of [join(store, "inside"), dir, elsewhere]) mkdirSync(folder, { recursive: true });
+  symlinkSync(elsewhere, join(store, "leaves"), "junction");
+  const skills = ["inside", "leaves"].map((name) => ({ package: "probe", version: "1.0.0", name, path: join(store, name) }));
+  const args = skillPluginArgs({ dir, view: { store, skills } } as never).filter((arg) => arg.startsWith("Read("));
+  check("a skill folder that leads out of the store gets no rule", args.length === 2 && JSON.stringify(args) === JSON.stringify(readRules([join(dir, "plugins"), realpathSync(join(store, "inside"))])), args);
+  const before = readdirSync(join(dir, "plugins")), gone = [{ ...skills[0]!, package: "other", path: join(store, "gone") }];
+  let refused = false;
+  try { skillPluginArgs({ dir, view: { store, skills: gone } } as never); } catch { refused = true; }
+  check("a launch whose skill folder is gone leaves the agent's folder of plugins as it was", refused && before.length === 1 && JSON.stringify(readdirSync(join(dir, "plugins"))) === JSON.stringify(before), { refused, before, after: readdirSync(join(dir, "plugins")) });
 }
 
 // A step after the mint that throws (here the carried transcript is gone when it is placed) leaves

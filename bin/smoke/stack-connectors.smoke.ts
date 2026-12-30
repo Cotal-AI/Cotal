@@ -27,6 +27,9 @@ const persona = parseAgentFileSource("---\nname: seat\nstacks: [coding]\n---\n",
 const choice = personaSkillChoice(persona);
 const base = { space: "proof", id: "local", events: false, servers: "nats://127.0.0.1:1", workspaceRoot: root, cwd: root };
 
+/** The folders a Claude Code launch lets the agent read without asking. */
+const readable = (spec: LaunchSpec) => spec.args.filter((arg, index) => spec.args[index - 1] === "--allowedTools" && arg.startsWith("Read(") && !arg.includes("cotal-claude-images-")).sort();
+
 function where(harness: string, opts: LaunchOpts, spec: LaunchSpec): string {
   const dir = opts.skills!.dir!;
   const links = join(dir, "links");
@@ -69,11 +72,14 @@ try {
     assert.equal(skills.view.skills.length, 17);
     assert.deepEqual(readdirSync(folder).sort(), skills.view.skills.map(({ name }) => name).sort());
     for (const skill of skills.view.skills) assert.equal(realpathSync(join(folder, skill.name)), realpathSync(skill.path));
+    if (connector.name === "claude")
+      assert.deepEqual(readable(launch), [join(skills.dir!, "plugins"), ...skills.view.skills.map(({ path }) => realpathSync(path))].map((dir) => `Read(/${dir}/**)`).sort());
 
     assert(changeSeatSkills(skills.dir!, skills.view.revision, { remove: [{ package: "coding" }] }).ok);
     const restart = await connector.buildLaunch({ ...opts, skills: prepareSeatSkills(seat) });
     artifacts.push(restart);
     assert(!existsSync(folder) || !readdirSync(folder).length);
+    assert.deepEqual(readable(restart), []);
     console.log(`${connector.name}: all 17 legacy coding skills, then none after a fresh launch`);
   }
   process.env.COTAL_HERMES_ADOPT_HOME = root;

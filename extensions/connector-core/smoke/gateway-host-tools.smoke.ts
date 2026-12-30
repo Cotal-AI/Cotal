@@ -127,12 +127,14 @@ try {
   const refused = await call("files_open", { connection_id: own, digest: D, kind: "refused" });
   check("a refusal the tool words itself reaches the caller", refused.result?.isError === true && said(refused) === "That file is not here.", refused);
 
-  const before = ran.length;
+  let before = ran.length;
   const without = [await call("files_open", { connection_id: "connection-plain", digest: D }), await call("files_open", { connection_id: "connection-other", digest: D })];
   check("a connection that does not name it, or names no tools at all, is refused",
     ran.length === before && without.every((a) => a.result?.isError === true && said(a) === "files_open is not available on this connection."), without);
+  before = ran.length;
   const foreign = [await call("files_open", { connection_id: own, digest: D }, "b"), await call("files_open", { connection_id: "connection-theirs", digest: D }), await call("files_open", { digest: D }), await call("files_open", { connection_id: own, digest: D }, "")];
   check("another account's connection, none, and a call without a sign-in run nothing", ran.length === before && foreign.every((a) => a.result?.isError === true || a.error !== undefined), foreign);
+  before = ran.length;
   const wrong = [await call("files_open", { connection_id: own, digest: "Not A Digest" }), await call("files_open", { connection_id: own, digest: D, path: "/etc/passwd" })];
   check("an argument the schema refuses, or does not know, runs nothing", ran.length === before && wrong.every((a) => a.result?.isError === true || a.error !== undefined), wrong);
 

@@ -17,6 +17,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { FILE_WATCHERS_USED_UP } from "../src/file-watchers.js";
 import { OPENCODE_MODEL_MISSING, OPENCODE_READINESS_TIMEOUT_MS, OPENCODE_SIGNED_OUT, OPENCODE_SLOW_START_NOTICE, OPENCODE_UNLOADED, opencodeBootTimeoutMs } from "../src/startup.js";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 
@@ -54,6 +55,16 @@ case "$1" in
 esac
 `, { mode: 0o700 });
 const serveJs = new URL("../dist/serve.js", import.meta.url).pathname;
+// While the named file exists, Node's file watcher is refused as Linux refuses it once the user has none left. Using up the
+// real ones would stop every other program of this user.
+const noWatchers = join(root, "no-watchers.cjs");
+writeFileSync(noWatchers, `const fs = require("node:fs"), { watch } = fs;
+fs.watch = (...args) => {
+  if (fs.existsSync(process.env.STUB_WATCHERS_USED_UP)) throw Object.assign(new Error("EMFILE: too many open files, watch"), { code: "EMFILE" });
+  return watch(...args);
+};
+`);
+const watchersUsedUp = (file: string): Record<string, string> => ({ NODE_OPTIONS: `--require=${noWatchers}`, STUB_WATCHERS_USED_UP: file });
 const agentHome = join(root, ".cotal", "opencode", "probe");
 const bootDir = join(root, ".cotal", "opencode-boot");
 const launchers: ChildProcess[] = [];
@@ -131,6 +142,20 @@ try {
       !refused.out().includes("OpenCode boot log:") && liveServes() === 0, { code, out: refused.out() });
   });
 
+  await check("with no file watcher left, OpenCode 2 is not started and the launch says why, and OpenCode 1 starts", async () => {
+    const usedUp = join(root, "used up");
+    writeFileSync(usedUp, "");
+    const refused = launch({ STUB_VERSION: "2.6.7", ...watchersUsedUp(usedUp) });
+    await until(() => refused.child.exitCode !== null || /\[cotal-serve\]/.test(refused.out()), 8_000);
+    const { exitCode } = refused.child, serves = liveServes();
+    await stop(refused);
+    expect(exitCode === 1 && refused.out() === `[cotal-connector] ${FILE_WATCHERS_USED_UP}\n` && serves === 0, { exitCode, serves, out: refused.out() });
+    const first = launch(watchersUsedUp(usedUp));
+    const up = await until(() => /\[cotal-serve\]/.test(first.out()), 8_000);
+    await stop(first);
+    expect(up, first.out());
+  });
+
   await check("a serve that exits 0 before the session handshake fails the launch", async () => {
     // #8124: the launcher forwarded the serve's 0, so the spawn reported success for a seat that never joined.
     const early = launch({ STUB_CLEAN_EXIT: "1" });
@@ -176,6 +201,11 @@ try {
     expect(up && existsSync(saidFile) && !l.out().includes("OpenCode ended after") && !l.out().includes("OpenCode exited before") && !l.out().includes(OPENCODE_UNLOADED), l.out());
   });
 
+  // Takes the two minutes of the next check, under a name of its own.
+  const ranOut = join(root, "ran out");
+  const late = launch({ COTAL_NAME: "late", STUB_VERSION: "2.6.7", STUB_DELAY: "300", ...watchersUsedUp(ranOut) });
+  setTimeout(() => writeFileSync(ranOut, ""), 10_000);
+
   await check("OpenCode 1 starts past two minutes, though its server answers nothing until then, and reports the wait", async () => {
     expect(opencodeBootTimeoutMs(1) === 400_000 && opencodeBootTimeoutMs(2) === 120_000 && OPENCODE_READINESS_TIMEOUT_MS === 405_000, { readiness: OPENCODE_READINESS_TIMEOUT_MS });
     const slow = launch({ STUB_DELAY: "125" });
@@ -183,6 +213,12 @@ try {
     const ready = /\[cotal-serve\]/.test(slow.out());
     await stop(slow);
     expect(up && ready && slow.out().includes(OPENCODE_SLOW_START_NOTICE), { up, ready, out: slow.out() });
+  });
+
+  await check("when the last file watcher went during the start, the timeout names that", async () => {
+    const exited = await until(() => late.child.exitCode !== null, 20_000);
+    expect(exited && late.child.exitCode === 1 && late.out().endsWith(`[cotal-connector] ${FILE_WATCHERS_USED_UP}\n`) && !late.out().includes("session not ready"), late.out());
+    expect(FILE_WATCHERS_USED_UP.length <= 240, FILE_WATCHERS_USED_UP.length);
   });
 
   await check("a model that OpenCode doesn't offer and one of a provider without a sign-in are refused in words of their own", async () => {
@@ -255,4 +291,4 @@ try {
 
 console.log(`\nopencode-launch-claim.smoke: ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });
-if (failed > 0 || passed !== 14) process.exitCode = 1;
+if (failed > 0 || passed !== 16) process.exitCode = 1;

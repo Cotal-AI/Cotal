@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { failureOf } from "../src/failures.ts";
-import { nothingSetUp, refused, settle, silent, started, VERSION, working, type Stage } from "./stage.ts";
+import { host, nothingSetUp, refused, settle, silent, started, VERSION, working, type Stage } from "./stage.ts";
 
 const NEXT = "0.231.0", MB = 1024 ** 2;
 const available = { phase: "available", version: NEXT };
@@ -332,6 +332,17 @@ test("an installed update waits for its service and then says it is done", async
   assert.equal(it.app.home.get().surface.title, "This computer is connected");
 });
 
+test("an installed update is over on a computer without an agent app, and Home asks for one again", async context => {
+  const bare = working({ managers: [host("acme", { connectors: [] })] });
+  const it = await started(context, silent(), it => { it.commands.app_update_receipt = () => ({ attempt: "1", taken: "startup", result: installed }); });
+  assert.equal(it.app.home.get().surface.title, "Cotal is updating");
+  it.status = bare;
+  await it.app.service.read();
+  await settle();
+  assert.deepEqual([it.app.update().progress, it.app.update().ended], [undefined, { text: `Updated to Cotal ${VERSION}.`, problem: false }]);
+  assert.deepEqual([it.app.home.get().surface.title, it.app.home.get().surface.action?.label], ["Install an agent app", "Set up agent apps"]);
+});
+
 test("how an update ended can be put away, and the next outcome is shown again", async context => {
   let attempt = 1;
   const it = await started(context, undefined, it => { it.commands.app_update_receipt = () => ({ attempt: String(attempt), taken: "startup", result: installed }); });
@@ -456,6 +467,55 @@ test("an update that failed says why on Home and can be tried again there", asyn
   assert.equal(it.app.update().ended, undefined, "a new try replaces the old outcome");
 });
 
+test("a version that setup took back can be tried again with one press, and a newer one is offered as usual", async context => {
+  const LEFT_OUT = "It didn't work on this computer before, so Cotal doesn't install it by itself.", back = `The update to Cotal ${NEXT} didn't work, so Cotal went back to ${VERSION}.`;
+  const receipt = { schema: 1, from: VERSION, target: NEXT, phase: "failed", reopen: true, reason: `Setup code 26: The update to Cotal ${NEXT} did not work, so Cotal ${VERSION} is installed again and its background service is running. What happened: Its background service did nothing for 2 minutes.` };
+  const it = await offered(context, it => { it.commands.app_update_receipt = () => ({ attempt: "7", taken: "startup", result: receipt }); it.commands.app_update_check = () => ({ ...available, reason: LEFT_OUT }); }, "win32");
+  let view = it.app.update();
+  assert.deepEqual([view.ended?.text, view.ended?.problem, view.ended?.action?.label, view.offer], [back, true, "Try again", undefined], "one row on Home");
+  assert.deepEqual([view.summary, view.action?.label, view.detail], [back, "Try again", receipt.reason]);
+  it.app.updateStep("update");
+  await settle();
+  assert.deepEqual([applied(it), it.called("app_update_download").length], [[{ explicit: true }], 0], "that press downloads and installs it");
+  await it.finish("app_update_apply", { ...available, reason: LEFT_OUT });
+  // Without the result, which is told once, the version is there like any other and says why it stays.
+  view = it.app.update();
+  assert.deepEqual([view.ended, view.summary, view.offer?.text, view.action?.label], [undefined, `Version ${NEXT} is available. ${LEFT_OUT}`, `Version ${NEXT} is available. ${LEFT_OUT}`, "Download update"]);
+
+  context.mock.timers.reset();
+  const newer = await offered(context, it => { it.commands.app_update_receipt = () => ({ attempt: "8", taken: "startup", result: receipt }); it.commands.app_update_check = () => ({ phase: "available", version: "0.232.0" }); }, "win32");
+  view = newer.app.update();
+  assert.deepEqual([view.ended?.text, view.ended?.action, view.offer?.version, view.action?.label, view.before], [back, undefined, "0.232.0", "Download update", back]);
+});
+
+test("a check that finds nothing newer leaves the sentence that Cotal went back until it is put away, and drops another failure", async context => {
+  for (const [code, stays] of [[26, true], [24, false]] as const) {
+    context.mock.timers.reset();
+    const it = await started(context, undefined, it => {
+      it.commands.app_platform = () => "win32";
+      it.commands.app_update_check = () => ({ phase: "current", checkedAt: 1_000 });
+      it.commands.app_update_receipt = () => ({ attempt: "9", taken: "startup", result: { schema: 1, from: VERSION, target: NEXT, phase: "failed", reopen: true, reason: `Setup code ${code}: it didn't work.` } });
+    });
+    assert.ok(it.called("app_update_check").length > 0);
+    const { ended } = it.app.update();
+    assert.deepEqual([ended?.text, ended?.action], [stays ? `The update to Cotal ${NEXT} didn't work, so Cotal went back to ${VERSION}.` : undefined, undefined], "there is nothing to try again");
+    if (ended) it.app.updates.putAway(ended.text);
+  }
+});
+
+test("where setup couldn't go back, the row for the service that doesn't answer has the reason in its details", async context => {
+  const reason = (more: string) => `Cotal ${VERSION} is installed. Its background service has not answered yet. Open Cotal to see when it is ready.${more}`;
+  for (const [more, detail] of [[" Its background service did nothing for 2 minutes. Going back to Cotal 0.229.0 was not possible: node.exe of Cotal 0.229.0 changed.", true], ["", false]] as const) {
+    context.mock.timers.reset();
+    const it = await started(context, silent(), it => {
+      it.commands.app_platform = () => "win32";
+      it.commands.app_update_receipt = () => ({ attempt: "9", taken: "startup", result: { schema: 1, from: "0.229.0", target: VERSION, phase: "installed", reopen: true, outcome: "started-unconfirmed", code: 23, reason: reason(more) } });
+    });
+    const view = it.app.update();
+    assert.deepEqual([view.state, view.detail], ["service-not-confirmed", detail ? reason(more) : undefined]);
+  }
+});
+
 test("a cancelled install after a setup that stopped partway is no failure, and one that failed is", async context => {
   const partway = { ...installed, target: NEXT, phase: "failed", reason: "Setup code 25: some files were not replaced." };
   const it = await offered(context, it => { it.commands.app_update_receipt = () => ({ attempt: "4", taken: "late", result: partway }); }, "win32");
@@ -474,6 +534,30 @@ test("a cancelled install after a setup that stopped partway is no failure, and 
   await settle();
   await it.finish("app_update_apply", { phase: "failed", version: NEXT, reason: "The file didn't match." });
   assert.deepEqual([it.state("update"), (it.app.operations.of("update")?.error as Error).message], ["failed", "The file didn't match."]);
+});
+
+test("after a setup that stopped partway, a try that fails says why, and Home says how things stand again", async context => {
+  const partway = { ...installed, target: NEXT, phase: "failed", reason: "Setup code 25: some files were not replaced." }, offline = "Cotal couldn't reach the update server. Nothing was installed.";
+  let answer = (_view: unknown): void => {};
+  const it = await offered(context, it => {
+    it.commands.app_update_receipt = () => ({ attempt: "4", taken: "late", result: partway });
+    it.commands.app_update_check = args => args.manual ? new Promise(resolve => { answer = resolve; }) : { phase: "failed", reason: offline };
+  }, "win32");
+  it.status = refused("SETUP_INTERRUPTED");
+  await it.app.service.read();
+  const home = () => { const { title, description, action } = it.app.home.get().surface; return [title, description, action?.label]; };
+  const stands = ["Cotal didn't finish updating", `Cotal ${NEXT} stopped partway through installing, so its background service is off. Install again finishes the update.`, "Install again"];
+  assert.deepEqual(home(), stands);
+  for (const _ of ["the first try", "and one more"]) {
+    it.app.updateStep("reinstall");
+    await settle();
+    assert.deepEqual([it.state("update"), home()[1]], ["running", "Checking for the update…"]);
+    answer({ phase: "failed", reason: offline });
+    await settle();
+    const { failure, error } = it.app.operations.of("update")!;
+    assert.deepEqual([it.state("update"), failureOf(error, failure).title, failureOf(error, failure).text], ["failed", "The update wasn't installed", offline]);
+    assert.deepEqual(home(), stands);
+  }
 });
 
 test("Linux: a copy no package installed keeps its choice to be told about new versions", async context => {
@@ -607,6 +691,26 @@ test("Linux: a background snapshot does not clear a failed Check now", async con
   it.commands.app_update_check = () => current;
   await it.app.updates.check();
   assert.equal(row(it).summary, "You are up to date.", "a successful manual check clears its failure");
+});
+
+test("Linux: a check that the system refuses says so in plain words, also when it was pressed before the updater had answered once", async context => {
+  let first = (_: object): void => {};
+  const it = await offered(context, it => {
+    it.commands.app_update_check = ({ manual }) => manual ? new Error("request-unconfirmed") : new Promise(resolve => { first = resolve; });
+    it.replies["update-policy"] = { policy: "off", schedule: "scheduled" };
+  }, "linux");
+  assert.equal(it.app.updates.get().app, undefined, "control: nothing has answered yet");
+  const checked = it.app.updates.check();
+  await settle();
+  assert.deepEqual(it.called("app_update_check"), [{ manual: false }], "the first answer comes first");
+  first({ phase: "current", checkedAt: 1_000 });
+  await settle();
+  await checked;
+  assert.deepEqual([row(it).summary, it.state("update")], ["Cotal couldn\u2019t check for updates.", undefined]);
+  await it.pass(5 * 60_000);
+  first({ phase: "current", checkedAt: 2_000 });
+  await settle();
+  assert.equal(row(it).summary, "You are up to date.");
 });
 
 test("Linux: a failed Check now is over once a newer check is there", async context => {

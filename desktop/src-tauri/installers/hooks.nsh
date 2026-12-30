@@ -43,6 +43,7 @@ Function CotalHelperExit
   ${AndIf} $CotalCode != "23"
   ${AndIf} $CotalCode != "24"
   ${AndIf} $CotalCode != "25"
+  ${AndIf} $CotalCode != "26"
     CreateDirectory "$LOCALAPPDATA\CotalSetup"
     FileOpen $0 "$LOCALAPPDATA\CotalSetup\result.json" w
     FileWrite $0 '{$\"schema$\":1,$\"outcome$\":$\"refused$\",$\"code$\":21,$\"message$\":$\"Setup helper did not complete. No success was confirmed. Run the installer again.$\",$\"activeAgents$\":0,$\"fromVersion$\":null,$\"toVersion$\":$\"$CotalVersion$\",$\"helperExit$\":$\"$CotalCode$\",$\"phase$\":$\"$CotalPhase$\"}'
@@ -73,8 +74,8 @@ Function CotalRelaunchArguments
   ${EndIf}
 FunctionEnd
 
-; In update mode with /R, every refusal relaunches $INSTDIR\cotal-desktop.exe:
-; the old app before the copy, or the new app after a finish refusal.
+; In update mode with /R, every refusal relaunches $INSTDIR\cotal-desktop.exe: the old app before the copy or after setup went back
+; to it (code 26), or the new app after another finish refusal.
 Function CotalSetupRefused
   ${If} $CotalNotOwner <> 1
     Call CotalSetupMessage
@@ -253,6 +254,7 @@ FunctionEnd
   SetOutPath $PLUGINSDIR
   File /oname=service-update.mjs "${COTAL_HOOK_DIR}\service-update.mjs"
   File /oname=service-task.ps1 "${COTAL_HOOK_DIR}\service-task.ps1"
+  File /oname=previous-version.mjs "${COTAL_HOOK_DIR}\previous-version.mjs"
   !if "${ARCH}" == "x64"
     File /oname=node.exe "${COTAL_HOOK_DIR}\..\binaries\node-x86_64-pc-windows-msvc.exe"
   !else
@@ -261,6 +263,7 @@ FunctionEnd
   System::Call 'kernel32::SetEnvironmentVariable(t "PSModulePath", p 0)'
   System::Call 'kernel32::SetEnvironmentVariable(t "COTAL_SETUP_ROOT", t "$INSTDIR")'
   System::Call 'kernel32::SetEnvironmentVariable(t "COTAL_SETUP_VERSION", t "${VERSION}")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "COTAL_SETUP_UPDATE", t "$CotalUpdateMode")'
   Call CotalClearPhaseResult
   StrCpy $CotalPhase "recover"
   nsExec::ExecToStack /TIMEOUT=120000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\service-task.ps1" -Action recover'
@@ -314,7 +317,8 @@ FunctionEnd
     StrCpy $CotalPhase "finish"
     ; The bar is full by now, and the last line on it is the template's about the folder's size. This step can take a minute.
     DetailPrint "Checking the new files and the background service."
-    nsExec::ExecToLog /TIMEOUT=360000 '"$PLUGINSDIR\node.exe" "$PLUGINSDIR\service-update.mjs" finish "$INSTDIR" "${VERSION}"'
+    ; Where the new version doesn't come up, it can also take the time to go back to the one before. It is never ended in the middle of that.
+    nsExec::ExecToLog /TIMEOUT=960000 '"$PLUGINSDIR\node.exe" "$PLUGINSDIR\service-update.mjs" finish "$INSTDIR" "${VERSION}"'
     Pop $CotalCode
     ; The helper always leaves a result. Without one, something on this computer ended it partway, and its exit code can then be 0.
     ; The files are all in place and this step only checks and starts them, so it runs once more before setup gives up.
@@ -423,5 +427,10 @@ FunctionEnd
       Quit
     ${EndIf}
     Delete "$LOCALAPPDATA\CotalSetup\uninstall-message.txt"
+    ; What an update that was cut off left of the version before.
+    RMDir /r "$INSTDIR\cotal-previous"
+    Delete "$LOCALAPPDATA\CotalSetup\previous.json"
+    Delete "$LOCALAPPDATA\CotalSetup\left-out.json"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\RunOnce" "!CotalSetup"
   ${EndIf}
 !macroend

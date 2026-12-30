@@ -11,8 +11,8 @@
  * carries the durable state as the function knows it, which is not the same as what the caller was told.
  */
 import {
-  EpEnvelopeError, assertLifecycleToken, patternInAllow, resolveReadAcl,
-  type EpErrorCode, type RemoteManagedAgentEnrollmentRequest,
+  EpEnvelopeError, assertLifecycleToken, patternInAllow, resolveReadAcl, sameManagedGrantCustody,
+  type EpErrorCode, type ManagedGrantCustody, type RemoteManagedAgentEnrollmentRequest,
 } from "@cotal-ai/core";
 import type { KV } from "@nats-io/kv";
 import {
@@ -26,6 +26,12 @@ import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, type Obser
 import { childHandoffWasConsumed } from "./managed-child-handoff.js";
 import { matchesHostedStart, readAttestedRunAdmission, type AdmitAndConsume, type HostedParentDeps, type HostedProof } from "./managed-hosted-admission.js";
 import type { ManagedAgentDeps } from "./service-managed-agents.js";
+
+/** Why the name of a held row can't be taken, when that row is not of the Manager that asks. Undefined when it is. */
+export function heldElsewhere(held: Pick<ActorRow, "actor" | "custody">, custody: ManagedGrantCustody): string | undefined {
+  return held.custody !== undefined && sameManagedGrantCustody(held.custody, custody) ? undefined
+    : `the name "${held.actor}" is held by an agent that this Manager did not start; stop it where it was started, or choose another name`;
+}
 
 /** One step's durable state. `unknown` means the step ran and its outcome was not confirmed. */
 export type StepState = true | false | "unknown";
@@ -228,7 +234,8 @@ const receiptOf = (deps: AttestedWriteDeps, r: RemoteManagedAgentEnrollmentReque
  */
 async function reconcile(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: RemoteManagedAgentEnrollmentRequest, held: ActorRow, state: AttemptState,
   refuse: (code: EpErrorCode, message: string) => never): Promise<AttestedWriteResult> {
-  const t = r.target, uid = args.proposed.lifecycleUid, spawn = r.spawn!;
+  const t = r.target, uid = args.proposed.lifecycleUid, spawn = r.spawn!, elsewhere = heldElsewhere(held, { kind: "remote-manager", instanceId: r.instanceId });
+  if (elsewhere !== undefined) refuse("conflict", elsewhere);
   const receipt = readAttemptReceipt(deps.dir, deps.space, spawn.served);
   if (receipt === undefined || receipt.lifecycleUid !== held.lifecycleUid)
     refuse("conflict", `replay unresolved: no attempt-bound evidence that this write is the one that wrote the row held for "${t.actor}" at lifecycle ${held.lifecycleUid}; it is neither adopted nor answered`);
@@ -354,13 +361,23 @@ function write(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: RemoteManage
   try {
     return withManagedGrantTransaction(deps.dir, tx => {
       const current = tx.read(args.owner, t.actor);
-      if (current !== undefined) refuse("conflict", `the alias "${t.actor}" is held at lifecycle ${current.lifecycleUid}: ${claimed}, and no row was written`);
+      if (current !== undefined) {
+        const held = current.kind === "interactive" ? `the alias "${t.actor}" is already held by an interactive grant`
+          : heldElsewhere(current, plan.custody) ?? `the alias "${t.actor}" is held at lifecycle ${current.lifecycleUid}`;
+        refuse("conflict", `${held}: ${claimed}, and no row was written`);
+      }
       const holder = loadActorLedger(deps.dir).find(row => row.lifecycleUid === plan.uid);
       if (holder !== undefined) refuse("conflict", `the uid ${plan.uid} is held by the current row of "${holder.actor}": ${claimed}, and no row was written`);
       // The starter may have lost the right to start agents since the check before the claim (SPEC 14.8).
       if (plan.run) {
         try { assertRunStarterMayStart(deps.dir, plan.run); }
         catch (e) { refuse("permission-denied", `${e instanceof Error ? e.message : String(e)}: ${claimed}, and no row was written`); }
+      }
+      // Any starter may hold less than it did then, and the edge below would not say so in words that help.
+      try { assertWithinSpawnerGrant(deps.dir, { ...plan.grant, parent: plan.parent }, "spawn", plan.enabled); }
+      catch (e) {
+        if (!(e instanceof SpawnerGrantRefusal)) throw e;
+        refuse("permission-denied", `${e.message}: ${claimed}, and no row was written`);
       }
       recordAttemptReceipt(deps.dir, receiptOf(deps, r, plan.uid, plan.final));
       const child = { ...plan.grant, ...(plan.final.eventPayloads === false ? { eventPayloads: false as const } : {}),

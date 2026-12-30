@@ -74,6 +74,8 @@ export const ARTIFACTS_ACCEPT_LINK = "link";
 export const ARTIFACT_RANGE_MAX = 8 * 1024 * 1024;
 /** The longest a store link may stay usable for starting a request. */
 export const ARTIFACT_LINK_MAX_TTL_SECONDS = 300;
+/** The longest a download link may, on a store that can end a link then and tells its time (`ArtifactStoreDirect.now`). */
+export const ARTIFACT_DOWNLOAD_LINK_TTL_SECONDS = 30;
 
 /** The digest form every artifact reference carries (SPEC section 5). */
 const DIGEST = { type: "string", pattern: "^sha256:[0-9a-f]{64}$" } as const;

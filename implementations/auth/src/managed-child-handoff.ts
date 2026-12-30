@@ -1,26 +1,32 @@
 import type { KV } from "@nats-io/kv";
 import { canonicalJson, contractDigest, isCasLoss } from "@cotal-ai/core";
 
+const handoffRow = (space: string, served: string, child: unknown): string =>
+  canonicalJson({ v: 1, space, served, childDigest: contractDigest(child) });
+
+/** What one start has handed off. `none`: no step of any handoff is recorded. `exact`: this child's own handoff was
+ *  admitted. `consumed`: it was used up for a grant. A store that cannot be read throws, so `none` is always a read. */
+export async function readChildHandoff(kv: KV, space: string, served: string, child: unknown): Promise<{ none: boolean; exact: boolean; consumed: boolean }> {
+  const key = contractDigest([space, served]).slice(7), row = handoffRow(space, served, child);
+  const [prepared, admitted, released, consumed] = await Promise.all(
+    ["prepared", "admitted", "released", "consumed"].map(step => kv.get(`agentlinkchild${step}.${key}`)));
+  const matches = (entry: typeof prepared) => entry?.operation === "PUT" && new TextDecoder().decode(entry.value) === row;
+  return { none: !prepared && !admitted && !released && !consumed, exact: matches(prepared) && matches(released), consumed: !!consumed };
+}
+
 /** Prepare one exact child before checking live authority. An incomplete handoff is never resumed. */
 export async function authorizeChildHandoff(kv: KV, space: string, served: string, child: unknown,
-  confirmLive?: () => Promise<boolean>): Promise<boolean> {
+  confirmLive: () => Promise<boolean>): Promise<boolean> {
   const key = contractDigest([space, served]).slice(7);
   const prepared = `agentlinkchildprepared.${key}`;
   const admitted = `agentlinkchildadmitted.${key}`;
   const released = `agentlinkchildreleased.${key}`;
-  const row = canonicalJson({ v: 1, space, served, childDigest: contractDigest(child) });
-  const bytes = new TextEncoder().encode(row);
-  const existing = async () => {
-    const [intent, result] = await Promise.all([kv.get(prepared), kv.get(released)]);
-    const matches = (entry: Awaited<ReturnType<KV["get"]>>) => entry?.operation === "PUT" && new TextDecoder().decode(entry.value) === row;
-    return matches(intent) && matches(result);
-  };
-  if (!confirmLive) return existing();
+  const bytes = new TextEncoder().encode(handoffRow(space, served, child));
   try {
     await kv.put(prepared, bytes, { previousSeq: 0 });
   } catch (error) {
     if (!isCasLoss(error)) return false;
-    return existing();
+    return (await readChildHandoff(kv, space, served, child)).exact;
   }
   // The prepared child is fixed before the authority observation. Only this call can finalize it.
   try { if (!await confirmLive()) return false; }

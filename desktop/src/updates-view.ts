@@ -1,5 +1,5 @@
 /** What the window says about the app's own updates, and the one thing the person can do next. No window needed. */
-import { activationSummary, appliedUpdateSummary, appUpdateFailure, appUpdateNotice, appUpdateSummary, connectorRepairProgress, continuityLoss, linuxNeedsCheckAgain, linuxResolveAction, linuxScheduleDescription, restartWaitProgress, serviceNotConfirmed, stoppedPartwayRecovery, updateNeedsDownload, updateStillClosing, updateStoppedPartway, type AppUpdate, type AppUpdateReceipt } from "./app-update";
+import { activationSummary, appliedUpdateSummary, appUpdateFailure, appUpdateNotice, appUpdateSummary, connectorRepairProgress, continuityLoss, linuxNeedsCheckAgain, linuxResolveAction, linuxScheduleDescription, restartWaitProgress, serviceNotConfirmed, stoppedPartwayRecovery, updateNeedsDownload, updateStillClosing, updateStoppedPartway, updateWentBack, type AppUpdate, type AppUpdateReceipt } from "./app-update";
 import type { Failure } from "./failures";
 import type { Facts } from "./state/context";
 import { anotherVersion, type ServiceState } from "./state/service";
@@ -27,7 +27,7 @@ export interface UpdateView {
   /** What Home says once about a new version. */
   readonly offer?: { readonly version: string; readonly text: string; readonly action?: UpdateButton; readonly fallback?: UpdateButton };
   /** How the last update ended, for Home. */
-  readonly ended?: { readonly text: string; readonly problem: boolean; readonly action?: UpdateButton };
+  readonly ended?: { readonly text: string; readonly problem: boolean; /** It isn't over yet. */ readonly waits?: true; readonly action?: UpdateButton };
   /** An update that is being put in place now, or one that can't go on without `action`. */
   readonly progress?: { readonly text: string; readonly failed?: true; readonly action?: UpdateButton };
   /** Setup stopped partway: the card that finishes it. */
@@ -51,6 +51,9 @@ const INSTALLER: UpdateButton = { step: "installer", label: "Download installer"
 
 const occupied = (receipt: AppUpdateReceipt | undefined): boolean => receipt?.phase === "failed" && (receipt.code === 20 || /^Setup code 20:/.test(receipt.reason ?? ""));
 const answering = (service: ServiceState): ServiceState["status"] => service.phase === "ready" ? service.status : undefined;
+
+/** Setup took back the very version that is offered. Trying it once more is one press, and a newer version is an offer like any other. */
+const tookBack = (receipt: AppUpdateReceipt | undefined, app: AppUpdate | undefined): boolean => updateWentBack(receipt) && receipt!.target === app?.version;
 
 /** The updater recorded that the service it started never answered, and the new version has not answered since. */
 const unconfirmed = ({ updates: { receipt, finished }, service }: Pick<UpdateInput, "updates" | "service">): boolean =>
@@ -87,7 +90,7 @@ function installButton(app: AppUpdate, receipt: AppUpdateReceipt | undefined, li
   // The release isn't ready for the updater yet. The version found before still has its installer.
   if (app.phase === "preparing") return newerVersion(app.version, version ?? "") ? INSTALLER : undefined;
   if (!["available", "ready", "failed", "download-failed"].includes(app.phase)) return undefined;
-  const label = app.phase === "download-failed" ? "Retry download" : updateStillClosing(receipt) || app.phase === "failed" ? "Try again"
+  const label = app.phase === "download-failed" ? "Retry download" : updateStillClosing(receipt) || tookBack(receipt, app) || app.phase === "failed" ? "Try again"
     : updateStoppedPartway(receipt) ? "Install again" : app.phase === "ready" ? "Restart to update" : "Download update";
   return { step: "update", label, intent: updateIntent(app, receipt) };
 }
@@ -164,7 +167,9 @@ export function updateView(input: UpdateInput): UpdateView {
   if (unconfirmed(input) && !(progress && !progress.failed)) {
     const text = restartWaitProgress(receipt, status, undefined, true)?.text ?? `Cotal ${receipt!.target} is installed, but its background service has not answered.`;
     const action = service.phase === "stopped" ? START : RESTART;
-    return { policy, progress, summary: text, state: "service-not-confirmed", action, ...(progress ? {} : { ended: { text, problem: true, action } }) };
+    // Setup names what kept it from going back to the version before.
+    const detail = receipt?.reason?.includes("Going back to Cotal") ? receipt.reason : undefined;
+    return { policy, progress, summary: text, state: "service-not-confirmed", action, ...(detail ? { detail } : {}), ...(progress ? {} : { ended: { text, problem: true, action } }) };
   }
 
   // An offer can outlive a rollback, but a check unavailable without polkit cannot corroborate the receipt.
@@ -182,8 +187,8 @@ export function updateView(input: UpdateInput): UpdateView {
   const again = Boolean(app?.version) && ["available", "ready", "failed"].includes(app!.phase);
   // A service of another version has a row of its own, which says when it changes over.
   const activation = status && (status.generation != null || !older) ? activationSummary(status, receipt) : undefined;
-  const ended: UpdateView["ended"] = progress || older && !wrong && receipt?.phase === "installed" ? undefined : activation ? { text: activation, problem: false }
-    : said ? { text: updates.retrying && receipt?.phase === "failed" ? RETRYING : said, problem: wrong, ...(wrong && !continuityLoss(receipt) && !updates.retrying ? { action: again ? { step: "update", label: "Try again", ...(linux ? {} : { intent: updateIntent(app!, receipt) }) } as const : INSTALLER } : {}) } : undefined;
+  const ended: UpdateView["ended"] = progress || older && !wrong && receipt?.phase === "installed" ? undefined : activation ? { text: activation, ...((status?.generation as { state?: unknown } | undefined)?.state === "attempt-failed" ? { problem: true } : { problem: false, waits: true }) }
+    : said ? { text: updates.retrying && receipt?.phase === "failed" ? RETRYING : said, problem: wrong, ...(wrong && !continuityLoss(receipt) && !updates.retrying && (!updateWentBack(receipt) || tookBack(receipt, app)) ? { action: again ? { step: "update", label: "Try again", ...(linux ? {} : { intent: updateIntent(app!, receipt) }) } as const : INSTALLER } : {}) } : undefined;
   const putting = progress ? !progress.failed && receipt?.phase === "installed" && app?.phase !== "installing" && app?.phase !== "downloading" ? progress.text : undefined : activation;
   const failedBefore = facts.platform === "win32" && !progress && !updates.retrying && receipt?.phase === "failed" ? said : undefined, detail = facts.platform === "win32" && !finished ? receipt?.reason : undefined;
   if (!managed) return { ...installerView(input, { policy, ended, progress, older }, putting), ...(failedBefore ? { before: failedBefore } : {}), ...(detail ? { detail } : {}) };
@@ -197,7 +202,7 @@ export function updateView(input: UpdateInput): UpdateView {
   // What happened to the last attempt says more than that the version is still there.
   // Before the first check it is all there is to say. After one, what the check found comes first where there is nothing to install.
   const inUse = occupied(receipt), found = ["preparing", "failed", "download-failed"].includes(app.phase);
-  const refused = action !== undefined && (updateStillClosing(receipt) || updateStoppedPartway(receipt) && app.phase !== "failed" || inUse && !found) || inUse && ["idle", "checking"].includes(app.phase);
+  const refused = action !== undefined && (updateStillClosing(receipt) || updateStoppedPartway(receipt) && app.phase !== "failed" || (inUse || tookBack(receipt, app)) && !found) || inUse && ["idle", "checking"].includes(app.phase);
   const refusal = !linux && !progress && refused ? said : undefined;
   const moved = stuck && input.moveFailure ? `${app.version ? `Cotal ${app.version} is available. ` : ""}${input.moveFailure.text}` : undefined;
   const plain = `${updates.failed ? `${appUpdateFailure(updates.failed)} ` : ""}${appUpdateSummary(app, auto, facts.platform)}`;
@@ -215,7 +220,7 @@ export function updateView(input: UpdateInput): UpdateView {
     ...(app.phase === "download-failed" && action ? {} : { check: linux ? linuxNeedsCheckAgain(app, updates.policy, updates.unconfirmed !== undefined) ? "Check again" : "Check now" : auto === "unreadable" ? "Check again" : "Check now" }),
     ...(before ? { before } : {}),
     ...(detail ? { detail } : {}),
-    ...(version && !progress && !updateStillClosing(receipt) ? { offer: { version, text: updates.retrying ? RETRYING : linux && updates.tried && updates.unconfirmed || moved || offerText(input, app, version), ...(action ? { action } : {}), ...(fallback ? { fallback } : {}) } } : {}),
+    ...(version && !progress && !updateStillClosing(receipt) && !(tookBack(receipt, app) && !found) ? { offer: { version, text: updates.retrying ? RETRYING : linux && updates.tried && updates.unconfirmed || moved || offerText(input, app, version), ...(action ? { action } : {}), ...(fallback ? { fallback } : {}) } } : {}),
   };
 }
 

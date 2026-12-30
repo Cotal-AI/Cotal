@@ -244,7 +244,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
         install: (scope) => {
           const previous = installed;
           installed = set;
-          directInstalled(set, direct);
+          directInstalled(set, direct, ctx.log);
           sweepScope = scope;
           // The binder calls this after the predecessor's handlers drained.
           return () => retireSet(previous, set, stopSweeps.settled);

@@ -181,6 +181,7 @@ if (commandReader) {
 }
 
 const start = () => {
+  if (name === "picker-resume") row("The picked conversation must survive Stop.");
   hook({ hook_event_name: "SessionStart", source: resumed ? "resume" : "startup" });
   started = true;
   process.stdout.write(picks ? "? for shortcuts\r\nsession started\r\n" : "session started\r\n");

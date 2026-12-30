@@ -291,6 +291,7 @@ export class SeatLaunch {
       workspaceRoot: () => config.workspaceRoot,
       // Only a Manager registered for one signed-in owner runs for that person alone.
       owner: () => config.remoteAuthority?.owner,
+      userMode: () => state.userMode,
       runtime: () => deps.requiredRuntime(),
       resolveSpawnCwd: (value) => this.resolveSpawnCwd(value),
       liveControl: (pin, owner, agent, cwd) => {

@@ -2,23 +2,23 @@
  *  its verification, prepare-retirement, and the managed runtime check. */
 import { CotalEndpoint, patternInAllow, provisionAgentDurables, EpEnvelopeError, mintCreds, newIdentity, type readRunAdmission, mintLifecycleUid, type SpaceAuth, sameManagedGrantCustody, withIssuerSession, sessionTransferOf } from "@cotal-ai/core";
 import { authorizeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
-import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, authorizeRemoteManagedAgentPrepareRetirement, authorizeRemoteManagedAgentRuntimeCreate, authorizeRemoteManagedAgentRuntimeStatus } from "./managed-agent-enrollment.js";
+import { assertRunDriver, authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, servedStart, authorizeRemoteManagedAgentPrepareRetirement, authorizeRemoteManagedAgentRuntimeCreate, authorizeRemoteManagedAgentRuntimeStatus } from "./managed-agent-enrollment.js";
 import { resolveReadAcl } from "@cotal-ai/core";
 import { sessionTransferReceiver } from "./session-transfer-names.js";
-import { SpawnerGrantRefusal, assertRunStarterMayStart, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, findManagedActor, rollbackManagedActorIf, withManagedGrantTransaction } from "./ledger.js";
+import { SpawnerGrantRefusal, assertRunStarterMayStart, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, findManagedActor, rollbackManagedActorIf, withManagedGrantTransaction, type ActorRow } from "./ledger.js";
 import type { managerGateReads } from "./callout-authority.js";
 import type { AuthorityClientOpts } from "./authority-client.js";
 import type { managedRetirementAuthority } from "./service-managed-retirement.js";
 import type { AuthAuthorityPlane } from "./service-plane-types.js";
 import type { OpenAuthAuthorityPlaneOptions } from "./service.js";
 import { assertManagedParentContinuity, assertParentAdmissionCeiling, captureManagedParent, verifyIssuedSpawnDelegation } from "./managed-parent-edge.js";
-import type { IssuerSession, IssuedSourceRef } from "@cotal-ai/core";
+import type { IssuerSession, IssuedSourceRef, RemoteManagedAgentEnrollmentRequest } from "@cotal-ai/core";
 import { matchesHostedStart, readAttestedRunAdmission, recordedParentProof, type HostedParentDeps, type HostedResult, type UidPolicy } from "./managed-hosted-admission.js";
 import { recordIssuedParentAdmission, runParentAdmissionKey } from "./managed-parent-admission.js";
 import { AttestedWriteRefusal, nothingWritten, writeAttestedManagedChild, type AttestedWriteDeps } from "./managed-attested-write.js";
 import { readAttemptReceipt } from "./managed-attempt-receipt.js";
 import { chatSessionAliasPresent } from "./chat-session-row.js";
-import { authorizeChildHandoff, childHandoffWasConsumed, consumeChildHandoff } from "./managed-child-handoff.js";
+import { authorizeChildHandoff, childHandoffWasConsumed, consumeChildHandoff, readChildHandoff } from "./managed-child-handoff.js";
 import type { KV } from "@nats-io/kv";
 
 /** What managedAgentAuthority reads from the authority-plane closure. Each is a closure constant
@@ -86,8 +86,12 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
       if (spawner.live && spawner.proof?.occurrence.kind === "issued-spawn")
         recordIssuedParentAdmission(opts.dir, space, "spawn", spawner.proof.occurrence.subject, spawner.proof.caller);
       const attested = attestedSpawn(deps, r, spawner, helper, enabled);
-      if (spawner.live && !attested)
+      if (spawner.live && !attested) {
+        const holder = nameHolder(deps, r, helper);
+        if (holder !== undefined)
+          throw new EpEnvelopeError("conflict", `The name "${t.actor}" is already taken by ${holder}. Start the helper under another name.`, undefined, "not-executed");
         throw new EpEnvelopeError("permission-denied", "The dedicated spawn requires the issuer's attested commit path.");
+      }
       const receiver = sessionTransferReceiver(opts.dir, owner, t.actor, spawner.parent);
       return { request: r, parent: spawner.parent, attested, ...(receiver && { receiver }) };
     },
@@ -115,6 +119,16 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
   };
 }
 
+/** Who already has the name that this start asks for. The row that an earlier try of the same start wrote is not another holder. */
+function nameHolder(deps: ManagedAgentDeps, r: Awaited<ReturnType<typeof authorizeRemoteManagedAgentEnrollment>>, helper: { owner: string; actor: string }): string | undefined {
+  const { space, opts: { dir } } = deps, held = findActorUnified(dir, helper.owner, helper.actor);
+  if (chatSessionAliasPresent(dir, helper.owner, helper.actor)) return "a chat session";
+  if (held === undefined) return undefined;
+  const receipt = r.spawn && readAttemptReceipt(dir, space, r.spawn.served);
+  if (receipt !== undefined && receipt.lifecycleUid === held.lifecycleUid) return undefined;
+  return held.kind === "interactive" ? "a signed-in person" : "another agent";
+}
+
 /** Check whether a served start has a recorded parent proof that would authorize an attested write. */
 function attestedSpawn(deps: ManagedAgentDeps, r: Awaited<ReturnType<typeof authorizeRemoteManagedAgentEnrollment>>, spawner: Awaited<ReturnType<typeof resolveRemoteSpawner>>,
   helper: Omit<Parameters<typeof assertWithinSpawnerGrant>[1], "parent">, enabled: boolean): boolean {
@@ -124,12 +138,7 @@ function attestedSpawn(deps: ManagedAgentDeps, r: Awaited<ReturnType<typeof auth
   if (!recorded || !matchesHostedStart(r.spawn, recorded.proof.occurrence)) return false;
   const read = (owner: string, actor: string) => findActorUnified(dir, owner, actor);
   try {
-    const held = read(helper.owner, helper.actor);
-    if (chatSessionAliasPresent(dir, helper.owner, helper.actor)) return false;
-    if (held) {
-      const receipt = readAttemptReceipt(dir, space, r.spawn.served);
-      if (!receipt || receipt.lifecycleUid !== held.lifecycleUid) return false;
-    }
+    if (nameHolder(deps, r, helper) !== undefined) return false;
     assertParentAdmissionCeiling(recorded.proof.caller, recorded.ceiling, helper, enabled, assertWithinRunDelegation);
     return captureManagedParent(read, space, { ...helper, parent: spawner.parent, lifecycleUid: mintLifecycleUid() }, recorded.proof, enabled, assertWithinRunDelegation, dir) !== undefined;
   } catch (e) { if (e instanceof EpEnvelopeError || e instanceof SpawnerGrantRefusal) return false; throw e; }
@@ -196,12 +205,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
             heldRetry.allowSubscribe.every(channel => allowSubscribe.includes(channel)))) {
           throw new EpEnvelopeError("conflict", `managed agent "${t.actor}" is enrolled at lifecycle ${heldRetry.lifecycleUid} to read [${heldRetry.allowSubscribe.join(", ")}], and this retry reads [${allowSubscribe.join(", ")}]; prepare that lifecycle's retirement and enroll it again`);
         }
-        const retryEdge = heldRetry?.originalDelegation;
-        const consumedRetry = heldRetry && r.spawn && handoffKv && await childHandoffWasConsumed(handoffKv, space, r.spawn.served);
-        if ((retryEdge || consumedRetry) && (!r.spawn || !deps.parentHandoffKv ||
-            !await authorizeChildHandoff(deps.parentHandoffKv, space, r.spawn.served, handoffChild))) {
-          throw new EpEnvelopeError("conflict", "The enrollment does not match the admitted child handoff.");
-        }
+        if (heldRetry) await assertRetriedStart(deps, heldRetry, r, owner, handoffChild);
          const proof = await authorizeHostedParent(deps, r.spawn?.served, handoffChild, spawner, grant, enabled);
          if (spawner?.live) {
            if (!proof) throw new EpEnvelopeError("permission-denied", "The dedicated spawn has no verified base parent evidence.");
@@ -368,6 +372,38 @@ export async function admitAndConsumeHostedParent(deps: HostedParentDeps, served
   } catch (error) {
     return { outcome: "consume-unknown", claim, error };
   }
+}
+
+/** Whether the start that a retry names may be answered with the grant the agent holds (SPEC 13.1).
+ *
+ *  The start the grant came from answers with its own handoff. A start of its own has none: the first answer was lost,
+ *  the agent was started again, and the token digest names the enrollment. Any other handoff under the start refuses it,
+ *  and so does a start of another kind than the grant's, or of a run whose admission was revoked. A start that a first
+ *  enrollment could not name is refused before it is taken. A start on the dedicated ingress is admitted by live rights,
+ *  which a retry does not read, so there only the start the grant came from answers. */
+async function assertRetriedStart(deps: ManagedAgentDeps, held: Pick<ActorRow, "originalDelegation">,
+  request: RemoteManagedAgentEnrollmentRequest, owner: string, child: unknown): Promise<void> {
+  const { spawn, target } = request, { space, parentHandoffKv: kv } = deps, origin = held.originalDelegation?.occurrence;
+  const refusal = new EpEnvelopeError("conflict", "The enrollment does not match the admitted child handoff.");
+  if (origin && !(spawn && kv)) throw refusal;
+  if (!spawn) return;
+  const { caller, dedicated } = servedStart(request, spawn.served, owner);
+  if (spawn.runId !== undefined) assertRunDriver(spawn.runId, owner, caller);
+  // Take the start for this enrollment. At most one grant comes from it. The answer does not depend on the take.
+  if (!dedicated) await deps.takeObservedSpawnRequest(spawn.served, target);
+  if (!kv) return;
+  const handoff = await readChildHandoff(kv, space, spawn.served, child).catch((e: unknown) => {
+    throw new EpEnvelopeError("unavailable", `the record of this start could not be read, so nothing was changed; try again (${e instanceof Error ? e.message : String(e)})`);
+  });
+  if (handoff.exact || (!origin && !handoff.consumed)) return;
+  if (!handoff.none || !origin || dedicated) throw refusal;
+  if (origin.kind === "issued-spawn") {
+    if (spawn.runId !== undefined || spawn.served === origin.subject) throw refusal;
+    return;
+  }
+  if (spawn.runId !== origin.runId) throw refusal;
+  const run = await readAttestedRunAdmission(deps.readRunStarterAdmission, origin.runId);
+  if (!run || runParentAdmissionKey(run) !== origin.admissionDigest) throw refusal;
 }
 
 async function authorizeHostedParent(deps: ManagedAgentDeps, served: string | undefined, handoffChild: unknown,
