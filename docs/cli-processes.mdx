@@ -860,7 +860,10 @@ service finds the installed agent applications, the agent app connectors are set
 runs, no old registration of
 this computer's agent host is left, and no account needs sign-in again. It changes nothing and
 prints a plan digest. `cotal daemon repair --apply <digest>` runs that plan and nothing else, and refuses
-`CONFLICT` with cause `PLAN_CHANGED` when the computer changed since it was printed.
+`CONFLICT` with cause `PLAN_CHANGED` when the computer changed since it was printed. The background service
+starts a stopped space again by itself. If it has done that with a space of the plan, or is doing it, the plan
+still runs and leaves that space alone. If many spaces have started again since then, Cotal may ask you to
+check again.
 
 While another Cotal process is changing the background service, its record can't be read. Repair waits up to
 10 seconds for that change, then reads again. If the change is still running, the plan is one line that says so,
