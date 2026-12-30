@@ -84,6 +84,17 @@ export function hasDaemonServiceRegistrationRecords(space: string, home: string)
     .some(path => lstatSync(path, { throwIfNoEntry: false }) !== undefined);
 }
 
+/** The spaces that this computer registered its service with, whether or not it is approved or connected. An uninstall removes these records. */
+export function registeredServiceSpaces(home: string): string[] {
+  const root = join(home, "daemon");
+  try {
+    return readdirSync(root).flatMap(entry => {
+      const space = spaceFromSegment(entry);
+      return space !== undefined && hasDaemonServiceRegistrationRecords(space, home) ? [space] : [];
+    });
+  } catch { return []; }
+}
+
 /** Remove only a stopped machine service's private records, never its Manager or the lifetime lock.
  *  The caller must hold the space's operation queue or the daemon's lifetime exclusion. */
 export function removeServiceRecords(home: string, space: string): string[] {

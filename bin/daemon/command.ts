@@ -42,7 +42,7 @@ import { holdUpdateForRetainStop } from "./retain-admission.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation, runningHeldSentence } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstallFrom, planUninstall, planUninstallCommand, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, serviceToStop, startInstalled, stopInstalled } from "./install.js";
-import { recoveryHomeAbsent, refuseHome, snapshotHome, verifyStartingLinuxServiceNode } from "./install-service-node.js";
+import { brokenServiceNode, recordedServiceNode, recoveryHomeAbsent, refuseHome, snapshotHome, verifyStartingLinuxServiceNode } from "./install-service-node.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
 import { uninstallLeftover } from "./install-leftover.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
@@ -178,12 +178,12 @@ export function agentAppRows(manager: NonNullable<DaemonStatus["managers"]>[numb
   const failure = manager.state === "answering" && manager.connection === undefined ? agentAppFailure(manager.connectors) : undefined;
   return failure ? [["Agent applications", failure]] : [];
 }
-function statusView(s: DaemonStatus & { heldAgents: HeldAgents; automaticUpdate?: AutomaticUpdateNotice }, home: string | undefined): Report {
+function statusView(s: DaemonStatus & { heldAgents: HeldAgents; automaticUpdate?: AutomaticUpdateNotice; serviceNode?: ReturnType<typeof recordedServiceNode> }, home: string | undefined): Report {
   const held = runningHeldSentence(s.heldAgents);
   // These rows repeat the updater's own record, so they stay out when that record is not to be trusted.
   const legacyOutcome = !s.automaticUpdate || s.automaticUpdate.state === "unknown"
     || s.automaticUpdate.state === "check" && s.update?.lastResult.includes(": ");
-  return { sections: [{ title: "Daemon", blocks: [{ kind: "fields", rows: [["State", s.state], ["Version", s.version], ["Protocol", String(s.protocol)], ["PID", String(s.pid)], ["Started", s.startedAt], ["Uptime", `${Math.round(s.uptimeMs / 1000)}s`], ...(s.diskFull ? [["Disk", "full. Free up space on this computer. Cotal continues by itself once there is room."]] as [string, string][] : [])] }, ...(s.computerNameWarning ? [{ kind: "lines" as const, lines: [s.computerNameWarning] }] : []), ...(s.generation ? [{ kind: "lines" as const, lines: [generationSummary(s.generation)] }] : [])] },
+  return { sections: [{ title: "Daemon", blocks: [{ kind: "fields", rows: [["State", s.state], ["Version", s.version], ["Protocol", String(s.protocol)], ["PID", String(s.pid)], ["Started", s.startedAt], ["Uptime", `${Math.round(s.uptimeMs / 1000)}s`], ...(s.serviceNode ? [["Starts with", s.serviceNode.own ? `${s.serviceNode.path} (Cotal's own copy of Node.js)` : s.serviceNode.path]] as [string, string][] : []), ...(s.diskFull ? [["Disk", "full. Free up space on this computer. Cotal continues by itself once there is room."]] as [string, string][] : [])] }, ...(s.computerNameWarning ? [{ kind: "lines" as const, lines: [s.computerNameWarning] }] : []), ...(s.generation ? [{ kind: "lines" as const, lines: [generationSummary(s.generation)] }] : [])] },
     ...(s.runtimeNotice ? [{ title: "Service runtime", blocks: [{ kind: "lines" as const, lines: [s.runtimeNotice] }] }] : []),
     ...(s.vitals ? [{ title: "Computer vitals", blocks: [{ kind: "fields" as const, rows: [["Sampled", s.vitals.sampledAt], ["CPU", `${s.vitals.cpu.logicalCount} logical, ${s.vitals.cpu.utilisationPercent.toFixed(1)}% over ${s.vitals.cpu.intervalMs}ms`], ...(s.vitals.cpu.load1 !== undefined ? [["Load (1/5/15m)", `${s.vitals.cpu.load1} / ${s.vitals.cpu.load5} / ${s.vitals.cpu.load15}`]] : []), ["Memory", capacityText(s.vitals.memory.totalBytes, s.vitals.memory.availableBytes)], ["System uptime", uptimeText(s.vitals.uptimeSeconds)], ...s.vitals.filesystems.map(fs => [fs.mount, capacityText(fs.totalBytes, fs.freeBytes)])] as [string, string][] }] }] : []),
     ...(s.vitalsError ? [{ title: "Computer vitals error", blocks: [{ kind: "lines" as const, lines: [s.vitalsError] }] }] : []),
@@ -226,6 +226,8 @@ function stoppedLinuxDaemonFailure(error: EndpointRefusal, paths: DaemonPaths, h
     return failure(cause.remedy ? `The systemd user manager is not reachable: ${cause.remedy}` : cause.message, stoppedMessage);
   }
   if (stoppedMessage) return failure(`start it again with ${codeSpan(daemonCommandCopy("start", home))}`, stoppedMessage);
+  const broken = brokenServiceNode(paths.state, receipt, home);
+  if (broken) return failure(broken.remedy, broken.message);
   const workerFailure = receipt && workerStartupFailure(paths, receipt);
   if (workerFailure) return workerFailure;
   return failure(receipt
@@ -242,7 +244,9 @@ async function runningAgentNames(paths: DaemonPaths, home: string | undefined): 
         const { offlineHostedAgents } = await import("./manager-unit-offline.js");
         const rows = await offlineHostedAgents(paths, home);
         if (rows.some(row => row.state !== "read")) return undefined;
-        return rows.flatMap(row => row.state === "read" ? row.agents.filter(agent => agent.state === "running").map(agent => agent.name) : []);
+        const names = rows.flatMap(row => row.state === "read" ? row.agents.filter(agent => agent.state === "running").map(agent => agent.name) : []);
+        // A service that this home doesn't know answers. That this home has no agent says nothing about that one.
+        return names.length || error.code === "NOT_RUNNING" ? names : undefined;
       } catch { return undefined; }
     }
     return undefined;
@@ -366,8 +370,9 @@ async function status(args: ParsedArgs): Promise<void> {
   const recovery = receipt && readWorkerStartup(paths, receipt);
   const recovered = recovery?.state === "recovered" ? `The background service started its worker after an earlier launch failure: ${recovery.reason}.` : undefined;
   const heldAgents = await heldAgentsForDisplay(home);
+  const serviceNode = recordedServiceNode(paths);
   const automaticUpdate = result.update && result.update.channel !== "desktop" && readAutomaticUpdateNotice(result.update.current, result.update.latest, result.update.automatic, home, result.update.nextAttempt !== undefined);
-  writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result: { ...result, heldAgents, ...(automaticUpdate ? { automaticUpdate } : {}) }, ...(warning ? { warnings: [{ code: "TARGET_UNAVAILABLE", target: null, message: warning }] } : {}) }, s => {
+  writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result: { ...result, heldAgents, ...(serviceNode ? { serviceNode } : {}), ...(automaticUpdate ? { automaticUpdate } : {}) }, ...(warning ? { warnings: [{ code: "TARGET_UNAVAILABLE", target: null, message: warning }] } : {}) }, s => {
     const view = statusView(s, home);
     return recovered ? { ...view, sections: [...view.sections, { title: "Service recovery", blocks: [{ kind: "lines", lines: [recovered] }] }] } : view;
   });

@@ -328,7 +328,10 @@ A failed replacement is followed by another reconcile attempt, then a verified r
 and reconcile of the previous version. A private same-filesystem snapshot restores the previous seed
 stamp, connectors and operator extensions before Managers start. Interrupted restoration resumes on
 the next update or daemon start. If `cotal update --self` restores an earlier release, it continues
-from the restored CLI so the registry check uses the version now installed. A snapshot captured in
+from the restored CLI so the registry check uses the version now installed.
+When the background service had already failed to start before `cotal update --self`, the update keeps
+the new version, even if the service still doesn't start. The new version tries to start it as its last
+step and prints what is left to do. In that case the command ends with exit code 1. A snapshot captured in
 the original config folder restores that folder even if the new release has already selected a
 retained connector set. The snapshot is removed
 after successful update or restoration.
@@ -701,6 +704,17 @@ After their work finishes and the new service starts, subsequent updates can ret
 Stopping or removing the Windows background service still stops its hosted Managers and agents,
 including when the service process is already down. Signing out stops the independent Managers
 hosted for that sign-in.
+
+On Linux and macOS, plain `cotal update` moves the manager of a local stack to the new version when no
+agent runs on it. When agents run, it stops nothing, names them and exits 1. See
+[Agents that run during an update](cli-maintenance.mdx#running-agents) for the commands that finish it.
+
+When `update` moves a manager to the new version, the manager and its delivery service start with the
+`TMPDIR` you had when you ran `update`. They do not get `TMP` or `TEMP`. If `TMPDIR` names a folder you
+can't write to, `update` leaves the running manager as it is, names the folder and exits 1. Set `TMPDIR`
+to a folder you can write to, or unset it, then run `cotal update` again. An update that skips only the
+repair of a [split delivery record](cli-maintenance.mdx#updating-local-managers) for this reason names the
+folder too, and its exit code stays 0.
 
 For Managers outside machine-daemon hosting, `update` reads the selected running manager before
 disk reconciliation. A machine with no recorded

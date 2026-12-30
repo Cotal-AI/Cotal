@@ -12,9 +12,11 @@ import { daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpo
 import { openVerified } from "./client.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { nativeRun, stopIncomplete } from "./install-native-run.js";
+import { readSourceEdit } from "./install-source-edit.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
-import { prepareLinuxAccountResume, recordedUnit, requestInstalledDaemon, restartWindowsInstalled, withRecoveredVersion, type DaemonStartPlan, type NativeService, type UninstallPlan, type UnitReceipt } from "./install.js";
+import { prepareLinuxAccountResume, recordedUnit, requestInstalledDaemon, restartWindowsInstalled, resumeSourceEdit, withRecoveredVersion, type DaemonStartPlan, type NativeService, type UninstallPlan, type UnitReceipt } from "./install.js";
 import { system32 } from "./install-win32.js";
+import { assertServiceNodeRuns } from "./install-service-node.js";
 import { claimSuspendableServiceRepairLock, startSystemdDaemonUnit } from "./startup-recovery.js";
 import { clearPersonStop, markPersonStop, personStopped } from "./install-linux-autostart.js";
 export { clearPersonStop, personStopped } from "./install-linux-autostart.js";
@@ -23,6 +25,7 @@ export { clearPersonStop, personStopped } from "./install-linux-autostart.js";
  *  `resume` turns automatic start back on. `cotal daemon start`, setup and the app's Start pass it,
  *  so a service the person stopped starts again and stays set to start on its own. */
 export async function startInstalled(paths: DaemonPaths, daemonHome: string | undefined, expectedVersion?: string, report?: (detail: string) => void, resume = false, probe?: { service?: NativeService; windows?: true; windowsFailure?: unknown }, resumeAccountInstall?: boolean, restoreRegistration = false): Promise<DaemonStartPlan> {
+  if (process.platform === "linux" && !readSourceEdit(paths.state)?.retainedMove) await resumeSourceEdit(paths, daemonHome);
   const lock = await claimSuspendableServiceRepairLock(join(paths.state, "service-repair.lock"));
   try {
   assertDesktopSetupComplete();
@@ -48,6 +51,8 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
   const recorded = recordedUnit(paths, daemonHome);
   const { receipt, plan } = recorded;
   const service = probe?.service ?? recorded.service;
+  // It would only fail and be tried again and again, so nothing is turned on for it.
+  if (!service) assertServiceNodeRuns(paths, receipt, daemonHome);
   let automaticOn = false;
   if (!service && resume && process.platform === "linux") {
     let state = resumeAccountInstall ? prepareLinuxAccountResume(recorded) : undefined;

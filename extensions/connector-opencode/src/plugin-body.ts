@@ -610,7 +610,10 @@ class CotalSeat {
   private async safeStatus(status: PresenceStatus, activity?: string): Promise<void> {
       if (status === "working") this.failedTurn = undefined;
       try {
-        if (this.agent.connected) await this.track(this.agent.setStatus(status, activity, status === "idle" ? this.failedTurn : undefined));
+        const write = this.agent.setStatus(status, activity, status === "idle" ? this.failedTurn : undefined);
+        // Without a connection the agent keeps the status and the end of the turn, and nothing here waits for it.
+        if (this.agent.connected) await this.track(write);
+        else write.catch(() => {});
       } catch {
         /* presence is best-effort — never throw into opencode */
       }

@@ -36,7 +36,7 @@ import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRep
 import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
-import { applyDecidedHome, changedHome, checkRecordedInstallHome, classifyHome, hardenHome, recoverLinuxServiceNode, recoveryHomeAbsent, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, snapshotHome, withCreatedUninstallHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
+import { applyDecidedHome, assertServiceNodeRuns, changedHome, checkRecordedInstallHome, classifyHome, hardenHome, recoverLinuxServiceNode, recoveryHomeAbsent, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, snapshotHome, withCreatedUninstallHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
@@ -364,7 +364,7 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
     return { mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed" };
   }
   const plan = planInstallRead(paths, daemonHome, held);
-  if (plan.alreadyInstalled) return { ...plan, lingerEnabled: plan.lingerAlready, ...omitted, state: "installed" };
+  if (plan.alreadyInstalled && assertServiceNodeRuns(paths, readReceipt(paths), daemonHome)) return { ...plan, lingerEnabled: plan.lingerAlready, ...omitted, state: "installed" };
   if (plan.recovered) {
     const receipt = recoveredLinuxUnit(daemonHome, undefined, held ?? { dryRun: true });
     if (!receipt || receipt.unitSha256 !== plan.sha256) throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source changed; no service record was restored");
@@ -840,7 +840,7 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
     const next = intent ? { text: intent.nextSource, sha256: sourceDigest(intent.nextSource) }
       : renderedUnit ? { text: renderedUnit.bytes, sha256: renderedUnit.sha256 }
       : renderLaunchAgent({ label: receipt.unit, argv, searchPath: serviceApplicationPath(), workingDirectory: homedir(), logPath: join(paths.state, "daemon.log") });
-    const published = !!intent && readFileSync(receipt.unitPath, "utf8") === intent.nextSource;
+    const published = !!intent && readFileSync(receipt.unitPath, "utf8") === intent.nextSource, putBack = !intent && !!node && recordedSourceIdentity(receipt, plan.mechanism, argv).same;
     const enabled = intent?.enabled ?? (linux ? systemd(receipt).enabled : service!.isEnabled!(receipt));
     owner = readLifetimeRecord(paths.lock);
     try {
@@ -851,11 +851,11 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
       if (!owner?.start || answer.pid !== owner.pid || processBirth(owner.pid) !== owner.start) throw new Error("the daemon lifetime changed before service repair");
       const matchedInvocation = linux ? systemd(receipt) : undefined;
       if ((matchedInvocation?.pid ?? nativePid(receipt)) !== answer.pid || (linux && processBirth(owner.pid) !== owner.start)) throw new Error("the answering daemon is not the recorded native job");
-      // The service that the record published runs again, so the repair is done. After an npm update it can still be the program from before;
-      // then the usual change of version follows, as on every other computer.
-      if (intent && published && recordedSourceIdentity(receipt, plan.mechanism, intent.argv).same && namesVersion(answer.version)) {
+      // The service that the record published runs again, or one whose own Node was gone and is back. So the repair is done. After an npm update
+      // it can still be the program from before; then the usual change of version follows, as on every other computer.
+      if (putBack || intent && published && recordedSourceIdentity(receipt, plan.mechanism, intent.argv).same && namesVersion(answer.version)) {
         if (hostedSpaces.some(space => !answer.managers?.some(manager => manager.space === space && manager.state === "answering"))) throw new Error("the repaired daemon's recorded Managers have not answered yet");
-        rmSync(serviceRepairFile(paths.state));
+        rmSync(serviceRepairFile(paths.state), { force: true });
         return true;
       }
       hostedSpaces = [...new Set([...hostedSpaces, ...(answer.managers ?? []).filter(manager => manager.pid !== undefined).map(manager => manager.space)])];
@@ -869,7 +869,7 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
       if (linux) exclusion = excludeLifetime(paths.lock);
     }
     const current = recordedUnit(paths, daemonHome, nativeRun, false, true).receipt;
-    if (JSON.stringify(current) !== JSON.stringify(receipt) || (!intent && !missing(current))) throw new Error("the daemon installation changed before repair");
+    if (JSON.stringify(current) !== JSON.stringify(receipt) || (!intent && !missing(current) && !putBack)) throw new Error("the daemon installation changed before repair");
     if (owner?.start && processBirth(owner.pid) !== owner.start) throw new Error("the daemon lifetime changed before repair");
     const native = linux ? systemd(current, published ? previousSource : undefined) : undefined;
     if (native) {

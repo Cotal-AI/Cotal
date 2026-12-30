@@ -196,14 +196,18 @@ function formatItem(i: InboxItem, metadata = "", attributionMax?: number): strin
  * received and the first copy it handed to its host, so it says nothing for a message it never handed
  * over and says when an earlier handoff was not confirmed. A first copy that was already a
  * redelivery, as after a restart, has no local record behind it, so the handoff stays unknown.
+ *
+ * The queue hands a role request out again only when the agent that had it did not finish it, or could not
+ * say so. Whoever gets the later copy, another agent of the role or the same one, is told to expect that.
  */
 function redeliveryNote(i: InboxItem): string {
   const n = i.deliveryCount;
   if (n === undefined || n <= 1) return "";
+  const done = i.kind === "anycast" ? ". This request was handed out before, and part of it may already be done" : "";
   if (i.firstDeliveryCount === undefined || i.firstDeliveryCount > 1)
-    return `(broker redelivery, delivery ${n}: prior model handoff unknown) `;
+    return `(broker redelivery, delivery ${n}: prior model handoff unknown${done}) `;
   if (i.handedOverAt !== undefined && i.handedOverAt < n)
-    return `(broker redelivery, delivery ${n}: an earlier handoff in this session was not confirmed) `;
+    return `(broker redelivery, delivery ${n}: an earlier handoff in this session was not confirmed${done}) `;
   return "";
 }
 

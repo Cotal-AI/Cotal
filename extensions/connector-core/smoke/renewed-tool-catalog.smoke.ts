@@ -13,6 +13,8 @@ import { sessionLiveRights } from "../src/session-capabilities.js";
 import { deriveOwnerToken, grantManagedActor, newActorToken, startAuthService } from "../../../implementations/auth/dist/index.js";
 import { startHostedAuthFixture } from "../../../implementations/auth/smoke/_hosted-auth-fixture.js";
 import { bootDeliveryDaemon } from "../../../implementations/manager/smoke/_boot-delivery.js";
+import type { OpenCode2Context, OpenCode2ToolEditor } from "../../connector-opencode/src/opencode2-types.js";
+import { seatTools2 } from "../../connector-opencode/src/tools.js";
 
 const { decodeJwt } = createRequire(new URL("../../../implementations/auth/package.json", import.meta.url))("jose");
 const { check, finish } = createSuite();
@@ -170,6 +172,117 @@ try {
   check("A tool on a fixed catalog reports the capability removed from its session", refused.isError === true &&
     refused.text === "This session's current grant does not include artifacts.", refused);
   await checkScope([], []);
+  if (useAsk) {
+    // A stand-in for the tool list of one OpenCode 2 context. A build reads the tools when it starts and shows them when the test lets it end.
+    const openToolList = () => {
+      const transforms: Parameters<OpenCode2Context["tool"]["transform"]>[0][] = [], ends: (() => void)[] = [];
+      const state = { listed: [] as string[], running: 0, overlapped: false };
+      const build = async () => {
+        if (++state.running > 1) state.overlapped = true;
+        const names: string[] = [];
+        const editor: OpenCode2ToolEditor = { add: tool => { names.push(tool.name); }, list: () => [] };
+        for (const transform of transforms) await transform(editor);
+        await new Promise<void>(resolve => { ends.push(resolve); });
+        state.listed = names;
+        state.running--;
+      };
+      const tool = { hook: async () => {}, transform: (transform: typeof transforms[number]) => { transforms.push(transform); return build(); }, reload: build };
+      return { state, build, tool,
+        begun: async () => { for (let waited = 0; !ends.length && waited < 2_000; waited += 5) await delay(5); },
+        endBuilds: async () => { do { ends.shift()?.(); await delay(20); } while (state.running); },
+        shows: (expected: string[]) => JSON.stringify(state.listed.filter(name => gated.includes(name)).sort()) === JSON.stringify(expected) };
+    };
+    const starts = ["cotal_persona", "cotal_personas", "cotal_spawn"];
+    const lines: string[] = [];
+    const register = seatTools2(agent as never, agent.config, { signal: new AbortController().signal, succeeded: () => {}, log: line => { lines.push(line); } });
+    const open = (tool: object) => register({ tool } as unknown as OpenCode2Context);
+    const first = openToolList();
+    const registered = open(first.tool);
+    await first.begun();
+    await checkScope(["spawn"], starts);
+    await first.endBuilds();
+    await registered;
+    check("OpenCode 2 lists a right that came while its tools were registered", first.shows(starts), first.state);
+    await checkScope(["run"], ["cotal_run"]);
+    await first.begun();
+    await checkScope(["spawn", "run"], [...starts, "cotal_run"].sort());
+    await first.endBuilds();
+    check("OpenCode 2 ends with the newest rights after two changes in a row, one build at a time",
+      first.shows([...starts, "cotal_run"].sort()) && !first.state.overlapped, first.state);
+    first.tool.reload = () => { throw new Error("refused"); };
+    await checkScope(["run"], ["cotal_run"]);
+    first.tool.reload = first.build;
+    await checkScope([], []);
+    await first.endBuilds();
+    check("A build OpenCode 2 refuses is logged, and the next change renews the list",
+      first.shows([]) && lines.length > 0 && lines.every(line => line.includes("refused")), { ...first.state, lines });
+
+    let hanging = 0;
+    let release: (() => void) | undefined;
+    first.tool.reload = () => { hanging++; return new Promise<void>(resolve => { release = resolve; }); };
+    await checkScope(["spawn"], starts);
+    const second = openToolList();
+    const moved = open(second.tool);
+    await second.begun();
+    await second.endBuilds();
+    await Promise.race([moved, delay(2_000)]);
+    const onArrival = second.shows(starts);
+    await checkScope(["run"], ["cotal_run"]);
+    await second.begun();
+    await second.endBuilds();
+    release?.();
+    await delay(50);
+    check("A new OpenCode 2 context gets its tools while a build on the old one hangs, and a later change renews only the new one",
+      onArrival && second.shows(["cotal_run"]) && hanging === 1, { ...second.state, onArrival, hanging });
+
+    /** Opens a context whose registration stays open until the returned function makes it fail. */
+    const openFailing = () => {
+      let fail: ((error: Error) => void) | undefined;
+      const failed = open({ ...openToolList().tool, transform: () => new Promise<void>((_, reject) => { fail = reject; }) }).then(() => false, () => true);
+      return async () => { await delay(1); fail?.(new Error("closed")); return failed; };
+    };
+    const failOne = openFailing();
+    await checkScope([], []);
+    const untouched = second.shows(["cotal_run"]);
+    const failed = await failOne();
+    await second.begun();
+    await second.endBuilds();
+    check("A context that can't register its tools gives the seat's list back, and the earlier one gets the newest rights",
+      untouched && failed && second.shows([]) && !second.state.overlapped, { ...second.state, untouched, failed });
+
+    const failEarlier = openFailing(), failLater = openFailing();
+    const bothFailed = await failEarlier() && await failLater();
+    await second.begun();
+    await second.endBuilds();
+    await checkScope(["spawn"], starts);
+    await second.begun();
+    await second.endBuilds();
+    check("When two contexts fail one after the other, the one that has registered follows the next change",
+      bothFailed && second.shows(starts), { ...second.state, bothFailed });
+
+    const third = openToolList();
+    const thirdOpened = open(third.tool);
+    const failAfterThird = openFailing();
+    await third.begun();
+    await third.endBuilds();
+    await thirdOpened;
+    await failAfterThird();
+    await third.begun();
+    await third.endBuilds();
+    await checkScope(["run"], ["cotal_run"]);
+    await third.begun();
+    await third.endBuilds();
+    const registeredFirst = third.shows(["cotal_run"]) && second.shows(starts);
+    const fourth = openToolList();
+    const fourthOpened = open(fourth.tool);
+    await openFailing()();
+    await fourth.begun();
+    await checkScope([], []);
+    await fourth.endBuilds();
+    await fourthOpened;
+    check("When a later context fails, the list goes to the one before it, registered or still registering",
+      registeredFirst && fourth.shows([]) && third.shows(["cotal_run"]), { registeredFirst, third: third.state, fourth: fourth.state });
+  }
   if (useWatch && !useAsk) {
     const starts = ["cotal_persona", "cotal_personas", "cotal_spawn"];
     const tagTool = async () => (await client!.listTools()).tools.some(tool => tool.name === "cotal_tags");

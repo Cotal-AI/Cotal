@@ -1,7 +1,8 @@
 import type { ExecutionConnector } from "./execution-connector.js";
 import { existsSync, readdirSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
-import { DEV_OWNER, EpEnvelopeError, parsePrincipalKey, principalKey, rejectionText, type ControlReply, type EpCaller, type RuntimeReference } from "@cotal-ai/core";
+import { DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, parsePrincipalKey, presenceText, principalKey, registry, rejectionText, type Connector, type ControlReply, type EpCaller, type RuntimeReference } from "@cotal-ai/core";
 import { bootIdentity, isBootIdentity, previewSeatSkills } from "@cotal-ai/workspace";
 import { readRetainedSource } from "./retained-source.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -62,6 +63,8 @@ export class ManagerSleep {
   readonly asleep = new Map<string, AsleepSeatEntry>();
   private readonly seatLocks = new Map<string, Promise<void>>();
   private readonly stopping = new Set<ManagedAgent>();
+  /** Agents whose stop for an ordered sleep has begun. `stopping` also holds one that exited by itself and is being kept. */
+  private readonly fallingAsleep = new Set<ManagedAgent>();
   private readonly unconfirmedSleepStops = new WeakMap<ManagedAgent, ManagedAgent["handle"]>();
   private readonly headlessStopHandles = new WeakMap<AsleepSeatEntry, ManagedAgent["handle"]>();
   private readonly bootObservedAt = Date.now();
@@ -333,6 +336,16 @@ export class ManagerSleep {
     return this.asleep.get(name);
   }
 
+  /** Why a seat takes no new turn now: it is asleep, or its stop for a sleep has begun. */
+  turnRefusal(seat: { name: string; uid: string }): string | undefined {
+    const asleep = this.asleep.get(seat.name)?.record;
+    if (asleep?.agent.identity.lifecycleUid === seat.uid)
+      return freshRelaySleepRefusal({ status: "asleep", sleep: { at: asleep.sleep.at } }, seat.name)!.message;
+    const live = this.m["agents"].get(seat.name);
+    if (live?.lifecycleUid !== seat.uid || !this.fallingAsleep.has(live)) return undefined;
+    return `${presenceText(seat.name)} is being put to sleep. Ask the Manager that holds it to wake it.`;
+  }
+
   lastStoppedAt(seat: { name: string; uid: string }): number | undefined {
     const live = this.m["agents"].get(seat.name);
     if (live?.lifecycleUid === seat.uid && live.lastStoppedAt !== undefined) return live.lastStoppedAt;
@@ -439,8 +452,11 @@ export class ManagerSleep {
       }
       const entry: AsleepSeatEntry = { name, record: record as AsleepSeatRecord, recovered: true };
       this.asleep.set(name, entry);
-      if (entry.record.state === "waking" && !this.restoreInterruptedWake(entry)) continue;
-      await this.restoreBootKeeper(entry);
+      // The service answers already, so a wake can arrive while the keeper of this seat is being restored.
+      await this.serializeSeat(name, async () => {
+        if (entry.record.state === "waking" && !this.restoreInterruptedWake(entry)) return;
+        await this.restoreBootKeeper(entry);
+      });
     }
   }
 
@@ -466,7 +482,7 @@ export class ManagerSleep {
 
   private restoreInterruptedWake(entry: AsleepSeatEntry): boolean {
     if (interruptedWakeState(entry.record) !== "ended") {
-      console.error(`! ${entry.name}: wake was interrupted and its process is not proved gone; keeping custody without a presence keeper`);
+      console.error(`! ${entry.name}: its sleep or wake was interrupted and its process is not proved gone; keeping custody without a presence keeper`);
       return false;
     }
     this.settleFailedPlacement(entry);
@@ -586,7 +602,7 @@ export class ManagerSleep {
         userOwner: sleeping.record.agent.identity.mode === "user" ? sleeping.record.agent.identity.owner : undefined,
       }, callerOpts);
       if (denied) return { ok: false, code: "PERMISSION_DENIED", error: denied, outcome: "not-executed" };
-      if (sleeping.record.state === "waking") return { ok: false, code: "OPERATION_UNKNOWN", error: `${name}'s wake process has not confirmed exit; custody was kept` };
+      if (sleeping.record.state === "waking") return { ok: false, code: "OPERATION_UNKNOWN", error: heldProcessText(sleeping.record) };
       const { at, sessionId, wakeBy } = sleeping.record.sleep;
       return { ok: true, data: { name, lifecycleUid: sleeping.record.agent.identity.lifecycleUid, sessionId, asleepAt: at, ...(wakeBy !== undefined ? { wakeBy } : {}) } };
     }
@@ -608,7 +624,7 @@ export class ManagerSleep {
     if (this.m["agents"].get(name) !== a || a.terminalizing || a.handle.status() !== "running") {
       return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is not running, so there is nothing to put to sleep`, outcome: "not-executed" };
     }
-    if (now && this.m["turnRelay"].pendingForSeat(this.turnCoordinate(a))) return this.stopAndKeep(a, wakeBy);
+    if (now && this.m["turnRelay"].turnForSeat(this.turnCoordinate(a))) return this.stopAndKeep(a, wakeBy);
     if (!a.control) {
       if (now) return this.stopAndKeep(a, wakeBy);
       return { ok: false, code: "UNSUPPORTED", error: `${name} has no authenticated control socket for cooperative sleep`, outcome: "not-executed" };
@@ -624,15 +640,24 @@ export class ManagerSleep {
         return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is not running, so there is nothing to put to sleep`, outcome: "not-executed" };
       }
       if (!now && a.agent === "claude" && !q.sessionFile) {
-        await callControlUnquiesce(a.control);
-        return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} has no saved Claude conversation to reopen; try sleep after its first turn`, outcome: "not-executed" };
+        return this.refusedSleep(a, { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} has no saved Claude conversation to reopen; try sleep after its first turn`, outcome: "not-executed" });
       }
       return now ? this.stopAndKeep(a, wakeBy) : this.commitQuiescedSleep(a, q, wakeBy);
     } catch (error) {
       if (now) return this.stopAndKeep(a, wakeBy);
-      await callControlUnquiesce(a.control);
-      return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not quiesce ${name}: ${rejectionText(error)}`, outcome: "not-executed" };
+      return this.refusedSleep(a, { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not quiesce ${name}: ${rejectionText(error)}`, outcome: "not-executed" });
     }
+  }
+
+  /** The reply to a sleep that did not happen, once the agent takes work again. An agent that does not confirm that may
+   *  stay paused, so then the reply says so. */
+  private async refusedSleep(a: ManagedAgent, reply: ControlReply): Promise<ControlReply> {
+    for (let left = 3; a.control && a.handle.status() === "running"; await new Promise((resolve) => setTimeout(resolve, 500))) {
+      if (await callControlUnquiesce(a.control)) break;
+      if (--left === 0)
+        return { ...reply, code: "OPERATION_UNKNOWN", outcome: "unknown", error: `${reply.error}; ${a.name} is still running but did not confirm that it takes work again, so stop it and start it again if it stays silent` };
+    }
+    return reply;
   }
 
   private async checkSleepEligibility(a: ManagedAgent, exited = false, now = false): Promise<ControlReply | undefined> {
@@ -641,17 +666,14 @@ export class ManagerSleep {
     if (identityRefusal) return { ok: false, code: "UNSUPPORTED", error: identityRefusal, outcome: "not-executed" };
     let connector: ExecutionConnector;
     try {
-      connector = await this.m["resolveConnector"](a.agent);
+      // The connector this Manager runs its agents with. Once a new version of Cotal is installed, the
+      // installed connector belongs to that version and this Manager can't load it.
+      connector = registry.has("connector", a.agent) ? registry.resolve<Connector>("connector", a.agent) : await this.m["resolveConnector"](a.agent);
     } catch (error) {
       return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: rejectionText(error), outcome: "not-executed" };
     }
     if (!connector.supportsSleep && connector.name === "claude" && process.platform === "win32") {
       return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on Windows; use cotal stop ${name} to end the agent`, outcome: "not-executed" };
-    }
-    // The connector can't check Claude Code's saved conversation on macOS yet, so a wake there is refused. A requested stop still ends the agent, and
-    // an agent that has ended keeps its record.
-    if (!exited && !now && connector.name === "claude" && process.platform === "darwin") {
-      return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on macOS yet: Cotal could not bring it back into its conversation. It keeps running; use cotal stop ${name} to end the agent`, outcome: "not-executed" };
     }
     // A seat whose session is not proved (its launch named no state file, or its host never confirmed
     // the session the launch pinned) cannot continue it either.
@@ -679,15 +701,8 @@ export class ManagerSleep {
         outcome: "not-executed",
       };
     }
-    const heldTurn = this.m["turnRelay"].pendingForSeat(this.turnCoordinate(a));
-    if (!exited && !now && heldTurn) {
-      return {
-        ok: false,
-        code: "LIFECYCLE_BLOCKED",
-        error: `${name} holds workflow turn ${heldTurn.goalId}; it can sleep after it yields the turn`,
-        outcome: "not-executed",
-      };
-    }
+    const heldTurn = exited || now ? undefined : this.heldTurnRefusal(a);
+    if (heldTurn) return heldTurn;
     if (this.m["agentGoals"].has(name)) {
       return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is still starting; it can sleep once it is ready`, outcome: "not-executed" };
     }
@@ -702,6 +717,12 @@ export class ManagerSleep {
     return undefined;
   }
 
+  private heldTurnRefusal(a: ManagedAgent): ControlReply | undefined {
+    const goalId = this.m["turnRelay"].turnForSeat(this.turnCoordinate(a));
+    return goalId === undefined ? undefined
+      : { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} holds workflow turn ${goalId}; it can sleep after it yields the turn`, outcome: "not-executed" };
+  }
+
   private turnCoordinate(a: ManagedAgent): { owner: string; actor: string; uid: string } {
     const principal = a.userOwner ? parsePrincipalKey(a.id)! : { owner: DEV_OWNER, actor: a.id };
     return { owner: principal.owner, actor: principal.actor, uid: a.lifecycleUid };
@@ -711,6 +732,7 @@ export class ManagerSleep {
     if (this.m["agents"].get(a.name) !== a || a.terminalizing || this.ownsSleepExit(a) || a.handle.status() !== "running")
       return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} is no longer running` };
     this.stopping.add(a);
+    this.fallingAsleep.add(a);
     let sessionId: string | undefined;
     try {
       const record = await this.prepareStoppedRecord(a, { at: Date.now(), reason: "requested" }, undefined, undefined, wakeBy);
@@ -718,8 +740,7 @@ export class ManagerSleep {
       if (this.m["agents"].get(a.name) !== a || a.terminalizing || a.handle.status() !== "running")
         throw new Error("the process ended before the requested stop");
       if (record.sleep.wakeBy !== undefined && Date.now() >= record.sleep.wakeBy) {
-        if (a.control) await callControlUnquiesce(a.control);
-        return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} cannot sleep: its credential expires too soon; try again or remove the agent`, outcome: "not-executed" };
+        return this.refusedSleep(a, { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} cannot sleep: its credential expires too soon; try again or remove the agent`, outcome: "not-executed" });
       }
       const failure = this.m["stopHandle"](a, false, "process-exit");
       const scopeRefusal = record.priorProcesses?.workReference
@@ -738,10 +759,10 @@ export class ManagerSleep {
         this.holdUnprovedExit(a, error);
         return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: `could not keep ${a.name} after its stop: ${detail}` };
       }
-      if (a.control) await callControlUnquiesce(a.control);
-      return { ok: false, code: "LIFECYCLE_BLOCKED", error: `could not stop and keep ${a.name}: ${detail}` };
+      return this.refusedSleep(a, { ok: false, code: "LIFECYCLE_BLOCKED", error: `could not stop and keep ${a.name}: ${detail}` });
     } finally {
       this.stopping.delete(a);
+      this.fallingAsleep.delete(a);
       if (!a.terminalizing && this.m["agents"].get(a.name) === a && a.handle.status() === "exited") this.m["watchExit"](a);
     }
   }
@@ -770,10 +791,7 @@ export class ManagerSleep {
         const path = canonicalSleepSessionFile(quiesced.sessionFile);
         if (a.agent === "claude") {
           const reason = claudeSleepFolderRefusal(path);
-          if (reason) {
-            await callControlUnquiesce(a.control!);
-            return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} cannot sleep: ${reason}`, outcome: "not-executed" };
-          }
+          if (reason) return this.refusedSleep(a, { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} cannot sleep: ${reason}`, outcome: "not-executed" });
         }
         const file = path === undefined ? undefined : inspectSleepSessionFile(path, true);
         if (!file || file.state === "unknown") throw new Error("its conversation file could not be verified");
@@ -782,13 +800,15 @@ export class ManagerSleep {
         if (file.state === "present" || a.agent !== "codex") sessionFile = path;
       }
     } catch (error) {
-      await callControlUnquiesce(a.control!);
-      return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not record ${a.name}'s conversation: ${privateSessionError(error, quiesced.sessionId)}`, outcome: "not-executed" };
+      return this.refusedSleep(a, { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not record ${a.name}'s conversation: ${privateSessionError(error, quiesced.sessionId)}`, outcome: "not-executed" });
     }
     const resumeAgent: ManagerResumeAgent = { ...baseEntry, launch: { ...baseEntry.launch, sessionId: quiesced.sessionId } };
+    // As during a wake, the record names the process that may still run. It says `asleep` only after that process has exited.
+    const running = launchEvidence(a.handle);
     const currentRecord: AsleepSeatRecord = {
       version: "cotal-seat-record/v2",
-      state: "asleep",
+      state: "waking",
+      wakeProcess: { ...running.launchProcess, boot: running.launchBoot, host: running.launchHost, workReference: running.launchWorkReference },
       instanceId: this.state.managerInstanceId!,
       ...(a.restart?.policy ? { supervise: a.restart.policy } : {}),
       crashes: a.restart?.crashes ?? [],
@@ -813,11 +833,17 @@ export class ManagerSleep {
       await keeper.prepare();
     } catch (error) {
       await this.rollbackSleep(a, keeper);
-      return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not prepare presence-keeper for ${a.name}: ${rejectionText(error)}`, outcome: "not-executed" };
+      return this.refusedSleep(a, { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not prepare presence-keeper for ${a.name}: ${rejectionText(error)}`, outcome: "not-executed" });
     }
     if (this.m["agents"].get(a.name) !== a || a.terminalizing) {
       await keeper.closeAndFence();
       return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} began stopping before sleep could complete` };
+    }
+    // A turn can arrive until here. From `fallingAsleep` on it is refused, and nothing waits in between.
+    const heldTurn = this.heldTurnRefusal(a);
+    if (heldTurn) {
+      await this.rollbackSleep(a, keeper);
+      return this.refusedSleep(a, heldTurn);
     }
 
     const prevTerminalizing = a.terminalizing;
@@ -826,6 +852,7 @@ export class ManagerSleep {
     a.terminalizing = true;
     a.suppressCleanup = true;
     this.stopping.add(a);
+    this.fallingAsleep.add(a);
     if (a.restart) a.restart.armed = false;
 
     const stopTimeoutMs = this.config.sleepStopTimeoutMs ?? this.config.preserveStopTimeoutMs;
@@ -853,12 +880,16 @@ export class ManagerSleep {
       };
     } finally {
       this.stopping.delete(a);
+      this.fallingAsleep.delete(a);
       // The original watcher is still armed unless it observed an exit during rollback.
       if (this.needsStopProof(a) && !a.terminalizing && a.handle.status() === "exited") this.m["watchExit"](a);
     }
 
     this.m["agents"].delete(a.name);
     this.asleep.set(a.name, entry);
+    // If this write fails, the next wake or stop proves the exit from the record and writes it again.
+    try { this.markAsleep(entry); }
+    catch (error) { console.error(`! ${a.name}: could not record it as asleep: ${rejectionText(error)}`); }
     this.m["servePlane"].sessionPlane?.endForTarget(a.name, a.lifecycleUid, "process-exit");
     await keeper.startHeartbeat().catch((err) => console.error(`! ${a.name}: presence-keeper initial heartbeat failed: ${rejectionText(err)}`));
     return {
@@ -915,10 +946,11 @@ export class ManagerSleep {
     const denied = await this.authorizeSeatTarget({ name, spawner: entry.record.agent.spawner, userOwner }, callerOpts);
     if (denied) return { ok: false, code: "PERMISSION_DENIED", error: denied, outcome: "not-executed" };
     if (!entry.record.stopped && !await this.settleInterruptedWake(entry, live))
-      return { ok: false, code: "OPERATION_UNKNOWN", error: `${name}'s wake process has not confirmed exit; custody was kept` };
+      return { ok: false, code: "OPERATION_UNKNOWN", error: heldProcessText(entry.record) };
 
     const sleepInfo = entry.record.sleep;
     const now = Date.now();
+    // Read once: the deadline is at least an hour before the retained credential ends, and the start checks the credential again.
     if (sleepInfo.wakeBy !== undefined && now >= sleepInfo.wakeBy) {
       const wakeByIso = new Date(sleepInfo.wakeBy).toISOString();
       return {
@@ -940,14 +972,18 @@ export class ManagerSleep {
     }
 
     this.parts.namesCapacity.reserve(name, owner);
+    const seen = { joined: false };
     try {
-      return await this.wakeReserved(entry, now, callerOpts?.epCaller);
+      const reply = await this.wakeReserved(entry, now, callerOpts?.epCaller, seen);
+      // The Manager does not see which messages the agent read before it was stopped.
+      return reply.ok || !seen.joined ? reply
+        : { ...reply, error: `${reply.error}; it had joined the mesh, so it may have read waiting messages and acted on them` };
     } finally {
       this.parts.namesCapacity.release(name);
     }
   }
 
-  private async wakeReserved(entry: AsleepSeatEntry, now: number, caller: EpCaller | undefined): Promise<ControlReply> {
+  private async wakeReserved(entry: AsleepSeatEntry, now: number, caller: EpCaller | undefined, seen: { joined: boolean }): Promise<ControlReply> {
     const { name } = entry;
     const sleepInfo = entry.record.sleep;
     const retained = entry.record.agent;
@@ -970,16 +1006,13 @@ export class ManagerSleep {
     catch (error) { return wakeDidNotStart(name, `the record of its earlier process could not be removed (${rejectionText(error)})`); }
 
     const fenced = await this.fenceEntryKeepers(entry, false)
-      .catch((error: unknown) => {
-        entry.keeper = undefined;
-        return { ok: false as const, cause: rejectionText(error) };
-      });
+      .catch((error: unknown) => ({ ok: false as const, cause: rejectionText(error) }));
     if (!fenced.ok) {
       return wakeDidNotStart(name, "cause" in fenced ? fenced.cause : `could not fence the presence keeper (${fenced.error})`);
     }
 
     const relaunched = await relaunchSleepingSeat(
-      { m: this.m, caller, config: this.config, state: this.state, parts: this.parts,
+      { m: this.m, caller, seen, config: this.config, state: this.state, parts: this.parts,
         recordPlacement: (execution) => this.recordWakePlacement(entry, execution) },
       entry.record,
       entry.recovered === true,
@@ -1005,7 +1038,11 @@ export class ManagerSleep {
         await this.m["awaitHandleExit"](managed.handle);
         this.m["agents"].delete(name);
         await this.restartKeeperAfterFailedWake(entry, true);
-        return { ok: false, code: "OPERATION_FAILED", error: `could not record ${name} as live: ${privateSessionError(error, relaunched.sessionId)}` };
+        const cause = privateSessionError(error, relaunched.sessionId);
+        if (entry.record.state !== "asleep") {
+          return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as live, nor as asleep after its failed wake: ${cause}; custody was kept` };
+        }
+        return { ok: false, code: "OPERATION_FAILED", error: `could not record ${name} as live: ${cause}; its process has exited and it stays asleep` };
       } catch (stopError) {
         return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as live or confirm its exit: ${privateSessionError(stopError, relaunched.sessionId)}` };
       }
@@ -1032,9 +1069,9 @@ export class ManagerSleep {
     const wakeProcess = execution && {
       ...previous, ...execution, workReference: execution.workReference ?? previous?.workReference,
     };
+    // Until the process is known, only a later boot of this computer proves that it does not run.
     const waking = { ...record, state: "waking" as const, wakeProcess,
-      wakeBoot: record.stopped ? record.wakeBoot ?? bootIdentity() : undefined,
-      wakeHost: record.stopped ? record.wakeHost ?? processHost() : undefined,
+      wakeBoot: record.wakeBoot ?? bootIdentity(), wakeHost: record.wakeHost ?? processHost(),
     };
     writeAsleepSeatRecord(this.config.workspaceRoot, waking);
     entry.record = waking;
@@ -1042,20 +1079,26 @@ export class ManagerSleep {
     entry.stopTrackingGroup?.();
   }
 
+  /** Shut out every presence keeper of a sleeping seat before it wakes or is removed. When that or its record fails, the
+   *  seat stays asleep: its record is unchanged and its keeper goes on, unless the Manager is ending. */
   private async fenceEntryKeepers(entry: AsleepSeatEntry, deleteKey: boolean): Promise<{ ok: true } | { ok: false; error: string }> {
+    const goOn = () => this.m["leaseStopping"] ? undefined : entry.keeper?.resume().catch((error: unknown) => console.error(`! ${entry.name}: ${rejectionText(error)}`));
     const fenced = entry.keeper
       ? await entry.keeper.closeAndFence({ deleteKey })
       : await fencePresenceKeepers(this.keeperDeps(entry), entry.record.sleep.keepers ?? []);
-    entry.keeper = undefined;
-    entry.record = { ...entry.record, sleep: { ...entry.record.sleep, keepers: fenced.ok ? [] : fenced.remaining } };
-    try {
-      writeAsleepSeatRecord(this.config.workspaceRoot, entry.record);
-    } catch (error) {
-      const cause = rejectionText(error);
-      throw new Error(fenced.ok
-        ? `the presence-keeper fence completed but the seat record could not be updated (${cause})`
-        : `could not fence the presence keeper and could not update the seat record (fence: ${fenced.error}; record: ${cause})`, { cause: error });
+    if (!fenced.ok) {
+      await goOn();
+      return fenced;
     }
+    const cleared: AsleepSeatRecord = { ...entry.record, sleep: { ...entry.record.sleep, keepers: [] } };
+    try {
+      writeAsleepSeatRecord(this.config.workspaceRoot, cleared);
+    } catch (error) {
+      await goOn();
+      throw new Error(`the presence-keeper fence completed but the seat record could not be updated (${rejectionText(error)})`, { cause: error });
+    }
+    entry.record = cleared;
+    entry.keeper = undefined;
     return fenced;
   }
 
@@ -1080,7 +1123,7 @@ export class ManagerSleep {
     }
     const live = this.m["agents"].get(entry.name);
     if (!entry.record.stopped && !await this.settleInterruptedWake(entry, live)) {
-      return { ok: false, code: "OPERATION_UNKNOWN", error: `${entry.name}'s wake process has not confirmed exit; custody was kept` };
+      return { ok: false, code: "OPERATION_UNKNOWN", error: heldProcessText(entry.record) };
     }
     const processRefusal = entry.record.stopped ? await this.proveStoppedExecutions(entry, "remove", graceful) : undefined;
     if (processRefusal) return { ok: false, code: "OPERATION_UNKNOWN", error: `${entry.name} remains held: ${processRefusal}` };
@@ -1195,7 +1238,7 @@ export class ManagerSleep {
       this.m["agents"].delete(agent.name);
     } else if (entry.record.state === "waking") {
       const state = interruptedWakeState(entry.record);
-      if (state === "unknown") return false;
+      if (state === "unknown" || state === "running") return false;
       if (state === "starter-ended" && await this.closeStoppedScope(entry.record, interruptedExecution(entry.record))) return false;
       this.settleFailedPlacement(entry);
     }
@@ -1241,7 +1284,7 @@ function interruptedExecution(record: AsleepSeatRecord, confirmedExit = false): 
 
 /** What is proved about the run of an interrupted wake. In a work container, the recorded process can be
  *  the one that only started the agent, so its end does not prove the end of the run. */
-function interruptedWakeState(record: AsleepSeatRecord): "ended" | "starter-ended" | "unknown" {
+function interruptedWakeState(record: AsleepSeatRecord): "ended" | "starter-ended" | "running" | "unknown" {
   const { wakeProcess: identity, wakeBoot, wakeHost } = record;
   const host = identity?.host ?? wakeHost;
   if (stoppedOnEarlierBoot({ boot: identity?.boot ?? wakeBoot, host })) return "ended";
@@ -1249,8 +1292,20 @@ function interruptedWakeState(record: AsleepSeatRecord): "ended" | "starter-ende
   if (host === undefined || host !== processHost()) return "unknown";
   if (identity?.boot?.toLowerCase() !== bootIdentity()?.toLowerCase() || !identity?.boot || identity.pid === undefined || identity.start === undefined) return "unknown";
   if (record.stopped && stoppedProcessRefusal(identity)) return "unknown";
-  if (!recordedProcessExited({ pid: identity.pid, start: identity.start })) return "unknown";
+  if (!recordedProcessExited({ pid: identity.pid, start: identity.start })) return "running";
   return identity.workReference ? "starter-ended" : "ended";
+}
+
+/** Why a seat is neither woken nor removed while its process may still run, and what a person can do about it. */
+function heldProcessText(record: AsleepSeatRecord): string {
+  const { wakeProcess, wakeBoot, wakeHost } = record;
+  const held = `${record.agent.name}'s process has not confirmed exit; custody was kept`;
+  if (interruptedWakeState(record) === "running")
+    return `${held}. Process ${wakeProcess!.pid} still runs on ${hostname()}: end it there, then try again`;
+  // A later boot of the same computer proves the exit where nothing else does.
+  const host = wakeProcess?.host ?? wakeHost;
+  return host !== undefined && host === processHost() && isBootIdentity(wakeProcess?.boot ?? wakeBoot)
+    ? `${held}. It can be woken or stopped once ${hostname()} has been restarted` : held;
 }
 
 function replacementExecution(replacement: FailedReplacement): StoppedExecution {

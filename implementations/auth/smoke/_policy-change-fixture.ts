@@ -1,12 +1,12 @@
 // Takes policy changes through the shipped builders for the smoke cells that need one. It checks nothing itself.
 import type { AccessRule } from "../src/access-evaluator.js";
 import {
-  changeKey, installIntent, intentKey, ownerKey, reservationKey, reserveChange, type Built, type PolicyHeadState,
+  changeKey, extendEnd, installIntent, intentKey, ownerKey, reservationKey, reserveChange, type Built, type PolicyHeadState,
 } from "../src/channel-tag-policy-head.js";
 import type { RegistrationHead } from "../src/channel-tag-store.js";
 import {
   encodePolicyPlanDocument, openRecord, readPolicyChangeDocument,
-  type OpenPolicyRecord, type PolicyChangeDocument, type PolicyDocumentLocator, type PolicyEntity,
+  type OpenPolicyRecord, type PolicyChangeDocument, type PolicyDocumentBytes, type PolicyDocumentLocator, type PolicyEntity,
 } from "../src/policy-change-document.js";
 import { advanceRun, startRun, type PolicyLifecycleRun, type PolicyRunStep } from "../src/policy-lifecycle-run.js";
 
@@ -17,7 +17,7 @@ const ACKNOWLEDGED = 1_700_000_000_500;
 /** One attempt: what it reserves, and the names its plan holds. */
 export type TestRequest = {
   changeId: string; attempt: string; receiptKey: string; base: string;
-  change: { kind: "cut"; rule: AccessRule } | { kind: "end-membership"; person: string; interval?: string };
+  change: { kind: "cut"; rule: AccessRule } | { kind: "start" } | { kind: "end-membership"; person: string; interval?: string };
   altered: readonly PolicyEntity[]; reach: readonly PolicyEntity[]; unresolved: readonly PolicyEntity[];
 };
 
@@ -60,8 +60,9 @@ export function policyChangeFixture(space: string, incarnation = INCARNATION) {
     const { change } = request;
     const row = { v: 1 as const, changeId: request.changeId, attempt: request.attempt, kind: change.kind,
       receiptKey: request.receiptKey, base: request.base, deadline: now + 100_000 };
-    return change.kind === "cut" ? { ...row, kind: "cut" } : { ...row, kind: "end-membership", person: change.person,
-      interval: change.interval ?? head?.members[ownerKey(change.person)] ?? "interval-1" };
+    if (change.kind === "cut") return { ...row, kind: "cut" };
+    if (change.kind === "start") return { ...row, kind: "start" };
+    return { ...row, kind: "end-membership", person: change.person, interval: change.interval ?? head?.members[ownerKey(change.person)] ?? "interval-1" };
   };
   const planFor = (request: TestRequest): PolicyDocumentLocator => {
     const encoded = encodePolicyPlanDocument({ v: 1, space, incarnation, changeId: request.changeId, kind: request.change.kind,
@@ -88,4 +89,12 @@ export function policyChangeFixture(space: string, incarnation = INCARNATION) {
     .filter(([, entry]) => entry.open).map(([key]) => documentOf(head, key.slice(changeKey("0".repeat(32)).length - 32)));
   const recordOf = (head: RegistrationHead, lifecycle: string): OpenPolicyRecord => recordIn(openDocuments(head), lifecycle);
   return { documents, nextToken, keep, reservationOf, planFor, reservationRow, intentRow, reserve, install, documentOf, openDocuments, recordOf };
+}
+
+/** Ordinary-end fixtures with no live roots; their swept marks still supply a whole empty reading. */
+export function sweepOrdinary(head: RegistrationHead, documents: PolicyDocumentBytes,
+  input: Pick<Parameters<typeof extendEnd>[2], "changeId" | "token" | "results">): Built {
+  const person = head.cut?.changes[changeKey(input.changeId)]?.person;
+  if (!person) throw new Error("fixture expected an ordinary end");
+  return extendEnd(head, documents, { ...input, keys: [{ person, swept: true }] }, new Map());
 }

@@ -11,11 +11,12 @@ import type { PolicyStores } from "./policy-store-broker.js";
 
 export type PolicyHeadStore = Readonly<{ log: LogBinding; policy: PolicyStores }>;
 export type PolicyPosition = { readonly incarnation: string; readonly sequence: number };
-export type PolicyWriteBuild = (head: RegistrationHead, documents: Readonly<Record<string, Uint8Array>>) => Built;
+export type PolicyWriteBuild<T = undefined> = (head: RegistrationHead, documents: Readonly<Record<string, Uint8Array>>, observation: T) => Built;
 export type PolicyWriteReads = (head: RegistrationHead) => readonly string[];
 export type PolicyWriteResult = Exclude<Built, { status: "next" }> | { status: "landed"; head: RegistrationHead; position: PolicyPosition }
-  | { status: "unproved" | "moved" | "unknown" | "unavailable" | "full" };
-export type PolicyRead = { status: "read"; head: RegistrationHead; position: PolicyPosition; documents: Readonly<Record<string, Uint8Array>> }
+  | { status: "unproved" | "moved" | "unknown" | "unavailable" | "full" }
+  | { status: "unobserved"; cause: unknown };
+export type PolicyRead = { status: "read"; head: RegistrationHead; position: PolicyPosition; documents: Readonly<Record<string, Uint8Array>>; points: Readonly<RequestLogHistory["points"]> }
   | { status: "unavailable" };
 
 const position = (store: PolicyHeadStore, history: RequestLogHistory): PolicyPosition => ({
@@ -48,7 +49,13 @@ function openMatchesDocuments(store: PolicyHeadStore, previous: RegistrationHead
     if (previous.cut?.changes[key]?.document.sha256 === entry.document.sha256) return true;
     const read = readPolicyChangeDocument(documents, entry.document, { space: next.space, incarnation: store.log.placement.incarnation,
       changeId: key.slice("policychange.".length), kind: entry.kind, revision: entry.revision });
-    return read.status === "read" && entry.open === !finished(read.document);
+    if (read.status !== "read" || entry.open === finished(read.document)) return false;
+    const document = read.document;
+    if (document.kind === "end-membership") return document.keys[0]?.person === entry.person;
+    if (document.kind !== "start" || previous.cut?.changes[key]) return true;
+    const people = new Set(document.keys.map(row => row.person));
+    return Object.entries(previous.cut?.changes ?? {}).every(([name, row]) => row.kind !== "end-membership" || !row.open
+      || next.cut?.changes[name]?.later === (row.later || (row.person !== undefined && people.has(row.person) ? true : undefined)));
   });
 }
 
@@ -81,8 +88,20 @@ async function classifyUnknown(store: PolicyHeadStore, sent: RequestLogHistory, 
   return { status: "unknown" as const };
 }
 
+async function observeHead<T>(input: { observe: (head: RegistrationHead) => Promise<T>; build: PolicyWriteBuild<T> }, head: RegistrationHead,
+  documents: Readonly<Record<string, Uint8Array>>): Promise<Built | { status: "unobserved"; cause: unknown }> {
+  let observed: T;
+  try { observed = await input.observe(head); }
+  catch (cause) { return { status: "unobserved", cause }; }
+  return input.build(head, documents, observed);
+}
+
 /** Stores documents first and appends one policy head on the exact retained-log position it read. */
-export async function writePolicyHead(store: PolicyHeadStore, input: { reads: PolicyWriteReads; build: PolicyWriteBuild }): Promise<PolicyWriteResult> {
+export function writePolicyHead<T>(store: PolicyHeadStore, input: { reads: PolicyWriteReads; observe: (head: RegistrationHead) => Promise<T>; build: PolicyWriteBuild<T>; admitted?: () => boolean }): Promise<PolicyWriteResult>;
+export function writePolicyHead(store: PolicyHeadStore, input: { reads: PolicyWriteReads; observe?: undefined; build: PolicyWriteBuild; admitted?: () => boolean }): Promise<PolicyWriteResult>;
+export async function writePolicyHead<T>(store: PolicyHeadStore, input: { reads: PolicyWriteReads; admitted?: () => boolean } & (
+  { observe?: undefined; build: PolicyWriteBuild } | { observe: (head: RegistrationHead) => Promise<T>; build: PolicyWriteBuild<T> }
+)): Promise<PolicyWriteResult> {
   for (let collision = 0; collision < 8; collision++) {
     let history: RequestLogHistory;
     try { history = await readRequestLog(store.log); }
@@ -91,7 +110,7 @@ export async function writePolicyHead(store: PolicyHeadStore, input: { reads: Po
     if (head === undefined) return { status: "unavailable" };
     const documents = await readNamed(store, input.reads(head));
     if (documents === "unavailable") return { status: "unavailable" };
-    const built = input.build(head, documents);
+    const built = input.observe === undefined ? input.build(head, documents, undefined) : await observeHead(input, head, documents);
     if (built.status !== "next") return built;
     const kind = policyTransition(head, built.head);
     if (kind === undefined) throw new Error("ChannelTagTransitionUnproved: invalid policy successor");
@@ -99,7 +118,7 @@ export async function writePolicyHead(store: PolicyHeadStore, input: { reads: Po
     if (await proveBuiltDocuments(store, head, built) !== "proved") return { status: "unproved" };
     const id = randomUUID();
     let result: Awaited<ReturnType<typeof appendRequestLog>>;
-    try { result = await appendRequestLog(store.log, history, built.head, { kind, epoch: store.log.epoch }, id); }
+    try { result = await appendRequestLog(store.log, history, built.head, { kind, epoch: store.log.epoch }, id, undefined, undefined, input.admitted); }
     catch (error) { if (error instanceof ChannelTagStoreUnavailable) return { status: "unavailable" }; throw error; }
     const written = { incarnation: store.log.placement.incarnation, sequence: (history.points.at(-1)?.seq ?? 0) + 1 };
     if (result === "landed") return { status: "landed", head: built.head, position: written };
@@ -120,5 +139,5 @@ export async function readPolicy(store: PolicyHeadStore): Promise<PolicyRead> {
   const head = history.snapshot?.head;
   if (head === undefined) return { status: "unavailable" };
   const documents = await readNamed(store, policyHeadDocuments(head));
-  return documents === "unavailable" ? { status: "unavailable" } : { status: "read", head, position: position(store, history), documents };
+  return documents === "unavailable" ? { status: "unavailable" } : { status: "read", head, position: position(store, history), documents, points: history.points };
 }

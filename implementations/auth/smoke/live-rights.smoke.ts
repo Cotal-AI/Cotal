@@ -75,7 +75,7 @@ async function exerciseDecisions(dir: string) {
   assert.deepEqual((await readLiveRights(authority, target)).ownAsks, [ask]);
   assert.throws(() => askLiveRights(authority, target, [{ ...read, channel: "events.fixture" }]), hasCode("bad-request"));
   assert.equal((await reviewLiveRights(authority, target, approver)).pending[0]?.id, ask.id);
-  assert.deepEqual((await reviewLiveRights(authority, target, limited)).pending, [], "review does not reveal a channel the reviewer cannot govern");
+  assert.deepEqual((await reviewLiveRights(authority, target, limited)).pending, [{ ...ask, requested: [post, read], approvable: [] }], "the owner sees both requested channel rights and can approve neither");
   const decide: LiveRightsEdit = { ...op(ask.revision), kind: "decide", askId: ask.id, decision: "approve", rights: [read], expiresAt: expiry() };
   for (const blocked of [limited, outsider, { ...target, kind: "person" as const }])
     await assert.rejects(editLiveRights(authority, target, blocked, decide), hasCode("permission-denied"));
@@ -392,7 +392,7 @@ async function exerciseTakeAwayAuthority(dir: string) {
   const ask = await askLiveRights(governed, child, [artifacts]);
   const review = await reviewLiveRights(governed, child, admin);
   assert.deepEqual(review.scope, ["artifacts"]);
-  assert.deepEqual(review.pending, [], "admin cannot approve the requested file right");
+  assert.deepEqual(review.pending, [{ ...ask, requested: [artifacts], approvable: [] }], "the governing admin sees the file request without authority to approve it");
   const denial = { code: "permission-denied", message: "A signed-in person who governs the target and holds the affected rights is required." };
   for (const right of [artifacts, { kind: "capability", capability: "run" } as const])
     await assert.rejects(editLiveRights(governed, child, delegate, { ...op(ask.revision), kind: "restrict", rights: [right] }), denial);

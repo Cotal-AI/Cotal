@@ -125,8 +125,8 @@ function throwsMessage(run: () => unknown): string {
   return "did not throw";
 }
 
-function enabledHead(): { readonly cut: { readonly started: true; readonly forbidWrite: true } } {
-  return { cut: { started: true, forbidWrite: true } };
+function enabledHead() {
+  return { cut: { start: { changeId: "f".repeat(32), done: true }, forbidWrite: true } } as const;
 }
 
 function requestCandidates(w: World): readonly { readonly name: string; readonly action: unknown; readonly which: AccessSelector }[] {
@@ -205,7 +205,7 @@ function directReadersCell(ck: CutReaderCheck): void {
   ck.eq("R2 manage holder control: without the rule the target is granted", evaluateAccess(accessInput(w.f, [itemAt(queriesFor(w, action), 0, "the target query")]))[0]?.reason, "granted");
 }
 
-const emptyCut = (): PolicyHeadState => ({ started: true, forbidWrite: true, rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} });
+const emptyCut = (): PolicyHeadState => ({ ...enabledHead().cut, rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} });
 const { documents, nextToken, keep, reserve, install } = policyChangeFixture(SPACE);
 
 function storeHead(w: World): RegistrationHead {

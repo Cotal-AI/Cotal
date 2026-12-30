@@ -96,3 +96,43 @@ export class InboxCommits {
       this.failedAckIds.delete(this.failedAckIds.values().next().value!);
   }
 }
+
+/** The role requests that a running turn answers for. The turn was shown them, so no read, count or wake sees one, and
+ *  none is acknowledged yet. The inbox keeps each one this agent's at the broker for as long as its turn runs. Draining
+ *  one acks it. Releasing it unacked forgets it here, and the broker hands it out again once its ack wait runs out. */
+export class CarriedRequests {
+  private readonly entries = new Map<string, Pending>();
+
+  /** `over` releases one whose turn has stopped although nothing ended it here. */
+  constructor(private readonly over: (key: string) => void) {}
+
+  has(key: string): boolean {
+    return this.entries.has(key);
+  }
+
+  /** The copy with this receive key, while its turn runs. */
+  get(key: string): Pending | undefined {
+    if (this.entries.get(key)?.holds?.() === false) this.over(key);
+    return this.entries.get(key);
+  }
+
+  /** Take the role requests among `keys` out of `inbox` for a turn that runs as long as `holds` says. */
+  carry(inbox: readonly Pending[], keys: readonly string[], holds: () => boolean): Pending[] {
+    const taken = inbox.filter((p) => p.item.kind === "anycast" && keys.includes(p.item.recvKey));
+    for (const p of taken) {
+      p.holds = holds;
+      this.entries.set(p.item.recvKey, p);
+    }
+    return taken;
+  }
+
+  /** Those among `keys` that are still this agent's to ack. A copy whose ack wait ran out may be another agent's by now.
+   *  An ack goes by the request and not by the copy, so it would end the request while that agent works on it. */
+  due(keys: readonly string[]): Pending[] {
+    return keys.flatMap((key) => this.entries.get(key) ?? []).filter((p) => p.ownedUntil === undefined || Date.now() < p.ownedUntil);
+  }
+
+  delete(key: string): void {
+    this.entries.delete(key);
+  }
+}

@@ -1400,7 +1400,7 @@
         },
         "responses": {
           "200": {
-            "description": "The target's current live rights, revision and pending asks visible to this reviewer. The answer shows only what this reviewer may change. Rights, additions and restrictions that the reviewer may not take away are left out, and so are asks for rights the reviewer may not give. An empty list is therefore not proof that the target holds nothing. An addition that is not in effect at the moment is still listed, so that it can be removed.",
+            "description": "The answer shows the target's revision and the rights, additions and restrictions the reviewer may take away. Each pending ask shows the requested rights the reviewer may take away. The answer omits asks with no visible rights. To decline an ask, the reviewer must be able to take away every requested right. To approve any of the requested rights, the reviewer must be able to give each right they approve. An empty list can hide rights the target holds. The answer still lists an addition that is out of effect if the reviewer can remove it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3227,6 +3227,13 @@
                     "$ref": "#/components/schemas/LiveRight"
                   }
                 },
+                "approvable": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LiveRight"
+                  },
+                  "description": "The asked rights this reviewer holds and may approve. The agent's owner, and an admin who governs the agent, may decline any ask. Another reviewer may decline an ask only when they hold every asked right. An approval can still be refused when it goes beyond what the agent may hold."
+                },
                 "reason": {
                   "type": "string",
                   "minLength": 1,
@@ -3238,7 +3245,8 @@
                 "state",
                 "revision",
                 "expiresAt",
-                "requested"
+                "requested",
+                "approvable"
               ],
               "additionalProperties": false
             }

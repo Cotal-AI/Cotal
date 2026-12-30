@@ -248,7 +248,13 @@ Open a new shell first if `~/.local/bin` was just added to `PATH`. `cotal daemon
 Reinstalling over retained daemon records reconciles the owned service before reporting success.
 On Linux, if its old Node runtime was removed with the shell installation, the installer binds the unchanged service to the Node it selected for the same CLI entry.
 It does not adopt a service from another installation or overwrite an edited unit.
-New and repaired Linux background services keep a verified private copy of Node.js. The service uses that copy to start even if the Node.js executable used to install it is removed. It stays on that copy when you install a newer Node.js.
+Linux background services keep a verified private copy of Node.js. The service uses that copy to start even if the Node.js executable used to install it is removed. `cotal daemon status` names the Node.js that the service starts with.
+
+`cotal update` renews that copy from the Node.js that your system looks after, such as `/usr/bin/node`. It does so when the system's Node.js has the same major version and is newer, or is another build of the same version, so your system's security updates reach the service too. The service uses the new copy from its next start on. A copy that nothing uses any more is removed by an update. Cotal never moves the service to another major version by itself. A Node.js from nvm or another version manager doesn't renew the copy. The desktop app from a Linux package brings its own Node.js, and its service keeps that one.
+
+A service that a version before 0.198.0 set up gets its copy with an update and uses it from its next start on. The update doesn't restart it for that. If Cotal can't give it a copy, the update says why. Such a service keeps a Node.js that your system looks after, such as `/usr/bin/node`, so the system's updates still reach it.
+
+A Node.js that needs files beside it, such as the one from conda, can't run the service. `cotal daemon install` then says so and sets nothing up. Put a Node.js from [nodejs.org](https://nodejs.org) or from your system's packages first on `PATH` and run it again.
 If the destination launcher belongs to a different npm installation and a daemon service is recorded, both `--dry-run` and a normal shell install stop before making changes.
 Keep the npm installation and run `cotal update --self`, or stop your spaces and run `cotal daemon uninstall` from the installation that owns the service before switching.
 

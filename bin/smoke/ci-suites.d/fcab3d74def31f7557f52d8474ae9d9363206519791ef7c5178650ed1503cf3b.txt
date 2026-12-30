@@ -1,0 +1,1 @@
+smoke:access-rule-denial-commit:auth

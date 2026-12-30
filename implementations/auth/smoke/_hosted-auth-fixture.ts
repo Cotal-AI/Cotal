@@ -56,7 +56,7 @@ export async function startHostedAuthFixture(label: string, count = 2, opts: { w
   const servers = `nats://127.0.0.1:${port}`;
   const broker = await createBrokerAuth(`${label}-broker`);
   const stamp = Date.now();
-  const spaces = Array.from({ length: count }, (_, i) => `${label}-${String.fromCharCode(97 + i)}-${stamp}`);
+  const spaces = Array.from({ length: count }, (_, i) => `${label}-${"a".repeat(Math.floor(i / 26))}${String.fromCharCode(97 + i % 26)}-${stamp}`);
   const spaceAccounts = await Promise.all(spaces.map((s) => createSpaceAccountAuth(broker, s)));
   const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
   const accounts: HostedAuthAccount[] = [];

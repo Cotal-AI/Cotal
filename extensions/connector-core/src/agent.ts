@@ -895,6 +895,9 @@ export class MeshAgent extends EventEmitter {
     return this.inboxState.isInFlight(id);
   }
 
+  /** The role requests among `ids` belong to the running turn from here on: {@link AgentInbox.carryRequests}. */
+  carryRequests(ids: readonly string[], holds: () => boolean): string[] { return this.inboxState.carryRequests(ids, holds); }
+
   /** One frame's verdict is in (either way). The id is ordinary backlog again only once EVERY frame
    *  holding it has reported — a release from one must not speak for another still in flight. */
   releaseInFlight(ids: readonly string[]): void {
@@ -1475,13 +1478,13 @@ export class MeshAgent extends EventEmitter {
     activeTurns: () => this.activeTurns,
     config: () => this.config,
     presence: () => this.logicPort.presence,
-    log: (...args) => this.log(...args),
     requireConnected: (...args) => this.requireConnected(...args),
-    yieldTurn: (...args) => this.yieldTurn(...args),
+    endTurn: (...args) => this.turns.endTurn(...args),
   });
   private inOrder(write: () => Promise<void>, forDeparture = false): Promise<void> { return this.presence.inOrder(write, forDeparture); }
   abandonPresenceWrites(): void { return this.presence.abandonPresenceWrites(); }
-  async setStatus(status: PresenceStatus, activity?: string, failure?: string): Promise<void> { return this.presence.setStatus(status, activity, failure); }
+  async setStatus(status: PresenceStatus, activity?: string, failure?: string, turns?: readonly string[]): Promise<void> { return this.presence.setStatus(status, activity, failure, turns); }
+  shownTurns(): string[] { return this.presence.shownTurns(); }
   async resetStatus(status: PresenceStatus, activity?: string): Promise<void> { return this.presence.resetStatus(status, activity); }
   endRunTurns(goalIds: readonly string[], failure?: string): void { return this.presence.endRunTurns(goalIds, failure); }
   async setActivity(activity: string): Promise<void> { return this.presence.setActivity(activity); }

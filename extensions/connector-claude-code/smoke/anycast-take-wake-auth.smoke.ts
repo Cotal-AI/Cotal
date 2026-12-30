@@ -186,7 +186,7 @@ try {
   check("5a the turn landed while the take was in flight", landed);
   check("5b the frame shows the request its take recorded", frame5.includes("role request") && frame5.length <= HOOK_CONTEXT_CHARS, { length: frame5.length, head: frame5.slice(0, 160) });
   check("5c and leaves the turn for the next frame", !frame5.includes("goal-late") && (await turned.frame("UserPromptSubmit")).includes("goal-late"));
-  check("5d the request is acked as shown", !turned.agent.inboxKeys().includes(sent5.msg.id));
+  check("5d the shown request leaves the inbox", !turned.agent.inboxKeys().includes(sent5.msg.id));
   // A watcher left subscribed would answer nothing, so a later take would wait out its timeout.
   watch5.unsubscribe();
   await watchNc.flush();

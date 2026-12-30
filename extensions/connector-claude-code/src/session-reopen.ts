@@ -8,10 +8,10 @@
  *  of that account is trusted, as it is for every connector's session files: the checks do not isolate
  *  seats sharing an account, and do not fix which bytes Claude later reads. */
 import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync, type BigIntStats } from "node:fs";
-import { join } from "node:path";
-import type { FolderWriterCheck, LaunchOpts } from "@cotal-ai/core";
+import { dirname, join } from "node:path";
+import { macAccessListGap, type FolderWriterCheck, type LaunchOpts } from "@cotal-ai/core";
 import { assertRetainedForkKept } from "./retained-picker-fork.js";
-import { checkClaudeProject, claudeLocalStore, exactClaudeTranscriptLines, isClaudeSessionId, launchFolderRule } from "./saved-session-record.js";
+import { checkClaudeProject, claudeProjectStore, exactClaudeTranscriptLines, isClaudeSessionId, launchFolderRule } from "./saved-session-record.js";
 import { ClaudeTranscriptSizeError, claudeTranscriptLines } from "./transcript-file.js";
 import { runClaudeTranscriptChild } from "./saved-copy-child.js";
 
@@ -42,7 +42,7 @@ function prepareReopen(opts: LaunchOpts, env: NodeJS.ProcessEnv, inChild: boolea
   if (!isClaudeSessionId(id)) return refuse("it is not a Claude session id");
   const cwd = opts.cwd;
   if (!cwd) return refuse("the launch names no working folder");
-  const store = claudeLocalStore(cwd, env);
+  const store = claudeProjectStore(cwd, env);
   if (!store?.initialized) return refuse(`Claude Code keeps no project folder for ${cwd} that this connector can pin`);
   const path = join(store.project, `${id}.jsonl`);
   const failure = (e: unknown): never => {
@@ -80,8 +80,17 @@ function assertOwnTranscript(path: string, cwd: string, id: string, refuse: (why
   if (!entry) return refuse(`no transcript at ${path}`);
   if (!entry.isFile() || entry.nlink !== 1n) return refuse(`${path} is not a plain file`);
   if (entry.size === 0n) return refuse(`${path} is empty`);
+  // Looked at before the read and again after it, as the file itself is.
+  const assertNoAccessList = () => {
+    const listed = macAccessListGap([dirname(path), path]);
+    if (listed) refuse(`the ${listed.path === path ? "conversation file" : "project folder"} ${listed.reason}, and only this user may write it: ${listed.path}`);
+  };
+  assertNoAccessList();
   const valid = exactFile(path, entry, cwd, id, inChild);
-  const assertValid = (ok: boolean) => { if (!ok) refuse(`${path} is not a conversation of this session in ${cwd}`); };
+  const assertValid = (ok: boolean) => {
+    if (!ok) refuse(`${path} is not a conversation of this session in ${cwd}`);
+    assertNoAccessList();
+  };
   return valid instanceof Promise ? valid.then(assertValid) : assertValid(valid);
 }
 

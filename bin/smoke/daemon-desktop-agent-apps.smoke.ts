@@ -593,9 +593,11 @@ function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 12
 }
 /** Repair's own step. It alone may restart the service, so that the service's own search path has a new app too. */
 async function pickUp(target: Isolated): Promise<Frame[]> {
-  const driver = join(target.dir, "pick-up-apps.mjs"), entry = (name: string) => JSON.stringify(new URL(`../dist/daemon/${name}.js`, import.meta.url).href);
+  const driver = join(target.dir, "pick-up-apps.mjs"), entry = (name: string) => JSON.stringify(new URL(`../dist/${name}.js`, import.meta.url).href);
   const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
-  writeFileSync(driver, `const { pickUpAgentApps } = await import(${entry("desktop-app-routing")}), { daemonPaths } = await import(${entry("endpoint")});
+  // Cotal is loaded before the driver names it as the program, so that it doesn't take itself for the command that was typed.
+  writeFileSync(driver, `await import(${entry("cotal")});
+const { pickUpAgentApps } = await import(${entry("daemon/desktop-app-routing")}), { daemonPaths } = await import(${entry("daemon/endpoint")});
 process.argv[1] = ${JSON.stringify(cli)};
 process.execArgv = [];
 const result = await pickUpAgentApps({ paths: daemonPaths(process.env, process.env.COTAL_HOME), version: ${JSON.stringify(version)} }, () => {});
