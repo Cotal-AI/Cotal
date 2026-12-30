@@ -4,7 +4,7 @@
  * The MeshAgent buffers pulled turns (graded in connector-core's `turn-intake` smoke); what THIS
  * suite grades is the claude-code adapter's delivery discipline around them:
  *
- *   1. An injectable frame (`UserPromptSubmit`, `SessionStart`) carries the pending turn as
+ *   1. An injectable frame (`UserPromptSubmit`, `SessionStart` in an open turn) carries the pending turn as
  *      context, and the surface COMMITS ONLY ON THE FRAME'S DELIVERY VERDICT — the same
  *      format-then-verdict rail peer messages ride. An undelivered reply re-surfaces the turn on
  *      the next frame instead of arming a `done` for work the model never saw.
@@ -112,13 +112,18 @@ console.log("3 — tool and notification frames leave ordinary run turns pending
   const boot = frame("SessionStart");
   const r = await claude.handle(agent, boot);
   claude.onReply(boot, true);
-  check("SessionStart is an injectable frame too", contextOf(r).includes("next task") && agent.peekPendingTurns() === undefined, contextOf(r).slice(0, 120));
+  check("SessionStart in an open turn is an injectable frame too", contextOf(r).includes("next task") && agent.peekPendingTurns() === undefined, contextOf(r).slice(0, 120));
 }
 
 console.log("4 — a turn that ends on StopFailure yields blocked with claude's kind of error, never done");
 {
   pending = [{ goalId: "g3", payload: JSON.stringify({ run: "r1", step: "/turn#2", context: "carry out this task with gpt sol 6.1", noticeIds: [] }), acceptedAt: Date.now(), deadlineAt: Date.now() + 300_000 }];
   await (agent as unknown as { pollTurns(): Promise<void> }).pollTurns();
+  // A session that only starts has no turn that could end, so the run's turn waits for its first prompt.
+  const started = createClaudeHandle(), start = frame("SessionStart");
+  const shown = contextOf(await started.handle(agent, start));
+  started.onReply(start, true);
+  check("SessionStart outside a turn leaves the run's turn for the first prompt", !shown.includes("carry out this task") && agent.peekPendingTurns()?.goalIds[0] === "g3", shown.slice(0, 120));
   const ev = frame("UserPromptSubmit");
   await claude.handle(agent, ev);
   claude.onReply(ev, true);
@@ -172,7 +177,7 @@ console.log("4 — a turn that ends on StopFailure yields blocked with claude's 
   rmSync(dir, { recursive: true, force: true });
 }
 
-const EXPECTED_CELLS = 20;
+const EXPECTED_CELLS = 21;
 const ran = pass + fail;
 console.log(`\nturn-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
