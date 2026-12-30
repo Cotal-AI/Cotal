@@ -35,6 +35,10 @@ const REASON_CODES = new Map<unknown, PresenceConditionCode>([
   ["provider_policy_blocked", "request"],
 ]);
 
+/** Why Hermes says a model request failed. `source` is Hermes's own reason. */
+export const requestFailure = (reported: { source: unknown; status?: unknown; since?: number }) =>
+  reportedCondition(REASON_CODES.get(reported.source) ?? "failed", reported);
+
 /** The model request that failed last in each chat whose turn still runs, by Hermes's session id. Hermes runs several
  *  chats at once, and an answer in one says nothing of another. */
 const failedRequests = new Map<unknown, ReturnType<typeof reportedCondition>>();
@@ -92,7 +96,7 @@ export const hermesHookHandle = async (agent: MeshAgent, ev: HookEvent, bridge?:
         return {};
       case "api_request_error": // a model request failed; Hermes may send it again by itself
         const reported = { source: ev.reason, status: ev.status, since: failedRequests.get(ev.session)?.since };
-        const failed = reportedCondition(REASON_CODES.get(ev.reason) ?? "failed", reported);
+        const failed = requestFailure(reported);
         failedRequests.delete(ev.session);
         failedRequests.set(ev.session, failed);
         await agent.setCondition(ev.retry === true ? reportedCondition("retrying", reported) : failed);
