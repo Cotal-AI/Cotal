@@ -1029,6 +1029,9 @@ On Linux, **Fix folder permissions** can remove unsafe group or other write acce
 Where there is no button, for example because two folders are open, one is a link or one belongs to another account, the app names each folder. When one command puts it right, the app shows that command. The app looks for this by itself when a sign-in, a space or another change fails with `PERMISSION_DENIED`. `cotal daemon repair`, `start` and `setup` name the folder and the command too.
 
 On Windows, **Fix folder permissions** can limit access to Cotal's own home folder and items that inherit its permissions. Other accounts lose read and write access there, except where a file or folder has its own entry. Cotal asks first, saves the old access list locally, and shows the PowerShell command to restore it. It does not check the folder's contents.
+
+Cotal prepares the connections to your agent apps in its settings folder, on Windows `%APPDATA%\Cotal`, and only while no other account can change that folder or one above it. When one of them is open to others, no agent can start in your spaces. The app then names the folder and says which right to take away from whom. There is no button for it, because that folder isn't Cotal's own. Cotal tries again by itself from time to time, and **Try again** on the space's row does it at once. On the command line, `cotal daemon status` names the folder.
+
 The bridge's private `about` request with `ownership: true` reads the native service and its receipt once. The
 result says whether the service is recorded and, if it is, whether it belongs to this installation. Another
 installation's owner is identified only as `app` or `cli`.

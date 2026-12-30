@@ -960,7 +960,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         if (deferred) return refuse(l, deferred.reason, deferred.next, "update-pending", error.installed);
         return refuse(l, reason, replacedGenerationNext(error.installed, space, home, daemonHome), "update-pending");
       }
-      refuse(l, ...connectorRefusal(error, reason), managerStartupCode(error, "connector-setup-failed"));
+      refuse(l, ...connectorRefusal(error, reason));
       if (!closed && !l.stopping && !generationPending) {
         const delay = Math.min(300_000, 5000 * 2 ** Math.min(l.failures++, 6));
         l.timer = setTimeout(() => {

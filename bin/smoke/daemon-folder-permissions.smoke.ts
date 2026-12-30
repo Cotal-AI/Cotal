@@ -10,6 +10,7 @@ import { assertSystemdSourceDirectory, createSystemdPrivateHome } from "@cotal-a
 import { isCommandFailure, protectedResolvedDirectory, win32ProcessBinding } from "@cotal-ai/workspace";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { hardenPrivate } from "@cotal-ai/core";
+import { connectorRefusal } from "../daemon/manager-start-failure.js";
 
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
 if (process.platform === "win32") {
@@ -47,12 +48,31 @@ function windowsBridge(): void {
     assert.equal(reply.status, 0, reply.stderr);
     return JSON.parse(reply.stdout.trim().split("\n").at(-1)!);
   };
-  const acl = (...args: string[]) => {
-    const reply = spawnSync(join(process.env.SystemRoot!, "System32", "icacls.exe"), [home, ...args], { encoding: "utf8", timeout: 10_000, windowsHide: true });
+  const icacls = (folder: string, ...args: string[]) => {
+    const reply = spawnSync(join(process.env.SystemRoot!, "System32", "icacls.exe"), [folder, ...args], { encoding: "utf8", timeout: 10_000, windowsHide: true });
     assert.equal(reply.status, 0, reply.stderr);
   };
+  const acl = (...args: string[]) => icacls(home, ...args);
+  /** What the app is told about a folder outside Cotal's home, and what the service says of a start that failed at the connections to the agent apps. */
+  const settingsFolder = () => {
+    const saved = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME;
+    try {
+      const [reason, , code] = connectorRefusal(new Error("fixture"), "fixture");
+      return { reason, code, named: raw({ op: "repair-plan" }).result.steps.find((step: { step: string }) => step.step === "cotal-home") };
+    } finally { if (saved === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = saved; }
+  };
   try {
-    for (const dir of [root, home, config, runtime]) { mkdirSync(dir, { recursive: true }); hardenPrivate(dir, "dir"); }
+    for (const dir of [root, home, join(root, "config"), config, runtime]) { mkdirSync(dir, { recursive: true }); hardenPrivate(dir, "dir"); }
+    const above = join(root, "config"), closed = settingsFolder();
+    assert.deepEqual(closed, { reason: "fixture", code: "connector-setup-failed", named: undefined });
+    icacls(above, "/grant", "*S-1-5-32-545:(DC)");
+    const open = settingsFolder();
+    assert.equal(open.code, "folder-protection");
+    for (const said of [open.reason, open.named?.found]) assert.ok(said?.includes(`${above} lets another account delete its contents. Take that right away from Users (S-1-5-32-545)`), said);
+    assert.deepEqual([open.named.outcome, open.named.digest, open.named.consent], ["needs-you", undefined, undefined], "Cotal changes no folder outside its home");
+    icacls(above, "/remove:g", "*S-1-5-32-545");
+    assert.deepEqual(settingsFolder(), closed);
     acl("/grant", "*S-1-5-32-545:(M)");
     const plan = raw({ op: "repair-plan" }).result;
     const offered = folder(plan);

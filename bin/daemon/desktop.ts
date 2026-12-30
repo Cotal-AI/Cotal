@@ -31,7 +31,7 @@ import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDa
 import { DISCONNECT_REVIEW_OLD_SERVICE, DISCONNECT_REVIEW_UNREADABLE, isReviewedServiceDisconnect, readServiceDisconnectReview, type ReviewedServiceDisconnect, type ServiceDisconnectReview } from "./protocol.js";
 import { daemonManagerRoot } from "./manager-root.js";
 import { pickUpOlderService, runSetup } from "./setup.js";
-import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent, type RepairHandover } from "./repair.js";
+import { applyRepair, FOLDER_REFUSED, planRepair, REPAIR_CONSENTS, type RepairConsent, type RepairHandover } from "./repair.js";
 import type { ServiceOwner } from "./repair.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
@@ -1089,7 +1089,9 @@ async function desktopRepair(req: Extract<DesktopRequest, { op: "repair-plan" | 
     const found = "digest" in folder ? { ...folder.steps[0], digest: folder.digest } : folder.steps[0];
     if (folder.alone) return { digest: folder.alone, steps: [found] };
     const plan = await planRepair(repair);
-    const steps = process.platform === "win32" ? plan.steps.filter(step => step.step !== "cotal-home") : plan.steps;
+    // The review of Cotal's own folder replaces the plan's word on it, and a folder that is named replaces the word that there is one.
+    const steps = found.step === "cotal-home" ? plan.steps.filter(step => step.found !== FOLDER_REFUSED)
+      : process.platform === "win32" ? plan.steps.filter(step => step.step !== "cotal-home") : plan.steps;
     return { ...plan, steps: [...steps, found] };
   }
   const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal) : undefined;

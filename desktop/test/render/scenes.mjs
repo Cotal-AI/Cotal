@@ -147,6 +147,11 @@ export const scenes = [
     if (await page.getByRole("button", { name: /^Show again: / }).count() !== 2) throw new Error("both hidden spaces can be put back");
   } },
   { name: "no-agent-app", native: { ...working, apps: none, status: { state: "ready", account: account([connected]), managers: [host("acme", [])], agents: [] } }, expect: waitForText("Install an") },
+  { name: "folder-keeps-agent-apps", native: { ...working, platform: "win32", status: { ...working.status, agents: [], managers: [{ ...host("acme"), state: "refused", hostingIntent: true, startupFailure: "folder-protection" }] }, replies: plan({ step: "cotal-home", outcome: "needs-you",
+    found: "C:\\Users\\Ada\\AppData\\Roaming lets another account delete its contents. Take that right away from Users (S-1-5-32-545) there and on the folders above it, then try again. Cotal can't set up your agent apps until that is changed." }) }, expect: async page => {
+    await page.getByRole("region", { name: "What Cotal found" }).getByText(/Take that right away from Users/).waitFor();
+    await page.locator('#spaces [data-row="acme"], #spaces li').filter({ hasText: "Cotal can't use a folder it needs on this computer." }).getByRole("button", { name: /^Try again/ }).waitFor();
+  } },
   { name: "trying-agent-apps-again", native: { ...working, status: { ...working.status, agents: [], managers: [host("acme", [{ agent: "claude", state: "unavailable", reason: "Claude wake channel setup failed: no channel" }])] }, hold: ["manager-start"] }, act: press("button", "Try again: Acme Research"), expect: waitForText("Trying to get your agent apps ready") },
   { name: "agent-apps-wait-for-a-workflow", native: { ...working, status: { ...working.status, agents: [], managers: [host("acme", [{ agent: "claude", state: "unavailable", reason: "Claude wake channel setup failed: no channel" }])] }, replies: { "manager-start": { ...host("acme"), reason: "The new Cotal version is waiting for a hosted workflow in space acme to finish." } } }, act: press("button", "Try again: Acme Research"), expect: waitForText("A workflow is running in this space") },
   { name: "no-space-yet", native: { ...working, status: { account: account(), managers: [], agents: [] } } },

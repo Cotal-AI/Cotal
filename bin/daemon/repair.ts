@@ -401,6 +401,8 @@ function appsStep(status: DaemonStatus | undefined): RepairStep {
 export const connectorSetupFailed = (manager: HostedManager): boolean =>
   manager.state === "refused" && (manager.startupFailure === "connector-setup-failed" || manager.startupFailure === "connector-generation-mismatch");
 
+export const FOLDER_REFUSED = "Cotal can't use a folder it needs on this computer.";
+
 /** The connectors step: set up the agent app connectors again when a space this computer still hosts
  *  stopped on them. The spaces step after it starts those spaces again. It stops nothing, so it asks nothing.
  *  What `scopePlan` needs to narrow it is kept beside the plan (`connectorFailures`), never on the step. */
@@ -408,6 +410,9 @@ function connectorsStep(status: DaemonStatus | undefined): RepairStep {
   if (!status) return unchecked("connectors", "Not checked yet: the background service must be running first.");
   if ((status.managers ?? []).some(manager => restartable(manager, status.account) && connectorSetupFailed(manager)))
     return { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the connections to your agent apps on this computer.", change: "Set up the connections to your agent apps again." };
+  // Only the person can close the folder. Its path stays out of here, since a plan can be read from another computer.
+  if ((status.managers ?? []).some(manager => manager.state === "refused" && manager.startupFailure === "folder-protection" && (manager.hostingIntent === true || wantedByAccount(manager, status.account))))
+    return { step: "connectors", outcome: "cannot", found: FOLDER_REFUSED };
   return { step: "connectors", outcome: "ok", found: "The connections to your agent apps are set up." };
 }
 
@@ -422,11 +427,14 @@ function recordConnectorFailures(plan: RepairPlan, status: DaemonStatus | undefi
 }
 
 /** Account intent can name a space whose Manager has never answered and saved a hosting record. */
+const wantedByAccount = (manager: HostedManager, account: DaemonStatus["account"]): boolean =>
+  account?.spaces.some(row => row.space === manager.space && row.desired && row.observed !== "removed on this computer") === true;
+
 function restartable(manager: HostedManager, account: DaemonStatus["account"]): boolean {
   if (manager.state !== "refused" || manager.registrationCleanup !== undefined || staleCleanup(manager)) return false;
   if (manager.hostingIntent === true) return true;
   if (!connectorSetupFailed(manager) && manager.startupFailure !== "start-failed") return false;
-  return account?.spaces.some(row => row.space === manager.space && row.desired && row.observed !== "removed on this computer") === true;
+  return wantedByAccount(manager, account);
 }
 
 /** The row for a space whose Manager has not answered yet. Repair changes nothing for it: the background service handles it. */

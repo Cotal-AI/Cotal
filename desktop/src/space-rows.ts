@@ -71,9 +71,12 @@ const unlisted = (status: Status): boolean => !Array.isArray(status.managers);
 /** The agent host of one space, as the service last described it. */
 export const managerOf = (status: Status | undefined, space: string): Host | undefined => status && managersOf(status).find(item => item.space === space);
 
-/** The spaces used here that stopped because the connections to the agent apps couldn't be set up. The service doesn't try that again. */
+/** The spaces used here that stopped because the connections to the agent apps couldn't be set up, or because a folder is open to other accounts.
+ *  One that an account turned on is used here before its agent host ever answered. */
 export const refusedConnectors = (status: Status | undefined): string[] => status ? managersOf(status)
-  .filter(host => host.hostingIntent !== false && host.state === "refused" && ["connector-setup-failed", "connector-generation-mismatch"].includes(String(host.startupFailure))).map(host => String(host.space)) : [];
+  .filter(host => host.state === "refused" && ["connector-setup-failed", "connector-generation-mismatch", "folder-protection"].includes(String(host.startupFailure))
+    && (host.hostingIntent !== false || accountsOf(status).some(account => account.spaces.some(row => row.space === host.space && row.desired && row.observed !== "removed on this computer"))))
+  .map(host => String(host.space)) : [];
 
 export function accountsOf(status: Status | undefined): ComputerAccount[] {
   const account = status?.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;

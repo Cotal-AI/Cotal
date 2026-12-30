@@ -138,6 +138,8 @@ export function hostView(host: Host, now: number): SpaceView {
   switch (startupFailure) {
     case "sign-in-required": return needs("sign-in", "Sign in", ROW_COPY.signIn);
     case "connector-setup-failed": case "connector-generation-mismatch": return needs("connectors", "Set up agent apps again", "Cotal couldn't set up the connections to your agent apps.");
+    // Home names the folder. Once it is closed to others, this starts the space again.
+    case "folder-protection": return needs("start", "Try again", ROW_COPY.folderRefused);
     case "service-manager-silent": return needs("start", "Try again", ROW_COPY.systemSilent);
     case "local-state-error": return needs("start", "Try again", ROW_COPY.savedUnusable);
   }

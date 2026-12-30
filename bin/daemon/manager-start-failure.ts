@@ -1,5 +1,6 @@
+import { openConnectorFolder } from "./connector-folder.js";
 import { EndpointRefusal } from "./endpoint.js";
-import type { HostedManager } from "./protocol.js";
+import { CONNECTOR_SETUP_REFUSAL, type HostedManager } from "./protocol.js";
 
 export const managerStatusScopeRefusal = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 
@@ -40,11 +41,16 @@ export class ManagerStartupError extends Error {
   constructor(readonly code: ManagerStartFailureCode, message: string, readonly next?: string) { super(message); }
 }
 
-/** The reason and next step of a launch refused at its connectors. An unfinished update is not a connector
- *  failure, and names its own next step. */
-export function connectorRefusal(error: unknown, reason: string): [reason: string, next: string] {
-  return error instanceof ManagerStartupError && error.next ? [error.message, error.next]
-    : [reason, "correct the connector failure and retry setup; the daemon will also retry automatically"];
+/** The reason, next step and code of a launch refused at its connectors. An unfinished update is not a connector
+ *  failure, and names its own next step. Neither is a folder that others can change: setting the connectors up again can't help there. */
+export function connectorRefusal(error: unknown, reason: string): [reason: string, next: string, code: ManagerStartFailureCode] {
+  const code = managerStartupCode(error, "connector-setup-failed");
+  if (error instanceof ManagerStartupError && error.next) return [error.message, error.next, code];
+  let open: string | undefined;
+  try { open = code === "connector-setup-failed" ? openConnectorFolder() : undefined; }
+  catch { /* The folder couldn't be looked at. The failure keeps its own name. */ }
+  return open ? [`${CONNECTOR_SETUP_REFUSAL}: ${open}`, "close the folder to other accounts; the daemon retries automatically", "folder-protection"]
+    : [reason, "correct the connector failure and retry setup; the daemon will also retry automatically", code];
 }
 
 export function managerStartupCode(error: unknown, fallback: ManagerStartFailureCode = "start-failed"): ManagerStartFailureCode {
