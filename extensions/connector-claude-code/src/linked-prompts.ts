@@ -27,7 +27,7 @@ import { serverExchange, type SealedReply } from "@cotal-ai/core";
 import { controlEndpoint, TURN_IMAGES_TOOL, writeControlReply, type HookEvent, type PromptDesk, type TurnImageStore } from "@cotal-ai/connector-core";
 import { LOCAL_SERVERS } from "./one-path.js";
 import { removePromptMaterial, writePromptMaterial } from "./native-binding.js";
-import { callDigest } from "./permission-wire.js";
+import { callDigest, readCallFacts } from "./permission-wire.js";
 import { createClaudePrompts, reportPromptEvidence, toolPermissionOf, type HeldAnswer } from "./prompts.js";
 
 /** The id a hook mints for the request it holds, which the reply carries back. */
@@ -188,7 +188,7 @@ export async function serveLinkedPrompts(o: LinkedPromptOptions): Promise<Linked
     throw e;
   }
   return {
-    observe: (event) => reportPromptEvidence(prompts, event),
+    observe: (event) => reportPromptEvidence(prompts, event, readCallFacts(event.calls)),
     close() {
       prompts.sessionEnd(); // every open prompt closes and hands its dialog back to the terminal
       server.close();

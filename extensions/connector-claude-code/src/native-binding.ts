@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { CONTROL_PROTOCOL_VERSION } from "@cotal-ai/core/control-exchange";
 import { mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core/secret-fs";
+import { callFacts } from "./permission-wire.js";
 import { nativeSocketPath, WAKE_ID, wakeSockets } from "./wake-feed.js";
 
 /** The file this session's prompt control material is named by, beside its lifecycle record. */
@@ -136,7 +137,8 @@ function turnEnd(event: Record<string, unknown>): Record<string, string> {
   return { prompt_id: event.prompt_id, last_assistant_sha256: createHash("sha256").update(said).digest("hex") };
 }
 
-/** Only bounded metadata crosses this pipe. Prompts, arguments, results and error details do not. */
+/** Only bounded metadata crosses this pipe. Prompts, arguments, results and error details do not. A tool
+ *  call crosses as its id and the digest of its name and input, which its permission is matched by. */
 export async function observePersonalHook(value: unknown): Promise<void> {
   if (!value || typeof value !== "object") return;
   const event = value as Record<string, unknown>;
@@ -155,7 +157,8 @@ export async function observePersonalHook(value: unknown): Promise<void> {
   const target = readRecord(`${file}.host`);
   if (target) {
     if (!Number.isInteger(target.hostPid) || (target.hostPid as number) <= 0) throw new Error("invalid native lifecycle host");
-    await forward({ ...safe, ...turnEnd(event) }, target.hostPid as number);
+    const calls = callFacts(event);
+    await forward({ ...safe, ...turnEnd(event), ...(calls.begun || calls.finished ? { calls } : {}) }, target.hostPid as number);
   }
   if (event.hook_event_name === "SessionEnd") {
     unlinkSync(file);
