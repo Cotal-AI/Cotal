@@ -1,4 +1,4 @@
-import { inspectCredHealth, startMembershipFeed, type MembershipFeedHandle, type SecretStore } from "@cotal-ai/core";
+import { inspectCredHealth, startMembershipFeed, type MembershipFeedHandle, type MembershipFeedOpts, type SecretStore } from "@cotal-ai/core";
 import { CONNECTION_EVICTOR_CREDS_KIND, membershipRwCredsKey, MEMBERSHIP_OBSERVER_CREDS_KIND, MEMBERSHIP_RW_CREDS_KIND, workspaceSecretStore } from "@cotal-ai/workspace";
 import { loadSysPair, observerTenancyProblem, repairAdvice, tornRotationProblem, type SysCredsSource } from "./sys-creds.js";
 import type { DeliveryLog } from "./delivery.js";
@@ -29,7 +29,7 @@ import type { DeliveryLog } from "./delivery.js";
 type MembershipStart = { handle: MembershipFeedHandle; down?: undefined } | { handle?: undefined; down: string };
 
 export async function startMembership(
-  opts: { space: string; server: string; accountId: string; root?: string; tls: boolean },
+  opts: { space: string; server: string; accountId: string; root?: string; tls: boolean; onConnectionSweep?: MembershipFeedOpts["onConnectionSweep"] },
   store?: SecretStore,
   log: DeliveryLog = { out: (line) => console.log(line), err: (line) => console.error(line) },
 ): Promise<MembershipStart> {
@@ -152,6 +152,7 @@ export async function startMembership(
     },
     intervalMs,
     log: (m) => log.err(`! membership: ${m}`),
+    onConnectionSweep: opts.onConnectionSweep,
   });
   log.out(`✓ membership feed up (broker-sourced channel membership) — space ${opts.space}`);
   return { handle };

@@ -738,7 +738,8 @@ nearest `.cotal/` above the working directory, chosen once at start for every la
 
 A lane is the daemon `deliver --space` runs, with the same refusals, credential renewal, lease,
 broker watchdog, timer writer and membership feed, on its own connections. Its lines carry a
-`[<space>]` prefix. A lane writes no `.cotal/delivery.<key>.pid`, because that record is what
+`[<space>]` prefix except for the hourly connection report. The host writes one unprefixed report
+line per space per hour. A lane writes no `.cotal/delivery.<key>.pid`, because that record is what
 `cotal down` signals for one space, and signalling the host would stop every space it serves. The
 host is stopped by its supervisor: on SIGTERM or SIGINT it closes every lane, releasing each lease,
 and exits 0, or exits after 10 seconds when a lane cannot finish.
