@@ -61,6 +61,7 @@ const CAP = 17179869184;
 // The broker runs from the root, so a store inside it is named relative to it. Its version decides which limits
 // stand beside the cap.
 const cappedBlock = brokerJetStreamBlock(join(".cotal", "nats"), CAP, (await resolveNatsServer()).version ?? undefined);
+if (!cappedBlock.includes(`max_file_store: ${CAP}`)) throw new Error(`rig: the expected block has no cap: ${cappedBlock}`);
 const openConfJetStream = (): string =>
   existsSync(openConfPath) ? readFileSync(openConfPath, "utf8").split("\n").filter((l) => l.startsWith("jetstream")).join("\n") : "";
 const recorded = (space: string): { attachHost?: unknown; maxSessions?: unknown; maxFileStore?: unknown } | undefined => {
