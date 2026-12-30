@@ -1,0 +1,49 @@
+name: Probe native helper shell
+on:
+  push:
+    branches: ['lane/probe-native-helper-shell']
+permissions:
+  contents: read
+jobs:
+  suites:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 build
+      - run: pnpm --filter @cotal-ai/connector-opencode run typecheck
+      - name: Static checks
+        if: '!cancelled()'
+        run: |
+          set -uo pipefail; bad=0
+          for f in smoke:presence-render-census smoke:required-arg-seam smoke:capability-census smoke:gate-inventory smoke:core-boundary smoke:suite-ambient-env smoke:display-label-census check:changeset-consumed check:doc-comments check:file-size check:windows-child-process check:daemon-smoke-telemetry smoke:user-home-census; do
+            log="$RUNNER_TEMP/${f/:/-}.log"
+            if pnpm --silent run "$f" > "$log" 2>&1; then echo "ok   $f: $(tail -1 "$log")"; else echo "BAD  $f"; tail -25 "$log"; bad=1; fi
+          done
+          exit $bad
+      - name: Programs
+        if: '!cancelled()'
+        run: |
+          set -euo pipefail
+          V=v2.15.1
+          curl -fsSL "https://github.com/nats-io/nats-server/releases/download/$V/nats-server-$V-linux-amd64.tar.gz" -o "$RUNNER_TEMP/nats.tar.gz"
+          mkdir -p "$RUNNER_TEMP/nats"; tar -xzf "$RUNNER_TEMP/nats.tar.gz" -C "$RUNNER_TEMP/nats" --strip-components=1
+          echo "NATS_SERVER_BIN=$RUNNER_TEMP/nats/nats-server" >> "$GITHUB_ENV"; echo "$RUNNER_TEMP/nats" >> "$GITHUB_PATH"
+          for v in 2.4.3 2.6.7; do npm install -g --prefix "$HOME/oc$v" "@opencode/cli@$v" --no-audit --no-fund; "$HOME/oc$v/bin/opencode" --version; done
+      - name: Suite on OpenCode 2.4.3
+        if: '!cancelled()'
+        run: umask 077; COTAL_OPENCODE_BIN="$HOME/oc2.4.3/bin/opencode" COTAL_OPENCODE_VERSION=2.4.3 timeout -k 20 900 pnpm run smoke:opencode2-idle:live
+      - name: Native helper shell on OpenCode 2.6.7
+        if: '!cancelled()'
+        run: umask 077; COTAL_OPENCODE_BIN="$HOME/oc2.6.7/bin/opencode" COTAL_OPENCODE_VERSION=2.6.7 timeout -k 20 600 pnpm run smoke:opencode2-idle:live --native-helper-shell
+      - name: Native helper shell on OpenCode 2.4.3
+        if: '!cancelled()'
+        run: umask 077; COTAL_OPENCODE_BIN="$HOME/oc2.4.3/bin/opencode" COTAL_OPENCODE_VERSION=2.4.3 timeout -k 20 600 pnpm run smoke:opencode2-idle:live --native-helper-shell
