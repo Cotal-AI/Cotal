@@ -370,6 +370,10 @@ try {
   await pageCases(await fixture.view("skills", id), await fixture.view("other_client", id));
   assert.ok(!libraryPackages().some(({ package: { name } }) => name === pkg.name));
   console.log("remote-skills: passed");
+} catch (error) {
+  // An answer says only that the Manager could not check something. The Manager's own output says why.
+  for (const line of fixture.managerErrors()) console.error(`Manager: ${line}`);
+  throw error;
 } finally {
   await fixture.cleanup();
 }
