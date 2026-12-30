@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
 import { writeSecretFileCreateOnly } from "@cotal-ai/core";
-import type { DirectTerminalRequest } from "@cotal-ai/workspace/attach";
+import type { DirectTerminalRequest, TerminalRun } from "@cotal-ai/workspace/attach";
 import { MAX_LINE_BYTES, type DaemonPaths } from "./endpoint.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import type { ManagerBinding, ManagerInvocation } from "./manager-withdrawal.js";
@@ -110,17 +110,18 @@ export class ManagerUnit extends EventEmitter {
     } finally { socket.destroy(); }
   }
 
-  /** A connection that carries one agent's terminal from here on, or the Manager's reason for opening none. Nothing means that it has no
+  /** A connection that carries one agent's terminal from here on with the run it belongs to, or the Manager's reason for opening none. Nothing means that it has no
    *  such agent for this account. A Manager that doesn't know the request closes the connection, and this rejects. */
-  async terminal(request: TerminalRequest): Promise<import("node:net").Socket | { refusal: string } | undefined> {
+  async terminal(request: TerminalRequest): Promise<{ socket: import("node:net").Socket; run: TerminalRun } | { refusal: string } | undefined> {
     const socket = await this.host.connect(this.where, this.id);
     socket.on("error", () => {});
     try {
       const reply = readFrame(socket, 5_000);
       socket.write(`${JSON.stringify({ v: 1, nonce: this.ticket.nonce, frame: { kind: "machine-terminal", ...request } })}\n`);
       const answer = await reply;
-      if (answer.kind !== "machine-terminal-result") throw new Error("Invalid hosted Manager terminal answer");
-      if (answer.ok === true) return socket;
+      const run = answer.run as Partial<TerminalRun> | undefined;
+      if (answer.kind !== "machine-terminal-result" || answer.ok === true && (typeof run?.id !== "string" || typeof run.lifecycleUid !== "string")) throw new Error("Invalid hosted Manager terminal answer");
+      if (answer.ok === true) return { socket, run: { id: run!.id!, lifecycleUid: run!.lifecycleUid! } };
       socket.destroy();
       return typeof answer.refusal === "string" ? { refusal: answer.refusal.slice(0, 1500) } : undefined;
     } catch (error) { socket.destroy(); throw error; }

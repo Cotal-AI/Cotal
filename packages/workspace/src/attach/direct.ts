@@ -17,11 +17,17 @@ export interface DirectTerminalRequest {
   readonly lifecycle?: string;
 }
 
-/** Opens the terminal of an agent that this computer's own Manager runs. The answer is a connection that carries the session, the
- *  reason why the Manager opens none, or nothing where neither the Manager nor the agent is here. */
+/** The run of an agent that a terminal belongs to. The name can go to another run later. */
+export interface TerminalRun {
+  readonly id: string;
+  readonly lifecycleUid: string;
+}
+
+/** Opens the terminal of an agent that this computer's own Manager runs. The answer is a connection that carries the session and the run it
+ *  belongs to, the reason why the Manager opens none, or nothing where neither the Manager nor the agent is here. */
 export interface DirectTerminalHost extends Extension {
   readonly kind: "direct-terminal";
-  open(request: DirectTerminalRequest): Promise<Duplex | { readonly refusal: string } | undefined>;
+  open(request: DirectTerminalRequest): Promise<{ readonly socket: Duplex; readonly run: TerminalRun } | { readonly refusal: string } | undefined>;
 }
 
 /** The frames of a mesh terminal session, one JSON line each. */
@@ -90,13 +96,19 @@ function directSessionTransport(socket: Duplex): TerminalTransport {
   };
 }
 
+/** A terminal opened on this computer, and the run it belongs to. */
+export interface OpenedTerminal {
+  readonly transport: TerminalTransport;
+  readonly run: TerminalRun;
+}
+
 /** The terminal of an agent on this computer, opened without the mesh, or nothing where the mesh has to be asked: the agent isn't here, it
  *  belongs to somebody else, or its Manager is of an older version. A command inside an agent keeps to the mesh. That is a convention, not
  *  a protection: whatever runs as this account can open the connection itself. */
-export async function openDirectTerminal(request: DirectTerminalRequest): Promise<TerminalTransport | { readonly refusal: string } | undefined> {
+export async function openDirectTerminal(request: DirectTerminalRequest): Promise<OpenedTerminal | { readonly refusal: string } | undefined> {
   if (process.env.COTAL_LIFECYCLE_UID || process.env.COTAL_MANAGER_INSTANCE || !registry.provides("direct-terminal", "hosted-manager")) return undefined;
   try {
     const opened = await (await registry.load<DirectTerminalHost>("direct-terminal", "hosted-manager")).open(request);
-    return opened === undefined || "refusal" in opened ? opened : directSessionTransport(opened);
+    return opened === undefined || "refusal" in opened ? opened : { transport: directSessionTransport(opened.socket), run: opened.run };
   } catch { return undefined; /* Whatever stands in the way here, the mesh can still be asked. */ }
 }

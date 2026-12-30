@@ -12,6 +12,7 @@ import { CommandFailure, isCommandFailure, recordOperationSpace } from "../outpu
 import { renderReport } from "../present.js";
 import { renderWorkspaceError } from "../render.js";
 import { codeSpan } from "../text-wrap.js";
+import type { OpenedTerminal } from "./direct.js";
 import { attachClient, detachKey, holdTerminal, isDetachPress, isTransportEnd, meshSessionTransport, writeNotice, type AttachNotice, type TerminalHold, type TerminalTransport } from "./attach-client.js";
 
 /** Re-establishment backoff, in order; the last value is the cap and repeats forever. A seat that
@@ -189,11 +190,13 @@ async function establishAttachSession(
   // mid-session, and the refusal becomes a status-line notice instead. So "first" here means the
   // first attempt of a command that wants the exit.
   const first = firstAttempt && v.onRefusal === "exit";
-  const near = await v.direct?.();
+  const near = await v.direct?.((v.expectedTarget ?? v.expectedSeat)?.lifecycleUid);
   if (near && "refusal" in near) return { ok: false, kind: "denied", message: near.refusal };
   if (near) {
+    // This attach stays with that run, also where a later attempt goes over the mesh. Its name can belong to another one by then.
+    v.expectedTarget = { ...near.run };
     if (first) console.error(renderReport({ sections: [{ title: "Attach", blocks: [{ kind: "fields", rows: [...(v.space ? [["Space", v.space] as const] : []), ["Agent", v.name], ["Manager", "on this computer"]] }] }] }, "rich", process.stderr));
-    return { ok: true, near };
+    return { ok: true, near: near.transport };
   }
   const seat = v.asSeat ? await resolveSeatControlTarget(v, on) : undefined;
   if (v.asSeat && !seat) throw new SeatAttachCallerUnavailable();
@@ -804,8 +807,9 @@ export interface AttachCaller {
   readonly verb: string;
   readonly noTerminalRemedy?: (seat: { space: string; name: string }) => string;
   readonly notice?: (notice: AttachNotice) => void;
-  /** Asked before the mesh at every attempt: the seat's terminal on this computer (see {@link openDirectTerminal}). */
-  readonly direct?: () => Promise<TerminalTransport | { readonly refusal: string } | undefined>;
+  /** Asked before the mesh at every attempt, with the run this attach belongs to once there is one: the seat's terminal on this computer
+   *  (see {@link openDirectTerminal}). */
+  readonly direct?: (lifecycleUid?: string) => Promise<OpenedTerminal | { readonly refusal: string } | undefined>;
 }
 
 /** A live session to a seat's terminal, for a caller that draws the terminal itself. `close` hands

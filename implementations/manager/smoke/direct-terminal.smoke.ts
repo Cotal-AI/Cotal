@@ -10,7 +10,8 @@
  *
  * Proven: the screen, typed text and a resize go through; only an agent of the computer's own account,
  * in the named instance and run, is opened, and anything else gets no answer, so that the mesh is
- * asked; a sleeping or ended agent gets its true answer; the session counts against the same ceiling
+ * asked; a terminal that is opened again never lands on another run of the same name; a sleeping or
+ * ended agent gets its true answer; the session counts against the same ceiling
  * and ends with the same reasons; a viewer that falls behind gets the whole screen again; the log
  * names the agent and holds nothing that was typed; a command inside an agent doesn't come this way.
  *
@@ -23,7 +24,7 @@ import { launchEnv } from "@cotal-ai/connector-core"; // dev-only smoke import: 
 import { registry, type AttachSession } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 // source import: the caller's side, which `cotal attach` runs
-import { eachTerminalFrame, openDirectTerminal, sendTerminalBytes, sendTerminalFrame, type DirectTerminalHost, type DirectTerminalRequest } from "../../../packages/workspace/src/attach/direct.js";
+import { eachTerminalFrame, openDirectTerminal, sendTerminalBytes, sendTerminalFrame, type DirectTerminalHost, type DirectTerminalRequest, type TerminalRun } from "../../../packages/workspace/src/attach/direct.js";
 import type { TerminalTransport } from "../../../packages/workspace/src/attach/attach-client.js";
 import { createRuntime } from "../src/index.js";
 import { serveDirectTerminal } from "../src/session/direct.js";
@@ -56,7 +57,7 @@ const CHILD = `process.stdout.write("SCREEN-BEFORE\\n"); process.stdin.on("data"
 const runtime = createRuntime("pty", "direct-terminal-smoke");
 const start = (name: string, lifecycleUid = UID, userOwner = OWNER) => {
   const handle = runtime.spawn(name, { command: process.execPath, args: ["-e", CHILD], env: launchEnv() }, process.cwd());
-  agents.set(name, { name, lifecycleUid, userOwner, agent: "smoke", launch: {}, handle });
+  agents.set(name, { id: `${userOwner}.${name}`, name, lifecycleUid, userOwner, agent: "smoke", launch: {}, handle });
   return handle;
 };
 
@@ -79,9 +80,9 @@ const host: DirectTerminalHost = {
     await once(socket, "connect");
     const answer = once(socket, "data");
     socket.write(`${JSON.stringify(request)}\n`);
-    const reply = JSON.parse(String((await answer)[0])) as { kind: string; ok: boolean; refusal?: string };
+    const reply = JSON.parse(String((await answer)[0])) as { kind: string; ok: boolean; run: TerminalRun; refusal?: string };
     if (reply.kind !== "machine-terminal-result") throw new Error("not an answer to a terminal request");
-    if (reply.ok) return socket;
+    if (reply.ok) return { socket, run: reply.run };
     socket.destroy();
     return reply.refusal === undefined ? undefined : { refusal: reply.refusal };
   },
@@ -92,9 +93,9 @@ const log: string[] = [];
 const write = console.error;
 console.error = (...words: unknown[]) => { log.push(words.join(" ")); };
 
-interface View { transport: TerminalTransport; ready: boolean; text: string; end?: string }
-const watch = (transport: TerminalTransport): View => {
-  const view: View = { transport, ready: false, text: "" };
+interface View { transport: TerminalTransport; run: TerminalRun; ready: boolean; text: string; end?: string }
+const watch = ({ transport, run }: { transport: TerminalTransport; run: TerminalRun }): View => {
+  const view: View = { transport, run, ready: false, text: "" };
   transport.onReady(() => { view.ready = true; });
   transport.onData((bytes) => { view.text += bytes.toString("utf8"); });
   transport.onEnd((_error, reason) => { view.end = reason ?? "none"; });
@@ -183,6 +184,20 @@ try {
   await until(() => cut.ready);
   served.at(-1)!.destroy();
   check("a connection that breaks is one that attach opens again", await until(() => cut.end !== undefined) && ["peer-closed", "connection-closed"].includes(cut.end!) && await until(() => plane.liveSessions === 0), cut.end);
+  const RUN = "a".repeat(26), NEXT_RUN = "b".repeat(26);
+  const replaced = start("again", RUN);
+  const before = await open("again");
+  await until(() => before.ready);
+  replaced.stop({ graceful: false });
+  await until(() => replaced.status() !== "running" && before.end !== undefined && plane.liveSessions === 0);
+  start("again", NEXT_RUN);
+  const reopened = await openDirectTerminal(request("again", { lifecycle: before.run.lifecycleUid }));
+  check("a terminal names its run, and another run under the same name isn't opened for it",
+    before.run.id === `${OWNER}.again` && before.run.lifecycleUid === RUN && reopened === undefined && plane.liveSessions === 0, { run: before.run, reopened });
+  const [left] = duplexPair();
+  left.destroy();
+  manager.openDirect(request("writer"), left);
+  check("a connection that is already gone takes no place", plane.liveSessions === 0);
   const last = await open("writer");
   await until(() => last.ready);
   await plane.drain("manager-restart");
@@ -191,7 +206,7 @@ try {
 
   console.log("F. the log");
   const lines = log.filter((line) => line.startsWith("terminal of "));
-  check("each opened terminal is one line with the agent's name", lines.length === 5 && lines.every((line) => /^terminal of (writer|helper) opened on this computer$/.test(line)), lines);
+  check("each opened terminal is one line with the agent's name", lines.length === 6 && lines.every((line) => /^terminal of (writer|helper|again) opened on this computer$/.test(line)), lines);
   check("nothing typed or shown is in the log", !/typed-by-a-person|SCREEN-BEFORE|LAST-LINE|quit/.test(log.join("\n")));
 
   console.log("G. output that is faster than its viewer");

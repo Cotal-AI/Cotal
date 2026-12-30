@@ -1347,7 +1347,7 @@ export async function attachSeat(
   if (opts.onRefusal === "exit") refuseControlCreds(v.creds, v.space);
   const pin = opts.on === undefined && opts.onRefusal === "exit" ? await pinForTarget(v as never, "cotal attach") : { instanceId: opts.on };
   const expectedSeat = pin.expectedSeat ?? v.expectedSeat;
-  return attachSeatWith({ ...v, expectedSeat }, { ...opts, direct: opts.direct ?? directSeat({ ...v, expectedSeat }, pin.instanceId), on: pin.instanceId, control: cliControl, verb: "cotal attach", noTerminalRemedy: ({ name, space }) => {
+  return attachSeatWith({ ...v, expectedSeat }, { ...opts, direct: opts.direct ?? directSeat(v, pin.instanceId), on: pin.instanceId, control: cliControl, verb: "cotal attach", noTerminalRemedy: ({ name, space }) => {
     const { send, watch } = noTerminalCommands(name, space, v.server);
     return `nothing was attached and the agent was not touched; follow the runtime's own guidance above, or reach the seat over the mesh with ${codeSpan(send)} and ${codeSpan(watch)}`;
   } });
@@ -1358,8 +1358,8 @@ function directSeat(v: AttachTarget, instance: string | undefined): AttachCaller
   if (instance === undefined || v.server !== undefined || v.creds !== undefined || v.asSeat) return undefined;
   let space = v.space;
   try { space ??= resolveMeshTarget(process.cwd(), { readOnly: true }).space; } catch { return undefined; }
-  const request = { space, instance, agent: v.name, lifecycle: (v.expectedTarget ?? v.expectedSeat)?.lifecycleUid };
-  return () => openDirectTerminal(request);
+  const request = { space, instance, agent: v.name };
+  return (lifecycle) => openDirectTerminal({ ...request, lifecycle });
 }
 
 async function pickAttach(values: FlagValues<typeof attachFlags>): Promise<{ name: string; on: string; expectedTarget: NonNullable<ManagerPin["expectedTarget"]> } | undefined> {
@@ -1407,14 +1407,14 @@ export async function attach(args: ParsedArgs): Promise<void> {
     const target: AttachTarget = { space: v.space, server: v.server, creds: v.creds, name: v.name, ...(selection ? { expectedTarget: selection.expectedTarget } : {}) };
     // An agent on this computer opens without the mesh, so this comes before everything that asks the mesh.
     const direct = directSeat(target, v.on);
-    let near = await direct?.();
+    let near = await direct?.(target.expectedTarget?.lifecycleUid);
     const on = near ? v.on : v.on !== undefined ? (await pinForTarget(v as never, "cotal attach", reconnecting ? [] : ["--no-reconnect"])).instanceId : undefined;
     // A typed pin the registry does not list is refused at once, as stop refuses it.
     if (!near && selection === undefined && on !== undefined) {
       const reader = await resolveControlTarget(v, "control-caller-privileged", on);
       if (!reader.auth.bearer) await refuseUnregisteredManager(reader.space, reader.server, reader.auth, on);
     }
-    verdict = await attachSeat(target, { reconnect: reconnecting, onRefusal: "exit", on, ...(near && direct ? { direct: async () => { const opened = near ?? await direct(); near = undefined; return opened; } } : {}) });
+    verdict = await attachSeat(target, { reconnect: reconnecting, onRefusal: "exit", on, ...(near && direct ? { direct: async (run) => { const opened = near ?? await direct(run); near = undefined; return opened; } } : {}) });
   } catch (error) {
     if (isConnectRefusal(error) && error.code === "PERMISSION_DENIED") throw error.failure();
     throw error;
