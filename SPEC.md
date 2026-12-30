@@ -2617,14 +2617,91 @@ approval does not authorize serving release. Standalone service authority does n
 sibling credential duties. Native root validation, owner consent, activation and coordinated
 retirement remain requirements of the trusted host; parsing this value does not establish them.
 
-Native application-service name bindings use `servicename.<endpointToken>` in the primary auth store.
-The closed record has `v:1`, `kind:"service-name"`, accountPublicKey, space, endpoint, owner,
+Native application-service name bindings use `servicename.<endpointToken>` in the primary auth
+store. The closed record has `v:1`, `kind:"service-name"`, accountPublicKey, space, endpoint, owner,
 claimReference, requestId and requestDigest. The trusted host authenticates operator authority and
-verifies the namespace claim before creation. A stored assertion alone proves neither of those checks.
-Creation requires zero retained key history. Only an identical request can recover the binding;
-changing its owner, claim or request identity does not update it. Owner and binding revision are read
-from one leader snapshot. Transfer and release are unsupported. Native auth, delivery and manager
-names remain with their existing control authorities and cannot be application-service bindings.
+verifies the namespace claim before creation. A stored assertion alone proves neither of those
+checks. Creation requires zero retained key history, except from a `released` name (below). Only an
+identical request can recover the binding; changing its owner, claim or request identity does not
+update it. Owner and binding revision are read from one leader snapshot. Transfer is unsupported. A
+host MAY support release, as the next paragraphs define it; on a host that does not, a binding is
+permanent. Native auth, delivery and manager names remain with their existing control authorities
+and cannot be application-service bindings.
+
+**Release of a departed owner's name.** Release frees an application-service name whose bound owner
+is no longer a member of the space. It hands nothing over and does not say who gets the name next:
+that is a new `name-bind` with its own claim. A native control name MUST NOT be released.
+
+Only a person who is an active owner of the space may release, and only in person: a delegate, an
+agent, a service credential, an operator grant and the loopback capability alone MUST be refused.
+The request names the account, space, endpoint, bound owner and its requestId. The host reads the
+binding and its revision itself and writes at that revision; if the name is bound to another owner
+than the request names, it refuses. Immediately before the first write the host MUST read two facts
+from the authoritative membership records: the requester is an active owner, and the bound owner's
+last membership of the space has ended. An invitation is not a membership. A missing membership row,
+a missing sign-in grant, the state of the person's account and a missing connection do not show that
+a membership ended. If either fact is not shown, or cannot be read, the host MUST refuse and write
+nothing. That first write decides: a membership of the bound owner that begins later neither stops
+the release nor revives the old binding.
+
+A name MAY be released only when its claim was made for the space itself and not for a person. An
+operator states that in `servicenamescope.<endpointToken>` of the same store: the closed record `{
+v: 1, kind: "service-name-scope", accountPublicKey, space, endpoint, binding, scope: "space",
+claimReference, requestId, requestDigest, at }`, where `binding` is `{ revision, requestId }` of the
+binding it speaks of and `claimReference` equals the one in that binding. The operator MUST have
+checked that the claim lies in a namespace the space itself has proven. `name-claim-scope` writes
+the record once for a binding, with a conditional write that replaces only a record of an earlier
+binding; the identical request recovers it. The record is the operator's assertion, as
+`claimReference` is, and gives no right. Immediately before the first write of a release the host
+MUST read it. If it is absent or cannot be read, or if it names another binding, claim or scope, the
+host MUST refuse the release and write nothing. It MUST NOT infer the scope from the name, its
+owner, the claim reference or the use of the name.
+
+The name then passes through two states of the same key, `releasing` and `released`, each a
+conditional write on the revision before it. The key is never deleted or purged. A record without
+`state` is a bound name. In both states the record keeps every field of the old binding and adds
+`state` and `release`, the closed object `{ requester, requestId, requestDigest, at, membership }`,
+where `membership` is the revision of the record that shows the ended membership. No other shape is
+valid. A host MUST NOT write either state while another host that cannot read them serves the space.
+
+On such a host each accepted release request has one record, the key `servicenamerelease.<operationId>` of the same store, written before the first write to the name. The `operationId` is the one that the host derives from the space and the `requestId` of the request, so one `requestId` has one record in a space. The record names the account, space, endpoint, bound owner, binding and the `release` object of that request, and whether the release was completed. With that record present, only the same request from the same requester for the same binding is continued or answered again. The host MUST refuse every other request with that `requestId`, so an old request can never release a later binding. The record gives no right and holds no other part of the request, no result and no credential. It is kept as long as the store that holds the name, and it is erased with that store when the space is deleted.
+
+While a name is `releasing` or `released`, the host MUST treat it as unbound and refuse every
+proposal, approval, activation, registration, renewal, serving credential, caller grant and request
+admission for the old binding, on every path that can issue one. The identical request recovers the
+release, also when it is done, until the name is bound again. While the name is `releasing`, another
+active owner MAY continue it with an own request, which replaces the earlier one. The host then
+checks again that this requester is an active owner; it does not decide the bound owner's membership
+again. Any other request answers `conflict`.
+
+A name leaves `releasing` only when the host has shown all of this for the old binding: every
+service credential, root and caller grant issued for it is retired; no connection that could serve
+or call the name under one of them is open on any broker server of the space; and no request
+published for it is still open, because each was answered or the host has ended it for good. A copy
+that a stream keeps for its retention time is not an open request, and the host MUST NOT let it be
+delivered under a later binding. An unreachable server, an unreadable record or an unknown answer
+leaves the name `releasing`. No step completes because time has passed or a credential has expired.
+Immediately before the write to `released` the host MUST read again that the person whose request is
+current is an active owner. If that is not shown, the name stays `releasing` until an active owner
+continues the release.
+
+`name-bind` MAY consume a `released` name at its exact revision and creates a new binding with a new
+claim check, requestId and owner. A returning member gets no exception. A binding is identified by
+its revision and its requestId together. Every proposal, approval, grant, proof and assignment names
+the binding it was issued for, itself or through the instance or approval it refers to, and MUST be
+refused for any other, also when both have the same owner. The new owner MUST NOT receive or read
+the earlier owner's approvals, caller grants, callers, requests, stored results or operation
+receipts.
+
+Before each of these writes the host MUST append the audit entry of §15.6. After a restore of the
+store that holds the names, the host MUST read a binding as `releasing` when an entry with the state
+`released` names it, or when its owner is not an active member at that time. An entry with the state
+`releasing` alone changes nothing for an owner who is an active member then: the name was not free
+for anybody else. A binding that is read as `releasing` can only be released; an entry with the
+state `released` stands for the ended membership. A host that cannot read the entries or the
+membership after a restore MUST refuse the name. A restore that also brings back the entries and
+memberships from before a release undoes the release, as it undoes every later change: the
+membership has to be ended and the name released again.
 
 Native service caller policy is stored at `servicepolicy.<granteeUid>` in the primary auth store.
 Its closed value is `{v:1,accountPublicKey,space,grantee,grants}`; grantee is the exact owner, actor
@@ -2763,22 +2840,24 @@ deadline, each at most 60 s. Its own scanner teardown, after that wait, does tri
 then has no call in flight, and does not make the plane fatal.
 
 The plane and a hosted context expose `decide`, `revoke`, `name-bind`, `operation-read` and
-`proposal-read` as one in-process function; a hosted context refuses it as `unavailable` while it is
-not ready. The host checks an owner granter's current interactive row but authenticates no caller:
-the embedder MUST authenticate the granter it passes, operator or owner. The stock auth service
-serves that function on `POST /service-endpoint-host` when started with `--service-endpoints`, or
-as a lane of `auth-service --spaces` whose manifest entry sets `serviceEndpoints`: the
-body is `{ idpToken, request }` with no granter, the route verifies the IdP token and derives the
-granter itself. `decide`, a revoke whose cause is `owner-request`, the four caller-policy operations
+`proposal-read`, and on a host that supports release `name-release` and `name-claim-scope`, as one
+in-process function; a hosted context refuses it as `unavailable` while it is not ready. The host
+checks an owner granter's current interactive row but authenticates no caller: the embedder MUST
+authenticate the granter it passes, operator or owner. The stock auth service serves that function
+on `POST /service-endpoint-host` when started with `--service-endpoints`, or as a lane of
+`auth-service --spaces` whose manifest entry sets `serviceEndpoints`: the body is `{ idpToken,
+request }` with no granter, the route verifies the IdP token and derives the granter itself.
+`decide`, a revoke whose cause is `owner-request`, the four caller-policy operations
 (`caller-grant`, `caller-revoke`, `caller-policy-read`, `caller-policy-list`) and the reads
 (`proposal-read`, `operation-read` and `name-read`, each scoped to the owner's own records; a
 proposal read names its endpoint's binding only when that binding is the owner's) run as the proved
-owner on either face; `name-bind`, any other revoke and the admission operations are the operator's
-and are served on the loopback face under the exchange capability only, with the proved subject as
-the audit id. The admission operations have no engine handler in this cut and answer `unsupported`.
-The engine's answer, replay included, is returned as is. Host requestIds share one space-wide
-namespace, so a client MUST mint them unpredictably (16 random bytes); a guessable id can be bound
-first by another owner.
+owner on either face, as does `name-release`, whose requester must be proved as an active owner of
+the space (§13.1); `name-bind`, `name-claim-scope`, any other revoke and the admission operations
+are the operator's and are served on the loopback face under the exchange capability only, with the
+proved subject as the audit id. The admission operations have no engine handler in this cut and
+answer `unsupported`. The engine's answer, replay included, is returned as is. Host requestIds share
+one space-wide namespace, so a client MUST mint them unpredictably (16 random bytes); a guessable id
+can be bound first by another owner.
 
 On the loopback face only, `POST /service-management` requires the exchange capability and
 an IdP proof of the acting person. The service owner may appoint a distinct interactive delegate
@@ -2795,16 +2874,19 @@ and caller-policy operations for services that owner holds. A grant to the deleg
 requires explicit self-grant scope. Appointment gives no invocation or service lifecycle authority.
 Withdrawal does not revoke caller grants already issued.
 
-`name-bind` is create-only and needs an operator granter. Its `expectedRevision` MUST be 0; any other
-value answers `unsupported`, and a native control endpoint name is refused. It issues one
-zero-history create of `servicename.<endpointToken>` through its invocation's custody host, whose
-scope and effect credential hold only that key. The row binds account, space, endpoint, owner, the
-operator's `claimReference`, requestId and the canonical request digest. Only the identical request
-recovers an existing row; the same requestId with another body is a `conflict`, and any other request
-for a bound name is `name-bound`. Nothing updates, transfers or releases a binding. The host verifies
-no domain control: the claim reference is the operator's assertion, and an unused name is no proof.
-A `held` name binding names its requestId's deterministic operation coordinate, which no operation
-record carries; it recovers only by replaying the same request.
+`name-bind` is create-only and needs an operator granter. Its `expectedRevision` MUST be 0, or on a
+host that supports release the exact revision of a `released` name; any other value answers
+`unsupported`, and a native control endpoint name is refused. It issues one zero-history create of
+`servicename.<endpointToken>`, or for a `released` name one conditional write at that revision,
+through its invocation's custody host, whose scope and effect credential hold only that key. The row
+binds account, space, endpoint, owner, the operator's `claimReference`, requestId and the canonical
+request digest. Only the identical request recovers an existing row; the same requestId with another
+body is a `conflict`, and any other request for a bound name is `name-bound`. Nothing updates or
+transfers a binding. `name-release` releases one under the rules above. It needs an active owner of
+the space as granter and is the only function of a person that acts on a name which another person
+owns. The host verifies no domain control: the claim reference is the operator's assertion, and an
+unused name is no proof. A `held` name binding names its requestId's deterministic operation
+coordinate, which no operation record carries; it recovers only by replaying the same request.
 
 The public route `/service-endpoint-authority` exists only with `serviceEndpoints`, on both faces;
 without it the route answers 404. `GET` returns `{v:1, kind:"service-endpoint-authority-info", space,
@@ -7711,6 +7793,13 @@ That holds for a caller that may see the endpoint too: a `see` grant is decided 
 on the name is known before the binding is read. A caller whose `see` is denied by a forbid that
 does not depend on the owner gets the same refusal.
 
+A name in the state `releasing` or `released` (§13.1) is an unbound name for `endpoints` and
+`resolve`. After a new binding, both show only instances registered under the current binding
+revision. A call pinned to an instance of an earlier binding MUST NOT reach another instance. A
+caller whose grant names an earlier binding gets the reason `name-rebound` only if it may see the
+current binding; any other caller gets the fixed refusal. A saved agent definition that names only
+the endpoint gives no call right on a new binding: a new grant is needed.
+
 **Read order.** While the caller may not see a bound endpoint, or the `see` decision for it cannot
 be read, `resolve` takes three steps in order, and no step reads anything before the step ahead of
 it has passed:
@@ -12429,6 +12518,20 @@ the policy record exists and for at least the deployment's audit retention perio
 removal. That period is a positive number of days. Its default is not specified. Until a retention
 period is configured, the authority MUST NOT automatically expire audit entries.
 
+A release of a departed owner's name (§13.1) has its own entries in this store, beside the audit
+records above. The host appends one before the write to `releasing`, one before another owner's
+request replaces the current one, and one before the write to `released`. An entry has the closed
+shape `{ v: 1, kind: "name-release", state, at, requester, requestId, owner, endpoint, binding,
+membership }`: `state` is the state about to be written, `requester` and `requestId` are those of
+the release, `owner` is the bound owner, `binding` is `{ revision, requestId }` of the old binding,
+and `membership` is the revision of the record that shows the ended membership. The entry is
+identified by endpoint, binding, state and the release's requestId, so a repeated append adds none.
+The name is in another store, so an entry and the write it belongs to are not atomic: the entry says
+that the write was about to happen; the name's own record says whether it did. It holds no request
+of a caller, no result and no credential. The host MUST keep an entry for as long as a binding, a
+proof or a backup of the space could name that binding, and only a current space owner acting as an
+authenticated person may read it.
+
 ### 15.7 Endpoint visibility
 
 An endpoint has a second control beside `call`. `see` (§15.1) decides whether the endpoint appears in
@@ -12713,8 +12816,8 @@ and calls in a space without policy are unchanged by the setting.
   While the caller's `see` of the endpoint is allowed, the mediator answers as for any read. While
   it is denied, the mediator refuses every read of `contracts.<endpoint>` and of `svc.<endpoint>.*`
   without reading the records store, with the same outcome and code it gives for an absent key,
-  so a hidden endpoint reads like an unregistered one. While a non-reserved name is unbound, or its
-  binding cannot be read, or the decision is
+  so a hidden endpoint reads like an unregistered one. While a non-reserved name is unbound, which
+  includes `releasing` and `released` (§13.1), or its binding cannot be read, or the decision is
   `unknown`, the mediator gives every key of that endpoint the same absent-key outcome without
   reading the records store, never `unavailable`. A caller with a callable command learns what it
   needs from `resolve` and the pinned `describe` of §13.7, never from these records. An agent holds

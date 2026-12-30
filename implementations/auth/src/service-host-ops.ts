@@ -15,35 +15,37 @@
  * multi-key batches: every window between two writes is either fenced on its key or settled from
  * what a later invocation reads. The invocation limit and the original deadline are limits, never
  * waits, fences or proof that an earlier write cannot still land. */
-import type { MsgRequest } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { EpEnvelopeError, GOVERN_HEAD, RECORD_KINDS, assertLifecycleToken, canonicalJson, contractArtifactCanonicalBytes, epAuthBucket, contractDigest, contractStoreContext, endpointRegistrationBarrier, epgateKey, nativeNkeySigner, newIdentity, publishContractArtifact, recordAtomicKey, recordSpecKey, recordStatusKey, registerServiceInstance, serviceEndpointActor, serviceGateApprovalLive, serviceWitnessDigest, writeServiceStatus, type ContractStoreContext, type EvictionResult, type ServiceAuthorityStatus, type ServiceGateAuthority, type ServiceRegistration, type ServiceRegistrationSnapshot, type ServiceRegistrationWitness, type ServiceUidCustodyV1 } from "@cotal-ai/core";
+import { EpEnvelopeError, GOVERN_HEAD, RECORD_KINDS, assertLifecycleToken, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, endpointRegistrationBarrier, epgateKey, nativeNkeySigner, newIdentity, publishContractArtifact, recordAtomicKey, recordSpecKey, recordStatusKey, registerServiceInstance, serviceEndpointActor, serviceGateApprovalLive, serviceWitnessDigest, writeServiceStatus, type ContractStoreContext, type EvictionResult, type ServiceAuthorityStatus, type ServiceGateAuthority, type ServiceRegistration, type ServiceRegistrationSnapshot, type ServiceRegistrationWitness, type ServiceUidCustodyV1 } from "@cotal-ai/core";
 import { encodeAuthorityUserJwt, openAuthorityClient, oversizedServiceHostEffectJwtBytes, serviceHostEffectGrants, serviceHostEffectLabel, type ServiceHostEffectReads } from "./authority-client.js";
 import { findInteractiveActor } from "./ledger.js";
 import { currentServiceAppointment } from "./service-appointment.js";
 import { openLifecycleRegistry, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
-import { activatedServiceGateRow, serviceGateRows, type ServiceAssignmentBinding, type ServiceGateRows } from "./native-service-gate.js";
-import { nativeServiceNameAuthority, serviceNameKey, serviceNameRowBytes } from "./native-service-name.js";
+import { activatedServiceGateRow, type ServiceAssignmentBinding } from "./native-service-gate.js";
+import { attachRestoredServiceNameEvidence, nameBindingRef, nativeServiceNameAuthority, parseServiceNameRow, projectServiceName, restoredNameNeedsRelease, serviceNameKey, serviceNameScopeKey, type RestoredServiceNameEvidence } from "./native-service-name.js";
+import { assertServiceNameScope, bindOrRebindServiceName, discoverReleaseForBind, releaseServiceName, serviceNameReleaseRequestKey, type ServiceNameReleaseAuthority } from "./service-host-name-release.js";
 import { type PlaneClaimHold } from "./plane-claim.js";
 import { SERVICE_CALLER_PAYLOAD_KEY } from "./service-caller-payload.js";
 import { servicePolicyKey } from "./service-caller-policy.js";
 import { serviceAssignmentGate, serviceCustodyKeys, serviceReservationKeys } from "./service-custody.js";
-import { parseServiceHostRequest, parseServiceProposalClusters, parseServiceProposalCommands, type ServiceApprovalResult, type ServiceDenyNew, type ServiceHostDebt, type ServiceHostOutcome, type ServiceHostReason, type ServiceHostRequest, type ServiceHostResult, type ServiceNameView, type ServiceOperationRefusal, type ServiceOperationTerminalView, type ServiceOperationView, type ServiceInstanceView, type ServiceProposalTombstoneView, type ServiceProposalView } from "./service-host-contract.js";
+import { parseServiceHostRequest, parseServiceProposalClusters, parseServiceProposalCommands, type ServiceDenyNew, type ServiceHostDebt, type ServiceHostOutcome, type ServiceHostReason, type ServiceHostRequest, type ServiceHostResult, type ServiceNameView, type ServiceOperationRefusal, type ServiceOperationTerminalView, type ServiceOperationView, type ServiceProposalTombstoneView, type ServiceProposalView } from "./service-host-contract.js";
 import { HOSTS, Held, bounded, context, endpoint, held, message, openServiceCustodyHost, readyAfter, readyBefore, scopeCovers, write, type Ctx, type EndpointRow, type ServiceWriteScope } from "./service-write.js";
 import type { ServiceKeys } from "./store.js";
-import { bad, closed, hexN, digest, pick, owner, endpointName, token, parseServiceHostOperationRecord, parseServiceProposalRecord, parseServiceAssignmentRecord, parseServiceRequestIntentRecord, parseServiceRequestIntentIndexRecord, parseServiceAdmissionRecord, enc, requestDigestOf, S2A_MAX_PENDING, S2A_MAX_PENDING_PER_OWNER, S3_MAX_INTENTS_PER_INSTANCE, type Rec, type RegisterPlan, type RegisterResult, type Final, type OpLive, type Op, type Command, type ProposalLive, type ProposalTerminal, type Proposal, type CapEntry, type Capacity, type Assignment, type Admission, type ServiceServeOperation, type Intent, type IntentIndex } from "./service-host-records.js";
+import { bad, closed, hexN, digest, pick, owner, endpointName, token, parseServiceHostOperationRecord, parseServiceProposalRecord, parseServiceRequestIntentRecord, parseServiceRequestIntentIndexRecord, parseServiceAdmissionRecord, enc, requestDigestOf, S2A_MAX_PENDING, S2A_MAX_PENDING_PER_OWNER, S3_MAX_INTENTS_PER_INSTANCE, type Rec, type RegisterPlan, type RegisterResult, type Final, type OpLive, type Op, type Command, type ProposalLive, type ProposalTerminal, type Proposal, type CapEntry, type Capacity, type Admission, type ServiceServeOperation, type Intent, type IntentIndex } from "./service-host-records.js";
 export { S3_MAX_INTENTS_PER_INSTANCE, parseServiceHostOperationRecord, parseServiceProposalRecord, parseServiceCapacityRecord, parseServiceAssignmentRecord, parseServiceRequestIntentRecord, parseServiceRequestIntentIndexRecord, parseServiceAdmissionRecord, serviceMarkerCeilSeconds } from "./service-host-records.js";
 export type { ServiceServeOperation } from "./service-host-records.js";
 import { S2A_OPERATION_TTL_MS, S2A_INVOCATION_MS, S2A_PROPOSAL_LIFETIME_MS, S2A_MAX_PROPOSAL_BYTES, S2A_MAX_REDECIDE, ADMISSION_KEY, CAPACITY_KEY, opKey, proposalKey, assignmentKey, intentKey, intentIndexKey, callerIndexKey, cutoffKey, seconds, serviceHostOperationId, proposalIdOf, type Read, read, readOp, readProposal, readCapacity, readAssignment, readAdmission, readIntent, readIntentIndex, put, putCapacity, isEntry, eligible, nameOf, release, settle, outcomeOf, debtOf, retryDebt, type Arms, type Inv, denied, finalArm, badRequest } from "./service-host-kernel.js";
 import { serviceHostDecisions } from "./service-host-decisions.js";
-import { serviceHostCaller } from "./service-host-caller.js";
+import { callerOperationInCurrentBinding, serviceHostCaller } from "./service-host-caller.js";
 import { serviceHostServing, type Binding, type Bound } from "./service-host-serving.js";
+import { assignmentInCurrentBinding, proposalInCurrentBinding, serviceHostInstances } from "./service-host-instances.js";
+import type { RegistryNameBindings } from "@cotal-ai/core";
 
 // ---- engine -------------------------------------------------------------------------------------
 
 /** What discovery located for one invocation before its effect connection opens. */
 export interface ServiceHostScopeTarget {
-  operation: "startup" | "register" | "decide" | "revoke" | "name-bind" | "serve" | "caller-grant" | "caller-revoke";
+  operation: "startup" | "register" | "decide" | "revoke" | "name-bind" | "name-claim-scope" | "name-release" | "serve" | "caller-grant" | "caller-revoke";
   operationId: string | null;
   proposalId: string | null;
   owner: string | null;
@@ -58,6 +60,8 @@ export interface ServiceHostScopeTarget {
   granteeUid?: string;
   /** A caller revoke's cutoff operation: the one whose marker key it may create. */
   cutoffOperationId?: string;
+  /** One released name's request, discovered at the revision a rebind names. */
+  releaseOperationId?: string;
 }
 /** One invocation's scope: its target, the exact keys it may write and its original deadline. The
  *  engine guards every write with `keys` and never starts a request at or past `deadlineMs`, so an
@@ -91,6 +95,15 @@ export function serviceHostScopeKeys(account: { accountPublicKey: string; space:
     case "name-bind":
       if (t.endpoint === null) bad("a name binding scope names its endpoint");
       auth.push(serviceNameKey(t.endpoint));
+      if (t.releaseOperationId !== undefined) auth.push(serviceNameReleaseRequestKey(t.releaseOperationId));
+      break;
+    case "name-claim-scope":
+      if (t.endpoint === null) bad("a name scope assertion names its endpoint");
+      auth.push(serviceNameScopeKey(t.endpoint));
+      break;
+    case "name-release":
+      if (t.endpoint === null) bad("a name release scope names its endpoint");
+      auth.push(serviceNameKey(t.endpoint), serviceNameReleaseRequestKey(hexN(t.operationId, 32)));
       break;
     // A caller operation writes its op, the grantee's policy row and the payload precondition's
     // withdrawal, plus the instance index for a grant or the cutoff marker for a revoke. No custody key.
@@ -207,7 +220,7 @@ export interface ServiceHostOperationsOptions {
   accountPublicKey: string;
   /** The actor ledger directory an owner's current interactive row is read from. */
   ledgerDir: string;
-  /** Required. Only normal startup is supported; restore refuses construction. */
+  /** Required. Restore startup remains closed unless authoritative restore evidence is provided. */
   startup?: { kind: "normal" } | { kind: "restore"; restoreId: string };
   /** Serving reads a registered closure's artifacts from the contract store; without it a
    *  serving read that needs them is unavailable. */
@@ -217,6 +230,9 @@ export interface ServiceHostOperationsOptions {
    *  an open serving connection up to its 60 s credential expiry. `openAuthAuthorityPlane` and
    *  `startAuthService` always supply `makeDeliveryAdminEvictor`. */
   evictPrincipal?: (principal: string) => Promise<EvictionResult>;
+  /** Opt-in requires a host with authoritative membership, audit, and complete closure evidence. */
+  nameRelease?: { releaseSupported: false } | { releaseSupported: true; authority: ServiceNameReleaseAuthority;
+    restoredNames?: RestoredServiceNameEvidence; nameBindings?: RegistryNameBindings };
 }
 /** One verified public serving request (SPEC 13.1). The face verified the proof: `owner` is an IdP
  *  owner, whose current interactive row the engine still requires, or a service proof's witness
@@ -267,6 +283,7 @@ type ServiceRegisterResult = { v: 1; kind: "service-endpoint-host"; operation: "
 export interface ServiceHostOperations {
   readonly space: string;
   readonly accountPublicKey: string;
+  readonly releaseSupported: boolean;
   /** Size the approved-phase credential for the public door before it compiles a registration. */
   oversizedRegistrationEffectBytes(request: ServiceRegistrationCoordinates, operationId: string): Promise<number | undefined>;
   /** Internal register admission; the public register route that verifies the owner calls it. */
@@ -334,7 +351,12 @@ function parseServiceRegisterRequest(raw: unknown): ServiceRegisterRequest {
 
 export async function openServiceHostOperations(opts: ServiceHostOperationsOptions): Promise<ServiceHostOperations> {
   if (opts.startup === undefined) throw new EpEnvelopeError("failed-precondition", "service host operations require an explicit startup kind");
-  if (opts.startup.kind !== "normal") throw new EpEnvelopeError("unimplemented", "restore startup is not supported; a restored store stays closed");
+  const nameRelease = opts.nameRelease?.releaseSupported === true ? opts.nameRelease : undefined;
+  const restoredNames = opts.startup.kind === "restore" ? nameRelease?.restoredNames : undefined;
+  if (opts.startup.kind === "restore" && !restoredNames) throw new EpEnvelopeError("unimplemented", "restore startup is not supported without authoritative name recovery; a restored store stays closed");
+  if (nameRelease && await nameRelease.authority.compatibleHosts() !== true)
+    throw new EpEnvelopeError("failed-precondition", "service name release needs a space whose serving hosts understand released name records");
+  if (restoredNames) attachRestoredServiceNameEvidence(opts.discovery, restoredNames);
   if (opts.dataAccount && opts.dataAccount.pub !== opts.accountPublicKey)
     throw new EpEnvelopeError("permission-denied", "the registration preflight account differs from the service host's account");
   // Discovery only reads: its host writes nothing at all.
@@ -362,6 +384,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     try { effect = await opts.openEffect(scope); }
     catch (e) { throw new Held("unavailable", "effect-open", `the invocation's effect connection did not open: ${message(e)}`); }
     try {
+      if (restoredNames) attachRestoredServiceNameEvidence(effect.registry, restoredNames);
       const opened = openServiceCustodyHost({ registry: effect.registry, hold: opts.hold, accountPublicKey, writes: keys }), host = opened.host;
       if (host.space !== space) throw new EpEnvelopeError("permission-denied", "the effect registry belongs to another space");
       // A native registration and a ready status write through their own client, not the custody
@@ -420,6 +443,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     for (let i = 0; i < S2A_MAX_REDECIDE; i++) {
       const a = await readAdmission(ctx);
       if (a.state === "value") return;
+      if (opts.startup?.kind === "restore") held("admission-unavailable", ctx.step, "a restored service host cannot initialize an open admission row");
       await put(ctx, ADMISSION_KEY, { v: 1, kind: "service-host-admission", state: "open", epoch: 1, restoreId: null } satisfies Admission, parseServiceAdmissionRecord);
     }
     held("contention", ctx.step);
@@ -433,16 +457,19 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
   type Selector = { owner: string; endpoint: string; instanceId: string };
   type Registered = { state: "registered"; outcome: ServiceHostOutcome; operationId: string; proposalId: string; proposalDigest: string; revision: number; expiresAtMs: number; debt?: ServiceHostDebt[] };
   /** R3: the initial refusal reasons, from one read of each authority. */
-  async function registerRefusal(ctx: Ctx, sel: Selector, cap: Read<Capacity>, now: number, epoch?: number): Promise<{ reason?: ServiceOperationRefusal & ServiceHostReason; epoch: number }> {
+  async function registerRefusal(ctx: Ctx, sel: Selector, cap: Read<Capacity>, now: number, epoch?: number): Promise<{ reason?: (ServiceOperationRefusal & ServiceHostReason) | "name-claim-required"; epoch: number; nameBinding?: RegisterPlan["nameBinding"] }> {
     const adm = await readAdmission(ctx);
     if (adm.state === "absent" || adm.row.state !== "open" || (epoch !== undefined && adm.row.epoch !== epoch)) return { reason: "admission-closed", epoch: adm.state === "value" ? adm.row.epoch : 0 };
     const live = eligible(cap, now);
     if (live.some((e) => e.endpoint === sel.endpoint && e.instanceId === sel.instanceId)) return { reason: "selector-pending", epoch: adm.row.epoch };
     if (live.length >= S2A_MAX_PENDING || live.filter((e) => e.owner === sel.owner).length >= S2A_MAX_PENDING_PER_OWNER) return { reason: "resource-exhausted", epoch: adm.row.epoch };
     if ((await readAssignment(ctx, sel.endpoint, sel.instanceId)).state === "value") return { reason: "selector-bound", epoch: adm.row.epoch };
-    const name = await nameOf(ctx, sel.endpoint);
-    if (name !== undefined && name.owner !== sel.owner) return { reason: "name-owned", epoch: adm.row.epoch };
-    return { epoch: adm.row.epoch };
+    const name = await read(ctx, serviceNameKey(sel.endpoint), "name", parseServiceNameRow);
+    if (name.state === "absent") return { epoch: adm.row.epoch, ...(nameRelease ? { reason: "name-claim-required" as const } : {}) };
+    if (name.row.space !== space || name.row.accountPublicKey !== accountPublicKey || name.row.endpoint !== sel.endpoint) return held("name-foreign", ctx.step);
+    if ("state" in name.row || name.row.owner !== sel.owner || await restoredNameNeedsRelease(ctx.h.registry, name.row, name.revision))
+      return { reason: "name-owned", epoch: adm.row.epoch };
+    return { epoch: adm.row.epoch, ...(nameRelease ? { nameBinding: nameBindingRef(name.row, name.revision) } : {}) };
   }
 
   async function register(raw: unknown): Promise<ServiceRegisterResult> {
@@ -463,7 +490,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     const proposalId = proposalIdOf(proposalDigest, req.requestId);
     const proposalRow = (p: RegisterPlan): ProposalLive => ({ v: 1, kind: "service-proposal", proposalId, proposalDigest, account: { accountPublicKey, space },
       owner: o, endpoint: e, instanceId: i, register: { requestId: req.requestId, requestDigest, operationId }, createdAtMs: p.createdAtMs, expiresAtMs: p.expiresAtMs,
-      clusterDigests, commands, state: { state: "proposed" } });
+      clusterDigests, commands, state: { state: "proposed" }, ...(p.nameBinding ? { nameBinding: p.nameBinding } : {}) });
     if (enc.encode(JSON.stringify(proposalRow({ kind: "register", proposalId, proposalDigest, createdAtMs: 0, expiresAtMs: 0 }))).length > S2A_MAX_PROPOSAL_BYTES)
       return out(denied("bad-request"));
     const sel = { owner: o, endpoint: e, instanceId: i };
@@ -487,7 +514,8 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
             const binding: OpLive = { v: 1, kind: "service-host-operation", operationId, requestId: req.requestId, requestDigest, operation: "register",
               account: { accountPublicKey, space }, granter: req.granter, admittedAtMs: now, notAfterMs: now + S2A_OPERATION_TTL_MS, admissionEpoch: decision.epoch,
               projection: { subjectOwner: o, endpoint: e, instanceId: i, proposalId },
-              plan: { kind: "register", proposalId, proposalDigest, createdAtMs: now, expiresAtMs: now + S2A_PROPOSAL_LIFETIME_MS }, progress: { state: "admitted" }, debt: [] };
+              plan: { kind: "register", proposalId, proposalDigest, createdAtMs: now, expiresAtMs: now + S2A_PROPOSAL_LIFETIME_MS,
+                ...(decision.nameBinding ? { nameBinding: decision.nameBinding } : {}) }, progress: { state: "admitted" }, debt: [] };
             // The create may be issued from here, so a held step names the operation.
             inv.bound = true;
             if ((await put(ctx, opKey(operationId), binding, parseServiceHostOperationRecord)) !== "moved") return await advanceRegister(inv, binding);
@@ -502,7 +530,14 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
       // The digest is the binding's own: a matching request digest fixes the same proposal body.
       const registered = (r: RegisterResult, outcome: ServiceHostOutcome, debts: ServiceHostDebt[] = []): Registered => ({ state: "registered", outcome, operationId, proposalDigest, ...r, ...(debts.length ? { debt: debts } : {}) });
       const recorded = async (op: Op) => {
-        const f = outcomeOf(op)!, left = await retryDebt(ctx, op, async () => req.requestId);
+        const f = outcomeOf(op)!;
+        if (nameRelease && f.state === "complete") {
+          const current = await nameOf(ctx, e), prior = await readProposal(ctx, proposalId);
+          if (prior.state !== "value" || prior.row.proposalId !== proposalId || prior.row.owner !== o || prior.row.endpoint !== e ||
+              prior.row.instanceId !== i || prior.row.register.operationId !== operationId || prior.row.register.requestId !== req.requestId ||
+              prior.row.register.requestDigest !== requestDigest || !await proposalInCurrentBinding(ctx, prior.row, current)) return denied("conflict");
+        }
+        const left = await retryDebt(ctx, op, async () => req.requestId);
         const s = await settle(ctx, operationId, undefined, left);
         return f.state === "complete" ? registered(f.result as RegisterResult, "recorded", debtOf(s.op)) : finalArm(operationId, f, debtOf(s.op));
       };
@@ -515,12 +550,30 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
         if (stored.state === "complete") return registered(stored.result as RegisterResult, s.wrote ? "applied" : "recorded", debtOf(s.op));
         return finalArm(operationId, stored, debtOf(s.op));
       };
+      if (nameRelease) {
+        const found = await read(ctx, serviceNameKey(e), "name", parseServiceNameRow);
+        const current = found.state === "value" && !("state" in found.row) ? projectServiceName(found.row, found.revision) : undefined;
+        if (found.state === "value") {
+          if (!current || current.owner !== o || await restoredNameNeedsRelease(ctx.h.registry, found.row, found.revision))
+            return close({ state: "refused", reason: "name-owned" });
+          if (p.nameBinding) {
+            if (current.revision !== p.nameBinding.revision || current.requestId !== p.nameBinding.requestId)
+              return close({ state: "refused", reason: "name-owned" });
+          } else {
+            const prior = await readProposal(ctx, proposalId);
+            if (prior.state !== "value" || !await proposalInCurrentBinding(ctx, prior.row, current))
+              return close({ state: "refused", reason: "name-owned" });
+          }
+        }
+        if (found.state === "absent" && p.nameBinding) return close({ state: "refused", reason: "name-owned" });
+      }
       /** R6's one rule for a present proposal. */
       const fromProposal = async (prop: Extract<Read<Proposal>, { state: "value" }>) => {
         const r = prop.row;
         if (r.proposalDigest !== proposalDigest || r.register.operationId !== operationId || r.register.requestId !== req.requestId || r.register.requestDigest !== requestDigest)
           return close({ state: "refused", reason: "conflict" });
         if (r.kind === "service-proposal-terminal" && r.state === "expired") return close({ state: "refused", reason: "expired" });
+        if (nameRelease && !await proposalInCurrentBinding(ctx, r, await nameOf(ctx, e))) return denied("conflict");
         const done: Final = { state: "complete", result: { proposalId, revision: prop.revision, expiresAtMs: p.expiresAtMs } };
         if (r.kind === "service-proposal") {
           const s = await settle(ctx, operationId, done, []), stored = outcomeOf(s.op)!;
@@ -549,13 +602,17 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
         const now = Date.now(), cap = await readCapacity(ctx);
         if (cap.state === "value" && cap.row.pending.some(isEntry(proposalId, req.requestId))) break;
         const decision = await registerRefusal(ctx, sel, cap, now, op.admissionEpoch);
-        if (decision.reason !== undefined) return close({ state: "refused", reason: decision.reason });
+        if (decision.reason !== undefined) return close({ state: "refused", reason: decision.reason === "name-claim-required" ? "name-owned" : decision.reason });
+        if (nameRelease && (decision.nameBinding?.revision !== p.nameBinding?.revision || decision.nameBinding?.requestId !== p.nameBinding?.requestId))
+          return close({ state: "refused", reason: "name-owned" });
         if (Date.now() >= op.notAfterMs) return bound();
         const entry: CapEntry = { proposalId, owner: o, endpoint: e, instanceId: i, registerRequestId: req.requestId, expiresAtMs: p.expiresAtMs };
         if ((await putCapacity(authorityCtx(inv, op.notAfterMs, "R5-capacity"), cap, [...eligible(cap, now), entry])) !== "moved") break;
       }
       if (Date.now() >= op.notAfterMs) return bound();
-      await put(authorityCtx(inv, op.notAfterMs, "R6-proposal"), proposalKey(proposalId), proposalRow(p), parseServiceProposalRecord);
+      const proposal = proposalRow(p);
+      if (enc.encode(JSON.stringify(proposal)).length > S2A_MAX_PROPOSAL_BYTES) return close({ state: "refused", reason: "resource-exhausted" });
+      await put(authorityCtx(inv, op.notAfterMs, "R6-proposal"), proposalKey(proposalId), proposal, parseServiceProposalRecord);
       ctx.step = "R6-proposal";
       prop = await readProposal(ctx, proposalId);
       if (prop.state === "absent") return held("proposal-unreadable", ctx.step, "the created proposal is not readable");
@@ -563,7 +620,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     }
   }
 
-  const { decide, revoke, denyNewOf, view } = serviceHostDecisions({ space, accountPublicKey, invoke, readCtx, heldArm, unread, discoveryCtx, discoveryHeld, authorityCtx, coverCustody, evictPrincipal: opts.evictPrincipal });
+  const { decide, revoke, denyNewOf, view } = serviceHostDecisions({ space, accountPublicKey, invoke, readCtx, heldArm, unread, discoveryCtx, discoveryHeld, authorityCtx, coverCustody, evictPrincipal: opts.evictPrincipal, releaseSupported: nameRelease !== undefined });
 
   const { deniedServe, bindingOf, namesBinding, namesSelector, stampWitness, grammarHeld, snapshotOf, reportedAt, rootExpiresAt, native, servedGate, sameIntent } = serviceHostServing({ space, accountPublicKey, discovery, opts });
 
@@ -572,92 +629,8 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
   // ---- reads (never write) ------------------------------------------------------------------------
 
   type ReadOut<T> = { state: "present"; record: { value: T; revision: number } } | { state: "absent" } | Arms;
-  type InstancePage = { state: "page"; records: Array<{ value: ServiceInstanceView; revision: number }>; nextCursor: string | null } | Arms;
-
-  /** One assignment's public view. The assignment revision versions the selector binding; the
-   *  endpoint gate, registration stamp, ready status and name are current leader reads. */
-  async function instanceView(ctx: Ctx, a: Assignment): Promise<ServiceInstanceView> {
-    let binding: ServiceAssignmentBinding, epgate: ServiceGateRows;
-    if (a.state === "bound") ({ binding, epgate } = serviceAssignmentGate(discovery.host, a.reservation));
-    else {
-      const proposal = await readProposal(ctx, a.proposalId);
-      if (proposal.state === "absent" || proposal.row.kind !== "service-proposal-terminal" || proposal.row.state !== "approved" || proposal.row.operationId === null)
-        return held("assignment-inconsistent", ctx.step, "the fenced assignment has no retained approval");
-      const operation = await readOp(ctx, proposal.row.operationId), outcome = operation.state === "value" ? outcomeOf(operation.row) : undefined;
-      if (outcome?.state !== "complete") return held("assignment-inconsistent", ctx.step, "the fenced assignment's approval result is not readable");
-      const approval = outcome.result as ServiceApprovalResult;
-      if (approval.assignment.endpoint !== a.endpoint || approval.assignment.instanceId !== a.instanceId || approval.assignment.assignmentDigest !== a.assignmentDigest
-        || approval.approvalDigest !== proposal.row.approvalDigest)
-        return held("assignment-inconsistent", ctx.step, "the fenced assignment disagrees with its retained approval");
-      binding = { accountPublicKey, space, owner: a.owner, endpoint: a.endpoint, instanceId: a.instanceId,
-        lifecycleUid: approval.assignment.lifecycleUid, assignmentDigest: a.assignmentDigest };
-      epgate = serviceGateRows(ctx.h.registry, binding);
-    }
-    const principal = { owner: a.owner, actor: serviceEndpointActor(binding), lifecycleUid: binding.lifecycleUid };
-    const name = await nameOf(ctx, a.endpoint), nameBinding = name?.owner === a.owner ? name : null;
-    const gate = await endpoint(ctx, { epgate });
-    if (gate.kind === "absent" || gate.kind === "pending") {
-      if (a.state === "fenced") return held("assignment-inconsistent", ctx.step, "the fenced assignment has no retired endpoint gate");
-      return { assignmentDigest: a.assignmentDigest, principal, endpoint: a.endpoint, instanceId: a.instanceId,
-      state: a.cancel === null ? "pending-root" : "revoking", rootCredentialId: null, rootExpiresAt: null, approvalDigest: null, approvalExpiresAt: null,
-      activationIssued: false, witness: null, nameBinding };
-    }
-    if (gate.kind === "foreign") return held("assignment-inconsistent", ctx.step, "the endpoint gate belongs to another assignment");
-    const authority = gate.row.serviceAuthority, witness = stampWitness(ctx, binding, gate.row) ?? null;
-    let state: ServiceInstanceView["state"];
-    if (a.state === "fenced") state = "retired";
-    else if (a.cancel !== null || gate.kind === "revoked") state = "revoking";
-    else if (authority.pendingRegistration !== undefined) state = "registering";
-    else if (witness === null) state = "approved-unregistered";
-    else state = await reportedAt(ctx, witness) === undefined ? "registered" : "ready";
-    return { assignmentDigest: a.assignmentDigest, principal, endpoint: a.endpoint, instanceId: a.instanceId, state,
-      rootCredentialId: authority.rootCredentialId, rootExpiresAt: authority.rootExpiresAt, approvalDigest: authority.approvalDigest,
-      approvalExpiresAt: authority.approvalExpiresAt, activationIssued: authority.activationIssued, witness, nameBinding };
-  }
-
-  async function instanceRead(req: Extract<ServiceHostRequest, { operation: "instance-read" }>): Promise<ReadOut<ServiceInstanceView>> {
-    try {
-      const ctx = discoveryCtx("instance-read"), a = await readAssignment(ctx, req.input.endpoint, req.input.instanceId);
-      if (a.state === "absent" || (req.granter.kind === "owner" && a.row.owner !== req.granter.owner)) return { state: "absent" };
-      return { state: "present", record: { value: await instanceView(ctx, a.row), revision: a.revision } };
-    } catch (err) { if (err instanceof Held || err instanceof EpEnvelopeError) return denied("unavailable"); throw err; }
-  }
-
-  const instanceCursor = (ownerFilter: string | null, afterSeq: number) =>
-    Buffer.from(canonicalJson({ v: 1, op: "instance-list", accountPublicKey, space, owner: ownerFilter, afterSeq }), "utf8").toString("base64url");
-
-  async function instanceList(req: Extract<ServiceHostRequest, { operation: "instance-list" }>): Promise<InstancePage> {
-    const requestedOwner = req.input.owner;
-    if (req.granter.kind === "owner" && requestedOwner !== null && requestedOwner !== req.granter.owner)
-      return { state: "page", records: [], nextCursor: null };
-    const ownerFilter = req.granter.kind === "owner" ? req.granter.owner : requestedOwner;
-    let afterSeq = 0;
-    if (req.input.cursor !== null) {
-      try { afterSeq = (JSON.parse(Buffer.from(req.input.cursor, "base64url").toString("utf8")) as Rec)?.afterSeq as number; } catch { return denied("bad-request"); }
-      if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || instanceCursor(ownerFilter, afterSeq) !== req.input.cursor) return denied("bad-request");
-    }
-    try {
-      const ctx = discoveryCtx("instance-list"), records: Array<{ value: ServiceInstanceView; revision: number }> = [];
-      const bucket = epAuthBucket(space), prefix = `$KV.${bucket}.`, filter = `${prefix}svcasg.*.*`;
-      let seq = afterSeq + 1, lastIncluded = afterSeq;
-      for (;;) {
-        let m;
-        const next = await bounded(ctx, () => ctx.jsm.streams.getMessage(`KV_${bucket}`, { seq, next_by_subj: filter } as unknown as MsgRequest));
-        if (!next.ok) {
-          if ("error" in next && (next.error as { code?: unknown })?.code === 10037) return { state: "page", records, nextCursor: null };
-          return denied("unavailable");
-        }
-        m = next.value;
-        if (!m) return { state: "page", records, nextCursor: null };
-        seq = m.seq + 1;
-        const key = m.subject.slice(prefix.length), current = await read(ctx, key, "assignment", parseServiceAssignmentRecord);
-        if (current.state === "absent" || current.revision !== m.seq || (ownerFilter !== null && current.row.owner !== ownerFilter)) continue;
-        if (records.length === req.input.limit) return { state: "page", records, nextCursor: instanceCursor(ownerFilter, lastIncluded) };
-        records.push({ value: await instanceView(ctx, current.row), revision: current.revision });
-        lastIncluded = m.seq;
-      }
-    } catch (err) { if (err instanceof Held || err instanceof EpEnvelopeError) return denied("unavailable"); throw err; }
-  }
+  const { instanceRead, instanceList } = serviceHostInstances({ space, accountPublicKey, host: discovery.host,
+    releaseSupported: nameRelease !== undefined, discoveryCtx, stampWitness, reportedAt });
 
   async function operationRead(req: Extract<ServiceHostRequest, { operation: "operation-read" }>): Promise<ReadOut<ServiceOperationView | ServiceOperationTerminalView>> {
     try {
@@ -666,6 +639,17 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
       if (op.state === "absent") return { state: "absent" };
       const g = req.granter, o = op.row;
       if (g.kind === "owner" && !((o.granter.kind === "owner" && o.granter.owner === g.owner) || o.projection.subjectOwner === g.owner)) return { state: "absent" };
+      if (nameRelease && g.kind === "owner") {
+        if (o.projection.proposalId === null) {
+          if (!await callerOperationInCurrentBinding(ctx, o)) return { state: "absent" };
+        } else {
+          const current = await nameOf(ctx, o.projection.endpoint);
+          const proposal = await readProposal(ctx, o.projection.proposalId);
+          if (proposal.state !== "value" || proposal.row.proposalId !== o.projection.proposalId || proposal.row.owner !== o.projection.subjectOwner ||
+              proposal.row.endpoint !== o.projection.endpoint || proposal.row.instanceId !== o.projection.instanceId ||
+              !await proposalInCurrentBinding(ctx, proposal.row, current)) return { state: "absent" };
+        }
+      }
       const projection = { ...o.projection };
       if (o.kind === "service-host-operation-terminal")
         return { state: "present", record: { value: { operationId: o.operationId, requestDigest: o.requestDigest, operation: o.operation, projection, outcome: finalView(o.outcome) }, revision: op.revision } };
@@ -687,8 +671,9 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     try {
       const ctx = discoveryCtx("proposal-read");
       const prop = await readProposal(ctx, req.input.proposalId);
-      if (prop.state === "absent" || (req.granter.kind === "owner" && prop.row.owner !== req.granter.owner)) return { state: "absent" };
+      if (prop.state === "absent" || prop.row.proposalId !== req.input.proposalId || (req.granter.kind === "owner" && prop.row.owner !== req.granter.owner)) return { state: "absent" };
       const p = prop.row;
+      if (nameRelease && req.granter.kind === "owner" && !await proposalInCurrentBinding(ctx, p, await nameOf(ctx, p.endpoint))) return { state: "absent" };
       if (p.kind === "service-proposal-terminal") return { state: "present", record: { value: view(p), revision: prop.revision } };
       const name = await nameOf(ctx, p.endpoint);
       return { state: "present", record: { value: { proposalId: p.proposalId, proposalDigest: p.proposalDigest, owner: p.owner, endpoint: p.endpoint, instanceId: p.instanceId,
@@ -707,37 +692,31 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     } catch (err) { if (err instanceof Held) return denied("unavailable"); throw err; }
   }
 
-  // ---- name binding (create-only) ----------------------------------------------------------------
+  // ---- name binding and release ------------------------------------------------------------------
 
-  type NameOut = Arms | { state: "bound"; binding: ServiceNameView };
-  /** One zero-history create of the endpoint's name row through this invocation's custody host. Only
-   *  the identical request recovers an existing row; transfer, release and update do not exist. */
-  async function nameBind(req: Extract<ServiceHostRequest, { operation: "name-bind" }>): Promise<NameOut> {
-    const { endpoint: e, owner: o, expectedRevision, claimReference } = req.input;
-    if (expectedRevision !== 0) return denied("unsupported");                                            // never binds
-    let key: string;
-    try { key = serviceNameKey(e); }
+  async function nameOperation(req: Extract<ServiceHostRequest, { operation: "name-bind" | "name-claim-scope" | "name-release" }>, authorized: boolean) {
+    const release = nameRelease;
+    if (!release && (req.operation !== "name-bind" || req.input.expectedRevision !== 0)) return denied("unsupported");
+    if (req.operation === "name-release" && !authorized) return denied("permission-denied");
+    const { endpoint } = req.input;
+    try { serviceNameKey(endpoint); }
     catch (err) { if (err instanceof EpEnvelopeError && err.code === "permission-denied") return denied("permission-denied"); throw err; }
-    const bytes = serviceNameRowBytes({ accountPublicKey, space }, req), requestDigest = contractDigest(req);
     const operationId = serviceHostOperationId(space, req.requestId);
     try {
-      return await invoke({ operation: "name-bind", operationId: null, proposalId: null, owner: null, endpoint: e, instanceId: null, lifecycleUid: null }, async (inv) => {
-        inv.operationId = operationId;
+      const releaseOperationId = release && req.operation === "name-bind" && req.input.expectedRevision > 0
+        ? await discoverReleaseForBind(discoveryCtx("name-bind-discovery"), endpoint, req.input.expectedRevision) : undefined;
+      return await invoke({ operation: req.operation, operationId, proposalId: null, owner: null, endpoint, instanceId: null, lifecycleUid: null,
+        ...(releaseOperationId ? { releaseOperationId } : {}) }, async (inv) => {
         try {
-          const ctx = readCtx(inv, "N-read");
-          for (let n = 0; ; n++) {
-            if (n >= S2A_MAX_REDECIDE) held("contention", ctx.step);
-            const found = await nameOf(ctx, e);
-            if (found !== undefined) {
-              if (found.requestId === req.requestId && found.requestDigest === requestDigest && found.owner === o && found.claimReference === claimReference)
-                return { state: "bound", binding: found };
-              return denied(found.requestId === req.requestId ? "conflict" : "name-bound");
-            }
-            ctx.step = "N-create";
-            await write(ctx, "auth", key, bytes, { create: true });
-            ctx.step = "N-read";
-          }
-        } catch (err) { if (err instanceof Held) return heldArm(inv, err); throw err; }
+          const ctx = readCtx(inv, req.operation);
+          if (req.operation === "name-bind") return await bindOrRebindServiceName(ctx, req, release?.authority);
+          if (req.operation === "name-claim-scope") return await assertServiceNameScope(ctx, req);
+          return await releaseServiceName(ctx, release!.authority, req, operationId);
+        } catch (err) {
+          if (err instanceof Held) return heldArm(inv, err);
+          if (err instanceof EpEnvelopeError && err.code === "unavailable") return unread(req.requestId, "unavailable", req.operation);
+          throw err;
+        }
       });
     } catch (err) { if (err instanceof Held) return unread(req.requestId, err.reason, err.step); throw err; }
   }
@@ -833,6 +812,11 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
       return await invoke({ operation: "serve", serve: req.operation, operationId: id, proposalId: null, owner: o, endpoint: e, instanceId: i,
         lifecycleUid: b.binding.lifecycleUid, contract }, async (inv) => {
         const ctx = readCtx(inv, "S-intent");
+        if (nameRelease) {
+          const current = await nameOf(ctx, e), gate = await endpoint(ctx, bound);
+          if (!current || current.owner !== o || gate.kind !== "approved" || current.revision !== gate.row.nameAuthorityRevision)
+            return deniedServe("permission-denied");
+        }
         const found = await readIntent(ctx, id);
         if (found.state === "value") { if (!sameIntent(found.row, intent)) return deniedServe("conflict"); }
         else {
@@ -1009,6 +993,11 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     catch (err) { if (err instanceof Held) return { kind: "unavailable", detail: `status held (${err.reason} at ${err.step})` }; throw err; }
   }
   async function statusOf(ctx: Ctx, q: ServiceStatusQuery): Promise<ServiceStatusAnswer> {
+    if (nameRelease) {
+      const current = await nameOf(ctx, q.endpoint);
+      if (!current || current.owner !== q.owner || (q.reader.kind === "service" && current.revision !== q.reader.witness.nameAuthorityRevision))
+        return { kind: "not-found" };
+    }
     const status = (s: ServiceAuthorityStatus): ServiceStatusAnswer => ({ kind: "status", status: s });
     const unavailable = (detail: string): ServiceStatusAnswer => ({ kind: "unavailable", detail });
     const readerDigest = q.reader.kind === "service" ? serviceWitnessDigest(q.reader.witness) : null;
@@ -1027,6 +1016,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     }
     const b = await bindingOf(ctx, q.owner, q.endpoint, q.instanceId);
     if (b.state === "absent") return intent === undefined ? { kind: "not-found" } : unavailable("the intent's assignment is not readable");
+    if (nameRelease && !await assignmentInCurrentBinding(ctx, b.row)) return { kind: "not-found" };
     // A service reader's own incarnation before any precedence rule. A fenced assignment keeps no
     // lifecycle, so only the selector check above applies to it.
     if (b.state === "bound" && q.reader.kind === "service" && !namesBinding(q.reader.witness, b.binding)) return { kind: "not-found" };
@@ -1080,7 +1070,13 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
   /** The callout's assignment: the current bound assignment the witness names, never a guess. */
   async function serviceBinding(w: ServiceRegistrationWitness): Promise<ServiceAssignmentBinding> {
     if (tripped !== undefined || closed) throw new EpEnvelopeError("unavailable", "the service host is fenced or closing");
-    const b = await bindingOf(discoveryCtx("C-binding"), w.principal.owner, w.endpoint, w.instanceId);
+    const ctx = discoveryCtx("C-binding");
+    if (nameRelease) {
+      const current = await nameOf(ctx, w.endpoint);
+      if (!current || current.owner !== w.principal.owner || current.revision !== w.nameAuthorityRevision)
+        throw new EpEnvelopeError("permission-denied", "the service witness names no current name binding");
+    }
+    const b = await bindingOf(ctx, w.principal.owner, w.endpoint, w.instanceId);
     if (b.state !== "bound" || b.row.cancel !== null || !namesBinding(w, b.binding))
       throw new EpEnvelopeError("permission-denied", "the service witness names no current bound assignment");
     return { ...b.binding };
@@ -1094,6 +1090,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
       const ctx = discoveryCtx("state-read");
       const asg = await readAssignment(ctx, e, i);
       if (asg.state === "absent" || asg.row.owner !== o) return { state: "absent" };
+      if (nameRelease && !await assignmentInCurrentBinding(ctx, asg.row)) return { state: "absent" };
       const a = asg.row, ids = { proposalId: a.proposalId, assignmentDigest: a.assignmentDigest };
       if (a.state === "fenced") return { state: "revoking", ...ids, operationId: a.cancel.operationId, denyNew: "landed" };
       const gate = await endpoint(ctx, serviceAssignmentGate(discovery.host, a.reservation));
@@ -1115,7 +1112,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     const out = (r: object) => ({ ...env, ...r }) as ServiceHostResult;
     // The latch comes before the ledger and every broker read. A request that could bind holds under its
     // operation coordinate, with no deny-new claim because no gate was read; a read never binds.
-    const binds = req.operation === "decide" || req.operation === "revoke" || req.operation === "name-bind" || req.operation === "caller-grant" || req.operation === "caller-revoke";
+    const binds = req.operation === "decide" || req.operation === "revoke" || req.operation === "name-bind" || req.operation === "name-claim-scope" || req.operation === "name-release" || req.operation === "caller-grant" || req.operation === "caller-revoke";
     if (tripped !== undefined || closed) return out(binds ? unread(req.requestId, "readiness", "open", req.operation === "revoke" ? req.input.expectedAssignmentDigest : undefined) : denied("unavailable"));
     // Check the live appointment before opening the operation gate, even for a replay of a terminal grant.
     const g = req.granter;
@@ -1125,7 +1122,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     switch (req.operation) {
       case "decide": return out(await decide(req, authorized));
       case "revoke": return out(await revoke(req, authorized));
-      case "name-bind": return out(await nameBind(req));
+      case "name-bind": case "name-claim-scope": case "name-release": return out(await nameOperation(req, authorized));
       case "operation-read": return out(authorized ? await operationRead(req) : denied("permission-denied"));
       case "proposal-read": return out(authorized ? await proposalRead(req) : denied("permission-denied"));
       case "name-read": return out(authorized ? await nameRead(req) : denied("permission-denied"));
@@ -1140,7 +1137,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
   }
 
   return Object.freeze({
-    space, accountPublicKey,
+    space, accountPublicKey, releaseSupported: nameRelease !== undefined,
     oversizedRegistrationEffectBytes(request: ServiceRegistrationCoordinates, operationId: string) {
       return oversizedRegistrationEffectBytes(space, opts.dataAccount, request, operationId);
     },

@@ -117,7 +117,7 @@ async function verifyServiceProof(proof: { kind: "service-renewal" | "service-ac
  *  POST takes `{ idpToken, request }`, where `request` is a host request without its granter. The
  *  fresh IdP proof derives the owner, who needs a current interactive row (the engine checks it);
  *  owner operations and reads run under that owner and the engine scopes them to the owner's own
- *  rows. An operator action (`name-bind`, the restore controls, a non-owner revoke) runs only on the
+ *  rows. An operator action (`name-bind`, `name-claim-scope`, the restore controls, a non-owner revoke) runs only on the
  *  loopback face under the operator exchange capability, with the proved subject as its audit id;
  *  the public face refuses it. The route authenticates the granter and never invents one; the
  *  engine's answer, replay included, is returned as is. */

@@ -5,7 +5,7 @@ import {
   CotalEndpoint, DEV_OWNER, EpEnvelopeError, REGISTRY_ENDPOINT, SERVICE_EXITED, SERVICE_READY,
   authorizeServeGrant, epAuthBucket, mintCreds, newIdentity, principalKey, recordsBucket,
   registerServiceInstance, registryClusterArtifacts, registryContractArtifactValues, serveIssuanceGateKv,
-  writeServiceStatus, type RegistryService, type RegistryServiceHandle, type SecretStore,
+  writeServiceStatus, type RegistryService, type RegistryServiceHandle, type RegistryServiceInputs, type SecretStore,
 } from "@cotal-ai/core";
 import { openAuthorityClient, registrationExecutorGrants, type AuthorityClient, type AuthorityClientOpts } from "./authority-client.js";
 import { makeDeliveryAdminHolderEvictor } from "./barrier-evict.js";
@@ -90,6 +90,8 @@ interface RegistryHostOptions {
   ttlSeconds?: number;
   /** Trusted source for the non-policy setting. Deployments without a source keep their existing host configuration. */
   readDiscoveryDecision?: () => Promise<DiscoveryState>;
+  releaseSupported?: RegistryServiceInputs["releaseSupported"];
+  nameBindings?: RegistryServiceInputs["nameBindings"];
 }
 
 /** This is opened only under the auth lane's held plane claim. The factory gets no signing key. */
@@ -320,6 +322,7 @@ async function startRegistryLane(opts: RegistryHostOptions): Promise<void> {
           available();
           const handle = await implementation.start({ space, connection: nc, reader: readerNc!, grant, signal: controller.signal, log,
             onFailure: failure, ...(checkListingDiscovery ? { checkListingDiscovery } : {}),
+            releaseSupported: opts.releaseSupported, nameBindings: opts.nameBindings,
           });
           handles.add(handle);
           if (controller.signal.aborted) { handle.refuse(); await handle.stop(); }
