@@ -1628,6 +1628,7 @@
     "smoke:owned-seats": "tsx bin/smoke/owned-seats.smoke.ts",
     "smoke:run-broker-outage-live": "pnpm --filter cotal-ai... build && tsx bin/smoke/run-broker-outage-live.smoke.ts",
     "smoke:run-host-live": "pnpm --filter cotal-ai... build && tsx bin/smoke/run-host-live.smoke.ts",
+    "smoke:run-admission-restart-live": "pnpm --filter cotal-ai... build && tsx bin/smoke/run-admission-restart-live.smoke.ts",
     "smoke:spawn-lifecycle-state": "tsx bin/smoke/spawn-lifecycle-state.smoke.ts",
     "smoke:readiness:live": "tsx bin/smoke/readiness-window-live.smoke.ts",
     "smoke:claude-presence:live": "tsx bin/smoke/claude-presence-live.smoke.ts",

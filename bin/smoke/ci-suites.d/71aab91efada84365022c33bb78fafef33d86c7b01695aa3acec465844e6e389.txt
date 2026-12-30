@@ -1,0 +1,3 @@
+# Hard-stop a Manager after hosted run admission and before the first journal activation.
+# Read the leftover admission and keyed retry after restart, with an activated take-back control.
+smoke:run-admission-restart-live

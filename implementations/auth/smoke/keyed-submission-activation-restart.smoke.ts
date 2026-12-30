@@ -108,9 +108,12 @@ try {
   await assert.rejects(readKeyedRunSubmission(d.nc, a.space, submission, { deadlineMs: 5000 }));
   const current = await resolveService(d.nc, a.space, "manager", d.caller, { instanceId: remote.state.instanceId, deadlineMs: 10_000 });
   const forbiddenRepin = prepareKeyedRunSubmission(a.space, current, submission.submissionId, source);
-  await assert.rejects(invokeKeyedRunSubmission(d.nc, a.space, forbiddenRepin, { deadlineMs: 5000 }));
+  await assert.rejects(invokeKeyedRunSubmission(d.nc, a.space, forbiddenRepin, { deadlineMs: 5000 }), /not started again; run-submission-status reads it/);
+  const read = await readKeyedRunSubmission(d.nc, a.space, forbiddenRepin, { deadlineMs: 5000 });
+  assert.equal(read.state, "admitted"); assert.equal(read.runId, held.runId); assert.equal(read.processEpoch, remote.epoch);
+  assert.match(read.reason ?? "", /not known whether its run started or can still start/);
   assert.equal(attemptCalls, 1); assert.equal(legacyHostAdmissions, 0);
-  console.log("PASS actual same-instance restart advances epoch, old pinned read and explicit repin cannot adopt or launch original admitted debt");
+  console.log("PASS actual same-instance restart advances epoch, old pinned read and explicit repin cannot adopt or launch original admitted debt, and a read at the new epoch reports it");
   console.log(JSON.stringify({ scope: "additional-only actual signerless activation debt and manager restart, no successful run rerun",
     instanceId: remote.state.instanceId, oldEpoch: previousEpoch, newEpoch: remote.epoch, submissionId: submission.submissionId,
     runId: held.runId, keyedHostCalls, attemptCalls, legacyHostAdmissions, modelSeats: 0 }));
