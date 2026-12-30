@@ -4,8 +4,8 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import {
   acquireLock, assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, checkConversationApprovalPending, checkConversationPendingAnswer,
-  CONVERSATION_SELECTION_VERSIONS, CONVERSATION_SUGGESTED, checkConversationSelection, checkConversationSuggested, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
-  principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
+  CONVERSATION_SELECTION_VERSIONS, CONVERSATION_SUGGESTED, checkConversationSelection, checkConversationSuggested, conversationApprovalRefusal, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
+  principalKey, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
   type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection, type ConversationSuggested,
 } from "@cotal-ai/core";
 import { authDir, checkDiscoveryDocument, checkIdpUrl, codeSpan, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, loginRecoveryCommand, oneLine, resolveTargetOrThrow, spaceSegment, userAuthStateDir, windowsShellWord, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
@@ -14,7 +14,6 @@ import {
   agentCapRefusal, checkConversationMaterial, conversationRetirementPhase, discoverConversationAuthority, legacyAgentCapRefusal, legacyNameTakenRefusal, nameTakenRefusal, selectionRefusal, signedInSpace,
   type ConversationAuthority, type ConversationMaterial,
 } from "./conversation-identity.js";
-import { withProvisioner } from "./provisioner.js";
 import { shellWord } from "./endpoint-errors.js";
 import { confirmConversationResume, ConversationRequestError, createResumeProof, matchesResumeBinding, resumeToken } from "./conversation-resume.js";
 
@@ -54,7 +53,7 @@ interface SavedIdentity {
    *  saved before with no issued identity from before it is sent again. Its issued answer must
    *  carry the person's decision. */
   remote?: { url: string; idpUrl: string; material?: ConversationMaterial; approval?: { pending?: ConversationApprovalPending } };
-  /** Issued before connection approval. A new local identity is refused: no human approval exists here. */
+  /** Signed on this computer before connection approval. It can only be ended: no human approval exists here. */
   local?: { owner: string; actor: string; lifecycleUid: string; sentinelCreds?: string };
 }
 
@@ -498,7 +497,10 @@ async function provisionRequest(
       save(dir, record);
       if (process.platform !== "win32") { syncFile(root); syncFile(dirname(root)); }
     }
-    if (record.remote && !resumed) {
+    // Signed here before a person approved each connection. Nothing local can confirm what it may do now, so it only ends.
+    if (!record.remote)
+      throw new Error("this mesh has no human approval for a new conversation identity, so this unfinished one was not issued; disconnect it to remove its saved request");
+    if (!resumed) {
       if (!authority || record.remote.url !== authority.url || record.remote.idpUrl !== target.userAuth?.idp.url)
         throw new Error("conversation identity authority changed; the saved identity was retained");
       // Only an exact replay of an issued identity may go to an authority without approval.
@@ -521,35 +523,25 @@ async function provisionRequest(
       if (record.remote.material && JSON.stringify(record.remote.material) !== JSON.stringify(outcome.material))
         throw new Error("conversation identity replay changed its saved lifecycle or grant");
       record.remote.material = outcome.material;
-    } else if (!record.remote) {
-      // An identity granted here before connection approval resumes exactly. One without a
-      // confirmed grant is not issued now: no human approval exists on this path.
-      const local = record.local!;
-      if (!local.sentinelCreds)
-        throw new Error("this mesh has no human approval for a new conversation identity, so this unfinished one was not issued; disconnect it to remove its saved request");
-      const grant = conversationGrant(local, record.selection);
-      await withProvisioner({ space: target.space, servers: target.server, auth: infra! }, "app-provisioner", (provisioner) =>
-        provisionAgentDurables(provisioner, local, { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) }));
     }
     // A sign-out may have come by while this chat held its record. The approval was that sign-in's, so it ends with it.
-    if (record.remote && markedSignedOut(dir, record)) {
+    if (markedSignedOut(dir, record)) {
       record.signOutCleanup = true;
       save(dir, record);
       throw new Error(`This computer signed out while this conversation was connecting, so nothing was connected.${accountSignInHint(record.remote.idpUrl)} Then connect again to ask for a new approval.`);
     }
-    if (watch && record.remote) {
+    const material = record.remote.material!;
+    const grant = resumed?.grant ?? material.grant;
+    if (watch) {
       save(dir, record);
-      return { env: {}, retire: { dir }, grant: resumed?.grant ?? record.remote.material!.grant };
+      return { env: {}, retire: { dir }, grant };
     }
     record.state = "ready";
     save(dir, record);
-    const material = record.remote?.material ?? record.local!;
-    const grant = resumed?.grant ?? record.remote?.material?.grant ?? conversationGrant(record.local!, record.selection);
     writeSecretFileAtomic(join(dir, "actor.token"), record.proof ? CONVERSATION_RESUME_PREFIX + JSON.stringify(record.proof) : record.token);
-    writeSecretFileAtomic(join(dir, "sentinel.creds"), material.sentinelCreds!);
+    writeSecretFileAtomic(join(dir, "sentinel.creds"), material.sentinelCreds);
     const bearer = [process.execPath, ...process.execArgv, process.argv[1]!, provider.agentBearerCommand,
-      ...(record.remote ? ["--exchange-url", record.remote.material!.exchangeUrl] : ["--dir", userAuthStateDir(target.root, target.space)]),
-      "--space", target.space, "--owner", material.owner, "--actor", material.actor, "--token-file", join(dir, "actor.token")];
+      "--exchange-url", material.exchangeUrl, "--space", target.space, "--owner", material.owner, "--actor", material.actor, "--token-file", join(dir, "actor.token")];
     return { env: {
       COTAL_SPACE: target.space, COTAL_SERVERS: target.server, COTAL_NAME: name, COTAL_TLS: target.tlsRequired ? "1" : "0",
       COTAL_OWNER: material.owner, COTAL_ACTOR: material.actor, COTAL_LIFECYCLE_UID: material.lifecycleUid,
@@ -557,8 +549,7 @@ async function provisionRequest(
       COTAL_SUBSCRIBE: "", COTAL_ALLOW_SUBSCRIBE: grant.allowSubscribe.join(","), COTAL_ALLOW_PUBLISH: grant.allowPublish.join(","),
       ...(grant.role ? { COTAL_ROLE: grant.role } : {}), ...(resumed?.grant || grant.scope.length ? { COTAL_CAPABILITIES: grant.scope.join(",") } : {}),
       COTAL_WORKSPACE_ROOT: homeCotalDir(), ...(events ? { COTAL_EVENTS: "1" } : {}),
-      ...(record.remote ? { COTAL_RETIRE_APPROVAL_SESSION: "1" } : {}),
-      ...(record.remote && !record.proof ? { COTAL_RELEASE_PROOFLESS_APPROVAL: "1" } : {}),
+      COTAL_RETIRE_APPROVAL_SESSION: "1", ...(!record.proof ? { COTAL_RELEASE_PROOFLESS_APPROVAL: "1" } : {}),
       ...(hasIssuedApproval(record) ? { COTAL_CONVERSATION_APPROVAL: resumed ? "resumed" : "resumable" } : {}),
       ...(policy?.events === "required" ? { COTAL_EVENTS_REQUIRED: "1" } : {}),
     }, retire: { dir }, grant, ...(resumed?.grant ? { accessChanged: true } : {}) };
