@@ -9,6 +9,8 @@ import { registryCommandDefs } from "./serve.js";
 /** Serve one auth-owned registry. The host retains every credential and connection's custody. */
 export async function startRegistryService(inputs: RegistryServiceInputs): Promise<RegistryServiceHandle> {
   const { space, connection, reader, grant, signal, log } = inputs;
+  const { releaseSupported, nameBindings } = inputs;
+  if (releaseSupported && !nameBindings) throw new Error("registry name release requires a current name binding view");
   if (grant.endpoint !== REGISTRY_ENDPOINT || grant.space !== space)
     throw new Error("the registry grant must name this space's registry endpoint");
   if (reader === connection) throw new Error("the registry reader and serving connection must be separate");
@@ -47,7 +49,7 @@ export async function startRegistryService(inputs: RegistryServiceInputs): Promi
     artifact: (digest) => guarded((r) => r.artifact(digest)),
   };
   const checkListing = inputs.checkListingDiscovery;
-  const commands = registryCommandDefs({ space, mode: "authed", reads, log }).map((def) => ({
+  const commands = registryCommandDefs({ space, mode: "authed", reads, log, releaseSupported, nameBindings }).map((def) => ({
     ...def,
     handler: async (ctx: Parameters<typeof def.handler>[0]) => {
       const checkDiscovery = def.command === REGISTRY_ENDPOINTS_COMMAND ? checkListing : undefined;

@@ -10,7 +10,7 @@ import { resolveState, type ResolveGate } from "./resolve-state.js";
 import { resolveSubjects } from "./resolve-subjects.js";
 import { projectVisible } from "./resolve-visible.js";
 
-type Binding = { endpoint: string; owner: string };
+type Binding = { endpoint: string; owner: string; revision?: number; requestId?: string };
 type ServiceRecord = { clusterDigests: string[]; protocol: RegistryResolveInstance["protocol"]; revision: number };
 type Registration = ServiceRecord & Omit<RegistryResolveInstance, "state"> & { commands: ClusterCommand[] };
 type Instance = Registration & { state: RegistryResolveInstance["state"] };
@@ -22,6 +22,8 @@ export interface TrustedView {
   binding(endpoint: string): Promise<Binding | undefined>;
   see(ref: IssuedAuthorityRef, binding: Binding): Promise<boolean>;
   currentRows(ref: IssuedAuthorityRef, endpoint: string): Promise<IssuedSubjectPermission>;
+  /** True only when this caller's admitted grant names an earlier binding of this name. */
+  rebound?(ref: IssuedAuthorityRef, binding: Binding): Promise<boolean>;
   /** A validated issuance gate and its broker timestamp. Throw on a read fault. */
   gate(endpoint: string, instanceId: string): Promise<ResolveGate | undefined>;
   /** Whether the cancel-bound operation for this gate's assignment records cancelled-nonterminal. */
@@ -68,6 +70,11 @@ async function lookupBinding(opts: ResolveAnswerOptions, endpoint: string): Prom
     const binding = await opts.view.binding(endpoint);
     if (binding !== undefined && binding.endpoint === endpoint) {
       assertBoundedOwner(binding.owner, "endpoint owner");
+      if (binding.revision !== undefined || binding.requestId !== undefined) {
+        if (!Number.isSafeInteger(binding.revision) || binding.revision! < 1 || typeof binding.requestId !== "string" || !/^[0-9a-f]{32}$/.test(binding.requestId))
+          throw new Error("the trusted view returned invalid name binding coordinates");
+        return { endpoint, owner: binding.owner, revision: binding.revision, requestId: binding.requestId };
+      }
       return { endpoint, owner: binding.owner };
     }
   } catch (error) {
@@ -76,11 +83,12 @@ async function lookupBinding(opts: ResolveAnswerOptions, endpoint: string): Prom
   throw notVisible();
 }
 
-async function registrations(reads: ResolveReads, endpoint: string): Promise<Registration[]> {
+async function registrations(reads: ResolveReads, endpoint: string, current?: (instanceId: string, revision: number) => Promise<boolean>): Promise<Registration[]> {
   const found: Registration[] = [];
   for (const instanceId of [...new Set(await reads.instances(endpoint))].sort()) {
     const service = await reads.service(endpoint, instanceId);
     if (!service) continue; // Withdrawn between enumeration and lookup.
+    if (current && !await current(instanceId, service.revision)) continue;
     const { clusterDigests, protocol } = service;
     const declaration = await readDeclarations((digest) => reads.artifact(digest), clusterDigests, protocol.v, true);
     found.push({ instanceId, clusterDigests, protocol: { v: protocol.v }, revision: service.revision, ...declaration });
@@ -145,12 +153,12 @@ function hiddenDeclarations(names: ReadonlySet<string>, instances: Instance[]): 
   });
 }
 
-async function stepThree(opts: ResolveAnswerOptions, endpoint: string, subjects: ReturnType<typeof resolveSubjects>) {
+async function stepThree(opts: ResolveAnswerOptions, endpoint: string, subjects: ReturnType<typeof resolveSubjects>, registered: () => Promise<Registration[]>) {
   const names = new Set([...subjects.literalNames].filter((name) => subjects.permits(name)));
   let records: Registration[] | undefined;
   if (subjects.hasWildcard()) {
     try {
-      records = await registrations(opts.reads, endpoint);
+      records = await registered();
     } catch (error) {
       failed(opts, "the callable-name records read", error);
       throw notVisible();
@@ -176,6 +184,13 @@ async function answerBound(
     failed(opts, "the see decision read", error);
   }
   if (see !== true && !resolveSubjects(ref, endpoint, [ceiling]).permits()) throw notVisible();
+  if (binding.revision !== undefined) {
+    let rebound: boolean | undefined;
+    try { rebound = await opts.view.rebound?.(ref, binding); }
+    catch (error) { failed(opts, "the caller binding read", error); }
+    if (rebound === true) throw see === true ? new ResolveRefusal("permission-denied", "name-rebound") : notVisible();
+    if (rebound !== false) throw see === true ? unavailable() : notVisible();
+  }
   let current: IssuedSubjectPermission;
   try {
     current = readIssuedSubjectPermission(await opts.view.currentRows(ref, endpoint));
@@ -184,15 +199,19 @@ async function answerBound(
     throw see === true ? unavailable() : notVisible();
   }
   const permissions = [ceiling, current] as const;
+  const registered = () => registrations(opts.reads, endpoint, binding.revision === undefined ? undefined : async (instanceId, revision) => {
+    const gate = await opts.view.gate(endpoint, instanceId);
+    return gate !== undefined && gate.row.nameAuthorityRevision === binding.revision && gate.row.registrationRevision === revision;
+  });
   if (see === true) {
-    const instances = await readStates(opts, endpoint, await registrations(opts.reads, endpoint));
+    const instances = await readStates(opts, endpoint, await registered());
     return { endpoint, owner, instances: instances.map(visibleInstance), ...projectVisible(ref, endpoint, permissions, instances).projection };
   }
   const subjects = resolveSubjects(ref, endpoint, permissions);
   if (!subjects.permits()) throw notVisible();
-  const { names, records } = await stepThree(opts, endpoint, subjects);
+  const { names, records } = await stepThree(opts, endpoint, subjects, registered);
   if (see === undefined) throw unavailable();
-  const instances = await readStates(opts, endpoint, records ?? await registrations(opts.reads, endpoint));
+  const instances = await readStates(opts, endpoint, records ?? await registered());
   return { endpoint, owner, instances: seeDeniedInstances(instances), commands: hiddenDeclarations(names, instances) };
 }
 

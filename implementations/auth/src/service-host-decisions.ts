@@ -41,6 +41,7 @@ export interface ServiceHostDecisionsDeps {
   discoveryHeld: (operationId: string, requestDigest: string, found: Read<Op> | undefined, e: Held, assignmentDigest?: string) => Arms;
   authorityCtx: (inv: Inv, notAfterMs: number, step: string) => Ctx;
   coverCustody: (inv: Inv, ctx: Ctx, reservation: ServiceUidCustodyV1, run: "bootstrap" | "cancel") => void;
+  releaseSupported?: boolean;
   /** Verified-gone connection eviction for a revoked assignment's serving principal; when omitted,
    *  V5 eviction is skipped and `cancelled-nonterminal` is confirmed from deny-new alone. */
   evictPrincipal?: (principal: string) => Promise<EvictionResult>;
@@ -86,7 +87,7 @@ export function serviceHostDecisions(deps: ServiceHostDecisionsDeps) {
 
   const tombstone = (p: ProposalLive, state: ProposalTerminal["state"], operationId: string | null, approvalDigest: string | null, reason: ServiceProposalCloseReason | null): ProposalTerminal => ({
     v: 1, kind: "service-proposal-terminal", proposalId: p.proposalId, proposalDigest: p.proposalDigest, owner: p.owner, endpoint: p.endpoint, instanceId: p.instanceId,
-    register: p.register, state, operationId, approvalDigest, reason, atMs: Date.now() });
+    register: p.register, state, operationId, approvalDigest, reason, atMs: Date.now(), ...(p.nameBinding ? { nameBinding: p.nameBinding } : {}) });
   const causeReason = (c: Cancel | null): "expired" | "revoked" => (c?.cause === "approval-expired" ? "expired" : "revoked");
   const toRefusal = (t: ProposalTerminal): { reason: ServiceOperationRefusal; bound?: string } =>
     t.state === "approved" ? { reason: "superseded", bound: t.operationId ?? undefined } : { reason: t.reason ?? "expired" };
@@ -215,6 +216,8 @@ export function serviceHostDecisions(deps: ServiceHostDecisionsDeps) {
       if (!eligible(await readCapacity(ctx), now).some(isEntry(proposalId, p.register.requestId))) return out(denied("expired"));
       const name = await nameOf(ctx, p.endpoint);
       if (name === undefined || name.owner !== p.owner) return out(denied("name-claim-required"));
+      if (deps.releaseSupported && (!p.nameBinding || name.revision !== p.nameBinding.revision || name.requestId !== p.nameBinding.requestId))
+        return out(denied("conflict"));
       if (name.revision !== req.input.expectedNameRevision) return out(denied("conflict"));
       const ceiling = parseEndpointCapabilities(req.input.callerCeiling);
       if (ceiling.some((c) => !ceilingEntryAdmitted(c, p))) return out(denied("bad-request"));
@@ -381,6 +384,10 @@ export function serviceHostDecisions(deps: ServiceHostDecisionsDeps) {
 
     /** A5b-A5d after A5a: proposal terminal, capacity release, then compaction once no debt remains. */
     async function finishApproved(inv: Inv, ctx: Ctx, result: ServiceApprovalResult, outcome: ServiceHostOutcome): Promise<DecideOut> {
+      if (deps.releaseSupported) {
+        const name = await nameOf(ctx, result.assignment.endpoint);
+        if (!name || name.owner !== granterOwner || name.revision !== result.nameAuthorityRevision) return denied("conflict");
+      }
       ctx.step = "A5b-proposal";
       const prop = await closeProposal(ctx, result.proposalId, (p) => p.state.state === "approving" && p.state.operationId === result.operationId
         ? tombstone(p, "approved", result.operationId, result.approvalDigest, null) : undefined);

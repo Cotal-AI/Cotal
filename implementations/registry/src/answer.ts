@@ -22,6 +22,7 @@ import {
   mintLifecycleUid,
   projectCommandCoverage,
   REGISTRY_PAGE_LIMIT,
+  REGISTRY_RESERVED_ENDPOINTS,
   type ClusterCommand,
   type CoverageParam,
   type CoveredForm,
@@ -37,6 +38,7 @@ import {
   type RegistryEndpointsInput,
   type RegistryEndpointsOutput,
   type RegistryInstance,
+  type RegistryNameBindings,
 } from "@cotal-ai/core";
 import { readDeclarations } from "./declarations.js";
 
@@ -63,8 +65,25 @@ export interface RegistryAnswerOptions {
   /** `open`: no permission system, every registered endpoint is callable. */
   mode: "authed" | "open";
   reads: RegistryReads;
+  /** Required when the host can release names. It is the same trusted view used for resolve. */
+  nameBindings?: RegistryNameBindings;
+  releaseSupported?: boolean;
   /** Where a failed read's detail goes. The caller is told only that the read failed. */
   log: (line: string) => void;
+}
+
+async function boundListingInstances(opts: RegistryAnswerOptions, endpoint: string, instanceIds: readonly string[]): Promise<string[]> {
+  const view = opts.nameBindings;
+  if (!view || REGISTRY_RESERVED_ENDPOINTS.some((name) => name === endpoint)) return [...instanceIds];
+  const binding = await view.binding(endpoint);
+  if (!binding || binding.endpoint !== endpoint || !Number.isSafeInteger(binding.revision) || binding.revision! < 1 ||
+      typeof binding.requestId !== "string" || !/^[0-9a-f]{32}$/.test(binding.requestId)) return [];
+  const current: string[] = [];
+  for (const id of instanceIds) {
+    const [gate, spec] = await Promise.all([view.gate(endpoint, id), view.service(endpoint, id)]);
+    if (gate && spec && gate.row.nameAuthorityRevision === binding.revision && gate.row.registrationRevision === spec.revision) current.push(id);
+  }
+  return current;
 }
 
 /** The most bytes one page is built to. The serve layer also caps it at the connection's ceiling. */
@@ -317,6 +336,7 @@ export async function answerEndpoints(opts: RegistryAnswerOptions, ctx: Pick<EpS
     throw new EpEnvelopeError("unavailable", "the registry could not read the space's endpoint records; nothing is listed");
   };
   const limit = input.limit ?? REGISTRY_PAGE_LIMIT;
+  await opts.nameBindings?.check().catch(recordsFailed);
   const byEndpoint = new Map<string, string[]>();
   for (const { endpoint, instanceId } of await opts.reads.instances().catch(recordsFailed)) byEndpoint.set(endpoint, [...(byEndpoint.get(endpoint) ?? []), instanceId]);
   const names = [...byEndpoint.keys()].filter((name) => input.after === undefined || name > input.after).sort();
@@ -325,7 +345,9 @@ export async function answerEndpoints(opts: RegistryAnswerOptions, ctx: Pick<EpS
   for (let i = 0; i < names.length; i++) {
     const name = names[i]!;
     if (rows.length === limit) return { rows, next: rows[rows.length - 1]!.endpoint, source };
-    const row = await endpointRow(opts, name, byEndpoint.get(name)!.sort(), ceiling, triple).catch(recordsFailed);
+    const ids = await boundListingInstances(opts, name, byEndpoint.get(name)!.sort()).catch(recordsFailed);
+    if (ids.length === 0) continue;
+    const row = await endpointRow(opts, name, ids, ceiling, triple).catch(recordsFailed);
     if (row === undefined) continue;
     const page = { rows: [...rows, row], next: name, source };
     if (ctx.replyFits !== undefined && !ctx.replyFits(page, REGISTRY_PAGE_BYTES)) {

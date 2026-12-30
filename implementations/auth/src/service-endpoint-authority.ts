@@ -25,7 +25,7 @@ export const SERVICE_ENDPOINT_HOST_PATH = "/service-endpoint-host";
 
 /** The host operations only an operator grants: a name binding, a non-owner revoke and the restore
  *  controls. Everything else is the owner's, scoped by the engine to that owner's own rows. */
-const OPERATOR_HOST_OPERATIONS: ReadonlySet<string> = new Set(["name-bind", "quarantine-restored", "admission-open"]);
+const OPERATOR_HOST_OPERATIONS: ReadonlySet<string> = new Set(["name-bind", "name-claim-scope", "quarantine-restored", "admission-open"]);
 
 /** The granter the route passes for one request shape: the proved owner for owner operations, the
  *  capability holder (named by the proved subject for audit) for operator operations. A revoke is

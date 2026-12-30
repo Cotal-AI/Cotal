@@ -102,6 +102,7 @@ import { activateLifecycleAtUid, observeGate, openLifecycleRegistry, readLifecyc
 import { type ServiceEndpointHost } from "./service-host-contract.js";
 import { handleServiceManagement } from "./service-management.js";
 import { openServiceHostEffect, openServiceHostOperations, type ServiceHostEffect, type ServiceHostEffectScope, type ServiceHostOperations, type ServiceHostOperationsOptions } from "./service-host-ops.js";
+import { attachRestoreNameReader } from "./native-service-name.js";
 import { SERVICE_ENDPOINT_AUTHORITY_PATH, SERVICE_ENDPOINT_HOST_PATH, type ServiceAuthorityDoor } from "./service-endpoint-authority.js";
 import { serviceRequestAdmission } from "./service-request-admission.js";
 import { openAuthLedgerScannerCandidate } from "./ledger-scanner.js";
@@ -330,7 +331,8 @@ export interface OpenAuthAuthorityPlaneOptions extends AuthServiceRuntimeOptions
    *  admission write. `callerPayload` explicitly enables actual standalone-broker payload bootstrap
    *  from fresh host-only VARZ observer credentials; omission never enables positive caller issuance.
    *  `admitRequests` enables only the private loopback admission arm and its listing-rail copies. */
-  serviceEndpoints?: { startup: NonNullable<ServiceHostOperationsOptions["startup"]>; callerPayload?: ServiceCallerPayloadBootstrap; admitRequests?: true };
+  serviceEndpoints?: { startup: NonNullable<ServiceHostOperationsOptions["startup"]>; callerPayload?: ServiceCallerPayloadBootstrap;
+    admitRequests?: true; nameRelease?: ServiceHostOperationsOptions["nameRelease"] };
   /** SMOKE-ONLY service host hooks: the discovery registry with a kill switch for its connection,
    *  each effect before the engine uses it, and the admission policy/actor read counters. Production compositions never
    *  set this. */
@@ -435,14 +437,32 @@ function retainedLifecycleHeadReader(
   };
 }
 
-/** The body of the plane opener, which owns the unwind of a failed construction. */
-async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwind: (() => Promise<unknown>)[], teardown: { started: boolean }, onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"], releasePolicy?: ReleasePolicy): Promise<AuthAuthorityPlane> {
-  const interactiveManagerSelection = runtimeSelection(opts);
-  await assertMediatedProfilesServed(opts.dir, opts.space, opts.liveChannelAdmission, opts.liveRightsChannelPolicy);
+// The issuer connection holds only the contract store's exact-subject Direct Get.
+async function serviceContractReader(nc: NatsConnection, space: string) {
+  const contractStore = await contractStoreContext(nc, space);
+  return async (digest: string): Promise<unknown> => {
+    const bytes = await fetchContractArtifact(contractStore, contractRefToHex(digest));
+    if (!bytes) throw new EpEnvelopeError("failed-precondition", `the registered contract artifact ${digest} is not readable`);
+    return JSON.parse(new TextDecoder().decode(bytes));
+  };
+}
+
+function registryNameRelease(opts: OpenAuthAuthorityPlaneOptions) {
   if (opts.registry !== undefined && opts.registryStore === undefined)
     throw new Error("auth-service: registry requires an explicitly assigned secret store");
   if (opts.registry === undefined && opts.registryCredentialTtlSeconds !== undefined)
     throw new Error("auth-service: registryCredentialTtlSeconds requires a registry implementation");
+  const release = opts.serviceEndpoints?.nameRelease;
+  if (!opts.registry || release?.releaseSupported !== true) return {};
+  if (!release.nameBindings) throw new Error("registry name release requires a current name binding view");
+  return { releaseSupported: true, nameBindings: release.nameBindings };
+}
+
+/** The body of the plane opener, which owns the unwind of a failed construction. */
+async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwind: (() => Promise<unknown>)[], teardown: { started: boolean }, onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"], releasePolicy?: ReleasePolicy): Promise<AuthAuthorityPlane> {
+  const interactiveManagerSelection = runtimeSelection(opts);
+  await assertMediatedProfilesServed(opts.dir, opts.space, opts.liveChannelAdmission, opts.liveRightsChannelPolicy);
+  const registryRelease = registryNameRelease(opts);
   const { server, space, dataAccount, log } = opts;
   const cancelObservations = new RunCancelObservations(space, opts.runCancelLimits);
   const standingTtl = opts.standingRenewableTtlSeconds ?? STANDING_RENEWABLE_TTL_SEC;
@@ -626,6 +646,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     await openAuthRegistry({
       server, space, dataAccount, log, onConnection, store: opts.registryStore!,
       implementation: opts.registry, signal: registryFence.signal,
+      ...registryRelease,
       ...(opts.registryCredentialTtlSeconds !== undefined ? { ttlSeconds: opts.registryCredentialTtlSeconds } : {}),
       onCustody: (handle) => { registryHost = handle; },
       onFailure: (reason) => fencePlane(reason),
@@ -711,6 +732,8 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   const drainCallerPayload = async () => { await Promise.allSettled([...payloadFlights]); };
   unwind.push(drainCallerPayload);
   if (opts.serviceEndpoints !== undefined) {
+    if (opts.serviceEndpoints.nameRelease?.releaseSupported === true && opts.serviceEndpoints.admitRequests === true)
+      throw new EpEnvelopeError("failed-precondition", "the stock service request admission does not retain binding-scoped request closure evidence");
     const label = `cotal:service-host-discovery:${space}`;
     const d = discoveryClient = await openAuthorityClient({ onConnection, server, space, dataAccount, label, grants: (id) => serviceHostDiscoveryGrants(space, id), log,
       onRenewalFailure: () => {
@@ -722,17 +745,11 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     const discovery = await openLifecycleRegistry(d.nc, space);
     await opts.probeServiceHost?.discovery?.({ registry: discovery, kill: () => d.close() });
     const probeEffect = opts.probeServiceHost?.effect;
-    // Serving reads registered closures from the contract store on the issuer's connection, which
-    // holds only the store's exact-subject Direct Get.
-    const contractStore = await contractStoreContext(remoteIssuer.nc, space);
-    const readContractArtifact = async (digest: string): Promise<unknown> => {
-      const bytes = await fetchContractArtifact(contractStore, contractRefToHex(digest));
-      if (!bytes) throw new EpEnvelopeError("failed-precondition", `the registered contract artifact ${digest} is not readable`);
-      return JSON.parse(new TextDecoder().decode(bytes));
-    };
+    const readContractArtifact = await serviceContractReader(remoteIssuer.nc, space);
     const engine = await openServiceHostOperations({
       discovery, hold: hold!, accountPublicKey: dataAccount.pub, dataAccount, ledgerDir: opts.dir, startup: opts.serviceEndpoints.startup,
       serving: { readContractArtifact },
+      nameRelease: opts.serviceEndpoints.nameRelease,
       evictPrincipal: (principal) => evictPrincipal(principal),
       openEffect: async (scope) => {
         const opened = await openServiceHostEffect({ onConnection, server, space, dataAccount, log }, scope);
@@ -744,6 +761,8 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
         return effect;
       },
     });
+    const { startup, nameRelease } = opts.serviceEndpoints;
+    attachRestoreNameReader(registry, startup.kind === "restore", nameRelease);
     unwind.push(() => engine.close());
     if (opts.serviceEndpoints.callerPayload !== undefined) {
       verifyCallerPayload = await bootstrapServiceCallerPayload({ onConnection, registry: discovery, hold: hold!, servers: server,
@@ -766,7 +785,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     unwind.push(() => cw.close());
     fenceOnLoss(cw, calloutLabel);
     SERVICE_CALLOUTS.set(engine.handle, createNativeServiceCalloutAuthority({
-      registry: await openLifecycleRegistry(cw.nc, space), reader: () => reader.current(), dataAccount,
+      registry: attachRestoreNameReader(await openLifecycleRegistry(cw.nc, space), startup.kind === "restore", nameRelease), reader: () => reader.current(), dataAccount,
       resolveAssignment: (witness) => engine.serviceBinding(witness), readClusterArtifact: readContractArtifact, assertOpen: () => refuseIfFenced(),
     }));
   }

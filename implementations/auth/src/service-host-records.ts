@@ -1,7 +1,7 @@
 /** Closed service host record grammar and immutable bounds. Internal to the auth package. */
 import { assertBoundedOwner, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, contractDigest, endpointToken, isContractDigest, parseEndpointCapabilities, parseNativeUidCustody, type EpCapability, type EpCommandAuthority, type ServicePrincipal, type ServiceUidCustodyV1 } from "@cotal-ai/core";
 import { parseServiceCallerGrant } from "./service-caller-policy.js";
-import { parseServiceHostRequest, parseServiceProposalClusters, parseServiceProposalCommands, type ServiceApprovalResult, type ServiceCallerGrant, type ServiceHostDebt, type ServiceHostGranter, type ServiceHostInputs, type ServiceOperationKind, type ServiceOperationProjection, type ServiceOperationRefusal, type ServiceProposalCloseReason, type ServiceProposalTombstoneView } from "./service-host-contract.js";
+import { parseServiceHostRequest, parseServiceProposalClusters, parseServiceProposalCommands, type ServiceApprovalResult, type ServiceCallerGrant, type ServiceHostDebt, type ServiceHostGranter, type ServiceHostInputs, type ServiceNameBindingRef, type ServiceOperationKind, type ServiceOperationProjection, type ServiceOperationRefusal, type ServiceProposalCloseReason, type ServiceProposalTombstoneView } from "./service-host-contract.js";
 import { message } from "./service-write.js";
 
 const S2A_MAX_PENDING = 256;
@@ -62,7 +62,7 @@ interface Account { accountPublicKey: string; space: string }
 
 interface Projection extends ServiceOperationProjection {}
 
-type RegisterPlan = { kind: "register"; proposalId: string; proposalDigest: string; createdAtMs: number; expiresAtMs: number };
+type RegisterPlan = { kind: "register"; proposalId: string; proposalDigest: string; createdAtMs: number; expiresAtMs: number; nameBinding?: ServiceNameBindingRef };
 
 type ApprovePlan = { kind: "approve"; proposalId: string; proposalDigest: string; proposalRevision: number; nameRevision: number;
   reservation: ServiceUidCustodyV1; callerCeiling: EpCapability[]; approvalExpiresAt: number | null };
@@ -134,6 +134,7 @@ interface ProposalLive {
   v: 1; kind: "service-proposal"; proposalId: string; proposalDigest: string; account: Account; owner: string; endpoint: string; instanceId: string;
   register: { requestId: string; requestDigest: string; operationId: string }; createdAtMs: number; expiresAtMs: number;
   clusterDigests: string[]; commands: Command[];
+  nameBinding?: ServiceNameBindingRef;
   state: { state: "proposed" } | { state: "approving"; operationId: string; assignmentDigest: string };
 }
 
@@ -141,6 +142,7 @@ interface ProposalTerminal {
   v: 1; kind: "service-proposal-terminal"; proposalId: string; proposalDigest: string; owner: string; endpoint: string; instanceId: string;
   register: { requestId: string; requestDigest: string; operationId: string }; state: "approved" | "refused" | "expired";
   operationId: string | null; approvalDigest: string | null; reason: ServiceProposalCloseReason | null; atMs: number;
+  nameBinding?: ProposalLive["nameBinding"];
 }
 
 type Proposal = ProposalLive | ProposalTerminal;
@@ -228,8 +230,8 @@ const withStatus = (body: GrantBody, status: ServiceCallerGrant["status"]): Serv
 function plan(raw: unknown): Plan {
   const o = raw as Rec;
   switch (o?.kind) {
-    case "register": closed(raw, ["kind", "proposalId", "proposalDigest", "createdAtMs", "expiresAtMs"]);
-      return { kind: "register", proposalId: hexN(o.proposalId, 64), proposalDigest: digest(o.proposalDigest), createdAtMs: ms(o.createdAtMs), expiresAtMs: ms(o.expiresAtMs) };
+    case "register": closed(raw, ["kind", "proposalId", "proposalDigest", "createdAtMs", "expiresAtMs"], ["nameBinding"]);
+      return { kind: "register", proposalId: hexN(o.proposalId, 64), proposalDigest: digest(o.proposalDigest), createdAtMs: ms(o.createdAtMs), expiresAtMs: ms(o.expiresAtMs), ...proposalNameBinding(o) };
     case "approve": closed(raw, ["kind", "proposalId", "proposalDigest", "proposalRevision", "nameRevision", "reservation", "callerCeiling", "approvalExpiresAt"]);
       return { kind: "approve", proposalId: hexN(o.proposalId, 64), proposalDigest: digest(o.proposalDigest), proposalRevision: ms(o.proposalRevision),
         nameRevision: ms(o.nameRevision), reservation: reservation(o.reservation), callerCeiling: grammar(() => parseEndpointCapabilities(o.callerCeiling)),
@@ -341,7 +343,7 @@ const registerRef = (raw: unknown) => { const r = closed(raw, ["requestId", "req
 export function parseServiceProposalRecord(raw: unknown): Proposal {
   const o = raw as Rec;
   if (o?.kind === "service-proposal") {
-    closed(raw, ["v", "kind", "proposalId", "proposalDigest", "account", "owner", "endpoint", "instanceId", "register", "createdAtMs", "expiresAtMs", "clusterDigests", "commands", "state"]);
+    closed(raw, ["v", "kind", "proposalId", "proposalDigest", "account", "owner", "endpoint", "instanceId", "register", "createdAtMs", "expiresAtMs", "clusterDigests", "commands", "state"], ["nameBinding"]);
     if (o.v !== 1) bad("unknown version");
     const s = o.state as Rec;
     const state = s?.state === "proposed" ? (closed(s, ["state"]), { state: "proposed" as const })
@@ -349,16 +351,24 @@ export function parseServiceProposalRecord(raw: unknown): Proposal {
     return { v: 1, kind: "service-proposal", proposalId: hexN(o.proposalId, 64), proposalDigest: digest(o.proposalDigest), account: account(o.account),
       owner: owner(o.owner), endpoint: endpointName(o.endpoint), instanceId: token(o.instanceId, "instanceId"), register: registerRef(o.register),
       createdAtMs: ms(o.createdAtMs), expiresAtMs: ms(o.expiresAtMs), clusterDigests: grammar(() => parseServiceProposalClusters(o.clusterDigests)),
-      commands: grammar(() => parseServiceProposalCommands(o.commands)), state };
+      commands: grammar(() => parseServiceProposalCommands(o.commands)), state, ...proposalNameBinding(o) };
   }
-  closed(raw, ["v", "kind", "proposalId", "proposalDigest", "owner", "endpoint", "instanceId", "register", "state", "operationId", "approvalDigest", "reason", "atMs"]);
+  closed(raw, ["v", "kind", "proposalId", "proposalDigest", "owner", "endpoint", "instanceId", "register", "state", "operationId", "approvalDigest", "reason", "atMs"], ["nameBinding"]);
   if (o.v !== 1 || o.kind !== "service-proposal-terminal") bad("unknown version or kind");
   const t: ProposalTerminal = { v: 1, kind: "service-proposal-terminal", proposalId: hexN(o.proposalId, 64), proposalDigest: digest(o.proposalDigest), owner: owner(o.owner),
     endpoint: endpointName(o.endpoint), instanceId: token(o.instanceId, "instanceId"), register: registerRef(o.register), state: pick(o.state, ["approved", "refused", "expired"] as const),
     operationId: o.operationId === null ? null : hexN(o.operationId, 32), approvalDigest: o.approvalDigest === null ? null : digest(o.approvalDigest),
-    reason: o.reason === null ? null : pick(o.reason, CLOSE_REASONS), atMs: ms(o.atMs) };
+    reason: o.reason === null ? null : pick(o.reason, CLOSE_REASONS), atMs: ms(o.atMs), ...proposalNameBinding(o) };
   if ((t.state === "approved") !== (t.approvalDigest !== null) || (t.state === "approved") === (t.reason !== null)) bad("terminal proposal fields do not match its state");
   return t;
+}
+
+function proposalNameBinding(raw: Rec): Pick<ProposalLive, "nameBinding"> {
+  if (!Object.hasOwn(raw, "nameBinding")) return {};
+  const b = closed(raw.nameBinding, ["revision", "requestId"]);
+  const revision = ms(b.revision);
+  if (revision === 0) bad("proposal binding revision must be positive");
+  return { nameBinding: { revision, requestId: hexN(b.requestId, 32) } };
 }
 
 export function parseServiceCapacityRecord(raw: unknown): Capacity {

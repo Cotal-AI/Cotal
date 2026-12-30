@@ -55,7 +55,10 @@ export function fixture(instances: FixtureInstance[] = [{ instanceId: i1, versio
   const events: string[] = [];
   const faults = new Map<string, Error>();
   const logs: string[] = [];
-  const config = { ceiling: publish(row("status")), current: publish(row("status")), see: false, nowMs: Date.now() };
+  const config: { ceiling: ReturnType<typeof publish>; current: ReturnType<typeof publish>; see: boolean; nowMs: number;
+    binding?: { revision: number; requestId: string } | null; rebound?: boolean } = {
+    ceiling: publish(row("status")), current: publish(row("status")), see: false, nowMs: Date.now(),
+  };
   function read<T>(label: string, value: T): T {
     events.push(label);
     const fault = faults.get(label);
@@ -79,16 +82,20 @@ export function fixture(instances: FixtureInstance[] = [{ instanceId: i1, versio
       check: async () => {
         for (const label of ["view", "policy", "bindings"]) read(label, undefined);
       },
-      binding: async (name: string) => read(`binding:${name}`, name === endpoint ? { endpoint, owner } : undefined),
+      binding: async (name: string) => read(`binding:${name}`, name === endpoint && config.binding !== null ? { endpoint, owner, ...config.binding } : undefined),
       see: (ref: unknown, binding: unknown) => {
         assert.deepEqual(ref, { space, ...caller });
-        assert.deepEqual(binding, { endpoint, owner });
+        assert.deepEqual(binding, { endpoint, owner, ...config.binding });
         return Promise.resolve(read("see", config.see));
       },
       currentRows: async (ref: unknown, name: string) => {
         assert.deepEqual(ref, { space, ...caller });
         assert.equal(name, endpoint);
         return read("current", config.current);
+      },
+      rebound: async () => {
+        if (config.rebound === undefined) throw new Error("fixture has no binding evidence");
+        return read("rebound", config.rebound);
       },
       gate: async (_name: string, id: string) => read(`gate:${id}`, gates.get(id)),
       revocationConfirmed: async (_name: string, id: string, assignmentDigest: string) => {
