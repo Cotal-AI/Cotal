@@ -29,6 +29,7 @@ import { boundedLinuxUpdater, recheckLinuxUpdate } from "./update-linux.js";
 import { legacyStopConsentHint, linuxUpdateStopConsent, releaseWatcherActivation, usesHostedGenerationWatcher, waitForLegacySeats } from "./update-watcher-admission.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
 import { assertUpdateDaemon, hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
+import { takeOverOlderPnpmService } from "./older-pnpm-service.js";
 import { reclaimInterruptedUpdateSnapshots } from "./update-snapshot-cleanup.js";
 import { daemonEndpointFailure, daemonServiceRequirement, foreignDaemonUpdateReport } from "./guidance.js";
 import { finishNativeStartupRollback, hasParkedNativeStartupRollback, withStartupReceiptForUpdate } from "./startup-recovery.js";
@@ -598,6 +599,7 @@ const composed: Command = { ...command, async run(args) {
   if (process.platform === "linux" && !bounded && args.values.check !== true && !args.values.auto && !args.values.notify) recheckLinuxUpdate();
   const finishRollback = args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT;
   if (finishRollback) finishNativeStartupRollback();
+  if (finishRollback && recoveryState.kind === "none" && process.env.COTAL_AUTO_UPDATE !== "1" && process.env.COTAL_INSTALL_RECONCILE !== "1") await takeOverOlderPnpmService(line => console.log(line));
   let hostedSpaces: string[] = [];
   const reportedPredecessors = new Map<string, string>();
   let daemonObserved = false;

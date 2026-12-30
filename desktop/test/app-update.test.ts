@@ -5,7 +5,7 @@ import { forTerminal } from "../src/model";
 import { updateNeedsDownload, updateWentBack, appUpdateNotice, appUpdateSummary, linuxNeedsCheckAgain, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "../src/app-update";
 
 /** The reason a released service sends while it never activates the installed version, read from where it is written. */
-const STUCK_SERVICE_REASON = JSON.parse(/if \(!owned\) throw new Error\(("(?:[^"\\]|\\.)*")\)/.exec(readFileSync(new URL("../../bin/daemon/command.ts", import.meta.url), "utf8"))![1]!) as string;
+const STUCK_SERVICE_REASON = JSON.parse(/if \(!owned\(\)\) throw new Error\(("(?:[^"\\]|\\.)*")\)/.exec(readFileSync(new URL("../../bin/daemon/command.ts", import.meta.url), "utf8"))![1]!) as string;
 
 test("a current phase without a check time claims no latest version, whatever the preference, and keeps the unreadable guidance", () => {
   assert.equal(appUpdateSummary({ phase: "current" }, true), "Latest version unknown.");

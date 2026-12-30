@@ -3,6 +3,7 @@ import { claimGlobalNpmUpdateLock, claimUpdateClosureAccess, deferredUpdateActiv
 import { observeExecutionVersion } from "../cotal.js";
 import { queryDaemon } from "./client.js";
 import { daemonPaths } from "./endpoint.js";
+import { repairMovesFrom } from "./installation-version.js";
 import { daemonServeArgv, installationOwner, installedDaemonIdentity, preflightInstalledDaemon } from "./install.js";
 import { withStartupReceiptForUpdate } from "./startup-recovery.js";
 import { observeUpdateDaemon, sameUpdateDaemon, type UpdateDaemonLifetime } from "./update-lifetime.js";
@@ -28,7 +29,7 @@ function sameServiceOwner(before: ServiceOwner, after: ServiceOwner | undefined)
     && after.entry === before.entry && after.receipt === before.receipt;
 }
 
-export function updateServiceOwnerLines(owner: { kind: "unrecorded" } | { kind: "app" | "cli"; entry: string }, version: string, runningVersion: string | undefined, first: boolean, platform: NodeJS.Platform): string[] {
+export function updateServiceOwnerLines(owner: { kind: "unrecorded" } | { kind: "app" | "cli"; entry: string }, version: string, runningVersion: string | undefined, first: boolean, platform: NodeJS.Platform, movable = false): string[] {
   const running = runningVersion === undefined ? "" : ` (${runningVersion})`;
   const heading = first ? `Updated this command-line copy of Cotal to ${version}.` : `This command-line copy of Cotal is already the newest, ${version}.`;
   const unchanged = "This update did not start, stop or change it, and its agents keep running.";
@@ -37,7 +38,7 @@ export function updateServiceOwnerLines(owner: { kind: "unrecorded" } | { kind: 
   }
   const name = owner.kind === "app" ? "the Cotal desktop app" : "another command-line copy of Cotal";
   const remedy = runningVersion === version || owner.kind === "app" && platform === "linux" ? ""
-    : owner.kind === "app" ? "To update the service, update the desktop app." : "To update the service, update that copy.";
+    : owner.kind === "app" ? "To update the service, update the desktop app." : movable ? "To run it from this copy, use `cotal daemon repair`." : "To update the service, update that copy.";
   const service = `The background service on this computer${running} belongs to ${name} (${owner.entry})`;
   return first ? [heading, `${service}. ${unchanged}`, ...(remedy ? [remedy] : [])]
     : [heading, `${service} and is not changed by this command.${remedy ? ` ${remedy}` : ""}`];
@@ -63,7 +64,7 @@ export async function reportIndependentUpdateService(entry: string, version: str
       if (pending && isWorkflowUpdateWait(pending)) return false;
       if (pending) recordUpdateActivation(entry, version);
       const runningVersion = status?.ok && status.result.pid === daemon.pid && typeof status.result.version === "string" ? status.result.version : undefined;
-      for (const line of updateServiceOwnerLines(owner, version, runningVersion, firstDaemon !== undefined, process.platform)) console.log(line);
+      for (const line of updateServiceOwnerLines(owner, version, runningVersion, firstDaemon !== undefined, process.platform, owner.kind === "cli" && repairMovesFrom(owner.entry))) console.log(line);
       return true;
     } finally { releaseClosure(); }
   } catch { return false; }

@@ -43,6 +43,23 @@ curl -fsSL https://get.cotal.ai | sh -s -- --version <target-version> --no-setup
 npm install -g cotal-ai@<target-version>
 ```
 
+### pnpm installation
+
+```bash
+pnpm add --global cotal-ai@<target-version>
+cotal update
+```
+
+pnpm keeps each version in its own directory, so after the first command a background service still runs the earlier version. On Linux, `cotal update` then moves the service to the version that pnpm installed, and the agents it hosts keep running. The output names both versions, the directory the service left and the one it runs from now. With pnpm 11, this can also move a service that was set up from a copy of Cotal inside a project, because pnpm stores that copy in the same place.
+
+`cotal update` moves the service only if all of this holds:
+
+- Both versions are in your own pnpm directory, and no other account can write to them.
+- pnpm has replaced the service's version with the one you run.
+- The service is running and can hand over without stopping its agents. If you stopped it, it stays stopped.
+
+If the new service doesn't start, the earlier one runs again and the command fails. In every other case, `cotal daemon repair` shows what moving the service would change. Automatic updates never move a service to another installation.
+
 ### Volta installation
 
 After stopping the local stack and other processes that use this installation, run:
