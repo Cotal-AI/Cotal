@@ -28,7 +28,9 @@ A protocol-major mismatch refuses the connection as `unsupported_version`.
 Windows is unsupported because the bridge uses Unix sockets. **Agent apps** in the desktop app says so there and offers no install.
 Managed seats target Linux, macOS, and BSD systems, subject to the [credential-copy requirements](jcode-connector-reference.mdx#credential-mirroring).
 
-Install Jcode 0.78.1 or later. The connector also requires Node 22.13 or later, or 23.4 or later on Node 23.
+Install Jcode 0.85.0 or later. An earlier version does not tell Cotal when a turn typed in its terminal has ended.
+The agent then stays `working`, and messages can wait until the next typed turn. The connector says so when it starts.
+The connector also requires Node 22.13 or later, or 23.4 or later on Node 23.
 It uses Node's built-in SQLite reader to inherit Cursor authentication without copying unrelated editor state.
 
 Check the installed binary:
