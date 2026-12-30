@@ -240,7 +240,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
       const agentHandoff = await agent.suspendForHandoff();
       return {
         agent: agentHandoff,
-        session: gateState.session, background: gateState.background, seen: gateState.seen,
+        session: gateState.session, background: gateState.background, seen: gateState.seen, unused: gateState.unused,
         turnOpen: gateState.turnOpen || hookState.turnOpen,
         lastDelivery: hookState.lastDelivery,
         negotiated: { claudeChannel: channelActive },

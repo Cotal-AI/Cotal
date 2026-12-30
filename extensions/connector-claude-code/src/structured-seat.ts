@@ -67,6 +67,8 @@ export class StructuredSeat implements CommandDispatcher {
   private entries: CommandEntry[] = [];
   private models: ModelChoice[] | undefined;
   private pullHint = false;
+  /** Whether this process has sent the conversation a turn. */
+  used = false;
   /** The launch's first message, until it is sent. */
   private first?: string;
   private readonly terminals = new Set<string>();
@@ -315,6 +317,7 @@ export class StructuredSeat implements CommandDispatcher {
     const target: Turn = { uuid, sent: turn.id, event: compact ? undefined : this.events?.track(`${this.threadId}:${uuid}`), compact, delivered, goals,
       ack, timer, acknowledged: false, terminal: false, interrupted: false };
     this.turnState = target;
+    this.used = true;
     const content = [
       ...(turn.text ? [{ type: "text", text: turn.text }] : []),
       ...turn.images.map((image) => ({ type: "image", source: { type: "base64", media_type: image.mimeType, data: image.data } })),

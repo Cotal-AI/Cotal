@@ -386,14 +386,16 @@ export const USER_SLEEP_WAKE_BY_MARGIN_MS = 3_600_000;
 const QUIESCE_CALL_TIMEOUT_MS = 5_000;
 const MAX_CONTROL_REPLY_BYTES = 16 * 1024;
 
-type QuiesceAnswer = { ok: true; sessionId: string; sessionFile?: string } | { ok: false; reason: string };
+/** The conversation a connector names for a sleep. `unused`: it has had no turn, so nothing of it is saved. */
+export type QuiescedConversation = { sessionId: string; sessionFile?: string; unused?: true };
+type QuiesceAnswer = ({ ok: true } & QuiescedConversation) | { ok: false; reason: string };
 
-function quiesceAnswer(parsed: { ok?: unknown; sessionId?: unknown; sessionFile?: unknown; reason?: unknown }): QuiesceAnswer {
+function quiesceAnswer(parsed: { ok?: unknown; sessionId?: unknown; sessionFile?: unknown; unused?: unknown; reason?: unknown }): QuiesceAnswer {
   if (parsed.ok === true && typeof parsed.sessionId === "string" && parsed.sessionId.trim()) {
     return {
       ok: true,
       sessionId: parsed.sessionId.trim(),
-      ...(typeof parsed.sessionFile === "string" && parsed.sessionFile.trim() ? { sessionFile: parsed.sessionFile.trim() } : {}),
+      ...(typeof parsed.sessionFile === "string" && parsed.sessionFile.trim() ? { sessionFile: parsed.sessionFile.trim() } : parsed.unused === true ? { unused: true } : {}),
     };
   }
   return { ok: false, reason: typeof parsed.reason === "string" && parsed.reason.trim() ? parsed.reason : "quiesce refused" };
@@ -420,7 +422,7 @@ export function callControlQuiesce(endpoint: ControlEndpoint): Promise<QuiesceAn
 /** What the connector would answer to a quiesce now. The agent is not paused. A connector that doesn't say it
  *  leaves `background` unknown and names no conversation. */
 export function callControlSleepCheck(endpoint: ControlEndpoint): Promise<
-  | { ok: true; background: "none" | "unknown"; conversation?: { sessionId: string; sessionFile?: string } }
+  | { ok: true; background: "none" | "unknown"; conversation?: QuiescedConversation }
   | { ok: false; reason: string }
 > {
   return pastTurnPull(async () => {

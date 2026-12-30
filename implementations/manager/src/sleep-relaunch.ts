@@ -388,6 +388,7 @@ export function wakeConversation(record: AsleepSeatRecord, recovered: boolean) {
   const { connector } = record.agent.launch;
   const { sessionFile } = record.sleep;
   if (record.stopped) return { conversation: "same" as const, owned: true };
+  if (record.sleep.unused) return { conversation: "fresh" as const, owned: false };
   // These harnesses verify their own store. Codex resolves a recovered thread in its private home.
   const owned = connector === "jcode" || connector === "hermes" || (connector === "codex" && recovered);
   // An older record has no path. Reopen by ID, but never infer absence from that record.
@@ -424,7 +425,7 @@ export async function relaunchSleepingSeat(
     tempDir = mkdtempSync(join(root, `${record.agent.identity.lifecycleUid}-`));
     const tempPersonaPath = join(tempDir, "persona.md");
     const baseText = source.inlineSnapshot ?? readFileSync(origSource.configPath, "utf8");
-    const notice = renderWakeNotice(sleepInfo.at, wokeAt, conversation === "fresh" ? sleepInfo.sessionId : undefined, record.stopped);
+    const notice = renderWakeNotice(sleepInfo.at, wokeAt, conversation === "fresh" && !sleepInfo.unused ? sleepInfo.sessionId : undefined, record.stopped);
     writeFileSync(tempPersonaPath, `${baseText.trimEnd()}${notice}`, { mode: 0o600 });
     const tempSha = sha256File(tempPersonaPath);
     wakeEntry = structuredClone({

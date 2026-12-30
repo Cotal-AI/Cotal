@@ -61,7 +61,7 @@ function running(name: string, control?: ControlEndpoint): Record<string, unknow
   return row;
 }
 
-function sleeping(name: string, connector: string, extra: { sessionFile?: string | null; state?: "asleep" | "waking" } = {}): void {
+function sleeping(name: string, connector: string, extra: { sessionFile?: string | null; unused?: true; state?: "asleep" | "waking" } = {}): void {
   const { state = "asleep", ...file } = extra;
   asleep.set(name, { name, record: { version: "cotal-seat-record/v2", state, instanceId: uidOf("managerinstance"), crashes: [], sleep: { at: Date.now(), sessionId: ID, reopen: true, ...file },
     agent: { name, spawner: `${DEV_OWNER}.alice`, startedAt: new Date().toISOString(), identity: { mode: "static", id: `${name}nkey`, lifecycleUid: uidOf(name) },
@@ -140,6 +140,8 @@ try {
   check("a sleeping agent whose conversation file is there gives the id", same(await ask("filed"), { ...without("filed"), sessionId: ID }));
   sleeping("fresh", "pi", { sessionFile: join(root, "gone.jsonl") });
   check("a sleeping agent that would wake in a new conversation gives none", same(await ask("fresh"), without("fresh")));
+  sleeping("unused", "claude", { unused: true });
+  check("a sleeping agent that has had no turn gives none, since its wake begins another conversation", same(await ask("unused"), without("unused")));
   sleeping("waking", "claude", { state: "waking" });
   check("an agent that is waking gives none", same(await ask("waking"), without("waking")));
 
@@ -153,6 +155,6 @@ try {
   for (const dir of [...artifacts, root]) rmSync(dir, { recursive: true, force: true });
 }
 
-const EXPECTED = 24;
+const EXPECTED = 25;
 check(`all ${EXPECTED} cells ran`, passed() + failed() === EXPECTED, passed() + failed());
 finish();

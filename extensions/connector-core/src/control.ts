@@ -33,15 +33,16 @@ export interface HookContext {
 /** Maps one hook event to the JSON reply the runtime applies. */
 export type HookHandle = (agent: MeshAgent, ev: HookEvent, ctx: HookContext) => Promise<Record<string, unknown>>;
 
-/** Reply returned by an authenticated `{ op: "quiesce" }` control frame. */
+/** Reply returned by an authenticated `{ op: "quiesce" }` control frame. `unused` says that the conversation has had
+ *  no turn, so its harness saved nothing of it and a wake can begin another one. */
 export type QuiesceReply =
-  | { ok: true; sessionId: string; sessionFile?: string }
+  | { ok: true; sessionId: string; sessionFile?: string; unused?: true }
   | { ok: false; reason: string };
 
 /** What a `quiesce` would answer now, without pausing the agent. `background` is `none` when the connector knows
  *  that sleep would end no work outside a turn, and `unknown` when it can't tell. */
 export type SleepCheckReply =
-  | { ok: true; sessionId: string; sessionFile?: string; background: "none" | "unknown" }
+  | { ok: true; sessionId: string; sessionFile?: string; unused?: true; background: "none" | "unknown" }
   | { ok: false; reason: string };
 
 /** The reply to `{ op: "session" }`. A connector that can't check a sleep leaves `sleep` out, and only a session

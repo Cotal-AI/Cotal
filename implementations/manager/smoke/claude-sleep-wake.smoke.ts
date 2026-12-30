@@ -20,12 +20,15 @@
  * Two more seats have work that goes on outside a turn: plain sleep refuses while it runs, `--now` does not,
  * and a check gives the answer plain sleep would give and leaves the seat as it was.
  *
+ * Claude Code saves a conversation with its first turn. A seat of either kind that has had none sleeps, and its wake
+ * begins another conversation under the same lifecycle. One that still owes its start's task stays awake.
+ *
  * Run: pnpm smoke:manager-claude-sleep-wake
  */
 import assert from "node:assert/strict";
 import { ChildProcess, type SpawnOptions } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -124,7 +127,7 @@ try {
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
   // Default launches use a terminal until the first-run case opens onboarding below.
   writeFileSync(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }), { mode: 0o600 });
-  for (const seat of ["dozer", "structured-dozer", "structured-guarded", "first-run-dozer", "slow-resume-seat", "stuck-resume-seat", "late-join-seat", "background-terminal", "background-structured"])
+  for (const seat of ["dozer", "structured-dozer", "structured-guarded", "first-run-dozer", "slow-resume-seat", "stuck-resume-seat", "late-join-seat", "background-terminal", "background-structured", "unused-terminal", "unused-structured", "unused-tasked"])
     writeFileSync(join(root, ".cotal", "agents", `${seat}.md`), `---\nname: ${seat}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -154,9 +157,6 @@ try {
   assert.ok(await until(() => structuredRow()?.status === "idle", 15_000));
   const structuredSession = flagOf(structuredLog().find((e) => e.argv)?.argv, "--session-id");
   assert.ok(structuredSession);
-  const noTranscript = await manager.sleep(structuredName);
-  check("a fresh structured seat stays live until it has a saved conversation", !noTranscript.ok && /no saved Claude conversation to reopen/.test(noTranscript.error ?? ""), noTranscript);
-
   await peer.unicastAttributed(structuredRow()!.card.id, "HOLD_STRUCTURED_TURN");
   assert.ok(await until(() => structuredRow()?.status === "working", 10_000));
   const structuredBusy = await manager.sleep(structuredName);
@@ -346,15 +346,18 @@ try {
   await until(() => seatRow()?.status === "idle", 30_000);
   const firstArgv = logEntries().find((e) => e.seat === "dozer" && e.argv)?.argv;
   const pinned = flagOf(firstArgv, "--session-id");
-  const terminalNoTranscript = await manager.sleep("dozer");
-  check("a fresh terminal seat also stays live until it has a saved conversation",
-    !terminalNoTranscript.ok && /no saved Claude conversation to reopen/.test(terminalNoTranscript.error ?? ""), terminalNoTranscript);
-
   await peer.unicastAttributed(seatRow()!.card.id, "WARMUP_BEFORE_SLEEP");
   await until(() => logEntries().some((e) => e.hook === "UserPromptSubmit" && e.reply?.includes("WARMUP_BEFORE_SLEEP")), 20_000);
   await until(() => seatRow()?.status === "idle", 15_000);
 
   assert.ok(pinned);
+  const saved = join(project, `${pinned}.jsonl`);
+  renameSync(saved, `${saved}.aside`);
+  try {
+    const refused = await manager.sleep("dozer");
+    check("a seat that has had a turn stays awake while its saved conversation is missing",
+      !refused.ok && /no saved Claude conversation to reopen/.test(refused.error ?? "") && manager["agents"].get("dozer")?.handle.status() === "running", refused);
+  } finally { renameSync(`${saved}.aside`, saved); }
   const statePath = manager["agents"].get("dozer")?.restart?.sessionStatePath;
   assert.ok(statePath);
   const savedState = readFileSync(statePath, "utf8");
@@ -503,6 +506,38 @@ try {
     !unfound.ok && /more than 200 characters/.test(unfound.error ?? "") && !unfound.error!.includes(far) && manager["agents"].get("far-dozer")?.handle.status() === "running",
     { slept: unfound.ok, wakes: unfound.ok ? (await manager.wake("far-dozer")).ok : undefined });
 
+  for (const [name, launchOptions] of [["unused-terminal", undefined], ["unused-structured", { "seat-mode": "structured" }]] as const) {
+    const logName = launchOptions ? "structured-dozer" : name;
+    const started = await manager.startAgent({ name, agent: "claude", events: false, ...(launchOptions ? { launchOptions } : {}) });
+    assert.ok(started.ok, started.error);
+    assert.ok(await until(() => rowOf(name)?.status === "idle", 30_000));
+    const { lifecycleUid } = manager["agents"].get(name)!, first = flagOf(logEntries().filter((e) => e.argv && e.seat === logName).at(-1)?.argv, "--session-id");
+    assert.ok(first);
+    const asked = await manager.sleep(name, undefined, { check: true });
+    const at = logEntries().length, asleep = await manager.sleep(name, undefined, launchOptions ? { now: true } : undefined);
+    check(`${name}: a seat that has had no turn sleeps, and a check says so first`, asked.ok && asleep.ok && rowOf(name) !== undefined && !existsSync(join(project, `${first}.jsonl`)), { asked, asleep });
+    if (!asleep.ok) continue;
+    assert.ok(await until(() => rowOf(name)?.status === "asleep", 10_000));
+    await peer.unicastAttributed(rowOf(name)!.card.id, `MAIL_FOR_${name}`);
+    const again = await manager.wake(name), data = again.data as { conversation?: string; sessionId?: string; lifecycleUid?: string } | undefined;
+    const argv = logEntries().slice(at).find((e) => e.argv && e.seat === logName)?.argv;
+    check(`${name}: its wake begins another conversation under the same lifecycle`, again.ok && data?.conversation === "fresh" && data.lifecycleUid === lifecycleUid &&
+      flagOf(argv, "--resume") === undefined && flagOf(argv, "--session-id") === data.sessionId && data.sessionId !== first, { again, argv: argv?.filter((arg) => arg.startsWith("--")) });
+    check(`${name}: the message sent while it slept reaches the woken conversation`,
+      await until(() => logEntries().slice(at).some((e) => e.reply?.includes(`MAIL_FOR_${name}`)), 30_000) === true, shape(logEntries().slice(at), `MAIL_FOR_${name}`));
+    assert.ok(await until(() => rowOf(name)?.status === "idle" && existsSync(join(project, `${data?.sessionId}.jsonl`)), 15_000));
+    let second = await manager.sleep(name);
+    for (const end = Date.now() + 10_000; /Claude turn is active|preparing its next turn/.test(second.error ?? "") && Date.now() < end; await wait(100)) second = await manager.sleep(name);
+    const secondWake = second.ok ? await manager.wake(name) : undefined;
+    check(`${name}: after that turn it sleeps and wakes in the conversation it now has`, second.ok &&
+      (secondWake?.data as { conversation?: string; sessionId?: string } | undefined)?.conversation === "same" && (secondWake?.data as { sessionId?: string }).sessionId === data?.sessionId, { second, secondWake });
+  }
+  const tasked = await manager.startAgent({ name: "unused-tasked", agent: "claude", events: false, prompt: "TASK_NOT_BEGUN" });
+  assert.ok(tasked.ok, tasked.error);
+  assert.ok(await until(() => rowOf("unused-tasked")?.status === "idle", 30_000));
+  const owed = await manager.sleep("unused-tasked");
+  check("a seat whose start's task has not begun stays awake", !owed.ok && /no saved Claude conversation to reopen/.test(owed.error ?? "") && manager["agents"].get("unused-tasked")?.handle.status() === "running", owed);
+
   /** Start a seat and answer how to give it a turn, ask it to sleep, and read what a check must not change. */
   const backgroundSeat = async (name: string, launchOptions?: Record<string, string>) => {
     const started = await manager.startAgent({ name, agent: "claude", events: false, ...(launchOptions ? { launchOptions } : {}) });
@@ -611,7 +646,7 @@ try {
   if (root) rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 42 - skipped;
+const EXPECTED_CHECKS = 50 - skipped;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
