@@ -95,7 +95,7 @@ export const CALLOUT_TIMEOUT_REASON = "timeout: the auth callout could not answe
 /** Taken off the broker's auth timeout so a timeout denial still reaches the broker in time. */
 const DEADLINE_MARGIN_MS = 250;
 
-/** Per-service callout limits. Every field is optional and has a default. */
+/** Per-service callout limits. */
 export interface AuthCalloutLimits {
   /** The broker's `authorization { timeout }`, in milliseconds. Set it to the broker's value: a
    *  request not answered 250 ms before it gets a signed timeout denial. Default 2000, the
@@ -111,6 +111,8 @@ export interface AuthCalloutLimits {
    *  that limit. A minted response over the bound gets a signed denial instead, since the broker would
    *  drop it and the client time out. Default {@link CALLOUT_RESPONSE_MAX_BYTES}. */
   maxResponseBytes?: number;
+  /** When set, every signed answer expires this many milliseconds after arrival, rounded up to seconds. */
+  responseDeadlineMs?: number;
 }
 
 /** The default bound on a sealed callout response: 263,168 bytes, the smallest `max_payload` a
@@ -118,8 +120,8 @@ export interface AuthCalloutLimits {
 export const CALLOUT_RESPONSE_MAX_BYTES = MANAGER_START_PAYLOAD_FLOOR;
 
 /** Resolve limits against their defaults. Throws on a value out of range. */
-export function calloutLimits(limits: AuthCalloutLimits = {}): Required<AuthCalloutLimits> {
-  const { authTimeoutMs = 2000, maxInFlight = 32, slowMs = 500, maxResponseBytes = CALLOUT_RESPONSE_MAX_BYTES } = limits;
+export function calloutLimits(limits: AuthCalloutLimits = {}): Required<Omit<AuthCalloutLimits, "responseDeadlineMs">> & Pick<AuthCalloutLimits, "responseDeadlineMs"> {
+  const { authTimeoutMs = 2000, maxInFlight = 32, slowMs = 500, maxResponseBytes = CALLOUT_RESPONSE_MAX_BYTES, responseDeadlineMs } = limits;
   if (!Number.isSafeInteger(authTimeoutMs) || authTimeoutMs < 2 * DEADLINE_MARGIN_MS)
     throw new Error(`auth callout: authTimeoutMs must be a whole number of milliseconds of at least ${2 * DEADLINE_MARGIN_MS}, got ${authTimeoutMs}`);
   if (!Number.isSafeInteger(maxInFlight) || maxInFlight < 1)
@@ -128,7 +130,9 @@ export function calloutLimits(limits: AuthCalloutLimits = {}): Required<AuthCall
     throw new Error(`auth callout: slowMs must be a positive whole number of milliseconds, got ${slowMs}`);
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1)
     throw new Error(`auth callout: maxResponseBytes must be a positive whole number, got ${maxResponseBytes}`);
-  return { authTimeoutMs, maxInFlight, slowMs, maxResponseBytes };
+  if (responseDeadlineMs !== undefined && (!Number.isSafeInteger(responseDeadlineMs) || responseDeadlineMs < authTimeoutMs))
+    throw new Error(`auth callout: responseDeadlineMs must be a whole number of milliseconds of at least authTimeoutMs (${authTimeoutMs}), got ${responseDeadlineMs}`);
+  return { authTimeoutMs, maxInFlight, slowMs, maxResponseBytes, ...(responseDeadlineMs === undefined ? {} : { responseDeadlineMs }) };
 }
 
 // The auth account is a quarantine: no JetStream, unlimited conns (every callout-mode connect
@@ -339,6 +343,7 @@ interface Callout {
   startedAt?: number;
   /** Unix seconds, for the native service path. */
   admittedAt: number;
+  responseExpiresAt?: number;
   deadline?: ReturnType<typeof setTimeout>;
   answered: boolean;
   phase: CalloutPhase | "queue";
@@ -419,7 +424,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       fromPublic(c.req.server_id.id),
       responseSigner,
       { ...data, issuer_account: opts.authAccount.pub },
-      { algorithm: Algorithms.v2 },
+      { algorithm: Algorithms.v2, ...(c.responseExpiresAt === undefined ? {} : { exp: c.responseExpiresAt }) },
     );
     const sealed = sealXkv1(enc(resp), c.sharedKey);
     const bound = responseBound(limits.maxResponseBytes, nc.info?.max_payload);
@@ -477,6 +482,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
 
   /** Authenticate a request as it arrives. Shape violations get NO response. */
   function admit(msg: CalloutMsg, arrivedAt: number): Callout | undefined {
+    const responseExpiresAt = limits.responseDeadlineMs === undefined ? undefined : Math.ceil((Date.now() + limits.responseDeadlineMs) / 1000);
     const serverXkey = msg.headers?.get(SERVER_XKEY_HEADER);
     if (!serverXkey) {
       log("auth callout: dropped an UNSEALED request (no Nats-Server-Xkey header) - check the account xkey config");
@@ -526,6 +532,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       id: req.user_nkey,
       arrivedAt, queuedAt,
       admittedAt: Math.floor(Date.now() / 1000),
+      responseExpiresAt,
       answered: false,
       phase: "queue",
       ms: { verify: queuedAt - arrivedAt, ledger: 0, policy: 0, sign: 0 },
@@ -561,6 +568,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       c.owner = validated.owner;
       c.actor = validated.act.actor;
       // Before any ledger read or issuance write: a reconnect loop stops here once it is limited.
+      limiter.checkFence({ owner: validated.owner, actor: validated.act.actor });
       limiter.take({ owner: validated.owner, actor: validated.act.actor });
       charged = { owner: validated.owner, actor: validated.act.actor };
       // A linked bearer is admitted only by a link reader that names its agent ID. With no reader the
@@ -640,7 +648,10 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       const sealed = await seal(c, { jwt: userJwt }); // local signing and sealing only; no broker await after the release gate
       send(c, sealed, "minted", "", () => opts.onMint?.({ jwt: userJwt, principal: key, exp }));
     } catch (caught) {
-      if (charged && caught instanceof IssuanceFenced) limiter.giveBack(charged);
+      if (charged && caught instanceof IssuanceFenced) {
+        limiter.giveBack(charged);
+        limiter.fence(charged, caught.retryAfterSeconds);
+      }
       const e = await preparedPermissions.abort(caught);
       if (e === ANSWERED || c.answered) return;
       const { reason, replied } = denialOf(e);

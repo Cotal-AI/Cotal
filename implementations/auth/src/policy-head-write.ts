@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { canonicalJson } from "@cotal-ai/core";
 import {
-  appendRequestLog, ChannelTagStoreUnavailable, policyLogFits, readRequestLog, type LogBinding, type RequestLogHistory,
+  appendRequestLog, ChannelTagLogMoved, ChannelTagStoreUnavailable, policyLogFits, readRequestLog, type LogBinding, type RequestLogHistory,
 } from "./channel-tag-log-broker.js";
 import {
   changeKey, finished, intentKey, personForbidStep, policyHeadDocuments, policyTransition, recordedMember, waitSnapshot, type Built,
@@ -150,6 +150,19 @@ async function proveInputs(store: PolicyHeadStore, names: readonly string[]): Pr
   return true;
 }
 
+/** A record that lands during a read says nothing about the reader, so the log is read again, at most eight
+ *  times. Every other reason stays unavailable at once. */
+async function readLogAgain(store: PolicyHeadStore): Promise<RequestLogHistory | "unavailable"> {
+  for (let look = 1; ; look++) {
+    try { return await readRequestLog(store.log); }
+    catch (error) {
+      if (error instanceof ChannelTagLogMoved && look < 8) continue;
+      if (error instanceof ChannelTagStoreUnavailable) return "unavailable";
+      throw error;
+    }
+  }
+}
+
 async function classifyUnknown(store: PolicyHeadStore, sent: RequestLogHistory, id: string) {
   let current: RequestLogHistory;
   try { current = await readRequestLog(store.log); } catch { return { status: "unknown" as const }; }
@@ -176,9 +189,8 @@ export async function writePolicyHead<T>(store: PolicyHeadStore, input: { reads:
   { observe?: undefined; build: PolicyWriteBuild } | { observe: (head: RegistrationHead) => Promise<T>; build: PolicyWriteBuild<T> }
 )): Promise<PolicyWriteResult> {
   for (let collision = 0; collision < 8; collision++) {
-    let history: RequestLogHistory;
-    try { history = await readRequestLog(store.log); }
-    catch (error) { if (error instanceof ChannelTagStoreUnavailable) return { status: "unavailable" }; throw error; }
+    const history = await readLogAgain(store);
+    if (history === "unavailable") return { status: "unavailable" };
     const head = history.snapshot?.head;
     if (head === undefined) return { status: "unavailable" };
     const documents = await readNamed(store, input.reads(head));
@@ -206,9 +218,8 @@ export async function writePolicyHead<T>(store: PolicyHeadStore, input: { reads:
 }
 
 export async function readPolicy(store: PolicyHeadStore): Promise<PolicyRead> {
-  let history: RequestLogHistory;
-  try { history = await readRequestLog(store.log); }
-  catch (error) { if (error instanceof ChannelTagStoreUnavailable) return { status: "unavailable" }; throw error; }
+  const history = await readLogAgain(store);
+  if (history === "unavailable") return { status: "unavailable" };
   const head = history.snapshot?.head;
   if (head === undefined) return { status: "unavailable" };
   const documents = await readNamed(store, policyHeadDocuments(head));

@@ -50,6 +50,7 @@ export function policyRelease({ store, registry, dir }: Options): ReleasePolicy 
     // The managed-row lookup is keyed by this owner and cannot return a row for another principal.
     const membership = membershipBeforeBranch(snapshot.head, { kind: "person", person: subject.owner });
     if (membership.answer === "refused") {
+      if (membership.why === "unusable-record" || membership.why === "malformed-key") return fenced(`membership ${membership.why}`);
       console.error(`auth-service: issuance policy refused: ${membership.why}`);
       throw new NotAMember(subject.kind);
     }

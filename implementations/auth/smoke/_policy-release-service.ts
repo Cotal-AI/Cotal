@@ -14,7 +14,7 @@ import { begin, human, type ReleaseWorld } from "./_policy-release-world.js";
 
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
 
-async function provision(world: ReleaseWorld, owner: string) {
+export async function provisionServiceCallout(world: ReleaseWorld, owner: string) {
   const { account } = world, { space, accountPublicKey } = account, instanceId = mintLifecycleUid(), endpoint = "org.example.policy-release";
   const identity = { accountPublicKey, space, owner, endpoint, instanceId };
   const actor = serviceEndpointActor(identity), lifecycleUid = mintLifecycleUid(), rootCredentialId = mintLifecycleUid();
@@ -60,7 +60,7 @@ export async function checkServiceCustody(world: ReleaseWorld): Promise<void> {
   const { account, broker, plane } = world, grant = human(world, "outside-membership");
   const credentialId = await plane.mintConnectCredential(grant);
   await begin(world, []);
-  const { witness, authority, dataAccount } = await provision(world, grant.owner);
+  const { witness, authority, dataAccount } = await provisionServiceCallout(world, grant.owner);
   const material = await loadCalloutAuth(account.store, account.space);
   assert(material);
   const issuer = createUserTokenIssuer({ issuer: "policy-release-service", key: await generateSigningKey() });

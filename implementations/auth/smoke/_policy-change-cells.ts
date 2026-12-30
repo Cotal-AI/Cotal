@@ -35,7 +35,7 @@ const person = (n: number): string => token("u_", n);
 const agent = (n: number): string => token("ag_", n);
 const hex = (n: number, width = 32): string => n.toString(16).padStart(width, "0");
 const lifecycle = (n: number): string => `lc${n}`.padEnd(26, "x");
-const credential = (n: number): string => `sha256-${hex(n, 64)}`;
+const credential = (n: number): string => hex(n);
 const range = (count: number): number[] => Array.from({ length: count }, (_, index) => index + 1);
 const personOf = (id: string): PolicyEntity => ({ kind: "person", id });
 const agentOf = (n: number): PolicyEntity => ({ kind: "agent", id: agent(n) });

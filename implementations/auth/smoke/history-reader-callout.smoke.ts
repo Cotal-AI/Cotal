@@ -56,6 +56,7 @@ import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smo
 import { matchesMainPermissions } from "../../../packages/core/smoke/_off-channel-main.js";
 import { assertEventReadMintCensus } from "./_event-read-mint-census.js";
 import { placeLiteralRows } from "../src/access-placement.js";
+import { ConnectLimiter } from "../src/connect-limit.js";
 import { rowsOf } from "./_access-placement-fixture.js";
 
 const { check, finish } = createSuite();
@@ -129,7 +130,7 @@ let feed: Awaited<ReturnType<typeof startMembershipFeed>> | undefined;
 
 function exchangeFixtureContext(issuer: Pick<UserTokenIssuer, "issue">, resolvePluginChannelState = resolveRouting): HandlerCtx {
   return { cap: "review-fixture", failures: [], badCaps: [], space, dir, resolvePluginChannelState,
-    connectLimiter: { check: () => {} }, mintConnectCredential: async () => mintLifecycleUid(), issuer, log: () => {} } as unknown as HandlerCtx;
+    connectLimiter: new ConnectLimiter(), mintConnectCredential: async () => mintLifecycleUid(), issuer, log: () => {} } as unknown as HandlerCtx;
 }
 
 async function checkRoutedCallout(control: NatsConnection): Promise<void> {

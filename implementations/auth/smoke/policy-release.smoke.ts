@@ -14,5 +14,5 @@ try {
 }
 const count = suite.passed() + suite.failed();
 console.log(`POLICY-RELEASE cells=${count}`);
-if (count !== 21) suite.check(`cell count: ran ${count}, expected 21`, false);
+if (count !== 26) suite.check(`cell count: ran ${count}, expected 26`, false);
 suite.finish();

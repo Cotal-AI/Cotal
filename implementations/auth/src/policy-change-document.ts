@@ -94,7 +94,7 @@ export type PolicyDocumentRead<T extends PolicyPlanDocument | PolicyChangeDocume
 
 const ID32 = /^[0-9a-f]{32}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
-const CREDENTIAL = /^sha256-[0-9a-f]{64}$/;
+const CREDENTIAL = /^[a-z0-9]{26,32}$/;
 /** Change id, token of the write, number in the document. The change id keeps two changes written with one token apart, the token keeps a repeated write apart from a lost one. */
 export const OBLIGATION_ID = /^[0-9a-f]{32}\.[0-9a-f]{32}\.[1-9][0-9]{0,15}$/;
 export const obligationChangeId = (id: string): string => id.slice(0, 32);

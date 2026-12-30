@@ -44,7 +44,7 @@ export function checkPolicyPieceRoom(room: PieceRoom, space: string, incarnation
   const plan = { ...common, kind: "cut" as const, rule, altered: [agent], reach: [agent], unresolved: [] };
   const change = { ...common, kind: "end-membership" as const, inputs: document, revision, at: largest, affected: largest,
     obligations: [{ id: `${rule.id}.${document.token}.${"9".repeat(16)}`, principal: agent, lifecycle: "l".repeat(32),
-      replace: false, readSteps: false, from: "resolution" as const, superseded: [`sha256-${document.sha256}`],
+      replace: false, readSteps: false, from: "resolution" as const, superseded: ["c".repeat(32)],
       mark: { state: "closed" as const, targetMissed: false, close: document.token, replacement: "refused" as const } }],
     decisions: [{ principal: agent, from: "resolution" as const }], decisionsServed: false, unresolved: [agent],
     keys: [{ person, open: false, swept: false }] };

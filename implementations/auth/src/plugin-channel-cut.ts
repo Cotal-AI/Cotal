@@ -10,10 +10,8 @@
  * included.
  *
  * It assumes a callout that read the old state answers within the authorization timeout or is not
- * admitted, and that its record is written before it answers (callout.ts:577). SPEC 15.5
- * (SPEC.md:11019-11020) bounds that response with an `exp`, which the shipped callout does not sign
- * (callout.ts:382). Until it does, the bound rests on the broker's `auth_timeout`, so pass a
- * response deadline no shorter than that.
+ * admitted, and that its record is written before it answers. The broker's `auth_timeout` bounds
+ * a callout without a signed expiry, so pass a response deadline no shorter than that.
  *
  * There is no total deadline. It scans once for the credential rows, reading the UID reservation of
  * each lifecycle among them, then scans once for every one of those rows (revoked ones included) and
@@ -27,13 +25,7 @@ import { enumerateRootRows } from "./closed-ledger-scans.js";
 import type { listConnectionRecords } from "./connection-records.js";
 import { registryScanner, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { assertScannerSpace } from "./ledger-scanner.js";
-
-/** SPEC 15.5 (SPEC.md:11015) starts a verifying scan no earlier than the response deadline plus
- *  2 seconds plus the broker clock tolerance. These are the 2 seconds. */
-const SPEC_MARGIN_MS = 2_000;
-
-/** The longest delay a Node timer takes. A longer one fires after 1 ms. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
+import { releaseWindowMs } from "./policy-release-window.js";
 
 /** The delivery daemon refuses a larger group (packages/core/src/endpoint-delivery-plane.ts:993).
  *  Core exports no constant for this bound. */
@@ -80,20 +72,6 @@ export async function cutPluginChannelConnections(opts: PluginChannelCut): Promi
   await requestEach(opts.evict, groups);
   const unverified = await unverifiedAfter(opts, bound, targets, groups);
   return { cut: targets.length - unverified.reduce((n, group) => n + group.connections.length, 0), unverified };
-}
-
-/** Both timing values are required and have no default. The response deadline bounds how late a
- *  response the callout signs is accepted (SPEC.md:11018-11020), so it is more than zero. The clock
- *  tolerance bounds the difference between two clocks (SPEC.md:11025-11027), which can be zero. */
-function releaseWindowMs({ responseDeadlineMs, brokerClockToleranceMs }: PluginChannelCut): number {
-  if (!Number.isFinite(responseDeadlineMs) || responseDeadlineMs <= 0)
-    throw new Error(`plugin channel cut: responseDeadlineMs must be a positive finite number of milliseconds, got ${String(responseDeadlineMs)}`);
-  if (!Number.isFinite(brokerClockToleranceMs) || brokerClockToleranceMs < 0)
-    throw new Error(`plugin channel cut: brokerClockToleranceMs must be a finite number of milliseconds, zero or more, got ${String(brokerClockToleranceMs)}`);
-  const total = responseDeadlineMs + SPEC_MARGIN_MS + brokerClockToleranceMs;
-  if (total > MAX_TIMER_MS)
-    throw new Error(`plugin channel cut: responseDeadlineMs and brokerClockToleranceMs make a release window of ${total} ms, longer than a timer can wait`);
-  return total;
 }
 
 /** The verifying step: the records are read again, then each group gets a second request. That
