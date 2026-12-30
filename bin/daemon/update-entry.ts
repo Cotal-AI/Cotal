@@ -38,7 +38,7 @@ import { prepareRestoreFence } from "./update-restore-fence.js";
 import { windowsActivationDeferred } from "./update-windows-result.js";
 import type { DaemonStatus } from "./protocol.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
-import { giveServiceOwnNode, type RunningService } from "./service-own-node.js";
+import { giveServiceOwnNode, removeOldServiceNodes, type RunningService } from "./service-own-node.js";
 import { observeService } from "./update-service-down.js";
 import { serviceDownLeft, settleServiceDown } from "./update-service-start.js";
 import { readSourceEdit } from "./install-source-edit.js";
@@ -301,6 +301,8 @@ async function reconcileInstalledLinuxPolicy(): Promise<void> {
   catch { /* Unreachable or modified units retain their existing policy without failing update. */ }
   try { await giveServiceOwnNode(paths, line => console.log(line), runningService); }
   catch { /* A service that can't be read keeps the Node it has, and the update stands. */ }
+  try { await removeOldServiceNodes(paths, runningService); }
+  catch { /* Then they stay, and a later update looks again. */ }
 }
 
 function hostedUpdateStatus(reply: { ok: boolean; error?: string; data?: unknown }) {

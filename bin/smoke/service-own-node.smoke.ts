@@ -1,11 +1,13 @@
 /**
  * `cotal update` gives a Linux service that an older version set up Cotal's own copy of the Node it starts with. Only the start line changes, and only on a unit that is as
  * this installation wrote it. Nothing is started or stopped for it, and a service that gets no copy is told of, with the reason.
+ * A copy is renewed from the system's Node within the same major version, copies that nothing needs go, and a version that needs a newer Node than the service has isn't installed.
  *
  * Run: pnpm smoke:daemon-service-node (one of its suites). The same on a real systemd is in `daemon-repair-version`.
  */
 import { createHash } from "node:crypto";
-import fs, { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import fs, { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -27,7 +29,9 @@ else if (args[1] === "*") console.log("Id=cotal-daemon.service\\nNeedDaemonReloa
 else console.log(["Id=cotal-daemon.service", "LoadState=loaded", "FragmentPath=" + ${JSON.stringify(unitPath)}, "DropInPaths=" + (says.dropIn ?? ""), "NeedDaemonReload=" + (says.pending ? "yes" : "no"), "OOMPolicy=continue"].join("\\n"));
 `, { mode: 0o700 });
 process.execArgv = [];
-const { giveServiceOwnNode } = await import("../daemon/service-own-node.js");
+const { giveServiceOwnNode, removeOldServiceNodes, serviceNodeTooOld } = await import("../daemon/service-own-node.js");
+const { supportedNode } = await import("../cotal.js");
+const { readExecutionPreinstall } = await import("../daemon/execution-preinstall.js");
 const { resumeSourceEdit, unitReceiptFile } = await import("../daemon/install.js");
 const { daemonPaths } = await import("../daemon/endpoint.js");
 const { pendingServiceSourceEdit } = await import("../daemon/install-source-edit.js");
@@ -59,7 +63,8 @@ function older(node = own, program = entry): string {
 const receipt = () => JSON.parse(readFileSync(unitReceiptFile(paths), "utf8")) as { unitSha256: string; installedAt: string };
 const asked = () => readFileSync(calls, "utf8").trim().split("\n").filter(Boolean);
 
-const none = async (): Promise<{ pid: number; acknowledgement?: 1 } | undefined> => undefined;
+interface Running { pid: number; acknowledgement?: 1; anyServiceNode?: 1 }
+const none = async (): Promise<Running | undefined> => undefined;
 /** One thing is in the way: everything stays as it was, and one line says why and what to do. */
 async function stays(what: string, why: string | undefined, help: string, change: () => void, node?: string, program?: string, running = none): Promise<void> {
   older(node, program); change();
@@ -138,5 +143,114 @@ check("the reload fails: the change is remembered as unfinished, and it is said"
 writeFileSync(answers, JSON.stringify({ pending: true })); writeFileSync(calls, "");
 await resumeSourceEdit(paths, undefined);
 check("the next command finishes it", pendingServiceSourceEdit(paths) === undefined && recordedSystemdArgv(readFileSync(unitPath, "utf8"))[0] === copy && receipt().unitSha256 === sha(readFileSync(unitPath)) && asked().join() === "daemon-reload", asked());
+
+// The service has its own copy by now, and the system's Node is another one. A stand-in names a version, and `rest` makes it another file.
+const says = (version: string, rest = "") => `#!/bin/sh\necho v${version}\n${rest}`;
+const system = join(root, "system-node"), another = join(root, "another-system-node");
+/** Cotal's own copy of a stand-in, as the service starts with it. */
+function kept(version: string, rest = ""): string {
+  const text = says(version, rest), path = join(store, `${sha(text)}-node`);
+  mkdirSync(store, { recursive: true, mode: 0o700 }); writeFileSync(path, text, { mode: 0o700 });
+  return path;
+}
+const emptied = () => { rmSync(store, { recursive: true, force: true }); rmSync(join(paths.state, "service-source-edit.json"), { force: true }); };
+interface Look { had?: string; has?: string; rest?: string; more?: string; running?: () => Promise<Running | undefined>; entry?: string; says?: string }
+/** One look at a service with a copy of `had` on a system that has `has`. */
+async function look({ had = "24.11.0", has, rest, more, running: runs = none, entry: program = entry, says: answer = "{}" }: Look) {
+  emptied(); const copy = kept(had);
+  older(copy, program); writeFileSync(answers, answer);
+  if (has) writeFileSync(system, says(has, rest), { mode: 0o700 });
+  if (more) writeFileSync(another, says(more), { mode: 0o700 });
+  const unit = readFileSync(unitPath, "utf8"), said: string[] = [];
+  const moved = await giveServiceOwnNode(paths, line => said.push(line), runs, () => [...has ? [system] : [], ...more ? [another] : []]);
+  const now = readFileSync(unitPath, "utf8");
+  return { moved, said, copy, now: recordedSystemdArgv(now)[0]!, same: now === unit && !asked().length && copies().length === 1, asked: asked() };
+}
+const copyOf = (version: string, rest = "") => join(store, `${sha(says(version, rest))}-node`);
+const newer = await look({ has: "24.14.1" });
+check("the system has a newer Node of the same major version: the service gets a copy of it for its next start", newer.moved && newer.now === copyOf("24.14.1") && readFileSync(newer.now, "utf8") === says("24.14.1") && newer.asked.join() === "daemon-reload", newer);
+check("the version is said, once", newer.said.length === 1 && newer.said[0]!.includes("from its next start on") && newer.said[0]!.includes("24.14.1"), newer.said);
+check("the copy before stays for the service that runs on it", existsSync(newer.copy) && copies().length === 2, copies());
+verifyLinuxServiceNode(paths.state, newer.now);
+const repaired = await look({ had: "24.11.0", has: "24.11.0", rest: "# repaired\n" });
+check("the system repaired its Node without another number: the service gets that one too", repaired.moved && repaired.now === copyOf("24.11.0", "# repaired\n"), repaired);
+const best = await look({ has: "24.12.0", more: "24.13.0" }), order = await look({ has: "24.13.0", more: "24.12.0" });
+check("of two, the newest is taken", best.now === copyOf("24.13.0") && order.now === copyOf("24.13.0"), [best.now, order.now]);
+for (const [what, from] of [["the same file", { has: "24.11.0" }], ["an older version", { has: "24.10.9" }], ["an older version with a higher last number", { has: "24.9.12" }], ["another major version", { has: "26.1.0" }], ["no Node", {}]] as const) {
+  const left = await look(from);
+  check(`the system has ${what}: the service stays as it is, and nothing is said`, !left.moved && left.same && !left.said.length, left);
+}
+const packaged = put(join(root, "app", "runtime")); writeFileSync(join(root, "app", "runtime", "desktop-runtime.json"), "{}");
+const app = await look({ has: "24.14.1", entry: packaged });
+check("the app from a Linux package keeps the Node that it brings", !app.moved && app.same && !app.said.length, app);
+const knows = await look({ has: "24.14.1", running: async () => ({ pid: process.pid, acknowledgement: 1, anyServiceNode: 1 }) });
+check("a running service that knows every copy is renewed", knows.moved && knows.now === copyOf("24.14.1"), knows);
+for (const [what, why, help, from] of [
+  ["a running service from 0.250.0 knows only the copy it runs on", "was started by an older Cotal version", "After its next start, run `cotal update` again", { running: async () => ({ pid: process.pid, acknowledgement: 1 as const }) }],
+  ["the running service doesn't answer", "didn't answer", "Later, run `cotal update` again", { running: async () => { throw new Error("no answer"); } }],
+  ["systemd hasn't read the unit file yet", "pending reload", "systemctl --user daemon-reload", { says: JSON.stringify({ pending: true }) }],
+  ["the new copy doesn't run by itself", "It needs the file libnode.so.137", "", { rest: "" , has: "alone" }],
+] as const) {
+  if ("has" in from) {
+    // It names its version where the system keeps it, and not from another folder.
+    emptied(); older(kept("24.11.0")); const line: string[] = [];
+    writeFileSync(system, `#!/bin/sh\ncase "$0" in ${system}) echo v24.14.1;; *) echo 'node: error while loading shared libraries: libnode.so.137: cannot open shared object file' >&2; exit 127;; esac\n`, { mode: 0o700 });
+    const unit = readFileSync(unitPath, "utf8"), moved = await giveServiceOwnNode(paths, said => line.push(said), none, () => [system]);
+    check(`${what}: the service stays as it is, and the reason is said`, !moved && readFileSync(unitPath, "utf8") === unit && copies().length === 1 && line.length === 1 && line[0]!.includes(why), line);
+    continue;
+  }
+  const left = await look({ has: "24.14.1", ...from });
+  check(`${what}: the service stays as it is, and the reason is said`, !left.moved && left.same && left.said.length === 1 && ["24.11.0", "24.14.1", why, help].every(part => left.said[0]!.includes(part)) && !left.said[0]!.includes("won't start again"), left);
+}
+
+// Copies that nothing needs go.
+const program = join(root, "sleep"); copyFileSync(process.execPath, program);
+const longer = () => { const path = join(store, `${sha(readFileSync(program))}-node`); mkdirSync(store, { recursive: true, mode: 0o700 }); copyFileSync(program, path); fs.chmodSync(path, 0o700); return path; };
+async function left(prepare: (current: string, old: string) => void | Promise<void>, running = none) {
+  emptied(); const current = kept("24.14.1"), old = kept("24.11.0"); older(current); await prepare(current, old);
+  let failed: unknown; try { await removeOldServiceNodes(paths, running); } catch (error) { failed = error; }
+  return { current: existsSync(current), old: existsSync(old), failed: failed !== undefined, copies: copies() };
+}
+const gone = await left(() => {});
+check("a copy that nothing needs goes, and the service's stays", gone.current && !gone.old && !gone.failed, gone);
+const noted = await left((current, old) => writeFileSync(join(paths.state, "service-source-edit.json"), JSON.stringify({ v: 1, receipt: receipt(), previousSource: readFileSync(unitPath, "utf8").replace(current, old), nextSource: readFileSync(unitPath, "utf8") }), { mode: 0o600 }));
+check("a copy that an unfinished change names stays", noted.current && noted.old, noted);
+const unread = await left(() => symlinkSync(join(root, "nowhere"), join(paths.state, "service-repair.json")));
+rmSync(join(paths.state, "service-repair.json"));
+check("a record beside the service can't be read: every copy stays", unread.current && unread.old, unread);
+const silent = await left(() => {}, async () => { throw new Error("no answer"); });
+check("the running service doesn't answer: every copy stays", silent.current && silent.old && silent.failed, silent);
+let used = "", busy: ReturnType<typeof spawn> | undefined;
+const inUse = await left(async () => { used = longer(); busy = spawn(used, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }); await new Promise(resolve => busy!.once("spawn", resolve)); });
+check("a copy that a process was started from stays, and the other goes", existsSync(used) && !inUse.old && inUse.current, inUse);
+busy!.kill("SIGKILL"); await new Promise(resolve => busy!.once("exit", resolve));
+const serving = await left(() => { used = longer(); }, async () => ({ pid: process.pid, acknowledgement: 1, anyServiceNode: 1 }));
+check("the copy of the Node that the service runs on stays, and the other goes", existsSync(used) && !serving.old && serving.current, serving);
+const strange = await left(() => { writeFileSync(join(store, "notes"), "mine"); symlinkSync(own, join(store, `${"a".repeat(64)}-node`)); });
+check("other files in that folder stay", existsSync(join(store, "notes")) && strange.copies.includes(`${"a".repeat(64)}-node`) && !strange.old, strange);
+emptied(); const both = [kept("24.11.0"), kept("24.14.1")]; older();
+await removeOldServiceNodes(paths, none);
+check("a service that starts with another program: no copy goes", both.every(path => existsSync(path)), copies());
+
+// The version just below the lowest one that this Cotal supports, whatever that is by now.
+let [major, minor] = process.versions.node.split(".").map(Number) as [number, number];
+while (supportedNode(`${major}.${minor}.0`)) if (--minor < 0) { major--; minor = 99; }
+const below = `${major}.${minor}.0`, argv = (node: string) => [node, "--max-semi-space-size=1", entry, "daemon", "serve"], needs = "this Cotal needs a newer one";
+emptied(); older(kept(below));
+const refused = serviceNodeTooOld(paths, argv(process.execPath));
+check("the service's own copy is too old for this version: that is said, with the commands that help", !!refused?.message.includes(`starts with Node.js ${below}`) && refused.message.includes(needs) && refused.message.includes("`cotal daemon uninstall --yes && cotal daemon install`") && refused.message.includes("`cotal update --self`"), refused?.message);
+const before2 = readFileSync(unitPath, "utf8");
+const asks = await readExecutionPreinstall({ v: 1, nonce: "0".repeat(32), installedEntry: entry, daemonArgv: argv(process.execPath), flags: {} }).then(() => "accepted", error => String(error.message));
+check("the check before an install refuses for that reason, and changes nothing", asks === refused?.message && readFileSync(unitPath, "utf8") === before2, asks);
+older(kept(process.versions.node)); writeFileSync(system, says(below), { mode: 0o700 });
+const next = serviceNodeTooOld(paths, argv(process.execPath), system);
+check("the service runs on a Node that is too old, and starts with a newer one: its next start helps", !!next?.message.includes(`runs on Node.js ${below}`) && next.message.includes("After the service's next start, run `cotal update --self` again"), next?.message);
+check("the service runs on a Node that is new enough: nothing is refused", serviceNodeTooOld(paths, argv(process.execPath), process.execPath) === undefined);
+const lowest = `${major}.${minor + 1}.0`;
+for (const [what, node, serve] of [["a Node that is new enough", kept(supportedNode(lowest) ? lowest : `${major + 1}.0.0`), argv(process.execPath)], ["a Node that doesn't answer", alone, argv(process.execPath)], ["another installation's service", kept(below), [process.execPath, "--max-semi-space-size=1", elsewhere, "daemon", "serve"]]] as const) {
+  older(node); check(`${what}: nothing is refused`, serviceNodeTooOld(paths, serve) === undefined);
+}
+rmSync(unitReceiptFile(paths));
+check("no service is set up: nothing is refused", serviceNodeTooOld(paths, argv(process.execPath)) === undefined);
 rmSync(root, { recursive: true, force: true });
 finish();
