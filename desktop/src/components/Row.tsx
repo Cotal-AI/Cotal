@@ -35,6 +35,8 @@ export interface RowProps {
   children?: ReactNode;
   /** The row's buttons while nothing runs. How something failed has its own. */
   actions?: ReactNode;
+  /** Its buttons stay beside a failure, because they fit what is true now. */
+  keeps?: boolean;
   /** What stands in the row whatever runs, such as its switch. Where the buttons stand under a long text it comes first, so it keeps
    *  its place when the others go and the second click of a double click never meets it. Elsewhere it ends the row. */
   control?: ReactNode;
@@ -61,7 +63,7 @@ export interface RowProps {
 const LIT_MS = 1_500;
 
 /** One thing, and what runs for it. The row shows its own progress and its own way out, and never holds up another one. */
-export function Row({ name, title, id, media, children, actions, control, operation, provider, space, rescue, instead, below, long, marked, shown, said }: RowProps) {
+export function Row({ name, title, id, media, children, actions, keeps, control, operation, provider, space, rescue, instead, below, long, marked, shown, said }: RowProps) {
   const ref = useRef<HTMLLIElement>(null), [lit, setLit] = useState(false);
   useEffect(() => { if (marked) ref.current?.scrollIntoView({ block: "nearest" }); }, [marked]);
   useEffect(() => {
@@ -80,7 +82,7 @@ export function Row({ name, title, id, media, children, actions, control, operat
         <div tabIndex={-1} className="font-medium break-words">{title}</div>
         {running ? <Progress operation={operation} said={said} /> : children && <div className="text-muted-foreground break-words">{children}</div>}
       </div>
-      <div className="flex flex-wrap items-center gap-2 empty:hidden">{long && control}{running ? <WayOut name={name} operation={operation} /> : operation ? null : actions}{!long && control}</div>
+      <div className="flex flex-wrap items-center gap-2 empty:hidden">{long && control}{running ? <WayOut name={name} operation={operation} /> : operation && !keeps ? null : actions}{!long && control}</div>
       {operation?.state === "failed" && <Failed operation={operation} provider={provider} space={space} rescue={rescue} instead={instead} />}
       {below && <div className="basis-full">{below}</div>}
     </li>

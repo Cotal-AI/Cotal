@@ -47,7 +47,8 @@ export class Fixes extends Store<FixesState> {
   private later: ReturnType<typeof setTimeout> | undefined;
   private misses = 0;
   private triedRemoved = false;
-  /** What the window says about a folder question that counted for nothing any more. The next press takes it back. */
+  /** What the window says about a folder question that counted for nothing any more. The next press takes it back, and so does a later look
+   *  that finds the folder in order. */
   private outdated: number | undefined;
   constructor(private readonly app: Context, private readonly service: Service) { super({ all: {} }); }
 
@@ -65,9 +66,15 @@ export class Fixes extends Store<FixesState> {
     // A question that is open stays open while what it asks about is still all there is.
     if (before?.asking && JSON.stringify(before.plan) === JSON.stringify(plan)) return before;
     const found = wait === undefined ? findings(plan.steps, this.label) : [wait, ...findings(plan.steps, this.label)], [button, ...others] = planButtons(plan, this.app.facts.get().platform);
+    if (space === HERE && this.outdated !== undefined && !plan.steps.some(({ step, outcome }) => outcome !== "ok" && (step === "folder-permissions" || step === "cotal-home"))) this.takeBack();
     const fix: Fix | undefined = found.length ? { plan, found, asking: false, button, others, question: planQuestion(plan, { name: this.label, pressed }), ...(wait === undefined ? {} : { waits: true }) } : undefined;
     this.put(space, fix);
     return fix;
+  }
+
+  private takeBack(): void {
+    if (this.outdated !== undefined) this.app.untell(this.outdated);
+    this.outdated = undefined;
   }
 
   private lookLater(waits: boolean): void {
@@ -166,8 +173,8 @@ export class Fixes extends Store<FixesState> {
 
   private async apply(space: string, fix: Fix, { signal, line }: Work, folderDigest?: string): Promise<void> {
     this.put(space, undefined);
-    if (this.outdated !== undefined) this.app.untell(this.outdated);
-    let more = false;
+    this.takeBack();
+    let more = false, outdated: number | undefined;
     // Windows answers about its folder with the command that restores the old access list, on a line of its own.
     const windowsFolder = folderDigest !== undefined && this.app.facts.get().platform === "win32";
     const tell = (lines: readonly string[]) => { const [text = "", command] = windowsFolder ? lines.join(" ").split("\n") : [lines.join(" ")]; this.app.tell(text, false, command); };
@@ -175,6 +182,7 @@ export class Fixes extends Store<FixesState> {
       const request = folderDigest ? { op: "repair-apply", digest: folderDigest, consent: ["fix-file-access"] }
         : applyRequest(fix.plan, space || undefined, this.handover());
       const { done, failed, unchecked, yours, ...left } = planOutcome(await this.app.bridge.request(request, { signal, onEvent: frame => { if (frame.line) line(frame.line); } }), this.label);
+      if (done.length) this.service.putRight();
       if (folderDigest && unchecked && done.length) tell(done);
       if (failed && !(folderDigest && unchecked)) throw new DaemonRefusal("OPERATION_FAILED", [...done, done.length ? "The next step didn't finish." : "", failed].filter(Boolean).join(" "));
       if (unchecked) throw new DaemonRefusal("OPERATION_UNKNOWN", folderDigest ? failed ?? "Cotal couldn't check this computer again. Check again." : [...done, "Cotal couldn't check this computer again, so it can't tell whether that was all."].join(" "));
@@ -185,7 +193,7 @@ export class Fixes extends Store<FixesState> {
     } catch (error) {
       if (signal.aborted || codeOf(error) !== "PLAN_CHANGED") throw error;
       if (folderDigest)
-        this.outdated = this.app.tell("Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed.", true);
+        outdated = this.app.tell("Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed.", true);
       more = true;
     } finally {
       await this.service.read();
@@ -193,6 +201,7 @@ export class Fixes extends Store<FixesState> {
       if (!space) await this.watch();
       else if (more) await this.look(space, signal, "").then(next => { if (next?.question) this.put(space, { ...next, asking: true }); });
       this.applied();
+      this.outdated ??= outdated;
     }
   }
 

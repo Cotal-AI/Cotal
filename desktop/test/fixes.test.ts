@@ -95,6 +95,36 @@ test("a folder question that counts for nothing any more says so on Linux, and a
   await it.app.fixes.chooseFolder(it.app.fixes.of()!);
   assert.deepEqual(it.app.window.get().notices.map(notice => notice.text), [changed], "nothing says that nothing was changed once the folder is right");
 });
+
+test("a folder that was put right elsewhere takes back that nothing was changed, on the next look", async context => {
+  const found = `${FOLDER} gives everybody on this computer write access. That isn't a Cotal folder.`;
+  const it = await started(context, working(), it => {
+    it.commands.app_platform = () => "linux";
+    it.replies.about = { ...it.replies.about as object, platform: "linux" };
+    it.replies["repair-plan"] = plan(step({ step: "folder-permissions", consent: "fix-file-access", digest: "b".repeat(64), found, change: `${found} Remove their write access?` }));
+    it.replies["repair-apply"] = () => { it.replies["repair-plan"] = plan(); return refused("CONFLICT", { native: { code: "PLAN_CHANGED" } }); };
+  }), notices = () => it.app.window.get().notices.length;
+  await it.app.fixes.chooseFolder(it.app.fixes.of()!);
+  await it.app.fixes.chooseFolder(it.app.fixes.of()!);
+  assert.equal(notices(), 1, "the press itself is answered");
+  await it.app.fixes.check();
+  assert.equal(notices(), 0);
+});
+
+test("once something was put right, a refusal of the service from before is gone, and an unknown end stays", async context => {
+  for (const [code, left] of [["PERMISSION_DENIED", undefined], ["OPERATION_UNKNOWN", "failed"]] as const) {
+    context.mock.timers.reset();
+    const it = await started(context, working(), it => { it.replies["repair-plan"] = plan(step({ step: "connectors", found: "A connector is missing." })); });
+    it.replies["remove-service"] = refused(code, { message: "No." });
+    await it.app.service.remove();
+    assert.equal(it.state("service"), "failed", code);
+    it.replies["repair-apply"] = applied(step({ step: "connectors", changed: "Installed it." }));
+    await it.app.fixes.choose("", it.app.fixes.of());
+    if (it.app.fixes.of()?.asking) await it.app.fixes.choose("", it.app.fixes.of());
+    assert.equal(it.sent("repair-apply").length, 1, code);
+    assert.equal(it.state("service"), left, code);
+  }
+});
 const step = (more: Partial<PlanStep> = {}): PlanStep => ({ step: "service-running", outcome: "fix", found: "The background service is stopped.", ...more });
 const plan = (...steps: PlanStep[]) => ({ digest: DIGEST, steps });
 const FILE = { path: "session", kind: "file", from: "0000", to: "0600" };
