@@ -203,6 +203,11 @@ export function inlineSnapshotPath(root: string, lifecycleUid: string): string {
   return join(inlinePersonaDir(root), `${lifecycleUid}.md`);
 }
 
+/** Where one lifecycle's Claude Code start mode is kept (claude-permission-mode.ts), beside its snapshot. */
+export function claudePermissionModePath(root: string, lifecycleUid: string): string {
+  return join(inlinePersonaDir(root), `${lifecycleUid}.claude-permission-mode.json`);
+}
+
 /** Write the private, create-only inline snapshot and return the path and digest of the bytes written.
  *  Like {@link materializePersona} it carries only what a connector reads, after a generated
  *  artifact header, and never an access field: the grant comes from the spawn. The body follows the
@@ -232,15 +237,17 @@ export function writeInlineSnapshot(
   return { path, sha256: createHash("sha256").update(text).digest("hex") };
 }
 
-/** Remove one lifecycle's snapshot without following a link: `.cotal/run/inline` must be a real
- *  directory chain and the snapshot a regular file, as the run tree's other destructive callers
- *  require. A snapshot that is not there counts as removed; anything refused or not removed throws. */
+/** Remove one lifecycle's snapshot and its saved start mode without following a link: `.cotal/run/inline`
+ *  must be a real directory chain and each of the two a regular file, as the run tree's other destructive
+ *  callers require. One that is not there counts as removed; anything refused or not removed throws. */
 export function removeInlineSnapshot(root: string, lifecycleUid: string): void {
   const dir = realDirNoSymlink(root, ".cotal", "run", "inline");
   if (!dir) return;
-  const path = resolve(dir, `${lifecycleUid}.md`);
-  if (dirname(path) !== resolve(dir)) throw new Error(`unsafe lifecycle uid "${lifecycleUid}" - snapshot path escapes ${dir}`);
-  unlinkFileNoFollow(path);
+  for (const file of [inlineSnapshotPath(root, lifecycleUid), claudePermissionModePath(root, lifecycleUid)]) {
+    const path = resolve(file);
+    if (dirname(path) !== resolve(dir)) throw new Error(`unsafe lifecycle uid "${lifecycleUid}" - snapshot path escapes ${dir}`);
+    unlinkFileNoFollow(path);
+  }
 }
 
 /** Build the manager spawn opts for a launch agent: identity/role/model/variant + the resolved object

@@ -32,7 +32,7 @@ import {
 import type { AguiEmitterHolder } from "@cotal-ai/connector-core";
 import type { ClaudeEntry } from "./agui-map.js";
 import { recordCarriedFork } from "./carried.js";
-import { recordSessionState } from "./session-state.js";
+import { recordPermissionMode, recordSessionState } from "./session-state.js";
 import { watchForInterrupt } from "./interrupt-watch.js";
 
 const STOP_TRANSCRIPT_WAIT_MS = 750;
@@ -708,6 +708,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
 
   const handle = async (agent: MeshAgent, ev: HookEvent): Promise<Record<string, unknown>> => {
     const event = ev.hook_event_name ?? "";
+    if (ev.agent_id === undefined) recordPermissionMode(deps.env ?? process.env, ev.permission_mode);
     // The turn before this event ends first: its run is closed and the seat reads idle before the
     // next prompt, tool or session end is handled.
     if (deps.replyFirst) await ending;

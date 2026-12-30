@@ -1,12 +1,14 @@
 /**
  * What the launch of a retained seat takes from its own source, read again each time: the launch spec of
- * its manifest run, or its persona file. A retained entry holds none of it, because launch options can
- * carry a value nobody meant to keep. The resume reads it before it launches, and a preserving cut
+ * its manifest run, or its persona file, with the permission mode its start named beside it
+ * (claude-permission-mode.ts). A retained entry holds none of it, because launch options can carry a
+ * value nobody meant to keep. The resume reads it before it launches, and a preserving cut
  * before it stops a seat that the resume could not start.
  */
 import type { MeshLaunchAgent } from "@cotal-ai/core";
 import { rejectionText } from "@cotal-ai/core";
 import { loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, personaSkillChoice, type SkillChoice } from "@cotal-ai/workspace";
+import { readClaudePermissionMode, usesClaudePermissionMode } from "./claude-permission-mode.js";
 import { launchSpecForRun } from "./launch.js";
 import { readInlineOpenCodePermission, usesInlineOpenCodePermission } from "./inline-opencode-permission.js";
 import type { ManagerResumeAgent } from "./manager.js";
@@ -21,6 +23,14 @@ export interface RetainedSource {
 }
 
 export function readRetainedSource(workspaceRoot: string, space: string, entry: ManagerResumeAgent, forWake = false): RetainedSource | { refusal: string } {
+  const read = readSource(workspaceRoot, space, entry, forWake);
+  if ("refusal" in read || !usesClaudePermissionMode(entry)) return read;
+  // The start request named the mode over the source's own options, so it comes back over them.
+  try { return { ...read, launchOptions: { ...read.launchOptions, ...readClaudePermissionMode(workspaceRoot, entry) } }; }
+  catch (e) { return { refusal: rejectionText(e) }; }
+}
+
+function readSource(workspaceRoot: string, space: string, entry: ManagerResumeAgent, forWake: boolean): RetainedSource | { refusal: string } {
   const { source } = entry.launch;
   const withSeatMode = (options: RetainedSource["launchOptions"]): RetainedSource["launchOptions"] =>
     entry.launch.connector === "claude" && (entry.launch.seatMode === "structured" || entry.launch.seatMode === "first-run-structured") ? { ...options, "seat-mode": "structured" } : options;

@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { CLAUDE_FIRST_RUN_NOTICE, agentEnrollmentLabel, agentFilePath, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, EventStateConflictError, grantOverreach, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, mayFetchArtifacts, takesStarterFiles, withCapabilities, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
+import { saveClaudePermissionMode } from "./claude-permission-mode.js";
 import { checkEventStartupName, LegacyEventCountPermissionError } from "./event-startup-name.js";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, personaSkillChoice, prepareSeatSkills, previewSeatSkills, type SkillChoice, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
@@ -1226,6 +1227,7 @@ export class SeatStart {
       // Keep only this known non-secret selector. Other imperative options remain opaque.
       const structuredClaude = connector.name === "claude" && opts.launchOptions?.["seat-mode"] === "structured";
       const unresolvedLaunchOptionKeys = Object.keys(opts.launchOptions ?? {}).filter(key => !structuredClaude || key !== "seat-mode").sort();
+      if (spec && connector.supportsSleep && saveClaudePermissionMode(this.config.workspaceRoot, lifecycleUid, agent, unresolvedLaunchOptionKeys, opts.launchOptions)) snapshotUid = lifecycleUid;
       const starting: Omit<ManagedAgent, "handle"> = {
         name,
         role,

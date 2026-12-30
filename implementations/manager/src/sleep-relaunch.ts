@@ -4,6 +4,7 @@ import { constants, hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { buildExecutionLaunch } from "./execution-connector.js";
+import { keepsLaunchFile } from "./claude-permission-mode.js";
 import { removeRetainedControlRecord, writeRetainedControlRecord } from "./control-custody.js";
 import {
   SpawnRefused,
@@ -242,7 +243,7 @@ export async function retireFencedSleepingSeat(
       : agentLifecycleSecretFilePaths(config.workspaceRoot, config.space, name, uid);
 
   m["turnRelay"].failSeatTurns(name, uid);
-  const snapshotSettled = record.agent.launch.source.kind !== "inline" || m["dropInlineSnapshot"](name, uid);
+  const snapshotSettled = !keepsLaunchFile(record.agent.launch.connector, record.agent.launch) || m["dropInlineSnapshot"](name, uid);
   removeSeatStore(config.workspaceRoot, uid);
   const target: TeardownTarget = {
     id: seatIdOf(record),
@@ -548,7 +549,7 @@ async function resolveWakeLaunchSpec(
   };
   // One consent decision feeds both the launch copy of saved servers and the seat's env pin.
   const consent = decideLaunchConsent(launchOpts, otherPerson(deps.config.remoteAuthority));
-  consent.opts.fullAccess = await decideFullAccess(deps.m, connector, consent.opts, { caller: deps.caller });
+  consent.opts.fullAccess = await decideFullAccess(deps.m, connector, consent.opts, { caller: deps.caller, again: true });
   const spec = await buildExecutionLaunch(connector, { ...consent.opts, cwd: wakeEntry.launch.cwd });
   return { ok: true as const, connector, runtime, launchOpts: { ...consent.opts, ...authority.access }, consentEnv: consent.env, spec, retainedSession, config };
 }
