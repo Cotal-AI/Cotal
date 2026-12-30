@@ -928,7 +928,7 @@ async function serveWorkerOwner(running: Awaited<ReturnType<typeof serveDaemon>>
   process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
   await confirmStart(running.paths, stopRequests);
   void observe();
-  stopRequests.take(() => { abort(); void running.close(); });
+  stopRequests.take((signal) => { abort(); void running.close(false, signal === "SIGINT"); });
   try { await running.stopped; }
   finally { stopRequests.release(); }
 }
@@ -1060,8 +1060,8 @@ async function serve(args: ParsedArgs): Promise<void> {
         resolve();
       }, (line) => process.stderr.write(`${line}\n`), (version, reason, meta) => running.generationPending(version, reason, meta), owned, workflowWait, retainUpdate.held);
     });
-    const stop = () => { closed = true; ended.abort(); clearInterval(recoveryTimer); ownership.abort(); stopWatching(); void updates!.close().then(() => running.close(nativeLaunchd)).then(resolve, reject); };
-    void running.stopped.then(stop, reject);
+    const stop = (signal?: "SIGINT" | "SIGTERM") => { closed = true; ended.abort(); clearInterval(recoveryTimer); ownership.abort(); stopWatching(); void updates!.close().then(() => running.close(nativeLaunchd, signal === undefined || signal === "SIGINT")).then(resolve, reject); };
+    void running.stopped.then(() => stop(), reject);
     stopRequests.take(stop);
   });
 }

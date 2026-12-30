@@ -53,8 +53,8 @@ export function offlineManagerInventory(paths: DaemonPaths, home: string, allowU
   });
 }
 
-export async function stopIndependentManagers(paths: DaemonPaths, home?: string): Promise<void> {
-  await withUnits(paths, home, async (_space, unit) => unit.stopUnit(), process.platform !== "linux");
+export async function stopIndependentManagers(paths: DaemonPaths, home?: string, requested = true): Promise<void> {
+  await withUnits(paths, home, async (_space, unit) => unit.stopUnit(undefined, requested), process.platform !== "linux");
 }
 
 /** Stop every retained Manager because a person stopped the service. Returns the spaces whose Manager is not confirmed gone, so one

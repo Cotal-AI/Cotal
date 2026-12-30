@@ -60,10 +60,10 @@ export const darwinManagerHost: ManagerHost = {
     if (await darwinManagerHost.verify(where, id, ticket) !== expected) throw new Error("The hosted Manager LaunchAgent changed before signal");
     await managerLaunchctl(["kill", signal.slice(3), `${managerLaunchdDomain()}/${where.unit}`]);
   },
-  async stop(where, id, expected, ticket) {
+  async stop(where, id, expected, ticket, beforeForce) {
     if (id.invocation !== expected) throw new Error("The hosted Manager LaunchAgent changed before stop");
     const receipt = managerLaunchdReceipt(ticket.native, where.file, where.unit);
-    await bootoutManagerLaunchAgent(where.file, receipt, id);
+    await bootoutManagerLaunchAgent(where.file, receipt, id, false, beforeForce);
     await darwinManagerHost.reap(where, ticket);
   },
   connect(where, id) { return connectUnixManager(where.socket, id.pid, () => darwinManagerHost.alive(id)); },

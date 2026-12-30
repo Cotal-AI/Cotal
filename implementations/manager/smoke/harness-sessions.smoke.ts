@@ -434,8 +434,22 @@ try {
   const spawnStopSeat = async (actor: string) => {
     const spawned = await call(launcher, "spawn", { name: "saved_stop", identity: actor, agent: "claude", runtime: "pty", cwd, events: false }, 30000);
     assert.ok(spawned.kind === "answered", JSON.stringify(spawned));
+    const goalId = spawned.data.goalId;
+    assert.ok(typeof goalId === "string" && goalId, "the fixture launch needs a spawn goal");
+    const uid = spawned.data.uid;
+    assert.ok(typeof uid === "string" && uid, "the spawn acceptance must name its lifecycle");
+    // The spawn reply accepts the launch; only its terminal follows session proof and seat recording.
+    const completed = await until(async () => {
+      const read = await call(launcher, "goal-result", { goalId });
+      assert.equal(read.kind, "answered", JSON.stringify(read));
+      if (read.kind !== "answered" || read.data.result === undefined) return false;
+      assert.equal(read.data.result.state, "succeeded", JSON.stringify(read.data.result));
+      assert.equal(read.data.result.data?.lifecycleUid, uid);
+      return true;
+    });
+    assert.ok(completed, "the exact fixture spawn did not reach its succeeded terminal");
     const live = participant!.manager["agents"].get(actor);
-    assert.ok(live && live.agent === "claude" && live.handle.kind === "pty" && live.control && !live.seatHome && !live.handedOff && !live.delegated,
+    assert.ok(live?.lifecycleUid === uid && live.agent === "claude" && live.handle.kind === "pty" && live.control && !live.seatHome && !live.handedOff && !live.delegated,
       "the exact lifecycle is an eligible local Claude seat");
     const chat = await savedChatAtStop(live.control, live.launch.cwd);
     assert.deepEqual(chat, { sessionId: stoppedSession, store: stoppedStore }, "the seat answers the exact saved-chat control query");
@@ -453,11 +467,27 @@ try {
   const controlArtifacts: string[] = [];
   const stopControl = controlEndpoint(a.space, "saved-stop-fixture", controlArtifacts);
   const stopConnector: import("@cotal-ai/core").Connector = {
-    kind: "connector", name: "claude", requires: ["node"],
-    sessions: { list: async () => ({ supported: true, store: stoppedStore, sessions: [] }),
+    kind: "connector", name: "claude", requires: ["node"], supportsResume: true,
+    supportsSleep: true, supportsSessionContinuation: true, supportsSessionReopen: true,
+    sessions: { list: async ({ cwd: dir }) => ({
+      supported: true, store: stoppedStore,
+      sessions: dir === cwd && existsSync(transcript(stoppedSession)) ? [{
+        id: stoppedSession, title: "Keep this chat after Stop", state: "saved",
+        revision: sha(transcript(stoppedSession)),
+      }] : [],
+    }),
       stoppedRevision: async ({ cwd: dir, id, store: selected }) =>
         dir === cwd && id === stoppedSession && selected === stoppedStore ? sha(transcript(id)) : undefined },
-    buildLaunch: o => ({ ...childLaunch(o), control: stopControl }),
+    buildLaunch: o => {
+      if (o.validateOnly) return { command: process.execPath, args: [] };
+      assert.ok(o.lifecycleUid);
+      const sessionId = o.reopenSession ?? o.continueSession ?? stoppedSession;
+      assert.equal(sessionId, stoppedSession);
+      assert.ok(existsSync(transcript(sessionId)));
+      const sessionStatePath = join(root, `${o.lifecycleUid}.session.json`);
+      writeFileSync(sessionStatePath, JSON.stringify({ version: 1, sessionId, status: "running" }), { mode: 0o600 });
+      return { ...childLaunch(o), control: stopControl, sessionStatePath };
+    },
   };
   if (nativeConnector) registry.unregister("connector", "claude");
   registry.register(stopConnector);
@@ -541,6 +571,41 @@ try {
       cell("a Stop-issued handle expires at 120 seconds even for its bound request", "sessionId" in valid &&
         valid.sessionId === stoppedSession && "refusal" in expired && /expired/.test(expired.refusal));
     } finally { clock.now = realNow; }
+
+    if (process.platform === "linux") {
+      const { lockExclusiveNb, readRunEnding } = await import("@cotal-ai/seat");
+      const { matchingSeatEnding } = await import("../src/seat-ending.js");
+      const seat = await spawnStopSeat("owner_stop_unsaved");
+      const live = participant.manager["agents"].get(seat.actor);
+      assert.ok(live?.lifecycleUid === seat.lifecycleUid && live.restart?.armed && live.launch.sessionId === stoppedSession,
+        "the fixture proved its resumable session");
+      const ending = matchingSeatEnding(root, a.space, seat.actor, iid, seat.lifecycleUid);
+      assert.ok(ending?.row.state === "running", "Stop fixture needs a matching live run ending");
+      const sourceHash = sha(transcript(stoppedSession));
+      const fd = openSync(ending.target.path, "r+");
+      try {
+        assert.ok(lockExclusiveNb(fd), "hold the real ending file across Stop");
+        const target = { mode: "owner", ...seat } as const;
+        const { reply } = await invokeCommand(launcher.nc, a.space, launcher.service, "stop-keep-chat", {}, { deadlineMs: 30000, target });
+        const ended = readSeatRecord(root, a.space, seat.actor);
+        const stillManaged = participant.manager["agents"].has(seat.actor);
+        const listed = await call(launcher, "harness-sessions", { agent: "claude", cwd });
+        const row: { title: string; handle: string } | undefined = listed.kind === "answered" && listed.data.sessions.supported === true
+          ? listed.data.sessions.items.find((item: { title: string }) => item.title === "Keep this chat after Stop") : undefined;
+        const exact = row ? await sessions.resolve(row.handle, {
+          caller: launcher.issued, connector: stopConnector, cwd, requestId: "discover-after-unknown-stop",
+        }) : undefined;
+        const exit = live.handle.status();
+        const onDisk = readRunEnding(ending.target.path).state;
+        cell("an unsaved ending returns unknown after retirement and the owner can still find the exact saved chat",
+          !reply.ok && reply.error?.code === "unavailable" && reply.error.outcome === "unknown" &&
+          /could not be saved/.test(reply.error.message) && !/savedChat|ncs1_/.test(JSON.stringify(reply)) && onDisk === "running" &&
+          ended?.state === "ended" && ended.agent.identity.lifecycleUid === seat.lifecycleUid &&
+          ended.agent.launch.sessionId === undefined && !stillManaged && exit === "exited" &&
+          exact && "sessionId" in exact && exact.sessionId === stoppedSession && sha(transcript(stoppedSession)) === sourceHash,
+          { reply, record: ended?.state, stillManaged, exit, onDisk, listed: Boolean(row), exact: Boolean(exact && "sessionId" in exact) });
+      } finally { closeSync(fd); }
+    }
 
     const foreignSeat = await spawnStopSeat("owner_stop_target");
     const creds = await mintCreds(a.auth, newIdentity(), "manager-caller", {

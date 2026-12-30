@@ -265,16 +265,16 @@ export function readSeatRecord(root: string, space: string, name: string): SeatR
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw e;
   }
-  return parseStoredSeatRecord(path, space, name, text);
+  return parseSeatRecordText(path, space, name, text);
 }
 
 export function readPrivateSeatRecord(root: string, space: string, name: string): SeatRecord | undefined {
   const path = seatRecordPath(root, space, name);
   const text = readOwnedPrivateFile(path);
-  return text === undefined ? undefined : parseStoredSeatRecord(path, space, name, text);
+  return text === undefined ? undefined : parseSeatRecordText(path, space, name, text);
 }
 
-function parseStoredSeatRecord(path: string, space: string, name: string, text: string): SeatRecord {
+export function parseSeatRecordText(path: string, space: string, name: string, text: string): SeatRecord {
   const value: unknown = JSON.parse(text);
   const version = value && typeof value === "object" && "version" in value ? value.version : undefined;
   if (version !== undefined && version !== "cotal-seat-record/v1") {
@@ -420,7 +420,7 @@ function checkEndedRelease(root: string, path: string, record: SeatRecord): void
     throw new HeldSeatRecordError(path, "its released runtime custody is unresolved");
 }
 
-function releasedSeatReferencePath(root: string, space: string, name: string): string {
+export function releasedSeatReferencePath(root: string, space: string, name: string): string {
   return join(root, ".cotal", "seat-records", space, `${name}.runtime-ref`);
 }
 

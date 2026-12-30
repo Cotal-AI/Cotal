@@ -540,9 +540,9 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     }));
   }
 
-  async function close(retainManagers: () => boolean, _committedHandover?: boolean): Promise<void> {
+  async function close(retainManagers: () => boolean, _committedHandover?: boolean, requested?: boolean): Promise<void> {
     await attached;
-    const managersClosed = managers.close(retainManagers);
+    const managersClosed = managers.close(retainManagers, requested);
     // The owner cancels service work before awaiting the account, then login's stock fence settles.
     await account.close();
     await login.close();

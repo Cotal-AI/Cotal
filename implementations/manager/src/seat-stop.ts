@@ -1,5 +1,6 @@
 import { assertValidName, clearGoalIndex, clearSpaceHistory, commitGoalResult, DEFAULT_SERVER, deprovisionTargetPrincipal, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, fenceLifecycleAcl, isChannelFamily, isConcreteChannel, managedRetirementOpId, mintCreds, newIdentity, parsePrincipalKey, principalKey, rejectionText, transitionGoal } from "@cotal-ai/core";
 import type { AgentHandle, CleanupFailure, ControlReply, Presence } from "@cotal-ai/core";
+import { EndingNote, hostShutdownObserved } from "@cotal-ai/seat";
 import { agentLifecycleSecretFilePaths, findMesh } from "@cotal-ai/workspace";
 import { controlShutdown } from "./control-shutdown.js";
 import { savedChatAtStop } from "./control-session.js";
@@ -17,6 +18,7 @@ import type { ManagedAgent, ManagedLaunch } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
+import { seatEndingOf, stopSeatRun, UNSAVED_STOP } from "./seat-ending.js";
 
 function provesRecordedProcesses(a: ManagedAgent): boolean {
   return recordsItsStop(a.handle);
@@ -100,6 +102,7 @@ export interface SeatStopDeps {
   lifecycleInFlight: () => Manager["lifecycleInFlight"];
   setLifecycleInFlight: (value: Manager["lifecycleInFlight"]) => void;
   maintenanceState: () => Manager["maintenanceState"];
+  hostShuttingDown?: () => boolean;
   retirement: () => Manager["retirement"];
   unverifiedStops: () => Manager["unverifiedStops"];
   setUnverifiedStops: (value: Manager["unverifiedStops"]) => void;
@@ -133,6 +136,7 @@ export function seatStopDeps(m: Manager): SeatStopDeps {
     lifecycleInFlight: () => m["lifecycleInFlight"],
     setLifecycleInFlight: (value) => { m["lifecycleInFlight"] = value; },
     maintenanceState: () => m["maintenanceState"],
+    hostShuttingDown: () => m["hostShuttingDown"](),
     retirement: () => m["retirement"],
     unverifiedStops: () => m["unverifiedStops"],
     setUnverifiedStops: (value) => { m["unverifiedStops"] = value; },
@@ -218,15 +222,28 @@ export class SeatStop {
     // session that had already ended. Recorded here because this is the one place that knows the
     // cause synchronously, ahead of the kill.
     this.parts.servePlane.sessionPlane?.expectEnd(a.name, a.lifecycleUid, attachEndForCause(cause));
+    let endingFailure: string | undefined;
     try {
       // A delegated seat's close runs only inside its retirement, after the host revoked its grant,
       // so stopping it starts that retirement. Every exit wait on a stop path then settles on that
       // close; the free path's own teardown joins the same flight.
       if (a.handedOff) this.trackDeprovision(this.teardownTarget(a));
-      else a.handle.stop({ graceful });
+      else {
+        const ending = seatEndingOf(a.handle);
+        const note = EndingNote.requested(ending, typeof cause === "string" ? "manager-seat-stop" : cause.kind);
+        if (!stopSeatRun(a.handle, note, graceful) && ending) {
+          endingFailure = UNSAVED_STOP;
+          console.error(`stop ${a.name} (${a.id}): ${endingFailure}`);
+          const retry = setInterval(() => {
+            if (EndingNote.requested(ending, "stop-retry").confirmed) clearInterval(retry);
+          }, 1_000);
+          retry.unref();
+        }
+      }
       // The runtime captured its cohort synchronously before the cooperative
       // request can let a root exit and orphan its already-running children.
       if (graceful && process.platform === "win32" && a.control) controlShutdown(a.control);
+      return endingFailure;
     } catch (e) {
       const failure = rejectionText(e);
       console.error(`stop ${a.name} (${a.id}): ${failure}`);
@@ -247,7 +264,7 @@ export class SeatStop {
     this.lifecycleInFlight++;
     try {
       try {
-        if (failure !== undefined) throw new Error(failure);
+        if (failure !== undefined && failure !== UNSAVED_STOP) throw new Error(failure);
         await this.awaitHandleExit(handle);
       } catch (error) {
         const detail = beforeFree ? `${a.name}'s Stop outcome is unknown: the Manager could not confirm exit` :
@@ -262,18 +279,19 @@ export class SeatStop {
           throw new EpEnvelopeError("expired", "the requested running lifecycle changed during Stop", undefined, "executed");
         beforeFree();
         this.retireProvedStop(a, floor, cause);
-        return;
-      }
-      try {
-        this.freeSlot(a, floor, cause, true);
-      } catch (error) {
-        const detail = recorded ? this.recordedStopRefusal(a, error) : `${refusal}: ${rejectionText(error)}`;
-        this.recordUnverifiedStop(a, detail);
-        throw new EpEnvelopeError("unavailable", detail, undefined, "unknown");
+      } else {
+        try {
+          this.freeSlot(a, floor, cause, true);
+        } catch (error) {
+          const detail = recorded ? this.recordedStopRefusal(a, error) : `${refusal}: ${rejectionText(error)}`;
+          this.recordUnverifiedStop(a, detail);
+          throw new EpEnvelopeError("unavailable", detail, undefined, "unknown");
+        }
       }
     } finally {
       this.releaseLifecycle();
     }
+    if (failure === UNSAVED_STOP) throw new EpEnvelopeError("unavailable", failure, undefined, "unknown");
   }
 
   private recordUnverifiedStop(a: ManagedAgent, detail: string): void {
@@ -593,15 +611,19 @@ export class SeatStop {
     if (finish) { finish(); return; }
     if (this.explicitStops.has(a)) return;
     if (this.deps.sleep().ownsSleepExit(a) || this.agents.get(a.name) !== a) return;
+    // A replacement proving readiness owns the evidence for its own failure.
+    if (a.restart?.recovering && !a.terminalizing) return;
+    const observedAt = Date.now();
+    const ending = seatEndingOf(a.handle);
+    const shutdown = !a.terminalizing && (this.deps.hostShuttingDown ?? hostShutdownObserved)();
+    EndingNote.unasked(ending, shutdown ? "shutdown" : "unexplained", "manager-observed-exit", observedAt);
+    if (shutdown) return;
     // Preservation owns the child-stop snapshot. Exit watchers must neither delete that snapshot nor
     // trigger normal deprovision/reap while the cut is being formed.
     if (this.maintenanceState !== "active") return;
     // A Windows stop owns the exit proof and its truthful reap cause. The raw
     // terminal event must not release a slot while cohort verification is pending.
     if (a.terminalizing && process.platform === "win32" && a.handle.kind === "pty") return;
-    // A replacement is proving readiness under this row. Its own wait owns a failed
-    // relaunch; treating that exit as a seat death would free the slot mid-recovery.
-    if (a.restart?.recovering && !a.terminalizing) return;
     // A Linux pty seat whose stop was requested is freed by that stop, once the processes it recorded
     // have ended, and not by the launcher's own exit.
     if (a.terminalizing && provesRecordedProcesses(a)) return;
@@ -745,9 +767,10 @@ export class SeatStop {
       return stop.finally(() => { void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate", cause); })
         .then(() => ({ ok: true, data: { name: a.name, stopped: true, graceful } }));
     }
-    this.stopHandle(a, graceful, cause);
+    const failure = this.stopHandle(a, graceful, cause);
     this.trackStoppedHandle(a, trackNonAdmin, cause);
     void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate", cause); // Cancel a live spawn goal
+    if (failure !== undefined) return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: failure };
     return { ok: true, data: { name: a.name, stopped: true, graceful } };
   }
 

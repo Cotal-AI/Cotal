@@ -29,7 +29,7 @@ export interface ManagerHost {
   reap(where: ManagerLocation, ticket: ManagerTicket): void | Promise<void>;
   verify(where: ManagerLocation, id: ManagerIdentity, ticket: ManagerTicket): Promise<string>;
   signal(where: ManagerLocation, signal: "SIGTERM" | "SIGKILL", id: ManagerIdentity, invocation: string, ticket: ManagerTicket): Promise<void>;
-  stop(where: ManagerLocation, id: ManagerIdentity, invocation: string, ticket: ManagerTicket): Promise<void>;
+  stop(where: ManagerLocation, id: ManagerIdentity, invocation: string, ticket: ManagerTicket, beforeForce?: () => void): Promise<void>;
   connect(where: ManagerLocation, id: ManagerIdentity): Promise<Socket>;
   listen(where: ManagerLocation, receive: (socket: Socket, peer: () => ManagerPeer | undefined) => void): Promise<() => void>;
   ownIdentity(where: ManagerLocation, ticket: ManagerTicket): Pick<ManagerIdentity, "invocation" | "native"> | Promise<Pick<ManagerIdentity, "invocation" | "native">>;

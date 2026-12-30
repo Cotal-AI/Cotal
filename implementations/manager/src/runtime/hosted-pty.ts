@@ -2,7 +2,8 @@ import { accessSync, constants, statSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { discardLaunchArtifacts, SpawnRefused, rejectionText, type AgentHandle, type LaunchSpec, type RuntimeReference } from "@cotal-ai/core";
-import { MAX_SOCKET_PATH, seatId, socketPath } from "@cotal-ai/seat";
+import { MAX_SOCKET_PATH, seatId, socketPath, type SeatHandle, type SeatRecord } from "@cotal-ai/seat";
+import type { EndingLaunch } from "../seat-ending.js";
 import { CustodialPtyRuntime, custodyRoot } from "./custodial-pty.js";
 import type { CustodialRuntime, RuntimeReapEvidence } from "./index.js";
 import type { LegacyPtyRuntime } from "./pty.js";
@@ -116,7 +117,7 @@ export class HostedPtyRuntime implements CustodialRuntime {
     return handle;
   }
 
-  spawn(name: string, spec: ScopedLaunchSpec, cwd: string, reference?: RuntimeReference): AgentHandle {
+  spawn(name: string, spec: ScopedLaunchSpec & EndingLaunch, cwd: string, reference?: RuntimeReference): AgentHandle {
     if (spec.headless) return this.spawnInProcess(name, spec, cwd, "headless");
     const lifecycleUid = spec.env?.COTAL_LIFECYCLE_UID;
     if (this.scope === undefined || lifecycleUid === undefined || reference === undefined)
@@ -153,6 +154,12 @@ export class HostedPtyRuntime implements CustodialRuntime {
   adopt(reference: RuntimeReference): AgentHandle {
     const handle = this.custodial.adopt(reference);
     const workReference = this.inProcess.workScopes.readCustody(reference);
+    return workReference ? Object.assign(handle, { workReference }) : handle;
+  }
+
+  async claimRunning(record: SeatRecord): Promise<AgentHandle & Pick<SeatHandle, "close" | "onSuperseded">> {
+    const workReference = this.inProcess.workScopes.readCustody({ kind: this.kind, id: record.id });
+    const handle = await this.custodial.claimRunning(record);
     return workReference ? Object.assign(handle, { workReference }) : handle;
   }
 

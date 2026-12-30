@@ -25,7 +25,9 @@ import {
   renewSleepingStaticCredIfNeeded,
 } from "./sleep-relaunch.js";
 import { canonicalSleepSessionFile, claudeSleepFolderRefusal, inspectSleepSessionFile } from "./sleep-session-file.js";
-import { launchEvidence, originalProcessGroup, processHost, recordedProcessExited, stoppedOnEarlierBoot, stoppedProcessRefusal, stoppedScopeRefusal } from "./runtime/stopped-processes.js";
+import { launchEvidence, originalProcessGroup, processHost, recordedProcessExited, stoppedOnEarlierBoot, stoppedProcessRefusal, stoppedScopeRefusal, UNRECORDED_SCOPE_END } from "./runtime/stopped-processes.js";
+import { EndingNote } from "@cotal-ai/seat";
+import { bindSeatEnding, matchingSeatEnding, seatEndingOf, stopSeatRun, UNSAVED_STOP } from "./seat-ending.js";
 import { trackHeadlessGroup, UnverifiedHeadlessGroup } from "./runtime/headless-group-stop.js";
 import { custodyStopWasRequested } from "./runtime/custodial-pty.js";
 import { ChangedRetainedAuthority } from "./preserved-resume.js";
@@ -169,9 +171,12 @@ export class ManagerSleep {
 
   private async commitStoppedRecord(record: AsleepSeatRecord, agent?: ManagedAgent): Promise<void> {
     const { name, identity } = record.agent;
+    const root = this.config.workspaceRoot, space = this.config.space;
+    const ending = (agent && seatEndingOf(agent.handle)) ?? matchingSeatEnding(root, space, name, record.instanceId, identity.lifecycleUid)?.target;
     const refusal = stoppedProcessRefusal(record.priorProcesses);
     if (refusal) console.error(`! ${name}: ${refusal}; a wake must check again`);
-    writeAsleepSeatRecord(this.config.workspaceRoot, record);
+    writeAsleepSeatRecord(root, record);
+    bindSeatEnding(ending, root, space, name, identity.lifecycleUid);
     this.m["turnRelay"].failSeatTurns(name, identity.lifecycleUid, record.stopped!.at);
     if (agent) {
       this.m["agents"].delete(name);
@@ -207,6 +212,12 @@ export class ManagerSleep {
     return this.serializeSeat(agent.name, async () => {
       if (this.asleep.has(agent.name)) return true;
       if (this.m["agents"].has(agent.name)) return false;
+      const ending = matchingSeatEnding(this.config.workspaceRoot, this.config.space, agent.name, record.instanceId, agent.identity.lifecycleUid);
+      if (ending?.row.state === "requested" && ending.row.cause !== "sleep") {
+        if (this.state.userMode) this.m["dropSeatRecord"]({ name: agent.name, lifecycleUid: agent.identity.lifecycleUid });
+        return this.state.userMode;
+      }
+      if (!bootChanged) EndingNote.unasked(ending?.target, "unexplained", "same-boot-observed-exit", this.bootObservedAt);
       try {
         const pinned = await this.stoppedLaunchEntry(agent);
         const { crashes, supervise, lastStoppedAt } = record;
@@ -237,6 +248,10 @@ export class ManagerSleep {
     const handle = agent.handle;
     const current = () => this.m["agents"].get(agent.name) === agent && agent.handle === handle;
     watchProvedExit(handle, () => {
+      const ending = seatEndingOf(handle);
+      const shutdown = !agent.terminalizing && this.m["hostShuttingDown"]();
+      EndingNote.unasked(ending, shutdown ? "shutdown" : "unexplained", "manager-observed-exit", Date.now());
+      if (shutdown) return;
       if (agent.terminalizing || this.ownsSleepExit(agent)) {
         this.m["onAgentExit"](agent);
         return;
@@ -265,6 +280,9 @@ export class ManagerSleep {
         const refreshed = live && readSeatRecord(this.config.workspaceRoot, this.config.space, live.name);
         const current = refreshed?.state === "live" && refreshed.instanceId === record.instanceId &&
           refreshed.agent.identity.lifecycleUid === live?.lifecycleUid ? refreshed : record;
+        const ending = matchingSeatEnding(this.config.workspaceRoot, this.config.space, current.agent.name, current.instanceId, current.agent.identity.lifecycleUid);
+        if (ending?.row.state === "requested") return false;
+        EndingNote.unasked(ending?.target, "unexplained", "same-boot-observed-exit", this.bootObservedAt);
         const entry = live ? this.m["resumeEntryOf"](live, undefined, current.agent.launch.sessionId) : current.agent;
         // An adopted handle need not have an armed in-process restart record.
         if (live) entry.launch.sessionStatePath = current.agent.launch.sessionStatePath;
@@ -776,10 +794,14 @@ export class ManagerSleep {
       if (record.sleep.wakeBy !== undefined && Date.now() >= record.sleep.wakeBy) {
         return this.refusedSleep(a, { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} cannot sleep: its credential expires too soon; try again or remove the agent`, outcome: "not-executed" });
       }
+      const ending = seatEndingOf(a.handle);
+      const note = ending ? EndingNote.requested(ending, "sleep") : EndingNote.unrecordedRequest();
       const failure = this.m["stopHandle"](a, false, "process-exit");
-      const scopeRefusal = record.priorProcesses?.workReference
-        ? await this.closeStoppedScope(record, record.priorProcesses) : undefined;
-      if (failure !== undefined && (!record.priorProcesses?.workReference || scopeRefusal)) throw new Error(failure);
+      const scoped = record.priorProcesses?.workReference ? record.priorProcesses : undefined;
+      const scope = scoped ? await this.closeStoppedScope(record, scoped, note) : undefined;
+      // An ended scope and a published asleep record do not depend on rewriting the ending note.
+      const scopeRefusal = scope === UNRECORDED_SCOPE_END ? undefined : scope;
+      if (failure !== undefined && failure !== UNSAVED_STOP && (!scoped || scopeRefusal)) throw new Error(failure);
       await this.m["awaitHandleExit"](a.handle);
       const stopped = observedStop(a.handle, "requested");
       record.stopped = stopped;
@@ -853,6 +875,13 @@ export class ManagerSleep {
       await this.rollbackSleep(a, keeper);
       return this.refusedSleep(a, heldTurn);
     }
+    const ending = seatEndingOf(a.handle);
+    const note = EndingNote.requested(ending, "sleep");
+    if (ending && !note.confirmed) {
+      await this.rollbackSleep(a, keeper);
+      return this.refusedSleep(a, { ok: false, code: "DEPENDENCY_UNAVAILABLE", outcome: "not-executed", error: `could not save ${a.name}'s stop before sleep` });
+    }
+    bindSeatEnding(ending, this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
 
     const prevTerminalizing = a.terminalizing;
     const prevSuppressCleanup = a.suppressCleanup;
@@ -865,7 +894,7 @@ export class ManagerSleep {
 
     const stopTimeoutMs = this.config.sleepStopTimeoutMs ?? this.config.preserveStopTimeoutMs;
     try {
-      a.handle.stop({ graceful: true });
+      stopSeatRun(a.handle, note, true);
       if (!a.handle.waitForExit) throw new Error(`runtime "${a.handle.kind}" does not implement waitForExit`);
       await withTimeout(a.handle.waitForExit(), stopTimeoutMs, `${a.name} did not exit within ${stopTimeoutMs}ms`);
       if (a.handle.status() !== "exited") throw new Error(`${a.name} has not reported exit`);
@@ -967,6 +996,7 @@ export class ManagerSleep {
         ...(a.keepAfterHostRestart || a.handle.workReference ? launchEvidence(a.handle) : {}),
         agent: this.m["resumeEntryOf"](a),
       });
+      bindSeatEnding(seatEndingOf(a.handle), this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
     } else {
       removeAsleepSeatRecord(this.config.workspaceRoot, this.config.space, a.name, this.state.managerInstanceId!, a.lifecycleUid);
     }
@@ -1080,7 +1110,7 @@ export class ManagerSleep {
       managed.terminalizing = true;
       managed.suppressCleanup = true;
       try {
-        managed.handle.stop({ graceful: false });
+        stopSeatRun(managed.handle, EndingNote.unasked(seatEndingOf(managed.handle), "unexplained", "failed-wake", Date.now()), false);
         await this.m["awaitHandleExit"](managed.handle);
         this.m["agents"].delete(name);
         await this.restartKeeperAfterFailedWake(entry, true);
@@ -1194,8 +1224,10 @@ export class ManagerSleep {
     const handle = this.headlessStopHandles.get(entry);
     if (!refusal) return undefined;
     if (!handle) return this.holdUnverifiedGroup(entry, refusal);
+    const ending = seatEndingOf(handle);
+    const note = EndingNote.requested(ending, "asleep-seat-stop");
     try {
-      handle.stop({ graceful });
+      stopSeatRun(handle, note, graceful);
       await this.m["awaitHandleExit"](handle);
     } catch (error) {
       if (error instanceof UnverifiedHeadlessGroup && stopped && priorProcesses) {
@@ -1205,6 +1237,7 @@ export class ManagerSleep {
       }
       return rejectionText(error);
     }
+    if (ending && !note.confirmed) return "the agent ended, but its ending could not be saved and it may start again after a computer restart";
     return stoppedProcessRefusal(entry.record.priorProcesses);
   }
 
@@ -1218,12 +1251,12 @@ export class ManagerSleep {
     return `it is stopped, but exit of its original process group could not be confirmed; ${remaining}`;
   }
 
-  private async closeStoppedScope(record: AsleepSeatRecord, execution: StoppedExecution): Promise<string | undefined> {
+  private async closeStoppedScope(record: AsleepSeatRecord, execution: StoppedExecution, ending: EndingNote): Promise<string | undefined> {
     const runtimeKind = record.agent.launch.runtime;
     try {
       await this.m["loadSeatRuntime"](runtimeKind);
-      const refusal = await stoppedScopeRefusal(execution, this.m["runtimeFor"](runtimeKind), this.config.preserveStopTimeoutMs);
-      return refusal && privateSessionError(refusal, record.sleep.sessionId);
+      const refusal = await stoppedScopeRefusal(execution, this.m["runtimeFor"](runtimeKind), this.config.preserveStopTimeoutMs, ending);
+      return refusal === UNRECORDED_SCOPE_END ? refusal : refusal && privateSessionError(refusal, record.sleep.sessionId);
     }
     catch { return `runtime ${runtimeKind} could not check what the earlier run started`; }
   }
@@ -1243,7 +1276,7 @@ export class ManagerSleep {
     }
     const original = stoppedOnEarlierBoot(prior) ? undefined
       : operation === "remove" && !prior.workReference ? await this.stopAsleepProcesses(entry, graceful)
-      : await this.closeStoppedScope(record, prior);
+      : await this.closeStoppedScope(record, prior, EndingNote.alreadyEnded());
     if (original) return `the former execution: ${original}`;
     const seen = new Set(prior.workReference ? [prior.workReference.id] : []);
     for (const [index, execution] of replacements.entries()) {
@@ -1253,7 +1286,7 @@ export class ManagerSleep {
       if (stoppedOnEarlierBoot(execution)) continue;
       const refusal = reused ? "the work record was already used for an earlier run"
         : operation === "remove" && !execution.workReference && !execution.unconfirmed
-          ? stoppedProcessRefusal(execution) : await this.closeStoppedScope(record, execution);
+          ? stoppedProcessRefusal(execution) : await this.closeStoppedScope(record, execution, EndingNote.alreadyEnded());
       if (refusal) return `replacement ${index + 1}: ${refusal.replace(/\.$/, "")}. The earlier ${index === 0 ? "run was" : "runs were"} verified ended.`;
       if (operation === "remove" && execution.process && !await this.waitForRecordedExit(execution.process))
         return `replacement ${index + 1}: its launch process has not confirmed exit`;
@@ -1285,7 +1318,7 @@ export class ManagerSleep {
     } else if (entry.record.state === "waking") {
       const state = interruptedWakeState(entry.record);
       if (state === "unknown" || state === "running") return false;
-      if (state === "starter-ended" && await this.closeStoppedScope(entry.record, interruptedExecution(entry.record))) return false;
+      if (state === "starter-ended" && await this.closeStoppedScope(entry.record, interruptedExecution(entry.record), EndingNote.alreadyEnded())) return false;
       this.settleFailedPlacement(entry);
     }
     return true;

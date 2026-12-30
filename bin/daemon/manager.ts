@@ -1469,7 +1469,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         }
       }
     },
-    async close(retain = () => false) {
+    async close(retain = () => false, requested?: boolean) {
       closed = true;
       clearTimeout(adoptionRetry);
       clearInterval(generationReaper);
@@ -1480,7 +1480,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         if (l.timer) clearTimeout(l.timer);
         if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
         if (retain() && l.child instanceof ManagerUnit) l.child.release();
-        else await stopChild(l);
+        else await stopChild(l, undefined, requested === true);
         await l.healthTask;
         await l.starting?.catch(() => {});
         await l.refreshing;

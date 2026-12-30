@@ -46,6 +46,7 @@ export interface LaunchSeatOpts {
    *  spawned directly, as before. */
   wrapper?: { program: string; args: readonly string[]; env?: Readonly<Record<string, string>> };
   workScope?: import("./work-scope.js").WorkScopeRunner;
+  ending?: import("./ending-file.js").RunEndingTarget;
 }
 
 /** The wrapper as given, or a refusal naming what is wrong with it. Nothing is resolved or rewritten. */
@@ -232,6 +233,7 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
     confirmReady: opts.spec.confirmReady,
     confirmBlockers: opts.spec.confirmBlockers,
     workScope: opts.workScope && { runner: opts.workScope, root: opts.root },
+    ...(opts.ending ? { ending: opts.ending } : {}),
     ...(opts.spec.artifacts?.length ? { artifacts: opts.spec.artifacts, artifactRoot } : {}),
     run,
     ...assignment,

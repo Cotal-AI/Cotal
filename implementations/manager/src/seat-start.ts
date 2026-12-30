@@ -18,6 +18,7 @@ import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import { inlineOpenCodePermissionForLaunch } from "./inline-opencode-permission.js";
 import { clearSupersededHostRestartDrop } from "./host-restart-drops.js";
+import { beginSeatEnding, bindSeatEnding, runEnding, trackSeatEnding, type EndingLaunch } from "./seat-ending.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { enrolledAcl } from "./remote-authority.js";
@@ -152,6 +153,17 @@ export class SeatStart {
       this.seatCustody.refreshSeatRecord(managed);
     }
     return undefined;
+  }
+
+  private journalNewRun(spec: ScopedLaunchSpec & EndingLaunch, seat: Omit<ManagedAgent, "handle">, once: boolean, placed: () => void): void {
+    const { workspaceRoot: root, space } = this.config;
+    const ending = this.meshMode === "open" ? undefined : beginSeatEnding(root, space, this.managerInstanceId, seat.lifecycleUid, once);
+    spec[runEnding] = ending;
+    spec[beforeWorkScopeLaunch] = (reference, pid) => {
+      placed();
+      this.seatCustody.recordStartingWork(seat, reference, pid);
+      if (seat.keepAfterHostRestart) bindSeatEnding(ending, root, space, seat.name, seat.lifecycleUid);
+    };
   }
 
   private awaitReadiness(...args: Parameters<Manager["awaitReadiness"]>): ReturnType<Manager["awaitReadiness"]> { return this.deps.awaitReadiness(...args); }
@@ -1184,10 +1196,12 @@ export class SeatStart {
         const holder = await retainConnectorSeat(this.managerInstanceId, name);
         // The child offers its tools from the text it gets, so the text carries the list that was granted.
         const personaText = readFileSync(configPath, "utf8");
+        const ending = beginSeatEnding(this.config.workspaceRoot, this.config.space, this.managerInstanceId, lifecycleUid, opts.once !== undefined);
         handle = await runtime.spawnDelegated(
           { agent, persona: capabilities ? withCapabilities(personaText, configPath, capabilities) : personaText, managerInstanceId: this.managerInstanceId, role, model, variant, prompt, launchOptions: launchOptions as Record<string, string> | undefined, events, eventPayloads },
           handoff,
         );
+        trackSeatEnding(handle, ending);
         watchConnectorHolder(handle, holder);
       } else {
         if (carried) {
@@ -1293,7 +1307,7 @@ export class SeatStart {
       };
       if (starting.restart?.sessionStatePath && reopensStoppedRun(this.config, this.state, connector, runtime)) starting.keepAfterHostRestart = true;
       if (spec) {
-        spec[beforeWorkScopeLaunch] = (reference, pid) => { unplaced = { name, lifecycleUid }; this.seatCustody.recordStartingWork(starting, reference, pid); };
+        this.journalNewRun(spec, starting, onceTask !== undefined, () => { unplaced = { name, lifecycleUid }; });
         handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent, opts.once !== undefined);
         launched = { handle, lifecycleUid };
       }

@@ -66,7 +66,7 @@ export interface ManagedStaticLifecycleDeps {
   foreignEventChannels: (channels: readonly string[], owner: string, actor: string) => string[];
   withIssuer: <T>(fn: (i: { store: IssuedStore; accepted: KV }) => Promise<T>) => Promise<T>;
   deprovisionBroker: (a: { id: string; name: string; lifecycleUid: string; launch?: { allowSubscribe: readonly string[] } }) => Promise<DeprovisionResourceAccounting>;
-  reapOrphanSeat: (a: { name: string; runtime?: RuntimeReference }) => Promise<void>;
+  reapOrphanSeat: (a: { name: string; lifecycleUid?: string; runtime?: RuntimeReference }) => Promise<void>;
   withLifecycleExecutor: <T>(pin: { owner: string; actor: string; lifecycleUid: string; alias: string }, fn: (t: LifecycleStateTransport) => Promise<T>) => Promise<T>;
   readerRemedy: (owner: string, channel: string) => string;
   withProvisioner: <T>(fn: (prov: CotalEndpoint) => Promise<T>) => Promise<T>;
