@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { skipSuite } from "@cotal-ai/smoke-kit";
-import { renderRecoveredLinuxUnit, repairServiceProgram } from "../daemon/install-service-node.js";
+import { spaceSegment } from "@cotal-ai/workspace";
+import { brokenServiceNode, renderRecoveredLinuxUnit, repairServiceProgram } from "../daemon/install-service-node.js";
 import { recordedSourceIdentity } from "../daemon/install-identity.js";
 import type { DaemonPaths } from "../daemon/endpoint.js";
-import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode, verifyLinuxServiceNode } from "../daemon/service-node.js";
+import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode, serviceNodeProblem, verifyLinuxServiceNode } from "../daemon/service-node.js";
+import { planFrom } from "../daemon/repair.js";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 
 if (process.platform !== "linux") skipSuite("private Linux service Node: Linux only");
@@ -62,5 +64,50 @@ try {
   check.throws(() => ours(earlier), /owned private executable/, "one with a second name is refused");
   rmSync(earlier);
   check.throws(() => renderRecoveredLinuxUnit(state, unitPath, copy => copy), /does not match this Node/, "a copy that is gone isn't made from another Node");
+
+  // A Node that needs the files beside it, as conda's does. The stand-ins answer as the system's loader does.
+  const script = (body: string) => `#!/bin/sh\n${body}\n`, stand = (body: string) => { const file = join(state, "stand-in"); writeFileSync(file, script(body), { mode: 0o700 }); return file; };
+  const loader = 'echo "$0: error while loading shared libraries: libnode.so.137: cannot open shared object file: No such file or directory" >&2; exit 127';
+  check.equal(serviceNodeProblem(process.execPath), undefined, "this Node runs by itself");
+  const missing = { said: "It needs the file libnode.so.137, which wasn't found.", sure: true }, late = { said: "A copy of it didn't answer in 20 seconds.", sure: false };
+  check.deepEqual(serviceNodeProblem(stand(loader)), missing);
+  process.env.LD_LIBRARY_PATH = state;
+  check.deepEqual(serviceNodeProblem(stand('[ -n "$LD_LIBRARY_PATH" ] && echo v24.0.0 && exit 0; exit 127')), { said: "A copy of it doesn't start (exit code 127).", sure: true }, "the shell's settings don't count");
+  delete process.env.LD_LIBRARY_PATH;
+  check.deepEqual(serviceNodeProblem(stand("echo hello")), { said: "A copy of it doesn't name its version.", sure: true });
+  check.deepEqual(serviceNodeProblem(stand("exec sleep 20"), 300), { said: "A copy of it didn't answer in 0.3 seconds.", sure: false });
+  check.deepEqual(serviceNodeProblem(join(state, "not-there")), { said: "A copy of it doesn't start (ENOENT).", sure: true });
+  rmSync(dirname(node), { recursive: true });
+  check.throws(() => retainLinuxServiceNode(state, node, () => missing), (error: Error & { remedy?: string }) => error.message === "This Node.js can't run the background service. It needs the file libnode.so.137, which wasn't found. The background service was not changed." && !!error.remedy?.includes("not one from conda"));
+  check.ok(!existsSync(dirname(node)), "the refused copy and its folder are gone again");
+  check.throws(() => retainLinuxServiceNode(state, node, () => late), /didn't answer in 20 seconds/, "a new copy that doesn't answer in time is refused too");
+  retainLinuxServiceNode(state, node);
+  check.throws(() => retainLinuxServiceNode(state, node, () => missing), /can't run the background service/, "a copy that is there already is looked at too");
+  check.ok(existsSync(node), "and it stays, because this run didn't make it");
+  retainLinuxServiceNode(state, node, () => late);
+  check.ok(existsSync(node), "a copy that is there already isn't refused when it only doesn't answer in time");
+  const set = (body: string) => { const copy = join(dirname(node), `${createHash("sha256").update(script(body)).digest("hex")}-node`); writeFileSync(copy, script(body), { mode: 0o700 }); writeFileSync(unitPath, `ExecStart="${copy}" "${entry}" "daemon" "serve"\n`, { mode: 0o600 }); };
+  set(loader);
+  const broken = brokenServiceNode(state, receipt);
+  check.equal(broken?.message, "The background service can't start with the Node.js that it was set up with. It needs the file libnode.so.137, which wasn't found.");
+  check.ok(broken?.remedy.endsWith("`cotal daemon uninstall --yes && cotal daemon install`."), broken?.remedy);
+  const hand = join(state, "daemon", spaceSegment("acme"));
+  mkdirSync(hand, { recursive: true, mode: 0o700 });
+  writeFileSync(join(hand, "service-identity.json"), "{}\n", { mode: 0o600 });
+  const alone = brokenServiceNode(state, receipt, state)?.remedy;
+  check.ok(alone && !alone.includes("registration"), `an identity that nothing was registered with isn't mentioned: ${alone}`);
+  for (const record of ["register-request.json", "service-connect.json"]) {
+    writeFileSync(join(hand, record), "{}\n", { mode: 0o600 });
+    const said = brokenServiceNode(state, receipt, state)?.remedy;
+    check.match(said ?? "", /That also removes this computer's registration in acme\. To get it back, run `cotal daemon register [^`]*--space acme[^`]*`, have it approved again, then run `cotal daemon service-connect [^`]*--space acme[^`]*`\.$/, record);
+  }
+  rmSync(join(state, "daemon"), { recursive: true });
+  const running = (brokenNode?: string) => planFrom({ status: undefined, statusUnknown: false, service: { kind: "this" }, ...(brokenNode ? { brokenNode } : {}) }, "1.2.3").steps.find(step => step.step === "service-running");
+  check.deepEqual([running()?.outcome, running("It can't.")?.outcome, running("It can't.")?.found], ["fix", "cannot", "It can't."], "Repair names the reason and offers no start that can't work");
+  set("echo v24.1.0");
+  check.equal(brokenServiceNode(state, receipt), undefined, "a copy that runs is no reason");
+  writeFileSync(unitPath, `ExecStart="${process.execPath}" "${entry}" "daemon" "serve"\n`, { mode: 0o600 });
+  check.equal(brokenServiceNode(state, receipt), undefined, "a service with the person's own Node isn't looked at");
+  check.equal(brokenServiceNode(state, undefined), undefined);
 } finally { rmSync(state, { recursive: true, force: true }); }
 emitSentinel({ passed: counted.cells(), failed: 0 });
