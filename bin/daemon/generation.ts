@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, executionIdentity, extensionProvides, hasCurrentConnectorSelection, installationWriter, installedExtensionVersion, isReleaseExtension, isWorkflowUpdateWait, linuxUpdateActivationFenced, loadExtensionsManifest, logicalExecutionEntry, readUpdateRecovery, recordUpdateActivation, recoveryDisposition, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { appNode } from "./app-node.js";
+import { accountApplicationPath } from "./desktop-path.js";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { ManagerStartupError } from "./manager-start-failure.js";
@@ -57,17 +58,33 @@ export async function reconcileHostedConnectors(version: string): Promise<void> 
   assertUpdateFinished();
   const installed = installedGenerationVersion();
   if (installed !== version) throw new ReplacedDaemonGeneration(version, installed);
+  if (!connectorSetCurrent(version)) await reconcileInstalledGeneration();
+}
+
+/** Whether the connectors on this computer are set up for this version, with no setup of them left unfinished. */
+function connectorSetCurrent(version: string): boolean {
   try {
     const seed = join(connectorConfigDir(), "seed");
     const stamp = JSON.parse(readFileSync(join(seed, "stamp.json"), "utf8"));
     const skewed = loadExtensionsManifest().extensions.some((entry) => entry.pkg.startsWith("@cotal-ai/") && entry.version !== version);
     // The app checks and repairs its selection separately before the Manager launches.
-    if (stamp?.generation === version && !skewed && !existsSync(join(seed, "reconcile.cursor.json")) &&
-        (process.platform === "win32" || hostedDesktopRuntime() || hasCurrentConnectorSelection({ allowUnretained: true }))) return;
+    return stamp?.generation === version && !skewed && !existsSync(join(seed, "reconcile.cursor.json")) &&
+      (process.platform === "win32" || hostedDesktopRuntime() || hasCurrentConnectorSelection({ allowUnretained: true }));
   } catch (error) {
     if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return false;
   }
-  await reconcileInstalledGeneration();
+}
+
+/** Bring the copies of Cotal inside the agent apps to this version where their own check says that they are behind. Undefined while an update is
+ *  unfinished or this version's connectors are not set up: nothing was asked then. Otherwise one line for each app that was refreshed or left. */
+export async function refreshOwedConnectors(version: string, signal: AbortSignal): Promise<string[] | undefined> {
+  try { if (updateActivationBlocked() || installedGenerationVersion() !== version || !connectorSetCurrent(version)) return undefined; }
+  catch { return undefined; }
+  // The service's own PATH can lack the folder of an agent app. Its Managers find the app through the account's shell, and so does this.
+  const first = await accountApplicationPath(), read = "rest" in first && first.rest ? await first.rest : first;
+  const said = await runInstalledCli(["ext", "__refresh-owed"], "an agent app's copy of Cotal could not be brought to this version", { signal, ...("path" in read ? { path: read.path } : {}) });
+  return said.split(/\r?\n/).map(line => stripVTControlCharacters(line).trim()).filter(Boolean);
 }
 
 function hostedDesktopRuntime(): boolean {
@@ -128,10 +145,17 @@ export function refusalLine(stderr: string): string | undefined {
 const MAX_SEED_OUTPUT = 16_384;
 
 async function runInstalledSeed(flags: readonly string[], failure: string): Promise<void> {
+  await runInstalledCli(["ext", "seed", ...flags], failure);
+}
+
+/** Run the service's own installed CLI without a terminal, and return what it printed. */
+async function runInstalledCli(args: readonly string[], failure: string, more: { readonly path?: string; readonly signal?: AbortSignal } = {}): Promise<string> {
   const file = packageFile();
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(process.execPath, [join(dirname(file), "dist", "cotal.js"), "ext", "seed", ...flags], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "ignore", "pipe", "ipc"], windowsHide: true });
-    let error = "";
+  return await new Promise<string>((resolve, reject) => {
+    const child = spawn(process.execPath, [join(dirname(file), "dist", "cotal.js"), ...args], { env: { ...process.env, ...(more.path ? { PATH: more.path } : {}), COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe", "ipc"], windowsHide: true, ...(more.signal ? { signal: more.signal } : {}) });
+    let error = "", output = "";
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => { output = (output + chunk).slice(-MAX_SEED_OUTPUT); });
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => { error = (error + chunk).slice(-MAX_SEED_OUTPUT); });
     // A cold home reconciles every built-in before Manager readiness is bounded.
@@ -141,7 +165,7 @@ async function runInstalledSeed(flags: readonly string[], failure: string): Prom
     child.once("error", (cause) => { clearTimeout(timer); reject(cause); });
     child.once("close", (code, signal) => {
       clearTimeout(timer);
-      if (code === 0) resolve();
+      if (code === 0) resolve(output);
       else {
         const cause = timedOut ? `timed out after ${timeoutMs}ms, signal ${signal ?? "unknown"}` : signal ? `signal ${signal}` : `exit ${code}`;
         const detail = refusalLine(error);

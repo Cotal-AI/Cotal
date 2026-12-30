@@ -1860,8 +1860,9 @@ enclosing project that has its own installation, so the folder's local or projec
 old. That installation does not stop the refresh or later commands: Cotal prints a warning naming the
 folder and the `claude plugin uninstall` command to run there to remove it. If neither `claude` on
 `PATH` nor Desktop's bundled Code executable is available, an update leaves the installed plugins
-unchanged and reports that the refresh was deferred. Run `cotal update` from a shell that has
-`claude`, then reopen Claude Code. If a file occupies the marketplace path, the update defers the
+unchanged and reports that the refresh was deferred. The background service tries it again about a minute
+after it starts and once a day, and also looks in the folders that your login shell adds to `PATH`. Without
+that service, run `cotal update` from a shell that has `claude`. Then reopen Claude Code. If a file occupies the marketplace path, the update defers the
 refresh and leaves the file untouched. `cotal status` marks the plugin stale and names the file to
 move before you retry. Explicit setup still fails at that path. Other failures to update a
 user-scope plugin remain errors unless the update defers them. `cotal status` checks the resolved

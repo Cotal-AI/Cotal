@@ -16,6 +16,7 @@ import { cleanLinuxUpdate, linuxUpdateReceipt, linuxUpdateTimeout, linuxUpdateUn
 import { UPDATE_RETRY_SUFFIX } from "./update-handoff-limit.js";
 import { daemonServiceRequirement } from "./guidance.js";
 import { automaticUpdateRetainHold } from "./retain-admission.js";
+import { owedRefresh } from "./owed-refresh.js";
 
 const unreadableInventory = "Cotal couldn't read its extensions list, so it can't tell whether its connectors are up to date. Run `cotal ext list` to see why.";
 const windowsInterruptionCleared = "Windows automatic update interruption cleared";
@@ -229,9 +230,9 @@ function scheduleUpdateTick(tick: () => void): NodeJS.Timeout {
 /** Schedule only the existing updater. Manager preparation holds its native empty-seat admission fence. */
 export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { status(): DaemonUpdateStatus; check(): Promise<DaemonUpdateStatus>; updating(): boolean; holdRetainStop(): () => void; close(): Promise<void> } {
   const desktop = existsSync(fileURLToPath(new URL("../../desktop-runtime.json", import.meta.url)));
-  const home = homeCotalDir();
+  const home = homeCotalDir(), asking = new AbortController();
   const file = join(home, "update-attempt.json");
-  const check = () => observeAsyncWrite(observe, home, () => checkInstalledRegistry(error => observe?.(error, home)));
+  const check = () => observeAsyncWrite(observe, home, () => checkInstalledRegistry(error => observe?.(error, home), asking.signal));
   let state: Attempt = { failures: 0, result: "not checked", next: Date.now() + Math.random() * UPDATE_HOUR_MS };
   let windowsPending = process.platform === "win32" && existsSync(join(homeCotalDir(), "update-windows.json"));
   let linuxPending = process.platform === "linux" && existsSync(linuxUpdateReceipt());
@@ -366,12 +367,12 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       persist(); host.report(state.result);
     } finally { if (!closed) await host.abort(); }
   };
-  const timer = scheduleUpdateTick(() => {
+  const owed = owedRefresh(host), timer = scheduleUpdateTick(() => {
     if (busy || closed || retainStop.held()) return;
-    busy = tick().catch(error => { host.report(`automatic update: ${String(error)}`); }).finally(() => { busy = undefined; });
+    owed.look(); busy = tick().catch(error => { host.report(`automatic update: ${String(error)}`); }).finally(() => { busy = undefined; });
   });
   return { status, async check() { await check(); return status(); }, updating, holdRetainStop: retainStop.hold, async close() {
-    closed = true; clearInterval(timer);
+    closed = true; asking.abort(); clearInterval(timer); owed.close();
     if (child) {
       child.stdout?.destroy(); child.stderr?.destroy(); child.unref();
     } else await busy;
