@@ -2,7 +2,7 @@
 import assertBase from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -44,7 +44,8 @@ try {
     const calls = join(directory, "native.log");
     const preload = join(directory, "runtime.mjs");
     if (managesUnit) {
-      mkdirSync(privateRuntime, { mode: kind === "runtime" ? 0o700 : 0o755 });
+      mkdirSync(privateRuntime);
+      chmodSync(privateRuntime, kind === "runtime" ? 0o700 : 0o755);
       mkdirSync(native, { mode: 0o700 });
       const unitPath = join(directory, "config/systemd/user/cotal-daemon.service");
       mkdirSync(dirname(unitPath), { recursive: true, mode: 0o700 });
@@ -218,8 +219,10 @@ syncBuiltinESMExports();\n`);
       assert.match(output, reconciliationHeading, `${kind}: ${output}`);
     }
     if (kind === "daemon-lock") {
-      assert.equal(code, 1, output);
-      assert.match(output, /extension set npm install failed:.*\bE404\b/s);
+      // The same home without the lock file gets neither folder ("absent" above).
+      assert.equal(code, 0, output);
+      assert.match(output, /connector integrations refreshed/);
+      for (const made of ["seed", "extensions"]) assert(existsSync(join(directory, "config/cotal", made)), `${kind}: no ${made} folder: ${output}`);
     }
     assert.match(output, target.length ? /running manager continuity check|installed connector reconciliation admission/i
       : /^Built-in connectors and extensions$|extensions manifest|extension mutation lock|daemon lifetime/im, `${kind} ${relative}: ${output}`);
