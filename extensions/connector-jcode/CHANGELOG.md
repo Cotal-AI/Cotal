@@ -1,5 +1,13 @@
 # @cotal-ai/connector-jcode
 
+## 0.252.0
+
+### Patch Changes
+
+- b411d65: A Jcode agent whose turn the model provider refused is tried again once per planned retry. The queue's own timer often started a turn just before the planned one. The two then came within a quarter of a second, and the eight tries were used up early.
+- 93e3652: In Agent apps you can now update pi and Jcode, and remove them if Cotal installed them. Remove is there for pi on every system and for Jcode on Linux. Your sign-in, settings and chats stay.
+- 418dda3: A Jcode agent with its terminal open can go to sleep. Until now `cotal sleep` refused it with "the Jcode terminal view is open", also when the agent was idle. The connector now closes the terminal, checks that no turn runs, and opens the terminal again after the wake or when the sleep is refused. An unread post that never starts a turn, for example on a quiet channel, no longer holds the sleep either.
+
 ## 0.251.0
 
 No changes in this release.

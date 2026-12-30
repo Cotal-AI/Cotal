@@ -1,5 +1,11 @@
 # @cotal-ai/connector-codex
 
+## 0.252.0
+
+### Minor Changes
+
+- b210139: `cotal status <agent>` shows the Session ID of the conversation your agent holds, for Claude Code, Codex and Pi. It is the ID that the application itself uses, and it follows a change such as `/clear`. For a sleeping agent it is the conversation that opens when it wakes. Only somebody who may stop the agent sees it. The line is missing when the application can't confirm the ID at that moment, for other applications, and for an agent that still runs with an older version of Cotal.
+
 ## 0.251.0
 
 No changes in this release.

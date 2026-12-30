@@ -1,5 +1,39 @@
 # @cotal-ai/manager
 
+## 0.252.0
+
+### Minor Changes
+
+- b210139: `cotal status <agent>` shows the Session ID of the conversation your agent holds, for Claude Code, Codex and Pi. It is the ID that the application itself uses, and it follows a change such as `/clear`. For a sleeping agent it is the conversation that opens when it wakes. Only somebody who may stop the agent sees it. The line is missing when the application can't confirm the ID at that moment, for other applications, and for an agent that still runs with an older version of Cotal.
+- ae294a8: `cotal sleep` refuses while a Claude Code agent has a command running in the background, or a wake-up scheduled that sleep would lose. Before, the agent slept and that work was lost without a word. `cotal sleep <name> --now` still puts it to sleep.
+  
+  The Manager command `sleep` takes `check: true` and answers whether the agent could sleep now, without changing it.
+- 611f87c: `cotal update` finishes while agents run. It puts the agents of a local manager to sleep, starts the manager on the new version and wakes them, each in its conversation. It waits for an agent in a turn and for a workflow run in progress, names them with the command that ends the wait, and goes on where an interrupted update stopped. A manager from before this release, or one with an agent that can't sleep, stays on its version as before.
+  
+  `cotal status` names the agents an unfinished update left asleep, and `cotal up` wakes them once the manager runs the installed version. A wake that is refused because a newer version was installed now says so and names `cotal update`.
+
+### Patch Changes
+
+- a08a8df: A Claude Code agent that has had no turn can go to sleep, and it wakes in a new conversation. Before, `cotal sleep` refused until its first turn, so `cotal update` waited for such an agent and could not move the Manager.
+- 83ca5d8: On Linux, an agent whose program goes on in another thread after its main thread has ended now counts as running. Until now Cotal took it for ended: its name became free, and a stop reported success while the program still worked.
+- 84dd9ea: When somebody reads or changes an agent's skills on a computer whose own Cotal sign-in has expired or was revoked, the refusal now says that the computer has to sign in again. Until now it said "Try again", which could not help.
+- bce2b83: While a team's agent waits for an earlier agent to leave its name, `cotal stop <name>` answered only "no agent", and the agent started some moments later. It now says that the agent starts by itself once its name is free, and that `cotal down` ends the wait.
+- 4d7a24f: **Open in terminal** now opens an agent on this computer directly, so it works without an internet connection. The same goes for `cotal attach --on`. When an agent on another computer doesn't answer, the message now says that a connection may be down and that the agent was not touched.
+- 5a5debf: A computer can now send its vitals to its account up to twice a second while somebody is looking at them there. It asks the account's server whether somebody looks, and only where the server says that it has this question. The numbers are the same as in the regular report, which still goes out about once a minute.
+- 5ca667a: Workflows retry a helper's spawn while its name is still reserved for retirement. The retry keeps the same spawn request, checks current rights with the Manager, and stops after 30 seconds of waiting or on cancellation.
+- Updated dependencies [b210139]
+- Updated dependencies [70a4e79]
+- Updated dependencies [5a5debf]
+- Updated dependencies [2e48fdf]
+- Updated dependencies [83ca5d8]
+- Updated dependencies [5d489e4]
+- Updated dependencies [b75da0f]
+- Updated dependencies [4d7a24f]
+- Updated dependencies [5ca667a]
+  - @cotal-ai/core@0.252.0
+  - @cotal-ai/workspace@0.252.0
+  - @cotal-ai/seat@0.252.0
+
 ## 0.251.0
 
 ### Patch Changes

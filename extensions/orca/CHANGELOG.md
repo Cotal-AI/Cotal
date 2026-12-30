@@ -1,5 +1,9 @@
 # @cotal-ai/orca
 
+## 0.252.0
+
+No changes in this release.
+
 ## 0.251.0
 
 ### Patch Changes

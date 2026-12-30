@@ -1,5 +1,19 @@
 # @cotal-ai/core
 
+## 0.252.0
+
+### Minor Changes
+
+- b210139: `cotal status <agent>` shows the Session ID of the conversation your agent holds, for Claude Code, Codex and Pi. It is the ID that the application itself uses, and it follows a change such as `/clear`. For a sleeping agent it is the conversation that opens when it wakes. Only somebody who may stop the agent sees it. The line is missing when the application can't confirm the ID at that moment, for other applications, and for an agent that still runs with an older version of Cotal.
+- 2e48fdf: `cotal doctor broker` shows what the broker of your own stack knows: its open connections with the bytes that wait for each, the closed ones with the broker's reason, such as `Slow Consumer (Pending Bytes)`, and its storage. Run it on the computer that runs the broker. It opens no port and changes nothing.
+
+### Patch Changes
+
+- 70a4e79: Managers start faster in a busy space. A Manager could use its local copy of the credential history only when no other agent of the space wrote anything during the check, so in a space with many agents it read the whole history at every start.
+- 83ca5d8: On Linux, an agent whose program goes on in another thread after its main thread has ended now counts as running. Until now Cotal took it for ended: its name became free, and a stop reported success while the program still worked.
+- 5d489e4: Delivery logs an hourly, anonymous distribution of connections per person for the server operator.
+- 5ca667a: Workflows retry a helper's spawn while its name is still reserved for retirement. The retry keeps the same spawn request, checks current rights with the Manager, and stops after 30 seconds of waiting or on cancellation.
+
 ## 0.251.0
 
 ### Patch Changes

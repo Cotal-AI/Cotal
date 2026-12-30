@@ -1,5 +1,24 @@
 # @cotal-ai/connector-claude-code
 
+## 0.252.0
+
+### Minor Changes
+
+- b210139: `cotal status <agent>` shows the Session ID of the conversation your agent holds, for Claude Code, Codex and Pi. It is the ID that the application itself uses, and it follows a change such as `/clear`. For a sleeping agent it is the conversation that opens when it wakes. Only somebody who may stop the agent sees it. The line is missing when the application can't confirm the ID at that moment, for other applications, and for an agent that still runs with an older version of Cotal.
+- ae294a8: `cotal sleep` refuses while a Claude Code agent has a command running in the background, or a wake-up scheduled that sleep would lose. Before, the agent slept and that work was lost without a word. `cotal sleep <name> --now` still puts it to sleep.
+  
+  The Manager command `sleep` takes `check: true` and answers whether the agent could sleep now, without changing it.
+
+### Patch Changes
+
+- 1ab18fa: A question you answer in Claude Code's terminal goes away in Cotal as soon as its command is finished. Before, it stayed listed as waiting for you until the agent's whole turn ended.
+- cf1a99c: A Claude Code agent whose provider refuses with HTTP 402 shows `billing` instead of `failed`. `cotal watch --json` carries each participant's `condition`, so a program that follows it sees at once why an agent is blocked and when it goes on.
+- f92156c: A Claude Code agent's file tools can no longer change the records Cotal keeps in the project's `.cotal` folder: how an agent was started, its saved conversation, the broker's files and credentials. Until now an agent that approves edits by itself could change them without asking. Agent files in `.cotal/agents` stay open to it. A running agent gets the rule with its next start. A program that the agent runs can still write there.
+- 1186e8d: A Claude Code agent no longer gets an empty turn for messages it has already read. A message that arrives during a turn queues a wake for the next one, and the agent can read the message before that. The wake now starts no turn when nothing is waiting any more. When `cotal_inbox` finds nothing unread, it also names the messages it cleared last.
+- a08a8df: A Claude Code agent that has had no turn can go to sleep, and it wakes in a new conversation. Before, `cotal sleep` refused until its first turn, so `cotal update` waited for such an agent and could not move the Manager.
+- 65fbf4e: A Claude Code agent whose turn a person interrupted, with Escape for example, can be put to sleep. Before, it was shown as idle, but `cotal sleep` said that its turn was active until its next turn had ended, and `cotal update` waited for it.
+- 10d86d9: Remind a linked Claude Code conversation once when a turn ends with the same unread inbox message. The reminder leaves the message for a normal inbox read.
+
 ## 0.251.0
 
 ### Patch Changes

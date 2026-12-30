@@ -1,5 +1,23 @@
 # @cotal-ai/delivery
 
+## 0.252.0
+
+### Patch Changes
+
+- 5d489e4: Delivery logs an hourly, anonymous distribution of connections per person for the server operator.
+- b03e39d: The file service no longer begins to share a file once the request's own time limit has passed. Such a request answers `deadline-exceeded` and nothing is shared. Until now a request that waited for its file could still share it long after its caller had stopped waiting.
+- Updated dependencies [b210139]
+- Updated dependencies [70a4e79]
+- Updated dependencies [5a5debf]
+- Updated dependencies [2e48fdf]
+- Updated dependencies [83ca5d8]
+- Updated dependencies [5d489e4]
+- Updated dependencies [b75da0f]
+- Updated dependencies [4d7a24f]
+- Updated dependencies [5ca667a]
+  - @cotal-ai/core@0.252.0
+  - @cotal-ai/workspace@0.252.0
+
 ## 0.251.0
 
 ### Patch Changes

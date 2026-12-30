@@ -1,5 +1,11 @@
 # @cotal-ai/seat
 
+## 0.252.0
+
+### Patch Changes
+
+- 83ca5d8: On Linux, an agent whose program goes on in another thread after its main thread has ended now counts as running. Until now Cotal took it for ended: its name became free, and a stop reported success while the program still worked.
+
 ## 0.251.0
 
 No changes in this release.
