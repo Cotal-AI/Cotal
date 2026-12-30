@@ -260,7 +260,8 @@ try {
     const recorded = () => readRestRecord(at)?.agents.filter(({ asleepAt }) => asleepAt !== undefined).length;
     for (let i = 0; i < 200 && recorded() !== 3; i++) await new Promise((done) => setTimeout(done, 10));
     // A person woke the first and put it to sleep again, and stopped the second.
-    manager.agents.get("first")!.asleepAt! += 5_000;
+    await new Promise((done) => setTimeout(done, 40));
+    manager.agents.get("first")!.asleepAt = Date.now() - 20;
     manager.agents.delete("second");
     assert.deepEqual(await restAgents(at, deps(manager)), { kind: "asleep" });
     assert.deepEqual(readRestRecord(at)!.agents.map(({ name, asleepAt }) => [name, asleepAt]).sort(), ["fourth", "third"].map((name) => [name, manager.agents.get(name)!.asleepAt]));
