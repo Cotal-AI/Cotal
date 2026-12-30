@@ -238,7 +238,7 @@ const onDisk = (t: BrokerRevocationTarget): boolean => t.store.identity?.kind ==
 
 /** How a workstation root retains a system-account seed: a rotation, which `cotal up --rotate-sys` runs only on
  *  a root with one space. On any other root, that refusal itself. */
-function rotationAdvice(root: string): string {
+export function rotationAdvice(root: string): string {
   try {
     assertSingleSpaceBroker(authDir(root), "`cotal up --rotate-sys`");
     return "retain one by rotating the system account: `cotal down`, then `cotal up --rotate-sys`";
