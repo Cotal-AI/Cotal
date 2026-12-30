@@ -13,6 +13,8 @@
 // NESTED → run a command from a code-mode exec script for ~1s, which the rollout records once it ends;
 // STREAM → stream the reply as agent-message deltas before saving it;
 // WAITEND → hold the turn until FAKE_CODEX_END_MARK exists; default → complete.
+// SMOKE_ROLE_REQUEST:<uuid> → journal the turn and reply to that request through cotal_dm,
+// when FAKE_CODEX_ROLE_REQUESTS is set.
 //
 // Like the real thing, this fake is an MCP *client*: the cotal_* tools are not on the
 // websocket at all, they are fetched over the loopback HTTP endpoint named in its own
@@ -457,6 +459,12 @@ async function runTurn(text) {
     return;
   }
   notify("turn/started", { threadId: THREAD, turn: { id: turnId, status: "inProgress" } });
+  const requestLine = process.env.FAKE_CODEX_ROLE_REQUESTS === "1"
+    ? text.split("\n").find((line) => line.startsWith("[@") && line.includes("SMOKE_ROLE_REQUEST:")) : undefined;
+  const marker = requestLine && /\bSMOKE_ROLE_REQUEST:([a-f0-9-]{36})\b/.exec(requestLine)?.[1];
+  const attribution = requestLine && /^\[@[^\n]*?\] \[sender_id=("[^"\n]+") message_id=("[^"\n]+")\]/.exec(requestLine);
+  const requestId = attribution && JSON.parse(attribution[2]);
+  if (marker) journal({ ev: "roleTurnStarted", marker, requestId, turnId, pid: process.pid, at: Date.now() });
 
   if (text.includes("ACTIVITY-PROBE")) {
     const steps = [
@@ -727,6 +735,16 @@ async function runTurn(text) {
     journal({ ev: "died", turnId });
     process.exit(3);
   }
+  if (marker && attribution) {
+    try {
+      const { httpStatus, body } = await mcpCall("cotal_dm", {
+        to: JSON.parse(attribution[1]), replyTo: requestId, text: `SMOKE_ROLE_ANSWER:${marker}`,
+      });
+      journal({ ev: "roleAnswerTool", marker, turnId, httpStatus, ok: body?.result?.isError !== true && Boolean(body?.result) });
+    } catch {
+      journal({ ev: "roleAnswerTool", marker, turnId, ok: false });
+    }
+  }
   journal({ ev: "saved", turnId, at: Date.now() });
   rolloutRecord("response_item", {
     type: "message",
@@ -745,6 +763,7 @@ async function runTurn(text) {
   });
   activeTurn = undefined;
   notify("turn/completed", { threadId: THREAD, turn: { id: turnId, status: "completed" } });
+  if (marker) journal({ ev: "roleTurnEnded", marker, turnId, pid: process.pid, at: Date.now() });
 }
 
 // One websocket frame is a complete unit (no partial message carries across frames), but it may
