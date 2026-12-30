@@ -219,6 +219,20 @@ async function onAnOpenSpace(): Promise<void> {
     await stop("--with-agents");
   }
 
+  // The operator says yes while the old tab is still open, and closes it only after the boot returned.
+  manifest(["observer"], "tmux");
+  const sits = boot("--yes"), seated = await ready("observer"), old = programs(), halts = [await stop(), cotal("up", "--detach", "--json"), await stop("--with-agents")];
+  const agreed = Date.now(), hasty = boot("--yes"), beside = programs(), who = cotal("who", "--space", SPACE, "--json");
+  check("control: after a yes with the old tab still open the boot returns, and only the old agent's program is open", booted(sits) && onMesh(seated) && onlyOne(old) && halts.every((run) => run.status === 0) && booted(hasty) && beside === old,
+    { sits: sits.out.slice(-900), seated, old, halts: halts.map((run) => run.out.slice(-600)), hasty: hasty.out.slice(-900), beside });
+  const window = tmux("list-panes", "-a", "-F", "#{pane_pid} #{window_id}").stdout.split("\n").find((line) => line.startsWith(`${old} `))?.split(" ")[1];
+  if (window) tmux("kill-window", "-t", window);
+  const late = await ready("observer"), only = programs();
+  check("once that tab is closed too the team's agent starts in tmux", window !== undefined && onMesh(late) && onlyOne(only) && only !== old,
+    { window, late, only, who: who.out.slice(-1_200), logs: JSON.stringify(logsAbout("observer", agreed), null, 1) });
+  await stop("--with-agents");
+  rmSync(kept, { recursive: true, force: true });
+
   // A sleeping agent leaves such a record. An open space has none today, so the file is written here.
   const back = cotal("up", "--detach", "--json");
   mkdirSync(kept, { recursive: true, mode: 0o700 });
