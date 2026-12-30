@@ -43,7 +43,6 @@ import { cliControl } from "../lib/control.js";
 import { ensureDelivery } from "../lib/delivery-proc.js";
 import { processRecorded, stopLocalProcess } from "../lib/local-process-stop.js";
 import { clearManagerArtifacts, MANAGER_PROCESS, startManagerDetached } from "../lib/manager-proc.js";
-import { installedConnector } from "../lib/legacy-manager-report.js";
 import { rosterOf } from "../lib/manager-choice.js";
 import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
 import { serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
@@ -55,7 +54,7 @@ import { selectUpdateManagers } from "./update-target.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
 import { unusableTempFolder } from "./update-services.js";
-import { readRestRecord, REST_RECORD, restAgents, restingLines, restStayLines, wakeRested, wokenLines, type RestHost, type WakeDeps } from "./update-rest.js";
+import { readRestRecord, reopensAfterSleep, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestHost, type WakeDeps } from "./update-rest.js";
 import { finishLaterLines, listedAgents, managerStack, runningAgentsLines, silentManagerLine, uncheckedAgentsLine, type ListedAgents, type StayingManager } from "./update-stay.js";
 import {
   cutoverRefusal,
@@ -122,7 +121,7 @@ async function restForMove(cut: LocalLegacyCutoverOptions, staying: StayingManag
   try {
     const rest = await restAgents(staying, {
       ask, watched: wait.watched, pause: wait.pause, out, self: process.env.COTAL_LIFECYCLE_UID,
-      reopens: async (name) => { const connector = await installedConnector(name); return connector?.supportsSleep === true && connector.supportsSessionReopen === true; },
+      reopens: reopensAfterSleep,
     });
     if (rest.kind === "asleep") return undefined;
     return rest.kind === "older" ? runningAgentsLines(staying, agents.running) : restStayLines(staying, rest, readRestRecord(staying));
@@ -622,6 +621,12 @@ export async function cutoverLocalLegacyManagers(
     });
     if (found === "silent" && told) {
       userLines.push(silentManagerLine(manager, failure));
+      stayed = true;
+      continue;
+    }
+    const moving = found && found !== "silent" ? serviceMovesLine({ space: manager.space, root: manager.root, targetVersion }) : undefined;
+    if (moving) {
+      userLines.push(moving);
       stayed = true;
       continue;
     }

@@ -4,6 +4,34 @@ import type { ControlAuth } from "../control-target.js";
 
 type UseConnection<T> = (nc: NatsConnection, name: string) => Promise<T>;
 
+export interface OpenConnection { readonly nc: NatsConnection; readonly name: string }
+
+/** One broker connection for several requests to a Manager. The auth service limits how often an account connects,
+ *  and otherwise each request connects for itself. */
+export interface SharedConnection {
+  /** The open connection. The first request dials it, and so does one that finds it closed. */
+  use(dial: () => Promise<OpenConnection>): Promise<OpenConnection>;
+  close(): Promise<void>;
+}
+
+export function sharedConnection(): SharedConnection {
+  let current: Promise<OpenConnection> | undefined;
+  return {
+    use: async (dial) => {
+      const before = current, held = await before?.catch(() => undefined);
+      if (held && !held.nc.isClosed()) return held;
+      // Requests that wait at the same time dial once.
+      if (current === before) current = dial();
+      return await current!;
+    },
+    close: async () => {
+      const held = await current?.catch(() => undefined);
+      current = undefined;
+      if (held) await drainAndClose(held.nc, 2_000);
+    },
+  };
+}
+
 /** transport-node uses this error when the socket closes during connect without an OS error. */
 export function isUnexplainedDialFailure(error: unknown): error is ConnectionError {
   return error instanceof ConnectionError && error.message === "error connecting - node provided an undefined error";

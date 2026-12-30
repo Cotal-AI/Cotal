@@ -667,10 +667,26 @@ look busy, and the 60 seconds start again. A caller that asks the Manager for it
 second can delay the move this way, and one that keeps requests in flight most of the time can keep it
 from happening while it does.
 
+A Manager that runs its agents in its own process ends them when it stops. That is every Manager on macOS and
+Windows, and on Linux one with an agent that has no custodian of its own. The service moves such a Manager while
+its agents sleep. When every agent has been idle for 60 seconds, the service puts them to sleep, moves the
+Manager and wakes them in their conversations. Messages that arrive meanwhile are kept. An agent that a person
+put to sleep stays asleep, also when that happens while the service waits for it. A request to put an agent to
+sleep that sleeps for the move already changes nothing, and it wakes with the others.
+
+One agent that cannot sleep keeps all of them awake. The service then asks again after five minutes, and status
+names the agent with the reason: a running turn, a background command that its connector reports, an attached
+terminal, or a connector that cannot reopen a conversation. Where a connector cannot see work outside a turn,
+status says that it is not known whether the agent would lose any. While agents sleep for the move, `cotal update`
+leaves their Manager to the service and says so. When an agent begins a turn
+while others sleep already, those wake again after two minutes. When the move does not come about,
+the agents wake on the Manager that answers then, and the service leaves them alone for an hour. A Manager from before 0.252.0
+cannot answer the question whether an agent could sleep, so it moves only when it hosts nothing.
+
 On Linux, the service can also move a Manager whose terminal seats are held by separate custodians.
 After a staged update, it verifies the package selected by the CLI bootstrap, even if npm still lists
 the earlier version. If that check fails, the old Manager keeps answering and the service retries
-after five minutes. A pending start, a seat held in the Manager process or unreadable work delays the move.
+after five minutes. A pending start or unreadable work delays the move.
 When a move attempt cannot finish, the background service logs the reason. Status shows the reason
 during the retry window while the same Manager can still move. If its stop has not confirmed exit,
 status instead says it is waiting for the old Manager to exit.
