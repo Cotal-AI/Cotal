@@ -71,7 +71,7 @@ export async function activateDeferredUpdate(entry: string, version: string, fla
     const target = selectExecutionProgram(installation);
     const { admission, daemon } = await targetExecutionPreinstall(target.root, entry, daemonServeArgv(undefined), flags);
     if (!consent && !pendingActivation(entry, version)) return false;
-    if (admission.disposition === "deferred") {
+    if (admission.disposition === "deferred" && !admission.serviceDown) {
       if (isWorkflowUpdateWait(admission.reason)) recordUpdateActivation(entry, version, admission.reason);
       return report(admission.reason);
     }

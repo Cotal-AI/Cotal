@@ -1513,7 +1513,7 @@
     "smoke:daemon-stop": "pnpm --dir bin build && tsx bin/smoke/daemon-stop.smoke.ts",
     "smoke:daemon-status-hint": "pnpm --dir bin build && tsx bin/smoke/daemon-status-hint.smoke.ts",
     "smoke:daemon-service-manage": "pnpm --dir bin build && tsx bin/smoke/daemon-service-manage.smoke.ts",
-    "smoke:daemon-service-node": "tsx bin/smoke/daemon-service-node.smoke.ts && tsx bin/smoke/service-own-node.smoke.ts",
+    "smoke:daemon-service-node": "tsx bin/smoke/daemon-service-node.smoke.ts && tsx bin/smoke/service-own-node.smoke.ts && tsx bin/smoke/update-service-down.smoke.ts",
     "smoke:held-display-reads": "pnpm --dir bin build && tsx bin/smoke/held-display-reads.smoke.ts",
     "smoke:held-reader-measure": "pnpm --filter cotal-ai... build && tsx bin/smoke/held-reader-measure.smoke.ts",
     "smoke:left-agents": "pnpm --dir bin build && tsx bin/smoke/left-agents.smoke.ts",
