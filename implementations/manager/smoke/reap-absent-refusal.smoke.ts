@@ -363,13 +363,13 @@ instrument.forEach(([name, , holds], i) => {
 });
 
 // The real file. What each reviewed site does with a refusal:
-//   adoptReleasedSeat: catches it and leaves the released seat record for a later start.
+//   adoptLiveReleasedSeat: catches it and leaves the released seat record for a later start.
 //   reapOrphanedResumeSeat: returns it, and the resume does not relaunch over that seat.
 //   reapOrphanSeat: lets it propagate into driveStaticRetirement, which holds the name.
 //   spawnCustodied: carries it into the throw, saying the seat was not proved gone.
 // restartSupervisedSeat no longer calls requireRuntimeReap. It proves the previous seat's local work
 // ended through runtime.reapWork before the resume launches, and a refusal there stays with that proof.
-const REVIEWED_SITES = ["Preservation.adoptReleasedSeat", "PreservedResume.reapOrphanedResumeSeat", "SeatCustody.reapOrphanSeat", "SeatCustody.spawnCustodied"];
+const REVIEWED_SITES = ["Preservation.adoptLiveReleasedSeat", "PreservedResume.reapOrphanedResumeSeat", "SeatCustody.reapOrphanSeat", "SeatCustody.spawnCustodied"];
 const managerConfig = ts.getParsedCommandLineOfConfigFile(resolve(here, "..", "tsconfig.json"), {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: (d) => { throw new Error(ts.flattenDiagnosticMessageText(d.messageText, " ")); } })!;
 const managerProgram = ts.createProgram({ rootNames: managerFiles, options: { ...managerConfig.options, noEmit: true } });
 const managerSources = managerFiles.map((file) => managerProgram.getSourceFile(file)!);
