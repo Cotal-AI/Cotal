@@ -400,7 +400,8 @@ const endpointToolSpecs = (tools?: ReadonlySet<string>): CotalToolSpecDecl[] => 
  *  Git lookup to its global config; omitted preserves process inheritance and repository lookup.
  *  `offered` limits the set to those names for a host that serves only part of the surface, and the
  *  orientation card then lists only those. `emptyInboxNote` lets a delivery-owning connector
- *  explain a prior confirmed handoff when an ordinary inbox read has no unread items. It is
+ *  explain a prior confirmed handoff when an ordinary inbox read has no unread items. It gets the
+ *  message ids of the last inbox read that handed some over. It is
  *  advisory only and cannot change selection or acknowledgements. `folders` names where a personal
  *  app conversation's file tools work; a managed session leaves it out and uses its workspace root. */
 export function cotalToolSpecs(
@@ -408,7 +409,7 @@ export function cotalToolSpecs(
   source = "connector",
   env?: NodeJS.ProcessEnv,
   offered?: ReadonlySet<string>,
-  emptyInboxNote?: () => string | undefined,
+  emptyInboxNote?: (read: readonly string[]) => string | undefined,
   folders?: AttachmentFolders,
   fixedCatalog = false,
 ): CotalToolSpec[] {

@@ -603,8 +603,17 @@ function splitRecall(agent: MeshAgent, items: readonly InboxItem[]): { clocked: 
   return { clocked, aheadFresh, aheadWithheld };
 }
 
+/** The message ids of each agent's last inbox read that cleared messages. */
+const lastRead = new WeakMap<MeshAgent, readonly string[]>();
+
+/** Clear the messages a read returned. A later read that finds nothing can name them. */
+function clearRead(agent: MeshAgent, items: readonly InboxItem[]): void {
+  agent.drainInboxDeliveries(items.map((i) => i.recvKey));
+  if (items.length) lastRead.set(agent, items.map((i) => i.id));
+}
+
 /** The `cotal_inbox` tool spec. `emptyInboxNote` is `cotalToolSpecs`'s parameter of that name. */
-export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): CotalToolSpecDecl[] {
+export function inboxToolSpecs(emptyInboxNote?: (read: readonly string[]) => string | undefined): CotalToolSpecDecl[] {
   return [
     {
       name: "cotal_inbox",
@@ -672,7 +681,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
                 ? `No pull-only messages.${automaticPending ? ` ${automaticPending} connector-managed automatic message${automaticPending === 1 ? " is" : "s are"} still queued; peek to read ${automaticPending === 1 ? "it" : "them"} now.` : ""}`
                 // A hook receipt never masks an unavailable connection, even with a live transport.
                 : connectionWarning ? "Local inbox buffer is empty."
-                  : (agent.connectionState === "ready" ? emptyInboxNote?.() : undefined) ?? "Inbox empty, no new messages."].filter(Boolean).join("\n\n"),
+                  : (agent.connectionState === "ready" ? emptyInboxNote?.(lastRead.get(agent) ?? []) : undefined) ?? "Inbox empty, no new messages."].filter(Boolean).join("\n\n"),
             );
           }
           if (!shown.length) {
@@ -684,14 +693,14 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
               peek: keeps(),
               readTakes,
               warning,
-              last: (i) => agent.drainInboxDeliveries([i.recvKey]),
+              last: (i) => clearRead(agent, [i]),
             });
             if (part) return reply(part);
           }
           // The response exists before anything is acked: an ack is a claim that these messages were
           // handed over, so nothing may be cleared while the handing-over is still hypothetical. And
           // it is the ASSEMBLED response that decides, so what is acked is what a caller was handed.
-          if (!keeps()) agent.drainInboxDeliveries(shown.map((i) => i.recvKey));
+          if (!keeps()) clearRead(agent, shown);
           void held;
           return reply(text);
         }
@@ -765,7 +774,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
             readTakes,
             warning,
             last: (i) => {
-              if (bufferedIds.has(i.recvKey)) agent.drainInboxDeliveries([i.recvKey]);
+              if (bufferedIds.has(i.recvKey)) clearRead(agent, [i]);
               else if (aheadIds.has(i.recvKey)) agent.noteRecalledAhead(i.recvKey);
               else agent.noteRecalled({ ts: i.ts, id: i.recvKey });
             },
@@ -775,7 +784,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         // Render first, ack second, and only ever ids from the buffered lane: acking a recall id
         // would mark it handled, so a later live copy of that channel message would be dropped.
         if (!keeps()) {
-          agent.drainInboxDeliveries(all.filter((i) => bufferedIds.has(i.recvKey)).map((i) => i.recvKey));
+          clearRead(agent, all.filter((i) => bufferedIds.has(i.recvKey)));
           // THE MARK MOVES OVER AN UNBROKEN PREFIX, and stops at the first thing this reply did not
           // carry. Two recall items can share a millisecond, so the mark is a (timestamp, id) pair:
           // a timestamp alone either strands the twin, if it moves past both, or re-serves the one

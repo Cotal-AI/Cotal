@@ -570,7 +570,8 @@ delivers, the other only wakes:
   the tool result. This lets a turn that starts without `UserPromptSubmit` pick up the task. The
   task is claimed once and confirmed only on the handoff receipt for the hook that carries it.
   If a channel notice accompanies a batch the hook already delivered, an empty `cotal_inbox`
-  reply identifies the most recent confirmed hook handoff by count and event. It does not return
+  reply identifies the most recent confirmed hook handoff by count and event, and the messages
+  `cotal_inbox` cleared last by count and `message_id`. It does not return
   those bodies again or describe the receipt as a new message. A confirmed handoff means the
   hook output was written, not that Claude read or acted on it.
   A message is **acked only once the hook reply carrying it has cleared both legs of its journey**:
@@ -622,7 +623,9 @@ delivers, the other only wakes:
   connector-authored notice through the command module. Otherwise it fires a
   `notifications/claude/channel` event. One policy chooses the route, so an attached reader and an
   admitted Channel do not start two turns. The command notice carries no message body and is not an
-  owner turn. The following prompt hook injects and receipts the attributed messages. A nudge never
+  owner turn. The following prompt hook injects and receipts the attributed messages. Claude Code
+  starts a notice that was submitted during a turn only after it. If the agent has read every message
+  by then, the hook refuses the notice and no turn starts. A nudge never
   acks anything. A nudge that the host rejects is retried with a bounded backoff while anything is
   still pending. When the channel becomes active, the connector
   first re-fires a focus mention remembered during startup, otherwise one buffered wake. A rejected
@@ -801,7 +804,7 @@ A `SessionStart` during an open turn, including compaction, preserves the curren
 | Hook | → state |
 |---|---|
 | `SessionStart` | `idle` only when no turn is open (join; surfaces the inbox only inside an open turn; captures the live model into `meta.model` when no pin) |
-| `UserPromptSubmit` | `working` (turn starts; surfaces the inbox) |
+| `UserPromptSubmit` | `working` (turn starts; surfaces the inbox). A wake notice whose messages the agent has read meanwhile is refused and starts no turn. |
 | `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`. A classic main-agent hook can also deliver a pending `once` task. The hook records only the tool name for a permission wait. A subagent tool does not open the main turn. |
 | `PostToolBatch` | `working` when the main agent's batch resolves after a prompt left the seat `waiting`, which clears its condition so the turn's `Stop` yields. While the main turn is open, a classic hook also retries a stalled inbox. A subagent's batch (it carries `agent_id`) or one relayed after the turn's terminal changes nothing. |
 | `Notification` (`permission_prompt` / `agent_needs_input`) | `waiting` with condition `approval` / `input` (activity names only the pending tool, e.g. `Bash`, without command text or arguments) |

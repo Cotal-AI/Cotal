@@ -45,9 +45,13 @@ export function createSessionGate(
     const main = ev.agent_id === undefined;
     const event = ev.hook_event_name ?? "";
     if (main && event === "SessionStart") current = sessionOf(ev) ?? current;
+    const before = turnOpen;
     if (main && OPENS_TURN.has(event)) turnOpen = true;
     try {
-      return await next(seat, ev, ctx);
+      const reply = await next(seat, ev, ctx);
+      // A prompt the seat refuses starts no turn.
+      if (main && event === "UserPromptSubmit" && reply.decision === "block") turnOpen = before;
+      return reply;
     } finally {
       if (main && ENDS_TURN.has(event)) turnOpen = false;
     }
