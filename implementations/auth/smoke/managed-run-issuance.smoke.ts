@@ -314,7 +314,7 @@ async function addAndCheckLabel(session: LabelSession, actor: string, uid: strin
 }
 
 const labelsDenied = "You are not authorized to use display labels on that channel.";
-const startUnrecorded = "This agent can't use channel tags: there is no record of who started it. Agents started by a Manager that a person runs under their own sign-in can.";
+const startUnrecorded = "This agent can't use channel tags: there is no record of who started it. A signed-in person, or an agent with such a record, must start it through a Manager.";
 
 function expectLabelRefusal(reply: EndpointReply, message: string): void {
   assert.equal(reply.ok, false);

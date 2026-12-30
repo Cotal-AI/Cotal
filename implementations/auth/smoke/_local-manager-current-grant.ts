@@ -6,9 +6,9 @@ import { decodeJwt } from "jose";
 import { invokeCommand, issuedUserCaller, mintLifecycleUid, resolveService, standaloneConnectOpts, type EpCaller, type EpVerbTarget, type SecretStore } from "@cotal-ai/core";
 import { actorLedgerDir, cotalAuthProvider, grantActor, grantManagedActor, ledgerRowFilename, loadAuthServiceInfo, newActorToken } from "@cotal-ai/auth";
 
-type Fixture = { root: string; store: SecretStore; dir: string; space: string; servers: string; owner: string; instanceId: string };
+export type Fixture = { root: string; store: SecretStore; dir: string; space: string; servers: string; owner: string; instanceId: string };
 
-async function open(fixture: Fixture, bearer: string, sentinelCreds: string, instanceId?: string) {
+export async function open(fixture: Fixture, bearer: string, sentinelCreds: string, instanceId?: string) {
   const claims = decodeJwt(bearer) as { sub: string; act: { actor: string; lifecycleUid: string } };
   const triple: EpCaller = { owner: claims.sub, actor: claims.act.actor, uid: claims.act.lifecycleUid };
   const opts = standaloneConnectOpts({ bearer, sentinelCreds, tls: false });

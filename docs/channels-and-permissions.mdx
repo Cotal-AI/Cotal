@@ -55,8 +55,9 @@ issued spawn or a start by a workflow run, up to a live, signed-in session of th
 agent and each link need `tags` and channel read access. An agent that is still running after its
 workflow run ended or was revoked keeps this until it is stopped, its grant is revoked, or it or a
 link loses `tags` or the channel. A batch omits channels the agent or a link
-cannot read. An agent with no record of who started it, such as one that the stack's own manager started,
-cannot use them, and its refusal says so. Connected chats cannot use these commands. Display label records do not expire.
+cannot read. An agent with no record of who started it, such as one from a mesh manifest, or one that a
+workflow started on a stack that you run yourself, cannot use them, and its refusal says so. For a helper to use them, the agent that
+starts it and that agent's own starter both need `run`. Connected chats cannot use these commands. Display label records do not expire.
 To take a piece of work, claim a label that names you, such as `owner:ana`. A claim is saved only while the channel has no
 other value of that category; otherwise the answer names the value that is there. It is not a lock: it does not expire, and anyone who may edit can replace or remove it.
 Recreating an unpurged channel under the same name shows its saved labels. `cotal channel remove --purge` clears its display labels.

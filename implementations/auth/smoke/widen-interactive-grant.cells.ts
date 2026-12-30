@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { acquireLock, contractDigest, EpEnvelopeError, eventChannel, mintGeneration, mintLifecycleUid, type IssuedCaller } from "@cotal-ai/core";
+import { acquireLock, contractDigest, EpEnvelopeError, eventChannel, mintGeneration, mintLifecycleUid, writeSecretFileAtomic, type IssuedCaller } from "@cotal-ai/core";
 import { currentDisplayLabelGrant } from "../src/display-label-authority.js";
 import {
   actorLedgerDir, assertWithinRunDelegation, confirmGrantOccurrence, exchangeScope, findManagedActor, grantActor, grantOccurrenceConfirmed,
@@ -130,7 +130,8 @@ export async function checkWidenInteractiveGrant(space: string, dir: string, che
   }
   {
     const parent = person(), agent = start(parent), stored = JSON.parse(readFileSync(file(parent), "utf8"));
-    writeFileSync(file(parent), JSON.stringify({ ...stored, scope: withRole }));
+    // As every writer does it: a new file. An overwrite in the same clock tick would keep the old file's identity.
+    writeSecretFileAtomic(file(parent), JSON.stringify({ ...stored, scope: withRole }));
     check("widen: a wider row whose occurrence was not written yet confirms none, and the agent's tag right ends",
       occurrence(parent) === undefined && !mayTag(agent));
     const wider = { ...parent, scope: withRole }, asked = grantOccurrenceConfirmed(dir, wider), answer = confirmGrantOccurrence(dir, wider);

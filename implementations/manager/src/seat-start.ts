@@ -985,7 +985,7 @@ export class SeatStart {
           capabilities,
           label: configPath === undefined ? ref : agentEnrollmentLabel(this.config.workspaceRoot, configPath, name),
           lifecycleUid,
-          enrollmentCaller: authenticatedCaller ? { owner: authenticatedCaller.owner, actor: authenticatedCaller.actor } : undefined,
+          caller: authenticatedCaller,
           delegatedIntent: opts.delegatedIntent,
           ...(opts.served !== undefined ? { spawnRequest: this.userProvision.servedSpawnRequest(opts.served, authenticatedCaller) } : {}),
           // Hold the name at the UID the host enrolled for the intent's user before any later local

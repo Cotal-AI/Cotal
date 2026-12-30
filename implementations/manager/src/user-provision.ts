@@ -54,8 +54,9 @@ export interface ProvisionUserAgentOpts {
   delegatedIntent?: { intentId: string; owner: string; parent: string };
   /** The served spawn this enrollment answers, which the hosted arm forwards. */
   spawnRequest?: { served: string; runId?: string };
-  /** Authenticated caller identity, so another caller cannot adopt an unanswered enrollment. */
-  enrollmentCaller?: { owner: string; actor: string };
+  /** The caller as the message server checked it. The hosted arm keeps its identity, so another caller cannot adopt an
+   *  unanswered enrollment. The local arm hands it on with the grant. */
+  caller?: EpCaller;
   /** Called once the host's enrollment answer passed the owner, actor and uid checks, before any
    *  later step, so a caller that must hold the enrolled uid holds it whatever fails after. */
   onEnrolled?: (enrolled: Pick<ProvisionedUserAgent, "owner" | "lifecycleUid" | "files">) => void;
@@ -186,6 +187,8 @@ export class UserProvision {
         // This manager attests its own persisted logical instance id: the same id a static slot
         // records as its owner. Recovery binds a managed row to a manager only through this.
         custody: { kind: "local-manager", instanceId: this.managerInstanceId },
+        // A workflow's spawn names its run and is left out: its caller is not the one who started the agent.
+        ...(opts.caller && opts.spawnRequest && opts.spawnRequest.runId === undefined ? { start: { caller: opts.caller, subject: opts.spawnRequest.served } } : {}),
       });
       // Durables + ACL row, LIFECYCLE-keyed (SPEC 13.1) — the same onboarding as static agents minus
       // the mint (a user agent's credential is its bearer, minted by the callout per connect from the
@@ -294,7 +297,7 @@ export class UserProvision {
           instanceId: this.managerInstanceId, actor: name, input,
           authority: { target: input.target, owner: this.remoteAuthority!.owner,
             managerLifecycleUid: this.remoteAuthority!.lifecycleUid, specOwner: opts.specOwner, spawner: opts.spawner,
-            caller: opts.enrollmentCaller, runId: opts.spawnRequest?.runId } });
+            caller: opts.caller && { owner: opts.caller.owner, actor: opts.caller.actor }, runId: opts.spawnRequest?.runId } });
       } catch (e) {
         return { error: `agent auth preflight failed for "${name}": ${rejectionText(e)}` };
       }

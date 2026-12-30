@@ -36,6 +36,7 @@ import { checkRetainedExpiryRefusal, validateLocalRetainedAgent } from "./retain
 import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, idpTimeoutMs, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { findActorUnified, findInteractiveActor, hashActorToken, newActorToken, notGrantedReason, SpawnerGrantRefusal, withCurrentGrantRead, withManagedGrantTransaction } from "./ledger.js";
+import { recordLocalStart } from "./local-start-record.js";
 import { inheritedRestrictions, narrowedStandingGrant } from "./live-native-restriction.js";
 import { unsupportedEventReads } from "./managed-event-reads.js";
 import { userAuthTrustFingerprint } from "./continuity.js";
@@ -858,7 +859,7 @@ export const cotalAuthProvider: AuthProvider = {
    *  IdP-exchangeable by construction) carrying the agent's ACLs + the hash of a fresh per-agent
    *  secret. Upsert semantics rotate the secret on respawn — a captured old secret dies the moment
    *  its agent is respawned. */
-  async grantAgent({ store, dir, space, broker, owner, actor, scope, allowSubscribe, allowPublish, eventPayloads, role, parent, label, lifecycleUid, fresh, custody }) {
+  async grantAgent({ store, dir, space, broker, owner, actor, scope, allowSubscribe, allowPublish, eventPayloads, role, parent, label, lifecycleUid, fresh, custody, start }) {
     // Async work first: the callout material is loaded before the transaction, never inside it.
     const callout = await loadCalloutAuth(store, space);
     if (!callout)
@@ -889,6 +890,7 @@ export const cotalAuthProvider: AuthProvider = {
       };
       try {
         const row = tx.grantManaged(input, enabled);
+        recordLocalStart(dir, space, tx.read, row, start);
         const activityOnlySubscribe = unsupportedEventReads(tx.read, row);
         return {
           actorToken: minted.actorToken,

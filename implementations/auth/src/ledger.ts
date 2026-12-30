@@ -72,7 +72,7 @@ import { grantCommandLine } from "./grant-command.js";
 import { ledgerRowFilename } from "./actor-row-filename.js";
 import { inheritedRestrictions, narrowedStandingGrant } from "./live-native-restriction.js";
 import { grantCovers } from "./live-rights-records.js";
-import { captureGrantOccurrence, clearGrantOccurrence, dropGrantOccurrence, grantFileIdentity, readGrantOccurrence, recordGrantOccurrence, type GrantOccurrence } from "./managed-parent-admission.js";
+import { captureGrantOccurrence, clearGrantOccurrence, dropGrantOccurrence, dropGrantRecords, grantFileIdentity, readGrantOccurrence, recordGrantOccurrence, type GrantOccurrence } from "./managed-parent-admission.js";
 import { assertManagedParentContinuity, assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
 import { assertAttestedRestriction, attestedGrantWithin, grantCutWithin, grantWithin, interactiveGrantWidens, restrictAttestedGrant, type AttestedGrantRestriction } from "./managed-attested-restriction.js";
 import { eventReadAcl } from "./managed-event-reads.js";
@@ -1096,7 +1096,7 @@ function revokeIn(dir: string, kind: ActorKind, owner: string, actor: string, wr
     const row = findIn(dir, "managed-agent", owner, actor, true);
     if (row?.lifecycleUid) writeRevocationTombstone(dir, { owner, actor, lifecycleUid: row.lifecycleUid });
   }
-  dropGrantOccurrence(dir, owner, actor);
+  dropGrantRecords(dir, owner, actor);
   rmSync(p);
   return true;
 }
