@@ -39,6 +39,12 @@ pub fn load_preferences(path: &Path) -> Result<(Preferences, Option<String>), St
     unreachable!()
 }
 
+/// What the window says when the saved preferences can't be read at all. It names the folder that lets nobody through, or the file itself.
+pub fn unread(path: &Path, error: &str) -> String {
+    let place = path.ancestors().find(|place| std::fs::symlink_metadata(place).is_ok()).unwrap_or(path);
+    format!("Cotal can’t read its settings. The system says about {}: {error}. Cotal starts with the usual settings and saves nothing until that is put right and you open it again.", place.display())
+}
+
 impl Preferences {
     pub fn login_enabled(&self) -> bool {
         self.connected && self.login.unwrap_or(true)
@@ -327,7 +333,10 @@ mod tests {
         assert!(path.exists());
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(load_preferences(&path).is_err());
+        let error = load_preferences(&path).err().unwrap();
+        assert!(unread(&path, &error).contains(&format!("about {}: {error}. ", path.display())));
+        // Nothing lies there, so the folder above is what can be looked at.
+        assert!(unread(&directory.join("closed/presence.json"), "denied").contains(&format!("about {}: denied. ", directory.display())));
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
