@@ -383,10 +383,10 @@ door has the managed retirement door's guards, derives the caller's scope from t
 than the body, checks the manager gate and registration proof in-process, and answers
 `{ authorized: true, owner, actor, instanceId, serveEpoch, parent, attested }`. A served issued spawn or
 an admitted workflow run's spawn can be attested when its recorded parent admission matches the
-starter's current grant and the name is free or already held by this start. `attested: true` means
-the start has recorded proof for an attested enrollment; the agent's permission to use tags is
-checked again on every call. Reading `attested` does not prepare a handoff, claim a UID or write a
-grant. A host that predates the field leaves it out, which reads as false. `parent` is the ledger
+starter's current grant and the name is free, already held by this start, or held by the enrollment
+that this start repeats. `attested: true` means the start has recorded proof for an attested
+enrollment; the agent's permission to use tags is checked again on every call. Reading `attested` does
+not prepare a handoff, claim a UID or write a grant. A host that predates the field leaves it out, which reads as false. `parent` is the ledger
 principal the helper is bounded by: the caller the auth service saw send the manager's `spawn`
 request, the run's starter for a run's spawn, or the manager. The door refuses a target wider than
 that parent's grant. It counts a list the target leaves out as empty, so the platform fills such a
@@ -421,6 +421,13 @@ as well. Neither of these two refusals claims the UID, consumes the handoff or w
 refused retry is terminal as above when its `uidClaimed`, `handoffConsumed`, `rowWritten` and
 `pinWritten` are all `false`. If any of them is `true` or `"unknown"`, the retry got further: handle its
 `state` by the rule above, with the same request and `lifecycleUid`.
+When the answer to a commit is lost and the agent is started again, the manager repeats the enrollment
+with the same `target` under a new spawn. Commit it with the same `lifecycleUid` and the same `narrower`.
+The door answers `wrote: false` with the rights the agent has now, so a right that was taken away does
+not come back. The new spawn enrolls no other agent after that. The door refuses the repeat with
+`conflict` when another agent asked for the new spawn, when the request asks for other rights than the
+agent was enrolled with, when a handoff is on record for the new spawn, or when the spawn came by the
+live route or from another workflow run.
 An older host answers `commit` with a 400 for an unknown field, so treat that as attested enrollment
 being unavailable. If provisioning fails after a commit, retire the agent through the managed
 retirement door.

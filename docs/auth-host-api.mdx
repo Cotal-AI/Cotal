@@ -641,7 +641,7 @@ Content type: `application/json`.
 POST /manager-service-authority/verify-enrollment
 ```
 
-Verify enrollment, retirement preparation, runtime creation or runtime status. Forward the participant request verbatim. The host derives the interactive actor scope from its own ledger; the caller cannot supply scope. A served issued spawn or an admitted workflow run's spawn can be attested when its recorded parent admission matches the starter's current grant and the name is free or already held by this start. An attested value of true means the start has recorded proof for an attested enrollment; the agent's permission to use tags is checked again on every call. Reading attested writes nothing. For the source's name of a session transfer an enrollment also answers receiver, the computer that this host recorded as the one that waits for the chat, and the host platform hands it to the Manager with the enrollment. With the optional commit input an enrollment also writes the attested child and answers the final grant to provision from. A refused commit answers its code and the attempt state, a refusal never falls back to a name-only enrollment, and the code unavailable answers 503. A host that predates commit answers 400 for the unknown field. An agent whose recorded parent link no longer verifies is exchanged without the tags capability, so its label edits and lists are refused and it keeps its other access. A later grant to the same parent does not restore it.
+Verify enrollment, retirement preparation, runtime creation or runtime status. Forward the participant request verbatim. The host derives the interactive actor scope from its own ledger; the caller cannot supply scope. A served issued spawn or an admitted workflow run's spawn can be attested when its recorded parent admission matches the starter's current grant and the name is free, already held by this start, or held by the enrollment that this start repeats. An attested value of true means the start has recorded proof for an attested enrollment; the agent's permission to use tags is checked again on every call. Reading attested writes nothing. For the source's name of a session transfer an enrollment also answers receiver, the computer that this host recorded as the one that waits for the chat, and the host platform hands it to the Manager with the enrollment. With the optional commit input an enrollment also writes the attested child and answers the final grant to provision from. A refused commit answers its code and the attempt state, a refusal never falls back to a name-only enrollment, and the code unavailable answers 503. A host that predates commit answers 400 for the unknown field. An agent whose recorded parent link no longer verifies is exchanged without the tags capability, so its label edits and lists are refused and it keeps its other access. A later grant to the same parent does not restore it.
 
 ### Parameters
 
@@ -772,7 +772,7 @@ Content type: `application/json`.
         },
         "attested": {
           "type": "boolean",
-          "description": "True only for a served issued spawn or an admitted workflow run's spawn whose recorded parent admission matches the starter's current grant and the name is free or already held by this start. Tag permission is checked again on every call. A host that predates the field leaves it out, which reads as false."
+          "description": "True only for a served issued spawn or an admitted workflow run's spawn whose recorded parent admission matches the starter's current grant and the name is free, already held by this start, or held by the enrollment that this start repeats. Tag permission is checked again on every call. A host that predates the field leaves it out, which reads as false."
         },
         "receiver": {
           "type": "object",
@@ -914,7 +914,7 @@ Content type: `application/json`.
         },
         "wrote": {
           "type": "boolean",
-          "description": "False for an exact replay of an attempt that already wrote the row."
+          "description": "False when the row was already there: for an exact replay, and for a start that repeats the enrollment because its answer was lost."
         },
         "owner": {
           "type": "string",
