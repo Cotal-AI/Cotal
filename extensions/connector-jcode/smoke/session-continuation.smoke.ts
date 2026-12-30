@@ -81,10 +81,10 @@ async function ready(seat: Seat): Promise<string> {
   return waitFor("authenticated session proof", async () => (await control(seat.control, "session").catch(() => undefined))?.sessionId, seat);
 }
 
-async function idle(seat: Seat, expectEmptyInbox = false): Promise<Reply> {
+async function idle(seat: Seat): Promise<Reply> {
   return waitFor("idle quiesce", async () => {
     const answer = await control(seat.control, "quiesce");
-    return answer.ok || (expectEmptyInbox && answer.reason?.includes("waiting to be delivered")) ? answer : undefined;
+    return answer.ok ? answer : undefined;
   }, seat);
 }
 
@@ -101,13 +101,13 @@ const framesFor = (seat: Seat, text: string) => seat.requests().filter((frame) =
 const checkpointIs = (seat: Seat, sessionId: string, status: "running" | "quit") =>
   readFileSync(seat.state, "utf8") === `${JSON.stringify({ version: 1, sessionId, status })}\n`;
 
-async function bufferedQuietMessage(seat: Seat, text: string): Promise<Reply> {
+/** Post on the quiet channel, give the post time to arrive, and ask the seat to sleep. */
+async function sleepBesideQuietMessage(seat: Seat, text: string): Promise<Reply> {
   await sender.multicast(text, { channel: "quiet" });
-  return waitFor("the quiet message to reach the inbox", async () => {
-    const answer = await control(seat.control, "quiesce");
-    if (answer.ok) await control(seat.control, "unquiesce");
-    return !answer.ok && answer.reason?.includes("waiting to be delivered") ? answer : undefined;
-  }, seat);
+  await sleep(700);
+  const answer = await control(seat.control, "quiesce");
+  if (answer.ok) assert((await control(seat.control, "unquiesce")).ok);
+  return answer;
 }
 
 async function freshAndQuiesce(): Promise<string> {
@@ -135,8 +135,8 @@ async function freshAndQuiesce(): Promise<string> {
   check("unquiesce releases delivery", (await control(seat.control, "unquiesce")).ok);
   await waitFor("the held message to finish", () => seat.rows().find((row) => row.ev === "turn_done_emitted" && row.content?.includes("hold-behind-quiesce")), seat);
   check("the held message was sent once", framesFor(seat, "hold-behind-quiesce").length === 1);
-  await bufferedQuietMessage(seat, "quiet message waits for a pull");
-  check("quiesce refuses a buffered message even when it would not wake the seat", framesFor(seat, "quiet message waits").length === 0);
+  const beside = await sleepBesideQuietMessage(seat, "quiet message waits for a pull");
+  check("a message that only waits to be read holds no sleep and starts no turn", beside.ok && framesFor(seat, "quiet message waits").length === 0, beside);
   await stop(seat);
   check("an authenticated shutdown request records quit for the same session", checkpointIs(seat, sessionId, "quit"));
   return sessionId;
@@ -157,15 +157,12 @@ async function exactRelaunch(sessionId: string, mode: "continueSession" | "reope
     !requests().some((frame) => frame.req === "create_session" || frame.no_reply || frame.content?.includes("old kickoff") || frame.content?.includes("CONTINUATION_BRIEFING_MARKER")));
   check(`${mode} applies the launch model and variant before readiness`, seat.rows().some((row) =>
     row.ev === "turn_run" && row.content?.includes("Call the cotal_orientation") && row.model === base.model && row.effort === base.variant));
-  const quiesced = await idle(seat, true);
-  check(`${mode} can quiesce on the same subscription without the old buffered message`, quiesced.ok && quiesced.sessionId === sessionId, quiesced);
-  if (quiesced.ok) {
-    assert((await control(seat.control, "unquiesce")).ok);
-    // A new post proves the replacement really joined and buffers this channel as pull-only.
-    const pending = await bufferedQuietMessage(seat, `${mode} new quiet message`);
-    check(`${mode} still buffers new messages on the quiet subscription`, pending.reason?.includes("waiting to be delivered") === true &&
-      framesFor(seat, `${mode} new quiet message`).length === 0, pending);
-  }
+  const quiesced = await idle(seat);
+  check(`${mode} can quiesce on the same subscription`, quiesced.ok && quiesced.sessionId === sessionId, quiesced);
+  assert((await control(seat.control, "unquiesce")).ok);
+  const pending = await sleepBesideQuietMessage(seat, `${mode} new quiet message`);
+  check(`${mode} starts no turn for a new message on the quiet subscription`, pending.ok &&
+    framesFor(seat, `${mode} new quiet message`).length === 0, pending);
   await stop(seat);
 }
 
@@ -191,6 +188,49 @@ async function checkExitCheckpoints(sessionId: string): Promise<void> {
   writeFileSync(quitFile, "quit");
   check("a terminal exit with code zero records quit for the same session",
     await stopped(quitHost) === 0 && checkpointIs(quitHost, sessionId, "quit"));
+}
+
+const running = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+const terminalsOf = (seat: Seat): number[] => seat.rows().flatMap((row) => row.ev === "tui" && row.pid ? [row.pid] : []);
+
+/** Sleep and unquiesce a seat whose terminal is open, the first time with a prompt sent as the terminal closes. */
+async function sleepWithTerminal(seat: Seat, sessionId: string, lastPrompt: string): Promise<void> {
+  const terminals = () => terminalsOf(seat);
+  const opened = (count: number) => waitFor(`terminal ${count}`, () => terminals()[count - 1], seat);
+  const first = await opened(1);
+  const refused = await waitFor("a sleep that meets the last prompt", async () => {
+    const answer = await control(seat.control, "quiesce");
+    return existsSync(lastPrompt) ? answer : undefined;
+  }, seat);
+  check("a prompt sent as the terminal closes refuses the sleep", !refused.ok && /turn is running/.test(refused.reason ?? ""), refused);
+  const second = await opened(2);
+  check("a refused sleep opens the terminal again", !running(first) && running(second) && seat.child.exitCode === null);
+  writeFileSync(lastPrompt, "finished");
+  const accepted = await idle(seat);
+  check("a sleep closes the terminal of an idle seat and names its session", accepted.ok && accepted.sessionId === sessionId && !running(second), accepted);
+  await sleep(350);
+  check("the terminal stays closed while the seat is quiesced", terminals().length === 2 && seat.child.exitCode === null);
+  check("an unquiesce opens the terminal again", (await control(seat.control, "unquiesce")).ok && running(await opened(3)));
+}
+
+/** Lose the bridge while a sleep closes the terminal, and sleep at once when the recovery has ended. Returns the last
+ *  terminal's process. */
+async function sleepRightAfterRecovery(seat: Seat, endsBridge: string): Promise<number> {
+  const before = terminalsOf(seat).length;
+  writeFileSync(endsBridge, String(seat.rows().findLast((row) => row.ev === "listening")!.pid));
+  const refused = await control(seat.control, "quiesce");
+  check("a bridge lost as the terminal closes refuses the sleep", !refused.ok && /bridge is recovering|did not answer|not ready/.test(refused.reason ?? ""), refused);
+  let accepted = refused;
+  for (const deadline = Date.now() + 15_000; !accepted.ok && Date.now() < deadline; ) accepted = await control(seat.control, "quiesce");
+  await sleep(700);
+  const live = () => terminalsOf(seat).slice(before).filter(running);
+  check("a sleep right after the recovery stays without a terminal", accepted.ok && live().length === 0, { accepted, live: live().length });
+  assert((await control(seat.control, "unquiesce")).ok);
+  const last = await waitFor("the terminal after the unquiesce", () => live()[0], seat);
+  await sleep(400);
+  check("the unquiesce opens one terminal", live().length === 1 && live()[0] === last, live().length);
+  return last;
 }
 
 async function recoveryGate(sessionId: string): Promise<void> {
@@ -243,16 +283,14 @@ try {
   await refuses({ ...base, reopenSession: session }, { FAKE_JCODE_REFUSE_MODEL: base.model }, /model_refused/, true);
   await refuses({ ...base, continueSession: session }, { FAKE_JCODE_REFUSE_EFFORT: base.variant }, /reasoning effort|effort refused/i, true);
 
-  const unnamed = launch(base, { COTAL_JCODE_TUI: "1", FAKE_JCODE_SESSIONS: JSON.stringify([
+  const lastPrompt = join(root, "last-prompt"), endsBridge = join(root, "ends-bridge");
+  const unnamed = launch(base, { COTAL_JCODE_TUI: "1", FAKE_JCODE_TUI_LAST_PROMPT_FILE: lastPrompt, FAKE_JCODE_TUI_ENDS_BRIDGE_FILE: endsBridge, FAKE_JCODE_SESSIONS: JSON.stringify([
     candidate("small", cwd, false, 1), candidate("largest", cwd, false, 50), candidate("foreign", root, false, 100), candidate("retired", cwd, true, 200),
   ]) });
   check("the untargeted launch still chooses the largest eligible transcript", await ready(unnamed) === "largest");
-  const tui = await waitFor("the terminal to start", () => unnamed.rows().find((row) => row.ev === "tui"), unnamed);
-  await waitFor("quiesce to refuse the open terminal after the startup turn", async () =>
-    (await control(unnamed.control, "quiesce")).reason?.includes("terminal view is open") ? true : undefined, unnamed);
-  check("a running native terminal prevents quiesce", true);
-  assert(tui.pid);
-  process.kill(tui.pid, "SIGKILL");
+  await sleepWithTerminal(unnamed, "largest", lastPrompt);
+  const terminal = await sleepRightAfterRecovery(unnamed, endsBridge);
+  process.kill(terminal, "SIGKILL");
   check("a terminal killed by a signal exits nonzero and keeps the session restartable",
     await stopped(unnamed) === 1 && checkpointIs(unnamed, "largest", "running"));
   await recoveryGate(session);

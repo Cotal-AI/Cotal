@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { basename, dirname, join } from "node:path";
 
@@ -76,7 +76,17 @@ if (process.argv.includes("--resume")) {
     jcodeHome: process.env.JCODE_HOME ?? null,
     runtimeDir: process.env.JCODE_RUNTIME_DIR ?? null,
   });
-  process.on("SIGTERM", () => process.exit(0));
+  // With FAKE_JCODE_TUI_LAST_PROMPT_FILE a person sends a prompt just before the first close.
+  const lastPrompt = process.env.FAKE_JCODE_TUI_LAST_PROMPT_FILE;
+  // A bridge named in FAKE_JCODE_TUI_ENDS_BRIDGE_FILE dies while this terminal closes.
+  const endsBridge = process.env.FAKE_JCODE_TUI_ENDS_BRIDGE_FILE;
+  process.on("SIGTERM", () => {
+    if (lastPrompt && !existsSync(lastPrompt)) writeFileSync(lastPrompt, "running");
+    if (!endsBridge || !existsSync(endsBridge)) process.exit(0);
+    process.kill(Number(readFileSync(endsBridge, "utf8")), "SIGKILL");
+    rmSync(endsBridge);
+    setTimeout(() => process.exit(0), 200);
+  });
   setInterval(() => {}, 1_000);
   const quitFile = process.env.FAKE_JCODE_TUI_QUIT_FILE;
   if (quitFile) setInterval(() => { if (existsSync(quitFile)) process.exit(0); }, 50).unref();
@@ -847,9 +857,22 @@ const server = createServer((socket) => {
           runTurn(frame, socket);
           break;
         }
-        case "get_history":
+        case "get_history": {
+          // The turn of the terminal's last prompt: Jcode reports its phase, never a session_status. It ends when the
+          // smoke writes "finished".
+          const lastPrompt = process.env.FAKE_JCODE_TUI_LAST_PROMPT_FILE;
+          const prompt = () => existsSync(lastPrompt) ? readFileSync(lastPrompt, "utf8") : "";
+          if (lastPrompt && prompt() === "running") {
+            event({ ev: "connection_phase", session_id: frame.session_id, phase: "sending request" });
+            const ended = setInterval(() => {
+              if (prompt() !== "finished") return;
+              clearInterval(ended);
+              event({ ev: "turn_done", session_id: frame.session_id });
+            }, 50);
+          }
           reply({ ev: "history", session_id: frame.session_id, messages: history });
           break;
+        }
         default:
           reply({ ev: "ok" });
       }

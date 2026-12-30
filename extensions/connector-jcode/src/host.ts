@@ -9,7 +9,7 @@ import { connectSteerClient } from "./steer-replies.js";
 import { watchJcodeSkills } from "./seat-skills.js";
 import { jcodeSessionCheckpoint, persistJcodeSession, readJcodeSessionTarget } from "./managed-session.js";
 import { openJcodeSession } from "./host-session.js";
-import { jcodeHostControl } from "./host-control.js";
+import { jcodeHostControl, jcodeView } from "./host-control.js";
 import { jcodeForkSource } from "./fork-source.js";
 import { forkJcodeSession, markJcodeForkBriefed, type JcodeFork } from "./session-fork.js";
 import { activeModelRoute, describeRoute, effectiveProvider } from "./route-identity.js";
@@ -791,7 +791,7 @@ export async function runJcodeHost(): Promise<void> {
     runtimeId: () => processRuntime(config.lifecycleUid).id,
   }) : undefined;
   startControl = startControlServer(agent, control, async () => ({ ok: false, error: "jcode has no lifecycle hook relay" }), {
-    ...jcodeHostControl(agent, hostState, jcodeHome, checkpoint, () => { if (hasDriveWork()) void drive(); }),
+    ...jcodeHostControl(agent, hostState, jcodeHome, checkpoint, jcodeView(agent, hostState, stopTui, launchTui), () => { if (hasDriveWork()) void drive(); }),
     fatalBind: true,
     onShutdown: () => void shutdownControl(),
     ...(onForkSource && { onForkSource }),
