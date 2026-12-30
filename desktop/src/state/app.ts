@@ -109,6 +109,7 @@ export class App implements Context {
     for (const store of [this.service, this.spaces, this.updates, this.facts]) store.subscribe(draw);
     this.service.subscribe(() => {
       this.accounts.readSignInFile();
+      this.accounts.readSignIns();
       this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble();
       if (programRemoved(this.service.get().error)) void this.fixes.takeOverRemoved();
       this.askForSpaces(); this.readPresence();
