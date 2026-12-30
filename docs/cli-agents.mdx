@@ -89,7 +89,7 @@ hold sleep there. It does when Cotal cannot read the version.
 | Connector | What it reports |
 | --- | --- |
 | Claude Code | Background commands and wake-ups, at the end of each turn. Not known after a turn that ended in an error, or after Cotal's connector restarted, until the next turn ends. |
-| Claude Code without a terminal | Background commands. |
+| Claude Code without a terminal | Background commands and tasks. Not known once the agent has asked for a wake-up. |
 | Codex | Nothing yet. |
 | OpenCode | Nothing yet. |
 | Pi | Nothing yet. |
@@ -99,7 +99,8 @@ hold sleep there. It does when Cotal cannot read the version.
 Where a connector reports nothing, sleep goes ahead and a background command ends without a warning.
 
 `cotal invoke manager sleep --name <name> --admin --args '{"check":true}'` asks whether an agent could
-sleep now. It gives the same refusal and leaves the agent as it is.
+sleep now. It gives the same refusal, except for running agents that this one started: it lists those
+you may put to sleep. It leaves the agent as it is.
 
 Managed Hermes agents on Linux and macOS can sleep with their conversation profiles. A Hermes wake
 refuses if it cannot reopen the recorded profile.
