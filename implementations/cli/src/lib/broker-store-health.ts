@@ -1,11 +1,11 @@
 import { join } from "node:path";
 import { JetStreamApiError } from "@nats-io/jetstream";
 import { CotalEndpoint, mintCreds, newIdentity } from "@cotal-ai/core";
-import { CommandFailure, boundedValue, brokerUrlKey, isCommandFailure, loadMeshes, localProcessPath, NATS_PIDFILE, oneLine, type MeshTarget } from "@cotal-ai/workspace";
+import { CommandFailure, boundedValue, brokerUrlKey, isCommandFailure, loadMeshes, localProcessPath, NATS_PIDFILE, oneLine, resolveMeshTarget, type MeshTarget } from "@cotal-ai/workspace";
 import { pidfileState } from "../commands/down.js";
 import { shellWord } from "./endpoint-errors.js";
 import { readOwnedLogTail, readServiceLog } from "./service-process.js";
-import { serviceInstances, instanceProjection } from "./service-instances.js";
+import { serviceInstances, instanceProjection, observeServiceProcess } from "./service-instances.js";
 import { readStackJournal, STACK_DEFINITION, stackStartedWithoutManager } from "./stack-journal.js";
 
 /** What the running local broker's own log says about its JetStream store: a write it could not
@@ -220,4 +220,26 @@ export function storeWriteFailedRefusal(write: Extract<StoreWriteObservation, { 
  *  a credential, so the next `down` can stop the rest; then repair the store and start again. */
 function storeWriteRoute(write: Extract<StoreWriteObservation, { state: "write-failed" }>, root: string, space: string, managerPid: number | undefined): string {
   return `${managerPid !== undefined ? `end the manager on this host with kill -TERM ${managerPid}, which stops its agents by its default policy, then run \`cotal down\`` : "run `cotal down`"}; ${storeWriteRepair(write, root, space)}, then run \`cotal up\``;
+}
+
+/** Why the space's broker took no write of a member that failed to start, with the way out: its store
+ *  is over the recorded cap, read over an observer credential, or it logged a failed write at `since`,
+ *  an ISO time, or later. nats-server logs whole seconds in this machine's own time zone. Undefined
+ *  when neither shows. */
+export async function storeRefusalAfterStart(root: string, space: string, since: string): Promise<{ says: string; remedy: string } | undefined> {
+  const managerPid = serviceInstances(space, STACK_DEFINITION.manager).map((row) => row.record.value).find((value) => observeServiceProcess(value) === "running")?.process?.pid;
+  let used: number | undefined;
+  try { used = await readStoredBytes(resolveMeshTarget(root, { space, readOnly: true }), "up-diagnosis"); } catch { used = undefined; }
+  const full = used === undefined ? undefined : storeFull(root, space, used);
+  if (full) return {
+    says: `the broker's JetStream store ${full.path} is full at its --max-file-store cap of ${full.cap} bytes, so it refuses every write`,
+    // A larger cap keeps the store's history but needs the broker restarted, so the manager's own process is ended
+    // first where it runs, as a full store refuses its stop. No history purge is named: a purge frees only the channel
+    // history's bytes, which may leave the store over its cap, as on a new space whose cap is below the stack's own
+    // first writes.
+    remedy: `from ${root}, ${managerPid !== undefined ? `end the manager on this host with kill -TERM ${managerPid}, which stops its agents by its default policy, then ` : ""}run \`cotal down --yes\` and \`cotal up --max-file-store <bytes>\` with a larger cap; the store keeps its history`,
+  };
+  const write = brokerStoreWrite(root, space);
+  if (write.state !== "write-failed" || Date.parse(write.at.replaceAll("/", "-").replace(" ", "T")) < Math.floor(Date.parse(since) / 1000) * 1000) return undefined;
+  return { says: `the broker logged a store write failure at ${write.at}: ${write.cause}`, remedy: `from ${root}, ${storeWriteRoute(write, root, space, managerPid)}` };
 }

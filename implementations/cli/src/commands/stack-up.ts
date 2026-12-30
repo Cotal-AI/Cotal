@@ -61,13 +61,12 @@ import {
   unparsableDaemonCreds,
   loopbackListeners,
   readProcessCommand,
-  resolveMeshTarget,
   processStopped,
   WEB_SERVICE_ADAPTER,
 } from "@cotal-ai/workspace";
 import { liveMeshProcesses } from "./clean.js";
 import { addressHolder, brokerListenAddress, canonicalServer, listenerBindError } from "../lib/broker-service.js";
-import { brokerStoreWrite, jetStreamDisabled, jetStreamDisabledRefusal, readStoredBytes, storeDamageNotice, storeFull } from "../lib/broker-store-health.js";
+import { brokerStoreWrite, jetStreamDisabled, jetStreamDisabledRefusal, storeDamageNotice, storeRefusalAfterStart } from "../lib/broker-store-health.js";
 import { loadChannelsFile } from "../lib/channel-seed.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { seedDefaultPersona } from "../lib/default-persona.js";
@@ -719,25 +718,6 @@ export async function stackStartAddressProblem(root: string, space: string, serv
     if (!isCommandFailure(error)) throw error;
     return undefined;
   }
-}
-
-/** The broker's store over its recorded cap, read over an observer credential after a member failed
- *  to start. Every write is refused until there is room, a delivery daemon's lease included.
- *  Undefined while the store is under its cap, with no cap recorded, or when it cannot be read. */
-async function storeFullAfterStart(root: string, space: string): Promise<ReturnType<typeof storeFull>> {
-  let used: number | undefined;
-  try { used = await readStoredBytes(resolveMeshTarget(root, { space, readOnly: true }), "up-diagnosis"); } catch { used = undefined; }
-  return used === undefined ? undefined : storeFull(root, space, used);
-}
-
-/** The way out of a full store for an up whose member could not start: a larger cap, which keeps the
- *  store's history but needs the broker restarted, so the manager's own process is ended first where
- *  it runs, as a full store refuses its stop. It names no history purge: a purge frees only the
- *  channel history's bytes, which may leave the store over its cap, as on a new space whose cap is
- *  below the stack's own first writes. */
-function fullStoreUpRemedy(root: string, space: string): string {
-  const pid = serviceInstances(space, STACK_DEFINITION.manager).map((row) => row.record.value).find((value) => observeServiceProcess(value) === "running")?.process?.pid;
-  return `from ${root}, ${pid !== undefined ? `end the manager on this host with kill -TERM ${pid}, which stops its agents by its default policy, then ` : ""}run \`cotal down --yes\` and \`cotal up --max-file-store <bytes>\` with a larger cap; the store keeps its history`;
 }
 
 /** The running broker of an unregistered space: what an up stopped before registration leaves. */
@@ -1414,13 +1394,13 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
     // A member that could not connect to a broker which ran out of open files names only that; the
     // broker's log names the cause, and a running broker keeps the limit it started with.
     const starved = pending && failure && pending.role !== "broker" ? brokerOutOfFilesLog(space) : undefined;
-    // A member that writes to the store, as delivery writes its lease, cannot start while the store
-    // is over its cap: the broker refuses that write as every other until there is room.
-    const full = pending && failure && pending.role !== "broker" && starved === undefined ? await storeFullAfterStart(root, space) : undefined;
-    const cause = pending && failure ? ` (${pending.role}: ${failure.message}${starved !== undefined ? `; the broker's log${starved ? ` at ${starved}` : ""} records that it ran out of open files` : full ? `; the broker's JetStream store ${full.path} is full at its --max-file-store cap of ${full.cap} bytes, so it refuses every write` : ""})` : "";
+    // A member that writes to the store, as delivery writes its lease and the manager its contracts, cannot
+    // start while the broker refuses that write.
+    const refused = pending && failure && pending.role !== "broker" && starved === undefined ? await storeRefusalAfterStart(root, space, journal.operation.recordedAt) : undefined;
+    const cause = pending && failure ? ` (${pending.role}: ${failure.message}${starved !== undefined ? `; the broker's log${starved ? ` at ${starved}` : ""} records that it ran out of open files` : refused ? `; ${refused.says}` : ""})` : "";
     // A refusal or failure with no member started or reused leaves nothing of the stack running.
     const none = !uncertain && !journal.members.some((row) => row.state === "started" || row.state === "reused");
-    throw new CommandFailure(outcome, uncertain ? "OPERATION_UNKNOWN" : changed.length ? "OPERATION_PARTIAL" : failure!.code, none ? `the controller stack started no member${cause}; ${brokerRelaunches ? `the broker was launched again on ${brokerRelaunches} other websocket port${brokerRelaunches === 1 ? "" : "s"} and nothing else was retried` : "nothing was retried"}` : `the controller stack did not start every planned member${cause}; started members were kept and nothing was retried`, { target: { root, space, operation: journal.operation.id, members: journal.members, ...(failedStage ? { stage: failedStage } : {}) }, changed, ...(nativeCause ? { native: nativeCause } : {}), remedy: starved !== undefined ? `stop the stack with \`cotal down --yes\` from ${root}, raise the open-file limit (ulimit -n) of the shell that runs \`cotal up\`, then run \`cotal up\` there again` : full ? fullStoreUpRemedy(root, space) : !uncertain && failure?.remedy ? failure.remedy : `inspect the stack's members with ${codeSpan(`cotal service --space ${shellWord(space)}`)} before another \`cotal up\`; a later bare \`cotal down\` stops only the recorded members` });
+    throw new CommandFailure(outcome, uncertain ? "OPERATION_UNKNOWN" : changed.length ? "OPERATION_PARTIAL" : failure!.code, none ? `the controller stack started no member${cause}; ${brokerRelaunches ? `the broker was launched again on ${brokerRelaunches} other websocket port${brokerRelaunches === 1 ? "" : "s"} and nothing else was retried` : "nothing was retried"}` : `the controller stack did not start every planned member${cause}; started members were kept and nothing was retried`, { target: { root, space, operation: journal.operation.id, members: journal.members, ...(failedStage ? { stage: failedStage } : {}) }, changed, ...(nativeCause ? { native: nativeCause } : {}), remedy: starved !== undefined ? `stop the stack with \`cotal down --yes\` from ${root}, raise the open-file limit (ulimit -n) of the shell that runs \`cotal up\`, then run \`cotal up\` there again` : refused ? refused.remedy : !uncertain && failure?.remedy ? failure.remedy : `inspect the stack's members with ${codeSpan(`cotal service --space ${shellWord(space)}`)} before another \`cotal up\`; a later bare \`cotal down\` stops only the recorded members` });
   }
   if (loginBlock) {
     mark("manager", { state: "not-attempted", code: "AUTH_REQUIRED" });
