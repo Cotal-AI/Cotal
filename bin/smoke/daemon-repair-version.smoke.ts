@@ -145,7 +145,14 @@ try {
   }
 } finally {
   if (stray) await killAndAwaitExit(stray, "SIGTERM");
-  if (existsSync(join(state, "service-unit.json"))) await systemctl("disable", "--now", receipt().unit).catch(() => "");
+  if (existsSync(join(state, "service-unit.json"))) {
+    // A unit file that stays refuses every later installation in this account.
+    const { unit, unitPath } = receipt(), removed = await cotal("daemon", "uninstall", "--yes");
+    if (removed.code !== 0) {
+      console.log(`the service is still set up, remove ${unitPath} before the next run: ${removed.out}`);
+      await systemctl("disable", "--now", unit).catch(() => "");
+    }
+  }
   await served?.close();
   rmSync(root, { recursive: true, force: true });
 }
