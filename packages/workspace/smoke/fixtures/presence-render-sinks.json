@@ -1,7 +1,7 @@
 {
   "expected": {
-    "total": 1346,
-    "honest-text": 77,
+    "total": 1347,
+    "honest-text": 78,
     "presence-only-glyph/count": 146,
     "command-ack": 27,
     "non-render/control": 1096
@@ -6377,7 +6377,7 @@
     {
       "path": "implementations/cli/src/watch-data.ts",
       "kind": "status-token",
-      "anchor": "s, tone: row.status === \"waiting\" ? \"waiting\" : \"hint\" },",
+      "anchor": "`, tone: row.status === \"waiting\" ? \"waiting\" : \"hint\" },",
       "class": "non-render/control",
       "rationale": "Watch roster table: compares the peer's status to pick the state cell's color tone; the token itself is not rendered."
     },
@@ -6408,6 +6408,17 @@
       "anchor": "\"working\"",
       "class": "non-render/control",
       "rationale": "Comparison operand that selects the watch roster state cell's working branch, whose text names unknown progress; the token itself is not rendered."
+    },
+    {
+      "path": "implementations/cli/src/watch-data.ts",
+      "kind": "derived-output",
+      "anchor": "`${row.status === \"working\" ? \"working · progress unknown\" : row.status}${row.condition ? ` (${presenceText(row.condition.code)})` : \"\"}`",
+      "class": "honest-text",
+      "rationale": "Watch roster table: the state cell's text, the reported status with unknown progress named and the reported condition beside it. The cited assertion captures the real stream's output.",
+      "proof": {
+        "path": "implementations/cli/smoke/watch-output.tsx",
+        "anchor": "assert.match(output, /\\balice\\b[^\\n]*working - progress unknown/, \"the real watch stream prints working with unknown progress\")"
+      }
     },
     {
       "path": "implementations/cli/src/watch-json.ts",

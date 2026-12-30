@@ -820,14 +820,17 @@ roster instead of staying on it as a live peer.
 
 `StopFailure` maps `rate_limit` and `overloaded` directly; auth and credential failures to
 `auth`; account and billing failures to `billing`; `invalid_request` to `request`;
-`model_not_found` to `model`; `server_error` to `server`; `max_output_tokens` to `context`; and
-`unknown` to `failed`. The native value remains in `condition.source`, and `condition.message` is a
-fixed sentence for the code. Claude Code's own error text stays in its session.
+`model_not_found` to `model`; `server_error` to `server`; and `max_output_tokens` to `context`. For
+`unknown`, any other name or no name, the HTTP status decides: 401 is `auth`, 402 is `billing`, 429 is
+`rate_limit`, any other 4xx is `request`, and 5xx is `server`. Without a status it is `failed`. The hook
+has no field for the status, so the connector takes the number from the sentence Claude Code writes in
+place of the answer, such as `API Error: 402`. The native value remains in `condition.source`, and
+`condition.message` is a fixed sentence for the code, with the status. Claude Code's own error text
+stays in its session.
 
 A structured session runs without Cotal's hooks. The connector takes the same condition from the frames Claude Code writes when a turn
-fails. A kind listed above decides. For `unknown`, any other name or no name, the HTTP status decides: 401 is `auth`, 402 is `billing`,
-429 is `rate_limit`, any other 4xx is `request`, and 5xx is `server`. Without a status it is `failed`. While Claude Code tries a
-refused call again, the condition is `retrying` with that kind and status. The next answer clears it.
+fails, and the frames give the status. While Claude Code tries a refused call again, the condition is `retrying` with that kind and
+status. The next answer clears it.
 
 Hooks are relayed over the connector's **authenticated** local control endpoint. The hook and the
 connector each prove they hold the launch's key without sending it, and the hook prints a reply only

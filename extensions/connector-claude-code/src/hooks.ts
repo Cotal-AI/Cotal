@@ -16,7 +16,7 @@ import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { reportedCondition, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
-import { claudeFailure } from "./failure-condition.js";
+import { claudeFailure, refusedStatus } from "./failure-condition.js";
 import {
   formatInjection,
   READ_TAKE_ROUNDS,
@@ -249,7 +249,7 @@ function failureText(ev: HookEvent): string | undefined {
 /** Relay Claude Code's closed StopFailure vocabulary without reclassifying absent or unknown input. */
 function failureCondition(ev: HookEvent): PresenceCondition | undefined {
   if (ev.hook_event_name !== "StopFailure") return undefined;
-  return claudeFailure(ev.error);
+  return claudeFailure(ev.error, refusedStatus(ev.last_assistant_message));
 }
 
 /** The condition a Notification raises: approval for a permission prompt, input when Claude needs an
