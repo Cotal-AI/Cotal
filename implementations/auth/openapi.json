@@ -355,7 +355,7 @@
       "post": {
         "operationId": "auth-service-endpoint-authority",
         "summary": "Submit a native service authority envelope",
-        "description": "Only enabled with service endpoints; otherwise 404 before all guards. Fresh JSON proof is verified by kind, never by a loopback capability. Account/space mismatch yields a native denied result. Protocol denials echo coordinates and state=denied: 401 unauthenticated/proof-mismatch; 409 conflict or registration/proposal state; 422 bad-request, closure-invalid, unsupported-runtime or unsupported; 429 resource-exhausted/rate-limited; other authority denials 403. Native envelope/parser errors are plain 400 errors. revoke and describe-view are currently unsupported (422). Transport, 5xx or unknown effects never justify changing the mutation identity. Origin is refused. registered, credential, ready and status answer 200; approval-required and pending answer 202.",
+        "description": "Only enabled with service endpoints; otherwise 404 before all guards. Fresh JSON proof is verified by kind, never by a loopback capability. Account/space mismatch yields a native denied result. Protocol denials echo coordinates and state=denied: 401 unauthenticated/proof-mismatch; 409 conflict or registration/proposal state; 422 bad-request, closure-invalid, registration-too-large, unsupported-runtime or unsupported; 429 resource-exhausted/rate-limited; other authority denials 403. Native envelope/parser errors are plain 400 errors. revoke and describe-view are currently unsupported (422). Transport, 5xx or unknown effects never justify changing the mutation identity. Origin is refused. registered, credential, ready and status answer 200; approval-required and pending answer 202.",
         "security": [],
         "responses": {
           "200": {
@@ -466,7 +466,7 @@
               }
             }
           },
-          "description": "UTF-8 JSON; maximum 2097152 bytes. An Authorization header does not replace the JSON proof."
+          "description": "UTF-8 JSON; maximum 2097152 bytes. An Authorization header does not replace the JSON proof.\n\nFor `register`, let `C` be the number of submitted cluster digests. The `contractArtifacts` array and the register reply's snapshot array each allow at most `max(65 * C, 2 * C + 512)` entries. The schema allowance covers an input and an output for each of the 128 possible commands, with a root and manifest for each schema. After verifying sign-in and before compiling the contract, the service checks that the encoded broker effect credential for the submitted artifacts fits within 65024 bytes. If it does not fit, the service answers `denied` with the reason `registration-too-large` (422). The refusal writes nothing and does not ask for approval. Include fewer schemas in one registration, or publish the schemas separately and leave them out."
         }
       }
     },

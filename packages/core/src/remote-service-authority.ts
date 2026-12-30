@@ -8,8 +8,8 @@ import { parseServiceSpec, type ServiceSpec } from "./endpoint-service-spec.js";
 import { isAccountNkey } from "./identity.js";
 import { assertDerivedOwnerToken, assertLifecycleToken, spacePrefix } from "./subjects.js";
 
-import { SERVICE_AUTHORITY_MAX_BYTES, SERVICE_DESCRIBE_QUERY_BUDGET_MS } from "./service-authority-limits.js";
-export { SERVICE_ACCESS_TTL_SECONDS, SERVICE_RENEWAL_TTL_SECONDS, SERVICE_AUTHORITY_MAX_BYTES, SERVICE_CALLER_PAYLOAD_OVERHEAD, SERVICE_CALLER_PAYLOAD_FLOOR, MANAGER_START_PAYLOAD_FLOOR, SERVICE_DESCRIBE_QUERY_BUDGET_MS } from "./service-authority-limits.js";
+import { SERVICE_AUTHORITY_MAX_BYTES, SERVICE_DESCRIBE_QUERY_BUDGET_MS, SERVICE_PROPOSAL_MAX_COMMANDS } from "./service-authority-limits.js";
+export { SERVICE_ACCESS_TTL_SECONDS, SERVICE_RENEWAL_TTL_SECONDS, SERVICE_AUTHORITY_MAX_BYTES, SERVICE_CALLER_PAYLOAD_OVERHEAD, SERVICE_CALLER_PAYLOAD_FLOOR, MANAGER_START_PAYLOAD_FLOOR, SERVICE_DESCRIBE_QUERY_BUDGET_MS, SERVICE_PROPOSAL_MAX_COMMANDS } from "./service-authority-limits.js";
 
 /** One published Ed25519 verification key of the service authority's issuer: the public
  *  coordinate only, as the door projects its JWKS. */
@@ -218,11 +218,11 @@ function boundedJson(raw: unknown): string {
 }
 
 function artifacts(raw: unknown, closureCount: number): void {
-  // Each native closure counts documents separately from its manifest. The HTTP byte bound
-  // still caps the union, and the host must verify each closure's own walk limits.
   if (!Number.isSafeInteger(closureCount) || closureCount < 1 || closureCount > CONTRACT_CLOSURE_MAX_ARTIFACTS)
     invalid("clusterDigests must be a bounded nonempty array");
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > closureCount * (CONTRACT_CLOSURE_MAX_ARTIFACTS + 1))
+  // Budget a root and a manifest for each cluster and each command's two schema slots.
+  const max = Math.max(closureCount * (CONTRACT_CLOSURE_MAX_ARTIFACTS + 1), 2 * closureCount + 4 * SERVICE_PROPOSAL_MAX_COMMANDS);
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > max)
     invalid("contractArtifacts must be a bounded nonempty array");
   const seen = new Set<string>();
   for (const artifact of raw) {

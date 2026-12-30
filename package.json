@@ -973,6 +973,7 @@
     "smoke:service-endpoint-renewal": "tsx implementations/auth/smoke/service-endpoint-renewal.smoke.ts",
     "smoke:system-signing-seed-custody": "tsx implementations/auth/smoke/system-signing-seed-custody.smoke.ts",
     "smoke:service-endpoint-authority:auth": "tsx implementations/auth/smoke/service-endpoint-authority.smoke.ts",
+    "smoke:service-registration-bound:auth": "tsx implementations/auth/smoke/service-registration-bound.smoke.ts",
     "smoke:service-serving:auth": "tsx implementations/auth/smoke/service-serving.smoke.ts",
     "smoke:service-request-admission:auth": "tsx implementations/auth/smoke/service-request-admission.smoke.ts",
     "smoke:display-labels:auth": "tsx implementations/auth/smoke/display-labels.smoke.ts",
