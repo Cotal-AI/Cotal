@@ -306,6 +306,8 @@ interface ClaudeHandleDeps {
   orientation?: () => Promise<string | undefined>;
   /** Told each time the main turn ended and the seat reads idle. */
   idle?: () => void;
+  /** The open turn ended on an interrupt, which no hook reports. */
+  interrupted?: () => void;
   /** Answer a `Stop` hook before the turn's end is settled, for a conversation whose hook cannot
    *  wait for the final answer (see {@link settleStop}). Every later event waits for that turn end. */
   replyFirst?: boolean;
@@ -517,6 +519,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
   const endInterruptedTurn = async (agent: MeshAgent, path: unknown, recorded: boolean): Promise<void> => {
     if (!turnOpen) return;
     closeTurn(agent, true);
+    deps.interrupted?.();
     flushEvents(path);
     if (!recorded) await closeEvents(Date.now());
     await safeCondition(agent, null);

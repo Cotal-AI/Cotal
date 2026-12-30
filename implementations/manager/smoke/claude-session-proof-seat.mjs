@@ -16,8 +16,9 @@
 //                start and slow to open its session can: past the 30 s readiness budget, inside 15 s of
 //                the launch, and so inside 15 s of the join that follows it;
 //   idle-no-channel-* starts at once without showing the channel prompt and ignores channel notifications;
-//   background-* reports in `Stop` what the suite wrote to `<name>.json`; without a terminal, its task list follows the messages
-//                START_STRUCTURED_TASK and END_STRUCTURED_TASK;
+//   background-* reports in `Stop` what the suite wrote to `<name>.json`, or ends the turn as an interrupt does, with a record and no
+//                hook, when that says `interrupted`; without a terminal, its task list follows the messages START_STRUCTURED_TASK
+//                and END_STRUCTURED_TASK;
 //   any other    starts at once and, on each `claude/channel` notification, writes a user row to its
 //                transcript, fires UserPromptSubmit and Stop, and logs what the hook handed it. Once the
 //                suite writes `switch-<name>` it switches to a new session, as `/clear` does: a
@@ -136,7 +137,11 @@ const turn = async () => {
   hook({ hook_event_name: "UserPromptSubmit", prompt: text });
   if (name === "idle-command-busy" && turnCount === 1) await new Promise((resolve) => setTimeout(resolve, 1_000));
   const reported = join(process.cwd(), `${name}.json`);
-  hook({ hook_event_name: "Stop", ...(name.startsWith("background-") && existsSync(reported) ? JSON.parse(readFileSync(reported, "utf8")) : {}) });
+  const { interrupted, ...work } = name.startsWith("background-") && existsSync(reported) ? JSON.parse(readFileSync(reported, "utf8")) : {};
+  if (interrupted) {
+    row([{ type: "text", text: "[Request interrupted by user]" }]);
+    log({ hook: "interrupted" });
+  } else hook({ hook_event_name: "Stop", ...work });
   turning = false;
   dispatchCommandWake();
   void turn();
