@@ -956,7 +956,8 @@ options.
 The connector records the last mode beside the conversation's ID, in
 `.cotal/claude-sessions/<name>-<lifecycle-uid>.json`. For an agent in its terminal it does so with each
 hook of a turn, so a change right before the agent stops can be missed. For a structured session it
-records each change as it is made.
+records each change as it is made. An agent whose Auto was paused when it stopped may come back in
+`default`.
 
 Both files belong to the user the agent runs as, so this is no protection from an agent that can write
 them. One that runs shell commands without asking can. So can one in `acceptEdits` whose working folder

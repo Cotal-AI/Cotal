@@ -29,13 +29,14 @@ export function withKeptPermission(opts: LaunchOpts): LaunchOpts {
   const last = lastPermissionMode(opts), start = launchedMode(opts);
   if (last === undefined || start === undefined) return opts;
   const mode = last === "unreadable" ? "default" : last.mode;
-  if (rank(mode) >= rank(start)) return opts;
-  if (last === "unreadable" && !opts.validateOnly) console.error(`! ${opts.name}: its last permission mode couldn't be read, so it asks before it acts`);
-  const { [SKIP_PERMISSIONS]: _, ...launchOptions } = opts.launchOptions ?? {};
   const policy = opts.fixedOptions?.[PERMISSION_MODE_ID];
   // A launcher's policy may leave the last mode out. Then it is the next one that asks more, or the policy's lowest.
   const allowed = MODES.filter((name) => policy === undefined || policy.includes(name));
   const lowered = allowed.filter((name) => rank(name) <= rank(mode)).at(-1) ?? allowed[0] ?? "default";
+  if (rank(lowered) >= rank(start)) return opts;
+  if (last === "unreadable" && rank(lowered) === rank("default") && !opts.validateOnly)
+    console.error(`! ${opts.name}: its last permission mode couldn't be read, so it asks before it acts`);
+  const { [SKIP_PERMISSIONS]: _, ...launchOptions } = opts.launchOptions ?? {};
   return { ...opts, launchOptions: { ...launchOptions, [PERMISSION_MODE_ID]: lowered },
     // A policy names Full access only for an agent that starts in it.
     ...(policy ? { fixedOptions: { ...opts.fixedOptions, [PERMISSION_MODE_ID]: policy.filter((name) => name !== FULL_ACCESS_MODE) } } : {}) };

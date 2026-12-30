@@ -113,6 +113,18 @@ try {
   check("a launcher's policy still holds, so the agent comes back in the highest mode it names that isn't above the last one, or in its lowest",
     JSON.stringify(policies) === JSON.stringify(["acceptEdits", "acceptEdits", "default", "plan"]), policies);
 
+  for (const [what, fixed, named, mode, notices] of [
+    ["one that names Auto alone leaves an agent in Auto", ["auto"], "auto", "auto", 0],
+    ["one that names Full access alone leaves an agent in Full access", ["bypassPermissions"], "bypassPermissions", "bypassPermissions", 0],
+    ["one that also names Ask brings an agent back in Ask, with the line that says so", ["default", "auto"], "auto", "default", 1],
+  ] as const) {
+    writeFileSync(state, '{"version":1,"sess', { mode: 0o600 });
+    const before = said.length;
+    const got = modeOf(await start({ launchOptions: { ...STRUCTURED, "permission-mode": named }, fixedOptions: { "permission-mode": [...fixed] }, reopenSession: SESSION }));
+    const lines = said.slice(before).filter((line) => line.includes("permission mode"));
+    check(`with a record that can't be read and a launcher's policy, ${what}`, got === mode && lines.length === notices, { got, lines });
+  }
+
   await comesBack({ "permission-mode": "auto" }, "default");
   const lowered = recorded();
   const again = await start({ launchOptions: { "permission-mode": "auto" }, reopenSession: SESSION });
