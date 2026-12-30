@@ -190,7 +190,20 @@ try {
   check("a start finishes such a change too", started.code === 0 && !existsSync(edit) && !await pending(), started.out);
   await until("the service after its start", async () => (await status()).code === 0);
   check("it starts with its own copy once the old Node is gone", started.code === 0 && starts() === theirs && await mainPid() > 0, started.out);
+  // The copy itself is deleted, with the service running and then with the service stopped by systemd. This Cotal runs with the Node that the first copy was made of.
   copyFileSync(process.execPath, node); chmodSync(node, 0o755);
+  await older(node);
+  await cotal("update");
+  await systemctl("restart", unit);
+  await until("the service with its copy", async () => (await status()).code === 0);
+  const live = await mainPid();
+  rmSync(starts());
+  const runs = await status();
+  check("its copy is deleted while it runs: the first status answers, the copy is back, and nothing is restarted", runs.code === 0 && existsSync(starts()) && await mainPid() === live, runs.out);
+  await systemctl("stop", unit);
+  rmSync(starts());
+  const back = await status();
+  check("its copy is deleted while it is stopped: the first status starts it again", back.code === 0 && existsSync(starts()) && await mainPid() > 0 && !existsSync(record), back.out);
   await older(node);
   const once = await cotal("update"), removed = await cotal("daemon", "uninstall", "--yes");
   check("an uninstall before its next start works", once.out.includes("its own copy of Node.js") && removed.code === 0 && !existsSync(unitPath) && !existsSync(join(state, "service-unit.json")), [once.out.slice(-300), removed.out]);
