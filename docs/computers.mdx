@@ -83,7 +83,7 @@ unknown outcome instead of success.
 | **Online** | Cotal Cloud | The computer answered in the selected space. |
 | **Not answering** | Cotal Cloud | Cloud can't reach the computer's existing connection in that space. |
 
-Open a computer in Cloud to see **Vitals**: CPU, memory, disk, and uptime when reported. Check the sample time before relying on the numbers. **Agent apps** shows which applications the computer reports as installed. In Desktop, use **Agent apps** to set up an app or finish its sign-in where offered.
+Open a computer in Cloud to see **Vitals**: CPU, memory, disk, and uptime when reported. Check the sample time before relying on the numbers. A computer sends them about once a minute. While somebody is looking at them, a server that supports it can ask the computer for the same numbers more often, up to twice a second. The disks are then the ones of the computer's last regular check. When nobody looks, the computer goes back to once a minute. **Agent apps** shows which applications the computer reports as installed. In Desktop, use **Agent apps** to set up an app or finish its sign-in where offered.
 
 In Desktop, **More → Remove** deletes the program files for a supported standalone copy installed by Cotal, and nothing else in the folders around them. If Cotal finds another copy of OpenCode, that one stays and the row says so. It needs the background service, which knows the running agents. Close the app first if you have it open in a terminal. Your sign-in, settings, and chats stay. If the app has updated itself since, Remove comes back after **Update** in the same place. Removal is unavailable for Hermes, Pi, and Jcode.
 
