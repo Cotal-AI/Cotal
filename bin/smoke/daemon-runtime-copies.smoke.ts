@@ -16,10 +16,10 @@ const identity = new URL("../../packages/workspace/dist/execution-identity.js", 
 let checks = 0;
 const passed = (name: string) => { checks++; console.log(`daemon-runtime-copies: ${name} passed`); };
 
-async function retain(home: string, source: string, service: boolean, preload?: string): Promise<string> {
+async function retain(home: string, source: string, service: boolean, preload?: string, appVersion?: string): Promise<string> {
   const worker = new Worker(new URL("../dist/daemon/manager-runtime-worker.js", import.meta.url), {
     execArgv: preload ? ["--import", `data:text/javascript,${encodeURIComponent(preload)}`] : [],
-    workerData: { home, source, logicalEntry: join(source, "dist", "cotal.js"), ...(service ? { daemonRuntimeNode: process.execPath } : {}) },
+    workerData: { home, source, logicalEntry: join(source, "dist", "cotal.js"), ...(service ? { daemonRuntimeNode: process.execPath } : {}), ...(appVersion ? { appVersion } : {}) },
   });
   const [launcher] = await once(worker, "message") as [string];
   return launcher;
@@ -94,6 +94,8 @@ try {
   assert.equal(prints(service), "first service");
   assert.equal(prints(manager), "first Manager");
   passed("the service and its Managers run from one copy of their version");
+  assert.equal(await retain(home, source, true, undefined, "1.0.0"), service);
+  passed("another version of an app that isn't the installed package runs on the Node of the service");
 
   // The same version in another home, with its Manager first.
   const otherHome = join(root, "other-home");
@@ -180,6 +182,6 @@ try {
   assert.equal(lstatSync(node(npmService)).nlink, 1);
   assert.equal(prints(npmManager), "first Manager");
   passed("an npm installation keeps one copy per version too");
-  assert.equal(checks, 8);
-  console.log("daemon-runtime-copies: 8 checks passed");
+  assert.equal(checks, 9);
+  console.log("daemon-runtime-copies: 9 checks passed");
 } finally { rmSync(root, { recursive: true, force: true }); }

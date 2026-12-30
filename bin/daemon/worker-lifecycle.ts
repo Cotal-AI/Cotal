@@ -1,4 +1,5 @@
 import { homeCotalDir } from "@cotal-ai/workspace";
+import { followAppNode } from "./app-service-node.js";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
 import { HostedWorkflowsActive } from "./manager-children.js";
@@ -13,15 +14,20 @@ export async function runNativeDaemonWorker(paths: DaemonPaths, home: string | u
   const log = (line: string) => process.stderr.write(`${line}\n`);
   let updates: ReturnType<typeof automaticUpdates> | undefined;
   let stopWatching: (() => void) | undefined;
+  let appNode: ReturnType<typeof followAppNode> | undefined;
   const retainUpdate = holdUpdateForRetainStop(() => updates);
   try {
     await serveWorkerProcess({ paths, sessionDir: home, version, independentManagerUnits: true, log,
       updateStatus: () => updates?.status() ?? { current: version, automatic: false, failures: 0, lastResult: "starting" },
       updateCheck: async () => { if (!updates) throw new Error("Update controller is starting."); return updates.check(); },
+      serviceNodeNotice: () => appNode?.notice(),
     }, home ?? homeCotalDir(), ticket, {
       start(worker, activate, observeDiskFull, verifyOwner) {
         // The owner can be of an older version than this worker, so each version makes its own.
-        if (home === undefined) void keepProgramCache(log);
+        if (home === undefined) {
+          void keepProgramCache(log);
+          appNode = followAppNode(paths, version, log);
+        }
         let owned: boolean | "pending" = "pending";
         void verifyOwner().then(value => { owned = value; }, () => { owned = false; });
         const workflowWait = async () => {
@@ -36,7 +42,7 @@ export async function runNativeDaemonWorker(paths: DaemonPaths, home: string | u
         }, log, (next, reason, meta) => worker.generationPending(next, reason, meta), true, workflowWait, retainUpdate.held);
       },
       holdRetainStop: retainUpdate.hold,
-      async pause() { stopWatching?.(); stopWatching = undefined; await updates?.close(); updates = undefined; },
+      async pause() { appNode?.close(); appNode = undefined; stopWatching?.(); stopWatching = undefined; await updates?.close(); updates = undefined; },
     });
-  } finally { stopWatching?.(); await updates?.close(); }
+  } finally { appNode?.close(); stopWatching?.(); await updates?.close(); }
 }
