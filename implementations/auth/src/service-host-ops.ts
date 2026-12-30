@@ -200,7 +200,7 @@ export interface ServiceHostOperationsOptions {
   /** A standing read-only registry used only to locate an invocation's keys. */
   discovery: LifecycleRegistry;
   openEffect(scope: ServiceHostEffectScope): Promise<ServiceHostEffect>;
-  /** The hosted door's account, used to size its effect before it admits a proposal. */
+  /** The hosted door's account, needed to size its effect before it admits a proposal. */
   dataAccount?: ServiceKeys["dataAccount"];
   /** This process's genuine plane-claim hold; every invocation's custody host checks it. */
   hold: PlaneClaimHold;

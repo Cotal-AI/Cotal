@@ -185,6 +185,15 @@ const unknown = (detail: string): ServiceAuthorityReply =>
  *  whose signed witness the face checked. A service proof is never owner authority. */
 export type ServiceAuthorityCaller = { kind: "idp"; owner: string } | { kind: "service"; witness: ServiceRegistrationWitness };
 
+/** Whether the effect credential of a registration with `count` contract artifacts exceeds the
+ *  broker's credential size limit. Logs the size when it does. */
+async function registrationTooLarge(door: ServiceAuthorityDoor, request: Parameters<ServiceHostOperations["oversizedRegistrationEffectBytes"]>[0], count: number, operationId: string): Promise<boolean> {
+  const oversized = await door.engine.oversizedRegistrationEffectBytes(request, operationId);
+  if (oversized === undefined) return false;
+  console.error(`auth-service: the effect credential for ${count} contract artifacts is ${oversized} bytes and exceeds the broker credential size limit.`);
+  return true;
+}
+
 /** Answer one parsed request for its verified caller. The face has already checked the account,
  *  space and the proof matrix; for a service proof it checked the signature and that the proof
  *  binds the request's witness. */
@@ -228,12 +237,7 @@ export async function answerServiceAuthority(door: ServiceAuthorityDoor, request
 
   if (request.operation === "register") {
     const requestId = engineRequestId("register", request.requestId), operationId = serviceHostOperationId(door.space, requestId);
-    const oversized = await door.engine.oversizedRegistrationEffectBytes(request, operationId);
-    if (oversized !== undefined) {
-      const count = request.registration.contractArtifacts.length;
-      console.error(`auth-service: the effect credential for ${count} contract artifacts is ${oversized} bytes and exceeds the broker credential size limit.`);
-      return deny("registration-too-large");
-    }
+    if (await registrationTooLarge(door, request, request.registration.contractArtifacts.length, operationId)) return deny("registration-too-large");
     let compiled: ReturnType<typeof compileServiceRegistration>;
     try { compiled = compileServiceRegistration(request.registration); }
     catch (e) { if (e instanceof ServiceRegistrationRefusal) return deny(e.reason); throw e; }
