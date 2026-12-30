@@ -3,15 +3,20 @@
  *  submission and its terminal await, plus the module helpers only spawn uses. The mesh handler
  *  composes it; every handler input is read through the handler at its use. */
 import { isAbsolute } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   ARTIFACTS_READ_CAPABILITY,
   IncompleteKvScan,
   invokeCommand,
+  lifecycleBlockedFrom,
   readGoalStatus,
+  replyRefusedBeforeEffect,
   refusesFilePermission,
+  resolveService,
   unansweredRequest,
   EpEnvelopeError,
   type EpAttributedReply,
+  type EpError,
   type GoalRef,
   type GoalResultFact,
   type Presence,
@@ -28,9 +33,10 @@ import {
   journalEntryKeyString,
 } from "@cotal-ai/lang";
 import { delay } from "./delay.js";
-import { type ServedStep, whenServed } from "./when-served.js";
+import { type ServedStep, StepDue, whenServed } from "./when-served.js";
 import {
   type CwdResolution,
+  DESCRIBE_DEADLINE_MS,
   parseAgentHandle,
   readPermits,
   readSupervise,
@@ -43,6 +49,30 @@ import type { MeshHandler } from "./mesh-handler.js";
 
 /** How many incomplete presence scans the worktree guard tolerates before it fails loudly. */
 const WORKTREE_SCAN_ATTEMPTS = 5;
+
+/** Time to submit another spawn after the Manager reports a name held by retirement. */
+const RETIREMENT_WAIT_MS = 30_000;
+const RETIREMENT_INITIAL_PAUSE_MS = 500;
+const RETIREMENT_MAX_PAUSE_MS = 4_000;
+
+/** Activation and retirement barriers can also report retirement/retry; those name a head or gate. */
+function nameHeldByRetirement(error: EpError): boolean {
+  const blocked = lifecycleBlockedFrom(error);
+  return error.code === "failed-precondition" && error.outcome === "not-executed"
+    && blocked?.blockedOp === "retirement" && blocked.remedy === "retry" && blocked.opId !== undefined
+    && blocked.gateState === undefined && blocked.headState === undefined;
+}
+
+type SpawnRefusal = EpAttributedReply & { reply: { ok: false; error: EpError } };
+
+interface RetirementWait {
+  first: SpawnRefusal;
+  started: number;
+  pauseMs: number;
+  service: ResolvedService;
+  describe: boolean;
+}
+
 /** The single named refusal every phase-A failure direction produces: the target does not serve
  *  `resolve-cwd`, refuses the path, or answers with something that is not an absolute directory.
  *  `L4000` is the host declining the request, and it is raised before any submission, so nothing is
@@ -171,6 +201,8 @@ export interface MeshSpawnDeps {
 /** The spawn members of a mesh handler, over the handler's own inputs. */
 export class MeshSpawn {
   constructor(private readonly deps: MeshSpawnDeps) {}
+
+  private retirementNow(): number { return performance.now(); }
 
   // The MeshHandler members these bodies read, under their handler names. Each reads through its dep at
   // use, so a field the handler assigns later is current and a method a suite replaces on the handler
@@ -520,23 +552,117 @@ export class MeshSpawn {
     }
   }
 
-  /** Submit the spawn. The manager asks the host for the file permission that the run's admission records, and the
-   *  starter may hold less by now. The host then refuses the helper before anything starts, and the same spawn goes
-   *  again with only opening files, and then with none, as an agent's own spawn does. No other refusal is asked again.
-   *  `record` runs before each repeat, so a resume submits the request that may have landed. */
+  /** Submit under one goal id. A refusal of the starter's file grant can narrow the request; record
+   *  that change before dispatch so a resume knows which request may have landed. */
   private async submitSpawn(service: ResolvedService, args: Record<string, unknown>, goalId: string, served: ServedStep, recorded: LessFiles | undefined,
     record: (less: LessFiles) => Promise<void>): Promise<EpAttributedReply> {
+    let retirement: RetirementWait | undefined;
+    const options = { id: goalId, deadlineMs: SPAWN_ACCEPT_DEADLINE_MS };
     for (let less = recorded; ;) {
-      const reply = await whenServed(() => this.invokeManager(service, "spawn",
-        { ...args, ...(less !== undefined ? { callerCapabilities: less.callerCapabilities } : {}) },
-        { id: goalId, deadlineMs: SPAWN_ACCEPT_DEADLINE_MS }), served);
-      const refused = reply.reply.ok === false ? reply.reply.error : undefined;
-      if (refused?.code !== "permission-denied" || refused.outcome !== "not-executed" || !refusesFilePermission(refused.message) || less?.callerCapabilities.length === 0) return reply;
+      const request = { ...args, ...(less !== undefined ? { callerCapabilities: less.callerCapabilities } : {}) };
+      let reply = retirement === undefined
+        ? await whenServed(() => this.invokeManager(service, "spawn", request, options), served)
+        : await this.retryRetiringSpawn(retirement, request, goalId, served);
+      if (retirement === undefined && !reply.reply.ok && nameHeldByRetirement(reply.reply.error)) {
+        retirement = { first: { ...reply, reply: reply.reply }, started: this.retirementNow(), pauseMs: RETIREMENT_INITIAL_PAUSE_MS,
+          service: { ...service, responder: reply.responder }, describe: false };
+        reply = await this.retryRetiringSpawn(retirement, request, goalId, served);
+      }
+      if (reply.reply.ok) return reply;
+      const refused = reply.reply.error;
+      if (refused.code !== "permission-denied" || refused.outcome !== "not-executed"
+        || !refusesFilePermission(refused.message) || less?.callerCapabilities.length === 0) return reply;
       less = less === undefined
         ? { callerCapabilities: [ARTIFACTS_READ_CAPABILITY], notice: `The starter's permission to send files was not handed on: ${refused.message}. Unless its persona lists capabilities, the helper can only open files.` }
         : { callerCapabilities: [], notice: `The starter's file permission was not handed on: ${refused.message}. The helper can send or open files only if its persona lists that.` };
       await record(less);
+      if (retirement !== undefined) {
+        retirement.first = { ...reply, reply: reply.reply };
+        retirement.started = this.retirementNow();
+        retirement.pauseMs = RETIREMENT_INITIAL_PAUSE_MS;
+        // The file refusal came from this bind; only a serving failure calls for another Describe.
+        retirement.describe = false;
+      }
     }
+  }
+
+  private async retryRetiringSpawn(wait: RetirementWait, request: Record<string, unknown>, goalId: string, served: ServedStep): Promise<EpAttributedReply> {
+    const elapsed = () => this.retirementNow() - wait.started;
+    const remaining = () => RETIREMENT_WAIT_MS - elapsed();
+    const waiting = new AbortController();
+    const { signal } = served;
+    signal?.onCancel((reason) => waiting.abort(new Cancelled(reason)));
+    if (signal?.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
+    const instanceId = wait.first.responder.instanceId;
+    const budget = { ...served, host: instanceId, own: instanceId, until: wait.started + RETIREMENT_WAIT_MS,
+      stopOnAccepted: true, now: () => this.retirementNow() };
+    for (;;) {
+      if (remaining() > 0) {
+        try {
+          await sleep(Math.min(wait.pauseMs, remaining()), undefined, { ref: false, signal: waiting.signal });
+        } catch (error) {
+          waiting.signal.throwIfAborted();
+          throw error;
+        }
+      }
+      waiting.signal.throwIfAborted();
+      if (remaining() <= 0) break;
+      wait.pauseMs = Math.min(wait.pauseMs * 2, RETIREMENT_MAX_PAUSE_MS);
+      let possiblySubmitted = false;
+      let unknownSubmission: unknown;
+      const next = await whenServed(async (limitMs) => {
+        waiting.signal.throwIfAborted();
+        if (remaining() <= 0) throw new StepDue();
+        if (wait.describe) {
+          wait.service = await resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, {
+            ...(wait.service.pinnedInstanceId !== undefined ? { instanceId } : { classInstanceId: instanceId }),
+            commands: ["spawn"], signal: waiting.signal,
+            deadlineMs: Math.max(1, Math.floor(Math.min(DESCRIBE_DEADLINE_MS, limitMs ?? Infinity, remaining()))),
+          });
+        }
+        waiting.signal.throwIfAborted();
+        if (remaining() <= 0) throw new StepDue();
+        // A recovery pass must re-describe. The in-flight call itself retains the ordinary
+        // goal reconciliation path if its answer is lost.
+        wait.describe = true;
+        try {
+          const result = await invokeCommand(this.nc, this.binding.space, wait.service, "spawn", request, {
+            id: goalId, deadlineMs: SPAWN_ACCEPT_DEADLINE_MS, noInstanceRepair: true, acceptEpochBindRefusal: true,
+          });
+          possiblySubmitted = !result.reply.ok && result.reply.error.outcome !== "not-executed";
+          return result;
+        } catch (error) {
+          if (!(error instanceof EpEnvelopeError && error.outcome === "not-executed")) {
+            possiblySubmitted = true;
+            unknownSubmission ??= error;
+          }
+          throw error;
+        }
+      }, budget).catch((error: unknown) => {
+        if (!possiblySubmitted && error instanceof EpEnvelopeError && error.outcome === "not-executed") waiting.signal.throwIfAborted();
+        if (!(error instanceof StepDue)) throw error;
+        if (possiblySubmitted) throw unknownSubmission ?? new EpEnvelopeError("deadline-exceeded", "the retirement retry window ended before the spawn submission was confirmed", undefined, "unknown");
+        return undefined;
+      });
+      if (next === undefined) break;
+      if (next.reply.ok) return next;
+      if (!possiblySubmitted && next.reply.error.outcome === "not-executed") waiting.signal.throwIfAborted();
+      if (nameHeldByRetirement(next.reply.error)) {
+        if (!nameHeldByRetirement(wait.first.reply.error)) wait.first = { ...next, reply: next.reply };
+        wait.describe = false;
+        continue;
+      }
+      if (!replyRefusedBeforeEffect(next.reply.error)) return next;
+      // A sibling refused this bind without dispatching. Only an epoch change at our target
+      // requires a new Describe; a sibling must never become the new target.
+      wait.describe = next.responder.instanceId === instanceId;
+    }
+    const { first } = wait;
+    if (!nameHeldByRetirement(first.reply.error))
+      throw new EpEnvelopeError("deadline-exceeded", `Waited ${Math.round(elapsed())} ms for the Manager to serve the narrower request. ${first.reply.error.message}`, undefined, "not-executed");
+    return { ...first, reply: { ...first.reply, error: { ...first.reply.error,
+      message: `${first.reply.error.message} Waited ${Math.round(elapsed())} ms for the name to become free.`,
+    } } };
   }
 
   /**

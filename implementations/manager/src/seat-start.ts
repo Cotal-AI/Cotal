@@ -722,8 +722,9 @@ export class SeatStart {
     const held = this.retirement.held(identityName);
     if (held !== undefined) {
       if (hooks?.beforeEffect) await hooks.beforeEffect();
-      hooks?.onEffect?.();
-      this.retirement.redrive(held.target);
+      const redrive = () => this.retirement.redrive(held.target);
+      if (hooks?.onRetirementRefusal) hooks.onRetirementRefusal(redrive);
+      else { hooks?.onEffect?.(); redrive(); }
       const err = lifecycleBlocked("failed-precondition",
         `the name "${identityName}" is reserved pending retirement: its previous agent's despawn started that lifecycle's teardown (footprint + standing-authority revoke + auth-side retirement), and the name frees only when all of it completes${held.lastError !== undefined ? ` (last attempt: ${held.lastError})` : ""}. NEXT: wait a moment and retry this spawn (retrying re-drives the whole teardown), or pick another name.`,
         { blockedOp: "retirement", opId: held.opId, remedy: "retry" });

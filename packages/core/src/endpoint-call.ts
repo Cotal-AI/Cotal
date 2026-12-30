@@ -9,7 +9,7 @@ import { carriesStoredReplyProvenance } from "./endpoint-provenance.js";
 import { spacePrefix } from "./subjects.js";
 import { epRequestSubject, parseEpSubject, callerRailTokens, epPlaneTokens, assertIdToken, assertLifecycleToken, assertBoundedOwner, epPrincipalRequestSubject, epPrincipalReplySubject, epPrincipalCallerReplyFilter, epPrincipalNoRespondersSubject, isIssuedCaller, EP_PRINCIPAL_MAX_DEADLINE_MS, type EpCaller, type EpPrincipal, type EpRoute, type EpTarget, type PrincipalAuthority } from "./endpoint-subjects.js";
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG, EP_BIND_REFUSED, EP_REQUEST_SIZE, type EpRequestSizeDetail, bindRefusalMarked, parseEndpointReply, assertArgsValid, assertOutputValid, type EndpointRequest, type EndpointReply, type EpCorrelation, type EpTargetBlock, type EpUnboundResponderDetail, type EpBindRefusedDetail, type EpUnansweredDetail, type EpRegistryReadFailedDetail, type EpErrorDetail, type EpBindBlock } from "./endpoint-envelope.js";
-import { markUnsent } from "./endpoint-error.js";
+import { markUnsent, replyRefusedBeforeEffect } from "./endpoint-error.js";
 import type { CompiledContract } from "./schema-profile.js";
 import { trackServiceReply } from "./endpoint-service-replies.js";
 import { assertDisplayLabelReply } from "./display-label-reply.js";
@@ -378,7 +378,8 @@ function staleEpochRefusal(
     [detail]);
 }
 
-export function parseAttributedReply(space: string, subject: string, data: Uint8Array, requestId: string, op: EpVerbOp, expect?: { instanceId?: string; epoch?: number }): EpAttributedReply {
+export function parseAttributedReply(space: string, subject: string, data: Uint8Array, requestId: string, op: EpVerbOp, expect?: { instanceId?: string; epoch?: number },
+  acceptEpochBindRefusal = false): EpAttributedReply {
   const parsed = parseEpSubject(subject);
   if (!parsed || parsed.plane !== "reply")
     throw new EpEnvelopeError("internal", `a message on the caller's reply rail does not parse as a reply subject: ${subject}`);
@@ -391,8 +392,9 @@ export function parseAttributedReply(space: string, subject: string, data: Uint8
     throw new EpEnvelopeError("internal", `reply endpoint "${parsed.endpoint}" is not the invoked endpoint "${op.endpoint}" (SPEC 13.2: the caller binds a reply to the requested identity, never trusts the subject alone)`);
   if (expect?.instanceId !== undefined && parsed.instanceId !== expect.instanceId)
     throw new EpEnvelopeError("internal", `reply instance "${parsed.instanceId}" is not the addressed instance "${expect.instanceId}" (SPEC 13.2)`);
-  if (expect?.epoch !== undefined && parsed.epoch !== expect.epoch)
-    throw staleEpochRefusal(op, { instanceId: parsed.instanceId, epoch: parsed.epoch }, expect.epoch, "bind", "inst");
+  const expectedEpoch = expect?.epoch;
+  if (expectedEpoch !== undefined && parsed.epoch !== expectedEpoch && !acceptEpochBindRefusal)
+    throw staleEpochRefusal(op, { instanceId: parsed.instanceId, epoch: parsed.epoch }, expectedEpoch, "bind", "inst");
   // §13.3: an unparseable body is THIS boundary's own structured refusal — the documented catalog
   // (`internal`) holds; a raw SyntaxError must never escape the verb (the watch path already wraps
   // its decode the same way).
@@ -402,6 +404,9 @@ export function parseAttributedReply(space: string, subject: string, data: Uint8
   const reply = parseEndpointReply(rawBody);
   if (reply.id !== requestId)
     throw new EpEnvelopeError("internal", `reply id "${reply.id}" does not echo the request id "${requestId}" on its nonce-scoped rail (SPEC 13.3)`);
+  if (expectedEpoch !== undefined && parsed.epoch !== expectedEpoch
+    && (reply.ok || reply.error.code !== "expired" || !replyRefusedBeforeEffect(reply.error)))
+    throw staleEpochRefusal(op, { instanceId: parsed.instanceId, epoch: parsed.epoch }, expectedEpoch, "bind", "inst");
   // §13.3: a success payload validates against the pinned output contract at ITS consuming
   // boundary, under the same fixed budget; the responder's bug never parses as caller success.
   if (reply.ok) assertOutputValid(op.contract.output.validate, reply.data);
@@ -443,7 +448,7 @@ export async function epCall(
   space: string,
   route: { mode: "one" } | { mode: "inst"; instanceId: string; epoch: number },
   op: EpVerbOp,
-  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; minEpoch?: number; signal?: AbortSignal; fitArgs?: EpArgsFit; projectedForms?: readonly RegistryForm[] },
+  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; minEpoch?: number; signal?: AbortSignal; fitArgs?: EpArgsFit; projectedForms?: readonly RegistryForm[]; acceptEpochBindRefusal?: boolean },
 ): Promise<EpAttributedReply> {
   opts.signal?.throwIfAborted();
   const deadlineMs = assertDeadline(opts.deadlineMs);
@@ -484,7 +489,7 @@ export async function epCall(
     refusal: () => new EpEnvelopeError("permission-denied",
       `the call for ${op.endpoint}.${op.command} was REFUSED BY THE BROKER, not unanswered: this caller's credential does not authorize publishing to "${req.subject}"${route.mode === "inst" ? ` (the instance rail for ${route.instanceId})` : ""}. The responder may be perfectly healthy. The current credential did not authorize this route, command or target, and the broker does not say which; ${BROKER_REFUSAL_CAUSE}`, undefined, "not-executed"),
   });
-  const attributed = parseAttributedReply(space, msg.subject, msg.data, req.requestId, op, expect);
+  const attributed = parseAttributedReply(space, msg.subject, msg.data, req.requestId, op, expect, opts.acceptEpochBindRefusal);
   // Taken BEFORE the currency check below, because a responder that fenced on the bind settled
   // the same question better: it knows it did not run the command, where the check can only
   // observe that the answer came from elsewhere. Returning the refusal keeps it an ordinary

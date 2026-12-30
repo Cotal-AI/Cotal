@@ -360,7 +360,9 @@ record it retired). The name is held *reserved pending retirement* until **all**
 the broker-footprint cleanup, the standing-authority revoke, **and** the lifecycle retirement, not the
 retirement alone, so a same-name respawn in the gap is refused with
 a plain reason and a retry hint rather than quietly handing the alias to a new agent while
-the old lifecycle's teardown is still running. Only once the broker footprint is gone, the standing
+the old lifecycle's teardown is still running. The Manager reports `not-executed` for this spawn:
+it starts no new helper. After sending the refusal, it can nudge the old helper's retirement. A workflow
+[waits and retries this refusal](workflow-effects.mdx#worktrees-and-placement). Only once the broker footprint is gone, the standing
 authority is revoked, and the retirement is confirmed does the name free, and `cotal spawn <same-name>`
 gives you a fresh agent cleanly. This is what makes reusing an agent's name safe: the old lifecycle is
 fully torn down before the new one takes the alias. A local file that cannot be removed does not

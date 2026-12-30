@@ -307,6 +307,7 @@ import {
   standaloneConnectOpts, isReachable, remoteManagerActors, remoteManagerRegistrationProof,
   eventChannel, loadAgentFile, readRunAdmission, replayRunJournal, runDriverCaller,
   openRecordsBucket, createRunSpec, readRunRecord, writeRunStatus, newTakeoverId, turnNoticeSubject, type RunListPage,
+  EpEnvelopeError, lifecycleBlockedFrom, replyRefusedBeforeEffect, type RunStatusView,
   RUN_HOST_KIND, COTAL_LANG_RUN_HOST, type RunHost, type RunHostDrive,
   issuedUserCaller, resolveService, invokeCommand, parseEpSubject, type AgentHandle, type EpCaller, type Connector, type EpAttributedReply, type EpServeContext, type RuntimeProvider, registry,
 } from "@cotal-ai/core";
@@ -363,6 +364,189 @@ function successful(r: EpAttributedReply): Record<string, unknown> {
   return r.reply.data as Record<string, unknown>;
 }
 const trace = (): Array<Record<string, unknown>> => readFileSync(tracePath, "utf8").split("\n").slice(0, -1).filter(Boolean).map((line) => JSON.parse(line));
+const retirementHelper = "runreuse";
+let retirementWindow: Promise<void> | undefined;
+
+async function checkRetirementRefusalOrder(host: Manager, start: (source: string) => Promise<string>,
+  status: (runId: string) => Promise<Record<string, unknown>>, source: string,
+  spawnHeld: () => Promise<EpAttributedReply>, stop: (uid: string) => Promise<void>): Promise<void> {
+  const retirement = host["retirement"];
+  const nc = host["servePlane"].serviceServe!.nc;
+  const originalPublish = nc.publish;
+  const originalRedrive = retirement.redrive;
+  const originalDeprovision = retirement.deprovision;
+  const originalRecord = retirement.pending.record;
+  const blockedReply = `the name "${retirementHelper}" is reserved pending retirement`;
+  let first = true;
+  const events: string[] = [];
+  // Keep the independent timer from winning the ordering race for just this predecessor.
+  retirement.pending.record = function (seat, exited, handle) {
+    return first && seat.name === retirementHelper ? false : originalRecord.call(this, seat, exited, handle);
+  };
+  retirement.deprovision = async function (seat) {
+      if (seat.name === retirementHelper && first) {
+        first = false;
+        return;
+    }
+    if (seat.name === retirementHelper) events.push("teardown");
+    await originalDeprovision.call(this, seat);
+  };
+  retirement.redrive = function (seat) {
+    if (seat.name === retirementHelper) events.push("redrive");
+    originalRedrive.call(this, seat);
+  };
+  nc.publish = function (subject, data, options) {
+    if (parseEpSubject(subject)?.plane === "reply" && data instanceof Uint8Array) {
+      const { error } = JSON.parse(new TextDecoder().decode(data)) as { error?: { message?: string } };
+      if (error?.message?.startsWith(blockedReply)) events.push("reply");
+    }
+    return originalPublish.call(this, subject, data, options);
+  };
+  try {
+    const runId = await start(source);
+    await until(async () => ((await status(runId)).status as { state?: string })?.state === "completed", "ordering fixture's predecessor ended");
+    assert(!first && retirement.held(retirementHelper), "ordering fixture needs an unsettled real predecessor hold");
+    const reply = (await spawnHeld()).reply;
+    await until(() => !retirement.held(retirementHelper), "the predecessor's retirement finished after the refusal");
+    check("the name refusal is published before its predecessor retirement is re-driven", !reply.ok
+      && reply.error.outcome === "not-executed" && events[0] === "reply" && events[1] === "redrive" && events[2] === "teardown");
+    const control = await spawnHeld();
+    const uid = control.reply.ok ? (control.reply.data as { uid: string }).uid : undefined;
+    if (uid) {
+      await until(() => trace().some((event) => event.kind === "joined" && event.actor === retirementHelper && event.uid === uid), "the ordering control helper joined");
+    }
+    check("a free name starts a helper without a retirement refusal or nudge", uid !== undefined
+      && events.filter((event) => event === "reply").length === 1 && events.filter((event) => event === "redrive").length === 1);
+    if (uid) await stop(uid);
+    await until(() => !retirement.held(retirementHelper), "the ordering control helper retired");
+  } finally {
+    nc.publish = originalPublish;
+    retirement.redrive = originalRedrive;
+    retirement.deprovision = originalDeprovision;
+    retirement.pending.record = originalRecord;
+    const remaining = retirement.held(retirementHelper);
+    if (remaining) retirement.redrive(remaining.target);
+  }
+}
+
+async function checkRunRetirementPair(
+  host: Manager, source: string, start: (source: string) => Promise<string>,
+  status: (runId: string) => Promise<Record<string, unknown>>, control: boolean,
+  grantChange?: { withdraw: () => void; restore: () => void; state: (runId: string) => Promise<NonNullable<RunStatusView["status"]> | undefined> },
+  label = control ? "wait for the name to free: second run completes and starts its own helper"
+    : "back-to-back runs: second run completes and starts its own helper",
+  onFirstRefusal?: () => void,
+  verifySecond?: { start?: (source: string) => Promise<string>; check: (runId: string) => boolean | Promise<boolean> },
+): Promise<void> {
+  const terminal = async (runId: string): Promise<RunStatusView> => {
+    let view!: RunStatusView;
+    await until(async () => {
+      view = await status(runId) as unknown as RunStatusView;
+      return view.status?.state === "completed" || view.status?.state === "failed" || view.status?.state === "released";
+    }, `same-name workflow ${runId} did not reach a terminal state`, 45_000);
+    return view;
+  };
+  const spawned = (run: Pick<RunStatusView, "status" | "journal">) => run.journal.flatMap((row) =>
+    row.kind === "step" && row.effect === "spawn" && row.state === "settled" && row.status === "ok" ? row.agents ?? [] : []);
+  const nameFree = () => until(() => !host["retirement"].held(retirementHelper), `Manager did not free ${retirementHelper}`, 30_000);
+  const joined = () => trace().filter((e) => e.actor === retirementHelper && e.kind === "joined").map((e) => `${retirementHelper}#${e.uid}`);
+  const before = joined().length;
+  const retirement = host["retirement"];
+  let release!: () => void;
+  retirementWindow = new Promise<void>((resolve) => { release = resolve; });
+  let secondRequested = false;
+  let tries = 0;
+  const requestIds = new Set<string>();
+  let refusal: EpEnvelopeError | undefined;
+  let lastRefusal: EpEnvelopeError | undefined;
+  let firstFreedAt: number | undefined;
+  const confirmRetirement = retirement.confirmRetirement;
+  retirement.confirmRetirement = (seat) => {
+    if (seat.name === retirementHelper && secondRequested && refusal && firstFreedAt === undefined) grantChange?.withdraw();
+    confirmRetirement.call(retirement, seat);
+    if (seat.name === retirementHelper && !retirement.held(retirementHelper)) firstFreedAt ??= Date.now();
+  };
+  const logRefusal = host["loggedSpawnRefusal"];
+  // Release the real retirement as soon as the second run's first spawn is refused.
+  host["loggedSpawnRefusal"] = async <T>(ctx: EpServeContext, serve: () => Promise<T>): Promise<T> => {
+    const observed = secondRequested && ctx.subject.command === "spawn" && (ctx.request.args as { name?: string } | undefined)?.name === retirementHelper;
+    if (observed) {
+      tries++;
+      requestIds.add(ctx.request.id);
+    }
+    try { return await (logRefusal<T>).call(host, ctx, serve); }
+    catch (error) {
+      if (observed && error instanceof EpEnvelopeError) {
+        lastRefusal = error;
+        if (refusal === undefined) {
+          refusal = error;
+          onFirstRefusal?.();
+          release();
+        }
+      }
+      throw error;
+    }
+  };
+  try {
+    const first = await terminal(await start(source));
+    const firstSpawned = spawned(first);
+    const [firstSeat] = firstSpawned;
+    const held = retirement.held(retirementHelper);
+    assert(first.status?.state === "completed" && firstSpawned.length === 1 && held && firstSeat === `${retirementHelper}#${held.target.lifecycleUid}`,
+      "first run did not complete with its own helper pending retirement");
+    const endedAt = first.status.at;
+    if (control) release();
+    const free = until(() => firstFreedAt !== undefined, `Manager did not clear the first ${retirementHelper} hold`, 45_000);
+    if (control) await free;
+    secondRequested = true;
+    const secondRun = await (verifySecond?.start ?? start)(source);
+    const secondTerminal = async (): Promise<Pick<RunStatusView, "status" | "journal">> => {
+      if (!grantChange) return terminal(secondRun);
+      await until(async () => {
+        const actual = await grantChange.state(secondRun);
+        return actual !== undefined && actual.state !== "running";
+      }, `same-name workflow ${secondRun} did not end after withdrawing the grant`, 45_000);
+      grantChange.restore();
+      return terminal(secondRun);
+    };
+    const [second] = await Promise.all([secondTerminal().finally(release), free]);
+    const blocked = lifecycleBlockedFrom(refusal);
+    const secondSpawned = spawned(second);
+    const [secondSeat] = secondSpawned;
+    const confirmedAt = firstFreedAt;
+    assert(confirmedAt !== undefined, "Manager did not record when the first retirement completed");
+    console.log(`RUN_SPAWN_RETIREMENT ${JSON.stringify({
+      cell: grantChange ? "right-withdrawn" : control ? "control" : "back-to-back", state: second.status?.state,
+      label,
+      refusal: refusal?.message ?? null, blockedOp: blocked?.blockedOp ?? null, remedy: blocked?.remedy ?? null,
+      outcome: refusal === undefined ? null : refusal.outcome ?? "unknown", runErrorCode: second.status?.failure?.code ?? null,
+      tries, heldMs: confirmedAt - endedAt, ...(grantChange ? { lastRefusal: lastRefusal?.message ?? null } : {}),
+    })}`);
+    const sawExpectedWindow = control ? refusal === undefined : refusal?.code === "failed-precondition"
+      && refusal.outcome === "not-executed" && blocked?.blockedOp === "retirement" && blocked.remedy === "retry" && blocked.opId === held.opId;
+    if (grantChange) {
+      check("withdrawing the starter's rights during the wait refuses the next launch", sawExpectedWindow && tries > 1 && requestIds.size === 1
+        && lastRefusal !== undefined && lastRefusal !== refusal && lastRefusal.message.includes("may not start agents now")
+        && lastRefusal.code === "permission-denied"
+        && second.status?.state === "failed" && second.status.failure?.message.includes(lastRefusal.message)
+        && secondSpawned.length === 0 && JSON.stringify(joined().slice(before)) === JSON.stringify([firstSeat]));
+    } else {
+      check(label,
+        sawExpectedWindow && (control ? tries === 1 : tries > 1) && requestIds.size === 1
+        && second.status?.state === "completed" && secondSeat !== firstSeat
+        && secondSpawned.length === 1 && JSON.stringify(joined().slice(before)) === JSON.stringify([firstSeat, secondSeat])
+        && await (verifySecond?.check(secondRun) ?? true));
+    }
+    await nameFree();
+  } finally {
+    host["loggedSpawnRefusal"] = logRefusal;
+    retirement.confirmRetirement = confirmRetirement;
+    retirementWindow = undefined;
+    release();
+    grantChange?.restore();
+  }
+}
+
 let broker: ChildProcess | undefined;
 let authChild: ChildProcess | undefined;
 let manager: Manager | undefined;
@@ -519,13 +703,18 @@ try {
         adminRequests.push({ ...caller, authorized });
         return authorized;
       },
-      enrollManagedAgent: async ({ target }) => {
+      enrollManagedAgent: async ({ target, spawn: servedSpawn, requestId }) => {
         enrollments++;
-        const request = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch, target);
+        // These runs test the starter's rights through the issuer's observed-spawn path.
+        const request = target.actor === retirementHelper
+          ? remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch, target, servedSpawn, requestId)
+          : remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch, target);
         return remote.remoteManagedAgentEnrollmentMaterial(await cotalAuthProvider.enrollRemoteManagedAgent!({ ...callArgs, request }), request);
       },
       prepareAgentRetirement: async ({ target, opId }) => {
         const request = remote.remoteManagedAgentPrepareRetirementRequest(state, "cli", proof, registered.processEpoch, target, opId);
+        // The hold already exists when the Manager reaches this prerequisite to retirement.
+        if (target.actor === retirementHelper) await retirementWindow;
         remote.remoteManagedAgentRetirementPrepared(await cotalAuthProvider.prepareRemoteManagedAgentRetirement!({ ...callArgs, request }), request);
       },
       mintRetirementRequester: async ({ identity, target, opId, serveEpoch }) => remote.materialCredential(await callAuthority(remote.remoteManagerAuthorityRequest(state, "cli", "retire", { registrationProof: remoteManagerRegistrationProof(owner, state), retirement: { id: identity.id, target, opId, serveEpoch } })), "retirementRequester", identity),
@@ -561,12 +750,12 @@ try {
   const connectorBoundary = manager as unknown as { resolveConnector: (agent: string) => Promise<Connector> };
   const resolveConnector = connectorBoundary.resolveConnector.bind(manager);
   connectorBoundary.resolveConnector = async (agent) => { connectorResolutions++; return resolveConnector(agent); };
-  const controlFor = async (instanceId: string) => {
-    const material = await cotalAuthProvider.userCredentials({ ...callArgs, space, actor: "cli", view: "manager-caller", managerInstanceId: instanceId });
+  const controlFor = async (instanceId: string, actor = "cli", uid = row.lifecycleUid!) => {
+    const material = await cotalAuthProvider.userCredentials({ ...callArgs, space, actor, view: "manager-caller", managerInstanceId: instanceId });
     const opts = standaloneConnectOpts({ ...material, tls: false });
     const nc = await connect({ servers, ...opts, maxReconnectAttempts: 0 });
     connections.push(nc);
-    const caller = await issuedUserCaller(nc, space, opts.name as string, { owner, actor: "cli", uid: row.lifecycleUid! });
+    const caller = await issuedUserCaller(nc, space, opts.name as string, { owner, actor, uid });
     const service = await resolveService(nc, space, "manager", caller, { instanceId });
     return { caller, nc, service, invokeService: (_endpoint: string, command: string, args?: Record<string, unknown>, opts: { deadlineMs?: number } = {}) =>
       invokeCommand(nc, space, service, command, args, { deadlineMs: opts.deadlineMs ?? 10_000, ...(command === "run-answer" ? { target: { mode: "self" as const } } : {}) }) };
@@ -1059,6 +1248,101 @@ try {
   successful(await endpoint.invokeService("manager", "run-answer", { runId: placedRun, stepKey: "/checkpoint:placed-hold#0", value: "release" }));
   await until(async () => ((await status(placedRun)).status as { state?: string }).state === "completed", "placed run completed");
   check("U4-5 native placed seat leaves managed status after successful run", !(successful(await endpoint.invokeService("manager", "ps")) as unknown as Array<{ name: string }>).some((a) => a.name === "placed"));
+  writeFileSync(join(root, ".cotal", "agents", `${retirementHelper}.md`), `---\nname: ${retirementHelper}\nagent: u4-seat\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\nSeat for same-name workflow runs.\n`);
+  const retirementSpawn = `await spawn("${retirementHelper}", { placement: { endpoint: "manager", instanceId: "${state.instanceId}" } });`;
+  await checkRunRetirementPair(manager, retirementSpawn, start, status, false);
+  await checkRunRetirementPair(manager, retirementSpawn, start, status, true);
+  await checkRunRetirementPair(manager, retirementSpawn, start, status, false, {
+    withdraw: () => { grantActor(hostDir, { ...row, scope: ["supervise"], lifecycleUid: row.lifecycleUid }); },
+    restore: () => { grantActor(hostDir, { ...row, lifecycleUid: row.lifecycleUid }); },
+    state: async (runId) => (await readRunRecord(records, "manager", runId))?.status?.value,
+  });
+  await checkRetirementRefusalOrder(manager, start, status, retirementSpawn,
+    () => endpoint.invokeService("manager", "spawn", { name: retirementHelper }, { deadlineMs: 20_000 }),
+    async (uid) => { successful(await invokeCommand(controlNc, space, controlService, "despawn", { graceful: true }, {
+      target: { mode: "any", owner, actor: retirementHelper, lifecycleUid: uid }, deadlineMs: 20_000,
+    })); });
+  {
+    const siblingRoot = join(scratch, "retirement-sibling");
+    mkdirSync(join(siblingRoot, ".cotal"), { recursive: true });
+    const siblingState = remote.loadOrCreateRemoteManagerIdentity(siblingRoot, space);
+    const sibling = await remoteManager(siblingRoot, siblingState);
+    const a = manager;
+    const omitA = a["omitClassCommands"];
+    const omitB = sibling["omitClassCommands"];
+    const nc = sibling["servePlane"].serviceServe!.nc;
+    const publish = nc.publish;
+    let split = false;
+    let switched = false;
+    let queueFailure: unknown;
+    const swap = (only: "a" | "b") => {
+      a["omitClassCommands"] = only === "a" ? omitA : () => ["spawn"];
+      sibling["omitClassCommands"] = only === "b" ? omitB : () => ["spawn"];
+      a["servePlane"].syncClassSpawn();
+      sibling["servePlane"].syncClassSpawn();
+      return Promise.all([a["servePlane"].serviceServe!.nc.flush(), nc.flush()]);
+    };
+    try {
+      await swap("a");
+      nc.publish = function (subject, data, options) {
+        let resumeA = false;
+        if (switched && !split && parseEpSubject(subject)?.plane === "reply" && data instanceof Uint8Array) {
+          const reply = JSON.parse(new TextDecoder().decode(data)) as EpAttributedReply["reply"];
+          if (!reply.ok && replyRefusedBeforeEffect(reply.error)
+            && reply.error.details?.some((detail) => detail.command === "spawn" && (detail.boundTo as { instanceId?: string } | undefined)?.instanceId === state.instanceId)) {
+            split = true;
+            resumeA = true;
+          }
+        }
+        const result = publish.call(this, subject, data, options);
+        if (resumeA) void swap("a").catch((error: unknown) => { queueFailure = error; });
+        return result;
+      };
+      const unplaced = `await spawn("${retirementHelper}");`;
+      await checkRunRetirementPair(a, unplaced, start, status, false, undefined,
+        "an unplaced workflow retries on its original Manager after a class split",
+        () => { switched = true; void swap("b").catch((error: unknown) => { queueFailure = error; }); },
+        { check: () => split && queueFailure === undefined });
+      await swap("a");
+      await checkRunRetirementPair(a, unplaced, start, status, true, undefined,
+        "unplaced control: with the name free, one Manager serves the spawn");
+    } finally {
+      nc.publish = publish;
+      a["omitClassCommands"] = omitA;
+      a["servePlane"].syncClassSpawn();
+      await sibling.stop({ withAgents: true });
+    }
+  }
+  {
+    const starter = grantActor(hostDir, { owner, actor: "file-starter", scope: ["run", "artifacts"], allowSubscribe: [">"], allowPublish: [">"] });
+    const startWithFiles = async (source: string): Promise<string> => {
+      grantActor(hostDir, { ...starter, lifecycleUid: starter.lifecycleUid });
+      const fileCaller = await controlFor(state.instanceId, starter.actor, starter.lifecycleUid!);
+      return String(successful(await fileCaller.invokeService("manager", "run-start", { source }, { deadlineMs: 20_000 })).runId);
+    };
+    const expectFiles = (capabilities: string[] | undefined, notice: string | undefined) => async (runId: string): Promise<boolean> => {
+      const replay = await hosting["withOperator"]({ runId }, (planes, _kv, takeoverId) =>
+        replayRunJournal(planes.js, planes.jsm, space, runId, takeoverId));
+      const files = replay.records.map(({ record }) => record).flatMap((record) => {
+        if (record.kind !== "step") return [];
+        const entry = record.entry as { kind?: string; external?: { goalId?: string; files?: { callerCapabilities?: string[]; notice?: string } } };
+        return entry.kind === "spawn" && entry.external?.goalId ? [entry.external.files] : [];
+      }).at(-1);
+      return JSON.stringify(files?.callerCapabilities) === JSON.stringify(capabilities)
+        && (notice === undefined ? files?.notice === undefined : files?.notice?.includes(notice) === true);
+    };
+    try {
+      await checkRunRetirementPair(manager, retirementSpawn, start, status, false, undefined,
+        "after the held name frees a helper starts without the withdrawn file rights and records the notice",
+        () => { grantActor(hostDir, { ...starter, scope: ["run"], lifecycleUid: starter.lifecycleUid }); },
+        { start: startWithFiles, check: expectFiles([], "The starter's file permission was not handed on") });
+      await checkRunRetirementPair(manager, retirementSpawn, start, status, false, undefined,
+        "file-rights control: after the held name frees an unchanged grant needs no narrowing notice",
+        undefined, { start: startWithFiles, check: expectFiles(undefined, undefined) });
+    } finally {
+      revokeActor(hostDir, owner, starter.actor);
+    }
+  }
   // A retained native run's next host admin question reads the live actor row, not its old bearer.
   const revocationRun = await start('await checkpoint("grant-hold", "Inspect live grant", { timeout: "1m" });');
   const revokedCaller = runDriverCaller(revocationRun, owner);

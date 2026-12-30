@@ -163,6 +163,7 @@ export class SpawnGoal {
     let ownsGoal = false;
     // Set by onEffect. A refusal that arrives with it still false changed nothing.
     let effectStarted = false;
+    let redriveRetirement: (() => void) | undefined;
     // Set by onUndone: the host's code for a later refusal that left nothing behind.
     let undone: EpErrorCode | undefined;
     // The task of a once spawn, once accepted.
@@ -299,6 +300,7 @@ export class SpawnGoal {
       // `failed` that would race that `cancel` (first-terminal-fact-wins).
       onTerminalDeferred: () => { terminalEntered = true; },
       onEffect: () => { effectStarted = true; },
+      onRetirementRefusal: (redrive) => { redriveRetirement = redrive; },
       onUndone: (code) => { undone = code; },
       onOnce: async (task) => {
         try {
@@ -314,13 +316,14 @@ export class SpawnGoal {
     });
     bg.then((reply) => {
       // Refused BEFORE onAccepted (hard-pin collision, capacity, persona-not-found) — no goal bound.
-      // Only a refusal before the first effect, or one whose effects were all removed, states
-      // `not-executed`; a later one, such as the alias gate that re-drives a teardown, leaves the
-      // outcome unknown.
+      // Only a refusal before this command's first effect, or one whose effects were all removed,
+      // states `not-executed`.
       if (acceptance === undefined) {
         const details = reply.details;
         const code = undone ?? reply.code ?? "failed-precondition";
         rejectAccept(new EpEnvelopeError(code as EpErrorCode, reply.error ?? "spawn refused at accept", details, effectStarted && undone === undefined ? undefined : "not-executed"));
+        // Let the reply's promise chain publish the refusal before starting the predecessor's teardown.
+        if (redriveRetirement) setImmediate(redriveRetirement);
         return;
       }
       // H1: `run` CATCHES its own body (a throw in buildLaunch/runtime.spawn) and RESOLVES `{ok:false}`
