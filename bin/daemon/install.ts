@@ -36,7 +36,7 @@ import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRep
 import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
-import { applyDecidedHome, assertServiceNodeRuns, changedHome, checkRecordedInstallHome, classifyHome, hardenHome, recoverLinuxServiceNode, recoveryHomeAbsent, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, snapshotHome, withCreatedUninstallHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
+import { applyDecidedHome, assertServiceNodeRuns, changedHome, checkRecordedInstallHome, classifyHome, hardenHome, recoverLinuxServiceNode, recoveryHomeAbsent, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, snapshotHome, startNewService, withCreatedUninstallHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
@@ -395,7 +395,7 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
   assertSystemdSource(rendered.unitPath, rendered.sha256);
   submitSystemdUnitRegistration("reload", rendered.unit);
   submitSystemdUnitRegistration("enable", rendered.unit);
-  submitSystemdUnitControl("start", rendered.unit);
+  startNewService(paths, rendered.unit);
   clearPersonStop(paths);
   return { ...plan, lingerEnabled: true, ...omitted, state: "installed" };
 }

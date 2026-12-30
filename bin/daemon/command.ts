@@ -59,7 +59,7 @@ import { DISCONNECT_REVIEW_OLD_SERVICE, isDaemonSpaceName, SPACE_PATTERN, type S
 import { nativeDaemonLog } from "./native-log.js";
 import { stoppedMacDaemonFailure } from "./stopped-mac-daemon.js";
 import { readReceipt, unitReceiptFile } from "./install-receipt.js";
-import { readWorkerStartup, recordWorkerStartup, WorkerLaunchFailure } from "./worker-startup-report.js";
+import { readWorkerStartup, recordServiceStartFailure, recordWorkerStartup, reportedStartFailure, WorkerLaunchFailure } from "./worker-startup-report.js";
 import type { DaemonPeerLifetime } from "./lifetime.js";
 import { isDamagedUpdateRecord, isWaitingRestore, isWorkflowUpdateWait, linuxUpdateActivationFenced, liveUpdateClosureOwner, readUpdateRecovery, readUpdateRecoveryState, unverifiedUpdateRecord } from "@cotal-ai/workspace";
 import type { ConnectCheckResult, DaemonStatus, RegisterResult, ServiceConnectionResult } from "./protocol.js";
@@ -201,12 +201,8 @@ function statusView(s: DaemonStatus & { heldAgents: HeldAgents; automaticUpdate?
 }
 
 function workerStartupFailure(paths: DaemonPaths, receipt: NonNullable<ReturnType<typeof readReceipt>>): CommandFailure | undefined {
-  const report = readWorkerStartup(paths, receipt);
-  if (report?.state === "failed") return new CommandFailure("refused", "TARGET_UNAVAILABLE",
-    `The background service could not start its worker: ${report.reason}.`, {
-      remedy: `inspect the service with ${codeSpan(`journalctl --user --unit ${receipt.unit} --no-pager`)}`,
-      native: { code: "WORKER_LAUNCH_FAILED" },
-    });
+  const told = reportedStartFailure(paths, receipt);
+  if (told) return new CommandFailure("refused", "TARGET_UNAVAILABLE", told.message, { remedy: told.remedy, native: { code: "WORKER_LAUNCH_FAILED" } });
 }
 
 function stoppedLinuxDaemonFailure(error: EndpointRefusal, paths: DaemonPaths, home?: string): CommandFailure {
@@ -893,7 +889,12 @@ async function prepareDaemonStartup(args: ParsedArgs) {
 
 async function nativeRuntimeMode(paths: DaemonPaths, home: string | undefined) {
   const nativeLinux = process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && !!process.env.INVOCATION_ID;
-  if (!nativeLinux) return { nativeLinux, workerEligible: false };
+  if (!nativeLinux) return { nativeLinux, runtimeNotice: undefined, entry: undefined, workerEligible: false };
+  try { return { nativeLinux, ...await linuxRuntimeMode(paths, home) }; }
+  catch (error) { recordServiceStartFailure(paths, error, home); throw error; }
+}
+
+async function linuxRuntimeMode(paths: DaemonPaths, home: string | undefined) {
   // A repair may already have published the source/receipt pair but still be proving startup.
   verifyStartingLinuxServiceNode(paths.state, () => recordedUnit(paths, home, undefined, false, true).receipt, () => daemonServeArgv(home));
   const { linkedRuntimeNotice, linkedLinuxRuntime, refusedRuntimeCopy } = await import("./runtime-layout.js");
@@ -907,7 +908,7 @@ async function nativeRuntimeMode(paths: DaemonPaths, home: string | undefined) {
   } else if (linked === "unsupported") {
     runtimeNotice = refusedRuntimeCopy("unrecognized virtual store layout.");
   }
-  return { nativeLinux, runtimeNotice, entry, workerEligible: entry !== undefined && runtimeNotice === undefined };
+  return { runtimeNotice, entry, workerEligible: entry !== undefined && runtimeNotice === undefined };
 }
 
 async function serveWorkerOwner(running: Awaited<ReturnType<typeof serveDaemon>>, paths: DaemonPaths, observe: () => Promise<DaemonOwnershipObservation>, abort: () => void): Promise<void> {
@@ -929,6 +930,19 @@ async function serveWorkerOwner(running: Awaited<ReturnType<typeof serveDaemon>>
   stopRequests.take(() => { abort(); void running.close(); });
   try { await running.stopped; }
   finally { stopRequests.release(); }
+}
+
+/** What a refused serve ends with. A native service also says it in its log. */
+async function refusedStart(e: unknown, paths: DaemonPaths, home: string | undefined, nativeLinux: boolean): Promise<unknown> {
+  if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") {
+    process.stderr.write(`daemon startup refused: ${e instanceof Error ? e.message : String(e)}\n`);
+    if (e instanceof EndpointRefusal && e.startupReason) process.stderr.write(`daemon startup refusal code: ${e.startupReason}\n`);
+    // launchd would restart a refused serve every ten seconds while the holder runs. Linux and Windows are unchanged.
+    if (process.platform === "darwin" && e instanceof EndpointRefusal && e.code === "LOCK_HELD") await waitForLockHolder(paths, (line) => process.stderr.write(`${line}\n`));
+  }
+  const failure = asFailure(otherRuntimeRefusal(e, paths, home), home);
+  if (nativeLinux) recordServiceStartFailure(paths, failure, home);
+  return failure;
 }
 
 async function serve(args: ParsedArgs): Promise<void> {
@@ -992,13 +1006,7 @@ async function serve(args: ParsedArgs): Promise<void> {
       ...(process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" ? { admit: () => admitWindowsNativeDaemon(paths, home) } : {}),
       log: (l) => process.stderr.write(`${l}\n`), ...(home !== undefined ? { sessionDir: home } : {}) });
   } catch (e) {
-    if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") {
-      process.stderr.write(`daemon startup refused: ${e instanceof Error ? e.message : String(e)}\n`);
-      if (e instanceof EndpointRefusal && e.startupReason) process.stderr.write(`daemon startup refusal code: ${e.startupReason}\n`);
-      // launchd would restart a refused serve every ten seconds while the holder runs. Linux and Windows are unchanged.
-      if (process.platform === "darwin" && e instanceof EndpointRefusal && e.code === "LOCK_HELD") await waitForLockHolder(paths, (line) => process.stderr.write(`${line}\n`));
-    }
-    throw asFailure(otherRuntimeRefusal(e, paths, home), home);
+    throw await refusedStart(e, paths, home, nativeLinux);
   }
   if (running.workerReady) return serveWorkerOwner(running, paths, observe, () => provenance.abort());
   const stopRequests = holdStopRequests();
@@ -1013,6 +1021,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     await running.close(true);
     throw new Error("could not notify systemd that the daemon is ready");
   }
+  if (nativeLinux) recordWorkerStartup(paths);
   process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
   await confirmStart(running.paths, stopRequests);
   if (home === undefined) void keepProgramCache(line => process.stderr.write(`${line}\n`));

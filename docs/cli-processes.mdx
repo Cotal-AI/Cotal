@@ -1068,8 +1068,10 @@ or `systemctl` on PATH, `status` names `cotal daemon serve` as a foreground opti
 service does not start, inspect it with the `systemctl --user status` command shown in Next.
 A service receipt does not prove its unit file exists.
 
-If the Linux background service could not start its worker, `cotal daemon status` gives the
-reason and a `journalctl` command for the service. The JSON output includes the same reason
+If the Linux background service does not start or cannot start its worker, `cotal daemon install`,
+`setup`, `start` and `status` give the reason that the service recorded. Next is a `journalctl`
+command for the service, or the command that fixes the problem, such as a `chmod` when other
+accounts can change Cotal's program files. The JSON output includes the same reason
 and command. The service retries on its own. If the worker starts on a later attempt,
 human status reports that recovery alongside the running service until its next clean start.
 Linux worker and hosted Manager units receive their environment through private files, including

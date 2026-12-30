@@ -2,7 +2,7 @@ import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,9 +64,31 @@ try {
   mkdirSync(ownerDropIn, { mode: 0o700 });
   mkdirSync(workerDropIn, { mode: 0o700 });
   writeFileSync(join(ownerDropIn, "fixture.conf"), `[Service]\nRestartSec=10s\nEnvironment=COTAL_HOME=${state} COTAL_TELEMETRY=off COTAL_SKIP_CONNECTOR_SEED=1\n`);
+  systemctl("daemon-reload");
+  const program = dirname(dirname(entry));
+  const mode = statSync(program).mode & 0o777;
+  chmodSync(program, mode | 0o002);
+  const said = "The background service did not start: other accounts can change Cotal's program files, and it only runs a program that no other account can change.";
+  for (const [verb, code] of [["install", 3], ["status", 2], ["start", 3]] as const) {
+    const result = cotal(verb), { error } = JSON.parse(result.stdout);
+    assert.equal(result.status, code, `${verb}: ${result.stdout + result.stderr}`);
+    assert.ok(error.message.startsWith(said), `${verb}: ${error.message}`);
+    assert.equal(error.remedy, `Run \`chmod -R go-w ${program}\`, then \`cotal daemon start --daemon-home ${home}\`.`);
+    console.log(`PASS ${verb} says why the service did not start: ${error.message} ${error.remedy}`);
+  }
+  execFileSync("/bin/sh", ["-c", /`(chmod [^`]+)`/.exec(JSON.parse(cotal("status").stdout).error.remedy)![1]!]);
+  const fixed = cotal("start");
+  assert.equal(fixed.status, 0, fixed.stdout + fixed.stderr);
+  assert.equal(cotal("status").status, 0);
+  assert.ok(!existsSync(join(home, "worker-startup.json")));
+  console.log("PASS the command it gave fixes the start and leaves no report behind");
+  systemctl("stop", unit);
+  systemctl("stop", `cotal-daemon-worker-${tag}-*.service`);
+  rmSync(join(home, "daemon.log"), { force: true });
+
   writeFileSync(join(workerDropIn, "fixture.conf"), "[Unit]\nRefuseManualStart=yes\n");
   systemctl("daemon-reload");
-  expectStartFailure("install");
+  expectStartFailure("start");
   await assertFailure(/refus(?:e|ed) manual start/);
 
   systemctl("stop", unit);
