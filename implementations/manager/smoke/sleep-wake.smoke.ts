@@ -164,7 +164,8 @@ function runLifecycleCommand(root: string, space: string, command: "sleep" | "wa
   });
 }
 
-async function checkOlderManager(root: string, space: string, servers: string) {
+/** This build with an earlier contract: `edit` takes back what that contract did not have. */
+async function olderManager(root: string, space: string, servers: string, revision: number, edit: (dist: string, contract: string) => string) {
   const variant = mkdtempSync(join(root, "older-manager-"));
   const dist = join(variant, "dist");
   cpSync(join(repoRoot, "implementations", "manager", "dist"), dist, { recursive: true });
@@ -172,17 +173,23 @@ async function checkOlderManager(root: string, space: string, servers: string) {
   symlinkSync(join(repoRoot, "implementations", "manager", "node_modules"), join(variant, "node_modules"), "dir");
   const contractFile = join(dist, "manager-service-contract.js");
   const source = readFileSync(contractFile, "utf8");
-  const lifecycleRows = /^\s*\{ name: "(?:sleep|wake)",.*\n/gm;
-  assert.equal((source.match(lifecycleRows) ?? []).length, 2);
-  // The copied implementation requires a local dispatch policy. Use its existing path for
-  // the old commands; grantPolicy is local metadata and is not part of the cluster document.
-  const old = source.replace(lifecycleRows, "").replace(/grantPolicy: "(?:current-grant|run-start|run-read|run-answer)"/g, 'grantPolicy: "existing"');
-  const revision = /buildClusterDocument\(MANAGER_CLUSTER_URN, \d+, ROWS\)/;
-  assert.match(source, revision);
-  writeFileSync(contractFile, old.replace(revision, "buildClusterDocument(MANAGER_CLUSTER_URN, 67, ROWS)"));
+  const current = /buildClusterDocument\(MANAGER_CLUSTER_URN, \d+, ROWS\)/;
+  assert.match(source, current);
+  writeFileSync(contractFile, edit(dist, source).replace(current, `buildClusterDocument(MANAGER_CLUSTER_URN, ${revision}, ROWS)`));
   const { Manager: OlderManager } = await import(pathToFileURL(join(dist, "manager.js")).href) as { Manager: typeof Manager };
   const manager = new OlderManager({ space, servers, workspaceRoot: root, runtime: "pty" });
   await manager.start();
+  return manager;
+}
+
+async function checkOlderManager(root: string, space: string, servers: string) {
+  const manager = await olderManager(root, space, servers, 67, (_dist, source) => {
+    const lifecycleRows = /^\s*\{ name: "(?:sleep|wake)",.*\n/gm;
+    assert.equal((source.match(lifecycleRows) ?? []).length, 2);
+    // The copied implementation requires a local dispatch policy. Use its existing path for
+    // the old commands; grantPolicy is local metadata and is not part of the cluster document.
+    return source.replace(lifecycleRows, "").replace(/grantPolicy: "(?:current-grant|run-start|run-read|run-answer)"/g, 'grantPolicy: "existing"');
+  });
   try {
     for (const command of ["sleep", "wake"] as const) {
       const reply = await runLifecycleCommand(root, space, command, "absent", ["--on", manager["managerInstanceId"], "--json"]);
@@ -1083,15 +1090,67 @@ async function checkRefusedSleep(manager: Manager, peer: CotalEndpoint, workspac
   }
 }
 
-async function startIdlePi(manager: Manager, peer: CotalEndpoint, workspace: string, name: string) {
+async function startIdlePi(manager: Manager, peer: CotalEndpoint, workspace: string, name: string, spawner?: string) {
   writePersona(workspace, name);
-  const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+  const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false }, spawner);
   assert.ok(started.ok, JSON.stringify(started));
   assert.ok(await until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "idle")));
   return manager["agents"].get(name)!;
 }
 
-/** A caller that sends workflow turns and stops to agents of one Manager. */
+/** Ask whether an agent could sleep: one whose connector can't tell what runs outside a turn, a parent with a running
+ *  child, and one on a Manager whose contract has no `check`. */
+async function checkSleepCheck(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, servers: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>, olderRoot: string): Promise<void> {
+  const name = "sleep-asked", child = "sleep-asked-child", older = "sleep-asked-older", starter = principalKey(DEV_OWNER, "starter").key;
+  const answer = (agent: { name: string; lifecycleUid: string }, more: object = {}) => ({ name: agent.name, lifecycleUid: agent.lifecycleUid, check: { background: "unknown", terminals: 0, ...more } });
+  const stateOf = (holder: Manager, root: string, agent: { name: string; id: string; handle: AgentHandle }) => () => {
+    const record = seatRecordPath(root, space, agent.name), row = peer.getRoster().find((p) => p.card.name === agent.name);
+    return JSON.stringify([holder["agents"].get(agent.name) === agent, agent.handle.pid, agent.handle.status(), row?.card.id, row?.status, existsSync(record) ? readFileSync(record, "utf8") : null]);
+  };
+  const agent = await startIdlePi(manager, peer, workspace, name, starter), state = stateOf(manager, workspace, agent);
+  const caller = await openTurnCaller(servers, space, auth, manager["managerInstanceId"]!);
+  let earlier: Manager | undefined;
+  try {
+    const before = state();
+    const free = await caller.sleep(agent, { check: true });
+    check("a check answers for an agent whose connector can't tell what runs outside a turn", free.ok && isDeepStrictEqual(free.data, answer(agent)), free);
+    const both = await caller.sleep(agent, { now: true, check: true }, true);
+    check("the Manager refuses a check combined with now", !both.ok && both.error?.code === "bad-request" && both.error.outcome === "not-executed", both);
+    check("a check leaves the process, the seat record and the presence row as they were", state() === before, { before, after: state() });
+    const text = `a message after the check of ${name}`;
+    await sendPeerDm(peer, name, text);
+    check("and the agent takes the next message", await until(() => provider.turns.some((turn) => turn.allText.includes(text))) &&
+      await until(() => peer.getRoster().some((p) => p.card.name === name && p.status === "idle")));
+
+    const started = await startIdlePi(manager, peer, workspace, child, principalKey(DEV_OWNER, agent.id).key);
+    const parent = await caller.sleep(agent, { check: true });
+    check("a check of a parent names its running child", parent.ok && isDeepStrictEqual(parent.data, answer(agent, { children: [child] })), parent);
+    const narrow = await manager.sleep(name, { caller: starter, admin: false }, { check: true });
+    check("a caller who may not put the child to sleep reads only that there are others", narrow.ok && isDeepStrictEqual(narrow.data, answer(agent, { moreChildren: true })), narrow);
+    const stranger = await manager.sleep(name, { caller: principalKey(DEV_OWNER, "stranger").key, admin: false }, { check: true });
+    check("a caller who may not put the agent to sleep may not check it either", !stranger.ok && stranger.code === "PERMISSION_DENIED" && started.handle.status() === "running", stranger);
+
+    earlier = await olderManager(olderRoot, space, servers, 76, (dist, source) => {
+      const file = join(dist, "sleep-contract.js"), input = readFileSync(file, "utf8"), added = /\s*maxProperties: 1,|, check: \{ const: true \}/g;
+      assert.equal((input.match(added) ?? []).length, 2);
+      writeFileSync(file, input.replace(added, ""));
+      return source;
+    });
+    const held = await startIdlePi(earlier, peer, olderRoot, older), heldState = stateOf(earlier, olderRoot, held), was = heldState();
+    const asker = await openTurnCaller(servers, space, auth, earlier["managerInstanceId"]!);
+    try {
+      const refused = await asker.sleep(held, { check: true }, true);
+      check("a Manager of contract 76 refuses a check before it acts, and the agent goes on running",
+        !refused.ok && refused.error?.code === "bad-request" && refused.error.outcome === "not-executed" && heldState() === was, { refused, was, now: heldState() });
+    } finally { await asker.close(); }
+  } finally {
+    await caller.close();
+    await earlier?.stop({ withAgents: true });
+    for (const left of [child, name]) await manager["opStop"]({ name: left }, "operator", true);
+  }
+}
+
+/** A caller that sends workflow turns, sleeps and stops to agents of one Manager. */
 async function openTurnCaller(servers: string, space: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>, instanceId: string, payload = "") {
   const instrument = await mintControlInstrument({ server: servers, space, auth, tlsRequired: false }, "admin", instanceId);
   const nc = await connect({ servers, ...standaloneConnectOpts({ creds: instrument.creds, tls: false }) });
@@ -1099,6 +1158,15 @@ async function openTurnCaller(servers: string, space: string, auth: Awaited<Retu
     const service = await resolveService(nc, space, MANAGER_ENDPOINT, instrument.epCaller, { instanceId, commands: ["turn"] });
     return (await invokeCommand(nc, space, service, "turn", { payload, deadlineMs: 120_000 }, {
       id, target: { mode: "any" as const, owner: DEV_OWNER, actor: agent.id, lifecycleUid: agent.lifecycleUid }, deadlineMs: 10_000,
+    })).reply;
+  };
+  /** `unchecked` sends arguments that this caller's own check of the contract would hold back. */
+  const sleep = async (agent: { id: string; lifecycleUid: string }, args: Record<string, unknown>, unchecked = false) => {
+    const service = await resolveService(nc, space, MANAGER_ENDPOINT, instrument.epCaller, { instanceId, commands: ["sleep"] });
+    const command = service.commands.get("sleep")!;
+    if (unchecked) service.commands.set("sleep", { ...command, contract: { ...command.contract, input: { ...command.contract.input, validate: () => true } } } as unknown as typeof command);
+    return (await invokeCommand(nc, space, service, "sleep", args, {
+      target: { mode: "any" as const, owner: DEV_OWNER, actor: agent.id, lifecycleUid: agent.lifecycleUid }, deadlineMs: 20_000,
     })).reply;
   };
   /** As `cotal stop` does it: read the agent by its name, then stop that one. */
@@ -1111,7 +1179,7 @@ async function openTurnCaller(servers: string, space: string, auth: Awaited<Retu
       target: { mode: "any" as const, owner: DEV_OWNER, actor: agent.id, lifecycleUid: agent.lifecycleUid }, deadlineMs: 20_000,
     })).reply;
   };
-  return { turn, stop, close: () => nc.close() };
+  return { turn, sleep, stop, close: () => nc.close() };
 }
 
 /** Send workflow turns to an agent while it falls asleep, once its stop has begun, and while it is asleep. */
@@ -2872,6 +2940,7 @@ try {
     saveSpaceAuth(authDir(olderRoot), staticAuth);
     recordMesh({ space: staticSpace, server: staticBroker.servers, root: olderRoot, mode: "auth", ts: new Date().toISOString() });
     await checkOlderManager(olderRoot, staticSpace, staticBroker.servers);
+    await checkSleepCheck(mgr, peerA, staticWs, staticSpace, staticBroker.servers, staticAuth, olderRoot);
 
     // --- Cell 13: Delete the Pi session file while asleep, DM the seat, wake ---
     const freshSpawn = await mgr.startAgent({ name: "fresh-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
@@ -3829,7 +3898,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 199;
+const EXPECTED_CHECKS = 207;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

@@ -21,7 +21,8 @@
  *     rule then judges a folder with this account's private group, an access list, another group and a
  *     group that gained a member, for the reopen, the retained picker fork and the saved-session list;
  *  3. over the real control socket, `quiesce` on an idle seat answers the session id and its transcript
- *     file, both as the session-state file records them, and refuses while a turn runs;
+ *     file, both as the session-state file records them, and refuses while a turn runs, a background command
+ *     runs or a wake-up is scheduled that sleep can lose; the `session` reply gives the same answer and pauses nothing;
  *  4. a message relayed while the seat is quiesced is held, and after `unquiesce` it reaches the next turn;
  *  5. the connector declares `supportsSleep`, `supportsSessionReopen` and `supportsSessionContinuation`.
  *
@@ -30,14 +31,18 @@
 import { strict as assert } from "node:assert";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { chmodSync, chownSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CONTROL_PROTOCOL_VERSION, CotalEndpoint, controlCall, discardLaunchArtifacts, discardLaunchMaterial, isReachable, setupSpaceStreams, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
+import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
+import { commandSocketPath } from "../src/command-feed.js";
 import type { ClaudeSession, ClaudeSessionOptions } from "../src/mcp.js";
 import { quiesceClaudeSession, unquiesceClaudeSession } from "../src/session-gate.js";
 
@@ -352,7 +357,7 @@ async function child(): Promise<void> {
         COTAL_SERVERS: servers, COTAL_WORKSPACE_ROOT: root, COTAL_CONTROL_SOCKET: control, COTAL_CONTROL_KEY: token,
         COTAL_CONTROL_VERSION: "1", COTAL_CHANNEL: "0", COTAL_CLAUDE_SESSION_STATE: sessionState,
       },
-      input, output,
+      input, output, claudePid: process.pid,
     });
     const call = async (frame: Record<string, unknown>) =>
       JSON.parse(await controlCall({ path: control, token, version: CONTROL_PROTOCOL_VERSION }, frame, { timeoutMs: 13_000, maxReplyBytes: 1 << 20 })) as Record<string, unknown>;
@@ -367,7 +372,47 @@ async function child(): Promise<void> {
     const busy = await call({ op: "quiesce" });
     // Without a handler the control server refuses every quiesce as unsupported; this cell needs the turn's own reason.
     check("3a quiesce during a turn refuses for the turn, not as unsupported", busy.ok === false && typeof busy.reason === "string" && !/not supported/.test(busy.reason), busy);
+    const check3 = async () => (await call({ op: "session" })).sleep as Record<string, unknown> | undefined;
+    const inTurn = await check3();
+    check("3e the session reply says during a turn what quiesce says", inTurn?.ok === false && inTurn.reason === busy.reason, { inTurn, busy });
     await hook({ hook_event_name: "Stop" });
+    const unsaid = await check3();
+    check("3f a turn end that reports no work outside a turn leaves it unknown", unsaid?.ok === true && unsaid.background === "unknown" &&
+      unsaid.sessionId === SESSION && unsaid.sessionFile === transcript, unsaid);
+    const task = { id: "b1", type: "shell", status: "running", description: "PRIVATE", command: "PRIVATE" }, cron = { id: "c1", schedule: "0 9 * * *", recurring: false, prompt: "PRIVATE" };
+    for (const [cell, work, reason] of [
+      ["3g a running background command", { background_tasks: [task], session_crons: [] }, "a background command is running"],
+      ["3h another background task", { background_tasks: [{ ...task, type: "subagent" }], session_crons: [] }, "a background task is running"],
+      ["3i a wake-up that fires once", { background_tasks: [], session_crons: [cron] }, "a wake-up is scheduled"],
+    ] as const) {
+      await hook({ hook_event_name: "Stop", ...work });
+      const checked = await check3(), asked = await call({ op: "quiesce" });
+      if (asked.ok) await call({ op: "unquiesce" });
+      check(`${cell} refuses the quiesce, and the session reply says the same`, asked.ok === false && asked.reason === reason && checked?.ok === false && checked.reason === reason, { asked, checked });
+    }
+    await hook({ hook_event_name: "Stop", background_tasks: [], session_crons: [{ ...cron, recurring: true }] });
+    const repeats = await check3();
+    check("3j a repeating wake-up holds sleep while Claude Code's version is not known", repeats?.ok === false && repeats.reason === "a repeating wake-up is scheduled", repeats);
+    const reader = createConnection(commandSocketPath(process.pid));
+    reader.on("error", () => {});
+    reader.write(`${JSON.stringify({ op: "hello", mod: CONNECTOR_VERSION, claude: "2.1.330" })}\n`);
+    const ready = await Promise.race([once(reader, "data").then(([data]) => String(data)), wait(5_000)]);
+    const returns = await check3();
+    check("3m on a version that brings it back it does not count", ready?.includes('{"op":"ready"}\n') === true && returns?.ok === true && returns.background === "none", { ready, returns });
+    reader.destroy();
+    await hook({ hook_event_name: "Stop", background_tasks: [], session_crons: [{ ...cron, recurring: true }, cron] });
+    const mixed = await check3();
+    check("3n a wake-up that fires once counts beside a repeating one", mixed?.ok === false && mixed.reason === "a wake-up is scheduled", mixed);
+    await hook({ hook_event_name: "Stop", background_tasks: [], session_crons: [] });
+    const free = await check3();
+    check("3o a turn end that reports an empty list says so", free?.ok === true && free.background === "none", free);
+    await hook({ hook_event_name: "SubagentStop", agent_id: "a1", background_tasks: [task], session_crons: [] });
+    await hook({ hook_event_name: "Stop", agent_id: "a1", background_tasks: [task], session_crons: [] });
+    const nested = await check3();
+    check("3k only the main session's turn end counts", nested?.ok === true && nested.background === "none", nested);
+    await hook({ hook_event_name: "StopFailure", error: "server_error" });
+    const failed = await check3();
+    check("3l after a turn that ended in an error it is unknown", failed?.ok === true && failed.background === "unknown", failed);
     const idle = await call({ op: "quiesce" });
     let recorded: { sessionId?: string } = {};
     try { recorded = JSON.parse(readFileSync(sessionState, "utf8")); } catch { /* checked below */ }
