@@ -31,6 +31,9 @@ const common = {
   '/usr/lib/Cotal/package-update-pre-invoke': `${source}/package-update-pre-invoke`,
   '/usr/lib/systemd/system/cotal-package-update@.service': `${source}/cotal-package-update@.service`,
   '/usr/lib/systemd/system/cotal-package-update.timer': `${source}/cotal-package-update.timer`,
+  '/usr/lib/systemd/system/cotal-install-the-update.service': `${source}/cotal-install-the-update.service`,
+  '/usr/lib/systemd/system/cotal-turn-on-automatic-updates.service': `${source}/cotal-turn-on-automatic-updates.service`,
+  '/usr/lib/systemd/system/cotal-turn-off-automatic-updates.service': `${source}/cotal-turn-off-automatic-updates.service`,
   '/usr/share/polkit-1/rules.d/49-cotal-package-update.rules': `${source}/49-cotal-package-update.rules`,
 };
 writeFileSync(join(root, stage, 'tauri.conf.json'), JSON.stringify({ bundle: { linux: {

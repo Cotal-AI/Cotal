@@ -26,6 +26,30 @@ const administrator = cases.administratorUnits;
 const expected = Object.fromEntries(['check', 'install', 'enable', 'disable', 'admin-install']
   .map(mode => [mode, administrator.includes(mode) ? Result.AUTH_ADMIN : Result.YES]));
 
+// The app starts these instead of the administrator units, because the system's question for the password names the unit.
+const named = { 'admin-install': 'cotal-install-the-update.service', enable: 'cotal-turn-on-automatic-updates.service', disable: 'cotal-turn-off-automatic-updates.service' };
+
+test('a unit with a name for people gets the same answer as the administrator unit it starts, for everybody and every verb', () => {
+  assert.deepEqual(Object.keys(named).sort(), [...administrator].sort());
+  assert.equal(answer(named.disable), Result.AUTH_ADMIN);
+  for (const [mode, name] of Object.entries(named)) {
+    for (const context of [{}, { verb: 'stop' }, { verb: 'restart' }, { id: 'org.freedesktop.systemd1.manage-unit-files' }, { local: false }, { active: false },
+      { local: false, groups: ['sudo'] }, { active: false, groups: ['wheel'] }, { local: false, active: false, session: null, groups: ['sudo'] }]) {
+      assert.equal(answer(name, context), answer(unit(mode), context), `${mode} ${JSON.stringify(context)}`);
+    }
+  }
+  for (const name of ['cotal-install-the-update.timer', 'cotal-turn-off-automatic-updates@x.service', 'cotal-install-the-update.service.d']) assert.equal(answer(name), undefined, name);
+});
+
+test('a unit with a name for people starts its administrator unit, takes nothing from the caller and is in the package', () => {
+  const prepare = readFileSync(new URL('../desktop/scripts/prepare-linux-repository.mjs', import.meta.url), 'utf8');
+  for (const [mode, name] of Object.entries(named)) {
+    const lines = readFileSync(new URL(`../desktop/src-tauri/installers/linux-update/${name}`, import.meta.url), 'utf8').split('\n').filter(line => line && !line.startsWith('#'));
+    assert.deepEqual(lines.filter(line => !line.startsWith('Description=')), ['[Unit]', '[Service]', 'Type=oneshot', `ExecStart=/usr/bin/systemctl start ${unit(mode)}`]);
+    assert.ok(prepare.includes(`'/usr/lib/systemd/system/${name}': \`\${source}/${name}\``), name);
+  }
+});
+
 test('the rule file adds one rule', () => assert.equal(rules.length, 1));
 
 test('the rule file answers no administrator or self authentication that is kept', () => {
