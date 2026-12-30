@@ -975,15 +975,17 @@ even if you lowered its mode since.
 
 ### Cotal's own records [#own-records]
 
-Each launch denies Claude Code edits in these folders of the project's `.cotal` folder, in every permission
+Each launch denies Claude Code edits of these files in the project's `.cotal` folder, in every permission
 mode, Full access included:
 
-- **How agents were started, and their conversations:** `run`, `claude-sessions`, `seat-records`, `seat-stores`, `stopped-agents`, `continuity`
-- **The broker's files and the credentials:** `nats`, `auth`, `account-jwts`, `space.<hex>`
+- **How agents and teams were started, and their conversations:** the folders `run`, `claude-sessions`, `opencode-sessions`, `pi-sessions`, `seat-records`, `seat-stores`, `stopped-agents`, `continuity`, `host-restart-drops`, `manifests` and `team-summaries`
+- **The broker, its credentials and its maintenance:** the folders `nats`, `auth`, `account-jwts`, `maintenance` and `space.<hex>`
+- **Single files that the next `cotal up`, `down` or `update` acts on:** `stack-*.json`, `team-*.json`, `update-*.json`, `maintenance-journal.json`, `broker-policy.json`, `*.pid`, `*.conf` and `*.creds`
 
 The rule covers Claude's file tools and the file commands it recognizes in a shell command, such as `rm`,
 `mv`, `cp` and `sed`. It doesn't cover another program that the agent runs. An agent can still write an
-agent file in `.cotal/agents`. A running agent gets the rule with its next start.
+agent file in `.cotal/agents`, and `config.json`, `channels.json` and `telemetry.json`. A running agent gets
+the rule with its next start.
 
 A project whose path holds `*`, `?`, a line break, a parenthesis without its partner or, outside Windows, a
 backslash gets no such rule, because such a path has no safe form in one. Neither does one on a Windows
