@@ -142,6 +142,7 @@ let createdFresh = false;
 let sessionWorkingDir;
 let orientationTurns = 0;
 let failOnceOn = process.env.FAKE_JCODE_FAIL_ONCE_ON_CONTENT;
+let failNext = 0; // after that failure, the next FAKE_JCODE_FAIL_FOLLOWING turns fail too, without the turn delay
 let heldSteer = false;
 // Busy model, opt-in via FAKE_JCODE_BUSY_MODEL=1 so every existing suite keeps its exact
 // behaviour. What it encodes was measured with real Jcode, not invented: a plain send against a busy
@@ -331,8 +332,10 @@ function runTurn(frame, socket) {
   // The delay knob keeps a failure-path test observable: a host that tears down on the
   // refusal is faster than a 100ms poll, so the turn must outlast the observer's window.
   setTimeout(() => {
-    if (failOnceOn && String(frame.content).includes(failOnceOn)) {
+    if (failNext > 0 || (failOnceOn && String(frame.content).includes(failOnceOn))) {
+      failNext = failOnceOn ? Number(process.env.FAKE_JCODE_FAIL_FOLLOWING ?? "0") : failNext - 1;
       failOnceOn = undefined;
+      log({ ev: "turn_refused", at: Date.now() });
       turnBusy = false;
       event({ ev: "error", session_id: frame.session_id, code: "internal", message: "synthetic turn failure" });
       return;
@@ -435,7 +438,7 @@ function runTurn(frame, socket) {
       }, foldDelay);
     foldJournal();
     completeTurn();
-  }, Number(process.env.FAKE_JCODE_TURN_DELAY_MS ?? "10"));
+  }, failNext > 0 ? 10 : Number(process.env.FAKE_JCODE_TURN_DELAY_MS ?? "10"));
 }
 
 let helloCount = 0;

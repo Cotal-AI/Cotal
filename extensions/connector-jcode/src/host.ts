@@ -615,7 +615,7 @@ export async function runJcodeHost(): Promise<void> {
    *  rather than burning tokens forever against a provider that is not answering. */
   const ERROR_RETRY_GIVE_UP = 8;
   hostState.errorRetryMs = ERROR_RETRY_INITIAL_MS;
-  let errorRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  hostState.errorRetryTimer = undefined;
   hostState.consecutiveFailures = 0;
   /** Whether this host published a failed-turn condition that the next turn has to clear. */
   hostState.turnConditionPublished = false;
@@ -641,7 +641,7 @@ export async function runJcodeHost(): Promise<void> {
 
   /** Re-drive after a growing delay, at most one timer in flight, never while shutting down. */
   const scheduleErrorRetry = (): void => {
-    if (hostState.stopping || errorRetryTimer) return;
+    if (hostState.stopping || hostState.errorRetryTimer) return;
     if (hostState.consecutiveFailures >= ERROR_RETRY_GIVE_UP) {
       writeJcodeDiagnostic(
         `[cotal-jcode] giving up after ${hostState.consecutiveFailures} consecutive failed turns - the batch stays ` +
@@ -652,13 +652,13 @@ export async function runJcodeHost(): Promise<void> {
     if (agent.pendingWake() === 0 && !hostState.wakeQueued && !hostState.pendingMentionWake) return;
     const delay = hostState.errorRetryMs;
     hostState.errorRetryMs = Math.min(hostState.errorRetryMs * 2, ERROR_RETRY_MAX_MS);
-    errorRetryTimer = setTimeout(() => {
-      errorRetryTimer = undefined;
+    hostState.errorRetryTimer = setTimeout(() => {
+      hostState.errorRetryTimer = undefined;
       if (hostState.stopping || hostState.driving || hostState.turnActive) return;
       if (hasDriveWork()) void drive();
     }, delay);
     // Never hold the process open on a pending retry.
-    errorRetryTimer.unref?.();
+    hostState.errorRetryTimer.unref?.();
   };
 
   const sessionBusy = (): boolean => hostState.driving || hostState.turnActive;
