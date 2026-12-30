@@ -62,6 +62,8 @@ import {
   type CheckpointSpecValue,
   type GoalRef,
   epAuthBucket,
+  epfStreamName,
+  goalResultSubject,
   epCall,
   registry,
   type AgentHandle,
@@ -772,6 +774,23 @@ try {
         (saved as { state?: string }).state === "succeeded" && (await readGoalResult(actx, fresh.ref))?.state === "succeeded", saved);
     }
 
+    // AN ANSWER THAT WAS SAVED, AND THEN THE MANAGER FAILED. The seat hears a fault, not a result,
+    // and yields again.
+    {
+      const goalId = "w".repeat(43);
+      const { ref } = await armLate(goalId, "fp-saved-then-failed", Date.now() + 60_000);
+      const written = async () => (await actx.jsm.streams.getMessage(epfStreamName(space), { last_by_subj: goalResultSubject(space, ref) }))?.seq;
+      const drop = actx.kv.delete;
+      actx.kv.delete = async () => { actx.kv.delete = drop; throw new Error("the index entry was not dropped"); };
+      const first = await lateDoors.serveTurnYield(adoptedSeat, { goalId, status: "blocked", note: "no key" }).then((r) => r, asValue);
+      const kept = await readGoalResult(actx, ref), keptSeq = await written();
+      const again = await lateDoors.serveTurnYield(adoptedSeat, { goalId, status: "blocked", note: "no key" }).then((r) => r, asValue);
+      check("a yield whose result was saved before the manager failed is told so when it is sent again, and the result is written once",
+        (first as { message?: string }).message === "the index entry was not dropped" && (first as { code?: string }).code === undefined
+          && (kept?.data as { status?: string } | undefined)?.status === "blocked" && (again as { state?: string }).state === "succeeded"
+          && keptSeq !== undefined && (await written()) === keptSeq && (await readGoalIndex(actx, ref)) === undefined, { first, again, kept, keptSeq });
+    }
+
     // Stage both sides of the checkpoint mint's spec/status write boundary before a real restart.
     const stageDeadline = async (label: string, deadlineAt: number, checkpoint: "minted" | "spec-only" | "once-spec-only" = "minted") => {
       const spawn = checkpoint === "once-spec-only" ? digestIdToken(`${label}:spawn`) : undefined;
@@ -1102,7 +1121,7 @@ try {
   await broker.stop().catch(() => {});
 }
 
-const EXPECTED_CELLS = 43;
+const EXPECTED_CELLS = 44;
 console.log(`\n${fail === 0 ? "MANAGER RECONCILE STARTUP SMOKE OK ✅" : "MANAGER RECONCILE STARTUP SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

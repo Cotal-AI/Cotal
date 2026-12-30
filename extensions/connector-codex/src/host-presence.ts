@@ -14,8 +14,9 @@ export function hostPresence(agent: MeshAgent) {
   // and replayed once the endpoint is up (last write wins — a stale one is never resurrected).
   type Presence = { status: "idle" | "working" | "waiting" | "offline"; activity?: string; presenceOnly?: boolean; failure?: string; turns: readonly string[] };
   let desired: Presence | undefined;
-  // The ends of turns that a newer status replaced before they went out, one for each run turn they end. They go out
-  // ahead of that status, so that a run turn ends with the turn it was shown in.
+  // The ends of turns that a newer status replaced before they went out, one for each run turn they end, and the start
+  // of a turn whose end replaced it. They go out ahead of the newest status, so that a run turn ends with the turn it
+  // was shown in.
   let ended: Presence[] = [];
   let desiredCondition: PresenceCondition | null | undefined;
   let flushTimer: ReturnType<typeof setInterval> | undefined;
@@ -41,8 +42,10 @@ export function hostPresence(agent: MeshAgent) {
   };
   const latch = (status: Presence): void => {
     const last = desired;
-    const ends = last !== undefined && !last.presenceOnly && (last.status === "idle" || last.failure !== undefined);
-    if (ends && last.turns.some((id) => !ended.some((e) => e.turns.includes(id)))) ended.push(last);
+    const ends = (p: Presence): boolean => !p.presenceOnly && (p.status === "idle" || p.failure !== undefined);
+    if (last !== undefined && (ends(last)
+      ? last.turns.some((id) => !ended.some((e) => ends(e) && e.turns.includes(id)))
+      : last.status === "working" && ends(status) && status.turns.length > 0)) ended.push(last);
     desired = status;
   };
   /** Put back what did not go out, behind it whatever was latched since. */

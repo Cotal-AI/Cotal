@@ -390,6 +390,12 @@ async function withRules<T>(session: Promise<T>, settleRules?: () => Promise<boo
   return answer;
 }
 
+/** Wait for a status write. Without a connection the agent keeps the status and the end of the turn, and nothing waits for it. */
+async function whenConnected(agent: MeshAgent, write: Promise<void>): Promise<void> {
+  if (agent.connected) return write;
+  write.catch(() => {});
+}
+
 /** Validate and register one session before queuing its agent start. */
 async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: BindRoot, settleRules?: () => Promise<boolean>): Promise<SeatHandle> {
   const { serverUrl, serverAuth } = serverAddress();
@@ -538,7 +544,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
 
   const safeStatus = async (status: PresenceStatus, activity?: string, failure?: string): Promise<void> => {
     try {
-      if (agent.connected) await agent.setStatus(status, activity, failure);
+      await whenConnected(agent, agent.setStatus(status, activity, failure));
     } catch {
       /* presence is best-effort — never throw into opencode, same rule as plugin.ts's safeStatus */
     }

@@ -57,6 +57,18 @@ const endingOf = (r: ControlReply): string | undefined => {
 const unshownTurnError = (goalId: string): string =>
   `turn "${goalId}" is waiting for this session, which has not been shown it yet, so it cannot be yielded. It is shown once your current turn ends, if not before. Report its result then`;
 
+/** The refusal for a yield that names no turn when the session turn of the last one is over. */
+const endedTurnError = (t: ActiveTurn): string =>
+  `turn "${t.goalId}" ended with your session turn, and its result "${t.result?.status}" is on its way to the run, so this yield was not recorded`;
+
+/** What a yield says of a turn. */
+interface YieldResult { status: "done" | "blocked" | "handoff"; to?: string; note?: string }
+
+/** Whether a manager call that failed with `code` can succeed later: the manager was not reached, did
+ *  not answer or failed itself, or the sign-in for the call has to wait. */
+const canPass = (code: string | undefined): boolean =>
+  code === undefined || ["unavailable", "deadline-exceeded", "resource-exhausted", "internal"].includes(code);
+
 /** One relayed run turn this seat has pulled and not yet yielded. `surfaced` flips when the
  *  payload has been handed to the host session as context — only a surfaced turn auto-yields
  *  `done` at the turn boundary (an unseen payload was never worked on). */
@@ -70,6 +82,11 @@ export interface ActiveTurn {
    *  harness at most once (see once.ts), and `spawner` is who it came from. */
   once?: { spawner?: string };
   surfaced: boolean;
+  /** The result this seat has for the turn, until the manager takes its yield. A yield that a lost
+   *  connection stopped goes out again with the next pull that still lists the turn. */
+  result?: YieldResult;
+  /** Set when the host turn it was shown in is over. A yield that names no turn is never for it then. */
+  over?: true;
   /** Set when the turn was shown to one conversation of several that share this seat. Only
    *  `endRunTurns` ends it: the seat going idle says nothing of that conversation. */
   endsApart?: true;
@@ -396,6 +413,7 @@ export class AgentTurns {
         if (once !== undefined && !surfaced && this.options.onceClaimBound) this.boundOnceClaim(t.goalId);
       }
       if (fresh > 0) this.requestWake();
+      for (const t of this.activeTurns.values()) if (t.result !== undefined) this.sendResult(t);
       // A manager that does not hold this once seat, and has settled its task, tells it to end itself.
       if ((r.data as { stop?: unknown }).stop === true) {
         this.log("the manager does not hold this once seat and its task has ended; ending this seat");
@@ -429,8 +447,12 @@ export class AgentTurns {
    *  The next notice or reconnect pulls again either way. */
   private turnPullFailed(reason: string, code: string | undefined): void {
     this.notePullTrouble(reason);
-    const transient = code === undefined || code === "unavailable" || code === "deadline-exceeded";
-    if (!transient || this._stopping || this.turnRetryTimer !== undefined) return;
+    if (canPass(code)) this.pullLater();
+  }
+
+  /** Pull again {@link TURN_PULL_RETRY_MS} from now, unless that is planned already. */
+  private pullLater(): void {
+    if (this._stopping || this.turnRetryTimer !== undefined) return;
     const t = setTimeout(() => { this.turnRetryTimer = undefined; this.requestTurnPull(); }, TURN_PULL_RETRY_MS);
     (t as { unref?: () => void }).unref?.();
     this.turnRetryTimer = t;
@@ -518,7 +540,7 @@ export class AgentTurns {
   unsurfaceTurns(goalIds: readonly string[]): void {
     for (const id of goalIds) {
       const t = this.activeTurns.get(id);
-      if (t && t.once === undefined) t.surfaced = false;
+      if (t && t.once === undefined) { t.surfaced = false; t.result = undefined; t.over = undefined; }
     }
   }
 
@@ -570,8 +592,7 @@ export class AgentTurns {
     for (;;) {
       const r = await this.managerInvoke("turn-unconfirmed", { goalId }, { target: { mode: "self" } })
         .catch((e: unknown) => ({ ok: false as const, error: (e as Error).message, code: undefined }));
-      const transient = !r.ok && (r.code === undefined || r.code === "unavailable" || r.code === "deadline-exceeded");
-      if (!transient) {
+      if (r.ok || !canPass(r.code)) {
         this.log(`once task ${goalId}: its handoff was not confirmed; reported to the manager (${r.ok ? "the task failed" : r.error ?? "refused"})`);
         return;
       }
@@ -588,29 +609,38 @@ export class AgentTurns {
   }
 
   /** Yield one active turn back to the run (`turn-yield`, self-mode). Without `turn` it targets
-   *  the OLDEST surfaced turn — the one the current session turn is working on. The entry is
+   *  the OLDEST surfaced turn whose host turn is not over: the one the current session turn is
+   *  working on. The entry is
    *  dropped locally only when the manager's answer settles it, by this yield or by a terminal
    *  the run reached first; a refused one stays for the poll to reconcile (the manager's answer,
-   *  not a local guess, decides whether it is settled). */
+   *  not a local guess, decides whether it is settled). One that did not reach the manager, or that it
+   *  did not answer, stays with the turn as its {@link ActiveTurn.result}. */
   async yieldTurn(status: "done" | "blocked" | "handoff", opts: { to?: string; note?: string; turn?: string } = {}): Promise<ControlReply> {
     if (this.config.turnRelay === false && !this.nativeTurnLeaseValid())
       return { ok: false, error: "this personal connection has no valid workflow turn participation lease; opt in or renew it first" };
+    if (status === "handoff" && (opts.to === undefined || opts.to.length === 0))
+      return { ok: false, error: "a handoff yield names its addressee (to)" };
+    // The manager takes no empty `to`, which says as much as none.
+    const result: YieldResult = { status, ...(opts.to ? { to: opts.to } : {}), ...(opts.note !== undefined ? { note: opts.note } : {}) };
+    const target = (): ActiveTurn | undefined => opts.turn !== undefined
+      ? this.activeTurns.get(opts.turn)
+      : [...this.activeTurns.values()].filter((x) => x.surfaced && !x.over).sort((a, b) => a.acceptedAt - b.acceptedAt)[0];
     try {
       await this.requireConnected();
     } catch (error) {
-      throw new Error(`${(error as Error).message}. The yield was not sent.`, { cause: error });
+      const held = target();
+      if (held?.surfaced) held.result = result;
+      throw new Error(`${(error as Error).message}. The yield was not sent${held?.surfaced ? " yet, and goes out when the connection is back" : ""}.`, { cause: error });
     }
-    if (status === "handoff" && (opts.to === undefined || opts.to.length === 0))
-      return { ok: false, error: "a handoff yield names its addressee (to)" };
-    const t = opts.turn !== undefined
-      ? this.activeTurns.get(opts.turn)
-      : [...this.activeTurns.values()].filter((x) => x.surfaced).sort((a, b) => a.acceptedAt - b.acceptedAt)[0];
+    const t = target();
     if (!t) {
-      const id = opts.turn ?? [...this.settledTurns.keys()].at(-1);
-      if (id !== undefined && this.settledTurns.get(id)?.unasked) await this.askEnding(id, status, opts);
+      const ended = opts.turn === undefined ? [...this.activeTurns.values()].filter((x) => x.over).at(-1) : undefined;
+      const id = opts.turn ?? (ended === undefined ? [...this.settledTurns.keys()].at(-1) : undefined);
+      if (id !== undefined && this.settledTurns.get(id)?.unasked) await this.askEnding(id, result);
       const settled = id === undefined ? undefined : this.settledTurns.get(id);
       const next = opts.turn === undefined ? this.unshownTurns()[0] : undefined;
       const known = [
+        ...(ended !== undefined ? [endedTurnError(ended)] : []),
         ...(id !== undefined && settled !== undefined ? [settledTurnError(id, settled)] : []),
         ...(next !== undefined ? [unshownTurnError(next.goalId)] : []),
       ];
@@ -620,8 +650,11 @@ export class AgentTurns {
     // The surfaced gate holds for an explicit id too: a yield for a payload the session has not
     // been shown would record work nobody did.
     if (!t.surfaced) return { ok: false, error: this.unshownTurns().includes(t) ? unshownTurnError(t.goalId) : `turn "${t.goalId}" has not been surfaced into this session yet; nothing was seen, so nothing can be yielded for it` };
-    const r = await this.sendYield(t.goalId, status, opts);
-    if (!r.ok) return r;
+    const r = await this.sendYield(t.goalId, result);
+    if (!r.ok) {
+      if (canPass(r.code)) { t.result = result; this.pullLater(); }
+      return r;
+    }
     this.yieldedSincePull.add(t.goalId);
     // A turn the manager settled between this seat's polls is answered with that terminal's state;
     // only `succeeded` is a yield that landed.
@@ -638,18 +671,46 @@ export class AgentTurns {
     return r;
   }
 
-  private sendYield(goalId: string, status: "done" | "blocked" | "handoff", opts: { to?: string; note?: string }): Promise<ControlReply> {
-    return this.managerInvoke("turn-yield", { goalId, status, to: opts.to, note: opts.note }, { target: { mode: "self" } });
+  /** The turns whose {@link ActiveTurn.result} is under way. */
+  private readonly sending = new Set<string>();
+
+  /** The host turn that a run turn was shown in is over: yield `result` for it. A turn that has a result keeps it. */
+  endTurn(goalId: string, result: YieldResult): void {
+    const t = this.activeTurns.get(goalId);
+    if (!t?.surfaced) return;
+    t.over = true;
+    if (t.result !== undefined) return;
+    t.result = result;
+    this.sendResult(t);
+  }
+
+  /** Yield the result a turn has. It stays with the turn until the manager takes it. A refusal that
+   *  cannot pass ({@link canPass}) is never about the result: the turn is over, or this seat may not
+   *  act for it any more, so there is nothing else to yield. */
+  private sendResult(t: ActiveTurn): void {
+    const { status, ...rest } = t.result!;
+    if (this.sending.has(t.goalId)) return;
+    this.sending.add(t.goalId);
+    void this.yieldTurn(status, { turn: t.goalId, ...rest })
+      .then((r) => {
+        if (!r.ok) this.log(`turn ${t.goalId} auto-yield: ${r.error ?? "refused"}`);
+      })
+      .catch((e) => this.log(`turn ${t.goalId} auto-yield: ${(e as Error).message}`))
+      .finally(() => this.sending.delete(t.goalId));
+  }
+
+  private sendYield(goalId: string, result: YieldResult): Promise<ControlReply> {
+    return this.managerInvoke("turn-yield", { goalId, ...result }, { target: { mode: "self" } });
   }
 
   /** Send the yield of a turn a pull dropped, at most once, because the manager answers it with the
    *  state the turn ended in. The state only words the refusal. `succeeded` does not say which result
    *  is on record, so it never turns this yield into a recorded one. Without an answer the refusal
    *  names no state. The entry keeps its place, so a yield naming no turn still means the newest. */
-  private async askEnding(goalId: string, status: "done" | "blocked" | "handoff", opts: { to?: string; note?: string }): Promise<void> {
+  private async askEnding(goalId: string, result: YieldResult): Promise<void> {
     const { unasked: _, ...known } = this.settledTurns.get(goalId)!;
     this.settledTurns.set(goalId, known);
-    const r = await this.sendYield(goalId, status, opts);
+    const r = await this.sendYield(goalId, result);
     const state = r.ok ? endingOf(r) : undefined;
     // An earlier yield that was still under way may have replaced the entry meanwhile.
     if (state !== undefined && this.settledTurns.get(goalId) === known) this.settledTurns.set(goalId, { ...known, state });

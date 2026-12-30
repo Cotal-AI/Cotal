@@ -748,8 +748,10 @@ export class PiDriver {
   }
 
   private enqueuePresence(status: "idle" | "working" | "waiting", activity?: string): void {
+    // This write can go out after the next turn began.
+    const turns = this.mesh.shownTurns();
     this.presence = this.presence
-      .then(() => this.mesh.setStatus(status, activity))
+      .then(() => this.mesh.setStatus(status, activity, undefined, turns))
       .catch(() => {});
   }
 
