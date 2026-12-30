@@ -57,6 +57,7 @@ export interface WorkerHandlerSpec {
 }
 
 export interface WorkerRunRequest {
+  readonly compiledVersion?: import("../pins.js").CompiledLanguageVersion;
   readonly source: string;
   readonly module: string;
   readonly runId: string;

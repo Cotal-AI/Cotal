@@ -63,8 +63,9 @@ export interface SeatWatchDeps {
   actionCtx(): Promise<ActionContext>;
   presenceRegistry(): Promise<KV>;
   seatAddress(name: string, uid?: string): { address: SeatAddress; why?: undefined } | { address?: undefined; why: "not-in-roster" | "no-floor" };
+  checkParticipantAdmission(): Promise<void>;
   manager(command: string, instanceId?: string): Promise<ResolvedService>;
-  invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }): Promise<EpAttributedReply>;
+  invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; participant?: boolean }): Promise<EpAttributedReply>;
   relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "ask" | "checkpoint", label: string, signal: CancelSignal | undefined, deadlineAt: number): Promise<ResolvedService>;
 }
 
@@ -81,7 +82,7 @@ export class SeatWatch {
   private presenceRegistry(): Promise<KV> { return this.deps.presenceRegistry(); }
   private seatAddress(name: string, uid?: string) { return this.deps.seatAddress(name, uid); }
   private manager(command: string, instanceId?: string) { return this.deps.manager(command, instanceId); }
-  private invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }) {
+  private invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; participant?: boolean }) {
     return this.deps.invokeManager(service, command, args, opts);
   }
 
@@ -157,12 +158,15 @@ export class SeatWatch {
     let reply: EpAttributedReply;
     try {
       const service = await this.deps.relayManagerBeforeSubmit(seat, ref, kind, `${kind}(${step})`, signal, deadlineAt);
-      reply = await whenServed((limitMs) => this.invokeManager(service, "turn",
-        { payload, deadlineAt }, {
+      reply = await whenServed(async (limitMs) => {
+        if (seat.participant) await this.deps.checkParticipantAdmission();
+        return this.invokeManager(service, "turn", { payload, deadlineAt }, {
           id: goalId,
           deadlineMs: Math.min(TURN_ACCEPT_DEADLINE_MS, limitMs ?? TURN_ACCEPT_DEADLINE_MS),
           target: { mode: "owner", owner: seat.owner, actor: seat.actor, lifecycleUid: uid },
-        }), { nc: this.deps.nc(), own: this.binding.instanceId, host: seat.host, accepted: () => readGoalStatus(actx, ref), signal, until: deadlineAt, now: () => this.now() });
+          ...(seat.participant ? { participant: true } : {}),
+        });
+      }, { nc: this.deps.nc(), own: this.binding.instanceId, host: seat.host, accepted: () => readGoalStatus(actx, ref), signal, until: deadlineAt, now: () => this.now(), ...(seat.participant ? { retryUnavailable: true } : {}) });
     } catch (err) {
       // Nobody is left to tell, and the pause ends by its deadline.
       if (err instanceof StepDue) return;

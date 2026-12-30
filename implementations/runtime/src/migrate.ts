@@ -38,7 +38,7 @@ import {
   type RunMigrationSpecValue,
 } from "@cotal-ai/core";
 import {
-  ENGINE_LANGUAGE_VERSION,
+  isCompiledLanguageVersion,
   Journal,
   JournalReadOnlyError,
   journalEntryKeyString,
@@ -187,7 +187,7 @@ export async function migrateRun(req: MigrateRequest): Promise<MigrateReport> {
   let divergence: MigrateDivergence | undefined;
   let unwalkable: { step: string; why: string } | undefined;
   try {
-    if (req.pins.languageVersion === ENGINE_LANGUAGE_VERSION) {
+    if (isCompiledLanguageVersion(req.pins.languageVersion)) {
       const inspected = await inspectCompiled({
         source: req.source, runId: req.runId, pins: req.pins, entries: req.entries,
         ...(req.file !== undefined ? { file: req.file } : {}),

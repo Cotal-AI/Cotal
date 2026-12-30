@@ -36,6 +36,7 @@ export interface RunMeshServices {
    * channel reads it mediates. A mediated run with no reader admits no channel effect.
    */
   readonly admission: () => Promise<RunAdmissionView>;
+  readonly managedParticipant?: () => import("@cotal-ai/core").RunHostDriveRequest["managedParticipant"];
   readonly cancellationObserved?: () => string | undefined;
 }
 

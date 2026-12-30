@@ -169,6 +169,7 @@ async function buildHandler(module: string, exportName: string | undefined, conf
 async function run(): Promise<WorkerRunResult> {
   const seam = await buildSeam();
   const executing = runOnEngine(request.source, request.module, {
+    ...(request.compiledVersion !== undefined ? { compiledVersion: request.compiledVersion } : {}),
     runId: request.runId,
     handler: seam.handler,
     evaluate: confined,

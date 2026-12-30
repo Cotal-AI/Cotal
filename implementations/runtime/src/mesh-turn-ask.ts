@@ -15,7 +15,7 @@ import {
 import type { KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { delay } from "./delay.js";
-import { whenServed, type ServedStep } from "./when-served.js";
+import { StepDue, whenServed, type ServedStep } from "./when-served.js";
 import { servedDespiteStarvation, type LoopLagObserver } from "./host-starvation.js";
 import {
   CheckpointAnswerMissing, TURN_ACCEPT_DEADLINE_MS, WAIT_POLL_MS, isAsleepRefusal, parseAgentHandle, seatDownReading,
@@ -101,8 +101,9 @@ export interface TurnAskDeps {
   nc(): NatsConnection;
   actionCtx(): Promise<ActionContext>;
   manager(command: string, instanceId?: string, limitMs?: number): Promise<ResolvedService>;
-  invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }): Promise<EpAttributedReply>;
-  relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "turn", label: string, signal: CancelSignal): Promise<ResolvedService>;
+  invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; participant?: boolean }): Promise<EpAttributedReply>;
+  relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "turn", label: string, signal: CancelSignal, deadlineAt?: number): Promise<ResolvedService>;
+  checkParticipantAdmission(): Promise<void>;
   arm(ref: CheckpointRef, deadline: number): Promise<void>;
   /** `arm`, answering `true` when the deadline had passed before anything was minted for it. */
   armUnlessDue(ref: CheckpointRef, deadline: number, signal: CancelSignal): Promise<boolean>;
@@ -134,8 +135,7 @@ export class TurnAsk {
   private get turnGoals() { return this.deps.turnGoals(); }
   private now(): number { return this.deps.now(); }
   private actionCtx(): Promise<ActionContext> { return this.deps.actionCtx(); }
-  private manager(command: string, instanceId?: string, limitMs?: number) { return this.deps.manager(command, instanceId, limitMs); }
-  private invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }) {
+  private invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; participant?: boolean }) {
     return this.deps.invokeManager(service, command, args, opts);
   }
   private arm(ref: CheckpointRef, deadline: number) { return this.deps.arm(ref, deadline); }
@@ -174,32 +174,42 @@ export class TurnAsk {
     const { name, uid } = parseAgentHandle(req.agent.agent);
     const goalId = ctx.requestId;
     const ref: GoalRef = { endpoint: this.binding.endpoint, caller: this.binding.caller, goalId };
-    const primary: CheckpointRef = { endpoint: this.binding.endpoint, token: goalId };
     const scope = scopeOf(ctx.key);
+    const ext = ctx.resume?.goalId === goalId ? ctx.resume : await this.acceptTurn(req, ctx, ref, name, uid, scope);
+    return this.awaitTurn(req, ctx, ref, ext, name, uid, scope);
+  }
 
-    let ext: Readonly<Record<string, unknown>> | undefined =
-      ctx.resume?.goalId === goalId ? (ctx.resume as Readonly<Record<string, unknown>>) : undefined;
-    if (ext === undefined) {
-      const seat = this.handler.seatAddress(name, uid);
-      if (seat.address === undefined) {
-        if (seat.why === "not-in-roster")
-          throw new Error(`turn(${name}#${uid}) addresses an agent that is not in this run's roster; a turn wakes an agent this run spawned`);
-        throw new Error(`turn(${name}#${uid}) has no address: the spawn's acceptance floor was never served, so the seat's owner/actor coordinates are unknown`);
-      }
-      const address = seat.address;
-      const { owner, actor, host } = address;
+  private async acceptTurn(req: TurnRequest, ctx: EffectContext, ref: GoalRef, name: string, uid: string, scope: string): Promise<Readonly<Record<string, unknown>>> {
+    const seat = this.handler.seatAddress(name, uid);
+    if (seat.address === undefined) {
+      if (seat.why === "not-in-roster")
+        throw new Error(`turn(${name}#${uid}) addresses an agent that is not in this run's roster; a turn wakes an agent this run spawned`);
+      throw new Error(`turn(${name}#${uid}) has no address: the spawn's acceptance floor was never served, so the seat's owner/actor coordinates are unknown`);
+    }
+    return this.submitTurn(req, ctx, ref, seat.address, scope);
+  }
+
+  private async submitTurn(req: TurnRequest, ctx: EffectContext, ref: GoalRef, address: SeatAddress, scope: string): Promise<Readonly<Record<string, unknown>>> {
+    const goalId = ref.goalId;
+    const { name, uid, owner, actor, host, participant } = address;
       // The permits are the roster entry's, not the address's: a budget is spent per spawn, and
       // the address is only where this turn is sent.
       const entry = this.roster.get(name)!;
       // Spend the scope's handoff memo at BEGIN, honored or not — honoring is immediate-only.
       const memo = this.handoffMemos.get(scope);
       this.handoffMemos.delete(scope);
-      const handoffFrom = memo !== undefined && memo !== "ambiguous" && memo.to === name ? memo.fromGoalId : undefined;
+      const preparing = participant && ctx.resume?.participantTurn === goalId ? ctx.resume : undefined;
+      if (preparing && (typeof preparing.deadlineAt !== "number" || !Number.isSafeInteger(preparing.deadlineAt) ||
+          typeof preparing.payload !== "string" || !Array.isArray(preparing.noticeIds) || preparing.noticeIds.some((id) => typeof id !== "string") ||
+          (preparing.handoffFrom !== undefined && typeof preparing.handoffFrom !== "string")))
+        throw new Error(`turn(${name}#${uid}) resumed with an unreadable submission`);
+      const handoffFrom = preparing !== undefined ? preparing.handoffFrom as string | undefined
+        : memo !== undefined && memo !== "ambiguous" && memo.to === name ? memo.fromGoalId : undefined;
       // Render the seat's context: every unconsumed notice addressed to it, as one durable payload.
       const step = stepKeyString(ctx.key);
       // Addressed by the HANDLE COMPOSITE, exactly as `notify` filed them (an incarnation is the
       // addressee, and a successor under the name is somebody else).
-      const notices = (await listRunNotices(this.kv, this.binding.endpoint, this.binding.runId, req.agent.agent))
+      const notices = preparing ? [] : (await listRunNotices(this.kv, this.binding.endpoint, this.binding.runId, req.agent.agent))
         .filter((n) => n.consumed === undefined);
       const context = renderRunContext({ run: this.binding.runId, step, notices });
       const deadlineMs = parseDuration(req.deadline ?? this.binding.defaultCheckpointTimeout);
@@ -219,37 +229,51 @@ export class TurnAsk {
           throw new EffectError("L4001", "permit-wall-clock", `turn(${name}#${uid}): a ${deadlineMs}ms deadline runs past the agent's remaining wall clock (${remaining}ms of its ${entry.permits.wallClockMs}ms permit)`);
       };
       admit();
-      const payload = JSON.stringify({ run: this.binding.runId, step, context, noticeIds: notices.map((n) => n.noticeId) });
+      const target = { mode: "owner" as const, owner, actor, lifecycleUid: uid };
+      const noticeIds = preparing !== undefined ? preparing.noticeIds as string[] : notices.map((n) => n.noticeId);
+      const payload = preparing !== undefined ? preparing.payload as string : JSON.stringify({ run: this.binding.runId, step, context, noticeIds });
+      const submissionDeadline = participant ? (preparing?.deadlineAt as number | undefined) ?? this.now() + deadlineMs : undefined;
+      if (submissionDeadline !== undefined && preparing === undefined)
+        await ctx.bind({ participantTurn: goalId, deadlineAt: submissionDeadline, payload, noticeIds, ...(handoffFrom !== undefined ? { handoffFrom } : {}) });
       // A turn that landed is asked for whether or not its goal is on record.
       const served = (landed: boolean): ServedStep => ({
         nc: this.deps.nc(), own: this.binding.instanceId, host, signal: ctx.signal, now: () => this.now(),
         accepted: async () => landed ? undefined : readGoalStatus(await this.actionCtx(), ref),
+        ...(participant && !landed ? { until: submissionDeadline!, retryUnavailable: true } : {}),
       });
       const submit = (service: ResolvedService, landed = false): Promise<EpAttributedReply> =>
-        whenServed(async () => {
+        whenServed(async (limitMs) => {
           // The wait before a repeat spends the wall clock too. A turn the manager has accepted is past its permit.
           if (!landed) admit();
+          if (participant && !landed) await this.deps.checkParticipantAdmission();
           return await this.invokeManager(service, "turn",
-            { payload, deadlineMs, ...(handoffFrom !== undefined ? { handoffFrom } : {}) }, {
+            { payload, ...(submissionDeadline !== undefined ? { deadlineAt: submissionDeadline } : { deadlineMs }), ...(handoffFrom !== undefined ? { handoffFrom } : {}) }, {
               id: goalId,
-              deadlineMs: TURN_ACCEPT_DEADLINE_MS,
-              target: { mode: "owner", owner, actor, lifecycleUid: uid },
+              deadlineMs: participant ? Math.min(TURN_ACCEPT_DEADLINE_MS, limitMs ?? TURN_ACCEPT_DEADLINE_MS) : TURN_ACCEPT_DEADLINE_MS,
+              target,
+              ...(participant ? { participant } : {}),
             });
         }, served(landed));
 
       let reply: EpAttributedReply | undefined;
       try {
-        reply = await submit(await this.deps.relayManagerBeforeSubmit(address, ref, "turn", `turn(${name}#${uid})`, ctx.signal));
+        if (!preparing || await readGoalStatus(await this.actionCtx(), ref) === undefined)
+          reply = await submit(await this.deps.relayManagerBeforeSubmit(address, ref, "turn", `turn(${name}#${uid})`, ctx.signal, submissionDeadline));
       } catch (err) {
         if (err instanceof Cancelled) throw err;
         // The invoke did not come back — the goal record is the arbiter, exactly as in `spawn`.
-        if ((await readGoalStatus(await this.actionCtx(), ref)) === undefined) throw err;
+        if ((await readGoalStatus(await this.actionCtx(), ref)) === undefined) {
+          if (err instanceof StepDue) throw new EffectError("L4003", "turn-deadline", err.message);
+          throw err;
+        }
       }
       // ONE reading of a refused acceptance, for both submits: a seat that dies between the first
       // submit and the re-read is the same dead seat, and the resubmit path classing it as an
       // ordinary refusal made an L4002 the program can catch arrive as an uncatchable L4000.
       const refusal = async (r: EpAttributedReply, resubmitted: boolean): Promise<Error> => {
         const err = r.reply.error;
+        if (submissionDeadline !== undefined && err?.code === "deadline-exceeded" && this.now() >= submissionDeadline)
+          return new EffectError("L4003", "turn-deadline", `turn(${name}#${uid}) deadline elapsed before delivery`);
         // `expired` is the serve boundary's "target is not a live managed agent". From the placed
         // host that is the seat's own manager answering about it. From the class rail it is only
         // the members this call reached, so the message does not claim more than that.
@@ -265,20 +289,24 @@ export class TurnAsk {
       if (reply === undefined) {
         // The acceptance carries the deadline authority, so a lost reply is asked for again: the
         // same goalId under the same fingerprint is served from the manager's acceptance cache.
-        reply = await submit(await whenServed((limitMs) => this.manager("turn", host, limitMs), served(true)), true);
-        if (reply.reply.ok === false) throw await refusal(reply, true);
+        // A participant submission has already recorded the exact absolute deadline it sent. With
+        // a goal on record it can read the terminal, even after expiry or revocation.
+        if (submissionDeadline === undefined) {
+          reply = await submit(await whenServed((limitMs) => this.deps.manager("turn", host, limitMs), served(true)), true);
+          if (reply.reply.ok === false) throw await refusal(reply, true);
+        }
       }
-      const floor = reply.reply.data as { deadlineAt?: unknown } | undefined;
-      if (typeof floor?.deadlineAt !== "number")
-        throw new Error(`turn(${name}#${uid}) was accepted with no readable deadline (${JSON.stringify(reply.reply.data)}); a garbled acceptance never authorizes (SPEC 13.6)`);
+      const floor = reply?.reply.data as { deadlineAt?: unknown } | undefined;
+      const deadlineAt = reply === undefined ? submissionDeadline : floor?.deadlineAt;
+      if (typeof deadlineAt !== "number" || (submissionDeadline !== undefined && deadlineAt !== submissionDeadline))
+        throw new Error(`turn(${name}#${uid}) was accepted with an unreadable or changed delivery deadline`);
       // ONE deadline for the turn: the acceptance's `deadlineAt` is the instant the manager's own
       // hold denies at, and the client's pause is armed on that same instant. A second clock read
       // before the accept round-trip would fire first by the round-trip plus skew and throw away a
       // yield the manager's window still admitted.
-      const deadlineAt = floor.deadlineAt;
-      ext = {
+      const ext = {
         goalId, name, owner, actor, uid, deadlineAt,
-        noticeIds: notices.map((n) => n.noticeId),
+        noticeIds,
         ...(handoffFrom !== undefined ? { handoffFrom } : {}),
       };
       await ctx.bind(ext);
@@ -287,7 +315,12 @@ export class TurnAsk {
       // an endpoint refusal), and a recovering run would then read a different number off the
       // journal than the live one held.
       this.turnsTaken.set(`${name}#${uid}`, taken + 1);
-    }
+      return ext;
+  }
+
+  private async awaitTurn(req: TurnRequest, ctx: EffectContext, ref: GoalRef, ext: Readonly<Record<string, unknown>>, name: string, uid: string, scope: string): Promise<TurnResultValue> {
+    const goalId = ref.goalId;
+    const primary: CheckpointRef = { endpoint: ref.endpoint, token: goalId };
     this.recordTurnGoal(`${name}#${uid}`, goalId);
     const deadlineAt = ext.deadlineAt;
     if (typeof deadlineAt !== "number")
@@ -572,8 +605,9 @@ export class TurnAsk {
     const entry = this.roster.get(name);
     if (entry === undefined || (uid !== undefined && entry.uid !== uid)) return { why: "not-in-roster" };
     if (entry.owner === undefined || entry.actor === undefined) return { why: "no-floor" };
-    return { address: { name, uid: entry.uid, owner: entry.owner, actor: entry.actor, ...(entry.host !== undefined ? { host: entry.host } : {}) } };
+    return { address: { name, uid: entry.uid, owner: entry.owner, actor: entry.actor, ...(entry.host !== undefined ? { host: entry.host } : {}), ...(entry.handle.kind === "participant" ? { participant: true as const } : {}) } };
   }
+
 
   /**
    * The principal a `message` wait's `from` handle names, as `<owner>.<actor>`: the coordinates

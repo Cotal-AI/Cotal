@@ -2,21 +2,29 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { join } from "node:path";
+import { connect } from "@nats-io/transport-node";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
-import { mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, setupSpaceStreams, writeSecretFileAtomic } from "@cotal-ai/core";
+import { actionContext, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, newTakeoverId, setupSpaceStreams, standaloneConnectOpts, writeSecretFileAtomic, type ActionContext, type RunHostPlanes } from "@cotal-ai/core";
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, saveIdpSession, startAuthService } from "@cotal-ai/auth";
 import { recordMesh, userAuthStateDir, type MeshEntry } from "@cotal-ai/workspace";
 import { privateUserHome } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture } from "../../../implementations/auth/smoke/_hosted-auth-fixture.js";
 import { bootDeliveryDaemon } from "../../../implementations/manager/smoke/_boot-delivery.js";
+import { hostTimerWriter } from "../../../implementations/manager/smoke/_timer-writer.js";
+
+export interface InstalledServiceSpace {
+  owner: string;
+  withRunJournal<T>(runId: string, read: (planes: RunHostPlanes, takeoverId: string) => Promise<T>): Promise<T>;
+  withGoals<T>(read: (ctx: ActionContext) => Promise<T>): Promise<T>;
+}
 
 /** A loopback participant space with the stock auth service and an in-memory test identity. */
-export async function withInstalledServiceSpace(label: string, home: string, root: string, scope: string[], run: (space: string) => Promise<void>, registryHome: string, seatCliHome?: string): Promise<void> {
+export async function withInstalledServiceSpace(label: string, home: string, root: string, scope: string[], run: (space: string, fixture: InstalledServiceSpace) => Promise<void>, registryHome: string, seatCliHome?: string, workflowTimers = false): Promise<void> {
   assert.ok(registryHome, "the fixture requires a private CLI registry home");
   const previousHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = registryHome;
   const userHome = privateUserHome();
-  try { await runInstalledServiceSpaces(label, home, root, scope, 1, spaces => run(spaces[0]!), seatCliHome); }
+  try { await runInstalledServiceSpaces(label, home, root, scope, 1, (spaces, fixtures) => run(spaces[0]!, fixtures[0]!), seatCliHome, workflowTimers); }
   finally {
     userHome.restore();
     if (previousHome === undefined) delete process.env.COTAL_HOME;
@@ -39,7 +47,7 @@ export async function withInstalledServiceSpaces(label: string, home: string, ro
   }
 }
 
-async function runInstalledServiceSpaces(label: string, home: string, root: string, scope: string[], count: number, run: (spaces: string[]) => Promise<void>, seatCliHome?: string): Promise<void> {
+async function runInstalledServiceSpaces(label: string, home: string, root: string, scope: string[], count: number, run: (spaces: string[], fixtures: InstalledServiceSpace[]) => Promise<void>, seatCliHome?: string, workflowTimers = false): Promise<void> {
   const keys = await generateKeyPair("EdDSA");
   const jwk = { ...await exportJWK(keys.publicKey), alg: "EdDSA", kid: "fixture", use: "sig" };
   const session = randomUUID(), subject = "fixture-owner";
@@ -63,13 +71,30 @@ async function runInstalledServiceSpaces(label: string, home: string, root: stri
     const idpUrl = `${origin}/api/auth`;
     const broker = await startHostedAuthFixture(label, count, { idpUrl });
     try {
-      const serve = async (index: number, spaces: string[]): Promise<void> => {
-        if (index === broker.accounts.length) return run(spaces);
+      const serve = async (index: number, spaces: string[], fixtures: InstalledServiceSpace[]): Promise<void> => {
+        if (index === broker.accounts.length) return run(spaces, fixtures);
         const { space, auth, store, stateDir, accountPublicKey } = broker.accounts[index]!;
         await setupSpaceStreams({ space, servers: broker.servers, creds: await mintCreds(auth, newIdentity(), "provisioner") });
         const channels = seatCliHome ? [">"] : [];
         const actorScope = seatCliHome ? [...scope, "run", "role:default"] : scope;
-        grantActor(stateDir, { owner: deriveOwnerForIdpSubject((await loadOwnerSecret(store, space))!, origin, subject), actor: "cli", scope: actorScope, allowSubscribe: channels, allowPublish: channels });
+        const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(store, space))!, origin, subject);
+        grantActor(stateDir, { owner, actor: "cli", scope: actorScope, allowSubscribe: channels, allowPublish: channels });
+        const dial = async (profile: Parameters<typeof mintCreds>[2], opts?: Parameters<typeof mintCreds>[3]) => connect({ servers: broker.servers,
+          ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), profile, opts), tls: false }), maxReconnectAttempts: 0 });
+        const fixture: InstalledServiceSpace = {
+          owner,
+          async withRunJournal(runId, read) {
+            const takeoverId = newTakeoverId();
+            const nc = await dial("run-operator", { runOperator: { endpoint: "manager", runId, takeoverId } });
+            try { return await read({ nc, ...await actionContext(nc, space) }, takeoverId); }
+            finally { await nc.close(); }
+          },
+          async withGoals(read) {
+            const nc = await dial("goal-writer", { goalWriter: { endpoint: "manager" } });
+            try { return await read(await actionContext(nc, space)); }
+            finally { await nc.close(); }
+          },
+        };
         const service = await startAuthService({ context: { accountPublicKey, lifecycleUid: mintLifecycleUid() }, space,
           servers: broker.servers, store, storeIdentity: store.identity, stateDir, publicFace: { port: 0, trustedProxy: false } });
         try {
@@ -91,11 +116,17 @@ async function runInstalledServiceSpaces(label: string, home: string, root: stri
             const signIn = { token: session, sub: subject, expiresAt: Math.floor(Date.now() / 1000) + 3600 };
             saveIdpSession(home, idpUrl, signIn);
             if (seatCliHome && seatCliHome !== home) saveIdpSession(seatCliHome, idpUrl, signIn);
-            await serve(index + 1, [...spaces, space]);
+            const timerNc = workflowTimers ? await connect({ servers: broker.servers,
+              ...standaloneConnectOpts({ creds: delivery.ep.wireCreds(), tls: false }), maxReconnectAttempts: 0 }) : undefined;
+            try {
+              const timer = timerNc && await hostTimerWriter(timerNc, space);
+              try { await serve(index + 1, [...spaces, space], [...fixtures, fixture]); }
+              finally { await timer?.stop(); }
+            } finally { await timerNc?.close(); }
           } finally { await delivery.stop(); }
         } finally { await service.close(); }
       };
-      await serve(0, []);
+      await serve(0, [], []);
     } finally { await broker.close(); }
   } finally { await new Promise<void>(resolve => idp.close(() => resolve())); }
 }

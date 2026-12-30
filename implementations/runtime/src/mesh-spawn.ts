@@ -195,6 +195,7 @@ export interface MeshSpawnDeps {
   now: (...args: Parameters<MeshHandler["now"]>) => ReturnType<MeshHandler["now"]>;
   presenceRows: (...args: Parameters<MeshHandler["presenceRows"]>) => ReturnType<MeshHandler["presenceRows"]>;
   roster: () => MeshHandler["roster"];
+  participantBound(name: string): boolean;
   worktreeHolders: () => MeshHandler["worktreeHolders"];
 }
 
@@ -533,9 +534,12 @@ export class MeshSpawn {
       // Register the run-roster entry `turn` addresses and a handoff resolves to, by the same
       // identity the discharge despawns (see spawnDespawnTarget).
       const address = spawnDespawnTarget(ext, fact);
-      this.roster.set(parseAgentHandle(handle.agent).name, {
+      const { name, uid } = parseAgentHandle(handle.agent);
+      if (this.deps.participantBound(name))
+        throw new EffectError("L4000", "spawn", `spawn(${req.persona}) cannot replace participant roster name ${name}`);
+      this.roster.set(name, {
         handle,
-        uid: parseAgentHandle(handle.agent).uid,
+        uid,
         goalId: ref.goalId,
         ...(address !== undefined ? { owner: address.owner, actor: address.actor } : {}),
         ...(permits !== undefined ? { permits } : {}),
@@ -543,7 +547,7 @@ export class MeshSpawn {
         ...(typeof ext.host === "string" ? { host: ext.host } : {}),
       });
       if (typeof handle.worktree === "string")
-        this.worktreeHolders.set(handle.worktree, { name: parseAgentHandle(handle.agent).name, uid: parseAgentHandle(handle.agent).uid });
+        this.worktreeHolders.set(handle.worktree, { name, uid });
       return handle;
     } catch (e) {
       const tree = typeof ext?.worktree === "string" ? ext.worktree : req.worktree;

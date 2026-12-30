@@ -41,7 +41,7 @@ if (subcommand === "seat") {
   await endpoint.start();
   const seen = new Set<string>();
   const trace = (event: Record<string, unknown>) => appendFileSync(e.U4_TRACE!, JSON.stringify({ owner: e.COTAL_OWNER, actor: e.COTAL_ACTOR, uid: e.COTAL_LIFECYCLE_UID, ...event }) + "\n");
-  trace({ kind: "joined" });
+  trace({ kind: "joined", cwd: process.cwd() });
   const timer = setInterval(async () => {
     try {
       const pulled = await endpoint.invokeService("manager", "turn-pending", undefined, { target: { mode: "self" }, deadlineMs: 5000 });
@@ -74,6 +74,7 @@ if (subcommand === "tool-seat") {
   const { appendFileSync, existsSync, readFileSync } = await import("node:fs");
   const { mintLifecycleUid, parseEpSubject, turnNoticeFilter } = await import("@cotal-ai/core");
   const config = configFromEnv();
+  if (config.name === "toolowned") config.meta = { ...config.meta, "ai.cotal.managed-participant": "1" };
   const mesh = new MeshAgent(config);
   const trace = (event: Record<string, unknown>) => appendFileSync(process.env.U4_TRACE!, JSON.stringify({ actor: config.userAuth!.actor, uid: config.lifecycleUid, ...event,
     ...(typeof event.text === "string" ? { text: event.text.replace(/"token"\s*:\s*"[^"]+"/g, '"token":"[redacted]"') } : {}),
@@ -90,7 +91,7 @@ if (subcommand === "tool-seat") {
   };
   try {
     await mesh.start();
-    trace({ kind: "tool-joined", runCapability: config.capabilities?.includes("run"), managerPinned: !!config.managerInstanceId });
+    trace({ kind: "tool-joined", runCapability: config.capabilities?.includes("run"), managerPinned: !!config.managerInstanceId, cwd: process.cwd() });
     if (tool) trace({ kind: "tool-guidance", truthful: tool.description.includes("managed agent on a user-auth mesh") && !tool.description.includes("static authentication with issued caller authority") });
     if (["toolask", "toolasklost", "toolaskstop", "toolaskcold", "toolaskidle", "toolaskobserve"].includes(config.name)) {
       if (config.name === "toolask") {
@@ -240,7 +241,7 @@ if (subcommand === "tool-seat") {
     } else if (config.name === "toolpage") {
       trace({ kind: "tool-page", ...await tool.run(mesh, config, parseToolArgs(tool, { verb: "ps", page: { limit: 1 } })) });
     } else {
-      const started = await tool.run(mesh, config, { verb: "start", source: 'await checkpoint("child-owned", "Native child decision", { timeout: "1m" }); await checkpoint("child-finish", "Finish resumed child run", { timeout: "1m" });' });
+      const started = await tool.run(mesh, config, { verb: "start", source: 'const labels = { participant: "participant" }; log(labels.participant); await checkpoint("child-owned", "Native child decision", { timeout: "1m" }); await checkpoint("child-finish", "Finish resumed child run", { timeout: "1m" });' });
       trace({ kind: "tool-start", ...started });
       const runId = started.text.match(/Started run (run-[a-f0-9]+)/)?.[1];
       if (!runId || started.isError) throw new Error("native child cotal_run start refused");
@@ -274,8 +275,56 @@ if (subcommand === "tool-seat") {
         if (!status.isError && status.text.includes(": completed,")) { trace({ kind: "tool-completed", runId }); return true; }
         return false;
       });
-      for (const scenario of ["parent-denied", "parent-restored", "stale-uid", "wrong-instance"]) {
-        await waitFor(() => existsSync(process.env.MC_CONTROL!) && readFileSync(process.env.MC_CONTROL!, "utf8") === scenario);
+      await waitFor(() => existsSync(process.env.MC_CONTROL!) && readFileSync(process.env.MC_CONTROL!, "utf8") === "schedule-self-wake");
+      const uncertain = await tool.run(mesh, config, parseToolArgs(tool, {
+        verb: "start",
+        source: 'try { const bind = participant; await bind(); } catch (_) { log("primitive value unavailable"); }',
+      }));
+      trace({ kind: "tool-wake-uncertain", runId: /^Started run (run-[a-f0-9]{32})\b/.exec(uncertain.text)?.[1], ...uncertain });
+      const reused = await tool.run(mesh, config, parseToolArgs(tool, {
+        verb: "start",
+        source: 'await participant({ name: "first" }); await participant({ name: "second" });',
+      }));
+      trace({ kind: "tool-wake-reused-name", runId: /^Started run (run-[a-f0-9]{32})\b/.exec(reused.text)?.[1], ...reused });
+      const wakeStart = await tool.run(mesh, config, parseToolArgs(tool, {
+        verb: "start",
+        source: 'await sleep("2s", { name: "wake-delay" }); async function bindCaller() { return await participant({ name: "wake-self" }); } const seat = await bindCaller(); await turn(seat, { name: "scheduled-self-wake", deadline: "30s" });',
+      }));
+      const wakeRunId = /^Started run (run-[a-f0-9]{32})\b/.exec(wakeStart.text)?.[1];
+      trace({ kind: "tool-wake-start", runId: wakeRunId, ...wakeStart });
+      const concurrent = await tool.run(mesh, config, parseToolArgs(tool, {
+        verb: "start",
+        source: 'const seat = await participant(); await sleep("2s", { name: "wake-delay" }); await turn(seat, { name: "concurrent-wake", deadline: "30s" });',
+      }));
+      const concurrentRunId = /^Started run (run-[a-f0-9]{32})\b/.exec(concurrent.text)?.[1];
+      trace({ kind: "tool-wake-concurrent", runId: concurrentRunId, ...concurrent });
+      const wakes = new Set([wakeRunId, concurrentRunId]);
+      for (const scenario of ["parent-denied", "parent-restored", "stale-uid", "wrong-instance", "wake-authority"]) {
+        await waitFor(async () => {
+          if (wakes.size > 0) {
+            const pending = mesh.peekPendingTurns(true);
+            const other = pending && [...wakes].find((runId) => runId && pending.text.includes(`<run-context run="${runId}" step="/turn:`));
+            if (pending && other && readFileSync(process.env.MC_CONTROL!, "utf8") === "release-self-wakes") {
+              wakes.delete(other);
+              trace({ kind: "tool-wake-pulled", runId: other, goalIds: pending.goalIds });
+              mesh.commitSurfacedTurns(pending.goalIds);
+              if (pending.goalIds.length === 1) {
+                const yielded = await mesh.yieldTurn("done", { turn: pending.goalIds[0]! });
+                trace({ kind: "tool-wake-yield", runId: other, goalId: pending.goalIds[0], ok: yielded.ok });
+              }
+            }
+          }
+          return existsSync(process.env.MC_CONTROL!) && readFileSync(process.env.MC_CONTROL!, "utf8") === scenario;
+        });
+        if (scenario === "wake-authority") {
+          for (const name of ["expires", "revoked-admission", "unreadable-grant", "lost-grant"]) {
+            const result = await tool.run(mesh, config, parseToolArgs(tool, { verb: "start",
+              source: `const seat = await participant(); await checkpoint("release", "Release ${name}", { timeout: "2m" }); await turn(seat, { name: ${JSON.stringify(name)}, deadline: "5s" });`,
+            }));
+            trace({ kind: `tool-wake-${name}`, runId: /^Started run (run-[a-f0-9]{32})\b/.exec(result.text)?.[1], ...result });
+          }
+          continue;
+        }
         const originalUid = config.lifecycleUid, originalInstance = config.managerInstanceId;
         if (scenario === "stale-uid") config.lifecycleUid = mintLifecycleUid();
         if (scenario === "wrong-instance") config.managerInstanceId = mintLifecycleUid();
@@ -297,24 +346,24 @@ import assert from "node:assert/strict";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:http";
 import { createServer as createTcpServer, connect as tcpConnect, type Server as TcpServer, type Socket } from "node:net";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { connect } from "@nats-io/transport-node";
-import { jetstreamManager } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import {
   CotalEndpoint, createSpaceAuth, mintCreds, newIdentity, mintLifecycleUid, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, isReachable, remoteManagerActors, remoteManagerRegistrationProof,
-  eventChannel, loadAgentFile, readRunAdmission, replayRunJournal, runDriverCaller,
+  actionContext, eventChannel, loadAgentFile, readCheckpointSettle, readGoalIndex, readGoalResult, readGoalSpec, readRunAdmission, replayRunJournal, runDriverCaller,
   openRecordsBucket, createRunSpec, readRunRecord, writeRunStatus, newTakeoverId, turnNoticeSubject, type RunListPage,
-  EpEnvelopeError, lifecycleBlockedFrom, replyRefusedBeforeEffect, type RunStatusView,
+  EpEnvelopeError, lifecycleBlockedFrom, replyRefusedBeforeEffect,
   RUN_HOST_KIND, COTAL_LANG_RUN_HOST, type RunHost, type RunHostDrive,
-  issuedUserCaller, resolveService, invokeCommand, parseEpSubject, type AgentHandle, type EpCaller, type Connector, type EpAttributedReply, type EpServeContext, type RuntimeProvider, registry,
+  issuedUserCaller, resolveService, invokeCommand, parseEpSubject, type AgentHandle, type EpCaller, type Connector, type EpAttributedReply, type EpServeContext, type RunStatusView, type RuntimeProvider, registry,
 } from "@cotal-ai/core";
 import { authDir, userAuthStateDir, workspaceSecretStore, saveSpaceAuth, recordMesh, assertUserAuthInfo } from "@cotal-ai/workspace";
 import {
   cotalAuthProvider, saveIdpSession, grantActor, loadAuthServiceInfo, saveAuthServiceInfo, loadOwnerSecret, loadPinnedIdp,
-  deriveOwnerForIdpSubject, findActorUnified, revokeActor,
+  deriveOwnerForIdpSubject, findActorUnified, narrowManagedActor, revokeActor,
 } from "@cotal-ai/auth";
 import { Manager, type ManagerOptions } from "../src/manager.js";
 import { managerClusterArtifacts } from "../src/manager-service-contract.js";
@@ -359,6 +408,45 @@ async function until(fn: () => boolean | Promise<boolean>, label: string, ms = 2
   const end = Date.now() + ms;
   while (!await fn()) { if (Date.now() > end) throw new Error(label); await wait(100); }
 }
+
+type WakeStep = {
+  kind: string;
+  name: string;
+  state: string;
+  status?: string;
+  requestId?: string;
+  result?: { kind?: string; agent?: string };
+  external?: Record<string, unknown>;
+  error?: { code: string; message: string };
+};
+
+async function observeScheduledSelfWake(
+  readJournal: () => Promise<WakeStep[]>,
+  readSettle: (token: string) => Promise<Awaited<ReturnType<typeof readCheckpointSettle>>>,
+): Promise<{ binding: WakeStep; steps: WakeStep[] }> {
+  await until(async () => {
+    const steps = await readJournal();
+    const begin = steps.find((step) => step.kind === "sleep" && step.name === "wake-delay" && step.state === "pending");
+    if (!begin?.requestId) return false;
+    const settled = steps.find((step) => step.kind === "sleep" && step.name === "wake-delay" && step.state === "settled");
+    if (settled && settled.status !== "ok") throw new Error(`scheduled self-wake setup: sleep failed: ${JSON.stringify(settled.error)}`);
+    if (settled?.requestId !== begin.requestId) return false;
+    const fact = await readSettle(begin.requestId);
+    if (fact?.settle !== "expired") return false;
+    console.log(`  wake-delay: expired checkpoint settle for journal request ${fact.token}`);
+    return true;
+  }, "scheduled self-wake setup: no expired checkpoint settle for wake-delay's journaled request id", 20_000);
+
+  let binding: WakeStep | undefined;
+  let steps: WakeStep[] = [];
+  await until(async () => {
+    steps = await readJournal();
+    binding = steps.find((step) => step.kind === "participant" && step.name === "wake-self" && step.state === "settled");
+    return binding !== undefined;
+  }, "scheduled self-wake: wake-self has no settled participant entry after the timer expired", 10_000);
+  return { binding: binding!, steps };
+}
+
 function successful(r: EpAttributedReply): Record<string, unknown> {
   if (!r.reply.ok) throw new Error(`endpoint refused ${r.reply.error?.code}: ${r.reply.error?.message}; ${JSON.stringify(r.reply.error?.details)}`);
   return r.reply.data as Record<string, unknown>;
@@ -627,6 +715,8 @@ try {
   recordMesh({ space, server: servers, root, mode: "user", policy: { events: "required" }, userAuth: assertUserAuthInfo(prepared.publicAuth), ts: new Date().toISOString() });
   const state = remote.loadOrCreateRemoteManagerIdentity(root, space);
   const connector: Connector = { kind: "connector", name: "u4-seat", requires: ["node"], eventChannel,
+    supportsTurnRelay: true,
+    supportsManagedParticipantRelay: true,
     buildLaunch: (o) => {
       assert(o.userAuth && o.lifecycleUid);
       const env: Record<string, string> = {};
@@ -643,6 +733,8 @@ try {
   const authorityOperatorCalls: Array<{ instance: string; runId?: string; answering: boolean }> = [];
   const receivedAnswers: Array<{ instance: string; subject: EpServeContext["subject"] }> = [];
   const receivedPeerPulls: string[] = [];
+  let unreadableWakeAuthority = false;
+  const unavailableWakeReads: number[] = [];
   const callAuthority = (request: Parameters<NonNullable<typeof cotalAuthProvider.managerServiceAuthority>>[0]["request"]) => cotalAuthProvider.managerServiceAuthority!({ ...callArgs, request });
   // One participant manager for `owner`, registered through the stock authority. #3959 boots a
   // second one from another root, as an owner running a manager per host does.
@@ -661,7 +753,7 @@ try {
     } });
   } };
   registry.register(detachableRuntime);
-  const remoteManager = async (workspaceRoot: string, state: ReturnType<typeof remote.loadOrCreateRemoteManagerIdentity>, runtime = "pty"): Promise<Manager> => {
+  const remoteManager = async (workspaceRoot: string, state: ReturnType<typeof remote.loadOrCreateRemoteManagerIdentity>, runtime = "pty") => {
     const prep = await callAuthority(remote.remoteManagerAuthorityRequest(state, "cli", "prepare"));
     const supervisorCreds = remote.materialCredential(prep, "supervisor", state.identities.supervisor);
     const executorCreds = remote.materialCredential(prep, "executor", state.identities.executor);
@@ -684,6 +776,7 @@ try {
       renewExecutor: async () => remote.materialCredential(await callAuthority(remote.remoteManagerAuthorityRequest(state, "cli", "renew", { registrationProof: proof })), "executor", state.identities.executor),
       runHosting: remote.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: standing.accountPublicKey, processEpoch: registered.processEpoch,
         requestRunAdmission: (request) => cotalAuthProvider.requestRemoteRunAdmission!({ ...callArgs, request }),
+        requestRunRevoke: (request) => cotalAuthProvider.requestRemoteRunRevoke!({ ...callArgs, request }),
         requestRunAttempt: (request) => {
           if (request.operator) {
             authorityOperatorCalls.push({
@@ -696,6 +789,14 @@ try {
           return cotalAuthProvider.requestRemoteRunAttempt!({ ...callArgs, request });
         }, call: callAuthority,
       }),
+      authorizeParticipation: async (caller) => {
+        if (unreadableWakeAuthority && caller.actor === "toolowned") {
+          unavailableWakeReads.push(Date.now());
+          throw new Error("fixture: issuing-host participation read unavailable");
+        }
+        const request = remote.remoteManagerParticipationAuthorizationRequest(state, "cli", proof, registered.processEpoch, caller);
+        return remote.remoteManagerParticipationAuthorized(await cotalAuthProvider.authorizeRemoteManagerParticipation!({ ...callArgs, request }), request, owner);
+      },
       authorizeAdmin: async (caller) => {
         const request = remote.remoteManagerAdminAuthorizationRequest(state, "cli", proof, registered.processEpoch, caller);
         const response = await cotalAuthProvider.authorizeRemoteManagerAdmin!({ ...callArgs, request });
@@ -744,9 +845,10 @@ try {
     return pull(caller);
   };
   await started.start();
-  return started;
+  return { manager: started, participationAuthority: remoteAuthority };
   };
-  manager = await remoteManager(root, state);
+  const primary = await remoteManager(root, state);
+  manager = primary.manager;
   const connectorBoundary = manager as unknown as { resolveConnector: (agent: string) => Promise<Connector> };
   const resolveConnector = connectorBoundary.resolveConnector.bind(manager);
   connectorBoundary.resolveConnector = async (agent) => { connectorResolutions++; return resolveConnector(agent); };
@@ -783,7 +885,7 @@ try {
   mkdirSync(join(rootB, ".cotal"), { recursive: true });
   const stateB = remote.loadOrCreateRemoteManagerIdentity(rootB, space);
   otherInstance = stateB.instanceId;
-  managerB = await remoteManager(rootB, stateB);
+  managerB = (await remoteManager(rootB, stateB)).manager;
   const onA = servedBy(manager!), onB = servedBy(managerB);
   mkdirSync(cliHome, { recursive: true });
   process.env.COTAL_HOME = cliHome;
@@ -1051,7 +1153,7 @@ try {
   mkdirSync(join(stopRoot, ".cotal", "agents"), { recursive: true });
   writeAskPersona(stopRoot, "toolaskstop");
   const stopState = remote.loadOrCreateRemoteManagerIdentity(stopRoot, space);
-  managerB = await remoteManager(stopRoot, stopState, "u4-detachable");
+  managerB = (await remoteManager(stopRoot, stopState, "u4-detachable")).manager;
   const stopControl = await controlFor(stopState.instanceId);
   const stoppedRun = String(successful(await stopControl.invokeService("manager", "run-start", {
     source: askSource("toolaskstop", stopState.instanceId, "35s"), file: "native-u4.cotal.js",
@@ -1107,9 +1209,121 @@ try {
   check("MC-2 genuine managed child inspects answers and resumes its released recorded run", trace().some((e) => e.kind === "tool-resume" && e.isError !== true) && trace().some((e) => e.kind === "tool-answer-finish" && e.isError !== true));
   const childRunId = firstToolStatus!.runId as string;
   const childAdmission = (await admissions.get(childRunId)!).admission;
-  const joinedTool = trace().find((e) => e.kind === "tool-joined")!;
+  const joinedTool = trace().find((e) => e.kind === "tool-joined" && e.actor === "toolowned")!;
   check("MC-3 real child run admission records own issued owner actor and UID", childAdmission.provenance.kind === "issued" && childAdmission.caller.owner === owner && childAdmission.caller.actor === "toolowned" && childAdmission.caller.uid === joinedTool.uid);
   check("MC-7 shipped tool help describes managed user-auth issuance without static-only claim", trace().find((e) => e.kind === "tool-guidance")?.truthful === true);
+
+  writeFileSync(join(root, ".cotal", "agents", "wakepeer.md"), "---\nname: wakepeer\nagent: u4-seat\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\nIndependent seat in the managed caller's working directory.\n");
+  assert.equal((await manager.startAgent({ name: "wakepeer", cwd: root }, `${owner}.cli`)).ok, true, "scheduled self-wake setup: peer launch failed");
+  await until(() => trace().some((e) => e.kind === "joined" && e.actor === "wakepeer" && e.cwd !== undefined), "scheduled self-wake setup: same-folder peer did not join");
+  const wakePeer = trace().find((e) => e.kind === "joined" && e.actor === "wakepeer")!;
+  assert.ok(typeof joinedTool.cwd === "string" && typeof wakePeer.cwd === "string" && typeof wakePeer.uid === "string" && wakePeer.uid !== joinedTool.uid,
+    "scheduled self-wake setup: missing working directories or distinct lifecycle UIDs");
+  assert.equal(realpathSync(wakePeer.cwd), realpathSync(joinedTool.cwd), "scheduled self-wake setup: both seats must share the same canonical folder");
+
+  const wakeRecords = await openRecordsBucket(recordsNc, space);
+  const noParticipantVersion = (await readRunRecord(wakeRecords, "manager", childRunId))?.spec.value.pins.languageVersion;
+  cell("a managed run without a participant call stays on language version 2",
+    noParticipantVersion === "2", { runId: childRunId, recorded: noParticipantVersion });
+  const managedGrant = findActorUnified(hostDir, owner, "toolowned");
+  assert.ok(managedGrant?.kind === "managed-agent" && managedGrant.lifecycleUid === childAdmission.caller.uid &&
+    managedGrant.custody?.kind === "remote-manager" && managedGrant.custody.instanceId === state.instanceId && managedGrant.scope.includes("run"),
+    "managed participation setup: the issued caller needs a current run grant in its Manager's custody");
+  const { participationAuthority } = primary;
+  const freshParticipation = await participationAuthority.authorizeParticipation!({ owner, actor: "toolowned", lifecycleUid: childAdmission.caller.uid });
+  cell("the issuing host authorizes the running managed caller with run for participation", freshParticipation, { authorized: freshParticipation });
+
+  const unsupportedSelf = "participant() binds the conversation or running agent that started this run, in the custody of the Manager that admitted it";
+  const cliParticipant = await start('const self = await participant(); await turn(self, { name: "cli-participant-must-not-send" });');
+  await until(async () => (await readRunRecord(wakeRecords, "manager", cliParticipant))?.status?.value.state === "failed", "CLI participant refusal");
+  const cliAdmission = (await admissions.get(cliParticipant))?.admission;
+  assert.ok(cliAdmission?.provenance.kind === "issued" && cliAdmission.caller.actor === "cli" &&
+    cliAdmission.caller.owner === owner && cliAdmission.caller.uid === row.lifecycleUid, "the refusal must come from the issued CLI run");
+  const cliSteps = (await status(cliParticipant)).journal as RunStatusView["journal"];
+  const refusedParticipant = cliSteps.find(step => step.kind === "step" && step.effect === "participant" && step.state === "settled");
+  cell("participant refuses the issued CLI caller before sending a turn", refusedParticipant?.kind === "step" &&
+    refusedParticipant.status === "failed" && refusedParticipant.errorCode === "L4000" && refusedParticipant.errorMessage === unsupportedSelf &&
+    !cliSteps.some(step => step.kind === "step" && step.effect === "turn") &&
+    !trace().some(event => event.kind === "turn" && event.run === cliParticipant), { refusedParticipant });
+
+  writeFileSync(controlPath, "schedule-self-wake");
+  const wakeTrace = (kind: string, runId?: string) => trace().find((event) => event.actor === "toolowned" && event.kind === kind && (runId === undefined || event.runId === runId));
+  await until(() => !!(wakeTrace("tool-wake-start") ?? wakeTrace("tool-failure")), "scheduled self-wake setup: toolowned returned no cotal_run start result");
+  const wakeStart = wakeTrace("tool-wake-start");
+  assert.ok(wakeStart && wakeStart.isError !== true && typeof wakeStart.runId === "string",
+    `scheduled self-wake setup: cotal_run start refused or returned no run id: ${String(wakeStart?.text ?? wakeTrace("tool-failure")?.reason)}`);
+  const wakeRunId = wakeStart.runId;
+  const uncertainRunId = wakeTrace("tool-wake-uncertain")?.runId;
+  assert.ok(typeof uncertainRunId === "string", "scheduled self-wake setup: uncertain-source run did not start");
+  const uncertainVersion = (await readRunRecord(wakeRecords, "manager", uncertainRunId))?.spec.value.pins.languageVersion;
+  cell("a managed run with an uncertain participant reference pins language version 3", uncertainVersion === "3", { recorded: uncertainVersion, expected: "3" });
+  const reusedRunId = wakeTrace("tool-wake-reused-name")?.runId;
+  assert.ok(typeof reusedRunId === "string", "scheduled self-wake setup: name-reuse run did not start");
+  await until(async () => (await readRunRecord(wakeRecords, "manager", reusedRunId))?.status?.value.state === "failed", "participant name-reuse run did not refuse the duplicate");
+  const reusedSteps = (await status(reusedRunId)).journal as Array<{ effect?: string; name?: string; status?: string; errorMessage?: string }>;
+  check("participant refuses a second binding using its already-bound inventory name",
+    reusedSteps.some((step) => step.effect === "participant" && step.name === "first" && step.status === "ok") &&
+    reusedSteps.some((step) => step.effect === "participant" && step.name === "second" && step.status === "failed" && step.errorMessage?.includes("cannot replace roster name toolowned")));
+  const wakeAdmission = (await admissions.get(wakeRunId)!)?.admission;
+  assert.ok(wakeAdmission?.provenance.kind === "issued" && wakeAdmission.caller.owner === owner &&
+    wakeAdmission.caller.actor === "toolowned" && wakeAdmission.caller.uid === joinedTool.uid,
+    "scheduled self-wake setup: the run was not admitted under toolowned's issued lifecycle");
+  const wakeTakeover = newTakeoverId();
+  const wakeReaderCreds = await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: "manager", runId: wakeRunId, takeoverId: wakeTakeover } });
+  const wakeReader = await connect({ servers, ...standaloneConnectOpts({ creds: wakeReaderCreds, tls: false }), maxReconnectAttempts: 0 });
+  connections.push(wakeReader);
+  const wakeJs = jetstream(wakeReader), wakeJsm = await jetstreamManager(wakeReader);
+  // Read EPF over the fixture Manager's standing goal-writer, which outlives this run's driver.
+  const goalJsm = (manager as unknown as { goalWriterComponent: { goalWriter: { ctx: { jsm: typeof wakeJsm } } } }).goalWriterComponent.goalWriter.ctx.jsm;
+  const readWakeJournal = async (): Promise<WakeStep[]> => {
+    const { records } = await replayRunJournal(wakeJs, wakeJsm, space, wakeRunId, wakeTakeover);
+    return records.flatMap(({ record }) => record.kind === "step" ? [record.entry as WakeStep] : []);
+  };
+  const { binding, steps: wakeSteps } = await observeScheduledSelfWake(readWakeJournal,
+    (token) => readCheckpointSettle(goalJsm, space, { endpoint: "manager", token }));
+  const wakeVersion = (await readRunRecord(wakeRecords, "manager", wakeRunId))?.spec.value.pins.languageVersion;
+  assert.ok(wakeVersion, "scheduled self-wake setup: missing recorded language version");
+  cell("a managed run with participant in a helper pins language version 3", wakeVersion === "3", { recorded: wakeVersion, expected: "3" });
+  const selfWakeCell = "a managed seat can schedule a durable turn for itself";
+  if (binding.status === "failed" && binding.error?.code === "L4000" && binding.error.message === unsupportedSelf) {
+    assert.ok(!wakeSteps.some((step) => step.kind === "turn") && !wakeTrace("tool-wake-pulled") &&
+      !trace().some((e) => e.actor === "wakepeer" && e.kind === "turn" && e.run === wakeRunId),
+      "scheduled self-wake: a turn was dispatched despite the participant refusal");
+    cell(selfWakeCell, false, `${binding.error.code}: ${binding.error.message}`);
+  } else {
+    assert.equal(binding.status, "ok", `scheduled self-wake: unexpected participant result: ${JSON.stringify(binding.error)}`);
+    const target = binding.external;
+    assert.ok(target?.owner === owner && target.actor === "toolowned" && target.uid === joinedTool.uid && target.name === "toolowned" && target.host === state.instanceId &&
+      binding.result?.kind === "participant" && binding.result.agent === `${target.name}#${target.uid}`,
+      "scheduled self-wake: participant did not bind toolowned's issued owner, actor and lifecycle");
+    const concurrentRunId = wakeTrace("tool-wake-concurrent")?.runId;
+    assert.ok(typeof concurrentRunId === "string", "concurrent managed wake did not start");
+    const liveRelay = (manager as unknown as { turnRelay: { pendingTurns: Map<string, { goalId: string; managedRun?: string; seat: { uid: string } }> } }).turnRelay;
+    const acceptedWakes = () => [...liveRelay.pendingTurns.values()].filter((p) => p.managedRun === wakeRunId || p.managedRun === concurrentRunId);
+    await until(() => acceptedWakes().length === 2, "both runs must be accepted while the same seat is holding dispatch", 12_000);
+    const accepted = acceptedWakes();
+    check("concurrent managed wakes are eligible for the exact same seat while dispatch is held",
+      accepted.every((p) => p.seat.uid === joinedTool.uid) && new Set(accepted.map((p) => p.goalId)).size === 2);
+    writeFileSync(controlPath, "release-self-wakes");
+    await until(() => !!wakeTrace("tool-wake-pulled", wakeRunId), "scheduled self-wake: the bound seat did not pull a turn", 12_000);
+    const turn = (await readWakeJournal()).find((step) => step.kind === "turn" && step.name === "scheduled-self-wake" && step.state === "pending");
+    const pulled = wakeTrace("tool-wake-pulled", wakeRunId)!;
+    assert.ok(turn?.requestId && pulled.runId === wakeRunId && pulled.uid === joinedTool.uid,
+      "scheduled self-wake: no correlated turn request and native seat pull");
+    assert.deepEqual(pulled.goalIds, [turn.requestId], "scheduled self-wake: the seat must pull exactly the turn's own goal");
+    await until(async () => ((await status(wakeRunId)).status as { state?: string })?.state === "completed", "scheduled self-wake: run did not complete after the seat yielded", 12_000);
+    await until(async () => ((await status(concurrentRunId)).status as { state?: string })?.state === "completed", "concurrent wake did not complete after the seat yielded", 12_000);
+    const wakeEvents = trace();
+    assert.equal(wakeEvents.filter((e) => e.actor === "toolowned" && e.kind === "tool-wake-pulled" && e.runId === wakeRunId).length, 1);
+    assert.equal(wakeEvents.filter((e) => e.actor === "toolowned" && e.kind === "tool-wake-yield" && e.runId === wakeRunId && e.goalId === turn.requestId && e.ok === true).length, 1);
+    assert.equal(wakeEvents.filter((e) => e.actor === "wakepeer" && e.kind === "turn" && e.run === wakeRunId).length, 0, "same-folder peer must not pull the caller's wake");
+    check("concurrent wakes have independent yields and neither runs on the same-folder peer",
+      wakeEvents.filter((e) => e.actor === "toolowned" && e.kind === "tool-wake-yield" && e.runId === concurrentRunId && e.ok === true &&
+        e.goalId === accepted.find((p) => p.managedRun === concurrentRunId)?.goalId).length === 1 &&
+      !wakeEvents.some((e) => e.actor === "wakepeer" && e.kind === "turn" && e.run === concurrentRunId));
+    check("completion of both self-wake runs leaves the issued caller running", observer.getRoster().some((p) => p.card.name === "toolowned" && p.lifecycleUid === joinedTool.uid && p.status !== "offline"));
+    cell(selfWakeCell, true, undefined);
+  }
   grantActor(hostDir, { ...row, owner, actor: "cli", scope: ["spawn", "supervise", "admin"], lifecycleUid: row.lifecycleUid });
   const beforeParentDenial = drives.size;
   const recordsBeforeParentDenial = await runCount();
@@ -1130,6 +1344,75 @@ try {
       await until(async () => drives.size === before + 1 && await runCount() === recordsBefore + 1, "native tool parent-restored recorded", 10_000).catch(() => {});
     }
     check(`MC-5 ${scenario} uses authentic child caller without new acceptance on denial`, (trace().find((e) => e.kind === `tool-${scenario}`)?.isError === true) === (scenario !== "parent-restored") && drives.size === before + (scenario === "parent-restored" ? 1 : 0) && await runCount() === recordsBefore + (scenario === "parent-restored" ? 1 : 0));
+  }
+  if (binding.status === "ok") {
+    writeFileSync(controlPath, "wake-authority");
+    const goalContext = (manager as unknown as { goalWriterComponent: { goalWriter: { ctx: Awaited<ReturnType<typeof actionContext>> } } }).goalWriterComponent.goalWriter.ctx;
+    const relay = (manager as unknown as { turnRelay: { pendingTurns: Map<string, { managedRun?: string; ref: Parameters<typeof readGoalSpec>[1]; pulledAt?: number; deadlineAt?: number }> } }).turnRelay;
+    const ready = async (name: string) => {
+      await until(() => !!wakeTrace(`tool-wake-${name}`), `${name}: issued cotal_run start`);
+      const event = wakeTrace(`tool-wake-${name}`)!;
+      assert.ok(event.isError !== true && typeof event.runId === "string", `${name}: ${event.text}`);
+      const runId = event.runId;
+      await until(async () => ((await status(runId)).journal as RunStatusView["journal"]).some(row =>
+        row.kind === "step" && row.name === "release" && row.state === "pending" && row.deadlineAt !== undefined), `${name}: broker checkpoint armed`);
+      return runId;
+    };
+    const answer = async (runId: string) => successful(await endpoint.invokeService("manager", "run-answer", { runId, stepKey: "/checkpoint:release#0", value: "release" }));
+    const held = async (runId: string) => {
+      const pending = () => [...relay.pendingTurns.values()].find(p => p.managedRun === runId);
+      await until(() => pending()?.pulledAt !== undefined, `${runId}: accepted managed goal pulled by the issued connector`, 4_500);
+      return pending()!;
+    };
+    const failedTurn = async (runId: string, verify: (row: Extract<RunStatusView["journal"][number], { kind: "step" }>) => boolean) =>
+      await until(async () => ((await status(runId)).journal as RunStatusView["journal"]).some(row =>
+        row.kind === "step" && row.effect === "turn" && row.state === "settled" && verify(row)), `${runId}: expected failed turn`);
+
+    const expires = await ready("expires");
+    await answer(expires);
+    const expired = await held(expires);
+    const original = await readGoalSpec(goalContext, expired.ref);
+    assert.ok(original?.value.readinessDeadlineMs && expired.deadlineAt === original.value.acceptedAt + original.value.readinessDeadlineMs);
+    await failedTurn(expires, row => row.errorCode === "L4003");
+    assert.deepEqual(await readGoalSpec(goalContext, expired.ref), original);
+    assert.ok(Date.now() >= expired.deadlineAt);
+    check("a pulled managed wake expires at its recorded deadline without changing the acceptance", !wakeTrace("tool-wake-yield", expires));
+
+    const revoked = await ready("revoked-admission");
+    await answer(revoked);
+    const accepted = await held(revoked);
+    assert.equal((await hosting.revoke(revoked, `${owner}.cli`, "fixture revoked before dispatch")).runId, revoked);
+    const managerPull = (manager as unknown as { serveTurnPending(caller: EpCaller): Promise<{ turns: { goalId: string }[] }> }).serveTurnPending.bind(manager);
+    assert.ok(!(await managerPull(wakeAdmission.caller)).turns.some(turn => turn.goalId === accepted.ref.goalId), "revoked admission remained eligible at pull");
+    check("revocation hides a previously pulled managed wake from a fresh pull", !wakeTrace("tool-wake-yield", revoked));
+
+    const unreadable = await ready("unreadable-grant");
+    unreadableWakeAuthority = true;
+    try {
+      await answer(unreadable);
+      await until(() => unavailableWakeReads.length >= 2, "unreadable issuer authority must retry under the wake's deadline", 4_500);
+      const journal = await journals.get(unreadable)!();
+      const entries = journal.records.flatMap(({ record }) => record.kind === "step" ? [record.entry as WakeStep] : []);
+      const ids = new Set(entries.filter(entry => entry.kind === "turn").map(entry => entry.requestId));
+      assert.equal(ids.size, 1, "issuer retries changed the goal id");
+      const goalId = [...ids][0];
+      assert.ok(goalId);
+      const ref = { endpoint: "manager", caller: runDriverCaller(unreadable, owner), goalId };
+      await failedTurn(unreadable, row => row.errorCode === "L4003");
+      assert.equal(await readGoalSpec(goalContext, ref), undefined);
+      assert.equal(await readGoalIndex(goalContext, ref), undefined);
+      assert.equal(await readGoalResult(goalContext, ref), undefined);
+      check("unreadable issuer authority retries one goal until expiry without recording a relay", !wakeTrace("tool-wake-yield", unreadable));
+    } finally { unreadableWakeAuthority = false; }
+
+    const lostGrant = await ready("lost-grant");
+    const target = { owner, actor: "toolowned", lifecycleUid: wakeAdmission.caller.uid };
+    narrowManagedActor(hostDir, target, managedGrant, { scope: managedGrant.scope.filter(scope => scope !== "run" && scope !== "admin") });
+    assert.equal(await participationAuthority.authorizeParticipation!(target), false);
+    await answer(lostGrant);
+    await failedTurn(lostGrant, row => /did not authorize this managed lifecycle/.test(row.errorMessage ?? ""));
+    check("grant lost after binding refuses the next relay and leaves the exact caller running",
+      ![...relay.pendingTurns.values()].some(p => p.managedRun === lostGrant) && observer.getRoster().some(p => p.card.name === "toolowned" && p.lifecycleUid === target.lifecycleUid && p.status !== "offline"));
   }
   writeFileSync(join(root, ".cotal", "agents", "toolbaseline.md"), "---\nname: toolbaseline\nagent: u4-seat\ncapabilities: []\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\nNative child without run.\n");
   assert.equal((await manager.startAgent({ name: "toolbaseline" }, `${owner}.cli`)).ok, true);
@@ -1153,7 +1436,7 @@ try {
   check("U4-2 live run driver maps to admitted owner actor and lifecycle", mapped?.owner === owner && mapped.actor === "cli" && mapped.uid === row.lifecycleUid);
   check("U4-2 outside a held run has no admitted-caller mapping", hosting.admittedCaller(runDriverCaller("unheld-run", owner)) === undefined && hosting.admittedCaller({ owner, actor: "cli", uid: row.lifecycleUid! }) === undefined);
   check("U4-2 native admin seam resolves the admitted ledger row, never synthetic actor", adminRequests.some((r) => r.owner === owner && r.actor === "cli" && r.lifecycleUid === row.lifecycleUid && r.authorized) && !adminRequests.some((r) => r.actor === derived.actor));
-  const native = trace().find((e) => e.kind === "joined")!;
+  const native = trace().find((e) => e.kind === "joined" && e.actor === "owned")!;
   const managed = (successful(await endpoint.invokeService("manager", "ps")) as unknown as Array<{ name: string; id: string; lifecycleUid: string; spawner: string }>).find((a) => a.name === "owned");
   check("U4-1 spawned lifecycle and caller attribution match the actual native process", managed?.id === `${owner}.owned` && managed.lifecycleUid === native.uid && managed.spawner === `${owner}.${derived.actor}`);
   const defined = loadAgentFile(join(root, ".cotal", "agents", "owned_content.md"));
@@ -1266,7 +1549,7 @@ try {
     const siblingRoot = join(scratch, "retirement-sibling");
     mkdirSync(join(siblingRoot, ".cotal"), { recursive: true });
     const siblingState = remote.loadOrCreateRemoteManagerIdentity(siblingRoot, space);
-    const sibling = await remoteManager(siblingRoot, siblingState);
+    const sibling = (await remoteManager(siblingRoot, siblingState)).manager;
     const a = manager;
     const omitA = a["omitClassCommands"];
     const omitB = sibling["omitClassCommands"];

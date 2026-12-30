@@ -7,13 +7,16 @@ audience: Workflow authors and runtime implementers
 
 ## Personal native participants [#participant]
 
-A run started by an approved personal native conversation may bind that same session as a durable
-turn target:
+A running managed OpenCode v2 seat can use `participant()` to bind itself and take a `turn` in its
+own conversation through the Manager that admitted the run. The same calls work for an approved
+personal native conversation, whose admission and lease are described below:
 
 ```js
 const session = await participant({ name: "native-session" })
 await turn(session, { name: "review", deadline: "30m" })
 ```
+
+A turn whose deadline passes while the Manager is down is not delivered.
 
 The program cannot name an actor or lifecycle. `participant()` reads the immutable run admission,
 pins the exact personal lifecycle in the journal, and refuses if that lifecycle is not live. Before

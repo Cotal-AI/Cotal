@@ -115,6 +115,11 @@ function isPendingTurn(t: unknown): t is { goalId: string; payload: string; acce
   return Number.isSafeInteger(r.deadlineAt) && (r.deadlineAt as number) >= 1 && (r.deadlineAt as number) <= MAX_DATE_MS;
 }
 
+function isManagedParticipantTurn(payload: string): boolean {
+  try { return (JSON.parse(payload) as { managedParticipant?: unknown } | null)?.managedParticipant === true; }
+  catch { return false; }
+}
+
 /** Who a once task came from, as the manager wrote it beside the prompt. */
 function onceSpawner(payload: string): string | undefined {
   try {
@@ -412,7 +417,7 @@ export class AgentTurns {
         if (!surfaced) fresh += 1;
         if (once !== undefined && !surfaced && this.options.onceClaimBound) this.boundOnceClaim(t.goalId);
       }
-      if (fresh > 0) this.requestWake();
+      if (fresh > 0 || this.unshownTurns().some((turn) => isManagedParticipantTurn(turn.payload))) this.requestWake();
       for (const t of this.activeTurns.values()) if (t.result !== undefined) this.sendResult(t);
       // A manager that does not hold this once seat, and has settled its task, tells it to end itself.
       if ((r.data as { stop?: unknown }).stop === true) {
@@ -482,6 +487,24 @@ export class AgentTurns {
     return [...this.activeTurns.values()].filter((t) => !t.surfaced && (t.deadlineAt === undefined || t.deadlineAt > now) && this.offerable(t)).sort((a, b) => a.acceptedAt - b.acceptedAt);
   }
 
+  managedParticipantTurn(goalIds: readonly string[]): { goalId: string; deadlineAt: number } | undefined {
+    const turn = this.activeTurns.get(goalIds[0] ?? "");
+    if (!turn || goalIds.length !== 1 || !isManagedParticipantTurn(turn.payload) || turn.deadlineAt === undefined) return undefined;
+    return { goalId: turn.goalId, deadlineAt: turn.deadlineAt };
+  }
+
+  /** The cached offer is not authority to dispatch across a Manager change. */
+  async confirmManagedParticipantTurn(goalId: string): Promise<boolean> {
+    const turn = this.activeTurns.get(goalId);
+    if (!turn || turn.surfaced || !isManagedParticipantTurn(turn.payload) || this.quiesced || this._stopping) return false;
+    const response = await this.managerInvoke("turn-pending", undefined, { target: { mode: "self" }, deadlineMs: 2_000 });
+    if (!response.ok) this.turnPullFailed(response.error ?? "managed turn confirmation failed", response.code);
+    const rows = (response.data as { turns?: unknown } | undefined)?.turns;
+    return response.ok && response.instanceId === this.config.managerInstanceId && this.activeTurns.get(goalId) === turn &&
+      !this.quiesced && !this._stopping && !turn.surfaced && turn.deadlineAt !== undefined && Date.now() < turn.deadlineAt &&
+      Array.isArray(rows) && rows.some((row) => isPendingTurn(row) && row.goalId === goalId && row.payload === turn.payload && row.deadlineAt === turn.deadlineAt);
+  }
+
   /** Format every not-yet-surfaced turn still inside its deadline as an injectable context block,
    *  WITHOUT marking anything (undefined when none wait). Two-phase on purpose, like the inbox's
    *  format-then-verdict rail: marking at format time would let a lost frame auto-yield `done` for
@@ -489,10 +512,10 @@ export class AgentTurns {
    *  injection verifiably reached the host. The payload is opaque relay bytes; when it parses as
    *  JSON with a string `context`, that rendered context is what the model reads, else the raw
    *  payload is shown. */
-  peekPendingTurns(): { text: string; goalIds: string[]; once?: true } | undefined {
+  peekPendingTurns(includeManaged = false): { text: string; goalIds: string[]; once?: true } | undefined {
     if (this.quiesced) return undefined;
     if (this.config.turnRelay === false && !this.nativeTurnLeaseValid()) return undefined;
-    const waiting = this.unshownTurns();
+    const waiting = this.unshownTurns().filter((turn) => includeManaged || !isManagedParticipantTurn(turn.payload));
     if (!waiting.length) return undefined;
     // A once seat holds its task and nothing else (the manager refuses it any other turn).
     const once = waiting.find((t) => t.once !== undefined);
@@ -540,7 +563,12 @@ export class AgentTurns {
   unsurfaceTurns(goalIds: readonly string[]): void {
     for (const id of goalIds) {
       const t = this.activeTurns.get(id);
-      if (t && t.once === undefined) { t.surfaced = false; t.result = undefined; t.over = undefined; }
+      if (t && t.once === undefined) {
+        t.surfaced = false;
+        t.result = undefined;
+        t.over = undefined;
+        t.endsApart = undefined;
+      }
     }
   }
 

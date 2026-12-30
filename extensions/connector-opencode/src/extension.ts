@@ -208,6 +208,7 @@ export const opencodeConnector: Connector = {
   },
   // Both plugins wake the session for a run turn and hand a once task over at most once.
   supportsTurnRelay: true,
+  supportsManagedParticipantRelay: true,
   listModels: listOpenCodeModels,
   // Seats of both lines run both, and both lines list them before launch (command-catalog.ts).
   commands: { targets: ["command", "skill"], list: (o) => {

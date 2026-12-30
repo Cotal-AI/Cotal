@@ -1460,7 +1460,9 @@ export class MeshAgent extends EventEmitter {
   private nativeTurnLeaseValid(): boolean { return this.turns.nativeTurnLeaseValid(); }
   private armTurnRelay(): void { return this.turns.armTurnRelay(); }
   protected async pollTurns(): Promise<void> { return this.turns.pollTurns(); }
-  peekPendingTurns(): { text: string; goalIds: string[]; once?: true } | undefined { return this.turns.peekPendingTurns(); }
+  peekPendingTurns(includeManaged = false): ReturnType<AgentTurns["peekPendingTurns"]> { return this.turns.peekPendingTurns(includeManaged); }
+  managedParticipantTurn(goalIds: readonly string[]): ReturnType<AgentTurns["managedParticipantTurn"]> { return this.turns.managedParticipantTurn(goalIds); }
+  confirmManagedParticipantTurn(goalId: string): Promise<boolean> { return this.turns.confirmManagedParticipantTurn(goalId); }
   commitSurfacedTurns(goalIds: readonly string[], opts?: { endsApart?: true }): void { return this.turns.commitSurfacedTurns(goalIds, opts); }
   unsurfaceTurns(goalIds: readonly string[]): void { return this.turns.unsurfaceTurns(goalIds); }
   releaseTurns(goalIds: readonly string[]): void { return this.turns.releaseTurns(goalIds); }

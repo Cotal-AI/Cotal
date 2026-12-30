@@ -590,8 +590,8 @@ export class CommandDispatch {
           const denied = await this.authorizeNamed(target.agent, callerOf(ctx), await this.epAnyModeAdmin(ctx), ctx.subject.caller);
           if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
         } else {
-          const admitted = this.runHosting?.admittedCaller(ctx.subject.caller);
-          if (!admitted || admitted.owner !== target.participant.owner || admitted.actor !== target.participant.actor || admitted.uid !== target.participant.uid)
+          const runId = this.runHosting?.selfParticipantRun(ctx.subject.caller, target.participant);
+          if (!runId || !await this.runHosting?.participantAdmission(runId, ctx.subject.caller, target.participant))
             throw new EpEnvelopeError("permission-denied", "a personal participant may be turned only by the workflow run admitted for that exact owner, actor and lifecycle", undefined, "not-executed");
           if (!this.remoteAuthority?.authorizeParticipation)
             throw new EpEnvelopeError("unimplemented", "the issuing host supplies no closed personal participation authorization", undefined, "not-executed");
@@ -599,11 +599,16 @@ export class CommandDispatch {
             owner: target.participant.owner,
             actor: target.participant.actor,
             lifecycleUid: target.participant.uid,
+          }).catch(() => {
+            throw new EpEnvelopeError("unavailable", "the issuing host's personal participation authority could not be read", undefined, "not-executed");
           });
           if (!authorized) {
             this.participants.delete(participantKey(target.participant.owner, target.participant.actor, target.participant.uid));
             throw new EpEnvelopeError("permission-denied", "the exact personal lifecycle is no longer foreground-authorized with run scope", undefined, "not-executed");
           }
+          const current = this.turnTarget(ctx);
+          if (current.kind !== "personal" || current.name !== target.name)
+            throw new EpEnvelopeError("expired", "the personal participant changed during authorization", undefined, "not-executed");
         }
         return this.serveTurnGoal(ctx, target);
       }),

@@ -21,6 +21,8 @@ export interface ServedStep {
   until?: number;
   /** The step must follow an already accepted action rather than retransmit during recovery. */
   stopOnAccepted?: boolean;
+  /** Retry a positively unexecuted unavailable authority check within the original deadline. */
+  retryUnavailable?: boolean;
   now: () => number;
 }
 
@@ -67,14 +69,23 @@ export async function whenServed<T extends ResolvedService | EpAttributedReply>(
   const rest = () => until === undefined ? Infinity : until - step.now();
   const stopIfCancelled = () => { if (signal?.cancelled) throw new Cancelled(signal.reason ?? "cancelled"); };
   watchBreaks(nc);
+  let backoff = 100;
   for (let limitMs: number | undefined; ; limitMs = Math.max(1, Math.min(returnBy - Date.now(), rest()))) {
     stopIfCancelled();
+    if (step.retryUnavailable && rest() <= 0) throw new StepDue();
     let answer: T | undefined, error: unknown;
     try {
       answer = await call(limitMs);
       if (!unable(answer)) return answer;
     } catch (err) {
       error = err;
+    }
+    const refusal = answer && "reply" in answer ? answer.reply.error : error;
+    if (step.retryUnavailable && typeof refusal === "object" && refusal !== null &&
+        "code" in refusal && refusal.code === "unavailable" && "outcome" in refusal && refusal.outcome === "not-executed") {
+      await delay(Math.max(0, Math.min(backoff, rest())));
+      backoff = Math.min(1_000, backoff * 2);
+      continue;
     }
     /** Whether it is known that no request of the step was carried out. */
     let none = !landed && notExecuted(answer, error);

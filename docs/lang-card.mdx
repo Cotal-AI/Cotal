@@ -26,7 +26,7 @@ Effects obey the [await rule](#the-await-rule-l2013).
 
 | Effect | Call | Returns |
 | --- | --- | --- |
-| `participant` | `await participant({ name? })` | an admitted personal native session handle |
+| `participant` | `await participant({ name? })` | a handle for the admitted conversation or running agent |
 | `spawn` | `await spawn(persona, { name?, cwd?, placement?, worktree?, join?, role?, permits?, supervise?, onFork?, events?, runtime? })` | `{ agent, persona, worktree?, role? }` |
 | `turn` | `await turn(agent, { name, deadline? })` | `{ status: "done" \| "blocked" \| "handoff", to?, note?, at }` |
 | `ask` | `await ask(agent, { name, schema, deadline?, attempts? })` | the record the agent published |
@@ -39,7 +39,7 @@ Effects obey the [await rule](#the-await-rule-l2013).
 
 ### Call rules
 
-`participant()` binds the exact owner, actor, and lifecycle admitted for an approved personal native conversation. It cannot select another session and grants no stop, attach, or process custody.
+`participant()` binds the owner, actor, and lifecycle of the approved personal conversation or running managed agent that started the run. A managed agent can take a `turn` in the same conversation while it is in the admitting Manager's custody. The handle cannot select another session and grants no stop, attach, or process custody.
 
 Step names are kebab-case tokens of 1 to 64 characters, matching
 `^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$`. Malformed names raise L3014.

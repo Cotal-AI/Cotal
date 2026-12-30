@@ -10519,13 +10519,24 @@ seat and MUST NOT add stop, attach, input or terminal custody. Missing, expired,
 revoked or disconnected lifecycles MUST be refused without fallback to another lifecycle or manager.
 A manager restart loses the lease; the personal lifecycle renews it.
 
-A hosted language `participant` effect (§14.2) binds only the personal caller in that run's immutable
-issued admission. The runtime MUST require one exact live presence row, journal the owner, actor,
-lifecycle, name and manager instance before returning the handle, and rebuild the run roster from
-that settled entry on resume. Program text cannot choose those coordinates. A `turn` to that handle
-is accepted only while the exact lease is current on the admitting manager and only from the run
-derived from the same admitted caller. The ordinary `turn-pending`, `turn-yield`, goal, cancellation
-and deadline protocol below is unchanged.
+A hosted language `participant` effect (§14.2) binds only the exact caller in that run's immutable,
+unrevoked issued admission: an approved personal native conversation, or a running seat in the
+admitting Manager's custody. The runtime MUST require one exact live presence row and journal the
+owner, actor, lifecycle UID, name and Manager instance before returning the handle; a managed seat's
+name is the one its Manager holds, and a name already used in the run MUST be refused. Resume
+rebuilds the roster from settled bindings, and MUST check an unsettled recorded binding again without
+changing its target. Program text cannot choose those coordinates, and a relay MUST NOT fall back to
+another lifecycle, Manager or directory. Before each fresh relay, the runtime MUST check that the
+admission is unrevoked and the admitting Manager MUST confirm through its issuing host that the
+exact lifecycle is current and active and holds `run` (or `admin` for a managed seat); the Manager
+MUST also verify that a managed seat is still running in its custody or that a personal conversation
+has a current `turn-participate` lease. Section 13.15 lets an admitted workflow's own `turn` go on
+after its starter lost `run`, and lets it reach a seat on another Manager; neither applies to a
+turn on a `participant`. A lost right or lifecycle MUST be refused; an authority that cannot be read
+MUST answer `unavailable` without a relay, and the same goal MAY be tried again until the step's
+deadline. The end, failure or cancellation of the run MUST NOT stop or retire a seat bound only by
+`participant`. The ordinary `turn-pending`, `turn-yield`, goal, cancellation and deadline protocol
+is unchanged.
 
 **Turn notices.** A run's `turn` reaches its seat through the hosting manager, and the seat reads
 it with its own self-mode `turn-pending`. The manager MUST publish a turn notice to the seat

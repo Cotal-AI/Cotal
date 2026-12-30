@@ -1,5 +1,6 @@
 import { UserProvision, userProvisionDeps, type ProvisionUserAgentOpts, type ProvisionedUserAgent, type UserAgentRefusal } from "./user-provision.js";
 import { TurnRelay, goalKey, TURN_ANSWER_RETENTION_MS, type PendingTurn, type OnceRetire, type OnceStopper, type TurnAcceptance } from "./turn-relay.js";
+import { authorizeManagedRelay } from "./managed-run-participant.js";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -631,6 +632,7 @@ export class Manager {
       turnExecutorEpoch: (name, owner, actor, uid) => this.turnExecutorEpoch(name, owner, actor, uid),
       endOnceSeat: (pending, reason) => this.endOnceSeat(pending, reason),
       findManagedByTarget: (target) => this.findManagedByTarget(target),
+      authorizeManagedRelay: (runId, caller, seat) => authorizeManagedRelay(this, runId, caller, seat),
       stopOnceSeat: (agent, reason) => this.stopOnceSeat(agent, reason),
       watchOnceExit: (agent) => this.watchOnceExit(agent),
       retireOnceSeat: (seat) => this.retireOnceSeat(seat),
@@ -1971,25 +1973,17 @@ export class Manager {
   /** {@link SpawnGoal.serveSpawnGoal}. */
   protected serveSpawnGoal(...args: Parameters<SpawnGoal["serveSpawnGoal"]>): ReturnType<SpawnGoal["serveSpawnGoal"]> { return this.spawnGoalComponent.serveSpawnGoal(...args); }
   // ---- the turn relay (§8 durable actions) ------------------------------------------------------
-  //
-  // A seat is NOT an endpoint: a run's `turn(agent, payload)` rides the manager, which accepts it
-  // as a goal (the spawn-as-action pattern minus the launch closure), parks the payload durably on
-  // the goal-index entry's note, and lets the seat PULL it (`turn-pending`) and answer it
-  // (`turn-yield`) under its own `manager.self` reach. The deadline is a goal-bound HOLD minted at
-  // accept: the delivery daemon's timer writer pumps its schedule, the fire settles it `expired`,
-  // and THIS manager commits the deny (`hold-expired` is the predicate core verifies). Three
-  // endings, one each: yield -> succeeded (the TurnResult rides the terminal's data), deadline ->
-  // failed `turn-deadline`, and a seat death before that is stamped by the reap hook so the same
-  // terminal carries `agentDownAt` (the run reads it as L4002). The adoption sweep stamps nothing.
 
-  /** Accept one `turn` goal against a live managed seat. Mirrors {@link serveSpawnGoal}'s accept
-   *  path (idempotent retry map, index-CAS-before-bind, create-only bindGoal) but runs it INLINE:
-   *  there is no launch to hand off, so the accept either completes durably or unwinds its own
-   *  bound goal with a `failed` terminal before refusing. */
+  /** {@link TurnRelay.serveTurnGoal}. */
   protected serveTurnGoal(
     ctx: EpServeContext,
     target: { kind: "managed"; agent: ManagedAgent; name: string } | { kind: "personal"; participant: PersonalTurnParticipant; name: string },
-  ): Promise<TurnAcceptance> { return this.turnRelay.serveTurnGoal(ctx, target); }
+  ): Promise<TurnAcceptance> {
+    const { owner, actor, lifecycleUid: uid } = ctx.request.target!;
+    const managedRun = target.kind === "managed" && this.config.remoteAuthority
+      ? this.runHosting?.selfParticipantRun(ctx.subject.caller, { owner, actor, uid }) : undefined;
+    return this.turnRelay.serveTurnGoal(ctx, target, managedRun);
+  }
 
   /** The current in-memory pending snapshot, used by answer authorization and focused relay probes. */
   protected turnPendingFor(c: { owner: string; actor: string; uid: string }): { turns: { goalId: string; payload: string; acceptedAt: number; deadlineAt?: number; once?: true }[]; notices: true; stop?: true } { return this.turnRelay.turnPendingFor(c); }
