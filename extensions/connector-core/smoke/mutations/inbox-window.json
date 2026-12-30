@@ -113,7 +113,7 @@
     {
       "name": "K2 clear the whole scope up front, the order the defect was written in",
       "file": "extensions/connector-core/src/tool-specs-inbox.ts",
-      "find": "          if (!keeps()) agent.drainInboxDeliveries(shown.map((i) => i.recvKey));",
+      "find": "          if (!keeps()) clearRead(agent, shown);",
       "replace": "          if (!keeps()) agent.drainInbox(undefined, inboxScope);",
       "expectRed": "what did not fit was NOT consumed: the buffer still holds the rest",
       "cell": "what did not fit was NOT consumed: the buffer still holds the rest",
@@ -131,8 +131,8 @@
     {
       "name": "K4 peek clears what it shows",
       "file": "extensions/connector-core/src/tool-specs-inbox.ts",
-      "find": "          if (!keeps()) agent.drainInboxDeliveries(shown.map((i) => i.recvKey));",
-      "replace": "          agent.drainInboxDeliveries(shown.map((i) => i.recvKey));",
+      "find": "          if (!keeps()) clearRead(agent, shown);",
+      "replace": "          clearRead(agent, shown);",
       "expectRed": "peek clears nothing at all",
       "cell": "peek clears nothing at all",
       "note": "peek is the documented workaround for this very defect, so a peek that clears is the worst possible regression here."
@@ -149,7 +149,7 @@
     {
       "name": "K6 the focus drain acks every id in the reply, recall included",
       "file": "extensions/connector-core/src/tool-specs-inbox.ts",
-      "find": "          agent.drainInboxDeliveries(all.filter((i) => bufferedIds.has(i.recvKey)).map((i) => i.recvKey));",
+      "find": "          clearRead(agent, all.filter((i) => bufferedIds.has(i.recvKey)));",
       "replace": "          agent.drainInboxDeliveries(all.map((i) => i.recvKey || i.id));",
       "expectRed": "focus: a recall id was NOT marked handled",
       "cell": "focus: a recall id was NOT marked handled, so a later live copy of it still buffers",
@@ -158,8 +158,8 @@
     {
       "name": "K7 the focus drain stops honouring peek",
       "file": "extensions/connector-core/src/tool-specs-inbox.ts",
-      "find": "        if (!keeps()) {\n          agent.drainInboxDeliveries(all.filter((i) => bufferedIds.has(i.recvKey)).map((i) => i.recvKey));",
-      "replace": "        if (true) {\n          agent.drainInboxDeliveries(all.filter((i) => bufferedIds.has(i.recvKey)).map((i) => i.recvKey));",
+      "find": "        if (!keeps()) {\n          clearRead(agent, all.filter((i) => bufferedIds.has(i.recvKey)));",
+      "replace": "        if (true) {\n          clearRead(agent, all.filter((i) => bufferedIds.has(i.recvKey)));",
       "cell": "focus + peek: the buffered lane is NOT cleared",
       "expectRed": "focus + peek: the buffered lane is NOT cleared",
       "note": "K4 covers the same slip on the ordinary path only. Without this one a focus reply could clear while peeking, and peek is the workaround this whole change exists to retire, so it has to hold on both paths."

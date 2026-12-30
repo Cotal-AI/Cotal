@@ -60,7 +60,7 @@ function mesh(name: string, role: string, via = servers, ackWaitMs = ACK_WAIT_MS
 function seat(name: string, role: string, via?: string, ackWaitMs?: number) {
   const { agent, config } = mesh(name, role, via, ackWaitMs);
   const state = { busy: false, running: true };
-  const claude = createClaudeHandle({ running: () => state.running });
+  const claude = createClaudeHandle({ running: () => state.running, wakePromptSeen: (spent) => spent });
   /** What each turn was shown at its start. */
   const turns: string[] = [];
   const frame = async (event: string): Promise<{ text: string; receipt: () => void }> => {
@@ -151,6 +151,8 @@ try {
   await sleep(1_000);
   await op.anycast("reader", "HELD-TASK");
   await until(() => cat.got("HELD-TASK") === 1);
+  const wake = await cat.claude.handle(cat.agent, { hook_event_name: "UserPromptSubmit", prompt: "Cotal messages are waiting. The connector will deliver them through the next prompt hook." } as HookEvent);
+  check("2h a wake whose messages were read is refused and leaves the request with its turn", wake.decision === "block" && cat.claude.carrying() && (await queue("reader")).unacknowledged === 1, wake);
   check("2a the request it works on counts as read and wakes nothing", cat.agent.inboxCount("automatic") === 0 && cat.agent.pendingWake() === 0,
     { count: cat.agent.inboxCount("automatic"), wake: cat.agent.pendingWake() });
   /** The state of the connection as it would read `minutes` from now. */
