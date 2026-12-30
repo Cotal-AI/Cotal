@@ -343,13 +343,13 @@ try {
     assert.equal(findManagedActor(versionsDir, owner, "worker")?.lifecycleUid, uid);
   });
   putLinked({});
-  // Owner question 6: a linked grant cannot take the legacy exchange path.
-  check("legacy exchange refuses a linked grant after authenticating the actor", () => {
+  // The exchange reads the grant alone. The root mint and the connect hold the row to its ID.
+  check("the agent exchange authorizes a grant that records a permanent agent ID", () => {
     const marker = "linked-grant-smoke-marker";
     putLinked({ tokenHash: auth.hashActorToken(marker) });
     try {
-      assert.throws(() => ledgerAuthorizeAgentExchange(versionsDir, owner, "linked", marker),
-        /permanent agent link verification is unavailable/);
+      assert.equal(ledgerAuthorizeAgentExchange(versionsDir, owner, "linked", marker).lifecycleUid, uid);
+      assert.throws(() => ledgerAuthorizeAgentExchange(versionsDir, owner, "linked", `${marker}-other`), /unknown agent or wrong secret/);
     } finally { putLinked({}); }
   });
   check("version 2 managed lookup preserves its permanent agent and link operation", () => {
@@ -364,15 +364,37 @@ try {
       ["human", "interactive"], ["linked", "managed-agent"], ["worker", "managed-agent"],
     ]);
   });
-  check("a managed upsert cannot downgrade a version 2 grant", () => {
-    for (const fields of [{}, { agentUid: undefined }]) {
-      putLinked(fields);
-      const before = readFileSync(linkedFile, "utf8");
-      assert.throws(() => grantManagedActor(versionsDir, { ...input, actor: "linked" }), /cannot replace a version 2 managed-agent grant with a version 1 grant/);
-      assert.equal(readFileSync(linkedFile, "utf8"), before);
-    }
-    putLinked({});
+  check("a managed upsert at the same lifecycle keeps the permanent agent ID", () => {
+    const row = grantManagedActor(versionsDir, { ...input, actor: "linked" });
+    const stored = JSON.parse(readFileSync(linkedFile, "utf8"));
+    assert.deepEqual([row.agentUid, row.linkOperationId, stored.ver, stored.agentUid, stored.linkOperationId], [agentUid, linkOperationId, 2, agentUid, linkOperationId]);
   });
+  check("another lifecycle under the name is a new agent with no ID yet", () => {
+    const next = mintLifecycleUid();
+    grantManagedActor(versionsDir, { ...input, actor: "linked", lifecycleUid: next });
+    const stored = JSON.parse(readFileSync(linkedFile, "utf8"));
+    assert.deepEqual([stored.ver, stored.lifecycleUid, stored.agentUid, stored.linkOperationId], [1, next, undefined, undefined]);
+  });
+  check("a managed upsert never repairs an unreadable row that records a permanent agent ID", () => {
+    putLinked({ agentUid: undefined });
+    const before = readFileSync(linkedFile, "utf8");
+    assert.throws(() => grantManagedActor(versionsDir, { ...input, actor: "linked" }), /unreadable actor grant/);
+    assert.equal(readFileSync(linkedFile, "utf8"), before);
+  });
+  check("the ledger records a drawn ID once, on the lifecycle it was drawn for", () => {
+    const actor = "drawn", drawn = { agentUid: `ag_${"d".repeat(26)}`, linkOperationId: "d".repeat(32) };
+    const held = grantManagedActor(versionsDir, { ...input, actor });
+    const record = (lifecycleUid: string, link = drawn) => withManagedGrantTransaction(versionsDir, tx => tx.recordAgentId({ owner, actor, lifecycleUid }, link));
+    assert.throws(() => record(mintLifecycleUid()), /changed while its permanent agent ID was linked/);
+    assert.deepEqual(findManagedActor(versionsDir, owner, actor), held);
+    assert.deepEqual(record(uid), { ...held, ...drawn });
+    const bytes = readFileSync(join(managedActorLedgerDir(versionsDir), `${owner}.${actor}.json`), "utf8");
+    assert.deepEqual(record(uid), { ...held, ...drawn });
+    assert.throws(() => record(uid, { ...drawn, agentUid: `ag_${"e".repeat(26)}` }), /changed while its permanent agent ID was linked/);
+    assert.equal(readFileSync(join(managedActorLedgerDir(versionsDir), `${owner}.${actor}.json`), "utf8"), bytes);
+    assert.equal(auth.revokeManagedActor(versionsDir, owner, actor), true);
+  });
+  putLinked({});
   for (const [label, bytes] of [
     ["a damaged version 1 row", JSON.stringify({ ...managedV1, tokenHash: "corrupt" })],
     ["a row with unreadable JSON", "{"],

@@ -5,6 +5,7 @@
  * because the two of them printing the same command two different ways is how one of them ended up
  * printing a command that widened the row it was repairing.
  */
+import type { ActorRow } from "./ledger.js";
 
 /**
  * ONE re-grant command, with EVERY defaulting field named.
@@ -38,4 +39,24 @@ export function grantCommandLine(
   if (row.role) parts.push(`--role ${shq(row.role)}`);
   if (row.label) parts.push(`--label ${shq(row.label)}`);
   return parts.join(" ");
+}
+
+/** The exact re-grant that would admit the refused delegation: the spawner's CURRENT row with the
+ *  missing entries unioned in. */
+export function widenGrantCommand(
+  pOwner: string,
+  pActor: string,
+  parent: ActorRow,
+  addScope: string[],
+  addSub: string[],
+  addPub: string[],
+): string {
+  const union = (base: string[], add: string[]) => [...new Set([...base, ...add])];
+  return grantCommandLine(pOwner, pActor, {
+    scope: union(parent.scope, addScope),
+    allowSubscribe: union(parent.allowSubscribe, addSub),
+    allowPublish: union(parent.allowPublish, addPub),
+    ...(parent.role ? { role: parent.role } : {}),
+    ...(parent.label ? { label: parent.label } : {}),
+  });
 }

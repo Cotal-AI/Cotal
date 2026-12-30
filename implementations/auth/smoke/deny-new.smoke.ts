@@ -115,6 +115,7 @@ async function linkedReaderFixture(issuer: ReturnType<typeof createUserTokenIssu
   const now = Math.floor(Date.now() / 1000);
   return {
     dir, links: plane!.links, space, owner: OWNER, actor, lifecycleUid, credentialId, actorToken, link, linkHolds, tryConnect,
+    mintRoot: () => plane!.mintConnectCredential({ owner: OWNER, actor, lifecycleUid }),
     linkedBearer: (agentUid) => new SignJWT({ ver: 2, scope: [], act: { owner: OWNER, actor, scope: [], lifecycleUid, credentialId, agentUid } })
       .setProtectedHeader({ alg: USER_TOKEN_ALG, kid: key.kid }).setSubject(OWNER).setIssuer(issuer.issuer).setAudience(space)
       .setIssuedAt(now).setNotBefore(now).setExpirationTime(now + 300).sign(key.privateKey),

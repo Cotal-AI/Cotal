@@ -1,3 +1,4 @@
+import { bindAgentIdAtSignIn } from "./agent-id-at-sign-in.js";
 import { readRetainedRootExpiresAt } from "./continuity.js";
 import { findActorUnified } from "./ledger.js";
 import type { LifecycleRegistry } from "./lifecycle-registry.js";
@@ -30,9 +31,14 @@ export function rootCredentialPlane(
         : { kind: "agent", owner: args.owner, actor: args.actor, lifecycleUid: args.lifecycleUid };
       const policy = releasePolicy && { policy: releasePolicy, subject };
       if (releasePolicy) await releasePolicy.admit(subject);
-      const coordinates = { owner: args.owner, actor: args.actor, lifecycleUid: args.lifecycleUid, managerInstance: `auth-service:${space}` };
-      if (args.interactive !== true)
-        return ensureRootCredential(registry, coordinates, rootRepairCoordinates(dir, space, args), policy);
+      const run = { owner: args.owner, actor: args.actor, lifecycleUid: args.lifecycleUid };
+      const coordinates = { ...run, managerInstance: `auth-service:${space}` };
+      if (args.interactive !== true) {
+        const link = await bindAgentIdAtSignIn(registry, dir, run, coordinates.managerInstance);
+        const credentialId = await ensureRootCredential(registry, coordinates, rootRepairCoordinates(dir, space, args), policy);
+        link?.record();
+        return credentialId;
+      }
       return interactiveRootCredential({
         dir,
         mintRegistry: registry,

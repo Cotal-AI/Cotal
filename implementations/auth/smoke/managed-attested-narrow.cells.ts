@@ -297,14 +297,17 @@ function replacementCells(r: Rig): Cell[] {
     must(rowBytes(t) === held, "a refused generic replacement changed the row");
   };
   return [
-    { id: "N14l", label: "the attested writer refuses an otherwise readable linked managed row without rewriting it", run: async () => {
-      const t = tree(r), file = rowFile(t.dir, t.owner, t.child.actor);
-      const bytes = JSON.stringify({ ...t.child, ver: 2, agentUid: mintAgentUid(), linkOperationId: "1".repeat(32) });
-      writeFileSync(file, bytes);
+    { id: "N14l", label: "the attested writer narrows a row with a permanent agent ID and keeps the ID", run: async () => {
+      const t = tree(r), file = rowFile(t.dir, t.owner, t.child.actor), pin = occurrenceOf(t)!, agentUid = mintAgentUid();
+      writeFileSync(file, JSON.stringify({ ...t.child, ver: 2, agentUid, linkOperationId: "1".repeat(32) }));
+      recordGrantOccurrence(t.dir, pin, file);
       const linked = current(t);
-      must(linked.agentUid !== undefined && linked.originalDelegation !== undefined, "the fixture is not a readable linked attested row");
-      const error = await refuses(async () => narrow(t, NARROW, linked));
-      must(/linked managed grant cannot be edited/.test(error.message) && rowBytes(t) === bytes, "the writer did not refuse the linked row before writing");
+      must(linked.agentUid === agentUid && linked.originalDelegation !== undefined, "the fixture is not a readable linked attested row");
+      narrow(t, NARROW, linked);
+      const after = current(t);
+      must(after.agentUid === agentUid && after.linkOperationId === "1".repeat(32) && after.restrictionRevision === 1 &&
+        same(after.allowSubscribe, NARROWED.allowSubscribe) && after.originalDelegation !== undefined, "the narrowed row lost its ID, its edge or the restriction");
+      must(occurrenceOf(t)?.grantOccurrence === pin.grantOccurrence, "the narrowed row is another grant occurrence");
     } },
     { id: "N14g", label: "control: the generic grant still refuses to replace an attested row", green: true, run: async () => { refusedReplacement(tree(r)); } },
     { id: "N14r", label: "the generic grant also refuses to replace a RESTRICTED row, so it cannot undo a restriction", run: async () => {

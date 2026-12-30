@@ -3616,8 +3616,26 @@ positive safe integers. `state` is `active` or `revoked`; `revokedAt` is require
 revoked and forbidden when active. If present, `firstLaunchRegistrationId` is a string of 1 to
 64 ASCII letters, digits, underscores or hyphens. It names the registration that authenticated
 the first committed launch, not the registration for the current lifecycle. A reader MUST reject
-unknown versions, unknown fields at either level, and malformed records. This record definition
-does not enable any writer, linked launch, credential change or wire field.
+unknown versions, unknown fields at either level, and malformed records.
+
+In a space where the authority has enabled permanent agent IDs, it draws one for a managed
+agent's lifecycle at that lifecycle's first exchange, or at its next exchange when it was
+admitted before. It takes the ID from no caller and accepts none. A person's sign-in and a chat
+get none. The ID by itself grants nothing. The authority commits the chain record and the
+identity record, with `via` set to `mint` and `linkSeq` set to 1, before it releases a
+credential, and then records the ID on the managed row. One lifecycle gets one ID: of two
+exchanges at once, one binding is stored and both use it. The bearer stays version 1. A connect
+whose managed row carries an ID is refused unless the authority's own records name that ID as
+the lifecycle's current committed link. In this revision the authority commits no second link
+for an ID, and enabling is not undone. After a restore that left the authority's store empty,
+the authority links a managed row that carries an ID again to that same ID only when the
+operator has explicitly adopted the empty store for that space and that adoption recorded in the
+store exactly this link: the ID, the link operation, the owner, the actor and the lifecycle.
+Before it records anything, the adoption shows the operator the agents whose complete rows carry
+an ID and whose lifecycle has no removal record, and needs the operator's confirmation of their
+number. An absent, deleted, unreadable or differing record, an incomplete row, a row the
+adoption did not record and a lifecycle with a removal record all refuse the connect. The
+authority never draws a second ID for a lifecycle.
 
 ### 13.2 Grammar
 
