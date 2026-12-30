@@ -24,6 +24,12 @@ test("only a changed Manager contract needs a served dashboard entry, before eit
   assert.equal(check.if, "steps.find.outputs.pack != ''");
   assert.equal(jobs.publish.needs, "release");
   assert.equal(check["continue-on-error"], undefined);
+  const early = jobs.pack.steps.find(step => step.id === "dashboard");
+  assert.equal(early.run, check.run);
+  assert.equal(early["continue-on-error"], true);
+  assert.ok(jobs.pack.steps.indexOf(early) > jobs.pack.steps.indexOf(record));
+  const warning = jobs.pack.steps.find(step => step.if === "steps.dashboard.outcome == 'failure'");
+  assert.match(warning.run, /::warning::.*\$digest/);
   const before = `sha256:${"a".repeat(64)}`, next = `sha256:${"b".repeat(64)}`;
   const never = () => assert.fail("unchanged contracts must not contact Cloud");
   await checkServedManager(before, before, never);

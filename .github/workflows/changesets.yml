@@ -277,6 +277,18 @@ jobs:
           path: ${{ runner.temp }}/candidate/candidate.json
           if-no-files-found: error
 
+      - name: Check the dashboard before the version PR is merged
+        id: dashboard
+        continue-on-error: true
+        run: &check-manager-contract |
+          npm install --prefix "$RUNNER_TEMP/published" --ignore-scripts --no-audit --no-fund --prefer-online @cotal-ai/manager@latest
+          node scripts/check-served-manager.mjs "$RUNNER_TEMP/candidate/candidate.json" "$RUNNER_TEMP/published"
+      - name: Warn when the candidate needs a dashboard update
+        if: steps.dashboard.outcome == 'failure'
+        run: |
+          digest=$(jq -r .manager "$RUNNER_TEMP/candidate/candidate.json")
+          echo "::warning::Could not confirm Manager contract $digest. Check the Cloud dashboard before merging the version PR."
+
   # A merge of the version PR has the main commit whose push run packed the version PR head as its
   # parent. A commit publishes only if this workflow's push run on main for its parent packed this
   # commit's tree. Every other push finds nothing here and publishes nothing.
@@ -320,9 +332,7 @@ jobs:
           node-version: 24
       - name: Require Cloud to serve a changed Manager contract
         if: steps.find.outputs.pack != ''
-        run: |
-          npm install --prefix "$RUNNER_TEMP/published" --ignore-scripts --no-audit --no-fund --prefer-online @cotal-ai/manager@latest
-          node scripts/check-served-manager.mjs "$RUNNER_TEMP/candidate/candidate.json" "$RUNNER_TEMP/published"
+        run: *check-manager-contract
 
   # Select sees unpublished versions on main, but no pack matches this tree. Say so instead of
   # publishing nothing quietly.
