@@ -83,8 +83,8 @@ export async function readEndpointFamilyCopy(kv: Bucket, prefix: string, gate: {
   const copy = await loadCopy(kv, prefix, serverId, store);
   if (!copy) return;
   const filter = `${prefix}>`;
-  // Bracket the family snapshots with the stream revision, so a concurrent append cannot
-  // replace a missing row in one count with another.
+  // Bracket the family snapshots with this stream revision, so a concurrent append to the family
+  // cannot replace a missing row in one count with another.
   const head = await position(kv, filter, DeliverPolicy.New);
   if (head === undefined || head < freezeToken) return;
   const start = copy.through + 1;
@@ -105,10 +105,16 @@ export async function readEndpointFamilyCopy(kv: Bucket, prefix: string, gate: {
     position(kv, filter, DeliverPolicy.All), position(kv, filter, DeliverPolicy.LastPerSubject),
     position(kv, filter, DeliverPolicy.StartSequence, start),
   ]);
-  // The head and counts must agree on both sides of the scan. A disappearing tail marker cannot
-  // be mistaken for a complete read, and a multi-version family uses the ordinary history scan.
+  // Other agents of the space write to this stream all the time, so its end may move on. It may not go back, and
+  // no row of this family may stand after the first look.
+  const [end, later] = await Promise.all([
+    position(kv, filter, DeliverPolicy.New), position(kv, filter, DeliverPolicy.StartSequence, head + 1),
+  ]);
+  if (end === undefined || end < head || later !== 0) return;
+  // The counts must agree on both sides of the scan. A disappearing tail marker cannot be mistaken
+  // for a complete read, and a multi-version family uses the ordinary history scan.
   if (afterCount !== count || subjects !== count || beforeTailCount !== delivered || tailCount !== delivered
-    || await position(kv, filter, DeliverPolicy.New) !== head || familyCopyServerId(kv) !== serverId) return;
+    || familyCopyServerId(kv) !== serverId) return;
   // A stream restored since the first look would answer the counts from another history.
   try { if (!await witnessStored(kv, copy.witness)) return; } catch { return; }
   if (entries.some(entry => entry.revision < start || !entry.key.startsWith(prefix))) return;
