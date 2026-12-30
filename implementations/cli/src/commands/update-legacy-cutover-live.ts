@@ -49,6 +49,7 @@ import { selectUpdateManagers } from "./update-target.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
 import { unusableTempFolder } from "./update-services.js";
+import { listedAgents, runningAgentsLines, uncheckedAgentsLine } from "./update-stay.js";
 import {
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
   legacyStayLine,
@@ -224,6 +225,12 @@ function parseSeatsFromPs(data: unknown): LocalLegacyCutoverSeat[] {
     });
   }
   return seats;
+}
+
+/** The names in a Manager's prepared inventory, or undefined when it does not list them. */
+function inventoryAgents(inventory: unknown): string[] | undefined {
+  const agents = (inventory as { agents?: unknown } | null | undefined)?.agents;
+  return Array.isArray(agents) ? agents.map((agent: { name?: unknown } | null) => String(agent?.name)) : undefined;
 }
 
 async function stopControllerManager(
@@ -406,7 +413,8 @@ export function buildLiveCutoverDeps(
       const res = await ask("preparePreservation", { attemptId }, 10_000);
       if (!res.ok) return { ok: false, reason: "prepare-preservation-refused" };
       preparedInventory = (res.data as { inventory?: unknown } | undefined)?.inventory;
-      return { ok: true };
+      const agents = inventoryAgents(preparedInventory);
+      return agents ? { ok: true, agents } : { ok: false, reason: "prepared-agents-unreadable" };
     },
     abortPreservation: async (attemptId) => {
       const reply = await ask("abortPreservation", { attemptId }, 10_000).catch(() => undefined);
@@ -485,14 +493,15 @@ export function buildLiveCutoverDeps(
 export async function cutoverLocalLegacyManagers(
   target: Record<string, unknown>,
   targetVersion: string,
-): Promise<{ ok: boolean; userLines: string[] }> {
+): Promise<{ ok: boolean; stayed: boolean; userLines: string[] }> {
   const userLines: string[] = [];
   // An interrupted cut reached the call that stops the source Manager and did not finish the move.
   // Whether that Manager died is not known here, which is why the cut reports no state it did not
-  // observe, and why the update is not a success whatever else it did. A Manager left as it is for
-  // want of a usable temporary folder is not a success either. Every other outcome keeps the result
-  // this function had.
+  // observe, and why the update is not a success whatever else it did.
   let ok = true;
+  // A Manager left on its earlier version. Nothing failed, but the update a person asked for is not
+  // finished.
+  let stayed = false;
   const own = (await selectUpdateManagers(target)).managers;
   for (const manager of own) {
     const controlTarget = await signIn(manager);
@@ -506,19 +515,29 @@ export async function cutoverLocalLegacyManagers(
     const temp = unusableTempFolder();
     if (temp) {
       userLines.push(`${legacyStayLine(manager.space, oldVersion)} ${temp.problem}. ${temp.remedy}`);
-      ok = false;
+      stayed = true;
       continue;
     }
     const sourceEpoch = statusRes.managerEpoch;
     if (typeof sourceEpoch !== "number" || !Number.isInteger(sourceEpoch) || sourceEpoch < 0) {
       userLines.push(legacyStayLine(manager.space, oldVersion));
+      stayed = true;
       continue;
     }
 
     const psRes = await askManager(cliControl, controlTarget.space, controlTarget.server, "ps", undefined, controlTarget.auth, "owner", 10_000, pin);
-    const seats = psRes.ok ? parseSeatsFromPs(psRes.data) : [];
     const mesh = findMesh(manager.space);
     const remoteAuthority = mesh?.mode === "user" && mesh.userAuth?.remote === true;
+    // Decided here, before the Manager is asked to prepare anything: no running agent is stopped or
+    // waited for.
+    const agents = psRes.ok ? listedAgents(psRes.data) : undefined;
+    if (!agents || agents.running.length > 0) {
+      const staying = { space: manager.space, root: manager.root, oldVersion, targetVersion, remote: remoteAuthority };
+      userLines.push(...(agents ? runningAgentsLines(staying, agents.running) : [uncheckedAgentsLine(staying)]));
+      stayed = true;
+      continue;
+    }
+    const seats = parseSeatsFromPs(agents.ended);
     const spaceAuth = remoteAuthority ? undefined : loadSpaceAuth(authDir(manager.root), manager.space);
     const mode: "auth" | "open" | "user" = remoteAuthority ? "user" : spaceAuth ? "auth" : "open";
     const stackKind = serviceInstances(manager.space, STACK_DEFINITION.manager).length > 0 ? "controller" : "pidfile";
@@ -547,6 +566,7 @@ export async function cutoverLocalLegacyManagers(
     });
     if (outcome.userLine) userLines.push(outcome.userLine);
     if (outcome.kind === "interrupted") ok = false;
+    if (outcome.kind === "stayed") stayed = true;
   }
-  return { ok, userLines };
+  return { ok, stayed, userLines };
 }

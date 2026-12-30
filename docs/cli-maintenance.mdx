@@ -84,6 +84,35 @@ If the wait expires, `cotal update --check` reports a waiting restore. The next 
 attempt or daemon start continues the restore. A damaged installation that cannot be restored still
 reports that repair is needed.
 
+### Agents that run during an update [#running-agents]
+
+After `npm install -g cotal-ai@<version>`, plain `cotal update` moves the manager of a local stack to
+the new version when no agent runs on it. An agent held asleep has no process, so it does not hold
+the update up.
+
+When agents run, `cotal update` leaves the manager on its version, names the agents and exits 1. The
+agents keep working. The manager refuses to start new agents, or to put one to sleep, until it
+restarts, because the installed connectors belong to the new version. `cotal update --self` also leaves
+such a manager as it is. It exits 0, and the manager can still start agents.
+
+On Linux you can update a stack and keep its Claude Code agents in their conversations. Do this before
+you install the new version:
+
+1. Run `cotal ps` to see which agents run.
+2. Run `cotal sleep <name>` for each of them.
+3. Run `npm install -g cotal-ai@latest`.
+4. In the project folder of the stack, run `cotal down`, then `cotal up`.
+5. Run `cotal wake <name>` for each agent.
+
+If you have already installed the new version, first install the version the manager runs with
+`npm install -g cotal-ai@<earlier version>`, then start with step 1. `cotal update` prints these commands
+with both versions filled in. They need a manager of 0.239.0 or later.
+
+Claude Code agents can't sleep on macOS. To update there, let the agents finish their work, then run
+`cotal down --with-agents` and `cotal up` in the project folder. This ends the agents.
+
+### Repair of a split stack
+
 On Linux and macOS, a `cotal update` that runs its reconcile pass can repair a folder an earlier
 release left split. In that state, the stack's delivery member names a process that is gone while a
 plain delivery daemon under the same folder serves. `cotal up` and `cotal down` both refuse. The

@@ -65,21 +65,24 @@ export function unusableTempFolder(env: NodeJS.ProcessEnv = process.env): { prob
   };
 }
 
-/** Every step of an update that starts a service, and the one place such a step belongs. False when
- *  a Manager's move was interrupted.
+/** How the services came out of an update. `stayed`: a Manager was left on its earlier version and
+ *  nothing failed. `interrupted`: a Manager's move began and did not finish. */
+export type ServicesOutcome = "done" | "stayed" | "interrupted";
+
+/** Every step of an update that starts a service, and the one place such a step belongs.
  *
  *  What starts here keeps running after the update, so it gets the person's own temporary folder.
  *  The update deletes its private folder when it ends: a Manager that kept that folder could start no
  *  agent, and an agent it had already started would lose its launch files. */
-export function updateServices(rt: UpdateRuntime, target: Record<string, unknown>, current: string): Promise<boolean> {
+export function updateServices(rt: UpdateRuntime, target: Record<string, unknown>, current: string): Promise<ServicesOutcome> {
   return withCallerTemp(async () => {
-    let cutoverOk = true;
+    let outcome: ServicesOutcome = "done";
     if (rt.cutoverLegacyManagers) {
       const eligible = rt.hasEligibleLegacyCutover ? await rt.hasEligibleLegacyCutover(target) : true;
       if (eligible) {
         const cutover = await rt.cutoverLegacyManagers(target, current);
         for (const line of cutover.userLines ?? []) rt.out(line);
-        cutoverOk = cutover.ok;
+        outcome = !cutover.ok ? "interrupted" : cutover.stayed ? "stayed" : "done";
       }
     }
     // WHERE THE SPLIT-DELIVERY REPAIR RUNS, decided here and nowhere else. Its own step over the
@@ -96,6 +99,6 @@ export function updateServices(rt: UpdateRuntime, target: Record<string, unknown
       const repair = await rt.repairSplitDelivery(target);
       for (const line of repair.userLines ?? []) rt.out(line);
     }
-    return cutoverOk;
+    return outcome;
   });
 }
