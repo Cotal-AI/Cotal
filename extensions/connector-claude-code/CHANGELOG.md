@@ -1,5 +1,13 @@
 # @cotal-ai/connector-claude-code
 
+## 0.250.0
+
+### Patch Changes
+
+- 9353299: Let a Claude Code or OpenCode agent read every file of the skills chosen for it without asking. Those files lie outside the agent's folder, so a Claude Code agent in a mode other than Auto, Plan or Full access was refused or had to ask, and so did an OpenCode agent that asks before it uses a tool.
+- 0641d5d: Channel posts can link to the earlier message they reply to.
+- ff33b5c: A person can stop a managed Claude Code seat even when it cannot sleep and use its verified saved conversation for a later start. The Manager confirms the process ended before offering its owner a short-lived saved-chat handle. The stop does not start another agent.
+
 ## 0.249.2
 
 No changes in this release.

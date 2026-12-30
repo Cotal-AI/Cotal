@@ -1,5 +1,6 @@
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { debuglog } from "node:util";
 import { authDir, codeSpan, CommandFailure, findPreparedSpace, hasUserAuthState, homeCotalDir, isMeshRegistryError, meshFile, meshesDir, MeshRegistryError, oneLine, preparedSpacesDir, readMeshRegistry, resolveOnPath, shellPath, windowsShellWord, type MeshEntry, type PreparedSpace, type Presentation } from "@cotal-ai/workspace";
 import type { AccountComputerStatus } from "./account-state.js";
@@ -55,15 +56,19 @@ export interface WindowsAccountValues {
 /** Reads the account the Windows service starts as, using PowerShell from the Windows directory. */
 export type WindowsAccountReader = (env: NodeJS.ProcessEnv) => WindowsAccountValues | undefined;
 
+/** On Windows the app's own program starts its service and hands on a fixed list of variables. `COTAL_HOME` is not on it. */
+const serviceOfTheApp = (): boolean => process.platform === "win32" && existsSync(fileURLToPath(new URL("../../desktop-runtime.json", import.meta.url)));
+
 /** A default install whose shell home the service will not resolve. An unreadable or uncertain
  *  service environment changes nothing: the install keeps the refusal it already had. */
-export function serviceHomeMismatch(env: NodeJS.ProcessEnv = process.env, readAccount: WindowsAccountReader = readWindowsAccount): CommandFailure | undefined {
+export function serviceHomeMismatch(env: NodeJS.ProcessEnv = process.env, readAccount: WindowsAccountReader = readWindowsAccount, ofTheApp = serviceOfTheApp()): CommandFailure | undefined {
   if (process.platform !== "linux" && process.platform !== "win32") return undefined;
   // Linux checks only a shell COTAL_HOME. Windows always checks: clearing LOCALAPPDATA still
   // leaves the service on the account value, which is the reported mismatch.
   if (process.platform === "linux" && !env.COTAL_HOME) return undefined;
   const environment = readServiceEnvironment(env, readAccount);
   if (environment === undefined) return undefined;
+  if (ofTheApp) environment.delete("COTAL_HOME");
   const serviceHome = serviceResolvedHome(environment);
   if (serviceHome === undefined) return undefined;
   const shellHome = homeCotalDir();

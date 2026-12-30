@@ -1,5 +1,23 @@
 # @cotal-ai/workspace
 
+## 0.250.0
+
+### Patch Changes
+
+- 85cac7c: Refuse two kinds of damaged input before `cotal up` restores a preserved agent's folder. A seat checkpoint whose `profile` has no valid digest is refused by name, where it ended in an internal error or went unnoticed. An agent file that was replaced by a link after `cotal down --preserve-state` is refused before the folder is restored; the manager refused it only afterwards.
+- 0f56794: On Linux, the desktop app now says which folder keeps the background service from starting when other accounts on the computer can change it, such as `~/.config`. It says so on Home, also at the first sign-in, and **Fix folder permissions** now covers the folder systemd reads the service from. If one press isn't enough, for example with two open folders, the app names each folder and shows the command. Until now it said only that the background service refused the request, or to install Cotal again. `cotal daemon start`, `setup` and `repair` name the folder and the command as well.
+- 5d80926: One skill package that can't be used no longer blocks the others. Before, `cotal library` and every agent with a skill list were refused because of it. `cotal library` now names that package with its problems, and only an agent that asks for it is refused, with the reason. A Manager that lists its packages for their owner leaves it out and names it in its log.
+- 5462b97: `cotal agent selection <agent>` now finds the agents that Cotal's background service runs, so also those of the desktop app. It said that such an agent has no skill list on this computer.
+- 46241db: `cotal status` and `cotal update --check` now say when the last automatic update was ended because it took too long, and when Cotal tries again. Until now only `cotal daemon status` showed it.
+- Updated dependencies [ff33b5c]
+- Updated dependencies [7034937]
+- Updated dependencies [7ade347]
+- Updated dependencies [1cae58b]
+- Updated dependencies [8d6ff61]
+- Updated dependencies [7bee8f6]
+  - @cotal-ai/core@0.250.0
+  - @cotal-ai/owner-session@0.250.0
+
 ## 0.249.2
 
 ### Patch Changes

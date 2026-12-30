@@ -1,5 +1,35 @@
 # @cotal-ai/auth
 
+## 0.250.0
+
+### Minor Changes
+
+- 7bee8f6: A team's agents no longer keep a file permission that the person who started the team has lost. When a Manager starts such an agent again from the saved team, it reads that person's grant again, and the agent gets no more than the grant still holds. After the grant ended or was replaced, or when it cannot be read, the agent starts without files and the Manager's log says why. A permission that the team file or a persona lists stays, and running agents keep what they have. An auth provider's `actorGrant` now also returns `lifecycleUid`. Without it, a team's agents get no file permission on a mesh with its own sign-in.
+
+### Patch Changes
+
+- 06267e9: Hosts can now repair a person's saved grant that can't pass on channel tag edits to the agents that person starts, for example after a crash or a restore. `confirmGrantOccurrence` from `@cotal-ai/auth` writes the same grant again when that is needed and changes no access. `widenInteractiveGrant` now stops with an error when it can't read what it has to keep, instead of telling the host to start over. Changing a grant and revoking it now also work when the old record of the grant can't be removed.
+- 5856dd2: Refused starts of a helper now say what is wrong. When the agent that asked lost a right while the start was under way, the answer is "permission denied" and names the right, and no longer says that the outcome is unknown. When a connected chat asks for a name that is taken, the answer says who has the name and asks for another one. A name held by an agent of another Manager is refused with the advice to stop that agent where it was started, or to choose another name.
+- e1515b3: Managed agents can reconnect and keep their channel access and other valid grants when a parent loses an endpoint grant. Access through the stale grant stays revoked until the agent gets a new grant backed by current parent grants. Unreadable policies still refuse the connection.
+- e1ce8a0: An agent whose start got no answer from the space's sign-in service starts when you start it again the same way. This does not yet cover a start on a connection that takes access changes live; there a repeat is still refused. Until now a repeat under a new start was refused with `The enrollment does not match the admitted child handoff`, although the error said to repeat it, and the name could not be used on that Manager. An enrollment that names a start request of another owner is refused before it takes that request, so the request can still enroll its own agent.
+- 99a59f6: Prepares the storage of access changes so that there is always room left to end a membership. No command uses it yet, so nothing changes for you.
+- 94fdeca: A computer checks with the sign-in service before it reads or changes an agent's skills for its owner. When that service was slow or away, the owner was told that they have no permission. The request is now refused as `unavailable`, with a sentence that says the check could not be made and to try again. A refusal by the service itself stays `permission-denied`.
+- 95d4990: Hosts can now give a person more access without ending the channel tag edits of the agents that person started. `widenInteractiveGrant` from `@cotal-ai/auth` keeps the grant's identity and refuses anything that also takes access away.
+- Updated dependencies [85cac7c]
+- Updated dependencies [ff33b5c]
+- Updated dependencies [7034937]
+- Updated dependencies [7ade347]
+- Updated dependencies [1cae58b]
+- Updated dependencies [0f56794]
+- Updated dependencies [5d80926]
+- Updated dependencies [5462b97]
+- Updated dependencies [8d6ff61]
+- Updated dependencies [7bee8f6]
+- Updated dependencies [46241db]
+  - @cotal-ai/workspace@0.250.0
+  - @cotal-ai/core@0.250.0
+  - @cotal-ai/lang@0.250.0
+
 ## 0.249.2
 
 ### Patch Changes

@@ -1,5 +1,13 @@
 # @cotal-ai/connector-jcode
 
+## 0.250.0
+
+### Patch Changes
+
+- 0641d5d: Channel posts can link to the earlier message they reply to.
+- 4c3a89f: A Jcode turn that fails before any output now shows in the Session as a failed run. When the model provider refused the sign-in, for example, the Session showed nothing for that turn, and only the agent's presence said that it had failed. The run carries the fixed words "run failed" and nothing of the provider's answer. Text that Jcode streams while it has no session journal, as after a failed turn, now shows at once and no longer waits for the saved reply.
+- d294e2b: A Jcode agent no longer loses or repeats a message at the edge of a turn. A message handed into a terminal turn that failed while the agent's next prompt was being prepared stays owed. The queue's own timer hands nothing over once its turn has ended. A role request is taken only while the session is free, and one that arrives in that moment is shown at once.
+
 ## 0.249.2
 
 No changes in this release.

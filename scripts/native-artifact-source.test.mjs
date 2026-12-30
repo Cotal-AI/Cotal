@@ -6,7 +6,7 @@ import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { stringify } from "yaml";
-import { assertNativeInputsMatch, completeNativeArtifacts, nativeArtifacts, trustedNativeRun } from "./native-artifact-source.mjs";
+import { artifactPages, assertNativeInputsMatch, completeNativeArtifacts, nativeArtifacts, trustedNativeRun } from "./native-artifact-source.mjs";
 import { sourceFiles } from "../packages/workspace/scripts/native-contract.mjs";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
@@ -29,6 +29,30 @@ test("refuses expired artifact", () => assert.equal(completeNativeArtifacts([{ .
 test("refuses unknown expiry", () => assert.equal(completeNativeArtifacts([{ name: artifacts[0].name }, ...artifacts.slice(1)]), false));
 test("refuses duplicate artifact names", () => assert.equal(completeNativeArtifacts([...artifacts, artifacts[0]]), false));
 test("allows unrelated pack artifacts", () => assert.equal(completeNativeArtifacts([...artifacts, { name: "release-candidate", expired: false }]), true));
+
+// Pull request CI uploads artifacts with a release build's name, so the newest page can hold none of a release's own.
+const fullPage = (page) => Array.from({ length: 100 }, (_, index) => ({ id: `${page}-${index}` }));
+const walk = (source, pages) => { const asked = []; return { asked, found: artifactPages((page) => { asked.push(page); return source(page); }, pages) }; };
+test("reads on to the next page when the first holds a hundred artifacts", () => {
+  const { asked, found } = walk((page) => (page === 1 ? fullPage(1) : [{ id: "release" }]));
+  assert.deepEqual([...found].map((artifact) => artifact.id).slice(99), ["1-99", "release"]);
+  assert.deepEqual(asked, [1, 2]);
+});
+test("asks for a later page only when the search reads that far", () => {
+  const { asked, found } = walk(fullPage);
+  assert.equal(found.next().value.id, "1-0");
+  assert.deepEqual(asked, [1]);
+});
+test("stops at the bound when every page is full", () => {
+  const { asked, found } = walk(fullPage, 3);
+  assert.equal([...found].length, 300);
+  assert.deepEqual(asked, [1, 2, 3]);
+});
+test("stops at an empty page", () => {
+  const { asked, found } = walk(() => []);
+  assert.deepEqual([...found], []);
+  assert.deepEqual(asked, [1]);
+});
 
 // A build receipt records the hash of each source file as checked out. A CRLF checkout on Windows gives another hash.
 test("checks out every workspace native source with LF on every platform", () => {

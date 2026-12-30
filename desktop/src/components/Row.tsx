@@ -4,7 +4,7 @@ import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from "re
 import { refusalDetail } from "../agent-apps-model";
 import { failureOf } from "../failures";
 import type { Operation } from "../lib/operations";
-import { useApp, useKeptFocus, useSeconds } from "../lib/use-app";
+import { useApp, useSeconds } from "../lib/use-app";
 import { takeStep } from "../next-step";
 import { Button } from "../ui/button";
 import { Icon, Spinner } from "./Icon";
@@ -12,13 +12,11 @@ import { Icon, Spinner } from "./Icon";
 /** A titled list of rows. */
 export function Group({ title, label, id, action, note, children }: { title?: string; /** Its name where no title is drawn. */ label?: string; id?: string; action?: ReactNode; note?: ReactNode; children?: ReactNode }) {
   const heading = useId();
-  const ref = useRef<HTMLElement>(null), titleRef = useRef<HTMLHeadingElement>(null);
-  useKeptFocus(ref, titleRef, true);
   return (
-    <section ref={ref} tabIndex={title ? undefined : -1} aria-labelledby={title ? heading : undefined} aria-label={label} id={id} className="mt-7">
+    <section tabIndex={title ? undefined : -1} aria-labelledby={title ? heading : undefined} aria-label={label} id={id} className="mt-7">
       {(title || action) && (
         <div className="mb-2 flex min-h-7 items-center justify-between gap-3">
-          {title && <h2 ref={titleRef} id={heading} tabIndex={-1} className="font-semibold">{title}</h2>}
+          {title && <h2 id={heading} tabIndex={-1} className="font-semibold">{title}</h2>}
           {action}
         </div>
       )}
@@ -65,8 +63,6 @@ const LIT_MS = 1_500;
 /** One thing, and what runs for it. The row shows its own progress and its own way out, and never holds up another one. */
 export function Row({ name, title, id, media, children, actions, control, operation, provider, space, rescue, instead, below, long, marked, shown, said }: RowProps) {
   const ref = useRef<HTMLLIElement>(null), [lit, setLit] = useState(false);
-  const titleRef = useRef<HTMLDivElement>(null);
-  useKeptFocus(ref, titleRef);
   useEffect(() => { if (marked) ref.current?.scrollIntoView({ block: "nearest" }); }, [marked]);
   useEffect(() => {
     if (!shown) return;
@@ -81,7 +77,7 @@ export function Row({ name, title, id, media, children, actions, control, operat
     <li ref={ref} id={id} tabIndex={shown ? -1 : undefined} data-row={name} data-operation={running ? operation.key : undefined} data-started={running ? operation.startedAt : undefined} className={cn("flex flex-wrap items-center gap-x-3 gap-y-2.5 px-4 py-3", (marked || lit) && "shadow-[inset_0_0_0_2px_var(--color-gold)] first:rounded-t-xl last:rounded-b-xl")}>
       {media}
       <div className={cn("min-w-0 flex-1", long ? "basis-full" : "basis-56")}>
-        <div ref={titleRef} tabIndex={-1} className="font-medium break-words">{title}</div>
+        <div tabIndex={-1} className="font-medium break-words">{title}</div>
         {running ? <Progress operation={operation} said={said} /> : children && <div className="text-muted-foreground break-words">{children}</div>}
       </div>
       <div className="flex flex-wrap items-center gap-2 empty:hidden">{long && control}{running ? <WayOut name={name} operation={operation} /> : operation ? null : actions}{!long && control}</div>

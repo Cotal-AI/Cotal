@@ -1,5 +1,19 @@
 # @cotal-ai/connector-core
 
+## 0.250.0
+
+### Minor Changes
+
+- 0d2a3cc: A hosted service's own tools can send a file that the service holds, with `sendFile`, and end a share with `endFileShare`. Both run the flow of `cotal_artifact_send` and `cotal_artifact_unshare` as the connection's agent. A host tool can also carry `meta`, which reaches the client as the declaration's `_meta`.
+- 84adb94: A hosted service can add its own tools to the remote MCP gateway with `hostTools`. Such a tool runs only for a connection that the caller owns and that names it, and what it throws is not shown to the caller or written to the log.
+- 8d6ff61: A file from a direct message opens by its digest alone. Versions before 0.241.0 showed the digest of such a file and not the `ref` that opens it, so after an update the file stood there and nothing opened it. `cotal_artifact_fetch` now takes the digest without a channel and without a `ref`, and finds the share that was made for the agent, or by it. The space's file service has to be of this version too. An older one refuses, and the tool says what to do instead. In `@cotal-ai/core`, `fetchArtifact` and `fetchArtifactTo` take `undefined` in place of the channel or the `ref`.
+
+### Patch Changes
+
+- 0641d5d: Channel posts can link to the earlier message they reply to.
+- 7034937: On a store that takes files directly and can end a link by its own clock, a download link now works for 30 seconds instead of 5 minutes, so an agent that lost the right to a file can't use an old link for long. Other stores keep up to 5 minutes, and the service's log says so. A download asks for a new link when one ran out on the way.
+- 498f142: A Pi agent goes on after its model failed in the middle of a turn. It stayed on "waiting" before and took no further message until someone started a turn in it. The connector now waits until Pi has stopped repeating the request by itself, and tells the agent to go on where it stopped. It sent the message a second time before.
+
 ## 0.249.2
 
 No changes in this release.

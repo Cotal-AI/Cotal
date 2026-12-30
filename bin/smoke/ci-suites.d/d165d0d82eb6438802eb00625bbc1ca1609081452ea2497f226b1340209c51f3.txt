@@ -1,0 +1,2 @@
+# A connected Hermes chat shows as working during its turns, and why the model provider refused one.
+smoke:hermes-connected-presence

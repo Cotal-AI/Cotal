@@ -151,7 +151,15 @@ pub(crate) fn pause_word(success: bool, output: &[u8]) -> &'static str {
 }
 
 /// Why a request to the system updater did not succeed, closed. The window reads only the word it maps to.
-pub enum RequestError { Unpackaged, Unsupported(&'static str), Spawn, Exit, Lost }
+pub enum RequestError { Unpackaged, Unsupported(&'static str), Refused, Spawn, Exit, Lost }
+
+/// How `systemctl start` ended. Status 4 says that the system did not take this start: mostly nobody entered an administrator's
+/// password, or its rules say no. A start that would undo another job of the unit, as during a shutdown, ends the same way (systemd,
+/// `translate_bus_error_to_exit_status` in src/systemctl/systemctl-util.c), so it says nothing about what another run of the unit
+/// changes. Any other failure can have come after the unit started.
+pub fn start_end(code: Option<i32>) -> Result<(), RequestError> {
+    match code { Some(0) => Ok(()), Some(4) => Err(RequestError::Refused), _ => Err(RequestError::Exit) }
+}
 
 const UNSUPPORTED_WORDS: [&str; 6] = ["image-based", "no-systemd", "no-polkit", "no-apt", "no-dnf", "unknown-format"];
 
@@ -160,6 +168,7 @@ pub fn request_word(error: &RequestError) -> String {
     match error {
         RequestError::Unpackaged => "unsupported:unpackaged".into(),
         RequestError::Unsupported(reason) if UNSUPPORTED_WORDS.contains(reason) => format!("unsupported:{reason}"),
+        RequestError::Refused => "request-refused".into(),
         _ => "request-unconfirmed".into(),
     }
 }
@@ -416,6 +425,7 @@ mod tests {
         let reasons: Vec<&str> = doc["unsupportedReasons"].as_array().expect("unsupportedReasons").iter().map(|word| word.as_str().expect("a word")).collect();
         let mut cases: Vec<(RequestError, String)> = vec![
             (RequestError::Unpackaged, "unsupported:unpackaged".into()),
+            (RequestError::Refused, "request-refused".into()),
             (RequestError::Spawn, "request-unconfirmed".into()),
             (RequestError::Exit, "request-unconfirmed".into()),
             (RequestError::Lost, "request-unconfirmed".into()),
@@ -427,6 +437,16 @@ mod tests {
             assert_eq!(word, expected);
             assert!(words.contains(&word.as_str()), "{word} is in requestWords");
             assert!(!word.contains(' ') && !word.contains('/') && !word.chars().any(|c| c.is_ascii_digit()), "{word} carries no text, path or code");
+        }
+    }
+
+    /// Only the status that `systemctl` gives for a start the system did not take says that this start did not happen. A failed run,
+    /// a missing unit and an end without a status do not.
+    #[test]
+    fn only_a_start_that_was_not_taken_is_a_refusal() {
+        assert!(super::start_end(Some(0)).is_ok(), "control: the start went through");
+        for (code, word) in [(Some(4), "request-refused"), (Some(1), "request-unconfirmed"), (Some(5), "request-unconfirmed"), (Some(143), "request-unconfirmed"), (None, "request-unconfirmed")] {
+            assert_eq!(super::start_end(code).err().map(|error| request_word(&error)).as_deref(), Some(word), "{code:?}");
         }
     }
 

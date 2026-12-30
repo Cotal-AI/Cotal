@@ -184,7 +184,7 @@ try {
     unavailable = true;
     releaseWatch?.();
     check("The session's current rights cannot be read", await until(() => sessionLiveRights(agent!) === "unavailable"));
-    check("While current rights cannot be read, the sign-in keeps its start tools and its tags tool", await same(starts) && await tagTool(),
+    check("A gap after an answer with tags keeps the start tools and the tags tool", await same(starts) && await tagTool(),
       { gated: await visible(), tags: await tagTool() });
     unavailable = false;
     scope = ["spawn"];
@@ -193,6 +193,10 @@ try {
     check("An answer without tags removes the tags tool and keeps the start tools",
       await until(async () => sessionLiveRights(agent!) !== "unavailable" && !await tagTool()) && await same(starts) && latest?.scope.includes("tags") === true,
       { gated: await visible(), tags: await tagTool(), bearer: latest?.scope });
+    unavailable = true;
+    releaseWatch?.();
+    check("A gap after that answer does not bring the tags tool back",
+      await until(() => sessionLiveRights(agent!) === "unavailable") && await same(starts) && !await tagTool(), { gated: await visible(), tags: await tagTool() });
   }
   if (useWatch) {
     unavailable = true;

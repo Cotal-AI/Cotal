@@ -15,7 +15,7 @@ import type { HomeAction, HomeStep, HomeSurface } from "../home-surface";
 import { uncertain } from "../lib/bridge";
 import { progressing, type Operation } from "../lib/operations";
 import { useStore } from "../lib/react";
-import { useApp, useHeadingFocus, useOperation, useSeconds } from "../lib/use-app";
+import { useApp, useOperation, useSeconds } from "../lib/use-app";
 import { takeStep } from "../next-step";
 import { COTAL_CLOUD_IDP, canonicalProvider, holdsSignIn, hostOf, sameProvider } from "../model";
 import { accountsOf, accountsUnread, type SpaceRow } from "../space-rows";
@@ -112,9 +112,10 @@ function Activity() {
   return (
     <Group label="What Cotal is doing">
       {shown.map(operation => {
+        // An unfinished update is the page's headline, with the button that does it again.
         const provider = operation.key.startsWith("account:") ? operation.key.slice("account:".length) : undefined;
         const name = provider ? hostOf(provider) : ACTIVITY[operation.key]!;
-        return <Row key={operation.key} name={name} title={name} operation={operation} provider={provider} below={provider && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined} />;
+        return <Row key={operation.key} name={name} title={name} operation={operation} provider={provider} instead={operation.key === "update" ? <></> : undefined} below={provider && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined} />;
       })}
     </Group>
   );
@@ -269,7 +270,6 @@ function AgentList() {
   const app = useApp(), { status, phase } = useStore(app.service), { rows, surface } = useStore(app.home);
   useStore(app.operations);
   useSeconds(0, 30_000);
-  useHeadingFocus("agents");
   const inventory = app.agents.inventory();
   if (!inventory) return null;
   const { agents, unreadable, starting, tooLong = [], available, kept } = inventory, label = app.spaces.label;

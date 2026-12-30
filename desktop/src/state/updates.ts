@@ -1,4 +1,4 @@
-import { appliedUpdateProgress, appOnlyUpdate, continuityLoss, handoverFact, hasReadableEmptyInventory, linuxRequestMessage, linuxResolveAction, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, updateNeedsDownload, updateStoppedPartway, withServiceRecord, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "../app-update";
+import { appliedUpdateProgress, appOnlyUpdate, continuityLoss, handoverFact, hasReadableEmptyInventory, linuxRequestMessage, linuxResolveAction, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, updateNeedsDownload, updateStoppedPartway, updateWentBack, withServiceRecord, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "../app-update";
 import type { Handover } from "../fixes-model";
 import type { Handle, Operation } from "../lib/operations";
 import { pause } from "../lib/pause";
@@ -314,7 +314,8 @@ export class Updates extends Store<UpdatesState> {
       // A Linux check in progress has no candidate yet. Read its result on the next progress tick.
       else if (this.linux && app.phase === "installing" && app.version === undefined) next = 0;
       const { receipt } = this.get();
-      if (app.phase === "current" && receipt && (receipt.phase === "failed" || !this.linux && receipt.target !== this.app.facts.get().version)) this.set({ receipt: undefined });
+      // Setup went back to the version before: that stands until the person puts it away, also where the release was withdrawn meanwhile.
+      if (app.phase === "current" && receipt && !updateWentBack(receipt) && (receipt.phase === "failed" || !this.linux && receipt.target !== this.app.facts.get().version)) this.set({ receipt: undefined });
       return true;
     } finally { this.nextCheck = Date.now() + next; this.set({ checking: false }); }
   }
@@ -512,13 +513,13 @@ export class Updates extends Store<UpdatesState> {
 
   /** Setup stopped partway, so the service is off until the same update, or a newer one, installs. */
   reinstall(): Promise<void> {
-    return this.app.operations.run(KEY, { label: "Checking for the update…", failure: "Cotal didn't finish updating", way: "leave" }, async handle => {
+    return this.app.operations.run(KEY, { label: "Checking for the update…", failure: "The update wasn't installed", way: "leave" }, async handle => {
       const failed = this.get().app?.phase === "failed";
       if (!this.get().app?.version || !["available", "ready"].includes(this.get().app!.phase)) await this.look(true);
       const { app } = this.get();
       // Nothing offered: the card turns into the installer's download by itself.
       if (app?.phase === "current") return;
-      if (!app?.version || !["available", "ready", "failed", ...(failed ? ["preparing"] : [])].includes(app.phase)) throw new Error("The update could not be checked. Try again.");
+      if (!app?.version || !["available", "ready", "failed", ...(failed ? ["preparing"] : [])].includes(app.phase)) throw new Error(app?.reason ?? "The update could not be checked. Choose Install again.");
       await this.apply(handle);
       const after = this.get().app;
       if (after?.phase === "installing") return;
@@ -550,9 +551,11 @@ export class Updates extends Store<UpdatesState> {
     this.accept(await this.app.native.invoke(command, args), switches);
   }
 
-  /** A request to the Linux system updater. One it doesn't confirm is said on the row, and what it knows is read again. */
+  /** A request to the Linux system updater, which takes back what was said about the one before. One it doesn't confirm is said on the row,
+   *  and what it knows is read again. */
   private async ofSystem(action: "install" | "switch" | "check", work: () => Promise<void>): Promise<void> {
     const was = this.get().app;
+    this.settled();
     try { await work(); this.settled(); }
     catch (error) {
       this.unsure(error, action, false, was);

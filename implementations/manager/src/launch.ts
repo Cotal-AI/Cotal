@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { stringify as stringifyYaml } from "yaml";
 import { z } from "zod";
-import { assertDerivedOwnerToken, assertValidChannel, assertValidName, ensureDirNoSymlink, isConcreteChannel, realDirNoSymlink, unlinkFileNoFollow, type MeshLaunchAgent, type MeshLaunchSpec } from "@cotal-ai/core";
+import { assertDerivedOwnerToken, assertLifecycleToken, assertValidChannel, assertValidName, ensureDirNoSymlink, heldFileCapability, isConcreteChannel, realDirNoSymlink, unlinkFileNoFollow, type MeshLaunchAgent, type MeshLaunchSpec } from "@cotal-ai/core";
 import type { InlineOpenCodePermission } from "./inline-opencode-permission.js";
 
 /**
@@ -42,6 +42,10 @@ const LaunchAgentSchema = z.strictObject({
   prompt: z.string().min(1).optional(),
   events: z.boolean().optional(),
   capabilities: z.array(z.string().regex(/^[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?$/, "capability must be a safe token, optionally role-namespaced (role:<r>)")).optional(),
+  filesFromStarter: z.string().refine(
+    (uid) => { try { assertLifecycleToken(uid); return true; } catch { return false; } },
+    "filesFromStarter must be the lifecycle of the grant that the file permission is from",
+  ).optional(),
   subscribe: z.array(z.string()),
   allowSubscribe: z.array(z.string()),
   allowPublish: z.array(z.string()),
@@ -75,6 +79,8 @@ export function parseLaunchSpec(json: unknown, label: string, local = false): Me
   for (const a of r.data.agents) {
     if (!local && (a.skills !== undefined || a.operatingModel !== undefined))
       throw new Error(`${label}: the remote launch contract does not carry skills or operatingModel (${a.name}); use a local launch file`);
+    if (a.filesFromStarter !== undefined && (!local || r.data.owner === undefined || heldFileCapability(a.capabilities ?? []) === undefined))
+      throw new Error(`${label}: filesFromStarter (${a.name}) belongs only in a local launch file that names its owner, beside the file permission it is about`);
     assertValidName(a.name); // names the transient file → must be safe
     validateLaunchPolicy(a); // don't let --launch be a looser second manifest format
   }

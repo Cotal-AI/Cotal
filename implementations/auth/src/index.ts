@@ -152,6 +152,8 @@ export {
   grantActor,
   widenInteractiveGrant,
   InteractiveGrantNotWidened,
+  grantOccurrenceConfirmed,
+  confirmGrantOccurrence,
   grantManagedActor,
   narrowManagedActor,
   narrowAttestedManagedChild,
