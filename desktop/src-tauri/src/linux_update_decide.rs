@@ -177,6 +177,17 @@ pub fn request_word(error: &RequestError) -> String {
 /// administrator may; every other start keeps refusing to ask.
 pub fn prompts(mode: &str) -> bool { matches!(mode, "admin-install" | "enable" | "disable") }
 
+/// The unit that is started for a mode. The system's question for a password names it, so the modes that ask have a unit whose name says
+/// what happens. That one starts the mode's own unit and waits for its end.
+pub fn unit_to_start(mode: &str) -> String {
+    match mode {
+        "admin-install" => "cotal-install-the-update.service".into(),
+        "enable" => "cotal-turn-on-automatic-updates.service".into(),
+        "disable" => "cotal-turn-off-automatic-updates.service".into(),
+        _ => format!("cotal-package-update@{mode}.service"),
+    }
+}
+
 /// What an explicit apply does, by the phase before it. A version already installed is reported as it is: an update never
 /// relaunches the app.
 pub fn apply_action(phase: &str) -> ApplyAction {
@@ -502,6 +513,20 @@ mod tests {
             assert_eq!(prompts(mode), administrator.contains(&mode), "{mode}");
         }
         assert!(!prompts("scheduled"), "the timer's unit never prompts");
+    }
+
+    #[test]
+    fn a_start_that_asks_uses_a_unit_with_a_name_a_person_can_read() {
+        for (mode, file) in [
+            ("admin-install", include_str!("../installers/linux-update/cotal-install-the-update.service")),
+            ("enable", include_str!("../installers/linux-update/cotal-turn-on-automatic-updates.service")),
+            ("disable", include_str!("../installers/linux-update/cotal-turn-off-automatic-updates.service")),
+        ] {
+            assert!(prompts(mode) && !unit_to_start(mode).contains('@'), "{mode}");
+            let starts = format!("ExecStart=/usr/bin/systemctl start cotal-package-update@{mode}.service");
+            assert_eq!(file.lines().filter(|line| line.starts_with("Exec")).collect::<Vec<_>>(), [starts.as_str()], "{mode}");
+        }
+        for mode in ["check", "install"] { assert_eq!(unit_to_start(mode), format!("cotal-package-update@{mode}.service")); }
     }
 }
 
