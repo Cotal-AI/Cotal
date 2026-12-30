@@ -1,6 +1,7 @@
-import { shellPath } from "@cotal-ai/workspace";
+import { findMesh, shellPath } from "@cotal-ai/workspace";
 import { isValidSemver } from "../seed/paths.js";
 import { compareSemver } from "../seed/reconcile.js";
+import { controllerStackRecorded } from "./stack-down.js";
 import { legacyStayLine } from "./update-legacy-cutover.js";
 
 /** The first version in which an agent can be put to sleep and woken again. */
@@ -43,14 +44,38 @@ export function listedAgents(rows: unknown): ListedAgents | undefined {
   return { running, ended };
 }
 
-/** The Manager an update leaves on its earlier version. */
-export interface StayingManager {
+/** What a Manager belongs to, which decides how a person restarts it. `remote`: its space signs in
+ *  elsewhere, so this computer runs the Manager but not the stack. `recorded`: its folder holds the
+ *  record that plain `cotal up` keeps of a stack. `unrecorded`: it holds none, as after `cotal up -f`,
+ *  and `cotal down` takes no `--space` there. */
+export type ManagerStack = "remote" | "recorded" | "unrecorded";
+
+interface LocalManager {
   readonly space: string;
   readonly root: string;
+}
+
+export function managerStack(manager: LocalManager): ManagerStack {
+  if (findMesh(manager.space)?.userAuth?.remote) return "remote";
+  // The words for a stack without a record also hold where the record cannot be read.
+  try { return controllerStackRecorded(manager.root) ? "recorded" : "unrecorded"; }
+  catch { return "unrecorded"; }
+}
+
+/** The end of a sentence that tells a person how to restart a Manager. It ends the agents there. */
+export function restartStep(manager: LocalManager, stack: ManagerStack = managerStack(manager)): string {
+  const space = shellPath(manager.space);
+  const inFolder = `cd ${shellPath(manager.root)} && `;
+  if (stack === "remote") return `\`${inFolder}cotal manager restart --with-agents --yes --space ${space}\``;
+  if (stack === "recorded") return `\`${inFolder}cotal down --with-agents --yes --space ${space} && cotal up --space ${space}\``;
+  return `\`${inFolder}cotal down --with-agents --yes\`, then start it again the way you started it.`;
+}
+
+/** The Manager an update leaves on its earlier version. */
+export interface StayingManager extends LocalManager {
   readonly oldVersion: string;
   readonly targetVersion: string;
-  /** Its space signs in elsewhere, so this computer runs the Manager but not the stack. */
-  readonly remote: boolean;
+  readonly stack: ManagerStack;
   /** The space's agents sign in with a key on this computer. */
   readonly localKey: boolean;
   /** The Cotal that runs the update belongs to an app or a system package, not to npm. */
@@ -60,7 +85,7 @@ export interface StayingManager {
 /** Whether installing the earlier version again, then sleep, restart and wake, is known to keep every
  *  one of these agents with its conversation. The Manager can still refuse to put one to sleep. */
 function canKeep(manager: StayingManager, running: readonly RunningAgent[], platform: NodeJS.Platform): boolean {
-  return platform === "linux" && manager.localKey && !manager.remote && !manager.packaged &&
+  return platform === "linux" && manager.stack === "recorded" && manager.localKey && !manager.packaged &&
     isValidSemver(manager.oldVersion) && compareSemver(manager.oldVersion, SLEEP_SINCE) >= 0 &&
     running.every(agent => agent.connector === "claude" && agent.runtime === "pty");
 }
@@ -70,17 +95,20 @@ export function uncheckedAgentsLine(manager: StayingManager): string {
   return `${legacyStayLine(manager.space, manager.oldVersion)} The update could not check which agents are running on it, so it changed nothing there. Run \`cotal update\` again.`;
 }
 
+/** What a person reads when the Manager answered before the connectors were updated, and not after. */
+export function silentManagerLine(manager: LocalManager): string {
+  return `The agent host for ${manager.space} did not answer when the update came to it, so it stays on its earlier version. Run \`cotal update\` again. To restart it instead, which ends its agents: ${restartStep(manager)}`;
+}
+
 /** What a person reads when agents are running on the Manager. */
 export function runningAgentsLines(manager: StayingManager, running: readonly RunningAgent[], platform: NodeJS.Platform = process.platform): string[] {
   const space = shellPath(manager.space);
   const more = running.length - NAMED_AGENTS;
   const names = running.slice(0, NAMED_AGENTS).map(agent => agent.name).join(", ") + (more > 0 ? ` and ${more} more. \`cotal ps --space ${space}\` lists them all` : "");
   const inFolder = `cd ${shellPath(manager.root)} && `;
-  const end = manager.remote
-    ? `${inFolder}cotal manager restart --with-agents --yes --space ${space}`
-    : `${inFolder}cotal down --with-agents --yes --space ${space} && cotal up --space ${space}`;
+  const end = restartStep(manager, manager.stack);
   const stay = `${legacyStayLine(manager.space, manager.oldVersion)} Agents are running on it: ${names}. They keep working, but no new agent can start there until it restarts.`;
-  if (!canKeep(manager, running, platform)) return [stay, `To finish the update, restart it. This ends these agents: \`${end}\``];
+  if (!canKeep(manager, running, platform)) return [stay, `To finish the update, restart it. This ends these agents: ${end}`];
   return [
     stay,
     "To finish the update and keep these agents with their conversations, run these commands in this order:",
@@ -90,7 +118,7 @@ export function runningAgentsLines(manager: StayingManager, running: readonly Ru
     `  npm install -g cotal-ai@${manager.targetVersion}`,
     `  ${inFolder}cotal down --space ${space} && cotal up --space ${space}`,
     `  cotal wake <name> --space ${space}   (for each of these agents)`,
-    `To finish it without keeping them: \`${end}\``,
+    `To finish it without keeping them: ${end}`,
     "Next time, before you install a new version, run `cotal sleep <name>` for each running agent that `cotal ps` lists. Then install, run `cotal down` and `cotal up`, and wake each with `cotal wake <name>`.",
   ];
 }

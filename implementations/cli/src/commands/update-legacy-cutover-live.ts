@@ -50,7 +50,7 @@ import { selectUpdateManagers } from "./update-target.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
 import { unusableTempFolder } from "./update-services.js";
-import { listedAgents, runningAgentsLines, uncheckedAgentsLine } from "./update-stay.js";
+import { listedAgents, managerStack, runningAgentsLines, silentManagerLine, uncheckedAgentsLine } from "./update-stay.js";
 import {
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
   legacyStayLine,
@@ -104,15 +104,18 @@ export async function hasEligibleLocalLegacyCutover(target: Record<string, unkno
   return false;
 }
 
-/** A Manager this update has to move, as it answered. Undefined when the update has nothing to do or to
- *  say about it: it did not answer, has the version already, or is held elsewhere. */
+/** The Managers a person was told about before the connectors were updated. Each gets an answer later. */
+const announced = new Set<string>();
+
+/** A Manager this update has to move, as it answered. `silent` when it gave no answer, undefined when it
+ *  has the version already or is held elsewhere. */
 async function managerToMove(
   manager: OwnUpdateManager,
   targetVersion: string,
-): Promise<{ controlTarget: ControlTarget; oldVersion: string; sourceEpoch: number | undefined } | undefined> {
+): Promise<{ controlTarget: ControlTarget; oldVersion: string; sourceEpoch: number | undefined } | "silent" | undefined> {
   const controlTarget = await signIn(manager);
   const reply = await askManager(cliControl, controlTarget.space, controlTarget.server, "managerStatus", undefined, controlTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
-  if (!reply.ok) return undefined;
+  if (!reply.ok) return "silent";
   const status = (reply.data ?? {}) as { version?: unknown; custody?: unknown };
   const oldVersion = typeof status.version === "string" ? status.version : "unknown";
   if (oldVersion === targetVersion || status.custody === "custodied") return undefined;
@@ -125,7 +128,11 @@ export async function updateMovesManager(manager: OwnUpdateManager, target: Reco
   try {
     if (!await hasEligibleLocalLegacyCutover(target)) return false;
     const own = (await selectUpdateManagers(target)).managers;
-    return own.some(m => m.instanceId === manager.instanceId) && await managerToMove(manager, targetVersion) !== undefined;
+    if (!own.some(m => m.instanceId === manager.instanceId)) return false;
+    const found = await managerToMove(manager, targetVersion);
+    if (!found || found === "silent") return false;
+    announced.add(manager.instanceId);
+    return true;
   } catch { return false; }
 }
 
@@ -530,8 +537,17 @@ export async function cutoverLocalLegacyManagers(
   let stayed = false;
   const own = (await selectUpdateManagers(target)).managers;
   for (const manager of own) {
-    const found = await managerToMove(manager, targetVersion);
-    if (!found) continue;
+    const told = announced.has(manager.instanceId);
+    const found = await managerToMove(manager, targetVersion).catch((error: unknown) => {
+      if (told) return "silent" as const;
+      throw error;
+    });
+    if (found === "silent" && told) {
+      userLines.push(silentManagerLine(manager));
+      stayed = true;
+      continue;
+    }
+    if (!found || found === "silent") continue;
     const { controlTarget, oldVersion, sourceEpoch } = found;
     const temp = unusableTempFolder();
     if (temp) {
@@ -554,7 +570,7 @@ export async function cutoverLocalLegacyManagers(
     if (!agents || agents.running.length > 0) {
       const staying = {
         space: manager.space, root: manager.root, oldVersion, targetVersion,
-        remote: remoteAuthority, localKey: mesh?.mode === "auth", packaged: desktopRuntimeRoot() !== undefined,
+        stack: managerStack(manager), localKey: mesh?.mode === "auth", packaged: desktopRuntimeRoot() !== undefined,
       };
       userLines.push(...(agents ? runningAgentsLines(staying, agents.running) : [uncheckedAgentsLine(staying)]));
       stayed = true;

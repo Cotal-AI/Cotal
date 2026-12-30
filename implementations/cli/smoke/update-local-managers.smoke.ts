@@ -1863,7 +1863,7 @@ async function checkRenamedPlainUpdate({ entry, space, project, env, pid }: Mapp
       assert.equal(code, 0, output);
       if (unanswered) {
         assert.equal(output.split(recoveryNotice(manager.instanceId)).length, 2, output);
-      } else assert.ok(output.includes(`Manager ${manager.instanceId} keeps its agents on the previous version`), output);
+      } else assert.match(output, new RegExp(`Manager ${manager.instanceId} (keeps its agents on the previous version|comes after the connectors)`));
       assert.equal(localUpdateManagers({ space }, entry).find(manager => manager.pid === pid)?.instanceId, manager.instanceId, "update leaves the same Manager in custody");
       assert.deepEqual(identityRecord(pid), pin, "update leaves the same process running");
       return output;

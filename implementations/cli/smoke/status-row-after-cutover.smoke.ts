@@ -93,7 +93,7 @@ import {
   writePidPair,
 } from "@cotal-ai/workspace";
 import type { LocalLegacyCutoverSeat } from "../src/commands/update-legacy-cutover.js";
-import { updateMovesManager } from "../src/commands/update-legacy-cutover-live.js";
+import { cutoverLocalLegacyManagers, updateMovesManager } from "../src/commands/update-legacy-cutover-live.js";
 import { runningAgentsLines, type StayingManager } from "../src/commands/update-stay.js";
 import { updateRuntime } from "../src/commands/update.js";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
@@ -250,14 +250,17 @@ async function registerStandinManagerEndpoint(
     {
       command: "status",
       contract: { input: voidContract, output: objContract },
-      handler: () => ({
-        ...reported,
-        instanceId,
-        execution: "runtime",
-        runtime: "pty",
-        agentCount: rows.length,
-        stopImpact: { resumeRequired: false },
-      }),
+      handler: () => {
+        if (reported.fails) throw new Error("the stand-in fails this question");
+        return {
+          ...reported,
+          instanceId,
+          execution: "runtime",
+          runtime: "pty",
+          agentCount: rows.length,
+          stopImpact: { resumeRequired: false },
+        };
+      },
     },
     {
       command: "ps",
@@ -341,6 +344,8 @@ type AgentRow = Readonly<Record<string, unknown>>;
 interface ReportedStatus {
   version?: string;
   custody: "legacy" | "custodied";
+  /** Fail the question instead of answering it. */
+  fails?: true;
 }
 
 function agentRow(seat: LocalLegacyCutoverSeat, status: "running" | "exited" | "asleep"): AgentRow {
@@ -642,18 +647,36 @@ async function runAgentCells(live: ControllerStackFixture, distCli: string, shar
     { COTAL_UPDATE_TARGET_VERSION: updateRuntime.version(), COTAL_UPDATE_PARENT: String(process.pid) });
 
   // Asked before the connectors are updated, to decide whether a restart command belongs there.
+  const version = updateRuntime.version();
+  let silent: unknown[] = [];
   const answers = await withCliIn(live.cotalHome, distCli, async () => {
     const own = selectOwnManagers({ space: SPACE }, undefined).managers;
+    const cut = async () => {
+      live.reported.fails = true;
+      try { return await cutoverLocalLegacyManagers({ space: SPACE }, version); }
+      finally { delete live.reported.fails; }
+    };
+    const before = await cut();
     const asked = async (version: string, custody: ReportedStatus["custody"]) => {
       Object.assign(live.reported, { version, custody });
-      return own.length === 1 && await updateMovesManager(own[0]!, { space: SPACE }, updateRuntime.version());
+      return own.length === 1 && await updateMovesManager(own[0]!, { space: SPACE }, version);
     };
-    return [own.length, await asked(SOURCE_VERSION, "legacy"), await asked(SOURCE_VERSION, "custodied"), await asked(updateRuntime.version(), "legacy")];
+    const early = [await asked(SOURCE_VERSION, "custodied"), await asked(version, "legacy"), await asked(SOURCE_VERSION, "legacy")];
+    const after = await cut();
+    silent = [before.userLines.length, before.stayed, after.userLines.length, after.ok, after.stayed, after.userLines[0]];
+    return [own.length, ...early];
   });
   Object.assign(live.reported, { version: SOURCE_VERSION, custody: "legacy" });
-  record("the-update-knows-early-which-managers-it-will-answer-for", answers.join(",") === "1,true,false,false", `own,legacy,held-elsewhere,current=${answers.join(",")}`);
+  record("the-update-knows-early-which-managers-it-will-answer-for", answers.join(",") === "1,false,false,true", `own,held-elsewhere,current,legacy=${answers.join(",")}`);
+  const said = String(silent.pop());
+  record(
+    "a-manager-the-update-announced-gets-an-answer-when-it-stops-answering",
+    silent.join(",") === "0,false,1,true,true" && said.startsWith(`The agent host for ${SPACE} did not answer when the update came to it`) &&
+      said.endsWith(`cotal down --with-agents --yes --space ${SPACE} && cotal up --space ${SPACE}\``) && live.prepareCalls() === 0 && livePidOf(live.ws, "manager") === manager,
+    `not-announced:lines,stayed · announced:lines,ok,stayed=${silent.join(",")} · said=${oneLine(said, 300)}`,
+  );
 
-  const host: StayingManager = { space: "demo", root: "/work/demo", oldVersion: "0.249.2", targetVersion: "0.251.0", remote: false, localKey: true, packaged: false };
+  const host: StayingManager = { space: "demo", root: "/work/demo", oldVersion: "0.249.2", targetVersion: "0.251.0", stack: "recorded", localKey: true, packaged: false };
   const claude = { name: "first", connector: "claude", runtime: "pty" };
   const lines = (over: Partial<StayingManager>, agents = [claude], platform: NodeJS.Platform = "linux") => runningAgentsLines({ ...host, ...over }, agents, platform).join("\n");
   const steps = ["npm install -g cotal-ai@0.249.2\n", "cotal sleep <name> --space demo", "`cotal down` ends an agent that is not asleep", "npm install -g cotal-ai@0.251.0\n", "cd /work/demo && cotal down --space demo && cotal up --space demo\n", "cotal wake <name> --space demo"];
@@ -668,11 +691,17 @@ async function runAgentCells(live: ControllerStackFixture, distCli: string, shar
     packaged: lines({ packaged: true }),
     beforeSleep: lines({ oldVersion: "0.238.0" }),
     noVersion: lines({ oldVersion: "unknown" }),
-    remote: lines({ remote: true }),
+    fromAFile: lines({ stack: "unrecorded" }),
+    remote: lines({ stack: "remote" }),
   };
   const wrong = Object.entries(restart).filter(([, text]) => !text.includes("This ends these agents") || text.includes("cotal sleep") || text.includes("npm install")).map(([name]) => name);
-  const remoteCommand = restart.remote.includes("cd /work/demo && cotal manager restart --with-agents --yes --space demo");
-  record("the-way-that-keeps-the-agents-is-named-only-where-it-works", inOrder && wrong.length === 0 && remoteCommand, `at=${at.join(",")} wrong=${wrong.join(",") || "none"} remote=${remoteCommand}`);
+  const commands = [
+    restart.codex.endsWith(": `cd /work/demo && cotal down --with-agents --yes --space demo && cotal up --space demo`"),
+    restart.fromAFile.endsWith(": `cd /work/demo && cotal down --with-agents --yes`, then start it again the way you started it."),
+    restart.remote.endsWith(": `cd /work/demo && cotal manager restart --with-agents --yes --space demo`"),
+  ];
+  record("the-way-that-keeps-the-agents-is-named-only-where-it-works", inOrder && wrong.length === 0, `at=${at.join(",")} wrong=${wrong.join(",") || "none"}`);
+  record("the-restart-command-fits-the-kind-of-stack", commands.every(Boolean), `recorded,from-a-file,remote=${commands.join(",")}`);
   const many = (count: number) => lines({}, Array.from({ length: count }, (_, index) => ({ ...claude, name: `a${index + 1}` })));
   const cut = many(10).includes("on it: a1, a2, a3, a4, a5, a6, a7, a8 and 2 more. `cotal ps --space demo` lists them all. They keep working");
   const whole = many(8).includes("a7, a8. They keep working") && !many(8).includes("lists them all");
