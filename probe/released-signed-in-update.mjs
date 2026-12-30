@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync } from 'node:fs';
 
-const target = '0.250.0';
+const target = '0.250.1';
 const state = '/var/lib/cotal-package-update';
 const settings = '#settings-update-summary';
 
@@ -31,7 +31,7 @@ function verifiedInstall(invocation, mode) {
   try {
     const record = JSON.parse(readFileSync(`${state}/runs/${run}.json`, 'utf8'));
     return record.run === run && record.mode === mode && record.state === 'ended' && record.outcome === 'installed'
-      && record.installedBefore === '0.249.2' && record.installedAfter === target;
+      && record.installedBefore === '0.250.0' && record.installedAfter === target;
   } catch { return false; }
 }
 
@@ -76,12 +76,12 @@ export async function packageUpdate(options) {
     const file = rpm ? '/usr/lib/Cotal/cotal.repo' : '/usr/lib/Cotal/cotal.sources';
     const source = readFileSync(file, 'utf8');
     const trusted = rpm ? /^baseurl=https:\/\/packages\.cotal\.ai\/rpm\//m.test(source) : /^URIs:\s+https:\/\/packages\.cotal\.ai\/apt\/?\s*$/m.test(source);
-    check(trusted && await packageVersion() === '0.249.2', 'The published source package and stock signed repository are required.');
+    check(trusted && await packageVersion() === '0.250.0', 'The published source package and stock signed repository are required.');
     check(processes.length === 1, `Expected one Codex agent host before updating; found ${processes.length}.`);
     console.log('STAND-IN: enable automatic package updates | starting the installed enable unit as root.');
     await execute('sudo', ['-n', 'systemctl', 'start', 'cotal-package-update@enable.service'], { env, timeout: 45_000 });
     await execute('sudo', ['-n', 'test', '!', '-e', `${state}/automatic-off`], { env, timeout: 8_000 });
-    return 'published 0.249.2, official repository, automatic installs on';
+    return 'published 0.250.0, official repository, automatic installs on';
   });
   await step('update-offer', sourceReady && windowRoute, async () => {
     try {
@@ -92,7 +92,7 @@ export async function packageUpdate(options) {
         check(!/couldn.t check for updates/i.test(text), text);
         return text.includes(`Cotal ${target} is available.`);
       }, 120_000,
-        'The released window did not offer exactly Cotal 0.250.0.');
+        'The released window did not offer exactly Cotal 0.250.1.');
       return 'pressed Check now in Settings with automatic updates on';
     } catch (error) { await updateJournal(execute, env); throw error; }
   }, windowRoute ? undefined : routeReason);
@@ -115,10 +115,10 @@ export async function packageUpdate(options) {
     if (page) {
       await page.locator('#view-settings').click({ timeout: 10_000 });
       await until(async () => (await page.locator(settings).innerText({ timeout: 2_000 }).catch(() => '')).includes(`Cotal ${target} is installed.`), 90_000,
-        'The open window did not say Cotal 0.250.0 is installed.');
-      return 'its own timer committed Cotal 0.250.0; the open window confirmed it';
+        'The open window did not say Cotal 0.250.1 is installed.');
+      return 'its own timer committed Cotal 0.250.1; the open window confirmed it';
     }
-    return 'its own timer committed Cotal 0.250.0';
+    return 'its own timer committed Cotal 0.250.1';
   });
   const reopened = await step('reopen-updated-window', onDisk && Boolean(page), async () => {
     await reopen();
@@ -127,7 +127,7 @@ export async function packageUpdate(options) {
     await until(async () => (await newPage.locator('main').innerText({ timeout: 2_000 })).includes(`Cotal ${target}`), 60_000,
       'The reopened Settings did not show the new app version.');
     observedVersion(target);
-    return 'reopened the app and read Cotal 0.250.0 in Settings';
+    return 'reopened the app and read Cotal 0.250.1 in Settings';
   }, !page ? 'no driven window; the new service version is checked below' : undefined);
   await step('dismiss-update-line', reopened, async () => {
     const newPage = getPage(), line = newPage.locator('#applied-update');
