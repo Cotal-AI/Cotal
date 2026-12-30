@@ -244,7 +244,9 @@ async function runningAgentNames(paths: DaemonPaths, home: string | undefined): 
         const { offlineHostedAgents } = await import("./manager-unit-offline.js");
         const rows = await offlineHostedAgents(paths, home);
         if (rows.some(row => row.state !== "read")) return undefined;
-        return rows.flatMap(row => row.state === "read" ? row.agents.filter(agent => agent.state === "running").map(agent => agent.name) : []);
+        const names = rows.flatMap(row => row.state === "read" ? row.agents.filter(agent => agent.state === "running").map(agent => agent.name) : []);
+        // A service that this home doesn't know answers. That this home has no agent says nothing about that one.
+        return names.length || error.code === "NOT_RUNNING" ? names : undefined;
       } catch { return undefined; }
     }
     return undefined;
