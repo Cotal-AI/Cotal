@@ -16,6 +16,7 @@ import { awaitControlWakeStatus, awaitSeatOver, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import { inlineOpenCodePermissionForLaunch } from "./inline-opencode-permission.js";
+import { clearSupersededHostRestartDrop } from "./host-restart-drops.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { enrolledAcl } from "./remote-authority.js";
@@ -1388,6 +1389,9 @@ export class SeatStart {
       }
       const recordRefusal = await this.recordReadySeat(managed, connector, exact, reopenSession, hooks);
       if (recordRefusal) return recordRefusal;
+      // Some connectors start without a recoverable seat record, but still replace the old name.
+      if (this.userMode)
+        clearSupersededHostRestartDrop(this.config.workspaceRoot, this.config.space, this.managerInstanceId, name, lifecycleUid);
       this.watchExit(managed);
       // Reply with the id the slot actually carries (user-mode: the owner.actor principal —
       // presence, ps, and the manifest ownership ledger all key on it; the throwaway static nkey

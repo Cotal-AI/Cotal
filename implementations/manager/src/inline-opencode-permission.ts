@@ -7,6 +7,7 @@ import { readOwnedPrivateFileBytes } from "./resume.js";
 
 type Effect = "allow" | "ask" | "deny";
 export type InlineOpenCodePermission = Record<string, Effect | Record<string, Effect>>;
+export const INLINE_OPENCODE_PERMISSION_MISSING = "the original OpenCode permission map was not saved in a supported form";
 
 function rules(value: unknown): [string, unknown][] | undefined {
   if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return;
@@ -63,7 +64,7 @@ export function readInlineOpenCodePermission(root: string, entry: ManagerResumeA
   try { def = parseAgentFileBytes(bytes, path); }
   catch { throw new Error("the original inline OpenCode snapshot could not be parsed"); }
   const permission = inlineOpenCodePermissionForLaunch(entry.launch.connector, def.launchOptions);
-  if (!permission) throw new Error("the original OpenCode permission map was not saved in a supported form");
+  if (!permission) throw new Error(INLINE_OPENCODE_PERMISSION_MISSING);
   return { def, permission, text: bytes.toString("utf8") };
 }
 

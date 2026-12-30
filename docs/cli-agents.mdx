@@ -105,6 +105,10 @@ still be running if the earlier run handed work off.
 When the Manager keeps an interrupted agent asleep after a verified host restart, its boot log
 names the agent and tells its owner to use `cotal wake`.
 
+If the Manager dropped an agent's seat record after a host restart, `cotal wake` can report why to
+a caller whose current authorization the Manager can verify. The refusal does not open a new
+conversation. When a new agent takes the same name on that Manager, it clears the old reason.
+
 ## Personas
 
 ### `cotal persona`
