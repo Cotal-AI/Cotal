@@ -23,7 +23,7 @@ import { darwinProcessBinding, type DarwinProcessBinding } from "./darwin-proces
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync } from "node:fs";
 import { basename } from "node:path";
-import { createPrivateRecord, fileReplacer, writePrivateRecord, type ReplaceFileIo } from "@cotal-ai/core";
+import { createPrivateRecord, fileReplacer, statRuns, writePrivateRecord, type ReplaceFileIo } from "@cotal-ai/core";
 import { acquireLock, processStartToken as posixStartToken } from "./advisory-lock.js";
 import { probeLiveness, type LivenessProbe } from "./liveness.js";
 
@@ -132,14 +132,14 @@ export function loopbackListeners(server: string): number[] {
   });
 }
 
-/** The state, ppid and pgrp fields of `/proc/<pid>/stat`, which follow the parenthesised name, or
+/** The fields of `/proc/<pid>/stat` that follow the parenthesised name, from state, ppid and pgrp on, or
  *  `undefined` when the process is gone. */
 function statFields(pid: number, strict = false): string[] | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ", 3);
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
     // A process that is just ending is out of its group already: Linux then shows it as `X` with group -1.
-    if (strict && (fields.length !== 3 || !/^(\d+|-1)$/.test(fields[2]!))) throw new Error("a process group entry is unreadable");
+    if (strict && (fields.length < 3 || !/^(\d+|-1)$/.test(fields[2]!))) throw new Error("a process group entry is unreadable");
     return fields;
   } catch (error) {
     if (strict && (error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
@@ -155,8 +155,9 @@ export function processGroupOf(pid: number): number | undefined {
   return parsePid(statFields(pid)?.[2] ?? "");
 }
 
-/** The live processes in process group `pgid`. A zombie has exited and holds nothing, so it is not
- *  one. Linux and macOS; elsewhere none. A macOS read that fails throws rather than read as empty. */
+/** The live processes in process group `pgid`. A zombie with no thread left running has exited and
+ *  holds nothing, so it is not one. Linux and macOS; elsewhere none. A macOS read that fails throws
+ *  rather than read as empty. */
 export function processGroupMembers(pgid: number, strict = false): number[] {
   if (process.platform === "darwin") {
     const members = darwinProcessBinding().groupMembers(pgid);
@@ -167,7 +168,7 @@ export function processGroupMembers(pgid: number, strict = false): number[] {
   return readdirSync("/proc").flatMap((entry) => {
     const pid = parsePid(entry);
     const fields = pid === undefined ? undefined : statFields(pid, strict);
-    return fields && fields[0] !== "Z" && fields[0] !== "X" && parsePid(fields[2] ?? "") === pgid ? [pid!] : [];
+    return fields && statRuns(fields) && parsePid(fields[2] ?? "") === pgid ? [pid!] : [];
   });
 }
 

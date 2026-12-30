@@ -26,7 +26,7 @@ import {
   type ServerMessage,
 } from "./protocol.js";
 import { ConnectorDiagnosticReader } from "./diagnostic.js";
-import { RECORD_VERSION, appendPrivate, bootToken, exitPath, processStartToken, processStatFields, writePrivate, writeRecord, type SeatRecord } from "./record.js";
+import { RECORD_VERSION, appendPrivate, bootToken, exitPath, processStartToken, processStatFields, statRuns, writePrivate, writeRecord, type SeatRecord } from "./record.js";
 import { StartupConfirmGate } from "./startup-confirm.js";
 import { prepareWorkScope, type WorkScopeRunner } from "./work-scope.js";
 
@@ -202,8 +202,8 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
   };
 
   const childGone = (): boolean => {
-    const state = processStatFields(proc.pid)?.[0];
-    return state === undefined || state === "Z";
+    const fields = processStatFields(proc.pid);
+    return fields === undefined || !statRuns(fields);
   };
 
   /**
