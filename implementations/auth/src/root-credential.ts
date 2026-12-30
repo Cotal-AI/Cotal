@@ -52,6 +52,7 @@ import {
   stageAgentMint,
   type CredentialLedgerRow,
 } from "./credential-ledger.js";
+import { NotAMember, type CredentialRelease } from "./release-policy.js";
 
 /** Root-credential row lifetime (ms — ledger-row `exp` rides milliseconds). LONG by design: a
  *  root credential lives with its incarnation, and its ROTATION is a family-revoke barrier
@@ -83,6 +84,26 @@ async function readCredRow(reg: LifecycleRegistry, lifecycleUid: string, credent
   return parseLedgerRow(entry.value, key);
 }
 
+/** A late membership refusal only revokes the row staged by this request. */
+export async function checkRootRelease(reg: LifecycleRegistry, lifecycleUid: string, release: CredentialRelease, stagedId?: string): Promise<void> {
+  try {
+    await release.policy.release(release.subject);
+  } catch (error) {
+    if (error instanceof NotAMember && stagedId !== undefined) {
+      try {
+        await markLedgerRowRevoked(registryStores(reg).authKv, credRowKey(lifecycleUid, stagedId));
+        if ((await readCredRow(reg, lifecycleUid, stagedId))?.state !== "revoked") {
+          throw new Error("the staged root did not read back revoked");
+        }
+      } catch (cleanup) {
+        console.error("auth-service: could not revoke the staged root", cleanup);
+        throw new Error("Could not revoke the staged root.", { cause: error });
+      }
+    }
+    throw error;
+  }
+}
+
 /**
  * Ensure the incarnation `(owner, actor, lifecycleUid)` has its ACTIVE root credential and return
  * its id for the bearer's `act.credentialId` claim. Idempotent and race-converging: concurrent
@@ -98,6 +119,7 @@ export async function ensureRootCredential(
   reg: LifecycleRegistry,
   args: { owner: string; actor: string; lifecycleUid: string; managerInstance: string; now?: () => number },
   repair?: () => readonly [row: (ActorRow & { kind: ActorKind }) | undefined, space: string],
+  policy?: CredentialRelease,
 ): Promise<string> {
   await assertOrdinaryRegistryMutation(reg, args);
   const now = args.now ?? Date.now;
@@ -106,7 +128,8 @@ export async function ensureRootCredential(
   // A bound lifecycle releases a root only with its committed link, on the first mint and on
   // every later exchange, so a crash between the head stamp and the link cannot release it unlinked.
   const linked = await agentLinkAdmission(reg, lifecycleUid) === "bound";
-  const release = async (credentialId: string) => {
+  const release = async (credentialId: string, staged = false) => {
+    if (policy) await checkRootRelease(reg, lifecycleUid, policy, staged ? credentialId : undefined);
     if (linked) await commitAgentLinkAtRootMint(reg, { owner, actor, lifecycleUid }, now());
     return credentialId;
   };
@@ -162,7 +185,7 @@ export async function ensureRootCredential(
       if (e instanceof EpEnvelopeError && (e.code === "permission-denied" || e.code === "conflict" || e.code === "failed-precondition")) continue;
       throw e;
     }
-    return release(credentialId);
+    return release(credentialId, true);
   }
   throw new EpEnvelopeError("unavailable", `the root-credential ensure for "${owner}/${actor}" at uid ${lifecycleUid} keeps losing its head stamp to concurrent movement; re-exchange (SPEC 13.1)`);
 }

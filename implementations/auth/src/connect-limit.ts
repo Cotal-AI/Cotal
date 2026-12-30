@@ -56,6 +56,14 @@ export class ConnectLimiter {
     if (this.buckets.size > this.sweepAt) this.sweep(now);
   }
 
+  /** Return one connect to each bucket this source draws from, never above its allowance. */
+  giveBack(source: ConnectSource, now = Date.now()): void {
+    for (const { key, perMinute } of this.draws(source)) {
+      const current = this.buckets.get(key);
+      if (current !== undefined) this.buckets.set(key, { tokens: Math.min(perMinute, refilled(current, perMinute, now) + 1), at: now });
+    }
+  }
+
   /** Refuse as {@link take} would, spending nothing. */
   check(source: ConnectSource, now = Date.now()): void {
     this.refuseIfShort(this.draws(source), now);

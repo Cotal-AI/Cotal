@@ -17,6 +17,7 @@ import { openServiceHostEffect } from "./service-host-ops.js";
 import { answerServiceAuthority, answerServiceRequestAdmission, serviceAuthorityDenied, serviceAuthorityInfo, serviceHostGranterFor, type ServiceAuthorityCaller, type ServiceAuthorityDoor } from "./service-endpoint-authority.js";
 import { validateServiceRenewalProof } from "./service-renewal.js";
 import { findInteractiveActor } from "./ledger.js";
+import { IssuanceFenced } from "./release-policy.js";
 import type { HandlerCtx } from "./service.js";
 
 /** Each chat-session route's CLOSED body: an unknown or missing field refuses before any read. */
@@ -83,6 +84,8 @@ export async function handleChatSession(req: IncomingMessage, res: ServerRespons
     }
     return send(res, 200, await ctx.retireChatSession({ owner, actor: b.actor as string, lifecycleUid: b.lifecycleUid as string, holderProof: b.holderProof as string }));
   } catch (e) {
+    if (e instanceof IssuanceFenced) return send(res, 503, { code: "FENCED", outcome: e.outcome ?? "unknown", error: e.message },
+      { "retry-after": String(e.retryAfterSeconds) });
     if (e instanceof EpEnvelopeError) return refuse(REFUSAL_STATUS[e.code] ?? 500, e.message, e.code, e.outcome ?? "unknown");
     // Anything else came from a store, broker or file read partway through: its effect is unknown.
     return refuse(503, e instanceof Error ? e.message : String(e), "unavailable", "unknown");
