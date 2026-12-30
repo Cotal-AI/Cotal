@@ -76,6 +76,8 @@ export interface HostTurnState {
   softInterruptFailed: boolean;
   steerSettled: Promise<unknown>;
   errorRetryMs: number;
+  /** The paced retry of a failed turn, while one is scheduled. */
+  errorRetryTimer: ReturnType<typeof setTimeout> | undefined;
   consecutiveFailures: number;
   turnConditionPublished: boolean;
   lastTurnError: string | undefined;
@@ -596,7 +598,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     unserved: unservedAutomatic().length,
     driveWork: hasDriveWork(),
     consecutiveFailures: hostState.consecutiveFailures,
-    giveUpAfter: ERROR_RETRY_GIVE_UP,
+    giveUpAfter: ERROR_RETRY_GIVE_UP, retryPlanned: hostState.errorRetryTimer !== undefined,
   });
 
   /**
