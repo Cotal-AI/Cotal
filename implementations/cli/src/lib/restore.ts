@@ -88,7 +88,7 @@ import {
 } from "@cotal-ai/workspace";
 import { controllerStackApplies } from "../commands/stack-up.js";
 import { ArtifactFileFault, artifactDisplayLabelCut, artifactReadRefusal, artifactStreams, BACKUP_MANIFEST_FORMAT_V1, declaredArtifactStreams, inspectBackupArtifact, missingBackupPath, missingBackupPathText, notAnArtifactRefusal, readStagedCheckpoints, stageArtifact, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
-import { authorityFingerprint } from "./maintenance-files.js";
+import { authorityFingerprint, revocationsSince } from "./maintenance-files.js";
 import { attemptProcessesGone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "./isolated-broker.js";
 import { inspectPreviousStore, readRegistryDefault, readRunJournals, rolledBackRuns } from "./rolled-back-runs.js";
 import { noticeOnInterrupt } from "./interrupt-notice.js";
@@ -621,7 +621,8 @@ async function validateManifest(
   flags: RestoreFlags,
   ready: MaintenanceReadyRecord,
   currentAuthority: Awaited<ReturnType<typeof authorityFingerprint>>,
-): Promise<void> {
+  root: string,
+): Promise<number | undefined> {
   if (flags["restore-only"] !== undefined && flags["restore-only"] !== "registry")
     throw new Error("--restore-only must be exactly registry");
   if (flags["restore-only"] === "registry" && manifest.selection !== "registry" &&
@@ -645,13 +646,10 @@ async function validateManifest(
     catch (error) { throw new Error(`${stream}: ${(error as Error).message}`, { cause: error }); }
   }
   if (manifest.selection === "full" && flags["restore-only"] !== "registry") {
+    const revoked = manifest.authority && JSON.stringify(manifest.authority) !== JSON.stringify(currentAuthority) ? await revocationsSince(root, manifest.space, manifest.authority, currentAuthority) : undefined;
+    if (revoked !== undefined) return revoked;
     if (!manifest.authority || JSON.stringify(manifest.authority) !== JSON.stringify(currentAuthority)) {
-      // Name the LIKELIEST drift instead of leaving a bare hash mismatch. The commitment covers the
-      // operator JWT, the system account and the data account; when the DATA account still matches,
-      // what moved is the broker half, and since `cotal up --rotate-sys` re-issues exactly those two
-      // on a 30-day cadence, "you rotated after taking this backup" is the common case, not an exotic
-      // one. Without this the operator sees an opaque fingerprint mismatch on the artifact they were
-      // counting on during a disaster.
+      // The refusal names a likely trust change; account equality does not prove which part changed.
       // Checked before any transition, as the space is above: a refusal, not an unknown outcome.
       const sameAccount = manifest.authority?.account !== undefined && manifest.authority.account === currentAuthority.account;
       // A registry restore does not check the trust state, so an artifact that holds the registry
@@ -661,12 +659,12 @@ async function validateManifest(
         : "";
       throw new CommandFailure("refused", "CONFLICT",
         sameAccount
-          ? "backup authority fingerprint does not match current trust state: the data account is unchanged, so the OPERATOR/SYSTEM half of the trust chain moved - this artifact predates a system-account rotation (`cotal up --rotate-sys`) and is bound to the retired chain; the preserved cut was not changed"
+          ? "backup authority fingerprint does not match current trust state: the space's account is the same, but its signed trust state changed after this backup in a way this root cannot trace: a system-account rotation (`cotal up --rotate-sys`), a change of the sign-in trust or of the services the account imports, or a revocation that was not recorded here; the preserved cut was not changed"
           : "backup authority fingerprint does not match current trust state: this full artifact was taken under another trust state, such as another machine's or a reset root's; the preserved cut was not changed",
         {
           target: { space: ready.space },
           remedy: (sameAccount
-            ? "restore it into a root holding that chain, or use a backup taken after the rotation"
+            ? "use a full backup taken after that change"
             : "a full backup restores only into a root that still holds the trust state it was taken under: restore it there, or use a full backup taken on this root") + registry,
         });
     }
@@ -1143,7 +1141,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       throw localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID", `${error.message}; nothing was restored`, { target: { root, directory: artifactPath, file: error.file, fault: error.fault }, remedy: `this copy cannot be restored as it is: check it with ${verify}, or restore another copy of the same artifact; the preserved cut is unchanged` }));
     }
     staged = artifact;
-    await validateManifest(artifact.manifest, flags, journal, currentAuthority);
+    await validateManifest(artifact.manifest, flags, journal, currentAuthority, root);
     const checkpoints = readStagedCheckpoints(artifact);
     // The partial selection is a property of the artifact, not only of the flag: a registry-only
     // artifact restored without --restore-only registry must still create omitted infrastructure.
@@ -1158,7 +1156,9 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     const authorityBeforeMutation = await authorityFingerprint(root, journal.space, journal.mode);
     if (JSON.stringify(authorityBeforeMutation) !== JSON.stringify(currentAuthority))
       throw new Error("current trust state changed during restore validation");
-    await validateManifest(artifact.manifest, flags, journal, authorityBeforeMutation);
+    const revocations = await validateManifest(artifact.manifest, flags, journal, authorityBeforeMutation, root);
+    // On stderr when no progress sink is given, so a plain `up --restore` names the acceptance too.
+    if (revocations !== undefined) (progress ?? ((line: string) => console.error(line)))(`restoring a backup taken before ${revocations} later revocation(s) of this space's account; its trust chain is otherwise unchanged`);
     // The restored broker binds this address after commit intent, so another listener there would
     // leave the attempt degraded. It is refused here, before anything moves, as backup create does.
     await assertEndpointUnreachable(effectiveServer).catch((error: Error) => {

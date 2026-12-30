@@ -172,10 +172,15 @@ link or use a path that avoids it.
 A full artifact of an authenticated space
 restores only into a root that still holds the trust state it was taken under, so it cannot move to
 another machine or a fresh root. `backup create`, `backup inspect` and `backup verify` say so in a
-`Restores into` row, and their JSON carries `trustBound`. A registry restore does not check the trust
-state, so `--only registry` still restores such an artifact's channel settings. When a full restore
-refuses `CONFLICT` because the trust state moved, its Next names that `--only registry` restore for an
-artifact that holds the registry.
+`Restores into` row, and their JSON carries `trustBound`. A full restore can succeed after later
+revocations of the same account. The root records revocations from `cotal auth revoke-credential`
+and from the files service taking over a registration when the space starts. It keeps the last 64
+records per space. Restore reports how many revocations occurred since the backup. It refuses if
+the backup needs a record beyond those 64 or if an intervening change was never recorded.
+A backup taken before a revocation that an earlier release did not record still cannot be restored in full.
+A registry restore does not check the trust state, so `--only registry` still restores such an
+artifact's channel settings. When a full restore refuses `CONFLICT` because the trust state moved,
+its Next names that `--only registry` restore for an artifact that holds the registry.
 
 File integrity is not a signature or a restore proof. Matching a manifest does not authenticate
 its author, verify snapshot semantics or prove existing trust will accept a restore. `backup
@@ -655,7 +660,8 @@ space trust bundle before staging, including nkeys, seed matches, JWTs, signers,
 full restores commit to the validated operator, system-account, data-account, and active-signer root
 chain in addition to the static/user authority fingerprint. Because the system account is part of that
 commitment, a [`cotal up --rotate-sys`](cli-startup-reference.mdx#up) makes every full artifact taken before it unrestorable
-against this root: take a fresh full backup after each rotation. [`cotal clean all`](cli-shutdown.mdx#clean) removes
+against this root. Take a fresh full backup after each rotation. A change to the services the account
+imports also blocks a full restore of a backup taken before that change. [`cotal clean all`](cli-shutdown.mdx#clean) removes
 the space trust itself, so it does the same. Such an artifact still restores its registry with
 `--only registry`, and chat and DM history start empty. The composed commitment is revalidated
 immediately before store mutation and never includes secret seeds. Restore never creates fresh auth.
