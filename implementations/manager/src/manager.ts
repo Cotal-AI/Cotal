@@ -1893,7 +1893,7 @@ export class Manager {
     return true;
   }
 
-  /** {@link StatusAndModels.hostedAgents}. */
+  stopHostedAgent(...args: Parameters<SeatStop["stopHostedAgent"]>): Promise<boolean> { return this.seatStopComponent.stopHostedAgent(...args); }
   hostedAgents(...args: Parameters<StatusAndModels["hostedAgents"]>): ReturnType<StatusAndModels["hostedAgents"]> { return this.statusAndModelsComponent.hostedAgents(...args); }
 
   /** {@link StatusAndModels.hostedConnectors}. */

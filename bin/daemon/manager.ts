@@ -33,7 +33,7 @@ import { connectorWriter, ConnectorRepairRefusal, type ConnectorWriter } from ".
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
 import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type ManagerConnection } from "./protocol.js";
-import { readHostedAgents, readServeBound } from "./agents.js";
+import { needsNetworkStop, readHostedAgents, readServeBound, stopHostedAgent } from "./agents.js";
 import { lostConnection } from "./lost-connection.js";
 import { brokerUnavailable } from "./broker-reachability.js";
 import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile, STALE_MANAGER_CLEANUP } from "./manager-cleanup.js";
@@ -232,40 +232,48 @@ function refreshFailed(l: Live, child: ManagerChild, error: unknown, space: stri
   }
 }
 
-/** `direct` is for what this computer does alone. It needs the Manager's own list, and neither its connection nor the space's access. */
-async function selectRunningAgent(local: Live | undefined, lifecycleUid: string, direct = false) {
+/** Local actions select from the running Manager’s own inventory. The Manager verifies the action. */
+async function selectRunningAgent(local: Live | undefined, lifecycleUid: string) {
   const child = local?.child;
   const instanceId = local?.view.instanceId;
-  if (!direct && accessUnconfirmed(local)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", SPACE_ACCESS_ACTION_REFUSAL, { native: { code: "SPACE_ACCESS_UNCONFIRMED" } });
   const silent = () => new CommandFailure("refused", "TARGET_UNAVAILABLE", "The Manager for this local agent is not answering.");
-  if (!local || !child || !instanceId || local.stopping || !direct && local.view.state !== "answering") throw silent();
-  const selected = (await readHostedAgents(child).catch(error => { throw direct ? silent() : error; })).find(agent => agent.lifecycleUid === lifecycleUid);
+  if (!local || !child || !instanceId || local.stopping) throw silent();
+  const selected = (await readHostedAgents(child, true).catch(() => { throw silent(); })).find(agent => agent.lifecycleUid === lifecycleUid);
   if (!selected?.id || selected.state !== "running")
     throw new CommandFailure("refused", "TARGET_NOT_FOUND", "The selected local agent is no longer running.");
   if (local.child !== child || local.stopping || local.view.instanceId !== instanceId)
     throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "The local Manager changed before the action could start.");
-  return { local, child, instanceId, name: selected.name, terminal: selected.terminal, expectedTarget: { id: selected.id, lifecycleUid } };
+  return { local, child, instanceId, networkStop: needsNetworkStop(selected, local.view.retained), name: selected.name, terminal: selected.terminal, target: { instanceId, id: selected.id, lifecycleUid, startedAt: selected.startedAt } };
 }
 
-export function hostedAgentActions(home: string, live: ReadonlyMap<string, Live>) {
+export function hostedAgentActions(home: string, live: ReadonlyMap<string, Live>, held: (child: ManagerChild) => boolean = () => false) {
   return {
     async terminalAgent(space: string, lifecycleUid: string): Promise<{ argv: string[] }> {
-      const { name, instanceId, terminal } = await selectRunningAgent(live.get(space), lifecycleUid, true);
+      const { name, instanceId, terminal } = await selectRunningAgent(live.get(space), lifecycleUid);
       if (terminal === false) throw new CommandFailure("refused", "UNSUPPORTED", `${name} runs without a terminal, so there is none to open. Work with it in the dashboard.`);
       const argv = daemonArgv();
       return { argv: [argv[0]!, argv.at(-1)!, "attach", name, "--on", instanceId, "--space", space] };
     },
     async stopAgent(space: string, lifecycleUid: string): Promise<void> {
-      const { local, child, instanceId, name, expectedTarget } = await selectRunningAgent(live.get(space), lifecycleUid);
-      await withIdpSessionDir(home, async () => {
+      const { local, child, target: selected, name, instanceId, networkStop } = await selectRunningAgent(live.get(space), lifecycleUid);
+      if (accessUnconfirmed(local)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", SPACE_ACCESS_ACTION_REFUSAL, { native: { code: "SPACE_ACCESS_UNCONFIRMED" } });
+      if (live.get(space) !== local || local.child !== child || local.stopping || local.view.instanceId !== selected.instanceId || held(child) || !childIsLive(child))
+        throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "The local Manager changed before Stop was sent.");
+      // Retained Managers and agents outside local custody use the original route. Never replay an unanswered request.
+      if (networkStop) return withIdpSessionDir(home, async () => {
         const target = await resolveControlTarget({ space }, "control-caller-admin", instanceId, { onRefusal: "throw" });
-        if (local.child !== child || local.stopping || local.view.instanceId !== instanceId)
+        if (live.get(space) !== local || local.child !== child || local.stopping || held(child) || accessUnconfirmed(local) || local.view.instanceId !== instanceId)
           throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "The local Manager changed before Stop was sent.");
-        const reply = await askManager({ versionSkew: text => text, roster: async () => [] }, space, target.server, "stop", { name, graceful: true }, target.auth, target.auth.bearer ? "owner" : "any", undefined, { instanceId, expectedTarget });
+        const reply = await askManager({ versionSkew: text => text, roster: async () => [] }, space, target.server, "stop", { name, graceful: true }, target.auth, target.auth.bearer ? "owner" : "any", undefined, { instanceId, expectedTarget: { id: selected.id, lifecycleUid } });
         if (!reply.ok) throw managerFailure(reply, "agent stop", { space, managerInstanceId: instanceId, agent: name });
         if ((reply.data as { stopped?: boolean } | undefined)?.stopped !== true)
           throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "The Manager did not confirm that it stopped the agent. Check the agent list before trying again.");
       });
+      const stopped = await stopHostedAgent(child, selected).catch(() => {
+        throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "The Manager did not confirm that it stopped the agent. Check the agent list before trying again.");
+      });
+      if (!stopped) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "The local Manager could not verify the selected running agent and its sign-in.");
+      if (local.child === child) local.agents = undefined;
     },
   };
 }
@@ -1279,7 +1287,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     releaseHandoffSeats: () => releaseRetainedSeats(live, generationAttempts, generationCall, retries),
     startWaiting(space: string) { if (closed || generationPending) throw generationPendingRefusal(space); return startWaitingHost(live.get(space), tryLaunch)?.then(() => status(space)); },
     endStart: (space: string) => endHostedStart(live.get(space), stopChild), takeBack: (space: string, takeBack: (still: () => boolean) => Promise<void>) => takeBackUnlaunched(live.get(space), () => !attachingUnits && !blockedUnits.has(space) && nothingLaunched(status(space), live.get(space), home), takeBack), start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => childIsLive(live.get(space)?.child),
-    serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
+    serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live, child => closed || generationPending || generationAttempts.has(child)),
     refreshConnectors: () => refreshHostedConnectors(live, () => closed || generationPending, notify),
     agentsLeft: (space: string) => agentsLeftIn(home, space),
     agents: (cachedOnly = false) => hostedAgentInventory(home, cachedOnly, attachingUnits, live, blockedUnits),

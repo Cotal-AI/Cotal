@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { HOSTED_AGENT_INVENTORY_BYTES } from "../daemon/agents.js";
+import { HOSTED_AGENT_INVENTORY_BYTES, needsNetworkStop, parseHostedAgents } from "../daemon/agents.js";
 import { createHostedManagers, hostedAgentActions, type Live } from "../daemon/manager.js";
 import { hostedAgentInventory } from "../daemon/manager-hosted-ops.js";
 import type { HostedAgent, HostedAgents } from "../daemon/protocol.js";
@@ -22,10 +22,19 @@ for (const row of tooLong) row.cwd += "a".repeat(Math.floor(padding / tooLong.le
 assert.ok(tooLong.every(row => row.cwd.length <= 4096));
 assert.ok(Buffer.byteLength(JSON.stringify(tooLong)) <= HOSTED_AGENT_INVENTORY_BYTES);
 assert.ok(Buffer.byteLength(JSON.stringify({ space: "large", observedAt: startedAt, state: "read", agents: tooLong })) > HOSTED_AGENT_INVENTORY_BYTES);
-writeFileSync(fixture, `process.on('message', ({ attemptId }) => {
+writeFileSync(fixture, `process.on('message', ({ kind, attemptId }) => {
+  if (kind === 'machine-agent-stop') return process.send({ kind: 'machine-agent-stop-result', attemptId, ok: true, stopped: false });
   const rows = JSON.parse(process.argv[2]);
   process.send({ kind: 'machine-agents-result', attemptId, ok: rows !== null, agents: rows });
 });`);
+
+function stopRoute() {
+  const rows = [agent, { ...agent, name: "delegated", lifecycleUid: "uid_remote", networkStop: true }];
+  const [local, remote] = parseHostedAgents(rows, true);
+  check("only a current Manager with local custody gets a direct Stop",
+    !needsNetworkStop(local!) && needsNetworkStop(local!, true) && needsNetworkStop(remote!) &&
+    !Object.hasOwn(parseHostedAgents(rows)[1]!, "networkStop"));
+}
 
 async function responseLimit() {
   const examples = [["large", tooLong], ["small", [agent]], ["unanswered", null]] as const;
@@ -59,7 +68,7 @@ async function agentWithoutTerminal() {
     // The space is out of reach: the service asks for its state again and again, and the Manager runs on.
     const l = live.get("mixed")!;
     l.view = { ...l.view, state: "starting" };
-    check("a Manager that lost its space still names the command, and Stop still refuses", (await actions.terminalAgent("mixed", agent.lifecycleUid!)).argv.join() === argv.join()
+    check("a disconnected Manager still names the command, and a Stop it cannot verify refuses", (await actions.terminalAgent("mixed", agent.lifecycleUid!)).argv.join() === argv.join()
       && await actions.stopAgent("mixed", agent.lifecycleUid!).then(() => false, (e: { code?: string }) => e.code === "TARGET_UNAVAILABLE"));
     l.child = undefined;
     await assert.rejects(actions.terminalAgent("mixed", agent.lifecycleUid!), { code: "TARGET_UNAVAILABLE", message: "The Manager for this local agent is not answering." });
@@ -119,6 +128,6 @@ async function uncertainHost() {
   check("an unverified retained host or a previous instance is still unreadable", blocked?.state === "unreadable" && previous?.state === "unreadable");
 }
 
-try { await responseLimit(); await agentWithoutTerminal(); await listAfterFailedMove(); await refusedBeforeLaunch(); await uncertainHost(); }
+try { stopRoute(); await responseLimit(); await agentWithoutTerminal(); await listAfterFailedMove(); await refusedBeforeLaunch(); await uncertainHost(); }
 finally { rmSync(home, { recursive: true, force: true }); }
 finish();
