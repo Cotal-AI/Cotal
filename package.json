@@ -1941,6 +1941,7 @@
     "smoke:presence-runtime": "tsx packages/core/smoke/presence-runtime.smoke.ts",
     "smoke:auto-update-cache": "tsx bin/smoke/auto-update-cache.smoke.ts",
     "smoke:auto-update-linux-timeout": "tsx bin/smoke/auto-update-linux-timeout.smoke.ts",
+    "smoke:daemon-repair-version": "tsx bin/smoke/daemon-repair-version.smoke.ts",
     "smoke:manager-unit-supervisor:live": "pnpm --filter @cotal-ai/seat --filter cotal-ai build && tsx bin/smoke/manager-unit-supervisor-live.smoke.ts",
     "smoke:daemon-move-keeps-agents": "pnpm --filter @cotal-ai/seat --filter cotal-ai build && tsx bin/smoke/daemon-move-keeps-agents.smoke.ts",
     "smoke:auto-update-windows": "tsx bin/smoke/auto-update-windows.smoke.ts",

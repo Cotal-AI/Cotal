@@ -6,6 +6,9 @@ import type { Socket } from "node:net";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { DaemonStatus } from "./protocol.js";
 
+/** Whether an answer names a version as Cotal's own programs do. */
+export const namesVersion = (version: unknown): boolean => typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version);
+
 /** A validated refusal names its cause without confirming the effects of preparation. */
 export function repairReplyResult(reply: unknown, id: string, op: string): DaemonStatus {
   const unacknowledged = () => new CommandFailure("unknown", "OPERATION_UNKNOWN", `the pinned daemon did not acknowledge ${op} during service repair`);
