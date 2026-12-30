@@ -10380,6 +10380,12 @@ operator or read repairs a binding-only submission.
 
 Status reports `unbound`, `binding-only`, `admitted`, `activated` or `indeterminate`, with the
 original bound run and callback deadline when available. Absence is observation-time only.
+A status request bound to the current process epoch also reads a binding that an earlier epoch of
+the same Manager instance accepted for the same caller and generation. `processEpoch` in that
+answer names the responding epoch. When that submission was admitted and no run status is recorded,
+the state is `admitted`, and `reason` says that it is not known whether the run started or can
+still start. A binding of another caller generation or another instance is refused. So is a keyed
+start repeated on a later epoch, and that refusal names `run-submission-status`.
 `activated` means a run status record was observed, including a completed or failed run. It
 does not mean currently running or occupying an active lane. Read native `run-status` for
 lifecycle state. Terminal bindings remain permanent and duplicates never launch them again.

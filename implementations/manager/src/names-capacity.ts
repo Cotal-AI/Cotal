@@ -152,7 +152,10 @@ export class NamesCapacity {
    *  of them mints a sibling the broker/auth then refuses to admit, surfacing as the 30s launch-
    *  uncertain black hole. */
   liveRosterNames(): Set<string> {
-    const live = new Set<string>();
+    return new Set([...this.liveRows()].flatMap((row) => row.names));
+  }
+
+  private *liveRows(): Iterable<{ id: string; uid: string | undefined; names: string[] }> {
     for (const p of this.deps.roster()) {
       if (p.status === "offline") continue;
       // In user mode the alias is the actor. `set-name` changes only `card.name`, so a renamed agent
@@ -160,10 +163,16 @@ export class NamesCapacity {
       const actor = this.userMode ? parsePrincipalKey(p.card.id)?.actor : undefined;
       const predecessor = this.deps.predecessor(actor ?? p.card.name);
       if (predecessor !== undefined && predecessor.principal === p.card.id && predecessor.lifecycleUid === p.lifecycleUid) continue;
-      live.add(p.card.name);
-      if (actor !== undefined) live.add(actor);
+      yield { id: p.card.id, uid: p.lifecycleUid, names: actor === undefined ? [p.card.name] : [p.card.name, actor] };
     }
-    return live;
+  }
+
+  /** The one agent on the mesh that keeps `name` from `owner`, by its id and its run, when nothing of this manager holds the
+   *  name. Undefined when several agents have it, and where the space has sign-in, when that one is not `owner`'s own. */
+  liveHolder(name: string, owner: string): string | undefined {
+    if (this.nameInUse(name, new Set())) return undefined;
+    const rows = [...this.liveRows()].filter((row) => row.names.includes(name)), row = rows.length === 1 ? rows[0] : undefined;
+    return row?.id && (!this.userMode || parsePrincipalKey(row.id)?.owner === owner) ? `${row.id} ${row.uid ?? ""}` : undefined;
   }
 
   /** THE single name-liveness predicate both the hard-pinned collision refuse and

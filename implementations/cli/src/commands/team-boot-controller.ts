@@ -11,14 +11,14 @@ import { resolve } from "node:path";
 import * as prompts from "../lib/prompts.js";
 import { oneLine, resolveAuthProvider, type BrokerTransport } from "@cotal-ai/core";
 import {
-  CLI_USER_ACTOR, CommandFailure, ConfirmationRequired, brokerAddressForDisplay, codeSpan, getCurrent, isCommandFailure, readMaintenanceJournal, releaseMaintenanceLock,
+  CLI_USER_ACTOR, CommandFailure, ConfirmationRequired, brokerAddressForDisplay, codeSpan, getCurrent, isCommandFailure, readMaintenanceJournal, recordOperationWarning, releaseMaintenanceLock,
   shellPath, userAuthStateDir, workspaceSecretStore, writeResult, type MaintenanceLock, type OutputWarning, type Report,
 } from "@cotal-ai/workspace";
 import { buildLaunchSpec, genRunId, launchSpecOwner, manifestToChannels, teamFilePermission, writeLaunchSpec } from "../lib/manifest/apply.js";
 import { personaReferences } from "../lib/manifest/resolve.js";
 import { observeServiceProcess, serviceInstances } from "../lib/service-instances.js";
 import { acquireStackOperationLock, readStackJournal, stackStartedWithoutManager, STACK_DEFINITION, type StackJournal } from "../lib/stack-journal.js";
-import { agentsTakenBack, findFreshTeamInputs, teamTabsToClose, writeFreshTeamAttempt, writeFreshTeamInputs, writeFreshTeamSummary } from "../lib/team-fresh.js";
+import { agentsTakenBack, findFreshTeamInputs, findLeftAgents, leftAgentText, removeLeftAgents, teamTabsToClose, writeFreshTeamAttempt, writeFreshTeamInputs, writeFreshTeamSummary, type LeftAgent } from "../lib/team-fresh.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { startControllerStack, stackMembersView, stackUpForegroundNotice } from "./stack-up.js";
 import { assertManagerLogin, assertUserStackTransport, preflightUserStack, userLoginState } from "./stack-user-auth.js";
@@ -87,7 +87,7 @@ function bootView(data: ControllerTeamBootResult, journal: StackJournal): Report
     { title: "Fresh team boot started", blocks: [{ kind: "fields", rows: [["Space", data.space], ["Deployment", data.deploymentId], ["Root", data.root], ["Broker", data.server], ["Manifest", data.manifestPath], ["Auth mode", authModeText(data.mode)], ["Runtime request", data.runtime], ["Launch spec", data.launchSpec ? `${data.launchSpec.path} (sha256 ${data.launchSpec.sha256.slice(0, 12)}…)` : "not written"], ["Launch summary", data.summaryRecorded ? "recorded" : "not recorded"], ["Lifetime", data.foreground ? "this terminal" : "background"], ["Agent readiness", "not checked"]] }, { kind: "lines", lines: ["The stack's own manager member was started with this exact pinned launch spec. Manager readiness proves the manager, not that each requested agent joined. The launch summary is not stop authority; stop the stack with `cotal down`."] }] },
     ...members.sections,
     { title: "Requested topology", blocks: [data.requestedAgents.length ? { kind: "table", columns: [{ key: "name", label: "Agent" }, { key: "application", label: "Application" }, { key: "role", label: "Role" }], rows: data.requestedAgents.slice(0, 100).map((agent) => ({ ...agent, role: agent.role ?? "none" })) } : { kind: "lines", lines: ["No agents requested."] }, { kind: "lines", lines: data.declaredChannels.length ? data.declaredChannels.slice(0, 100).map((name) => `declared #${name}`) : ["No channels declared."] }] },
-    { title: "Next", blocks: [{ kind: "commands", items: [{ command: `cotal team show ${data.deploymentId} --space ${data.space}`, description: "Read this local launch summary" }, { command: `cotal ps --space ${data.space}`, description: "List the agents the manager reports" }, { command: `cd ${shellPath(data.root)} && ${displayCmd({ fromAnyFolder: true })} down --space ${shellWord(data.space)} --dry-run`, description: "Preview the guarded whole-stack stop" }] }] },
+    { title: "Next", blocks: [{ kind: "commands", items: [{ command: `cotal team show ${data.deploymentId} --space ${data.space}`, description: "Read this local launch summary, with each agent that the manager did not start" }, { command: `cotal ps --space ${data.space}`, description: "List the agents the manager reports" }, { command: `cd ${shellPath(data.root)} && ${displayCmd({ fromAnyFolder: true })} down --space ${shellWord(data.space)} --dry-run`, description: "Preview the guarded whole-stack stop" }] }] },
   ] };
 }
 
@@ -100,11 +100,13 @@ function teamSources(file: string): Record<string, string> {
   return Object.fromEntries([file, ...personas].map((path) => [path, digest(path)]));
 }
 
-/** The checks before a team that an earlier boot of this stack started is started again. Another signed-in person is
- *  refused. The operator says yes when a file changed since, when the earlier boot left no record to compare, or when its
- *  agents ran where a stop can leave them running. The team starts from the files as they are now, with the grant of the
- *  person who boots it now, in every case. False when the operator declines. */
-async function startAgain(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, earlierBoot: string, sources: Record<string, string>): Promise<boolean> {
+/** What the operator says yes to, in words. `tabs` is the part about tabs that an earlier boot's agents can go on in. */
+interface ToConfirm { open: string[]; tabs: string | undefined }
+
+/** What an earlier boot of this stack leaves the operator to confirm before the team is started again: a file changed since,
+ *  that boot left no record to compare, or its agents ran where a stop can leave them running. Another signed-in person is
+ *  refused. */
+async function sinceEarlierBoot(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, earlierBoot: string, sources: Record<string, string>): Promise<ToConfirm> {
   const inputs = findFreshTeamInputs(plan.root, earlierBoot), before = inputs?.sources, tabs = teamTabsToClose(inputs, plan.mode), target = { root: plan.root, space: plan.space, deploymentId: earlierBoot };
   const open: string[] = [];
   if (!before) open.push("the last boot of this team left no record of the files it read");
@@ -120,9 +122,24 @@ async function startAgain(request: ControllerTeamBootRequest, plan: FreshTeamBoo
     else if (owner !== login.owner) throw new CommandFailure("refused", "CONFLICT", "another person booted this team before; nothing was started", { target, remedy: "sign in as that person with `cotal login`, or boot the file as a new space in another folder prepared with `cotal space create <space>`" });
   }
   if (tabs) open.push(tabs);
+  return { open, tabs };
+}
+
+/** The question before a team is started: about its earlier boot, when it had one, and about the agents in `left` that an
+ *  earlier stop let go on. The team starts from the files as they are now, with the grant of the person who boots it now, in
+ *  every case. False when the operator declines. */
+async function agreed(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, earlierBoot: string | undefined, sources: Record<string, string>, left: readonly LeftAgent[]): Promise<boolean> {
+  const target = { root: plan.root, space: plan.space, ...(earlierBoot !== undefined ? { deploymentId: earlierBoot } : {}) };
+  const { open, tabs }: ToConfirm = earlierBoot === undefined ? { open: [], tabs: undefined } : await sinceEarlierBoot(request, plan, earlierBoot, sources);
+  for (const agent of left) {
+    const message = leftAgentText(agent);
+    open.push(message);
+    // A yes given in advance answers for a program the operator may not know of, so it is still named.
+    if (request.yes) recordOperationWarning({ code: "AGENT_MAY_STILL_RUN", target: { space: plan.space, agent: agent.name, path: agent.path }, message: oneLine(message) }, { echo: request.presentation !== "json" });
+  }
   if (!open.length || request.yes) return true;
   const why = open.join("; ");
-  if (!canPrompt() || request.presentation === "json") throw new ConfirmationRequired(`${why}; nothing was started`, { target, remedy: `${tabs ? "close those tabs and check the files" : "check the files"}, then retry with ${request.retry()} and --yes` });
+  if (!canPrompt() || request.presentation === "json") throw new ConfirmationRequired(`${why}; nothing was started`, { target, remedy: `${left.length ? "close those agents and check the files" : tabs ? "close those tabs and check the files" : "check the files"}, then retry with ${request.retry()} and --yes` });
   return await prompts.confirm({ message: `${oneLine(why[0]!.toUpperCase() + why.slice(1))}. Start the team as its files say now?`, initialValue: false }) === true;
 }
 
@@ -173,7 +190,8 @@ export async function controllerTeamBoot(request: ControllerTeamBootRequest): Pr
     await assertManagerLogin(plan.root, plan.space, request.retry, "nothing was started or written");
   }
   if (readMaintenanceJournal(plan.root)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "this root retains a maintenance or recovery attempt; team boot cannot substitute an ordinary startup", { target: { root: plan.root, space: plan.space } });
-  if (binding?.earlierBoot !== undefined && !await startAgain(request, plan, binding.earlierBoot, sources)) {
+  const left = findLeftAgents(plan.root, plan.space);
+  if (!await agreed(request, plan, binding?.earlierBoot, sources, left)) {
     prompts.cancel("Nothing was started.");
     return;
   }
@@ -181,7 +199,7 @@ export async function controllerTeamBoot(request: ControllerTeamBootRequest): Pr
   let starting = false;
   const start = () => {
     starting = true;
-    return startTeamBoot(request, plan, binding, sources, lock);
+    return startTeamBoot(request, plan, binding, sources, left, lock);
   };
   try {
     if (request.foreground) await holdForegroundStack(plan.root, plan.space, start);
@@ -193,12 +211,13 @@ export async function controllerTeamBoot(request: ControllerTeamBootRequest): Pr
 }
 
 /** Run the pinned boot and release its lock before the foreground hold can stop the stack. */
-async function startTeamBoot(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, binding: StackResumeBinding | undefined, sources: Record<string, string>, lock: MaintenanceLock): Promise<void> {
+async function startTeamBoot(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, binding: StackResumeBinding | undefined, sources: Record<string, string>, left: readonly LeftAgent[], lock: MaintenanceLock): Promise<void> {
   let result!: ControllerTeamBootResult;
   let journal!: StackJournal;
   let storeWarnings: OutputWarning[] = [];
   try {
     if (binding) recheckStackResume(binding, plan.manifestPath); else await recheckFreshTeamBoot(plan);
+    removeLeftAgents(plan.root, plan.space, left, `${request.retry()}${request.yes ? " and --yes" : ""}`);
     const deploymentId = genRunId();
     try { writeFreshTeamAttempt(plan.root, { schemaVersion: 1, kind: "fresh-team-attempt", deploymentId, space: plan.space, root: plan.root, server: plan.server, authMode: plan.mode, manifestPath: plan.manifestPath, createdAt: new Date().toISOString() }); }
     catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "fresh boot intent creation or its durability did not confirm; no trust preparation, launch spec or listener was requested", { target: { space: plan.space, deploymentId, root: plan.root }, remedy: "inspect the exact intent path before deciding whether any further boot can be attempted" }); }
@@ -263,5 +282,5 @@ async function startTeamBoot(request: ControllerTeamBootRequest, plan: FreshTeam
   if (request.foreground && request.presentation !== "json") stackUpForegroundNotice(request.presentation, result.space);
   // With no agents requested, no join is left unchecked and the receipt is complete.
   const joins = result.requestedAgents.length > 0;
-  writeResult(request.presentation, { command: "team boot", target: { space: result.space, root: result.root, deploymentId: result.deploymentId }, result, ...(joins ? { completeness: "partial" as const, partial: { message: "Agent joins are not checked by this receipt." } } : {}), warnings: [...storeWarnings, ...plan.prepared.warnings.map((warning) => ({ code: "MANIFEST_WARNING", target: { agent: warning.agent }, message: warning.message }))] }, (data) => bootView(data, journal));
+  writeResult(request.presentation, { command: "team boot", target: { space: result.space, root: result.root, deploymentId: result.deploymentId }, result, ...(joins ? { completeness: "partial" as const, partial: { message: `Agent joins are not checked by this receipt. ${codeSpan(`cotal team show ${result.deploymentId} --space ${result.space}`)} names each agent that the manager did not start, with its reason.` } } : {}), warnings: [...storeWarnings, ...plan.prepared.warnings.map((warning) => ({ code: "MANIFEST_WARNING", target: { agent: warning.agent }, message: warning.message }))] }, (data) => bootView(data, journal));
 }

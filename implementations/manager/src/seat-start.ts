@@ -26,13 +26,13 @@ import type { TeardownTarget } from "./retirement.js";
 import { saysExited, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
 import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
 import { reopensStoppedRun, watchConnectorHolder } from "./seat-custody.js";
-import { startupFailureDetail } from "./start-failure.js";
+import { endFailedStart, startupFailureDetail } from "./start-failure.js";
+import { hostOnlyChoice, resumeRefusal } from "./start-refusals.js";
 import { goneAppCopy, launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { readChannelMode } from "./plugin-channel-mode.js";
 import { resolveSeatChannels } from "./starter-channel-access.js";
 import { foreignEventChannels, ownLists, ownPersona, userMeshEndpointsRefusal, type SeatLaunch, type SeatLaunchDeps } from "./seat-launch.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
-import { endFailedStart } from "./start-failure.js";
 import { activateStaticLifecycle, takeStaticSlot } from "./static-lifecycle.js";
 import type { TranscriptClaim } from "./transcript-receive.js";
 import type { ProvisionedUserAgent } from "./user-provision.js";
@@ -70,24 +70,6 @@ function makeCatalogCopy(def: AgentDef | undefined, fields: AgentDef, grant: Per
     capabilities: def?.capabilities && [...def.capabilities],
     endpoints: copyPersonaEndpoints(grant.endpoints?.length ? grant.endpoints : undefined),
   };
-}
-
-// Reject an unsupported resume before the reserve/mint, so it cannot provision creds + durables
-// and then throw at buildLaunch. The launch builder remains the backstop.
-function resumeRefusal(connector: ExecutionConnector, agent: string, resume: string | undefined): ControlReply | undefined {
-  if (resume && !connector.supportsResume && !(connector.supportsSnapshotFork && isSessionHandle(resume)))
-    return { ok: false, error: `${agent} connector does not support resuming an existing session (resume)` };
-}
-
-/** Why a runtime that starts seats outside this host (`delegatedBy`) cannot take `opts`: a choice
- *  only this host can honour. Undefined when there is none. */
-function hostOnlyChoice(opts: StartAgentOpts, delegatedBy: string): string | undefined {
-  if (opts.resume) return `${delegatedBy}, so it cannot resume a session held on this host (resume)`;
-  if (opts.autoName) return `${delegatedBy}, so it cannot label the seat from its first message (autoName)`;
-  if (opts.resolved?.continuity === "exact") return `${delegatedBy}, so it cannot reopen a session held on this host (continuity: exact)`;
-  if (typeof opts.cwd === "string" && opts.cwd !== "")
-    return `${delegatedBy}, so it cannot run in a directory on this host's filesystem (cwd); the seat runs in its runtime resource's own directory`;
-  return undefined;
 }
 
 /** The {@link SeatLaunch} methods {@link SeatStart.startActive} calls. Each is read at call time. */
@@ -800,8 +782,10 @@ export class SeatStart {
     let name: string;
     for (;;) {
       if (hardPinned) {
-        if (this.namesCapacity.nameInUse(identityName))
+        if (this.namesCapacity.nameInUse(identityName)) {
+          hooks?.onNameHeld?.(this.namesCapacity.liveHolder(identityName, owner));
           return { ok: false, code: "already-exists", error: `the name "${identityName}" is hard-pinned (${opts.resolved ? "manifest-declared" : "--name/identity override"}) but is already held by a live incarnation (managed here, an unmanaged foreground/connector session, or another manager's agent); a pinned same-name collision refuses at accept - pick another name or despawn the existing one` };
+        }
         name = identityName;
       } else {
         try {

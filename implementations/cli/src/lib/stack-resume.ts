@@ -47,7 +47,8 @@ function custodyRetained(root: string, space: string, template: string): boolean
 }
 
 /** The latest settled boot recorded for this stack, or undefined when none ran. The team starts again only from the file
- *  that boot read, and only after a stop that ended its agents: agents that still run would be started twice. */
+ *  that boot read, and only after a stop that ended its agents: agents that still run would be started twice. A boot of this
+ *  stack leaves an attempt. A summary without one is from a `cotal up -f` before this stack, and says nothing about it. */
 function earlierTeamBoot(root: string, space: string, journal: StackJournal, manifestPath: string, target: Record<string, unknown>, ownAttempt?: string): string | undefined {
   let attempts, summaries;
   try { attempts = listFreshTeamAttempts(root); summaries = listFreshTeamSummaries(root); }
@@ -57,7 +58,7 @@ function earlierTeamBoot(root: string, space: string, journal: StackJournal, man
     const attempt = earlier.find((row) => row.deploymentId === id);
     return attempt !== undefined && freshTeamAttemptSettled(attempt, summaries.valid.find((summary) => summary.deploymentId === id));
   };
-  const ids = [...new Set([...earlier, ...summaries.valid].map((row) => row.deploymentId))];
+  const ids = earlier.map((row) => row.deploymentId);
   const inspect = ids.length ? `inspect the earlier boot with ${ids.map((id) => `\`cotal team show ${id} --space ${space}\``).join(", ")}` : "list the recorded boots with `cotal team` there";
   const detail = { ...target, attempts: ids.map((deploymentId) => ({ deploymentId, settled: settled(deploymentId) })) };
   if (attempts.refused.length || summaries.refused.length || ids.some((id) => !settled(id)))

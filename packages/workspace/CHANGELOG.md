@@ -1,5 +1,16 @@
 # @cotal-ai/workspace
 
+## 0.251.0
+
+### Patch Changes
+
+- 281b1f8: `cotal team show <id>` names each agent of a booted team that the manager did not start, with the manager's reason and the time. Until now the reason stood only in the manager's log, and the receipt of `cotal team boot` did not say where to look.
+- Updated dependencies [5c7462d]
+- Updated dependencies [ef47e3b]
+- Updated dependencies [00f18b8]
+  - @cotal-ai/core@0.251.0
+  - @cotal-ai/owner-session@0.251.0
+
 ## 0.250.2
 
 ### Patch Changes

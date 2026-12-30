@@ -18,8 +18,8 @@ import { EpEnvelopeError, EP_UNANSWERED, LANG_PROBLEM_DETAIL_KIND, parseCommandA
 import { CommandFailure, exitCode, isCommandFailure, runOperation, shellPath } from "@cotal-ai/workspace";
 import { runWorkflow } from "../src/index.js";
 import { managerRefusal, renderLangProblem, unansweredHostFailure, unansweredManagerRefusal, withMatchingKeys, workflowArguments } from "../src/run-command.js";
-import { printRunDetail } from "../src/workflow-views.js";
-import { sourceOf } from "../src/offline-command.js";
+import { printRunDetail, runReceipt } from "../src/workflow-views.js";
+import { channelTagRequests, sourceOf } from "../src/offline-command.js";
 
 let ok = 0, fail = 0;
 const c = (n: string, v: boolean, extra?: unknown) => {
@@ -1131,6 +1131,50 @@ if (process.platform !== "win32") {
   c("plan JSON keeps line numbers and distinguishes computed access from a named method", envelope.outcome === "ok"
     && JSON.stringify(envelope.result.calls) === JSON.stringify([...expected.map((line) => ({ call: "log", line })),
       { call: "derived call", line: 9 }, { call: "numbers.join", line: 9 }]), envelope);
+}
+
+// A program that asks for channel tag edits says so in its plan and in the start receipt.
+{
+  const dir = mkdtempSync(join(tmpdir(), "run-plan-tags-"));
+  const asking = join(dir, "asking.cotal.js"), quiet = join(dir, "quiet.cotal.js");
+  const asks = [
+    'const sorter = { name: "sorter", prompt: "Sort the channels.", capabilities: ["tags"] };',
+    'const reader = { name: "reader", prompt: "Read.", capabilities: ["spawn"] };',
+    'await spawn({ name: "tagger", prompt: "Tag.", capabilities: ["spawn", "tags"] });',
+    'await spawn(reader);',
+    'await spawn(sorter, { name: "sorter-2" });',
+    'await spawn("sorter");',
+  ].join("\n");
+  // The same words outside the permission list of an agent that is started.
+  const says = [
+    'const unused = { name: "unused", prompt: "tags", capabilities: ["tags"] };',
+    'await spawn({ name: "plain", prompt: "tags", tags: ["tags"], capabilities: ["spawn"] });',
+    'log("capabilities", ["tags"], unused.name);',
+  ].join("\n");
+  writeFileSync(asking, asks);
+  writeFileSync(quiet, says);
+  const text: string[] = [], json: string[] = [];
+  const log = console.log, write = process.stdout.write;
+  const both = async (run: (values: { json?: boolean; plain?: boolean }) => unknown) => {
+    text.length = 0; json.length = 0;
+    console.log = (...args: unknown[]) => { text.push(args.map(String).join(" ")); };
+    process.stdout.write = ((chunk: string | Uint8Array) => { json.push(String(chunk)); return true; }) as typeof process.stdout.write;
+    try { await run({ plain: true }); await run({ json: true }); }
+    finally { console.log = log; process.stdout.write = write; }
+    return { text: text.join("\n").replace(/\s+/g, " "), result: (JSON.parse(json.join("")) as { result: { channelTagEdits?: number[] } }).result };
+  };
+  const sentence = "Asks for channel tag edits for an agent, on lines 3, 5. The agent gets them only if you can edit channel tags yourself.";
+  const planned = await both((values) => runWorkflow({ values, positionals: ["plan", asking], raw: [] }));
+  c("the plan names the lines that ask for channel tag edits", planned.text.includes(sentence) && planned.result.channelTagEdits?.join() === "3,5", planned);
+  const without = await both((values) => runWorkflow({ values, positionals: ["plan", quiet], raw: [] }));
+  c("a plan that asks for none says nothing about them", !without.text.includes("channel tag") && without.result.channelTagEdits?.length === 0, without);
+  const run = { runId: `run-${"0".repeat(32)}` };
+  const started = await both((values) => runReceipt("start", "s", run, values, run.runId, undefined, channelTagRequests(asks)));
+  c("the start receipt says the same", started.text.includes(sentence) && started.result.channelTagEdits?.join() === "3,5", started);
+  const plain = await both((values) => runReceipt("start", "s", run, values, run.runId, undefined, channelTagRequests(says)));
+  c("the start receipt of the other program says nothing about them", plain.text.includes("Workflow started") && !plain.text.includes("channel tag") && plain.result.channelTagEdits === undefined, plain);
+  c("a program this version cannot parse has no lines", channelTagRequests("await spawn({").length === 0);
+  rmSync(dir, { recursive: true, force: true });
 }
 
 // A workflow source that cannot be read is refused naming its path and the cause, before any plane.
