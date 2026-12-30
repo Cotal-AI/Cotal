@@ -1564,18 +1564,23 @@ try {
     assert.equal(findManagedActor(a.stateDir, owner, "live_file_explicit"), undefined);
   });
   await cell(7, async () => {
-    assert.ok(caller);
-    await withIssuerSession({ servers: fx.servers, space: a.space, auth: a.auth, tls: false }, async (session) => {
-      const ref = { space: a.space, ...caller! };
-      const sourceIsLive = async (source: import("@cotal-ai/core").IssuedSourceRef) => ledgerActorSourceIsLive(a.stateDir)(source);
-      const before = await session.store.resolve(ref, sourceIsLive);
-      assert.deepEqual(before.evidence.sources, [actorLedgerSource(a.space, owner, "runner", uid)]);
-      const row = findManagedActor(a.stateDir, owner, "runner")!;
-      revokeManagedActor(a.stateDir, owner, "runner");
-      await assert.rejects(session.store.resolve(ref, sourceIsLive), /no longer live/);
-      grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, lifecycleUid: mintLifecycleUid(), tokenHash: row.tokenHash! });
-      await assert.rejects(session.store.resolve(ref, sourceIsLive), /no longer live/);
-    });
+    const fresh = await dial("runner", grant.actorToken);
+    try {
+      const freshCaller = await issuedUserCaller(fresh.nc, a.space, fresh.nonce, { owner, actor: "runner", uid });
+      await withIssuerSession({ servers: fx.servers, space: a.space, auth: a.auth, tls: false }, async (session) => {
+        const ref = { space: a.space, ...freshCaller };
+        const sourceIsLive = async (source: import("@cotal-ai/core").IssuedSourceRef) => ledgerActorSourceIsLive(a.stateDir)(source);
+        const before = await session.store.resolve(ref, sourceIsLive);
+        assert.deepEqual(before.evidence.sources, [actorLedgerSource(a.space, owner, "runner", uid)]);
+        const row = findManagedActor(a.stateDir, owner, "runner")!;
+        revokeManagedActor(a.stateDir, owner, "runner");
+        await assert.rejects(session.store.resolve(ref, sourceIsLive), /no longer live/);
+        grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, lifecycleUid: mintLifecycleUid(), tokenHash: row.tokenHash! });
+        await assert.rejects(session.store.resolve(ref, sourceIsLive), /no longer live/);
+      });
+    } finally {
+      await fresh.nc.close();
+    }
   });
   await cell(34, async () => {
     const actor = "person_run_helper", channel = "workflow.person", unreadable = "workflow.unreadable";
