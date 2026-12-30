@@ -52,7 +52,7 @@ type Edit = Omit<Extract<LiveRightsEdit, { kind: "add" }>, "operationId" | "expe
 const base = "live.base", second = "live.second", extra = "live.extra", absent = "live.absent";
 const denial = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." };
 const unchecked = { code: "unavailable", outcome: "not-executed", message: "Display label authority could not be checked." };
-const labelCommands = ["label-add", "label-remove", "label-set", "label-list", "label-list-many"];
+const labelCommands = ["label-add", "label-remove", "label-set", "label-claim", "label-list", "label-list-many"];
 const hostedCustody = () => ({ kind: "remote-manager" as const, instanceId: mintLifecycleUid() });
 
 async function signInProvider() {
@@ -387,7 +387,7 @@ async function rowsOnlyForTags() {
   assert.equal(withoutLabel.pub.filter(isLabelRow).length, 0);
   const tagged = await issuedRows(["tags"]), untagged = await issuedRows(["tags"], true);
   const added = tagged.pub.filter(isLabelRow);
-  assert.deepEqual(added.map(row => labelCommands.find(command => row.split(".").includes(command))).sort(), [...labelCommands].sort(), "five commands, one row each");
+  assert.deepEqual(added.map(row => labelCommands.find(command => row.split(".").includes(command))).sort(), [...labelCommands].sort(), "one row for each command");
   assert.ok(added.every(row => row.includes(tagged.generation)), "each row names the sign-in's own generation");
   assert.equal(stable({ ...tagged, pub: tagged.pub.filter(row => !isLabelRow(row)) }), stable(untagged), "`tags` adds nothing else");
 }

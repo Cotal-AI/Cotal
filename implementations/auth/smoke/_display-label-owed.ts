@@ -88,7 +88,7 @@ export async function checkOwedLabels(opts: Options) {
   const sentence = JSON.stringify({ code: "failed-precondition", message: off, details: [{ kind: "ai.cotal.tags.channel-label-seal-owed" }], outcome: "not-executed" });
   const directRefused: string[] = [];
   for (const row of writeRows) {
-    const args = { channel, ...(row.input.required.includes("tag") ? { tag: row.name === "label-set" ? "status:owed" : "owed-every" } : {}) };
+    const args = { channel, ...(row.input.required.includes("tag") ? { tag: row.name === "label-set" || row.name === "label-claim" ? "status:owed" : "owed-every" } : {}) };
     const reply = await opts.direct(row.name, args);
     if (!reply.ok && JSON.stringify(reply.error) === sentence && JSON.stringify(await observe()) === JSON.stringify(before)) directRefused.push(row.name);
   }
@@ -98,7 +98,7 @@ export async function checkOwedLabels(opts: Options) {
   console.log(`cotal tags subcommands that write: ${writeTags.map(sub => sub.name).join(", ")}`);
   const cliRefused: string[] = [];
   for (const sub of writeTags) {
-    const row = await refusals(sub.name, "tags", sub.name, channel, sub.name === "set" ? "status:owed" : "owed-every", "--plain");
+    const row = await refusals(sub.name, "tags", sub.name, channel, sub.name === "set" || sub.name === "claim" ? "status:owed" : "owed-every", "--plain");
     if (row.result.code === 2 && row.result.out.includes(off) && row.same) cliRefused.push(sub.name);
   }
   check("every cotal tags subcommand that writes is refused with the owed sentence, exit 2, and creates nothing", writeTags.length >= 3 &&

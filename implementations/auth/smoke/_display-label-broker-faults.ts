@@ -45,7 +45,7 @@ async function connectPerson(a: Account, server: string, service: Service, calle
     const issued = await registryListingCaller(nc, a.space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
     assert.ok(issued);
     const resolved = knownService ? { ...knownService, caller } : await resolveService(nc, a.space, "auth", caller,
-      { commands: ["label-add", "label-remove", "label-set", "label-list", "label-list-many"], optionalCommands: ["label-list-many"] });
+      { commands: ["label-add", "label-remove", "label-set", "label-claim", "label-list", "label-list-many"], optionalCommands: ["label-list-many"] });
     return { nc, issued, resolved, call: (tag?: string) => invokeCommand(nc, a.space, resolved, tag === undefined ? "label-list" : "label-add",
       { channel, ...(tag === undefined ? {} : { tag }) }, { caller: issued, noInstanceRepair: true, deadlineMs: 8000 }) };
   } catch (error) { await nc.close(); throw error; }

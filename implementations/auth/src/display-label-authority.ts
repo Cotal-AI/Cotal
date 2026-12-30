@@ -33,6 +33,11 @@ export interface DisplayLabelAuthorityDeps {
 }
 
 export const labelPermissionDenied = "You are not authorized to use display labels on that channel.";
+/** The refusal of a hosted agent whose own live row holds `tags` and records no start. */
+const labelStartUnrecorded = "This agent can't use channel tags: there is no record of who started it. Agents started by a Manager that a person runs under their own sign-in can.";
+
+/** The one sentence a permission refusal carries. Only the caller's own missing start record is named. */
+export const labelRefusalText = (error: EpEnvelopeError) => error.message === labelStartUnrecorded ? labelStartUnrecorded : labelPermissionDenied;
 
 /** Run after a caller is authorized and before any label read or write: while the journal marks the seal as owed, the label
  *  stream is not the proved sealed one, so the request is refused by name. A mark that cannot be read refuses as a broken store does. */
@@ -140,6 +145,8 @@ function startedAgentGrant(space: string, dir: string, caller: IssuedCaller, ena
     };
     const row = read(caller.owner, caller.actor);
     const edge = row?.originalDelegation;
+    if (row?.kind === "managed-agent" && !edge && row.custody?.kind !== "foreground" && row.lifecycleUid === caller.uid && row.scope.includes(TAGS_CAPABILITY))
+      throw new EpEnvelopeError("permission-denied", labelStartUnrecorded, undefined, "not-executed");
     if (row?.kind !== "managed-agent" || !edge || row.lifecycleUid !== caller.uid || !row.scope.includes(TAGS_CAPABILITY) ||
       captureGrantOccurrence(dir, caller)?.grantOccurrence !== edge.grantOccurrence) return undefined;
     const readGrants: (readonly string[])[] = [row.allowSubscribe];

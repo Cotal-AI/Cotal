@@ -5,8 +5,8 @@ import { AUTH_ENDPOINT } from "./endpoint-subjects.js";
 /** After shape and responder checks, bind a stock Auth label result to its serialized request. */
 export function assertDisplayLabelReply(endpoint: string, command: string, args: Record<string, unknown> | undefined, data: unknown): void {
   if (endpoint !== AUTH_ENDPOINT) return;
-  const result = data as { channel?: string; channels?: { channel: string }[] } | undefined;
-  const { list, add, remove, set } = DISPLAY_LABEL_COMMANDS;
+  const result = data as { channel?: string; channels?: { channel: string }[]; held?: string[] } | undefined;
+  const { list, add, remove, set, claim } = DISPLAY_LABEL_COMMANDS;
   if (command === DISPLAY_LABEL_LIST_MANY) {
     const requested = args?.channels as string[] | undefined;
     let previous = -1;
@@ -17,8 +17,10 @@ export function assertDisplayLabelReply(endpoint: string, command: string, args:
       return true;
     })) return;
   } else {
-    if (command !== list && command !== add && command !== remove && command !== set && command !== DISPLAY_LABEL_PURGE) return;
-    if (typeof args?.channel === "string" && result?.channel === args.channel) return;
+    if (command !== list && command !== add && command !== remove && command !== set && command !== claim && command !== DISPLAY_LABEL_PURGE) return;
+    const tag = String(args?.tag), prefix = tag.slice(0, tag.indexOf(":") + 1);
+    const held = command === claim ? result?.held ?? [] : [];
+    if (typeof args?.channel === "string" && result?.channel === args.channel && held.every(label => label !== tag && label.startsWith(prefix))) return;
   }
   throw new EpEnvelopeError("internal", `Display label protocol error: ${command} reply does not match the request.`,
     undefined, command === list || command === DISPLAY_LABEL_LIST_MANY ? undefined : "unknown");

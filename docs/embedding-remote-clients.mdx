@@ -376,8 +376,10 @@ page gives. A Manager-started agent can list and edit display labels under the c
 Invoke `label-list` with `{ channel }` or `label-list-many` with `{ channels }`. The batch takes 1 to
 50 distinct channel names and returns `{ channels: [{ channel, labelVersion, labels }, ...] }` in input
 order, omitting unreadable or absent channels. A batch that exceeds the reply limit returns
-`resource-exhausted` without any rows. Invoke `label-add`, `label-remove` or `label-set` with
-`{ channel, tag }`. The session needs the `tags` grant and read access to that channel. If the broker
+`resource-exhausted` without any rows. Invoke `label-add`, `label-remove`, `label-set` or `label-claim` with
+`{ channel, tag }`. A `label-claim` for a category that already has another value succeeds with `status: "taken"`
+and lists those labels in `held`; nothing was changed. `status: "unchanged"` means that the same label was already there,
+and does not show who put it there. The session needs the `tags` grant and read access to that channel. If the broker
 refuses the command, `invoke` throws `permission-denied` with outcome `not-executed`. A service
 refusal of channel read before execution returns `error-reply` with `reply.error.code` set to
 `permission-denied` and `reply.error.outcome` set to `not-executed`. If read access is withdrawn

@@ -2,7 +2,7 @@ import { channelBucket, chatStream, chatSubject, decodeChannelEntry, displayLabe
   DISPLAY_LABEL_BATCH_LIMIT_DETAIL, DISPLAY_LABEL_READ_FAILED_DETAIL, EpEnvelopeError, isJetStreamMissing, isPrincipalOwnerToken, isStreamNotFound,
   parseSubject, subjectMatches, type EpServeContext, type IssuedCaller } from "@cotal-ai/core";
 import { JetStreamApiCodes, type JetStreamManager } from "@nats-io/jetstream";
-import { assertLabelsOn, currentDisplayLabelGrant, labelPermissionDenied, labelRequestCaller, readDisplayLabelGrant, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
+import { assertLabelsOn, currentDisplayLabelGrant, labelPermissionDenied, labelRefusalText, labelRequestCaller, readDisplayLabelGrant, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
 import type { openDisplayLabels } from "./display-labels.js";
 import type { LiveChannelReads } from "./live-rights.js";
 
@@ -45,12 +45,12 @@ export function labelReadFailure(): EpEnvelopeError {
   return new EpEnvelopeError("unavailable", "The display label state could not be read.", [{ kind: DISPLAY_LABEL_READ_FAILED_DETAIL }], "not-executed");
 }
 
-function denied(): EpEnvelopeError {
-  return new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, "not-executed");
+function denied(message = labelPermissionDenied): EpEnvelopeError {
+  return new EpEnvelopeError("permission-denied", message, undefined, "not-executed");
 }
 
 function readAuthorityError(error: unknown): EpEnvelopeError {
-  if (error instanceof EpEnvelopeError && error.code === "permission-denied") return denied();
+  if (error instanceof EpEnvelopeError && error.code === "permission-denied") return denied(labelRefusalText(error));
   return new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, "not-executed");
 }
 

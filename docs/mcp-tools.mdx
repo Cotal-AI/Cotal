@@ -255,18 +255,18 @@ List the channels you are on or may join, with each one's purpose.
 
 *list or change channel tags*
 
-List or change the tags on channels. A channel tag is a short label such as `triage` or `status:ready` that people and agents sort channels by. It gives nobody access and changes no permission. `set` replaces every value of one category; `add` keeps the others. This action needs `tags` and read access to the channel for you and everyone who started you. Do not repeat a change whose outcome is unknown.
+List or change the tags on channels. A channel tag is a short label such as `triage` or `status:ready` that people and agents sort channels by. It gives nobody access and changes no permission. `set` replaces every value of one category; `add` keeps the others. `claim` saves a `category:value` tag only while the channel has no other value of that category, and otherwise says who has it: take a piece of work with a tag that names you, such as `owner:ana`. This action needs `tags` and read access to the channel for you and everyone who started you. Do not repeat a change whose outcome is unknown.
 
 * **Side-effect:** reads or changes channel tags.
 * **Available:** requires the `tags` capability and a user-auth mesh that serves channel tags.
 * A Manager-started agent can list and edit tags. Every start in its chain must be an issued spawn or a start by a workflow run, up to a live, signed-in session of the same owner. The agent and each link need `tags` and channel read access. A batch omits channels the agent or a link cannot read. Connected chats cannot use these commands. If a change is unconfirmed, check the tags with a session that can read them before attempting another change.
 
-| Argument   | Type                                 | Required | Meaning                                                                                          |
-| ---------- | ------------------------------------ | -------- | ------------------------------------------------------------------------------------------------ |
-| `action`   | `list` \| `add` \| `remove` \| `set` | yes      | List tags with `list`, or change them with `add`, `remove` or `set`.                             |
-| `channels` | string\[]                            | no       | List only: 1 to 50 distinct concrete channel names.                                              |
-| `channel`  | string                               | no       | Edits only: one concrete channel name.                                                           |
-| `tag`      | string                               | no       | Edits only: a lowercase tag such as `triage` or `status:ready`; `set` requires `category:value`. |
+| Argument   | Type                                            | Required | Meaning                                                                                                     |
+| ---------- | ----------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
+| `action`   | `list` \| `add` \| `remove` \| `set` \| `claim` | yes      | List tags with `list`, or change them with `add`, `remove`, `set` or `claim`.                               |
+| `channels` | string\[]                                       | no       | List only: 1 to 50 distinct concrete channel names.                                                         |
+| `channel`  | string                                          | no       | Edits only: one concrete channel name.                                                                      |
+| `tag`      | string                                          | no       | Edits only: a lowercase tag such as `triage` or `status:ready`; `set` and `claim` require `category:value`. |
 
 ## `cotal_channel_mode`
 

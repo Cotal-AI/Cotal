@@ -172,7 +172,7 @@ async function checkRestoredEdits({ check, space, first, channel, writer, setFir
   };
   try {
     for (const [command, tag] of [["label-add", "fresh"], ["label-add", present], ["label-remove", present],
-      ["label-remove", "absent"], ["label-set", "state:changed"]] as const) {
+      ["label-remove", "absent"], ["label-set", "state:changed"], ["label-claim", "state:changed"]] as const) {
       const reply = await edit(command, tag);
       const after = await labelState(jsm, stream, subject);
       check(`restored ${command} ${tag} refuses before any write and leaves the exact row`, !reply.ok &&

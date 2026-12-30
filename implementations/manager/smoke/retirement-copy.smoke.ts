@@ -103,7 +103,7 @@ try {
   });
   const unusedLabel = () => { throw new EpEnvelopeError("unimplemented", "This fixture serves retirement only."); };
   serving = serveEndpoint(nc, space, grant, authCommandDefs({
-    "label-add": unusedLabel, "label-remove": unusedLabel, "label-set": unusedLabel, "label-list": unusedLabel,
+    "label-add": unusedLabel, "label-remove": unusedLabel, "label-set": unusedLabel, "label-claim": unusedLabel, "label-list": unusedLabel,
     "label-list-many": unusedLabel,
     "label-purge": unusedLabel,
     retireLifecycle: (ctx) => {

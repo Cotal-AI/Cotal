@@ -5,7 +5,7 @@ import { validDisplayLabel } from "./display-label-contract.js";
 export const DISPLAY_LABEL_KIND = "channel-display-labels";
 export const DISPLAY_LABEL_LIMIT = 64;
 
-export type DisplayLabelEdit = { kind: "add" | "remove" | "set"; tag: string };
+export type DisplayLabelEdit = { kind: "add" | "remove" | "set" | "claim"; tag: string };
 export type DisplayLabelTarget = { kind: string; channel?: string };
 
 type AuditPrincipal = { kind: "endpoint-caller" | "person" | "agent"; owner: string; actor: string; uid: string; generation?: string };
@@ -18,7 +18,8 @@ export type DisplayLabelRecord = {
   /** The version of the most recent purge. Older records omit this field. */
   generation?: number;
   labels: string[];
-  audit: { operation: DisplayLabelEdit["kind"]; tag: string; principal: AuditPrincipal } | { operation: "purge"; principal?: AuditPrincipal };
+  /** A stored claim records `add`, which an earlier service reads too. */
+  audit: { operation: Exclude<DisplayLabelEdit["kind"], "claim">; tag: string; principal: AuditPrincipal } | { operation: "purge"; principal?: AuditPrincipal };
 };
 
 export function displayLabelChannel(target: DisplayLabelTarget): string | undefined {
@@ -30,7 +31,7 @@ export function displayLabelChannel(target: DisplayLabelTarget): string | undefi
 export function nextLabels(labels: string[], edit: DisplayLabelEdit): string[] {
   const { kind, tag } = edit;
   if (kind === "remove") return labels.filter(label => label !== tag);
-  if (kind === "add") return labels.includes(tag) ? labels : [...labels, tag].sort();
+  if (kind === "add" || kind === "claim") return labels.includes(tag) ? labels : [...labels, tag].sort();
   const prefix = tag.slice(0, tag.indexOf(":") + 1);
   return [...labels.filter(label => !label.startsWith(prefix)), tag].sort();
 }
