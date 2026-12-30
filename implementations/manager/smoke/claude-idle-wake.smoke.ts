@@ -319,7 +319,7 @@ try {
     // A request that waited for a role before any agent had it: the first agent answers it in a turn of its own, by either wake.
     for (const name of firstNames) {
       await peer.anycastAttributed(name, `request for ${name}`);
-      const first = await manager.startAgent({ name, agent: "claude", events: false });
+      const first: Awaited<ReturnType<Manager["startAgent"]>> = await manager.startAgent({ name, agent: "claude", events: false });
       assert.equal(first.ok, true, `${name} starts: ${first.error}`);
       const handed = () => entries().filter((entry) => entry.seat === name && entry.reply?.includes(`request for ${name}`));
       assert.ok(await until(() => handed().length > 0, 20_000), `${name} gets the request that waited for its role`);
