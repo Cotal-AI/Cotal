@@ -166,7 +166,10 @@ function verifiedMoveOwner(paths: DaemonPaths, home: string | undefined, intent:
   assertServiceRepairPair(intent, receipt, localSource(receipt));
   if (!restored && owner.pid === move.oldPid && owner.start === move.oldBirth) return false;
   const process = { pid: owner.pid, birth: owner.start };
-  return host.runsRecorded(paths, home, receipt, source, process) && processBirth(owner.pid) === owner.start && isLockOwner(paths.lock, owner.pid, owner.start);
+  // The process that was reviewed before the move started from an earlier definition when the start line was changed since, so its program can't be compared.
+  const reviewed = restored && owner.pid === move.oldPid && owner.start === move.oldBirth;
+  return (reviewed ? host.running(receipt, source, process) !== undefined : host.runsRecorded(paths, home, receipt, source, process))
+    && processBirth(owner.pid) === owner.start && isLockOwner(paths.lock, owner.pid, owner.start);
 }
 
 async function adoptedManagers(paths: DaemonPaths, home: string | undefined, status: DaemonStatus, expected: readonly RetainedManagerIdentity[]) {
