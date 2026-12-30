@@ -498,13 +498,13 @@ function staleCleanupSteps(status: DaemonStatus | undefined, onlyHosted: boolean
 
 /** Each signed-in account that needs the person to sign in again. A short Cloud outage (`cloud.state` retrying)
  *  is not one: the service retries by itself, so Repair leaves it alone. A removed computer or an expired
- *  sign-in needs the person to sign in again, which Repair cannot do for them. Saved accounts that can't be read are a
- *  row of their own, for no one account. */
+ *  sign-in needs the person to sign in again, which Repair cannot do for them. Saved accounts that can't be read are the
+ *  only row then: a sign-in could not be saved either. */
 export function accountSteps(status: DaemonStatus | undefined): RepairStep[] {
   const account = status?.account;
   const accounts = account?.accounts ?? (account ? [account] : []);
-  const unread: RepairStep[] = account?.unread ? [{ step: "account", outcome: "cannot", found: account.unread }] : [];
-  return [...unread, ...accounts.filter(item => item.mode === "sign-in-required").map((item): RepairStep => {
+  if (account?.unread) return [{ step: "account", outcome: "cannot", found: account.unread }];
+  return accounts.filter(item => item.mode === "sign-in-required").map((item): RepairStep => {
     const removed = (item as { reason?: unknown }).reason === "computer-removed";
     let host = "your account";
     try { if (item.idpUrl) host = new URL(item.idpUrl).host; } catch { /* keep the generic name */ }
@@ -514,7 +514,7 @@ export function accountSteps(status: DaemonStatus | undefined): RepairStep[] {
       step: "account", outcome: "needs-you", space: item.idpUrl,
       found: removed ? "This computer was removed from your account. Sign in to add it back." : `Sign in to ${host} again to keep using this computer from your spaces.`,
     };
-  })];
+  });
 }
 
 /** A Manager's state moves by itself and nothing is applied for it, so its rows stand in the digest as the all-running row:

@@ -130,6 +130,11 @@ export const scenes = [
   { name: "signing-in-no-browser", native: { ...fresh, refusals: { open_browser: "No browser." }, status: { agents: [] }, hold: ["login"], events: { login: [prompt] } }, act: press("button", "Sign in"), expect: waitForText("Your browser didn't open") },
   { name: "sign-in-declined", native: { ...fresh, status: { agents: [] }, refusals: {}, replies: { login: { outcome: "refused", reason: "denied", message: "No." } } }, act: press("button", "Sign in"), expect: waitForText("Sign-in was declined") },
   { name: "opened-link", native: { ...fresh, status: { agents: [] }, refusals: {}, link: `cotal://connect?idp=${encodeURIComponent(SELF)}&space=acme` } },
+  { name: "opened-link-accounts-unread", native: { ...accountsUnread, link: `cotal://connect?idp=${encodeURIComponent(SELF)}&space=acme` }, expect: async page => {
+    await waitForText("You can sign in once Cotal can read your saved accounts.")(page);
+    if (await page.getByRole("button", { name: "Sign in", exact: true }).count()) throw new Error("a sign-in is offered that can't be saved");
+    await page.getByRole("button", { name: "Not now" }).waitFor();
+  } },
   // Using it
   { name: "connected", native: working, expect: waitForText("This computer is") },
   { name: "account-away", native: { ...working, status: { ...working.status, account: account([connected], { cloud: { state: "retrying", notice: "Can't reach Cotal Cloud. Running agents keep running. Cotal asks again by itself." } }) } }, expect: waitForText("Can't reach Cotal Cloud. Running agents keep running.") },

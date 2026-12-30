@@ -130,6 +130,7 @@ export const ROW_COPY = {
   stopped: "Stopped. Choose Try again to connect it.",
   savedUnusable: "Cotal can't use what this computer saved about this space.",
   signIn: "Sign in again to use this space.",
+  signInLater: "You can sign in once Cotal can read your saved accounts. Settings says what is wrong with them.",
   spaceAccessUnconfirmed: "Cotal couldn't confirm this computer's access to this space. Your agents there keep running. Cotal keeps trying.",
   spaceOwnerMustAllow: "The space owner needs to allow this computer to start agents in this space. When they have, choose Check again.",
   removeRefused: `Couldn't turn this space off. ${KEEPS_TRYING}`,

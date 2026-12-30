@@ -18,13 +18,13 @@ import { useStore } from "../lib/react";
 import { useApp, useOperation, useSeconds } from "../lib/use-app";
 import { takeStep } from "../next-step";
 import { COTAL_CLOUD_IDP, canonicalProvider, holdsSignIn, hostOf, sameProvider } from "../model";
-import { accountsOf, accountsUnread, type SpaceRow } from "../space-rows";
+import { accountsOf, accountsUnread, canSignIn, type SpaceRow } from "../space-rows";
 import { signInFile } from "../sign-in-file";
 import { accountKey } from "../state/accounts";
 import { agentKey } from "../state/agents";
 import type { App } from "../state/app";
 import { spaceKey } from "../state/spaces";
-import { SURFACE_COPY, type SurfaceCause } from "../surface-copy";
+import { ROW_COPY, SURFACE_COPY, type SurfaceCause } from "../surface-copy";
 import { Button } from "../ui/button";
 
 export function Home() {
@@ -123,15 +123,15 @@ function Activity() {
 
 /** A connection link was opened. It fills in where to sign in, and the person decides. */
 function LinkRow({ provider }: { provider: string }) {
-  const app = useApp(), operation = useOperation(accountKey(provider));
+  const app = useApp(), operation = useOperation(accountKey(provider)), possible = canSignIn(useStore(app.service).status);
   // What runs for that account, or how it failed, has its own row.
   if (operation) return null;
   return (
     <Group label="Connection link">
       <Row name={hostOf(provider)} title={`Sign in to ${hostOf(provider)}`} actions={<>
-        <Button size="sm" onClick={() => app.signIn(provider)}>Sign in</Button>
+        {possible && <Button size="sm" onClick={() => app.signIn(provider)}>Sign in</Button>}
         <Button size="sm" variant="ghost" onClick={() => app.window.set({ link: undefined })}>Not now</Button>
-      </>}>The link you opened connects this computer to it.</Row>
+      </>}>{possible ? "The link you opened connects this computer to it." : ROW_COPY.signInLater}</Row>
     </Group>
   );
 }
