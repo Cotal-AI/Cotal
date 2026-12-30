@@ -126,7 +126,9 @@ until it is about to expire. A later wake or stop that reaches this step tries t
 same Manager recovers the seat on restart, it must fence any listed credentials before trying to
 start a new keeper, and a wake that arrives meanwhile waits for that. When the
 first process has exited and a second attempt does not start, the `OPERATION_FAILED` reply reports
-both failures if the seat returns to sleep.
+both failures if the seat returns to sleep. If the Manager had seen the agent join the mesh before the
+wake failed, the reply ends by saying that the agent may have read waiting messages and acted on them.
+A later wake does not offer the messages again that it had confirmed.
 For a proved launch refusal that leaves the seat `asleep` without starting a process during the wake,
 the reply is `DEPENDENCY_UNAVAILABLE` with outcome `not-executed`: “`<name>`'s wake did not start;
 `<name>` is still asleep: `<cause>`”. The did-not-start reply can also report a failed custody

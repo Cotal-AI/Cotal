@@ -378,6 +378,8 @@ export interface WokenLaunchDeps {
   state: ManagerStartState;
   parts: ManagerParts;
   recordPlacement: (process?: AsleepSeatRecord["wakeProcess"]) => void;
+  /** Whether the Manager saw the woken agent join the mesh. A second attempt keeps what the first one saw. */
+  seen: { joined: boolean };
 }
 
 function wakeConversation(record: AsleepSeatRecord, recovered: boolean) {
@@ -732,6 +734,7 @@ async function spawnWokenProcess(
     const readiness = await deps.m["awaitReadiness"](managed, Math.max(0, readyBy - performance.now()), { joinedAfter, reapOnExit: false });
     // The uncertain detail tells the reader the process runs and to leave it alone, and this wake stops it.
     if (!readiness.ok) throw new Error(readiness.uncertain ? `${managed.name} did not join the mesh within ${readinessTimeoutMs}ms` : readiness.detail);
+    deps.seen.joined = true;
     const proveBy = Math.max(readyBy, performance.now() + SESSION_PROOF_MS);
     let expected: string;
     let actual: string;
