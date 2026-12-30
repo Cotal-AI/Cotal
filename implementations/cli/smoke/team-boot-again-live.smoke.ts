@@ -25,7 +25,7 @@
  * or pnpm smoke:team-boot-again-open:live.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -147,6 +147,26 @@ const refusedFor = (run: Run, ...steps: string[]) => {
   return run.status === 2 && envelope(run)?.error?.code === "LIFECYCLE_BLOCKED" && at.every((place, i) => place >= 0 && (i === 0 || place > at[i - 1]!));
 };
 const onlyOne = (pids: string) => /^\d+$/.test(pids);
+/** What is left of a program and what it started, by process ID, age in seconds and name. It shows no command line. */
+const groupOf = (pid: string): string[] => spawnSync("ps", ["-eo", "pgid=,pid=,etimes=,comm="], { encoding: "utf8" }).stdout.split("\n")
+  .map((line) => line.trim().split(/\s+/)).filter(([group]) => group === pid).map(([, ...rest]) => rest.join(" "));
+/** What the logs of this suite's folder say about an agent since `began`, for the print of a failed check: the Manager's lines
+ *  that name it, and the end of the agent's own log. A line that could show an option or a credential is only counted. */
+const logsAbout = (name: string, began: number): Record<string, string[]> => {
+  const said: Record<string, string[]> = {};
+  try {
+    for (const file of readdirSync(base, { recursive: true, encoding: "utf8" }).filter((path) => path.endsWith(".log"))) {
+      const path = join(base, file), own = /(^|\/)connector-[^/]*$/.test(file);
+      if (statSync(path).mtimeMs < began) continue;
+      const lines = readFileSync(path, "utf8").split("\n").filter((line) => line.trim() && (own || line.includes(name)));
+      const shown = lines.filter((line) => !/\s--?\w|token|seed|creds|bearer|password|secret|eyJ/i.test(line)).slice(-20).map((line) => line.slice(0, 300));
+      if (lines.length) said[file] = [...shown, `(${lines.length} lines, ${shown.length} shown)`];
+    }
+  } catch (e) {
+    said.unread = [String((e as Error).message)];
+  }
+  return said;
+};
 
 /** H. On an open space. An agent of this team can go on in its tab after every stop, and no record there shows that it ended. */
 async function onAnOpenSpace(): Promise<void> {
@@ -187,10 +207,12 @@ async function onAnOpenSpace(): Promise<void> {
     }
     check(`so does a boot after a record that says its agent in ${runtime} is taken back, or says nothing about it`, claims.every((run) => askedFor(run, tabs)) && programs() === tab, claims.map((run) => run.out.slice(-900)));
     tmux("kill-server");
-    const next = boot("--yes"), fresh = booted(next) ? await ready("observer") : undefined, after = programs(), closed = await stop("--with-agents"), empty = programs(), again = boot();
+    const began = Date.now(), oldBefore = groupOf(tab), next = boot("--yes"), oldAfter = groupOf(tab), fresh = booted(next) ? await ready("observer") : undefined;
+    const sessions = tmux("list-sessions", "-F", "#{session_name} of server #{pid}"), seen = { oldBefore, oldAfter, sessions: `${sessions.stdout}${sessions.stderr}`.trim(), logs: logsAbout("observer", began) };
+    const after = programs(), closed = await stop("--with-agents"), empty = programs(), again = boot();
     check(`once that tab is closed and the operator says yes, the team starts with one agent in ${runtime}; the next boot asks again`,
       booted(next) && onMesh(fresh) && onlyOne(after) && after !== tab && closed.status === 0 && empty === "" && askedFor(again, tabs),
-      { next: next.out.slice(-900), fresh, after, closed: closed.out.slice(-600), empty, again: again.out.slice(-900) });
+      { next: next.out.slice(-900), fresh, after, closed: closed.out.slice(-600), empty, again: again.out.slice(-900), seen: JSON.stringify(seen, null, 1) });
     // Nothing of this runtime decides the checks of the next one.
     rmSync(kept, { recursive: true, force: true });
     cotal("up", "--detach", "--json");
