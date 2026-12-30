@@ -371,7 +371,9 @@ a private file and tries the whole teardown again by itself, with growing pauses
 minutes, or up to an hour while the service refuses it. A manager that restarts goes on with it and
 holds the name too, unless another agent of that manager already has it: one that runs, sleeps or was
 released when the manager stopped. The name also stays held while the agent's
-process is not proved to have ended, even when the service has confirmed the retirement.
+process is not proved to have ended, even when the service has confirmed the retirement. A manager that
+starts later [proves that for an agent in tmux, Herdr, Orca or cmux](cli-processes.mdx#supervise), and
+finishes a stop that the earlier manager had begun.
 A manager that starts its own agents, from a saved team, a roster or `--spawn`, asks again for each one
 whose name is held, for about two minutes and after the agents whose names are free. It logs an agent
 that it could not start by then.

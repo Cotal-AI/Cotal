@@ -53,6 +53,7 @@
  * Run: pnpm smoke:user-auth-launch:live   (pnpm build first — the subprocesses run built dist)
  * pnpm smoke:default-persona-launch:live runs the narrower launch matrix on this same stack, and
  * pnpm smoke:team-boot-again-login:live starts a team again that a signed-in person booted before.
+ * pnpm smoke:manager-ended-early:live kills the Manager in the middle of a stop and starts the next one. It needs tmux.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
@@ -73,6 +74,7 @@ import { checkDefaultPersonaLaunches, checkLocalDefaultPersona, checkTeamFilePer
 import { pickFreePort } from "./_free-port.js";
 import { approveDevice } from "./_device-approval.js";
 import { checkTeamBootAgain } from "./_team-boot-again.js";
+import { checkManagerEndedEarly } from "./_manager-ended-early.js";
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
 
 const home = mkdtempSync(join(tmpdir(), "cotal-ua-home-"));
@@ -211,6 +213,28 @@ async function teamBootAgainScenario(): Promise<void> {
   process.exitCode = fail || pass !== 7 ? 1 : 0;
 }
 
+async function managerEndedEarlyScenario(): Promise<void> {
+  delete childEnv.COTAL_NAME;
+  delete childEnv.COTAL_ID;
+  writeFileSync(join(root, ".mcp.json"), '{"mcpServers":{"cotal":{"command":"node"}}}\n');
+  const bin = installLaunchWitness(home);
+  childEnv.PATH = `${bin}:${childEnv.PATH}`;
+  for (const from of [CLAUDE, join(import.meta.dirname, "..", "..", "..", "extensions", "tmux")]) {
+    const ext = await cotal(["ext", "add", from]);
+    if (ext.status !== 0) throw new Error(ext.out);
+  }
+  const { sub } = await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: p => approve(p.userCode) });
+  const up = await cotal(["up", "--user-auth", "--idp", base, "--detach", "--server", SERVER, "--space", SPACE]);
+  if (up.status !== 0 && up.status !== 4) throw new Error(up.out);
+  const grant = await cotal(["actor", "grant", "cli", "--sub", sub, "--full", "--allow-subscribe", "general", "--allow-publish", "general"]);
+  if (grant.status !== 0) throw new Error(grant.out);
+  const manager = await cotal(["manager", "start", "--space", SPACE]);
+  if (manager.status !== 0) throw new Error(manager.out);
+  await checkManagerEndedEarly({ cotal, check, home, root, space: SPACE, bin, managerPid: join(root, ".cotal", `manager.${spaceKey(SPACE)}.pid`) });
+  console.log(`MANAGER ENDED EARLY: ${pass} passed, ${fail} failed`);
+  process.exitCode = fail || pass !== 7 ? 1 : 0;
+}
+
 async function defaultPersonaScenario(): Promise<void> {
   delete childEnv.COTAL_NAME;
   delete childEnv.COTAL_ID;
@@ -246,6 +270,7 @@ async function defaultPersonaScenario(): Promise<void> {
 }
 
 try {
+  if (process.argv.includes("--ended-early")) await managerEndedEarlyScenario(); else
   if (process.argv.includes("--team-again")) await teamBootAgainScenario();
   else if (personaOnly) await defaultPersonaScenario();
   else {
