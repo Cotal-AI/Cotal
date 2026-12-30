@@ -673,11 +673,6 @@ export class ManagerSleep {
     if (!connector.supportsSleep && connector.name === "claude" && process.platform === "win32") {
       return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on Windows; use cotal stop ${name} to end the agent`, outcome: "not-executed" };
     }
-    // The connector can't check Claude Code's saved conversation on macOS yet, so a wake there is refused. A requested stop still ends the agent, and
-    // an agent that has ended keeps its record.
-    if (!exited && !now && connector.name === "claude" && process.platform === "darwin") {
-      return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on macOS yet: Cotal could not bring it back into its conversation. It keeps running; use cotal stop ${name} to end the agent`, outcome: "not-executed" };
-    }
     // A seat whose session is not proved (its launch named no state file, or its host never confirmed
     // the session the launch pinned) cannot continue it either.
     const provedSession = (a.restart?.armed && a.restart.sessionStatePath) || a.adoptedSessionStatePath;

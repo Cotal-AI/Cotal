@@ -36,6 +36,8 @@ export function createSessionGate(
   agent: MeshAgent,
   next: HookHandle,
   initial?: { session?: { id: string; transcript: string }; turnOpen?: boolean },
+  /** Whether a wake would find this conversation. Without it, only the Manager judges where the file lies. */
+  reopenable?: (session: { id: string; transcript: string }) => boolean,
 ): SessionGate {
   let current: { id: string; transcript: string } | undefined = initial?.session ? { ...initial.session } : undefined;
   let turnOpen = initial?.turnOpen ?? false;
@@ -53,7 +55,14 @@ export function createSessionGate(
   return {
     handle,
     session: () => current?.id,
-    quiesce: () => quiesceClaudeSession(agent, current, turnOpen ? "Claude turn is active" : undefined),
+    quiesce: () => {
+      const session = current;
+      const checked = session && reopenable ? () => {
+        if (!reopenable(session)) throw new Error(FILE_UNAVAILABLE);
+        return session;
+      } : session;
+      return quiesceClaudeSession(agent, checked, turnOpen ? "Claude turn is active" : undefined);
+    },
     exportState: () => ({ session: current ? { ...current } : undefined, turnOpen }),
   };
 }
