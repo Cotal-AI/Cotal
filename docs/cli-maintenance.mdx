@@ -89,7 +89,7 @@ reports that repair is needed.
 After `npm install -g cotal-ai@<version>`, plain `cotal update` moves the manager of a local stack to
 the new version. When agents run on it, the update puts them to sleep, starts the manager on the new
 version and wakes them. Each agent keeps its name and its conversation. Messages sent meanwhile are kept,
-and the agent reads them when it is awake. The manager has to run 0.251.0 or later for this. See
+and the agent reads them when it is awake. The manager has to run 0.252.0 or later for this. See
 [an earlier manager](#earlier-manager) otherwise.
 
 The update asks every agent whether it could sleep, right before the first one sleeps. Agents that
@@ -139,7 +139,7 @@ the manager with its agents.
 
 #### An earlier manager [#earlier-manager]
 
-A manager from before 0.251.0 can't say whether an agent could sleep. When agents run on it,
+A manager from before 0.252.0 can't say whether an agent could sleep. When agents run on it,
 `cotal update` leaves it on its version, names the agents and exits 1. The agents keep working.
 
 On Linux you can update such a stack and keep its Claude Code agents in their conversations. Do this
