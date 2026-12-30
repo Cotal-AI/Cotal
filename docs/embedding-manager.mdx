@@ -108,17 +108,23 @@ reopened, the seat stays asleep.
 A user-auth seat can sleep only if its authority reports the retained root expiry. `wakeBy` is one
 hour before that expiry, or earlier if the embedding sets `sleepMaxDurationMs`. The Manager refuses
 sleep before touching the process if it cannot establish the expiry or there are fewer than five
-minutes available. On a local user-auth mesh, the auth service reads the expiry from its existing
-lifecycle registry. On restart, the Manager restores sleeping seats without launching them. A failed
+minutes available. A sleep that is refused after the agent paused for it lets the agent go on. If the
+agent does not confirm that, the reply is `OPERATION_UNKNOWN` and says so. On a local user-auth mesh,
+the auth service reads the expiry from its existing lifecycle registry. On restart, the Manager
+restores sleeping seats without launching them. If the Manager ended while it put an agent to sleep,
+the next one first checks that the agent's process has exited. While it still runs, wake and stop
+refuse with `OPERATION_UNKNOWN`, so no second process starts for the agent. The refusal names the
+process and its computer. Once that process has been ended, both work again. A failed
 wake can return a seat to sleep when the Manager proves no process started or proves that the
 process it started has exited. If the record is `waking`, no process started, and writing it back to
 `asleep` fails, the Manager keeps custody and replies `OPERATION_UNKNOWN`. When a wake fails after
 passing the presence-keeper fence step and the seat stays asleep or returns to sleep, the Manager
-tries to start a new presence keeper. When wake is refused at the fence step itself, the Manager
-starts none and the seat stays asleep without a presence keeper. A later wake or stop that reaches
-this step tries the fence again; when the same Manager recovers the seat on restart, it must fence
-any listed credentials before trying to start a new keeper. Restoring the keeper after a refusal at
-the fence step is tracked in [#12195](https://github.com/Cotal-AI/Cotal/issues/12195). When the
+tries to start a new presence keeper. When a wake or stop is refused at the fence step itself, the
+present keeper goes on with the credential it holds, so the seat stays in the roster as `asleep` and
+no credential is added. While the broker cannot be reached, the keeper tries again with that credential
+until it is about to expire. A later wake or stop that reaches this step tries the fence again; when the
+same Manager recovers the seat on restart, it must fence any listed credentials before trying to
+start a new keeper, and a wake that arrives meanwhile waits for that. When the
 first process has exited and a second attempt does not start, the `OPERATION_FAILED` reply reports
 both failures if the seat returns to sleep.
 For a proved launch refusal that leaves the seat `asleep` without starting a process during the wake,
@@ -128,8 +134,9 @@ reservation clear. When the broker refuses the
 clear, an unused reservation can stay on the seat's slot until a later wake replaces it; no shipped
 runtime reserves custody on a wake. If a wake leaves the seat `waking` with no tracked process or
 recorded process identity, later wake and stop refuse with `OPERATION_UNKNOWN` and report that
-custody was kept. The Manager does not start a presence keeper while that state persists. Recovery
-from that state is tracked in [#12194](https://github.com/Cotal-AI/Cotal/issues/12194).
+custody was kept. The Manager does not start a presence keeper while that state persists. The
+refusal says what can be done: after a restart of the computer no such process can run, so the next
+Manager shows the seat as `asleep`, and it can be woken or removed again.
 
 
 ### Signer custody
