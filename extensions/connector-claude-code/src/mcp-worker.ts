@@ -241,8 +241,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
         agent: agentHandoff,
         session: gateState.session,
         turnOpen: gateState.turnOpen || hookState.turnOpen,
-        background: gateState.background,
-        unused: gateState.unused,
+        background: gateState.background, unused: gateState.unused,
         lastDelivery: hookState.lastDelivery,
         negotiated: { claudeChannel: channelActive },
       };
