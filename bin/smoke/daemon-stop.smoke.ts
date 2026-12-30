@@ -317,6 +317,27 @@ if (process.platform === "linux") {
     startFailed.status !== 0 && (startFailed.doc?.error?.message ?? "").includes("Automatic start is off") && (startFailed.doc?.error?.message ?? "").includes("cotal daemon start") && existsSync(marker), startFailed.doc?.error);
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), failStart: false })}\n`);
 
+  // The service was set up with a Node that needs the files beside it, as conda's does. Its copy answers as the system's loader does.
+  const receiptFile = join(resolvedHome, "service-unit.json"), goodReceipt = readFileSync(receiptFile), goodUnit = readFileSync(unitPath, "utf8");
+  const digest = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+  const loader = '#!/bin/sh\necho "$0: error while loading shared libraries: libnode.so.137: cannot open shared object file" >&2\nexit 127\n';
+  const lonely = join(resolvedHome, "service-node", `${digest(loader)}-node`), lonelyUnit = goodUnit.replace(/^ExecStart="[^"]*"/m, `ExecStart="${lonely}"`);
+  mkdirSync(dirname(lonely), { recursive: true, mode: 0o700 });
+  writeFileSync(lonely, loader, { mode: 0o700 });
+  writeFileSync(unitPath, lonelyUnit);
+  writeFileSync(receiptFile, `${JSON.stringify({ ...JSON.parse(goodReceipt.toString("utf8")), unitSha256: digest(lonelyUnit) })}\n`, { mode: 0o600 });
+  const beforeLonely = operations().length;
+  const lonelyDone = (["start", "install"] as const).map(verb => ({ verb: verb as string, ...run(verb) })), stillStopped = existsSync(marker);
+  rmSync(marker, { force: true });
+  lonelyDone.push({ verb: "status", ...run("status") });
+  writeFileSync(marker, "\n", { mode: 0o600 });
+  check("a service whose own Node can't run by itself: start, install and status say so with the way out, nothing is turned on, and it stays stopped",
+    lonelyUnit !== goodUnit && lonelyDone.every(({ status, doc }) => status === 2 && doc?.error?.message?.includes("It needs a file that lies beside it (libnode.so.137).") === true && doc.error.remedy?.includes("not one from conda") === true)
+      && natives(beforeLonely) === "" && stillStopped, { lonelyDone, natives: natives(beforeLonely) });
+  rmSync(lonely);
+  writeFileSync(unitPath, goodUnit);
+  writeFileSync(receiptFile, goodReceipt, { mode: 0o600 });
+
   const runtime = mkdtempSync(join("/tmp", "cotal-rt-"));
   chmodSync(runtime, 0o700);
   const liveEnv = { ...env, XDG_RUNTIME_DIR: runtime };

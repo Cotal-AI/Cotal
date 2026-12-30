@@ -42,7 +42,7 @@ import { holdUpdateForRetainStop } from "./retain-admission.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation, runningHeldSentence } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstallFrom, planUninstall, planUninstallCommand, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, serviceToStop, startInstalled, stopInstalled } from "./install.js";
-import { recoveryHomeAbsent, refuseHome, snapshotHome, verifyStartingLinuxServiceNode } from "./install-service-node.js";
+import { brokenServiceNode, recoveryHomeAbsent, refuseHome, snapshotHome, verifyStartingLinuxServiceNode } from "./install-service-node.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
 import { uninstallLeftover } from "./install-leftover.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
@@ -226,6 +226,8 @@ function stoppedLinuxDaemonFailure(error: EndpointRefusal, paths: DaemonPaths, h
     return failure(cause.remedy ? `The systemd user manager is not reachable: ${cause.remedy}` : cause.message, stoppedMessage);
   }
   if (stoppedMessage) return failure(`start it again with ${codeSpan(daemonCommandCopy("start", home))}`, stoppedMessage);
+  const broken = brokenServiceNode(paths.state, receipt, home);
+  if (broken) return failure(broken.remedy, broken.message);
   const workerFailure = receipt && workerStartupFailure(paths, receipt);
   if (workerFailure) return workerFailure;
   return failure(receipt

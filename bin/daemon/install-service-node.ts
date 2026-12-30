@@ -3,14 +3,37 @@ import { dirname, join } from "node:path";
 import { acquireLock, acquireLockAsync, inspectLock, type HeldLock } from "@cotal-ai/core";
 import { codeSpan, CommandFailure, isCommandFailure, readLocalRecordSource, shellPath } from "@cotal-ai/workspace";
 import { checkDir, daemonUnitName, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
+import { daemonCommandCopy } from "./guidance.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
 import { systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import type { UnitReceipt } from "./install.js";
-import { isLinuxServiceNode, linuxServiceNodePath, retainLinuxServiceNode, verifyLinuxServiceNode } from "./service-node.js";
+import { isLinuxServiceNode, linuxServiceNodePath, matchingLinuxServiceNode, OTHER_SERVICE_NODE, retainLinuxServiceNode, serviceNodeProblem, verifyLinuxServiceNode } from "./service-node.js";
 
 export function recoverLinuxServiceNode(state: string, unitPath: string): void {
   const node = recordedSystemdArgv(readFileSync(unitPath, "utf8"))[0]!;
   if (isLinuxServiceNode(state, node)) retainLinuxServiceNode(state, node);
+}
+
+/** Why the recorded service can't start: the copy of Node that it was set up with doesn't run by itself. Nothing when the copy runs, when it
+ *  can't be told, or when the service has no such copy. */
+export function brokenServiceNode(state: string, receipt: UnitReceipt | undefined, daemonHome?: string): (CommandFailure & { readonly remedy: string }) | undefined {
+  if (process.platform !== "linux" || !receipt || (receipt.mechanism ?? "systemd-user") !== "systemd-user") return undefined;
+  let node: string;
+  try {
+    node = recordedSystemdArgv(readLocalRecordSource(receipt.unitPath, 64 * 1024, true)!.toString("utf8"))[0]!;
+    if (!matchingLinuxServiceNode(state, node)) return undefined;
+  } catch { return undefined; }
+  const problem = serviceNodeProblem(node);
+  if (!problem?.sure) return undefined;
+  const remedy = `${OTHER_SERVICE_NODE}, then run ${codeSpan(`${daemonCommandCopy("uninstall", daemonHome, ["--yes"])} && ${daemonCommandCopy("install", daemonHome)}`)}.`;
+  return Object.assign(new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `The background service can't start with the Node.js that it was set up with. ${problem.said}`, { remedy }), { remedy });
+}
+
+/** Refuse an installed service whose own Node doesn't run. It can't start, so calling it installed would be wrong. */
+export function assertServiceNodeRuns(state: string, receipt: UnitReceipt | undefined, daemonHome?: string): true {
+  const broken = brokenServiceNode(state, receipt, daemonHome);
+  if (broken) throw broken;
+  return true;
 }
 
 /** Which plan reads the home: real recovery with the lock it holds and its listing under it, or the install dry run, with the

@@ -30,7 +30,8 @@ import { repairLinuxLifetime } from "./install-linux-repair.js";
 import { readSourceEdit, sourceEditKey } from "./install-source-edit.js";
 import { heldMoveSpaces, movesInPlace, planRetainedMove, resumeRetainedServiceMove, type RetainedMoveReview } from "./retained-service-move.js";
 import { pendingNativeInstall } from "./install-native-intent.js";
-import { InvalidServiceReceipt, unitReceiptFile } from "./install-receipt.js";
+import { InvalidServiceReceipt, readReceipt, unitReceiptFile } from "./install-receipt.js";
+import { brokenServiceNode } from "./install-service-node.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { pickUpAgentApps } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
@@ -157,6 +158,8 @@ export interface RepairProbe {
   readonly statusUnknown: boolean;
   /** An installed update is handing the service over to this version; see `handoverPending`. */
   readonly handoverPending?: true;
+  /** Why the recorded service can't start with its own copy of Node, and what helps. */
+  readonly brokenNode?: string;
   /** Another process was still changing the service, so its record could not be read. */
   readonly changeRunning?: true;
   readonly service:
@@ -267,7 +270,10 @@ async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
     return { status, statusUnknown: unknown, service: { kind: "record", digest: receipt.unitSha256 }, ...here };
   }
   const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);
-  if (identity.same) return { status, statusUnknown: unknown, service: { kind: "this" }, ...here };
+  if (identity.same) {
+    const broken = status || unknown ? undefined : brokenServiceNode(opts.paths.state, readReceipt(opts.paths), opts.daemonHome);
+    return { status, statusUnknown: unknown, service: { kind: "this" }, ...(broken ? { brokenNode: `${broken.message} ${broken.remedy}` } : {}), ...here };
+  }
   const removed = !status && !unknown && !personStopped(opts.paths) && recordedPackageRemoved(opts.paths);
   return { status, statusUnknown: unknown, ...here, service: { kind: "other", installed: identity.installed, entry: identity.installedEntry, version: status?.version ?? packageVersion(identity.installedEntry), ...(existsSync(identity.installedEntry) ? {} : { missing: true }), ...(removed ? { removed: true } : {}), ...(temporaryCopy(identity.installedEntry) ? { temporary: true } : {}) } };
 }
@@ -371,8 +377,9 @@ export function movedSaid(removed: boolean, spaces: number, held = ""): string {
 /** A step that could not be checked yet, because an earlier one must be fixed first. Not fine, not broken. */
 const unchecked = (step: RepairStepName, found: string): RepairStep => ({ step, outcome: "unchecked", found });
 
-function runningStep(status: DaemonStatus | undefined, version: string, owner: RepairStep): RepairStep {
+function runningStep(status: DaemonStatus | undefined, version: string, owner: RepairStep, brokenNode?: string): RepairStep {
   if (owner.outcome !== "ok") return unchecked("service-running", "Not checked yet: the background service must be set up first.");
+  if (!status && brokenNode) return { step: "service-running", outcome: "cannot", found: brokenNode };
   // The person may have stopped it, so starting it asks first.
   if (!status) return { step: "service-running", outcome: "fix", consent: "start-stopped", found: "The background service is not running.", change: "Start the background service." };
   if ((compareVersions(status.version, version) ?? 0) > 0) return { step: "service-running", outcome: "ok", found: "The background service runs a newer version than this app." };
@@ -577,7 +584,7 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
     step: "space-reconnect", outcome: "fix", space,
     found: "This space won't reconnect by itself after a restart, because Cotal couldn't save that.", change: "Make this space reconnect after a restart.",
   }));
-  const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), ...spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
+  const steps = [owner, runningStep(status, version, owner, probe.brokenNode), appsStep(status), connectorsStep(status), ...spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
   for (const { space, damaged } of owner.consent === "takeover" ? [] : status?.serviceIdentityRepair ?? []) {
     if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;
     steps.push({ step: "service-registration", outcome: "fix", consent: "replace-service-registration", space,
