@@ -1,12 +1,12 @@
 name: An update of the app while cotal commands run (trial)
 on:
   push:
-    branches: ['lane/probe-released-beside-commands-2500']
+    branches: ['lane/probe-released-beside-commands-2501']
 permissions:
   contents: read
 env:
   DO_NOT_TRACK: '1'
-  NEXT_VERSION: '0.250.0'
+  NEXT_VERSION: '0.250.1'
 jobs:
   update:
     strategy:
@@ -30,7 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           T="${RUNNER_TEMP//\\//}"
-          for v in 0.249.2:7beb347039f93226bc1539e8ed0e1b56b5747a18f4c5ce7de111192e4d429ba0 0.250.0:0fbc6cdb989b0c3e0bdb4d29ce7bd95d533e035ce9474e9bcc5951189f1f629a; do
+          for v in 0.250.0:0fbc6cdb989b0c3e0bdb4d29ce7bd95d533e035ce9474e9bcc5951189f1f629a 0.250.1:d6f6cd86c1bdd32ab927634ecffe343d4dc2daf6d4fedb3ac3ae92c82aa31456; do
             f="Cotal_${v%%:*}_x64-setup.exe"; gh release download "v${v%%:*}" --repo Cotal-AI/Cotal --pattern "$f" --dir "$T"; echo "${v##*:}  $T/$f" | sha256sum -c
           done
       - name: The trial
@@ -38,5 +38,5 @@ jobs:
         shell: pwsh
         env: { CASE: '${{ matrix.case }}', WANT: '${{ matrix.want }}' }
         run: |
-          $env:OLD = "$env:RUNNER_TEMP\Cotal_0.249.2_x64-setup.exe"; $env:NEXT = "$env:RUNNER_TEMP\Cotal_0.250.0_x64-setup.exe"
+          $env:OLD = "$env:RUNNER_TEMP\Cotal_0.250.0_x64-setup.exe"; $env:NEXT = "$env:RUNNER_TEMP\Cotal_0.250.1_x64-setup.exe"
           node probe/short.mjs
