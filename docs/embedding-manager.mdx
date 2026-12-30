@@ -436,8 +436,23 @@ person's grant without ending those links, call `widenInteractiveGrant(dir, row,
 full current row as `expected`. It keeps the occurrence. It refuses and writes nothing unless the new
 row keeps the same lifecycle and every right of the stored one. `InteractiveGrantNotWidened` means that
 the row takes something away or changes another field than the label, or that the stored occurrence is
-not confirmed: `grantActor` can still write it, and the links end. `StoredGrantChanged` means that the
-grant changed since it was read: read it again and decide again.
+not confirmed: `grantActor` can still write it, and the links end. Another or a removed role, another
+`parent`, a changed `eventPayloads`, another person's event channel that only a pattern still covers, and
+a field the function doesn't know are such changes too. `StoredGrantChanged` means that the grant changed
+since it was read: read it again and decide again.
+
+A stop between the two writes of a grant, a restored file or a moved folder leaves a grant whose
+occurrence is not confirmed. The grant still counts, but an agent started under it gets no recorded link.
+`confirmGrantOccurrence(dir, expected)` from `@cotal-ai/auth` repairs that. Under the grant lock it writes
+the same grant again with a new occurrence and returns `written`. It returns `confirmed` and writes nothing
+when the occurrence stands, and it throws `StoredGrantChanged` as above. Agents started before the repair
+don't get their link back.
+`grantOccurrenceConfirmed(dir, row)` answers the question alone, without the lock, so don't write a grant
+because of it. Both throw when the occurrence can't be read. Leave the grant as it is then, and ask again later. After
+`written`, ask `grantOccurrenceConfirmed` once more: it stays false when the new occurrence could not be stored. A cut
+through `grantActor` and a revoke go on when the old occurrence can't be read or removed. A cut of an attested
+managed agent stops with an error when that agent's own occurrence is missing or can't be read. Revoke
+the agent then.
 
 A grant can name the event channel of another person's agent and still give only the activity there,
 without tool details. `unsupportedEventReads(read, row)` from `@cotal-ai/auth` returns those channels for
