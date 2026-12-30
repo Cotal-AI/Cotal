@@ -1,5 +1,13 @@
 # @cotal-ai/connector-codex
 
+## 0.250.0
+
+### Patch Changes
+
+- 0641d5d: Channel posts can link to the earlier message they reply to.
+- 4e1c6ca: A workflow step whose Codex agent's app-server dies in the middle of the turn now ends as `blocked`. It reported nothing until its deadline, or a later turn ended it as `done`.
+- fe41f28: Ask for a Codex update when the open conversation runs on a Codex without the message queue, such as 0.144.0. `cotal_connect` told you to retry instead, which could never help.
+
 ## 0.249.2
 
 No changes in this release.
