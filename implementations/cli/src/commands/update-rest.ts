@@ -4,7 +4,7 @@ import { canonicalRoot, CommandFailure, daemonManagerRoot, homeCotalDir, localPr
 import type { ManagerReply } from "@cotal-ai/workspace/control";
 import { installedConnector } from "../lib/legacy-manager-report.js";
 import { legacyStayLine } from "./update-legacy-cutover.js";
-import { listedAgents, restartStep, uncheckedAgentsLine, type RunningAgent, type StayingManager } from "./update-stay.js";
+import { listedAgents, restartAsleepStep, restartStep, uncheckedAgentsLine, type RunningAgent, type StayingManager } from "./update-stay.js";
 
 /** How often a busy agent is asked again. */
 export const REST_POLL_MS = 3_000;
@@ -340,15 +340,16 @@ export function restStayLines(manager: StayingManager, rest: Exclude<RestOutcome
   ];
 }
 
-/** What a person reads about agents an update left asleep in the folder `root`, or nothing. */
-export function restingLines(record: RestRecord | undefined, root: string): string[] {
+/** What a person reads about agents an update left asleep in the folder `root`, or nothing. `finish` is false where other
+ *  lines say how the update can be finished. */
+export function restingLines(record: RestRecord | undefined, root: string, finish = true): string[] {
   if (!record || record.agents.length === 0) return [];
   const names = record.agents.map((agent) => agent.name), since = new Date(Math.min(...record.agents.map((agent) => agent.askedAt))).toISOString();
   return [
     `An update to Cotal ${record.targetVersion} put ${named(names)} to sleep on the agent host for ${record.space} at ${since}. Messages for ${names.length > 1 ? "them" : "it"} are kept.`,
     ...holderLines(record.space, record.waitingFor, ({ since: from }) => `Waiting since ${new Date(from).toISOString()}: `),
-    ...(record.waitingFor.some(({ never }) => never) ? [`The update can't go on while that agent runs. To restart the agent host, which ends the agents that still run: ${restartStep({ space: record.space, root })}`] : []),
-    `Run \`cotal update\` to finish it. That wakes ${names.length > 1 ? "them" : "it"}.`,
+    ...(record.waitingFor.some(({ never }) => never) ? [`The update can't go on while that agent runs. To restart the agent host, which ends the agents that still run: ${restartAsleepStep({ space: record.space, root })}`] : []),
+    ...(finish ? [`Run \`cotal update\` to finish it. That wakes ${names.length > 1 ? "them" : "it"}.`] : []),
   ];
 }
 
