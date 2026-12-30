@@ -315,6 +315,7 @@ try {
       releaseInFlight: () => {},
       drainInboxDeliveries: () => ({ items: [], missingKeys: [] }),
       peekPendingTurns: () => undefined,
+      shownTurns: () => [],
       setStatus: async () => {},
       setCondition: async () => {},
     } as unknown as MeshAgent;
@@ -350,6 +351,7 @@ try {
       releaseInFlight: () => {},
       drainInboxDeliveries: () => ({ items: [], missingKeys: [] }),
       peekPendingTurns: () => undefined,
+      shownTurns: () => [],
       setStatus: async () => {},
       setCondition: async () => {},
     } as unknown as MeshAgent;

@@ -1475,9 +1475,8 @@ export class MeshAgent extends EventEmitter {
     activeTurns: () => this.activeTurns,
     config: () => this.config,
     presence: () => this.logicPort.presence,
-    log: (...args) => this.log(...args),
     requireConnected: (...args) => this.requireConnected(...args),
-    yieldTurn: (...args) => this.yieldTurn(...args),
+    endTurn: (...args) => this.turns.endTurn(...args),
   });
   private inOrder(write: () => Promise<void>, forDeparture = false): Promise<void> { return this.presence.inOrder(write, forDeparture); }
   abandonPresenceWrites(): void { return this.presence.abandonPresenceWrites(); }
