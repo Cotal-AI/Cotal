@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { hostname } from "node:os";
 import { aclBucket, channelBucket, chatStream, commitAcl, createSpaceAuth, dmDurableConfig, dmStream, eventPayloadStream, mintCreds, mintLifecycleUid, newIdentity, openAclRegistry, probeConnect, readAcl, rotateSystemAccount, standaloneConnectOpts, taskStream, spaceBackupInventory, type PersistentConsumerCheckpoint, type SpaceAuth } from "@cotal-ai/core";
-import { canonicalBackupStreamConfig, downloadStreamSnapshot, openRecordsBucket, pluginFanoutDurableConfig, recordsBucket, spacePluginStreams } from "@cotal-ai/core";
+import { ARTIFACTS_ENDPOINT, canonicalBackupStreamConfig, downloadStreamSnapshot, freezeExpectedSet, openRecordsBucket, pluginFanoutDurableConfig, recordsBucket, spacePluginStreams } from "@cotal-ai/core";
+import { artifactsClusterArtifacts, authorizeServeGrant, DEV_OWNER, epReplySubject, epeSubject, eprSubject, epsSubject, eptSubject, jwtFromCreds, MAX_EP_SUBJECT_BYTES, MAX_MINTED_JWT_BYTES, parseEpSubject, principalKey, RECORD_KINDS, recordSpecKey } from "@cotal-ai/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { DeliverPolicy, jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
@@ -19,8 +20,13 @@ import {
   authDir,
   BOUNDARY_CODES,
   canonicalLocalProcessPath,
+  daemonEndpointKey,
+  DAEMON_ENDPOINT_SERVE_IDENTITY_KIND,
   identityPinPath,
   MANAGER_PIDFILE,
+  markRestoreDegraded,
+  parseRestoreGateProofs,
+  readDaemonEndpointServeId,
   brokerAuthPath,
   loadSoleSpaceAuth,
   prepareAlternateRestore,
@@ -36,8 +42,10 @@ import {
   USAGE_CODES,
   verifyIdentityPin,
   writePidPair,
+  workspaceSecretStore,
   type Envelope,
   type ProcessOwner,
+  type RestoreGateProofs,
 } from "@cotal-ai/workspace";
 import {
   connectIsolatedBroker,
@@ -46,6 +54,8 @@ import {
 } from "../../implementations/cli/src/lib/isolated-broker.js";
 import { assertSmokeSandboxDown, freePort, privateUserHome, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
 import { openSigned } from "../../packages/core/smoke/_snapshot-ack.js";
+import { makeIssuanceGate } from "../../packages/core/smoke/_issuance-gate.js";
+import { managerClusterArtifacts } from "../../implementations/manager/src/manager-service-contract.js";
 import { brokerUnavailable } from "../../packages/core/smoke/fixtures/broker-available.js";
 import { startEnabledPluginSpace } from "../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { PLUGIN_CHANNEL_PROJECTION_KEY, projectionReadSubject } from "../../packages/core/src/plugin-channel-projection.js";
@@ -2115,6 +2125,442 @@ async function rolledBackRunsScenario(): Promise<void> {
   }
 }
 
+type RestoreScenarioRun = ReturnType<typeof sandboxRun>["run"];
+
+async function observeRegisteredEpochs(root: string, server: string, space: string) {
+  const auth = loadSoleSpaceAuth(authDir(root));
+  if (!auth) throw new Error("the static backup fixture has no space auth");
+  const stream = `KV_${recordsBucket(space)}`;
+  const nc = await openSigned(server, auth, "backup_epoch_observer", {
+    pub: { allow: [`$JS.API.STREAM.INFO.${stream}`, `$JS.API.STREAM.MSG.GET.${stream}`] },
+    sub: { allow: ["_INBOX_backup_epoch_observer.>"] },
+  });
+  try {
+    const jsm = await jetstreamManager(nc, { checkAPI: false });
+    return await Promise.all(["manager", ARTIFACTS_ENDPOINT].map(async (endpoint) => {
+      const instances = await freezeExpectedSet(jsm, space, endpoint);
+      return { endpoint, instances };
+    }));
+  } finally { await nc.close(); }
+}
+
+type ObservedEpochs = Awaited<ReturnType<typeof observeRegisteredEpochs>>;
+
+function assertRestoredEpochs(prefix: string, before: readonly ObservedEpochs[], after: ObservedEpochs): void {
+  console.log(`${prefix} epochs ${JSON.stringify({ before, after })}`);
+  for (const service of after) {
+    assert.equal(service.instances.length, 1, `${service.endpoint}: expected only the restored local instance`);
+    const restored = service.instances[0]!;
+    for (const snapshot of before) {
+      const matched = snapshot.find(({ endpoint }) => endpoint === service.endpoint)?.instances
+        .find(({ instanceId }) => instanceId === restored.instanceId);
+      assert.ok(matched, `${service.endpoint}/${restored.instanceId}: no matching source registration`);
+      assert.ok(restored.epoch > matched.epoch, `${service.endpoint}/${restored.instanceId}: restored epoch ${restored.epoch} must exceed ${matched.epoch}`);
+    }
+  }
+}
+
+function restoreManagerAnswer(status: SpawnSyncReturns<string>): string {
+  try {
+    const receipt = JSON.parse(status.stdout) as {
+      result?: { folder?: { processes?: { name: string; state: string; detail: string | null }[] | null } };
+      error?: { code: string };
+    };
+    const manager = receipt?.result?.folder?.processes?.find((row) => row.name === "manager");
+    if (!manager) return `unknown (no Manager row, exit ${status.status}${receipt?.error ? `, ${receipt.error.code}` : ""})`;
+    if (manager.state === "not-serving" || manager.state === "stopped") return `no (${manager.state})`;
+    if (status.status === 0 && manager.state === "running" && manager.detail !== null && /^(delivery-aware|old\/unknown build)$/.test(manager.detail)) return "yes";
+    return `unknown (${manager.state}${manager.detail ? `: ${manager.detail}` : ""}, exit ${status.status})`;
+  } catch (error) {
+    return `unknown (status receipt: ${(error as Error).message})`;
+  }
+}
+
+function observeRestoreCompletion(prefix: string, root: string, space: string, result: SpawnSyncReturns<string>, run: RestoreScenarioRun) {
+  const journal = readMaintenanceJournal(root)?.state ?? "absent";
+  const manager = result.status === 0 ? restoreManagerAnswer(run("status", "--space", space, "--json")) : "not checked after failed restore";
+  console.log(`${prefix} restore ${JSON.stringify({ exit: result.status, journal, manager, ...(result.status === 0 ? {} : { stdout: result.stdout, stderr: result.stderr }) })}`);
+  return { journal, manager };
+}
+
+async function assertSeededRegistration(prefix: string, root: string, space: string, proofs: RestoreGateProofs, first: ObservedEpochs, measure: boolean): Promise<void> {
+  const rows = first.flatMap(({ endpoint, instances }) => instances.map((instance) => ({ endpoint, ...instance,
+    seed: proofs[endpoint as keyof RestoreGateProofs]?.processEpoch,
+    restoredRevision: proofs[endpoint as keyof RestoreGateProofs]?.registrationRevision,
+  })));
+  console.log(`${prefix} registrations ${JSON.stringify(rows)}`);
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    const proof = proofs[row.endpoint as keyof RestoreGateProofs];
+    assert.ok(proof?.instanceId === row.instanceId && row.seed !== undefined && row.restoredRevision !== undefined, `${row.endpoint}/${row.instanceId} has no matching recorded seed`);
+    assert.equal(row.epoch, row.seed + 1);
+    assert.ok(row.registrationRevision > row.restoredRevision);
+  }
+  if (!measure) return;
+  const auth = loadSoleSpaceAuth(authDir(root));
+  assert.ok(auth);
+  const mint = (endpoint: string, cluster: ReturnType<typeof artifactsClusterArtifacts>) => {
+    const row = rows.find((service) => service.endpoint === endpoint)!;
+    return measureServeJwt(auth, space, row, cluster);
+  };
+  const [managerBytes, filesBytes] = await Promise.all([
+    mint("manager", managerClusterArtifacts()), mint(ARTIFACTS_ENDPOINT, artifactsClusterArtifacts()),
+  ]);
+  const subjects = rows.flatMap(({ endpoint, instanceId, epoch }) => {
+    const caller = { owner: "local", actor: "restore_smoke", uid: mintLifecycleUid() };
+    const reply = { endpoint, instanceId, epoch, nonce: "r".repeat(22) };
+    const issued = { ...caller, generation: "a".repeat(32) };
+    return [epReplySubject(space, { ...reply, caller }), epReplySubject(space, { ...reply, caller: issued }),
+      epeSubject(space, endpoint, instanceId, epoch, ["ready"]), eprSubject(space, endpoint, instanceId, epoch, "svc"),
+      eptSubject(space, endpoint, instanceId, epoch, "restore-smoke", "schedule"), eptSubject(space, endpoint, instanceId, epoch, "restore-smoke", "fire"),
+      epsSubject(space, endpoint, "restore-smoke", epoch, "in"), epsSubject(space, endpoint, "restore-smoke", epoch, "out"),
+    ].map((subject) => ({ subject, epoch }));
+  });
+  console.log(`${prefix} widths ${JSON.stringify({ epochs: rows.map((row) => ({ endpoint: row.endpoint, instance: row.instanceId, epoch: row.epoch })), managerBytes, filesBytes, jwtLimit: MAX_MINTED_JWT_BYTES,
+    longestSubject: Math.max(...subjects.map(({ subject }) => Buffer.byteLength(subject))), subjectLimit: MAX_EP_SUBJECT_BYTES })}`);
+  assert.ok(managerBytes > 0 && managerBytes <= MAX_MINTED_JWT_BYTES);
+  assert.ok(filesBytes > 0 && filesBytes <= MAX_MINTED_JWT_BYTES);
+  for (const { subject, epoch } of subjects) {
+    assert.match(String(epoch), /^\d{16}$/);
+    const parsed = parseEpSubject(subject);
+    assert.ok(parsed && "epoch" in parsed && parsed.epoch === epoch, subject);
+  }
+}
+
+/** Use the shipped contract and mint, with a fixture gate. No credential is released to a service. */
+async function measureServeJwt(auth: SpaceAuth, space: string, row: { endpoint: string; instanceId: string; epoch: number; registrationRevision: number }, cluster: ReturnType<typeof artifactsClusterArtifacts>): Promise<number> {
+  const { endpoint, instanceId, epoch, registrationRevision } = row;
+  const identity = newIdentity();
+  const principal = principalKey(DEV_OWNER, identity.id).key;
+  const gate = makeIssuanceGate({ space, endpoint, lifecycleUid: instanceId, processEpoch: epoch, registrationRevision, principal });
+  const key = recordSpecKey(RECORD_KINDS.svc, [endpoint, instanceId]);
+  const spec = { endpoint, owner: DEV_OWNER, clusterDigests: [cluster.closureDigest], protocol: { v: 1 } };
+  const artifacts = new Map<string, unknown>([[cluster.closureDigest, cluster.manifest], [cluster.rootDigest, cluster.document]]);
+  const grant = await authorizeServeGrant({ get: async (requested) => requested === key
+    ? { operation: "PUT", value: Buffer.from(JSON.stringify(spec)), revision: registrationRevision } : null }, {
+    space, endpoint, instanceId, epoch, holder: { owner: DEV_OWNER }, authority: { authorize: () => ({ authorized: true, revision: 0 }) },
+    readProcessEpoch: () => gate.coord().processEpoch, readClusterArtifact: (digest) => artifacts.get(digest),
+  });
+  try {
+    const creds = await mintCreds(auth, identity, "endpoint-serve", { endpointServe: grant, serveIssuance: gate.seam });
+    return Buffer.byteLength(jwtFromCreds(creds) ?? "", "utf8");
+  } catch (error) {
+    console.log(`BACKUP_EPOCH_JWT_MINT ${JSON.stringify({ endpoint, instanceId, epoch, limit: MAX_MINTED_JWT_BYTES, refusal: (error as Error).message })}`);
+    throw error;
+  }
+}
+
+/** Use the restore receipt's recovery step and record each observation independently. */
+function reportRestoreRecovery(prefix: string, root: string, space: string, marker: string, run: RestoreScenarioRun): void {
+  const reason = (error: unknown) => JSON.stringify(error instanceof Error ? error.message : String(error));
+  const print = (field: string, observe: () => string) => {
+    try { console.log(`${prefix} ${field}: ${observe()}`); }
+    catch (error) { console.log(`${prefix} ${field}: could not observe: ${reason(error)}`); }
+  };
+  const exit = (result: SpawnSyncReturns<string>) => {
+    if (result.status !== null) return String(result.status);
+    throw new Error(result.error?.message ?? (result.signal ? `terminated by ${result.signal}` : "no exit status"));
+  };
+  print("up exit", () => exit(run("up")));
+  print("journal state", () => readMaintenanceJournal(root)?.state ?? "absent");
+  print("Manager answers", () => restoreManagerAnswer(run("status", "--space", space, "--json")));
+  print("message readable", () => {
+    const result = run("history", "general", "--space", space, "--json");
+    const code = exit(result);
+    if (code !== "0") {
+      throw new Error(`history exited ${code}`);
+    }
+    const receipt = JSON.parse(result.stdout) as { result?: { items?: { text?: string }[] } };
+    if (!Array.isArray(receipt?.result?.items)) throw new Error("history did not return an items array");
+    return receipt.result.items.some((item) => item.text === marker) ? "yes" : "no (marker absent from readable history)";
+  });
+}
+
+/** Read diagnostics before cleanup, without following links or masking the scenario result. */
+function reportRestoreEpochLogs(prefix: string, root: string, home: string): void {
+  for (const [label, base] of [["root", root], ["home", home]] as const) {
+    const visit = (dir: string) => {
+      try {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const path = join(dir, entry.name);
+          if (entry.isDirectory()) visit(path);
+          else if (entry.isFile() && entry.name.endsWith(".log")) {
+            const name = `${label}/${relative(base, path)}`;
+            try {
+              if (!lstatSync(path).isFile()) continue;
+              for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
+                if (/epoch/i.test(line)) console.log(`${prefix} ${name}: ${line}`);
+              }
+            } catch (error) {
+              console.log(`${prefix} ${name}: could not read epoch lines: ${JSON.stringify((error as Error).message)}`);
+            }
+          }
+        }
+      } catch (error) {
+        console.log(`${prefix} ${label}/${relative(base, dir)}: could not list logs: ${JSON.stringify((error as Error).message)}`);
+      }
+    };
+    visit(base);
+  }
+}
+
+/** A static full backup taken after a plain restart still restores. */
+async function restartedStaticBackupScenario(): Promise<void> {
+  const prefix = "BACKUP_EPOCH_C";
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-backup-static-restart-root-")));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-backup-static-restart-home-")));
+  const { run } = sandboxRun(root, home);
+  const space = "backup_static_restart";
+  const marker = "static-restart-backup-marker";
+  const must = (label: string, result: ReturnType<typeof run>) => {
+    assert.equal(result.status, 0, `restarted static ${label}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+  };
+  try {
+    const server = `nats://127.0.0.1:${await freePort()}`;
+    must("first up", run("up", "--detach", "--server", server, "--space", space));
+    const first = await observeRegisteredEpochs(root, server, space);
+    must("send", run("send", "-c", "general", marker, "--space", space));
+    must("plain down", run("down", "--yes"));
+    must("second up", run("up", "--detach", "--server", server, "--space", space));
+    const restarted = await observeRegisteredEpochs(root, server, space);
+    must("preserve cut", run("down", "--preserve-state"));
+    const artifact = join(root, "static-backup");
+    must("backup", run("backup", "create", artifact));
+    const restored = run("backup", "restore", artifact, "--json");
+    const completion = observeRestoreCompletion(prefix, root, space, restored, run);
+    if (restored.status !== 0) reportRestoreRecovery(prefix, root, space, marker, run);
+    must("restore", restored);
+    assert.deepEqual(completion, { journal: "active", manager: "yes" });
+    assertRestoredEpochs(prefix, [first, restarted], await observeRegisteredEpochs(root, server, space));
+  } finally {
+    try { run("down", "--yes"); }
+    finally {
+      reportRestoreEpochLogs(prefix, root, home);
+      rmSync(root, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+}
+
+/** Compatibility cells can use the runner's already built checkout of the 0.250.0 tag. */
+function olderRestoreCli(root: string, env: NodeJS.ProcessEnv, sandbox: SmokeSandboxAnchor, cells: string): RestoreScenarioRun {
+  const checkout = process.env.COTAL_SMOKE_RESTORE_0250_CHECKOUT;
+  assert.ok(checkout, `${cells}: COTAL_SMOKE_RESTORE_0250_CHECKOUT must name an already built 0.250.0 checkout`);
+  const entry = resolve(checkout, "bin", "dist", "cotal.js");
+  assert.ok(existsSync(entry), `${cells}: the 0.250.0 checkout has no ${entry}`);
+  const invoke: RestoreScenarioRun = (...args) => {
+    const options = { cwd: root, env, encoding: "utf8", timeout: 240_000 } as const;
+    assertSmokeSandboxDown(sandbox, args, options);
+    return spawnSync(process.execPath, [entry, ...args], options);
+  };
+  const version = invoke("--version");
+  assert.equal(version.status, 0, `${cells}: ${version.stderr}`);
+  assert.match(version.stdout, /\b0\.250\.0\b/, `${cells}: expected 0.250.0`);
+  return invoke;
+}
+
+function requireCompletedRestore(prefix: string, root: string, space: string, result: SpawnSyncReturns<string>, run: RestoreScenarioRun): void {
+  const completion = observeRestoreCompletion(prefix, root, space, result, run);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.deepEqual(completion, { journal: "active", manager: "yes" });
+}
+
+async function checkOldRefusal(old: RestoreScenarioRun, path: string, server: string): Promise<void> {
+  const bytes = readFileSync(path), before = statIdentity(path);
+  const result = old("up");
+  const unchanged = readFileSync(path).equals(bytes) && statIdentity(path) === before;
+  const listener = (await probeConnect(server, { timeoutMs: 200 })).ok;
+  const output = `${result.stdout}\n${result.stderr}`;
+  console.log(`BACKUP_EPOCH_OLD_PENDING ${JSON.stringify({ exit: result.status, unchanged, listener, refusal: output.trim() })}`);
+  assert.notEqual(result.status, 0);
+  assert.match(output, /unsupported maintenance journal version/i);
+  assert.ok(unchanged, "old up did not replace or write the pending journal");
+  assert.equal(listener, false);
+}
+
+function statIdentity(path: string): string {
+  const { dev, ino, mtimeNs, size } = lstatSync(path, { bigint: true });
+  return `${dev}:${ino}:${mtimeNs}:${size}`;
+}
+
+function cutEpochRestore(root: string, env: NodeJS.ProcessEnv, sandbox: SmokeSandboxAnchor, path: string, artifact: string) {
+  // The cut used by interruptAtCommitIntent in backup-display-labels-recovery-live.smoke.ts.
+  const preload = join(root, "stop-epoch-restore-at-commit.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (to === ${JSON.stringify(path)} && JSON.parse(fs.readFileSync(to, 'utf8')).state === 'commit-intent') process.kill(process.pid, 'SIGTERM');
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const args = ["up", "--restore", artifact, "--detach"];
+  const options = { cwd: root, env, encoding: "utf8", timeout: 240_000 } as const;
+  assertSmokeSandboxDown(sandbox, args, options);
+  return spawnSync(process.execPath, ["--require", preload, join(worktree, "bin", "dist", "cotal.js"), ...args], options);
+}
+
+/** Use the already bound listener cut from backup-display-labels-recovery-live.smoke.ts. */
+function cutBoundEpochRestore(root: string, env: NodeJS.ProcessEnv, sandbox: SmokeSandboxAnchor, artifact: string) {
+  const args = ["up", "--restore", artifact, "--detach"];
+  const options = { cwd: root, env: { ...env, COTAL_SMOKE_EXIT_AFTER_RESTORE_LISTENER_BIND: "1" }, encoding: "utf8", timeout: 240_000 } as const;
+  assertSmokeSandboxDown(sandbox, args, options);
+  return spawnSync(process.execPath, [join(worktree, "bin", "dist", "cotal.js"), ...args], options);
+}
+
+async function seededRestoreRecoveryScenario(path: "interrupted" | "degraded" | "legacy" | "registry"): Promise<void> {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-epoch-recovery-root-")));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-epoch-recovery-home-")));
+  const { run, env, sandbox } = sandboxRun(root, home);
+  const prefix = `BACKUP_EPOCH_${path.toUpperCase()}`;
+  const space = `backup_epoch_${path}`;
+  const journalPath = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  const artifact = join(root, "backup");
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  const must = (result: SpawnSyncReturns<string>) => assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  try {
+    const source = path === "legacy" ? olderRestoreCli(root, env, sandbox, "BACKUP_EPOCH_LEGACY (cell 7)") : run;
+    must(source("up", "--detach", "--server", server, "--space", space));
+    const first = await observeRegisteredEpochs(root, server, space);
+    must(source("down", "--yes"));
+    must(source("up", "--detach", "--server", server, "--space", space));
+    const restarted = await observeRegisteredEpochs(root, server, space);
+    must(source("down", "--preserve-state"));
+    must(source("backup", "create", artifact));
+    if (path === "legacy") {
+      const degraded = source("backup", "restore", artifact, "--json");
+      const legacy = readMaintenanceJournal(root);
+      console.log(`${prefix} old restore ${JSON.stringify({ exit: degraded.status, journal: legacy?.state, version: legacy?.version, detail: `${degraded.stdout}${degraded.stderr}` })}`);
+      assert.equal(degraded.status, 3);
+      assert.ok(legacy?.state === "degraded" && legacy.version === 1 && legacy.launch.restoreGates === undefined);
+      requireCompletedRestore(prefix, root, space, run("up"), run);
+      console.log(`${prefix} epochs ${JSON.stringify({ before: [first, restarted], after: await observeRegisteredEpochs(root, server, space) })}`);
+      return;
+    }
+    if (path === "registry") {
+      const result = run("backup", "restore", artifact, "--only", "registry", "--json");
+      requireCompletedRestore(prefix, root, space, result, run);
+      const after = await observeRegisteredEpochs(root, server, space);
+      console.log(`${prefix} epochs ${JSON.stringify({ before: [first, restarted], after })}`);
+      assert.ok(after.every(({ instances }) => instances.length === 1 && instances[0]?.epoch === 0));
+      // Finish the disposable registry restore before the older CLI begins its own backup cycle.
+      const restored = readMaintenanceJournal(root);
+      assert.ok(restored?.state === "active");
+      must(run("backup", "cleanup-fallback", restored.restore.attemptId, "--yes", "--discard-history"));
+      const old = olderRestoreCli(root, env, sandbox, "BACKUP_EPOCH_REGISTRY (registry control)");
+      must(run("down", "--yes"));
+      must(old("up", "--detach"));
+      must(old("down", "--preserve-state"));
+      const control = old("backup", "restore", artifact, "--only", "registry", "--json");
+      const answer = observeRestoreCompletion(`${prefix}_OLD`, root, space, control, old);
+      const oldAfter = control.status === 0 ? await observeRegisteredEpochs(root, server, space) : [];
+      console.log(`${prefix} comparison ${JSON.stringify({ current: { exit: result.status, manager: "yes", epochs: after }, old: { exit: control.status, ...answer, epochs: oldAfter } })}`);
+      assert.equal(control.status, result.status);
+      assert.deepEqual(answer, { journal: "active", manager: "yes" });
+      assert.equal(oldAfter.length, 2);
+      assert.ok(oldAfter.every(({ instances }) => instances.length === 1 && instances[0]?.epoch === 0));
+      return;
+    }
+    const cut = path === "degraded" ? cutBoundEpochRestore(root, env, sandbox, artifact)
+      : cutEpochRestore(root, env, sandbox, journalPath, artifact);
+    const pending = readMaintenanceJournal(root);
+    console.log(`${prefix} cut ${JSON.stringify({ exit: cut.status, journal: pending?.state, version: pending?.version, seeds: pending?.state === "commit-intent" ? pending.launch.restoreGates : undefined })}`);
+    assert.equal(cut.status, path === "degraded" ? 86 : 143, `${cut.stdout}\n${cut.stderr}`);
+    assert.ok(pending?.state === "commit-intent" && Boolean(pending.listenerProof) === (path === "degraded"));
+    assert.equal(pending.version, 3);
+    const proofs = parseRestoreGateProofs(pending.launch.restoreGates);
+    const old = path === "interrupted" ? olderRestoreCli(root, env, sandbox, "BACKUP_EPOCH_OLD_PENDING and BACKUP_EPOCH_OLD_ACTIVE (cells 4 and 6)") : undefined;
+    if (path === "degraded") {
+      const lock = acquireMaintenanceLock(root);
+      try { markRestoreDegraded(lock, "recovery smoke", [{ action: "repair", description: "recover forward", paths: [pending.restore.target.path] }]); }
+      finally { releaseMaintenanceLock(lock); }
+    } else if (old) await checkOldRefusal(old, journalPath, server);
+    const before = readMaintenanceJournal(root);
+    const result = run("up");
+    console.log(`${prefix} reentry ${JSON.stringify({ exit: result.status, state: before?.state, seeds: before && "launch" in before ? before.launch.restoreGates : undefined })}`);
+    assert.ok(before?.state === (path === "degraded" ? "degraded" : "commit-intent"));
+    assert.deepEqual(before.launch.restoreGates, proofs);
+    requireCompletedRestore(prefix, root, space, result, run);
+    const after = await observeRegisteredEpochs(root, server, space);
+    console.log(`${prefix} before and after ${JSON.stringify({ seeds: proofs, before: [first, restarted], after })}`);
+    await assertSeededRegistration(prefix, root, space, proofs, after, path === "interrupted");
+    assertRestoredEpochs(prefix, [first, restarted], after);
+    const active = readMaintenanceJournal(root);
+    assert.ok(active?.state === "active" && (active.version === 1 || active.version === 2) && active.launch.restoreGates === undefined);
+    if (old && path === "interrupted") {
+      must(run("down", "--yes"));
+      assert.equal(readMaintenanceJournal(root)?.state, "active");
+      requireCompletedRestore("BACKUP_EPOCH_OLD_ACTIVE", root, space, old("up"), old);
+    }
+  } finally {
+    try { run("down", "--yes"); }
+    finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+}
+
+/** Restore still works when some inputs to the seed cannot be used. */
+async function restoreEpochEvidenceScenario(scenario: "damaged" | "future" | "missing-serve-id"): Promise<void> {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-epoch-evidence-root-")));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-epoch-evidence-home-")));
+  const { run } = sandboxRun(root, home);
+  const prefix = `BACKUP_EPOCH_${scenario.toUpperCase().replaceAll("-", "_")}`;
+  const space = `backup_evidence_${scenario.replaceAll("-", "_")}`;
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  const artifact = join(root, "backup");
+  const must = (result: SpawnSyncReturns<string>) => assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  try {
+    must(run("up", "--detach", "--server", server, "--space", space));
+    // The existing missing-identity path starts at 0. Take the artifact at epoch 0 in that control.
+    if (scenario !== "missing-serve-id") {
+      must(run("down", "--yes"));
+      must(run("up", "--detach", "--server", server, "--space", space));
+    }
+    must(run("down", "--preserve-state"));
+    must(run("backup", "create", artifact));
+    const cut = readMaintenanceJournal(root);
+    assert.ok(cut?.state === "ready");
+    const store = workspaceSecretStore(root);
+    const serveId = await readDaemonEndpointServeId(store, space, ARTIFACTS_ENDPOINT);
+    let futureMs: number | undefined;
+    if (scenario === "damaged") {
+      // The pinned store directory remains intact. Its interior now fails the existing clone check.
+      symlinkSync(join(root, "unreadable-damaged-store-entry"), join(cut.source.path, "jetstream", "damaged-entry"), "file");
+    } else if (scenario === "future") {
+      const path = join(artifact, "manifest.json");
+      const manifest = JSON.parse(readFileSync(path, "utf8")) as BackupManifest;
+      futureMs = Date.now() + 60 * 60 * 1000;
+      writeFileSync(path, `${JSON.stringify({ ...manifest, createdAt: new Date(futureMs).toISOString() }, null, 2)}\n`);
+    } else {
+      assert.ok(serveId);
+      await store.delete(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_IDENTITY_KIND));
+    }
+    const restored = run("backup", "restore", artifact, "--json");
+    const completion = observeRestoreCompletion(prefix, root, space, restored, run);
+    const after = restored.status === 0 ? await observeRegisteredEpochs(root, server, space) : [];
+    const sourceUnreadable = /The replaced store's service epochs could not all be read\./.test(restored.stderr);
+    const newServeId = await readDaemonEndpointServeId(store, space, ARTIFACTS_ENDPOINT);
+    console.log(`${prefix} evidence ${JSON.stringify({ exit: restored.status, ...completion, sourceUnreadable, futureMs, filesIdentityRecreated: Boolean(newServeId && newServeId !== serveId), after })}`);
+    must(restored);
+    assert.deepEqual(completion, { journal: "active", manager: "yes" });
+    if (scenario === "damaged") assert.ok(sourceUnreadable, restored.stderr);
+    if (futureMs !== undefined) assert.ok(after.every(({ instances }) => instances.length === 1 && instances[0]!.epoch > futureMs * 1024));
+    if (scenario === "missing-serve-id") {
+      assert.ok(newServeId && newServeId !== serveId);
+      assert.equal(after.find(({ endpoint }) => endpoint === ARTIFACTS_ENDPOINT)?.instances[0]?.epoch, 0);
+    }
+  } finally {
+    try { run("down", "--yes"); }
+    finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+}
+
 /** A store that holds an open mesh's account beside the static space's, after both ran in one root. A
  *  static backup holds one account, so its restore says the open account's streams stay only in the
  *  store it set aside, `status` and the cleanup preview name them, and the cleanup refuses without
@@ -2131,15 +2577,22 @@ async function otherAccountScenario(): Promise<void> {
   };
   try {
     must("static up", run("up", "--detach", "--server", server, "--space", space));
+    const first = await observeRegisteredEpochs(root, server, space);
     must("static down", run("down", "--yes"));
     must("open up", run("up", "--detach", "--open", "--server", server, "--space", space));
     must("open send", run("send", "-c", "general", "open-account-marker", "--space", space));
     must("open down", run("down", "--yes"));
     must("static up again", run("up", "--detach", "--server", server, "--space", space));
+    const restarted = await observeRegisteredEpochs(root, server, space);
     must("preserve cut", run("down", "--preserve-state"));
     const artifact = join(root, "static-backup");
     must("backup", run("backup", "create", artifact));
-    const restored = must("restore", run("backup", "restore", artifact, "--json"));
+    const restore = run("backup", "restore", artifact, "--json");
+    const completion = observeRestoreCompletion("BACKUP_EPOCH_A", root, space, restore, run);
+    if (restore.status !== 0) reportRestoreRecovery("BACKUP_EPOCH_A", root, space, "open-account-marker", run);
+    const restored = must("restore", restore);
+    assert.deepEqual(completion, { journal: "active", manager: "yes" });
+    assertRestoredEpochs("BACKUP_EPOCH_A", [first, restarted], await observeRegisteredEpochs(root, server, space));
     const journal = JSON.parse(readFileSync(join(root, ".cotal", "maintenance", "v1", "journal.json"), "utf8")) as { restore: { attemptId: string; previousSource: { identity: { path: string } } }; launch: { otherAccounts?: unknown } };
     const attemptId = journal.restore.attemptId, previous = journal.restore.previousSource.identity.path;
     const messages = join(previous, "jetstream", "$G", "streams", `CHAT_${space}`, "msgs");
@@ -2159,9 +2612,12 @@ async function otherAccountScenario(): Promise<void> {
     assert.ok(kept(), "the refused cleanup keeps the open account's message");
     must("down", run("down", "--yes"));
   } finally {
-    run("down", "--yes");
-    rmSync(root, { recursive: true, force: true });
-    rmSync(home, { recursive: true, force: true });
+    try { run("down", "--yes"); }
+    finally {
+      reportRestoreEpochLogs("BACKUP_EPOCH_A", root, home);
+      rmSync(root, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
   }
 }
 
@@ -3300,6 +3756,18 @@ if (process.argv.includes("--enabled-plugin-only")) {
   await enabledPluginCells();
   process.exit(0);
 }
+if (!process.argv.includes("--restore-resource-parity-only") && !process.argv.includes("--plugin-history-only")) {
+  const failures: unknown[] = [];
+  await timed("restartedStaticBackupScenario()", () => restartedStaticBackupScenario()).catch((error: unknown) => { failures.push(error); });
+  await timed("otherAccountScenario()", () => otherAccountScenario()).catch((error: unknown) => { failures.push(error); });
+  if (failures.length > 0) throw new AggregateError(failures, "backup/restore epoch scenarios failed");
+  for (const path of ["interrupted", "degraded", "legacy", "registry"] as const)
+    await timed(`seededRestoreRecoveryScenario(${path})`, () => seededRestoreRecoveryScenario(path)).catch((error: unknown) => { failures.push(error); });
+  for (const scenario of ["damaged", "future", "missing-serve-id"] as const)
+    await timed(`restoreEpochEvidenceScenario(${scenario})`, () => restoreEpochEvidenceScenario(scenario)).catch((error: unknown) => { failures.push(error); });
+  if (failures.length > 0) throw new AggregateError(failures, failures.map((error) => String(error)).join("\n"));
+  if (process.argv.includes("--restore-epochs-only")) process.exit(0);
+}
 await timed("authenticatedRestoreResourceParity()", () => authenticatedRestoreResourceParity());
 if (process.argv.includes("--restore-resource-parity-only")) process.exit(0);
 await timed("pluginHistoryScenario()", () => pluginHistoryScenario());
@@ -3319,7 +3787,6 @@ await timed("restoreClaimRaceScenario()", () => restoreClaimRaceScenario());
 await timed("backupRestoreCycleScenario()", () => backupRestoreCycleScenario());
 await timed("emptyNewerCutScenario()", () => emptyNewerCutScenario());
 await timed("rolledBackRunsScenario()", () => rolledBackRunsScenario());
-await timed("otherAccountScenario()", () => otherAccountScenario());
 await timed("revocationAfterBackupScenario()", () => revocationAfterBackupScenario());
 await timed("revocationAfterBackupScenario(true)", () => revocationAfterBackupScenario(true));
 await timed("scenario(\"open\")", () => scenario("open"));

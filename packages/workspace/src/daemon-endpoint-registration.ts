@@ -145,7 +145,8 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
     let policy = endpoint === "artifacts" ? await readArtifactsServeDeadline(authKv) : undefined;
     const existing = serveIssuanceGateKv(authKv, t.space, { endpoint, instanceId: t.instanceId });
     const prior = await existing.observe();
-    if (endpoint === "artifacts" && mode === "register" && prior === null && policy?.revision === 0) {
+    // A restore can precreate the gate before this first local deadline initialization.
+    if (endpoint === "artifacts" && mode === "register" && (prior === null || prior.generation === 0) && policy?.revision === 0) {
       policy = await withEndpointServeExecutorSession(sessionArgs(t), { endpoint, instanceId: t.instanceId, changeArtifactsDeadline: true },
         ({ authKv }) => initializeArtifactsServeDeadline(authKv, change?.serveUntil ?? "none"));
     }

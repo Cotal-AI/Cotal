@@ -25,6 +25,8 @@ A built-in `pty` seat ends when its Manager stops. Before replacing software, ta
 
 Stop components in the release's stated order. For a local stack, follow [Stop the stack](run-a-mesh.mdx#stop-the-stack) or use its existing supervisor. If the backup left a ready preserved cut, keep it stopped for the upgrade.
 
+Before downgrading, finish any interrupted full restore with the version that started it. Run `cotal up` from the same folder. An older version can refuse an unfinished restore. A completed restore has a journal the older version can read.
+
 ## Install the target version
 
 Use the installation route and prefix that currently supply `cotal`. Substitute the exact release for `<target-version>`. If the release notes call for a downgrade, follow their recovery instructions before [removing an installation](installation.mdx#remove-cotal).

@@ -82,6 +82,7 @@ import { serviceDefinitionStore } from "../lib/service-definitions.js";
 import { MissingFlags } from "../lib/missing-flags.js";
 import {
   bindPreparedRestoreListener,
+  completeRestoreGates,
   isManagerCommitResult,
   isManagerFinalizeResult,
   isManagerCommittedRestore,
@@ -452,10 +453,13 @@ export async function resumeControllerStack(lock: MaintenanceLock, root: string,
   const launch = ("ordinaryResume" in journal ? journal.ordinaryResume.launch : (journal as CommitIntentRecord).launch) as { server: string; serverName: string; serverNonce: string; runtime: string; detached: boolean; maxFileStore?: number };
   try {
     if (journal.state === "resume-intent" || journal.state === "commit-intent") {
+      if (journal.state === "commit-intent" && journal.launch.restoreGates !== undefined && !attempt.started.some((row) => row.role === "broker"))
+        await completeRestoreGates(root, attemptId, lock);
       await startControllerMembers(lock, root, space, launch.serverName);
       const brokerInfo = await readNatsInfo(`${restoring ? "restore" : "resume"} attempt ${attemptId}`, launch.server);
       if (brokerInfo.server_name !== launch.serverName) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the resumed broker reports another server name than this attempt recorded; nothing further was started", { target: { root, space } });
       bindControllerBroker(lock, root, space, launch);
+      if (journal.state === "commit-intent") await completeRestoreGates(root, attemptId, lock, { tls: adoptedTlsRequired(root) });
       await startControllerMember(lock, root, space, "manager", managerResumeAttempt(root));
     } else if (journal.state === "resume-committed" || journal.state === "manager-committed") {
       assertControllerMembersLive(root, space, "manager");
@@ -603,6 +607,10 @@ export async function adoptProvenListener(
   heldLock?: MaintenanceLock,
   channels?: string,
 ): Promise<void> {
+  if ("targetPath" in attempt) {
+    if (!heldLock) throw new Error(`restore attempt ${attempt.attemptId}: no maintenance lock for gate verification`);
+    await completeRestoreGates(attempt.root, attempt.attemptId, heldLock, { tls: adoptedTlsRequired(attempt.root) });
+  }
   await recreateAdoptedMemoryBuckets(attempt.root, attempt.space, attempt.server, attempt.mode, channels);
   const svc = await ensureRecoveredUserAuth(attempt);
   // Read the recorded exposure BEFORE re-recording: `recordOurMesh` writes the entry whole, so a

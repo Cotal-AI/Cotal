@@ -16,7 +16,7 @@ import {
   type SpaceBackupSelection,
 } from "./backup-config.js";
 import { withDeadline } from "./deadline.js";
-import { recordsKvStreamName, wfjStreamName } from "./endpoint-binding.js";
+import { epAuthBucket, recordsKvStreamName, wfjStreamName } from "./endpoint-binding.js";
 import { DEFAULT_OPEN_DM_INACTIVE_MS } from "./endpoint-options.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
 import { EpEnvelopeError } from "./endpoint-error.js";
@@ -602,7 +602,8 @@ export type RestorePermissionScope =
   | { operation: "upload"; stream: string; deliverSubject: string }
   | { operation: "validate"; stream: string }
   | { operation: "checkpoint"; checkpoint: PersistentConsumerCheckpoint }
-  | { operation: "journal" };
+  | { operation: "journal" }
+  | { operation: "authority-evidence" };
 
 /** The publish grant that ACKs one stream's snapshot chunks and nothing else. The broker sends each
  * ACKable chunk with a reply under `$JS.SNAPSHOT.ACK.<stream>.<nuid>`, to which current servers
@@ -657,8 +658,8 @@ export function backupProfilePermissions(
   };
 }
 
-/** Restore initiation, exact-ID upload, stream validation, and one-checkpoint recreation are disjoint
- * credentials. No phase inherits a body-read verb or another phase's mutation authority. */
+/** Restore phases use disjoint credentials. The recovery evidence reader gains no mutation authority,
+ * and no mutation phase inherits its auth-store read. */
 export function restoreProfilePermissions(
   space: string,
   connId: string,
@@ -667,6 +668,10 @@ export function restoreProfilePermissions(
   assertInboxConnId(connId);
   const inbox = `_INBOX_${connId}.>`;
   if (scope.operation === "inventory") return { pub: { allow: ["$JS.API.STREAM.NAMES"] }, sub: { allow: [inbox] } };
+  if (scope.operation === "authority-evidence") {
+    // Leader MSG.GET selects the key in its body. The trusted reader has one stream and no writes.
+    return { pub: { allow: [`$JS.API.STREAM.MSG.GET.KV_${epAuthBucket(space)}`] }, sub: { allow: [inbox] } };
+  }
   if (scope.operation === "checkpoint") {
     const { subject } = checkpointCreateSubject(space, scope.checkpoint);
     return {

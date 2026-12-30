@@ -506,20 +506,32 @@ export function repairCursorMatches(
 
 /** Provision the endpoint's issuance gate OPEN (create-only), the §13.1 pre-registration a
  *  `registerServiceInstance` writes behind — "a registration writes only behind the
- *  provisioner-created gate". Born `open` at generation 0 / epoch 0 / registrationRevision 0 /
- *  nameAuthorityRevision 0, bound to the serving connection principal (the eviction target every
- *  `epcred` row copies). Create-only + idempotent-if-identical: a second provision of the SAME
- *  (endpoint, instanceId, principal) is a retry, a DIFFERENT principal is a conflict (an instance
- *  token is never re-bound). */
+ *  provisioner-created gate". Fresh registrations start at zero. A trusted provisioner with
+ *  evidence of an ordinary instance's prior registration can supply its initial coordinates.
+ *  The gate is bound to the serving principal and only a byte-identical create can be retried. */
 export async function provisionEndpointGateOpen(
   kv: KV,
-  args: { endpoint: string; instanceId: string; principal: string; authorityFamily?: EndpointGateRow["authorityFamily"] },
+  args: {
+    endpoint: string;
+    instanceId: string;
+    principal: string;
+    authorityFamily?: EndpointGateRow["authorityFamily"];
+    priorRegistration?: { processEpoch: number; registrationRevision: number };
+  },
 ): Promise<void> {
   const { endpoint } = args;
   const instanceId = assertLifecycleToken(args.instanceId, "instanceId");
   const key = epgateKey(endpoint, instanceId);
-  const row = { state: "open" as const, generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0, principal: args.principal,
-    ...(args.authorityFamily === undefined ? {} : { authorityFamily: args.authorityFamily }) };
+  const prior = args.priorRegistration;
+  if (prior && (args.authorityFamily !== undefined || !Number.isSafeInteger(prior.registrationRevision) || prior.registrationRevision < 1 ||
+      !Number.isSafeInteger(prior.processEpoch) || !Number.isSafeInteger(prior.processEpoch + 1) || prior.processEpoch < 1))
+    throw new EpEnvelopeError("failed-precondition", `the prior registration for ${endpoint}/${instanceId} has invalid coordinates`);
+  const row = {
+    state: "open" as const, generation: 0,
+    processEpoch: prior?.processEpoch ?? 0, registrationRevision: prior?.registrationRevision ?? 0,
+    nameAuthorityRevision: 0, principal: args.principal,
+    ...(args.authorityFamily === undefined ? {} : { authorityFamily: args.authorityFamily }),
+  };
   // Round-trip through the boundary parser BEFORE the create (a gate this path would refuse to read
   // never lands durably — e.g. a non-owner-grammar principal).
   parseEndpointGate(enc.encode(JSON.stringify(row)), key);

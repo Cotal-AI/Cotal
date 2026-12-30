@@ -34,6 +34,7 @@ import {
   type ListenerProof,
   LABELS_ONLY_JOURNAL_VERSION,
   MAINTENANCE_JOURNAL_VERSION,
+  RESTORE_GATE_JOURNAL_VERSION,
   MAINTENANCE_RESUME_DOCUMENT_VERSION,
   WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION,
   MAX_MAINTENANCE_RESUME_BYTES,
@@ -80,6 +81,7 @@ import {
   writePrivateExclusive,
   assertStoreIdentity,
 } from "./maintenance-foundation.js";
+import { parseRestoreGateProofs } from "./restore-gate-proof.js";
 
 function validIdentity(value: unknown): value is StoreIdentity {
   const identity = value as StoreIdentity;
@@ -1041,9 +1043,11 @@ function validateOrdinaryResume(record: OrdinaryResumeRecord, path: string): voi
     maintenanceError("journal-corrupt", "retired ordinary resume is invalid", { paths: [path] });
 }
 
-/** Version 2 is exactly a journal that records a restore keeping its previous store only for display label history. */
+/** An unfinished seeded restore requires a reader that understands its gate proof. */
 function journalVersion(record: unknown): number {
-  const launch = (record as { launch?: { labelsOnlyReason?: unknown } }).launch;
+  const { state, launch } = record as { state?: unknown; launch?: { labelsOnlyReason?: unknown; restoreGates?: unknown } };
+  if ((state === "commit-intent" || state === "manager-committed" || state === "degraded") && launch?.restoreGates !== undefined)
+    return RESTORE_GATE_JOURNAL_VERSION;
   return launch?.labelsOnlyReason === true ? LABELS_ONLY_JOURNAL_VERSION : MAINTENANCE_JOURNAL_VERSION;
 }
 
@@ -1113,6 +1117,11 @@ function validateJournal(value: unknown, path: string): MaintenanceJournal {
     // A controller restore journals its member starts in the launch, as a controller resume does.
     if (restoreRecord.state !== "restore-ready") {
       const launch = restoreRecord.launch;
+      if (launch.restoreGates !== undefined) {
+        if (restoreRecord.state === "active") maintenanceError("journal-corrupt", "active restore still carries pending gate proof", { paths: [path] });
+        try { parseRestoreGateProofs(launch.restoreGates); }
+        catch (error) { maintenanceError("journal-corrupt", (error as Error).message, { paths: [path] }); }
+      }
       const controller = cutController(record.cut);
       if (controller ? launch.custody !== "controller" || !validControllerResumeBinding(launch.controller, controller) ||
           // A rewritten broker definition names its new broker in reconfiguredBroker, never here.
@@ -1218,8 +1227,12 @@ export function writeJournal<T extends Omit<MaintenanceJournal, "version" | "rev
   assertLock(lock);
   const paths = maintenancePaths(lock.root);
   ensureLayout(paths);
+  // Keep the proof in the pending attempt only. The live gates own these coordinates after activation.
+  const durable = next.state === "active" && "launch" in next
+    ? { ...next, launch: withoutRestoreGateProof(next.launch) }
+    : next;
   const record = {
-    ...next,
+    ...durable,
     version: journalVersion(next),
     revision: (previous?.revision ?? 0) + 1,
     updatedAt: new Date().toISOString(),
@@ -1228,6 +1241,13 @@ export function writeJournal<T extends Omit<MaintenanceJournal, "version" | "rev
   readMaintenanceResumeDocument(lock.root, record.resume);
   atomicWrite(paths.journal, record);
   return record;
+}
+
+function withoutRestoreGateProof(launch: unknown): unknown {
+  if (!launch || typeof launch !== "object" || !("restoreGates" in launch)) return launch;
+  const { restoreGates, ...rest } = launch;
+  void restoreGates;
+  return rest;
 }
 
 export function readyFrom(record: CompletedJournalBase): Omit<MaintenanceReadyRecord, "version" | "revision" | "updatedAt"> {

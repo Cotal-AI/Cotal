@@ -680,6 +680,13 @@ state into attempt-owned sanitized files, and the target is restored solely from
 the attempt-owned target; after it, ambiguity preserves both stores and records forward-repair
 recourse. The cooperative maintenance lock excludes Cotal commands, not arbitrary raw NATS processes.
 
+A full restore gives the local Manager and files service a new epoch when the backup contains their
+registration and the root has their serving identity. If the replaced store's epochs cannot be read,
+the restore uses the clock and the evidence it could read. If startup is interrupted, `cotal up` from
+the same folder continues with the recorded epoch.
+Registry restores still start with empty service records. A restore already begun by an older release
+keeps that release's recovery behavior. The new epoch does not revoke old credentials or prove that
+it was never used if all newer evidence was lost.
 
 ## Bootstrap broker authority
 

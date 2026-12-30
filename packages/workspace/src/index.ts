@@ -30,6 +30,7 @@ export * from "./seat-record-path.js";
 export * from "./local-stop.js";
 export * from "./web-session.js";
 export * from "./maintenance.js";
+export * from "./restore-gate-proof.js";
 export * from "./store-entries.js";
 export * from "./manager-shutdown.js";
 export * from "./manager-name.js";

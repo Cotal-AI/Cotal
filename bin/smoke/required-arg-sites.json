@@ -137,6 +137,7 @@
   "implementations/cli/src/exec-endpoint/registration.ts": 1,
   "implementations/cli/src/lib/controller-preserve.ts": 1,
   "implementations/cli/src/lib/endpoint-client.ts": 2,
+  "implementations/cli/src/lib/restore-gates.ts": 1,
   "implementations/cli/src/lib/space-schema-inspection.ts": 1,
   "implementations/cli/src/lib/team-additive-native.ts": 1,
   "implementations/cli/src/lib/team-channel-removal.ts": 2,
