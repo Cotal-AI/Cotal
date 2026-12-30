@@ -45,7 +45,8 @@ import { createServiceConnections } from "./service.js";
 import { accessDenied, applyLogoutAccessPlan, planOwnedFileAccess, type AccessBlock, type FileAccessResult, type FileAccessTarget, type PlannedFileAccess } from "./logout-entry-permissions.js";
 
 import { classifyLogoutSessionReadError, logoutRetryCommand, LogoutLocalStateError, readLogoutLocalInputs, unusedBackupPath, withScopedCotalHome } from "./logout-local-inputs.js";
-import { deleteDamagedSignIn, INCOMPATIBLE_SIGN_IN, SIGN_IN_FILE_KEPT, readRecoverableSessionMap, signOutFileIssue } from "./logout-session-cache.js";
+import { INCOMPATIBLE_SIGN_IN, readRecoverableSessionMap, removeDamagedSignIn, signOutFileIssue } from "./logout-session-cache.js";
+import { setComputerRecordAside, settleComputerRecord, unusableComputerRecord } from "./computer-record.js";
 export { assertLogoutDaemonDirectoryReadable, LogoutLocalStateError, unusedBackupPath } from "./logout-local-inputs.js";
 
 export { canFixOwnedEntryModeOnPlatform, fixSingleOwnedEntryMode } from "./logout-entry-permissions.js";
@@ -770,7 +771,7 @@ function agentsStillRun(spaces: ReadonlyMap<string, AgentsStillRun>, disconnecte
   };
 }
 
-type DaemonLogoutOutcome = { ok: true; result: LogoutResult } | { ok: false; error: LogoutErrorEnvelope };
+export type DaemonLogoutOutcome = { ok: true; result: LogoutResult } | { ok: false; error: LogoutErrorEnvelope };
 
 function collectLocalOnlyAccountSpaces(opts: {
   home: string;
@@ -1002,6 +1003,8 @@ async function finalizeDaemonIdpSignOut(opts: {
   finishHere?: AbortSignal;
   /** A Manager of this sign-in may go on in a space nobody was asked about, so only the server's word makes this sign-out whole. */
   managerLeft: boolean;
+  /** What happens to a computer record of this account that Cotal can't use. Given only where there is one. */
+  settleRecord?: (whole: boolean) => ReturnType<typeof settleComputerRecord>;
   onConversationCleanup?: () => void;
   disconnectedSpaces: readonly string[];
   stoppedAgents: readonly LogoutRunningAgent[];
@@ -1018,9 +1021,11 @@ async function finalizeDaemonIdpSignOut(opts: {
     const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, finishHere: opts.finishHere, onConversationCleanup: opts.onConversationCleanup }));
     if (opts.managerLeft && "skippedServices" in result && !result.serverRevoked && result.localLoginCleared)
       throw new CommandFailure("partial", "OPERATION_PARTIAL", "the cached login was cleared, but a Manager of this sign-in may still run on this computer; the provider did not confirm the sign-out", { target: { idp: normalized }, native: { detail: result }, changed: [{ kind: "local-login", idp: normalized, cleared: true }] });
+    let computerRecord: Awaited<ReturnType<typeof settleComputerRecord>> | undefined;
     if ("localLogin" in result) account.signedIn(opts.finishHere && normalized, Boolean(opts.finishHere));
     else if (result.localLoginCleared) {
       if (owner) reconciler.logoutOwner(owner);
+      computerRecord = await opts.settleRecord?.(!skippedManagerServices.length && !result.skippedServices.length);
       account.signedIn(normalized, !local && !result.serverRevoked);
     }
     notifyStatusWatchers();
@@ -1031,6 +1036,7 @@ async function finalizeDaemonIdpSignOut(opts: {
           ...result,
           skippedServices: [...result.skippedServices, ...skippedManagerServices],
           ...unconfirmed,
+          ...(computerRecord ? { computerRecord } : {}),
           ...(disconnectedSpaces.length ? { disconnectedSpaces } : {}),
         },
       };
@@ -1084,16 +1090,6 @@ async function finalizeDaemonIdpSignOut(opts: {
   }
 }
 
-async function removeDamagedSignIn(home: string, digest: string): Promise<DaemonLogoutOutcome> {
-  try {
-    const outcome = await deleteDamagedSignIn(home, digest);
-    if (outcome === "incompatible") return { ok: false, error: { code: "SCHEMA_INVALID", outcome: "refused", message: INCOMPATIBLE_SIGN_IN, detail: { file: "session", signInFile: { kind: "incompatible" } } } };
-    return { ok: true, result: { kind: "logout", damagedSession: outcome, serverRevoked: false } };
-  } catch {
-    return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: SIGN_IN_FILE_KEPT, detail: { damagedSessionKept: true } } };
-  }
-}
-
 export async function runDaemonLogout(opts: {
   home: string;
   idp: string;
@@ -1110,7 +1106,7 @@ export async function runDaemonLogout(opts: {
   managers: LogoutManagers;
   services: ReturnType<typeof createServiceConnections>;
   reconciler: ReturnType<typeof createAccountReconciler>;
-  account: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn"> & Partial<Pick<ReturnType<typeof createAccountComputer>, "refreshAfterSignInFileChange">>;
+  account: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn" | "setRecordAside"> & Partial<Pick<ReturnType<typeof createAccountComputer>, "refreshAfterSignInFileChange">>;
   notifyStatusWatchers: () => void;
 }): Promise<DaemonLogoutOutcome> {
   const consentError = logoutConsentRefusal(opts);
@@ -1154,9 +1150,11 @@ export async function runDaemonLogout(opts: {
     const limit = opts.finishHere && !local ? AbortSignal.timeout(SPACES_LIMIT_MS) : undefined;
     const finish = async () => {
       const owner = session?.sub ? ownerKeyFor(normalized, session.sub) : undefined;
-      const managerLeft = limit !== undefined && await managers.managerSpaces(session?.sub ? managerLogin(normalized, session.sub, session.token) : undefined)
+      const unusable = unusableComputerRecord(home, normalized, session?.sub);
+      const left = (limit !== undefined || unusable !== undefined) && await managers.managerSpaces(session?.sub ? managerLogin(normalized, session.sub, session.token) : undefined)
         .then(spaces => spaces.some(space => !disconnectedSpaces.includes(space)), () => true);
-      return finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, finishHere: limit, managerLeft, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup });
+      return finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, finishHere: limit, managerLeft: limit !== undefined && left,
+        settleRecord: unusable && (whole => settleComputerRecord(unusable, whole && !left, account.setRecordAside)), disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup });
     };
     if (!spaces.length && reviewed) return await reconciler.serial(async () => {
       const fresh = await compareLogoutReview(scope, reviewed);
@@ -1375,8 +1373,9 @@ export async function runStoppedDaemonLogout(opts: {
     if (!managers) return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "Cotal couldn't verify the retained Managers, so it kept your saved sign-in." } };
     try {
       const reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers));
-      const offlineAccount: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn"> = {
+      const offlineAccount: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn" | "setRecordAside"> = {
         beginLogout: async () => () => {},
+        setRecordAside: own => setComputerRecordAside(home, own),
         signedIn: (signedOutIdp, forget) => { if (signedOutIdp) { try { if (forget) clearSignedOutIdp(home, signedOutIdp); else saveSignedOutIdp(home, signedOutIdp); } catch {} } },
       };
       return await runDaemonLogout({ home, idp: normalized, local, stopAgents, reviewed, finishHere: opts.finishHere, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {}, onConversationCleanup: opts.onConversationCleanup });

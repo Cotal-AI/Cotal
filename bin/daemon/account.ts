@@ -10,13 +10,13 @@ import { IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, normalize
 import type { SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import { accountComputerId, accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
+import { computerRecordProblem, setComputerRecordAside } from "./computer-record.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import type { AccountScope, CloudRepair } from "./cloud-repair.js";
 import { askAccount, changedSince, SwitchKept, type SwitchOn } from "./space-switch.js";
 
 const ACCOUNT_POLL_MS = 5_000;
-const COMPUTER_RECORD_UNAVAILABLE = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
 type AccountContext = { state: AccountComputerStatus; recordError?: string; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentName?: string; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud; reading?: AccountRead };
 
 function readSignedOutIdp(home: string): string | undefined {
@@ -87,7 +87,7 @@ async function runAccountSpaceIntent(
   if (contexts.get(account.ownerKey)?.state.mode === "per-space") return false;
   await settlePoll(account.ownerKey);
   const context = contexts.get(account.ownerKey);
-  if (context?.recordError) throw new Error(COMPUTER_RECORD_UNAVAILABLE);
+  if (context?.recordError) throw new Error(computerRecordProblem(home, account).message);
   if (!context || context.abort.signal.aborted) throw new Error("Sign in again and refresh your spaces before changing this computer's connection.");
   if (context.state.mode === "per-space") return false;
   if (!entry.catalogId || !entry.catalogOwner) throw new Error("Refresh your account's spaces before connecting this computer.");
@@ -100,7 +100,7 @@ async function runAccountSpaceIntent(
     if (context.abort.signal.aborted) throw new Error("This computer's account changed. Refresh your spaces and try again.");
     let machineId: string;
     try { machineId = observedComputerId(home, account, observe); }
-    catch { throw new Error(COMPUTER_RECORD_UNAVAILABLE); }
+    catch { throw new Error(computerRecordProblem(home, account).message); }
     if (machineId !== context.state.machineId) throw new Error("This computer's account changed. Refresh your spaces and try again.");
     const here = reconciler.held(space);
     const { before, turnedOn } = await writeAccountSpaceIntent(home, account, machineId, spaceId, enabled, context, abortSignal, { requireSignIn, asking: () => askAccount(made) });
@@ -161,16 +161,16 @@ function observedComputerId(home: string, account: { issuer: string; sub: string
   catch (error) { observe?.(error, writeDirectory(error, accountRecordDir(home, account))); throw error; }
 }
 
-/** A bad local identity fences only its own context, including a poll still in flight. */
-function accountContext(context: AccountContext | undefined, read: () => string, log: (line: string) => void): AccountContext {
-  let machineId: string | undefined, recordError: string | undefined;
+/** A bad local identity fences only its own context, including a poll still in flight. `problem` says what the person sees about it. */
+function accountContext(context: AccountContext | undefined, read: () => string, problem: () => ReturnType<typeof computerRecordProblem>, log: (line: string) => void): AccountContext {
+  let machineId: string | undefined, recordError: string | undefined, shown: ReturnType<typeof computerRecordProblem> | undefined;
   try { machineId = read(); }
-  catch (error) { recordError = oneLine(String(error instanceof Error ? error.message : error)); }
-  if (context && context.recordError === recordError && context.state.machineId === machineId) return context;
+  catch (error) { recordError = oneLine(String(error instanceof Error ? error.message : error)); shown = problem(); }
+  if (context && context.recordError === recordError && context.state.machineId === machineId && (!shown || context.state.reason === shown.reason)) return context;
   context?.abort.abort();
   if (recordError !== undefined) log(`daemon: account computer record unavailable: ${recordError}`);
   return freshAccountContext({ mode: "account", hostSupport: "unknown", spaces: [],
-    ...(machineId !== undefined ? { machineId } : { message: COMPUTER_RECORD_UNAVAILABLE }) }, recordError);
+    ...(machineId !== undefined ? { machineId } : shown) }, recordError);
 }
 
 function freshAccountContext(state: AccountComputerStatus, recordError?: string): AccountContext {
@@ -352,7 +352,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     if (signedOutIdp) { signedOutIdp = undefined; clearSignedOutIdp(home); }
     for (const key of contexts.keys()) if (!accounts.some(account => account.ownerKey === key)) { contexts.get(key)!.abort.abort(); contexts.delete(key); }
     accounts.forEach((account) => {
-      const context = accountContext(contexts.get(account.ownerKey), () => observedComputerId(home, account, observe), log);
+      const context = accountContext(contexts.get(account.ownerKey), () => observedComputerId(home, account, observe), () => computerRecordProblem(home, account), log);
       const { machineId } = context.state;
       const session = loadIdpSession(home, account.idpUrl);
       Object.assign(context.state, { idpUrl: account.idpUrl, sub: account.sub, label: session?.label, computer: name });
@@ -452,6 +452,8 @@ export function createAccountComputer(home: string, version: string, reconciler:
         arm();
       });
     },
+    /** After a whole sign-out: move the account's damaged computer record away. Whether it did. */
+    setRecordAside: (account: Parameters<typeof setComputerRecordAside>[1]) => setComputerRecordAside(home, account, repair),
     signedIn(idpUrl?: string, forget = false) {
       if (idpUrl) {
         signedOutIdp = forget ? clearSignedOutIdp(home, idpUrl) : saveSignedOutIdp(home, idpUrl);

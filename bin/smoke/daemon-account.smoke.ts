@@ -88,7 +88,7 @@ let holdGet = false;
 let holdNext: "get" | "any" | undefined;
 let heldReply: import("node:http").ServerResponse | undefined;
 const isolatedHosts = new Map<string, ReturnType<typeof recordIsolationHost>>();
-const recordUnavailable = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
+const recordUnavailable = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer. Sign out and sign in again to list this computer anew.";
 function recordIsolationHost() {
   return { puts: 0, gets: 0, writes: [] as boolean[], revision: 1, desired: true, issuer: "", idpUrl: "", sub: "", refuse: undefined as ((req: import("node:http").IncomingMessage) => number | undefined) | undefined, refusal: {}, tagged: false, unchanged: 0,
     held: undefined as ((res: import("node:http").ServerResponse) => void) | undefined, heldRead: undefined as ((res: import("node:http").ServerResponse) => void) | undefined };

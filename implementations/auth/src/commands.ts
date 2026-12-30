@@ -11,7 +11,7 @@ import { SERVICE_ENDPOINT_USAGE, serviceEndpointHostCall, type ServiceEndpointVa
  */
 import * as prompts from "@clack/prompts";
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidChannel, assertValidOwnerToken, assertValidRole, registry, resolveAuthProvider, resolveSpaceCatalogConsumer, type Command, type FlagSpec, type ParsedArgs, type SecretStore, type Subcommand } from "@cotal-ai/core";
-import { codeSpan, CommandFailure, resolvePreference, STORE_CONTENTS, storeContentsText, credentialMintFlags, validateCredentialMintArguments, validateCredentialRevokeArguments, exportSpaceSigner, signerExportFlags, validateSignerExportInput, inputDisabledByFlag, isWorkspaceTargetError, resolveMeshTarget, targetErrorCode, spaceFlag, isCommandFailure, oneLine, boundedValue, SHOWN_VALUE_MAX, jsonFlag, plainFlag, presentationOf, renderReport, writeResult, findCotalRoot, getSpaceAuth, homeCotalDir, keptCatalogCredentials, loadMeshes, removeCatalogAccount, untilInputEnds, userAuthStateDir, deprecatedDaemonEntry, workspaceErrorParts, workspaceSecretStore, type CredentialAction, type MeshEntry, type MeshTarget, type RefusalCode } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, computerRecordNotice, resolvePreference, STORE_CONTENTS, storeContentsText, credentialMintFlags, validateCredentialMintArguments, validateCredentialRevokeArguments, exportSpaceSigner, signerExportFlags, validateSignerExportInput, inputDisabledByFlag, isWorkspaceTargetError, resolveMeshTarget, targetErrorCode, spaceFlag, isCommandFailure, oneLine, boundedValue, SHOWN_VALUE_MAX, jsonFlag, plainFlag, presentationOf, renderReport, writeResult, findCotalRoot, getSpaceAuth, homeCotalDir, keptCatalogCredentials, loadMeshes, removeCatalogAccount, untilInputEnds, userAuthStateDir, deprecatedDaemonEntry, workspaceErrorParts, workspaceSecretStore, type ComputerRecordOutcome, type CredentialAction, type MeshEntry, type MeshTarget, type RefusalCode } from "@cotal-ai/workspace";
 import {
   type DeviceLoginPrompt,
   stageIdpSession,
@@ -383,7 +383,7 @@ type ReviewedLogout = Pick<LogoutReview, "idp" | "mode" | "account"> & {
 };
 type DaemonLogoutOutcome =
   | { readonly handled: false }
-  | { readonly handled: true; readonly result: Awaited<ReturnType<typeof signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[] } }
+  | { readonly handled: true; readonly result: Awaited<ReturnType<typeof signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[]; readonly computerRecord?: ComputerRecordOutcome } }
   | { readonly handled: true; readonly needsConfirm: true; readonly agents: readonly DaemonLogoutAgent[] };
 
 export interface DaemonLogoutCoordinator {
@@ -422,7 +422,7 @@ export function renderLogoutResult(
   presentation: ReturnType<typeof presentationOf>,
   idp: string,
   local: boolean,
-  result: Awaited<ReturnType<typeof signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[]; readonly skippedServices?: readonly string[] },
+  result: Awaited<ReturnType<typeof signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[]; readonly skippedServices?: readonly string[]; readonly computerRecord?: ComputerRecordOutcome },
 ): void {
   if ("localLogin" in result) {
     writeResult(presentation, { command: "logout", target: { idp }, result, noOp: !result.disconnectedSpaces?.length && !result.skippedServices?.length }, () => ({ sections: [{ title: "No cached sign-in", blocks: [{ kind: "fields", rows: [["Provider", idp], ...(result.disconnectedSpaces?.length ? [["Spaces disconnected", result.disconnectedSpaces.join(", ")] as [string, string]] : [])] }, { kind: "lines", lines: [{ text: "No local session was found. Other server sessions were not checked or revoked.", tone: "hint" }] }] }, ...(result.skippedServices?.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: [...result.skippedServices] }] }] : [])] }));
@@ -430,7 +430,7 @@ export function renderLogoutResult(
   }
   const { localLoginCleared } = result;
   const title = localLoginCleared ? (local ? "Signed out on this computer" : "Signed out") : "Newer sign-in kept";
-  const conversationWarnings = conversationLogoutWarnings(result);
+  const conversationWarnings = conversationLogoutWarnings(result), recordNotice = computerRecordNotice(result.computerRecord);
   writeResult(presentation, { command: "logout", target: { idp }, result }, (data) => ({ sections: [
     { title, blocks: [{ kind: "fields", rows: [
       ["Provider", idp],
@@ -441,6 +441,7 @@ export function renderLogoutResult(
     ] }, ...(localLoginCleared ? [{ kind: "lines" as const, lines: [{ text: "Sign in again to use this computer from your spaces.", tone: "hint" as const }] }] : [])] },
     ...(data.skippedServices.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: data.skippedServices }] }] : []),
     ...(conversationWarnings.length ? [{ title: "Conversation retirements not confirmed", blocks: [{ kind: "lines" as const, lines: conversationWarnings }] }] : []),
+    ...(recordNotice ? [{ title: "This computer's record", blocks: [{ kind: "lines" as const, lines: [recordNotice] }] }] : []),
     ...(localLoginCleared ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: "cotal login", description: "Sign in deliberately when needed" }] }] }] : []),
   ] }));
 }

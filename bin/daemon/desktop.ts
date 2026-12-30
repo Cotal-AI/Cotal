@@ -6,7 +6,7 @@ import { computerName } from "./name-validation.js";
 import { arch, homedir, platform, release, totalmem } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { CommandFailure, homeCotalDir, isDiskFull, lookBeforeHardening, readLocalRecordSource, readMeshRegistry, readUpdateChoices, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
+import { CommandFailure, computerRecordNotice, homeCotalDir, isDiskFull, lookBeforeHardening, readLocalRecordSource, readMeshRegistry, readUpdateChoices, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
 import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonAnswers, daemonConnectionLost, loginViaDaemon, logoutRepairViaDaemon, logoutReviewViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
@@ -524,6 +524,7 @@ export function sanitizeDesktopLogoutResult(raw: unknown, memberSpaces?: Readonl
     ...(typeof r.localLoginCleared === "boolean" ? { localLoginCleared: r.localLoginCleared } : {}),
     removedRegistrations: removedRegistrations ?? [],
     ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
+    ...(computerRecordNotice(r.computerRecord) ? { computerRecord: r.computerRecord } : {}),
     ...leftOpen(r, memberSpaces),
   };
 }

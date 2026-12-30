@@ -59,6 +59,9 @@ const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json,
 const lapsed = account([connected], { mode: "sign-in-required", message: "sign in again" });
 const GONE = "http://127.0.0.1:4780/api/auth", gone = { idpUrl: GONE, sub: "Kq3VtTn8XyRz5WbLm2PdHs7JcGf4Ue9A", mode: "account", hostSupport: "unknown", cloud: { state: "retrying" }, message: "Can't reach 127.0.0.1:4780. Cotal asks again by itself.", spaces: [] };
 const accountsUnread = { ...working, spaces: [], status: { ...working.status, account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [], agents: [] } };
+const RECORD = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
+const unrecorded = (reason, more) => ({ ...working, status: { ...working.status, account: account([], { hostSupport: "unknown", reason: `computer-record-${reason}`, message: `${RECORD} ${more}` }), managers: [], agents: [] } });
+const damagedRecord = { ...unrecorded("damaged", "Sign out and sign in again to list this computer anew."), replies: { "logout-review": { kind: "logout-review", idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [] }, logout: { serverRevoked: true, localLoginCleared: true, removedRegistrations: [], computerRecord: "set-aside" } } };
 const damagedSignIn = { kind: "damaged", digest: "a".repeat(64), names: ["Ada", "Grace"] };
 const damagedWindow = { ...working, status: { ...working.status, account: { ...working.status.account, unread: "Cotal couldn't read idp-sessions.json." }, signInFile: damagedSignIn } };
 const damagedRefusal = { code: "SCHEMA_INVALID", detail: { signInFile: damagedSignIn } };
@@ -321,6 +324,13 @@ export const scenes = [
     await waitForText("so it can't check the accounts")(page);
     if (await page.locator("#recover").count()) throw new Error("a sign-in is offered that can't be saved");
   } },
+  { name: "home-computer-record", native: damagedRecord, expect: waitForText("Sign out and sign in again to list this computer anew.") },
+  { name: "home-computer-record-newer", native: unrecorded("newer", "A newer version of Cotal may have written it. Update Cotal."), expect: async page => {
+    await waitForText("Update Cotal.")(page);
+    if (await page.locator("#recover").count()) throw new Error("a sign-out is offered that keeps the record");
+  } },
+  { name: "settings-computer-record-asks", native: damagedRecord, act: pressRecovery("Sign out"), expect: async page => page.locator("main").getByRole("button", { name: "Sign out", exact: true }).waitFor(), waits: true },
+  { name: "settings-computer-record-done", native: damagedRecord, act: steps(pressRecovery("Sign out"), page => page.locator("main").getByRole("button", { name: "Sign out", exact: true }).click()), expect: page => page.getByText("You can remove the old one on the Computers page.").first().waitFor() },
   { name: "settings-add-account", native: { ...working, status: { ...working.status, account: account([connected], { idpUrl: SELF }) } }, act: steps(settings, press("button", "Add account")), expect: async page => {
     if (await page.evaluate(() => document.activeElement?.textContent) !== "Cotal Cloud") throw new Error("the next press could start a sign-in");
   } },

@@ -674,6 +674,16 @@ Without `--local`, sign-out marks the account's saved conversations before it co
 doesn't connect again without a new approval, also where its space never confirmed the end. A chat that is connecting at
 that moment looks for the mark before it counts as connected. **Sign out** in the
 desktop app asks the same servers and also ends the login on this computer when they don't confirm.
+
+For each account, this computer keeps a record with the id under which the account lists it. When that record is damaged,
+changes from the account don't reach this computer, and `cotal daemon status` says so. Signing out then moves the record aside,
+to `computer.json.set-aside` in the account's folder under `daemon/accounts` in the machine home. The next sign-in lists the
+computer as a new one with no space turned on, and you can remove the old one on the Computers page. The receipt says what
+happened in `computerRecord`: `set-aside`, `kept`, or `other-version` when a newer Cotal may have written the record. `kept`
+means that a space didn't confirm the end, that an agent host or a copy of the sign-in is left on this computer, or that a
+repair is running. A record of a newer Cotal stays, and so does a link or a file that Cotal can't read. **Sign out on this computer only** leaves a damaged record where it is. So does `logout`
+when the background service isn't running and the account has no space on this computer.
+
 `logout` does not seed or refresh connectors, so a connector
 install problem does not keep the cached login.
 

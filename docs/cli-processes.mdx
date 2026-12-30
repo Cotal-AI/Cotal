@@ -1298,7 +1298,9 @@ when that save fails. With no readable record, the first `apply` seen is answere
 does not run. So a repeated request, an unchanged poll, a restart, a power cut or a lost record
 never runs a revision again. A digest stays valid whenever the computer is back in the same state,
 so an apply at a new revision with an earlier digest runs if nothing changed. Once an account has
-handled a revision, every heartbeat for it carries the latest ack. A newer revision replaces an
+handled a revision, every heartbeat for it carries the latest ack. When a sign-out replaces a damaged
+computer identity, `repair.json` is moved aside with it, so the new identity starts with no handled
+revision. A newer revision replaces an
 older one that has not started, so a new `plan` withdraws an `apply` that is waiting. When several
 accounts ask in the same poll, one read of the computer answers every plan request, identical
 applies share one run, and each account gets its own ack.
@@ -1313,6 +1315,9 @@ reported beside it in `machineService`, for example `connected`, `disconnected`,
 `registering` or `refused`. The daemon connects it again after a restart where it was connected before. It never
 changes how the space reads, and the account neither asks for its approval again nor removes it. `service-connect`
 connects it, and `service-disconnect` or turning the space off closes it.
+While this computer's identity record for an account can't be used, the account isn't asked. Its status then has no computer
+identity, and `reason` says why: `computer-record-damaged` when signing out and in again solves it, `computer-record-newer` when a
+newer Cotal may have written the record, and `computer-record-unreadable` when the file is a link, is open to others or can't be read. The daemon log names the file.
 A host without the route reports account computers unsupported and keeps per-space behavior.
 A short refusal keeps the last good mode and asks again after a random wait up to 5 seconds, then after 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. For HTTP 429, the wait uses the `Retry-After` header plus a random share of that step, capped at 45 seconds during the first ten minutes and 450 seconds after that. Once the host answers, the computer waits out the current step, so the return can take up to 45 seconds during the first ten minutes and up to 450 seconds after that. Turning a space on or off from this computer ends the current wait: the list is read once after the write, and a host that refuses that read sets the next step. Status carries `cloud` with `state: "retrying"`, `since`, `reason` (`refused`, `unreachable` or `rate-limited`) and, after the first quiet minute, `notice`. A status read reports the held state and does not ask the host. A dropped connection or a timeout uses `unreachable` and says "Can't reach Cotal Cloud." A refusal says "Cotal Cloud answered with an error." A rate limit says "Cotal Cloud asked this computer to wait." For another server, the sentence names its address, for example "Can't reach cotal.example.com." Each adds " Running agents keep running." while a space of that account is connected on this computer, then " Cotal asks again by itself." While the token route confirms the session, a bare 401 or 403 keeps retrying. A 429, a 5xx, a timeout or a dropped connection from the token route is unknown, so the session stays and the read is asked again. Only a token answer that rejects the session, or a reply whose code is `computer-removed`, asks for a sign-in and stops. A removed computer says "This computer was removed from your account. Sign in to add it back." and sets `reason` to `computer-removed`, even when the token route also rejects its session. Without the removal code, a rejected session says "sign in again." Network failures retain existing connections.
 When another account holds a local space connection, the daemon does not transfer it automatically.

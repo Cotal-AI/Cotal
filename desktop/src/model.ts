@@ -1,4 +1,5 @@
 import { agentAppFailure, otherSpace, SPACE_ACCESS_UNCONFIRMED } from "../../bin/daemon/account-state.js";
+import { computerRecordNotice } from "../../packages/workspace/src/computer-record.js";
 import { connectingCopy, ROW_COPY, type SurfaceCause } from "./surface-copy.js";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -219,7 +220,7 @@ export const hostOf = (provider: string): string => isCotalCloudIdp(provider) ? 
 /** The same for what may be no address, which has none. */
 const placeOf = (provider: unknown): string => { try { return typeof provider === "string" ? hostOf(provider) : ""; } catch { return ""; } };
 
-export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; cloud?: { state: string; notice?: string }; desiredRevision?: number; spaces: ComputerSpace[] }
+export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; /** Why the account can't be used, where the service names it. */ reason?: string; cloud?: { state: string; notice?: string }; desiredRevision?: number; spaces: ComputerSpace[] }
 
 /** The service tries to reach the account's host again. */
 export const isAway = ({ cloud }: Pick<ComputerAccount, "cloud">): boolean => cloud?.state === "retrying";
@@ -253,8 +254,9 @@ export function localOnlyLogoutNotice(result: Record<string, unknown>): string {
   return `Signed out on this computer. Your provider session was not revoked.${uncertain ? " Cotal couldn't confirm that all saved conversations ended." : ""}`;
 }
 
-/** What a sign-out left open: where the account's server or a space didn't confirm it, and conversations nobody saw the end of. A server that
- *  didn't confirm it leaves the list of accounts, so `address` is what brings it back. With `unfinished`, something is left on this computer. */
+/** What a sign-out left open: where the account's server or a space didn't confirm it, conversations nobody saw the end of, and this computer's
+ *  record where Cotal couldn't read it. A server that didn't confirm it leaves the list of accounts, so `address` is what brings it back. With
+ *  `unfinished`, something is left on this computer. */
 export function conversationLogoutNotice(result: Record<string, unknown>, provider?: string, label: (space: string) => string = space => space, { address, unfinished = false }: { address?: string; unfinished?: boolean } = {}): string {
   const away = result.serverRevoked === false && provider !== undefined;
   const names = Array.isArray(result.unconfirmedSpaces) ? result.unconfirmedSpaces.map(space => label(String(space))) : [];
@@ -277,8 +279,8 @@ export function conversationLogoutNotice(result: Record<string, unknown>, provid
   const unavailable = result.conversationCheck === "unavailable"
     ? "Cotal couldn't check all saved conversations, so some may still be able to use their spaces."
     : "";
-  const again = away && address ? `To sign in there again, choose Add account in Settings and enter ${address}.` : "";
-  return [unconfirmed, left, unavailable, again].filter(Boolean).join(" ");
+  const record = computerRecordNotice(result.computerRecord), again = away && address ? `To sign in there again, choose Add account in Settings and enter ${address}.` : "";
+  return [unconfirmed || (record && "You're signed out."), left, unavailable, record, again].filter(Boolean).join(" ");
 }
 
 function cleanDetailText(text: string): string {

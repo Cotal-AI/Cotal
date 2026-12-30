@@ -14,7 +14,8 @@ export interface AccountComputerStatus {
   message?: string;
   /** Set while the accounts saved on this computer can't be read: which file, in words. */
   unread?: string;
-  /** Set only when this computer was removed from the account. */
+  /** Set when this computer was removed from the account (`computer-removed`), or when its record for the account can't be used:
+   *  `computer-record-damaged`, `computer-record-newer` or `computer-record-unreadable`. */
   reason?: string;
   /** Present while a Cloud read is being retried. `notice` is the one sentence every view shows. */
   cloud?: { state: "retrying"; since?: string; reason?: string; notice?: string };

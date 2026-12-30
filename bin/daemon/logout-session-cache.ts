@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { lstatSync, unlinkSync } from "node:fs";
+import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { normalizeIdpUrl, type IdpSession } from "@cotal-ai/auth";
-import { windowsDirSecurity, windowsUserSid } from "@cotal-ai/seat";
-import { acquireLockAsync, checkIdpUrl, protectedLocalDirectory, readLocalRecordSource } from "@cotal-ai/workspace";
+import { acquireLockAsync, checkIdpUrl, protectedLocalDirectory } from "@cotal-ai/workspace";
 import { checkDir } from "./endpoint.js";
+import type { DaemonLogoutOutcome } from "./logout-computer.js";
+import { readOwnFile, sameOwnFile } from "./own-file.js";
 
 export const INCOMPATIBLE_SIGN_IN = "A newer version of Cotal may have written the saved sign-in (idp-sessions.json), so Cotal kept the file. Update Cotal and try again. If that doesn't help, the file is damaged: rename it and sign in again.";
 export const SIGN_IN_FILE_KEPT = "Cotal couldn't delete the file. Nothing was changed.";
@@ -67,25 +68,7 @@ function classify(bytes: Buffer): SignInFileIssue | undefined {
   return { kind: "damaged", digest: createHash("sha256").update(bytes).digest("hex"), names: [...names].sort().slice(0, 20) };
 }
 
-function read(home: string) {
-  const path = join(home, "idp-sessions.json");
-  const before = lstatSync(path, { throwIfNoEntry: false });
-  if (!before) return undefined;
-  protectedLocalDirectory(home, "the sign-in file folder");
-  if (process.platform === "win32") checkDir(home);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error(SIGN_IN_FILE_KEPT);
-  if (process.platform === "win32") {
-    const security = windowsDirSecurity(path);
-    const user = windowsUserSid();
-    const trusted = new Set([user, "S-1-5-18", "S-1-5-32-544"]);
-    if (security.reparse || security.directory || security.owner !== user || !security.aces
-      || security.aces.some(ace => ace.type !== 1 && (ace.type !== 0 || !ace.sid || (ace.mask !== 0 && !trusted.has(ace.sid))))) throw new Error(SIGN_IN_FILE_KEPT);
-  }
-  const bytes = readLocalRecordSource(path, 4 * 1024 * 1024, true);
-  const after = lstatSync(path);
-  if (!bytes || before.dev !== after.dev || before.ino !== after.ino || before.ctimeMs !== after.ctimeMs || after.nlink !== 1) throw new Error(SIGN_IN_FILE_KEPT);
-  return { path, bytes, stat: after };
-}
+const read = (home: string) => readOwnFile(home, "idp-sessions.json", "the sign-in file folder", SIGN_IN_FILE_KEPT);
 
 export function signInFileIssue(home: string): SignInFileIssue | undefined {
   return readSignInFileStatus(home) ?? undefined;
@@ -123,8 +106,18 @@ export async function deleteDamagedSignIn(home: string, digest: string): Promise
     if (issue.kind === "incompatible") return "incompatible";
     if (issue.digest !== digest) throw new Error(SIGN_IN_FILE_KEPT);
     const latest = read(home);
-    if (!latest || latest.stat.dev !== file.stat.dev || latest.stat.ino !== file.stat.ino || latest.stat.ctimeMs !== file.stat.ctimeMs || !latest.bytes.equals(file.bytes)) throw new Error(SIGN_IN_FILE_KEPT);
+    if (!latest || !sameOwnFile(latest, file)) throw new Error(SIGN_IN_FILE_KEPT);
     unlinkSync(file.path);
     return "deleted";
   } finally { lock.release(); }
+}
+
+export async function removeDamagedSignIn(home: string, digest: string): Promise<DaemonLogoutOutcome> {
+  try {
+    const outcome = await deleteDamagedSignIn(home, digest);
+    if (outcome === "incompatible") return { ok: false, error: { code: "SCHEMA_INVALID", outcome: "refused", message: INCOMPATIBLE_SIGN_IN, detail: { file: "session", signInFile: { kind: "incompatible" } } } };
+    return { ok: true, result: { kind: "logout", damagedSession: outcome, serverRevoked: false } };
+  } catch {
+    return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: SIGN_IN_FILE_KEPT, detail: { damagedSessionKept: true } } };
+  }
 }
