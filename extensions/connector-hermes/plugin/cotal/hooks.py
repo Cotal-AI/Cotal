@@ -185,7 +185,9 @@ def journal_wake() -> None:
 def pre_api_request(*args: Any, **kwargs: Any) -> None:
     # Once per model request, inside the retry loop, so each stretch of a turn that breaks for a
     # tool call starts here. The chat is read the way the record's own hook reads it.
-    streams.request_started(str(kwargs.get("platform") or ""))
+    platform = str(kwargs.get("platform") or "")
+    streams.request_started(platform)
+    journal.request_started(platform, str(kwargs.get("session_id") or ""))
 
 
 def post_api_request(*args: Any, **kwargs: Any) -> None:

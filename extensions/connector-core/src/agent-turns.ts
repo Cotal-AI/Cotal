@@ -70,6 +70,9 @@ export interface ActiveTurn {
    *  harness at most once (see once.ts), and `spawner` is who it came from. */
   once?: { spawner?: string };
   surfaced: boolean;
+  /** Set when the turn was shown to one conversation of several that share this seat. Only
+   *  `endRunTurns` ends it: the seat going idle says nothing of that conversation. */
+  endsApart?: true;
 }
 
 /** Whether a relayed turn carries an unexpired `ask` or `checkpoint` pause token. */
@@ -497,13 +500,15 @@ export class AgentTurns {
   /** Mark peeked turns as surfaced — the second phase, called once their injection verifiably
    *  reached the host. Surfacing is what arms the automatic `done` at the next turn boundary; a
    *  turn never committed re-surfaces on a later frame instead of yielding a lie. */
-  commitSurfacedTurns(goalIds: readonly string[]): void {
+  commitSurfacedTurns(goalIds: readonly string[], opts: { endsApart?: true } = {}): void {
     if (this.config.turnRelay === false && !this.nativeTurnLeaseValid()) return;
     for (const id of goalIds) {
       const t = this.activeTurns.get(id);
       // A sealed once task is not surfaced: its handoff ended unconfirmed and has been reported.
       if (t?.once !== undefined && !confirmOnceHandoff(this.onceUid(), id)) continue;
-      if (t) t.surfaced = true;
+      if (!t) continue;
+      t.surfaced = true;
+      if (opts.endsApart) t.endsApart = true;
     }
   }
 
