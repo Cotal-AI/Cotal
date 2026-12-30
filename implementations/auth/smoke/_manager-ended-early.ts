@@ -15,7 +15,9 @@ interface Context {
   managerPid: string;
 }
 
-const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// An ended program stays listed until its parent collects it, which tmux 3.4 sometimes does late, and signal 0 still reaches
+// it then. So its state is read.
+const alive = (pid: number): boolean => /^[^ZX]/.test(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim());
 const until = async (cond: () => boolean, ms: number, step = 200): Promise<boolean> => {
   for (const end = Date.now() + ms; !cond() && Date.now() < end;) await sleep(step);
   return cond();
