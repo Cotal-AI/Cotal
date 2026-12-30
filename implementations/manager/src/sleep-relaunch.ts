@@ -4,7 +4,7 @@ import { constants, hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { buildExecutionLaunch } from "./execution-connector.js";
-import { keepsLaunchFile } from "./claude-permission-mode.js";
+import { keepsLaunchFile, recordedClaudePermissionMode } from "./claude-permission-mode.js";
 import { removeRetainedControlRecord, writeRetainedControlRecord } from "./control-custody.js";
 import {
   SpawnRefused,
@@ -709,6 +709,7 @@ async function spawnWokenProcess(
       sessionId: retainedSession,
       seatMode: wakeEntry.launch.seatMode,
       unresolvedLaunchOptionKeys: wakeEntry.launch.unresolvedLaunchOptionKeys,
+      claudePermissionMode: recordedClaudePermissionMode(deps.config.workspaceRoot, wakeEntry),
     },
     ...(record.supervise || spec.sessionStatePath
       ? {

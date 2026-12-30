@@ -203,9 +203,13 @@ export function inlineSnapshotPath(root: string, lifecycleUid: string): string {
   return join(inlinePersonaDir(root), `${lifecycleUid}.md`);
 }
 
-/** Where one lifecycle's Claude Code start mode is kept (claude-permission-mode.ts), beside its snapshot. */
-export function claudePermissionModePath(root: string, lifecycleUid: string): string {
-  return join(inlinePersonaDir(root), `${lifecycleUid}.claude-permission-mode.json`);
+/** The permission modes of Claude Code that a stopped agent can be started in again. */
+export const CLAUDE_PERMISSION_MODES = ["default", "acceptEdits", "auto", "bypassPermissions"] as const;
+export type ClaudePermissionMode = (typeof CLAUDE_PERMISSION_MODES)[number];
+
+/** The file that says one lifecycle was started in `mode` (claude-permission-mode.ts), beside its snapshot. */
+export function claudePermissionModePath(root: string, lifecycleUid: string, mode: ClaudePermissionMode): string {
+  return join(inlinePersonaDir(root), `${lifecycleUid}.claude-permission-mode.${mode}`);
 }
 
 /** Write the private, create-only inline snapshot and return the path and digest of the bytes written.
@@ -237,13 +241,14 @@ export function writeInlineSnapshot(
   return { path, sha256: createHash("sha256").update(text).digest("hex") };
 }
 
-/** Remove one lifecycle's snapshot and its saved start mode without following a link: `.cotal/run/inline`
- *  must be a real directory chain and each of the two a regular file, as the run tree's other destructive
- *  callers require. One that is not there counts as removed; anything refused or not removed throws. */
+/** Remove one lifecycle's snapshot and the file of its start mode without following a link:
+ *  `.cotal/run/inline` must be a real directory chain and each of them a regular file, as the run tree's
+ *  other destructive callers require. One that is not there counts as removed; anything refused or not
+ *  removed throws. */
 export function removeInlineSnapshot(root: string, lifecycleUid: string): void {
   const dir = realDirNoSymlink(root, ".cotal", "run", "inline");
   if (!dir) return;
-  for (const file of [inlineSnapshotPath(root, lifecycleUid), claudePermissionModePath(root, lifecycleUid)]) {
+  for (const file of [inlineSnapshotPath(root, lifecycleUid), ...CLAUDE_PERMISSION_MODES.map((mode) => claudePermissionModePath(root, lifecycleUid, mode))]) {
     const path = resolve(file);
     if (dirname(path) !== resolve(dir)) throw new Error(`unsafe lifecycle uid "${lifecycleUid}" - snapshot path escapes ${dir}`);
     unlinkFileNoFollow(path);

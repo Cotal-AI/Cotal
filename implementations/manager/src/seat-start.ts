@@ -1227,7 +1227,8 @@ export class SeatStart {
       // Keep only this known non-secret selector. Other imperative options remain opaque.
       const structuredClaude = connector.name === "claude" && opts.launchOptions?.["seat-mode"] === "structured";
       const unresolvedLaunchOptionKeys = Object.keys(opts.launchOptions ?? {}).filter(key => !structuredClaude || key !== "seat-mode").sort();
-      if (spec && connector.supportsSleep && saveClaudePermissionMode(this.config.workspaceRoot, lifecycleUid, agent, unresolvedLaunchOptionKeys, opts.launchOptions)) snapshotUid = lifecycleUid;
+      const claudePermissionMode = spec && connector.supportsSleep ? saveClaudePermissionMode(this.config.workspaceRoot, lifecycleUid, agent, unresolvedLaunchOptionKeys, opts.launchOptions) : undefined;
+      if (claudePermissionMode) snapshotUid = lifecycleUid;
       const starting: Omit<ManagedAgent, "handle"> = {
         name,
         role,
@@ -1286,6 +1287,7 @@ export class SeatStart {
           ...(carried ? { carried: { transcriptSha256: carried.sha256, host: carried.sourceHost, transferredAt: carried.stagedAt } } : {}),
           ...(spec?.claudeSeatMode === "first-run-structured" ? { seatMode: "first-run-structured" as const } : structuredClaude ? { seatMode: "structured" as const } : {}),
           unresolvedLaunchOptionKeys: unresolvedLaunchOptionKeys.length ? unresolvedLaunchOptionKeys : undefined,
+          claudePermissionMode,
         },
         // A delegated agent is never restarted (SPEC 13.16), and a once seat never runs its task
         // twice, so neither slot arms recovery.

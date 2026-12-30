@@ -4,7 +4,7 @@ import { bootToken, identityVerdict, parseSeatRecord, readRecord, recordPath, so
 import { agentLifecycleSecretFilePaths, isBootIdentity, LEGACY_MANAGER_RESUME_MAX_AGENTS, shippedPersonaReplaced } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { keepsLaunchFile, readClaudePermissionMode, usesClaudePermissionMode } from "./claude-permission-mode.js";
+import { keepsLaunchFile, readClaudePermissionMode, recordedClaudePermissionMode, usesClaudePermissionMode } from "./claude-permission-mode.js";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
 import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { credRenewIntervalMs } from "./credential-renewal.js";
@@ -1185,6 +1185,7 @@ export class Preservation {
         sessionId: launch.sessionId,
         seatMode: launch.seatMode,
         unresolvedLaunchOptionKeys: launch.unresolvedLaunchOptionKeys,
+        claudePermissionMode: recordedClaudePermissionMode(this.config.workspaceRoot, record.agent),
       },
     };
     if (refused) return this.endRefusedSeat(agent, refused);
