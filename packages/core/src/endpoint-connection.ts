@@ -65,6 +65,7 @@ export interface EndpointConnectionDeps {
 export class EndpointConnection {
   /** Whether the expired-bearer refusal has been surfaced for this outage. */
   private bearerRefusalSurfaced = false;
+  private startFailed = false;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private sweepTimer?: ReturnType<typeof setInterval>;
   private reestablishFlight?: Promise<void>;
@@ -610,7 +611,12 @@ export class EndpointConnection {
 
   start(): Promise<void> {
     if (this.lifecycle.startPromise) return this.lifecycle.startPromise;
-    const flight = this.startOnce().finally(() => {
+    if (this.startFailed && !this.lifecycle.stopped) this.parts.reconnection.rotateUserInbox();
+    this.startFailed = false;
+    const flight = this.startOnce().catch((error: unknown) => {
+      this.startFailed = true;
+      throw error;
+    }).finally(() => {
       if (this.lifecycle.startPromise === flight) this.lifecycle.startPromise = undefined;
     });
     this.lifecycle.startPromise = flight;
