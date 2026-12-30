@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync, rmdirSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { mkSecretDir } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
@@ -16,6 +16,12 @@ export function linuxServiceNodePath(state: string, program = SELF): string {
 
 export function isLinuxServiceNode(state: string, path: string): boolean {
   return dirname(path) === store(state) && /^[a-f0-9]{64}-node$/.test(basename(path));
+}
+
+/** A Node that the system looks after: root's file below /usr, by a path below /usr. The distribution updates it there, and a copy wouldn't get that. */
+export function systemNode(node: string): boolean {
+  const file = realpathSync(node);
+  return node.startsWith("/usr/") && file.startsWith("/usr/") && statSync(file).uid === 0;
 }
 
 /** Whether the service starts with a copy that Cotal made here. Its folder, name, owner, mode and content say so. The Node that runs this
