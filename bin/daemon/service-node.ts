@@ -56,11 +56,18 @@ export interface ServiceNodeProblem {
   readonly sure: boolean;
 }
 
+const askVersion = (path: string, timeout: number) => spawnSync(path, ["--version"], { cwd: "/", env: {}, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal: "SIGKILL", windowsHide: true });
+const namedVersion = (run: ReturnType<typeof askVersion>) => run.status === 0 ? /^v(\d+\.\d+\.\d+)/.exec(run.stdout)?.[1] : undefined;
+
+/** The version that a Node names, or nothing when it doesn't start or doesn't answer in time. */
+export function nodeVersion(path: string): string | undefined {
+  return namedVersion(askVersion(path, 5_000));
+}
+
 /** Why a copy of Node doesn't run by itself, or nothing when it does. conda's Node, for one, loads libraries that lie beside the original.
  *  It runs without an environment, so the person's shell can't make the copy look better than the service manager finds it. */
 export function serviceNodeProblem(path: string, timeout = 20_000, supported = (_version: string) => true): ServiceNodeProblem | undefined {
-  const run = spawnSync(path, ["--version"], { cwd: "/", env: {}, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal: "SIGKILL", windowsHide: true });
-  const version = run.status === 0 ? /^v(\d+\.\d+\.\d+)/.exec(run.stdout)?.[1] : undefined;
+  const run = askVersion(path, timeout), version = namedVersion(run);
   if (version) return supported(version) ? undefined : { said: `This Cotal needs a newer Node.js than ${version}.`, sure: true };
   const library = /error while loading shared libraries: ([^\s:]+):/.exec(run.stderr ?? "")?.[1], code = (run.error as NodeJS.ErrnoException | undefined)?.code;
   if (library) return { said: `It needs the file ${library}, which wasn't found.`, sure: true };
