@@ -18,8 +18,9 @@ import {
   registerServingInstance, remoteManagerActors, registry, serveEndpoint, CotalEndpoint, resolveService, type Connector,
 } from "@cotal-ai/core";
 import { Manager, type ManagerOptions } from "@cotal-ai/manager";
+import { readTeamStartRefusals } from "@cotal-ai/workspace";
 import { authClusterArtifacts, authCommandDefs, authContractArtifactValues } from "../../auth/src/auth-service-contract.js";
-import { startOwnAgents, type OwnStart } from "../src/own-starts.js";
+import { keepTeamStart, startOwnAgents, type OwnStart } from "../src/own-starts.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const root = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}retirement-copy-`));
@@ -276,9 +277,10 @@ try {
   const own = async (pauses: number[], onTry: (n: number, held: Hold) => void = () => {}) => {
     answer = "denied"; internal.config.servers = servers; lines.length = 0; granted.length = 0;
     const target = { id: `${owner}.worker`, name: "worker", lifecycleUid: mintLifecycleUid() };
-    const held = hold(target), tries: string[] = [];
+    const held = hold(target), tries: string[] = [], told: (string | undefined)[] = [];
     internal.retirement.retiring.set("worker", held);
     const entry = (ref: string): OwnStart => ({ ref, stagger: false, started: () => "started", refused: (error) => `${ref}: ${error}`,
+      answered: (reply) => { if (ref === "worker") told.push(reply.ok ? undefined : reply.error); },
       start: async (identity) => {
         tries.push(ref);
         if (ref === "worker") onTry(tries.filter((name) => name === ref).length, held);
@@ -289,7 +291,7 @@ try {
     try { await startOwnAgents([entry("worker"), entry("second")], async () => true, pauses); }
     finally { answer = "ok"; internal.retirement.retiring.delete("worker"); }
     const said = (ref: string) => lines.filter((line) => line.includes(`✗ ${ref}: `));
-    return { tries, starts: granted.filter(({ name }) => name === "worker"), said: said("worker"), second: said("second") };
+    return { tries, told, starts: granted.filter(({ name }) => name === "worker"), said: said("worker"), second: said("second") };
   };
   await cell("control: asked for once, an agent whose earlier namesake is still being retired is not started", async () => {
     const got = await own([]);
@@ -304,6 +306,22 @@ try {
     assert.deepEqual(got.starts, [{ name: "worker", capabilities: ["artifacts"] }]);
     assert.equal(got.said.length, 1); assert.match(got.said[0]!, /fixture launch refused after provisioning/);
     assert.equal(got.second.length, 1);
+  });
+  await cell("every answer is told, also while the name is still held", async () => {
+    const got = await own([1, 1, 1, 1, 1], (n) => { if (n === 3) answer = "ok"; });
+    assert.equal(got.told.length, 4);
+    for (const reason of got.told.slice(0, 3)) assert.match(reason!, /reserved pending retirement/);
+    assert.match(got.told[3]!, /fixture launch refused after provisioning/);
+  });
+  await cell("the record keeps the last refusal of each agent, and a start takes it away", async () => {
+    const kept = () => readTeamStartRefusals(root, "a1b2").map(({ name, reason }) => `${name}: ${reason}`);
+    const answer = (name: string, reply: Parameters<typeof keepTeamStart>[3]) => keepTeamStart(root, "a1b2", name, reply);
+    answer("first", { ok: true });
+    assert.deepEqual(kept(), []);
+    answer("first", { ok: false, error: "still held" }); answer("second", { ok: false, error: "no slot" }); answer("first", { ok: false, error: "taken" });
+    assert.deepEqual(kept(), ["second: no slot", "first: taken"]);
+    answer("second", { ok: true });
+    assert.deepEqual(kept(), ["first: taken"]);
   });
   await cell("each new try reads the permissions again: one taken away during the wait is not granted", async () => {
     const got = await own([1, 1, 1], (n) => { if (n === 2) { answer = "ok"; persona("worker", "capabilities: []\n"); } });

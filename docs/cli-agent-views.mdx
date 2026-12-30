@@ -246,7 +246,11 @@ returned control plane, auth service and (for auth mode) bound delivery
 responder stays unsettled and
 blocks a later fresh boot. `team show <id>` and the team inventory expose the original intent without
 claiming whether its broker started. `team show` displays up to 100 declared names from a
-summary and retains the complete list in JSON; none are claimed to have joined. A missing
+summary and retains the complete list in JSON; none are claimed to have joined. It names each
+agent that the manager did not start, with the time and the manager's last reason, such as a taken
+name or no free slot. An agent that runs from another start, such as one by hand, stays in that list,
+so check `cotal ps` for what runs now. JSON has them in `notStarted`, which is `null` when that record can't be read; the
+command then warns and exits 4. A missing
 or refused summary after boot is not a reason to boot again. A summary records the absolute folder
 `up -f` ran in. After that folder is moved or copied, the summary still reads but names the old
 path. It settles nothing in the new folder and blocks no `up` or `down` there, and `team show <id>`
@@ -411,7 +415,8 @@ controller. A root without a stack journal takes the fresh static-auth or open r
 stopped stack can resume in static-auth, open or user-auth mode. The manifest's channels seed the broker. The stack's own manager
 starts its agents from a launch spec pinned by digest. One rich, JSON or plain receipt includes
 the controller members and requested topology. Agent joins are not checked, so the receipt is
-partial. A manifest that requests no agents leaves no join unchecked, so its receipt is `ok`. The fresh attempt and summary are launch records, not stop authority. No additive
+partial. It names `cotal team show <id> --space <space>`, which says why the manager did not start
+an agent. A manifest that requests no agents leaves no join unchecked, so its receipt is `ok`. The fresh attempt and summary are launch records, not stop authority. No additive
 ownership ledger is created; `cotal down` uses the stack journal and each member's native lifecycle.
 The text receipt offers `cotal team show <id> --space <space>` to read the launch summary in the
 booted space without changing your saved selection. Its stop preview changes to the booted project's

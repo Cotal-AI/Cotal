@@ -863,6 +863,7 @@
     "smoke:up-manifest:live": "tsx implementations/cli/smoke/up-manifest-live.smoke.ts",
     "smoke:team-boot-again:live": "pnpm --filter cotal-ai... --filter @cotal-ai/tmux --filter @cotal-ai/cmux --filter @cotal-ai/orca --filter @cotal-ai/herdr build && tsx implementations/cli/smoke/team-boot-again-live.smoke.ts",
     "smoke:team-boot-again-open:live": "pnpm --filter cotal-ai... --filter @cotal-ai/tmux --filter @cotal-ai/orca build && tsx implementations/cli/smoke/team-boot-again-live.smoke.ts --open",
+    "smoke:team-not-started:live": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/team-not-started-live.smoke.ts",
     "smoke:team-views:live": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/team-views-live.smoke.ts",
     "smoke:signal-exits:live": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/signal-exits-live.smoke.ts",
     "smoke:channel-members:live": "pnpm --filter cotal-ai... build && tsx implementations/cli/smoke/channel-members-live.smoke.ts",
