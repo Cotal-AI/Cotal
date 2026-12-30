@@ -177,6 +177,16 @@ async function child(): Promise<void> {
     check("2d-7 with the retained copy back, the seat continues it by path", flagValue(back.spec?.args ?? [], "--resume") === transcript, back);
     for (const path of records) unlinkSync(path);
 
+    const { assertClaudeSessionInReach } = await import("../src/saved-session-record.js");
+    const said = (folder: string, file: string, env: NodeJS.ProcessEnv = {}): string => {
+      try { assertClaudeSessionInReach({ id: SESSION, transcript: file }, folder, { HOME: home, CLAUDE_CONFIG_DIR: profile, ...env }); return "in reach"; } catch (error) { return (error as Error).message; }
+    };
+    check("2d-8 the conversation of an ordinary folder is in reach, and so is one without a turn yet", said(cwd, transcript) === "in reach" && said(cwd, `${transcript}.none`) === "in reach");
+    const named = ["CLAUDE_CODE_PROJECT_DIR_NAME", "CLAUDE_ENV_FILE"].map((name) => said(cwd, transcript, { [name]: "set" }));
+    check("2d-9 with either variable set it is not, and the reason names them", named.every((reason) => /CLAUDE_CODE_PROJECT_DIR_NAME or CLAUDE_ENV_FILE is set/.test(reason)), named);
+    const elsewhere = said(root, transcript);
+    check("2d-10 a file of another folder is not in reach, and the reason names no path", elsewhere === "Claude could not verify its saved conversation file", elsewhere);
+
     console.log("[2e] a project folder its group can write is judged by the host's rule");
     const project = dirname(transcript);
     const asked: number[] = [];
@@ -345,6 +355,7 @@ async function child(): Promise<void> {
     const sessionState = join(root, "session-state.json");
     const input = new PassThrough(), output = new PassThrough();
     output.resume(); input.on("error", () => {}); output.on("error", () => {});
+    process.chdir(cwd); // Claude Code starts the connector in the agent's folder.
     const { serveClaudeSession } = require("@cotal-ai/connector-claude-code/mcp") as { serveClaudeSession(opts: ClaudeSessionOptions): Promise<ClaudeSession> };
     session = await serveClaudeSession({
       env: {
