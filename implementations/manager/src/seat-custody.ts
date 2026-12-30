@@ -4,6 +4,7 @@ import {
   copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, ownedLaunchArtifactDirs, principalKey, rejectionText, SpawnRefused,
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
+import { EndingNote } from "@cotal-ai/seat";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, resumeAgentSchema, retainConnectorSeat, windowsAgentPath } from "@cotal-ai/workspace";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
 import { adoptRetainedControlEndpoint } from "./control-custody.js";
@@ -14,6 +15,7 @@ import type { FailedReplacement } from "./sleep.js";
 import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeAsleepSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
 import { recordedKeptLaunch } from "./kept-launch-options.js";
 import { optInLaunchFields } from "./harness-resolution.js";
+import { bindSeatEnding, matchingSeatEnding, retireSeatEndings, runEnding, seatEndingOf, stopSeatRun, trackSeatEnding, type EndingLaunch } from "./seat-ending.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
 import { pinsSession, recordLaunchPin } from "./launch-pin.js";
@@ -190,7 +192,7 @@ export class SeatCustody {
   /** Spawn under a reserved reference and prove the runtime honoured it. A runtime that minted its
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
-  async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false, connector?: string, once = false): Promise<AgentHandle> {
+  async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: EndingLaunch, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false, connector?: string, once = false): Promise<AgentHandle> {
     let holder: Awaited<ReturnType<typeof retainConnectorSeat>> | undefined;
     try {
       this.assertPlacementAllowed();
@@ -203,6 +205,7 @@ export class SeatCustody {
     }
     if (connector !== undefined && pinsSession(connector)) recordLaunchPin(spec);
     // A program runs with the PATH it was found on, so what it starts by name from its own folder is there too.
+    const ending = spec[runEnding];
     spec = withLaunchPath(spec, this.deps.launchPath());
     let handle: AgentHandle;
     // A hosted runtime starts a seat it cannot hold in this process, as the built-in pty runtime does;
@@ -210,6 +213,7 @@ export class SeatCustody {
     const inProcess = inProcessSeat(runtime, spec, once);
     try {
       handle = inProcess && runtime instanceof HostedPtyRuntime ? runtime.spawnInProcess(name, spec, cwd, inProcess) : await runtime.spawn(name, spec, cwd, reserved);
+      trackSeatEnding(handle, ending);
       await (handle as WorkLaunchHandle)[workLaunchReady];
       await handle.referenceReady?.();
     } catch (error) {
@@ -237,11 +241,12 @@ export class SeatCustody {
     // not make.
     let disposal: string;
     if (got === undefined) {
-      try { handle.stop({ graceful: false }); } catch { /* reported below */ }
+      try { stopSeatRun(handle, EndingNote.requested(ending, "custody-reference-mismatch"), false); } catch { /* reported below */ }
       disposal = "the handle carries no reference, so nothing could reap it by identity and only a best-effort stop was issued";
     } else {
       try {
-        const evidence = await requireRuntimeReap(runtime, got);
+        const note = ending ? EndingNote.requested(ending, "custody-reference-mismatch") : EndingNote.unrecordedRequest();
+        const evidence = await requireRuntimeReap(runtime, got, note);
         disposal = `the spawned seat was reaped (${evidence.detail})`;
       } catch (e) {
         // Two unrelated failures used to share one sentence here, and the difference is the part the
@@ -292,7 +297,7 @@ export class SeatCustody {
     // at launch: a successor of the same instance finds it only through this record.
     const custodyReference = a.handle.reference;
     const hostedCustody = runtime instanceof HostedPtyRuntime && custodyReference !== undefined;
-    const execution = a.keepAfterHostRestart && !a.terminalizing ? launchEvidence(a.handle) : undefined;
+    const execution = (hostedCustody || a.keepAfterHostRestart) && !a.terminalizing ? launchEvidence(a.handle) : undefined;
     if (!this.deps.staticAuth() && !hostedCustody && !execution) return;
     const policy = a.restart?.policy;
     const adoptable = custodyReference !== undefined && typeof runtime.adopt === "function";
@@ -303,6 +308,7 @@ export class SeatCustody {
       if (unresumable) throw new Error(`a successor manager could not restart it: ${unresumable}`);
     }
     writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, ...(policy ? { supervise: policy } : {}), crashes: a.restart?.crashes ?? [], lastStoppedAt: a.lastStoppedAt, ...execution, agent });
+    bindSeatEnding(seatEndingOf(a.handle), this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
   }
 
   /** Bring a running seat's record up to date after its credential or restart count changed. A
@@ -317,16 +323,18 @@ export class SeatCustody {
         return;
       }
       console.error(`! ${a.name}: its seat record could not be updated (${rejectionText(error)}); a manager restart now retires it`);
-      this.dropSeatRecord(a);
+      this.dropSeatRecord(a, false, false);
     }
   }
 
   /** Remove the record of an agent that ran. With `asleep` also the one of an agent that was ended in its sleep. */
-  dropSeatRecord(a: { name: string; lifecycleUid: string }, asleep = false): void {
+  dropSeatRecord(a: { name: string; lifecycleUid: string }, asleep = false, final = true): void {
     try {
       removeSeatRecord(this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
       if (asleep) removeAsleepSeatRecord(this.config.workspaceRoot, this.config.space, a.name, this.managerInstanceId, a.lifecycleUid);
       removeReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
+      if (final && readSeatRecord(this.config.workspaceRoot, this.config.space, a.name)?.agent.identity.lifecycleUid !== a.lifecycleUid)
+        retireSeatEndings(this.config.workspaceRoot, this.config.space, this.managerInstanceId, a.lifecycleUid);
     } catch (error) {
       if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
       else console.error(`! ${a.name}: its seat record could not be removed: ${rejectionText(error)}`);
@@ -387,6 +395,8 @@ export class SeatCustody {
   async adoptSeat(row: StaticManagedSlotRow, record: SeatRecord): Promise<string | undefined> {
     const entry = record.agent;
     if (entry.identity.mode !== "static") return "its record is not a static identity";
+    const ending = matchingSeatEnding(this.config.workspaceRoot, this.config.space, entry.name, record.instanceId, entry.identity.lifecycleUid);
+    if (ending?.row.state === "requested") return "its last run has a recorded stop request";
     // The custodian knows how the process ended. Its record comes before what the process table shows.
     const ended = row.runtime && observedCustodyExit(row.runtime, { name: entry.name, space: entry.space, instanceId: this.managerInstanceId });
     if (record.launchBoot && !custodyStopWasRequested(row.runtime) &&
@@ -474,6 +484,7 @@ export class SeatCustody {
         ...recordedKeptLaunch(this.config.workspaceRoot, this.managerInstanceId, entry),
       },
     };
+    trackSeatEnding(managed.handle, ending?.target);
     this.deps.registerAgent(entry.name, managed);
     if (record.launchBoot) this.deps.watchAdoptedExit(managed, record);
     else this.deps.watchExit(managed);
@@ -481,6 +492,7 @@ export class SeatCustody {
       const { instanceId, supervise, crashes, lastStoppedAt, launchBoot, launchHost, launchProcess, launchWorkReference, agent } = record;
       try {
         writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId, supervise, crashes, lastStoppedAt, launchBoot, launchHost, launchProcess, launchWorkReference, agent });
+        bindSeatEnding(ending?.target, this.config.workspaceRoot, this.config.space, entry.name, entry.identity.lifecycleUid);
       } catch (error) {
         if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
         else console.error(`! ${entry.name}: its adopted seat record could not be refreshed: ${rejectionText(error)}`);
@@ -511,6 +523,8 @@ export class SeatCustody {
    *  A seat that could not be restarted is kept stopped when its conversation can be opened again.
    *  Returns why neither was possible, and the caller then retires the lifecycle. */
   async restartSupervisedSeat(row: StaticManagedSlotRow, record: SeatRecord): Promise<string | undefined> {
+    const ending = matchingSeatEnding(this.config.workspaceRoot, this.config.space, row.alias, record.instanceId, row.lifecycleUid);
+    if (ending?.row.state === "requested") return "its last run has a recorded stop request";
     const failed: Pick<SupervisedRestart, "attempt"> = {};
     const refusal = await this.launchSupervisedRestart(row, record, failed);
     if (refusal === undefined || !record.launchBoot || custodyStopWasRequested(row.runtime)) return refusal;
@@ -569,7 +583,7 @@ export class SeatCustody {
    *  every manager. The runtime verifies the process identity against its own record and proves the
    *  exit; a runtime that cannot reap refuses by name and the lifecycle stays terminalizing. A row
    *  with no recorded reference has nothing this manager can address. */
-  async reapOrphanSeat(a: { name: string; runtime?: RuntimeReference }): Promise<void> {
+  async reapOrphanSeat(a: { name: string; lifecycleUid?: string; runtime?: RuntimeReference }): Promise<void> {
     if (a.runtime === undefined) {
       // No reference reached this terminal. Under a custodying runtime that is either a row written
       // before the reservation existed, or a caller that dropped the reference on the way here.
@@ -583,7 +597,9 @@ export class SeatCustody {
     // driveStaticRetirement's catch, which records the failure and HOLDS the name. That is the whole
     // point of refusing: the alias must not be freed while a seat nobody proved gone may still run.
     const runtime = await this.deps.recordedRuntime(a.runtime.kind);
-    const evidence = await requireRuntimeReap(runtime, a.runtime);
+    const ending = a.lifecycleUid && matchingSeatEnding(this.config.workspaceRoot, this.config.space, a.name, this.managerInstanceId, a.lifecycleUid);
+    const note = ending ? EndingNote.requested(ending.target, "orphan-custody-reap") : EndingNote.unrecordedRequest();
+    const evidence = await requireRuntimeReap(runtime, a.runtime, note);
     console.error(`static retirement ${a.name}: orphan seat process ${evidence.detail}`);
   }
 }

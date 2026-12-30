@@ -1,8 +1,10 @@
 import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { endPinnedProcess, pinnedProcessState, pinProcess, writeSecretFileAtomic, type AgentHandle, type PinnedProcess, type RuntimeReference } from "@cotal-ai/core";
+import type { EndingNote } from "@cotal-ai/seat";
 import { bootIdentity, isBootIdentity } from "@cotal-ai/workspace";
 import { z } from "zod";
+import { UNSAVED_STOP } from "./seat-ending.js";
 import type { ManagerConfig } from "./manager-config.js";
 import { readOwnedPrivateFile } from "./owned-private-file.js";
 import { requireRuntimeReap, type ExecutionRuntime } from "./runtime/index.js";
@@ -103,8 +105,8 @@ export type StoppedOutcome = "ended" | "finished" | "open" | "unknown";
 
 /** Settle an agent that an earlier Manager stopped. The program decides before any terminal does: one that has ended, or whose
  *  number belongs to another program now, is proved without touching a tab. One that still runs is ended only where its stop was
- *  ordered, and only while `mayEnd` agrees, which is asked last. Throws when it can't be ended. */
-export async function settleStoppedAgent(agent: StoppedAgent, runtimeOf: (kind: string) => Promise<ExecutionRuntime>, mayEnd: () => boolean): Promise<StoppedOutcome> {
+ *  ordered, and only while `requestEnd` records the request after the final ownership check. Throws when it can't be ended. */
+export async function settleStoppedAgent(agent: StoppedAgent, runtimeOf: (kind: string) => Promise<ExecutionRuntime>, requestEnd: () => EndingNote | undefined): Promise<StoppedOutcome> {
   if (stoppedOnEarlierBoot(agent)) return "ended";
   if (processHostRefusal(agent) || bootIdentity() !== agent.boot) return "unknown";
   const { program, reference } = agent, state = pinnedProcessState(program);
@@ -113,12 +115,15 @@ export async function settleStoppedAgent(agent: StoppedAgent, runtimeOf: (kind: 
   if (state !== "running" || !reference) return "open";
   if (reference.kind === "tmux") {
     // tmux closes the pane when its program ends. Closing the window here would also close a pane that a person opened in it.
-    if (!mayEnd()) return "open";
+    const note = requestEnd();
+    if (!note) return "open";
     await endPinnedProcess(program);
+    if (!note.confirmed) throw new Error(UNSAVED_STOP);
   } else {
     const runtime = await runtimeOf(reference.kind);
-    if (!mayEnd()) return "open";
-    await requireRuntimeReap(runtime, reference);
+    const note = requestEnd();
+    if (!note) return "open";
+    await requireRuntimeReap(runtime, reference, note);
     if (pinnedProcessState(program) !== "ended") throw new Error(`its program ${program.pid} is not proved to have ended after its ${reference.kind} tab was closed`);
   }
   return "finished";

@@ -11,6 +11,8 @@ import { otherPerson } from "./other-person.js";
 import type { Manager, FreeSlotCause, ManagerResumeAgent, ManagerResumeIdentity, ManagerResumeInventory, ManagerResumeResult, SupervisedRestart } from "./manager.js";
 import { checkSeatRecordLaunch, HeldSeatRecordError, parseResumeCommitArgs, parseResumeControlArgs, parseResumeFinalizeArgs, reportHeldSeatRecord, writeSeatRecord } from "./resume.js";
 import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
+import { EndingNote } from "@cotal-ai/seat";
+import { beginSeatEnding, bindSeatEnding, matchingSeatEnding, runEnding, type EndingLaunch } from "./seat-ending.js";
 import { launchEvidence } from "./runtime/stopped-processes.js";
 import { seatModeRefusal } from "./harness-sessions.js";
 import { reopensStoppedRun } from "./seat-custody.js";
@@ -596,7 +598,7 @@ export class PreservedResume {
       const { entries, heldReplies } = this.resumeSeatRecords(original);
       const duplicates = new Set<string>();
       const principals = new Set<string>();
-      const orphans: Array<{ principal: string; reference: RuntimeReference }> = [];
+      const orphans: Array<{ entry: ManagerResumeAgent; principal: string; reference: RuntimeReference }> = [];
       await this.ep.waitForPresenceSnapshot();
       const roster = this.ep.getRoster();
       const liveRoster = roster.filter((presence) => presence.status !== "offline" && presence.status !== "asleep");
@@ -644,7 +646,7 @@ export class PreservedResume {
           const orphan = await this.orphanedResumeSeat(entry, principal, liveRoster);
           if (!orphan)
             return { ok: false, agents: [], error: `retained principal "${principal}" is already live and this runtime cannot authoritatively adopt it` };
-          orphans.push({ principal, reference: orphan });
+          orphans.push({ entry, principal, reference: orphan });
         }
         if (this.agents.has(entry.name) || this.namesCapacity.isReserved(entry.name))
           return { ok: false, agents: [], error: `retained agent "${entry.name}" is already managed or reserved` };
@@ -667,8 +669,8 @@ export class PreservedResume {
         };
       // Only now, with the whole inventory through preflight, is an orphan reaped: a refused batch
       // leaves every seat as it found it.
-      for (const { principal, reference } of orphans) {
-        const refusal = await this.reapOrphanedResumeSeat(principal, reference);
+      for (const { entry, principal, reference } of orphans) {
+        const refusal = await this.reapOrphanedResumeSeat(entry, principal, reference);
         if (refusal) return { ok: false, agents: [], error: refusal };
       }
       // Exit proof for pre-continuation store copies derives only from the preservation cut
@@ -931,9 +933,12 @@ export class PreservedResume {
   /** Reap a seat {@link orphanedResumeSeat} found, then wait for its principal to leave presence so
    *  the relaunch's readiness cannot match the dead seat's row. Returns the refusal when the reap
    *  proves nothing or the principal stays live, which means another process holds it. */
-  private async reapOrphanedResumeSeat(principal: string, reference: RuntimeReference): Promise<string | undefined> {
+  private async reapOrphanedResumeSeat(entry: ManagerResumeAgent, principal: string, reference: RuntimeReference): Promise<string | undefined> {
     try {
-      const evidence = await requireRuntimeReap(await this.deps.recordedRuntime(reference.kind), reference);
+      const runtime = await this.deps.recordedRuntime(reference.kind);
+      const ending = matchingSeatEnding(this.config.workspaceRoot, this.config.space, entry.name, this.managerInstanceId, entry.identity.lifecycleUid);
+      const note = ending ? EndingNote.requested(ending.target, "orphan-resume-reap") : EndingNote.unrecordedRequest();
+      const evidence = await requireRuntimeReap(runtime, reference, note);
       console.error(`resume: reaped orphaned seat ${reference.kind}:${reference.id} of retained principal "${principal}" (${evidence.detail})`);
     } catch (e) {
       return `retained principal "${principal}" is already live and its recorded seat ${reference.kind}:${reference.id} could not be reaped: ${rejectionText(e)}`;
@@ -1194,7 +1199,9 @@ export class PreservedResume {
       const custody = await this.reserveCustody(runtime);
       if (custody) await this.recordSlotCustody({ name: entry.name, id: resumeId, lifecycleUid: entry.identity.lifecycleUid }, custody);
       prepared.spawned = true;
-      const spec: ScopedLaunchSpec = prepared.spec;
+      const spec: ScopedLaunchSpec & EndingLaunch = prepared.spec;
+      const ending = entry.identity.mode === "open" ? undefined : beginSeatEnding(this.config.workspaceRoot, this.config.space, this.managerInstanceId, entry.identity.lifecycleUid, false);
+      spec[runEnding] = ending;
       const keep = spec.sessionStatePath !== undefined && reopensStoppedRun(this.config, this.state, connector, runtime);
       if (keep) spec[beforeWorkScopeLaunch] = (reference, pid) => {
         unplaced = supervised === undefined;
@@ -1205,6 +1212,7 @@ export class PreservedResume {
           crashes: supervised?.crashes ?? [], supervise: supervised?.policy,
           ...launchEvidence({ pid, workReference: reference }),
         });
+        bindSeatEnding(ending, this.config.workspaceRoot, this.config.space, entry.name, entry.identity.lifecycleUid);
       };
       if (supervised) supervised.attempt = { unconfirmed: true };
       const handle = await this.spawnCustodied(runtime, entry.name, spec, entry.launch.cwd, custody, entry.launch.connector);

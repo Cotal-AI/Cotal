@@ -841,9 +841,10 @@ export class CommandDispatch {
     if (process.platform === "win32" && target.handle.kind === "pty") {
       return this.stopWindowsSeat(target, graceful, true, cause).finally(endStart).then(() => ({ ok: true, data: { name: target.name, stopped: true, graceful } }));
     }
-    this.stopHandle(target, graceful, cause);
+    const failure = this.stopHandle(target, graceful, cause);
     this.parts.seatStop.trackStoppedHandle(target, true, cause);
     endStart();
+    if (failure !== undefined) return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: failure };
     return { ok: true, data: { name: target.name, stopped: true, graceful } };
   }
 }

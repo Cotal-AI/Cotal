@@ -37,7 +37,7 @@ export function terminalWriter(fd: number, open: () => boolean): (text: string |
   };
 }
 
-export function startDarwinTerminal(prepare: (slave: string) => PreparedPtyWork) {
+export function startDarwinTerminal(prepare: (slave: string) => PreparedPtyWork, beforeStop: () => void) {
   const { native } = createRequire(import.meta.url)("@lydell/node-pty") as { native: Native };
   const pair = native.open(DEFAULT_COLS, DEFAULT_ROWS);
   let master: ReadStream | undefined;
@@ -49,7 +49,7 @@ export function startDarwinTerminal(prepare: (slave: string) => PreparedPtyWork)
     const child = spawn(work.command, work.args, { cwd: work.cwd, env: work.env, stdio: "ignore", windowsHide: true });
     child.on("error", () => {});
     try { work.record(child.pid); }
-    catch (error) { child.kill("SIGKILL"); throw error; }
+    catch (error) { beforeStop(); child.kill("SIGKILL"); throw error; }
     // Keep the slave open until the relay finishes passing the terminal's final output.
     child.once("close", () => closeSync(pair.slave));
     const stream = master;

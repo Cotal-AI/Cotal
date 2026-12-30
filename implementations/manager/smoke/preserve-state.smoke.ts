@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
@@ -20,9 +21,13 @@ import {
   type Connector,
   type LaunchOpts,
   type LaunchSpec,
+  type RuntimeReference,
+  type SpaceAuth,
 } from "@cotal-ai/core";
 import { codexConnector } from "@cotal-ai/connector-codex";
 import { startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
+import { readRunEnding } from "@cotal-ai/seat";
+import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, OFFICIAL_CONNECTORS, readSeatCheckpoint, seatCheckpointDir, setFullAccess } from "@cotal-ai/workspace";
 import { changeSeatSkills, prepareSeatSkills, seatSkillsDir } from "@cotal-ai/workspace";
 // The two shipped entry points the cut and the resume call, so these checks run the operator's
@@ -35,6 +40,7 @@ import { admitAndRestoreSeatCheckpoints } from "../../cli/src/lib/seat-resume.js
 import { resolveUpMaxAgents } from "../../cli/src/commands/up-args.js";
 import { Manager, type ManagerResumeIdentity, type ManagerResumeAgent, type ManagerResumeInventory } from "../src/manager.js";
 import { MAX_RESUME_CONTROL_BYTES, parseResumeControlArgs, readReleasedSeatReference, seatRecordPath, writeSeatRecord } from "../src/resume.js";
+import { beginSeatEnding, bindSeatEnding, matchingSeatEnding } from "../src/seat-ending.js";
 
 let failures = 0;
 function check(label: string, condition: boolean, extra?: unknown): void {
@@ -121,6 +127,8 @@ function silentExitHandle(name: string): AgentHandle & { exitSilently(): void } 
   };
 }
 
+const orphanEndingOnly = process.argv.includes("--cell=resume-orphan-ending");
+if (orphanEndingOnly && process.platform !== "linux") skipSuite("resume orphan ending requires the isolated Linux fixture");
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 const root = mkdtempSync(join(tmpdir(), "cotal-preserve-"));
 const agentsDir = join(root, ".cotal", "agents");
@@ -340,6 +348,72 @@ const preserveAuth: Pick<AuthProvider, "kind" | "name" | "agentBearerCommand" | 
   },
 };
 registry.register(preserveAuth as unknown as AuthProvider);
+
+async function retainedSeatWithEnding(name: string, space: string, instanceId: string, auth: SpaceAuth) {
+  const identity = newIdentity(), lifecycleUid = mintLifecycleUid();
+  const path = agentLifecycleSecretFilePaths(root, space, name, lifecycleUid).creds;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, await mintCreds(auth, identity, "agent", { lifecycleUid }), { mode: 0o600 });
+  const base = retainedSeatInventory(space, root, lifecycleUid, { configPath: personaPath, configSha256: digest(personaPath) }).agents[0]!;
+  const entry = {
+    ...base, name, dependencies: [personaPath],
+    identity: { mode: "static", id: identity.id, lifecycleUid, credential: { kind: "file", path, sha256: digest(path) } },
+  } satisfies ManagerResumeAgent;
+  writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId, crashes: [], agent: entry });
+  const target = beginSeatEnding(root, space, instanceId, lifecycleUid, false);
+  assert.ok(target, `could not reserve ending for ${name}`);
+  bindSeatEnding(target, root, space, name, lifecycleUid);
+  const match = matchingSeatEnding(root, space, name, instanceId, lifecycleUid);
+  assert.ok(match?.row.state === "running" && match.row.runId === target.runId && match.row.recordDigest);
+  return { entry, target, digest: match.row.recordDigest };
+}
+
+async function checkResumeOrphanEnding(): Promise<void> {
+  const space = "preserve-smoke", instanceId = mintLifecycleUid(), attemptId = "resume-orphan-ending";
+  const auth = await createSpaceAuth(space);
+  const first = await retainedSeatWithEnding("orphan_resume_first", space, instanceId, auth);
+  const second = await retainedSeatWithEnding("orphan_resume_second", space, instanceId, auth);
+  const snapshot = ({ target }: typeof first) => {
+    const { runId, state, cause, recordDigest } = readRunEnding(target.path);
+    return { runId, state, cause, recordDigest };
+  };
+  const reference = { kind: "fake", id: "orphan-resume-first" };
+  const { id: actor, lifecycleUid } = first.entry.identity;
+  const launches: string[] = [];
+  let orphanLive = true;
+  const reaps: Array<{ ref: RuntimeReference; first: ReturnType<typeof snapshot>; second: ReturnType<typeof snapshot>; launches: number }> = [];
+  const manager = managerWith((name) => { launches.push(name); return fakeHandle(name); }, { resumeAttemptId: attemptId });
+  manager["auth"] = auth;
+  manager["managerInstanceId"] = instanceId;
+  manager["readStaticReconcileSlot"] = async (alias) => alias === first.entry.name ? {
+    alias, actor, lifecycleUid, owner: DEV_OWNER, phase: "active", ownerInstanceId: instanceId,
+    managerInstance: "predecessor", credentialIds: [], runtime: reference,
+  } : undefined;
+  Object.assign(manager["runtime"], { reap: async (ref: RuntimeReference) => {
+    reaps.push({ ref, first: snapshot(first), second: snapshot(second), launches: launches.length });
+    orphanLive = false;
+    return { outcome: "reaped", detail: "fixture orphan ended" };
+  } });
+  const ep = manager["ep"], managedRoster = ep.getRoster.bind(ep);
+  ep.getRoster = () => orphanLive ? [{ card: { id: principalKey(DEV_OWNER, actor).key, name: first.entry.name, kind: "agent" },
+    lifecycleUid, status: "idle", ts: Date.now() }, ...managedRoster()] : managedRoster();
+
+  const resumed = await control(manager, "admin", "resumePreserved", { attemptId, inventory: inventoryOf(first.entry, second.entry) });
+  const expected = [{ ref: reference, launches: 0,
+    first: { runId: first.target.runId, state: "requested", cause: "orphan-resume-reap", recordDigest: first.digest },
+    second: { runId: second.target.runId, state: "running", cause: undefined, recordDigest: second.digest },
+  }];
+  check("resume orphan reap records the first retained run and leaves the second running",
+    isDeepStrictEqual(reaps, expected) && resumed.ok && launches.join() === [first.entry.name, second.entry.name].join(),
+    { reaps, expected, launches, resumed });
+}
+
+if (orphanEndingOnly) {
+  try { await checkResumeOrphanEnding(); }
+  finally { rmSync(root, { recursive: true, force: true }); }
+  emitSentinel({ passed: failures === 0 ? 1 : 0, failed: failures });
+  process.exit(failures === 0 ? 0 : 1);
+}
 
 // Fence and drain: an accepted async control request completes before children stop, while later
 // lifecycle work is rejected immediately. The exit watcher fires from stop() but must not clean up.
@@ -1175,6 +1249,8 @@ let openInventory: ManagerResumeAgent;
   const retried = await replacement.resumePreserved(survivorInventory);
   check("replacement retry ignores an offline survivor ghost", retried.ok && spawns === 1, retried.error);
 }
+
+if (process.platform === "linux") await checkResumeOrphanEnding();
 
 // A same-principal survivor stays authoritative even when its lifecycle uid differs from the
 // requested inventory. A successor or foreign incarnation cannot be bypassed as a predecessor ghost.

@@ -33,7 +33,7 @@ import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
 import { registry } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, killAndAwaitExit, emitSentinel } from "@cotal-ai/smoke-kit";
-import { identityVerdict, type SeatRecord } from "@cotal-ai/seat";
+import { EndingNote, identityVerdict, type SeatRecord } from "@cotal-ai/seat";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -264,7 +264,7 @@ try {
   const fakeRef = { kind: "pty" as const, id: "0123456789abcdef0123456789abcdef" };
   let reapThrew: unknown;
   try {
-    await requireRuntimeReap((mgr as unknown as { runtime: import("../src/runtime/index.js").Runtime }).runtime, fakeRef);
+    await requireRuntimeReap((mgr as unknown as { runtime: import("../src/runtime/index.js").Runtime }).runtime, fakeRef, EndingNote.unrecordedRequest());
   } catch (e) {
     reapThrew = e;
   }

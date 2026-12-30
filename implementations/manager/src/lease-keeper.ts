@@ -1,9 +1,11 @@
 import type { CotalEndpoint, ManagerLeaseInfo } from "@cotal-ai/core";
 import { MANAGER_LEASE_TTL_MS, awaitLeaseExpiry, leaseRemainingMs, rejectionText } from "@cotal-ai/core";
+import { EndingNote } from "@cotal-ai/seat";
 import { probeLiveness } from "@cotal-ai/workspace";
 import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+import { hasProcessBoundEnding, seatEndingOf } from "./seat-ending.js";
 
 /** How long a clean stop keeps trying to release its liveness lease when the broker does not answer
  *  (#3916). The client redials a lost broker every 2 s, so a connection dropped by an outage of up to
@@ -49,6 +51,7 @@ type LeaseState = "held" | "held-unrenewed" | "gone" | "unknown";
 export interface LeaseKeeperDeps {
   endpoint: () => CotalEndpoint;
   stopping: () => boolean;
+  recordLostLease?: () => void;
 }
 
 /** Builds the {@link LeaseKeeperDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -57,6 +60,12 @@ export function leaseKeeperDeps(m: Manager): LeaseKeeperDeps {
   return {
     endpoint: () => m["ep"],
     stopping: () => m["leaseStopping"],
+    recordLostLease: () => {
+      for (const agent of m["agents"].values()) {
+        if (hasProcessBoundEnding(agent.handle) || m["isProcessBoundSeat"](agent))
+          EndingNote.unasked(seatEndingOf(agent.handle), "unexplained", "manager-lost-lease", Date.now());
+      }
+    },
   };
 }
 
@@ -273,6 +282,7 @@ export class LeaseKeeper {
             // that this one was gone, so this exit leaves what a crash would, and seats a custodian or
             // multiplexer owns outlive it the same way.
             console.error(`! manager instance ${this.managerInstanceId} finds its liveness lease key held by ${verdict.by}, not by this process (renew: ${why}); that process serves this instance now, so this one stops serving and exits (space "${this.config.space}")`);
+            this.deps.recordLostLease?.();
             process.exit(1);
           case "unknown":
             this.noteLease("unknown", `could not renew its liveness lease (${why}) or re-read it (${verdict.why}); serving, retrying until the broker answers`);

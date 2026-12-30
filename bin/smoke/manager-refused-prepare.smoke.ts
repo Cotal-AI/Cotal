@@ -17,19 +17,113 @@
  * Run: pnpm smoke:manager-refused-prepare
  */
 import assertBase from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { spaceSegment } from "@cotal-ai/workspace";
+import { countedAssert, createSuite, emitSentinel } from "@cotal-ai/smoke-kit";
+import { bootIdentity, managerMachineId, seatRecordPath, spaceSegment } from "@cotal-ai/workspace";
+import { endingBytes } from "@cotal-ai/seat";
+import { endingState, printEndingEvidence, type EndingEvidence } from "../../implementations/manager/smoke/_restart-ending-evidence.js";
 import { hostedManagerChildren, hostToWithdraw } from "../daemon/manager-children.js";
 import { ManagerUnit } from "../daemon/manager-unit.js";
 import { endIndependentManagers } from "../daemon/manager-unit-offline.js";
+import { decodeExternalFrame } from "../daemon/manager-supervisor.js";
 import type { Live } from "../daemon/manager.js";
 
 const counted = countedAssert(assertBase);
 const assert: typeof assertBase = counted.assert;
+
+/** Use the live service controller with a host that models a proven native signal or an observed
+ * root exit. The seat row is seeded because this fixture never starts a native service or job. */
+async function endingAtServiceBoundary(kind: "force" | "observer" | "requested-ipc" | "plain-ipc" | "old-ipc"): Promise<boolean> {
+  const root = mkdtempSync(join(tmpdir(), "ending-service-"));
+  const space = "ending-service", name = "worker", uid = "a".repeat(26), instanceId = "b".repeat(26), runId = "c".repeat(26);
+  const file = seatRecordPath(root, space, name);
+  mkdirSync(dirname(file), { recursive: true });
+  const record = JSON.stringify({ version: "cotal-seat-record/v2", state: "live", instanceId, agent: { name, identity: { lifecycleUid: uid } } });
+  writeFileSync(file, record, { mode: 0o600 });
+  const boot = bootIdentity();
+  assert.ok(boot);
+  const dir = join(root, ".cotal", "seat-endings", spaceSegment(space), instanceId, uid);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, `${runId}.json`), endingBytes({ version: 1, instanceId, lifecycleUid: uid, runId, boot, host: managerMachineId(),
+    once: false, state: "running", at: Date.now(), recordDigest: createHash("sha256").update(record).digest("hex"),
+    manager: { pid: 4242, start: "fixture", processBound: true },
+  }), { mode: 0o600 });
+  const disk = () => endingState(root, space, name, uid);
+  const before = disk();
+  const requestOpen = kind === "force" || kind === "requested-ipc";
+  let live = true;
+  let atSignal: EndingEvidence | undefined;
+  let frame: Record<string, unknown> | undefined;
+  const events: string[] = [];
+  const host = {
+    alive: () => live,
+    verify: async () => { events.push("verify"); return "0123456789abcdef0123456789abcdef"; },
+    signal: async (_location: unknown, signal: string) => {
+      events.push(signal);
+      atSignal = disk();
+      live = false;
+    },
+    stop: async () => { events.push("native-stop"); throw new Error("fixture: native cooperative stop refused"); },
+    readRecord: () => { throw new Error("fixture has no separate process-exit receipt"); },
+  };
+  const unit = new ManagerUnit(host as never, { file: "-", identity: "-", socket: "-", unit: "ending-service" },
+    { v: 1, nonce: "a".repeat(64), version: "0.0.0" }, { pid: 4242, birth: "fixture", launch: "fixture" },
+    async (received) => {
+      const decoded = decodeExternalFrame(received as Record<string, unknown>);
+      if (decoded?.kind === "machine-generation" && decoded.op === "inspect")
+        return { kind: "machine-generation-result", attemptId: decoded.attemptId, op: "inspect", seats: 1, ok: true };
+      frame = decoded;
+      if (kind === "force") throw new Error("fixture: the Manager did not accept the stop frame");
+      live = false;
+      return { ok: true };
+    }, { root, space });
+  try {
+    if (kind === "force") {
+      await unit.stopOrEnd(5_000);
+      assert.equal(live, false);
+      assert.deepEqual(events.slice(-3), ["native-stop", "verify", "SIGKILL"]);
+      assert.ok(atSignal);
+      printEndingEvidence("forced-service-stop", { requestOpen, before, atSignal, after: disk(), events, modeledHost: true });
+      return atSignal.endings.some(({ state }) => state === "requested");
+    }
+    const observed = new Promise<EndingEvidence>((resolve) => unit.once("exit", () => resolve(disk())));
+    if (kind === "observer") live = false;
+    else if (kind === "old-ipc") assert.equal(await unit.stop(), true);
+    else {
+      const child: Live = { view: { space, state: "answering", restarts: 0 }, stopping: false, failures: 0, child: unit, exited: observed.then(() => {}) };
+      await hostedManagerChildren({ home: root, notify: () => {} }).stopChild(child, undefined, requestOpen);
+      assert.equal(frame?.kind, "stop");
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), 4_000); });
+    const atExit = await Promise.race([observed, deadline]).finally(() => clearTimeout(timer));
+    assert.ok(atExit, "the service must see the fixture Manager's end");
+    printEndingEvidence(`service-${kind}`, { requestOpen, before, atExit, frame: frame ?? null, modeledHost: true });
+    return kind === "observer" ? atExit.endings.some(({ state }) => state === "unexplained")
+      : frame?.requested === (kind === "old-ipc" ? undefined : requestOpen);
+  } finally {
+    unit.release();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function endingCells(): Promise<void> {
+  const suite = createSuite();
+  for (const kind of ["force", "observer", "requested-ipc", "plain-ipc", "old-ipc"] as const) {
+    try { suite.check(`service ending boundary: ${kind}`, await endingAtServiceBoundary(kind)); }
+    catch (error) { suite.check(`service ending boundary: ${kind} (fixture or action failed)`, false, error); }
+  }
+  suite.finish();
+}
+
+if (process.argv.includes("--ending-writers")) {
+  await endingCells();
+  process.exit(process.exitCode ?? 0);
+}
 
 type Native = "verify" | "signal" | "stop";
 function fixture() {

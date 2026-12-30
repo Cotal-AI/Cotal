@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import { assertRecordIdentity, bootIdentity, defaultStartToken, isBootIdentity, managerMachineId, processGroupMembers } from "@cotal-ai/workspace";
-import { processStatFields, statRuns } from "@cotal-ai/seat";
+import { processStatFields, statRuns, type EndingNote } from "@cotal-ai/seat";
 import { rejectionText, type AgentHandle, type Runtime } from "@cotal-ai/core";
 import { withTimeout } from "../manager-timeout.js";
 import type { SeatRecord, StoppedExecution } from "../resume.js";
@@ -92,10 +92,13 @@ export function recordedProcessExited(identity: { pid: number; start: string }):
   return verdict.kind === "gone" || verdict.kind === "mismatch";
 }
 
+export const UNRECORDED_SCOPE_END = "its ending could not be saved and it may start again after a computer restart";
+
 export async function stoppedScopeRefusal(
   execution: StoppedExecution,
   runtime: Pick<Runtime, "kind" | "closeWorkScope" | "workScope">,
   timeoutMs: number,
+  ending: EndingNote,
 ): Promise<string | undefined> {
   const reference = execution.workReference;
   if (!reference) {
@@ -110,6 +113,7 @@ export async function stoppedScopeRefusal(
     return `runtime ${runtime.kind} cannot match the record to what the earlier run started`;
   try {
     await withTimeout(runtime.closeWorkScope(reference), timeoutMs, "the check did not finish in time");
+    if (ending.kind === "requested" && !ending.confirmed) return UNRECORDED_SCOPE_END;
   } catch (error) {
     const detail = rejectionText(error);
     if (/no readable launch record|reservation is missing|ENOENT/.test(detail)) return "no readable launch record for what this run started";

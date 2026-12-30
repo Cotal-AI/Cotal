@@ -40,7 +40,7 @@ import {
   managerMaxAgentsFlag, parseManagerMaxAgentsFlag, inspectManagerMaxAgents, recordManagerMaxAgents,
   brokerRevocationForDaemonEndpoint, DAEMON_ENDPOINT_BOOTSTRAPS,
 } from "@cotal-ai/workspace";
-import { Manager } from "./manager.js";
+import { Manager, type ManagerStopOptions } from "./manager.js";
 import { parentGenerationHandler } from "./parent-generation.js";
 import { preservationOf } from "./preservation.js";
 import { managerSetCommand } from "./manager-set-command.js";
@@ -355,13 +355,44 @@ function answerConnectionQuestion(frame: { kind?: unknown; attemptId?: unknown }
   return true;
 }
 
+type ShutdownOrigin = NodeJS.Signals | "idle" | "hosted" | undefined;
+
+function shutdownDecision(mgr: Manager, context: { root: string; space: string }, service: ManagerServiceChild | undefined, signal: ShutdownOrigin, hostedRequested?: boolean):
+  { withAgents: boolean; request?: NativeServiceStopRequest; unasked?: ManagerStopOptions["unasked"] } | undefined {
+  if (signal === "idle") {
+    console.error(`• manager: no agents for ${service?.idleExitSeconds} s; stopping (space ${context.space})`);
+    return { withAgents: false, unasked: "idle" };
+  }
+  if (signal === "hosted") return { withAgents: false, unasked: hostedRequested === true ? undefined : "signal" };
+  if (service) {
+    if ((signal === "SIGTERM" || signal === "SIGHUP") && !managerServiceStopRequested(service)) {
+      console.error(`• manager: received ${signal} with no stop request; stopping with the default agent policy (space ${context.space})`);
+      return { withAgents: false, unasked: "signal" };
+    }
+    try {
+      const request = acceptManagerServiceStop(mgr, service);
+      return { withAgents: request.withAgents, request };
+    } catch {
+      console.error(c.yellow("! the managed manager stop handoff was not accepted; inspect its original request and phase records"));
+      return undefined;
+    }
+  }
+  const decision = consumeManagerShutdownIntent(context);
+  if (decision.warning) console.error(c.yellow(`! ${decision.warning}`));
+  return { withAgents: decision.withAgents, unasked: signal !== undefined && signal !== "SIGINT" && !decision.requested ? "signal" : undefined };
+}
+
 /** Answer only on the owning daemon's private parent channel. */
-function serveParentGeneration(mgr: Manager, control: MachineManagerControl): void {
+function serveParentGeneration(mgr: Manager, control: MachineManagerControl, stop: (requested: boolean | undefined) => void): void {
   control.terminals?.((request, socket) => mgr.openDirectTerminal(request, socket));
   const generation = parentGenerationHandler(mgr, control.send);
   control.receive((raw: unknown) => {
     if (!raw || typeof raw !== "object") return;
-    const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown };
+    const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown; requested?: unknown };
+    if (frame.kind === "manager-unit-stop") {
+      stop(typeof frame.requested === "boolean" ? frame.requested : undefined);
+      return;
+    }
     if (frame.kind === "machine-agents" && typeof frame.attemptId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(frame.attemptId)) {
       try { control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: true, agents: mgr.hostedAgents() }); }
       catch { control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: false }); }
@@ -861,7 +892,6 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     console.error(c.red(`✗ ${rejectionText(e)}`));
     process.exit(1);
   }
-  if (control) serveParentGeneration(mgr, control);
   // Until the settled record exists, a release only drops a managed child's exact starting slot.
   // A failed start or a stop that wins the start leaves no settled legacy record behind.
   let releaseSettledRecord: (() => void) | undefined;
@@ -874,34 +904,18 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   let startFailed = false;
   let stopped: Promise<void> | undefined;
   let disposeObserver: (() => void) | undefined;
-  const shutdown = (signal?: NodeJS.Signals | "idle") => {
+  const shutdown = (signal?: ShutdownOrigin, hostedRequested?: boolean) => {
     if (shuttingDown) return;
-    let request: NativeServiceStopRequest | undefined;
-    let withAgents: boolean;
-    if (signal === "idle") {
-      console.error(`• manager: no agents for ${service?.idleExitSeconds} s; stopping (space ${space})`);
-      withAgents = false;
-    } else if (service && signal === "SIGTERM" && !managerServiceStopRequested(service)) {
-      // A SIGTERM from kill, a systemd stop or a system shutdown carries no request, so it runs the
-      // sparing stop and leaves no stop receipt. A SIGINT without one is still ignored below: Ctrl-C
-      // reaches this child together with the CLI that publishes the request.
-      console.error(`• manager: received SIGTERM with no stop request; stopping with the default agent policy (space ${space})`);
-      withAgents = false;
-    } else if (service) {
-      try { request = acceptManagerServiceStop(mgr, service); withAgents = request.withAgents; }
-      catch { console.error(c.yellow("! the managed manager stop handoff was not accepted; inspect its original request and phase records")); return; }
-    } else {
-      const decision = consumeManagerShutdownIntent({ root: managerRoot, space });
-      if (decision.warning) console.error(c.yellow(`! ${decision.warning}`));
-      withAgents = decision.withAgents;
-    }
+    const decision = shutdownDecision(mgr, managerContext, service, signal, hostedRequested);
+    if (!decision) return;
+    const { withAgents, request, unasked } = decision;
     shuttingDown = true;
     preservationOf(mgr)?.stopReleasedAdoptionRetry();
     disposeObserver?.();
     let withdrawal: "space" | "local" | undefined;
     try { withdrawal = control?.withdrawal?.(); }
     catch { withdrawal = "local"; } // An unreadable withdrawal cannot authorize remote retirement.
-    stopped = mgr.stop({ withAgents, local: withdrawal === "local", withdrawn: withdrawal === "space" })
+    stopped = mgr.stop({ withAgents, local: withdrawal === "local", withdrawn: withdrawal === "space", unasked })
     .then(() => {
       publishManagerSpareCapability(managerContext, false);
       releasePidRecord();
@@ -924,6 +938,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       if (!startFailed) process.exit(1);
     });
   };
+  if (control) serveParentGeneration(mgr, control, (requested) => shutdown("hosted", requested));
   const disposeLocalStop = process.platform === "win32"
     ? listenForLocalStop(canonicalLocalProcessPath(MANAGER_PIDFILE, managerContext), () => {
       console.error(`• manager: received local stop request, exiting (space ${space})`);
@@ -934,6 +949,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // default action there would strand the row for its whole TTL. stop() waits for start to settle.
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  if (process.platform !== "win32") process.on("SIGHUP", shutdown);
   try { await mgr.start(); }
   catch (error) {
     disposeLocalStop?.();

@@ -37,6 +37,8 @@ export interface SeatRecord {
    *  them refuses a protocol v2 `hello`. */
   space?: string;
   managerInstanceId?: string;
+  /** The managed lifecycle passed to this custodian at launch. Older records have no lifecycle pin. */
+  lifecycleUid?: string;
 }
 
 export function seatId(): string {
@@ -282,6 +284,8 @@ export function parseSeatRecord(text: string): SeatRecord {
   if (raw.space !== undefined && (typeof raw.space !== "string" || raw.space.length === 0)) throw new Error("seat record space is not a name");
   if (raw.managerInstanceId !== undefined && (typeof raw.managerInstanceId !== "string" || raw.managerInstanceId.length === 0))
     throw new Error("seat record managerInstanceId is not an instance id");
+  if (raw.lifecycleUid !== undefined && (raw.managerInstanceId === undefined || typeof raw.lifecycleUid !== "string" || !/^[a-z0-9]{26,32}$/.test(raw.lifecycleUid)))
+    throw new Error("seat record lifecycleUid is not a lifecycle of an assigned seat");
   return {
     version: RECORD_VERSION,
     id: raw.id,
@@ -298,5 +302,6 @@ export function parseSeatRecord(text: string): SeatRecord {
     ...(raw.artifacts !== undefined ? { artifacts: raw.artifacts } : {}),
     ...(raw.artifactRoot !== undefined ? { artifactRoot: raw.artifactRoot } : {}),
     ...(raw.space !== undefined && raw.managerInstanceId !== undefined ? { space: raw.space, managerInstanceId: raw.managerInstanceId } : {}),
+    ...(raw.lifecycleUid === undefined ? {} : { lifecycleUid: raw.lifecycleUid }),
   };
 }

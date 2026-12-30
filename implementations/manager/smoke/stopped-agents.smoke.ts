@@ -15,12 +15,14 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { mintLifecycleUid, newIdentity, pinProcess, principalKey, reapTabAgent, type AgentHandle, type PinnedProcess, type RuntimeReference } from "@cotal-ai/core";
 import { createSuite, privateUserHome, skipSuite } from "@cotal-ai/smoke-kit";
 import { Manager, type FreeSlotCause, type ManagedAgent, type ManagerOptions } from "../src/manager.js";
-import { writeReleasedSeatReference } from "../src/resume.js";
+import { beginSeatEnding, bindSeatEnding, matchingSeatEnding } from "../src/seat-ending.js";
+import { launchEvidence } from "../src/runtime/stopped-processes.js";
+import { readSeatRecord, writeSeatRecord, writeReleasedSeatReference } from "../src/resume.js";
 
 if (process.platform === "win32") skipSuite("a tab agent's process is not recorded on Windows");
 
 const { check, finish, passed, failed } = createSuite();
-const CELLS = 33;
+const CELLS = 34;
 const space = "stopped-agents", owner = `u_${"a".repeat(26)}`;
 const home = privateUserHome();
 process.env.COTAL_HOME = home.dir;
@@ -111,6 +113,32 @@ class Computer {
 const LOOKS_MS = 4_500;
 
 try {
+  {
+    const computer = new Computer(), pinned = await program(), name = "ordered", uid = computer.leave(name, pinned);
+    const { root, instanceId } = computer, hash = "0".repeat(64);
+    const file = (part: string) => ({ kind: "file" as const, path: join(root, part), sha256: hash });
+    writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId, crashes: [], ...launchEvidence({ pid: pinned.pid }), agent: {
+      space, name, identity: { mode: "user", owner, actor: name, lifecycleUid: uid, actorToken: file("actor"),
+        sentinelCredential: file("sentinel"), health: { kind: "file", path: join(root, "health") } },
+      launch: { connector: "pi", runtime: "herdr", cwd: root, events: false, allowSubscribe: [],
+        source: { kind: "persona", ref: name, configPath: join(root, "persona"), configSha256: hash } },
+      dependencies: [], spawner: "operator", startedAt: new Date().toISOString(),
+    } });
+    bindSeatEnding(beginSeatEnding(root, space, instanceId, uid, false), root, space, name, uid);
+    const state = () => matchingSeatEnding(root, space, name, instanceId, uid)?.row.state;
+    const before = state(), next = computer.manager().loadPending(), retirement = next["retirement"];
+    let atExit: ReturnType<typeof state>;
+    const exited = retirement.seatExited.bind(retirement);
+    retirement.seatExited = target => { atExit = state(); exited(target); };
+    next.startPending();
+    const freed = await until(() => !next.holds(name), 20_000);
+    next.end();
+    const later = computer.next();
+    check("a successor finishes the ordered stop as requested and leaves no seat to recover on the next start",
+      before === "running" && atExit === "requested" && freed && !alive(pinned.pid) && !readSeatRecord(root, space, name) && !later.holds(name),
+      { before, atExit, freed });
+    later.end();
+  }
   for (const kind of ["herdr", "tmux"]) {
     const computer = new Computer(), pinned = await program(), uid = computer.leave("builder", pinned, { kind }), left = computer.files(), written = computer.read(uid), text = JSON.stringify(written), said = logs.length;
     check(`${kind}: with the unproved retirement the Manager writes down the program and its terminal, and no path or command`, left.join() === [`${uid}.retirement`, `${uid}.json`].sort().join()

@@ -146,7 +146,7 @@ export async function assertManagerLaunchAgentProcess(file: string, receipt: Man
   }
 }
 
-export async function bootoutManagerLaunchAgent(file: string, receipt: ManagerLaunchdReceipt, expected?: { pid: number; birth: string }, requireExit = false): Promise<void> {
+export async function bootoutManagerLaunchAgent(file: string, receipt: ManagerLaunchdReceipt, expected?: { pid: number; birth: string }, requireExit = false, beforeForce?: () => void): Promise<void> {
   const job = await observeManagerLaunchAgent(file, receipt, requireExit);
   if (!job) {
     if (expected && processBirth(expected.pid) === expected.birth) throw new Error("The hosted Manager is still alive after its LaunchAgent went away");
@@ -155,6 +155,7 @@ export async function bootoutManagerLaunchAgent(file: string, receipt: ManagerLa
   if (expected ? (job.pid !== expected.pid || processBirth(expected.pid) !== expected.birth) : job.pid !== undefined || (requireExit && !job.exited)) {
     throw new Error("The hosted Manager LaunchAgent changed before removal");
   }
+  beforeForce?.();
   await managerLaunchctl(["bootout", `${managerLaunchdDomain()}/${receipt.label}`], 95_000);
   const deadline = Date.now() + 10_000;
   do {

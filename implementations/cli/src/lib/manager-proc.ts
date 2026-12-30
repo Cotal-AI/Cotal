@@ -2,18 +2,19 @@ import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, fstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { DEFAULT_SERVER, openPrivateAppend, writePrivateRecord } from "@cotal-ai/core";
+import { recordObservedManagerEnd } from "@cotal-ai/seat";
 import { daemonArgv } from "./self-exec.js";
 import { entryScript } from "../seed/paths.js";
 import { resolveRuntimeSpace } from "./status.js";
 import { cotalRoot } from "./paths.js";
 import {
   assertManagerCanSpare, armManagerShutdownIntent, assertRecordIdentity, disarmManagerShutdownIntent,
-  canonicalLocalProcessPath, commandIsCotalSupervisor, identityRecord, localProcessPath, parsePid, probeLiveness,
+  bootIdentity, canonicalLocalProcessPath, commandIsCotalSupervisor, identityRecord, localProcessPath, managerMachineId, parsePid, probeLiveness,
   readMeshRegistry, readPidfile, readProcessCommand, readProcessRecord, reclaimDeadPreUpgradeRecord,
   MANAGER_DELIVERY_AWARE_MARKER, MANAGER_LOGFILE, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MANAGER_SPARE_CAPABILITY,
   type CommandReader, type LivenessProbe, type LocalProcess, type LocalProcessContext, type ManagerSpareSeats, type ProcessIdentityRecord,
   type ProcessRecord, type ProcessRecordState, type SeatCap,
-  parsePositiveIntegerFlag, seatCapText, verifyIdentityPin, writePidPair,
+  parsePositiveIntegerFlag, seatCapText, seatRecordPath, spaceSegment, verifyIdentityPin, writePidPair,
 } from "@cotal-ai/workspace";
 import { c } from "../ui.js";
 import { stopLocalProcess } from "./local-process-stop.js";
@@ -578,6 +579,7 @@ export async function stopManager(
   let spared: SpareSeatRow[] | undefined;
   let spareSeats: ManagerSpareSeats | undefined;
   let legacyManagerSpareUnverified = false;
+  let endingUnconfirmed = false;
   if (!withAgents) {
     const pin = verifyIdentityPin(PID_PATH(space, root));
     if (pin.kind === "legacy") legacyManagerSpareUnverified = true;
@@ -595,12 +597,21 @@ export async function stopManager(
         if (!withAgents)
           console.error(c.dim("could not verify that this legacy manager can spare its managed agents; signalling it for upgrade compatibility"));
       }
-      if (withAgents) armManagerShutdownIntent(context, attempt);
-      else if (attempt.target.token !== undefined) spareSeats = assertManagerCanSpare(context, undefined, attempt.target);
+      if (!withAgents && attempt.target.token !== undefined) spareSeats = assertManagerCanSpare(context, undefined, attempt.target);
+      armManagerShutdownIntent(context, { ...attempt, withAgents });
     },
     // Disarmed by the attempt that armed it, inside its reservation: a stop refused the reservation
     // never reaches this, so it cannot remove the intent of the stop that holds it.
-    afterFailedSignal: withAgents ? () => disarmManagerShutdownIntent(context) : undefined,
+    afterFailedSignal: () => disarmManagerShutdownIntent(context),
+    beforeForce: (target) => {
+      try {
+        const boot = bootIdentity();
+        if (boot) endingUnconfirmed = !recordObservedManagerEnd({
+          recordsDir: dirname(seatRecordPath(root, space, "agent")), endingsDir: join(root, ".cotal", "seat-endings", spaceSegment(space)),
+          boot, host: managerMachineId(), manager: { pid: target.pid, start: target.token },
+        }, "requested", "forced-manager-stop", Date.now());
+      } catch { endingUnconfirmed = true; }
+    },
     afterExit: withAgents ? () => {
       // The manager claims the intent to select the policy and drops its pid record only after
       // shutdown succeeds. The CLI's cleanup of a forced or failed stop is not that evidence.
@@ -611,6 +622,7 @@ export async function stopManager(
     } : undefined,
   });
   if (!found) return false;
+  if (endingUnconfirmed) throw new Error("the Manager ended, but a seat ending could not be saved and the agent may start again after a computer restart");
   if (legacyManagerSpareUnverified) printLegacyManagerSpareUncertainty();
   else if (spared) printSparedAgents(spared, spareSeats);
   return found;

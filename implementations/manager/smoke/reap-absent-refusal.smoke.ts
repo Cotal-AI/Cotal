@@ -19,6 +19,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { EndingNote } from "@cotal-ai/seat";
 import { requireRuntimeReap } from "../src/runtime/index.js";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
@@ -34,7 +35,7 @@ const runtimeWith = (reap: () => Promise<unknown>) =>
 let threw: unknown;
 let returned: unknown;
 try {
-  returned = await requireRuntimeReap(runtimeWith(async () => ({ outcome: "absent" })), reference as never);
+  returned = await requireRuntimeReap(runtimeWith(async () => ({ outcome: "absent" })), reference as never, EndingNote.unrecordedRequest());
 } catch (e) { threw = e; }
 check(
   "#1554: an ABSENT reap outcome REFUSES instead of returning an outcome a caller can render",
@@ -58,6 +59,7 @@ try {
   reaped = await requireRuntimeReap(
     runtimeWith(async () => ({ outcome: "reaped", detail: "custodian signalled, child gone" })),
     reference as never,
+    EndingNote.unrecordedRequest(),
   );
 } catch (e) { reapedThrew = e; }
 check(
@@ -69,7 +71,7 @@ check(
 // (c) negative control: the pre-existing non-custodial refusal is untouched
 let nonCustodialThrew: unknown;
 try {
-  await requireRuntimeReap({ kind: "tmux" } as never, reference as never);
+  await requireRuntimeReap({ kind: "tmux" } as never, reference as never, EndingNote.unrecordedRequest());
 } catch (e) { nonCustodialThrew = e; }
 check(
   "CONTROL: a non-custodial runtime still refuses by name (the older contract is unchanged)",

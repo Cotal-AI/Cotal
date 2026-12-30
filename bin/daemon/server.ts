@@ -70,7 +70,7 @@ export interface RunningDaemon {
   prepareHostedHandoff(): Promise<boolean>;
   abortHostedHandoff(): void;
   abortGenerationRestart(): Promise<void>;
-  close(retainManagers?: boolean): Promise<void>;
+  close(retainManagers?: boolean, requested?: boolean): Promise<void>;
   readonly stopped: Promise<void>;
   readonly workerReady?: Promise<void>;
 }
@@ -566,18 +566,18 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   }, () => {}));
   const stopDiskFullRecheck = diskFull.startRecheck();
 
-  const close = (retainManagers = false): Promise<void> => {
+  const close = (retainManagers = false, requested?: boolean): Promise<void> => {
     if (retainManagers) retainStop.closing();
     if (!retainManagers && !retainedClose && !retainedStopCommitted) explicitShutdown = true;
     closed ??= (async () => {
       stopDiskFullRecheck();
       acks.close();
       const servicesClosed = services.close();
-      await worker.close(() => !explicitShutdown, retainedStopCommitted);
+      await worker.close(() => !explicitShutdown, retainedStopCommitted, requested ?? explicitShutdown);
       // Every service connection, its endpoint and its renewal source close before the socket does.
       await servicesClosed;
       await worker.settled().catch(error => { if (!opts.worker) throw error; });
-      if (opts.independentManagerUnits && explicitShutdown) await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, opts.sessionDir);
+      if (opts.independentManagerUnits && explicitShutdown) await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, opts.sessionDir, requested ?? true);
       for (const s of sockets) s.destroy();
       await endpoint.close();
       // The lock is released only once this daemon's own endpoint is gone. If its socket is still
