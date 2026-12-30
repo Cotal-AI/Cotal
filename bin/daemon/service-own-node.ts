@@ -162,7 +162,8 @@ export async function giveServiceOwnNode(paths: Pick<DaemonPaths, "state">, repo
 }
 
 /** Copies that nothing needs any more go, so a newer Node doesn't take another 120 MB each time. A copy stays while the unit file or a record beside
- *  the service names it, while the service runs on that Node, and while a process was started from it. When one of these can't be read, all stay. */
+ *  the service names it, while the service runs on that Node, and while a process was started from it. When a record or the service can't be read,
+ *  all stay. A process of another user can't be read and doesn't count. */
 export async function removeOldServiceNodes(paths: Pick<DaemonPaths, "state">, running: () => Promise<RunningService | undefined>): Promise<void> {
   const { state } = paths, store = join(state, "service-node");
   if (process.platform !== "linux" || !lstatSync(store, { throwIfNoEntry: false })?.isDirectory()) return;
