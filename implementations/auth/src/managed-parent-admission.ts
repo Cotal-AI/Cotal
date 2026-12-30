@@ -1,4 +1,5 @@
 import { readFileSync, rmSync, statSync, type BigIntStats } from "node:fs";
+import { lstat, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { assertCredentialIdTail, assertValidChannel, contractDigest, isLinkOperationId, mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly,
   type EpCaller, type IssuedCaller, type RunDelegation } from "@cotal-ai/core";
@@ -124,4 +125,40 @@ export function recordIssuedParentAdmission(dir: string, space: string, kind: "s
 
 export function runParentAdmissionKey(admission: unknown): string {
   return contractDigest(admission);
+}
+
+/** The notes of one sign-in. Every other file in the folder belongs to a grant, a start, a start attempt or a workflow. */
+const SIGN_IN_NOTE = /^generation(?:-seen|-root)?\.[0-9a-f]{64}\.json$/;
+/** A sign-in ends at most 15 minutes after its notes are written, and a start it asked for reads them within 5 more. */
+const SIGN_IN_NOTE_KEEP_MS = 60 * 60_000;
+const SIGN_IN_NOTE_SWEEP_MS = 10 * 60_000;
+
+/** Remove the notes of sign-ins that have ended, at most `limit` in one pass. Name and age decide, not the content: a note
+ *  of an ended sign-in proves nothing. One that can't be removed does not hold up the others. */
+export async function removeEndedSignInNotes(dir: string, { limit = 10_000, remove = unlink }: { limit?: number; remove?: (file: string) => Promise<void> } = {}): Promise<void> {
+  const folder = join(dir, "parent-evidence"), failures: unknown[] = [];
+  const gone = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+  const entries = await readdir(folder, { withFileTypes: true }).catch(error => { if (gone(error)) return []; throw error; });
+  let removed = 0;
+  for (const entry of entries) {
+    if (removed === limit) break;
+    if (!entry.isFile() || !SIGN_IN_NOTE.test(entry.name)) continue;
+    const file = join(folder, entry.name);
+    try {
+      if (Date.now() - (await lstat(file)).mtimeMs <= SIGN_IN_NOTE_KEEP_MS) continue;
+      await remove(file);
+      removed++;
+    } catch (error) { if (!gone(error)) failures.push(error); }
+  }
+  if (failures.length) throw new Error(`old sign-in notes that could not be removed: ${failures.length}; the first: ${failures[0] instanceof Error ? failures[0].message : String(failures[0])}`);
+}
+
+/** {@link removeEndedSignInNotes} for a caller that asks more often than the notes need. */
+export function signInNoteSweep(dir: string): () => Promise<void> {
+  let next = 0;
+  return async () => {
+    if (performance.now() < next) return;
+    next = performance.now() + SIGN_IN_NOTE_SWEEP_MS;
+    await removeEndedSignInNotes(dir);
+  };
 }

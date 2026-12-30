@@ -4,7 +4,7 @@
  *  is offered while the owner changes the agent's rights. */
 import nodeAssert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -32,7 +32,7 @@ import {
 } from "../src/index.js";
 import { startHostedAuthFixture, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { findManagedActor, withManagedGrantTransaction } from "../src/ledger.js";
-import { captureGrantOccurrence } from "../src/managed-parent-admission.js";
+import { captureGrantOccurrence, generationKey, readParentAdmission, removeEndedSignInNotes } from "../src/managed-parent-admission.js";
 
 if (process.argv[2] === "agent-bearer") {
   const raw = process.argv.slice(3);
@@ -280,12 +280,24 @@ try {
   callerNc = await connect({ servers: fx.servers, ...options, reconnect: false });
   const caller = await issuedUserCaller(callerNc, space, String(options.name), { owner, actor, uid });
   const starterConnectionId = callerNc.info?.client_id;
+  await removeEndedSignInNotes(stateDir);
   await checkEdit(service, callerNc, space, caller, idp.token, hook => { beforeIssuerRead = hook; });
   assert.equal(findManagedActor(stateDir, owner, "revoked"), undefined);
   const helper = findManagedActor(stateDir, owner, "worker");
   assert.equal(helper?.originalDelegation?.parent.lifecycleUid, uid);
   assert.deepEqual(helper?.scope, []);
   console.log("PASS hosted helper keeps the starter's base scope and immutable parent edge");
+  const start = helper?.originalDelegation?.occurrence;
+  assert.ok(start?.kind === "issued-spawn");
+  const startNote = () => readParentAdmission(stateDir, space, "spawn", start.subject);
+  const signInNote = () => readParentAdmission(stateDir, space, "generation", generationKey(caller));
+  const recorded = startNote(), notes = join(stateDir, "parent-evidence"), old = new Date(Date.now() - 2 * 60 * 60_000);
+  assert.ok(recorded && signInNote());
+  for (const name of readdirSync(notes)) utimesSync(join(notes, name), old, old); // STAND-IN: the age is set by hand.
+  await removeEndedSignInNotes(stateDir);
+  assert.equal(signInNote(), undefined);
+  assert.deepEqual(startNote(), recorded);
+  console.log("PASS a start keeps its own note when the notes of its starter's sign-in are removed");
   assert.ok(helper?.lifecycleUid);
   const peerStart = await remote.manager.startAgent({ name: "cleanup_peer", events: false }, `${owner}.cli`);
   assert.ok(peerStart.ok || /launch status uncertain/.test(peerStart.error ?? ""), peerStart.error);
