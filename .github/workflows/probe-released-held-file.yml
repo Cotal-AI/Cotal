@@ -1,0 +1,35 @@
+name: A held file during the Windows update (released versions)
+on:
+  push:
+    branches: [lane/probe-released-held-file]
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+jobs:
+  held:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, sparse-checkout: trial }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with: { node-version: '24' }
+      - shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          function Get-Setup($version, $sum) {
+            $file = "$env:RUNNER_TEMP\Cotal_${version}_x64-setup.exe"
+            Invoke-WebRequest "https://github.com/Cotal-AI/Cotal/releases/download/v$version/Cotal_${version}_x64-setup.exe" -OutFile $file
+            if ((Get-FileHash $file).Hash.ToLower() -ne $sum) { throw "another file for $version" }
+            $file
+          }
+          $first = Get-Setup '0.250.1' 'd6f6cd86c1bdd32ab927634ecffe343d4dc2daf6d4fedb3ac3ae92c82aa31456'
+          $next = Get-Setup '0.250.2' '73ceda0ff2f7e60309576b091a52efb221a3636e694275a07afc394a4c336dc7'
+          node trial/trial.mjs held $first $next
+      - if: always()
+        shell: pwsh
+        run: New-Item -ItemType Directory notes | Out-Null; Copy-Item "$env:LOCALAPPDATA\CotalSetup\*","$env:LOCALAPPDATA\cotal-trial*" notes -ErrorAction SilentlyContinue
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: notes, path: notes, if-no-files-found: ignore, retention-days: 3 }
