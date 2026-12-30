@@ -20,8 +20,8 @@ const onlyPermissionMode = (connector: string, unresolved: readonly string[] | u
 export const usesClaudePermissionMode = ({ launch }: ManagerResumeAgent): boolean => onlyPermissionMode(launch.connector, launch.unresolvedLaunchOptionKeys);
 
 /** Whether a launch has a private file of its lifecycle that goes when the agent does. */
-export const keepsLaunchFile = (connector: string, launch: Pick<ManagerResumeAgent["launch"], "source" | "unresolvedLaunchOptionKeys">): boolean =>
-  launch.source.kind === "inline" || onlyPermissionMode(connector, launch.unresolvedLaunchOptionKeys);
+export const keepsLaunchFile = (launch: Pick<ManagerResumeAgent["launch"], "source" | "unresolvedLaunchOptionKeys">): boolean =>
+  launch.source.kind === "inline" || !!launch.unresolvedLaunchOptionKeys?.length;
 
 /** Leave the file of the mode a start request named, where that is all it named. Returns the mode it is for. */
 export function saveClaudePermissionMode(root: string, lifecycleUid: string, connector: string, unresolved: readonly string[], options: Record<string, unknown> | undefined): ClaudePermissionMode | undefined {

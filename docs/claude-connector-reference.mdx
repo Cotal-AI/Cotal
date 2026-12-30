@@ -959,10 +959,10 @@ A new agent that takes a copy of the conversation starts in its own launch's mod
 
 The Manager's record of an agent names the `permission-mode` of its launch by listing the file
 `.cotal/run/inline/<lifecycle-uid>.claude-permission-mode.<mode>`, which goes with the agent. What is in
-that file, or lies beside it, changes nothing. Without the file the agent isn't started again. Cotal keeps
-the four modes above. An agent launched with another one, or with any other `--opt` beside it except
-`seat-mode=structured`, can't be put to sleep and isn't kept after a crash. The refusal names those
-options.
+that file, or lies beside it, changes nothing. Without the file the agent isn't started again. That
+holds for the four modes above. An agent launched with another one, or with other options beside it
+except `seat-mode=structured`, comes back with all of them from the secret store of its computer
+([sleep and wake](cli-agents.mdx#sleep-and-wake)).
 
 An agent launched with a mode can be started again after `cotal sleep`, after a crash, after a restart of
 its computer and under a Manager that took it over. `cotal down --preserve-state` still refuses while it

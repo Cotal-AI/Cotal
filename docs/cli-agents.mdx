@@ -117,6 +117,12 @@ Claude Code saves nothing of a conversation before its first turn. An agent that
 sleep too, and `cotal wake` then starts it in a new conversation. It refuses sleep while its `--prompt`
 has not begun, or when it was forked from another conversation and has had no turn since.
 
+An agent started with `--opt` comes back with the same options. The Manager keeps their values in the
+secret store of its computer until the agent is removed, and checks them again at each wake. If a value
+is missing there or was changed, the wake is refused and the agent stays asleep. An agent whose values
+weren't kept, such as one that an earlier version of Cotal started, can't sleep. Each refusal names the
+options and no value.
+
 After ordinary sleep, Pi can reopen a saved conversation in a custom session folder even if the
 Manager restarted. If the recorded file is missing, Pi starts a new conversation and gets a notice.
 If the Manager cannot verify the recorded file, the agent stays asleep. Pi seats put to sleep by an

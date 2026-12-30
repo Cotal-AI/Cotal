@@ -4,7 +4,8 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, parsePrincipalKey, presenceText, principalKey, registry, rejectionText, type Connector, type ControlReply, type EpCaller, type RuntimeReference } from "@cotal-ai/core";
 import { bootIdentity, isBootIdentity, previewSeatSkills } from "@cotal-ai/workspace";
-import { readRetainedSource } from "./retained-source.js";
+import { launchOptionsLost } from "./kept-launch-options.js";
+import { readWakeSource } from "./retained-source.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -721,6 +722,9 @@ export class ManagerSleep {
     if (sleepPolicy !== "stop" || !a.handle.waitForExit) {
       return { ok: false, code: "UNSUPPORTED", error: `runtime ${runtime.kind} does not support sleep in this release, so ${name} cannot sleep; stop it instead if it should end`, outcome: "not-executed" };
     }
+    // Nothing has stopped the agent yet, so it goes on where its options would not come back.
+    const lost = exited ? undefined : await launchOptionsLost(this.config, this.state.managerInstanceId!, a);
+    if (lost) return { ok: false, code: lost.gone ? "UNSUPPORTED" : "DEPENDENCY_UNAVAILABLE", error: `${name} cannot sleep: ${lost.message}`, outcome: "not-executed" };
     const liveChildren = this.runningChildren(a).map((c) => c.name);
     // A check names them in its answer: a caller can put them to sleep first.
     if (!exited && !now && !check && liveChildren.length > 0) {
@@ -1030,7 +1034,7 @@ export class ManagerSleep {
     const sleepInfo = entry.record.sleep;
     const retained = entry.record.agent;
     try {
-      const source = readRetainedSource(this.config.workspaceRoot, this.config.space, retained, true);
+      const source = await readWakeSource(this.config, this.state.managerInstanceId!, retained);
       if ("refusal" in source) return wakeDidNotStart(name, source.refusal);
       previewSeatSkills(name, source.skillChoice, { workspaceRoot: this.config.workspaceRoot, lifecycleUid: retained.identity.lifecycleUid });
     } catch (error) {

@@ -4,6 +4,7 @@ import { agentLifecycleSecretFilePaths, findMesh } from "@cotal-ai/workspace";
 import { controlShutdown } from "./control-shutdown.js";
 import { savedChatAtStop } from "./control-session.js";
 import { writeEndedSeatRecord } from "./resume.js";
+import { forgetLaunchOptions } from "./kept-launch-options.js";
 import { removeInlineSnapshot } from "./launch.js";
 import { recordsItsStop, unendedRecorded } from "./runtime/linux-stop.js";
 import { attachEndForCause } from "./names-capacity.js";
@@ -514,8 +515,11 @@ export class SeatStop {
 
   /** Remove one lifecycle's inline snapshot by the path its uid derives, never by a recorded one, so a
    *  resume inventory cannot point the removal at another file. Returns whether the file is gone. A
-   *  failure is logged, never thrown, because the callers must still schedule the teardown. */
+   *  failure is logged, never thrown, because the callers must still schedule the teardown. The kept values of its launch
+   *  options go too. Nothing waits for the secret store, and the next start of this Manager removes what is left there. */
   dropInlineSnapshot(name: string, lifecycleUid: string): boolean {
+    void forgetLaunchOptions(this.config, this.managerInstanceId, lifecycleUid)
+      .catch((error: unknown) => console.error(`! ${name}: its kept launch options could not be removed: ${rejectionText(error)}`));
     try {
       removeInlineSnapshot(this.config.workspaceRoot, lifecycleUid);
       return true;

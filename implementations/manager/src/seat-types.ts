@@ -187,6 +187,9 @@ export interface ManagedLaunch {
   /** The permission mode this Claude Code seat was started in. Its record lists the file that names it
    *  (claude-permission-mode.ts). */
   claudePermissionMode?: ClaudePermissionMode;
+  /** Set where the values of the other options are in the secret store (kept-launch-options.ts). Its record lists the
+   *  file that names it. It is never logged and never leaves this computer. */
+  launchOptionsDigest?: string;
 }
 
 export interface ManagedAgent {

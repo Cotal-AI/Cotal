@@ -1,15 +1,17 @@
 /**
  * What the launch of a retained seat takes from its own source, read again each time: the launch spec of
- * its manifest run, or its persona file, with the permission mode its start named beside it
- * (claude-permission-mode.ts). A retained entry holds none of it, because launch options can carry a
+ * its manifest run, or its persona file, with the options its start named beside it
+ * (claude-permission-mode.ts, kept-launch-options.ts). A retained entry holds none of it, because launch options can carry a
  * value nobody meant to keep. The resume reads it before it launches, and a preserving cut
  * before it stops a seat that the resume could not start.
  */
 import type { MeshLaunchAgent } from "@cotal-ai/core";
 import { rejectionText } from "@cotal-ai/core";
-import { loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, personaSkillChoice, type SkillChoice } from "@cotal-ai/workspace";
+import { loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, mergeLaunchOptions, personaSkillChoice, type SkillChoice } from "@cotal-ai/workspace";
 import { readClaudePermissionMode, usesClaudePermissionMode } from "./claude-permission-mode.js";
+import { wakeLaunchOptions } from "./kept-launch-options.js";
 import { launchSpecForRun } from "./launch.js";
+import type { ManagerConfig } from "./manager-config.js";
 import { readInlineOpenCodePermission, usesInlineOpenCodePermission } from "./inline-opencode-permission.js";
 import type { ManagerResumeAgent } from "./manager.js";
 
@@ -20,6 +22,18 @@ export interface RetainedSource {
   /** The manifest declares `continuity: exact`. */
   exact: boolean;
   inlineSnapshot?: string;
+  /** Options that the start request named are among {@link launchOptions}, so the checks of a start run on them again. */
+  namedOptions?: true;
+}
+
+/** The source for a wake. What the start request named comes back over the source's own options, whole or not at all. */
+export async function readWakeSource(config: Pick<ManagerConfig, "workspaceRoot" | "space" | "secrets">, instanceId: string, entry: ManagerResumeAgent): Promise<RetainedSource | { refusal: string }> {
+  let named: Record<string, unknown> | undefined;
+  try { named = await wakeLaunchOptions(config, instanceId, entry); }
+  catch (e) { return { refusal: rejectionText(e) }; }
+  if (!named) return readRetainedSource(config.workspaceRoot, config.space, entry, true);
+  const read = readSource(config.workspaceRoot, config.space, entry, false);
+  return "refusal" in read ? read : { ...read, launchOptions: mergeLaunchOptions(read.launchOptions, named), namedOptions: true };
 }
 
 export function readRetainedSource(workspaceRoot: string, space: string, entry: ManagerResumeAgent, forWake = false): RetainedSource | { refusal: string } {
