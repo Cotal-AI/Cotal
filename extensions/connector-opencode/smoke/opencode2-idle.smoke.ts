@@ -1,6 +1,8 @@
 /** A real OpenCode CLI, private mesh and loopback model. Set COTAL_OPENCODE_BIN and
  * COTAL_OPENCODE_VERSION to test a specific build. Run: pnpm smoke:opencode2-idle:live.
  *
+ * With --native-helper-shell, compare native subagent shell access with and without a persona deny.
+ *
  * With --reload-model-pin, exercise retained-root resolution against a real unpinned session.
  *
  * With --config-write-reload=<variant> an idle seat gets one write to a config file of the cell's own temp root. The plugins variant adds a plugin entry ahead of the
@@ -20,7 +22,7 @@ import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, renameSyn
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { CotalEndpoint, isReachable, mintLifecycleUid, seedChannelRegistry } from "@cotal-ai/core";
+import { CotalEndpoint, isReachable, mintLifecycleUid, parseAgentFileSource, seedChannelRegistry } from "@cotal-ai/core";
 import { controlCall } from "@cotal-ai/core/control-exchange";
 import { awaitBrokerReady, emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { opencodeConnector as connectorType } from "../src/extension.js";
@@ -31,6 +33,7 @@ import { openCodeLocation } from "../src/native-writes2.js";
 import { opencodeNative2 } from "../src/native2.js";
 import { privateOpenCodeApi } from "../src/opencode2-http.js";
 import { resolveOpencode2Root } from "../src/opencode2-launch.js";
+import { nativeHelperTool, observeNativeHelperShell, ToolResultTimeout } from "./_native-helper-shell.js";
 
 const bundle = new URL("../dist/index.js", import.meta.url).href;
 const { opencodeConnector } = await import(bundle) as { opencodeConnector: typeof connectorType };
@@ -38,7 +41,11 @@ const { opencodeConnector } = await import(bundle) as { opencodeConnector: typeo
 const brokerBin = process.env.NATS_SERVER_BIN || "nats-server";
 const configuredBin = process.env.COTAL_OPENCODE_BIN || process.env.OPENCODE_BIN;
 const bin = configuredBin ? resolve(configuredBin) : "opencode";
-const expectedVersion = process.env.COTAL_OPENCODE_VERSION || "2.4.3";
+const nativeHelperShell = process.argv.includes("--native-helper-shell");
+const expectedVersion = process.env.COTAL_OPENCODE_VERSION || (nativeHelperShell ? "2.6.7" : "2.4.3");
+if (nativeHelperShell && expectedVersion !== "2.6.7" && expectedVersion !== "2.4.3") {
+  throw new Error("--native-helper-shell requires OpenCode 2.4.3 or 2.6.7");
+}
 const refuseInstructions = process.argv.includes("--instruction-404");
 const commandFirst = process.argv.includes("--command-first");
 const reloadModelPin = process.argv.includes("--reload-model-pin");
@@ -48,7 +55,7 @@ if (configWrite && configWriteVariant !== undefined && !["same", "global", "proj
 const locationReloadVariant = process.argv.find((arg) => arg.startsWith("--location-reload"))?.split("=")[1];
 const locationReload = process.argv.some((arg) => arg.startsWith("--location-reload"));
 if (locationReload && (configWrite || !["idle", "held"].includes(locationReloadVariant ?? ""))) throw new Error("--location-reload takes =idle or =held, and not with --config-write-reload");
-let result = configWrite || locationReload || reloadModelPin ? { passed: 0, failed: 0 } : { passed: refuseInstructions || commandFirst ? 1 : 7, failed: 0 };
+let result = configWrite || locationReload || reloadModelPin || nativeHelperShell ? { passed: 0, failed: 0 } : { passed: refuseInstructions || commandFirst ? 1 : 7, failed: 0 };
 const personaMarker = "The violet compass points to Wednesday.";
 const defaultSystem = "You are an AI agent running in OpenCode, a coding agent harness.";
 const compactSummary = [
@@ -98,14 +105,16 @@ function modelFixture(requests: ModelRequest[]) {
       system.split(personaMarker).length === 2;
     const args = JSON.stringify({ to: "observer", text: `ack ${marker}${hasInstructions && marker === "IDLE_PROBE_BEFORE" ? `: ${personaMarker}` : ""}` });
     const code = `try { return "CODE_RAN:answered " + JSON.stringify(await tools.cotal_dm(${args})); } catch (error) { return "CODE_RAN:refused " + String(error); }`;
-    const delta = reply ? { role: "assistant", tool_calls: [{ index: 0, id: `call_${marker}`, type: "function",
-      function: { name: tool, arguments: tool === "execute" ? JSON.stringify({ code }) : args } }] }
+    const call = nativeHelperShell ? nativeHelperTool(body) : reply
+      ? { id: `call_${marker}`, name: tool, args: tool === "execute" ? { code } : JSON.parse(args) } : undefined;
+    const delta = call ? { role: "assistant", tool_calls: [{ index: 0, id: call.id, type: "function",
+      function: { name: call.name, arguments: JSON.stringify(call.args) } }] }
       : { role: "assistant", content: compaction ? compactSummary : "done" };
     const base = { id: "chatcmpl_idle_smoke", object: "chat.completion.chunk", created: 1, model: body.model };
     const frame = (part: unknown, finish_reason: string | null) =>
       `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: part, finish_reason }] })}\n\n`;
     res.writeHead(200, { "content-type": "text/event-stream" });
-    res.end(frame(delta, null) + frame({}, reply ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+    res.end(frame(delta, null) + frame({}, call ? "tool_calls" : "stop") + "data: [DONE]\n\n");
   });
 }
 
@@ -161,7 +170,7 @@ globalThis.fetch = (input, init) =>
   return entry;
 }
 
-async function main(): Promise<void> {
+async function main(denyShell = false): Promise<void> {
   const root = mkdtempSync(join("/var/tmp", `${SMOKE_BROKER_TOKEN}oc2-idle-`));
   const cwd = join(root, "work");
   mkdirSync(cwd);
@@ -178,6 +187,7 @@ async function main(): Promise<void> {
     COTAL_HOME: join(root, ".cotal"), COTAL_SERVE_HEADLESS: "1", COTAL_OPENCODE_BIN: loggedBin,
     DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_PRINT_LOGS: "1",
     OPENCODE_SERVER_PASSWORD: "idle-smoke-password", OPENCODE_SERVER_USERNAME: "opencode",
+    ...(nativeHelperShell ? { OPENCODE_FLAGS: "-full_codemode" } : {}),
   };
   const port = await freePort();
   const servers = `nats://127.0.0.1:${port}`;
@@ -283,13 +293,15 @@ async function main(): Promise<void> {
     // Launch artifacts follow tmpdir(), so pin that before the connector creates any.
     process.env.TMPDIR = root;
     const configPath = join(root, "persona.md");
-    writeFileSync(configPath, `---\nname: idle_seat\n---\nRemember this sentence: ${personaMarker}\n`);
+    const persona = `---\nname: idle_seat\n${denyShell ? "launchOptions:\n  permission: {shell: deny}\n" : ""}---\nRemember this sentence: ${personaMarker}\n`;
+    writeFileSync(configPath, persona);
     const launch = opencodeConnector.buildLaunch({ name: "idle_seat", id: "idle_seat", space, servers, workspaceRoot: root,
       events: false, model: "smoke/echo", configPath, lifecycleUid: mintLifecycleUid(),
+      ...(nativeHelperShell ? { launchOptions: parseAgentFileSource(persona, configPath).launchOptions } : {}),
       ...(refuseInstructions ? { prompt: "This kickoff must never reach the model." } : {}) });
     artifacts = launch.artifacts ?? [];
     const childEnv = { ...launch.env, ...env };
-    const pluginEntry = prepareReload(childEnv, root);
+    const pluginEntry = nativeHelperShell ? undefined : prepareReload(childEnv, root);
     seat = spawn(launch.command, launch.args, { cwd, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
     const child = seat;
     for (const stream of [seat.stdout!, seat.stderr!]) stream.on("data", (chunk) => { output += String(chunk); });
@@ -311,6 +323,25 @@ async function main(): Promise<void> {
       method, headers: { authorization: auth, "content-type": "application/json" },
       body: body && JSON.stringify(body), signal: AbortSignal.timeout(15_000),
     });
+    if (nativeHelperShell) {
+      const arm = denyShell ? "deny" : "control";
+      const expectedVerdict = denyShell ? "refused" : "ran";
+      const { primary, helper } = await observeNativeHelperShell(api, session, arm, requests, expectedVersion === "2.4.3")
+        .catch((error: unknown) => {
+          const reason = error instanceof Error ? error.message : String(error);
+          const observation = error instanceof ToolResultTimeout ? `; ${JSON.stringify(error.observation)}` : "";
+          if (expectedVersion === "2.4.3") {
+            console.error(`opencode-native-helper-shell ${arm} version=2.4.3 verdict="not measured" reason=${JSON.stringify(reason + observation)}`);
+          } else if (error instanceof ToolResultTimeout) {
+            console.error(`opencode-native-helper-shell ${arm} version=2.6.7 ${reason}${observation}`);
+          }
+          throw error;
+        });
+      assert.equal(primary, expectedVerdict, "primary shell control");
+      if (helper === expectedVerdict) result.passed++;
+      else result.failed++;
+      return;
+    }
     if (reloadModelPin) {
       const native = privateOpenCodeApi(`http://127.0.0.1:${servePort}`, auth);
       const { data } = await native<{ data: { id: string; model?: unknown; location: { directory: string } } }>("/api/session", {
@@ -583,7 +614,7 @@ async function main(): Promise<void> {
     assert.ok(!evicted && row() && alive, "idle expiry must leave the seat available on the mesh");
     await dm("IDLE_PROBE_AFTER");
 
-    appendFileSync(pluginEntry, `
+    appendFileSync(pluginEntry!, `
 console.error("[idle-smoke] plugin revision loaded");
 process.once("exit", () => {
   const cleared = !Object.hasOwn(globalThis, Symbol.for("cotal.opencode2.launch"));
@@ -633,5 +664,6 @@ process.once("exit", () => {
 }
 
 await main();
+if (nativeHelperShell) await main(true);
 if (result.failed) process.exitCode = 1;
 emitSentinel(result);
