@@ -161,6 +161,27 @@ async def handed(steps, outcome="success"):
     await adapter._inject_turn("do it", [], "turn-7")
 
 
+async def handed_at_start(steps):
+    """A turn the sidecar handed over while the gateway was starting. Hermes puts it in its queue and reports it as
+    processed, then processes the same event again once it is up."""
+    queue = []
+    adapter.gateway_runner = types.SimpleNamespace(_startup_restore_queue=queue)
+
+    async def put_aside(event):
+        await adapter.on_processing_start(event)
+        queue.append(event)
+        await adapter.on_processing_complete(event, "success")
+    adapter._message_handler = put_aside
+    adapter.handle_message = put_aside
+    await adapter._inject_turn("do it", [], "turn-7")
+    adapter._client.frames.append("up")
+    event = queue.pop(0)
+    await adapter.on_processing_start(event)
+    for step in steps:
+        await step()
+    await adapter.on_processing_complete(event, "success")
+
+
 def compacted(chat_id, session):
     """Hermes compacted ``chat_id`` in the middle of a turn and asks its model again under a new session id."""
     async def step():
@@ -246,6 +267,7 @@ SCENARIOS = {
     ]),
     "operator_status": lambda: turn(OPERATOR, [model_started("operator"), status("operator", "API call failed after 3 retries")]),
     "handed": lambda: handed([model_call("cotal", "operator", "done it")]),
+    "handed_at_start": lambda: handed_at_start([model_call("cotal", "operator", "done it")]),
     "handed_no_model": lambda: handed([reply("operator", "Help text")]),
     "handed_stopped": lambda: handed([model_started("operator", "checking")], outcome="cancelled"),
     "handed_compacted": lambda: handed([model_started("operator", "checking"), compacted("dm:u_peer.ada", "s-peer-2"), compacted("operator", "s-op-2")]),
