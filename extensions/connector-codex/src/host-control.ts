@@ -1,6 +1,8 @@
-import type { ControlServerOpts, MeshAgent } from "@cotal-ai/connector-core";
+import { backgroundWorkRefusal, type BackgroundWork, type ControlServerOpts, type MeshAgent } from "@cotal-ai/connector-core";
 import { findRollout } from "./agui-rollout.js";
 import { persistCodexSession } from "./session.js";
+
+const NO_ROLLOUT = "the Codex thread has no saved rollout";
 
 interface ControlHost {
   agent: MeshAgent;
@@ -12,6 +14,7 @@ interface ControlHost {
   busyReason(): string | undefined;
   tui: { readonly attached: boolean; detach(): Promise<boolean>; start(): void };
   confirmIdle(sessionId: string): Promise<boolean>;
+  background(sessionId: string): Promise<BackgroundWork>;
   resume(): void;
   shutdown(): void;
 }
@@ -29,7 +32,7 @@ export function codexHostControl(host: ControlHost): ControlServerOpts {
     if (reason) return { ok: false, reason } as const;
     const sessionFile = findRollout(codexHome, sessionId);
     if (!agent.quiesced) {
-      if (checkpoint && !sessionFile) return { ok: false, reason: "the Codex thread has no saved rollout" } as const;
+      if (checkpoint && !sessionFile) return { ok: false, reason: NO_ROLLOUT } as const;
       // Checkpoint and latch are synchronous, after all refusal checks.
       persistCodexSession(checkpoint, sessionId, "running");
       agent.quiesce();
@@ -49,6 +52,11 @@ export function codexHostControl(host: ControlHost): ControlServerOpts {
       if (!agent.quiesced) host.tui.start();
     }
   }
+  async function checkAndLatch(sessionId: string): Promise<ReturnType<typeof latch>> {
+    const reason = backgroundWorkRefusal(await host.background(sessionId));
+    if (reason) return { ok: false, reason };
+    return host.tui.attached ? detachAndLatch(sessionId) : latch(sessionId);
+  }
   return {
     fatalBind: true,
     onShutdown: host.shutdown,
@@ -56,13 +64,25 @@ export function codexHostControl(host: ControlHost): ControlServerOpts {
     // The id is the app-server's own answer to the start or resume of the managed thread. `/new` opens a
     // thread beside it and moves nothing, so there is no change to miss.
     sessionConfirmed: () => true,
+    onSleepCheck: async (asked) => {
+      if (!asked) return undefined;
+      const sessionId = host.session();
+      const busy = refusal(sessionId);
+      if (busy || !sessionId) return { ok: false, reason: busy ?? "Codex thread is not ready" };
+      const background = await host.background(sessionId);
+      const reason = backgroundWorkRefusal(background) ?? refusal(sessionId);
+      if (reason) return { ok: false, reason };
+      const sessionFile = findRollout(codexHome, sessionId);
+      if (checkpoint && !sessionFile) return { ok: false, reason: NO_ROLLOUT };
+      return { ok: true, sessionId, ...(sessionFile ? { sessionFile } : {}), background: background === "none" ? "none" : "unknown" };
+    },
     onQuiesce: () => {
       const sessionId = host.session();
       const reason = refusal(sessionId);
       if (reason || !sessionId) return { ok: false, reason: reason ?? "Codex thread is not ready" };
       if (quiescing) return quiescing;
-      if (agent.quiesced || !host.tui.attached) return latch(sessionId);
-      quiescing = detachAndLatch(sessionId).finally(() => { quiescing = undefined; });
+      if (agent.quiesced) return latch(sessionId);
+      quiescing = checkAndLatch(sessionId).finally(() => { quiescing = undefined; });
       return quiescing;
     },
     onUnquiesce: async () => {

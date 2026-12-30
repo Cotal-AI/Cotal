@@ -38,6 +38,7 @@ import { opencode1Asks } from "./prompt-asks.js";
 import { resolve1xSession, resolveManagedSession, persistSessionState, sessionStatePathFromEnv } from "./session-continuation.js";
 import { RULES_NOT_READ, rulesMarked, settleRules1 } from "./permission-rules.js";
 import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
+import { opencode1BackgroundWork } from "./background-work.js";
 import { sessionStatusIdle } from "./native-idle.js";
 import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
 import { newEventHolder as buildEventHolder } from "./event-holder.js";
@@ -926,6 +927,7 @@ class CotalSeat {
         inFlight: () => reasonWhenInFlight(this.agent, { turnOrBatch: this.busy || this.batch.open, submitting: this.driving, bootPending: this.bootPending(), nativeHook: this.activeNativeHooks > 0 }),
         nativeHook: () => this.activeNativeHooks > 0,
         confirmIdle: async (id) => sessionStatusIdle(await this.opencodeApi<unknown>("/session/status"), id),
+        background: (id) => opencode1BackgroundWork((path) => this.opencodeApi<unknown>(path), id),
         tui: tuiCaller(this.tuiEndpoint),
         quiescing: { get value(): boolean { return seat.quiescing; }, set value(v: boolean) { seat.quiescing = v; } },
       },

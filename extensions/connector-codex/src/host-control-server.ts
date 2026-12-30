@@ -7,7 +7,7 @@ import {
   type ControlEndpoint,
   type SealedReply,
 } from "@cotal-ai/core";
-import { sessionReply, type QuiesceReply, type UnquiesceReply } from "@cotal-ai/connector-core";
+import { sessionReply, sleepCheckReply, type QuiesceReply, type UnquiesceReply } from "@cotal-ai/connector-core";
 import type { CodexWorkerHandle } from "./host-surface.js";
 
 export interface CodexControlServerDeps {
@@ -64,7 +64,8 @@ async function handleCodexControlRequest(
   }
   if (op === "session") {
     const opts = worker.controlOpts();
-    sendSealed(sock, seal, sessionReply(opts.onSession?.(), undefined, opts.sessionConfirmed?.()));
+    const sleep = await sleepCheckReply(opts.onSleepCheck, frame.sleep === true);
+    sendSealed(sock, seal, sessionReply(opts.onSession?.(), sleep, opts.sessionConfirmed?.()));
     return;
   }
   if (op === "version") { sendSealed(sock, seal, { ok: true, version: worker.version, retryAfterManagerRecovery: typeof worker.agent.retryAfterManagerRecovery === "function" }); return; }

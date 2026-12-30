@@ -1,4 +1,5 @@
-import type { ControlServerOpts, MeshAgent, QuiesceReply } from "@cotal-ai/connector-core";
+import { backgroundWorkRefusal, type ControlServerOpts, type MeshAgent, type QuiesceReply } from "@cotal-ai/connector-core";
+import { jcodeCommandRuns } from "./background-work.js";
 import type { HostTurnState } from "./host-turns.js";
 import { savedJcodeSession } from "./host-session.js";
 import { persistJcodeSession } from "./managed-session.js";
@@ -45,7 +46,7 @@ async function eventsSettled(state: HostTurnState): Promise<boolean> {
 
 export function jcodeHostControl(
   agent: MeshAgent, state: HostTurnState, home: string, checkpoint: string | undefined, view: ReturnType<typeof jcodeView>, resume: () => void,
-): Pick<ControlServerOpts, "onSession" | "onQuiesce" | "onUnquiesce"> {
+): Pick<ControlServerOpts, "onSession" | "onSleepCheck" | "onQuiesce" | "onUnquiesce"> {
   let latched: QuiesceReply | undefined;
   let closing: Promise<QuiesceReply> | undefined;
   let resuming: ReturnType<MeshAgent["unquiesce"]> | undefined;
@@ -64,6 +65,7 @@ export function jcodeHostControl(
     if (state.driving || state.steering || state.fallbackRunning || state.unsettledLapsedDispatches > 0 || state.acceptanceSuspectUntilBridgeReplaced || agent.hasPendingOptionWrite)
       return "the Jcode session is still settling work";
     if (!agent.connected || !agent.transportConnected) return "the Jcode host is reconnecting to the mesh";
+    if (jcodeCommandRuns(state.sessionId)) return backgroundWorkRefusal("command");
     try {
       return savedJcodeSession(storedSessionsPath(home), state.sessionId) ? undefined : "the Jcode session has no saved transcript in this seat's home";
     } catch {
@@ -93,6 +95,12 @@ export function jcodeHostControl(
   };
   return {
     onSession: () => state.initialized && !state.stopping && !agent.stopping && !state.reconnecting && state.client ? state.sessionId : undefined,
+    // Jcode also has schedules and swarms that go on without a turn, and it does not report those.
+    onSleepCheck: (asked) => {
+      if (!asked) return undefined;
+      const reason = closing ? "the Jcode terminal view is still closing for a sleep" : resuming ? "the Jcode host is unquiescing" : refusal();
+      return reason ? { ok: false, reason } : { ok: true, sessionId: state.sessionId!, background: "unknown" };
+    },
     onQuiesce: () => {
       if (resuming) return { ok: false, reason: "the Jcode host is unquiescing" };
       if (closing) return closing;

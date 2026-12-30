@@ -32,6 +32,16 @@ def _background_refusal() -> str | None:
     return None
 
 
+def _command_running() -> bool | None:
+    """Whether a command of the agent's terminal goes on outside a turn. It ends with the gateway. None: not known."""
+    try:
+        from tools.process_registry import process_registry
+
+        return any(row.get("status") == "running" for row in process_registry.list_sessions())
+    except Exception:  # noqa: BLE001 - another Hermes release may keep its commands elsewhere
+        return None
+
+
 def gateway_idle(adapter: Any) -> dict:
     def refuse(reason: str) -> dict:
         return {"idle": False, "reason": reason}
@@ -50,4 +60,9 @@ def gateway_idle(adapter: Any) -> dict:
     if adapter._busy or active or running or pending or adapter._session_control.locked():
         return refuse("a Hermes chat has a turn running or a message waiting")
     reason = _cron_refusal(Path(os.environ["HERMES_HOME"])) or _background_refusal()
-    return refuse(reason) if reason else {"idle": True}
+    if reason:
+        return refuse(reason)
+    command = _command_running()
+    if command:
+        return refuse("a background command is running")
+    return {"idle": True, "background": "unknown" if command is None else "none"}

@@ -1,4 +1,4 @@
-import type { MeshAgent } from "@cotal-ai/connector-core";
+import type { MeshAgent, SleepCheckReply } from "@cotal-ai/connector-core";
 import type { BridgeServer } from "./bridge.js";
 
 export function profileControl(agent: Pick<MeshAgent, "quiesce" | "unquiesce" | "quiesceTurnRefusalReason" | "queuedCommands" | "prompts" | "hasPendingOptionWrite" | "inboxPreview">, bridge: () => BridgeServer | undefined, sessionId: string) {
@@ -17,6 +17,19 @@ export function profileControl(agent: Pick<MeshAgent, "quiesce" | "unquiesce" | 
   return {
     stop() { stopping = true; },
     onSession: () => !stopping && bridge()?.connected() ? sessionId : undefined,
+    async onSleepCheck(asked: boolean): Promise<SleepCheckReply | undefined> {
+      if (!asked) return undefined;
+      if (checking) return { ok: false, reason: "Hermes is already checking whether it can sleep" };
+      const reason = refusal();
+      if (reason) return { ok: false, reason };
+      try {
+        const native = await bridge()!.askSleep();
+        const changed = refusal() ?? native.refusal;
+        return changed || !native.background ? { ok: false, reason: changed ?? "Hermes did not confirm the gateway is idle" } : { ok: true, sessionId, background: native.background };
+      } catch (error) {
+        return { ok: false, reason: `Hermes could not confirm gateway idleness: ${(error as Error).message}` };
+      }
+    },
     async onQuiesce() {
       if (stopping || !bridge()?.connected()) return { ok: false as const, reason: stopping ? "Hermes is shutting down" : "the Hermes bridge is not connected" };
       if (checking) return { ok: false as const, reason: "Hermes is already checking whether it can sleep" };

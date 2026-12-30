@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import { processRuntime, reportedCondition, type PresenceCondition } from "@cotal-ai/core";
 import {
+  askBackgroundWork,
   connectorVersion,
   eventPlaneArmed,
   JsonlFileSource,
@@ -11,6 +12,7 @@ import {
 import type { ThreadItem } from "./app-server.js";
 import type { CodexRecord } from "./agui-map.js";
 import { waitForRollout } from "./agui-rollout.js";
+import { codexBackgroundWork } from "./background-work.js";
 import { codexCommands } from "./commands.js";
 import { codexEventBindings, type CodexEventBinding } from "./codex-events.js";
 import { codexForkSource } from "./fork-source.js";
@@ -250,6 +252,7 @@ function createWorkerHandle(d: WorkerHandleDeps): CodexWorkerHandle {
     controlOpts: () => ({
       onSession: control.onSession,
       sessionConfirmed: control.sessionConfirmed,
+      onSleepCheck: control.onSleepCheck,
       onQuiesce: async () => {
         quiesceInProgress = true;
         try { return await control.onQuiesce!(); }
@@ -411,6 +414,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
     stopping: () => surface.isStopping(),
     busyReason,
     confirmIdle: (threadId) => driver.confirmIdle(threadId),
+    background: (threadId) => askBackgroundWork(() => codexBackgroundWork(driver, threadId)),
     resume: () => { turnLoop.resume(); surface.onLatchCleared(); },
   });
   const forkSource = process.platform === "linux"

@@ -38,7 +38,9 @@ const base: LaunchOpts = {
 const quietChannel = { subscribe: ["quiet"], allowSubscribe: ["quiet"] };
 type Frame = { req: string; session_id?: string; content?: string; no_reply?: boolean };
 type Entry = { ev: string; pid?: number; frame?: Frame; content?: string; session_id?: string; model?: string; effort?: string };
-type Reply = { ok: boolean; sessionId?: string; reason?: string };
+type Reply = { ok: boolean; sessionId?: string; reason?: string; background?: string; sleep?: Reply };
+/** Jcode's records of the commands it goes on with, below the temporary folder of the seats. */
+const records = join(root, "jcode-bg-tasks");
 let launches = 0;
 
 function launch(opts: LaunchOpts, extra: NodeJS.ProcessEnv = {}) {
@@ -50,7 +52,7 @@ function launch(opts: LaunchOpts, extra: NodeJS.ProcessEnv = {}) {
   const nativeState = join(store, "fake-native-state.json");
   const child = spawn(spec.command, spec.args, {
     cwd: opts.cwd,
-    env: { ...spec.env, HOME: home, XDG_CONFIG_HOME: join(home, ".config"), JCODE_HOME: join(home, ".jcode"), COTAL_HOME: join(root, "cotal-home"), COTAL_JCODE_TUI: "0",
+    env: { ...spec.env, HOME: home, XDG_CONFIG_HOME: join(home, ".config"), JCODE_HOME: join(home, ".jcode"), COTAL_HOME: join(root, "cotal-home"), COTAL_JCODE_TUI: "0", TMPDIR: root,
       FAKE_JCODE_LOG: log, FAKE_JCODE_SESSION_STATE: nativeState, FAKE_JCODE_SESSION_FILES: "1", ...extra },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -73,8 +75,8 @@ async function waitFor<T>(what: string, probe: () => T | undefined | Promise<T |
   throw new Error(`did not observe ${what}\n${seat?.output() ?? ""}`);
 }
 
-async function control(endpoint: ControlEndpoint, op: string): Promise<Reply> {
-  return JSON.parse(await controlCall(endpoint, { op }, { timeoutMs: 2000, maxReplyBytes: 16_384 })) as Reply;
+async function control(endpoint: ControlEndpoint, op: string, more: object = {}): Promise<Reply> {
+  return JSON.parse(await controlCall(endpoint, { op, ...more }, { timeoutMs: 2000, maxReplyBytes: 16_384 })) as Reply;
 }
 
 async function ready(seat: Seat): Promise<string> {
@@ -110,6 +112,24 @@ async function sleepBesideQuietMessage(seat: Seat, text: string): Promise<Reply>
   return answer;
 }
 
+/** A command that Jcode goes on with after the turn refuses a sleep of its own session only. */
+async function checkBackgroundCommand(seat: Seat, sessionId: string): Promise<void> {
+  const sleepCheck = async () => (await control(seat.control, "session", { sleep: true })).sleep;
+  const free = await waitFor("a settled seat", async () => { const answer = await sleepCheck(); return answer?.ok ? answer : undefined; }, seat);
+  check("a sleep check says that Jcode does not report all of its background work", free.sessionId === sessionId && free.background === "unknown", free);
+  mkdirSync(records, { recursive: true });
+  const record = (fields: object) => writeFileSync(join(records, "task.status.json"), JSON.stringify({ session_id: sessionId, status: "running", owner_pid: seat.child.pid, ...fields }));
+  record({});
+  const asked = await sleepCheck(), slept = await control(seat.control, "quiesce");
+  check("a background command refuses the sleep and its check", asked?.ok === false && asked.reason === "a background command is running" && !slept.ok && slept.reason === asked.reason, { asked, slept });
+  const free2: (boolean | undefined)[] = [];
+  for (const fields of [{ status: "completed" }, { session_id: "another" }, { owner_pid: 2 ** 22 + 1 }]) { record(fields); free2.push((await sleepCheck())?.ok); }
+  writeFileSync(join(records, "task.status.json"), "{");
+  free2.push((await sleepCheck())?.ok);
+  check("a finished command, one of another session, one of a Jcode that is gone and an unreadable record hold nothing", free2.join() === "true,true,true,true", free2);
+  rmSync(records, { recursive: true });
+}
+
 async function freshAndQuiesce(): Promise<string> {
   const releaseTurn = join(root, "release-turn");
   const seat = launch({ ...base, ...quietChannel, prompt: "hold-first-turn" }, {
@@ -135,6 +155,7 @@ async function freshAndQuiesce(): Promise<string> {
   check("unquiesce releases delivery", (await control(seat.control, "unquiesce")).ok);
   await waitFor("the held message to finish", () => seat.rows().find((row) => row.ev === "turn_done_emitted" && row.content?.includes("hold-behind-quiesce")), seat);
   check("the held message was sent once", framesFor(seat, "hold-behind-quiesce").length === 1);
+  await checkBackgroundCommand(seat, sessionId);
   const beside = await sleepBesideQuietMessage(seat, "quiet message waits for a pull");
   check("a message that only waits to be read holds no sleep and starts no turn", beside.ok && framesFor(seat, "quiet message waits").length === 0, beside);
   await stop(seat);

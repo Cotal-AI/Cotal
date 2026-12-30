@@ -90,13 +90,14 @@ hold sleep there. It does when Cotal cannot read the version.
 | --- | --- |
 | Claude Code | Background commands and wake-ups, at the end of each turn. Not known after a turn that ended in an error, or after Cotal's connector restarted, until the next turn ends. |
 | Claude Code without a terminal | Background commands and tasks. Not known once the agent has asked for a wake-up. |
-| Codex | Nothing yet. |
-| OpenCode | Nothing yet. |
-| Pi | Nothing yet. |
-| Hermes | Nothing yet. |
-| Jcode | Nothing yet. |
+| Codex | Background commands and subagents. Not known while a thread that is no subagent of the agent is loaded. |
+| OpenCode 2 | Background commands and subagents. Not known on a version whose server does not list them. |
+| OpenCode 1 | Subagents that work in the background. |
+| Pi | Pi's own tools leave nothing running. Not known when another extension adds a tool or a command. |
+| Hermes | Background commands, delegated work and scheduled jobs. |
+| Jcode | Background commands. Not known for schedules and swarms. |
 
-Where a connector reports nothing, sleep goes ahead and a background command ends without a warning.
+Where a connector cannot tell, sleep goes ahead and such work ends without a warning.
 
 After you install a new version, a manager from before it can still put an agent to sleep and can't wake
 it. `cotal wake` then names both versions. Run `cotal update` to move the manager, then wake the agent.

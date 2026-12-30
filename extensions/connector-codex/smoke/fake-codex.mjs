@@ -838,6 +838,17 @@ function onChunk(d) {
           write({ jsonrpc: "2.0", id, error: { code: -32601, message: `unhandled: ${method}` } });
         }
         break;
+      // FAKE_CODEX_BACKGROUND names a JSON file: `terminals`, the other `loaded` threads, `children` rows and
+      // `childTerminals`, which every thread but the seat's own lists.
+      case "thread/backgroundTerminals/list":
+      case "thread/loaded/list":
+      case "thread/list": {
+        const file = process.env.FAKE_CODEX_BACKGROUND;
+        if (!file || !existsSync(file)) { write({ jsonrpc: "2.0", id, error: { code: -32601, message: `unhandled: ${method}` } }); break; }
+        const work = JSON.parse(readFileSync(file, "utf8"));
+        reply(id, { data: method === "thread/list" ? work.children ?? [] : method === "thread/loaded/list" ? [THREAD, ...(work.loaded ?? [])] : (params?.threadId === THREAD ? work.terminals : work.childTerminals) ?? [], nextCursor: null });
+        break;
+      }
       case "thread/turns/list": {
         const held = existsSync(HELD) ? readFileSync(HELD, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).reverse() : [];
         const from = Number(params?.cursor ?? 0), to = from + params.limit;

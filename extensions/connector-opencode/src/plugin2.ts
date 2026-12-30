@@ -40,6 +40,7 @@ import { OpenCode2SessionSource, stuckPositionLine, type OpenCode2MessagePage, t
 import { userTexts2 } from "./user-texts.js";
 import { createOpenCode2Mapper, type OpenCode2Mapper } from "./agui-map2.js";
 import { OwnerMessages, ownerMessageId, withUserRunOpened } from "./sent-runs.js";
+import { opencode2BackgroundWork } from "./background-work.js";
 import { confirmSessionIdle2, prepareManagedWake } from "./managed-wake.js";
 import { OpenCode2Compaction, afterCompaction, newestCompaction } from "./compaction2.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
@@ -1054,6 +1055,7 @@ function startOpencode2Control(seat: {
       inFlight: () => reasonWhenInFlight(seat.agent, { turnOrBatch: seat.turnOrBatch(), submitting: seat.submitting(), bootPending: seat.bootPending(), nativeHook: seat.nativeHook(), sessionSteer: seat.sessionSteer() }),
       nativeHook: seat.nativeHook,
       confirmIdle: (id) => confirmSessionIdle2(seat.opencodeApi, id),
+      background: (id) => opencode2BackgroundWork(seat.opencodeApi, id),
       tui: tuiCaller(seat.tuiEndpoint),
       quiescing: seat.quiescing,
     },
