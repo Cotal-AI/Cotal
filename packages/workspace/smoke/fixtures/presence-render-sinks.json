@@ -8235,7 +8235,7 @@
     {
       "path": "extensions/connector-core/src/agent.ts",
       "kind": "derived-output",
-      "anchor": "this.presence.setStatus(status, activity, failure)",
+      "anchor": "this.presence.setStatus(status, activity, failure, turns)",
       "class": "non-render/control",
       "rationale": "Forwards the caller's status to the presence component, which publishes it on the wire; the forwarder renders nothing."
     },
