@@ -1005,29 +1005,48 @@ function stillAsleep(peer: CotalEndpoint, name: string, since: number) {
   return until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "asleep" && row.ts > since + 6_500), 12_000);
 }
 
-/** Put an agent to sleep while the installed connector has another version than this Manager, then wake it when the versions match again. */
+/** Agents of a Manager whose installed connector has another version: one sleeps, wakes and then ends by itself, one is stopped. */
 async function checkSleepAfterInstallation(manager: Manager, peer: CotalEndpoint, workspace: string): Promise<void> {
-  const name = "sleep-after-installation", text = `a message for ${name}`;
-  writePersona(workspace, name);
-  const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
-  assert.ok(started.ok, JSON.stringify(started));
-  const shows = (status: string) => until(() => peer.getRoster().find((row) => row.card.name === name && row.status === status));
-  assert.ok(await shows("idle"));
-  await sendPeerDm(peer, name, text);
-  assert.ok(await until(() => provider.turns.some((turn) => turn.allText.includes(text))) && await shows("idle"));
+  const name = "sleep-after-installation", stopped = "stopped-after-installation";
+  const shows = (agent: string, status: string) => until(() => peer.getRoster().find((row) => row.card.name === agent && row.status === status));
+  const kept = (agent: string) => manager["sleepComponent"].asleep.get(agent);
+  for (const agent of [name, stopped]) {
+    const text = `a message for ${agent}`;
+    writePersona(workspace, agent);
+    const started = await manager.startAgent({ name: agent, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+    assert.ok(started.ok, JSON.stringify(started));
+    assert.ok(await shows(agent, "idle"));
+    await sendPeerDm(peer, agent, text);
+    assert.ok(await until(() => provider.turns.some((turn) => turn.allText.includes(text))) && await shows(agent, "idle"));
+  }
   const loader = manager["resolveConnector"], differs = "smoke: the installed connector has another version";
-  manager["resolveConnector"] = async () => { throw new Error(differs); };
+  const install = () => { manager["resolveConnector"] = async () => { throw new Error(differs); }; };
   try {
+    install();
     const slept = await manager.sleep(name);
-    check("an agent can sleep after a new version was installed", slept.ok && Boolean(await shows("asleep")), slept);
+    check("an agent can sleep after a new version was installed", slept.ok && Boolean(await shows(name, "asleep")), slept);
     const early = await manager.wake(name);
-    check("its wake waits for a Manager of the installed version", !early.ok && early.error?.includes(differs) === true && manager["sleepComponent"].asleep.has(name), early);
+    check("its wake waits for a Manager of the installed version", !early.ok && early.error?.includes(differs) === true && Boolean(kept(name)), early);
     manager["resolveConnector"] = loader;
     const woken = await manager.wake(name);
-    check("and then it wakes", woken.ok && Boolean(await shows("idle")), woken);
+    check("and then it wakes", woken.ok && Boolean(await shows(name, "idle")), woken);
+
+    install();
+    const pid = manager["agents"].get(name)?.handle.pid;
+    if (pid) process.kill(pid, "SIGKILL");
+    await until(() => kept(name));
+    check("an agent that ends by itself after the installation is kept", kept(name)?.record.stopped?.reason === "killed", kept(name)?.record.stopped);
+    manager["resolveConnector"] = loader;
+    const again = await manager.wake(name);
+    check("and wakes in its conversation", again.ok && (again.data as { conversation?: string }).conversation === "same", again);
+
+    install();
+    const ended = await manager["opStop"]({ name: stopped }, "operator", true);
+    check("an agent that is stopped after the installation is not kept", ended.ok && !manager["agents"].has(stopped) && !kept(stopped) &&
+      !readSeatRecord(workspace, manager["config"].space, stopped), ended);
   } finally {
     manager["resolveConnector"] = loader;
-    await manager["opStop"]({ name }, "operator", true);
+    for (const agent of [name, stopped]) await manager["opStop"]({ name: agent }, "operator", true);
   }
 }
 
