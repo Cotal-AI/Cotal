@@ -202,7 +202,7 @@ function applyEdit(dir: string, snapshot: Snapshot, target: LiveRightsTarget, pe
     const approved = edit.decision === "approve" ? edit.rights : [];
     if (!subsetOf(approved, ask.requested)) throw liveDenied("Approval may only narrow the requested right.");
     if (edit.decision === "approve") checkAddition(approved);
-    else requireGive(ask.requested);
+    else if (!ask.requested.every(reviewer.mayTake)) throw liveReviewerDenied();
     const grantId = edit.decision === "approve" ? appendGrant(state, person, snapshot, approved, { expiresAt: edit.expiresAt, askId: ask.id }) : undefined;
     ask.decision = { approver: person.owner, at: now, revision: nextRevision(state), approved };
     return grantId;
@@ -413,7 +413,7 @@ export function readLiveRights(authority: LiveRightsAuthority, target: LiveRight
 }
 
 export function reviewLiveRights(authority: LiveRightsAuthority, target: LiveRightsTarget, person: LiveRightsPerson): Promise<LiveRightsView & {
-  pending: (LiveRightsAskStatus & { requested: LiveRight[]; reason?: string })[];
+  pending: (LiveRightsAskStatus & { requested: LiveRight[]; approvable: LiveRight[]; reason?: string })[];
 }> {
   return atLiveSnapshot(authority, target, snapshot => {
     const { state, policy, read, now } = snapshot;
@@ -421,8 +421,10 @@ export function reviewLiveRights(authority: LiveRightsAuthority, target: LiveRig
     const pending = state.asks.flatMap(ask => {
       const status = askStatus(ask, now);
       if (status.state !== "pending") return [];
-      const requested = ask.requested.filter(mayGive);
-      return requested.length ? [{ ...status, requested, ...(requested.length === ask.requested.length && ask.reason !== undefined ? { reason: ask.reason } : {}) }] : [];
+      const requested = ask.requested.filter(mayTake);
+      if (!requested.length) return [];
+      const approvable = ask.requested.filter(mayGive);
+      return [{ ...status, requested, approvable, ...(requested.length === ask.requested.length && ask.reason !== undefined ? { reason: ask.reason } : {}) }];
     });
     const view = liveView(authority.dir, target, snapshot);
     const rows = <T extends { rights: LiveRight[] }>(items: T[]) => items.flatMap(item => {
