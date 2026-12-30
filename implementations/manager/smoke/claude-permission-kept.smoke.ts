@@ -306,7 +306,7 @@ try {
   const VALUE = `value-${randomUUID()}`, options = "with-options";
   const kept7 = { betas: VALUE, "max-turns": "7" }, names = "betas, max-turns";
   const optionFiles = (name: string): string[] => readdirSync(inline).filter((file) => file.startsWith(`${uids.get(name)}.launch-options.`));
-  const instance = manager["state"].managerInstanceId!;
+  const instance = manager["startState"].managerInstanceId!;
   const stored = (name: string): string => join(root, ".cotal", "auth", "launch-options", instance, `${uids.get(name)}.json`);
   const has = (name: string): boolean => [["--betas", VALUE], ["--max-turns", "7"]].every(([flag, value]) => { const argv = starts(name).at(-1)!, at = argv.indexOf(flag); return at >= 0 && argv[at + 1] === value; });
   const recordOf = (name: string): string => readFileSync(join(root, ".cotal", "seat-records", space, `${name}.json`), "utf8");
@@ -335,7 +335,7 @@ try {
   check("i3. the record names the options and holds a digest of them, and what leaves this computer has neither value nor digest",
     records.every((text) => text.includes('"unresolvedLaunchOptionKeys":["betas","max-turns"]') && text.includes(digest)) && live.dependencies.some((path) => path.endsWith(digest)) && !JSON.stringify(leaves).includes(digest) && /^[0-9a-f]{64}$/.test(digest));
   const stranger = new Manager({ space, runtime: "pty", workspaceRoot: root });
-  stranger["state"].managerInstanceId = "another";
+  stranger["startState"].managerInstanceId = "another";
   check("i4. another Manager on this computer refuses the record by the option names",
     manager["inventoryReferenceError"](live, true) === undefined && stranger["inventoryReferenceError"](live, true) === `imperative launch options have no non-secret durable source (${names})`);
 
@@ -400,7 +400,7 @@ try {
   const later = starts(options).length, woke = await next.wake(options);
   await until(() => starts(options).length > later, 10_000);
   answers.push(woke);
-  check("i11. the next process of the same Manager wakes the agent with its options", woke.ok && next["state"].managerInstanceId === instance && starts(options).length === later + 1 && has(options), woke);
+  check("i11. the next process of the same Manager wakes the agent with its options", woke.ok && next["startState"].managerInstanceId === instance && starts(options).length === later + 1 && has(options), woke);
   check("i12. and removes what an earlier one left for an agent that is gone", await until(() => !optionFiles("store-fails").length, 10_000) === true && optionFiles(options).length === 1 && existsSync(stored(options)));
   const texts = [...records, ...answers.map((answer) => JSON.stringify(answer)), recordOf(options)], logs = said.slice(mark);
   check("i13. the value is in no record, answer or log, and the digest in no answer or log",
