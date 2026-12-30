@@ -55,7 +55,7 @@ import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
 import { unusableTempFolder } from "./update-services.js";
 import { readRestRecord, reopensAfterSleep, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestHost, type WakeDeps } from "./update-rest.js";
-import { finishLaterLines, listedAgents, managerStack, mayNotMove, mayNotMoveLines, runningAgentsLines, silentManagerLine, uncheckedAgentsLine, type ListedAgents, type StayingManager } from "./update-stay.js";
+import { finishLaterLines, listedAgents, managerStack, moveRight, noMoveLines, runningAgentsLines, silentManagerLine, uncheckedAgentsLine, type ListedAgents, type StayingManager } from "./update-stay.js";
 import {
   cutoverRefusal,
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
@@ -680,9 +680,11 @@ export async function cutoverLocalLegacyManagers(
       seededViaReconcile: true,
       deps: buildLiveCutoverDeps(manager, controlTarget, stackKind, spaceAuth, sourceEpoch),
     });
+    // No agent sleeps for a move before the Manager's own answer shows that this sign-in may make it.
+    const right = agents && (rest || agents.running.length === 0) ? await moveRight(ask) : "may";
     // The Manager is asked to prepare its move only when no agent runs on it any more.
     let left: string[] | undefined;
-    if (agents && (rest || agents.running.length === 0) && await mayNotMove(ask)) left = [...mayNotMoveLines(staying, !rest), ...restingLines(readRestRecord(manager), manager.root)];
+    if (right !== "may") left = [...noMoveLines(staying, right, !rest), ...restingLines(readRestRecord(manager), manager.root)];
     else if (agents && !rest && agents.running.length > 0) left = [...finishLaterLines(staying, agents.running), ...restingLines(readRestRecord(manager), manager.root)];
     else if (agents && (agents.running.length > 0 || readRestRecord(manager))) {
       left = await restForMove(cut(agents.ended), staying, agents, askerOver(manager, controlTarget), out);
