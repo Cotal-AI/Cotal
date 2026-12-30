@@ -349,7 +349,7 @@ In a mode that asks, every other Cotal tool asks, such as starting or stopping a
 What the agent can read and where it can write stays the same. To be asked for one of these tools too, add a rule to your Claude Code settings, for example `"ask": ["mcp__cotal__cotal_send"]` under `permissions`. A `deny` rule wins as well.
 
 Cotal never accepts Claude's first-run style, login, or Bypass Permissions warning.
-Complete the first run yourself before using managed launches.
+Complete the first run yourself before you launch an agent in Claude's terminal. Until then, a managed launch on Linux or macOS that chose no mode starts the agent [without a terminal](#open-a-structured-session).
 Managed launches in Claude's terminal accept the selected workspace through its native trust dialog.
 Review its hooks and settings before authorizing the launch.
 The direct foreground path leaves that dialog in your terminal.
@@ -362,8 +362,7 @@ A structured session runs Claude Code without its terminal: Cotal and `claude` e
 | System | Default | To choose the other one |
 | --- | --- | --- |
 | Windows | Structured | `--opt seat-mode=interactive` |
-| Linux | Interactive terminal | `--opt seat-mode=structured` |
-| macOS | Interactive terminal | Not available |
+| Linux and macOS | Interactive terminal | `--opt seat-mode=structured` |
 
 ```bash
 cotal spawn --harness claude --detach --opt seat-mode=structured
@@ -371,9 +370,9 @@ cotal spawn --harness claude --detach --opt seat-mode=structured
 
 A launch in your own terminal, without `--detach` or `--on`, keeps Claude's terminal on every system. Sign in to Claude Code or configure its provider on that machine before you launch. A structured session does not switch to the interactive mode if it cannot start.
 
-Send text and images, stop a running turn, send words now in place of the running turn with `turn-now`, or answer an approval through the agent's session controls. It can start with a prompt, a once task, a copy of an earlier conversation (`--resume`), or on Linux a first command. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, and it takes no native option but `permission-mode`. On Windows it cannot sleep yet, and a seat that ended is not started again in the same conversation.
+Send text and images, stop a running turn, send words now in place of the running turn with `turn-now`, or answer an approval through the agent's session controls. It can start with a prompt, a once task, a copy of an earlier conversation (`--resume`), or on Linux and macOS a first command. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, and it takes no native option but `permission-mode`. On Windows it cannot sleep yet, and a seat that ended is not started again in the same conversation.
 
-On Linux, Cotal starts a new managed agent without a terminal if Claude Code's first setup is unfinished and the launch didn't choose a mode. The agent keeps that mode when it wakes or restarts. Run `claude` yourself in a terminal and finish its setup to give new agents a terminal. In a project you haven't accepted in Claude Code, this launch leaves out project settings and hooks, and it is refused if [the project's settings limit what an agent may do](#the-folder-it-starts-in). It uses only MCP servers passed explicitly to this launch, so MCP servers configured in Claude Code itself are left out too. macOS keeps its existing launch behavior.
+On Linux and macOS, Cotal starts a new managed agent without a terminal if Claude Code's first setup is unfinished and the launch didn't choose a mode. The agent keeps that mode when it wakes or restarts. Run `claude` yourself in a terminal and finish its setup to give new agents a terminal. In a project you haven't accepted in Claude Code, this launch leaves out project settings and hooks, and it is refused if [the project's settings limit what an agent may do](#the-folder-it-starts-in). It uses only MCP servers passed explicitly to this launch, so MCP servers configured in Claude Code itself are left out too.
 
 #### The folder it starts in
 

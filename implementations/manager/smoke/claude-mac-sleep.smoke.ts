@@ -10,6 +10,7 @@
  *  - A list that appears while the conversation is read refuses the launch.
  *  - An agent whose process ended by itself goes on in its conversation too, and a refused wake starts nothing in its place.
  *  - A requested stop works whatever stands on the folder.
+ *  - An agent without Claude Code's screen sleeps and wakes in the same way.
  *
  * Run: pnpm smoke:manager-claude-mac-sleep
  */
@@ -49,13 +50,13 @@ const clear = (path: string) => chmod("-N", path);
 const root = realpathSync(mkdtempSync(join(tmpdir(), "cms-")));
 const home = join(root, "home"), profile = join(root, "profile"), bin = join(root, "bin"), agents = join(root, ".cotal", "agents");
 // Claude Code shortens the folder name it makes from a path this long, so the connector doesn't guess it.
-const far = join(root, "f".repeat(229 - root.length));
-for (const dir of [home, profile, bin, agents, far]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+const far = join(root, "f".repeat(229 - root.length)), unseen = join(root, "unseen");
+for (const dir of [home, profile, bin, agents, far, unseen]) mkdirSync(dir, { recursive: true, mode: 0o700 });
 writeFileSync(join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
 chmodSync(join(bin, "claude"), 0o700);
-for (const dir of [root, far]) writeFileSync(join(dir, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
+for (const dir of [root, far, unseen]) writeFileSync(join(dir, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
 writeFileSync(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }), { mode: 0o600 });
-for (const seat of ["dozer", "far-dozer"]) writeFileSync(join(agents, `${seat}.md`), `---\nname: ${seat}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n`);
+for (const seat of ["dozer", "far-dozer", "structured-dozer"]) writeFileSync(join(agents, `${seat}.md`), `---\nname: ${seat}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n`);
 Object.assign(process.env, { HOME: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
 
@@ -192,6 +193,35 @@ try {
   const unfound = await owner.sleep("far-dozer");
   check("an agent whose conversation a wake would not find keeps running", !unfound.ok && unfound.outcome === "not-executed" && /could not verify its saved conversation file/.test(unfound.error ?? "")
     && owner["agents"].get("far-dozer")?.handle.status() === "running", unfound);
+
+  // Without Claude Code's screen there are no hooks: a turn is over when the agent is idle and its text is in the log.
+  const screenless = "structured-dozer", said = (text: string) => logOf(unseen).some((entry) => entry.reply?.includes(text));
+  const begun = await owner.startAgent({ name: screenless, agent: "claude", events: false, cwd: unseen, launchOptions: { "seat-mode": "structured" } });
+  assert.ok(begun.ok, begun.error);
+  assert.ok(await until(() => row(screenless)?.status === "idle", 30_000), "the agent without a screen is not idle");
+  await mesh.unicastAttributed(row(screenless)!.card.id, "TURN_WITHOUT_A_SCREEN");
+  assert.ok(await until(() => said("TURN_WITHOUT_A_SCREEN"), 30_000), "the agent without a screen took no turn");
+  const own = flagOf(logOf(unseen).find((entry) => entry.argv)?.argv, "--session-id");
+  assert.ok(own);
+  const ownProject = join(profile, "projects", unseen.replace(/[^A-Za-z0-9]/g, "-")), ownFile = join(ownProject, `${own}.jsonl`);
+  /** Its row can still say idle from before the turn, so a sleep refused for that turn is asked for again. */
+  const rest = async () => {
+    for (const end = Date.now() + 15_000; ; await wait(100)) {
+      const answer = await owner.sleep(screenless);
+      if (Date.now() > end || !/Claude turn is active/.test(answer.error ?? "")) return answer;
+    }
+  };
+  for (const [path, words] of [[ownProject, "its Claude project folder has an access list"], [ownFile, "its conversation file has an access list"]] as const) {
+    allow(path);
+    const refused = await rest();
+    clear(path);
+    check(`without a screen, sleep is refused: ${words}`, !refused.ok && refused.error === `${screenless} cannot sleep: ${words}` && owner["agents"].get(screenless)?.handle.status() === "running", refused);
+  }
+  const resting = await rest();
+  check("without a screen, sleep records the conversation the launch pinned", resting.ok === true && (resting.data as { sessionId?: string }).sessionId === own, resting);
+  const risen = await owner.wake(screenless), risenArgv = logOf(unseen).filter((entry) => entry.argv).at(-1)?.argv;
+  check("without a screen, the agent wakes in the same conversation and in the same mode", risen.ok === true && (risen.data as { conversation?: string }).conversation === "same"
+    && flagOf(risenArgv, "--resume") === ownFile && flagOf(risenArgv, "--input-format") === "stream-json" && !risenArgv!.includes("--session-id"), { risen, risenArgv });
 } catch (error) {
   check(`scenario threw: ${(error as Error).stack ?? String(error)}`, false);
 } finally {
@@ -202,7 +232,7 @@ try {
   await broker.stop();
   rmSync(root, { recursive: true, force: true });
 }
-const EXPECTED_CHECKS = 24;
+const EXPECTED_CHECKS = 28;
 if (passed + failed !== EXPECTED_CHECKS) { console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`); failed++; }
 emitSentinel({ passed, failed });
 process.exit(failed === 0 ? 0 : 1);
