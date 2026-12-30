@@ -45,6 +45,7 @@ import { serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } 
 import { prepareNativeServiceStop, startProcessService, stopProcessService } from "../lib/service-process.js";
 import { readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
 import { type OwnUpdateManager } from "../lib/update-managers.js";
+import { desktopRuntimeRoot } from "./update-desktop-app.js";
 import { selectUpdateManagers } from "./update-target.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
@@ -101,6 +102,31 @@ export async function hasEligibleLocalLegacyCutover(target: Record<string, unkno
     return true;
   }
   return false;
+}
+
+/** A Manager this update has to move, as it answered. Undefined when the update has nothing to do or to
+ *  say about it: it did not answer, has the version already, or is held elsewhere. */
+async function managerToMove(
+  manager: OwnUpdateManager,
+  targetVersion: string,
+): Promise<{ controlTarget: ControlTarget; oldVersion: string; sourceEpoch: number | undefined } | undefined> {
+  const controlTarget = await signIn(manager);
+  const reply = await askManager(cliControl, controlTarget.space, controlTarget.server, "managerStatus", undefined, controlTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
+  if (!reply.ok) return undefined;
+  const status = (reply.data ?? {}) as { version?: unknown; custody?: unknown };
+  const oldVersion = typeof status.version === "string" ? status.version : "unknown";
+  if (oldVersion === targetVersion || status.custody === "custodied") return undefined;
+  return { controlTarget, oldVersion, sourceEpoch: reply.managerEpoch };
+}
+
+/** Whether {@link cutoverLocalLegacyManagers} is going to move this Manager or say why it stays. A
+ *  person who gets that answer needs no restart command before it. */
+export async function updateMovesManager(manager: OwnUpdateManager, target: Record<string, unknown>, targetVersion: string): Promise<boolean> {
+  try {
+    if (!await hasEligibleLocalLegacyCutover(target)) return false;
+    const own = (await selectUpdateManagers(target)).managers;
+    return own.some(m => m.instanceId === manager.instanceId) && await managerToMove(manager, targetVersion) !== undefined;
+  } catch { return false; }
 }
 
 function isOwnedLoopbackBroker(root: string, space: string, servers: string): boolean {
@@ -504,35 +530,32 @@ export async function cutoverLocalLegacyManagers(
   let stayed = false;
   const own = (await selectUpdateManagers(target)).managers;
   for (const manager of own) {
-    const controlTarget = await signIn(manager);
-    const pin = { instanceId: manager.instanceId };
-    const statusRes = await askManager(cliControl, controlTarget.space, controlTarget.server, "managerStatus", undefined, controlTarget.auth, "owner", 10_000, pin);
-    if (!statusRes.ok) continue;
-    const statusData = (statusRes.data ?? {}) as { version?: unknown; custody?: unknown };
-    const oldVersion = typeof statusData.version === "string" ? statusData.version : "unknown";
-    const custody = statusData.custody === "custodied" ? "custodied" : "legacy";
-    if (oldVersion === targetVersion || custody === "custodied") continue;
+    const found = await managerToMove(manager, targetVersion);
+    if (!found) continue;
+    const { controlTarget, oldVersion, sourceEpoch } = found;
     const temp = unusableTempFolder();
     if (temp) {
       userLines.push(`${legacyStayLine(manager.space, oldVersion)} ${temp.problem}. ${temp.remedy}`);
       stayed = true;
       continue;
     }
-    const sourceEpoch = statusRes.managerEpoch;
     if (typeof sourceEpoch !== "number" || !Number.isInteger(sourceEpoch) || sourceEpoch < 0) {
       userLines.push(legacyStayLine(manager.space, oldVersion));
       stayed = true;
       continue;
     }
 
-    const psRes = await askManager(cliControl, controlTarget.space, controlTarget.server, "ps", undefined, controlTarget.auth, "owner", 10_000, pin);
+    const psRes = await askManager(cliControl, controlTarget.space, controlTarget.server, "ps", undefined, controlTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
     const mesh = findMesh(manager.space);
     const remoteAuthority = mesh?.mode === "user" && mesh.userAuth?.remote === true;
     // Decided here, before the Manager is asked to prepare anything: no running agent is stopped or
     // waited for.
     const agents = psRes.ok ? listedAgents(psRes.data) : undefined;
     if (!agents || agents.running.length > 0) {
-      const staying = { space: manager.space, root: manager.root, oldVersion, targetVersion, remote: remoteAuthority };
+      const staying = {
+        space: manager.space, root: manager.root, oldVersion, targetVersion,
+        remote: remoteAuthority, localKey: mesh?.mode === "auth", packaged: desktopRuntimeRoot() !== undefined,
+      };
       userLines.push(...(agents ? runningAgentsLines(staying, agents.running) : [uncheckedAgentsLine(staying)]));
       stayed = true;
       continue;
@@ -552,7 +575,7 @@ export async function cutoverLocalLegacyManagers(
       servers: manager.server,
       mode,
       ...(spaceAuth ? { auth: spaceAuth } : {}),
-      custody,
+      custody: "legacy",
       remoteAuthority,
       oldVersion,
       targetVersion,

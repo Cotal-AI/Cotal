@@ -1,4 +1,5 @@
 import { shellPath } from "@cotal-ai/workspace";
+import { isValidSemver } from "../seed/paths.js";
 import { compareSemver } from "../seed/reconcile.js";
 import { legacyStayLine } from "./update-legacy-cutover.js";
 
@@ -9,6 +10,8 @@ const NAMED_AGENTS = 8;
 interface RunningAgent {
   readonly name: string;
   readonly connector: string;
+  /** What the Manager runs it in: a terminal of its own (`pty`), tmux and so on. */
+  readonly runtime: string;
 }
 
 /** A Manager's agents, as its own list shows them. */
@@ -31,11 +34,11 @@ export function listedAgents(rows: unknown): ListedAgents | undefined {
   const ended: unknown[] = [];
   for (const row of rows as unknown[]) {
     if (!row || typeof row !== "object") return undefined;
-    const { name, agent, status } = row as { name?: unknown; agent?: unknown; status?: unknown };
+    const { name, agent, mode, status } = row as { name?: unknown; agent?: unknown; mode?: unknown; status?: unknown };
     if (typeof name !== "string" || !name) return undefined;
     if (status === "asleep") continue;
     if (status === "exited") ended.push(row);
-    else running.push({ name, connector: typeof agent === "string" ? agent : "" });
+    else running.push({ name, connector: typeof agent === "string" ? agent : "", runtime: typeof mode === "string" ? mode : "" });
   }
   return { running, ended };
 }
@@ -48,6 +51,18 @@ export interface StayingManager {
   readonly targetVersion: string;
   /** Its space signs in elsewhere, so this computer runs the Manager but not the stack. */
   readonly remote: boolean;
+  /** The space's agents sign in with a key on this computer. */
+  readonly localKey: boolean;
+  /** The Cotal that runs the update belongs to an app or a system package, not to npm. */
+  readonly packaged: boolean;
+}
+
+/** Whether installing the earlier version again, then sleep, restart and wake, is known to keep every
+ *  one of these agents with its conversation. The Manager can still refuse to put one to sleep. */
+function canKeep(manager: StayingManager, running: readonly RunningAgent[], platform: NodeJS.Platform): boolean {
+  return platform === "linux" && manager.localKey && !manager.remote && !manager.packaged &&
+    isValidSemver(manager.oldVersion) && compareSemver(manager.oldVersion, SLEEP_SINCE) >= 0 &&
+    running.every(agent => agent.connector === "claude" && agent.runtime === "pty");
 }
 
 /** What a person reads when the list of agents could not be read. */
@@ -57,24 +72,23 @@ export function uncheckedAgentsLine(manager: StayingManager): string {
 
 /** What a person reads when agents are running on the Manager. */
 export function runningAgentsLines(manager: StayingManager, running: readonly RunningAgent[], platform: NodeJS.Platform = process.platform): string[] {
-  const more = running.length - NAMED_AGENTS;
-  const names = running.slice(0, NAMED_AGENTS).map(agent => agent.name).join(", ") + (more > 0 ? ` and ${more} more` : "");
   const space = shellPath(manager.space);
+  const more = running.length - NAMED_AGENTS;
+  const names = running.slice(0, NAMED_AGENTS).map(agent => agent.name).join(", ") + (more > 0 ? ` and ${more} more. \`cotal ps --space ${space}\` lists them all` : "");
   const inFolder = `cd ${shellPath(manager.root)} && `;
   const end = manager.remote
     ? `${inFolder}cotal manager restart --with-agents --yes --space ${space}`
     : `${inFolder}cotal down --with-agents --yes --space ${space} && cotal up --space ${space}`;
   const stay = `${legacyStayLine(manager.space, manager.oldVersion)} Agents are running on it: ${names}. They keep working, but no new agent can start there until it restarts.`;
-  // Sleep and wake across a version change is known to keep the conversation for these agents only.
-  const keeps = platform === "linux" && !manager.remote && compareSemver(manager.oldVersion, SLEEP_SINCE) >= 0 && running.every(agent => agent.connector === "claude");
-  if (!keeps) return [stay, `To finish the update, restart it. This ends these agents: \`${end}\``];
+  if (!canKeep(manager, running, platform)) return [stay, `To finish the update, restart it. This ends these agents: \`${end}\``];
   return [
     stay,
     "To finish the update and keep these agents with their conversations, run these commands in this order:",
     `  npm install -g cotal-ai@${manager.oldVersion}`,
     `  cotal sleep <name> --space ${space}   (for each of these agents)`,
+    "    If it refuses an agent, it says why, and the agent keeps running. Let that agent finish or stop it before you go on: `cotal down` ends an agent that is not asleep.",
     `  npm install -g cotal-ai@${manager.targetVersion}`,
-    `  ${inFolder}cotal down --yes --space ${space} && cotal up --space ${space}`,
+    `  ${inFolder}cotal down --space ${space} && cotal up --space ${space}`,
     `  cotal wake <name> --space ${space}   (for each of these agents)`,
     `To finish it without keeping them: \`${end}\``,
     "Next time, before you install a new version, run `cotal sleep <name>` for each running agent that `cotal ps` lists. Then install, run `cotal down` and `cotal up`, and wake each with `cotal wake <name>`.",

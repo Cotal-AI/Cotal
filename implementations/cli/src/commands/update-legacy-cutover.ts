@@ -132,7 +132,7 @@ export interface LocalLegacyCutoverOutcome {
  *  Unreachable from the call that stops the source Manager onward; {@link legacyInterruptedLine}
  *  covers every failure from there. */
 export function legacyStayLine(space: string, oldVersion: string): string {
-  return `The agent host for ${space} stays on ${oldVersion}.`;
+  return `The agent host for ${space} stays on ${oldVersion === "unknown" ? "its earlier version" : oldVersion}.`;
 }
 
 /** Exact user-facing CLI line for a cutover that failed at or after the call that stops the source

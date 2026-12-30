@@ -99,17 +99,25 @@ On Linux you can update a stack and keep its Claude Code agents in their convers
 you install the new version:
 
 1. Run `cotal ps` to see which agents run.
-2. Run `cotal sleep <name>` for each of them.
+2. Run `cotal sleep <name>` for each of them. If it refuses an agent, it says why, and the agent keeps
+   running. Let that agent finish or stop it before you go on.
 3. Run `npm install -g cotal-ai@latest`.
-4. In the project folder of the stack, run `cotal down`, then `cotal up`.
+4. In the project folder of the stack, run `cotal down`, then `cotal up`. `cotal down` ends an agent that
+   is not asleep. In a terminal it lists those agents and asks first.
 5. Run `cotal wake <name>` for each agent.
 
 If you have already installed the new version, first install the version the manager runs with
 `npm install -g cotal-ai@<earlier version>`, then start with step 1. `cotal update` prints these commands
-with both versions filled in. They need a manager of 0.239.0 or later.
+with both versions filled in when all of this is true:
 
-Claude Code agents can't sleep on macOS. To update there, let the agents finish their work, then run
-`cotal down --with-agents` and `cotal up` in the project folder. This ends the agents.
+- The stack runs on Linux and its agents sign in with a key on this computer. `cotal down --dry-run`
+  then shows the mode `static auth`.
+- Every running agent is a Claude Code agent in the manager's own terminal (`pty`).
+- The manager runs 0.239.0 or later, and Cotal was installed with npm.
+
+In every other case, let the agents finish their work, then run `cotal down --with-agents` and `cotal up`
+in the project folder. This ends the agents. Agents can't sleep on an open mesh or in tmux, and Claude
+Code agents can't sleep on macOS.
 
 ### Repair of a split stack
 
