@@ -1,6 +1,6 @@
 import {
   EpEnvelopeError, assertDerivedOwnerToken, assertIssuedSpace, assertLifecycleToken, assertValidOwnerToken,
-  isContractDigest, isLinkOperationId, parseAgentStartChain, parseAgentUid, type AgentChainEntry,
+  isContractDigest, isLinkOperationId, parseAgentStartChain, parseAgentUid, parsePrincipalKey, type AgentChainEntry,
 } from "@cotal-ai/core";
 
 export interface LinkTarget {
@@ -16,7 +16,7 @@ export type LinkAuthorization = {
   principalRef: string;
   requestDigest: string;
   proofDigest: string;
-} & ({ kind: "owner" } | {
+} & ({ kind: "owner" } | { kind: "mint" } | {
   kind: "launcher"; permissionId: string; permissionRevision: number; registrationRevision: number;
 });
 
@@ -26,7 +26,8 @@ export interface LinkCustody {
   custodianId: string;
   managerInstance: string;
   launcherRegistrationId?: string;
-  originalDelegation: { kind: "independent" } | {
+  /** `started` names the starter a managed row records. The row holds its attested edge when it has one. */
+  originalDelegation: { kind: "independent" } | { kind: "started"; parent: string } | {
     kind: "delegated";
     parents: { owner: string; actor: string; lifecycleUid: string }[];
     scope: string[];
@@ -117,7 +118,7 @@ function authorization(value: unknown): LinkAuthorization {
   const launcher = (value as { kind?: unknown } | null)?.kind === "launcher";
   const fields = ["kind", "principalRef", "requestDigest", "proofDigest"];
   const row = exact(value, launcher ? [...fields, "permissionId", "permissionRevision", "registrationRevision"] : fields);
-  if ((!launcher && row.kind !== "owner") || !isContractDigest(row.requestDigest) || !isContractDigest(row.proofDigest)) {
+  if ((!launcher && row.kind !== "owner" && row.kind !== "mint") || !isContractDigest(row.requestDigest) || !isContractDigest(row.proofDigest)) {
     return refuseLink("has invalid authorization pins");
   }
   ref(row.principalRef);
@@ -136,8 +137,11 @@ export function linkCustody(value: unknown): LinkCustody {
   ref(row.custodianId);
   managerInstanceRef(row.managerInstance);
   if (Object.hasOwn(row, "launcherRegistrationId")) ref(row.launcherRegistrationId);
-  if ((row.originalDelegation as { kind?: unknown } | null)?.kind === "independent") {
+  const origin = (row.originalDelegation as { kind?: unknown } | null)?.kind;
+  if (origin === "independent") {
     exact(row.originalDelegation, ["kind"]);
+  } else if (origin === "started") {
+    if (parsePrincipalKey(text(exact(row.originalDelegation, ["kind", "parent"]).parent)) === null) return refuseLink("has an invalid starter");
   } else {
     const delegation = exact(row.originalDelegation, ["kind", "parents", "scope", "allowSubscribe", "allowPublish"]);
     if (delegation.kind !== "delegated" || !Array.isArray(delegation.parents) || delegation.parents.length === 0) {
@@ -177,6 +181,8 @@ export function linkPlan(value: LinkPlan, space: string): LinkPlan {
   if ((value.linkSeq === 1) !== (value.expectedIdentityRevision === 0)) {
     return refuseLink("has a link sequence and an expected identity revision that disagree");
   }
+  // The authority draws an ID for one lifecycle. It never carries one on to another.
+  if (auth.kind === "mint" && value.linkSeq !== 1) return refuseLink("was drawn at a sign-in and cannot be a second link");
   const target = linkTarget(value, space);
   const plan = { ...target, authorization: auth, custody,
     expectedIdentityRevision: value.expectedIdentityRevision, linkSeq: value.linkSeq };

@@ -154,7 +154,7 @@ cell("a mixed edit cannot overwrite a newer row of the same lifecycle", dir => {
 cell("a mixed edit does not replace a linked grant", dir => {
   const { held, input, file } = fixture(dir, true);
   const before = readFileSync(file);
-  assert.throws(() => grantManagedActor(dir, { ...input, allowSubscribe: ["other"] }, false, held), /cannot replace a version 2 managed-agent grant/);
+  assert.throws(() => grantManagedActor(dir, { ...input, allowSubscribe: ["other"] }, false, held), /cannot replace a managed grant with immutable delegation/);
   assert.deepEqual(readFileSync(file), before);
 });
 

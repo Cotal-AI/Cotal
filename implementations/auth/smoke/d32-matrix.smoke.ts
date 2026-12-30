@@ -292,6 +292,14 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
     "$JS.API.STREAM.INFO.KV_cotal_sessions_d32m",
     "$JS.API.STREAM.MSG.GET.KV_cotal_sessions_d32m",
     "$KV.cotal_sessions_d32m.session.>",
+    // A managed agent's permanent ID, drawn at its sign-in. The switch `agentlink.enable` is no row of this writer.
+    "$KV.cotal_auth_d32m.agentid.*",
+    "$KV.cotal_auth_d32m.agentchain.*",
+    "$KV.cotal_auth_d32m.agentlinkproof.*",
+    "$KV.cotal_auth_d32m.agentlinkreserve.*",
+    "$KV.cotal_auth_d32m.agentlinkjournal.*.*",
+    "$KV.cotal_auth_d32m.agentlinkbinding.*",
+    "$KV.cotal_auth_d32m.agentlinkwinner.*",
     // Chat admission and sweep: holder index, owner quota, sweep cursor (exact arity, no `.>`).
     "$KV.cotal_auth_d32m.chatholder.*.*",
     "$KV.cotal_auth_d32m.chatowner.*",
@@ -637,6 +645,12 @@ c("connection record writes belong to the auth mint writer and callout replica, 
   gen["callout-replica"]!.publish.includes(`$KV.cotal_auth_${S}.conn.>`) &&
   !gen["environment-admission-writer"]!.publish.some((row) => row.includes(".conn.")) &&
   !gen["remote-manager-issuer"]!.publish.some((row) => row.includes(".conn.")));
+const linkFamily = /\.agent(id|chain|link(proof|reserve|journal|binding|winner))\./;
+c("a permanent agent ID is written by the auth mint writer alone, and nobody here can write its switch or a restore's adoption",
+  gen["auth-writer"]!.publish.filter((row) => linkFamily.test(row)).length === 7 &&
+  Object.entries(gen).every(([name, row]) => name === "auth-writer" || !row!.publish.some((subject) => linkFamily.test(subject))) &&
+  !Object.values(gen).some((row) => row.publish.some((subject) =>
+    subjectsOverlap(subject, `$KV.cotal_auth_${S}.agentlink.enable`) || subjectsOverlap(subject, `$KV.cotal_auth_${S}.agentlinkadopted.run`))));
 c("the service callout writer's connection record row is exactly the four-token `conn.*.*.*.*`, never `conn.>`",
   JSON.stringify(gen["service-callout-writer"]!.publish.filter((row) => row.includes(".conn."))) === JSON.stringify([`$KV.cotal_auth_${S}.conn.*.*.*.*`]),
   gen["service-callout-writer"]!.publish.filter((row) => row.includes(".conn.")));

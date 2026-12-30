@@ -68,7 +68,7 @@ import {
   type RunDelegation,
   type SessionTransferSide,
 } from "@cotal-ai/core";
-import { grantCommandLine } from "./grant-command.js";
+import { widenGrantCommand } from "./grant-command.js";
 import { ledgerRowFilename } from "./actor-row-filename.js";
 import { inheritedRestrictions, narrowedStandingGrant } from "./live-native-restriction.js";
 import { grantCovers } from "./live-rights-records.js";
@@ -208,10 +208,9 @@ function managedRowAuthorityPin(dir: string, owner: string, actor: string): "lin
     try {
       if (!fstatSync(fd).isFile()) return undefined;
       const current = JSON.parse(readFileSync(fd, "utf8")) as RowFile | null;
-      if (current?.ver === LINKED_LEDGER_VER) return "linked";
       if (current?.ver === RESTRICTED_LEDGER_VER) return "delegation";
       if (current !== null && Object.hasOwn(current, "originalDelegation")) return "delegation";
-      return undefined;
+      return current?.ver === LINKED_LEDGER_VER ? "linked" : undefined;
     } finally {
       closeSync(fd);
     }
@@ -420,7 +419,7 @@ function writeRow(dir: string, kind: ActorKind, row: ActorRow, keepOccurrence: b
   mkSecretDir(dir);
   mkSecretDir(spaceDir(dir, kind));
   const tmp = `${path}.${process.pid}.tmp`;
-  const stored: RowFile = { ...row, ver: LEDGER_VER };
+  const stored: RowFile = { ...row, ver: row.agentUid === undefined ? LEDGER_VER : LINKED_LEDGER_VER };
   if (kind === "interactive" && (row.actor === "cli" || row.actor === "web") && row.lifecycleUid && !row.parent) {
     // All writers hold the grant lock. Publish the pin in the same rename as the row,
     // including on relabel. A repaired, removed or replaced grant starts a new tenure.
@@ -798,26 +797,6 @@ export function assertRunStarterMayStart(dir: string, { runId, starter }: { runI
   throw new SpawnerGrantRefusal(`run ${runId}'s starter "${starter.owner}.${starter.actor}" may not start agents now, so this start is refused - its scope [${scope.join(", ") || "none"}] holds none of \`spawn\`, \`run\` and \`admin\``);
 }
 
-/** The exact re-grant that would admit the refused delegation: the spawner's CURRENT row with the
- *  missing entries unioned in. */
-function widenGrantCommand(
-  pOwner: string,
-  pActor: string,
-  parent: ActorRow,
-  addScope: string[],
-  addSub: string[],
-  addPub: string[],
-): string {
-  const union = (base: string[], add: string[]) => [...new Set([...base, ...add])];
-  return grantCommandLine(pOwner, pActor, {
-    scope: union(parent.scope, addScope),
-    allowSubscribe: union(parent.allowSubscribe, addSub),
-    allowPublish: union(parent.allowPublish, addPub),
-    ...(parent.role ? { role: parent.role } : {}),
-    ...(parent.label ? { label: parent.label } : {}),
-  });
-}
-
 /** The managed-row input: every grant field plus the REQUIRED secret hash and custody. */
 type ManagedGrantInput = Omit<ActorGrantInput, "custody"> & { tokenHash: string; custody: ManagedGrantCustody };
 
@@ -836,14 +815,16 @@ export function grantManagedActor(dir: string, row: ManagedGrantInput, pluginCha
       const cut = pinnedGrantCut(current, row, pluginChannelsEnabled);
       if (cut) return writeManagedRestriction(dir, current, cut);
     } else assertStoredGrant(dir, "managed-agent", row, expected);
-    // An ordinary row spread back in can echo its revision after the expected row has matched.
-    if (expected?.restrictionRevision !== undefined && expected.lifecycleUid === row.lifecycleUid &&
-        expected.originalDelegation === undefined && expected.agentUid === undefined) {
-      const { restrictionRevision, ...input } = row as ManagedGrantInput & Pick<ActorRow, "restrictionRevision">;
-      if (restrictionRevision === expected.restrictionRevision) return tx.grantManaged(input, pluginChannelsEnabled);
-    }
+    if (expected && expected.lifecycleUid === row.lifecycleUid && expected.originalDelegation === undefined) row = withoutEchoes(row, expected);
     return tx.grantManaged(row, pluginChannelsEnabled);
   });
+}
+
+/** An ordinary row spread back in can echo its authority fields after the expected row has matched. Any other value stays and refuses. */
+function withoutEchoes(row: ManagedGrantInput, expected: ActorRow): ManagedGrantInput {
+  const echoed = new Set(["restrictionRevision", "agentUid", "linkOperationId"]
+    .filter(field => Reflect.get(expected, field) !== undefined && Reflect.get(row, field) === Reflect.get(expected, field)));
+  return Object.fromEntries(Object.entries(row).filter(([field]) => !echoed.has(field))) as ManagedGrantInput;
 }
 
 /** Classify a same-occurrence pinned replacement. Changes to admission fields stay on the upsert path. */
@@ -903,7 +884,6 @@ function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnab
     new Error(`actor "${row.actor}" already has an interactive grant - a managed agent cannot shadow it; revoke it first (\`cotal actor revoke ${row.actor}\`) or spawn under another name`);
   if (findIn(dir, "interactive", row.owner, row.actor)) throw shadowRefusal();
   const pin = managedRowAuthorityPin(dir, row.owner, row.actor);
-  if (pin === "linked") throw new Error("cannot replace a version 2 managed-agent grant with a version 1 grant");
   if (pin === "delegation")
     throw new Error("cannot replace a managed grant with immutable delegation");
   // The managed space REFUSES an absent lifecycle uid: the uid is the coordinate the spawn path
@@ -917,13 +897,16 @@ function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnab
     assertManagedParentEdge(originalDelegation, row);
   }
   let held: ActorRow | undefined;
-  try { held = findIn(dir, "managed-agent", row.owner, row.actor); } catch { /* An explicit upsert can repair an unreadable ordinary row. */ }
+  try { held = findIn(dir, "managed-agent", row.owner, row.actor); }
+  catch (error) { if (pin === "linked") throw error; /* An explicit upsert can repair an unreadable ordinary row, never one with a permanent agent ID. */ }
   const sameLifecycle = held?.lifecycleUid === row.lifecycleUid ? held : undefined;
   const startChain = admittedStartChain(dir, row, sameLifecycle);
   const revision = sameLifecycle?.restrictionRevision;
   const full: ActorRow = { ...row, lifecycleUid: row.lifecycleUid, custody: row.custody, grantedAt: new Date().toISOString(),
     ...(originalDelegation !== undefined ? { originalDelegation } : {}), ...(startChain !== undefined ? { startChain } : {}),
-    ...(revision !== undefined ? { restrictionRevision: nextGrantRevision(revision) } : {}) };
+    ...(revision !== undefined ? { restrictionRevision: nextGrantRevision(revision) } : {}),
+    // The ID stays with its lifecycle. Another lifecycle under this name is a new agent.
+    ...(sameLifecycle?.agentUid !== undefined ? { agentUid: sameLifecycle.agentUid, linkOperationId: sameLifecycle.linkOperationId } : {}) };
   writeRow(dir, "managed-agent", full);
   // Symmetric post-write compensation (see grantActor) — at most one surviving row per principal.
   if (findIn(dir, "interactive", row.owner, row.actor)) {
@@ -1014,21 +997,32 @@ function expectedManagedGrant(dir: string, target: AttestedGrantTarget, expected
 function expectedAttestedGrant(dir: string, target: AttestedGrantTarget, expected: ActorRow): { row: ActorRow; edge: ManagedParentEdge } {
   const row = expectedManagedGrant(dir, target, expected);
   if (!row.originalDelegation) throw new StoredGrantChanged("The target is not the held attested agent lifecycle.");
-  if (row.agentUid !== undefined || row.linkOperationId !== undefined)
-    throw new EpEnvelopeError("failed-precondition", "A linked managed grant cannot be edited by the attested grant writer.");
   return { row, edge: row.originalDelegation };
 }
 
 function writeManagedRestriction(dir: string, row: ActorRow, next: ActorRow): ActorRow {
+  return replaceManagedRow(dir, row, next, () => { next.restrictionRevision = nextGrantRevision(row.restrictionRevision ?? 0); });
+}
+
+/** Record the permanent agent ID the authority linked to this exact lifecycle. */
+function rawRecordAgentId(dir: string, target: AttestedGrantTarget, link: { agentUid: string; linkOperationId: string }): ActorRow {
+  const row = findIn(dir, "managed-agent", target.owner, target.actor);
+  if (row === undefined || row.lifecycleUid !== target.lifecycleUid || (row.agentUid !== undefined && row.agentUid !== link.agentUid))
+    throw new StoredGrantChanged(`the grant of ${target.owner}.${target.actor} changed while its permanent agent ID was linked, so nothing was written; sign in again`);
+  return replaceManagedRow(dir, row, { ...row, agentUid: link.agentUid, linkOperationId: link.linkOperationId });
+}
+
+/** Replace a managed row in place. It stays the same lifecycle and the same grant occurrence. */
+function replaceManagedRow(dir: string, row: ActorRow, next: ActorRow, advance?: () => void): ActorRow {
   const { owner, actor, lifecycleUid, originalDelegation: edge } = row;
   const caller = { owner, actor, uid: assertLifecycleToken(lifecycleUid!) };
   const pin = captureGrantOccurrence(dir, caller);
   if (edge && pin?.grantOccurrence !== edge.grantOccurrence)
     throw new EpEnvelopeError("failed-precondition", "The attested agent's original grant occurrence cannot be confirmed.");
   if (canonicalJson(next) === canonicalJson(row)) return row;
-  next.restrictionRevision = nextGrantRevision(row.restrictionRevision ?? 0);
+  advance?.();
   const file = rowPath(dir, "managed-agent", owner, actor);
-  const ver = edge ? RESTRICTED_LEDGER_VER : row.agentUid !== undefined ? LINKED_LEDGER_VER : LEDGER_VER;
+  const ver = edge && next.restrictionRevision !== undefined ? RESTRICTED_LEDGER_VER : next.agentUid !== undefined ? LINKED_LEDGER_VER : LEDGER_VER;
   writeSecretFileAtomic(file, JSON.stringify({ ...next, ver } satisfies RowFile, null, 2));
   if (pin) recordGrantOccurrence(dir, pin, file);
   if (pin && captureGrantOccurrence(dir, caller)?.grantOccurrence !== pin.grantOccurrence)
@@ -1143,6 +1137,7 @@ export interface ManagedGrantTransaction {
   grantManaged(row: ManagedGrantInput, pluginChannelsEnabled?: boolean, originalDelegation?: ManagedParentEdge): ActorRow;
   narrowAttestedManagedChild(target: AttestedGrantTarget, expected: ActorRow, restriction: AttestedGrantRestriction): ActorRow;
   restoreAttestedManagedChannels(target: AttestedGrantTarget, expected: ActorRow, channels: AttestedChannelRestoration, pluginChannelsEnabled: boolean): ActorRow;
+  recordAgentId(target: AttestedGrantTarget, link: { agentUid: string; linkOperationId: string }): ActorRow;
   grantInteractive(row: ActorGrantInput): ActorRow;
   /** Set an interactive row's display label and keep every other field, its lifecycle UID and grant
    *  time included. The label is outside the authorization digest, so a bearer issued under the row
@@ -1193,6 +1188,7 @@ export function withManagedGrantTransaction<T>(dir: string, body: (tx: ManagedGr
       rawNarrowAttestedManagedChild(dir, target, expected, restriction)),
     restoreAttestedManagedChannels: live((target: AttestedGrantTarget, expected: ActorRow, channels: AttestedChannelRestoration, pluginChannelsEnabled: boolean) =>
       rawRestoreAttestedManagedChannels(dir, target, expected, channels, pluginChannelsEnabled)),
+    recordAgentId: live((target: AttestedGrantTarget, link: { agentUid: string; linkOperationId: string }) => rawRecordAgentId(dir, target, link)),
     grantInteractive: live((row: Omit<ActorRow, "grantedAt">) => rawGrantInteractive(dir, row)),
     relabelInteractive: live((owner: string, actor: string, label: string) => {
       const row = findIn(dir, "interactive", owner, actor);
@@ -1267,8 +1263,8 @@ export function ledgerAuthorizeGrant(dir: string): (owner: string, actor: string
  *  space (bearers from both exchange paths connect here) — and the bearer's `act.scope` must sit
  *  within the row's CURRENT scope — a bearer minted before a scope narrowing is refused at
  *  connect, not honored until expiry. A row whose recorded parent edge does not verify is held to the scope the exchange issues for it, so a bearer minted
- *  before the break does not keep the right the edge carried. A linked grant connects only a bearer naming the same agent ID,
- *  and only while `links` reads that link as current. */
+ *  before the break does not keep the right the edge carried. A linked grant connects a bearer only while
+ *  `links` reads that link as current, and never one that names another agent ID. */
 export function ledgerAuthorizeConnect(dir: string, links: LinkReader, readRouting: () => Promise<{ enabled: boolean }> = async () => ({ enabled: false })): (t: ValidatedUserToken) => Promise<void> {
   return async (t) => {
     const row = findActorUnified(dir, t.owner, t.act.actor);
@@ -1294,15 +1290,15 @@ export function ledgerAuthorizeConnect(dir: string, links: LinkReader, readRouti
   };
 }
 
-/** A grant and a bearer are linked together or not at all, and a linked pair holds only while its
- *  link is the current one. */
+/** A grant that records a permanent agent ID admits its bearer only while the authority's own records name that ID as
+ *  the lifecycle's current link. The bearer needs no ID of its own; one it names must be the grant's. */
 async function assertLinkedGrant(links: LinkReader, row: ActorRow,
   t: { owner: string; act: Pick<ValidatedUserToken["act"], "actor" | "agentUid"> },
 ): Promise<void> {
-  if (row.agentUid === undefined && t.act.agentUid === undefined) return;
-  if (row.agentUid !== t.act.agentUid)
+  if (t.act.agentUid !== undefined && t.act.agentUid !== row.agentUid)
     throw new Error("callout: the bearer's permanent agent link is not its grant's");
-  await assertLinkHolds(links, { owner: t.owner, actor: t.act.actor, lifecycleUid: row.lifecycleUid! }, row.agentUid!);
+  if (row.agentUid !== undefined)
+    await assertLinkHolds(links, { owner: t.owner, actor: t.act.actor, lifecycleUid: row.lifecycleUid! }, row.agentUid);
 }
 
 /** The channel-ACL resolver over this ledger — the ONE resolver both the callout permission
@@ -1478,8 +1474,6 @@ export function ledgerAuthorizeAgentExchange(
   try { row = readAgentExchangeRow(dir, owner, actor, actorToken); }
   catch { throw deny(); }
   if (!row) throw deny();
-  // Owner question 6: a linked grant cannot take the legacy exchange path.
-  if (row.agentUid !== undefined) throw new Error("permanent agent link verification is unavailable");
   // Post-authentication (the secret matched), so a SPECIFIC refusal is safe on this surface — and
   // required: rechecking the envelope here makes it a STANDING invariant (an operator narrowing or
   // revoking the spawner bites its agents at their next ≤ AGENT_BEARER_TTL_SEC refresh), the same

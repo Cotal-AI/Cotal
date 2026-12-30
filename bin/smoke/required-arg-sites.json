@@ -37,6 +37,7 @@
   "implementations/auth/smoke/_policy-release-cells.ts": 2,
   "implementations/auth/smoke/_policy-release-service.ts": 1,
   "implementations/auth/smoke/admission-store-atomic.smoke.ts": 1,
+  "implementations/auth/smoke/agent-ids-at-sign-in.smoke.ts": 1,
   "implementations/auth/smoke/aged-upgrade-history.fixture.ts": 2,
   "implementations/auth/smoke/auth-callout.smoke.ts": 2,
   "implementations/auth/smoke/auth-service-multi-space.smoke.ts": 1,

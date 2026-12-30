@@ -63,7 +63,8 @@ export const serviceHostEffectLabel = (space: string) => `cotal:service-host-eff
  *    reads here only feed revision-pinned CASes, which a stale read LOSES — fail-closed).
  *  - `$KV` writes on EXACTLY the issuance keys: auth `gate.` / `cred.` / `bysrc.` (the gate CAS
  *    fence and the mint's rows), auth `natkey.` (the callout's create-only native-key issuance
- *    evidence), auth `consent.*` (create-only consent issuance evidence), auth `conn.` (the connection
+ *    evidence), auth `consent.*` (create-only consent issuance evidence), auth `agentid.` / `agentchain.` and the
+ *    five `agentlink…` families (a managed agent's permanent ID, drawn at its sign-in), auth `conn.` (the connection
  *    record the full service's user-mode callout writes, callout-authority.ts recordIssuance) and records `lifecycle.` / `uid.` (the alias head and the space-global uid
  *    reservation). No `srcgate.`/`stage.`/`session.` writes: root issuance
  *    presents no handles and runs no takeover; barriers are NOT this credential's job.
@@ -119,7 +120,15 @@ export function authorityWriterGrants(space: string, connId: string): { publish:
     `$JS.API.STREAM.INFO.KV_${sessionsBucket(space)}`,
     `$JS.API.STREAM.MSG.GET.KV_${sessionsBucket(space)}`,
     `$KV.${sessionsBucket(space)}.session.>`,
+    ...agentLinkWriteSubjects(space),
     ...chatAuthorityWriteSubjects(space)], subscribe: base.subscribe };
+}
+
+/** The link of a permanent agent ID, written at a managed agent's sign-in (SPEC 13.1). The switch `agentlink.enable` is not
+ *  among them: this writer only reads it. */
+function agentLinkWriteSubjects(space: string): string[] {
+  return ["agentid.*", "agentchain.*", "agentlinkproof.*", "agentlinkreserve.*", "agentlinkjournal.*.*", "agentlinkbinding.*", "agentlinkwinner.*"]
+    .map(key => `$KV.${epAuthBucket(space)}.${key}`);
 }
 
 /** Host-private environment reservation writer. It adds manager gates and multi-segment operation
