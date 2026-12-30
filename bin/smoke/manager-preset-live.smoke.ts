@@ -128,6 +128,16 @@ else {
   check("the launch passes the roster to the native child", args.includes("__service-manager") && at > 0 && args[at + 1] === roster, built);
   const resumed = await rejection(() => adapter.buildServiceLaunch!({ ...context, attempt: { kind: "maintenance-resume", attemptId: "resume1" } }));
   check("a resumed launch takes no roster", resumed?.includes("boots no roster") === true, resumed);
+  // The definition that `cotal team boot` saves keeps the team's launch, and an update starts that Manager through an attempt.
+  const launch = join(root, "launch.json");
+  writeFileSync(launch, JSON.stringify({ apiVersion: "cotal-launch/v1", space: OFFLINE, runId: "a1b2c3d4e5f60718", agents: [] }), { mode: 0o600 });
+  const team = { ...context, options: { root, runtime: "pty", launch, "launch-sha256": createHash("sha256").update(readFileSync(launch)).digest("hex") } };
+  const planned = (at: Parameters<NonNullable<typeof adapter.buildServiceLaunch>>[0]) => Promise.resolve().then(() => adapter.buildServiceLaunch!(at)).then((plan) => plan.args, describe);
+  const booted = await planned(team);
+  check("control: a start passes the saved team launch to the native child", typeof booted !== "string" && booted[booted.indexOf("--launch") + 1] === launch, booted);
+  const moved = await planned({ ...team, attempt: { kind: "maintenance-resume", attemptId: "resume1" } });
+  check("a resumed start of the same definition passes the attempt and no team launch",
+    typeof moved !== "string" && moved[moved.indexOf("--resume-attempt") + 1] === "resume1" && !moved.includes("--launch") && !moved.includes("--launch-sha256"), moved);
   const idleBuilt = await Promise.resolve().then(() => adapter.buildServiceLaunch!({ ...context, managerIdleExit: 600 })).then((plan) => plan.args, describe);
   const idleArgs = typeof idleBuilt === "string" ? [] : idleBuilt;
   check("a start with --idle-exit passes it to the native child, and one without passes none", idleArgs[idleArgs.indexOf("--idle-exit") + 1] === "600" && !args.includes("--idle-exit"), idleBuilt);
