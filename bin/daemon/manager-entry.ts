@@ -1,8 +1,8 @@
 /** Hosted Managers share the machine's sign-in and have a private local control channel. */
 import { registry, resolveAuthProvider, type Command } from "@cotal-ai/core";
-import { IdpSessionRejectedError, IdpUnreachableError, ManagerAuthorityTransportError, withIdpSessionDir } from "@cotal-ai/auth";
+import { loadIdpSession, IdpSessionRejectedError, IdpUnreachableError, ManagerAuthorityTransportError, withIdpSessionDir } from "@cotal-ai/auth";
 import { runMachineManager } from "@cotal-ai/manager";
-import { bindHostedConnectorVersion, CommandFailure } from "@cotal-ai/workspace";
+import { findMesh, bindHostedConnectorVersion, CommandFailure } from "@cotal-ai/workspace";
 import { agentAppVersionsViaDaemon } from "./client.js";
 import { checkDir, daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { accountApplicationPath } from "./desktop-path.js";
@@ -11,7 +11,7 @@ import { daemonCommandCopy } from "./guidance.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import { serveManagerUnit } from "./manager-unit.js";
 import type { SupervisorPins } from "./manager-supervisor.js";
-import { withdrawalFor } from "./manager-withdrawal.js";
+import { managerLogin, withdrawalFor } from "./manager-withdrawal.js";
 
 // Reports are observational. Teardown still obtains authority directly after its parent leaves.
 function report(frame: object): void {
@@ -57,7 +57,21 @@ const command: Command = {
       paths, expected, supervised, undefined, supervisorPins(args.values)) : undefined;
     const channel = unit ?? { send: report, receive: (handler: (frame: unknown) => void) => { process.on("message", handler); } };
     const space = args.values.space;
+    // Bind local control to the sign-in under which this child obtained authority.
+    const login = (forIssuance: boolean) => {
+      try {
+        const entry = typeof space === "string" ? findMesh(space) : undefined;
+        if (entry?.mode !== "user" || !entry.userAuth?.remote) return;
+        const url = entry.userAuth.idp.url, session = loadIdpSession(home, url);
+        if (!session?.sub || (forIssuance && !(session.expiresAt > Date.now() / 1000))) return;
+        return managerLogin(url, session.sub, session.token);
+      } catch { return undefined; }
+    };
+    // Process-local evidence only. A restarted Manager must obtain its own authority.
+    let bound: { account: string; owner: string; instanceId: string } | undefined;
     const control = { ...channel,
+      ownsLocalStop: (owner: string, instanceId: string) => !!bound && bound.owner === owner &&
+        bound.instanceId === instanceId && login(false)?.owner === bound.account,
       readAgentApps: (space: string, instance: string) => agentAppVersionsViaDaemon(paths, space, instance),
       beforeIdentityCreate: () => {
         if (typeof space !== "string" || !readManagerCleanup(home, space)?.instanceId) return;
@@ -71,7 +85,15 @@ const command: Command = {
     provider.managerServiceAuthority = async (request) => {
       bindManagerCleanup(home, request.request.space, request.request.instanceId);
       control.send({ kind: "manager-instance", instanceId: request.request.instanceId });
-      try { return await authority.call(provider, request); }
+      try {
+        const before = login(true);
+        const answer = await authority.call(provider, request);
+        const after = login(true);
+        if (before && after?.owner === before.owner && after.session === before.session &&
+            answer.space === space && answer.instanceId === request.request.instanceId && answer.owner)
+          bound = { account: before.owner, owner: answer.owner, instanceId: answer.instanceId };
+        return answer;
+      }
       catch (error) {
         const { status, refusal } = error as { status?: unknown; refusal?: unknown };
         const message = error instanceof Error ? error.message : "Manager authority preparation failed";

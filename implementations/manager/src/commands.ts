@@ -398,12 +398,19 @@ function serveParentGeneration(mgr: Manager, control: MachineManagerControl, sto
       catch { control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: false }); }
       return;
     }
+    if (frame.kind === "machine-agent-stop" && typeof frame.attemptId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(frame.attemptId)) {
+      const answer = { kind: "machine-agent-stop-result", attemptId: frame.attemptId };
+      void mgr.stopHostedAgent((raw as { target?: unknown }).target, control.ownsLocalStop).then(
+        stopped => control.send({ ...answer, ok: true, stopped }), () => control.send({ ...answer, ok: false }));
+      return;
+    }
     if (answerConnectionQuestion(frame, mgr, control.send) || answerConnectorQuestion(frame, mgr, control.send)) return;
     void generation(frame);
   });
 }
 
 export interface MachineManagerControl {
+  readonly ownsLocalStop?: (owner: string, instanceId: string) => boolean;
   readonly readAgentApps?: import("./manager.js").ManagerOptions["readAgentApps"];
   readonly send: (frame: object) => void;
   readonly receive: (handler: (frame: unknown) => void) => void;

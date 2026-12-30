@@ -668,6 +668,36 @@ export class SeatStop {
     this.reapChildrenOf(this.managedPrincipal(a));
   }
 
+  /** A verified machine parent can stop only its own current, locally held process. */
+  async stopHostedAgent(raw: unknown, ownsLocalStop?: (owner: string, instanceId: string) => boolean): Promise<boolean> {
+    if (!raw || typeof raw !== "object" || !ownsLocalStop) return false;
+    const { instanceId, id, lifecycleUid, startedAt } = raw as Record<string, unknown>;
+    const owner = this.remoteAuthority?.owner;
+    if (!owner || instanceId !== this.managerInstanceId || typeof id !== "string" || parsePrincipalKey(id)?.owner !== owner) return false;
+    const a = [...this.agents.values()].find(agent => agent.id === id && agent.lifecycleUid === lifecycleUid);
+    if (!a || a.userOwner !== owner || a.handedOff || a.delegated) return false;
+    const handle = a.handle;
+    const release = this.beginLifecycle();
+    if (!release) return false;
+    try {
+      const result = await this.deps.sleep().orderDespawn(a.name, () => {
+        if (this.agents.get(a.name) !== a || a.handle !== handle || a.lifecycleUid !== lifecycleUid || a.id !== id ||
+            new Date(a.startedAt).toISOString() !== startedAt || handle.status() !== "running" || a.terminalizing ||
+            this.managerInstanceId !== instanceId || this.remoteAuthority?.owner !== owner || !ownsLocalStop(owner, this.managerInstanceId))
+          return { ok: false, error: "The selected local process or sign-in changed." };
+        const failed = this.failedStopFor(a);
+        return failed ? this.finishProvedStop(failed, true) : this.despawnCurrent(a, true, true, owner);
+      }, true);
+      if (!result.ok) {
+        if ("outcome" in result && result.outcome === "unknown") throw new Error("Local Stop is unconfirmed");
+        return false;
+      }
+      if (handle.status() !== "exited") await this.awaitHandleExit(handle);
+      if (handle.status() !== "exited") throw new Error("Local agent exit is unconfirmed");
+      return true;
+    } finally { release(); }
+  }
+
   async opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<ControlReply> {
     const name = String(args.name ?? "").trim();
     const a = this.agents.get(name) ?? (() => {

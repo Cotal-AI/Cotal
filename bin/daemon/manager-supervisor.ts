@@ -19,6 +19,12 @@ export function decodeExternalFrame(raw: Record<string, unknown>): Record<string
       ? { kind, instance, agent, lifecycle } : undefined;
   if (typeof attemptId !== "string" || !ATTEMPT.test(attemptId)) return undefined;
   if (kind === "machine-agents" || kind === "machine-connection" || kind === "machine-connectors") return { kind, attemptId };
+  if (kind === "machine-agent-stop") {
+    if (!raw.target || typeof raw.target !== "object" || Array.isArray(raw.target)) return undefined;
+    const { instanceId, id, lifecycleUid, startedAt } = raw.target as Record<string, unknown>;
+    if (![instanceId, id, lifecycleUid, startedAt].every(value => typeof value === "string" && value.length > 0 && value.length <= 256)) return undefined;
+    return { kind, attemptId, target: { instanceId, id, lifecycleUid, startedAt } };
+  }
   if (kind === "machine-generation" && typeof op === "string" && GENERATION_OPS.includes(op))
     return { kind, attemptId, op, ...(op === "hold-service" && typeof reason === "string" && HOLD_REASONS.includes(reason) ? { reason } : {}) };
   return undefined;
@@ -26,7 +32,7 @@ export function decodeExternalFrame(raw: Record<string, unknown>): Record<string
 
 /** Frames that change a hosted Manager's state. Only the supervisor the service manager attests may send them. */
 export function guardedFrame(frame: { kind?: unknown; op?: unknown }): boolean {
-  if (frame.kind === "stop") return true;
+  if (frame.kind === "stop" || frame.kind === "machine-agent-stop") return true;
   return frame.kind === "machine-generation" && ["hold-workflows", "arm-workflow-gate", "hold-service", "release-custody", "prepare", "abort"].includes(String(frame.op));
 }
 

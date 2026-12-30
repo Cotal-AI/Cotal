@@ -1,4 +1,4 @@
-/** Read-only questions over a retained Manager child channel: its public seats and its connection. */
+/** Local requests over a retained Manager child channel: its public seats and its connection. */
 import { randomUUID } from "node:crypto";
 import type { ManagerChild } from "./manager-unit.js";
 import type { HostedAgent, HostedManager } from "./protocol.js";
@@ -6,7 +6,14 @@ import type { HostedAgent, HostedManager } from "./protocol.js";
 /** Leave room in the 64 KiB local status frame for Manager and daemon metadata. */
 export const HOSTED_AGENT_INVENTORY_BYTES = 48 * 1024;
 
-export function parseHostedAgents(value: unknown): HostedAgent[] {
+type InventoryAgent = HostedAgent & { networkStop?: true };
+
+/** A Stop follows one route only. Keep the Manager's custody hint out of public inventory. */
+export function needsNetworkStop(agent: InventoryAgent, retained?: boolean): boolean {
+  return retained === true || agent.networkStop === true;
+}
+
+export function parseHostedAgents(value: unknown, forAction = false): InventoryAgent[] {
   if (!Array.isArray(value) || Buffer.byteLength(JSON.stringify(value)) > HOSTED_AGENT_INVENTORY_BYTES) throw new Error("invalid agent inventory");
   const text = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]/.test(v);
   return value.map(raw => {
@@ -17,14 +24,15 @@ export function parseHostedAgents(value: unknown): HostedAgent[] {
       !Number.isFinite(Date.parse(a.startedAt)) || !["running", "exited"].includes(String(a.state))) throw new Error("invalid agent row");
     if ((a.id !== undefined || a.lifecycleUid !== undefined) && (!text(a.id, 256) || !text(a.lifecycleUid, 128))) throw new Error("invalid agent identity");
     return { name: a.name, ...(typeof a.id === "string" && typeof a.lifecycleUid === "string" ? { id: a.id, lifecycleUid: a.lifecycleUid } : {}), application: a.application, cwd: a.cwd, startedAt: a.startedAt,
+      ...(forAction && a.networkStop === true ? { networkStop: true as const } : {}),
       state: a.state as HostedAgent["state"], ...(a.model !== undefined ? { model: a.model as string } : {}), ...(a.terminal === false ? { terminal: false as const } : {}),
       ...(a.terminal === false && a.terminalReason === "claude-first-run" ? { terminalReason: "claude-first-run" as const } : {}) };
   });
 }
 
-/** One read-only question over a retained Manager child channel. Any failure, timeout or
+/** One request over a retained Manager child channel. Any failure, timeout or
  *  malformed answer rejects; the caller decides what an unanswered question means. */
-function askChild<T>(child: ManagerChild, kind: string, parse: (frame: Record<string, unknown>) => T, failure: string, timeoutMs = 1500): Promise<T> {
+function askChild<T>(child: ManagerChild, kind: string, parse: (frame: Record<string, unknown>) => T, failure: string, timeoutMs = 1500, target?: object): Promise<T> {
   return new Promise((resolve, reject) => {
     const attemptId = randomUUID();
     let settled = false;
@@ -48,12 +56,20 @@ function askChild<T>(child: ManagerChild, kind: string, parse: (frame: Record<st
     child.once("exit", unavailable);
     child.once("disconnect", unavailable);
     if (!child.connected || child.exitCode !== null || child.signalCode !== null) { finish(); return; }
-    child.send({ kind, attemptId }, error => { if (error) finish(); });
+    child.send({ kind, attemptId, ...(target && { target }) }, error => { if (error) finish(); });
   });
 }
 
-export function readHostedAgents(child: ManagerChild): Promise<HostedAgent[]> {
-  return askChild(child, "machine-agents", frame => parseHostedAgents(frame.agents), "could not read local agents");
+export function readHostedAgents(child: ManagerChild, forAction = false): Promise<InventoryAgent[]> {
+  return askChild(child, "machine-agents", frame => parseHostedAgents(frame.agents, forAction), "could not read local agents");
+}
+
+/** Never retry an unanswered Stop: the selected process may already have exited. */
+export function stopHostedAgent(child: ManagerChild, target: { instanceId: string; id: string; lifecycleUid: string; startedAt: string }): Promise<boolean> {
+  return askChild(child, "machine-agent-stop", frame => {
+    if (typeof frame.stopped !== "boolean") throw new Error("invalid Stop answer");
+    return frame.stopped;
+  }, "the local Manager did not confirm Stop", 10_000, target);
 }
 
 /** Read connector readiness from the same child, without testing its broker connection. */
