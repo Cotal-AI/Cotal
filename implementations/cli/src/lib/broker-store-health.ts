@@ -223,10 +223,10 @@ function storeWriteRoute(write: Extract<StoreWriteObservation, { state: "write-f
 }
 
 /** Why the space's broker took no write of a member that failed to start, with the way out: its store
- *  is over the recorded cap, read over an observer credential, or it logged a failed write at `since`,
- *  an ISO time, or later. nats-server logs whole seconds in this machine's own time zone. Undefined
- *  when neither shows. */
-export async function storeRefusalAfterStart(root: string, space: string, since: string): Promise<{ says: string; remedy: string } | undefined> {
+ *  is over the recorded cap, read over an observer credential, or its log shows a failed write that
+ *  `before`, read ahead of the start, does not. Undefined when neither shows. The time in the log is
+ *  not compared with this process's clock, since the broker can log in another time zone. */
+export async function storeRefusalAfterStart(root: string, space: string, before: StoreWriteObservation): Promise<{ says: string; remedy: string } | undefined> {
   const managerPid = serviceInstances(space, STACK_DEFINITION.manager).map((row) => row.record.value).find((value) => observeServiceProcess(value) === "running")?.process?.pid;
   let used: number | undefined;
   try { used = await readStoredBytes(resolveMeshTarget(root, { space, readOnly: true }), "up-diagnosis"); } catch { used = undefined; }
@@ -240,6 +240,7 @@ export async function storeRefusalAfterStart(root: string, space: string, since:
     remedy: `from ${root}, ${managerPid !== undefined ? `end the manager on this host with kill -TERM ${managerPid}, which stops its agents by its default policy, then ` : ""}run \`cotal down --yes\` and \`cotal up --max-file-store <bytes>\` with a larger cap; the store keeps its history`,
   };
   const write = brokerStoreWrite(root, space);
-  if (write.state !== "write-failed" || Date.parse(write.at.replaceAll("/", "-").replace(" ", "T")) < Math.floor(Date.parse(since) / 1000) * 1000) return undefined;
+  if (write.state !== "write-failed") return undefined;
+  if (before.state === "write-failed" && before.pid === write.pid && before.at === write.at && before.cause === write.cause) return undefined;
   return { says: `the broker logged a store write failure at ${write.at}: ${write.cause}`, remedy: `from ${root}, ${storeWriteRoute(write, root, space, managerPid)}` };
 }

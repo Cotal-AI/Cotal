@@ -848,6 +848,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
   const unwritable = serviceRecordsWriteProblem(space, ["definitions", "instances"]);
   if (unwritable) throw new CommandFailure("refused", "PERMISSION_DENIED", `this account cannot write ${unwritable}, where up records the stack's services; nothing was started or written`, { target: { root, space, path: unwritable }, remedy: `make it writable with chmod u+wx ${shellWord(unwritable)}, then run \`cotal up\` again` });
   const recorded = readStackJournal(root);
+  const loggedBefore = brokerStoreWrite(root, space);
   if (request.expectPriorDown && (!recorded || recorded.sha256 !== request.expectPriorDown.journalSha256 || recorded.journal.operation.id !== request.expectPriorDown.operationId))
     throw new CommandFailure("refused", "CONFLICT", "the stopped stack changed after the team boot checked it; nothing was started", { target: { root, space, expected: request.expectPriorDown.operationId } });
   // A stack none of whose members ever launched, such as one whose first up was refused at a busy
@@ -1396,7 +1397,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
     const starved = pending && failure && pending.role !== "broker" ? brokerOutOfFilesLog(space) : undefined;
     // A member that writes to the store, as delivery writes its lease and the manager its contracts, cannot
     // start while the broker refuses that write.
-    const refused = pending && failure && pending.role !== "broker" && starved === undefined ? await storeRefusalAfterStart(root, space, journal.operation.recordedAt) : undefined;
+    const refused = pending && failure && pending.role !== "broker" && starved === undefined ? await storeRefusalAfterStart(root, space, loggedBefore) : undefined;
     const cause = pending && failure ? ` (${pending.role}: ${failure.message}${starved !== undefined ? `; the broker's log${starved ? ` at ${starved}` : ""} records that it ran out of open files` : refused ? `; ${refused.says}` : ""})` : "";
     // A refusal or failure with no member started or reused leaves nothing of the stack running.
     const none = !uncertain && !journal.members.some((row) => row.state === "started" || row.state === "reused");
