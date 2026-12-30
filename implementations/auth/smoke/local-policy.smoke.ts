@@ -19,7 +19,7 @@ import { localPolicyUnix } from "../../../bin/daemon/endpoint.js";
 import { managerCommandDefs } from "../../manager/src/manager-service-contract.js";
 import { openRequestLog, provisionRequestLog } from "../src/channel-tag-log-broker.js";
 import type { RequestLogAuthority } from "../src/channel-tag-log-proof.js";
-import { ownerKey, setForbidMarker } from "../src/channel-tag-policy-head.js";
+import { ownerKey, setForbidMarker, setStartedMark } from "../src/channel-tag-policy-head.js";
 import { decodeRegistrationHead, type RegistrationHead } from "../src/channel-tag-store.js";
 import { ConnectLimiter } from "../src/connect-limit.js";
 import { createIdpBridge } from "../src/idp.js";
@@ -36,6 +36,8 @@ import { ensureOwnerSecret, ensurePinnedIdp } from "../src/store.js";
 import { validateUserToken, type ValidatedUserToken } from "../src/token.js";
 import { limitsFor, openConnection, person } from "./_channel-tag-decision-fixture.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
+import { policyChangeFixture } from "./_policy-change-fixture.js";
+import { completeEmptyStart } from "./_policy-store-cells.js";
 
 type ServiceOptions = Parameters<typeof startLocalPolicyService>[0];
 type Pins = ServiceOptions["pins"];
@@ -110,7 +112,10 @@ async function markForbidWrites(pins: Pins) {
     hold = holdLocalPolicyWitness(stateDir, brokerDir, placement, false, localPolicyUnix);
     const log = await fixtureLog(connection, pins, hold.witness);
     const policy = await openPolicyStores({ ...connection, ...placement, created: pins.storesCreated });
-    const result = await writePolicyHead({ log, policy }, { reads: () => [], build: setForbidMarker });
+    const store = { log, policy }, startId = "e".repeat(32);
+    assert.equal((await writePolicyHead(store, { reads: () => [], build: head => setStartedMark(head, startId) })).status, "landed");
+    await completeEmptyStart({ store, observer: store, change: policyChangeFixture(account.space, incarnation) }, startId);
+    const result = await writePolicyHead(store, { reads: () => [], build: setForbidMarker });
     assert.equal(result.status, "landed");
   } finally { hold?.close(); await connection.nc.close(); }
 }
