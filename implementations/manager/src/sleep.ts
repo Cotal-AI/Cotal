@@ -1005,7 +1005,7 @@ export class ManagerSleep {
         await this.restartKeeperAfterFailedWake(entry, true);
         return { ok: false, code: "OPERATION_FAILED", error: `could not record ${name} as live: ${privateSessionError(error, relaunched.sessionId)}; ${HAD_JOINED}; its process has exited and it stays asleep` };
       } catch (stopError) {
-        return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as live or confirm its exit: ${privateSessionError(stopError, relaunched.sessionId)}` };
+        return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as live or confirm its exit: ${privateSessionError(stopError, relaunched.sessionId)}; ${HAD_JOINED}` };
       }
     }
     this.asleep.delete(name);

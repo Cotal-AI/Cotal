@@ -1475,6 +1475,7 @@ async function checkWakeFaultAfterTurn(manager: Manager, peer: CotalEndpoint, wo
   await prepareWakeFaultSleeper(manager, peer, workspace, name, true);
   const joined = "it had joined the mesh, so it may have read waiting messages and acted on them; its process has exited and it stays asleep";
   const sleep = manager["sleepComponent"], arm = manager["armSessionRecovery"], restore = sleep["restoreLiveRecordAfterAbortedSleep"];
+  const handles: AgentHandle[] = [];
   const answered = () => until(() => provider.inFlightRequests === 0 && provider.turns.some((turn) => turn.allText.includes(text)));
   const asleep = () => sleep.asleep.get(name)?.record.state === "asleep" && !manager["agents"].has(name);
   try {
@@ -1494,10 +1495,20 @@ async function checkWakeFaultAfterTurn(manager: Manager, peer: CotalEndpoint, wo
     check("so does a wake whose agent could not be recorded as live",
       !unrecorded.ok && unrecorded.code === "OPERATION_FAILED" && asleep() &&
       unrecorded.error === `could not record ${name} as live: smoke: no live record; ${joined}`, unrecorded);
+    sleep["restoreLiveRecordAfterAbortedSleep"] = ({ handle }: { handle: AgentHandle }) => {
+      const { stop } = handle;
+      handles.push(handle);
+      handle.stop = () => { handle.stop = stop; throw new Error("smoke: no stop"); };
+      throw new Error("smoke: no live record");
+    };
+    const unconfirmed = await manager.wake(name);
+    check("and one whose exit could not be confirmed either",
+      !unconfirmed.ok && unconfirmed.code === "OPERATION_UNKNOWN" && handles.length === 1 &&
+      unconfirmed.error === `could not record ${name} as live or confirm its exit: smoke: no stop; it had joined the mesh, so it may have read waiting messages and acted on them`, unconfirmed);
   } finally {
     manager["armSessionRecovery"] = arm;
     sleep["restoreLiveRecordAfterAbortedSleep"] = restore;
-    await manager["opStop"]({ name }, "operator", true);
+    await retireWakeFaultSeat(manager, name, handles);
   }
 }
 
@@ -3745,7 +3756,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 189;
+const EXPECTED_CHECKS = 190;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
