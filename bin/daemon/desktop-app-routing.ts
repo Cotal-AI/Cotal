@@ -222,7 +222,7 @@ function publicResult(result: ServiceAppResult, other = false): AgentAppResult {
     return kept;
   };
   if ("apps" in result) return { apps: result.apps.map(shown), management: result.management };
-  return { app: shown(result.app), ...(result.pathAdded ? { pathAdded: result.pathAdded } : {}), ...(result.signOut ? { signOut: result.signOut } : {}) };
+  return { app: shown(result.app), ...(result.pathAdded ? { pathAdded: result.pathAdded } : {}), ...(result.otherCopy ? { otherCopy: true } : {}), ...(result.signOut ? { signOut: result.signOut } : {}) };
 }
 
 function assertGeneration(target: Target, generation: Generation): void {
