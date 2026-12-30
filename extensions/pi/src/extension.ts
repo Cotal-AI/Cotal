@@ -208,6 +208,7 @@ function createRuntime(
         fatalBind: true,
         onShutdown: () => driver.requestShutdown(),
         onSession: () => runtime?.sessionId,
+        sessionConfirmed: () => openSessionId(runtime) === runtime?.sessionId,
         onQuiesce: () => {
           const sessionId = runtime?.session?.sessionManager.getSessionId().trim() || runtime?.sessionId?.trim();
           if (!sessionId) return { ok: false, reason: "Pi session is not ready" };
@@ -229,6 +230,11 @@ function createRuntime(
     );
   }
   return runtime;
+}
+
+/** The id Pi itself gives for the session it has open, or undefined between two sessions. */
+function openSessionId(runtime: PiRuntime | undefined): string | undefined {
+  try { return runtime?.session?.sessionManager.getSessionId(); } catch { return undefined; }
 }
 
 /** Load Cotal into the operator's Pi. `entry` is the file that Pi loaded, where that isn't this one. */

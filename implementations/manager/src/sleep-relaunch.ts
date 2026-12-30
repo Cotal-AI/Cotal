@@ -383,7 +383,8 @@ export interface WokenLaunchDeps {
   seen: { joined: boolean };
 }
 
-function wakeConversation(record: AsleepSeatRecord, recovered: boolean) {
+/** Whether a wake opens the recorded conversation, a fresh one, or refuses. */
+export function wakeConversation(record: AsleepSeatRecord, recovered: boolean) {
   const { connector } = record.agent.launch;
   const { sessionFile } = record.sleep;
   if (record.stopped) return { conversation: "same" as const, owned: true };

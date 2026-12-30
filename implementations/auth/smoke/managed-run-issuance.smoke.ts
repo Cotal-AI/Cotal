@@ -118,6 +118,7 @@ const names = [
   "a person who holds the requested right approves the ask",
   "an owner sees both requested rights and can approve only the one they hold",
   "a governing delegate sees only the right they hold and cannot decline the whole ask",
+  "a person whose sign-in was taken away reads no agent's session on the open connection",
 ];
 let pass = 0, fail = 0;
 async function cell(index: number, fn: () => Promise<void>) {
@@ -898,6 +899,22 @@ try {
   assert.equal(runnerRow.parent, `${owner}.cli`);
   const uid = runnerRow.lifecycleUid!;
   const grant = { actorToken: readFileSync(agentLifecycleSecretFilePaths(managerRoot, a.space, "runner", uid).actorToken, "utf8") };
+  await cell(55, async () => {
+    const reader = grantActor(a.stateDir, { owner, actor: "session_reader", scope: ["spawn"], allowSubscribe: [], allowPublish: [] });
+    assert.ok(reader.lifecycleUid);
+    const conn = await dial("session_reader");
+    const person = await issuedUserCaller(conn.nc, a.space, conn.nonce, { owner, actor: "session_reader", uid: reader.lifecycleUid });
+    const surface = await resolveService(conn.nc, a.space, "manager", person, { instanceId: state.instanceId, deadlineMs: 10000 });
+    const ask = async () => (await invokeCommand(conn.nc, a.space, surface, "agent-session", {}, { deadlineMs: 30000, currentEpoch: async () => 0,
+      target: { mode: "owner", owner, actor: "runner", lifecycleUid: uid } })).reply;
+    const allowed = await ask();
+    assert.ok(allowed.ok, JSON.stringify(allowed));
+    assert.deepEqual(allowed.data, { name: "runner", lifecycleUid: uid });
+    assert.equal(revokeActor(a.stateDir, owner, "session_reader"), true);
+    const refused = await ask();
+    assert.deepEqual({ ok: refused.ok, code: refused.error?.code, outcome: refused.error?.outcome, data: refused.data },
+      { ok: false, code: "permission-denied", outcome: "not-executed", data: undefined });
+  });
   let d: Awaited<ReturnType<typeof dial>> | undefined;
   let caller: import("@cotal-ai/core").IssuedCaller | undefined;
   await cell(0, async () => {

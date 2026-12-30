@@ -5,6 +5,8 @@ import type { ClaudeBackground } from "./session-gate.js";
 export interface ClaudeHandoffState {
   readonly agent: unknown;
   readonly session: { id: string; transcript: string } | undefined;
+  /** The session the last hook event named. A worker from before the field hands none over. */
+  readonly seen?: string;
   readonly turnOpen: boolean;
   /** Absent from an earlier worker. */
   readonly background?: ClaudeBackground;
@@ -40,6 +42,7 @@ export interface ClaudeWorkerHandle {
   handleHook(ev: HookEvent, ctx: { signal: AbortSignal }): Promise<Record<string, unknown>>;
   onHookReply(ev: HookEvent, delivered: boolean, handoff: boolean): void;
   session(): string | undefined;
+  confirmedSession?(): string | undefined;
   savedChat?(directory: unknown): { sessionId: string; store: string } | undefined;
   quiesce(): QuiesceReply;
   /** What `quiesce` would answer now, without pausing the seat. An earlier worker has no such answer. */

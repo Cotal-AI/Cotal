@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1347,
+    "total": 1348,
     "honest-text": 78,
     "presence-only-glyph/count": 146,
     "command-ack": 27,
-    "non-render/control": 1096
+    "non-render/control": 1097
   },
   "grantOutputs": {
     "extensions/connector-core/src/tool-specs-manager.ts": "A live start reports acceptance without claiming the helper has joined.",
@@ -5096,7 +5096,14 @@
     {
       "path": "implementations/cli/src/commands/agents.ts",
       "kind": "derived-output",
-      "anchor": "agentStatusProjection(item, managerInstanceId)",
+      "anchor": "agentSessionId(values, item, managerInstanceId)",
+      "class": "non-render/control",
+      "rationale": "Control read: names the managed row's lifecycle to its Manager and returns the session id it answers; no presence value is shown."
+    },
+    {
+      "path": "implementations/cli/src/commands/agents.ts",
+      "kind": "derived-output",
+      "anchor": "agentStatusProjection(item, managerInstanceId, sessionId)",
       "class": "non-render/control",
       "rationale": "Status data shaping: projects the manager row into the identity, execution, mesh and activity record; rendering classifies at its sinks."
     },
