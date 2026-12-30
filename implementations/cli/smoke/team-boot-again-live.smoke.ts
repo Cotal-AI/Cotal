@@ -20,12 +20,22 @@
  *  H. No Manager takes an agent back there. So after a stop a boot names the tabs of the last team's agents and asks each
  *     time, tmux included, and starts the team once the operator says yes. Agents of the built-in runtime end with the stop.
  *
+ * With `--open-first`:
+ *  I. The folder ran an open space and got credentials later. An agent of the open time left its reference there. A boot
+ *     names that agent and asks, the first one too, and removes the reference once the operator says yes. Beside a seat
+ *     record it still refuses.
+ *
+ * With `--file-first`:
+ *  J. The folder's team ran with `cotal up -f` before, which leaves a summary of the boot and no attempt. That holds up no
+ *     later `cotal team boot`, neither the first one nor the next. A summary that can't be read does, and so does an attempt
+ *     without its summary. An agent of that time that goes on in its tab is named, and the first boot asks.
+ *
  * COTAL_HOME is sandboxed, the child environment carries no variable of the runner for Cotal, cmux, Orca or Herdr, and the stack is stopped here.
  * Needs `nats-server` and `tmux` on PATH; its tmux server is a private one, and so is its Herdr session. Run: pnpm smoke:team-boot-again:live
- * or pnpm smoke:team-boot-again-open:live.
+ * or pnpm smoke:team-boot-again-open:live, smoke:team-boot-open-first:live or smoke:team-boot-file-first:live.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -105,9 +115,9 @@ const running = async (...wanted: string[]): Promise<Map<string, string> | undef
 const onMesh = (state: string | undefined) => ["idle", "waiting", "working"].includes(state ?? "");
 /** Wait until this run of the agent is on the mesh itself: it is listed as soon as it is started, and the list matches an
  *  earlier run by name too. Returns its last state there. */
-const ready = async (name: string): Promise<string | undefined> => {
+const ready = async (name: string, run = cotal, space = SPACE): Promise<string | undefined> => {
   const state = () => {
-    const rows = envelope(cotal("ps", "--space", SPACE, "--json"))?.result?.items as { name?: string; mesh?: string; presenceIdentityVerified?: boolean }[] | undefined;
+    const rows = envelope(run("ps", "--space", space, "--json"))?.result?.items as { name?: string; mesh?: string; presenceIdentityVerified?: boolean }[] | undefined;
     const row = rows?.find((one) => one.name === name);
     return row?.presenceIdentityVerified === true ? row.mesh : undefined;
   };
@@ -242,10 +252,161 @@ async function onAnOpenSpace(): Promise<void> {
     { back: back.out.slice(-600), ended: ended.out.slice(-600), left: seatRecords(), blocked: blocked.out.slice(-900) });
 }
 
+/** The boots this folder has on record: which ones left an attempt, and which ones a summary. */
+const bootRecords = () => {
+  const ids = (folder: string, start: string) => { try { return readdirSync(join(project, ".cotal", folder)).filter((name) => name.startsWith(start) && name.endsWith(".json")).map((name) => name.slice(start.length, -5)).sort(); } catch { return []; } };
+  return { attempts: ids("", "team-boot-attempt-"), summaries: ids("team-summaries", "") };
+};
+const installPrograms = () => {
+  const installed = [join(WT, "extensions", "connector-jcode"), join(WT, "extensions", "tmux")].map((from) => cotal("ext", "add", from));
+  if (installed.some((run) => run.status !== 0)) throw new Error(installed.map((run) => run.out).join("\n"));
+  up = true;
+};
+/** Give the open folder credentials and its team a file. */
+const addCredentials = () => {
+  const created = cotal("space", "create", SPACE);
+  manifest(["observer"]);
+  return created;
+};
+/** The boot names, in a warning, the agent that the reference `file` stands for. */
+const warnedOf = (run: Run, file: string) => envelope(run)?.warnings?.some((row) => row.code === "AGENT_MAY_STILL_RUN" && row.message.includes(`the agent ${file.slice(0, -".runtime-ref".length)} go on in tmux`) && row.message.includes(file)) === true;
+/** Start the team once and stop it. */
+const firstBoot = async (created: Run, ...more: string[]) => {
+  const first = boot(...more), one = await running("observer"), halted = await stop();
+  return { first, good: created.status === 0 && booted(first) && list(one) === "observer" && halted.status === 0,
+    said: { created: created.out.slice(-900), first: first.out.slice(-1_500), one: [...one ?? []], halted: halted.out.slice(-900) } };
+};
+
+/** I. A folder that ran an open space and got credentials later. No Manager reads the reference that an agent of the open time
+ *  left there, and it can stand for a program that still runs, so a boot names it and asks. */
+async function onAFolderThatWasOpenFirst(): Promise<void> {
+  const file = "left.runtime-ref";
+  persona("Respond only to test prompts.");
+  installPrograms();
+  const opened = cotal("up", "--open", "--detach", "--space", SPACE, "--server", SERVER);
+  const started = cotal("spawn", "--detach", "--agent", "jcode", "--model", "gpt-6.2-sol", "--name", "left", "--runtime", "tmux", "--space", SPACE);
+  const joined = await ready("left"), program = programs(), closed = cotal("down", "--yes"), left = seatRecords(), goesOn = programs();
+  check("control: an agent of the open space goes on in tmux after a plain cotal down, and leaves its reference and no seat record",
+    opened.status === 0 && started.status === 0 && onMesh(joined) && onlyOne(program) && closed.status === 0 && left.join() === file && goesOn === program,
+    { opened: opened.out.slice(-900), started: started.out.slice(-1_500), joined, program, closed: closed.out.slice(-900), left, goesOn });
+  const reference = left.includes(file) ? readFileSync(join(project, ".cotal", "seat-records", SPACE, file)) : undefined;
+  const created = addCredentials(), shown = boot("--dry-run"), early = boot(), why = envelope(early)?.error?.message ?? "", held = seatRecords();
+  check("with credentials the first boot there and its preview name that agent, its runtime and the file; the boot asks, and starts and removes nothing",
+    warnedOf(shown, file) && askedFor(early, /go on in tmux/) && why.includes("the agent left ") && why.includes(file) && held.join() === file && bootRecords().attempts.length === 0 && programs() === program,
+    { created: created.out.slice(-900), shown: shown.out.slice(-1_500), early: early.out.slice(-1_500), held });
+  const { first, good, said } = await firstBoot(created, "--yes"), gone = !seatRecords().includes(file);
+  check("with --yes that boot names it in a warning, removes the file and starts the team, and a plain cotal down ends it", good && warnedOf(first, file) && gone, { ...said, gone });
+
+  // The same file again, for the boots after the first one.
+  const folder = join(project, ".cotal", "seat-records", SPACE);
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  writeFileSync(join(folder, file), reference ?? "{}", { mode: 0o600 });
+  const records = bootRecords(), kept = seatRecords();
+  check("control: that boot is the only one on record and is settled, and the reference is the only file left", records.attempts.length === 1 && records.summaries.join() === records.attempts.join() && kept.join() === file, { records, kept });
+
+  const asked = boot(), message = envelope(asked)?.error?.message ?? "", after = seatRecords();
+  check("the next boot names that agent, its runtime and the file, asks, and starts and removes nothing", askedFor(asked, /tmux/) && message.includes("left") && message.includes(file) && after.join() === file,
+    { asked: asked.out.slice(-1_500), after });
+  const agreed = boot("--yes"), two = await running("observer");
+  check("once the operator says yes the team starts, and that file is gone", booted(agreed) && list(two) === "observer" && !seatRecords().includes(file), { agreed: agreed.out.slice(-1_500), two: [...two ?? []], files: seatRecords() });
+  check("with --yes the boot still names that agent and its file", warnedOf(agreed, file), { warnings: envelope(agreed)?.warnings, out: agreed.out.slice(-600) });
+  const halted = await stop(), third = boot(), fresh = await running("observer");
+  check("without that file the same boot starts the team without a question, with a new run of its agent",
+    halted.status === 0 && booted(third) && list(fresh) === "observer" && fresh?.get("observer") !== two?.get("observer") && !envelope(third)?.warnings?.some((row) => row.code === "AGENT_MAY_STILL_RUN"),
+    { halted: halted.out.slice(-600), third: third.out.slice(-1_500), two: [...two ?? []], fresh: [...fresh ?? []] });
+
+  // A reference beside its seat record is an agent that a Manager can still take back.
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  writeFileSync(join(folder, file), reference ?? "{}", { mode: 0o600 });
+  writeFileSync(join(folder, "left.json"), "{}", { mode: 0o600 });
+  const ended = await stop(), blocked = boot("--yes"), both = seatRecords();
+  check("a reference that has its seat record still blocks a boot, also with --yes, and both files stay", refusedFor(blocked, "`cotal up`", "`cotal down --with-agents`") && both.includes(file) && both.includes("left.json") && agents() === undefined,
+    { ended: ended.out.slice(-600), blocked: blocked.out.slice(-1_500), both });
+}
+
+/** Another folder with a space and a broker address of its own, and the CLI as it runs there. */
+async function elsewhere(name: string) {
+  const folder = join(base, name), space = `${SPACE}-${name}`, server = `nats://127.0.0.1:${await freePort()}`;
+  mkdirSync(folder, { mode: 0o700 });
+  const own = recordSmokeSandbox({ root: folder, cotalHome: home, xdgConfigHome: configDir });
+  const there = (...args: string[]): Run => {
+    const options = { cwd: folder, env, encoding: "utf8" as const, timeout: 180_000 };
+    assertSmokeSandboxDown(own, args, options);
+    const run = spawnSync(process.execPath, [CLI, ...args], options);
+    return { status: run.status, stdout: run.stdout, out: `${run.stdout}${run.stderr}` };
+  };
+  const file = (path: string, auth: string, agents = "") => writeFileSync(join(folder, path), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker:\n  servers: ${server}\n${auth}channels:\n  lab:\n    description: The lab channel.\n${agents}`);
+  return { folder, space, server, there, file };
+}
+
+/** J. A folder whose team first ran with `cotal up -f` on an open space. That command leaves a summary of the boot and no
+ *  attempt. An agent of the built-in runtime ended with it, so the folder's later boots have nothing to ask. */
+async function onAFolderThatRanAFileFirst(): Promise<void> {
+  persona("Respond only to test prompts.");
+  installPrograms();
+  manifest(["early"]);
+  writeFileSync(join(project, "open.yaml"), readFileSync(join(project, "team.yaml"), "utf8").replace(`servers: ${SERVER}\n`, `servers: ${SERVER}\n  auth: false\n`));
+  const opened = cotal("up", "-f", "open.yaml"), joined = await ready("early"), closed = cotal("down", "--yes"), before = bootRecords(), left = seatRecords();
+  check("control: cotal up -f starts the team, cotal down ends its agent, and a summary without an attempt stays",
+    opened.status === 0 && onMesh(joined) && closed.status === 0 && before.attempts.length === 0 && before.summaries.length === 1 && left.length === 0,
+    { opened: opened.out.slice(-1_500), joined, closed: closed.out.slice(-900), before, left });
+  const { good, said } = await firstBoot(addCredentials()), kept = seatRecords();
+  check("control: with credentials cotal team boot starts the team there, and a plain cotal down ends it", good && kept.length === 0, { ...said, kept });
+
+  const again = boot(), two = await running("observer");
+  check("the same boot starts the stopped team again, without a question", booted(again) && list(two) === "observer" && resumed(again) !== undefined, { again: again.out.slice(-1_500), two: [...two ?? []], records: bootRecords() });
+
+  // Each of these blocks a boot beside that old summary, as it does without it.
+  await stop();
+  const summaries = join(project, ".cotal", "team-summaries"), held = (run: Run) => run.status === 2 && envelope(run)?.error?.code === "LIFECYCLE_BLOCKED" && /not settled or not readable/.test(envelope(run)?.error?.message ?? "") && agents() === undefined;
+  const old = join(summaries, `${before.summaries[0]}.json`), strange = join(summaries, "0000000000000001.json");
+  for (const [what, text] of [["can't be read", "{"], ["has a field this version does not know", JSON.stringify({ ...JSON.parse(readFileSync(old, "utf8")) as object, deploymentId: "0000000000000001", later: true })]] as const) {
+    writeFileSync(strange, text, { mode: 0o600 });
+    const refused = boot("--yes");
+    rmSync(strange, { force: true });
+    check(`a summary that ${what} still blocks a boot, also with --yes`, held(refused), refused.out.slice(-1_500));
+  }
+  const attempt = bootRecords().attempts[0], summary = join(summaries, `${attempt}.json`), aside = join(base, "aside.json");
+  renameSync(summary, aside);
+  const unsettled = boot("--yes");
+  renameSync(aside, summary);
+  check("so does an attempt without its summary, and the refusal names that boot only", held(unsettled) && unsettled.out.includes(`cotal team show ${attempt}`) && !unsettled.out.includes(String(before.summaries[0])), { attempt, before, unsettled: unsettled.out.slice(-1_500) });
+
+  // The stack that another folder's space gets before its first team boot: started without a Manager, then stopped.
+  const { folder, space, server, there, file } = await elsewhere("prepared");
+  file("open.yaml", "  auth: false\n");
+  file("team.yaml", "");
+  const steps = [there("up", "-f", "open.yaml"), there("down", "--yes"), there("space", "create", space), there("up", "--no-manager", "--detach", "--space", space, "--server", server), there("down", "--yes")];
+  const recorded = readdirSync(join(folder, ".cotal", "team-summaries")).length, attempts = readdirSync(join(folder, ".cotal")).filter((name) => name.startsWith("team-boot-attempt-")).length;
+  check("control: another folder has such a summary, no attempt, and a stopped stack whose Manager never ran", steps.every((run) => run.status === 0) && recorded === 1 && attempts === 0, { steps: steps.map((run) => run.out.slice(-900)), recorded, attempts });
+  const preview = there("team", "boot", "team.yaml", "--dry-run", "--json"), first = there("team", "boot", "team.yaml", "--json"), halted = there("down", "--yes");
+  check("the preview there names no earlier boot in the way", preview.status === 0 && envelope(preview)?.warnings?.some((row) => row.code === "LIFECYCLE_BLOCKED") !== true, preview.out.slice(-1_500));
+  check("the first team boot there starts that stack", booted(first) && resumed(first) !== undefined && halted.status === 0, { first: first.out.slice(-1_500), halted: halted.out.slice(-600) });
+
+  // The same with an agent that ran in tmux and goes on there.
+  const tabs = await elsewhere("tabs"), reference = "early.runtime-ref", seats = () => { try { return readdirSync(join(tabs.folder, ".cotal", "seat-records", tabs.space)); } catch { return []; } };
+  copyFileSync(join(project, "watch.md"), join(tabs.folder, "watch.md"));
+  tabs.file("open.yaml", "  auth: false\n", "agent: jcode\nruntime: tmux\nagents:\n  early:\n    persona: ./watch.md\n    model: gpt-6.2-sol\n");
+  tabs.file("team.yaml", "");
+  const ran = tabs.there("up", "-f", "open.yaml"), present = await ready("early", tabs.there, tabs.space), program = programs();
+  const after = [tabs.there("down", "--yes"), tabs.there("space", "create", tabs.space), tabs.there("up", "--no-manager", "--detach", "--space", tabs.space, "--server", tabs.server), tabs.there("down", "--yes")], beside = seats();
+  check("control: in a third folder the agent of cotal up -f goes on in tmux, and its reference is left beside a stopped stack whose Manager never ran",
+    ran.status === 0 && onMesh(present) && onlyOne(program) && after.every((run) => run.status === 0) && beside.join() === reference && programs() === program, { ran: ran.out.slice(-1_500), present, program, after: after.map((run) => run.out.slice(-900)), beside });
+  const seen = tabs.there("team", "boot", "team.yaml", "--dry-run", "--json"), asks = tabs.there("team", "boot", "team.yaml", "--json"), stays = seats();
+  check("the first team boot there and its preview name that agent; the boot asks, and starts and removes nothing",
+    warnedOf(seen, reference) && asks.status !== 0 && envelope(asks)?.error?.code === "USAGE_INVALID" && envelope(asks)?.error?.message?.includes("the agent early go on in tmux") === true && stays.join() === reference, { seen: seen.out.slice(-1_500), asks: asks.out.slice(-1_500), stays });
+  const starts = tabs.there("team", "boot", "team.yaml", "--yes", "--json"), ends = tabs.there("down", "--yes");
+  check("after a yes it starts that stack, and the file is gone", booted(starts) && resumed(starts) !== undefined && warnedOf(starts, reference) && ends.status === 0 && !seats().includes(reference), { starts: starts.out.slice(-1_500), ends: ends.out.slice(-600), files: seats() });
+}
+
 let up = false;
 sections: try {
   if (OPEN) {
     await onAnOpenSpace();
+    break sections;
+  }
+  if (process.argv.includes("--open-first") || process.argv.includes("--file-first")) {
+    await (process.argv.includes("--open-first") ? onAFolderThatWasOpenFirst() : onAFolderThatRanAFileFirst());
     break sections;
   }
   manifest(["observer"]);

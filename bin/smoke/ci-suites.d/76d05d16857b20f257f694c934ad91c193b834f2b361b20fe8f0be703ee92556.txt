@@ -1,0 +1,2 @@
+# A folder ran an open space and got credentials later. A team boot names the agent that the open time left there, and asks.
+smoke:team-boot-open-first:live
