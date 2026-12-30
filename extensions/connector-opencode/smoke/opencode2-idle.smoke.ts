@@ -89,13 +89,13 @@ function modelFixture(requests: ModelRequest[]) {
     if (marker === "IDLE_PROBE_HELD") await heldGate;
     const compaction = isCompactionRequest(body);
     const reply = !compaction && marker && body.messages.at(-1)?.role === "user" &&
-      body.tools?.some((tool) => tool.function.name === "execute");
+      body.tools?.some((tool) => tool.function.name === "cotal_dm");
     const system = instructionContext(body);
     const hasInstructions = system.includes(defaultSystem) && system.includes("You are connected to the Cotal mesh") &&
       system.split(personaMarker).length === 2;
     const args = JSON.stringify({ to: "observer", text: `ack ${marker}${hasInstructions && marker === "IDLE_PROBE_BEFORE" ? `: ${personaMarker}` : ""}` });
     const delta = reply ? { role: "assistant", tool_calls: [{ index: 0, id: `call_${marker}`, type: "function",
-      function: { name: "execute", arguments: JSON.stringify({ code: `return await tools.cotal_dm(${args})` }) } }] }
+      function: { name: "cotal_dm", arguments: args } }] }
       : { role: "assistant", content: compaction ? compactSummary : "done" };
     const base = { id: "chatcmpl_idle_smoke", object: "chat.completion.chunk", created: 1, model: body.model };
     const frame = (part: unknown, finish_reason: string | null) =>
@@ -473,7 +473,7 @@ async function main(): Promise<void> {
       cell("config write reload: the launcher is still running after the exit grace", child.exitCode === null);
     }
     function assertInstructions(marker: string, modelID: string) {
-      const request = requests.find(({ messages, tools }) => tools?.some((tool) => tool.function.name === "execute") &&
+      const request = requests.find(({ messages, tools }) => tools?.some((tool) => tool.function.name === "cotal_dm") &&
         JSON.stringify(messages.findLast((message) => message.role === "user") ?? {}).includes(marker));
       assert.ok(request, `the model received ${marker}`);
       assert.equal(request.model, modelID);
