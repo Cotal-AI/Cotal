@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { failureOf } from "../src/failures.ts";
 import { remainingComputers, serviceQuestion, serviceRuns } from "../src/service-manage.ts";
-import { serviceTitle, unsureOf } from "../src/state/service.ts";
+import { FAILED, serviceTitle, unsureOf } from "../src/state/service.ts";
 import { account, agent, CLOUD, connected, nothingSetUp, NOW, refused, RUN, seats, settle, silent, stage, started, stoppedByYou, VERSION, working, type Refused, type Stage } from "./stage.ts";
 
 test("Windows Restart shows the refusal and Check again does not repeat it", async context => {
@@ -815,7 +815,32 @@ test("an update of the service that failed is said until the service runs this v
   await service.start();
   it.status = working();
   await service.read();
-  assert.equal(it.state("service"), "failed", "a start that the person asked for keeps its own end");
+  assert.equal(it.state("service"), undefined, "it runs, so a start that failed is over too");
+});
+
+test("a failure on the service's row stays until the service is as the person wanted it", async context => {
+  const cases: [keyof typeof FAILED, string, Stage["status"], Stage["status"], Stage["status"]][] = [
+    ["start", "start", stoppedByYou(), stoppedByYou(), working()],
+    ["stop", "stop", working(), silent(), stoppedByYou()],
+    ["stop", "stop", working(), refused("NOT_RUNNING"), nothingSetUp()],
+    ["restart", "restart", working(runOf(1)), working(runOf(1)), working(runOf(2))],
+    ["remove", "remove-service", working(), stoppedByYou(), nothingSetUp()],
+  ];
+  for (const [what, op, before, other, wanted] of cases) for (const code of ["CONFLICT", "OPERATION_UNKNOWN"]) {
+    context.mock.timers.reset();
+    const it = stage(context, before), { service, operations } = it.app;
+    await service.read();
+    it.replies[op] = refused(code, { message: "No." });
+    await service[what as "start"]();
+    const shown = () => operations.of("service")?.failure;
+    assert.equal(shown(), FAILED[what], `${what} ${code}`);
+    it.status = other;
+    await service.read();
+    assert.equal(shown(), FAILED[what], `${what} ${code}: not there yet`);
+    it.status = wanted;
+    await service.read();
+    assert.equal(shown(), undefined, `${what} ${code}: there now`);
+  }
 });
 
 test("bringing it up to date gives way to an agent that just started, and is not tried again at once", async context => {

@@ -17,7 +17,7 @@ import { serviceQuestion, serviceRuns, setUpElsewhere, type ServiceAction } from
 import { accountsHere, accountsUnread } from "../space-rows";
 import { signInFile } from "../sign-in-file";
 import { accountKey } from "../state/accounts";
-import { serviceTitle, unsureOf } from "../state/service";
+import { FAILED, serviceTitle, unsureOf } from "../state/service";
 import { surfaceOf } from "../surface-copy";
 import { releaseUrl, serviceUpdates, windowsPauseSummary } from "../updates";
 import { Button } from "../ui/button";
@@ -239,16 +239,17 @@ function BackgroundService() {
   const unsure = unsureOf(service), absent = phase === "not-set-up" && !unsure || portrait?.availability === "absent", stopped = phase === "stopped" || unsure || portrait?.availability === "stopped" && phase !== "ready";
   const line = serviceTitle(service, operation !== undefined && operation.state !== "failed");
   const elsewhere = setUpElsewhere(portrait), runs = portrait && !ask ? serviceRuns(portrait) : [];
-  const button = (what: ServiceAction, label: string, variant: "outline" | "ghost" = "outline") => <Button key={what} id={`service-${what}`} size="sm" variant={variant} aria-label={`${label} the background service`} onClick={() => app.ask(what)}>{label}</Button>;
+  const failure = operation?.state === "failed" ? operation.failure : undefined;
+  // What failed has its button in the failure. A stop whose end nobody saw can also be asked for once more.
+  const button = (what: ServiceAction, label: string, variant: "outline" | "ghost" = "outline") => failure === FAILED[what] && !(what === "stop" && uncertain(operation!.error)) ? null : <Button key={what} id={`service-${what}`} size="sm" variant={variant} aria-label={`${label} the background service`} onClick={() => app.ask(what)}>{label}</Button>;
   return (
     <>
       <Group title="Background service" note="It connects your spaces to this computer and runs their agents, also while this window is closed.">
-        <Row name="Background service" title={<span id="service-portrait">{line}</span>} operation={operation}
-          actions={!ask && (absent ? <Button size="sm" onClick={() => void app.service.start()}>Set up</Button> : <>
-            {stopped ? !elsewhere && <Button id="service-start" size="sm" aria-label="Start the background service" onClick={() => void app.service.start()}>Start</Button> : <>{!elsewhere && button("restart", "Restart")}{button("stop", "Stop")}</>}
+        <Row name="Background service" title={<span id="service-portrait">{line}</span>} operation={operation} keeps
+          actions={!ask && (absent ? failure !== FAILED.start && <Button size="sm" onClick={() => void app.service.start()}>Set up</Button> : <>
+            {stopped ? !elsewhere && failure !== FAILED.start && <Button id="service-start" size="sm" aria-label="Start the background service" onClick={() => void app.service.start()}>Start</Button> : <>{!elsewhere && button("restart", "Restart")}{button("stop", "Stop")}</>}
             {elsewhere ? !fixing && <Button key="take-over" size="sm" onClick={() => app.takeOver()}>Use this app</Button> : button("remove", "Remove", "ghost")}
           </>)}
-          rescue={!ask && !absent && !stopped && operation?.state === "failed" && uncertain(operation.error) && button("stop", "Stop")}
           below={ask && (expired ? <Ask key={ask} lead="The background service changed in the meantime" parts={CHANGED} confirm="Check again" harmless onConfirm={() => app.askAgain()} onCancel={() => app.ask()} />
             : <Ask key={ask} lead={QUESTIONS[ask]} parts={serviceQuestion(ask, portrait, looking, ask === "remove" ? app.spacesStillListingComputer() : undefined)} confirm={CONFIRM[ask]} onConfirm={() => app.answer()} onCancel={() => app.ask()} />)}>
           {notice ?? portrait?.location}

@@ -94,6 +94,12 @@ const removeCodex = press("button", "Remove: Codex"), updateCodex = press("butto
 const stopped = page => page.evaluate(() => window.__lose({ code: "NOT_RUNNING", message: "The background service did not answer.", detail: { installed: true, stopped: "by-you" } }));
 /** On the page itself: what is said to a screen reader only stands outside it. */
 const waitForText = text => page => page.locator("main").getByText(text).first().waitFor();
+/** The service's row under a failure, with these of its buttons and no other. */
+const rowKeeps = (failure, buttons) => async page => {
+  await waitForText(failure)(page);
+  for (const what of ["start", "stop", "restart", "remove"])
+    if (await page.locator(`#service-${what}`).count() !== Number(buttons.includes(what))) throw new Error(`${what} under "${failure}"`);
+};
 
 /** A Codex that needs the Windows setting, and what its row still says while something else stands where the way to that setting was. */
 const setting = { ...working, platform: "win32", apps: [apps[0], blocked({ reason: LINK_REFUSED, setting: "windows-developer-mode" }), ...none.slice(2, 3)] };
@@ -181,10 +187,16 @@ export const scenes = [
   { name: "service-removed-asks", native: { ...removedPackage, replies: plan(removedStep({ agents: [{ space: "acme", name: "reviewer", application: "Claude Code" }] })) }, act: press("button", "Use this app"), expect: waitForText("This moves it to this app"), waits: true },
   // Nothing stops with it, so the window moves it by itself, once, and says what it did and the way back.
   { name: "service-removed-moved", native: { ...removedPackage, replies: { ...plan(removedStep()), "repair-apply": { steps: [{ ...removedStep(), changed: MOVED_SAID }], repaired: true, remaining: [] } } }, expect: waitForText("If you don't want that, choose Remove under Background service in Settings.") },
+  // A failure keeps the buttons that fit beside it, and what failed has its own button in it.
+  { name: "service-start-refused", native: { ...silent("NOT_RUNNING", { installed: true, stopped: "by-you" }), refusals: { ...silent("NOT_RUNNING", { installed: true, stopped: "by-you" }).refusals, start: { code: "PERMISSION_DENIED", message: "A folder is open to other accounts." } } }, act: steps(settings, press("button", "Start the background service")), expect: rowKeeps("The background service didn't start", ["remove"]) },
+  { name: "service-remove-refused", native: { ...working, refusals: { "remove-service": { code: "TARGET_UNAVAILABLE", message: "We couldn't tell what set it up." } } }, act: steps(settings, press("button", "Remove the background service"), press("button", /^Remove$/)), expect: rowKeeps("The background service is still set up", ["restart", "stop"]) },
   { name: "service-disk-full", native: silent("DISK_FULL"), expect: waitForText("Your disk is full") },
   { name: "service-found-other-copy", native: { ...working, status: { ...working.status, recovery: { state: "needed" } }, replies: { "repair-plan": { digest: "1".repeat(64), steps: [{ step: "service-owner", outcome: "fix", consent: "takeover", found: "Another copy of Cotal runs the background service.", change: "", owner: { kind: "cli" }, agents: [{ space: "acme", name: "reviewer", application: "Claude Code" }] }] } } }, act: press("button", "Use this app"), expect: waitForText("This moves it to this app") },
   { name: "older-service-restarting", native: { ...working, hold: ["restart"] }, act: steps(settings, press("button", "Restart the background service"), press("button", /^Restart$/), press("button", "Home")) },
-  { name: "fix-waits", native: { ...working, status: { ...working.status, recovery: { state: "needed" } }, replies: { "repair-plan": { digest: "1".repeat(64), steps: [{ step: "service-owner", outcome: "unchecked", found: "Another change to the background service is still running." }] } } }, expect: waitForText("Another change to the background service is still running."), waits: true },
+  { name: "fix-waits", native: { ...working, status: { ...working.status, recovery: { state: "needed" } }, replies: { "repair-plan": { digest: "1".repeat(64), steps: [{ step: "service-owner", outcome: "unchecked", found: "Another change to the background service is still running." }] } } }, expect: async page => {
+    await waitForText("Another change to the background service is still running.")(page);
+    if (await page.getByRole("button", { name: "Check again" }).count()) throw new Error("a button to look again stands beside words that say Cotal does it");
+  }, waits: true },
   { name: "fix-several", native: { ...working, status: { ...working.status, recovery: { state: "needed" } }, replies: plan(oldRegistration("acme"), newRegistration("launch")) }, act: settings, expect: waitForText("Review changes"), waits: true },
   { name: "fix-several-asks", native: { ...working, status: { ...working.status, recovery: { state: "needed" } }, replies: plan(oldRegistration("acme"), newRegistration("launch")) }, act: steps(settings, press("button", "Review changes")), expect: waitForText("This makes 2 changes:"), waits: true },
   { name: "fix-changed-asks", native: { ...working, status: { ...working.status, managers: [{ space: "acme", state: "refused", hostingIntent: true, startupFailure: "manager-cleanup-repair-required" }] }, replies: plan(newRegistration("acme")) }, act: press("button", /^Remove old registration/), expect: waitForText("this is what it would do now:"), waits: true },
