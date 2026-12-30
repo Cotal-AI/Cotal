@@ -363,7 +363,10 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     // gone too. A custodian has one seat, and its program has ended, so nothing else waits meanwhile.
     if (groupStopped) awaitGroupEnd(proc.pid, GRACE_MS);
     alive = false;
-    recordObservedExit(launch.ending);
+    // A competing writer may have held the run lock when we sent the signal.
+    // Never turn our own stop into evidence of an unrequested exit.
+    if (stoppingChild) EndingNote.requested(launch.ending, "custodian-stop");
+    else recordObservedExit(launch.ending);
     const last = diagnostic.read();
     exit = { ...(info ?? exit ?? {}), ...(last ? { diagnostic: last } : {}), ...(stopRequested ? { requested: true } : {}) };
     // Kept beside the custody record so a reap that runs after every controller is gone, even in a
