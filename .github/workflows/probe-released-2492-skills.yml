@@ -1,0 +1,139 @@
+name: The released app from its installer to a second agent app (trial)
+on:
+  push:
+    branches: ['lane/probe-released-2492-skills']
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+  VERSION: '0.249.2'
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [claude, codex]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build the native helpers and the packages
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+          node packages/seat/scripts/build-native.mjs --host
+          if errorlevel 1 exit /b 1
+          call pnpm --workspace-concurrency=1 --filter cotal-ai... build
+          if errorlevel 1 exit /b 1
+      - run: pnpm --filter cotal-ai seeded-connectors
+      - name: nats-server
+        shell: pwsh
+        run: |
+          $Name = "nats-server-v2.12.12-windows-amd64"; $Zip = Join-Path $env:RUNNER_TEMP "$Name.zip"
+          Invoke-WebRequest -Uri "https://github.com/nats-io/nats-server/releases/download/v2.12.12/$Name.zip" -OutFile $Zip
+          if ((Get-FileHash $Zip -Algorithm SHA256).Hash -ne "66e2ab6250083794321905e1f79db4f4ea53465d84ba0760e9b00d022133050e") { throw "checksum" }
+          Expand-Archive -Path $Zip -DestinationPath $env:RUNNER_TEMP -Force
+          "$env:RUNNER_TEMP\$Name" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory "$env:RUNNER_TEMP/released-agent-tools" | Out-Null
+          Push-Location "$env:RUNNER_TEMP/released-agent-tools"
+          npm init -y | Out-Null
+          npm install --no-audit --no-fund --ignore-scripts playwright-core@1.64.1
+          Pop-Location
+      - name: The released setup
+        shell: pwsh
+        run: |
+          $File = "$env:RUNNER_TEMP/Cotal_$($env:VERSION)_x64-setup.exe"
+          Invoke-WebRequest -Uri "https://github.com/Cotal-AI/Cotal/releases/download/v$($env:VERSION)/Cotal_$($env:VERSION)_x64-setup.exe" -OutFile $File
+          if ((Get-FileHash $File -Algorithm SHA256).Hash -ne "7beb347039f93226bc1539e8ed0e1b56b5747a18f4c5ce7de111192e4d429ba0") { throw "checksum" }
+      - run: WAY=skills node --import tsx probe/released-onboarding.mjs ${{ matrix.app }}
+        shell: bash
+        timeout-minutes: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: new-app-windows-${{ matrix.app }}
+          path: ${{ runner.temp }}/onboarding-evidence
+          if-no-files-found: ignore
+          retention-days: 3
+  ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [codex, claude]
+        way: [skills]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
+      - name: The broker, the released package and the window driver
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name=nats-server-v2.12.12-linux-amd64
+          curl --max-time 90 -fsSL "https://github.com/nats-io/nats-server/releases/download/v2.12.12/$name.tar.gz" -o "$RUNNER_TEMP/nats.tar.gz"
+          tar -xzf "$RUNNER_TEMP/nats.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y -qq webkit2gtk-driver xvfb xdg-utils bubblewrap apparmor-profiles
+          sudo -n install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+          sudo -n apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          echo "info the limit on user namespaces is still $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+          cargo install tauri-driver --version 2.2.0 --locked --quiet
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: The released package
+        run: |
+          set -euo pipefail
+          sudo -n systemctl mask --runtime cotal-package-update@scheduled.service
+          mkdir "$RUNNER_TEMP/package"
+          curl --max-time 300 -fsSL "https://github.com/Cotal-AI/Cotal/releases/download/v$VERSION/Cotal_${VERSION}_amd64.deb" -o "$RUNNER_TEMP/package/Cotal_${VERSION}_amd64.deb"
+          echo "bb0584f2657d2598a884462f8d4e050b2498d7cd005f7bbc4a1b8cced6e635ac  $RUNNER_TEMP/package/Cotal_${VERSION}_amd64.deb" | sha256sum -c
+      - name: The trial
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" DISPLAY=:97 BROWSER=google-chrome
+          unset XDG_CONFIG_HOME
+          timeout 20 sudo -n loginctl enable-linger "$USER"
+          timeout 20 systemctl --user is-system-running --wait || timeout 10 systemctl --user show-environment >/dev/null
+          Xvfb :97 -screen 0 1280x900x24 >/dev/null 2>&1 &
+          sleep 2
+          systemctl --user set-environment DISPLAY=:97 BROWSER=google-chrome
+          rm -rf "$HOME/.claude" "$HOME/.codex"
+          export RELEASED_DEB="$(ls "$RUNNER_TEMP"/package/*.deb)"
+          WAY=${{ matrix.way }} node --import tsx probe/released-onboarding.mjs ${{ matrix.app }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: new-app-ubuntu-${{ matrix.app }}-${{ matrix.way }}
+          path: ${{ runner.temp }}/onboarding-evidence
+          if-no-files-found: ignore
+          retention-days: 3
