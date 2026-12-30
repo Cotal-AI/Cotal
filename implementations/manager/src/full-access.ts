@@ -13,8 +13,9 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import type { Manager, ManagerResumeAgent } from "./manager.js";
 import { readRetainedSource } from "./retained-source.js";
 
-/** Who asked for a launch. `preflight` says that nothing starts on the answer: the launch itself asks once more. */
-export interface LaunchCaller { readonly caller: EpCaller | undefined; readonly preflight?: true }
+/** Who asked for a launch. `preflight` says that nothing starts on the answer: the launch itself asks once more.
+ *  `again` says that it starts a stopped agent as it was started before, so nobody chose the mode now. */
+export interface LaunchCaller { readonly caller: EpCaller | undefined; readonly preflight?: true; readonly again?: true }
 
 /** The agent or workflow run of this Manager that `caller` is right now, or undefined. An identity
  *  alone proves neither: the agent has to run and still hold what it was issued, and the run must not
@@ -45,7 +46,8 @@ export async function decideFullAccess(m: Manager, connector: ExecutionConnector
   // Who asks is read before the setting, so a Never that arrives meanwhile still counts.
   const starter = await provenStarter(m, asked).catch(() => undefined);
   const choice = fullAccessChoice();
-  if (choice !== "allowed" && (choice !== "undecided" || starter === undefined)) throw new Error(fullAccessRefusal(choice));
+  if (choice !== "allowed" && (choice !== "undecided" || starter === undefined))
+    throw new Error(`${asked.again ? "it was started with Full access, and this computer doesn't allow that now. " : ""}${fullAccessRefusal(choice)}`);
   if (!asked.preflight) console.error(`- ${launch.name}: starts with Full access, ${choice === "allowed" ? "allowed on this computer" : `started by ${starter}, under the automation rule for this computer`}`);
   return true;
 }

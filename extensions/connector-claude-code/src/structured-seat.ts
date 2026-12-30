@@ -7,6 +7,7 @@ import { ClaudeControlRefused, ClaudeFrameTooLarge, STRUCTURED_FRAME_BYTES, reco
 import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
 import { usageOutput } from "./usage-output.js";
 import type { StructuredPrompts } from "./structured-prompts.js";
+import { recordPermissionMode } from "./session-state.js";
 import { structuredSkills } from "./structured-skills.js";
 
 const ACK_MS = 8_000;
@@ -76,7 +77,7 @@ export class StructuredSeat implements CommandDispatcher {
     private readonly prompts: StructuredPrompts, private readonly threadId: string,
     private readonly events: StructuredEvents | undefined, private readonly fatal: () => void, private readonly nativeChanged: () => void,
     private readonly invalidateExtensions: () => void) {
-    this.options = new StructuredOptions(transport.ask, agent.config.fixedOptions);
+    this.options = new StructuredOptions(transport.ask, agent.config.fixedOptions, (mode) => recordPermissionMode(process.env, mode));
   }
 
   open(initialized: Frame, first?: string): void {

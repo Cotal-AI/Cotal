@@ -65,8 +65,6 @@ const serviceOfTheApp = (): boolean => process.platform === "win32" && existsSyn
  *  service environment changes nothing: the install keeps the refusal it already had. */
 export function serviceHomeMismatch(env: NodeJS.ProcessEnv = process.env, readAccount: WindowsAccountReader = readWindowsAccount, ofTheApp = serviceOfTheApp()): CommandFailure | undefined {
   if (process.platform !== "linux" && process.platform !== "darwin" && process.platform !== "win32") return undefined;
-  // macOS checks a changed HOME, and not a shell COTAL_HOME.
-  if (process.platform === "darwin" && env.COTAL_HOME) return undefined;
   const environment = readServiceEnvironment(env, readAccount);
   if (environment === undefined) return undefined;
   if (ofTheApp) environment.delete("COTAL_HOME");
@@ -103,7 +101,7 @@ const debug = debuglog("cotal");
 function readServiceEnvironment(env: NodeJS.ProcessEnv, readAccount: WindowsAccountReader): Map<string, string> | undefined {
   try {
     if (process.platform === "linux") return linuxServiceEnvironment(env);
-    if (process.platform === "darwin") return macosServiceEnvironment();
+    if (process.platform === "darwin") return macosServiceEnvironment(env);
     if (process.platform === "win32") {
       const environment = windowsServiceEnvironment(readAccount(env));
       if (environment === undefined) debug("service home check made no decision: the account read gave no usable profile");
@@ -116,13 +114,20 @@ function readServiceEnvironment(env: NodeJS.ProcessEnv, readAccount: WindowsAcco
   return undefined;
 }
 
-/** launchd starts a LaunchAgent with the account's own home, whatever `HOME` this shell has. An account that can't be looked up is unknown. */
-export function macosServiceEnvironment(account: () => { readonly homedir: string } = userInfo): Map<string, string> | undefined {
-  try { return new Map([["HOME", account().homedir]]); }
+/** launchd starts a LaunchAgent with the account's own home, whatever `HOME` this shell has, and with the `COTAL_HOME` that
+ *  `launchctl setenv` gave every program of the account. Without both answers the environment is unknown. */
+export function macosServiceEnvironment(env: NodeJS.ProcessEnv, account: () => { readonly homedir: string } = userInfo, read = serviceRead): Map<string, string> | undefined {
+  const values = new Map<string, string>();
+  try { values.set("HOME", account().homedir); }
   catch (error) {
     debug("service home check made no decision: the account could not be looked up: %s", (error as Error).message);
     return undefined;
   }
+  const out = read("/bin/launchctl", ["getenv", "COTAL_HOME"], env);
+  if (out === undefined || out.status !== 0) return undefined;
+  const cotalHome = out.stdout.replace(/\n$/u, "");
+  if (cotalHome) values.set("COTAL_HOME", cotalHome);
+  return values;
 }
 
 /** `HOME` and `COTAL_HOME` of the systemd user manager. */

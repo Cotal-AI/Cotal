@@ -20,7 +20,8 @@ const baseCandidate = process.env.COTAL_SETUP_CANDIDATE;
 // after prepare: drain must leave it alone and refuse with code 24, the one way that code is reached.
 // drain-reopen opens the app again while setup waits, which setup ends and completes (main completes it too).
 // copy-exe-held and copy-held hold a file open across the copy: the app executable (B1, no dialog may
-// appear) and a runtime file (code 25 is reached, the service stays off, and the app opens to say so).
+// appear) and the Node beside it (code 25 is reached, the service stays off, and the app opens to say so).
+// Both stay in place until the copy writes them. Drain sets the runtime folder aside, so none of its files does.
 const holdCells = ['copy-exe-held', 'copy-held', 'copy-reopen', 'recover-drain-unrelated'];
 // copy-reopen is copy-held with the app opened again during the copy's retries, as the Start menu would:
 // each pass ends that window first, so setup still stops with code 25 and opens exactly one app, visibly.
@@ -802,14 +803,16 @@ try {
         // Open the file with no sharing once drain is done (the copy is next), and keep it open until this
         // proof releases it after setup has returned, so every pass of the copy meets it however long setup
         // takes. A bound of 10 minutes keeps a lost holder from outliving the job. Logged for the report.
-        const target = cell === 'copy-exe-held' ? join(root, 'cotal-desktop.exe') : join(runtime, 'package.json');
-        const script = `$f=[IO.File]::Open('${target.replaceAll("'", "''")}','Open','Read','None'); Start-Sleep -Seconds 600; $f.Close()`;
+        const target = join(root, cell === 'copy-exe-held' ? 'cotal-desktop.exe' : 'node.exe');
+        const script = `$ErrorActionPreference='Stop'; $f=[IO.File]::Open('${target.replaceAll("'", "''")}','Open','Read','None'); [Console]::Out.WriteLine('held'); Start-Sleep -Seconds 600; $f.Close()`;
         const started = Date.now();
         void (async () => {
           while (Date.now() - started < 120_000 && !holder) {
             if (existsSync(join(setupHome, 'helper.log')) && readText(join(setupHome, 'helper.log')).includes('"mode":"drain","code":0')) {
-              holder = spawn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { env, windowsHide: true, stdio: 'ignore' });
+              holder = spawn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
               report.holder = { file: target, pid: holder.pid, startedAt: new Date().toISOString() };
+              // It says so only once it has the file: a running holder that found no file holds nothing.
+              holder.stdout.once('data', () => { report.holder.heldAt = new Date().toISOString(); save(); });
               save();
               return;
             }
@@ -891,7 +894,7 @@ try {
       check('Setup ended the reopened app window and completed', report.reopened?.exitedAt !== undefined && result.code === 0 && diagnostic?.code === 0);
     }
     if (holdCells.includes(cell)) {
-      check('A file was held open across the copy', report.holder?.pid !== undefined);
+      check('A file was held open across the copy', report.holder?.heldAt !== undefined);
       // runUpdateModeSetup fails at its 360 s bound if setup waits on a box, so reaching here is the proof;
       // this also records that no setup window is left open.
       const windows = await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `@(Get-Process | Where-Object { $_.MainWindowTitle -like '*Setup*' } | ForEach-Object { $_.MainWindowTitle }) | ConvertTo-Json -Compress`]);

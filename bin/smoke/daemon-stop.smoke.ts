@@ -23,7 +23,7 @@ import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { CommandFailure, exitCode, spaceSegment } from "@cotal-ai/workspace";
 import { ptySpawn } from "../../implementations/cli/smoke/_console-pty.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
-import { processBirth } from "../daemon/lifetime.js";
+import { holdLifetime, processBirth } from "../daemon/lifetime.js";
 
 const { check, finish } = createSuite();
 const here = dirname(fileURLToPath(import.meta.url));
@@ -153,6 +153,22 @@ if (process.platform === "linux") {
   const beforeNoTerminal = operations().length;
   const noTerminal = run("stop");
   check("no terminal and no --yes stops nothing", noTerminal.status !== 0 && (noTerminal.doc?.error?.message ?? "").includes("There is no terminal") && !operations().slice(beforeNoTerminal).includes("disable"), noTerminal.doc?.error);
+  // No service answers here. Whether one runs is what the system and the lifetime lock say.
+  const beforeStates = readFileSync(contextFile);
+  const unanswered = (activeState: string) => {
+    writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(beforeStates.toString()), activeState })}\n`);
+    return run("stop").doc?.error?.message;
+  };
+  const noAgents = "There is no terminal to ask. Confirm with --yes; nothing was stopped";
+  const unreadAgents = "There is no terminal to ask. Cotal could not read which agents are running; any that are stop with the background service. Confirm with --yes; nothing was stopped";
+  const states = { active: unanswered("active"), activating: unanswered("activating"), unknown: unanswered(""), failed: unanswered("failed"), inactive: unanswered("inactive") };
+  check("a service that the system calls running and that doesn't answer is not taken for one without agents", states.active === unreadAgents && states.activating === unreadAgents && states.unknown === unreadAgents, states);
+  check("a stopped service has no agents to name", states.failed === noAgents && states.inactive === noAgents, states);
+  const lifetime = holdLifetime(daemonPathsFor(resolvedHome).lock);
+  let locked: string | undefined;
+  try { locked = unanswered("inactive"); } finally { lifetime.release(); }
+  check("neither is one whose lifetime lock is held", locked === unreadAgents && unanswered("inactive") === noAgents, locked);
+  writeFileSync(contextFile, beforeStates);
   const units = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean).map((line) => (JSON.parse(line) as { unit?: string }).unit).filter((unit): unit is string => !!unit) : [];
   const saved = JSON.parse(readFileSync(contextFile, "utf8")) as { units?: string[]; unitFileState?: string };
   const settled = JSON.parse(readFileSync(contextFile, "utf8")) as Record<string, unknown>;
@@ -172,7 +188,7 @@ if (process.platform === "linux") {
     writeFileSync(contextFile, `${JSON.stringify({ ...settled, unitFileState: "enabled", toolOutput, ...fault })}\n`);
     const from = operations().length;
     const ended = run("stop", ["--yes"]);
-    const steps = operations().slice(from).filter((op) => op !== "directory-read");
+    const steps = operations().slice(from).filter((op) => op !== "directory-read" && op !== "unit-read");
     const state = (JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string }).unitFileState;
     check(`when ${when}, the service is still stopped, automatic start is reported ${autostart} and no tool output is shown`, ended.status === 0 && ended.doc?.result?.state === "stopped"
       && ended.doc.result.autostart === autostart && !ended.text.includes(toolOutput) && JSON.stringify(steps) === JSON.stringify(["disable", "autostart-read", "stop"]) && state === left && existsSync(marker), { status: ended.status, doc: ended.doc, steps, state });

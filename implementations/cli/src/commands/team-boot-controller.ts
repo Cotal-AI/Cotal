@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import * as prompts from "@clack/prompts";
+import * as prompts from "../lib/prompts.js";
 import { oneLine, resolveAuthProvider, type BrokerTransport } from "@cotal-ai/core";
 import {
   CLI_USER_ACTOR, CommandFailure, ConfirmationRequired, brokerAddressForDisplay, codeSpan, getCurrent, isCommandFailure, readMaintenanceJournal, recordOperationWarning, releaseMaintenanceLock,

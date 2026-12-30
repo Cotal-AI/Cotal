@@ -1,5 +1,14 @@
 # @cotal-ai/core
 
+## 0.250.2
+
+### Patch Changes
+
+- 1078a6e: Hosts that embed Cotal can give a channel back to a running agent also when they provisioned that agent again after taking the channel away. Before, provisioning again with `currentReads` lowered what `restoreGrantedReads` could give back.
+- 2edca8a: On macOS, a Claude Code agent can sleep and wake again in the same conversation, and it goes on in its conversation after its process ended. An agent that already sleeps there can be woken as well. If another account could write to the saved conversation, the agent stays as it is and the answer says why.
+- 0a5b394: An agent whose channel access is checked live can use channel tags. Its sign-in names no channel, so the Auth service refused `cotal_tags` on every one. The service now asks the same live decision that serves the agent's channel reads: a grant opens the tags of a channel on the same connection, and the end of the grant closes them. On a host with the dedicated Manager or file entry, an agent that signed in before this update is refused until it signs in again.
+- b29a6f1: A call to an endpoint that nobody serves now says that nothing ran. The call still waits up to its deadline for an instance to start. If the broker confirms by then that nobody received any of its contract reads, the answer is `unavailable` with the outcome `not-executed`, instead of `deadline-exceeded`.
+
 ## 0.250.1
 
 ### Patch Changes

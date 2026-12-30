@@ -1,5 +1,41 @@
 # cotal-ai
 
+## 0.250.2
+
+### Patch Changes
+
+- fa9aed6: When a Claude Code agent dies, is stopped or loses its connection while it works on a request to its role, another agent of that role gets the request after about a minute. Before, the request was stuck. The next agent is told that somebody had it before and that part of it may already be done. An agent that lost only its connection goes on working, so two agents can work on one request for a while.
+- 6587c8e: The `cotal` command that comes with the desktop app can ask you things in a terminal again. After you answered a question, such as which space to use or whether to delete something, it stopped with an error such as `p.isCancel is not a function` instead of going on. The guided `cotal setup` stopped with such an error too. This began with version 0.241.0. The command from npm wasn't affected.
+- 8433a00: A new Claude Code agent answers a request or message that was already waiting when it started. It showed the message as taken and stayed idle until somebody wrote again. The same goes for a message that waited for a sleeping agent.
+- 2edca8a: On macOS, a Claude Code agent can sleep and wake again in the same conversation, and it goes on in its conversation after its process ended. An agent that already sleeps there can be woken as well. If another account could write to the saved conversation, the agent stays as it is and the answer says why.
+- ad14cde: On macOS, the Cotal app now looks for updates every hour also while its window is closed. macOS had put the closed window to sleep, so an update could come hours late.
+- 0670cf1: `cotal daemon install` and `cotal daemon setup` now refuse on Linux and macOS when your terminal's `HOME` isn't the one that the background service starts with: your account's home on macOS, and that of the systemd user manager on Linux. On Linux they also refuse when only the systemd user environment sets `COTAL_HOME`. Before, they said the service was installed, and then every `cotal daemon status` failed. The message shows both folders and the line that puts your terminal right. If an earlier service was set up from such a terminal, it also shows how to remove that one first. `cotal daemon stop` there now asks before it stops the service, because it can't see which agents run.
+- 9301bcc: Repair no longer answers "this computer changed since it was checked" only because the background service has started one of the stopped spaces again, or is starting it. The plan you approved runs, and leaves that space alone. Any other change still needs a new check.
+- 2a7f8af: `cotal sleep` works after a new version of Cotal was installed. Before, the running Manager refused it, because it asked the newly installed connector whether the agent can sleep. An agent put to sleep then wakes once its Manager runs the new version. An agent that ends by itself after the installation is kept asleep too. Before, the Manager removed it.
+- c86775c: When agents run on a local stack's manager, `cotal update` now says so within seconds. It names them, leaves them and the manager as they are, and exits 1. Before, it waited ten minutes, then said only that the agent host stays on its old version, and exited 0. Where Claude Code agents on Linux can sleep, it also prints the commands that finish the update and keep their conversations. The line about the manager at the start of the update no longer gives a restart command when a later line covers that manager, or when a manager of a local stack has the new version already. Agents that are asleep no longer hold the update up. `cotal update --self` still exits 0 when a manager stays on its version.
+- Updated dependencies [fa9aed6]
+- Updated dependencies [6587c8e]
+- Updated dependencies [9ad7b20]
+- Updated dependencies [1078a6e]
+- Updated dependencies [2edca8a]
+- Updated dependencies [0a5b394]
+- Updated dependencies [033668a]
+- Updated dependencies [f1e6269]
+- Updated dependencies [2a7f8af]
+- Updated dependencies [b29a6f1]
+- Updated dependencies [c86775c]
+  - @cotal-ai/connector-core@0.250.2
+  - @cotal-ai/cli@0.250.2
+  - @cotal-ai/workspace@0.250.2
+  - @cotal-ai/core@0.250.2
+  - @cotal-ai/manager@0.250.2
+  - @cotal-ai/auth@0.250.2
+  - @cotal-ai/delivery@0.250.2
+  - @cotal-ai/runtime@0.250.2
+  - @cotal-ai/registry@0.250.2
+  - @cotal-ai/owner-session@0.250.2
+  - @cotal-ai/seat@0.250.2
+
 ## 0.250.1
 
 ### Patch Changes

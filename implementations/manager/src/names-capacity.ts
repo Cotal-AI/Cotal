@@ -1,6 +1,7 @@
 import { rmSync } from "node:fs";
 import { DEV_OWNER, firstFreeName, managedRetirementOpId, parsePrincipalKey, rejectionText, removeSeatStore, seatCapRefused, spawnNameError, type EpEnvelopeError, type Presence } from "@cotal-ai/core";
 import { SEAT_CAP_UNLIMITED } from "@cotal-ai/workspace";
+import { keepsLaunchFile } from "./claude-permission-mode.js";
 import type { ManagedAgent, FreeSlotCause, StartAgentOpts } from "./manager.js";
 import type { RetirementHold, TeardownTarget } from "./retirement.js";
 import { saysExited, type AgentHandle } from "./runtime/index.js";
@@ -317,11 +318,11 @@ export class NamesCapacity {
     // written above is what tries it again. The `agents` guard above makes this fire exactly once per
     // agent across every free path (despawn / self-stop / reap / exit).
     if (tearsDown) {
-      // An inline seat's snapshot goes with the seat on every mesh. An open mesh runs no teardown
-      // below, and a preservation cut suppresses this, so a resumed seat still finds its snapshot.
+      // An inline seat's snapshot, or its saved start mode, goes with the seat on every mesh. An open mesh runs no
+      // teardown below, and a preservation cut suppresses this, so a resumed seat still finds its snapshot.
       // Settled means the file is gone or the seat never had one. A removal that failed is left to
       // the teardown, which retries it and reports what it could not remove.
-      if (a.launch.source.kind !== "inline" || this.deps.dropInlineSnapshot(a.name, a.lifecycleUid)) target.snapshotSettled = true;
+      if (!keepsLaunchFile(a.agent, a.launch) || this.deps.dropInlineSnapshot(a.name, a.lifecycleUid)) target.snapshotSettled = true;
       // The seat's harness store goes with it the same way, since nothing else removes it.
       removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
       this.deps.trackDeprovision(target);

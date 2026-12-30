@@ -20,7 +20,7 @@ import { createClaudeHandle, createWakePolicy, type WakePolicy } from "./hooks.j
 import { armManagedWakeReport, managedWake, watchManagedWake } from "./managed-wake.js";
 import { claudeNaming } from "./naming.js";
 import { createClaudePrompts, launchedSessionHooks } from "./prompts.js";
-import { claudeLocalStore, claudeSessionInStore } from "./saved-session-record.js";
+import { claudeLocalStore, assertClaudeSessionInReach } from "./saved-session-record.js";
 import { claudeSessionCommands } from "./session-commands.js";
 import { createSessionGate } from "./session-gate.js";
 import { terminalSkills } from "./terminal-skills.js";
@@ -169,12 +169,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     bindPermission: (onResolve) => surface.bindPermission(onResolve),
     onPermissionSettled: () => surface.onLatchCleared(),
   });
-  const gate = createSessionGate(
-    agent,
-    hooks.handle,
-    handoff ? { session: handoff.session, turnOpen: handoff.turnOpen } : undefined,
-    process.platform === "darwin" ? (session) => claudeSessionInStore(session, realpathSync(process.cwd()), env) : undefined,
-  );
+  const gate = createSessionGate(agent, hooks.handle, handoff ? { session: handoff.session, turnOpen: handoff.turnOpen } : undefined, (session) => assertClaudeSessionInReach(session, realpathSync(process.cwd()), env));
 
   wake = createWakePolicy(agent, (params) => surface.notifyChannel(params), warn, managed.commandWake);
   wake.setChannelActive(channelActive);

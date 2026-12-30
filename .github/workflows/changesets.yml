@@ -268,12 +268,26 @@ jobs:
           STAGED: ${{ needs.select.outputs.staged }}
         run: |
           mkdir -p "$RUNNER_TEMP/candidate"
-          printf '{"tree":"%s","pack":"%s","staged":"%s"}\n' "$(git rev-parse 'HEAD^{tree}')" "$PACK" "$STAGED" > "$RUNNER_TEMP/candidate/candidate.json"
+          digest=$(node --input-type=module -e 'import { managerBrowserContractSource } from "./implementations/manager/dist/manager-service-contract.js"; console.log(managerBrowserContractSource().clusterDigest)')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+          printf '{"tree":"%s","pack":"%s","staged":"%s","manager":"%s"}\n' "$(git rev-parse 'HEAD^{tree}')" "$PACK" "$STAGED" "$digest" > "$RUNNER_TEMP/candidate/candidate.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-candidate
           path: ${{ runner.temp }}/candidate/candidate.json
           if-no-files-found: error
+
+      - name: Check the dashboard before the version PR is merged
+        id: dashboard
+        continue-on-error: true
+        run: &check-manager-contract |
+          npm install --prefix "$RUNNER_TEMP/published" --ignore-scripts --no-audit --no-fund --prefer-online @cotal-ai/manager@latest
+          node scripts/check-served-manager.mjs "$RUNNER_TEMP/candidate/candidate.json" "$RUNNER_TEMP/published"
+      - name: Warn when the candidate needs a dashboard update
+        if: steps.dashboard.outcome == 'failure'
+        run: |
+          digest=$(jq -r .manager "$RUNNER_TEMP/candidate/candidate.json")
+          echo "::warning::Could not confirm Manager contract $digest. Check the Cloud dashboard before merging the version PR."
 
   # A merge of the version PR has the main commit whose push run packed the version PR head as its
   # parent. A commit publishes only if this workflow's push run on main for its parent packed this
@@ -306,6 +320,19 @@ jobs:
             printf 'No push run on main packed the tree of %s.\n' "$GITHUB_SHA"
             exit 1
           fi
+
+      # Compare against the published package in this read-only job, never in the npm publisher.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.find.outputs.pack != ''
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.find.outputs.pack != ''
+        with:
+          node-version: 24
+      - name: Require Cloud to serve a changed Manager contract
+        if: steps.find.outputs.pack != ''
+        run: *check-manager-contract
 
   # Select sees unpublished versions on main, but no pack matches this tree. Say so instead of
   # publishing nothing quietly.
