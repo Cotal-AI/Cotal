@@ -507,17 +507,18 @@ function daemonFixtureSource(o: { held: string; control: string; temp: string; a
   return `\nimport { existsSync as fixtureExists, openSync as fixtureOpen, closeSync as fixtureClose, unlinkSync as fixtureUnlink, readFileSync as fixtureRead } from "node:fs";
 import { createServer as fixtureServer, connect as fixtureConnect } from "node:net";
 import { spawn as fixtureSpawn } from "node:child_process";
-let fixtureHeld, fixtureChild, fixtureListener, fixtureListenPath, fixtureClient, fixtureChurn = false, fixtureLast, fixtureSerial = 0, fixtureWant = {};
+let fixtureHeld, fixtureChild, fixtureListener, fixtureListenPath, fixtureClient, fixtureChurn = false, fixtureSerial = 0, fixtureWant = {};
+const fixtureOpened = [];
 ${o.addon ? `process.dlopen({ exports: {} }, ${q(o.addon)});` : ""}
 for (const name of ["a", "b"]) { const path = ${q(o.temp)} + "/fixture-" + name + "-" + process.pid; fixtureOpen(path, "w+"); fixtureUnlink(path); }
 ${o.listenPort ? `fixtureServer().on("error", () => {}).listen(${o.listenPort}, "127.0.0.1");` : ""}
+// The update lists the open files first and then reads the name of each. A single file is often closed again by then, and two reads look alike.
 function fixtureSpin() {
-  if (!fixtureChurn) { if (fixtureLast !== undefined) fixtureClose(fixtureLast); fixtureLast = undefined; return; }
+  if (!fixtureChurn) { for (const fd of fixtureOpened.splice(0)) fixtureClose(fd); return; }
   const next = ${q(o.temp)} + "/churn-" + process.pid + "-" + fixtureSerial++;
-  const fd = fixtureOpen(next, "w+");
+  fixtureOpened.push(fixtureOpen(next, "w+"));
   fixtureUnlink(next);
-  if (fixtureLast !== undefined) fixtureClose(fixtureLast);
-  fixtureLast = fd;
+  if (fixtureOpened.length > 32) fixtureClose(fixtureOpened.shift());
   setImmediate(fixtureSpin);
 }
 function fixtureListening(path) {
