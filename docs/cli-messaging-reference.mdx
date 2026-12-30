@@ -726,7 +726,8 @@ Display labels are shared on user-auth meshes. You can list and edit them from y
 web or terminal session with `tags` and permission to read the channel. A Manager-started agent can
 list and edit labels with its own credential using `cotal_tags`. Every start in its chain must be an
 issued spawn or a start by a workflow run, up to a live, signed-in session of the same owner. The
-agent and each link need `tags` and channel read access. Connected chats cannot use these commands.
+agent and each link need `tags` and channel read access. For an agent whose channel access is checked
+live, what counts is whether it may read the channel at that moment. Connected chats cannot use these commands.
 Use a concrete channel name, with an optional leading `#`. A label is `name` or `name:value`.
 Each part starts with a lowercase ASCII letter or digit and holds up to 64 letters, digits,
 underscores, or hyphens. `set` replaces all values in one category and keeps any bare label

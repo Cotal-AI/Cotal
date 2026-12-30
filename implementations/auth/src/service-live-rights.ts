@@ -13,7 +13,7 @@ import { requiredFileRight } from "./live-native-restriction.js";
 import { observeGate, readLifecycleHeadForOperation, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { liveDenied, liveUnavailable, type LiveRightsAuthority, type LiveRightsPolicy, type LiveRightsPerson } from "./live-rights-policy.js";
 import type { LiveCapability, LiveChannelRight, LiveRight, LiveRightsTarget } from "./live-rights-records.js";
-import { askLiveRights, editLiveRights, readLiveArtifactAccess, readLiveCapability, readLiveChannel, readLiveRights, readLiveRightsAsk, readLiveRightsRestrictions, reviewLiveRights, type LiveRightsEdit } from "./live-rights.js";
+import { askLiveRights, editLiveRights, observeLiveChannelReads, readLiveArtifactAccess, readLiveCapability, readLiveChannel, readLiveRights, readLiveRightsAsk, readLiveRightsRestrictions, reviewLiveRights, type LiveRightsEdit } from "./live-rights.js";
 
 /** Host policy is read before each operation and covers the recipient, reviewer and connection cutover. */
 export type LiveRightsChannelPolicy = (target: LiveRightsTarget) => Promise<Omit<LiveRightsPolicy, "pluginChannelsEnabled">>;
@@ -103,6 +103,7 @@ export function serviceLiveRights(options: LiveRightsServiceOptions) {
       }
     },
     readLiveChannel: (target: LiveRightsTarget, action: LiveChannelRight["action"], channel: string) => readLiveChannel(authority, target, action, channel),
+    observeChannelReads: (target: LiveRightsTarget) => observeLiveChannelReads(authority, target),
     readLiveCapability: (target: LiveRightsTarget, capability: LiveCapability) => readLiveCapability(authority, target, capability),
     readLiveArtifactAccess: (target: LiveRightsTarget, capability: "artifacts-read" | "artifacts", channel?: { name: string; action: LiveChannelRight["action"] }) =>
       readLiveArtifactAccess(authority, target, capability, channel),
