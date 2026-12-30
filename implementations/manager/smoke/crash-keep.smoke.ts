@@ -35,7 +35,7 @@ const unscopedRuntime = "unscoped-fixture";
 const recordingRuntime = "recording-fixture";
 const failedStarts = new Set<string>();
 const startRecords = new Map<string, boolean>();
-const launches: { name: string; reopen?: string; continue?: string; notice?: string; permission?: unknown; renderedPermission?: string; cwd?: string }[] = [];
+const launches: { name: string; reopen?: string; continue?: string; notice?: string; permission?: unknown; permissionMode?: unknown; renderedPermission?: string; cwd?: string }[] = [];
 const controlDirs: string[] = [];
 const failedReopens = new Set<string>();
 const refusedReopens = new Set<string>();
@@ -125,7 +125,7 @@ const fixture: Connector = {
     } else writeFileSync(saved, session);
     const notice = opts.configPath ? readFileSync(opts.configPath, "utf8") : undefined;
     launches.push({ name: opts.name, reopen: opts.reopenSession, continue: opts.continueSession, notice,
-      permission: opts.launchOptions?.permission });
+      permission: opts.launchOptions?.permission, permissionMode: opts.launchOptions?.["permission-mode"] });
     const headless = opts.name.startsWith("headless-");
     const detached = opts.name.startsWith("scoped-");
     return { command: process.execPath, args: ["--input-type=module", "-e", child], control, sessionStatePath: state,
@@ -828,6 +828,36 @@ async function checkInlinePermissionAfterHostRestart(manager: TestManager, root:
   assert.equal(launches.length, count + 1);
 }
 
+/** A start from a page sends Claude Code's permission mode as a launch option. That agent must be kept like any other. */
+async function checkClaudePermissionMode(manager: TestManager, root: string, space: string): Promise<void> {
+  registry.register(claudeFixture);
+  try {
+    const begin = async (name: string, mode: string) => {
+      const started = await manager.startAgent({ name, agent: "claude", runtime: "pty", events: false,
+        persona: { prompt: "Work." }, launchOptions: { "permission-mode": mode } });
+      assert.ok(started.ok, JSON.stringify(started));
+      assert.equal(launches.at(-1)?.permissionMode, mode);
+      const statePath = join(root, `${manager.row(name)!.lifecycleUid}.json`);
+      return { statePath, uid: manager.row(name)!.lifecycleUid, session: (JSON.parse(readFileSync(statePath, "utf8")) as { sessionId: string }).sessionId };
+    };
+    const crashed = await begin("mode-crashed", "auto");
+    process.kill(agentPid(crashed.statePath), "SIGKILL");
+    const afterCrash = await until(() => {
+      const row = manager.row("mode-crashed");
+      return row === undefined ? "gone" : row.status === "asleep" ? "asleep" : undefined;
+    });
+    await begin("mode-stopped", "acceptEdits");
+    const stop = await manager.sleep("mode-stopped", undefined, { now: true });
+    // Both are read before either is judged, so one run shows the two outcomes.
+    assert.deepEqual({ afterCrash, stop: stop.ok ? "kept" : stop.error }, { afterCrash: "asleep", stop: "kept" },
+      "a Claude Code agent started with a permission mode is not kept");
+    assert.equal(readSeatRecord(root, space, "mode-crashed")?.state, "asleep");
+  } finally {
+    for (const name of ["mode-crashed", "mode-stopped"]) if (manager.row(name)) await manager.despawn(name);
+    registry.unregister("connector", "claude");
+  }
+}
+
 async function checkInlinePermissionWakeRefusals(manager: TestManager, { name, launch }: AsleepSeatRecord["agent"]): Promise<void> {
   const count = launches.length;
   const snapshot = readFileSync(launch.source.configPath);
@@ -1346,6 +1376,7 @@ async function main(): Promise<void> {
     await cell(checkBootWake(manager, root, space, restart));
     if (process.platform === "linux") await cell(checkCustodiedHostRestart(manager, root, space, restart));
     if (process.platform === "linux") await cell(checkInlinePermissionAfterHostRestart(manager, root, space, restart));
+    if (process.platform === "linux") await cell(checkClaudePermissionMode(manager, root, space));
     if (process.platform !== "win32") {
       await cell(checkInterruptedWakeOnBoot(manager, root, restart));
       await cell(checkRenewedAdoptedExit(manager, root, space));
