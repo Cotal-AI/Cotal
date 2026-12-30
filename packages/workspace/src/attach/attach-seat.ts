@@ -55,7 +55,8 @@ const SESSION_WORKED_MS = 5_000;
  *  it rather than by prose. `gone`/`denied` stop the loop; `fatal` is a refusal that retrying can
  *  never fix; everything else is worth another attempt. */
 type Established =
-  | { ok: true; nc: NatsConnection; grant: SessionGrant; link: RedeemLink; inbox: string; server: string; resumedFrom?: { host: string; source: string } }
+  | { ok: true; near: TerminalTransport }
+  | { ok: true; near?: undefined; nc: NatsConnection; grant: SessionGrant; link: RedeemLink; inbox: string; server: string; resumedFrom?: { host: string; source: string } }
   | { ok: false; kind: AttachRefusal | "fatal"; message: string; fromManager?: true; code?: string; noTerminal?: true };
 
 /** What a caller should DO about a manager refusal. `denied` will not change by asking again;
@@ -188,6 +189,12 @@ async function establishAttachSession(
   // mid-session, and the refusal becomes a status-line notice instead. So "first" here means the
   // first attempt of a command that wants the exit.
   const first = firstAttempt && v.onRefusal === "exit";
+  const near = await v.direct?.();
+  if (near && "refusal" in near) return { ok: false, kind: "denied", message: near.refusal };
+  if (near) {
+    if (first) console.error(renderReport({ sections: [{ title: "Attach", blocks: [{ kind: "fields", rows: [...(v.space ? [["Space", v.space] as const] : []), ["Agent", v.name], ["Manager", "on this computer"]] }] }] }, "rich", process.stderr));
+    return { ok: true, near };
+  }
   const seat = v.asSeat ? await resolveSeatControlTarget(v, on) : undefined;
   if (v.asSeat && !seat) throw new SeatAttachCallerUnavailable();
   const t = seat ?? await resolveControlTarget(v, "control-caller-admin", on, first ? {} : { onRefusal: "throw" });
@@ -235,7 +242,8 @@ async function establishAttachSession(
       });
     if (first && (reply.preSubmitRefusal || reply.nativeOutcome === "not-executed"))
       throw managerFailure(reply, "terminal attach", { space: t.space, agent: v.name, managerInstanceId: reply.managerInstanceId ?? on ?? null });
-    return { ok: false, kind: reply.selectedSeatChanged ? "gone" : attachRefusal(reply.code, reply.details), message: reply.error ?? "error", fromManager: true, code: reply.code, ...(noTerminal ? { noTerminal: true } : {}) };
+    const message = reply.code === "deadline-exceeded" ? noAnswerMessage(v.name) : reply.error ?? "error";
+    return { ok: false, kind: reply.selectedSeatChanged ? "gone" : attachRefusal(reply.code, reply.details), message, fromManager: true, code: reply.code, ...(noTerminal ? { noTerminal: true } : {}) };
   }
   // P2 item 6: the reply is the holder-bound §13.6 session GRANT (no ws:// URL). Redeem it over the
   // mesh. A static-auth mesh mints a per-session, rails-only caller cred from the resolved root's
@@ -327,6 +335,11 @@ async function establishAttachSession(
     ...(reconnect ? { pingInterval: 10_000 } : {}),
   });
   return { ok: true, nc, grant, link, inbox: id.id, server: t.server, ...(resumedFrom ? { resumedFrom } : {}) };
+}
+
+/** Nobody answered in time. Which link was down can't be seen from here, and the agent runs on. */
+function noAnswerMessage(name: string): string {
+  return `The Manager that runs ${oneLine(name)} did not answer in time, so its terminal could not be opened. This computer's internet connection or the other one's may be slow or down. The agent itself was not touched. Try again once the connection is back.`;
 }
 
 /** The mesh contract that decides how attach redeems a session grant. The mode is the REGISTERED
@@ -658,7 +671,8 @@ async function runAttachLoop(
       if ("detached" in raced) {
         releaseStdin();
         const late = await attempting.catch(() => undefined);
-        if (late?.ok) {
+        if (late?.ok && late.near) late.near.close();
+        else if (late?.ok) {
           abandoned.push({ grant: late.grant, link: late.link, inbox: late.inbox, server: late.server });
           // And CLOSE the link that session came up on. Nothing here will ever read it, and an open
           // NATS connection is a ref'd handle: measured, the attach printed `detached from` and then
@@ -693,13 +707,13 @@ async function runAttachLoop(
       continue; // transient: the manager or the link is unreachable right now
     }
     saidWhy = "";
-    const from = est.resumedFrom ? ` (resumed from ${est.resumedFrom.host}:${est.resumedFrom.source})` : "";
+    const from = !est.near && est.resumedFrom ? ` (resumed from ${est.resumedFrom.host}:${est.resumedFrom.source})` : "";
     const detachHint = process.stdin.isTTY ? ` - ${key.label} to detach` : "";
     notice({ tone: "status", text: first ? `attached to ${vv.name}${from}${detachHint}` : "[cotal: reconnected]" });
     first = false;
     let outcome;
     const startedAt = Date.now();
-    const transport = meshSessionTransport(est.nc, est.grant);
+    const transport = est.near ?? meshSessionTransport(est.nc, est.grant);
     try {
       // The manager replays its byte-exact backlog snapshot on every open (the `ready` handshake
       // in session/bridge.ts), so the reconnected screen repaints through the path that already
@@ -722,15 +736,18 @@ async function runAttachLoop(
       // the frame, which is the same slow death this whole change is about. Only a flush that
       // returned counts as handed back; anything else keeps the credential for the next attempt,
       // and see releaseAbandonedSession for why no other credential can carry it.
-      let handedBack = false;
-      if (!est.nc.isClosed()) {
-        transport.close();
-        handedBack = await flushed(est.nc);
+      if (est.near) est.near.close();
+      else {
+        let handedBack = false;
+        if (!est.nc.isClosed()) {
+          transport.close();
+          handedBack = await flushed(est.nc);
+        }
+        if (!handedBack && reconnect) {
+          abandoned.push({ grant: est.grant, link: est.link, inbox: est.inbox, server: est.server });
+        }
+        await closeLink(est.nc);
       }
-      if (!handedBack && reconnect) {
-        abandoned.push({ grant: est.grant, link: est.link, inbox: est.inbox, server: est.server });
-      }
-      await closeLink(est.nc);
     }
     // The backoff resets on a session that WORKED, not on one that merely opened. `carried` is not
     // enough on its own: a seat that has produced nothing has an empty backlog snapshot, so a
@@ -739,7 +756,7 @@ async function runAttachLoop(
     // lasted is the other half of the same question.
     if (outcome.carried || Date.now() - startedAt >= SESSION_WORKED_MS) attempt = 0;
     if (!reconnect) {
-      if (est.link.mode === "session-bearer" && outcome.reason === "connection-closed" && outcome.error instanceof AuthorizationError)
+      if (!est.near && est.link.mode === "session-bearer" && outcome.reason === "connection-closed" && outcome.error instanceof AuthorizationError)
         throw new Error(`the terminal session connection ended: ${outcome.error.message}`, { cause: outcome.error });
       // One-shot: a faulted session still throws, so `--no-reconnect` exits the way it does today.
       if (outcome.error) throw outcome.error;
@@ -787,6 +804,8 @@ export interface AttachCaller {
   readonly verb: string;
   readonly noTerminalRemedy?: (seat: { space: string; name: string }) => string;
   readonly notice?: (notice: AttachNotice) => void;
+  /** Asked before the mesh at every attempt: the seat's terminal on this computer (see {@link openDirectTerminal}). */
+  readonly direct?: () => Promise<TerminalTransport | { readonly refusal: string } | undefined>;
 }
 
 /** A live session to a seat's terminal, for a caller that draws the terminal itself. `close` hands
@@ -815,6 +834,7 @@ export async function openTerminalSession(
     return { ok: false, message: thrownEstablishment(e).message };
   }
   if (!est.ok) return { ok: false, message: est.message };
+  if (est.near) return { ok: true, session: { transport: est.near, close: async () => est.near.close() } };
   const { nc } = est;
   const transport = meshSessionTransport(nc, est.grant);
   return {

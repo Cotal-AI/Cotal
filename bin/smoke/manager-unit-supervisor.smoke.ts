@@ -22,6 +22,8 @@
  *   supervisor's exit is proved; a connection opened before that change, and a frame still waiting
  *   for its decision when the change is made, are refused; the Manager hears the change once, just
  *   before the new supervisor's first frame, and a reconnect alone produces no second notice;
+ * - a request for an agent's terminal is taken from any process of this account that holds the unit's
+ *   nonce; its connection goes to the Manager and stays open, and a malformed one never gets there;
  * - an accepted `stop` ends the unit also while its Manager still starts and nothing listens for a
  *   stop in it, and reaches a Manager that listens once, also when whoever asked closes late.
  *
@@ -133,7 +135,7 @@ const host = {
   ownIdentity: () => ({ invocation: "0123456789abcdef0123456789abcdef" }),
 };
 let reads = 0;
-if (mode !== "unsupported") host.supervisor = async () => {
+if (mode !== "unsupported" && mode !== "terminals") host.supervisor = async () => {
   while (existsSync(${JSON.stringify(holdReads)})) await new Promise((r) => setTimeout(r, 20));
   // The unit's first read (its launch read) waits on the hold-launch latch; it is recorded when it starts.
   if (++reads === 1 && existsSync(${JSON.stringify(holdLaunch)})) {
@@ -163,6 +165,11 @@ if (mode === "receiver") {
   record({ kind: frame.kind, op: frame.op, attemptId: frame.attemptId });
   if (frame.kind === "machine-generation") control.send({ kind: "machine-generation-result", attemptId: frame.attemptId, op: frame.op, ok: true, seats: 0 });
   if (frame.kind === "machine-agents") control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: true, agents: [] });
+});
+if (mode === "terminals") control.terminals((request, socket) => {
+  record({ kind: "terminal", ...request });
+  socket.write('{"kind":"machine-terminal-result","ok":true}\\n');
+  socket.on("data", (d) => socket.write(d));
 });
 writeFileSync(dir + "/ready", "ready");
 `;
@@ -610,6 +617,42 @@ async function unsupported(fixture: string, peer: Peer): Promise<void> {
   check("M3 a host with no attestation method refuses a guarded op before any effect", refusedClean(o), o);
 }
 
+/** An agent's terminal: one request, and then the connection itself is the terminal's. */
+async function terminals(fixture: string, older: Unit): Promise<void> {
+  const unit = new Unit("terminals", undefined);
+  await unit.start(fixture);
+  const instance = "i".repeat(26);
+  const open = async (to: Unit, line: string): Promise<{ text: () => string; closed: () => boolean; write: (more: string) => void; end: () => void }> => {
+    let text = "", closed = false;
+    const socket = connectSocket(to.socket);
+    socket.on("error", () => {});
+    socket.on("data", (bytes) => { text += bytes.toString(); });
+    socket.on("close", () => { closed = true; });
+    socket.write(line + "\n");
+    await until(() => text.includes("\n") || closed, 5_000);
+    return { text: () => text, closed: () => closed, write: (more) => { socket.write(more); }, end: () => socket.destroy() };
+  };
+  const frame = { kind: "machine-terminal", instance, agent: "writer", lifecycle: "u".repeat(26) };
+  const terminal = await open(unit, unit.line(frame));
+  // Longer than a request may take to arrive.
+  await wait(2_500);
+  terminal.write("typed");
+  const back = await until(() => terminal.text().endsWith("typed"), 5_000);
+  check("T1 a terminal request from a process that is not the supervisor reaches the Manager with its agent, and its connection stays open both ways",
+    back && !terminal.closed() && unit.effects().some((e) => JSON.stringify(e) === JSON.stringify({ kind: "terminal", instance, agent: "writer", lifecycle: "u".repeat(26) })), { text: terminal.text(), effects: unit.effects() });
+  terminal.end();
+  const before = unit.effects().length, refused: boolean[] = [];
+  for (const line of [JSON.stringify({ v: 1, nonce: "0".repeat(64), frame }), unit.line({ ...frame, agent: "" }), unit.line({ ...frame, agent: "a".repeat(129) }), unit.line({ kind: "machine-terminal", agent: "writer" }), unit.line({ ...frame, lifecycle: 1 })]) {
+    const answer = await open(unit, line);
+    refused.push(answer.closed() && answer.text() === "");
+    answer.end();
+  }
+  check("T2 a terminal request with another nonce, or without a usable instance, agent or run, is closed without an answer and never reaches the Manager",
+    refused.length === 5 && refused.every(Boolean) && unit.effects().length === before, { refused, effects: unit.effects().slice(before) });
+  const none = await open(older, older.line(frame));
+  check("T3 a unit whose Manager opens no terminals closes the connection, so the caller can ask the mesh", none.closed() && none.text() === "", none.text());
+}
+
 async function stops(fixture: string, peerFile: string): Promise<void> {
   const supervisor = new Peer(peerFile);
   const pinned = randomBytes(16).toString("hex");
@@ -666,6 +709,7 @@ try {
   await rebindOrder(fixture, peerFile);
   await recordChange(fixture, peerFile);
   await acceptOccurrence(fixture, peerFile);
+  await terminals(fixture, unit);
   await stops(fixture, peerFile);
 } catch (e) {
   failedEarly = e;

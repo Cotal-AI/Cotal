@@ -1,6 +1,8 @@
 import { CLAUDE_FIRST_RUN_NOTICE } from "@cotal-ai/core";
 import { AGENT_ASLEEP_DETAIL, DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, mintCreds, newIdentity, rejectionText } from "@cotal-ai/core";
 import type { ControlReply } from "@cotal-ai/core";
+import type { Duplex } from "node:stream";
+import type { DirectTerminalRequest } from "@cotal-ai/workspace/attach";
 import Headless from "@xterm/headless";
 import type { SessionEstablishment } from "./attach-endpoint.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
@@ -292,6 +294,32 @@ export class TerminalInput {
     const { grant } = await this.parts.servePlane.sessionPlane.establishAttach(caller, { name: a.name, lifecycleUid: a.lifecycleUid }, session, slot);
     const carried = a.launch.resumed?.host;
     return { ok: true, data: { grant, ...(carried ? { resumedFrom: { host: carried, source: a.launch.resumed!.source } } : {}) } };
+  }
+
+  /** A terminal for the person at this computer, over the Manager's private socket instead of the mesh. It reaches only the agents of the
+   *  account this computer is registered under. For anybody else's agent, another instance or a name that isn't here it answers a plain no,
+   *  and the caller asks the mesh. After a yes the socket carries the session's frames. */
+  openDirect({ instance, agent, lifecycle }: Omit<DirectTerminalRequest, "space">, socket: Duplex): void {
+    const answer = (reply: { ok: boolean; refusal?: string }) => `${JSON.stringify({ kind: "machine-terminal-result", ...reply })}\n`;
+    const own = this.config.remoteAuthority, plane = this.parts.servePlane.sessionPlane, a = this.agents.get(agent);
+    if (!own || !plane || own.instanceId !== instance || !a || a.userOwner !== own.owner || (lifecycle !== undefined && a.lifecycleUid !== lifecycle)) {
+      socket.end(answer({ ok: false }));
+      return;
+    }
+    let slot: { release(): void } | undefined;
+    try {
+      this.refuseSleepingSeat(a);
+      requireTerminal(a);
+      if (a.handle.status() !== "running") throw new Error(`agent "${a.name}" is not running (${a.handle.status()}); nothing to attach`);
+      slot = plane.claimSlot();
+      const session = a.handle.attach();
+      socket.write(answer({ ok: true }));
+      plane.serveDirect({ name: a.name, lifecycleUid: a.lifecycleUid }, session, socket, slot);
+      console.error(`terminal of ${a.name} opened on this computer`);
+    } catch (e) {
+      slot?.release();
+      socket.end(answer({ ok: false, refusal: rejectionText(e) }));
+    }
   }
 
   /** The console's mesh §13.6 session establisher (backing `POST /session/<name>` on the
