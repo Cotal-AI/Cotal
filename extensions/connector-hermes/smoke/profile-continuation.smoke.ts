@@ -281,7 +281,8 @@ async function sleepSmoke() {
   const bridge = startBridgeServer(mesh, config, path, endpoint);
   const profile = profileControl(mesh, () => bridge, "profile-id");
   const control = startControlServer(mesh, endpoint, async () => ({}), profile);
-  const call = async (op: string) => JSON.parse(await controlCall(endpoint, { op }, { timeoutMs: 4_000, maxReplyBytes: 512 }));
+  const call = async (op: string, more: object = {}) => JSON.parse(await controlCall(endpoint, { op, ...more }, { timeoutMs: 4_000, maxReplyBytes: 512 }));
+  const sleepCheck = async () => (await call("session", { sleep: true })).sleep;
   const send = (socket: ReturnType<typeof connect>, frame: object) => socket.write(`${JSON.stringify(frame)}\n`);
   let socket: ReturnType<typeof connect> | undefined;
   try {
@@ -291,6 +292,7 @@ async function sleepSmoke() {
     await once(client, "connect");
     let turns = 0;
     let idle = false;
+    let background: string | undefined;
     let toolFinished = false;
     let holdCheck = false;
     let answerCheck: (() => void) | undefined;
@@ -303,7 +305,7 @@ async function sleepSmoke() {
         buffer = buffer.slice(nl + 1);
         asked.push(frame.t);
         if (frame.t === "sleep_check") {
-          const answer = () => send(client, { t: "answer", id: frame.id, ok: true, data: idle ? { idle: true } : { reason: "scheduled jobs" } });
+          const answer = () => send(client, { t: "answer", id: frame.id, ok: true, data: idle ? { idle: true, background } : { reason: "scheduled jobs" } });
           if (holdCheck) answerCheck = answer;
           else answer();
         }
@@ -327,7 +329,16 @@ async function sleepSmoke() {
     check("quiesce refuses a buffered message", /message waiting/.test((await call("quiesce")).reason));
     item = undefined;
     check("quiesce refuses an independently scheduled job", /scheduled jobs/.test((await call("quiesce")).reason) && !latched);
+    const jobs = await sleepCheck();
+    check("a sleep check gives the gateway's own reason", jobs.ok === false && jobs.reason === "scheduled jobs", jobs);
     idle = true;
+    asked.length = 0;
+    check("a caller that did not ask about sleep gets the session, and the gateway is not asked", !("sleep" in await call("session")) && asked.length === 0, asked);
+    const silent = await sleepCheck();
+    background = "none";
+    const known = await sleepCheck();
+    check("a sleep check says whether the gateway knows of all work outside a turn", silent.ok && silent.background === "unknown" && known.ok && known.background === "none" && known.sessionId === "profile-id", { silent, known });
+    check("a sleep check holds back no turn and latches nothing", !latched && !bridge.quiet && bridge.sleepRefusal() === undefined);
     send(client, { t: "tool", id: "tool", name: "cotal_dm", args: { to: "peer", text: "tool" } });
     await until(() => outbound.has("tool") ? true : undefined);
     check("an idle gateway cannot quiesce while a tool call is in flight", /reply or tool call/.test((await call("quiesce")).reason) && !latched);

@@ -299,7 +299,7 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   const quiescing = { value: false };
   let latched = false;
   const seatState = {
-    sessionId: () => "ses_1", nativeHook: () => false, confirmIdle: async () => true,
+    sessionId: () => "ses_1", nativeHook: () => false, confirmIdle: async () => true, background: async () => "none" as const,
     quiescing: { get value() { return quiescing.value; }, set value(v: boolean) { if (v) latched = true; quiescing.value = v; } },
     inFlight: () => reasonWhenInFlight(agent as never, { turnOrBatch: false, submitting: false, bootPending: false, sessionSteer: r.s.inFlight() > 0 }),
   };

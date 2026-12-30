@@ -118,6 +118,9 @@ export function createTurnDesk(
   };
 }
 
+/** What the gateway says about a sleep now. `background`: whether it knows of all work that goes on outside a turn. */
+export type GatewaySleep = { refusal: string; background?: undefined } | { refusal?: undefined; background: "none" | "unknown" };
+
 export function bridgeSleep(adapter: () => Socket | undefined, state: () => {
   busy?: number; awaitingId?: string; desk: TurnDesk; pendingOutbound: number;
 }, resume: () => void) {
@@ -137,22 +140,25 @@ export function bridgeSleep(adapter: () => Socket | undefined, state: () => {
     if (pendingOutbound) return "a Hermes reply or tool call is in flight";
     return undefined;
   };
+  const askSleep = async (): Promise<GatewaySleep> => {
+    const to = adapter();
+    const result = await state().desk.ask("sleep_check", undefined, AbortSignal.timeout(2_000));
+    if (to !== adapter()) return { refusal: "the Hermes bridge changed during the sleep check" };
+    if (result.idle === true) return { background: result.background === "none" ? "none" : "unknown" };
+    return { refusal: typeof result.reason === "string" && result.reason ? result.reason : "Hermes did not confirm the gateway is idle" };
+  };
   return {
     get held() { return held; },
     get confirmed() { return confirmed; },
     bridge: {
       connected,
       sleepRefusal,
+      askSleep,
       async checkSleep() {
-        const to = adapter();
         held = true;
-        const result = await state().desk.ask("sleep_check", undefined, AbortSignal.timeout(2_000));
-        if (to !== adapter()) return "the Hermes bridge changed during the sleep check";
-        if (result.idle === true) {
-          confirmed = held;
-          return undefined;
-        }
-        return typeof result.reason === "string" && result.reason ? result.reason : "Hermes did not confirm the gateway is idle";
+        const { refusal } = await askSleep();
+        if (!refusal) confirmed = held;
+        return refusal;
       },
       releaseSleep() { held = confirmed = false; resume(); },
     },

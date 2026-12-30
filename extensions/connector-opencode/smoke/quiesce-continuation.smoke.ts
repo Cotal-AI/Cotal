@@ -239,8 +239,7 @@ const oc = createHttpServer((req, res) => {
   req.on("data", (d) => (raw += d));
   req.on("end", () => {
     if (req.method === "GET" && req.url === "/session/status") {
-      const entry = statusMap[RECORDED] ?? { type: "idle" };
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ [RECORDED]: entry }));
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ [RECORDED]: { type: "idle" }, ...statusMap }));
       return;
     }
     const get = req.method === "GET" && req.url?.match(/^\/session\/([^/]+)$/);
@@ -404,6 +403,19 @@ try {
   check("the same server reporting idle lets the quiesce through",
     nativeIdleAfter.ok === true && nativeIdleAfter.sessionId === RECORDED, nativeIdleAfter);
   await sendControl(sleeperControl.path, sleeperControl.token, { op: "unquiesce" });
+
+  // A subagent in the background is another busy session of the same server.
+  {
+    const sleepCheck = async () => (await sendControl(sleeperControl!.path, sleeperControl!.token, { op: "session", sleep: true })).sleep as Record<string, unknown> | undefined;
+    statusMap.ses_child = { type: "busy" };
+    const asked = await sleepCheck(), slept = await sendControl(sleeperControl.path, sleeperControl.token, { op: "quiesce" });
+    check("a 1.x subagent in the background refuses the sleep and its check",
+      asked?.ok === false && asked.reason === "a background task is running" && slept.ok === false && slept.reason === asked.reason, { asked, slept });
+    delete statusMap.ses_child;
+    const free = await sleepCheck();
+    check("a 1.x seat without one could sleep and has no work in the background", free?.ok === true && free.sessionId === RECORDED && free.background === "none", free);
+    check("a sleep check leaves the 1.x gate down", builtAgents[0]?.quiesced === false);
+  }
 
   // A HELD WORKFLOW TURN refuses quiesce: the gate's quiesceTurnRefusalReason reads the agent's
   // turn registry, so the cell holds a run turn in it the way the engine's own pull does (the same
@@ -765,6 +777,9 @@ try {
   const info2: { data: { id: string; time: Record<string, number> } } = {
     data: { id: RECORDED2, time: { created: 0, updated: 0 } },
   };
+  /** The server's list of background jobs. Without one it has no such route, as before OpenCode 2.4. */
+  let jobs2: { kind: string; status: string }[] | undefined;
+  const jobReads2: string[] = [];
   /** When set, the Session.Info GET is held until the release fn runs (the shutdown-race cell). */
   let holdInfo2: ((res: import("node:http").ServerResponse) => void) | undefined;
   let heldInfo2: import("node:http").ServerResponse[] = [];
@@ -777,6 +792,11 @@ try {
     req.setEncoding("utf8");
     req.on("data", (d) => (raw += d));
     req.on("end", () => {
+      if (req.method === "GET" && req.url?.startsWith("/api/experimental/job?") && jobs2) {
+        jobReads2.push(req.url.slice(req.url.indexOf("?") + 1));
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: jobs2 }));
+        return;
+      }
       if (req.method === "GET" && req.url === "/api/session/active") {
         gets2.push("active");
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: active2 }));
@@ -908,6 +928,18 @@ try {
     // Settled: absent from the active map, both timestamps present, idle >= busy.
     delete active2[RECORDED2];
     info2.data.time = { created: 0, updated: 1366, busy: 1234, idle: 1375 };
+    const sleepCheck2 = async () => (await sendControl(control2!.path, control2!.token, { op: "session", sleep: true })).sleep as Record<string, unknown> | undefined;
+    check("a 2.x server without a job list leaves background work unknown", (await sleepCheck2())?.background === "unknown");
+    for (const [kind, reason] of [["shell", "a background command is running"], ["subagent", "a background task is running"]] as const) {
+      jobs2 = [{ kind: "shell", status: "completed" }, { kind, status: "running" }];
+      const asked = await sleepCheck2(), slept = await sendControl(control2.path, control2.token, { op: "quiesce" });
+      check(`a 2.x ${kind} in the background refuses the sleep and its check`,
+        asked?.ok === false && asked.reason === reason && slept.ok === false && slept.reason === reason && readFileSync(state2, "utf8") === quit2, { asked, slept });
+    }
+    jobs2 = [{ kind: "shell", status: "completed" }];
+    const free2 = await sleepCheck2();
+    check("a 2.x seat whose jobs have ended could sleep and has no work in the background", free2?.ok === true && free2.sessionId === RECORDED2 && free2.background === "none", free2);
+    check("the 2.x seat asks for the jobs of its session and of the session's subagents", jobReads2.length > 0 && jobReads2.every((query) => query === `sessionID=${RECORDED2}&descendants=true`), jobReads2);
     const idle2 = await sendControl(control2.path, control2.token, { op: "quiesce" });
     check("an idle 2.x quiesce returns { ok:true, sessionId }",
       idle2.ok === true && idle2.sessionId === RECORDED2, idle2);

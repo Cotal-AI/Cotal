@@ -46,6 +46,7 @@ export { endFileShare, sendFile, type FileAnswer, type FileMessage, type FileSen
 export { inProcessGatewayTools, type InProcessGatewayTool } from "./gateway-inproc.js";
 export { createCodexPersonalHost, type ApprovalNotice, type CodexPersonalEvents, type CodexPersonalHost, type CodexPersonalHostOptions, type CodexThreadFacts } from "./personal-host.js";
 export * from "./control.js";
+export { askBackgroundWork, backgroundWorkRefusal, type BackgroundWork } from "./background-work.js";
 export * from "./relay.js";
 export { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";
 export type { AgentNaming, NameFromMessage, NameRequest } from "./agent-naming.js";

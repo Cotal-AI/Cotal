@@ -17,6 +17,7 @@ import {
 import type { ExtensionAPI, ExtensionContext, ProjectTrustEventResult } from "@earendil-works/pi-coding-agent";
 import { PiDriver, type CotalBatchDetails, type PiContextLike } from "./driver.js";
 import { registerCotalTools } from "./tools.js";
+import { piBackgroundWork } from "./background-work.js";
 import { readyToWrap, wrapped } from "./wrap.js";
 import { PiEvents, type PiOpenRun } from "./events.js";
 import { askBeforeTools } from "./approvals.js";
@@ -209,6 +210,13 @@ function createRuntime(
         onShutdown: () => driver.requestShutdown(),
         onSession: () => runtime?.sessionId,
         sessionConfirmed: () => openSessionId(runtime) === runtime?.sessionId,
+        onSleepCheck: () => {
+          const sessionId = runtime?.session?.sessionManager.getSessionId().trim() || runtime?.sessionId?.trim();
+          const reason = sessionId ? driver.sleepRefusal : "Pi session is not ready";
+          if (!sessionId || reason) return { ok: false, reason: reason ?? "Pi session is not ready" };
+          const sessionFile = runtime?.session?.sessionManager.getSessionFile()?.trim() || undefined;
+          return { ok: true, sessionId, ...(sessionFile ? { sessionFile } : {}), background: piBackgroundWork(runtime?.commandHost, "cotal_inbox") };
+        },
         onQuiesce: () => {
           const sessionId = runtime?.session?.sessionManager.getSessionId().trim() || runtime?.sessionId?.trim();
           if (!sessionId) return { ok: false, reason: "Pi session is not ready" };

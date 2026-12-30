@@ -78,7 +78,7 @@ import { existsSync, unlinkSync } from "node:fs";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { CONTROL_SERVER_AUTH_DEADLINE_MS, MAX_CONTROL_REQUEST_BYTES, assertControlSocketDir, serverExchange, type ControlEndpoint } from "@cotal-ai/core";
 import type { TurnImage } from "@cotal-ai/core";
-import { bridgeSleep, createTurnDesk } from "./bridge-turns.js";
+import { bridgeSleep, createTurnDesk, type GatewaySleep } from "./bridge-turns.js";
 import { chatRoom } from "./chat-room.js";
 import {
   CommandRefused,
@@ -192,6 +192,8 @@ export interface BridgeServer {
   skillIdle(): boolean;
   connected(): boolean;
   sleepRefusal(): string | undefined;
+  /** Ask the gateway whether it could sleep now. It goes on taking turns. */
+  askSleep(): Promise<GatewaySleep>;
   checkSleep(): Promise<string | undefined>;
   /** The gateway confirmed it is idle and takes nothing new until {@link releaseSleep}. */
   readonly quiet?: boolean;

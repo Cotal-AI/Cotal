@@ -412,7 +412,8 @@ async function pastTurnPull<T extends { ok: true } | { ok: false; reason: string
 }
 
 async function askConnector(endpoint: ControlEndpoint, op: "quiesce" | "session"): Promise<Record<string, unknown>> {
-  return JSON.parse(await controlCall(endpoint, { op }, { timeoutMs: QUIESCE_CALL_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES })) as Record<string, unknown>;
+  // Without `sleep`, a connector that has to ask its harness says nothing about sleep.
+  return JSON.parse(await controlCall(endpoint, op === "session" ? { op, sleep: true } : { op }, { timeoutMs: QUIESCE_CALL_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES })) as Record<string, unknown>;
 }
 
 export function callControlQuiesce(endpoint: ControlEndpoint): Promise<QuiesceAnswer> {

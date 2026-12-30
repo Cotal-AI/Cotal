@@ -32,6 +32,7 @@ const opts = { space: "codexsleep", name: "sleeper", id: "sleeper", lifecycleUid
 const artifacts: string[] = [];
 const log = join(dir, "codex.jsonl");
 const turnEnd = join(dir, "turn-end");
+const background = join(dir, "background.json");
 const peerId = `local.${opts.id}`;
 const sender = new CotalEndpoint({ space: opts.space, servers, card: { name: "sender", id: "sender", kind: "agent" }, channels: [] });
 sender.on("error", () => {});
@@ -71,7 +72,7 @@ function launch(target: LaunchOpts = opts, extra: NodeJS.ProcessEnv = {}, termin
     env: {
       ...spec.env, COTAL_CODEX_BIN: bin, COTAL_CODEX_TUI: "0", COTAL_HOME: join(dir, "mesh-home"),
       CODEX_HOME: operatorHome, OPENAI_BASE_URL: "http://127.0.0.1:1/v1",
-      FAKE_CODEX_ROLLOUT: "1", FAKE_CODEX_LOG: log, FAKE_CODEX_END_MARK: turnEnd, FAKE_CODEX_SLEEP_TEST: "1",
+      FAKE_CODEX_ROLLOUT: "1", FAKE_CODEX_LOG: log, FAKE_CODEX_END_MARK: turnEnd, FAKE_CODEX_SLEEP_TEST: "1", FAKE_CODEX_BACKGROUND: background,
       ...(terminal ? { TERM: "xterm-256color", COTAL_CODEX_TUI: "1" } : {}), ...extra,
     },
     stdio: [terminal ? "pipe" : "ignore", "pipe", "pipe", "ipc"],
@@ -83,13 +84,13 @@ function launch(target: LaunchOpts = opts, extra: NodeJS.ProcessEnv = {}, termin
 }
 
 type Seat = ReturnType<typeof launch>;
-function control(ep: ControlEndpoint, op: string): Promise<Record<string, unknown>> {
+function control(ep: ControlEndpoint, op: string, more: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const socket = connectSocket(ep.path);
     const timer = setTimeout(() => socket.destroy(new Error(`control ${op} timed out`)), 4_000);
     socket.on("close", () => clearTimeout(timer));
     socket.on("error", reject);
-    socket.on("connect", () => clientExchange(socket, ep, { op }, (result) => {
+    socket.on("connect", () => clientExchange(socket, ep, { op, ...more }, (result) => {
       socket.destroy();
       if (!result.ok) reject(new Error(result.reason));
       else resolve(JSON.parse(result.reply) as Record<string, unknown>);
@@ -159,6 +160,37 @@ async function refuse(seat: Seat, reason: RegExp, marker: string): Promise<void>
   check(`quiesce refuses ${reason} without latching or changing the checkpoint`, reply.ok === false && reason.test(String(reply.reason)) && (await ipc(seat, "latch")).quiesced === false && readFileSync(seat.state, "utf8") === marker, reply);
 }
 
+/** What a sleep check beside the session answers. */
+const sleepCheck = async (seat: Seat) => (await control(seat.control, "session", { sleep: true })).sleep as { ok: boolean; reason?: string; sessionId?: string; background?: string } | undefined;
+
+/** Work that Codex goes on with after its turn refuses a sleep, and the check says what Codex reports. */
+async function exerciseBackground(seat: Seat, thread: string, marker: string): Promise<void> {
+  const child = (type: string, parentThreadId = thread) => ({ id: "child", parentThreadId, status: { type } });
+  check("a caller that did not ask about sleep gets the session alone", !("sleep" in await control(seat.control, "session")));
+  check("a Codex that lists no background work leaves it unknown", (await sleepCheck(seat))?.background === "unknown");
+  for (const [work, reason] of [
+    [{ terminals: [{ processId: "1" }] }, /a background command is running/],
+    [{ loaded: ["child"], children: [child("active")] }, /a background task is running/],
+  ] as const) {
+    writeFileSync(background, JSON.stringify(work));
+    const asked = await sleepCheck(seat);
+    check(`the sleep check answers ${reason}`, asked?.ok === false && reason.test(asked.reason ?? ""), asked);
+    await refuse(seat, reason, marker);
+  }
+  for (const [what, work, said] of [
+    ["no work", {}, "none"],
+    ["a subagent that has finished", { loaded: ["child"], children: [child("idle")] }, "none"],
+    ["a loaded thread it does not name as its child", { loaded: ["stranger"] }, "unknown"],
+    ["a child of another thread", { loaded: ["child"], children: [child("active", "stranger")] }, "unknown"],
+  ] as const) {
+    writeFileSync(background, JSON.stringify(work));
+    const asked = await sleepCheck(seat);
+    check(`Codex with ${what} could sleep, background ${said}`, asked?.ok === true && asked.sessionId === thread && asked.background === said, asked);
+  }
+  check("no sleep check latched the gate or changed the checkpoint", (await ipc(seat, "latch")).quiesced === false && readFileSync(seat.state, "utf8") === marker);
+  rmSync(background);
+}
+
 async function exerciseGate(seat: Seat, thread: string): Promise<void> {
   const marker = quitMarker(seat, thread);
   await assert.rejects(control({ ...seat.control, token: randomBytes(32).toString("base64url") }, "quiesce"), /holds the key/);
@@ -168,6 +200,8 @@ async function exerciseGate(seat: Seat, thread: string): Promise<void> {
   await refuse(seat, /turn.*in flight/, marker);
   writeFileSync(turnEnd, "end");
   await waitFor("turn completion", async () => (await consumer()).num_ack_pending === 0 && (await presence()).status === "idle" || undefined);
+
+  await exerciseBackground(seat, thread, marker);
 
   await ipc(seat, "hold");
   await refuse(seat, /holding workflow turn/, marker);

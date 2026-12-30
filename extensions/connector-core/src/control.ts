@@ -51,6 +51,11 @@ export function sessionReply(sessionId: string | undefined, sleep?: SleepCheckRe
   return { ...(sessionId ? { ok: true, sessionId, ...(confirmed ? { confirmed } : {}) } : { ok: false, error: "session not ready" }), ...(sleep ? { sleep } : {}) };
 }
 
+/** The connector's answer to a sleep check. A check that fails says nothing about the agent. */
+export async function sleepCheckReply(onSleepCheck: ControlServerOpts["onSleepCheck"], asked: boolean): Promise<SleepCheckReply | undefined> {
+  try { return await onSleepCheck?.(asked); } catch { return undefined; }
+}
+
 /** Reply returned by an authenticated `{ op: "unquiesce" }` control frame. */
 export type UnquiesceReply =
   | { ok: true }
@@ -92,8 +97,10 @@ export interface ControlServerOpts {
   /** Whether the harness itself named {@link onSession}'s session as the conversation it holds now. Leave it
    *  out in a connector that can miss a change of conversation. */
   sessionConfirmed?: () => boolean;
-  /** What `onQuiesce` would answer now, for the reply to `session`. It must not pause the agent. */
-  onSleepCheck?: () => SleepCheckReply;
+  /** What `onQuiesce` would answer now, for the reply to `session`. It must not pause the agent. `asked` is false
+   *  for a caller that did not ask about sleep. It waits for the session alone, so a connector that has to ask its
+   *  harness answers nothing then. */
+  onSleepCheck?: (asked: boolean) => SleepCheckReply | undefined | Promise<SleepCheckReply | undefined>;
   /** Optional local-only read of this managed seat's fork source. */
   onForkSource?: (request: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
   /** Cooperative sleep gate: invoked on an authenticated `{ op: "quiesce" }` frame. When absent,
@@ -326,7 +333,8 @@ async function serveControlRequest(
     return;
   }
   if (op === "session") {
-    const reply = sessionReply(opts.onSession?.(), opts.onSleepCheck?.(), opts.sessionConfirmed?.());
+    const sleep = await sleepCheckReply(opts.onSleepCheck, (frame as { sleep?: unknown }).sleep === true);
+    const reply = sessionReply(opts.onSession?.(), sleep, opts.sessionConfirmed?.());
     try {
       sock.end(seal(JSON.stringify(reply)).line);
     } catch {

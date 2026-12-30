@@ -174,21 +174,27 @@ export class PiDriver {
     return (this._state !== "held" && this.hasUnstartedBatch) || this.context?.hasPendingMessages?.() === true;
   }
 
-  /** Cooperative sleep gate: verify Pi and this driver have no turn, batch, take, or command in flight,
-   *  and no workflow turn or turn pull is held on the mesh side. The synchronous checkpoint runs
-   *  only before a new latch, so a failed write leaves the gate down. */
-  quiesce(beforeLatch?: () => void): { ok: true } | { ok: false; reason: string } {
-    if (this._state === "shuttingDown") return { ok: false, reason: "driver is shuttingDown" };
-    if (this.mesh.quiesced) return { ok: true };
+  /** Why this agent cannot sleep now: Pi or this driver has a turn, batch, take or command in flight, or a workflow
+   *  turn or turn pull is held on the mesh side. */
+  get sleepRefusal(): string | undefined {
+    if (this._state === "shuttingDown") return "driver is shuttingDown";
     const turnRefusal = this.mesh.quiesceTurnRefusalReason();
-    if (turnRefusal) return { ok: false, reason: turnRefusal };
-    if (this._state !== "idle") return { ok: false, reason: `driver is ${this._state}` };
-    if (!this.context) return { ok: false, reason: "Pi session context is not ready" };
-    if (this.running || !this.context.isIdle()) return { ok: false, reason: "Pi turn is active" };
-    if (this.batches.length > 0) return { ok: false, reason: "dispatched Cotal batch is still in flight" };
-    if (this.taking) return { ok: false, reason: "role request take is in flight" };
-    if (this.commandTaking || this.mesh.queuedCommands > 0 || this.context.hasPendingMessages?.() === true || this.pendingSteer() || this.skills?.()?.reloading)
-      return { ok: false, reason: "owner command is in flight" };
+    if (turnRefusal) return turnRefusal;
+    if (this._state !== "idle") return `driver is ${this._state}`;
+    if (!this.context) return "Pi session context is not ready";
+    if (this.running || !this.context.isIdle()) return "Pi turn is active";
+    if (this.batches.length > 0) return "dispatched Cotal batch is still in flight";
+    if (this.taking) return "role request take is in flight";
+    return this.commandTaking || this.mesh.queuedCommands > 0 || this.context.hasPendingMessages?.() === true || this.pendingSteer() || this.skills?.()?.reloading
+      ? "owner command is in flight" : undefined;
+  }
+
+  /** Cooperative sleep gate. The synchronous checkpoint runs only before a new latch, so a failed write leaves the
+   *  gate down. */
+  quiesce(beforeLatch?: () => void): { ok: true } | { ok: false; reason: string } {
+    if (this.mesh.quiesced && this._state !== "shuttingDown") return { ok: true };
+    const reason = this.sleepRefusal;
+    if (reason) return { ok: false, reason };
     beforeLatch?.();
     this.mesh.quiesce();
     return { ok: true };
