@@ -25,6 +25,15 @@ The PowerShell repair limits access to the folder and items that inherit its per
 
 A Cotal folder that is a link or a junction is refused as well, also one that worked before. No command repairs that. Stop your agents and Cotal's background service, remove the link, move the real folder to its place, and start Cotal again.
 
+## A team's file permission after 0.249.2
+
+When the Manager starts an agent of a [team file](manifest.mdx) again, a file permission that the agent got from you is never more than your grant still holds. Before, a restarted Manager gave it the permission also when you had lost it.
+On a mesh with its own sign-in, this counts the grant that you started the team with. `cotal actor grant` replaces your grant, also when nothing in it changes. After that, a restarted Manager starts these agents without files, and its log says why. Run `cotal down` and `cotal up -f` to hand on what you hold now.
+On such a mesh, a Manager of 0.249.2 or earlier does not start a team that a later version saved with your file permission. It refuses the saved team as a whole. After going back, run `cotal down` and `cotal up -f` to start the team again.
+A team that was started with an earlier version keeps its saved permission until you start it again with `cotal up -f`.
+
+A third-party `AuthProvider` must return `lifecycleUid` from `actorGrant`, the lifecycle of the grant it read. Without it, the agents of a team file get no file permission on a mesh with its own sign-in.
+
 ## The file permission of a new agent
 
 After the Manager and the agent's connector are updated, a helper that an agent starts with `cotal_spawn` gets that agent's file permission when its persona names no `capabilities`. Before, it got none.
@@ -36,7 +45,7 @@ Agents that already run keep what they have. With an older Manager or an older c
 The same holds for an agent that you start with `cotal spawn`: it gets your own file permission when its persona names no `capabilities`, and with the shipped default persona, which now has `fileAccess: starter`. An untouched copy of the earlier default persona is updated. An edited one stays as it is; add the line to it if you want the same.
 `cotal spawn --no-files` starts an agent without the permission. A Manager of an earlier release refuses that switch, and it ignores `fileAccess`.
 
-An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. With `personaPermissions: include`, so does one whose persona has `fileAccess: starter` beside a list that is not empty, unless the team file lists `capabilities` for it. Write `capabilities: []` for that agent to start it without. The team keeps what it got at its start, also when your own permission is taken away later. A team that already runs keeps what it has, and this makes none of its agents stale.
+An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. With `personaPermissions: include`, so does one whose persona has `fileAccess: starter` beside a list that is not empty, unless the team file lists `capabilities` for it. Write `capabilities: []` for that agent to start it without. A team that already runs keeps what it has, and this makes none of its agents stale.
 
 A helper that a [workflow](workflows.mdx) starts normally gets the file permission of the run's starter, under the same condition. The [specification](../SPEC.md#1323-the-artifacts-endpoint) has the exact rule for each kind of mesh. Write `capabilities: []` in its persona to start it without.
 
