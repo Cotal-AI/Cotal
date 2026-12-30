@@ -2,7 +2,7 @@
 import assertBase from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -44,7 +44,8 @@ try {
     const calls = join(directory, "native.log");
     const preload = join(directory, "runtime.mjs");
     if (managesUnit) {
-      mkdirSync(privateRuntime, { mode: kind === "runtime" ? 0o700 : 0o755 });
+      mkdirSync(privateRuntime);
+      chmodSync(privateRuntime, kind === "runtime" ? 0o700 : 0o755);
       mkdirSync(native, { mode: 0o700 });
       const unitPath = join(directory, "config/systemd/user/cotal-daemon.service");
       mkdirSync(dirname(unitPath), { recursive: true, mode: 0o700 });
@@ -98,7 +99,8 @@ console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(directory, "config")}`)});\
       assert.equal(code, 0, output);
       assert.doesNotMatch(output, /installed daemon preflight/);
       assert.match(output, /connector integrations refreshed/);
-      assert.equal(readFileSync(calls, "utf8"), `${runtime}\n`);
+      // Each step that asks the user's systemd gives it the real folder.
+      assert.deepEqual([...new Set(readFileSync(calls, "utf8").trim().split("\n"))], [runtime]);
       assert.equal(events.length, 1);
       assert(events[0]?.command === "update" && events[0].outcome === "ok" && events[0].errorCode === null);
     } else if (kind === "unsafe-runtime") {

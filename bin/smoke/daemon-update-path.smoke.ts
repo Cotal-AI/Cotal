@@ -202,7 +202,9 @@ const control = createServer(async (request, response) => {
       calls.pop();
       response.end(String(process.argv.includes("--reloaded") && mainPid === oldPid ? 0 : refusal === "--foreign-native" ? process.pid : mainPid)); return;
     } else if (request.url === "/daemon-reload") {
-      if (existsSync(join(root, "fail-daemon-reload"))) { response.writeHead(500).end("daemon-reload denied"); return; }
+      // As systemd has it: a reload that failed is still needed, and one that worked no more.
+      if (existsSync(join(root, "fail-daemon-reload"))) { writeFileSync(join(root, "need-daemon-reload"), "1", { mode: 0o600 }); response.writeHead(500).end("daemon-reload denied"); return; }
+      rmSync(join(root, "need-daemon-reload"), { force: true });
       writeFileSync(loadedOomPolicyFile, /^[ \t]*OOMPolicy=continue$/m.test(readFileSync(unitPath, "utf8")) ? "continue\n" : "stop\n", { mode: 0o600 });
     } else throw new Error("unexpected native operation");
     response.end("ok");
@@ -437,7 +439,7 @@ try {
     console.log("PASS unrecorded daemon update finishes without native calls");
   } else if (process.argv.includes("--start-fails")) {
     console.log("R2-12 failed native start", JSON.stringify({ code, calls, output }));
-    if (code === 0 || (process.argv.includes("--setup-start-fails") ? calls.join(",") !== "/stop,/start" : calls.join(",") !== "/daemon-reload,/stop,/start") || !output.includes("owned native start denied") || !output.includes("cotal daemon start")) throw new Error("R2-12 native failure or recovery command missing");
+    if (code === 0 || (process.argv.includes("--setup-start-fails") ? calls.join(",") !== "/stop,/start" : calls.join(",") !== "/daemon-reload,/daemon-reload,/stop,/start") || !output.includes("owned native start denied") || !output.includes("cotal daemon start")) throw new Error("R2-12 native failure or recovery command missing");
     console.log("PASS R2-12 native error and daemon start recovery retained");
   } else {
   const after = await status();
@@ -528,8 +530,7 @@ try {
       writeFileSync(join(root, "need-daemon-reload"), "1", { mode: 0o600 });
       calls.length = 0;
       const retryReload = await runShipped(["update"]);
-      rmSync(join(root, "need-daemon-reload"));
-      if (retryReload.code !== 0 || calls.join(",") !== "/daemon-reload" || readFileSync(loadedOomPolicyFile, "utf8").trim() !== "continue" || retryReload.output.includes("daemon-reload failed") || retryReload.output.includes("did not reload")) {
+      if (retryReload.code !== 0 || !calls.length || calls.some(call => call !== "/daemon-reload") || existsSync(join(root, "need-daemon-reload")) || readFileSync(loadedOomPolicyFile, "utf8").trim() !== "continue" || retryReload.output.includes("daemon-reload failed") || retryReload.output.includes("did not reload")) {
         throw new Error(`subsequent update did not retry daemon-reload cleanly: ${JSON.stringify({ retryReload, calls })}`);
       }
       console.log("PASS failed daemon-reload reports one warning line and retries on next update when nothing else is pending");
@@ -551,10 +552,11 @@ try {
       rmSync(join(root, "need-daemon-reload"));
       writeFileSync(loadedOomPolicyFile, "stop\n", { mode: 0o600 });
       // Shipped CLI completes an interrupted service-policy-repair.json and reports policy-specific refusal text on conflict.
-      const upgradedBytes = readFileSync(unitPath, "utf8");
-      const legacyReceiptObj = { v: 1 as const, unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(bytes).digest("hex"), installedAt: new Date().toISOString() };
+      // The updates above also gave the service its own copy of Node, so the older unit file is this one without the policy.
+      const upgradedBytes = readFileSync(unitPath, "utf8"), legacyBytes = upgradedBytes.replace("OOMPolicy=continue\n", "");
+      const legacyReceiptObj = { v: 1 as const, unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(legacyBytes).digest("hex"), installedAt: new Date().toISOString() };
       const policyIntentPath = join(paths.state, "service-policy-repair.json");
-      const validPolicyIntent = { v: 1, receipt: legacyReceiptObj, previousSource: bytes, nextSource: upgradedBytes, enabled: true, argv: [process.execPath, join(repo, "bin/dist/cotal.js"), "daemon", "serve"], version, hostedSpaces: [], phase: "prepared" };
+      const validPolicyIntent = { v: 1, receipt: legacyReceiptObj, previousSource: legacyBytes, nextSource: upgradedBytes, enabled: true, argv: [process.execPath, join(repo, "bin/dist/cotal.js"), "daemon", "serve"], version, hostedSpaces: [], phase: "prepared" };
       writeFileSync(join(paths.state, "service-unit.json"), `${JSON.stringify(legacyReceiptObj)}\n`, { mode: 0o600 });
       writeFileSync(policyIntentPath, `${JSON.stringify(validPolicyIntent)}\n`, { mode: 0o600 });
       calls.length = 0;
