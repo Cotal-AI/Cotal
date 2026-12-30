@@ -133,13 +133,15 @@ async function openHost(kind: HostKind, idp: Awaited<ReturnType<typeof signInPro
       const caller = own ? issued : plain;
       const add = async (channel: string, tag = "status:ready"): Promise<EndpointReply> =>
         (await (await resolveDisplayLabelCall(nc, space, { bearer: token, connId, caller }, "add", 5000))({ channel, tag })).reply;
+      const remove = async (channel: string, tag: string): Promise<EndpointReply> =>
+        (await (await resolveDisplayLabelCall(nc, space, { bearer: token, connId, caller }, "remove", 5000))({ channel, tag })).reply;
       const list = async (channel: string): Promise<EndpointReply> =>
         (await (await resolveDisplayLabelCall(nc, space, { bearer: token, connId, caller }, "list", 5000))({ channel })).reply;
       const many = async (channels: string[]): Promise<EndpointReply> => {
         const auth = await resolveService(nc, space, "auth", caller, { commands: [DISPLAY_LABEL_LIST_MANY], deadlineMs: 5000 });
         return (await invokeCommand(nc, space, auth, DISPLAY_LABEL_LIST_MANY, { channels }, { caller: issued, noInstanceRepair: true, deadlineMs: 5000 })).reply;
       };
-      return { nc, issued, add, list, many };
+      return { nc, issued, add, remove, list, many };
     };
     const edit = async (agent: Agent, change: Edit) => {
       const target = { owner, actor: agent.actor, lifecycleUid: agent.uid };
@@ -167,12 +169,17 @@ type Session = Awaited<ReturnType<Host["signIn"]>>;
 const channelRead = (channel: string) => ({ kind: "channel" as const, action: "read" as const, channel });
 const inAMinute = () => Date.now() + 60_000;
 
+async function labelsOf(session: Session, channel: string): Promise<string[]> {
+  const read = await session.list(channel);
+  assert.ok(read.ok, `label-list on ${channel}: ${JSON.stringify(read)}`);
+  return (read.data as { labels: string[] }).labels;
+}
+
 async function allowed(session: Session, channel: string, tag: string) {
   const edit = await session.add(channel, tag);
   assert.ok(edit.ok, `label-add on ${channel}: ${JSON.stringify(edit)}`);
-  const read = await session.list(channel);
-  assert.ok(read.ok, `label-list on ${channel}: ${JSON.stringify(read)}`);
-  assert.ok((read.data as { labels: string[] }).labels.includes(tag), JSON.stringify(read.data));
+  const labels = await labelsOf(session, channel);
+  assert.ok(labels.includes(tag), JSON.stringify(labels));
 }
 
 async function refused(session: Session, channel: string, expected = denial) {
@@ -206,11 +213,19 @@ async function liveGrant(host: Host) {
 async function ownReadTaken(host: Host) {
   const agent = host.enroll("cut_reader", { read: [base, second] }), session = await host.signIn(agent);
   await allowed(session, base, "status:before-cut");
+  const before = await labelsOf(session, base);
   const { grantId } = await host.edit(agent, { kind: "restrict", rights: [channelRead(base)] });
   assert.ok(grantId);
   await refused(session, base);
+  const kept = await session.remove(base, "status:before-cut");
+  assert.ok(!kept.ok, `label-remove on ${base} was answered: ${JSON.stringify(kept)}`);
+  assert.deepEqual(kept.error, denial, "label-remove");
   await allowed(session, second, "status:second");
+  const removed = await session.remove(second, "status:second");
+  assert.ok(removed.ok, `label-remove on ${second}: ${JSON.stringify(removed)}`);
+  assert.ok(!(await labelsOf(session, second)).includes("status:second"));
   await host.edit(agent, { kind: "remove", grantId });
+  assert.deepEqual(await labelsOf(session, base), before, "the refused requests changed no label");
   await allowed(session, base, "status:given-back");
 }
 
