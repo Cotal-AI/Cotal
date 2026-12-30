@@ -1,0 +1,4 @@
+# A manager is stopped or killed while it ends an agent in an Orca tab. The next manager takes the
+# agent back or ends it by its recorded process, and nothing of it stays behind. Real managers and
+# processes, a stand-in for the Orca program, ephemeral auth broker.
+smoke:tab-agent-stop

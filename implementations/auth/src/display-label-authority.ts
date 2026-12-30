@@ -11,9 +11,12 @@ import {
   assertGrantRowAsRead, assertWithinRunDelegation, findActorUnified, ledgerActorSourceIsLive, SpawnerGrantRefusal, withManagedGrantTransaction,
 } from "./ledger.js";
 import { observeGate, type LifecycleRegistry } from "./lifecycle-registry.js";
-import { captureGrantOccurrence } from "./managed-parent-admission.js";
+import { isMediatedChannelProfile } from "./live-channel-admission.js";
+import type { LiveChannelReads } from "./live-rights.js";
+import { captureGrantOccurrence, readGenerationRoot } from "./managed-parent-admission.js";
 import { assertManagedParentContinuity, isIndependentDelegationRoot } from "./managed-parent-edge.js";
 import type { DisplayLabelAccess } from "./display-labels.js";
+import type { ServiceLiveRights } from "./service-live-rights.js";
 
 export interface DisplayLabelAuthorityDeps {
   space: string;
@@ -25,6 +28,8 @@ export interface DisplayLabelAuthorityDeps {
   refuse(): void;
   /** Whether the journal marks this space's store as owing its label seal; throws when the journal cannot be read. */
   sealOwed(): boolean;
+  /** Present on a host that serves live rights. */
+  liveRights?: Pick<ServiceLiveRights, "observeChannelReads">;
 }
 
 export const labelPermissionDenied = "You are not authorized to use display labels on that channel.";
@@ -55,6 +60,11 @@ export async function resolveDisplayLabelCaller(deps: DisplayLabelAuthorityDeps,
   deps.refuse();
   const actorSource = actorLedgerSource(space, owner, actor, uid);
   let sawActor = false, sawRoot = false;
+  const rootIsLive = async (credid: string) => {
+    if ((await observeGate(deps.registry, uid))?.row.state !== "open") return false;
+    await authorizeNativeCredential(deps.reader(), { owner, actor, uid, credid }, Date.now, true);
+    return true;
+  };
   const { evidence } = await deps.issuer.run((session) => session.store.resolve({ space, ...caller }, async (source) => {
     if (sameSource(source, actorSource)) {
       sawActor = true;
@@ -62,29 +72,43 @@ export async function resolveDisplayLabelCaller(deps: DisplayLabelAuthorityDeps,
     }
     if (source.bucket !== epAuthBucket(space) || source.space !== space || !source.key.startsWith(`cred.${uid}.`)) return false;
     const credid = assertCredentialIdTail(source.key.split(".")[2], "display label root credential");
-    if (source.key !== credRowKey(uid, credid) || sawRoot || (await observeGate(deps.registry, uid))?.row.state !== "open") return false;
-    await authorizeNativeCredential(deps.reader(), { owner, actor, uid, credid }, Date.now, true);
+    if (source.key !== credRowKey(uid, credid) || sawRoot || !await rootIsLive(credid)) return false;
     sawRoot = true;
     return true;
   }));
+  if (sawActor && !sawRoot) {
+    // A sign-in with its own issued caller names no root in its evidence. The callout recorded it beside the generation.
+    const recorded = readGenerationRoot(dir, space, caller);
+    sawRoot = recorded !== undefined && await rootIsLive(recorded);
+  }
   if (sawActor && sawRoot) return evidence.permissions;
 }
 
-export async function readDisplayLabelGrant(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, subject: string | undefined) {
+/** An agent whose channel access is checked live has no channel in its sign-in, so its reads follow the live decision. */
+async function observeLiveReads(deps: DisplayLabelAuthorityDeps, { owner, actor, uid }: IssuedCaller): Promise<LiveChannelReads | undefined> {
+  const target = { space: deps.space, owner, actor, lifecycleUid: uid };
+  if (!isMediatedChannelProfile(deps.dir, target)) return undefined;
+  if (!deps.liveRights) throw new Error("display labels: this host serves no live rights for an agent whose channels are checked live");
+  return deps.liveRights.observeChannelReads(target);
+}
+
+/** `channels` are the names the caller asks about. A live decision covers only these. */
+export async function readDisplayLabelGrant(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, subject: string | undefined, channels: readonly string[]) {
   const { space, dir } = deps;
   deps.refuse();
   const { state: { enabled } } = await readPluginChannelSpaceState(deps.records, space);
   const permissions = await resolveDisplayLabelCaller(deps, caller);
   if (!permissions || !subject || !issuedPermitsSubject(permissions.publish, subject)) return undefined;
-  const eligible = currentDisplayLabelGrant(space, dir, caller, enabled);
+  const liveReads = await observeLiveReads(deps, caller);
+  const eligible = currentDisplayLabelGrant(space, dir, caller, enabled, liveReads && { reads: liveReads, channels });
   deps.refuse();
-  return eligible && { ...eligible, pluginChannelsEnabled: enabled, canRead: (name: string) =>
-    issuedPermitsPattern(permissions.subscribe, channelRoute(space, "*", "*", name, "legacy").subject) && eligible.canRead(name) };
+  return eligible && { ...eligible, pluginChannelsEnabled: enabled, liveReads, canRead: (name: string) =>
+    (liveReads !== undefined || issuedPermitsPattern(permissions.subscribe, channelRoute(space, "*", "*", name, "legacy").subject)) && eligible.canRead(name) };
 }
 
 export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller,
   request: { subject?: string; channel: string }): Promise<DisplayLabelAccess> {
-  const grant = await readDisplayLabelGrant(deps, caller, request.subject);
+  const grant = await readDisplayLabelGrant(deps, caller, request.subject, [request.channel]);
   if (!grant) return { authenticated: true, tags: false, read: null };
   const { channel } = request;
   const read = grant.canRead(channel) ? { lifecycleUid: caller.uid, current: grant.allowSubscribe, issued: [channel],
@@ -92,11 +116,13 @@ export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps,
   return { authenticated: true, tags: true, read, principalKind: grant.principalKind };
 }
 
+type LiveReadCheck = { reads: LiveChannelReads; channels: readonly string[] };
+
 /** A grant that is read and lacks the right is absent. A record that cannot be read throws. */
-export function currentDisplayLabelGrant(space: string, dir: string, caller: IssuedCaller, enabled: boolean) {
+export function currentDisplayLabelGrant(space: string, dir: string, caller: IssuedCaller, enabled: boolean, live?: LiveReadCheck) {
   const row = findActorUnified(dir, caller.owner, caller.actor);
   if (row?.lifecycleUid !== caller.uid) return undefined;
-  if (row.kind === "managed-agent") return startedAgentGrant(space, dir, caller, enabled);
+  if (row.kind === "managed-agent") return startedAgentGrant(space, dir, caller, enabled, live);
   if (!row.scope.includes(TAGS_CAPABILITY)) return undefined;
   if (!captureGrantOccurrence(dir, caller) || !isIndependentDelegationRoot(row)) return undefined;
   const { allowSubscribe } = row;
@@ -104,7 +130,7 @@ export function currentDisplayLabelGrant(space: string, dir: string, caller: Iss
 }
 
 /** Prove the recorded same-owner start chain and its tags once, then check names against the grants and ceilings it read. */
-function startedAgentGrant(space: string, dir: string, caller: IssuedCaller, enabled: boolean) {
+function startedAgentGrant(space: string, dir: string, caller: IssuedCaller, enabled: boolean, live: LiveReadCheck | undefined) {
   const refusal = () => new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, "not-executed");
   return withManagedGrantTransaction(dir, tx => {
     const read: typeof tx.read = (owner, actor) => {
@@ -124,6 +150,10 @@ function startedAgentGrant(space: string, dir: string, caller: IssuedCaller, ena
       if (!parent.scope.includes(TAGS_CAPABILITY) || !child.scope.includes(TAGS_CAPABILITY)) throw refusal();
       readGrants.push(parent.allowSubscribe, child.allowSubscribe);
     }, dir);
+    if (live) {
+      const readable = live.reads(tx.read, live.channels);
+      return { principalKind: "agent" as const, allowSubscribe: readable, canRead: (name: string) => readable.includes(name) };
+    }
     return { principalKind: "agent" as const, allowSubscribe: row.allowSubscribe,
       canRead: (name: string) => readGrants.every(allow => channelInAllow(allow, name, enabled)) };
   });

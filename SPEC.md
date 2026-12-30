@@ -6856,6 +6856,10 @@ also holds the five `auth` request rows of `label-add`, `label-remove`, `label-s
 receives none of these rows. A credential of an interactive grant with `admin` also holds the sixth
 row, `label-purge`, and the `channel-purger` view holds that one row and no other label row. The generation binds the exact actor
 grant and root credential. Reuse requires matching sources as well as an identical ceiling.
+An agent that signs in with its own issued generation holds them on that generation. At that sign-in the auth service
+records the root credential for the generation. On each label request the handler checks this credential as it checks the
+root source of a listing generation, and refuses the request when none is recorded or it no longer holds. A generation
+issued without these rows stays without them until the agent signs in again.
 Static credentials and elevated user-auth views other than `channel-purger` do not receive the label request rows.
 
 For cuts (§15.8), in a policy-enabled space every credential the user-auth callout mints from a
@@ -10248,8 +10252,8 @@ channel exist.
 
 `label-list-many` takes 1 to 50 unique concrete channel names. It returns only channels the caller
 may read and ordinary channel discovery shows to exist, in request order. The service checks the
-live caller and `tags` before discovery. It checks current and issued read authority for each name
-before looking up that name. Absent and unreadable names are omitted without a count or a reason.
+live caller and `tags` before discovery. It checks read authority for each name before looking up
+that name: current and issued authority, or, for an agent whose channel access is checked on each use, that check. Absent and unreadable names are omitted without a count or a reason.
 Unconfirmed authority or storage evidence fails the call without identifying the affected channel.
 The service rechecks the full returned set for the same issued caller before sending the reply.
 If the visible reply exceeds the broker limit, the entire call is refused as `resource-exhausted`
@@ -10298,7 +10302,7 @@ A person may use these commands from their own signed-in web or terminal session
 A Manager-started agent may also use `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many`, when every start in its chain is an issued spawn or a start by an admitted workflow run whose recorded parent is the run's starter (§14.8), the chain reaches a live interactive root of the same owner, and the agent and each link above it hold `tags` and channel read on that channel in their current grant. For `label-list-many`, a chain that does not verify or a link without `tags` refuses the whole call, and a name that the agent or a link above it cannot read is omitted like any unreadable name. A started agent cannot call `label-purge`, which still needs `admin`.
 The end or revocation of a run (§14.8) does not by itself end this for an agent of that run that is still running. The agent may go on using these commands until it is stopped, its grant is revoked, or it or a link above it no longer passes these checks.
 A connected chat cannot call any label command, even if granted `tags`.
-For `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many`, the handler checks the broker-authenticated caller, its live grant with `tags`, and channel read against both the current grant and the issued subscribe permissions. A person's grant must be a proved interactive delegation root, and a started agent's chain must verify as above. The handler checks all of this before an admission and again before the reply.
+For `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many`, the handler checks the broker-authenticated caller, its live grant with `tags`, and channel read against both the current grant and the issued subscribe permissions. An agent whose channel access the host checks on each use signs in with no channel in its issued permissions. For such an agent the handler takes channel read from that same check, made at that moment for the agent and each link above it, in place of the current grant's channel lists and the issued subscribe permissions. A person's grant must be a proved interactive delegation root, and a started agent's chain must verify as above. The handler checks all of this before an admission and again before the reply.
 Revocation blocks new admissions; an edit already admitted may still commit afterward.
 If the final check refuses, a committed label and its audit entry remain.
 

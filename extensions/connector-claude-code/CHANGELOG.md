@@ -1,5 +1,12 @@
 # @cotal-ai/connector-claude-code
 
+## 0.250.1
+
+### Patch Changes
+
+- e57f900: A Claude Code agent with a terminal answers you without an approval, also in **Ask** and when Auto isn't available to your account. It waited for somebody to approve `cotal_dm` before it could reply. It can now read, answer and choose what it listens to in Cotal without a prompt, and in **Auto** without Claude Code's own check. Starting or stopping agents, changing personas, running workflows, calling services and sending files still ask, and so do file changes and commands. In **Plan**, an agent with a terminal asks before it answers, as before. One without a terminal doesn't. Your own `ask` and `deny` rules in Claude Code win.
+- c82a845: An idle agent on a host without live rights asks the delivery service for them less and less often, up to five minutes apart, instead of every ten seconds. An agent that lost its channel tags tool doesn't see the tool again while its current rights can't be read.
+
 ## 0.250.0
 
 ### Patch Changes

@@ -551,8 +551,11 @@ through an at-most-once core subscription. A durable message sent while the agen
 or offline waits on the stream. Two things move a message from inbox to model; one
 delivers, the other only wakes:
 
-- **Hook drain (delivery).** `SessionStart` / `UserPromptSubmit` hooks read automatic inbox items and
-  inject them as `additionalContext` for a session using classic hooks. If the automatic queue
+- **Hook drain (delivery).** The `UserPromptSubmit` hook reads automatic inbox items and
+  injects them as `additionalContext` for a session using classic hooks. `SessionStart` does so only
+  inside an open turn, as after a compaction. A session that only starts gets the orientation card and
+  the session briefing. Messages, role requests and run turns that already wait stay unacknowledged
+  until the turn their wake starts, or until the next prompt if nothing can wake the session. If the automatic queue
   makes no progress for ten minutes, the next main-conversation `PostToolBatch` also retries delivery.
   This runs before the next model request and does not change delivery timing for a healthy queue.
   A successful batch that moves the queue head ends the retry for that stall. Any remaining
@@ -781,7 +784,7 @@ A `SessionStart` during an open turn, including compaction, preserves the curren
 
 | Hook | → state |
 |---|---|
-| `SessionStart` | `idle` only when no turn is open (join; surfaces the inbox; captures the live model into `meta.model` when no pin) |
+| `SessionStart` | `idle` only when no turn is open (join; surfaces the inbox only inside an open turn; captures the live model into `meta.model` when no pin) |
 | `UserPromptSubmit` | `working` (turn starts; surfaces the inbox) |
 | `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`. A classic main-agent hook can also deliver a pending `once` task. The hook records only the tool name for a permission wait. A subagent tool does not open the main turn. |
 | `PostToolBatch` | `working` when the main agent's batch resolves after a prompt left the seat `waiting`, which clears its condition so the turn's `Stop` yields. While the main turn is open, a classic hook also retries a stalled inbox. A subagent's batch (it carries `agent_id`) or one relayed after the turn's terminal changes nothing. |

@@ -34,7 +34,7 @@ const authority: LiveRightsAuthority = { dir, space, observe: async () => ({
   governs: (person, target) => person.owner === target.owner,
 }) };
 const fail = (): never => { throw new Error("This route should only call the live rights reviewer and writer"); };
-const liveRights: ServiceLiveRights = { ...routes, resolveLiveRightsCaller: fail, readLiveChannel: fail, readLiveCapability: fail, readLiveFileCommand: fail, readLiveManagerCommand: fail, readLiveArtifactAccess: fail,
+const liveRights: ServiceLiveRights = { ...routes, resolveLiveRightsCaller: fail, readLiveChannel: fail, observeChannelReads: fail, readLiveCapability: fail, readLiveFileCommand: fail, readLiveManagerCommand: fail, readLiveArtifactAccess: fail,
   current: fail, restrictions: fail, ask: fail, ownAsk: fail, channelProfile: fail };
 const ctx = { badCaps: [], cap, space, dir, ownerSecret, liveRights, bridgeIdp: { issuer, audience: issuer, key: async () => keys.publicKey } };
 const server = createServer((req, res) => {

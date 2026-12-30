@@ -394,12 +394,11 @@ try {
   check("the woken launch resumes the same transcript by path and does not fork",
     flagOf(wokenArgv, "--resume") === transcript && !(wokenArgv ?? []).includes("--fork-session") && !(wokenArgv ?? []).includes("--session-id"),
     { launched: wokenArgv !== undefined, resumesTranscript: flagOf(wokenArgv, "--resume") === transcript, forks: (wokenArgv ?? []).includes("--fork-session"), pinsSession: (wokenArgv ?? []).includes("--session-id") });
-  // Only the relaunched program counts: a seat that never slept would take the same message itself. A
-  // message waiting when the session starts rides the SessionStart reply, one that arrives later the
-  // next UserPromptSubmit; either hands it to the relaunched program.
+  // Only the relaunched program counts: a seat that never slept would take the same message itself. The
+  // message waits for the turn its wake starts, because a session start begins none.
   const relayed = woken === undefined ? undefined : await until(() => logEntries().find((e) =>
-    e.pid === woken.pid && (e.hook === "SessionStart" || e.hook === "UserPromptSubmit") && e.reply?.includes("DM_WHILE_CLAUDE_SLEPT")), 30_000);
-  check("the message sent while the seat slept reaches the relaunched program", relayed !== undefined,
+    e.pid === woken.pid && e.reply?.includes("DM_WHILE_CLAUDE_SLEPT")), 30_000);
+  check("the message sent while the seat slept starts a turn of the relaunched program", relayed?.hook === "UserPromptSubmit",
     { woken: woken !== undefined, carriedBy: relayed === undefined ? "none" : kindOf(relayed), ...shape(logEntries(), "DM_WHILE_CLAUDE_SLEPT") });
   // The Manager appends the notice to the woken seat's persona, which Claude Code receives as the
   // system-prompt file its argv names; the seat is running, so the launch's file is still there.

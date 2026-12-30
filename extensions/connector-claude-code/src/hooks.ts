@@ -752,10 +752,12 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           } catch {
             /* best-effort */
           }
-          // Boot push: the orientation card, a one-line note per subscribed channel (if the
-          // registry has loaded), plus any messages waiting and any turn. All advisory context.
-          const card = await orientation();
-          return await injectFrame(agent, ev, event, [card, agent.channelBriefing()], begun);
+          // Boot push: the orientation card and a one-line note per subscribed channel (if the registry has loaded). A
+          // session start begins no turn: work shown here outside one would be taken and acked with nobody to act on it, so
+          // it waits for the turn its wake starts, or the next prompt. A linked chat's own reader makes input of this context.
+          const opening = [await orientation(), agent.channelBriefing()];
+          if (!turnOpen && deps.delivery !== false) return withContextFor(agent, ev, event, opening.filter(Boolean).join("\n\n") || undefined);
+          return await injectFrame(agent, ev, event, opening, begun);
         }
         case "UserPromptSubmit": {
           const begun = terminals;

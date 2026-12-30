@@ -1,5 +1,78 @@
 # cotal-ai
 
+## 0.250.1
+
+### Patch Changes
+
+- b540ae1: Known issue: restoring a backup of a space that was started more than once can end "degraded". If a restored space comes up degraded, run `cotal up` again from the same folder. Before that, make sure that the space no longer runs from its old folder or on its old computer. The repair follows in a later version.
+- faa92c8: Add groundwork for access rules in the auth service. It is not switched on, and nothing changes for existing spaces. The checks on the local service's folder and socket moved to `@cotal-ai/seat` and are the same.
+- 841cd76: The desktop app opens when your account can't read the folder with the app's own settings, for example because it belongs to root. The window names the folder and starts with the usual settings. Until now nothing opened and nothing was said.
+- e57f900: A Claude Code agent with a terminal answers you without an approval, also in **Ask** and when Auto isn't available to your account. It waited for somebody to approve `cotal_dm` before it could reply. It can now read, answer and choose what it listens to in Cotal without a prompt, and in **Auto** without Claude Code's own check. Starting or stopping agents, changing personas, running workflows, calling services and sending files still ask, and so do file changes and commands. In **Plan**, an agent with a terminal asks before it answers, as before. One without a terminal doesn't. Your own `ask` and `deny` rules in Claude Code win.
+- 1214357: On macOS, `cotal sleep` leaves a running Claude Code agent running and says why: Cotal can't bring it back into its conversation there yet. Until now the agent went to sleep, and `cotal wake` refused. An agent that already sleeps keeps its name and conversation.
+- 97188a2: When a Codex turn that carried a workflow step ends while the agent's mesh connection is away, the step now ends with that turn: `done`, or `blocked` with the reason. Until now a restart of Codex or the next turn could replace that end before the connection was back, so a failed step ended as `done`, or a finished one with the next turn's failure.
+- 2ef253e: A Hermes chat you connected with `cotal_connect` shows as working while it runs a turn, in a space whose settings publish the turns of connected chats. A turn the model provider refused shows why in the roster until the next one starts. Until now it always showed as idle. Restart the Hermes gateway after `cotal update` to load the new plugin.
+- c8718a6: On Linux, when the program of the background service was missing after `cotal update --self`, Cotal repaired the service and then waited for the wrong version. The repair stayed unfinished, and `cotal daemon start` and `cotal daemon uninstall` were refused from then on. The repair now ends, and one that was left unfinished is finished the next time you run `cotal daemon status`.
+- 8c75cb4: In the desktop app, the keyboard focus stays near when the button you pressed goes away together with everything around it, such as **Not now** on an update. It goes to the next heading. Before, the next Tab started at the top of the window. A click on an empty place in a row leaves the focus alone.
+- 53c29bf: A workflow step, or a prompt from the owner, that reaches a Hermes agent while its gateway is still starting stays open until Hermes has worked on it. Hermes puts such a turn aside, reports it as finished, and runs it once it is up. The step ended as `blocked` at that first report, with "Hermes ended the turn without asking its model.", and the agent then did the work with no step to report it to.
+- 3ce0d4c: A Hermes agent now gets its workflow steps. Each step runs in the agent's operator chat and ends with that turn: `done` when the turn succeeded, or `blocked` with the reason. Until now the model never saw a step, and the step ended at its deadline.
+  
+  A Hermes agent is shown as idle once none of its chats has a turn in progress. The end of one chat's turn used to show it as idle while another chat was still working. A gateway reconnect or a newly started chat can still show it as idle for a moment.
+- d579e92: On Linux, when nobody approves an update in the system's password question, the app now says that the update didn't start. It said that it couldn't confirm that. The same goes for the switch for automatic updates. The next press takes that sentence away. An app window that is older than the installed Cotal also asks to be opened again where no background service runs.
+- 887e2db: A sign-in saved by an old Cotal version doesn't come back any more when you sign out of it while Cotal is reading its spaces, and a newer sign-in made in that moment stays. The space lists read before it in the same pass are kept as read.
+- 8563e2e: An OpenCode agent's permission rules now hold for the helpers it starts. If a persona's `launchOptions` deny a tool, such as `permission: {bash: deny}`, a helper the agent started with OpenCode's subagent tool could still use it. Tools the rules don't match keep their existing permissions. A rule that allows a tool now holds for the helpers as well, also where your OpenCode config denies it. An agent definition of your own that allows a tool keeps it. Restart the agent for the rules to apply.
+- f0b8de1: The Cotal app offers Remove for OpenCode, and it removes the program for real. OpenCode's own uninstaller leaves the program in place, so Cotal now deletes the files it installed itself. If another copy of OpenCode is still on the computer, that one stays and the app says so.
+- 2b42983: On Linux, `cotal daemon status` no longer refuses the first time after Cotal's own copy of Node.js was deleted. It puts the copy back and starts the service if it doesn't run.
+- 9708fd5: On Linux, `cotal update` and Repair recognize your background service after you upgrade Node.js. Before, `cotal update --self` said that the service belonged to another copy of Cotal and left it alone, and Repair offered to move it.
+- 49cc29b: On Linux, `cotal daemon install` now refuses a Node.js that can't run by itself, such as the one from conda, and names one that works. Before, it set up a background service that never started. For a service that was set up that way, `cotal daemon status`, `cotal daemon start` and Repair now give the reason and the commands that help.
+- 6e8385f: On Linux, `cotal update` now renews the background service's own copy of Node.js. When your system's Node.js, such as `/usr/bin/node`, has the same major version and is newer or another build of the same version, the service gets a new copy of it, so your system's security updates reach the service too. Only the next start uses it. Nothing is restarted for it, and agents keep running. A copy that nothing uses any more is removed by an update. A Cotal version that needs a newer Node.js than the service has now says so before it is installed.
+- 379f3eb: On Linux, `cotal update` now gives an older background service its own copy of Node.js. New services have had one since 0.198.0. Before, a service that an older version set up didn't start again after its Node.js was removed, for example by nvm or Homebrew. Only the next start uses the copy. Nothing is restarted for it, and agents keep running. A service on your system's own Node.js, such as `/usr/bin/node`, stays as it is. `cotal daemon status` now names the Node.js that the service starts with.
+- 85178fe: In the desktop app's Settings, "The background service didn't start" goes away by itself once the service runs, and "is still running" once it has stopped. Restart, Stop and Remove stay on the row beside such a message. During an update the window has no **Check again** button any more, because Cotal looks again by itself.
+- 7b0a3c1: `cotal daemon setup` no longer shows an old failure of an agent app while the space can't be reached. It says that the agent apps weren't checked. Status and the desktop app already did.
+- f285b2a: After you sign out in the desktop app, the message that more than one account is signed in goes away once at most one is left. Signing out while the background service is stopped takes that account's spaces off Home at once.
+- 8c52024: `cotal status` now says why the last automatic update didn't go through and when Cotal tries again, as `cotal update --check` does. The notes of 0.250.0 already promised this, but there only the update check said it.
+- 1044409: A workflow step that an agent finishes while its mesh connection is away now ends once the connection is back, with its own result: `done`, `blocked` with the reason, or what the agent yielded itself. Until now that result was sent once and then dropped. The step stayed open until its deadline or took the result of the agent's next turn, and the roster went on showing the agent as working.
+- b2acbbb: Agents in Herdr, Orca and cmux tabs survive a restart of the stack. After `cotal down` and `cotal up` the Manager lists them again, and `cotal down --with-agents` ends them. Before, the restarted Manager took away their access and left the program running in its tab. The Manager now records the agent's own process, so this also works when the tab program was closed or started again. A stop also ends what that process started in its tab, such as OpenCode's server. The agents of a Herdr session end with it when you stop that session yourself. A stack started without `--runtime` takes back agents of every runtime, tmux included. On an open space no agent is taken back, as before. `cotal team boot` there names the agents that can still run in their tabs, tmux included, and asks before it starts the team again. On other spaces it now asks only about agents that an earlier version started in these tabs, and about agents in a runtime that keeps no record of their process. Agents that an earlier version started in these tabs are not taken back, and Windows records no process, so there the tabs stay as before.
+- 7e1910f: When moving the background service to another installation is interrupted and taken back, Cotal recognizes the service that still runs, also when the Node.js in its start line was changed since it started. Before, taking it back couldn't be confirmed, and Cotal's other commands refused.
+- 71c5d7e: `cotal update` can move the manager of a stack that `cotal team boot` started when none of its agents is running. Until now it stopped that manager and could not start the new one, because the saved start still carried the team's launch. The update ended with "did not finish" and left the space without a manager until `cotal up`. The update doesn't start an agent that was stopped.
+- 24d7fb3: `cotal update --self` no longer goes back to the old version because of a background service that already failed to start before the update. The new version is kept, tries to start the service as its last step, and says what is left to do. This works on Linux and macOS.
+- Updated dependencies [faa92c8]
+- Updated dependencies [1214357]
+- Updated dependencies [97188a2]
+- Updated dependencies [f5876ce]
+- Updated dependencies [5a44993]
+- Updated dependencies [a1c3d47]
+- Updated dependencies [70dd847]
+- Updated dependencies [3ce0d4c]
+- Updated dependencies [f239f84]
+- Updated dependencies [d448c5c]
+- Updated dependencies [c82a845]
+- Updated dependencies [f239f84]
+- Updated dependencies [7fee120]
+- Updated dependencies [0ee0daf]
+- Updated dependencies [c5d3d7f]
+- Updated dependencies [5d99189]
+- Updated dependencies [58a3c03]
+- Updated dependencies [f239f84]
+- Updated dependencies [8c52024]
+- Updated dependencies [1044409]
+- Updated dependencies [b2acbbb]
+- Updated dependencies [8a45f92]
+- Updated dependencies [f239f84]
+- Updated dependencies [3bb416a]
+- Updated dependencies [71c5d7e]
+- Updated dependencies [24d7fb3]
+  - @cotal-ai/auth@0.250.1
+  - @cotal-ai/seat@0.250.1
+  - @cotal-ai/manager@0.250.1
+  - @cotal-ai/connector-core@0.250.1
+  - @cotal-ai/core@0.250.1
+  - @cotal-ai/cli@0.250.1
+  - @cotal-ai/runtime@0.250.1
+  - @cotal-ai/workspace@0.250.1
+  - @cotal-ai/delivery@0.250.1
+  - @cotal-ai/registry@0.250.1
+  - @cotal-ai/owner-session@0.250.1
+
 ## 0.250.0
 
 ### Minor Changes
