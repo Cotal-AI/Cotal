@@ -317,6 +317,18 @@ async function copyCases(execFor: (id: string) => Promise<{ nc: NatsConnection; 
   await failing.revoke(unsaved);
   check("a copy that cannot be saved does not stop the reopen", await failing.reopen(sixth.token, sixth.successor) && attempts === 1);
   await freeze();
+  const elsewhere = mintLifecycleUid(), other = (await execFor(elsewhere)).kv;
+  await provisionEndpointGateOpen(other, { endpoint, instanceId: elsewhere, principal });
+  const issuing = serveIssuanceGateKv(other, space, { endpoint, instanceId: elsewhere });
+  let busy = true, others = 0;
+  const writing = (async () => { for (; busy; others++) await issuing.stage(rowFor(elsewhere)); })();
+  while (others < 3) await new Promise(resolve => setTimeout(resolve, 5));
+  const before = others, beside = await read(cached), during = others - before;
+  busy = false;
+  await writing;
+  const alone = await read(cold);
+  assert.deepEqual(beside.rows, alone.rows);
+  check(`rows that another agent writes during the read leave the copy in use (${during} written)`, during > 0 && beside.rowsRead < alone.rowsRead);
   const racing = Object.create(native) as KV;
   const originalDecode = native.jmToWatchEntry.bind(native);
   let purge: Promise<unknown> | undefined;
@@ -481,7 +493,7 @@ try {
   if (evidence) writeFileSync(join(dir, "OUTCOME.json"), JSON.stringify({ passed, port, brokerExited: true }) + "\n", { mode: 0o600 });
   else rmSync(dir, { recursive: true, force: true });
 }
-assert.equal(passed, 66, "all family scan cells ran");
+assert.equal(passed, 67, "all family scan cells ran");
 // A tally the shard runner reads, so `smoke:ep-serve-gate`, which runs this after its own tally,
 // does not end on check rows that no tally covers.
 console.log(`ENDPOINT FAMILY SCAN: ${passed} checks passed`);
