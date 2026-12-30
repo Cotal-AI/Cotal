@@ -294,6 +294,13 @@ moves onto a renewed credential, waits up to five seconds from the drop for the 
 release, because a request sent while the connection is down is never answered. A SIGKILL,
 including one from the kernel OOM killer, ends the daemon with no line.
 
+Delivery logs a connection distribution for the server operator once per hour. The report shows the
+last complete distribution of connections per person, separate counts for platform and unattributable
+connections, the highest per-person bucket reached that hour, and the number of incomplete sweeps.
+Until a sweep completes, the distribution reads `incomplete`. The report contains no names, IDs, or
+addresses. A multi-space host writes one report line per space per hour. The report lines have no
+space prefix.
+
 A foreground `cotal up` restarts a daemon it started when that daemon dies while the broker that
 `up` started is still running. It logs
 `delivery daemon exited (<cause>) while nats-server is running - restarting it`, then

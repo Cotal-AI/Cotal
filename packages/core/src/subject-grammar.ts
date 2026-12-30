@@ -434,8 +434,8 @@ export function principalFromName(name: string | undefined, opts: { allowPlatfor
  *  So attribution must try the tag first, then the `authorized_user` name-form; anything else (an
  *  un-tagged nkey, open mode, infra) is `null` — unattributable, dropped fail-closed by callers.
  *  The membership feed and live eviction both key on this, so it lives here as the single source.
- *  `allowPlatform` also attributes a platform `p_…` owner (SPEC 13.1). Only the eviction and liveness
- *  sweeps opt in, so they can fence the platform control family; the membership feed does not. */
+ *  `allowPlatform` also attributes a platform `p_…` owner (SPEC 13.1). The membership feed opts in
+ *  for aggregate connection counts only; its channel membership projection keeps the default. */
 export function principalFromConnz(conn: { tags?: readonly string[]; authorized_user?: string }, opts: { allowPlatform?: boolean } = {}): string | null {
   return principalFromTags(conn.tags, opts) ?? principalFromName(conn.authorized_user, opts);
 }

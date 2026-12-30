@@ -78,9 +78,9 @@ function validateDeliveryHost(args: ParsedArgs): { manifest: string; server: str
   return { manifest, server };
 }
 
-/** A lane's lines, prefixed with its space so one host's stderr stays readable. */
+/** Prefix a lane's ordinary lines with its space. */
 function laneLog(space: string): DeliveryLog {
-  return { out: (line) => console.log(`[${space}] ${line}`), err: (line) => console.error(`[${space}] ${line}`) };
+  return { out: (line, opts) => console.log(opts?.anonymous ? line : `[${space}] ${line}`), err: (line) => console.error(`[${space}] ${line}`) };
 }
 
 /** Run one multi-space delivery host until a signal ends it. At startup it serves every space it
