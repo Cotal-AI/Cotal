@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1338,
+    "total": 1347,
     "honest-text": 78,
     "presence-only-glyph/count": 146,
     "command-ack": 27,
-    "non-render/control": 1087
+    "non-render/control": 1096
   },
   "grantOutputs": {
     "extensions/connector-core/src/tool-specs-manager.ts": "A live start reports acceptance without claiming the helper has joined.",
@@ -9411,6 +9411,69 @@
       "anchor": "\"waiting\"",
       "class": "non-render/control",
       "rationale": "A state of the skill report the selection command reads ('waiting': the change waits for the turn to end), not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "`the broker of space ${mesh.space} runs elsewhere, and only the computer that runs a broker can read its connections`",
+      "class": "non-render/control",
+      "rationale": "Broker report refusal: names the space whose broker runs elsewhere; no peer status is involved."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "readConnections(mesh, target)",
+      "class": "non-render/control",
+      "rationale": "Broker report input: passes the resolved mesh target to the read of the broker's connections; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "readStoredBytes(mesh, \"doctor-broker\")",
+      "class": "non-render/control",
+      "rationale": "Broker report input: passes the resolved mesh target to the read of the stored bytes; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "unanswered(target)",
+      "class": "non-render/control",
+      "rationale": "Broker report refusal: passes the space and address of the broker that did not answer; no peer status is involved."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "storeFull(mesh.root, mesh.space, storedBytes)",
+      "class": "non-render/control",
+      "rationale": "Broker report input: compares the stored bytes with the recorded cap; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "getSpaceAuth(store, mesh.space)",
+      "class": "non-render/control",
+      "rationale": "Broker report input: loads the space's keys by its name; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "`this computer does not hold the keys of space ${mesh.space}`",
+      "class": "non-render/control",
+      "rationale": "Broker report refusal: names the space whose keys are missing; no peer status is involved."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "retainedSeedForSystemAccount(store, mesh.root, auth.sys.pub)",
+      "class": "non-render/control",
+      "rationale": "Broker report input: looks up the kept key of the broker's system account; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "`the folder of space ${mesh.space} keeps no key for the broker's system account, which lists the connections`",
+      "class": "non-render/control",
+      "rationale": "Broker report refusal: names the space whose folder keeps no system key; no peer status is involved."
     },
     {
       "path": "implementations/cli/src/commands/sleep-wake.ts",
