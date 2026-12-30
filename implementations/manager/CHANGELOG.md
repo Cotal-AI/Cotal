@@ -1,5 +1,22 @@
 # @cotal-ai/manager
 
+## 0.251.0
+
+### Patch Changes
+
+- 17d8ae0: A Claude Code agent that was launched with a permission mode, as Cotal Cloud's launch form does, can now be put to sleep and started again, and is kept after a crash or a restart of its computer. Until now the Manager refused to keep it. `cotal down --preserve-state` still refuses while such an agent runs. An agent whose permission mode you lowered while it ran, for example from Auto to Ask, now comes back in the lower mode after `cotal wake`, after a restart by its Manager and when another Manager resumes it. Until now it came back in the mode of its launch, or in Auto when the launch named none. Agents that already run and were launched with a permission mode have to be launched once more to be kept.
+- ef47e3b: A Manager that ends while it stops an agent no longer leaves that agent's name taken for good. The next Manager sees whether the agent's program ended, and frees the name. In tmux, Herdr, Orca and cmux it also ends a program that still runs, if the agent was stopped on purpose. Before, such a program could go on in its terminal, and the name was free only after somebody deleted the agent's files by hand. A pane that you opened in the agent's tmux window stays open. An agent that an earlier version stopped still needs the manual steps, and so does every agent on Windows.
+- 00f18b8: After a Manager restart, `run-submission-status` answers for a workflow start that this Manager accepted before the restart. It used to refuse. When no run status is recorded, the answer is `admitted` and says that it is not known whether the run started or can still start. A repeated `run-start-keyed` is still refused, and the refusal now names `run-submission-status`.
+- 4eca33a: When you closed the old tab of a team's agent and booted the team again at once, the agent could be missing: the old one was still on the mesh for some seconds, so the Manager refused the new one, and only its log said so. The Manager now waits up to about two minutes for the old agent to leave, and then starts the new one.
+- 281b1f8: `cotal team show <id>` names each agent of a booted team that the manager did not start, with the manager's reason and the time. Until now the reason stood only in the manager's log, and the receipt of `cotal team boot` did not say where to look.
+- Updated dependencies [5c7462d]
+- Updated dependencies [ef47e3b]
+- Updated dependencies [00f18b8]
+- Updated dependencies [281b1f8]
+  - @cotal-ai/core@0.251.0
+  - @cotal-ai/workspace@0.251.0
+  - @cotal-ai/seat@0.251.0
+
 ## 0.250.2
 
 ### Patch Changes

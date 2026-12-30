@@ -1,5 +1,13 @@
 # @cotal-ai/connector-claude-code
 
+## 0.251.0
+
+### Patch Changes
+
+- 8a1e3e3: On a Mac, the first Claude Code agent now starts right after you install Claude Code in the Cotal app and sign in there, as on Linux. Before, it started in a terminal, where Claude Code's own setup waited for answers that Cotal doesn't give. The agent runs without Claude Code's screen, and the app says so. Finish Claude Code's own setup in a terminal to give new agents a screen. You can also choose this mode yourself on a Mac with `--opt seat-mode=structured`.
+- 17d8ae0: A Claude Code agent that was launched with a permission mode, as Cotal Cloud's launch form does, can now be put to sleep and started again, and is kept after a crash or a restart of its computer. Until now the Manager refused to keep it. `cotal down --preserve-state` still refuses while such an agent runs. An agent whose permission mode you lowered while it ran, for example from Auto to Ask, now comes back in the lower mode after `cotal wake`, after a restart by its Manager and when another Manager resumes it. Until now it came back in the mode of its launch, or in Auto when the launch named none. Agents that already run and were launched with a permission mode have to be launched once more to be kept.
+- 6034174: On Linux, a Claude Code agent whose conversation Cotal couldn't find again isn't put to sleep any more. That happens when the path of its folder has more than 200 characters, or when `CLAUDE_CODE_PROJECT_DIR_NAME` or `CLAUDE_ENV_FILE` is set for it. It went to sleep, and every wake refused. Now it keeps running and `cotal sleep` says why. A requested stop works as before.
+
 ## 0.250.2
 
 ### Patch Changes

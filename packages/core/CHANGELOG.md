@@ -1,5 +1,13 @@
 # @cotal-ai/core
 
+## 0.251.0
+
+### Patch Changes
+
+- 5c7462d: An agent in tmux whose program ended no longer counts as running because tmux hasn't collected that program yet. tmux 3.4, which Ubuntu 24.04 ships, sometimes leaves an ended program listed until another program of the same tmux server ends. Until now the agent's private launch files stayed on disk that long, and the next Manager kept the agent's name because it couldn't prove that the agent was gone.
+- ef47e3b: A Manager that ends while it stops an agent no longer leaves that agent's name taken for good. The next Manager sees whether the agent's program ended, and frees the name. In tmux, Herdr, Orca and cmux it also ends a program that still runs, if the agent was stopped on purpose. Before, such a program could go on in its terminal, and the name was free only after somebody deleted the agent's files by hand. A pane that you opened in the agent's tmux window stays open. An agent that an earlier version stopped still needs the manual steps, and so does every agent on Windows.
+- 00f18b8: After a Manager restart, `run-submission-status` answers for a workflow start that this Manager accepted before the restart. It used to refuse. When no run status is recorded, the answer is `admitted` and says that it is not known whether the run started or can still start. A repeated `run-start-keyed` is still refused, and the refusal now names `run-submission-status`.
+
 ## 0.250.2
 
 ### Patch Changes

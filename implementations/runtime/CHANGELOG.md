@@ -1,5 +1,21 @@
 # @cotal-ai/runtime
 
+## 0.251.0
+
+### Minor Changes
+
+- 5e606b7: `cotal run plan` and the receipt of `cotal run start` say on which lines a workflow asks that one of its agents may edit channel tags. They read personas written in the program. A saved persona's permissions are in its own file, so those agents aren't listed.
+
+### Patch Changes
+
+- Updated dependencies [5c7462d]
+- Updated dependencies [ef47e3b]
+- Updated dependencies [00f18b8]
+- Updated dependencies [281b1f8]
+  - @cotal-ai/core@0.251.0
+  - @cotal-ai/workspace@0.251.0
+  - @cotal-ai/lang@0.251.0
+
 ## 0.250.2
 
 ### Patch Changes

@@ -1,5 +1,40 @@
 # cotal-ai
 
+## 0.251.0
+
+### Patch Changes
+
+- 8a1e3e3: On a Mac, the first Claude Code agent now starts right after you install Claude Code in the Cotal app and sign in there, as on Linux. Before, it started in a terminal, where Claude Code's own setup waited for answers that Cotal doesn't give. The agent runs without Claude Code's screen, and the app says so. Finish Claude Code's own setup in a terminal to give new agents a screen. You can also choose this mode yourself on a Mac with `--opt seat-mode=structured`.
+- 6034174: On Linux, a Claude Code agent whose conversation Cotal couldn't find again isn't put to sleep any more. That happens when the path of its folder has more than 200 characters, or when `CLAUDE_CODE_PROJECT_DIR_NAME` or `CLAUDE_ENV_FILE` is set for it. It went to sleep, and every wake refused. Now it keeps running and `cotal sleep` says why. A requested stop works as before.
+- 9c8baa2: On macOS `cotal daemon install` and `cotal daemon setup` now refuse when `COTAL_HOME` is set only in your terminal, as they do on Linux and Windows. The background service doesn't get that setting and uses `~/.cotal`. Before, install said the service was installed, and then `cotal daemon status` and `cotal daemon uninstall` failed in the same terminal. The message shows both folders and tells you to run `unset COTAL_HOME`.
+- ef47e3b: A Manager that ends while it stops an agent no longer leaves that agent's name taken for good. The next Manager sees whether the agent's program ended, and frees the name. In tmux, Herdr, Orca and cmux it also ends a program that still runs, if the agent was stopped on purpose. Before, such a program could go on in its terminal, and the name was free only after somebody deleted the agent's files by hand. A pane that you opened in the agent's tmux window stays open. An agent that an earlier version stopped still needs the manual steps, and so does every agent on Windows.
+- cdc1584: On Linux, the background service of the desktop app now changes to the Node.js that a new version of the app brings. Until now it kept the Node.js of the version that had set the service up, so a newer one in the package never reached it. The new version runs on its own Node.js right after the update, and the service itself uses it from its next start on. No agent is stopped for it. When you install an older package again that already has this change, the service changes back the same way. When the service can't be changed, `cotal daemon status` says why.
+- 9c8baa2: `cotal daemon stop` now asks when the background service runs but doesn't answer in your terminal, for example because `XDG_RUNTIME_DIR` is another folder there. Before, it saw no agents and stopped the service and its agents without a question. A service that is already stopped is still stopped without one.
+- 00f18b8: After a Manager restart, `run-submission-status` answers for a workflow start that this Manager accepted before the restart. It used to refuse. When no run status is recorded, the answer is `admitted` and says that it is not known whether the run started or can still start. A repeated `run-start-keyed` is still refused, and the refusal now names `run-submission-status`.
+- 20d770d: `cotal team boot` starts a changed team again only when you type `y` or `yes`. Before, other text such as "ok" or "later" counted as yes at this one question.
+- 281b1f8: `cotal team show <id>` names each agent of a booted team that the manager did not start, with the manager's reason and the time. Until now the reason stood only in the manager's log, and the receipt of `cotal team boot` did not say where to look.
+- Updated dependencies [0197482]
+- Updated dependencies [0197482]
+- Updated dependencies [17d8ae0]
+- Updated dependencies [5c7462d]
+- Updated dependencies [ef47e3b]
+- Updated dependencies [5e606b7]
+- Updated dependencies [00f18b8]
+- Updated dependencies [4eca33a]
+- Updated dependencies [20d770d]
+- Updated dependencies [281b1f8]
+  - @cotal-ai/cli@0.251.0
+  - @cotal-ai/manager@0.251.0
+  - @cotal-ai/core@0.251.0
+  - @cotal-ai/runtime@0.251.0
+  - @cotal-ai/auth@0.251.0
+  - @cotal-ai/workspace@0.251.0
+  - @cotal-ai/connector-core@0.251.0
+  - @cotal-ai/delivery@0.251.0
+  - @cotal-ai/registry@0.251.0
+  - @cotal-ai/owner-session@0.251.0
+  - @cotal-ai/seat@0.251.0
+
 ## 0.250.2
 
 ### Patch Changes
