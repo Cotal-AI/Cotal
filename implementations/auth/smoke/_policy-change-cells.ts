@@ -15,7 +15,7 @@ import {
   type PolicyDocumentBytes, type PolicyEntity,
 } from "../src/policy-change-document.js";
 import { advanceRun, parsePolicyLifecycleRun, startRun, type PolicyLifecycleRun, type PolicyRunStep } from "../src/policy-lifecycle-run.js";
-import { completeRun, INCARNATION, policyChangeFixture, runSteps, type TestRequest } from "./_policy-change-fixture.js";
+import { completeRun, INCARNATION, policyChangeFixture, runSteps, sweepOrdinary, type TestRequest } from "./_policy-change-fixture.js";
 
 export type PolicyChangeCheck = { eq(label: string, actual: unknown, expected: unknown): void; ok(label: string, condition: boolean): void };
 type Ck = PolicyChangeCheck;
@@ -103,11 +103,22 @@ function world(extra: Record<string, unknown> = {}) {
   const cut = (head: RegistrationHead, n: number, edit: CutEdit = {}): RegistrationHead => landed(cutBuilt(head, n, edit));
   const end = (head: RegistrationHead, n: number, edit: EndEdit = {}): RegistrationHead =>
     landed(commitMembershipEnd(opened(head, endRequest(head, n, edit)), documents, endInput(n, edit)));
-  const extended = (head: RegistrationHead, n: number, edit: Omit<Parameters<typeof extendEnd>[2], "changeId" | "token">, held: PolicyDocumentBytes = documents): Built =>
-    extendEnd(head, held, { changeId: hex(n), token: nextToken(), ...edit });
+  const extended = (head: RegistrationHead, n: number, { sweep, swept, results }: { sweep?: readonly Obligation[]; swept?: true; results?: readonly EndResult[] },
+    held: PolicyDocumentBytes = documents): Built => {
+    const changeId = hex(n), token = nextToken(), person = head.cut?.changes[changeKey(changeId)]?.person;
+    if (!person) throw new Error("fixture expected an ordinary end");
+    const lifecycles = new Map((sweep ?? []).map(row => [row.lifecycle, person]));
+    const agents = new Map((sweep ?? []).filter(row => row.principal.kind === "agent").map(row => [row.principal.id, person]));
+    return extendEnd(head, held, { changeId, token, results, keys: sweep === undefined && swept === undefined ? [] : [{ person, sweep, swept }] },
+      new Map(), { lifecycles, agents });
+  };
   const resolve = (head: RegistrationHead, n: number, ...results: EndResult[]): RegistrationHead => landed(extended(head, n, { results }));
-  const sweep = (head: RegistrationHead, n: number): RegistrationHead => landed(extended(head, n, { swept: true }));
-  const finishedEnd = (head: RegistrationHead, n: number): RegistrationHead => sweep(end(readmitted(head, person(n)), n, { person: person(n) }), n);
+  const sweep = (head: RegistrationHead, n: number): RegistrationHead => landed(sweepOrdinary(head, documents, { changeId: hex(n), token: nextToken() }));
+  const finishedEnd = (head: RegistrationHead, n: number): RegistrationHead => {
+    const swept = sweep(end(readmitted(head, person(n)), n, { person: person(n) }), n);
+    const pruned = settle(swept, documents, { token: nextToken(), runs: [] });
+    return pruned.status === "unchanged" ? swept : landed(pruned);
+  };
   const runOf = (head: RegistrationHead, n: number, stored?: PolicyLifecycleRun, late: readonly string[] = []): PolicyLifecycleRun => completeRun(recordOf(head, lifecycle(n)), stored, late);
   const settled = (head: RegistrationHead, edit: Partial<Parameters<typeof settle>[2]>, held: PolicyDocumentBytes = documents): Built =>
     settle(head, held, { token: nextToken(), runs: [], ...edit });
@@ -340,7 +351,8 @@ function roomCell(ck: Ck): void {
     const rows = range(count).map((n): [string, unknown] => {
       const id = hex(fillerId(n)), revision = String(n + 5), open = n <= count - finished, work = n === 2;
       const document = encodePolicyChangeDocument({ v: 1, space: SPACE, incarnation: INCARNATION, changeId: id, kind: "end-membership", base: String(n + 4), revision, at: AT, affected: 1,
-        obligations: work ? [{ id: `${id}.${hex(3)}.1`, ...obligation(personOf(carol), 50), from: "commit", mark: { state: "open" } }] : [], decisions: [], decisionsServed: true, unresolved: [], person: carol, swept: work || !open }, w.nextToken());
+        obligations: work ? [{ id: `${id}.${hex(3)}.1`, ...obligation(personOf(carol), 50), from: "commit", mark: { state: "open" } }] : [], decisions: [], decisionsServed: true, unresolved: [],
+        keys: [{ person: carol, open: false, swept: work || !open }] }, w.nextToken());
       w.documents[document.name] = document.bytes;
       return [changeKey(id), { kind: "end-membership", revision, document: document.locator, open, person: carol }];
     });
@@ -627,7 +639,8 @@ function runSizeCell(ck: Ck): void {
   // The number at the end of each id is as long as a stored one can be.
   const full = readHead({ ...w.start, policy: { v: 1, revision: "105", assignments: [] }, cut: { ...EMPTY, changes: Object.fromEntries(changes.map((n): [string, unknown] => {
     const id = hex(n), revision = String(n + 5), document = encodePolicyChangeDocument({ v: 1, space: SPACE, incarnation: INCARNATION, changeId: id, kind: "end-membership", base: String(n + 4), revision, at: AT, affected: 1,
-      obligations: [{ ...obligation(TARGET, 1), id: `${id}.${hex(3)}.${last}`, from: "commit", mark: { state: "open" } }], decisions: [], decisionsServed: true, unresolved: [], person: person(n), swept: false }, w.nextToken());
+      obligations: [{ ...obligation(TARGET, 1), id: `${id}.${hex(3)}.${last}`, from: "commit", mark: { state: "open" } }], decisions: [], decisionsServed: true, unresolved: [],
+      keys: [{ person: person(n), open: false, swept: false }] }, w.nextToken());
     w.documents[document.name] = document.bytes;
     return [changeKey(id), { kind: "end-membership", revision, document: document.locator, open: true, person: person(n) }];
   })) } });

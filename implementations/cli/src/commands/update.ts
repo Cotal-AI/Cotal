@@ -121,6 +121,8 @@ import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "./upd
 import { enterUpdateFolder, updateServices } from "./update-services.js";
 import { preflightDetail, recordUpdateStop, standingUpdateRefusal, takeStandingStop, updateCheckRefusal, updateStopReason } from "./update-refusal-record.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
+export { noRestartNeededYet } from "./update-legacy-cutover-live.js";
+export { restartStep } from "./update-stay.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
 export { UpdateStepTimeout } from "./update-failure-note.js";
@@ -196,7 +198,7 @@ export interface UpdateRuntime {
   /** Whether a registered same-home local legacy Manager is eligible for CLI boundary-hold cutover. */
   hasEligibleLegacyCutover?(target: Record<string, unknown>): Promise<boolean>;
   /** Cut over eligible local legacy Managers after connector seeding has completed. */
-  cutoverLegacyManagers?(target: Record<string, unknown>, targetVersion: string): Promise<{ ok: boolean; userLines?: readonly string[] }>;
+  cutoverLegacyManagers?(target: Record<string, unknown>, targetVersion: string): Promise<{ ok: boolean; stayed?: boolean; userLines?: readonly string[] }>;
   /** Put the delivery record of a local root an earlier release left split back on the daemon that
    *  serves it. It runs whether or not a cut ran, and its outcome does not change the update's. */
   repairSplitDelivery?(target: Record<string, unknown>): Promise<{ userLines?: readonly string[] }>;
@@ -926,8 +928,13 @@ async function reconcileCurrent(
   } finally {
     releaseMutation();
   }
-  const cutoverOk = extensionsCurrent && await updateServices(rt, target, current);
-  return finish(cutoverOk && await refreshClients(rt), false, latest);
+  const services = extensionsCurrent ? await updateServices(rt, target, current) : "interrupted";
+  const clientsOk = services !== "interrupted" && await refreshClients(rt);
+  // A self-update runs this in a child whose failure puts the earlier version back, and a Manager that
+  // stays is no reason for that.
+  const unfinished = services === "stayed" && !selfUpdate;
+  if (unfinished) recordTelemetryFailure("refused", "LIFECYCLE_BLOCKED", "a manager stayed on its earlier version");
+  return finish(clientsOk && !unfinished, false, latest);
 }
 
 function reportManagedPiUpdate(rt: UpdateRuntime): void {

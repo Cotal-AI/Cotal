@@ -35,6 +35,6 @@ hosted connection checks in the `PreToolUse` and `PostToolUse` rows. The presenc
 | `PostToolBatch` | all | Reports the calls its scope ran to that scope's tool permissions. Sets `working` again when the main agent's batch resolves after a prompt left the seat `waiting`. The main batch also retries delivery if the classic hook inbox is stalled. A subagent's batch leaves the status and the main inbox as they are. |
 | `Notification` | `permission_prompt\|agent_needs_input\|elicitation_dialog` | Sets `waiting`. `permission_prompt` adds condition `approval`, and `agent_needs_input` adds `input`. |
 | `SubagentStop` | all | Ends that subagent's turn for its tool permissions. |
-| `Stop` | all | Ends the turn: ends the main agent's turn for its tool permissions, closes the run on the event plane, sets `idle`, and asks for a wake turn when held messages are waiting. |
-| `StopFailure` | all | Same as `Stop`, but closes the run with `RUN_ERROR` and sets a condition mapped from the error type. |
-| `SessionEnd` | all | Closes every tool permission and sets `offline`. |
+| `Stop` | all | Ends the turn: acknowledges the role requests it was shown, ends the main agent's turn for its tool permissions, closes the run on the event plane, sets `idle`, and asks for a wake turn when held messages are waiting. |
+| `StopFailure` | all | Same as `Stop`, but leaves the role requests to another agent of the role, closes the run with `RUN_ERROR` and sets a condition mapped from the error type. |
+| `SessionEnd` | all | Closes every tool permission, gives the role requests of an open turn back to the queue and sets `offline`. |

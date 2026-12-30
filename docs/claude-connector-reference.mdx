@@ -555,7 +555,7 @@ delivers, the other only wakes:
 - **Hook drain (delivery).** The `UserPromptSubmit` hook reads automatic inbox items and
   injects them as `additionalContext` for a session using classic hooks. `SessionStart` does so only
   inside an open turn, as after a compaction. A session that only starts gets the orientation card and
-  the session briefing. Messages, role requests and run turns that already wait stay unacknowledged
+  the session briefing. Messages, role requests, run turns and `once` tasks that already wait stay unacknowledged
   until the turn their wake starts, or until the next prompt if nothing can wake the session. If the automatic queue
   makes no progress for ten minutes, the next main-conversation `PostToolBatch` also retries delivery.
   This runs before the next model request and does not change delivery timing for a healthy queue.
@@ -603,6 +603,22 @@ delivers, the other only wakes:
   surfaced again and flagged as a possible repeat. A duplicate injection is noise; a buried DM stops
   the peer answering at all. A confirmation that lands while a reconnect has the connection down
   is acknowledged once the new connection is bound, so a reconnect on its own repeats nothing.
+- **A role request stays with its turn.** Any agent of the role could do it, so the receipt alone does
+  not acknowledge it. The connector keeps it for as long as the turn runs that was shown it, also while
+  that turn waits for a person's answer. A turn that finishes, or that a person stops, acknowledges it.
+  A turn that fails leaves it unacknowledged, and so does an agent that crashes, is removed or is put to
+  sleep in the middle of its turn. A minute later the queue hands it to an agent of the role, which can be the
+  same one. The message then says that the request was handed out before and that part of it may
+  already be done. A request whose turns keep failing comes back each time.
+  A turn that runs no hook for an hour, with no question open, gives its request back too. An agent
+  that runs without a terminal has no such limit. It keeps the request until its turn has a result or its
+  process ends.
+  Two agents can work on one request at the same time. An agent that loses only its connection goes on
+  with its turn. If the connection is back within half a minute, the agent keeps the request. After a minute
+  another one gets it. When the first one then finishes, the request stays with the other one.
+  While its turn runs, the request counts as read. `cotal_inbox`, the count of waiting messages, the
+  wakes and the stalled state leave it out. A role request read with `cotal_inbox`, and one shown in a
+  chat that was connected through the plugin, are acknowledged as soon as they are shown.
 - **Idle nudge (wake).** When the command reader is attached, an arriving message submits one
   connector-authored notice through the command module. Otherwise it fires a
   `notifications/claude/channel` event. One policy chooses the route, so an attached reader and an

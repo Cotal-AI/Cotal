@@ -43,7 +43,7 @@ import { OwnerMessages, ownerMessageId, withUserRunOpened } from "./sent-runs.js
 import { OpenCode2Compaction, afterCompaction, newestCompaction } from "./compaction2.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
 import { ForkNoticeRepair, REPAIR_ATTEMPTS } from "./fork-stuck2.js";
-import { buildCotalTools2 } from "./tools.js";
+import { seatTools2 } from "./tools.js";
 import { ReplyCheck } from "./reply-check.js";
 import { opencode2FailureCondition, type TurnFailure } from "./failure-condition.js";
 import { opencode2Asks, type Send } from "./prompt-asks.js";
@@ -806,6 +806,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   // held for its take rides the prompt only once its take is recorded, so the prompt takes the held
   // requests it will carry first; OpenCode 2.x awaits this hook before it stores the prompt (measured).
   // One function, so a context that takes the seat over registers exactly what the first one did.
+  const registerTools = seatTools2(agent, config, { signal: controller.signal, succeeded: (tool) => replyCheck.toolSucceeded(tool), log });
   const register = async (target: OpenCode2Context): Promise<void> => {
     await target.session.hook("prompt", async (e) => {
       if (persona !== undefined && !createdSession) throw new Error("OpenCode is still preparing the agent's instructions");
@@ -840,11 +841,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       void safeStatus("working", e.tool);
     });
 
-    // Register the shared cotal_* tools, rendered by `buildCotalTools2` from the SAME specs
-    // `buildCotalTools` renders for 1.x (`./tools.ts`).
-    await target.tool.transform((ed) => {
-      for (const t of buildCotalTools2(agent, config, (tool) => replyCheck.toolSucceeded(tool))) ed.add(t);
-    });
+    await registerTools(target);
     skillContext = target;
   };
   await register(ctx);

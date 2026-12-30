@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { accessRulePolicy } from "../src/access-rule-policy.js";
 import type { PersonReadForbid } from "../src/access-rule-record.js";
-import { commitPersonReadForbid, nextPolicyRevision, policyFieldsReadable, policyOf, policyTransition, removePersonReadForbid, setForbidMarker } from "../src/channel-tag-policy-head.js";
+import { commitPersonReadForbid, nextPolicyRevision, policyFieldsReadable, policyOf, policyTransition, removePersonReadForbid, setForbidMarker, setStartedMark } from "../src/channel-tag-policy-head.js";
 import { readPolicy, writePolicyHead } from "../src/policy-head-write.js";
 import type { RegistrationHead } from "../src/channel-tag-store.js";
 import { fixture, person } from "./_channel-tag-decision-fixture.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { openPolicyTestWorld, preparePolicyCut } from "./_policy-store-cells.js";
+import { completeEmptyStart, openPolicyTestWorld, preparePolicyCut } from "./_policy-store-cells.js";
 
 type World = Awaited<ReturnType<typeof openPolicyTestWorld>>;
 const suite = createSuite();
@@ -16,8 +16,12 @@ const unavailable = /could not prove/;
 const rule: PersonReadForbid = { v: 1, id: "a".repeat(32), who: person, action: "read",
   which: { kind: "channel", id: channel }, effect: "may-not", createdAt: 1 };
 
-async function checkRule({ store, observer }: World) {
+async function checkRule(world: World) {
+  const { store, observer } = world;
   const check = accessRulePolicy(observer, () => {}).check;
+  const startId = "e".repeat(32);
+  assert.equal((await writePolicyHead(store, { reads: () => [], build: head => setStartedMark(head, startId) })).status, "landed");
+  await completeEmptyStart(world, startId);
   const marked = await writePolicyHead(store, { reads: () => [], build: setForbidMarker });
   assert.equal(marked.status, "landed");
   const base = policyOf(marked.head).revision;
