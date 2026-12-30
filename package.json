@@ -1330,7 +1330,7 @@
     "smoke:callout-xkey": "tsx implementations/auth/smoke/callout-xkey.smoke.ts",
     "smoke:user-auth-launch:live": "tsx implementations/auth/smoke/user-auth-launch.smoke.ts",
     "smoke:team-boot-again-login:live": "tsx implementations/auth/smoke/user-auth-launch.smoke.ts --team-again",
-    "smoke:manager-ended-early:live": "pnpm --filter cotal-ai... --filter @cotal-ai/tmux build && tsx implementations/auth/smoke/user-auth-launch.smoke.ts --ended-early",
+    "smoke:manager-ended-early:live": "pnpm --filter cotal-ai... --filter @cotal-ai/tmux --filter @cotal-ai/herdr build && tsx implementations/auth/smoke/user-auth-launch.smoke.ts --ended-early",
     "smoke:default-persona-launch:live": "tsx implementations/auth/smoke/user-auth-launch.smoke.ts --default-persona",
     "smoke:hosted-default-persona:live": "tsx bin/smoke/daemon-service-connect.smoke.ts --hosting-only --hosted-default-persona-repro",
     "smoke:down-inventory:live": "tsx implementations/auth/smoke/down-inventory.smoke.ts",

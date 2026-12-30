@@ -22,13 +22,17 @@ const until = async (cond: () => boolean, ms: number, step = 200): Promise<boole
 };
 
 /** A Manager is killed after it wrote down that an agent stops and before it could prove that the agent's program ended.
- *  The Manager that starts after it proves that by itself, and ends the program where an agent outlives its Manager. */
-export async function checkManagerEndedEarly({ cotal, check, home, root, space, bin, managerPid }: Context): Promise<void> {
+ *  The Manager that starts after it proves that by itself, and ends the program where an agent outlives its Manager.
+ *  Returns how many checks that are. The three with Herdr run only where it is on PATH. */
+export async function checkManagerEndedEarly({ cotal, check, home, root, space, bin, managerPid }: Context): Promise<number> {
   const realTmux = spawnSync("sh", ["-c", "command -v tmux"], { encoding: "utf8" }).stdout.trim();
   if (!realTmux) throw new Error("this scenario needs tmux on PATH");
   // A tmux server of its own. The folder is short, because a socket path has a limit.
   const tmuxDir = mkdtempSync("/tmp/ctmx-"), records = join(root, ".cotal", "seat-records", space);
   writeFileSync(join(bin, "tmux"), `#!/bin/sh\nunset TMUX TMUX_PANE\nTMUX_TMPDIR='${tmuxDir}' exec '${realTmux}' "$@"\n`, { mode: 0o700 });
+  // Herdr keeps the sockets of a session in its config folder, so it gets a short one too.
+  const realHerdr = spawnSync("sh", ["-c", "command -v herdr"], { encoding: "utf8" }).stdout.trim(), herdrDir = mkdtempSync("/tmp/ch-"), session = `cotal-${space}`;
+  if (realHerdr) writeFileSync(join(bin, "herdr"), `#!/bin/sh\nXDG_CONFIG_HOME='${herdrDir}' exec '${realHerdr}' "$@"\n`, { mode: 0o700 });
   writeFileSync(join(bin, "claude"), `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 2.1.0; exit 0; fi\nexec node '${join(import.meta.dirname, "fixtures", "slow-to-stop-seat.mjs")}' '${home}'\n`, { mode: 0o700 });
   const started: number[] = [];
   /** Start an agent and return its program once it is on the mesh. */
@@ -44,6 +48,11 @@ export async function checkManagerEndedEarly({ cotal, check, home, root, space, 
   const panes = (name: string): string[] => tmux("list-panes", "-a", "-F", "#{window_name} #{pane_id}").split("\n").filter((line) => line.startsWith(`${name} `)).map((line) => line.split(" ")[1]);
   /** A person opens a pane of their own in the agent's window. Returns the process in it, or NaN when there is none. */
   const personIn = (name: string): number => Number(tmux("split-window", "-d", "-t", panes(name)[0] ?? "%none", "-P", "-F", "#{pane_pid}", "exec sleep 3600")) || NaN;
+  const herdr = (...args: string[]): string => spawnSync(join(bin, "herdr"), args, { encoding: "utf8" }).stdout;
+  /** The panes that are open in the space's own Herdr session. */
+  const herdrPanes = (): string => {
+    try { return (JSON.parse(herdr("--session", session, "pane", "list")).result.panes as { terminal_id: string }[]).map((pane) => pane.terminal_id).sort().join(); } catch { return ""; }
+  };
   const files = (): string[] => existsSync(records) ? readdirSync(records).sort() : [];
   /** Whether a retirement of this agent is on disk that says that nobody proved the end of its program. */
   const unproved = (name: string): boolean => files().filter((file) => file.endsWith(".retirement")).some((file) => {
@@ -94,14 +103,31 @@ export async function checkManagerEndedEarly({ cotal, check, home, root, space, 
     check("the next Manager sees that this program ended and frees the name, and a person's pane in that window goes on", free.status === 0 && free.pid !== undefined && alive(beside), { third, free, beside });
     await cotal(["stop", "--name", "early_neighbour", "--space", space]);
     await cotal(["stop", "--name", "early_tmux", "--space", space]);
+
+    if (!realHerdr) {
+      console.log("  • Herdr is not on PATH, so its three checks did not run");
+      return 7;
+    }
+    const inHerdr = await start("early_herdr", "--runtime", "herdr"), opened = herdrPanes();
+    const cutThere = await cutShort("early_herdr", () => cotal(["stop", "--name", "early_herdr", "--space", space]));
+    await sleep(5_000);
+    const goesOnThere = inHerdr.pid !== undefined && alive(inHerdr.pid);
+    check("control: the same with an agent in Herdr; its tab stays open, the program goes on, and nobody proved its end", cutThere.written && cutThere.stillUnproved && goesOnThere && opened !== "" && herdrPanes() === opened, { inHerdr, cutThere, goesOnThere, opened, panes: herdrPanes() });
+    const fourth = await nextManager(), overThere = inHerdr.pid !== undefined && await until(() => !alive(inHerdr.pid!), 60_000);
+    check("the next Manager finishes that stop too: the program ends and its tab closes", goesOnThere && overThere && await until(() => herdrPanes() !== opened, 10_000), { fourth, overThere, opened, panes: herdrPanes() });
+    const freedThere = await again("early_herdr", "--runtime", "herdr");
+    check("and that name is free too, and nobody deletes a file", freedThere.status === 0 && freedThere.pid !== undefined && freedThere.pid !== inHerdr.pid, freedThere);
+    await cotal(["stop", "--name", "early_herdr", "--space", space]);
+    return 10;
   } finally {
     spawnSync(join(bin, "tmux"), ["kill-server"]);
+    if (realHerdr) for (const act of ["stop", "delete"]) herdr("session", act, session);
     // Only programs that this scenario started, and only while they are still the stand-in.
     for (const pid of started) {
       let command = "";
       try { command = readFileSync(`/proc/${pid}/cmdline`, "utf8"); } catch { /* it ended */ }
       if (command.includes("slow-to-stop-seat.mjs")) try { process.kill(pid, "SIGKILL"); } catch { /* it ended meanwhile */ }
     }
-    rmSync(tmuxDir, { recursive: true, force: true });
+    for (const dir of [tmuxDir, herdrDir]) rmSync(dir, { recursive: true, force: true });
   }
 }

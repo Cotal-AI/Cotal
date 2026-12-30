@@ -53,7 +53,7 @@
  * Run: pnpm smoke:user-auth-launch:live   (pnpm build first — the subprocesses run built dist)
  * pnpm smoke:default-persona-launch:live runs the narrower launch matrix on this same stack, and
  * pnpm smoke:team-boot-again-login:live starts a team again that a signed-in person booted before.
- * pnpm smoke:manager-ended-early:live kills the Manager in the middle of a stop and starts the next one. It needs tmux.
+ * pnpm smoke:manager-ended-early:live kills the Manager in the middle of a stop and starts the next one. It needs tmux, and with Herdr on PATH it checks that too.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
@@ -219,7 +219,7 @@ async function managerEndedEarlyScenario(): Promise<void> {
   writeFileSync(join(root, ".mcp.json"), '{"mcpServers":{"cotal":{"command":"node"}}}\n');
   const bin = installLaunchWitness(home);
   childEnv.PATH = `${bin}:${childEnv.PATH}`;
-  for (const from of [CLAUDE, join(import.meta.dirname, "..", "..", "..", "extensions", "tmux")]) {
+  for (const from of [CLAUDE, ...["tmux", "herdr"].map((name) => join(import.meta.dirname, "..", "..", "..", "extensions", name))]) {
     const ext = await cotal(["ext", "add", from]);
     if (ext.status !== 0) throw new Error(ext.out);
   }
@@ -230,9 +230,9 @@ async function managerEndedEarlyScenario(): Promise<void> {
   if (grant.status !== 0) throw new Error(grant.out);
   const manager = await cotal(["manager", "start", "--space", SPACE]);
   if (manager.status !== 0) throw new Error(manager.out);
-  await checkManagerEndedEarly({ cotal, check, home, root, space: SPACE, bin, managerPid: join(root, ".cotal", `manager.${spaceKey(SPACE)}.pid`) });
+  const checks = await checkManagerEndedEarly({ cotal, check, home, root, space: SPACE, bin, managerPid: join(root, ".cotal", `manager.${spaceKey(SPACE)}.pid`) });
   console.log(`MANAGER ENDED EARLY: ${pass} passed, ${fail} failed`);
-  process.exitCode = fail || pass !== 7 ? 1 : 0;
+  process.exitCode = fail || pass !== checks ? 1 : 0;
 }
 
 async function defaultPersonaScenario(): Promise<void> {
