@@ -641,7 +641,7 @@ async function previewBoot(file: string, values: TeamValues): Promise<void> {
   const folderSpaces = waiting || local ? [] : [...new Set([...localState.recordedSpaces, ...(localState.controlDir === "real" ? [preparedSpaceAt(root)?.space] : [])])].filter((name): name is string => name !== undefined && name !== space).sort();
   const blockingAdditiveAttempts = retainedAdditiveTeamAttempts(additiveAttempts);
   let priorBootBlocker: string | undefined;
-  if ((waiting || local) && (bootAttempts.valid.length || bootSummaries.valid.length)) {
+  if ((waiting || local) && bootAttempts.valid.length) {
     try {
       const stack = readStackJournal(root)?.journal;
       const last = bootAttempts.valid.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);

@@ -24,12 +24,17 @@
  *  I. The folder ran an open space and got credentials later. An agent of the open time left its reference there. A boot
  *     names that agent and asks, and removes the reference once the operator says yes. Beside a seat record it still refuses.
  *
+ * With `--file-first`:
+ *  J. The folder's team ran with `cotal up -f` before, which leaves a summary of the boot and no attempt. That holds up no
+ *     later `cotal team boot`, neither the first one nor the next. A summary that can't be read does, and so does an attempt
+ *     without its summary.
+ *
  * COTAL_HOME is sandboxed, the child environment carries no variable of the runner for Cotal, cmux, Orca or Herdr, and the stack is stopped here.
  * Needs `nats-server` and `tmux` on PATH; its tmux server is a private one, and so is its Herdr session. Run: pnpm smoke:team-boot-again:live
- * or pnpm smoke:team-boot-again-open:live, or pnpm smoke:team-boot-open-first:live.
+ * or pnpm smoke:team-boot-again-open:live, smoke:team-boot-open-first:live or smoke:team-boot-file-first:live.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -267,14 +272,68 @@ async function onAFolderThatWasOpenFirst(): Promise<void> {
     { ended: ended.out.slice(-600), blocked: blocked.out.slice(-1_500), both });
 }
 
+/** J. A folder whose team first ran with `cotal up -f` on an open space. That command leaves a summary of the boot and no
+ *  attempt. Its agents ended with it, so the folder's later boots have nothing to ask. */
+async function onAFolderThatRanAFileFirst(): Promise<void> {
+  persona("Respond only to test prompts.");
+  installPrograms();
+  manifest(["early"]);
+  writeFileSync(join(project, "open.yaml"), readFileSync(join(project, "team.yaml"), "utf8").replace(`servers: ${SERVER}\n`, `servers: ${SERVER}\n  auth: false\n`));
+  const opened = cotal("up", "-f", "open.yaml"), joined = await ready("early"), closed = cotal("down", "--yes"), before = bootRecords(), left = seatRecords();
+  check("control: cotal up -f starts the team, cotal down ends its agent, and a summary without an attempt stays",
+    opened.status === 0 && onMesh(joined) && closed.status === 0 && before.attempts.length === 0 && before.summaries.length === 1 && left.length === 0,
+    { opened: opened.out.slice(-1_500), joined, closed: closed.out.slice(-900), before, left });
+  const { good, said } = await firstBoot(), kept = seatRecords();
+  check("control: with credentials cotal team boot starts the team there, and a plain cotal down ends it", good && kept.length === 0, { ...said, kept });
+
+  const again = boot(), two = await running("observer");
+  check("the same boot starts the stopped team again, without a question", booted(again) && list(two) === "observer" && resumed(again) !== undefined, { again: again.out.slice(-1_500), two: [...two ?? []], records: bootRecords() });
+
+  // Each of these blocks a boot beside that old summary, as it does without it.
+  await stop();
+  const summaries = join(project, ".cotal", "team-summaries"), held = (run: Run) => run.status === 2 && envelope(run)?.error?.code === "LIFECYCLE_BLOCKED" && /not settled or not readable/.test(envelope(run)?.error?.message ?? "") && agents() === undefined;
+  const old = join(summaries, `${before.summaries[0]}.json`), strange = join(summaries, "0000000000000001.json");
+  for (const [what, text] of [["can't be read", "{"], ["has a field this version does not know", JSON.stringify({ ...JSON.parse(readFileSync(old, "utf8")) as object, deploymentId: "0000000000000001", later: true })]] as const) {
+    writeFileSync(strange, text, { mode: 0o600 });
+    const refused = boot("--yes");
+    rmSync(strange, { force: true });
+    check(`a summary that ${what} still blocks a boot, also with --yes`, held(refused), refused.out.slice(-1_500));
+  }
+  const attempt = bootRecords().attempts[0], summary = join(summaries, `${attempt}.json`), aside = join(base, "aside.json");
+  renameSync(summary, aside);
+  const unsettled = boot("--yes");
+  renameSync(aside, summary);
+  check("so does an attempt without its summary, and the refusal names that boot only", held(unsettled) && unsettled.out.includes(`cotal team show ${attempt}`) && !unsettled.out.includes(String(before.summaries[0])), { attempt, before, unsettled: unsettled.out.slice(-1_500) });
+
+  // The stack that another folder's space gets before its first team boot: started without a Manager, then stopped.
+  const folder = join(base, "prepared"), space = `${SPACE}-prepared`, server = `nats://127.0.0.1:${await freePort()}`;
+  mkdirSync(folder, { mode: 0o700 });
+  const own = recordSmokeSandbox({ root: folder, cotalHome: home, xdgConfigHome: configDir });
+  const there = (...args: string[]) => {
+    const options = { cwd: folder, env, encoding: "utf8" as const, timeout: 180_000 };
+    assertSmokeSandboxDown(own, args, options);
+    const run = spawnSync(process.execPath, [CLI, ...args], options);
+    return { status: run.status, stdout: run.stdout, out: `${run.stdout}${run.stderr}` };
+  };
+  const file = (name: string, auth: string) => writeFileSync(join(folder, name), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker:\n  servers: ${server}\n${auth}channels:\n  lab:\n    description: The lab channel.\n`);
+  file("open.yaml", "  auth: false\n");
+  file("team.yaml", "");
+  const steps = [there("up", "-f", "open.yaml"), there("down", "--yes"), there("space", "create", space), there("up", "--no-manager", "--detach", "--space", space, "--server", server), there("down", "--yes")];
+  const recorded = readdirSync(join(folder, ".cotal", "team-summaries")).length, attempts = readdirSync(join(folder, ".cotal")).filter((name) => name.startsWith("team-boot-attempt-")).length;
+  check("control: another folder has such a summary, no attempt, and a stopped stack whose Manager never ran", steps.every((run) => run.status === 0) && recorded === 1 && attempts === 0, { steps: steps.map((run) => run.out.slice(-900)), recorded, attempts });
+  const preview = there("team", "boot", "team.yaml", "--dry-run", "--json"), first = there("team", "boot", "team.yaml", "--json"), halted = there("down", "--yes");
+  check("the preview there names no earlier boot in the way", preview.status === 0 && envelope(preview)?.warnings?.some((row) => row.code === "LIFECYCLE_BLOCKED") !== true, preview.out.slice(-1_500));
+  check("the first team boot there starts that stack", booted(first) && resumed(first) !== undefined && halted.status === 0, { first: first.out.slice(-1_500), halted: halted.out.slice(-600) });
+}
+
 let up = false;
 sections: try {
   if (OPEN) {
     await onAnOpenSpace();
     break sections;
   }
-  if (process.argv.includes("--open-first")) {
-    await onAFolderThatWasOpenFirst();
+  if (process.argv.includes("--open-first") || process.argv.includes("--file-first")) {
+    await (process.argv.includes("--open-first") ? onAFolderThatWasOpenFirst() : onAFolderThatRanAFileFirst());
     break sections;
   }
   manifest(["observer"]);

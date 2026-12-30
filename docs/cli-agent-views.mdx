@@ -476,7 +476,8 @@ the root, which starts that stack again, and then `cotal down --with-agents`. Th
 the agents that the restarted Manager took back, whichever runtime they run in.
 The Next also offers `cotal team show <id> --space <space>` for each recorded boot so you can inspect
 it without changing your saved space selection. A boot whose outcome was not recorded as settled
-refuses in the same way.
+refuses in the same way. A team that `cotal up -f` started in the folder before it had this stack
+does not hold up a `team boot`.
 
 An agent in cmux, Orca or Herdr runs in a tab of its own. The Manager records the process of the
 agent, so a restarted Manager takes the agent back while that process runs, and ends it with
