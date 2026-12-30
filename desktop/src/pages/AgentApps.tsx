@@ -16,7 +16,7 @@ import { Icon } from "../components/Icon";
 import { Mark, type Tone } from "../components/Mark";
 import { Group, Row } from "../components/Row";
 import { useStore } from "../lib/react";
-import { useApp, useHeadingFocus, useOperation } from "../lib/use-app";
+import { useApp, useOperation } from "../lib/use-app";
 import { DaemonRefusal } from "../model";
 import { appKey } from "../state/apps";
 import { failureOf } from "../failures";
@@ -33,8 +33,6 @@ export function AgentApps() {
   // The one to begin with, while there is none that the spaces could use.
   const first = apps?.every(item => item.state === "missing" || item.unmanaged) ? suggestedApp(apps) : undefined;
   const { title, text } = failureOf(error, "Your agent apps couldn't be read");
-  // A check takes the place of its button, and a row can end with nothing to press or leave the list.
-  useHeadingFocus("agent-apps", "#apps-title");
   return (
     <div id="agent-apps">
       <header className="flex flex-wrap items-start justify-between gap-3">
