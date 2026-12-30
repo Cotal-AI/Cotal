@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
 import { writeSecretFileCreateOnly } from "@cotal-ai/core";
+import type { DirectTerminalRequest, TerminalRun } from "@cotal-ai/workspace/attach";
 import { MAX_LINE_BYTES, type DaemonPaths } from "./endpoint.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import type { ManagerBinding, ManagerInvocation } from "./manager-withdrawal.js";
@@ -18,6 +19,8 @@ export class ManagerUnitIdentityTimeout extends Error {
   constructor() { super(`The hosted Manager unit did not publish its process identity within ${managerIdentityWaitMs / 1000} seconds; the background service kept the unit`); }
 }
 type Frame = Record<string, unknown>;
+type TerminalRequest = Omit<DirectTerminalRequest, "space">;
+type OpenTerminal = (request: TerminalRequest, socket: import("node:net").Socket) => void;
 export type ManagerControl = (space: string, launch: string, frame: object) => Promise<Frame>;
 export type ManagerChild = ChildProcess | ManagerUnit;
 
@@ -105,6 +108,23 @@ export class ManagerUnit extends EventEmitter {
       socket.write(`${JSON.stringify({ v: 1, nonce: this.ticket.nonce, frame })}\n`);
       return await reply;
     } finally { socket.destroy(); }
+  }
+
+  /** A connection that carries one agent's terminal from here on with the run it belongs to, or the Manager's reason for opening none. Nothing means that it has no
+   *  such agent for this account. A Manager that doesn't know the request closes the connection, and this rejects. */
+  async terminal(request: TerminalRequest): Promise<{ socket: import("node:net").Socket; run: TerminalRun } | { refusal: string } | undefined> {
+    const socket = await this.host.connect(this.where, this.id);
+    socket.on("error", () => {});
+    try {
+      const reply = readFrame(socket, 5_000);
+      socket.write(`${JSON.stringify({ v: 1, nonce: this.ticket.nonce, frame: { kind: "machine-terminal", ...request } })}\n`);
+      const answer = await reply;
+      const run = answer.run as Partial<TerminalRun> | undefined;
+      if (answer.kind !== "machine-terminal-result" || answer.ok === true && (typeof run?.id !== "string" || typeof run.lifecycleUid !== "string")) throw new Error("Invalid hosted Manager terminal answer");
+      if (answer.ok === true) return { socket, run: { id: run!.id!, lifecycleUid: run!.lifecycleUid! } };
+      socket.destroy();
+      return typeof answer.refusal === "string" ? { refusal: answer.refusal.slice(0, 1500) } : undefined;
+    } catch (error) { socket.destroy(); throw error; }
   }
 
   send(frame: object, callback: (error: Error | null) => void): boolean {
@@ -269,6 +289,8 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
   const pending = new Map<unknown, import("node:net").Socket>();
   const sockets = new Set<import("node:net").Socket>();
   let receive: ((frame: unknown) => void) | undefined;
+  let openTerminal: OpenTerminal | undefined;
+  const terminals = new Set<import("node:net").Socket>();
   let parent: Pick<Identity, "pid" | "birth"> | undefined;
   // On Linux a state-changing frame needs both the lifetime-record check and the supervisor systemd attests; reads keep the record check.
   const attested = process.platform === "linux";
@@ -305,9 +327,9 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
       };
       const owner = recordNames();
       const daemon = owner !== undefined;
-      if (!daemon && frame.kind !== "machine-agents" && !(process.platform === "win32" && frame.kind === "stop")) return socket.destroy();
+      if (!daemon && frame.kind !== "machine-agents" && frame.kind !== "machine-terminal" && !(process.platform === "win32" && frame.kind === "stop")) return socket.destroy();
       // Whether the frame can still be carried out: its connection is open and, for a forwarded frame, its attempt is new.
-      const admissible = () => !socket.destroyed && (frame.kind === "hello" || frame.kind === "stop" || (receive !== undefined && !pending.has(frame.attemptId)));
+      const admissible = () => !socket.destroyed && (frame.kind === "hello" || frame.kind === "stop" || (frame.kind === "machine-terminal" ? openTerminal !== undefined : receive !== undefined && !pending.has(frame.attemptId)));
       const deliver = () => {
         if (frame.kind === "hello") return answer(socket, { v: 1, version, launch: launchId(ticket), observations: [...observations.values()] });
         if (frame.kind === "stop") {
@@ -317,6 +339,15 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
           const late = setTimeout(stop, 1000);
           socket.once("close", stop);
           answer(socket, { ok: true });
+          return;
+        }
+        if (frame.kind === "machine-terminal") {
+          // The connection now belongs to the terminal. It is no request any more, and outlives a change of the supervisor.
+          sockets.delete(socket);
+          openedAt.delete(socket);
+          terminals.add(socket);
+          socket.once("close", () => terminals.delete(socket));
+          openTerminal!({ instance: frame.instance as string, agent: frame.agent as string, lifecycle: frame.lifecycle as string | undefined }, socket);
           return;
         }
         const attemptId = frame.attemptId as string;
@@ -371,6 +402,7 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
       else if (typeof kind === "string" && kind.startsWith("manager-")) observations.set(kind, frame);
     },
     receive(handler: (frame: unknown) => void) { receive = handler; },
-    close() { for (const socket of sockets) socket.destroy(); closeListener(); },
+    terminals(handler: OpenTerminal) { openTerminal = handler; },
+    close() { for (const socket of [...sockets, ...terminals]) socket.destroy(); closeListener(); },
   };
 }

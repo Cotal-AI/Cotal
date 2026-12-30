@@ -22,7 +22,8 @@
  *     group that gained a member, for the reopen, the retained picker fork and the saved-session list;
  *  3. over the real control socket, `quiesce` on an idle seat answers the session id and its transcript
  *     file, both as the session-state file records them, and refuses while a turn runs, a background command
- *     runs or a wake-up is scheduled that sleep can lose; the `session` reply gives the same answer and pauses nothing;
+ *     runs or a wake-up is scheduled that sleep can lose; the `session` reply gives the same answer and pauses nothing.
+ *     It says that the session is confirmed only while the last main event named the same one;
  *  4. a message relayed while the seat is quiesced is held, and after `unquiesce` it reaches the next turn;
  *  5. the connector declares `supportsSleep`, `supportsSessionReopen` and `supportsSessionContinuation`.
  *
@@ -380,22 +381,43 @@ async function child(): Promise<void> {
     const beforeStart = await call({ op: "session" });
     check("3d before SessionStart, the seat names no session", beforeStart.ok === false, beforeStart);
     await hook({ hook_event_name: "SessionStart", source: "startup" });
+    {
+      const started = await call({ op: "session" });
+      const NEXT = "0b9d8c7e-1a2b-4c3d-9e8f-7a6b5c4d3e2f", next = { session_id: NEXT, transcript_path: join(dirname(transcript), `${NEXT}.jsonl`) };
+      await hook({ hook_event_name: "UserPromptSubmit", prompt: "from a conversation no start named", ...next });
+      const moved = await call({ op: "session" });
+      await hook({ hook_event_name: "Stop" });
+      const back = await call({ op: "session" });
+      await hook({ hook_event_name: "PostToolUse", agent_id: "helper", ...next });
+      const helped = await call({ op: "session" });
+      await hook({ hook_event_name: "SessionEnd", reason: "clear" });
+      const between = await call({ op: "session" });
+      await hook({ hook_event_name: "SessionStart", source: "clear", ...next });
+      const cleared = await call({ op: "session" });
+      await hook({ hook_event_name: "SessionEnd", reason: "resume", ...next });
+      await hook({ hook_event_name: "SessionStart", source: "resume" });
+      const resumed = await call({ op: "session" });
+      const confirmed = (reply: Record<string, unknown>): unknown => reply.confirmed === true ? reply.sessionId : undefined;
+      check("3p the seat confirms the session its last main event named, and none between two sessions or when an event names another",
+        confirmed(started) === SESSION && moved.sessionId === SESSION && confirmed(moved) === undefined && confirmed(back) === SESSION && confirmed(helped) === SESSION &&
+        confirmed(between) === undefined && confirmed(cleared) === NEXT && confirmed(resumed) === SESSION, { started, moved, back, helped, between, cleared, resumed });
+    }
     const check3 = async () => (await call({ op: "session" })).sleep as Record<string, unknown> | undefined;
     // The transcript file stands from the cells above. A path with no file is what Claude names before the first turn.
     const before = { session_id: UNUSED, transcript_path: transcript.replace(SESSION, UNUSED) };
     const resumedEmpty = async (source: string) => { await hook({ hook_event_name: "SessionStart", source, ...before }); return check3(); };
     const reopened = await resumedEmpty("resume");
-    check("3p a reopened session without its file is not called unused", reopened?.ok === true && reopened.sessionId === UNUSED && !("unused" in reopened) && !("sessionFile" in reopened), reopened);
+    check("3q a reopened session without its file is not called unused", reopened?.ok === true && reopened.sessionId === UNUSED && !("unused" in reopened) && !("sessionFile" in reopened), reopened);
     await hook({ hook_event_name: "SessionStart", source: "startup" });
     const cleared = await resumedEmpty("clear");
-    check("3q a session that began empty is called unused until its first turn", cleared?.ok === true && cleared.sessionId === UNUSED && cleared.unused === true, cleared);
+    check("3r a session that began empty is called unused until its first turn", cleared?.ok === true && cleared.sessionId === UNUSED && cleared.unused === true, cleared);
     await hook({ hook_event_name: "UserPromptSubmit", prompt: "first", ...before });
     await hook({ hook_event_name: "Stop", ...before });
     const had = await check3();
-    check("3r and not after it, also when its file is missing", had?.ok === true && had.sessionId === UNUSED && !("unused" in had) && !("sessionFile" in had), had);
+    check("3s and not after it, also when its file is missing", had?.ok === true && had.sessionId === UNUSED && !("unused" in had) && !("sessionFile" in had), had);
     await hook({ hook_event_name: "SessionStart", source: "startup" });
     const withFile = await check3();
-    check("3s a session whose file stands names the file", withFile?.ok === true && withFile.sessionFile === transcript && !("unused" in withFile), withFile);
+    check("3t a session whose file stands names the file", withFile?.ok === true && withFile.sessionFile === transcript && !("unused" in withFile), withFile);
     await hook({ hook_event_name: "UserPromptSubmit", prompt: "work" });
     const busy = await call({ op: "quiesce" });
     // Without a handler the control server refuses every quiesce as unsupported; this cell needs the turn's own reason.

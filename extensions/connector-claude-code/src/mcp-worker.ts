@@ -206,6 +206,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     },
     onHookReply: (ev: HookEvent, delivered: boolean, handoffFlag: boolean) => hooks.onReply(ev, delivered, handoffFlag),
     session: () => gate.session(),
+    confirmedSession: () => gate.confirmedSession(),
     savedChat: (directory) => {
       try {
         if (typeof directory !== "string" || directory !== realpathSync(process.cwd())) return undefined;
@@ -239,9 +240,8 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
       const agentHandoff = await agent.suspendForHandoff();
       return {
         agent: agentHandoff,
-        session: gateState.session,
+        session: gateState.session, background: gateState.background, seen: gateState.seen, unused: gateState.unused,
         turnOpen: gateState.turnOpen || hookState.turnOpen,
-        background: gateState.background, unused: gateState.unused,
         lastDelivery: hookState.lastDelivery,
         negotiated: { claudeChannel: channelActive },
       };

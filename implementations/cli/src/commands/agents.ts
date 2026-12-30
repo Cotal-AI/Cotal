@@ -59,7 +59,7 @@ import { presenceFacts } from "../ui.js";
 import { cliControl, onInstance, onFlag, onRerun, refuseControlCreds } from "../lib/control.js";
 import { AgentManagerUnsettled, managerPin, managerRosterHint, noLiveManager } from "../lib/manager-choice.js";
 import { openTransient } from "../lib/transient.js";
-import { attachSeat as attachSeatWith, detachKey, type AttachTarget, type AttachVerdict } from "@cotal-ai/workspace/attach";
+import { attachSeat as attachSeatWith, detachKey, openDirectTerminal, type AttachCaller, type AttachTarget, type AttachVerdict } from "@cotal-ai/workspace/attach";
 import { completingFlagValue } from "../lib/completion.js";
 import { crossFolderRemedy, displayCmd } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
@@ -283,9 +283,21 @@ type AgentRow = {
   id: string;
 };
 
+/** The harness's own ID of the conversation this agent holds now, for a caller who may stop the agent. A refusal, an
+ *  older Manager and an agent that confirms none all leave it out. */
+async function agentSessionId(values: ConnectFlags, row: AgentRow, instanceId: string): Promise<string | undefined> {
+  try {
+    const t = await resolveControlTarget(values, "control-caller-admin", instanceId, { onRefusal: "throw" });
+    const expectedSeat = { name: row.name, id: row.id, lifecycleUid: row.lifecycleUid };
+    const reply = await askManager(cliControl, t.space, t.server, "agentSession", { name: row.name }, t.auth, t.auth.bearer ? "owner" : "any", 5_000, { instanceId, expectedSeat });
+    const id = reply.ok ? (reply.data as { sessionId?: unknown } | undefined)?.sessionId : undefined;
+    return typeof id === "string" ? id : undefined;
+  } catch { return undefined; }
+}
+
 /** The named status contract separates process, presence and work observations. A missing
  * manager field is null, never inferred from a process handle or an old heartbeat. */
-function agentStatusProjection(row: AgentRow, managerInstanceId: string | null) {
+function agentStatusProjection(row: AgentRow, managerInstanceId: string | null, sessionId?: string) {
   const principal = row.id.split(".");
   const owner = principal.length === 1 ? DEV_OWNER : principal.length === 2 && principal[0] ? principal[0] : null;
   const actor = principal.length === 1 ? principal[0] || null : principal.length === 2 && principal[1] ? principal[1] : null;
@@ -300,7 +312,7 @@ function agentStatusProjection(row: AgentRow, managerInstanceId: string | null) 
     ? new Date(since).toISOString() : null;
   return {
     identity: { name: row.name, owner, actor, lifecycleUid: row.lifecycleUid || null, source: "manager-ps" },
-    execution: { managerInstanceId, host: row.host ?? null, harness: row.agent, model: row.model ?? null,
+    execution: { managerInstanceId, host: row.host ?? null, harness: row.agent, ...(sessionId === undefined ? {} : { sessionId }), model: row.model ?? null,
       runtime: row.mode, pid: typeof row.pid === "number" && Number.isSafeInteger(row.pid) && row.pid > 0 ? row.pid : null, processState: row.status, stopped: row.stopped ?? null, source: "manager-ps" },
     mesh: { presenceState: exactPresence ? row.mesh : null, observedAt, nameMatchedState: !exactPresence && viewCurrent && row.mesh !== "absent" ? row.mesh : null,
       source: exactPresence ? "manager-ps-exact-principal-lifecycle-current-view" : "manager-ps-name-match-not-incarnation-verified" },
@@ -1019,7 +1031,8 @@ export async function agentStatus(args: ParsedArgs): Promise<void> {
     try { managerHint = ` --on ${assertLifecycleToken(managerInstanceId, "instanceId")}`; }
     catch { managerHint = " --on <manager-instance>"; }
   }
-  const projected = item ? agentStatusProjection(item, managerInstanceId) : { identity: null, execution: null, mesh: null, activity: null, details: null };
+  const sessionId = item?.lifecycleUid && managerInstanceId ? await agentSessionId(values, item, managerInstanceId) : undefined;
+  const projected = item ? agentStatusProjection(item, managerInstanceId, sessionId) : { identity: null, execution: null, mesh: null, activity: null, details: null };
   const observed = presentation !== "json" && (item?.agent === "opencode" || item?.agent === "codex") && !item.model && projected.mesh?.presenceState !== null && item.lifecycleUid
     ? await observedSeatModel(values, item).catch(() => undefined) : undefined;
   writeResult(presentation, {
@@ -1045,7 +1058,7 @@ export async function agentStatus(args: ParsedArgs): Promise<void> {
         { kind: "fields", rows: [["Agent", psSeatLabel({ name: identity.name, id: row.id })], ["Space", census.target.space], ["Principal", row.id], ["Owner", identity.owner ?? "not established"], ["Actor", identity.actor ?? "not established"], ["Lifecycle", identity.lifecycleUid ?? "not reported"], ["Role", result.details.role ?? "not reported"]] },
       ] },
       { title: "Execution", blocks: [
-        { kind: "fields", rows: [["Process", processCell(row)], ["Application", execution.harness], ["Model", model], ["Variant", result.details.variant ?? observed?.variant ?? "not reported"], ["Reported provider", result.details.providerSource === "exact-principal-lifecycle" ? result.details.provider ?? "not reported" : "not established"], ["Name-matched provider", result.details.providerSource === "name-match-unverified" ? result.details.provider ?? "not reported" : "none"], ["Runtime", execution.runtime], ["PID", execution.pid === null ? "not reported" : String(execution.pid)], ["Host", execution.host ?? "not reported"], ["Folder", result.details.cwd ?? "not reported"], ["Manager", execution.managerInstanceId ?? "not reported"], ...credential] },
+        { kind: "fields", rows: [["Process", processCell(row)], ["Application", execution.harness], ...(execution.sessionId ? [["Session ID", execution.sessionId] as [string, Cell]] : []), ["Model", model], ["Variant", result.details.variant ?? observed?.variant ?? "not reported"], ["Reported provider", result.details.providerSource === "exact-principal-lifecycle" ? result.details.provider ?? "not reported" : "not established"], ["Name-matched provider", result.details.providerSource === "name-match-unverified" ? result.details.provider ?? "not reported" : "none"], ["Runtime", execution.runtime], ["PID", execution.pid === null ? "not reported" : String(execution.pid)], ["Host", execution.host ?? "not reported"], ["Folder", result.details.cwd ?? "not reported"], ["Manager", execution.managerInstanceId ?? "not reported"], ...credential] },
         ...(row.authReason ? [{ kind: "lines" as const, lines: [{ text: row.authReason, tone: authTone(row) }] }] : []),
         ...authRemedy(row, authRemedyTarget(values, census.target.space), managerInstanceId ?? undefined),
       ] },
@@ -1342,14 +1355,24 @@ export function noTerminalCommands(name: string, space: string, server?: string)
  */
 export async function attachSeat(
   v: AttachTarget,
-  opts: { reconnect: boolean; onRefusal: "exit" | "throw"; on?: string },
+  opts: { reconnect: boolean; onRefusal: "exit" | "throw"; on?: string; direct?: AttachCaller["direct"] },
 ): Promise<AttachVerdict> {
   if (opts.onRefusal === "exit") refuseControlCreds(v.creds, v.space);
   const pin = opts.on === undefined && opts.onRefusal === "exit" ? await pinForTarget(v as never, "cotal attach") : { instanceId: opts.on };
-  return attachSeatWith({ ...v, expectedSeat: pin.expectedSeat ?? v.expectedSeat }, { ...opts, on: pin.instanceId, control: cliControl, verb: "cotal attach", noTerminalRemedy: ({ name, space }) => {
+  const expectedSeat = pin.expectedSeat ?? v.expectedSeat;
+  return attachSeatWith({ ...v, expectedSeat }, { ...opts, direct: opts.direct ?? directSeat(v, pin.instanceId), on: pin.instanceId, control: cliControl, verb: "cotal attach", noTerminalRemedy: ({ name, space }) => {
     const { send, watch } = noTerminalCommands(name, space, v.server);
     return `nothing was attached and the agent was not touched; follow the runtime's own guidance above, or reach the seat over the mesh with ${codeSpan(send)} and ${codeSpan(watch)}`;
   } });
+}
+
+/** The terminal of a seat on this computer, asked of its own Manager instead of the mesh. Another broker or a seat's own caller names no such Manager. */
+function directSeat(v: AttachTarget, instance: string | undefined): AttachCaller["direct"] {
+  if (instance === undefined || v.server !== undefined || v.creds !== undefined || v.asSeat) return undefined;
+  let space = v.space;
+  try { space ??= resolveMeshTarget(process.cwd(), { readOnly: true }).space; } catch { return undefined; }
+  const request = { space, instance, agent: v.name };
+  return (lifecycle) => openDirectTerminal({ ...request, lifecycle });
 }
 
 async function pickAttach(values: FlagValues<typeof attachFlags>): Promise<{ name: string; on: string; expectedTarget: NonNullable<ManagerPin["expectedTarget"]> } | undefined> {
@@ -1394,13 +1417,17 @@ export async function attach(args: ParsedArgs): Promise<void> {
   const reconnecting = v["no-reconnect"] !== true;
   let verdict: AttachVerdict;
   try {
-    const on = v.on !== undefined ? (await pinForTarget(v as never, "cotal attach", reconnecting ? [] : ["--no-reconnect"])).instanceId : undefined;
+    const target: AttachTarget = { space: v.space, server: v.server, creds: v.creds, name: v.name, ...(selection ? { expectedTarget: selection.expectedTarget } : {}) };
+    // An agent on this computer opens without the mesh, so this comes before everything that asks the mesh.
+    const direct = directSeat(target, v.on);
+    let near = await direct?.(target.expectedTarget?.lifecycleUid);
+    const on = near ? v.on : v.on !== undefined ? (await pinForTarget(v as never, "cotal attach", reconnecting ? [] : ["--no-reconnect"])).instanceId : undefined;
     // A typed pin the registry does not list is refused at once, as stop refuses it.
-    if (selection === undefined && on !== undefined) {
+    if (!near && selection === undefined && on !== undefined) {
       const reader = await resolveControlTarget(v, "control-caller-privileged", on);
       if (!reader.auth.bearer) await refuseUnregisteredManager(reader.space, reader.server, reader.auth, on);
     }
-    verdict = await attachSeat({ space: v.space, server: v.server, creds: v.creds, name: v.name, ...(selection ? { expectedTarget: selection.expectedTarget } : {}) }, { reconnect: reconnecting, onRefusal: "exit", on });
+    verdict = await attachSeat(target, { reconnect: reconnecting, onRefusal: "exit", on, ...(near && direct ? { direct: async (run) => { const opened = near ?? await direct(run); near = undefined; return opened; } } : {}) });
   } catch (error) {
     if (isConnectRefusal(error) && error.code === "PERMISSION_DENIED") throw error.failure();
     throw error;

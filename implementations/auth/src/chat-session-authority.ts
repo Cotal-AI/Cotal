@@ -80,6 +80,7 @@ import {
 import type { UserTokenIssuer } from "./issuer.js";
 import type { AclResolver, ResolvedAcl } from "./permissions.js";
 import { ensureRootCredential } from "./root-credential.js";
+import { IssuanceFenced, NotAMember, type ReleasePolicy } from "./release-policy.js";
 import { serializedFor } from "./serialized.js";
 import { MAX_TOKEN_TTL_SEC, type ValidatedUserToken } from "./token.js";
 
@@ -151,6 +152,7 @@ export interface ChatRetireResult {
 
 interface ChatSessionAuthorityDeps {
   space: string;
+  releasePolicy?: ReleasePolicy;
   /** The provider state dir holding the three ledger row spaces. */
   dir: string;
   /** The mint writer's registry: UID reservation, the activation saga, the root credential, and the
@@ -186,8 +188,20 @@ const CHAT_HOLDER_CHAINS = new Map<string, Promise<unknown>>();
 const isCode = (e: unknown, code: string): boolean => e instanceof EpEnvelopeError && e.code === code;
 /** The same refusal with the effect outcome it lacked; an outcome already stated is kept. */
 const withOutcome = (e: unknown, outcome: EpEffectOutcome): unknown =>
-  e instanceof EpEnvelopeError && e.outcome === undefined ? new EpEnvelopeError(e.code, e.message, e.details, outcome) : e;
+  e instanceof IssuanceFenced && e.outcome === undefined ? new IssuanceFenced(outcome)
+    : e instanceof EpEnvelopeError && e.outcome === undefined ? new EpEnvelopeError(e.code, e.message, e.details, outcome) : e;
 const reason = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+async function undoRefusedChat(error: unknown, settle: () => Promise<ChatRetireResult>, log: ChatSessionAuthorityDeps["log"]): Promise<never> {
+  if (!(error instanceof NotAMember)) throw error;
+  try {
+    const result = await settle();
+    if (result.outcome === "failed") throw new Error(result.pending);
+  } catch (cleanup) {
+    log(`auth-service: could not roll back the chat reservation: ${reason(cleanup)}`);
+    throw new Error("Could not roll back the chat reservation.", { cause: error });
+  }
+  throw withOutcome(error, "executed");
+}
 const sameLists = (a: { read: string[]; post: string[] }, b: { read: string[]; post: string[] }): boolean =>
   JSON.stringify(a.read) === JSON.stringify(b.read) && JSON.stringify(a.post) === JSON.stringify(b.post);
 
@@ -201,6 +215,12 @@ function holderMatches(holderProof: string, holderHash: string): boolean {
   const presented = Buffer.from(chatHolderHash(holderProof), "hex");
   const stored = Buffer.from(holderHash, "hex");
   return presented.length === stored.length && timingSafeEqual(presented, stored);
+}
+
+function parentRootOutcome(error: unknown): never {
+  if (error instanceof NotAMember) throw withOutcome(error, "executed");
+  if (error instanceof IssuanceFenced) throw withOutcome(error, "unknown");
+  throw error;
 }
 
 /** What the chat connect checks read: the ledger dir, the auth and records stores, and the clock. */
@@ -336,7 +356,8 @@ async function sweepChatRowPage(
  * and written on that registry's auth store, which is leader-served by shape.
  */
 export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSessionAuthority {
-  const { space, dir, registry } = deps;
+  const { space, dir, registry, releasePolicy } = deps;
+  const policyFor = (owner: string, kind: "person" | "chat-session") => releasePolicy && { policy: releasePolicy, subject: { kind, owner } };
   const { authKv, store, parentHead, pluginChannelsEnabled, assertPinCurrent, assertIndexActive, activeRow, isChatPrincipal, authorizeConnect } = chatConnectChecks(deps);
   /** The sweep's owner-quota scan position, in memory only: the durable cursor is the closed
    *  `{rowName, holderSeq}`. After a restart the owner scan starts again from the first owner. Owners
@@ -359,7 +380,8 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     assertChatListsContained(row, lists, pluginEnabled);
     let head = await parentHead(owner);
     if (head === undefined || head.mapping.currentCredentialId === undefined) {
-      await ensureRootCredential(registry, { owner, actor: CHAT_PARENT_ACTOR, lifecycleUid: row.lifecycleUid, managerInstance: deps.managerInstance });
+      await ensureRootCredential(registry, { owner, actor: CHAT_PARENT_ACTOR, lifecycleUid: row.lifecycleUid, managerInstance: deps.managerInstance },
+        undefined, policyFor(owner, "person")).catch(parentRootOutcome);
       head = await parentHead(owner);
     }
     const pin = buildChatParentPin(row, head);
@@ -651,7 +673,8 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     // a6
     if (idx.value.state === "reserved") idx = await casIndex(owner, holderHash, idx, { ...idx.value, state: "provisioning" });
     // a7: the activation saga at the UID and the root credential, then the footprint.
-    await ensureRootCredential(registry, { owner, actor, lifecycleUid: uid, managerInstance: deps.managerInstance });
+    await ensureRootCredential(registry, { owner, actor, lifecycleUid: uid, managerInstance: deps.managerInstance }, undefined, policyFor(owner, "chat-session"))
+      .catch(error => undoRefusedChat(error, () => settleHolder(owner, holderHash, "rollback"), deps.log));
     await deps.provisionFootprint({ owner, actor, lifecycleUid: uid, read });
     // a8
     await readBackActivation(owner, actor, uid, pin.digest);
@@ -669,6 +692,7 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     const { owner, holderHash, read, post } = req;
     let pin: { pin: ChatParentPin; digest: string };
     try {
+      if (releasePolicy) await releasePolicy.admit({ kind: "person", owner });
       pin = await currentParentPin(owner, { read, post }, await pluginChannelsEnabled());
     } catch (e) {
       throw withOutcome(e, "not-executed");
@@ -965,6 +989,8 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     // 1. Holder proof and owner: the row is read at the IdP proof's own owner.
     const rec = readChatSessionRow(dir, owner, actor);
     if (rec === undefined || !holderMatches(holderProof, rec.row.holderHash)) throw holderDenied();
+    const policy = policyFor(owner, "chat-session");
+    if (policy) await policy.policy.admit(policy.subject).catch(e => { throw withOutcome(e, "not-executed"); });
     // 2. State checks.
     const row = activeRow(owner, actor);
     await assertIndexActive(owner, row.holderHash, row.lifecycleUid);
@@ -972,7 +998,8 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     const lists = { read: row.allowSubscribe, post: row.allowPublish };
     await assertPinCurrent(owner, row.parentPin, lists);
     // 4. The session's own root credential.
-    const credentialId = await ensureRootCredential(registry, { owner, actor, lifecycleUid: row.lifecycleUid, managerInstance: deps.managerInstance });
+    const credentialId = await ensureRootCredential(registry, { owner, actor, lifecycleUid: row.lifecycleUid, managerInstance: deps.managerInstance },
+      undefined, policy).catch(e => { throw e instanceof IssuanceFenced ? withOutcome(e, "unknown") : e; });
     // 5. Sign in memory.
     const window = chatBearerWindow(Math.floor(deps.now() / 1000), idpExp, row.expiresAt);
     if (window === undefined)

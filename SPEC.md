@@ -1454,7 +1454,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 78. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 79. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1662,6 +1662,24 @@ saved record before launch; it MUST NOT use a different conversation when that c
 The operator instrument set of an `admin` actor's view carries `stop-keep-chat` in `any` mode.
 On a user-auth mesh, an `admin` view uses the same serve-time `admin` check as `despawn`.
 The ordinary agent `spawn` and run-driver grants do not carry this command.
+
+Revision 79 adds `agent-session`, a targeted ephemeral command with capability
+`manager.lifecycle` in `owner` and `any` modes. It takes the closed input `{}` and returns the
+closed output `{ name, lifecycleUid, sessionId? }`. `sessionId` is the harness's own ID of the
+conversation that the agent holds now, as the harness confirmed it for this lifecycle. It follows
+a change of conversation inside the harness. A connector that cannot observe every such change
+MUST NOT confirm an ID. For an agent that is asleep it is the conversation that `wake` opens.
+For a running agent the Manager asks the agent itself over the control connection of its launch,
+and MUST NOT take the ID from a launch argument or a saved file. It MUST omit `sessionId` when the
+harness has confirmed none, does not answer in time or has no such ID.
+
+The reply carries no path, file name, title, transcript or command. The ID conveys no right.
+It MUST NOT appear in `ps`, `inspect`, presence, an event or a log because of this command.
+A refusal is the one that every targeted command gives (§13.3), and it does not say whether the
+agent has an ID.
+The interactive `manager-caller` view carries the command in `owner` mode, and the operator
+instrument set of an `admin` actor's view in `any` mode, with the same serve-time `admin` check as
+`despawn`. The ordinary agent `spawn` and run-driver grants do not carry it.
 
 Revision 70 adds persona `tags` to `spawn`, `define-persona`, `list-personas` and `show-persona` (§13.7).
 
@@ -6122,7 +6140,7 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 | Principal-route `owner` request publish (§13.21) | an agent credential minted from an interactive ledger row, or a static `agent-caller` mint | per command the `agent` cluster admits with `owner`, and `describe`: `ep.prin.agent.<cO>.*.*.*.<command>.owner.<cO>.<cA>.<cUid>.*`, the head's owner pinned to the caller's own owner, never wildcarded | direct, untrusted input |
 | Principal-route `grant` request publish (§13.21) | a grantee lifecycle a target's owner names in a grant (issuance is not defined in this revision) | per granted command: `ep.prin.agent.<tO>.<tA>.<tUid>.*.<command>.grant.<cO>.<cA>.<cUid>.*`, the target's principal and lifecycle literal | direct, untrusted input |
 | Principal-route reply subscribe (§13.21) | every holder of a request row above | `ep.prin-reply.*.*.*.*.*.<cO>.<cA>.<cUid>.*` (exact arity) | direct read; own reply read only |
-| Person seat control (§13.21) | a `manager-caller` view minted from an interactive ledger row | the instance-pinned request rows of `inspect` and `ps`, and per command of `despawn`, `stop-keep-chat`, `sleep`, `wake`, `attach`, `input` and `interrupt` the instance-pinned request row in mode `owner`, `tOwner` the caller's own owner, never wildcarded | direct, untrusted input; the Manager decides against its records |
+| Person seat control (§13.21) | a `manager-caller` view minted from an interactive ledger row | the instance-pinned request rows of `inspect` and `ps`, and per command of `despawn`, `stop-keep-chat`, `agent-session`, `sleep`, `wake`, `attach`, `input` and `interrupt` the instance-pinned request row in mode `owner`, `tOwner` the caller's own owner, never wildcarded | direct, untrusted input; the Manager decides against its records |
 | Person event read (§13.21) | an `agent` credential minted from an interactive ledger row | subscribe `chat.<cO>.*.events.<cO>.*`; publish `$JS.API.CONSUMER.CREATE.<CHAT>.<own chathist_>.<that subject>` | direct read; own owner only |
 | Issuance (§13.15) | the `issuer` principal, minted by the party holding the space signer: one auth-service session per account, space and authority plane for its callout's user-auth issuance, renewed before expiry; one-shot per issuance window or lifecycle terminal otherwise | `$KV.cotal_issued_<space>.>` and `$KV.cotal_accepted_<space>.>` publish, `STREAM.INFO`/`STREAM.MSG.GET` on `KV_cotal_issued_<space>`, `STREAM.INFO` on `KV_cotal_accepted_<space>` (the bind-time shape check of both stores), its own ordered consumers on that store, and ONE leader-served `STREAM.MSG.GET` on `KV_cotal_auth_<space>` for source liveness; NO auth-store write, no rail row | mediated; create-only CAS on evidence, revision-CAS on the attempt row |
 | Run admission (§14.8) | the `run-admitter` principal (one-shot, 60 s, minted per run by the hosting endpoint or the local operator) | exactly `$KV.cotal_admission_<space>.admission.v1.<endpoint>.<runId>` and `….revoked.v1.<endpoint>.<runId>` publish plus `STREAM.MSG.GET` on that store; nothing else | mediated; create-only |
@@ -8016,7 +8034,7 @@ whatever the row's scope. A parent cannot hand its kind to the agents it spawns,
 credential carries these rows. They ride the person's sign-in, and a process that uses that sign-in,
 such as a shell running as the person where they are signed in, uses them too.
 A `manager-caller` view minted from an interactive row carries the Manager's `inspect` and `ps`, and owner-mode
-`despawn`, `stop-keep-chat`, `sleep`, `wake`, `attach`, `input` and `interrupt` (§9), on its instance, the target owner pinned to the
+`despawn`, `stop-keep-chat`, `agent-session`, `sleep`, `wake`, `attach`, `input` and `interrupt` (§9), on its instance, the target owner pinned to the
 caller's own. An `agent` credential minted from one subscribes `chat.<owner>.*.events.<owner>.*`:
 every post a principal under its owner makes on the event channels (§13.19) of the agents under that
 owner. It also holds one create of its own `chathist_` reader with that filter. A view or credential
@@ -13673,6 +13691,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-30 | **A person can read which conversation an agent holds (§9, §13.21), additive.** Manager revision 79 adds `agent-session`, which gives the harness's own session ID of one agent to a person who may stop that agent. `ps`, `inspect` and presence are unchanged. A connector that cannot observe every change of conversation confirms no ID. Earlier Managers do not advertise the command; a caller then shows no ID. |
 | 2026-12-30 | **A caller can ask whether an agent could sleep now (§9), additive.** Manager revision 78 adds `check: true` to `sleep`. It answers with the refusal that `sleep` would give, or says what the connector knows about work outside a turn, how many terminals are attached and which running agents it started. It changes nothing. Plain `sleep` refuses while the connector reports work outside a turn that sleep would end; `now: true` is unchanged. Earlier Managers refuse the field before they act. |
 | 2026-12-30 | **What the issued read list holds after a repeated start (§4, §7.1), clarification.** The list belongs to the agent's lifecycle and not to one credential. When the same lifecycle is issued again and the issuer reads its current grant, the list keeps what earlier credentials were minted with, so a channel taken away before that can be given back to the same agent. A reader still requires that the live `allowSubscribe` covers the channel. No subject, schema, digest or service revision changes. |
 | 2026-12-29 | **A download link of a direct store lasts 30 seconds (§13.23).** It was 5 minutes. This holds on a store that can end a link then and tells its time. A link handed out before its caller lost the right to the artifact still works until it is over. Upload links keep their 5 minutes. |

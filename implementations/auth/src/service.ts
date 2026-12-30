@@ -96,9 +96,8 @@ import { startSessionConnectionSweep } from "./session-connections.js";
 import { SESSION_SWEEP_INTERVAL_MS, startSessionStoreSweep } from "./session-store-sweep.js";
 import { openSessionAuthStore, sessionCredentialRevoker } from "./session-ledger.js";
 import { CorruptNativeIssuanceEvidence, NativeIssuanceWalk, pruneNativeIssuance } from "./native-issuance.js";
-import { interactiveRootCredential } from "./root-renewal.js";
-import { ensureRootCredential } from "./root-credential.js";
-import { readRetainedRootExpiresAt } from "./continuity.js";
+import { rootCredentialPlane } from "./root-credential-plane.js";
+import type { ReleasePolicy } from "./release-policy.js";
 import { activateLifecycleAtUid, observeGate, openLifecycleRegistry, readLifecycleHeadForOperation, tryReserveUid, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { type ServiceEndpointHost } from "./service-host-contract.js";
 import { handleServiceManagement } from "./service-management.js";
@@ -409,53 +408,16 @@ export function serviceHostCalloutOf(host: ServiceEndpointHost): NativeServiceCa
 }
 
 /** The context's custody callback is private. Failed construction unwinds from one place. */
-export async function openAuthAuthorityPlaneWithCustody(opts: OpenAuthAuthorityPlaneOptions, onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"]): Promise<AuthAuthorityPlane> {
+export async function openAuthAuthorityPlaneWithCustody(opts: OpenAuthAuthorityPlaneOptions, onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"], releasePolicy?: ReleasePolicy): Promise<AuthAuthorityPlane> {
   const unwind: (() => Promise<unknown>)[] = [];
   const teardown = { started: false };
   try {
-    return await buildAuthAuthorityPlane(opts, unwind, teardown, onConnection);
+    return await buildAuthAuthorityPlane(opts, unwind, teardown, onConnection, releasePolicy);
   } catch (e) {
     teardown.started = true;
     for (const close of unwind.reverse()) await close();
     throw e;
   }
-}
-
-function rootRepairCoordinates(dir: string, space: string, args: { owner: string; actor: string; lifecycleUid: string }) {
-  return () => {
-    const row = findActorUnified(dir, args.owner, args.actor);
-    return [row?.lifecycleUid === args.lifecycleUid ? row : undefined, space] as const;
-  };
-}
-
-/** Root-credential mint and expiry read for the authority plane. The expiry read mints nothing. */
-function rootCredentialPlane(
-  registry: LifecycleRegistry,
-  barrierRegistry: LifecycleRegistry,
-  refuseIfFenced: () => void,
-  dir: string,
-  space: string,
-  serialize: <T>(owner: string, actor: string, run: () => Promise<T>) => Promise<T>,
-): Pick<AuthAuthorityPlane, "mintConnectCredential" | "readRetainedRootExpiresAt"> {
-  return {
-    mintConnectCredential: (args) => {
-      refuseIfFenced();
-      const coordinates = { owner: args.owner, actor: args.actor, lifecycleUid: args.lifecycleUid, managerInstance: `auth-service:${space}` };
-      if (args.interactive !== true)
-        return ensureRootCredential(registry, coordinates, rootRepairCoordinates(dir, space, args));
-      return interactiveRootCredential({
-        dir,
-        mintRegistry: registry,
-        barrierRegistry,
-        serialize,
-        repair: rootRepairCoordinates(dir, space, args),
-      }, coordinates, args.renewal === true);
-    },
-    readRetainedRootExpiresAt: (args) => {
-      refuseIfFenced();
-      return readRetainedRootExpiresAt(registry, args);
-    },
-  };
 }
 
 /** Leader-served lifecycle head reader for retained-agent refusal classification. */
@@ -474,7 +436,7 @@ function retainedLifecycleHeadReader(
 }
 
 /** The body of the plane opener, which owns the unwind of a failed construction. */
-async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwind: (() => Promise<unknown>)[], teardown: { started: boolean }, onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"]): Promise<AuthAuthorityPlane> {
+async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwind: (() => Promise<unknown>)[], teardown: { started: boolean }, onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"], releasePolicy?: ReleasePolicy): Promise<AuthAuthorityPlane> {
   const interactiveManagerSelection = runtimeSelection(opts);
   await assertMediatedProfilesServed(opts.dir, opts.space, opts.liveChannelAdmission, opts.liveRightsChannelPolicy);
   if (opts.registry !== undefined && opts.registryStore === undefined)
@@ -1034,7 +996,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     }
   };
   const chat = openChatSessionAuthority({
-    space,
+    space, releasePolicy,
     dir: opts.dir,
     registry,
     managerInstance: `auth-service:${space}`,
@@ -1072,7 +1034,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     deprovisionManagedFootprint, serializedForAlias,
   });
   const callout = calloutAuthority({
-    space, issuer, dir: opts.dir, dataAccount, registry, reader: () => reader.current(), chat, gate: gateReads, recordsJsm,
+    space, issuer, dir: opts.dir, dataAccount, registry, reader: () => reader.current(), chat, gate: gateReads, recordsJsm, releasePolicy,
     ...(verifyCallerPayload !== undefined ? { checkCallerPayload } : {}),
     ...(opts.serviceEndpoints?.admitRequests === true ? { admitRequests: true } : {}),
     refuse: refuseIfFenced,
@@ -1097,7 +1059,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     },
     recordToolResultConsent,
     ...rootCredentialPlane(registry, barrierReg, refuseIfFenced, opts.dir, space,
-      (owner, actor, run) => serializedForAlias(opts.dir, owner, actor, run)),
+      (owner, actor, run) => serializedForAlias(opts.dir, owner, actor, run), releasePolicy),
     readRetainedLifecycleHead: retainedLifecycleHeadReader(recordsJsm, space, refuseIfFenced),
     selectManagerInstance,
     listManagerInstances,
@@ -1146,7 +1108,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       });
     },
     ...managerIssuanceAuthority({ server, space, dataAccount, log, standingTtl, remoteIssuer, scanner, authKv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, onConnection, composedSourceIsLive, ...hostedRunCallers }),
-    ...managedAgentAuthority({ server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, composedSourceIsLive, parentHandoffKv: authKv, claimUid: (uid, audit) => tryReserveUid(registry, uid, audit), takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, liveAdmission, resolvePluginChannelState: callout.resolvePluginChannelState }),
+    ...managedAgentAuthority({ server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, composedSourceIsLive, parentHandoffKv: authKv, claimUid: (uid, audit) => tryReserveUid(registry, uid, audit), takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, liveAdmission, releasePolicy, resolvePluginChannelState: callout.resolvePluginChannelState }),
     ...managerRunAuthority({ server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection, liveAdmission, ...hostedRunCallers }),
     ...(opts.managerCapabilityAuthority ? { authorizeManagerCapability: ({ request, ...holder }) => authorizeManagerCapability({
       space, dir: opts.dir, accountPublicKey: dataAccount.pub, proofSecret: dataAccount.signingSeed, observeManagerGate: observeLegacyManagerGate,

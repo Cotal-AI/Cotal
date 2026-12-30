@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { canonicalJson, endpointToken, isDerivedOwner, type EpErrorDetail } from "@cotal-ai/core";
 import { evaluateAccess, type AccessAction, type AccessAgent, type AccessInput, type AccessPrincipal, type AccessRule } from "./access-evaluator.js";
 import { deadChannel, parseRule } from "./access-records.js";
-import { nextPolicyRevision, ownerKey, policyFieldsReadable, policyOf, receiptKey, type PolicyHeadState } from "./channel-tag-policy-head.js";
+import { nextPolicyRevision, ownerKey, policyFieldsReadable, policyOf, receiptKey } from "./channel-tag-policy-head.js";
 import { nonempty, type RegistrationHead } from "./channel-tag-store.js";
 import { CUT_DETAIL_KINDS, CUT_REFUSALS, type CutAction, type CutAgentRequest, type CutRefusalReply } from "./cut-agent-contract.js";
 import { checkCutAgentRequest } from "./cut-agent-request.js";
+import type { CutReceipt, PolicyRecords } from "./policy-records.js";
 
 // This pure authority decides admission and stops before checking what the cut changes or committing it. An admitted
 // value is material for those later steps, not a completed cut.
@@ -13,11 +15,11 @@ import { checkCutAgentRequest } from "./cut-agent-request.js";
 export type CutEntity = { readonly kind: "person" | "agent"; readonly id: string };
 /** The broker-resolved acting entity and the current-link result for an agent. */
 export type CutCaller = { readonly entity: CutEntity; readonly currentLink: boolean };
-type CutReceipt = PolicyHeadState["receipts"][string];
 
 export type CutAgentAuthorityInput = {
   readonly raw: unknown;
   readonly head: RegistrationHead;
+  readonly records: PolicyRecords;
   readonly assignments: AccessInput["assignments"];
   readonly agents: AccessInput["agents"];
   readonly grants: AccessInput["grants"];
@@ -79,7 +81,8 @@ function snapshotOf(input: CutAgentAuthorityInput): Snapshot {
   if (new Set(input.boundEndpoints.map(endpoint => canonicalJson(endpoint))).size !== input.boundEndpoints.length) throw new Error("a bound endpoint ID is repeated");
   const cut = input.head.cut;
   if (cut === undefined) throw new Error("the head has no readable cut state");
-  const rules = Object.values(cut.rules).map(entry => entry.rule);
+  if (!isDeepStrictEqual(input.records.at, cut.records)) throw new Error("policy records do not name this head");
+  const rules = [...input.records.rules.values()];
   evaluateAccess({
     rules, assignments: input.assignments, people, agents: input.agents, grants: input.grants, queries: [],
     pluginChannelsEnabled: input.pluginChannelsEnabled, instances: input.instances ?? [],
@@ -133,9 +136,9 @@ function digestOf(raw: unknown): string {
   return createHash("sha256").update(canonicalJson(body)).digest("hex");
 }
 
-function receiptResult(head: RegistrationHead, caller: CutEntity, request: CutAgentRequest, digest: string): CutAgentAuthorityResult | undefined {
+function receiptResult(head: RegistrationHead, records: PolicyRecords, caller: CutEntity, request: CutAgentRequest, digest: string): CutAgentAuthorityResult | undefined {
   const key = receiptKey(caller, request.requestId);
-  const receipt = head.cut?.receipts[key];
+  const receipt = records.receipts.get(key);
   if (receipt !== undefined) {
     if (receipt.inputDigest === digest) return { status: "replay", receipt };
     return refused("requestConflict", "the same caller and requestId name another input", true);
@@ -191,7 +194,7 @@ export function authorizeCutAgent(input: CutAgentAuthorityInput): CutAgentAuthor
   if ("status" in caller) return caller;
   const routed = hasRoute(input, snapshot, caller, checked.request.agent);
   if (!routed) return refused("noRoute", NO_ROUTE);
-  const digest = digestOf(input.raw), receipt = receiptResult(input.head, caller.entity, checked.request, digest);
+  const digest = digestOf(input.raw), receipt = receiptResult(input.head, input.records, caller.entity, checked.request, digest);
   if (receipt !== undefined) return receipt;
   const target = snapshot.agents.find(candidate => candidate.agentUid === checked.request.agent);
   if (target === undefined) return refused("notFound", "the target agent was never recorded");

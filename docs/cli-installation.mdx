@@ -705,9 +705,10 @@ Stopping or removing the Windows background service still stops its hosted Manag
 including when the service process is already down. Signing out stops the independent Managers
 hosted for that sign-in.
 
-On Linux and macOS, plain `cotal update` moves the manager of a local stack to the new version when no
-agent runs on it. When agents run, it stops nothing, names them and exits 1. See
-[Agents that run during an update](cli-maintenance.mdx#running-agents) for the commands that finish it.
+On Linux and macOS, plain `cotal update` moves the manager of a local stack to the new version. It puts
+the agents on it to sleep first and wakes them after the move, each in its conversation. See
+[Agents that run during an update](cli-maintenance.mdx#running-agents) for what it waits for, and for
+the agents and earlier managers where it changes nothing and exits 1.
 
 When `update` moves a manager to the new version, the manager and its delivery service start with the
 `TMPDIR` you had when you ran `update`. They do not get `TMP` or `TEMP`. If `TMPDIR` names a folder you

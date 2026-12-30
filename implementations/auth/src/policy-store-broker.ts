@@ -8,6 +8,9 @@ import { ChannelTagStoreUnavailable, standaloneBrokerSession, validatePinnedStre
 import { tagRecordFits } from "./tag-store-head.js";
 import { policyDocumentLocator } from "./policy-change-document.js";
 import { parsePolicyLifecycleRun, policyLifecycle, type PolicyLifecycleRun } from "./policy-lifecycle-run.js";
+import { checkPolicyPieceRoom } from "./policy-document-bounds.js";
+import { collectPolicyDocument, policyPieceRoom, withPolicyPieceRoom, type BoundedDocumentBytes } from "./policy-document-pieces.js";
+import { POLICY_HEAD_CAPS } from "./channel-tag-policy-head.js";
 
 export type PolicyStoreConnection = Readonly<{
   account: string; space: string; incarnation: string; nc: NatsConnection; user: string;
@@ -15,7 +18,7 @@ export type PolicyStoreConnection = Readonly<{
 export type PolicyStorePins = Readonly<{ documents: string; runs: string }>;
 export type PolicyStores = Awaited<ReturnType<typeof openPolicyStores>>;
 export type DocumentPut = "stored" | "unproved" | "too-large";
-export type DocumentRead = { status: "read"; documents: Readonly<Record<string, Uint8Array>> } | { status: "unavailable" };
+export type DocumentRead = { status: "read"; documents: BoundedDocumentBytes } | { status: "unavailable" };
 export type RunRead = { status: "read"; run: PolicyLifecycleRun; position: number } | { status: "none" } | { status: "unreadable" } | { status: "unavailable" };
 export type RunPut = "stored" | "moved" | "unknown";
 
@@ -94,6 +97,8 @@ export async function openPolicyStores(options: PolicyStoreConnection & { create
   const runErrors = { replaced: "PolicyRunStoreReplaced: creation or incarnation changed", unsupported: "PolicyRunStoreUnsupported: stream configuration changed" };
   validatePinnedStream(documentInfo, options.created.documents, options.incarnation, documentConfig(documents.stream, documents.subject, options.incarnation, connection.maximum), documentErrors);
   validatePinnedStream(runInfo, options.created.runs, options.incarnation, runConfig(runs.stream, runs.subject, options.incarnation, connection.maximum), runErrors);
+  const pieceRoom = policyPieceRoom(documents.subject.slice(0, -1), connection.maximum);
+  checkPolicyPieceRoom(pieceRoom, options.space, options.incarnation, POLICY_HEAD_CAPS.cuts);
   const inspect = async (kind: "documents" | "runs") => {
     try { connection.check(); } catch (error) { if (error instanceof ChannelTagStoreUnavailable) return "unavailable" as const; throw error; }
     let info;
@@ -112,7 +117,7 @@ export async function openPolicyStores(options: PolicyStoreConnection & { create
   const runSubject = (lifecycle: string): string => `${runs.subject.slice(0, -1)}${policyLifecycle(lifecycle)}`;
   const readMessage = async (stream: string, subject: string) => connection.manager.streams.getMessage(stream, { last_by_subj: subject });
   return {
-    placement: connection.placement, created: options.created, maxDocumentSize: connection.maximum,
+    placement: connection.placement, created: options.created, maxDocumentSize: connection.maximum, pieceRoom,
     async putDocument(name: string, bytes: Uint8Array): Promise<DocumentPut> {
       const subject = documentSubject(name), parts = name.split("."), token = parts[1] ?? "", digest = parts[2] ?? "";
       if (policyDocumentLocator(token, bytes).sha256 !== digest) throw new Error("PolicyStoreUnsupported: document digest mismatch");
@@ -125,12 +130,14 @@ export async function openPolicyStores(options: PolicyStoreConnection & { create
     async readDocuments(names: readonly string[]): Promise<DocumentRead> {
       if (await inspect("documents") === "unavailable") return { status: "unavailable" };
       const found: Record<string, Uint8Array> = {};
-      for (const name of names) {
+      const readPiece = async (name: string) => {
         const subject = documentSubject(name);
-        try { const message = await readMessage(documents.stream, subject); if (message) found[name] = message.data; }
-        catch (error) { if (!absent(error)) return { status: "unavailable" }; }
-      }
-      return { status: "read", documents: found };
+        try { return (await readMessage(documents.stream, subject))?.data; }
+        catch (error) { if (!absent(error)) throw error; return undefined; }
+      };
+      try { for (const name of names) await collectPolicyDocument(name, found, readPiece); }
+      catch { return { status: "unavailable" }; }
+      return { status: "read", documents: withPolicyPieceRoom(found, pieceRoom) };
     },
     async readRun(lifecycle: string): Promise<RunRead> {
       if (await inspect("runs") === "unavailable") return { status: "unavailable" };

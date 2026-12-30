@@ -2267,6 +2267,9 @@ export class Manager {
   /** {@link TerminalInput.attachAuthorized}. */
   protected attachAuthorized(...args: Parameters<TerminalInput["attachAuthorized"]>): ReturnType<TerminalInput["attachAuthorized"]> { return this.terminalInputComponent.attachAuthorized(...args); }
 
+  /** {@link TerminalInput.openDirect}. */
+  openDirectTerminal(...args: Parameters<TerminalInput["openDirect"]>): void { this.terminalInputComponent.openDirect(...args); }
+
   /** {@link TerminalInput.establishConsoleSession}. */
   private establishConsoleSession(...args: Parameters<TerminalInput["establishConsoleSession"]>): ReturnType<TerminalInput["establishConsoleSession"]> { return this.terminalInputComponent.establishConsoleSession(...args); }
 

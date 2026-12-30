@@ -98,6 +98,9 @@ hold sleep there. It does when Cotal cannot read the version.
 
 Where a connector reports nothing, sleep goes ahead and a background command ends without a warning.
 
+After you install a new version, a manager from before it can still put an agent to sleep and can't wake
+it. `cotal wake` then names both versions. Run `cotal update` to move the manager, then wake the agent.
+
 `cotal invoke manager sleep --name <name> --admin --args '{"check":true}'` asks whether an agent could
 sleep now. It gives the same refusal, except for running agents that this one started: it lists those
 you may put to sleep. It leaves the agent as it is.

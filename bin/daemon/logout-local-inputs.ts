@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, readdirSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { normalizeIdpUrl } from "@cotal-ai/auth";
+import { normalizeIdpUrl } from "@cotal-ai/auth/provider";
 import { COTAL_CLOUD_IDP, isMeshRegistryError, readMeshRegistry, shellPath, type MeshEntry } from "@cotal-ai/workspace";
 import { accessDenied, sessionAccessBlock, type AccessBlock } from "./logout-entry-permissions.js";
 import type { LogoutLocalStateDetail } from "./logout-computer.js";

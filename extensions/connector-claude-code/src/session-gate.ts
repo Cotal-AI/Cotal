@@ -14,6 +14,9 @@ export interface SessionGate {
   /** The session the last main SessionStart named, or undefined before one: the state file the launch
    *  wrote is not an observation of the host. */
   session(): string | undefined;
+  /** {@link session}, when the last event of the main conversation named it too. Every hook event carries the
+   *  id of the conversation it belongs to. Undefined from a SessionEnd until the next event. */
+  confirmedSession(): string | undefined;
   quiesce(): QuiesceReply;
   /** What `quiesce` would answer now. */
   sleepCheck(): SleepCheckReply;
@@ -30,6 +33,8 @@ export interface SessionGateState {
   readonly turnOpen: boolean;
   /** Absent in the state of an earlier worker, which did not follow this work. */
   readonly background?: ClaudeBackground;
+  /** The session the last event of the main conversation named. Absent from an earlier worker too. */
+  readonly seen?: string;
   /** Whether the session began empty and has had no turn. Absent in the state of an earlier worker. */
   readonly unused?: boolean;
 }
@@ -61,6 +66,7 @@ export function createSessionGate(
 ): SessionGate {
   let current: { id: string; transcript: string } | undefined = initial?.session ? { ...initial.session } : undefined;
   let turnOpen = initial?.turnOpen ?? false;
+  let seen = initial?.seen;
   let background = initial?.background ?? "unknown";
   let unused = initial?.unused ?? false;
   const handle: HookHandle = async (seat, ev, ctx) => {
@@ -72,6 +78,7 @@ export function createSessionGate(
       current = started ?? current;
     }
     const before = { turnOpen, unused };
+    if (main) seen = event === "SessionEnd" ? undefined : sessionOf(ev)?.id;
     if (main && OPENS_TURN.has(event)) { turnOpen = true; unused = false; }
     try {
       const reply = await next(seat, ev, ctx);
@@ -93,11 +100,12 @@ export function createSessionGate(
   return {
     handle,
     session: () => current?.id,
+    confirmedSession: () => seen === current?.id ? seen : undefined,
     quiesce: () => quiesceClaudeSession(agent, checked(), busy(), held()),
     sleepCheck: () => checkClaudeSleep(agent, checked(), busy(), held()),
     // Work an earlier turn reported goes on. What the interrupted turn started is not known.
     interrupted: () => { turnOpen = false; if (background === "none") background = "unknown"; },
-    exportState: () => ({ session: current ? { ...current } : undefined, turnOpen, background, unused }),
+    exportState: () => ({ session: current ? { ...current } : undefined, turnOpen, background, seen, unused }),
   };
 }
 
@@ -156,7 +164,7 @@ function sleepAnswer(agent: MeshAgent, session: HeldSession, busy?: string, back
   return { ok: true, sessionId: held.id, ...(held.transcript !== undefined ? { sessionFile: held.transcript } : held.unused ? { unused: true } : {}) };
 }
 
-/** The main session a SessionStart names, when its transcript path is that session's own file. */
+/** The main session an event names, when its transcript path is that session's own file. */
 function sessionOf(ev: Record<string, unknown>): { id: string; transcript: string } | undefined {
   const id = ev.session_id;
   const transcript = ev.transcript_path;

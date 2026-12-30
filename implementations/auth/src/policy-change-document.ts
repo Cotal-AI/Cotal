@@ -1,23 +1,28 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { canonicalJson, assertLifecycleToken, isDerivedOwner, parseAgentUid } from "@cotal-ai/core";
 import { isTagPolicyRevision } from "./channel-tag-input.js";
+import type { AccessRule } from "./access-evaluator.js";
+import { parseRule } from "./access-records.js";
+import { policyDocumentLines, readPolicyDocumentLines } from "./policy-document-lines.js";
+import { documentPieceRoom, isPolicyPiece, legacyPolicyBytes, packPolicyPieces, readPolicyPieceRows,
+  type BoundedDocumentBytes, type EncodedPieces, type PieceRoom } from "./policy-document-pieces.js";
 
 export type PolicyEntity = { readonly kind: "person" | "agent"; readonly id: string };
 export type PolicyChangeKind = "cut" | "end-membership" | "start";
 export type PolicyDocumentLocator = { readonly token: string; readonly sha256: string };
-export type PolicyDocumentBytes = Readonly<Record<string, Uint8Array>>;
+export type PolicyDocumentBytes = BoundedDocumentBytes;
 
 export type PolicyPlanDocument = {
   readonly v: 1;
   readonly space: string;
   readonly incarnation: string;
   readonly changeId: string;
-  readonly kind: PolicyChangeKind;
   readonly base: string;
   readonly altered: readonly PolicyEntity[];
   readonly reach: readonly PolicyEntity[];
   readonly unresolved: readonly PolicyEntity[];
-};
+} & ({ readonly kind: "cut"; readonly rule: AccessRule } | { readonly kind: "end-membership" | "start" });
 
 export type ObligationMark =
   | { readonly state: "open" }
@@ -91,7 +96,8 @@ const ID32 = /^[0-9a-f]{32}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 const CREDENTIAL = /^sha256-[0-9a-f]{64}$/;
 /** Change id, token of the write, number in the document. The change id keeps two changes written with one token apart, the token keeps a repeated write apart from a lost one. */
-export const OBLIGATION_ID = /^[0-9a-f]{32}\.[0-9a-f]{32}\.[1-9][0-9]*$/;
+export const OBLIGATION_ID = /^[0-9a-f]{32}\.[0-9a-f]{32}\.[1-9][0-9]{0,15}$/;
+export const obligationChangeId = (id: string): string => id.slice(0, 32);
 const MAX_REVISION_DIGITS = 20;
 
 const fail = (what: string): never => { throw new Error(`policy-document: ${what}`); };
@@ -145,10 +151,10 @@ function lifecycle(value: unknown): string {
   catch (cause) { throw new Error("policy-document: lifecycle is malformed", { cause }); }
 }
 
-function distinct<T>(value: unknown, parse: (item: unknown) => T, what: string): T[] {
+function distinct<T>(value: unknown, parse: (item: unknown) => T, what: string, key: (item: T) => string = canonicalJson): T[] {
   if (!Array.isArray(value)) return fail(`${what} is not a list`);
   const rows = value.map(parse);
-  if (new Set(rows.map(row => canonicalJson(row))).size !== rows.length) return fail(`${what} repeats an entry`);
+  if (new Set(rows.map(key)).size !== rows.length) return fail(`${what} repeats an entry`);
   return rows;
 }
 
@@ -198,8 +204,7 @@ function waits(value: unknown): CutWaits {
     const ids = distinct(record.ids, id => text(id, OBLIGATION_ID, "obligation id"), "wait ids").sort();
     if (ids.length === 0) return fail("a wait record has ids");
     return { lifecycle: lifecycle(record.lifecycle), ids };
-  }, "wait records");
-  if (new Set(records.map(record => record.lifecycle)).size !== records.length) return fail("one wait record names each lifecycle");
+  }, "wait records", record => record.lifecycle);
   const unresolved = distinct(row.unresolved, item => {
     const pending = exact(item, ["endId", "principal"]);
     return { endId: text(pending.endId, ID32, "end id"), principal: entity(pending.principal) };
@@ -211,9 +216,8 @@ function common(value: Record<string, unknown>, kind: PolicyChangeKind): ChangeC
   const unresolved = distinct(value.unresolved, entity, "unresolved");
   const hasInputs = Object.hasOwn(value, "inputs");
   if ((unresolved.length > 0) !== hasInputs) return fail("inputs are present exactly while unresolved is not empty");
-  const changeId = text(value.changeId, ID32, "changeId"), obligations = distinct(value.obligations, obligation, "obligations");
+  const changeId = text(value.changeId, ID32, "changeId"), obligations = distinct(value.obligations, obligation, "obligations", item => item.id);
   if (obligations.some(item => !item.id.startsWith(`${changeId}.`))) return fail("an obligation id names another change");
-  if (new Set(obligations.map(item => item.id)).size !== obligations.length) return fail("obligation ids are distinct");
   const decisions = distinct(value.decisions, decision, "decisions");
   if (new Set(decisions.map(item => canonicalJson(item.principal))).size !== decisions.length) return fail("a principal has one decision");
   if (decisions.some(item => obligations.some(open => open.from !== "sweep" && sameEntity(open.principal, item.principal)))) return fail("a principal has one result form");
@@ -222,11 +226,15 @@ function common(value: Record<string, unknown>, kind: PolicyChangeKind): ChangeC
   }
   const base = revision(value.base), next = revision(value.revision);
   if (kind === "start" ? next !== base : BigInt(next) <= BigInt(base)) return fail("revision differs from the change kind");
-  const principals = new Map<string, string>();
+  const principals = new Map<string, string>(), nonclosed = new Set<string>();
   for (const item of obligations) {
     const key = canonicalJson(item.principal), previous = principals.get(item.lifecycle);
     if (previous !== undefined && previous !== key) return fail("one lifecycle names one principal");
     principals.set(item.lifecycle, key);
+    if (item.mark.state !== "closed") {
+      if (nonclosed.has(item.lifecycle)) return fail("one nonclosed obligation per lifecycle");
+      nonclosed.add(item.lifecycle);
+    }
   }
   return {
     v: 1, space: nonempty(value.space, "space"), incarnation: nonempty(value.incarnation, "incarnation"),
@@ -237,8 +245,17 @@ function common(value: Record<string, unknown>, kind: PolicyChangeKind): ChangeC
   };
 }
 
+export function parseCutRule(value: unknown): AccessRule {
+  const rule = parseRule(value);
+  if (!isDeepStrictEqual(rule, value) || rule.effect !== "may-not" || !ID32.test(rule.id)
+    || rule.who.kind !== "agent" || !("id" in rule.who) || typeof rule.who.id !== "string") return fail("a cut names one agent with a closed forbid");
+  return rule;
+}
+
 export function parsePolicyPlanDocument(value: unknown): PolicyPlanDocument {
-  const row = exact(value, ["v", "space", "incarnation", "changeId", "kind", "base", "altered", "reach", "unresolved"]);
+  const cut = object(value) && value.kind === "cut";
+  const fields = ["v", "space", "incarnation", "changeId", "kind", "base", "altered", "reach", "unresolved"];
+  const row = exact(value, cut ? [...fields, "rule"] : fields);
   if (row.v !== 1 || (row.kind !== "cut" && row.kind !== "end-membership" && row.kind !== "start")) return fail("plan version or kind is malformed");
   const altered = distinct(row.altered, entity, "altered"), reach = distinct(row.reach, entity, "reach"), unresolved = distinct(row.unresolved, entity, "unresolved");
   if (altered.some(item => hasEntity(unresolved, item))) return fail("altered and unresolved are disjoint");
@@ -246,8 +263,12 @@ export function parsePolicyPlanDocument(value: unknown): PolicyPlanDocument {
   if (row.kind === "end-membership" && unresolved.some(item => hasEntity(reach, item))) return fail("an end narrows every principal in its reach");
   if (row.kind === "start" && (unresolved.length > 0 || !reach.every(item => item.kind === "person")
     || altered.length !== reach.length || !altered.every(item => hasEntity(reach, item)))) return fail("a start plan names the same persons in altered and reach");
-  return { v: 1, space: nonempty(row.space, "space"), incarnation: nonempty(row.incarnation, "incarnation"), changeId: text(row.changeId, ID32, "changeId"),
-    kind: row.kind, base: revision(row.base), altered, reach, unresolved };
+  const common = { v: 1 as const, space: nonempty(row.space, "space"), incarnation: nonempty(row.incarnation, "incarnation"),
+    changeId: text(row.changeId, ID32, "changeId"), base: revision(row.base), altered, reach, unresolved };
+  if (row.kind !== "cut") return { ...common, kind: row.kind };
+  const rule = parseCutRule(row.rule);
+  if (rule.id !== common.changeId) return fail("cut plan names a different rule");
+  return { ...common, kind: "cut", rule };
 }
 
 export function parsePolicyChangeDocument(value: unknown): PolicyChangeDocument {
@@ -285,34 +306,52 @@ export function policyDocumentName(changeId: string, value: PolicyDocumentLocato
   return `${id}.${parsed.token}.${parsed.sha256}`;
 }
 
-function encodeParsed(value: PolicyPlanDocument | PolicyChangeDocument): Uint8Array {
-  return new TextEncoder().encode(canonicalJson(value));
+type EncodedDocument<T> = EncodedPieces & { readonly document: T; readonly locator: PolicyDocumentLocator };
+
+function encodeParsed<T extends PolicyPlanDocument | PolicyChangeDocument>(document: T, token: string, room: PieceRoom): EncodedDocument<T> {
+  const bytes = legacyPolicyBytes(document, room.body);
+  if (bytes) {
+    const locator = policyDocumentLocator(token, bytes), name = policyDocumentName(document.changeId, locator);
+    return { document, locator, name, bytes, pieces: { [name]: bytes } };
+  }
+  const packed = packPolicyPieces(`${document.changeId}.${token}.`, [...policyDocumentLines(document)], room);
+  return { ...packed, document, locator: { token, sha256: packed.name.slice(-64) } };
 }
 
-export function encodePolicyPlanDocument(value: unknown, token: string): { readonly document: PolicyPlanDocument; readonly locator: PolicyDocumentLocator; readonly name: string; readonly bytes: Uint8Array } {
-  const document = parsePolicyPlanDocument(value), bytes = encodeParsed(document), found = policyDocumentLocator(token, bytes);
-  return { document, locator: found, name: policyDocumentName(document.changeId, found), bytes };
+export function encodePolicyPlanDocument(value: unknown, token: string, room = documentPieceRoom({})): EncodedDocument<PolicyPlanDocument> {
+  return encodeParsed(parsePolicyPlanDocument(value), token, room);
 }
 
-export function encodePolicyChangeDocument(value: unknown, token: string): { readonly document: PolicyChangeDocument; readonly locator: PolicyDocumentLocator; readonly name: string; readonly bytes: Uint8Array } {
-  const document = parsePolicyChangeDocument(value), bytes = encodeParsed(document), found = policyDocumentLocator(token, bytes);
-  return { document, locator: found, name: policyDocumentName(document.changeId, found), bytes };
+export function encodePolicyChangeDocument(value: unknown, token: string, room = documentPieceRoom({})): EncodedDocument<PolicyChangeDocument> {
+  return encodeParsed(parsePolicyChangeDocument(value), token, room);
 }
 
 function readBytes<T extends PolicyPlanDocument | PolicyChangeDocument>(documents: PolicyDocumentBytes, found: PolicyDocumentLocator, expectation: DocumentExpectation,
   parse: (value: unknown) => T): PolicyDocumentRead<T> {
-  const bytes = documents[policyDocumentName(expectation.changeId, found)];
-  if (bytes === undefined || policyDocumentLocator(found.token, bytes).sha256 !== found.sha256) return { status: "unreadable", changeId: expectation.changeId };
+  const name = policyDocumentName(expectation.changeId, found), bytes = documents[name];
+  const unreadable = { status: "unreadable" as const, changeId: expectation.changeId };
+  if (!bytes) return unreadable;
   try {
-    const decoded: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    const document = parse(decoded);
+    let document: T;
+    if (isPolicyPiece(bytes)) {
+      const source = readPolicyDocumentLines(readPolicyPieceRows(name, documents), expectation.plan === true);
+      document = parse(source);
+      if (!isDeepStrictEqual(document, source)) return unreadable;
+    }
+    else {
+      if (policyDocumentLocator(found.token, bytes).sha256 !== found.sha256) return unreadable;
+      const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      document = parse(JSON.parse(source));
+      const expected = legacyPolicyBytes(document, bytes.byteLength);
+      if (!expected || !Buffer.from(expected).equals(bytes)) return unreadable;
+    }
     const storedRevision = expectation.plan ? document.base : "revision" in document ? document.revision : "";
-    if (canonicalJson(document) !== new TextDecoder().decode(bytes) || document.space !== expectation.space || document.incarnation !== expectation.incarnation
+    if (document.space !== expectation.space || document.incarnation !== expectation.incarnation
       || document.changeId !== expectation.changeId || document.kind !== expectation.kind || storedRevision !== expectation.revision) {
-      return { status: "unreadable", changeId: expectation.changeId };
+      return unreadable;
     }
     return { status: "read", document };
-  } catch { return { status: "unreadable", changeId: expectation.changeId }; }
+  } catch { return unreadable; }
 }
 
 export function readPolicyPlanDocument(documents: PolicyDocumentBytes, found: PolicyDocumentLocator, expectation: DocumentExpectation): PolicyDocumentRead<PolicyPlanDocument> {

@@ -53,6 +53,9 @@ export function codexHostControl(host: ControlHost): ControlServerOpts {
     fatalBind: true,
     onShutdown: host.shutdown,
     onSession: () => host.stopping() ? undefined : host.session(),
+    // The id is the app-server's own answer to the start or resume of the managed thread. `/new` opens a
+    // thread beside it and moves nothing, so there is no change to miss.
+    sessionConfirmed: () => true,
     onQuiesce: () => {
       const sessionId = host.session();
       const reason = refusal(sessionId);

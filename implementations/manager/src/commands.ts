@@ -357,6 +357,7 @@ function answerConnectionQuestion(frame: { kind?: unknown; attemptId?: unknown }
 
 /** Answer only on the owning daemon's private parent channel. */
 function serveParentGeneration(mgr: Manager, control: MachineManagerControl): void {
+  control.terminals?.((request, socket) => mgr.openDirectTerminal(request, socket));
   const generation = parentGenerationHandler(mgr, control.send);
   control.receive((raw: unknown) => {
     if (!raw || typeof raw !== "object") return;
@@ -375,6 +376,8 @@ export interface MachineManagerControl {
   readonly readAgentApps?: import("./manager.js").ManagerOptions["readAgentApps"];
   readonly send: (frame: object) => void;
   readonly receive: (handler: (frame: unknown) => void) => void;
+  /** Hands on each request of this account for an agent's terminal, with the connection that will carry it. */
+  readonly terminals?: (open: (...args: Parameters<Manager["openDirectTerminal"]>) => void) => void;
   /** Why this stop is the last one: the computer leaves the space, or it leaves without telling the space. */
   readonly withdrawal?: () => "space" | "local" | undefined;
   readonly beforeIdentityCreate?: () => void;
