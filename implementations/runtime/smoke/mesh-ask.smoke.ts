@@ -229,6 +229,8 @@ const turnAccepts = new Map<string, Record<string, unknown>>();
 /** Cell knob: refuse the next relay at accept, the way the real manager refuses a gone seat. */
 let refuseNextTurn: EpEnvelopeError | undefined;
 
+/** How long the stand-in Manager takes for the next turn, when a cell sets it. */
+let nextTurnTakesMs = 0;
 const turnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const args = (ctx.request.args ?? {}) as Record<string, unknown>;
   const goalId = ctx.request.id;
@@ -263,13 +265,19 @@ const turnHandler = async (ctx: EpServeContext): Promise<unknown> => {
     deadlineAt, executor: { lifecycleUid: MGR_IID, epoch: EXEC_EPOCH },
   };
   turnAccepts.set(goalId, acceptance);
+  const takes = nextTurnTakesMs;
+  nextTurnTakesMs = 0;
+  if (takes > 0) await wait(takes);
   return acceptance;
 };
 
+/** Every relay the stand-in Manager ended by a cancel, with the state it ended in. */
+const withdrawn = new Map<string, string>();
 const cancelHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const { goalId, mode = "graceful" } = (ctx.request.args ?? {}) as { goalId: string; mode?: "graceful" | "terminate" };
   await requestGoalCancel(goalCtx, { request: ctx.subject, goalId, mode });
   const { fact } = await commitGoalResult(goalCtx, { ref: goalRefOf(ctx.subject, goalId), now: Date.now(), cause: "cancel", committer: { instanceId: MGR_IID, epoch: EXEC_EPOCH } });
+  withdrawn.set(goalId, fact.state);
   return { goalId, state: fact.state };
 };
 
@@ -901,9 +909,24 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
   }
 }
 
+{
+  console.log("• 13 — an ask that is cancelled and falls due while it is told to its agent ends as cancelled");
+  const h = mk("ak-13");
+  const seat = await spawnSeat(h, "13");
+  const step = stepCtx(token("dueAndCancelled"));
+  nextTurnTakesMs = 1_800;
+  const asked = safe(h.ask({ agent: seat, schema: { estimate: "number" }, deadline: "1s" } as never, step.ctx));
+  await wait(500);
+  step.cancel("a race decided against this branch");
+  const got = await withDeadline(asked, 15_000, "the cancelled ask") as { name?: string; code?: string } | undefined;
+  c("the ask unwinds as Cancelled, not as its own deadline",
+    got?.name === "Cancelled" && turnInvokes.some(({ goalId }) => goalId === token("dueAndCancelled")), JSON.stringify(got));
+  c("and the agent is no longer asked: its relay is withdrawn before the ask ends", withdrawn.get(token("dueAndCancelled")) === "cancelled", [...withdrawn]);
+}
+
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
-const EXPECTED_CELLS = 56;
+const EXPECTED_CELLS = 58;
 const ran = ok + fail;
 console.log(`mesh-ask.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
