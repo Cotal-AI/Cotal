@@ -102,5 +102,8 @@ for (const [name, answer, reason] of [["permission-denied", refused("permission-
   assert.equal(accountSteps(status([{ ...base, mode: "account", cloud: { state: "retrying", since: "x", reason: "refused" } }])).length, 0, "a retrying read is left to the service");
   const other = accountSteps(status([{ ...base, mode: "account" }, { ...base, idpUrl: "https://hack.cotal.ai/api/auth", mode: "sign-in-required" }]));
   assert.deepEqual(other.map(step => step.found), ["Sign in to hack.cotal.ai again to keep using this computer from your spaces."], "one step per account that needs it, named by host when the provider is not known");
-  console.log("PASS account step: removed and expired sign-ins need the person, a retrying read gets 0 steps");
+  const damaged = status([{ ...base, mode: "sign-in-required" }]) as { account: Record<string, unknown> };
+  damaged.account.unread = "Cotal couldn't read accounts.json.";
+  assert.deepEqual(accountSteps(damaged as never), [{ step: "account", outcome: "cannot", found: "Cotal couldn't read accounts.json." }], "no sign-in is asked for while none can be saved");
+  console.log("PASS account step: removed and expired sign-ins need the person, a retrying read gets 0 steps, and saved accounts that can't be read ask for no sign-in");
 }
