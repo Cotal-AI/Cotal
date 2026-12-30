@@ -87,7 +87,7 @@ export class PendingRetirements {
   private readonly files: StoppedAgents;
 
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: PendingRetirementsDeps, private readonly state: ManagerStartState) {
-    this.files = new StoppedAgents(config.workspaceRoot, config.space);
+    this.files = new StoppedAgents(config);
   }
 
   private get dir(): string { return join(this.config.workspaceRoot, ".cotal", "seat-records", this.config.space); }

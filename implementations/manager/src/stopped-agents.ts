@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { endPinnedProcess, pinnedProcessState, pinProcess, writeSecretFileAtomic, type AgentHandle, type PinnedProcess, type RuntimeReference } from "@cotal-ai/core";
 import { bootIdentity, isBootIdentity } from "@cotal-ai/workspace";
 import { z } from "zod";
+import type { ManagerConfig } from "./manager-config.js";
 import { readOwnedPrivateFile } from "./owned-private-file.js";
 import { requireRuntimeReap, type ExecutionRuntime } from "./runtime/index.js";
 import { processHost, processHostRefusal, stoppedOnEarlierBoot } from "./runtime/stopped-processes.js";
@@ -55,8 +56,9 @@ export function stoppedAgentOf(lifecycleUid: string, handle: AgentHandle | undef
 
 /** The files of one space's stopped agents. */
 export class StoppedAgents {
-  private readonly dir: string;
-  constructor(root: string, space: string) { this.dir = join(root, ".cotal", "stopped-agents", space); }
+  /** The Manager builds its parts before it has filled in this object, so the folder is worked out at each use. */
+  constructor(private readonly config: Readonly<Pick<ManagerConfig, "workspaceRoot" | "space">>) {}
+  private get dir(): string { return join(this.config.workspaceRoot, ".cotal", "stopped-agents", this.config.space); }
   private path(lifecycleUid: string): string { return join(this.dir, `${lifecycleUid}${ENDING}`); }
 
   write(agent: StoppedAgent): void {
