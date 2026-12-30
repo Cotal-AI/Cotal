@@ -798,6 +798,7 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   try {
     r = await runSetup({
       paths, daemonHome: home, space, peerUid, peerPid, waitSeconds, report, version: binVersion(), noManager: values["no-manager"] === true,
+      keepAsking: values["no-manager"] !== true && presentation !== "json" && process.stdin.isTTY === true && process.stderr.isTTY === true && !inputDisabledByFlag() && process.env.COTAL_NO_PROMPT !== "1",
       ...(idp !== undefined ? { idp } : {}),
       discoveryPins: choice?.discoveryPins,
       ...(values["client-id"] !== undefined ? { clientId: values["client-id"] } : {}),
