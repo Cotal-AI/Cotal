@@ -199,8 +199,9 @@ async function main(): Promise<void> {
       experimental: { location_idle_timeout: "1 second" },
       provider: { smoke: { npm: "@ai-sdk/openai-compatible", name: "Smoke", options: { baseURL: `http://127.0.0.1:${modelPort}/v1` },
         models: {
-          echo: { name: "Echo", tool_call: true, limit: { context: 16384, output: 2048 } },
-          alternate: { name: "Alternate", tool_call: true, limit: { context: 16384, output: 2048 } },
+          // The Cotal tools alone fill most of a 16k window. OpenCode compacts a full window instead of asking the model.
+          echo: { name: "Echo", tool_call: true, limit: { context: 200_000, output: 2048 } },
+          alternate: { name: "Alternate", tool_call: true, limit: { context: 200_000, output: 2048 } },
         } } },
       small_model: "smoke/echo",
       model: "smoke/echo",
