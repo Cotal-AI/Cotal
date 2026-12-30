@@ -348,6 +348,10 @@ In Auto, Claude Code doesn't check these calls either.
 In a mode that asks, every other Cotal tool asks, such as starting or stopping an agent, changing a persona, running a workflow, calling a service or sending a file. In `plan`, an agent with a terminal asks before it answers or listens too. A [structured session](#open-a-structured-session) doesn't.
 What the agent can read and where it can write stays the same. To be asked for one of these tools too, add a rule to your Claude Code settings, for example `"ask": ["mcp__cotal__cotal_send"]` under `permissions`. A `deny` rule wins as well.
 
+In every mode, Claude's file tools can't change the records Cotal keeps in the project's `.cotal` folder, such as how an
+agent was started, its saved conversation, the broker's files and credentials. Agent files in `.cotal/agents` stay open
+to it. See [Cotal's own records](claude-connector-reference.mdx#own-records) for the folders and the limits.
+
 Cotal never accepts Claude's first-run style, login, or Bypass Permissions warning.
 Complete the first run yourself before using managed launches.
 Managed launches in Claude's terminal accept the selected workspace through its native trust dialog.

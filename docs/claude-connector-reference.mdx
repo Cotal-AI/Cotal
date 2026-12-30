@@ -966,12 +966,28 @@ records each change as it is made. An agent whose Auto was paused when it stoppe
 
 Through these two files an agent can't get above the mode of its launch. It can undo a mode that you
 lowered, because the files belong to the user the agent runs as. So does the Manager's record, so this is
-no protection from an agent that rewrites Cotal's own records. One that runs shell commands without
-asking can. So can one in `acceptEdits` whose working folder holds the `.cotal` folder, because Claude
-Code lets it change files there without asking. In `default` an agent needs your yes.
+no protection from an agent that rewrites Cotal's own records. One that runs any program without asking
+can. Claude's file tools can't: see [Cotal's own records](#own-records). In `default` an agent needs your
+yes to run a program.
 
 A structured session launched with Full access starts again only where this computer still allows that,
 even if you lowered its mode since.
+
+### Cotal's own records [#own-records]
+
+Each launch denies Claude Code edits in these folders of the project's `.cotal` folder, in every permission
+mode, Full access included:
+
+- **How agents were started, and their conversations:** `run`, `claude-sessions`, `seat-records`, `seat-stores`, `stopped-agents`, `continuity`
+- **The broker's files and the credentials:** `nats`, `auth`, `account-jwts`, `space.<hex>`
+
+The rule covers Claude's file tools and the file commands it recognizes in a shell command, such as `rm`,
+`mv`, `cp` and `sed`. It doesn't cover another program that the agent runs. An agent can still write an
+agent file in `.cotal/agents`. A running agent gets the rule with its next start.
+
+A project whose path holds `*`, `?`, a line break, a parenthesis without its partner or, outside Windows, a
+backslash gets no such rule, because such a path has no safe form in one. Neither does one on a Windows
+network share.
 
 ### A linked conversation's permissions [#linked-permissions]
 
