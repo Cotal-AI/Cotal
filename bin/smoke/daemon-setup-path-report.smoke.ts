@@ -114,6 +114,8 @@ async function runCell(opts: CellOptions): Promise<void> {
     DO_NOT_TRACK: "1",
     NO_COLOR: "1",
   };
+  // The app's setup takes the login shell's PATH, and a computer's own start files can replace the one that is handed over.
+  for (const file of [".profile", ".zprofile"]) writeFileSync(join(home, file), `PATH='${env.PATH}'; export PATH\n`);
 
   const paths = daemonPaths(env, cotalHome);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
