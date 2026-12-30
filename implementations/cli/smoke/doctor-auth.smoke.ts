@@ -320,7 +320,7 @@ try {
   {
     const named = await runDoctor({ json: true }), bare = await runDoctor({ json: true }, []);
     assert.deepEqual(bare, named, "bare `doctor` reports what `doctor auth` reports");
-    for (const [values, positionals] of [[{ fix: true }, []], [{ fix: "false" }, []], [{ fix: "false" }, ["auth"]], [{}, ["broker"]], [{}, ["auth", "extra"]]] as const) {
+    for (const [values, positionals] of [[{ fix: true }, []], [{ fix: "false" }, []], [{ fix: "false" }, ["auth"]], [{}, ["other"]], [{}, ["auth", "extra"]]] as const) {
       const usage = await refusal(values, [...positionals]);
       assert.equal(usage.code, "USAGE_INVALID", `doctor ${positionals.join(" ")} ${JSON.stringify(values)} is a usage refusal`);
       assert.match(usage.message, /doctor auth \[--fix\]/, "it names doctor auth");

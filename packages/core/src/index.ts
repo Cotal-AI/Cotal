@@ -128,6 +128,7 @@ export * from "./members.js";
 export * from "./acls.js";
 export * from "./membership-feed.js";
 export * from "./evict.js";
+export * from "./account-connections.js";
 export * from "./lease.js";
 export * from "./liveness.js";
 export * from "./agent-file.js";

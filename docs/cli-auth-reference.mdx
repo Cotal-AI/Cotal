@@ -484,6 +484,7 @@ and the grant does not expire. See [identity & auth](identity-authority.mdx).
 ```bash
 cotal doctor [auth] [--space <space>] [--json|--plain]
 cotal doctor auth --fix [--space <space>] [--json|--plain]
+cotal doctor broker [--space <space>] [--json|--plain]
 ```
 
 `cotal doctor` runs the same check as `cotal doctor auth`. `--fix` needs the word `auth`.
@@ -646,6 +647,33 @@ verdict.
 Remaining findings, incomplete audit reads and partial/unknown repair outcomes keep classified
 finite receipts. Inspect the original renewal owner and lifecycle rather than repeating a mutation
 or creating replacement agents merely to obtain a different report.
+
+### Connections and storage of the broker [#doctor-broker]
+
+`cotal doctor broker` shows what the broker of a space knows about it. Run it on the computer that runs
+the broker, in the project folder of the stack or with `--space`. It reads only.
+
+- **Open connections:** the name each client chose, the bytes that wait for it, the messages it sent and
+  received, when it was last active and when it connected. The ones with the most waiting bytes come
+  first. An agent of a mesh with a key folder is named `cotal:<agent>`. In a space with user sign-in the
+  name is a connection id.
+- **Closed connections the broker remembers:** the reason in the broker's own words, how often each
+  reason occurred, and the newest 20. A client that reads too slowly is cut with
+  `Slow Consumer (Pending Bytes)`. Where the broker gives no reason, the report says `unknown`.
+- **Storage:** the folder, the bytes stored, the cap of `--max-file-store`, and the last failed write or
+  damage in the broker's log.
+
+The report covers every connection of the space, also those of other people. Whoever can read the
+stack's `.cotal` folder can run it, and that person holds the keys of the space already. It shows no
+addresses and no subscriptions. A connection refused at sign-in belongs to no space, so it is not listed.
+A connection the broker has just cut can stand in both lists for a few seconds.
+
+For each run the command makes a sign-in that lasts five minutes and can ask the broker for the
+connections of this one space, nothing else. It needs the key of the broker's system account, which the
+stack's folder keeps. A folder from an earlier version may not have it. The command then refuses with
+`AUTH_REQUIRED` (exit 2) and names `cotal up --rotate-sys`. A space whose broker runs elsewhere, such as
+one on Cotal Cloud, is refused with `UNSUPPORTED` (exit 2). An open space has no system account, so only
+its storage is shown. No open port is needed.
 
 
 ## Account screens [#account-screens]
