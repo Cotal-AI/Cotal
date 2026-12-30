@@ -142,6 +142,17 @@ export const piConnector: Connector = {
       linux: { script: "https://pi.dev/install.sh", shell: "sh", binDir: "~/.pi/agent/bin", needs: ["node", "npm"] },
       win32: { script: "https://pi.dev/install.ps1", binDir: "%USERPROFILE%\\.pi\\agent\\bin", needs: ["node", "npm"] },
     },
+    update: {
+      darwin: { kind: "command", argv: ["pi", "update"] },
+      linux: { kind: "command", argv: ["pi", "update"] },
+      win32: { kind: "command", argv: ["pi", "update"] },
+    },
+    // What the installer's own uninstall deletes. The folder around it holds the person's sign-in, settings and sessions.
+    remove: {
+      darwin: { kind: "paths", paths: ["~/.pi/agent/bin/pi", "~/.pi/agent/install"] },
+      linux: { kind: "paths", paths: ["~/.pi/agent/bin/pi", "~/.pi/agent/install"] },
+      win32: { kind: "paths", paths: [...["pi", "pi.cmd", "pi.ps1", "pi-launcher.js"].map(file => `%USERPROFILE%\\.pi\\agent\\bin\\${file}`), "%USERPROFILE%\\.pi\\agent\\install"] },
+    },
   },
   supportsResume: true,
   sessions: { list: listPiSavedSessions },
