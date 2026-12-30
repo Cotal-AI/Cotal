@@ -190,7 +190,7 @@ try {
   assert.ok(away.ok, away.error);
   await turn("far-dozer", far, "TURN_FAR_AWAY");
   const unfound = await owner.sleep("far-dozer");
-  check("an agent whose conversation a wake would not find keeps running", !unfound.ok && unfound.outcome === "not-executed" && /could not verify its saved conversation file/.test(unfound.error ?? "")
+  check("an agent whose conversation a wake would not find keeps running", !unfound.ok && unfound.outcome === "not-executed" && /more than 200 characters/.test(unfound.error ?? "")
     && owner["agents"].get("far-dozer")?.handle.status() === "running", unfound);
 } catch (error) {
   check(`scenario threw: ${(error as Error).stack ?? String(error)}`, false);
