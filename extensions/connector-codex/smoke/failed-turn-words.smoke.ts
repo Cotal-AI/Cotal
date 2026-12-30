@@ -266,7 +266,11 @@ for (const cycle of [["20"], ["20", "40"]]) {
   // What the shared presence code reads as the end of a turn, and as why it failed.
   const s = seat();
   const writes: unknown[][] = [];
-  const write = async (...status: unknown[]): Promise<void> => { writes.push(status); };
+  let refused: string | undefined;
+  const write = async (...status: unknown[]): Promise<void> => {
+    if (status[0] === refused) { refused = undefined; throw new Error("the connection is gone"); }
+    writes.push(status);
+  };
   const mesh = { connected: true, setStatus: write, resetStatus: write };
   const { safeStatus } = hostPresence(mesh as unknown as MeshAgent);
   const loop = new CodexTurnLoop({ agent: s.agent, surface: { driver: { busy: false }, isStopping: () => false, isReady: () => true, log: () => {}, onLatchCleared: () => {} } as unknown as CodexSupervisorSurface, safeStatus, safeCondition: async () => {} });
@@ -306,6 +310,12 @@ for (const cycle of [["20"], ["20", "40"]]) {
   check("also when that one already waits for an answer", asking.some((w) => w[2] === failed[2]) && asking.at(-1)?.[0] === "waiting", asking);
   const clean = await afterwards(() => loop.completeTurn("completed", true), () => safeStatus("working"));
   check("a completed one names no failure", clean.length > 0 && clean.every((w) => w[2] === undefined), clean);
+  refused = "working";
+  const before = writes.length;
+  await afterwards(() => loop.completeTurn("failed", true, failed[2]), () => safeStatus("working"));
+  await sleep(700);
+  const once = writes.slice(before);
+  check("a failure that went out is not told again when the status after it did not", refused === undefined && once.filter((w) => w[2] === failed[2]).length === 1 && once.at(-1)?.[0] === "working", once);
   loop.clearErrorRetry();
 }
 finish();

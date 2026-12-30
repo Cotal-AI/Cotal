@@ -44,13 +44,15 @@ export function hostPresence(agent: MeshAgent) {
   };
   /** Put back what did not go out, behind it whatever was latched since. */
   const relatch = (want: Presence[]): void => { for (const p of [...want, ...takeStatus()]) latch(p); };
-  // Requests are answered by the driver, not host-turn boundaries. Keep their waiting
-  // presence from disarming the working-to-idle completion of the same native turn.
-  // A later command or MCP item is not required for a completed turn to yield done.
+  /** Write what is in `want`, and leave in it only what did not go out. */
   const send = async (want: Presence[]): Promise<void> => {
-    for (const p of want) {
+    for (let p = want[0]; p !== undefined; p = want[0]) {
+      // Requests are answered by the driver, not host-turn boundaries. Keep their waiting
+      // presence from disarming the working-to-idle completion of the same native turn.
+      // A later command or MCP item is not required for a completed turn to yield done.
       if (p.presenceOnly) await agent.resetStatus(p.status, p.activity);
       else await agent.setStatus(p.status, p.activity, p.failure);
+      want.shift();
     }
   };
   function armStatusFlush(): void {
