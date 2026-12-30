@@ -17,6 +17,8 @@ export interface SessionGate {
   quiesce(): QuiesceReply;
   /** What `quiesce` would answer now. */
   sleepCheck(): SleepCheckReply;
+  /** End the open turn on an interrupt, which reaches the gate through no hook. */
+  interrupted(): void;
   exportState(): SessionGateState;
 }
 
@@ -80,6 +82,8 @@ export function createSessionGate(
     session: () => current?.id,
     quiesce: () => quiesceClaudeSession(agent, checked(), busy(), held()),
     sleepCheck: () => checkClaudeSleep(agent, checked(), busy(), held()),
+    // Work an earlier turn reported goes on. What the interrupted turn started is not known.
+    interrupted: () => { turnOpen = false; if (background === "none") background = "unknown"; },
     exportState: () => ({ session: current ? { ...current } : undefined, turnOpen, background }),
   };
 }

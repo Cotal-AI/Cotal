@@ -133,6 +133,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     surfaced: (items) => wake?.surfaced(items),
     orientation: async () => (agent.connected ? orientationCard(agent, config, "claude-code", env) : undefined),
     idle: () => turns.idle(),
+    interrupted: () => gate.interrupted(),
     running: () => surface.claudePid === undefined || runsUnder(surface.claudePid),
     ...(handoff ? { initial: { turnOpen: handoff.turnOpen, lastDelivery: handoff.lastDelivery } } : {}),
   });

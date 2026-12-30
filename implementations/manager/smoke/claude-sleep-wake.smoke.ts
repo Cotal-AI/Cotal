@@ -512,7 +512,7 @@ try {
       await peer!.unicastAttributed(rowOf(name)!.card.id, text);
       assert.ok(await until(() => {
         const entries = logEntries(), at = entries.findIndex((e) => e.reply?.includes(text));
-        return at >= 0 && (launchOptions !== undefined || entries.slice(at).some((e) => e.seat === name && e.hook === "Stop"));
+        return at >= 0 && (launchOptions !== undefined || entries.slice(at).some((e) => e.seat === name && (e.hook === "Stop" || e.hook === "interrupted")));
       }, 20_000), `${name} did not finish its turn`);
       assert.ok(await until(() => rowOf(name)?.status === "idle", 15_000));
     };
@@ -568,8 +568,16 @@ try {
   const unsaid = await terminal.sleep({ check: true });
   check("the checked agent is as it was and took the next message; a turn end that reports no work leaves it unknown",
     terminal.state() === beforeCheck && terminal.answers(unsaid, "unknown"), { unsaid, same: terminal.state() === beforeCheck });
+  reports({ interrupted: true });
+  await terminal.turn("TURN_A_PERSON_STOPS");
+  const afterInterrupt = await terminal.sleep({ check: true });
+  check("an agent whose turn a person interrupted can sleep, and work of that turn is not known", terminal.answers(afterInterrupt, "unknown"), afterInterrupt);
   reports({ background_tasks: [command], session_crons: [once] });
   await terminal.turn("TURN_BEFORE_NOW");
+  reports({ interrupted: true });
+  await terminal.turn("TURN_STOPPED_WHILE_A_COMMAND_RUNS");
+  const stillHeld = await terminal.sleep({ check: true });
+  check("a command from before the interrupted turn still holds sleep", refusedWith(stillHeld, heldText(terminalName, "command")), stillHeld);
   const forced = await terminal.sleep({ now: true });
   const asleepCheck = await manager.sleep(terminalName, undefined, { check: true });
   check("sleep with now goes ahead with a running background command, and a check then says that the agent is asleep",
@@ -603,7 +611,7 @@ try {
   if (root) rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 40 - skipped;
+const EXPECTED_CHECKS = 42 - skipped;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
