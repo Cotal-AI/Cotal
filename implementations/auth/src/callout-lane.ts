@@ -113,7 +113,7 @@ async function loadLaneMaterial({ space, server, secrets }: CalloutLaneOptions) 
 }
 
 /** The lane composition. Only in-package smoke fixtures can supply a probe. */
-export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe?: LaneProbe): Promise<CalloutLane> {
+export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe?: LaneProbe, releasePolicy?: import("./release-policy.js").ReleasePolicy): Promise<CalloutLane> {
   const { space, server, root } = options;
   const dir = userAuthStateDir(root, space);
   const log = options.log ?? ((l: string) => console.error(l));
@@ -221,6 +221,7 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
       chat: chatConnectAuthority({ space, dir, registry, now: Date.now }),
       gate: managerGateReads({ space, authKv: registryStores(registry).authKv, recordsJsm, localManager: () => loadManagerInstanceIdentity(root, space) }),
       recordsJsm,
+      releasePolicy,
       refuse: () => {
         if (stopping) throw new EpEnvelopeError("unavailable", `this auth callout lane for space "${space}" is stopping; retry shortly`);
       },

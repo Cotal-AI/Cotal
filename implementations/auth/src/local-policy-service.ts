@@ -20,11 +20,11 @@ type Options = LocalPolicyPlacement & {
   attachReader: (reader: Pick<ReturnType<typeof accessRulePolicy>, "check" | "release">) => void | Promise<void>;
 };
 
-function localLogAuthority(live: () => boolean, limits: RequestLogLimits): RequestLogAuthority {
+export function localLogAuthority(live: () => boolean, limits: RequestLogLimits): RequestLogAuthority {
   let accepting = false;
   let latest = 0;
   return {
-    // This private placement admits only local policy appends. It cannot authorize tag or registration work.
+    // This private placement admits only person-rule settings, removals and checkpoints.
     read() {
       if (!live()) return null;
       latest = Math.max(latest, Date.now());
@@ -37,8 +37,10 @@ function localLogAuthority(live: () => boolean, limits: RequestLogLimits): Reque
     },
     excludes: () => false,
     async accept(cut, append) {
+      const allowed = cut.kind === "checkpoint" || cut.kind === "end" && cut.personForbid === "set"
+        || cut.kind === "policy" && cut.personForbid === "remove";
       if (!live() || accepting || cut.epoch !== 1 || cut.at !== latest || cut.row || cut.audit || cut.checked
-        || (cut.kind !== "policy" && cut.kind !== "checkpoint")) return "authority";
+        || !allowed) return "authority";
       accepting = true;
       try { return await append(); } finally { accepting = false; }
     },

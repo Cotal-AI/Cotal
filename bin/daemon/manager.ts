@@ -232,13 +232,14 @@ function refreshFailed(l: Live, child: ManagerChild, error: unknown, space: stri
   }
 }
 
-async function selectRunningAgent(local: Live | undefined, lifecycleUid: string) {
+/** `direct` is for what this computer does alone. It needs the Manager's own list, and neither its connection nor the space's access. */
+async function selectRunningAgent(local: Live | undefined, lifecycleUid: string, direct = false) {
   const child = local?.child;
   const instanceId = local?.view.instanceId;
-  if (accessUnconfirmed(local)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", SPACE_ACCESS_ACTION_REFUSAL, { native: { code: "SPACE_ACCESS_UNCONFIRMED" } });
-  if (!local || !child || !instanceId || local.stopping || local.view.state !== "answering")
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "The Manager for this local agent is not answering.");
-  const selected = (await readHostedAgents(child)).find(agent => agent.lifecycleUid === lifecycleUid);
+  if (!direct && accessUnconfirmed(local)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", SPACE_ACCESS_ACTION_REFUSAL, { native: { code: "SPACE_ACCESS_UNCONFIRMED" } });
+  const silent = () => new CommandFailure("refused", "TARGET_UNAVAILABLE", "The Manager for this local agent is not answering.");
+  if (!local || !child || !instanceId || local.stopping || !direct && local.view.state !== "answering") throw silent();
+  const selected = (await readHostedAgents(child).catch(error => { throw direct ? silent() : error; })).find(agent => agent.lifecycleUid === lifecycleUid);
   if (!selected?.id || selected.state !== "running")
     throw new CommandFailure("refused", "TARGET_NOT_FOUND", "The selected local agent is no longer running.");
   if (local.child !== child || local.stopping || local.view.instanceId !== instanceId)
@@ -249,7 +250,7 @@ async function selectRunningAgent(local: Live | undefined, lifecycleUid: string)
 export function hostedAgentActions(home: string, live: ReadonlyMap<string, Live>) {
   return {
     async terminalAgent(space: string, lifecycleUid: string): Promise<{ argv: string[] }> {
-      const { name, instanceId, terminal } = await selectRunningAgent(live.get(space), lifecycleUid);
+      const { name, instanceId, terminal } = await selectRunningAgent(live.get(space), lifecycleUid, true);
       if (terminal === false) throw new CommandFailure("refused", "UNSUPPORTED", `${name} runs without a terminal, so there is none to open. Work with it in the dashboard.`);
       const argv = daemonArgv();
       return { argv: [argv[0]!, argv.at(-1)!, "attach", name, "--on", instanceId, "--space", space] };

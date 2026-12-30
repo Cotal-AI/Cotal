@@ -1,7 +1,9 @@
+import { isDeepStrictEqual } from "node:util";
 import type { RegistrationHead } from "./channel-tag-store.js";
 import { changeKey, type PolicyChangeEntry } from "./channel-tag-policy-head.js";
-import { openRecord, readPolicyChangeDocument, type CutChangeDocument, type PolicyChangeDocument, type PolicyDocumentBytes, type PolicyObligation } from "./policy-change-document.js";
+import { obligationChangeId, openRecord, readPolicyChangeDocument, type CutChangeDocument, type PolicyChangeDocument, type PolicyDocumentBytes, type PolicyObligation } from "./policy-change-document.js";
 import { sameIds, type PolicyLifecycleRun } from "./policy-lifecycle-run.js";
+import type { PolicyRecords } from "./policy-records.js";
 
 export type CutWaiting = "eviction" | "consumer" | "purge" | "decision" | "earlier-narrowing";
 export type CutStanding =
@@ -55,32 +57,45 @@ function waitSatisfied(waitIds: readonly string[], lifecycle: string, cutRevisio
   return record !== undefined && !("status" in record) && BigInt(record.enforced) >= BigInt(cutRevision);
 }
 
-/** Derives a cut's retained answer from the documents named by the head and provisional run evidence. */
-export function cutStanding(head: RegistrationHead, documents: PolicyDocumentBytes, runs: Readonly<Record<string, PolicyLifecycleRun>>, changeId: string): CutStanding {
-  const entry = head.cut?.changes[changeKey(changeId)];
+/** Derives standing from the head's documents, the archived cut's document if needed, and provisional run evidence. */
+export function cutStanding(head: RegistrationHead, documents: PolicyDocumentBytes, runs: Readonly<Record<string, PolicyLifecycleRun>>, changeId: string, records: PolicyRecords): CutStanding {
+  if (!isDeepStrictEqual(records.at, head.cut?.records)) return { status: "unreadable", changeId };
+  const archived = records.left.get(changeId), held = head.cut?.changes[changeKey(changeId)];
+  const entry = held?.kind === "cut" ? held : archived && { kind: "cut" as const, revision: archived.revision, document: archived.document, open: false };
   if (entry === undefined || entry.kind !== "cut") return { status: "unreadable", changeId };
   const source = readChange(head, documents, changeId, entry);
   if ("status" in source) return source;
   if (source.kind !== "cut") return fail("a cut entry names an end");
+  if (archived && held?.kind !== "cut" && (!source.decisionsServed || source.obligations.some(row => row.mark.state !== "closed"))) return { status: "unreadable", changeId };
   const all: PolicyChangeDocument[] = [];
   for (const [key, named] of Object.entries(head.cut?.changes ?? {})) {
     const id = key.slice("policychange.".length), read = readChange(head, documents, id, named);
     if ("status" in read) return read;
     all.push(read);
   }
-  for (const wait of source.waits.records) {
+  const cutRevision = BigInt(source.revision);
+  const stillNamed = (id: string) => {
+    const current = head.cut?.changes[changeKey(id)];
+    return current !== undefined && BigInt(current.revision) <= cutRevision;
+  };
+  const waits = source.waits.records.flatMap(wait => {
+    const ids = wait.ids.filter(id => stillNamed(obligationChangeId(id)));
+    return ids.length ? [{ lifecycle: wait.lifecycle, ids }] : [];
+  });
+  for (const wait of waits) {
     if (wait.ids.some(id => !all.some(document => document.obligations.some(row => row.lifecycle === wait.lifecycle && row.id === id)))) return { status: "unreadable", changeId };
     const record = openRecord(all, wait.lifecycle);
     if (record !== undefined && "status" in record) return record;
   }
-  for (const wait of source.waits.unresolved) if (!all.some(document => document.changeId === wait.endId && document.kind === "end-membership")) {
+  const unresolved = source.waits.unresolved.filter(wait => stillNamed(wait.endId));
+  for (const wait of unresolved) if (!all.some(document => document.changeId === wait.endId && document.kind === "end-membership")) {
     return { status: "unreadable", changeId: wait.endId };
   }
-  const earlier = source.waits.records.some(wait => {
+  const earlier = waits.some(wait => {
     const ownOpen = source.obligations.some(row => row.lifecycle === wait.lifecycle && row.mark.state === "open");
     return !ownOpen && !waitSatisfied(wait.ids, wait.lifecycle, source.revision, all);
   })
-    || source.waits.unresolved.some(wait => {
+    || unresolved.some(wait => {
       const end = all.find(document => document.changeId === wait.endId && document.kind === "end-membership");
       if (end === undefined) return true;
       if (end.unresolved.some(principal => principal.kind === wait.principal.kind && principal.id === wait.principal.id)) return true;

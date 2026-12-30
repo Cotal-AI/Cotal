@@ -60,6 +60,8 @@
  * Run: tsx bin/smoke/daemon-service-connect.smoke.ts   (Linux only; needs nats-server)
  * Running-seat shutdown: --hosting-only --account-only --stop-seat-only, optionally --three-seats
  * and --account-hosted (without service endpoints).
+ * An agent's terminal on its own computer, with the space out of reach: the same with --account-hosted
+ * and --desktop-agent-attach-probe.
  * Account startup intent: --hosting-only --account-only --account-restart-repro, optionally
  * --account-hosted. Uses power cuts, a held initial account reply, and offline/legacy controls.
  * Hosted startup collision: --hosting-only --account-only --account-hosted --manager-start-single-flight.
@@ -167,6 +169,9 @@ const upgradeFixture = process.env.COTAL_DAEMON_UPGRADE_FIXTURE;
 const retiredAppRuntime = process.env.COTAL_DAEMON_RETIRED_APP_RUNTIME;
 const upgrading = ["--upgrade-repro", "--update-repro", "--setup-upgrade-repro"].some((flag) => process.argv.includes(flag));
 const retainHostedRepro = process.argv.includes("--retain-hosted-repro");
+const terminalProbe = process.argv.includes("--desktop-agent-attach-probe");
+/** The Manager runs as a unit of its own, as under the installed service. An owned stand-in for systemd starts it. */
+const managerUnits = retainHostedRepro || terminalProbe;
 const repairMoveArm = process.argv.find(arg => arg.startsWith("--repair-move-arm="))?.split("=")[1];
 const retainedLateIdentity = process.argv.includes("--retained-late-identity");
 const retainedSelfUpdate = process.argv.includes("--retained-self-update");
@@ -1044,7 +1049,7 @@ if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-e
 } else if (${realManagerUnits} && ["show", "stop", "kill"].includes(args[2]) && args.slice(3).some(arg => /^cotal-(?:manager|daemon-worker)-[a-f0-9-]+\\.service$/.test(arg))) {
   const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
   process.exit(r.status ?? 89);
-} else if (${retainHostedRepro} && args[2] === "show" && /^cotal-manager-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
+} else if (${managerUnits} && args[2] === "show" && /^cotal-manager-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
   const fs = require('node:fs');
   const file = ${JSON.stringify(native)} + '/' + args.at(-1);
   if (!args.includes('--value') && args.some(arg => arg.includes('InvocationID'))) console.log('InvocationID=' + require('node:crypto').createHash('sha256').update(args.at(-1)).digest('hex').slice(0,32));
@@ -1079,7 +1084,7 @@ if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-e
   if (${retainedInterruptedLogout || damagedLogoutCase === "restored"}) process.kill(process.ppid, 'SIGKILL');
 } else process.exit(89);
 `, { mode: 0o700 });
-    if (retainHostedRepro) writeFileSync(join(native, "systemd-run"), `#!${process.execPath}
+    if (managerUnits) writeFileSync(join(native, "systemd-run"), `#!${process.execPath}
 const args = process.argv.slice(2);
 const match = /^--unit=(cotal-(?:manager${realManagerUnits ? "|daemon-worker" : ""})-[a-f0-9-]+\\.service)$/.exec(args.find(arg => arg.startsWith('--unit=')) ?? '');
 const work = args.find(arg => arg.startsWith('--working-directory='));
@@ -2739,7 +2744,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       const cliLifecycle = grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: fixture.cliUid, scope: ["supervise", "spawn", "run", "role:default"], allowSubscribe: [">"], allowPublish: [">"] }).lifecycleUid!;
       const original = findMesh(ON)!;
       const published = await (await fetch(`${svc[0]!.publicUrl!.replace(/\/$/, "")}/.well-known/cotal-mesh`)).json() as { server: string; tlsRequired?: boolean; userAuth: NonNullable<MeshEntry["userAuth"]> };
-      if (managerUpdateRepro || liveProbeRepro || process.argv.includes("--cold-restart-repro") || process.argv.includes("--slow-status-repro") || process.argv.includes("--hosted-latency")) published.server = brokerPathUrl;
+      if (terminalProbe || managerUpdateRepro || liveProbeRepro || process.argv.includes("--cold-restart-repro") || process.argv.includes("--slow-status-repro") || process.argv.includes("--hosted-latency")) published.server = brokerPathUrl;
       const deliveryStore = new MemoryStore({ kind: "injected", coordinate: `memory:delivery:${ON}` });
       const composition = { injected: true } as const;
       await deliveryStore.put(deliveryCredsKey(ON, composition), await mintCreds(ctx[0]!.auth, newIdentity(), "delivery"));
@@ -3280,7 +3285,7 @@ process.stdin.once('data', () => {
        const recoveryBin = join(root, "application-bin");
        mkdirSync(recoveryBin, { mode: 0o700 });
        env.PATH = `${recoveryBin}:${env.PATH}`;
-        if (retainHostedRepro && !realManagerUnits) env.INVOCATION_ID = "00000000000000000000000000000001";
+        if (managerUnits && !realManagerUnits) env.INVOCATION_ID = "00000000000000000000000000000001";
        if (realManagerUnits) env.DBUS_SESSION_BUS_ADDRESS = realUserBus;
        if (realManagerUnits && retainedAutoUpdate) env.npm_config_prefix = globalPrefix;
        if (retainedReadOnlyInstall) chmodSync(join(globalPrefix, "lib/node_modules"), 0o555);
@@ -5251,14 +5256,13 @@ process.stdin.once('data', () => {
                 check("A refusal logged once without a startup failure", accessLog.split("\n").filter(line => line.includes("could not confirm this computer's access")).length === 1
                   && !accessLog.includes(`the Manager for ${ON} did not start`));
                 const exchanges = exchangeReads.length;
-                for (const op of ["agent-terminal", "agent-stop"] as const) {
-                  const result = await exchangeDesktopRequest({ paths }, { ...request, op });
-                  assert.ok(!result.ok);
-                  assert.equal(result.error.message, action);
-                  assert.ok("native" in result.error);
-                  assert.deepEqual(result.error.native, { code: "SPACE_ACCESS_UNCONFIRMED" });
-                }
-                check("E both actions refuse before an exchange and the seat stays running", exchangeReads.length === exchanges
+                const refusedStop = await exchangeDesktopRequest({ paths }, { ...request, op: "agent-stop" });
+                assert.ok(!refusedStop.ok);
+                assert.equal(refusedStop.error.message, action);
+                assert.ok("native" in refusedStop.error);
+                assert.deepEqual(refusedStop.error.native, { code: "SPACE_ACCESS_UNCONFIRMED" });
+                const ownTerminal = await exchangeDesktopRequest({ paths }, { ...request, op: "agent-terminal" });
+                check("E Stop refuses before an exchange, this computer's own terminal needs none, and the seat stays running", ownTerminal.ok && exchangeReads.length === exchanges
                   && (await observed()).agents?.some((item: any) => item.space === ON && item.agents?.some((agent: any) => agent.lifecycleUid === lifecycleUid && agent.state === "running")));
                 assert.equal(typeof baseline.pid, "number");
                 process.kill(baseline.pid, "SIGSTOP");
@@ -5294,6 +5298,8 @@ process.stdin.once('data', () => {
                 accessExchange = "refused";
                 await sleep(5_100);
                 assert.equal((await refresh()).accessObservation, waiting);
+                // The row may still say "not answering" from the 503 above, and the same words again are not logged again.
+                await waitAccount(s => row(s)?.lastRefusal === waiting, "B the account row shows the refused access again");
                 accessExchange = "timeout";
                 accessLog = "";
                 await sleep(5_100);
@@ -5343,39 +5349,61 @@ process.stdin.once('data', () => {
                 check("E control permits Stop while answering", stopped.ok);
                 return;
               }
-              if (process.argv.includes("--desktop-agent-attach-probe")) {
+              if (terminalProbe) {
                 const lifecycleUid = inventory.agents[0].lifecycleUid;
                 assert.equal(typeof lifecycleUid, "string");
                 const request = { op: "agent-terminal", space: ON, lifecycleUid } as const;
-                const answer = await exchangeDesktopRequest({ paths }, request);
-                assert.ok(answer.ok && "result" in answer && "argv" in answer.result, JSON.stringify(answer));
-                const argv = answer.result.argv;
-                assert.deepEqual(argv, [process.execPath, cliEntry, "attach", "shutdown_seat_0", "--on", manager.instanceId, "--space", ON]);
-                assert.doesNotMatch(JSON.stringify(answer), /eyJ[A-Za-z0-9_-]{12,}|Bearer /);
-                const command = argv.map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" ");
-                const attach = spawn("script", ["-qefc", command, "/dev/null"], { cwd: root, env: { ...env, TERM: "xterm" }, stdio: ["pipe", "pipe", "pipe"] });
-                let output = "";
-                let sent = false;
-                const collect = (chunk: Buffer) => {
-                  output += chunk.toString();
-                  if (!sent && /attached to/i.test(output)) {
-                    sent = true;
-                    setTimeout(() => { if (!attach.stdin.destroyed) attach.stdin.write("\x1d"); }, 100);
-                  }
+                const select = async (): Promise<readonly string[]> => {
+                  const answer = await exchangeDesktopRequest({ paths }, request);
+                  assert.ok(answer.ok && "result" in answer && "argv" in answer.result, JSON.stringify(answer));
+                  assert.doesNotMatch(JSON.stringify(answer), /eyJ[A-Za-z0-9_-]{12,}|Bearer /);
+                  return answer.result.argv;
                 };
-                attach.stdout.on("data", collect);
-                attach.stderr.on("data", collect);
-                const timeout = setTimeout(() => attach.kill("SIGTERM"), 45_000);
+                /** Runs the command as a terminal does, types once the agent's screen is there, and detaches when the text has come back. */
+                const open = async (argv: readonly string[], text: string) => {
+                  const command = argv.map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" ");
+                  const attach = spawn("script", ["-qefc", command, "/dev/null"], { cwd: root, env: { ...env, TERM: "xterm" }, stdio: ["pipe", "pipe", "pipe"] });
+                  let output = "", typed = false, back = false;
+                  const collect = (chunk: Buffer) => {
+                    output += chunk.toString();
+                    if (!typed && /attached to/i.test(output)) { typed = true; setTimeout(() => { if (!attach.stdin.destroyed) attach.stdin.write(text); }, 200); }
+                    if (typed && !back && output.includes(text)) { back = true; setTimeout(() => { if (!attach.stdin.destroyed) attach.stdin.write("\x1d"); }, 100); }
+                  };
+                  attach.stdout.on("data", collect);
+                  attach.stderr.on("data", collect);
+                  attach.stdin.on("error", () => {});
+                  const timeout = setTimeout(() => attach.kill("SIGTERM"), 45_000);
+                  try {
+                    const code = await new Promise<number | null>((resolve, reject) => { attach.once("error", reject); attach.once("close", resolve); });
+                    console.log("ATTACH PROBE", JSON.stringify({ code, output }));
+                    return { code, output, typed, back };
+                  } finally { clearTimeout(timeout); }
+                };
                 try {
-                  const code = await new Promise<number | null>((resolve, reject) => { attach.once("error", reject); attach.once("close", resolve); });
-                  check("CLI attach reaches the real hosted seat", sent && code === 0, output);
-                  console.log("ATTACH PROBE", JSON.stringify(output));
-                } finally { clearTimeout(timeout); }
-                const stopped = await exchangeDesktopRequest({ paths }, { ...request, op: "agent-stop" });
+                  const argv = await select();
+                  assert.deepEqual(argv, [process.execPath, cliEntry, "attach", "shutdown_seat_0", "--on", manager.instanceId, "--space", ON]);
+                  const online = await open(argv, "typed-while-online");
+                  check("an agent of this computer opens here, and typed text comes back", online.back && online.code === 0 && online.output.includes("on this computer"), online);
+                  cutBrokerPath();
+                  check("the space is out of reach", !(await isReachable(brokerPathUrl)));
+                  const offline = await open(await select(), "typed-while-offline");
+                  check("with the space out of reach it opens all the same, and typed text comes back", offline.back && offline.code === 0 && offline.output.includes("on this computer"), offline);
+                  const elsewhere = [...manager.instanceId as string].reverse().join("");
+                  const other = await open(argv.map(word => word === manager.instanceId ? elsewhere : word), "typed-elsewhere");
+                  check("another Manager's id opens nothing here", !other.typed && other.code !== 0, other);
+                  const log = readFileSync(join(home, "daemon", spaceSegment(ON), "manager", "manager.log"), "utf8");
+                  check("the Manager's log has one line for each opened terminal, and nothing that was typed", log.split("terminal of shutdown_seat_0 opened on this computer").length === 3 && !log.includes("typed-while"), log.slice(-2000));
+                } finally { brokerPathUp = true; }
+                let stopped = await exchangeDesktopRequest({ paths }, { ...request, op: "agent-stop" });
+                for (let i = 0; i < 45 && !stopped.ok; i++) { await sleep(2_000); stopped = await exchangeDesktopRequest({ paths }, { ...request, op: "agent-stop" }); }
                 assert.equal(stopped.ok, true, JSON.stringify(stopped));
-                await waitAccount(s => s.agents?.some((row: any) => row.space === ON && row.state === "read" && !row.agents.some((seat: any) => seat.lifecycleUid === lifecycleUid && seat.state === "running")), "terminal selection exits");
+                await waitAccount(s => s.agents?.some((row: any) => row.space === ON && row.state === "read" && !row.agents.some((seat: any) => seat.lifecycleUid === lifecycleUid && seat.state === "running")), "the stopped agent leaves the list");
                 const stale = await exchangeDesktopRequest({ paths }, request);
                 check("terminal command refuses the exited lifecycle", !stale.ok && stale.error.code === "TARGET_NOT_FOUND", stale);
+                // The Manager outlives the service, as it does under systemd, so this fixture ends it.
+                await killAndAwaitExit(child, "SIGTERM");
+                for (const unit of readdirSync(join(root, "native")).filter(name => /^cotal-manager-.*\.service$/.test(name)))
+                  try { process.kill(Number(readFileSync(join(root, "native", unit), "utf8")), "SIGKILL"); } catch { /* it has ended */ }
                 return;
               }
               if (process.argv.includes("--desktop-agent-stop")) {

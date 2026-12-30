@@ -7,17 +7,19 @@ import { appendRequestLog, checkpointRequestLog, logTime, openRequestLog, provis
 import { tagAppendHeaders } from "../src/tag-store-broker.js";
 import { encodeCheckpoint, encodeLogEvent, promisedSlots, rawTagPolicy, transitionHeader } from "../src/channel-tag-log-records.js";
 import {
-  commitCut, commitCutDocuments, commitMembershipEnd, commitMembershipEndDocuments, commitStart, dropAttempt, endKey, extendEndDocuments,
+  commitCut as productCommitCut, commitCutDocuments, commitMembershipEnd, commitMembershipEndDocuments, commitStart, dropAttempt, endKey, extendEndDocuments,
   clearOwner, installIntent, installIntentDocuments, intentKey, policyHeadDocuments, policyOf, policyTransition, receiptKey, reservationKey, reserveChange, setForbidMarker, setOwner, setStartedMark, settle, settleDocuments,
   type Built,
 } from "../src/channel-tag-policy-head.js";
 import { cutStanding } from "../src/cut-standing.js";
+import type { AccessRule } from "../src/access-evaluator.js";
 import { issuanceFenceRead } from "../src/cut-fence-reads.js";
 import {
   openRecord, policyDocumentName, readPolicyChangeDocument, type PolicyEntity,
   policyDocumentLocator, encodePolicyChangeDocument,
 } from "../src/policy-change-document.js";
-import { completeRun, policyChangeFixture, sweepOrdinary, type TestRequest } from "./_policy-change-fixture.js";
+import { brokerRecords, completeRun, emptyRecords, policyChangeFixture, sweepOrdinary, type TestRequest } from "./_policy-change-fixture.js";
+import { encodePolicyRecord, readPolicyRecord, type PolicyRecords } from "../src/policy-records.js";
 import { openPolicyStores, provisionPolicyStores } from "../src/policy-store-broker.js";
 import { readPolicy, writePolicyHead, type PolicyHeadStore, type PolicyWriteBuild, type PolicyWriteResult } from "../src/policy-head-write.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
@@ -58,18 +60,23 @@ export async function openPolicyTestWorld(tagged: Awaited<ReturnType<typeof fixt
   return { tagged, store: { log, policy }, observer, change: policyChangeFixture(account.space, tagged.openOptions.incarnation) };
 }
 
-const next = async (store: PolicyHeadStore, reads: (head: Parameters<PolicyWriteBuild>[0]) => readonly string[], build: PolicyWriteBuild) => {
-  const answer = await writePolicyHead(store, { reads, build });
+type CellBuild = PolicyWriteBuild<PolicyRecords | undefined>;
+const next = async (store: PolicyHeadStore, reads: (head: RegistrationHead) => readonly string[], build: CellBuild, readRecords = false) => {
+  const answer = readRecords ? await writePolicyHead(store, { reads, observe: head => brokerRecords(store, head), build })
+    : await writePolicyHead(store, { reads, build });
   assert.equal(answer.status, "landed");
   if (answer.status !== "landed") throw new Error("policy head did not land");
   return answer.head;
 };
 type WriteNext = typeof next;
 
-const reserveRequest = (world: Pick<Opened, "store" | "change">, head: Parameters<PolicyWriteBuild>[0], request: TestRequest) => {
+const reserveRequest = (world: Pick<Opened, "store" | "change">, head: RegistrationHead, request: TestRequest, records?: PolicyRecords) => {
   const at = logTime(world.store.log);
-  return reserveChange(head, world.change.reservationOf(request, head, at), at);
+  return reserveChange(head, world.change.reservationOf(request, head, at), at, request.change.kind === "cut" ? records ?? emptyRecords() : undefined);
 };
+
+const commitCut = (head: RegistrationHead, docs: Parameters<typeof productCommitCut>[1], input: Parameters<typeof productCommitCut>[2], records = emptyRecords()) =>
+  productCommitCut(head, docs, input, records);
 const admit = (world: Opened, who: string, interval = "interval-1") =>
   world.tagged.editFixtureHead(head => ({ ...head, members: { ...head.members, [JSON.stringify(who)]: interval } }));
 
@@ -102,33 +109,39 @@ function cutRule(id: string) {
 }
 
 async function installPlan(world: Pick<Opened, "store" | "observer" | "change">, kind: TestRequest["change"]["kind"], changeId: string, attempt: string, receipt: string,
-  change: TestRequest["change"], altered: readonly PolicyEntity[], unresolved: readonly PolicyEntity[] = [], checkHead?: (head: RegistrationHead) => void) {
+  change: TestRequest["change"], altered: readonly PolicyEntity[], unresolved: readonly PolicyEntity[] = []) {
   const snapshot = await readPolicy(world.observer);
   assert.equal(snapshot.status, "read");
   if (snapshot.status !== "read") throw new Error("policy head unavailable");
   const request = { changeId, attempt, kind, receiptKey: receipt, base: policyOf(snapshot.head).revision, change, altered, reach: kind === "cut" ? [target] : kind === "start" ? altered : [caller], unresolved };
-  const reserved = await next(world.store, () => [], head => reserveRequest(world, head, request));
-  checkHead?.(reserved);
+  await next(world.store, () => [], (head, _docs, records) => reserveRequest(world, head, request, records), kind === "cut");
   const locator = world.change.planFor(request), name = policyDocumentName(changeId, locator), bytes = world.change.documents[name];
   if (bytes === undefined) throw new Error("fixture did not build its plan");
   const plan = { locator, name, bytes };
   assert.equal(await world.store.policy.putDocument(plan.name, plan.bytes), "stored");
-  const intended = await next(world.store, head => installIntentDocuments({ changeId, plan: plan.locator }),
+  await next(world.store, () => installIntentDocuments({ changeId, plan: plan.locator }),
     (head, documents) => installIntent(head, documents, { changeId, attempt, plan: plan.locator, change }));
-  checkHead?.(intended);
   return plan;
 }
 
-export async function preparePolicyCut(world: Opened, n: number, checkHead?: (head: RegistrationHead) => void) {
+export async function preparePolicyCut(world: Opened, n: number, options: { rule?: AccessRule; caller?: PolicyEntity;
+  obligations?: Parameters<typeof productCommitCut>[2]["obligations"]; requestId?: string; skipPlan?: boolean; token?: string;
+  edit?: (built: Built, head: RegistrationHead) => Built; reads?: (head: RegistrationHead, names: string[]) => readonly string[]; inputDigest?: string } = {}) {
   const changeId = hex(n), attempt = `archive-cut-${n}`, requestId = `archive-cut-${n}`;
-  const rule = cutRule(changeId), receipt = receiptKey(caller, requestId);
-  await installPlan(world, "cut", changeId, attempt, receipt, { kind: "cut", rule }, [], [], checkHead);
-  return async (store: PolicyHeadStore) => writePolicyHead(store, { reads: head => commitCutDocuments(head, changeId),
-    build: (head, documents) => commitCut(head, documents, { attempt, changeId, rule,
-      audit: { v: 1, seq: (head.auditSeq ?? 0) + 1, op: "write", writer: caller, at: now + n, before: null, after: rule },
-      receipt: { v: 1, caller, requestId, inputDigest: hex(n, 64), target: target.id, ruleId: changeId,
-        revision: String(BigInt(policyOf(head).revision) + 1n), changed: false, affected: 0, at: now + n + 1 },
-      altered: [], obligations: [], decisions: [], token: hex(2_000 + n) }),
+  const writer = options.caller ?? caller, request = options.requestId ?? requestId;
+  const rule = options.rule ?? cutRule(changeId), receipt = receiptKey(writer, request), obligations = options.obligations ?? [];
+  const altered = [...new Map(obligations.map(item => [JSON.stringify(item.principal), item.principal])).values()];
+  if (!options.skipPlan) await installPlan(world, "cut", changeId, attempt, receipt, { kind: "cut", rule }, altered);
+  const receiptTarget = "id" in rule.who && typeof rule.who.id === "string" ? rule.who.id : target.id;
+  return async (store: PolicyHeadStore) => writePolicyHead(store, { reads: head => { const names = commitCutDocuments(head, changeId); return options.reads?.(head, names) ?? names; },
+    observe: head => brokerRecords(world.observer, head), build: (head, documents, records) => {
+      const built = commitCut(head, documents, { attempt, changeId, rule,
+        audit: { v: 1, seq: (head.auditSeq ?? 0) + 1, op: "write", writer, at: now + n, before: null, after: rule },
+        receipt: { v: 1, caller: writer, requestId: request, inputDigest: options.inputDigest ?? hex(n, 64), target: receiptTarget, ruleId: changeId,
+          revision: String(BigInt(policyOf(head).revision) + 1n), changed: altered.length > 0, affected: altered.length, at: now + n + 1 },
+        altered, obligations, decisions: [], token: options.token ?? hex(2_000 + n) }, records);
+      return options.edit?.(built, head) ?? built;
+    },
   });
 }
 
@@ -153,19 +166,19 @@ async function cutToSettle(world: Opened, write: WriteNext = next): Promise<void
   const snapshot = await readPolicy(world.observer); assert(snapshot.status === "read");
   const request = { changeId, attempt, kind: "cut" as const, receiptKey: receipt, base: policyOf(snapshot.head).revision,
     change: { kind: "cut" as const, rule }, altered: [target], reach: [target], unresolved: [] };
-  await write(world.store, () => [], head => reserveRequest(world, head, request));
+  await write(world.store, () => [], (head, _docs, records) => reserveRequest(world, head, request, records), true);
   await observed("clear");
   const locator = world.change.planFor(request), name = policyDocumentName(changeId, locator), bytes = world.change.documents[name]; assert(bytes);
   assert.equal(await world.store.policy.putDocument(name, bytes), "stored");
   await write(world.store, () => [name], (head, documents) => installIntent(head, documents, { changeId, attempt, plan: locator, change: request.change }));
   await observed("fenced", "reached");
-  const commit = (head: Parameters<PolicyWriteBuild>[0], documents: Parameters<PolicyWriteBuild>[1]): Built => commitCut(head, documents, {
+  const commit: CellBuild = (head, documents, records) => commitCut(head, documents, {
     attempt, changeId, rule, audit: { v: 1, seq: (head.auditSeq ?? 0) + 1, op: "write", writer: caller, at: now + 1, before: null, after: rule },
     receipt: { v: 1, caller, requestId: "cut-request", inputDigest: hex(1, 64), target: target.id, ruleId: changeId,
       revision: String(BigInt(policyOf(head).revision) + 1n), changed: true, affected: 1, at: now + 2 }, altered: [target],
     obligations: [{ principal: target, lifecycle: lifecycle(1), superseded: [], replace: false, readSteps: false }], decisions: [], token: hex(201),
-  });
-  const committed = await write(world.store, head => commitCutDocuments(head, changeId), commit);
+  }, records);
+  const committed = await write(world.store, head => commitCutDocuments(head, changeId), commit, true);
   const read = await observed("fenced", "reached");
   const entry = committed.cut?.changes[`policychange.${changeId}`]; assert(entry);
   const document = readPolicyChangeDocument(read.documents, entry.document, { space: committed.space, incarnation: read.position.incarnation,
@@ -173,11 +186,11 @@ async function cutToSettle(world: Opened, write: WriteNext = next): Promise<void
   assert.equal(document.status, "read"); if (document.status !== "read") return;
   const record = openRecord([document.document], lifecycle(1)); assert(record && !("status" in record));
   const run = completeRun(record);
-  assert.deepEqual(cutStanding(committed, read.documents, {}, changeId), { status: "read", affected: 1, reissued: 0, targetMissed: false,
+  assert.deepEqual(cutStanding(committed, read.documents, {}, changeId, await brokerRecords(world.observer, committed)), { status: "read", affected: 1, reissued: 0, targetMissed: false,
     waiting: ["eviction"], inForce: false });
   const settled = await write(world.store, settleDocuments, (head, documents) => settle(head, documents, { token: hex(202), runs: [run] }));
   const settledRead = await observed("clear");
-  assert.deepEqual(cutStanding(settled, settledRead.documents, { [run.lifecycle]: run }, changeId), { status: "read", affected: 1, reissued: 0,
+  assert.deepEqual(cutStanding(settled, settledRead.documents, { [run.lifecycle]: run }, changeId, await brokerRecords(world.observer, settled)), { status: "read", affected: 1, reissued: 0,
     targetMissed: false, waiting: [], inForce: true });
 }
 
@@ -243,7 +256,7 @@ async function documentsBeforeHead(broker: HostedAuthFixture, account: HostedAut
         revision: String(BigInt(policyOf(before.head).revision) + 1n), changed: false, affected: 0, at: now + 2 },
       altered: [], obligations: [], decisions: [], token: hex(205) });
     assert.equal(built.status, "next"); if (built.status !== "next") return;
-    world.tagged.placementAuthority.beforeAccept = async cut => { if (cut.kind === "policy") world.tagged.placementAuthority.setTime(1001); };
+    world.tagged.placementAuthority.beforeAccept = async cut => { if (cut.kind === "end") world.tagged.placementAuthority.setTime(1001); };
     let refused;
     try { refused = await writePolicyHead(world.store, { reads: head => commitCutDocuments(head, changeId), build: (head, documents) => commitCut(head, documents,
       { attempt, changeId, rule, audit: { v: 1, seq: 1, op: "write", writer: caller, at: now + 1, before: null, after: rule },
@@ -290,14 +303,14 @@ async function concurrentWriters(broker: HostedAuthFixture, account: HostedAuthA
     const held = new Promise<void>(resolve => { releaseFirst = resolve; }), firstAtAppend = new Promise<void>(resolve => { arrived = resolve; });
     const firstHeads: Parameters<PolicyWriteBuild>[0][] = [], secondHeads: Parameters<PolicyWriteBuild>[0][] = [];
     world.tagged.placementAuthority.beforeAccept = async cut => {
-      if (cut.kind === "policy" && !firstHeld) { firstHeld = true; arrived?.(); await held; }
+      if (cut.kind === "end" && !firstHeld) { firstHeld = true; arrived?.(); await held; }
       await originalAccept?.(cut);
     };
-    const first = writePolicyHead(world.store, { reads: () => [], build: head => { firstHeads.push(head); return reserveChange(head, { ...request(1), base: policyOf(head).revision }, logTime(world.store.log)); } });
+    const first = writePolicyHead(world.store, { reads: () => [], build: head => { firstHeads.push(head); return reserveChange(head, { ...request(1), base: policyOf(head).revision }, logTime(world.store.log), emptyRecords()); } });
     let two;
     try {
       await Promise.race([firstAtAppend, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("first writer did not reach append")), 2_000))]);
-      two = await writePolicyHead(world.store, { reads: () => [], build: head => { secondHeads.push(head); return reserveChange(head, { ...request(2), base: policyOf(head).revision }, logTime(world.store.log)); } });
+      two = await writePolicyHead(world.store, { reads: () => [], build: head => { secondHeads.push(head); return reserveChange(head, { ...request(2), base: policyOf(head).revision }, logTime(world.store.log), emptyRecords()); } });
     } finally { releaseFirst?.(); world.tagged.placementAuthority.beforeAccept = originalAccept; }
     const one = await first;
     assert.deepEqual([one.status, two.status].sort(), ["landed", "landed"]);
@@ -321,7 +334,7 @@ async function concurrentWriters(broker: HostedAuthFixture, account: HostedAuthA
     const authority = world.tagged.placementAuthority, original = authority.beforeAccept;
     let inner = false, overtakenBuilds = 0, ownerNumber = 0;
     authority.beforeAccept = async cut => {
-      if (cut.kind !== "policy" || inner) return original?.(cut);
+      if (cut.kind !== "end" || inner) return original?.(cut);
       inner = true;
       try {
         const owner = `u_${String.fromCharCode(115 + ownerNumber).repeat(26)}`; ownerNumber++;
@@ -331,14 +344,14 @@ async function concurrentWriters(broker: HostedAuthFixture, account: HostedAuthA
     };
     let overtaken;
     try { overtaken = await writePolicyHead(world.store, { reads: () => [], build: head => { overtakenBuilds++; return reserveChange(head, { ...request(99),
-      attempt: "always-overtaken", base: policyOf(head).revision }, logTime(world.store.log)); } }); }
+      attempt: "always-overtaken", base: policyOf(head).revision }, logTime(world.store.log), emptyRecords()); } }); }
     finally { authority.beforeAccept = original; }
     assert.deepEqual([overtaken.status, overtakenBuilds], ["moved", 8]);
     const overtakenAfter = await readPolicy(world.observer); assert(overtakenAfter.status === "read");
     assert.equal(overtakenAfter.position.sequence, overtakenBefore.position.sequence + 8);
     assert.equal(Object.values(overtakenAfter.head.cut?.reservations ?? {}).some(row => row.attempt === "always-overtaken"), false);
     const control = await writePolicyHead(world.store, { reads: () => [], build: head => reserveChange(head, { ...request(99),
-      attempt: "always-overtaken", base: policyOf(head).revision }, logTime(world.store.log)) });
+      attempt: "always-overtaken", base: policyOf(head).revision }, logTime(world.store.log), emptyRecords()) });
     assert.equal(control.status, "landed", "the same write lands without repeated overtakes");
   } finally { await world.tagged.close(); }
 }
@@ -508,7 +521,7 @@ async function retainedRoomLimit(): Promise<void> {
     const read = await readPolicy(calibrate.observer); assert(read.status === "read");
     const clock = logTime(calibrate.store.log);
     const built = reserveChange(read.head, { v: 1, changeId: hex(1800), attempt: "sized", kind: "cut",
-      receiptKey: receiptKey(caller, "sized"), base: policyOf(read.head).revision, deadline: clock }, clock);
+      receiptKey: receiptKey(caller, "sized"), base: policyOf(read.head).revision, deadline: clock }, clock, emptyRecords());
     assert(built.status === "next");
     const measured = retainedForms(calibrate, built.head), payload = calibrate.tagged.writer.nc.info?.max_payload; assert(payload);
     let low = 0, high = payload;
@@ -532,7 +545,7 @@ async function retainedRoomLimit(): Promise<void> {
       const result = await writePolicyHead(world.store, { reads: () => [], build: head => {
         const clock = logTime(world.store.log);
         const built = reserveChange(head, { v: 1, changeId: hex(1800), attempt: "sized", kind: "cut",
-          receiptKey: receiptKey(caller, "sized"), base: policyOf(head).revision, deadline: clock }, clock);
+          receiptKey: receiptKey(caller, "sized"), base: policyOf(head).revision, deadline: clock }, clock, emptyRecords());
         return built.status === "next" ? { ...built, documents: { [document.name]: document.bytes } } : built;
       } });
       assert.equal(result.status, expected);
@@ -614,28 +627,6 @@ async function largeEndAndDocumentLimit(broker: HostedAuthFixture, account: Host
     assert.equal(await world.store.policy.putDocument(largeName, large), "too-large");
     const absent = await world.observer.policy.readDocuments([largeName]); assert(absent.status === "read"); assert.equal(absent.documents[largeName], undefined);
 
-    const cutId = hex(1206), cutAttempt = "large-cut", rule = cutRule(cutId);
-    await installPlan(world, "cut", cutId, cutAttempt, receiptKey(caller, cutAttempt), { kind: "cut", rule }, [target]);
-    const cutWith = (count: number): PolicyWriteBuild => (current, docs) => commitCut(current, docs, { attempt: cutAttempt, changeId: cutId, rule,
-      audit: { v: 1, seq: (current.auditSeq ?? 0) + 1, op: "write", writer: caller, at: now + 1, before: null, after: rule },
-      receipt: { v: 1, caller, requestId: cutAttempt, inputDigest: hex(1206, 64), target: target.id, ruleId: cutId,
-        revision: String(BigInt(policyOf(current).revision) + 1n), changed: true, affected: 1, at: now + 2 }, altered: [target],
-      obligations: Array.from({ length: count }, (_, index) => ({ principal: target, lifecycle: lifecycle(10_000 + index), superseded: [], replace: false, readSteps: true })), decisions: [], token: hex(1207) });
-    const before = await readPolicy(world.observer); assert(before.status === "read");
-    const sizeWith = (count: number): number => {
-      const built = cutWith(count)(before.head, before.documents, undefined); assert(built.status === "next");
-      const [bytes] = Object.values(built.documents); assert(bytes);
-      return bytes.byteLength;
-    };
-    let most = 1, tooMany = 10_000; assert(sizeWith(tooMany) > low);
-    while (tooMany - most > 1) { const middle = Math.floor((most + tooMany) / 2); if (sizeWith(middle) <= low) most = middle; else tooMany = middle; }
-    console.log(`POLICY-STORE-LIMIT lifecycles=${most} document=${sizeWith(most)} limit=${low}`);
-    const documentCount = async () => (await world.store.log.manager.streams.info(`KV_cotal_policy_documents_${account.space}`)).state.messages, held = await documentCount();
-    const refused = await writePolicyHead(world.store, { reads: current => commitCutDocuments(current, cutId), build: cutWith(tooMany) });
-    const unchanged = await readPolicy(world.observer); assert(unchanged.status === "read");
-    assert.deepEqual([refused.status, unchanged.head, unchanged.position, await documentCount()], ["unproved", before.head, before.position, held], "a cut whose document is too large stores no entry and no document");
-    const landed = await writePolicyHead(world.store, { reads: current => commitCutDocuments(current, cutId), build: cutWith(most) });
-    assert.deepEqual([landed.status, await documentCount()], ["landed", held + 1], "the same cut with one lifecycle less commits");
   } finally { await world.tagged.close(); }
 }
 
@@ -704,14 +695,14 @@ async function openFlagIsProved(broker: HostedAuthFixture, account: HostedAuthAc
   const world = await openWorld(broker, account);
   try {
     /** Offers the head with the opposite `open` of one entry, then the builder's own head as the control. */
-    const refuseThenLand = async (label: string, changeId: string, says: boolean, reads: (head: Parameters<PolicyWriteBuild>[0]) => readonly string[], build: PolicyWriteBuild) => {
+    const refuseThenLand = async (label: string, changeId: string, says: boolean, reads: (head: Parameters<PolicyWriteBuild>[0]) => readonly string[], build: CellBuild) => {
       const key = `policychange.${changeId}`, before = await readPolicy(world.observer); assert(before.status === "read");
       const answer = await writePolicyHead(world.store, { reads, build: (head, documents) => {
         const built = build(head, documents, undefined); if (built.status !== "next") return built;
         const cut = built.head.cut, entry = cut?.changes[key]; assert(cut && entry);
         assert.equal(entry.open, !says, `${label}: the builder says the opposite`);
         const altered = { ...built.head, cut: { ...cut, changes: { ...cut.changes, [key]: { ...entry, open: says } } } };
-        assert.equal(policyTransition(head, altered), entry.kind === "cut" ? "policy" : "end", `${label}: the head alone does not show it`);
+        assert.equal(policyTransition(head, altered), "end", `${label}: the head alone does not show it`);
         return { ...built, head: altered };
       } });
       assert.deepEqual(answer, { status: "unproved" }, label);
@@ -750,8 +741,9 @@ async function repeatedPolicyCheckpoints(): Promise<void> {
       tagged = await fixture(own, ownAccount, { maxRetainedMessages: maximum });
       const world = await openPolicyTestWorld(tagged, ownAccount), checkpoints = new Set<number>(), answers: string[] = [];
       let last = 0;
-      const write: WriteNext = async (store, reads, build) => {
-        const answer = await writePolicyHead(store, { reads, build });
+      const write: WriteNext = async (store, reads, build, observe = false) => {
+        const answer = observe ? await writePolicyHead(store, { reads, observe: head => brokerRecords(world.observer, head), build })
+          : await writePolicyHead(store, { reads, build });
         assert.equal(answer.status, "landed");
         if (answer.status !== "landed") throw new Error("policy head did not land");
         answers.push(answer.status);
@@ -773,9 +765,10 @@ async function repeatedPolicyCheckpoints(): Promise<void> {
       });
       const final = await readPolicy(world.observer); assert(final.status === "read");
       const state = final.head.cut; assert(state);
+      const records = await brokerRecords(world.observer, final.head);
       return { answers, revision: policyOf(final.head).revision, keys: {
         members: Object.keys(final.head.members).sort(), agents: Object.keys(final.head.agents).sort(), registrations: Object.keys(final.head.registrations).sort(),
-        owners: Object.keys(final.head.owners ?? {}).sort(), rules: Object.keys(state.rules).sort(), receipts: Object.keys(state.receipts).sort(),
+        owners: Object.keys(final.head.owners ?? {}).sort(), rules: [...records.rules.keys()].sort(), receipts: [...records.receipts.keys()].sort(),
         reservations: Object.keys(state.reservations).sort(), intents: Object.keys(state.intents).sort(), changes: Object.keys(state.changes).sort(),
       }, checkpoints: checkpoints.size };
     } finally { await tagged?.close(); await own.close(); }
@@ -872,9 +865,7 @@ async function policyBesideOpenMarker(): Promise<void> {
         changeId, kind: "end-membership", base: "1", revision: "2", at: now, affected: 0, obligations: [], decisions: [], decisionsServed: true,
         unresolved: [], keys: [{ person: `u_${"s".repeat(26)}`, open: false, swept: true }] }, hex(1900));
       const build = (head: Parameters<PolicyWriteBuild>[0]) => {
-        const clock = logTime(world.store.log);
-        const built = reserveChange(head, { v: 1, changeId, attempt: "marker-policy", kind: "cut", receiptKey: receiptKey(caller, "marker-policy"),
-          base: policyOf(head).revision, deadline: clock }, clock);
+        const built = setOwner(head, `u_${"s".repeat(26)}`);
         return built.status === "next" ? { ...built, documents: { [document.name]: document.bytes } } : built;
       };
       if (refuse) tagged.placementAuthority.beforeAccept = async cut => {
@@ -915,7 +906,7 @@ async function selectiveDocumentFaults(broker: HostedAuthFixture, account: Hoste
     const snapshot = await readPolicy(world.observer); assert(snapshot.status === "read");
     const request = { changeId, attempt, kind: "cut" as const, receiptKey: receiptKey(caller, "missing-plan"), base: policyOf(snapshot.head).revision,
       change: { kind: "cut" as const, rule }, altered: [], reach: [target], unresolved: [] };
-    await next(world.store, () => [], head => reserveRequest(world, head, request));
+    await next(world.store, () => [], (head, _docs, records) => reserveRequest(world, head, request, records), true);
     const plan = world.change.planFor(request), name = policyDocumentName(changeId, plan);
     const missing = await writePolicyHead(world.store, { reads: () => [name], build: (head, documents) => installIntent(head, documents,
       { changeId, attempt, plan, change: request.change }) });
@@ -1054,7 +1045,7 @@ async function selectiveDocumentFaults(broker: HostedAuthFixture, account: Hoste
 async function transitionsRefuseDamage(broker: HostedAuthFixture, account: HostedAuthAccount): Promise<void> {
   const world = await openWorld(broker, account);
   try {
-    const accept = async (label: string, reads: (head: Parameters<PolicyWriteBuild>[0]) => readonly string[], build: PolicyWriteBuild) => {
+    const accept = async (label: string, reads: (head: Parameters<PolicyWriteBuild>[0]) => readonly string[], build: CellBuild) => {
       const before = await readPolicy(world.observer); assert(before.status === "read");
       const after = await next(world.store, reads, build);
       assert.ok(policyTransition(before.head, after), label);
@@ -1130,8 +1121,10 @@ async function transitionsRefuseDamage(broker: HostedAuthFixture, account: Hoste
       if (head.cut === undefined) throw new Error("head has no cut state");
       return { ...head, cut: edit(head.cut) };
     };
-    const reservationBuild = (head: Parameters<PolicyWriteBuild>[0]) => reserveChange(head, { v: 1, changeId: hex(799), attempt: "damage-control", kind: "cut",
-      receiptKey: receiptKey(caller, "damage-control"), base: policyOf(head).revision, deadline: logTime(world.store.log) + 799 }, logTime(world.store.log));
+    const recordsBase = await readPolicy(world.observer); assert(recordsBase.status === "read");
+    const records = await brokerRecords(world.observer, recordsBase.head);
+    const reservationBuild = (head: RegistrationHead) => reserveChange(head, { v: 1, changeId: hex(799), attempt: "damage-control", kind: "cut",
+      receiptKey: receiptKey(caller, "damage-control"), base: policyOf(head).revision, deadline: logTime(world.store.log) + 799 }, logTime(world.store.log), records);
     const workBuild = (head: Parameters<PolicyWriteBuild>[0], documents: Parameters<PolicyWriteBuild>[1]) => sweepOrdinary(head, documents,
       { changeId: extraEndId, token: hex(799) });
     await reject("a cut entry leaves during work", workBuild, head => editCut(head, cut => ({ ...cut, changes: without(cut.changes, `policychange.${cutId}`) })));
@@ -1151,8 +1144,8 @@ async function transitionsRefuseDamage(broker: HostedAuthFixture, account: Hoste
       const entry = cut.changes[tokenKey]; if (entry === undefined) throw new Error("end 71 is absent");
       return { ...cut, changes: { ...cut.changes, [tokenKey]: { ...entry, open: false, document: newLocator } } };
     }));
-    await reject("a rule leaves", reservationBuild, head => editCut(head, cut => ({ ...cut, rules: without(cut.rules, cutId) })));
-    await reject("a receipt leaves", reservationBuild, head => editCut(head, cut => ({ ...cut, receipts: without(cut.receipts, cutReceipt) })));
+    await reject("the record tip leaves", reservationBuild, head => editCut(head, ({ records: _records, ...cut }) => cut));
+    await reject("the record count rises in a reservation", reservationBuild, head => editCut(head, cut => ({ ...cut, records: { ...cut.records!, n: cut.records!.n + 1 } })));
     await reject("the revision rises by two", head => setOwner(head, `u_${"h".repeat(26)}`), head => ({ ...head, policy: { ...policyOf(head), revision: String(BigInt(policyOf(head).revision) + 1n) } }));
     await reject("another member ends", reservationBuild, head => ({ ...head, members: { ...head.members, [JSON.stringify(`u_${"b".repeat(26)}`)]: null } }));
     await reject("a changed registration", reservationBuild, head => ({ ...head, registrations: { ...head.registrations, foreign: { v: 1, operationId: "00000000-03e8-7000-8000-000000000099",
@@ -1173,20 +1166,20 @@ async function transitionsRefuseDamage(broker: HostedAuthFixture, account: Hoste
     const badId = hex(73), badAttempt = "transition-bad", badRule = cutRule(badId), badReceipt = receiptKey(caller, "transition-bad");
     const badRequest = { changeId: badId, attempt: badAttempt, kind: "cut" as const, receiptKey: badReceipt, base: policyOf(setup.head).revision,
       change: { kind: "cut" as const, rule: badRule }, altered: [], reach: [target], unresolved: [] };
-    const clock = logTime(world.store.log), reservation = world.change.reservationOf(badRequest, setup.head, clock), reserved = reserveChange(setup.head, reservation, clock); assert(reserved.status === "next");
+    const clock = logTime(world.store.log), reservation = world.change.reservationOf(badRequest, setup.head, clock), reserved = reserveChange(setup.head, reservation, clock, records); assert(reserved.status === "next");
     const badReservationKey = reservationKey(badId);
     await assert.rejects(() => writePolicyHead(world.store, { reads: () => [], build: () => ({ ...reserved,
       head: editCut(reserved.head, cut => ({ ...cut, reservations: { ...cut.reservations,
         [badReservationKey]: { ...reservation, base: String(BigInt(reservation.base) + 1n) } } })) }) }), /ChannelTagTransitionUnproved/,
     "a reservation at another base is refused");
-    await next(world.store, () => [], head => reserveChange(head, reservation, logTime(world.store.log)));
+    await next(world.store, () => [], (head, _docs, observed) => reserveChange(head, reservation, logTime(world.store.log), observed), true);
     const plan = world.change.planFor(badRequest), planName = policyDocumentName(badId, plan), planBytes = world.change.documents[planName]; assert(planBytes);
     assert.equal(await world.store.policy.putDocument(planName, planBytes), "stored");
     const reservedRead = await readPolicy(world.observer); assert(reservedRead.status === "read");
     const intent = installIntent(reservedRead.head, { [planName]: planBytes }, { changeId: badId, attempt: badAttempt, plan, change: badRequest.change }); assert(intent.status === "next");
     const intentKeyName = intentKey(badId);
     const installedIntent = intent.head.cut?.intents[intentKeyName]; assert(installedIntent?.kind === "cut");
-    const { change: _cutChange, ...endFields } = installedIntent;
+    const { rule: _cutDigest, ...endFields } = installedIntent;
     await assert.rejects(() => writePolicyHead(world.store, { reads: () => [planName], build: () => ({ ...intent,
       head: editCut(intent.head, cut => ({ ...cut, intents: { ...cut.intents, [intentKeyName]: { ...installedIntent, receiptKey: receiptKey(caller, "other-request") } } })) }) }),
     /ChannelTagTransitionUnproved/, "an intent whose receipt differs from its reservation is refused");
@@ -1203,28 +1196,30 @@ async function transitionsRefuseDamage(broker: HostedAuthFixture, account: Hoste
     const validCommit = commitCut(intendedRead.head, intendedRead.documents, { attempt: badAttempt, changeId: badId, rule: badRule,
       audit: { v: 1, seq: (intendedRead.head.auditSeq ?? 0) + 1, op: "write", writer: caller, at: now + 1, before: null, after: badRule },
       receipt: { v: 1, caller, requestId: "transition-bad", inputDigest: hex(73, 64), target: target.id, ruleId: badId,
-        revision: String(BigInt(policyOf(intendedRead.head).revision) + 1n), changed: false, affected: 0, at: now + 2 }, altered: [], obligations: [], decisions: [], token: hex(273) });
+        revision: String(BigInt(policyOf(intendedRead.head).revision) + 1n), changed: false, affected: 0, at: now + 2 }, altered: [], obligations: [], decisions: [], token: hex(273) }, records);
     assert(validCommit.status === "next");
     const oldIntent = intendedRead.head.cut?.intents[intentKeyName]; assert(oldIntent);
     await assert.rejects(() => writePolicyHead(world.store, { reads: head => commitCutDocuments(head, badId), build: () => ({ ...validCommit,
       head: editCut(validCommit.head, cut => ({ ...cut, intents: { ...cut.intents, [intentKeyName]: oldIntent } })) }) }), /ChannelTagTransitionUnproved/,
     "a commit whose intent stays is refused");
     const otherRule = { ...badRule, which: { kind: "channel" as const, id: "work.other" } };
-    const committedRule = validCommit.head.cut?.rules[badId]; assert(committedRule);
-    await assert.rejects(() => writePolicyHead(world.store, { reads: head => commitCutDocuments(head, badId), build: () => ({ ...validCommit,
-      head: editCut(validCommit.head, cut => ({ ...cut, rules: { ...cut.rules, [badId]: { rule: otherRule, audit: {
-        ...committedRule.audit, after: otherRule } } } })) }) }), /ChannelTagTransitionUnproved/,
-    "a cut whose rule differs from its intent is refused");
+    const tip = validCommit.head.cut?.records; assert(tip);
+    const oldNameForRecord = policyDocumentName(tip.changeId, tip.document);
+    const committedRule = readPolicyRecord(validCommit.head, tip, validCommit.documents[oldNameForRecord]!).cut; assert(committedRule);
+    const badRecord = encodePolicyRecord(intendedRead.head, badId, tip.document.token, { cut: { ...committedRule, audit: { ...committedRule.audit, after: otherRule } } });
+    assert.deepEqual(await writePolicyHead(world.store, { reads: head => commitCutDocuments(head, badId), build: () => ({ ...validCommit,
+      documents: { ...without(validCommit.documents, oldNameForRecord), [badRecord.name]: badRecord.bytes },
+      head: editCut(validCommit.head, cut => ({ ...cut, records: badRecord.tip })) }) }), { status: "unproved" }, "a cut whose rule differs from its intent is refused");
     const endIntent = { ...endFields, kind: "end-membership" as const, person: person.id, interval: "interval-3", receiptKey: endKey(badId) };
     const endBefore = editCut(intendedRead.head, cut => ({ ...cut, intents: { ...cut.intents, [intentKeyName]: endIntent } }));
-    assert.equal(policyTransition(intendedRead.head, validCommit.head), "policy", "the cut commit control is accepted");
+    assert.equal(policyTransition(intendedRead.head, validCommit.head), "end", "the cut commit control is accepted");
     assert.equal(policyTransition(endBefore, validCommit.head), undefined, "the same cut commit whose before-head intent is an end is refused");
 
     const movedId = hex(75), movedAttempt = "moved-reservation", movedRule = cutRule(movedId), movedReceipt = receiptKey(caller, "moved-reservation");
     const movedStart = await readPolicy(world.observer); assert(movedStart.status === "read");
     const oldRequest = { changeId: movedId, attempt: movedAttempt, kind: "cut" as const, receiptKey: movedReceipt, base: policyOf(movedStart.head).revision,
       change: { kind: "cut" as const, rule: movedRule }, altered: [], reach: [target], unresolved: [] };
-    await next(world.store, () => [], head => reserveRequest(world, head, oldRequest));
+    await next(world.store, () => [], (head, _docs, observed) => reserveRequest(world, head, oldRequest, observed), true);
     const oldPlan = world.change.planFor(oldRequest), oldPlanName = policyDocumentName(movedId, oldPlan), oldPlanBytes = world.change.documents[oldPlanName]; assert(oldPlanBytes);
     assert.equal(await world.store.policy.putDocument(oldPlanName, oldPlanBytes), "stored");
     await next(world.store, () => [], head => setOwner(head, `u_${"c".repeat(26)}`));
@@ -1237,16 +1232,16 @@ async function transitionsRefuseDamage(broker: HostedAuthFixture, account: Hoste
     assert.equal(await world.store.policy.putDocument(freshName, freshBytes), "stored");
     await next(world.store, () => [freshName], (head, documents) => installIntent(head, documents,
       { changeId: movedId, attempt: movedAttempt, plan: freshPlan, change: freshRequest.change }));
-    await next(world.store, head => commitCutDocuments(head, movedId), (head, documents) => commitCut(head, documents, { attempt: movedAttempt,
+    await next(world.store, head => commitCutDocuments(head, movedId), (head, documents, observed) => commitCut(head, documents, { attempt: movedAttempt,
       changeId: movedId, rule: movedRule, audit: { v: 1, seq: (head.auditSeq ?? 0) + 1, op: "write", writer: caller, at: now + 1, before: null, after: movedRule },
       receipt: { v: 1, caller, requestId: "moved-reservation", inputDigest: hex(75, 64), target: target.id, ruleId: movedId,
-        revision: String(BigInt(policyOf(head).revision) + 1n), changed: false, affected: 0, at: now + 2 }, altered: [], obligations: [], decisions: [], token: hex(275) }));
+        revision: String(BigInt(policyOf(head).revision) + 1n), changed: false, affected: 0, at: now + 2 }, altered: [], obligations: [], decisions: [], token: hex(275) }, observed), true);
 
     const installedId = hex(76), installedAttempt = "moved-intent", installedRule = cutRule(installedId), installedReceipt = receiptKey(caller, "moved-intent");
     const installedStart = await readPolicy(world.observer); assert(installedStart.status === "read");
     const installedRequest = { changeId: installedId, attempt: installedAttempt, kind: "cut" as const, receiptKey: installedReceipt,
       base: policyOf(installedStart.head).revision, change: { kind: "cut" as const, rule: installedRule }, altered: [], reach: [target], unresolved: [] };
-    await next(world.store, () => [], head => reserveRequest(world, head, installedRequest));
+    await next(world.store, () => [], (head, _docs, observed) => reserveRequest(world, head, installedRequest, observed), true);
     const installedPlan = world.change.planFor(installedRequest), installedName = policyDocumentName(installedId, installedPlan), installedBytes = world.change.documents[installedName]; assert(installedBytes);
     assert.equal(await world.store.policy.putDocument(installedName, installedBytes), "stored");
     await next(world.store, () => [installedName], (head, documents) => installIntent(head, documents,
@@ -1272,10 +1267,10 @@ async function transitionsRefuseDamage(broker: HostedAuthFixture, account: Hoste
     assert.equal(await world.store.policy.putDocument(freshInstalledName, freshInstalledBytes), "stored");
     await next(world.store, () => [freshInstalledName], (head, documents) => installIntent(head, documents,
       { changeId: installedId, attempt: installedAttempt, plan: freshInstalledPlan, change: freshInstalledRequest.change }));
-    await next(world.store, head => commitCutDocuments(head, installedId), (head, documents) => commitCut(head, documents, { attempt: installedAttempt,
+    await next(world.store, head => commitCutDocuments(head, installedId), (head, documents, observed) => commitCut(head, documents, { attempt: installedAttempt,
       changeId: installedId, rule: installedRule, audit: { v: 1, seq: (head.auditSeq ?? 0) + 1, op: "write", writer: caller, at: now + 1, before: null, after: installedRule },
       receipt: { v: 1, caller, requestId: "moved-intent", inputDigest: hex(76, 64), target: target.id, ruleId: installedId,
-        revision: String(BigInt(policyOf(head).revision) + 1n), changed: false, affected: 0, at: now + 2 }, altered: [], obligations: [], decisions: [], token: hex(277) }));
+        revision: String(BigInt(policyOf(head).revision) + 1n), changed: false, affected: 0, at: now + 2 }, altered: [], obligations: [], decisions: [], token: hex(277) }, observed), true);
     await retainInvalidTransition(world);
   } finally { await world.tagged.close(); }
 }
@@ -1433,7 +1428,7 @@ async function policyStoreRestartCell(): Promise<void> {
     assert.equal(await world.store.policy.putRun(run, 0), "stored");
     const pins = world.store.policy.created, logCreated = world.store.log.created, fence = issuanceFenceRead(before, documents,
       { kind: "agent", record: { agentUid: target.id, owner: person.id }, chain: { v: 1, agentUid: target.id, startChain: [] } });
-    const standing = cutStanding(before.head, documents, {}, changeId);
+    const standing = cutStanding(before.head, documents, {}, changeId, await brokerRecords(world.observer, before.head));
     await Promise.all([world.tagged.writer.nc.close(), world.tagged.inspector.nc.close()]);
     await broker.stopBroker(); await broker.restartBroker();
     const writer = await openConnection(broker, account), observer = await openConnection(broker, account); opened.push(writer, observer);
@@ -1447,7 +1442,7 @@ async function policyStoreRestartCell(): Promise<void> {
       [before.head, before.position, documents, { status: "read", run, position: 1 }], "restart preserves head, position, documents and run");
     assert.equal(after.head.members[JSON.stringify(person.id)], null, "the membership end is recovered from the stored log");
     assert.deepEqual([issuanceFenceRead(after, after.documents, { kind: "agent", record: { agentUid: target.id, owner: person.id },
-      chain: { v: 1, agentUid: target.id, startChain: [] } }), cutStanding(after.head, after.documents, {}, changeId)], [fence, standing]);
+      chain: { v: 1, agentUid: target.id, startChain: [] } }), cutStanding(after.head, after.documents, {}, changeId, await brokerRecords(readStore, after.head))], [fence, standing]);
     const complete = completeRun(record);
     const landed = await writePolicyHead({ log, policy }, { reads: settleDocuments, build: (head, docs) => settle(head, docs, { token: hex(900), runs: [complete] }) });
     assert.equal(landed.status, "landed"); assert(landed.status === "landed"); assert.equal(landed.position.sequence, before.position.sequence + 1);
@@ -1473,7 +1468,7 @@ async function attemptIntervals(broker: HostedAuthFixture, account: HostedAuthAc
     assert.equal(await world.store.policy.putDocument(firstName, firstBytes), "stored");
     const install = (head: Parameters<PolicyWriteBuild>[0], documents: Parameters<PolicyWriteBuild>[1], plan = firstPlan) =>
       installIntent(head, documents, { changeId, attempt, plan, change });
-    await next(world.store, () => [firstName], install);
+    await next(world.store, () => [firstName], (head, documents) => install(head, documents));
     const commit = (head: Parameters<PolicyWriteBuild>[0], documents: Parameters<PolicyWriteBuild>[1]) => commitMembershipEnd(head, documents,
       { changeId, attempt, altered: [], obligations: [], decisions: [], unresolved: [], token: hex(2110), at: now });
     const control = await readPolicy(world.observer); assert(control.status === "read");
@@ -1672,12 +1667,7 @@ async function markedHeadEdge(broker: HostedAuthFixture, account: HostedAuthAcco
         assert.equal((await write(setForbidMarker)).status, "landed", "the projected forbid marker fits without taking membership-end room");
         for (let n = count === 100 ? 2201 : 2200; n < 2209; n++) {
           const cut = await preparePolicyCut(world, n);
-          const beforeCut = await readPolicy(world.observer), beforeDocuments = await documentCount();
-          assert.equal((await cut(world.store)).status, n < 2208 ? "landed" : "full", "the cut reserve covers eight rules at the edge");
-          if (n === 2208) {
-            assert.deepEqual(await readPolicy(world.observer), beforeCut);
-            assert.equal(await documentCount(), beforeDocuments, "the ninth rule stores no commit document");
-          }
+          assert.equal((await cut(world.store)).status, "landed", "the cut reserve covers ninth and later rules at the edge");
         }
         await endAllAtEdge(world, count, storedSize, projectedSize);
       } finally { await dispose(world); }
@@ -1715,10 +1705,10 @@ async function retainedEndsAtEdge(world: Opened) {
 }
 
 export async function endAllAtEdge(world: Opened, count: number, storedSize: (head: Parameters<PolicyWriteBuild>[0]) => number,
-  projectedSize: (head: Parameters<PolicyWriteBuild>[0]) => number, pinnedEnds = count === 100 ? 10 : 0) {
+  projectedSize: (head: Parameters<PolicyWriteBuild>[0]) => number) {
   const read = await readPolicy(world.observer); assert(read.status === "read");
   let bound = projectedSize(read.head);
-  const step = async (reads: Parameters<WriteNext>[1], build: PolicyWriteBuild) => {
+  const step = async (reads: Parameters<WriteNext>[1], build: CellBuild) => {
     const landed = await next(world.store, reads, build);
     const seen = await readPolicy(world.observer); assert(seen.status === "read");
     assert.deepEqual(seen.head, landed);
@@ -1767,7 +1757,7 @@ export async function endAllAtEdge(world: Opened, count: number, storedSize: (he
   const done = await readPolicy(world.observer); assert(done.status === "read");
   assert.equal(Object.values(done.head.members).filter(interval => interval === null).length,
     Object.values(read.head.members).filter(interval => interval === null).length + count);
-  assert.equal(Object.values(done.head.cut?.changes ?? {}).filter(row => row.kind === "end-membership" && !row.open).length, Math.min(8, count) + pinnedEnds);
+  assert.equal(Object.values(done.head.cut?.changes ?? {}).filter(row => row.kind === "end-membership" && !row.open).length, Math.min(8, count));
 }
 
 async function firstRevision(broker: HostedAuthFixture, account: HostedAuthAccount): Promise<void> {

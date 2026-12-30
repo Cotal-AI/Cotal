@@ -26,6 +26,7 @@ import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, type Obser
 import { childHandoffWasConsumed } from "./managed-child-handoff.js";
 import { assertRetriedStart, enrolledEdge } from "./managed-repeated-start.js";
 import { matchesHostedStart, readAttestedRunAdmission, type AdmitAndConsume, type HostedParentDeps, type HostedProof } from "./managed-hosted-admission.js";
+import { assertManagedReleaseAdmission, type ReleasePolicy } from "./release-policy.js";
 import type { ManagedAgentDeps } from "./service-managed-agents.js";
 
 /** Why the name of a held row can't be taken, when that row is not of the Manager that asks. Undefined when it is. */
@@ -106,6 +107,7 @@ export interface AttestedWriteResult {
 
 /** What the function reads and calls. The claim is a function, so nothing here holds a registry. The spawn check is stock's own, reached through the issuer settings. */
 export interface AttestedWriteDeps {
+  releasePolicy?: ReleasePolicy;
   space: string;
   dir: string;
   proofSecret: string;
@@ -285,6 +287,7 @@ export async function writeAttestedManagedChild(deps: AttestedWriteDeps, args: A
     deps.refuseIfFenced?.();
     const r = await authorizeRemoteManagedAgentEnrollment({ owner: args.owner, scope: args.scope, proofSecret: deps.proofSecret, space: deps.space,
       request: args.request, observeManagerGate: deps.observeManagerGate });
+    if (deps.releasePolicy) await assertManagedReleaseAdmission(deps.releasePolicy, { kind: "person", owner: args.owner });
     return await deps.serializedForAlias(deps.dir, args.owner, r.target.actor, () => attempt(deps, args, r, state));
   } catch (e) {
     throw asRefusal(e, state);
@@ -311,6 +314,7 @@ async function attempt(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: Remo
   const spawner = await resolveRemoteSpawner({ request: r, owner, takeObserved: deps.takeObservedSpawnRequest,
     readAdmission: runId => readAttestedRunAdmission(deps.readRunStarterAdmission, runId), liveAdmission: deps.liveAdmission });
   state.observationTaken = true;
+  if (deps.releasePolicy) await assertManagedReleaseAdmission(deps.releasePolicy, { kind: "new-agent", owner, parent: spawner.parent });
   if (!matchesHostedStart(r.spawn, spawner.proof?.occurrence)) refuse("failed-precondition", "the observed spawn carries no matching parent proof");
   if (spawner.run) {
     assertRunStarterMayStart(deps.dir, spawner.run);

@@ -59,6 +59,8 @@ registry.provide({ provides: [{ kind: "registry-service", name: "builtin" }], lo
 registry.provide({ provides: commands("__service-unit"), load: () => import("@cotal-ai/cli/service-unit") });
 registry.provide({ provides: commands("daemon"), load: importing("daemon", "auth") });
 registry.provide({ provides: commands("mcp"), load: importing("mcp") });
+// The terminal of an agent that this computer's own Manager runs. An attach asks here before it asks the mesh.
+registry.provide({ provides: [{ kind: "direct-terminal", name: "hosted-manager" }], load: () => import("./daemon/direct-terminal.js") });
 // `cotal run` is a client of a manager. It needs the workflow surface and the auth provider a
 // user-auth mesh exchanges through. The auth package barrel also loads login, the callout host, and
 // the service adapter. A status read that walks those cannot answer inside the caller's deadline

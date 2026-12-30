@@ -304,6 +304,41 @@ async function main() {
         plane.endForTarget("native", row.lifecycleUid, "target-despawn");
       });
       check("one-shot attach with a manager end frame still exits cleanly", peerEnd.code === 0 && /Attach session ended/.test(peerEnd.output));
+      // A computer that sleeps with a terminal open: its connection ends, and the name goes to another run before the command goes on.
+      writeFileSync(join(root, ".cotal", "agents", "second.md"), "---\nname: second\nagent: native-selected\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
+      const startSecond = async (before?: string): Promise<string> => {
+        let said: unknown, uid: string | undefined;
+        assert.ok(await until(async () => { const reply = await call("spawn", { name: "second", agent: "native-selected", events: false }); said = reply.error; return reply.ok; }), JSON.stringify(said));
+        assert.ok(await until(async () => { const reply = await call("inspect", { name: "second" }); if (reply.ok && (reply.data as any).lifecycleUid !== before) uid = (reply.data as any).lifecycleUid; return uid !== undefined; }), "the second agent is listed");
+        return uid!;
+      };
+      const cliConnections = async () => (await nativeAccountConnections(a.auth, fx.servers)).filter((c) => c.user === core.principalKey(owner, "cli").name).map((c) => c.cid);
+      const firstRun = await startSecond();
+      const beforeSleeper = await cliConnections();
+      const sleeper = spawn(process.execPath, [resolve("bin/dist/cotal.js"), "attach", "second", "--space", a.space, "--on", participant!.state.instanceId], { cwd: root, env: cliEnv, stdio: ["pipe", "pipe", "pipe"] });
+      let slept = "";
+      for (const stream of [sleeper.stdout, sleeper.stderr]) stream.on("data", (data: Buffer) => { slept = (slept + data.toString()).slice(-8192); });
+      sleeper.stdin.on("error", () => {});
+      try {
+        assert.ok(await until(() => slept.includes("attached to second") || sleeper.exitCode !== null) && sleeper.exitCode === null, slept);
+        sleeper.stdin.write("typed-to-the-first-run");
+        assert.ok(await until(() => readFileSync(sink).includes(Buffer.from("typed-to-the-first-run"))), slept);
+        sleeper.kill("SIGSTOP");
+        for await (const key of await observerKv.keys("session.>")) {
+          const entry = await sessionKv.get(key);
+          const session = entry?.operation === "PUT" ? entry.json<core.SessionLedgerRow>() : undefined;
+          if (session?.state === "active" && !beforeCliKeys.has(key)) assert.equal(await managerLedger(participant!.state.instanceId).transitionTerminal(session.sessionId, "closed"), true);
+        }
+        assert.ok(await until(async () => (await cliConnections()).every((cid) => beforeSleeper.includes(cid))), "the broker has ended the sleeping terminal's connection");
+        assert.ok((await call("despawn", { graceful: false }, { mode: "owner", owner, actor: "second", lifecycleUid: firstRun })).ok);
+        const nextRun = await startSecond(firstRun);
+        sleeper.kill("SIGCONT");
+        await until(() => sleeper.exitCode !== null || slept.includes("[cotal: reconnected]"));
+        if (sleeper.exitCode === null) { sleeper.stdin.write("meant-for-the-first-run"); await wait(2000); }
+        console.log(`OBSERVED terminal after the name went to another run, exit ${sleeper.exitCode}: ${JSON.stringify(slept)}`);
+        check("a terminal in a signed-in space ends when its agent was replaced while the connection was down, and nothing typed reaches the new run",
+          nextRun !== firstRun && sleeper.exitCode === 0 && /Attach target no longer available/.test(slept) && !slept.includes("[cotal: reconnected]") && !readFileSync(sink).includes(Buffer.from("meant-for-the-first-run")));
+      } finally { await killAndAwaitExit(sleeper, "SIGKILL"); }
       for (const event of detachEvents) {
         const eventGrant = await attachAgain();
         const eventExchange = await exchange({ idpToken: token, actor: "cli", view: "session-caller", sessionGrant: eventGrant }, false);
