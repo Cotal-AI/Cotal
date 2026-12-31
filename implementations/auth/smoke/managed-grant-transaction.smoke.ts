@@ -442,7 +442,13 @@ try {
       assert.throws(() => loadActorLedger(versionsDir), /linked\.json: unreadable actor grant/);
     });
   }
-  for (const ver of [4, undefined]) {
+  check("version 4 without its service-checked profile is refused in lookup and listing", () => {
+    putLinked({ ver: 4 });
+    const reason = /linked\.json: invalid service-checked managed grant/;
+    assert.throws(() => findManagedActor(versionsDir, owner, "linked"), reason);
+    assert.throws(() => loadActorLedger(versionsDir), reason);
+  });
+  for (const ver of [999, undefined]) {
     check(`version ${ver ?? "absent"} is refused in lookup and listing`, () => {
       putLinked({ ver });
       const reason = new RegExp(`unknown actor-grant version ${ver} - refusing to guess`);
