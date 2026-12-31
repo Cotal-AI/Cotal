@@ -977,7 +977,7 @@ export class Preservation {
             this.adoptionLimitUntil = Date.now() + Math.max(delay, outcome.limitedMs);
             return this.adoptionLimitUntil;
           }
-          this.delayReleasedSeat(name, attempt, outcome === "refused");
+          this.delayReleasedSeat(name, attempt, outcome !== "retry", outcome === "unknown");
         }
         next = Math.min(next, attempt.retryAt);
       } catch (e) {
@@ -1007,9 +1007,11 @@ export class Preservation {
     return attempt.retryAt;
   }
 
-  private delayReleasedSeat(name: string, attempt: ReleasedAdoption, refused: boolean): void {
+  private delayReleasedSeat(name: string, attempt: ReleasedAdoption, refused: boolean, unknown = false): void {
     if (refused && !attempt.warned) {
-      console.error(`! ${name}: the service refused to validate the released agent. The Manager left its process and record untouched and will check again less often. Check this computer's sign-in and ask your space operator to check the agent's grant, then respawn it with \`cotal spawn\` if needed.`);
+      console.error(unknown
+        ? `! ${name}: the space does not know this agent. The Manager left its process and record untouched and will check again less often. \`cotal spawn\` starts the agent again. \`cotal manager seats\` lists the earlier process, and \`cotal manager seats --stop-held <seat-id>\` ends it.`
+        : `! ${name}: the service refused to validate the released agent. The Manager left its process and record untouched and will check again less often. Check this computer's sign-in and ask your space operator to check the agent's grant, then respawn it with \`cotal spawn\` if needed.`);
       attempt.warned = true;
     }
     if (attempt.refused !== refused) attempt.failures = 0;
@@ -1085,8 +1087,9 @@ export class Preservation {
       if (!quiet) console.error(`! ${name}: the released seat's record was not adopted: ${integrityError}`);
       return "retry";
     }
-    // Only a closed typed refusal says the lifecycle can never come back; then the seat is claimed and
-    // ended. Any other failure, a read error or timeout included, leaves it held.
+    // A closed typed refusal says the lifecycle can never come back; then the seat is claimed and ended.
+    // `unknown-lifecycle` is no such proof: after a restore the service has no record of an agent younger than
+    // its backup. It leaves the seat held, as any other failure does, a read error or timeout included.
     let refused: RetainedAgentRefusalError | undefined;
     let current = record;
     try {
@@ -1099,6 +1102,7 @@ export class Preservation {
       // The validation names the agent in an error of its own and carries the service's refusal as the cause.
       const answer = e instanceof Error && e.cause instanceof RetainedAgentRefusalError ? e.cause : e;
       if (!(answer instanceof RetainedAgentRefusalError)) return retainedRetry(e, this.config.space);
+      if (answer.reason === "unknown-lifecycle") return "unknown";
       refused = answer;
       // Its retirement names the registration this Manager serves under, so it waits until there is one.
       if (!this.deps.serveBound()) return "retry";

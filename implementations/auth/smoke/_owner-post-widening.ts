@@ -215,7 +215,7 @@ export async function proveRepeatedWideningAfterBind(mode: "readable" | "unreada
     },
   };
   const agent = Object.assign(new EventEmitter(), { config: { lifecycleUid, userAuth: { owner, actor } },
-    ep: endpoint, connected: true, transportConnected: true });
+    connected: true, transportConnected: true });
   const permissions = { publish: { allow: { mode: "none" }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } };
   const fetch = globalThis.fetch;
   const fixtureStop = new AbortController();
@@ -242,7 +242,7 @@ export async function proveRepeatedWideningAfterBind(mode: "readable" | "unreada
   };
   const started = performance.now();
   try {
-    trackChannelAccess(agent as unknown as MeshAgent, async () => JSON.stringify({ url: `${origin}/exchange/access`,
+    trackChannelAccess(agent as unknown as MeshAgent, endpoint as unknown as CotalEndpoint, async () => JSON.stringify({ url: `${origin}/exchange/access`,
       headers: { "content-type": "application/json" }, proof: { owner, actor, actorToken: "fixture" } }), async () => () => {});
     agent.emit("connection", { connected: true });
     const first = await until(() => attempts[0], "the first addition-driven reconnect did not start immediately");

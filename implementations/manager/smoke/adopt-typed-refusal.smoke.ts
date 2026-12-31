@@ -3,19 +3,22 @@
  * (`implementations/manager/smoke/adopt-typed-refusal.smoke.ts`).
  *
  * At start, a Manager validates each released seat's lifecycle before it takes the seat back. When the host
- * answers with one of the closed typed refusals (revoked, retired, superseded, unknown-lifecycle), the seat
- * can never come back: the Manager claims it, stops it gracefully and retires it as a despawn does, and its
- * seat record and released reference are removed. Any other failure, a read error or timeout included, is
- * never typed: the seat stays held, untouched, for a later start. The lines below start no process: the runtime
+ * answers that the lifecycle is revoked, retired or superseded, the seat can never come back: the Manager
+ * claims it, stops it gracefully and retires it as a despawn does, and its seat record and released reference
+ * are removed. `unknown-lifecycle` proves nothing of the kind, because a host restored from a backup has no
+ * record of a younger agent. That seat stays held, untouched, for a later check, as it does after any untyped
+ * failure, a read error or timeout included. The lines below start no process: the runtime
  * and the Manager's hooks are fakes, and the records live under a temporary workspace root. The cases of
  * `_released-seat-retries.ts` run first, through a real Manager; one of them starts two seats that end at once.
+ * Those of `_ended-access-row.ts` follow: what the list says about an agent that this Manager runs.
  *
- * Lines (T1 to T4 one per typed reason, W1, P1, U1 and U2 guards):
- *  - Tn a typed refusal: the seat is claimed, stopped, deprovisioned, and its record and reference removed;
+ * Lines (T1 to T3 one per final reason, W1, P1, U1 to U3 guards):
+ *  - Tn a final refusal: the seat is claimed, stopped, deprovisioned, and its record and reference removed;
  *  - W1 a refused seat whose pending retirement cannot be written down is still cleaned up, once;
  *  - P1 a typed refusal of a seat with a live retained control endpoint sends that endpoint no request;
  *  - U1 guard: an untyped refusal leaves the seat unclaimed, running, and its record and reference on disk;
- *  - U2 guard: a timeout reading the authority does the same.
+ *  - U2 guard: a timeout reading the authority does the same;
+ *  - U3 guard: so does the typed answer that the service does not know the lifecycle.
  */
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -31,9 +34,11 @@ import { readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference,
 import type { ManagerConfig } from "../src/manager-config.js";
 import type { ManagerStartState } from "../src/manager-start-state.js";
 import type { ManagedAgent } from "../src/manager.js";
+import { endedAccessRow } from "./_ended-access-row.js";
 import { releasedSeatRetries } from "./_released-seat-retries.js";
 
 await releasedSeatRetries();
+await endedAccessRow();
 
 const graded = new Map<string, boolean>();
 const lines: string[] = [];
@@ -141,7 +146,7 @@ const onDisk = (name: string) => ({ record: readSeatRecord(root, space, name) !=
 let fatal = false;
 try {
   let i = 1;
-  for (const reason of REMOTE_RETAINED_AGENT_REFUSAL_REASONS) {
+  for (const reason of REMOTE_RETAINED_AGENT_REFUSAL_REASONS.filter((r) => r !== "unknown-lifecycle")) {
     const name = `typed_${reason.replace(/-/g, "_")}`, uid = uidOf(i++);
     const line = `T${i - 1} a typed ${reason} refusal: the seat is claimed, stopped, deprovisioned, and its record and reference removed`;
     lines.push(line);
@@ -179,14 +184,15 @@ try {
       rmSync(socketDir, { recursive: true, force: true });
     }
   } else console.log(`P1 not run on ${process.platform}: the control endpoint is a Linux socket here`);
-  const guards: Array<[string, Error]> = [
+  const guards: Array<[string, Error | "unknown-lifecycle"]> = [
     ["U1 guard: an untyped refusal leaves the seat unclaimed, running, and its record and reference on disk", new Error("agent exchange refused: unknown agent or wrong secret")],
     ["U2 guard: a timeout reading the authority does the same", Object.assign(new Error("the retained-agent validation timed out"), { code: "ETIMEDOUT" })],
+    ["U3 guard: the answer that the service does not know the lifecycle does the same", "unknown-lifecycle"],
   ];
   for (const [line, failure] of guards) {
     lines.push(line);
     const name = `untyped_${i}`, uid = uidOf(i++);
-    const { seat, deprovisions, adopted, authorityChecks } = await start(name, uid, failure);
+    const { seat, deprovisions, adopted, authorityChecks } = await start(name, uid, failure === "unknown-lifecycle" ? refusalOf(name, uid, failure) : failure);
     const disk = onDisk(name);
     grade(line, authorityChecks === 1 && seat.claims === 0 && seat.stops === 0 && seat.running && deprovisions === 0 && disk.record && disk.reference && !adopted,
       { authorityChecks, claims: seat.claims, stops: seat.stops, deprovisions, ...disk, adopted });

@@ -30,6 +30,7 @@ import { SpawnGoal, spawnGoalDeps } from "./spawn-goal.js";
 import { PersonaCatalog, personaCatalogDeps } from "./persona-catalog.js";
 import { TerminalInput, terminalInputDeps } from "./terminal-input.js";
 import { StatusAndModels, statusAndModelsDeps, MANAGER_VERSION } from "./status-and-models.js";
+import { EndedAccess, endedAccessDeps } from "./ended-access.js";
 import { ReadinessWait, readinessWaitDeps } from "./readiness-wait.js";
 import { BrokerTransport, brokerTransportDeps } from "./broker-transport.js";
 import { StartDoors, startDoorsDeps } from "./start-doors.js";
@@ -693,6 +694,9 @@ export class Manager {
   /** Status, seat list and model catalog reads. Every dependency reads through at its use. */
   private readonly statusAndModelsComponent = new StatusAndModels(this.config, statusAndModelsDeps(this), this.parts, this.startState);
 
+  /** Whether the access of an agent off the mesh was taken away, for its row. Every dependency reads through at its use. */
+  private readonly endedAccess = new EndedAccess(this.config, endedAccessDeps(this));
+
   /** The launch readiness race and exit watch. Every dependency reads through at its use. */
   private readonly readinessWaitComponent = new ReadinessWait(this.config, readinessWaitDeps(this));
 
@@ -1031,6 +1035,7 @@ export class Manager {
     const task = this.bootComponent.runStart().then(() => {
       this.idleExit?.arm();
       this.sleepComponent.recoverAfterBoot();
+      this.endedAccess.start();
     }).catch(async error => {
       await this.connectorInventory.stopConfiguredHost();
       throw error;
@@ -1195,6 +1200,7 @@ export class Manager {
     this.credentialRenewal.stopRetries();
     this.retirement.pending.stop();
     this.transcripts?.stop();
+    this.endedAccess.stop();
     this.seatLaunch.sessionTransfers.stop();
     this.staticLifecycle.stop();
     const starting = this.startTask;
