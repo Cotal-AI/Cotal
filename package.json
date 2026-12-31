@@ -524,6 +524,7 @@
     "smoke:claude-once-exit": "tsx extensions/connector-claude-code/smoke/once-exit.smoke.ts",
     "smoke:claude-role-hold": "tsx extensions/connector-claude-code/smoke/role-hold.smoke.ts",
     "smoke:claude-plane-reestablish": "pnpm --filter @cotal-ai/connector-core build && tsx extensions/connector-claude-code/smoke/plane-reestablish.smoke.ts",
+    "smoke:start-retry": "tsx extensions/connector-core/smoke/start-retry.smoke.ts",
     "smoke:transport-liveness": "tsx extensions/connector-core/smoke/transport-liveness.smoke.ts",
     "smoke:transport-liveness:broker": "tsx extensions/connector-core/smoke/transport-liveness-broker.smoke.ts",
     "smoke:connection-status": "tsx extensions/connector-core/smoke/connection-status.smoke.ts",

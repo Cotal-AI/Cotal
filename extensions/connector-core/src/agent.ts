@@ -39,6 +39,7 @@ import { AgentManagerCalls, invokeUserManager } from "./manager-call.js";
 import { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";
 import { AutoNaming } from "./agent-naming.js";
 import { takeFirstCommand } from "./first-command.js";
+import { startRetryPause } from "./start-retry.js";
 import type { CommandDispatch } from "./agent-commands.js";
 import type { TurnImageStore } from "./turn-image-store.js";
 import type { PromptDesk } from "./prompt-desk.js";
@@ -67,7 +68,6 @@ import {
   missingInboxIssue,
   notConnectedText,
   pauseAnswerCandidate, wakesAfterManagerRecovery,
-  sleep,
   waitForStop,
   type ConnectionState,
   type Correlation,
@@ -577,9 +577,10 @@ export class MeshAgent extends EventEmitter {
   private eventStartupChecked = false;
   private eventPlaneBlocked?: string;
   private async connectLoop(retryMs: number): Promise<void> {
-    while (!this._stopping && !this._connected) {
+    const pause = startRetryPause(this, retryMs, this.config.userAuth !== undefined, (line) => this.log(line));
+    while (!this._stopping) {
       try {
-        await this.ep.start();
+        if (!this._connected) await this.ep.start(); // A manual reconnect can join during the pause.
         if (this._stopping) return;
         // _connected is set by the endpoint's "connection" event (fired inside start()), not here.
         this.log(
@@ -594,6 +595,7 @@ export class MeshAgent extends EventEmitter {
         );
         this.armTurnRelay();
         void this.ensureAgentEndpoint().catch((e: Error) => this.log(`the agent endpoint is not served: ${e.message}`));
+        return;
       } catch (e) {
         const error = e instanceof Error ? e : new Error(String(e));
         // stop() can win while the initial endpoint start is still pending. A rejection arriving
@@ -628,8 +630,7 @@ export class MeshAgent extends EventEmitter {
           : this._transportConnected
             ? `transport is connected but the mesh bind did not complete (${error.message})`
             : `mesh unreachable (${error.message})`;
-        this.log(`${diagnosis}; retrying in ${retryMs}ms`);
-        await sleep(retryMs);
+        await pause(diagnosis, error);
       }
     }
   }

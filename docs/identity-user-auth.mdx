@@ -321,7 +321,8 @@ expired one. Agents started together draw different points, and two connections 
 for the same space renew at least a second apart. An agent never presents an expired bearer: it
 renews first. While renewal fails it retries with randomized waits that grow to ten seconds and
 stay there for the first five minutes of the failure, then grow to a minute. An answer that names
-its own wait is honored.
+its own wait is honored. An agent whose first sign-in is refused tries every three seconds for
+15 seconds, then with the same waits.
 If the exchange says a spawner's grant is gone, the seat reports the refusal in its presence and
 retries every two to four minutes while that refusal continues. After the seat loses its mesh
 connection, its presence shows only what it last reported, while `cotal ps` shows its latest

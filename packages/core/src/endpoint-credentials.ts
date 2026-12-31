@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { decodeBearerPrincipal, bearerExpiryMs, bearerRenewalDeadlineMs, bearerLifetimeMs, retryAfterMs, dialerFor, authOpts, probeConnect } from "./endpoint-dial.js";
 import { MAX_TIMER_MS, type TransportState } from "./endpoint-options.js";
-import { armRenewal, jitteredBackoffMs } from "./renewal.js";
+import { armRenewal, jitteredBackoffMs, signInRetryMs } from "./renewal.js";
 import { credsClaims, credsFingerprint, credsRenewalDelayMs, idFromCreds } from "./identity.js";
 import { withDeadline } from "./deadline.js";
 import { requestSafeReconnect } from "./request-safe-reconnect.js";
@@ -59,14 +59,6 @@ export class EndpointCredentials {
   /** The floor on a bearer renewal's delay. A token whose whole lifetime sits under it is renewed at
    *  this cadence (`expiry-renewal` mints 5s bearers). */
   private static readonly BEARER_MIN_RENEWAL_MS = 5_000;
-  /** A failed bearer renewal retries after about this long, doubling per failure up to the cap. */
-  private static readonly BEARER_RETRY_MS = 5_000;
-  private static readonly BEARER_RETRY_CAP_MS = 60_000;
-  /** A service that is restarting answers again within minutes, and a retry gap of up to a minute
-   *  then adds most of a minute to the outage. So the first minutes of a failure run retry at most
-   *  this far apart, and only a run that outlasts the window backs off to the cap above. */
-  private static readonly BEARER_QUICK_RETRY_CAP_MS = 10_000;
-  private static readonly BEARER_QUICK_RETRY_WINDOW_MS = 300_000;
   private static readonly MISSING_SPAWNER_RETRY_MS = 240_000;
   private unansweredRenewal?: () => void;
 
@@ -206,13 +198,7 @@ export class EndpointCredentials {
   }
 
   private bearerRetryDelay(named: number): number {
-    if (named > 0) return named;
-    const quick = Date.now() - this.cred.bearerRenewalFailingSinceMs! < EndpointCredentials.BEARER_QUICK_RETRY_WINDOW_MS;
-    return jitteredBackoffMs(
-      this.cred.bearerRenewalFailures,
-      EndpointCredentials.BEARER_RETRY_MS,
-      quick ? EndpointCredentials.BEARER_QUICK_RETRY_CAP_MS : EndpointCredentials.BEARER_RETRY_CAP_MS,
-    );
+    return named > 0 ? named : signInRetryMs(this.cred.bearerRenewalFailures, this.cred.bearerRenewalFailingSinceMs!);
   }
 
   private armBearerTimer(cancel: () => void): void {
