@@ -401,6 +401,21 @@ The config file can add an environment name:
 { "spawn": { "env": ["MY_PROVIDER_API_KEY"] } }
 ```
 
+Set the variable itself where the manager starts. For `cotal up`, `cotal manager start` and `cotal acp`
+that is the shell you run the command in.
+
+The [background service](cli-processes.mdx#daemon) and its hosted Managers do not see your shell. On
+Linux they get the environment of your systemd user manager. Put the variable in a file in
+`~/.config/environment.d`, such as `90-agents.conf`, and make the file readable only by you when it holds a key:
+
+```ini
+MY_PROVIDER_API_KEY=<value>
+```
+
+Then run `systemctl --user daemon-reload`. Everything your systemd user manager starts from then on
+receives the variable. A hosted Manager that already runs gets it at its next start. To start it now,
+run `cotal daemon stop` and `cotal daemon start`. The stop ends the agents that the service runs.
+
 The tmux and cmux runtimes refuse environment names outside `[A-Za-z_][A-Za-z0-9_]*` before
 writing a launch command. Shell syntax in environment values remains literal.
 
