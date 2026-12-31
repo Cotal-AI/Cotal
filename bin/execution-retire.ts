@@ -6,7 +6,8 @@ import { writeExecutionDescriptor } from "./execution-store.js";
 
 const ID = /^[a-f0-9]{32}$/;
 
-function removeOwned(path: string): void {
+/** Delete an entry with all that is in it. Everything must belong to this account, and no link is followed. */
+export function removeOwned(path: string): void {
   const writable = (entry: string): void => {
     const info = lstatSync(entry);
     if (info.uid !== process.getuid?.()) throw new Error(`not an owned update entry: ${entry}`);
