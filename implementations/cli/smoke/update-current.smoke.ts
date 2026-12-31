@@ -15,6 +15,7 @@ import { installedUpdatePrefix, npmChildGate, posixGateScriptPath, releaseChildG
 import { DependencyCheckNoSpace, ReleaseNotAvailable, waitForReleasePreflight } from "../src/commands/update-release.js";
 import { npmInvocation, npmProjectDirectory, npmUpdateChildEnvironment } from "../src/lib/npm-invocation.js";
 import { claimExtensionMutation, claimExtensionUpdatePass } from "../src/lib/ext-mutation.js";
+import { stillWorking } from "../src/lib/still-working.js";
 import { SEED_BUILTINS } from "../src/seed/paths.js";
 import { checkMissingInventory } from "./update-missing-inventory.smoke.js";
 import { repairRuntimeEntry } from "./update-runtime-entry.smoke.js";
@@ -55,6 +56,17 @@ let skippedCells = 0;
 function skipCell(name: string, why: string): void {
   skippedCells += 1;
   console.log(`  - skipped: ${name} (${why})`);
+}
+{
+  // A step that prints nothing itself says that it is still going, and stops saying so when it ends.
+  const said: string[] = [], pause = (ms: number) => new Promise(done => setTimeout(done, ms));
+  assert.equal(await stillWorking(line => said.push(line), "installing cotal-ai@1.2.3", async () => { await pause(200); return "done"; }, 20), "done");
+  assert.ok(said.length >= 2 && said.every(line => /^still installing cotal-ai@1\.2\.3, \d+ s so far$/.test(line)), `a quiet step says that it goes on: ${JSON.stringify(said)}`);
+  const ended = said.length; await pause(100);
+  assert.equal(said.length, ended, "nothing more is said after the step ended");
+  await assert.rejects(stillWorking(line => said.push(line), "installing", async () => { throw new Error("npm failed"); }, 20), /^Error: npm failed$/);
+  await pause(60);
+  assert.equal(said.length, ended, "a step that fails at once says nothing, and nothing after it");
 }
 if (process.platform === "win32") {
   // This checks the JS callback effects. Console status parity is measured separately.
@@ -707,6 +719,7 @@ process.stdout.write(JSON.stringify({
       `const origSpawnGlobal = updateRuntime.spawnGlobal;`,
       `Object.assign(updateRuntime, {`,
       `  version: () => "0.183.0",`,
+      `  stillWorkingEveryMs: 20,`,
       `  checkout: () => true,`,
       `  installPrefix: () => undefined,`,
       `  preflightReplacement: async () => {},`,
@@ -718,7 +731,7 @@ process.stdout.write(JSON.stringify({
       `    writeFileSync(${JSON.stringify(markerPath)}, JSON.stringify({ phase: "ambiguous", owner: process.pid, nonce: "deadbeefcafebabe01234567", operation: "global install", reason: "simulated marker" }), { mode: 0o600 });`,
       `    return async () => {};`,
       `  },`,
-      `  spawnGlobal: async (...a) => { calls.push(a[1]); writeFileSync(${JSON.stringify(refusedCallsFile)}, JSON.stringify(calls)); return origSpawnGlobal(...a); },`,
+      `  spawnGlobal: async (...a) => { calls.push(a[1]); writeFileSync(${JSON.stringify(refusedCallsFile)}, JSON.stringify(calls)); await new Promise(done => setTimeout(done, 200)); return origSpawnGlobal(...a); },`,
       `});`,
       `await runCli(registry, ["update", "--self"]);`,
     ].join("\n"), { mode: 0o700 });
@@ -741,7 +754,9 @@ process.stdout.write(JSON.stringify({
     assert.equal(existsSync(refusedCallsFile), true, `spawnGlobal was not reached: ${refusedCli.stdout}\n${refusedCli.stderr}`);
     assert.deepEqual(JSON.parse(readFileSync(refusedCallsFile, "utf8")), ["install"], "no repairReplacement retry or rollback attempt may run");
     const normLines = (s: string) => s.trim().split("\n").filter(Boolean).map(l => l.replace(/\(\d+\.\d+ s\)/g, "(<t>)"));
-    assert.deepEqual(normLines(refusedCli.stdout), [
+    const goesOn = /^still installing cotal-ai@99\.0\.0, \d+ s so far$/, printed = normLines(refusedCli.stdout);
+    assert.ok(printed.some(line => goesOn.test(line)), `a long installation says that it goes on: ${refusedCli.stdout}`);
+    assert.deepEqual(printed.filter(line => !goesOn.test(line)), [
       "Checking cotal-ai@99.0.0 release archives",
       "Checking installed extension dependencies for 99.0.0",
       "Checking cotal-ai@0.183.0 recovery archives",

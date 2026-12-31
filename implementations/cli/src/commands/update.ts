@@ -67,6 +67,7 @@ import { repairOwnedModes } from "./update-modes.js";
 import { reconcileOfflineSkew, repairOfflineExtensions } from "./update-offline.js";
 import { claimExtensionUpdatePass } from "../lib/ext-mutation.js";
 import { selfArgv } from "../lib/self-exec.js";
+import { stillWorking } from "../lib/still-working.js";
 import { repairInstallModes } from "../lib/install-umask.js";
 import { cliVersion, installedCliVersion } from "../lib/version.js";
 import { runSeed, compareSemver, seedInstallationCurrent, assertReadableSeedState, readSeedRepairRefusal } from "../seed/reconcile.js";
@@ -233,6 +234,8 @@ export interface UpdateRuntime {
    *  module's own limits; only a test sets them. */
   archiveViewLimitMs?: number;
   archiveCacheLimitMs?: number;
+  /** How often a long installation says that it is still going. Only a test sets it. */
+  stillWorkingEveryMs?: number;
   spawn(file: string, args: string[], env: NodeJS.ProcessEnv, inherit?: boolean): CommandResult;
   spawnGlobal(
     root: string,
@@ -1230,7 +1233,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     try {
       rt.out(c.bold("cotal-ai binary"));
       rt.out(c.dim(`installing cotal-ai@${targetVersion} beside the running version; this ${current} process stays loaded until the new version is verified`));
-      execution = await rt.prepareExecution(targetVersion, root);
+      execution = await stillWorking(rt.out, `installing cotal-ai@${targetVersion}`, () => rt.prepareExecution!(targetVersion, root), rt.stillWorkingEveryMs);
       if (hangup) { execution.discard?.(); return 129; }
       updateStep("stage-preinstall"); await execution.preflight(target);
       if (hangup) { execution.discard?.(); return 129; }
@@ -1284,14 +1287,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   const installed: CommandResult = execution ? (() => {
     execution.publish();
     return { status: 0, stdout: "", stderr: "" };
-  })() : await rt.spawnGlobal(
-    root,
-    "install",
-    "npm",
-    npmInstall,
-    rt.env,
-    false,
-  );
+  })() : await stillWorking(rt.out, `installing cotal-ai@${targetVersion}`, () => rt.spawnGlobal(root, "install", "npm", npmInstall, rt.env, false), rt.stillWorkingEveryMs);
   if (!execution) rt.out(`✓ global package install finished (${((Date.now() - installStarted) / 1000).toFixed(1)} s)`);
   if (latestNotAvailable(installed, targetVersion)) {
     // npm resolves the requested version before reifying the global tree. This refusal
