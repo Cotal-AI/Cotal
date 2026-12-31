@@ -1,5 +1,9 @@
 # @cotal-ai/pi
 
+## 0.256.0
+
+No changes in this release.
+
 ## 0.255.1
 
 ### Patch Changes

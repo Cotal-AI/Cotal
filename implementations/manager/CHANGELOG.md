@@ -1,5 +1,28 @@
 # @cotal-ai/manager
 
+## 0.256.0
+
+### Minor Changes
+
+- 6c545ae: OpenCode refuses a new agent whose persona or launch options carry `launchOptions.permissions`, on every way of starting one, and names the `launchOptions.permission` map to use instead. OpenCode ignored that list, so the rule in it was never in force. An agent that already has a record still wakes, resumes and recovers. The Manager then says in its log and on the agent's row that the rule is not in force. `cotal ps` shows every startup notice as `startup notice`, the idle-wake notice included, which it showed as `no idle wake` before. An inline manifest launch that is refused for its owner leaves the saved launch file of that run as it was.
+
+### Patch Changes
+
+- a63b09c: An agent of a workflow can answer its step while a restarted Manager is still taking the agent over. The Manager starts to serve such answers before it has taken every running agent back. It then told the agent for good that its lifecycle was retired, so the answer was lost and the run waited until the step's deadline. It now says that it is still taking the agent over, and the agent keeps its answer and sends it again.
+- d23ab25: The restart recovery code distinguishes a launch reservation from a running agent that proved its conversation. A confirmed Stop must stay in effect after a restart. Automatic recovery remains off.
+- 9a8970b: A Manager can still start agents after Cotal was updated more than once while it ran. The files of its version were removed after the second update when it had not started an agent yet, and `cotal spawn` then failed with "no such file or directory". They now stay until the Manager ends. A Manager that was started by an earlier version of Cotal needs one restart: `cotal down`, then `cotal up`.
+- 5f516a9: A restarted Manager takes over the agents that a workflow started. In a space with a central sign-in service, the Manager recorded the run as such an agent's starter, while the service stores who started the run. Since 0.241.0 it compares the two before it takes an agent over, so the agent kept running without a Manager and its step could not end. The same check stands before sleep, wake, a start after `cotal down` and a restart after a crash. An agent that the Manager starts by itself was recorded without a starter and failed the same way. Agents that an earlier version recorded are taken over too, also when they already run without a Manager. A take-over that fails prints its reason once.
+- Updated dependencies [cf07aed]
+- Updated dependencies [d23ab25]
+- Updated dependencies [c110988]
+- Updated dependencies [6c545ae]
+- Updated dependencies [9a8970b]
+- Updated dependencies [e467639]
+- Updated dependencies [bfb3a68]
+  - @cotal-ai/workspace@0.256.0
+  - @cotal-ai/seat@0.256.0
+  - @cotal-ai/core@0.256.0
+
 ## 0.255.1
 
 ### Patch Changes
