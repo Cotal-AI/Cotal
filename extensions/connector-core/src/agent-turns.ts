@@ -97,8 +97,10 @@ export interface ActiveTurn {
   outlived?: { note: "running" | "over"; told?: boolean; handed?: string };
 }
 
-/** Whether the agent still has to be told that its own work keeps this turn open. */
-export const untold = (t: ActiveTurn): boolean => t.outlived !== undefined && !t.outlived.told;
+/** Whether the agent still has to be told that its own work keeps this turn open. A turn that has its result, or whose
+ *  deadline has passed, takes nothing more from it. */
+export const untold = (t: ActiveTurn): boolean =>
+  t.outlived !== undefined && !t.outlived.told && t.result === undefined && (t.deadlineAt === undefined || t.deadlineAt > Date.now());
 
 /** What an agent is told about the run turns that stay open after its host turn. */
 const outlivedNote = (note: "running" | "over", goalIds: readonly string[]): string => {
@@ -572,7 +574,7 @@ export class AgentTurns {
     if (goalIds.length > 0) this.surfacings++;
     for (const id of goalIds) {
       const t = this.activeTurns.get(id);
-      if (t !== undefined && untold(t)) { t.outlived!.told = true; continue; }
+      if (t?.outlived !== undefined) { t.outlived.told = true; continue; }
       // A sealed once task is not surfaced: its handoff ended unconfirmed and has been reported.
       if (t?.once !== undefined && !confirmOnceHandoff(this.onceUid(), id)) continue;
       if (!t) continue;

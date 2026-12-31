@@ -40,7 +40,7 @@ import { OpenCode2SessionSource, stuckPositionLine, type OpenCode2MessagePage, t
 import { userTexts2 } from "./user-texts.js";
 import { createOpenCode2Mapper, type OpenCode2Mapper } from "./agui-map2.js";
 import { OwnerMessages, ownerMessageId, withUserRunOpened } from "./sent-runs.js";
-import { opencode2BackgroundWork, opencode2TurnEnd } from "./background-work.js";
+import { opencode2BackgroundWork, opencode2TurnEnd, QueuedItems } from "./background-work.js";
 import { confirmSessionIdle2, prepareManagedWake } from "./managed-wake.js";
 import { OpenCode2Compaction, afterCompaction, newestCompaction } from "./compaction2.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
@@ -463,10 +463,12 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     deleted: (why) => (abandonSubmitted(), commands.sessionGone(why), idleGate.sessionGone()),
   });
   const unboundDeletions = new UnboundDeletions();
+  const queued = new QueuedItems(() => createdSession);
   // A session steer in flight may start a turn, so the seat does not read idle until it settles.
   const idleGate = new IdleGate(() => sessionSteer.inFlight(),
-    async (failure) => safeStatus("idle", undefined, failure, failure === undefined ? await opencode2TurnEnd(opencodeApi, agent, createdSession) : undefined),
-    (status) => (agent.connected ? agent.resetStatus(status).catch(() => {}) : Promise.resolve()));
+    (failure, turns) => safeStatus("idle", undefined, failure, turns),
+    (status) => (agent.connected ? agent.resetStatus(status).catch(() => {}) : Promise.resolve()),
+    () => opencode2TurnEnd(opencodeApi, agent, createdSession, queued));
   const agent = new MeshAgent(config, undefined, {
     commands: {
       ...commands.dispatcher,
@@ -787,10 +789,11 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     // A failed turn says why before it reads idle, so no observer sees a bare idle for it. The
     // next turn's `working` clears it (connector-core).
     if (failure) await safeCondition(failure);
-    await idleGate.turnEnded(failure?.message);
-    // Not awaited: the event loop must keep consuming while the POST is unanswered, so a turn that
-    // starts meanwhile sets `execution` and `drive` declines instead of submitting into it.
+    const written = idleGate.turnEnded(failure?.message);
+    // Not awaited: the event loop must keep consuming while the end or the POST is unanswered, so a turn
+    // that starts meanwhile drops that end, sets `execution`, and `drive` declines instead of submitting into it.
     void (async () => {
+      await written;
       await submitting;
       if (ended !== ev.durable) return; // a later turn ended during the wait: only its task leaves out the batch that turn failed
       if (bootPending() || pendingMention || replyCheck.pending || agent.queuedCommands > 0 || agent.pendingWake((item) => carried.has(item.recvKey)) > 0) void drive();
@@ -906,7 +909,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   // events to presence and turn-end/ack the same way plugin.ts's own event switch does, trimmed to
   // this adapter's single-session scope (no swap, no `/new` reset), and wakes the event plane.
   const loopSeat = {
-    agent, commands, modes, native, plane, asks, events, safeStatus, completeTurn, sessionSteer, idleGate, unboundDeletions, submitted,
+    agent, commands, modes, native, plane, asks, events, safeStatus, completeTurn, sessionSteer, idleGate, queued, unboundDeletions, submitted,
     ack: () => batch.ack(), abandon: () => batch.abandon(),
     // The boundary the cancellation let out is written before the next prompt is posted.
     inboxCancelled: (session: unknown, inboxId: unknown) => { void abandonSubmitted({ session, inboxId })?.then(drive, drive); },
@@ -987,7 +990,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     } catch {
       /* ignore — same rule as 1.x's teardown close */
     }
-    await settleWithin(takeover.owned(), EVENT_QUIESCE_MS, "opencode 2.x event loop at teardown");
+    await settleWithin(takeover.owned().then(() => idleGate.released()), EVENT_QUIESCE_MS, "opencode 2.x event loop at teardown");
     // The reads already queued still publish while the endpoint is up; the lock goes back after them.
     await settleWithin(events?.close(), EVENT_QUIESCE_MS, "event holder at teardown");
     plane?.stream.close();
@@ -1080,6 +1083,7 @@ export async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSig
   native: { event(ev: OpenCode2Event): void };
   sessionSteer: { event(ev: OpenCode2Event): void };
   idleGate?: Pick<IdleGate, "executionStarted">;
+  queued?: Pick<QueuedItems, "event">;
   unboundDeletions?: Pick<UnboundDeletions, "seen">;
   plane?: { stream: { event(ev: OpenCode2Event): void }; compaction: { event(ev: OpenCode2Event): void } };
   asks: { event(type: string, data: Record<string, unknown>, log: OpenCode2Event["durable"]): void };
@@ -1104,6 +1108,7 @@ export async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSig
       seat.modes?.event(ev.type, data);
       seat.native.event(ev);
       seat.sessionSteer.event(ev);
+      seat.queued?.event(ev);
       seat.plane?.stream.event(ev);
       seat.plane?.compaction.event(ev);
       seat.asks.event(ev.type, data, ev.durable);

@@ -243,6 +243,14 @@ console.log("5 — work that goes on after a Stop keeps the run turn open");
   await prompt(false);
   await stop([]);
   check("...and claude's own next turn ends it", of("w9") === "done:" && agent.pendingWake() === 0, of("w9"));
+
+  await give("w10");
+  await stop([command]);
+  const open10 = (agent as unknown as { activeTurns: Map<string, { deadlineAt?: number; result?: unknown }> }).activeTurns.get("w10")!;
+  const wakes = (change: object): boolean => { const was = { ...open10 }; Object.assign(open10, change); const n = agent.pendingWake(), text = agent.peekPendingTurns()?.text; Object.assign(open10, { result: undefined, ...was }); return n > 0 || text !== undefined; };
+  check("a turn that has its result, or whose deadline has passed, is not asked about", wakes({}) && !wakes({ result: { status: "done" } }) && !wakes({ deadlineAt: Date.now() - 1 }));
+  await prompt();
+  await agent.yieldTurn("done");
 }
 
 // A turn end settled after its hook was answered, as a linked conversation's is. A fault while it
@@ -282,7 +290,7 @@ console.log("5 — work that goes on after a Stop keeps the run turn open");
   rmSync(dir, { recursive: true, force: true });
 }
 
-const EXPECTED_CELLS = 41;
+const EXPECTED_CELLS = 42;
 const ran = pass + fail;
 console.log(`\nturn-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

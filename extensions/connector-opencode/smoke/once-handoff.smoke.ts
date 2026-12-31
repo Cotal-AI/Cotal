@@ -17,6 +17,11 @@
  * send or carries no log position. An end before the send, a replay, and another session's end
  * leave the task to confirm as usual.
  *
+ * On 2.x a turn's end asks the server what the agent left running in the background, because OpenCode
+ * begins another turn by itself when that ends. A turn that begins while the server has not answered yet
+ * takes the end's place, whatever the answer says. A result that OpenCode queued for the session starts such a
+ * turn, so the end waits for it.
+ *
  * The manager is the agent's `managerInvoke`, replaced for the run: `turn-pending` serves the rows
  * below and `turn-unconfirmed` records each report. The mesh is a real nats-server.
  *
@@ -119,6 +124,16 @@ const holdReads = (): (() => void) => {
   readGate = new Promise<void>((r) => (release = r));
   return () => { readGate = undefined; release(); };
 };
+// The 2.x server's list of what the session left running. `holdJobs` holds every read of it until the
+// returned function is called.
+let jobs: { kind: string; status: string; sessionID: string }[] = [];
+let jobGate: Promise<void> | undefined;
+let jobReads = 0;
+const holdJobs = (): (() => void) => {
+  let release!: () => void;
+  jobGate = new Promise<void>((r) => (release = r));
+  return () => { jobGate = undefined; release(); };
+};
 const oc = createHttpServer((req, res) => {
   if (req.headers.authorization !== auth) { res.writeHead(401).end(); return; }
   let raw = "";
@@ -133,6 +148,13 @@ const oc = createHttpServer((req, res) => {
       const gate = readGate;
       if (gate) { readsHeld++; await gate; }
       res.writeHead(200, { "content-type": "application/json" }).end("[]");
+      return;
+    }
+    if (req.method === "GET" && req.url?.startsWith("/api/experimental/job?")) {
+      const listed = JSON.stringify({ data: jobs });
+      jobReads++;
+      await jobGate;
+      res.writeHead(200, { "content-type": "application/json" }).end(listed);
       return;
     }
     if (req.method === "POST" && req.url === "/api/session") {
@@ -580,6 +602,67 @@ try {
   await sleep(500);
   await laterTurn2();
   check("2.x: a task the manager settles while its answer is held is neither reported nor yielded when the answer arrives", reportsOf("h9") === 0 && yieldsOf("h9") === 0, { state: stateOf(uid2, "h9"), reports, yields });
+
+  // ── 2.x: work that goes on in the background after the task's own turn.
+  const running = [{ kind: "shell", status: "running", sessionID: SID2 }];
+  const inItsTurn = async (g: string) => {
+    offer("Duo", onceRow(g, `leaves work running, ${g}`));
+    await until(() => stateOf(uid2, g) === "confirmed");
+    exec2("session.execution.started");
+    await sleep(100);
+  };
+  for (const [g, says, listed] of [["h11", "nothing runs", []], ["h12", "a command runs", running]] as const) {
+    await inItsTurn(g);
+    const release = holdJobs(), readBefore = jobReads, sentBefore = prompts.length;
+    jobs = [...listed];
+    exec2("session.execution.succeeded");
+    await until(() => jobReads > readBefore);
+    exec2("session.execution.started");
+    await sleep(200);
+    release();
+    await sleep(300);
+    const meanwhile = { yields: yieldsOf(g), status: agents.get("Duo")?.status, sent: prompts.length - sentBefore };
+    jobs = [];
+    exec2("session.execution.succeeded");
+    await sleep(300);
+    check(`2.x: a turn that begins before the server answers that ${says} takes the end's place, and its own end yields the task once`,
+      meanwhile.yields === 0 && meanwhile.status === "working" && meanwhile.sent === 0 && yielded(g) === "done" && prompts.length === sentBefore, { meanwhile, yielded: yielded(g), sent: prompts.slice(sentBefore) });
+  }
+
+  await inItsTurn("h13");
+  jobs = running;
+  const beforeKept = prompts.length;
+  exec2("session.execution.succeeded");
+  await until(() => prompts.length > beforeKept);
+  check("2.x: a turn that leaves a command running keeps its task open and asks the agent once whether it waits",
+    yieldsOf("h13") === 0 && prompts.length === beforeKept + 1 && prompts.at(-1)!.includes("turn h13 stays open") && !prompts.at(-1)!.includes("leaves work running"), prompts.slice(beforeKept));
+  await laterTurn2();
+  check("2.x: ...and is not asked again while the command runs", yieldsOf("h13") === 0 && prompts.length === beforeKept + 1, prompts.slice(beforeKept));
+  jobs = [];
+  await laterTurn2();
+  check("2.x: ...and the turn that follows the command yields it", yielded("h13") === "done" && prompts.length === beforeKept + 1, { yielded: yielded("h13"), sent: prompts.slice(beforeKept) });
+
+  // OpenCode queues the result of a command that ends just now, lists the command as ended, and then starts a turn for it.
+  const queue2 = (what: "enqueued" | "delivered" | "cancelled") => ctx.feed({ type: `session.inbox.${what}`, data: { sessionID: SID2, inboxID: "msg_result" } } as never);
+  await inItsTurn("h14");
+  exec2("session.execution.succeeded");
+  queue2("enqueued");
+  await sleep(300);
+  const queuedYields = yieldsOf("h14");
+  exec2("session.execution.started");
+  queue2("delivered");
+  await sleep(300);
+  check("2.x: a result that waits for its own turn keeps the task open until that turn ends", queuedYields === 0 && yieldsOf("h14") === 0, { queuedYields, yields: yieldsOf("h14") });
+  exec2("session.execution.succeeded");
+  await sleep(300);
+  check("2.x: ...and that turn yields it once", yielded("h14") === "done", yielded("h14"));
+  await inItsTurn("h15");
+  exec2("session.execution.succeeded");
+  queue2("enqueued");
+  await sleep(200);
+  queue2("cancelled");
+  await sleep(300);
+  check("2.x: a queued item that is cancelled holds the end no longer", yielded("h15") === "done", yielded("h15"));
 
   // The registered once exit is the 2.x teardown, which ends the process with code 1.
   const exitCodes2: Array<number | undefined> = [];

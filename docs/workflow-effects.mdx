@@ -221,10 +221,11 @@ host turn does not yield `done` on a turn that carries an open `ask` or `checkpo
 pending relay stays valid until answered or until its deadline expires. A Claude Code, OpenCode 2 or
 Jcode agent can also end its host turn while a command or subagent it started still runs in the
 background, and goes on by itself when that work ends. The turn then stays open for its result, and
-the agent is asked once whether the turn waits for it. The next host turn that leaves no such work
-yields `done`. If the work ended while the agent answered something else, the turn stays open for one
-more host turn, in which the agent can read the result. Jcode counts only commands started with `wake`. Codex, Hermes, OpenCode 1 and pi
-agents, and Claude Code agents in structured mode, yield `done` as before. A host turn
+the agent is asked once whether the turn waits for it. If it leaves the question and the work goes on,
+the turn's deadline ends it. The next host turn that leaves no such work yields `done`. If the work
+ended while the agent answered something else, the turn stays open for one more host turn, in which the
+agent can read the result. Jcode counts only commands started with `wake`. Codex, Hermes, OpenCode 1 and
+pi agents, and Claude Code agents in structured mode, yield `done` as before. A host turn
 that its connector reports as failed, as the Claude Code, Codex, Hermes, OpenCode and Jcode connectors do
 when the model provider refuses the request, yields `blocked` instead, with the reason as the note. A
 `cotal_status` call changes presence only, including when it sets `idle`. It does not yield a turn.
