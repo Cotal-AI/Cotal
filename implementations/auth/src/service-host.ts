@@ -44,6 +44,7 @@ import {
 } from "./store.js";
 import { authServiceConfiguration, authHostSettings, checkPublicFace, type PublicFaceInput } from "./service-config.js";
 import type { startLocalPolicyService } from "./local-policy-service.js";
+import { openRemovedAgents } from "./removed-agents.js";
 import {
   type AuthAuthorityPlane,
   type AuthServiceRuntimeOptions,
@@ -143,6 +144,7 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
     // selection exactly as before. A hosted context passes no local manager at all.
     localManager: () => loadManagerInstanceIdentity(root, space),
     eventPayloadsWithheld: options.eventPayloadsWithheld,
+    removedAgentAnswers: options.removedAgentAnswers,
     standingChannelAccess: options.standingChannelAccess,
     ...(interactiveManagerSelection !== undefined ? { interactiveManagerSelection } : {}),
     ...(options.runCancelLimits !== undefined ? { runCancelLimits: options.runCancelLimits } : {}),
@@ -247,6 +249,7 @@ async function openAuthServiceLane(o: {
     ...(endpoints.option !== undefined ? { serviceEndpoints: endpoints.option } : {}),
     localManager: () => loadManagerInstanceIdentity(root, space),
     eventPayloadsWithheld: o.runtime.eventPayloadsWithheld,
+    removedAgentAnswers: o.runtime.removedAgentAnswers,
     standingChannelAccess: o.runtime.standingChannelAccess,
     ...(selection !== undefined ? { interactiveManagerSelection: selection } : {}),
     ...(o.runtime.runCancelLimits !== undefined ? { runCancelLimits: o.runtime.runCancelLimits } : {}),
@@ -451,6 +454,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
   serviceEndpoints?: OpenAuthAuthorityPlaneOptions["serviceEndpoints"];
   liveRightsChannelPolicy?: AuthServiceRuntimeOptions["liveRightsChannelPolicy"];
   standingChannelAccess?: AuthServiceRuntimeOptions["standingChannelAccess"];
+  removedAgentAnswers?: AuthServiceRuntimeOptions["removedAgentAnswers"];
   liveChannelAdmission?: AuthServiceRuntimeOptions["liveChannelAdmission"];
   liveManagerAdmissionSource?: AuthServiceRuntimeOptions["liveManagerAdmissionSource"];
   checkedEndpointIngress?: AuthServiceRuntimeOptions["checkedEndpointIngress"];
@@ -532,6 +536,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
     ...(inputs.probeDisplayLabelWriter !== undefined ? { probeDisplayLabelWriter: inputs.probeDisplayLabelWriter } : {}),
     ...(inputs.probeServiceHost !== undefined ? { probeServiceHost: inputs.probeServiceHost } : {}),
     ...(inputs.sessionSweepMs !== undefined ? { sessionSweepMs: inputs.sessionSweepMs } : {}),
+    ...(inputs.removedAgentAnswers !== undefined ? { removedAgentAnswers: inputs.removedAgentAnswers } : {}),
     ...(inputs.log !== undefined ? { log: inputs.log } : {}),
   });
   return { ...started.handle, readiness: (): HostedServiceState => ({ ...started.status(), context: inputs.context }) };
@@ -787,6 +792,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       badCaps,
       space,
       dir,
+      removedAgentAnswers: o.removedAgentAnswers,
       mintConnectCredential: plane.mintConnectCredential,
       resolvePluginChannelState: plane.resolvePluginChannelState,
       selectManagerInstance: plane.selectManagerInstance,
@@ -802,6 +808,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       loopback.once("error", reject);
       loopback.listen(port, "127.0.0.1", () => resolvePort());
     });
+    loopback.once("close", openRemovedAgents(dir, o.removedAgentAnswers === true, log));
     const addr = loopback.address();
     const boundPort = typeof addr === "object" && addr ? addr.port : port;
     const url = `http://127.0.0.1:${boundPort}`;

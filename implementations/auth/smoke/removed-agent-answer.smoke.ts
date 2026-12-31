@@ -7,6 +7,7 @@
  *   C  the agent is removed and its bearer runs out: what the auth service answered to the renewal.
  *   D  the bearer runs out while the exchange does not answer: "try again shortly".
  *   E  a broker that is away: "try again shortly".
+ *   F  a host that tells a removed agent so: the removal and its time, once the bearer runs out.
  *
  * Run: pnpm smoke:removed-agent-answer:auth  (needs nats-server on PATH)
  */
@@ -55,7 +56,7 @@ try {
   const host = () => ({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity });
   delivery = await startDeliveryService(host());
   for (let i = 0; i < 100 && (await delivery.readiness()).state !== "ready"; i++) await pause(200);
-  const startService = () => startAuthService({ ...host(), log: () => {} });
+  const startService = (removedAgentAnswers?: boolean) => startAuthService({ ...host(), log: () => {}, removedAgentAnswers });
   service = await startService();
   const post = async (path: string, body: unknown) => {
     const res = await fetch(`${service!.url}${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service!.cap}` }, body: JSON.stringify(body) });
@@ -131,6 +132,17 @@ try {
   check("C: once its bearer has run out, a call of the removed agent says what the auth service answered", saysAnswered(now), now);
   now = await until(unanswered.ep, says(AWAY));
   check("D: a bearer that ran out while the exchange did not answer still says to try again shortly", says(AWAY)(now), now);
+
+  await service.close();
+  service = await startService(true);
+  const told = await connected("told", 12);
+  now = await said(told.ep);
+  check("F: with the removal answers on, an agent signs in and posts as before", works(now), now);
+  revokeManagedActor(a.stateDir, owner, "told");
+  const toldSo = /^this sign-in expired and the auth service did not renew it: agent exchange refused: this agent was removed at \d{4}-\d\d-\d\dT[\d:.]+Z - start it again if it should still run$/;
+  const saysRemoved = (s: Said) => toldSo.test(s.message) && s.call?.message === s.message && s.call.code === "unavailable" && s.call.outcome === "not-executed";
+  now = await until(told.ep, saysRemoved);
+  check("F: once its bearer has run out, a call of the removed agent says that it was removed, and when", saysRemoved(now), now);
 
   const away = await connected("away", LASTING);
   // Closed first: the services end their work at the broker.

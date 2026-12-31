@@ -218,6 +218,28 @@ verification, so keep it in the authority process. `publicFace` takes the CLI's 
 and a face without a port refuses to start.
 
 
+### Removed agents
+
+An agent whose grant was removed gets the same refusal as a caller with a wrong secret. Pass
+`removedAgentAnswers: true` to `startAuthService`, or in the third argument of `runAuthService`, to let
+that agent learn that it was removed. The option is off by default and no CLI flag sets it.
+
+With the option on, removing a managed agent's grant writes a record to `removed-agents` in the space's
+state folder. The record names the owner, the actor, the lifecycle ID and the time. Its file name is the
+SHA-256 of the agent's secret, and the secret is not kept. An `/exchange` with that secret answers 401
+with the code `AGENT_REMOVED`, the lifecycle ID and the time. When the record can't be read, the answer
+is 503 with the code `AGENT_STATE_UNAVAILABLE`. Every other caller gets the refusal it gets without the
+option. A record that can't be written never keeps a grant.
+
+A running service deletes each record at the latest 30 days after the removal. That is an upper bound.
+Where a shorter limit applies to such data, delete it sooner with the function below. A stopped service
+deletes nothing until it starts again, and a record that is due counts as absent from then on. A start
+without the option deletes all records.
+
+`eraseRemovedAgents(stateDir, { owner })` from `@cotal-ai/auth` deletes the records of one owner. A host
+that erases a person must call it after it removed that person's grants. With `"space"` in place of the
+owner it deletes the records of the whole space. It throws when a record may be left.
+
 ### Platform control
 
 Two optional inputs serve a platform composition. `platformControl: { observeAssignment }` adds

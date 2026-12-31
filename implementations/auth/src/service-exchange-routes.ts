@@ -5,7 +5,8 @@ import { ConnectRateLimited } from "./connect-limit.js";
 import { checkConversationResumeExchange } from "./conversation-resume-exchange.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { verifyIdpToken } from "./idp.js";
-import { AGENT_BEARER_TTL_SEC, ledgerAuthorizeAgentExchange } from "./ledger.js";
+import { AGENT_BEARER_TTL_SEC, hashActorToken, ledgerAuthorizeAgentExchange } from "./ledger.js";
+import { AgentExchangeRefusal, removedAgentAnswer } from "./removed-agents.js";
 import { IssuanceFenced } from "./release-policy.js";
 import { liveChannelProfileIsMediated, requireServiceCheckedEnrollment } from "./live-channel-admission.js";
 import type { HandlerCtx, ManagerCaller } from "./service.js";
@@ -316,7 +317,10 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
         console.error(`auth-service: refused an agent exchange: ${reason}`);
         return send(res, 401, { error: reason });
       }
-      return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused an agent exchange: ${reason}`, 401, { error: reason });
+      const removed = ctx.removedAgentAnswers === true && e instanceof AgentExchangeRefusal && e.noGrant
+        ? removedAgentAnswer(ctx.dir, { owner, actor, digest: hashActorToken(actorToken) }) : undefined;
+      const { status, body: answer } = removed ?? { status: 401, body: { error: reason } };
+      return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused an agent exchange: ${answer.error}`, status, answer);
     }
   }
   if (typeof idpToken !== "string" || !idpToken || typeof actor !== "string" || !actor)

@@ -1351,6 +1351,7 @@
     "smoke:callout-response-size:auth": "tsx implementations/auth/smoke/callout-response-size.smoke.ts",
     "smoke:connect-limit:auth": "tsx implementations/auth/smoke/connect-limit.smoke.ts",
     "smoke:removed-agent-answer:auth": "tsx implementations/auth/smoke/removed-agent-answer.smoke.ts",
+    "smoke:removed-agent-records:auth": "tsx implementations/auth/smoke/removed-agent-records.smoke.ts",
     "smoke:agent-bearer-retry:auth": "tsx implementations/auth/smoke/agent-bearer-retry.smoke.ts",
     "smoke:slow-connect": "tsx bin/smoke/slow-connect.smoke.ts",
     "smoke:callout-multi-tenant:auth": "tsx implementations/auth/smoke/callout-multi-tenant.smoke.ts",

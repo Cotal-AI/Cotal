@@ -80,6 +80,7 @@ import { assertRecordedStartChain, recordedStartChain, sameStartChain, type Star
 import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { grantReadFailure, GrantUnreadable } from "./grant-unreadable.js";
 import { writeRevocationTombstone } from "./managed-revocations.js";
+import { AgentExchangeRefusal, recordRemovedAgent } from "./removed-agents.js";
 import type { ActorGrant } from "./idp.js";
 import type { ValidatedUserToken } from "./token.js";
 import type { AclResolver } from "./permissions.js";
@@ -1043,6 +1044,7 @@ function revokeIn(dir: string, kind: ActorKind, owner: string, actor: string, wr
   if (kind === "managed-agent" && writeTombstone) {
     const row = findIn(dir, "managed-agent", owner, actor, true);
     if (row?.lifecycleUid) writeRevocationTombstone(dir, { owner, actor, lifecycleUid: row.lifecycleUid });
+    if (row) recordRemovedAgent(dir, row);
   }
   dropGrantRecords(dir, owner, actor);
   rmSync(p);
@@ -1432,12 +1434,10 @@ export function ledgerAuthorizeAgentExchange(
   dir: string, owner: string, actor: string, actorToken: string,
   routing: boolean | (() => Promise<{ enabled: boolean }>) = false,
 ): AuthorizedAgentExchange | Promise<AuthorizedAgentExchange> {
-  const deny = () =>
-    new Error("agent exchange refused: unknown agent or wrong secret - if this agent should exist, respawn it (`cotal spawn`) to rotate its grant");
   let row: ActorRow | undefined;
   try { row = readAgentExchangeRow(dir, owner, actor, actorToken); }
-  catch { throw deny(); }
-  if (!row) throw deny();
+  catch { throw new AgentExchangeRefusal(false); }
+  if (!row) throw new AgentExchangeRefusal(true);
   // Post-authentication (the secret matched), so a SPECIFIC refusal is safe on this surface — and
   // required: rechecking the envelope here makes it a STANDING invariant (an operator narrowing or
   // revoking the spawner bites its agents at their next ≤ AGENT_BEARER_TTL_SEC refresh), the same
