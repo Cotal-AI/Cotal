@@ -159,7 +159,7 @@ console.log("5 — work that goes on after a Stop keeps the run turn open");
   const seat = createClaudeHandle();
   const command = { id: "b1", type: "shell", status: "running" }, cron = { id: "c1", recurring: false };
   const give = async (goalId: string, extra: Record<string, unknown> = {}): Promise<void> => {
-    pending = [{ goalId, payload: JSON.stringify({ run: "r1", step: `/turn:${goalId}#0`, context: `do ${goalId}`, noticeIds: [], ...extra }), acceptedAt: Date.now(), deadlineAt: Date.now() + 300_000 }];
+    pending = [...pending, { goalId, payload: JSON.stringify({ run: "r1", step: `/turn:${goalId}#0`, context: `do ${goalId}`, noticeIds: [], ...extra }), acceptedAt: Date.now(), deadlineAt: Date.now() + 300_000 }];
     await (agent as unknown as { pollTurns(): Promise<void> }).pollTurns();
     await prompt();
   };
@@ -224,7 +224,7 @@ console.log("5 — work that goes on after a Stop keeps the run turn open");
   await stop([command]);
   await give("w8");
   await stop([]);
-  check("work that ended during another step keeps its own turn open and not that step's", of("w7") === "" && of("w8") === "done:", { w7: of("w7"), w8: of("w8") });
+  check("work that ended during another step keeps its own turn open and not that step's", of("w7") === "" && of("w8") === "done:" && agent.pendingWake() === 1, { w7: of("w7"), w8: of("w8"), wake: agent.pendingWake() });
   await prompt(false);
   await stop([command]);
   check("...and work started since keeps it open again", of("w7") === "" && agent.pendingWake() === 1, { yields: of("w7"), wake: agent.pendingWake() });
