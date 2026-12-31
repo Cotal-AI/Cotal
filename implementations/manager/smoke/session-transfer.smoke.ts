@@ -213,7 +213,7 @@ try {
     const options = standaloneConnectOpts({ bearer: body.token, sentinelCreds: a.sentinelCreds, tls: false });
     const nc = await connect({ servers: fx.servers, ...options }); callers.push(nc);
     const issued = await issuedUserCaller(nc, a.space, String(options.name), { owner: callerOwner, actor, uid: (decodeJwt(body.token) as any).act.lifecycleUid });
-    return { nc, service: await resolveService(nc, a.space, "manager", issued, { instanceId }) };
+    return { nc, until: (decodeJwt(body.token) as { exp: number }).exp, service: await resolveService(nc, a.space, "manager", issued, { instanceId }) };
   };
   type Outcome = { ok: true; data: any } | { ok: false; code: string; outcome?: string; message: string; details?: any };
   const call = async (c: Awaited<ReturnType<typeof open>>, command: string, args: Record<string, unknown>): Promise<Outcome> => {
@@ -510,6 +510,24 @@ try {
   cell("the store: a file that was shared when both Managers went away goes with the first clean-up after the host has ended the two names, also when the file service was started again meanwhile",
     parted.state === "sent" && standing > kept && byHost && await emptied(), { parted, standing, kept, byHost, stored: await stored() });
   target = await start(roots.target);
+  atTarget = await open("launcher", targetId);
+
+  // ---- the person loses the right to start agents while a transfer runs ----
+  const full = (loadActorLedger(a.stateDir) as { owner: string; actor: string; lifecycleUid: string; scope: string[] }[]).find((row) => row.owner === owner && row.actor === "launcher")!;
+  const regrant = (scope: string[]) => grantActor(a.stateDir, { owner, actor: "launcher", lifecycleUid: full.lifecycleUid, scope, allowSubscribe: [], allowPublish: [] });
+  const running = await begin(small.size);
+  regrant(full.scope.filter((right) => right !== "spawn"));
+  const endedLate = await call(atTarget, "chat-receive", { transfer: running.id, end: true });
+  cell("a person who may no longer start agents: the transfer that runs can still be ended, and its name goes", endedLate.ok && endedLate.data.state === "ended" && await quiet(), endedLate);
+  const signedIn = await open("launcher", targetId).then((c) => call(c, "chat-receive", { ...ask, size: small.size }), (e: Error): Outcome => ({ ok: false, code: "sign-in", message: e.message }));
+  cell("a person who may no longer start agents: a new sign-in opens no transfer", !signedIn.ok && names().length === 0, signedIn);
+  const further = await call(atTarget, "chat-receive", { ...ask, size: small.size }), seconds = atTarget.until - Math.floor(Date.now() / 1000);
+  cell("a person who may no longer start agents: the connection they still hold opens one more, and its sign-in ends within 15 minutes", further.ok && seconds > 0 && seconds <= 900, { further, seconds });
+  console.log(`INFO that sign-in ends in ${seconds} seconds`);
+  if (further.ok) await call(atTarget, "chat-receive", { transfer: further.data.transfer, end: true });
+  assert.ok(await quiet());
+  regrant(full.scope);
+  // The next cell opens one over this sign-in, so the refusal above came from the lost right.
   atTarget = await open("launcher", targetId);
 
   // ---- the person leaves while a transfer runs ----
