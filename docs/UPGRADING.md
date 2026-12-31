@@ -1,5 +1,13 @@
 # Upgrading a running deployment
 
+## Descriptions of services
+
+A later release lets a service say in one line what it is for. This release only reads that line, in a
+waiting registration, on the service record and in a listing of registry revision 3. It sends none, and
+a new registration that carries one is refused with `bad-request`. Run this release on every computer
+that hosts sign-in for the space before any of them runs the later one. An older host cannot read a
+waiting registration that carries a description.
+
 ## A store of your own for large files
 
 `uploads` of an `ArtifactStore` from `@cotal-ai/core` now has `holdsBlock(digest, uploadId, index)`. It resolves `true` while that block of that upload is stored, and it has to read where the store writes, never a copy that may be behind.

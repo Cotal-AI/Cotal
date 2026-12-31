@@ -1,7 +1,7 @@
 /** Closed service host record grammar and immutable bounds. Internal to the auth package. */
 import { assertBoundedOwner, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, contractDigest, endpointToken, isContractDigest, parseEndpointCapabilities, parseNativeUidCustody, type EpCapability, type EpCommandAuthority, type ServicePrincipal, type ServiceUidCustodyV1 } from "@cotal-ai/core";
 import { parseServiceCallerGrant } from "./service-caller-policy.js";
-import { parseServiceHostRequest, parseServiceProposalClusters, parseServiceProposalCommands, type ServiceApprovalResult, type ServiceCallerGrant, type ServiceHostDebt, type ServiceHostGranter, type ServiceHostInputs, type ServiceNameBindingRef, type ServiceOperationKind, type ServiceOperationProjection, type ServiceOperationRefusal, type ServiceProposalCloseReason, type ServiceProposalTombstoneView } from "./service-host-contract.js";
+import { parseServiceHostRequest, parseServiceProposalClusters, parseServiceProposalCommands, parseServiceProposalDescription, type ServiceApprovalResult, type ServiceCallerGrant, type ServiceHostDebt, type ServiceHostGranter, type ServiceHostInputs, type ServiceNameBindingRef, type ServiceOperationKind, type ServiceOperationProjection, type ServiceOperationRefusal, type ServiceProposalCloseReason, type ServiceProposalTombstoneView } from "./service-host-contract.js";
 import { message } from "./service-write.js";
 
 const S2A_MAX_PENDING = 256;
@@ -133,7 +133,7 @@ const ceilingEntryAdmitted = (c: EpCapability, p: { endpoint: string; instanceId
 interface ProposalLive {
   v: 1; kind: "service-proposal"; proposalId: string; proposalDigest: string; account: Account; owner: string; endpoint: string; instanceId: string;
   register: { requestId: string; requestDigest: string; operationId: string }; createdAtMs: number; expiresAtMs: number;
-  clusterDigests: string[]; commands: Command[];
+  clusterDigests: string[]; commands: Command[]; description?: string;
   nameBinding?: ServiceNameBindingRef;
   state: { state: "proposed" } | { state: "approving"; operationId: string; assignmentDigest: string };
 }
@@ -343,7 +343,7 @@ const registerRef = (raw: unknown) => { const r = closed(raw, ["requestId", "req
 export function parseServiceProposalRecord(raw: unknown): Proposal {
   const o = raw as Rec;
   if (o?.kind === "service-proposal") {
-    closed(raw, ["v", "kind", "proposalId", "proposalDigest", "account", "owner", "endpoint", "instanceId", "register", "createdAtMs", "expiresAtMs", "clusterDigests", "commands", "state"], ["nameBinding"]);
+    closed(raw, ["v", "kind", "proposalId", "proposalDigest", "account", "owner", "endpoint", "instanceId", "register", "createdAtMs", "expiresAtMs", "clusterDigests", "commands", "state"], ["description", "nameBinding"]);
     if (o.v !== 1) bad("unknown version");
     const s = o.state as Rec;
     const state = s?.state === "proposed" ? (closed(s, ["state"]), { state: "proposed" as const })
@@ -351,6 +351,7 @@ export function parseServiceProposalRecord(raw: unknown): Proposal {
     return { v: 1, kind: "service-proposal", proposalId: hexN(o.proposalId, 64), proposalDigest: digest(o.proposalDigest), account: account(o.account),
       owner: owner(o.owner), endpoint: endpointName(o.endpoint), instanceId: token(o.instanceId, "instanceId"), register: registerRef(o.register),
       createdAtMs: ms(o.createdAtMs), expiresAtMs: ms(o.expiresAtMs), clusterDigests: grammar(() => parseServiceProposalClusters(o.clusterDigests)),
+      ...(Object.hasOwn(o, "description") ? { description: grammar(() => parseServiceProposalDescription(o.description)) } : {}),
       commands: grammar(() => parseServiceProposalCommands(o.commands)), state, ...proposalNameBinding(o) };
   }
   closed(raw, ["v", "kind", "proposalId", "proposalDigest", "owner", "endpoint", "instanceId", "register", "state", "operationId", "approvalDigest", "reason", "atMs"], ["nameBinding"]);

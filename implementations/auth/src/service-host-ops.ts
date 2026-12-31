@@ -28,7 +28,7 @@ import { type PlaneClaimHold } from "./plane-claim.js";
 import { SERVICE_CALLER_PAYLOAD_KEY } from "./service-caller-payload.js";
 import { servicePolicyKey } from "./service-caller-policy.js";
 import { serviceAssignmentGate, serviceCustodyKeys, serviceReservationKeys } from "./service-custody.js";
-import { parseServiceHostRequest, parseServiceProposalClusters, parseServiceProposalCommands, type ServiceDenyNew, type ServiceHostDebt, type ServiceHostOutcome, type ServiceHostReason, type ServiceHostRequest, type ServiceHostResult, type ServiceNameView, type ServiceOperationRefusal, type ServiceOperationTerminalView, type ServiceOperationView, type ServiceProposalTombstoneView, type ServiceProposalView } from "./service-host-contract.js";
+import { parseServiceHostRequest, parseServiceProposalClusters, parseServiceProposalCommands, parseServiceProposalDescription, type ServiceDenyNew, type ServiceHostDebt, type ServiceHostOutcome, type ServiceHostReason, type ServiceHostRequest, type ServiceHostResult, type ServiceNameView, type ServiceOperationRefusal, type ServiceOperationTerminalView, type ServiceOperationView, type ServiceProposalTombstoneView, type ServiceProposalView } from "./service-host-contract.js";
 import { HOSTS, Held, bounded, context, endpoint, held, message, openServiceCustodyHost, readyAfter, readyBefore, scopeCovers, write, type Ctx, type EndpointRow, type ServiceWriteScope } from "./service-write.js";
 import type { ServiceKeys } from "./store.js";
 import { bad, closed, hexN, digest, pick, owner, endpointName, token, parseServiceHostOperationRecord, parseServiceProposalRecord, parseServiceRequestIntentRecord, parseServiceRequestIntentIndexRecord, parseServiceAdmissionRecord, enc, requestDigestOf, S2A_MAX_PENDING, S2A_MAX_PENDING_PER_OWNER, S3_MAX_INTENTS_PER_INSTANCE, type Rec, type RegisterPlan, type RegisterResult, type Final, type OpLive, type Op, type Command, type ProposalLive, type ProposalTerminal, type Proposal, type CapEntry, type Capacity, type Admission, type ServiceServeOperation, type Intent, type IntentIndex } from "./service-host-records.js";
@@ -230,6 +230,10 @@ export interface ServiceHostOperationsOptions {
    *  an open serving connection up to its 60 s credential expiry. `openAuthAuthorityPlane` and
    *  `startAuthService` always supply `makeDeliveryAdminEvictor`. */
   evictPrincipal?: (principal: string) => Promise<EvictionResult>;
+  /** Take new registrations that carry a description. A host may turn this on, and announce it, only once every host
+   *  that reads the same proposals understands the field (SPEC 13.7). Reading one, deciding it and finishing its
+   *  registration need no option. */
+  acceptDescriptions?: boolean;
   /** Opt-in requires a host with authoritative membership, audit, and complete closure evidence. */
   nameRelease?: { releaseSupported: false } | { releaseSupported: true; authority: ServiceNameReleaseAuthority;
     restoredNames?: RestoredServiceNameEvidence; nameBindings?: RegistryNameBindings };
@@ -246,7 +250,7 @@ export interface ServiceServeRequest {
   /** activate, renew and ready: the request witness. register: the expected witness, or null for unregistered. */
   witness: ServiceRegistrationWitness | null;
   /** register only: the compiled surface and the submitted artifacts. */
-  register?: { clusterDigests: string[]; commands: Command[]; artifacts: unknown[] };
+  register?: { clusterDigests: string[]; commands: Command[]; description?: string; artifacts: unknown[] };
 }
 export type ServiceServeResult =
   | { state: "registered"; witness: ServiceRegistrationWitness; snapshot: ServiceRegistrationSnapshot }
@@ -272,7 +276,7 @@ type ServiceStatusAnswer =
   | { kind: "unavailable"; detail: string };
 interface ServiceRegisterRequest {
   v: 1; kind: "service-endpoint-host"; requestId: string; operation: "register";
-  input: { owner: string; endpoint: string; instanceId: string; clusterDigests: string[]; commands: Command[];
+  input: { owner: string; endpoint: string; instanceId: string; clusterDigests: string[]; commands: Command[]; description?: string;
     /** The public request this admission serves, so a changed public body under one key is a conflict. */
     publicRequest?: { requestId: string; requestDigest: string } };
   granter: { kind: "owner"; owner: string };
@@ -323,14 +327,15 @@ type ServiceAssignmentState =
 /** The host register request a public register's proposal phase admits. Serving recomputes it, so
  *  one public request key binds one body across both phases. */
 export function serviceRegisterHostRequest(r: { owner: string; endpoint: string; instanceId: string; engineRequestId: string;
-  requestId: string; requestDigest: string; clusterDigests: string[]; commands: Command[] }): ServiceRegisterRequest {
+  requestId: string; requestDigest: string; clusterDigests: string[]; commands: Command[]; description?: string }): ServiceRegisterRequest {
   return { v: 1, kind: "service-endpoint-host", requestId: r.engineRequestId, operation: "register", granter: { kind: "owner", owner: r.owner },
     input: { owner: r.owner, endpoint: r.endpoint, instanceId: r.instanceId, clusterDigests: r.clusterDigests, commands: r.commands,
-      publicRequest: { requestId: r.requestId, requestDigest: r.requestDigest } } };
+      ...(r.description !== undefined ? { description: r.description } : {}), publicRequest: { requestId: r.requestId, requestDigest: r.requestDigest } } };
 }
 
-export function serviceProposalBodyDigest(body: { accountPublicKey: string; space: string; owner: string; endpoint: string; instanceId: string; clusterDigests: string[]; commands: Command[] }): string {
-  return contractDigest({ v: 1, kind: "service-proposal-body", ...body });
+/** The digest a person approves. A body without a description keeps the digest it had before the field existed. */
+export function serviceProposalBodyDigest({ description, ...body }: { accountPublicKey: string; space: string; owner: string; endpoint: string; instanceId: string; clusterDigests: string[]; commands: Command[]; description?: string }): string {
+  return contractDigest({ v: 1, kind: "service-proposal-body", ...body, ...(description !== undefined ? { description } : {}) });
 }
 
 /** Structural admission of the internal register request. */
@@ -341,10 +346,11 @@ function parseServiceRegisterRequest(raw: unknown): ServiceRegisterRequest {
     if (o.v !== 1 || o.kind !== "service-endpoint-host" || o.operation !== "register") bad("unknown version, kind or operation");
     hexN(o.requestId, 32);
     g = closed(o.granter, ["kind", "owner"]); pick(g.kind, ["owner"]); owner(g.owner);
-    input = closed(o.input, ["owner", "endpoint", "instanceId", "clusterDigests", "commands"], ["publicRequest"]);
+    input = closed(o.input, ["owner", "endpoint", "instanceId", "clusterDigests", "commands"], ["description", "publicRequest"]);
     owner(input.owner); endpointName(input.endpoint); token(input.instanceId, "instanceId");
     if (Object.hasOwn(input, "publicRequest")) { const pr = closed(input.publicRequest, ["requestId", "requestDigest"]); hexN(pr.requestId, 32); digest(pr.requestDigest); }
   } catch (e) { return badRequest(message(e)); }
+  if (Object.hasOwn(input, "description")) parseServiceProposalDescription(input.description);
   const clusterDigests = parseServiceProposalClusters(input.clusterDigests), commands = parseServiceProposalCommands(input.commands);
   if (commands.some((c) => !clusterDigests.includes(c.clusterDigest))) badRequest("every command must come from a submitted cluster");
   return structuredClone(o) as unknown as ServiceRegisterRequest;
@@ -452,8 +458,8 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
 
   // ---- register (R1-R7) ---------------------------------------------------------------------------
 
-  const proposalBodyDigest = (sel: { owner: string; endpoint: string; instanceId: string }, clusterDigests: string[], commands: Command[]) =>
-    serviceProposalBodyDigest({ accountPublicKey, space, ...sel, clusterDigests, commands });
+  const proposalBodyDigest = (sel: { owner: string; endpoint: string; instanceId: string }, clusterDigests: string[], commands: Command[], description?: string) =>
+    serviceProposalBodyDigest({ accountPublicKey, space, ...sel, clusterDigests, commands, description });
 
   type Selector = { owner: string; endpoint: string; instanceId: string };
   type Registered = { state: "registered"; outcome: ServiceHostOutcome; operationId: string; proposalId: string; proposalDigest: string; revision: number; expiresAtMs: number; debt?: ServiceHostDebt[] };
@@ -479,7 +485,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     const out = (a: Arms | Registered) => ({ ...env, ...a }) as ServiceRegisterResult;
     // The latch comes before the ledger and every broker read; a tripped engine cannot tell a bound request.
     if (tripped !== undefined || closed) return out(unread(req.requestId, "readiness", "open"));
-    const { owner: o, endpoint: e, instanceId: i, clusterDigests, commands } = req.input;
+    const { owner: o, endpoint: e, instanceId: i, clusterDigests, commands, description } = req.input;
     if (req.granter.owner !== o) return out(denied("permission-denied"));                                   // never binds
     // Authorization precedes every request-key read, and its refusal is one answer whether or not the request is bound.
     if (!interactive(o)) return out(unread(req.requestId, "permission-denied", "authorize"));
@@ -487,11 +493,11 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     try { serviceNameKey(e); }
     catch (err) { if (err instanceof EpEnvelopeError && err.code === "permission-denied") return out(denied("permission-denied")); throw err; }   // never binds
     const operationId = serviceHostOperationId(space, req.requestId), requestDigest = requestDigestOf(req);
-    const proposalDigest = proposalBodyDigest({ owner: o, endpoint: e, instanceId: i }, clusterDigests, commands);
+    const proposalDigest = proposalBodyDigest({ owner: o, endpoint: e, instanceId: i }, clusterDigests, commands, description);
     const proposalId = proposalIdOf(proposalDigest, req.requestId);
     const proposalRow = (p: RegisterPlan): ProposalLive => ({ v: 1, kind: "service-proposal", proposalId, proposalDigest, account: { accountPublicKey, space },
       owner: o, endpoint: e, instanceId: i, register: { requestId: req.requestId, requestDigest, operationId }, createdAtMs: p.createdAtMs, expiresAtMs: p.expiresAtMs,
-      clusterDigests, commands, state: { state: "proposed" }, ...(p.nameBinding ? { nameBinding: p.nameBinding } : {}) });
+      clusterDigests, commands, ...(description !== undefined ? { description } : {}), state: { state: "proposed" }, ...(p.nameBinding ? { nameBinding: p.nameBinding } : {}) });
     if (enc.encode(JSON.stringify(proposalRow({ kind: "register", proposalId, proposalDigest, createdAtMs: 0, expiresAtMs: 0 }))).length > S2A_MAX_PROPOSAL_BYTES)
       return out(denied("bad-request"));
     const sel = { owner: o, endpoint: e, instanceId: i };
@@ -507,6 +513,8 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
               return await advanceRegister(inv, op.row);
             }
             inv.bound = false;
+            // A request another host already took goes on above. A new one waits until every host here can read it.
+            if (description !== undefined && !opts.acceptDescriptions) return denied("bad-request");
             ctx.step = "R3-decide";
             const now = Date.now(), cap = await readCapacity(ctx);
             const decision = await registerRefusal(ctx, sel, cap, now);
@@ -679,7 +687,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
       const name = await nameOf(ctx, p.endpoint);
       return { state: "present", record: { value: { proposalId: p.proposalId, proposalDigest: p.proposalDigest, owner: p.owner, endpoint: p.endpoint, instanceId: p.instanceId,
         state: p.state.state, createdAt: seconds(p.createdAtMs), expiresAt: seconds(p.expiresAtMs), clusterDigests: [...p.clusterDigests], commands: structuredClone(p.commands),
-        nameBinding: name !== undefined && (req.granter.kind === "operator" || name.owner === p.owner) ? name : null, decision: p.state.state === "approving" ? { operationId: p.state.operationId, assignmentDigest: p.state.assignmentDigest } : null }, revision: prop.revision } };
+        ...(p.description !== undefined ? { description: p.description } : {}), nameBinding: name !== undefined && (req.granter.kind === "operator" || name.owner === p.owner) ? name : null, decision: p.state.state === "approving" ? { operationId: p.state.operationId, assignmentDigest: p.state.assignmentDigest } : null }, revision: prop.revision } };
     } catch (err) { if (err instanceof Held) return denied("unavailable"); throw err; }
   }
 
@@ -733,7 +741,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     if (op.state === "absent") return undefined;
     const r = req.register!;
     const admitted = serviceRegisterHostRequest({ owner: req.owner, endpoint: req.endpoint, instanceId: req.instanceId, engineRequestId: req.engineRequestId,
-      requestId: req.requestId, requestDigest: req.requestDigest, clusterDigests: r.clusterDigests, commands: r.commands });
+      requestId: req.requestId, requestDigest: req.requestDigest, clusterDigests: r.clusterDigests, commands: r.commands, description: r.description });
     if (op.row.operation !== "register" || op.row.requestDigest !== requestDigestOf(admitted)) return deniedServe("conflict");
     const proposalId = op.row.projection.proposalId;
     if (proposalId === b.row.proposalId) return undefined;
@@ -763,7 +771,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
       if (p.state !== "value" || p.row.kind !== "service-proposal-terminal" || p.row.state !== "approved" || p.row.approvalDigest !== a.approvalDigest)
         return held("registration-inconsistent", ctx.step, "the assignment's approved proposal is not readable");
       const r = req.register!;
-      if (proposalBodyDigest({ owner: b.binding.owner, endpoint: b.binding.endpoint, instanceId: b.binding.instanceId }, r.clusterDigests, r.commands) !== p.row.proposalDigest)
+      if (proposalBodyDigest({ owner: b.binding.owner, endpoint: b.binding.endpoint, instanceId: b.binding.instanceId }, r.clusterDigests, r.commands, r.description) !== p.row.proposalDigest)
         return deniedServe("approval-mismatch");
       const expected = req.witness === null ? undefined : serviceWitnessDigest(req.witness);
       if ((current === undefined) !== (expected === undefined) || (current !== undefined && serviceWitnessDigest(current) !== expected)) return deniedServe("conflict");
@@ -909,7 +917,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     await readyBefore(ctx);
     try {
       await native(ctx, () => registerServiceInstance(stores.recordsKv, { space, instanceId: b.binding.instanceId, registrant: { owner: b.binding.owner },
-        spec: { endpoint: b.binding.endpoint, owner: b.binding.owner, clusterDigests: [...r.clusterDigests], protocol: { v: 1 } },
+        spec: { endpoint: b.binding.endpoint, owner: b.binding.owner, ...(r.description !== undefined ? { description: r.description } : {}), clusterDigests: [...r.clusterDigests], protocol: { v: 1 } },
         authority: nativeServiceNameAuthority(inv.h.registry, { space, accountPublicKey }), barrier, readClusterArtifact: (d) => artifacts.get(d) }));
     } catch (err) {
       if (decided === undefined || !(err instanceof Held)) throw err;

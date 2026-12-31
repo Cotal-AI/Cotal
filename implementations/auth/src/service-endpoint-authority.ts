@@ -103,10 +103,10 @@ class ServiceRegistrationRefusal extends Error {
 /** Compile the submitted closures into the proposal's command surface. Each cluster digest names its
  *  manifest artifact and that manifest's root names the cluster document, both verified by content
  *  digest. The schema closures the commands reference may be submitted with them and are verified
- *  whole. Every submitted artifact must belong to a declared closure or to a referenced schema
+ *  whole. A description is passed on as it was sent. Every submitted artifact must belong to a declared closure or to a referenced schema
  *  closure, and the commands are only what the verified documents declare. This cut admits
  *  ephemeral commands without governed traits only. */
-export function compileServiceRegistration(registration: { clusterDigests: string[]; contractArtifacts: unknown[] }): { clusterDigests: string[]; commands: Command[] } {
+export function compileServiceRegistration(registration: { clusterDigests: string[]; contractArtifacts: unknown[]; description?: string }): { clusterDigests: string[]; commands: Command[]; description?: string } {
   const refuse = (reason: ServiceRegistrationRefusal["reason"], detail: string): never => { throw new ServiceRegistrationRefusal(reason, detail); };
   const byDigest = new Map(registration.contractArtifacts.map((a) => [contractDigest(a), a] as const));
   const used = new Set<string>(), names = new Set<string>(), commands: Command[] = [];
@@ -162,7 +162,7 @@ export function compileServiceRegistration(registration: { clusterDigests: strin
   }
   if (used.size !== byDigest.size) refuse("closure-invalid", "an artifact belongs to no declared closure");
   commands.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  return { clusterDigests: [...registration.clusterDigests], commands };
+  return { clusterDigests: [...registration.clusterDigests], commands, ...(registration.description !== undefined ? { description: registration.description } : {}) };
 }
 
 const STATUS: Record<string, number> = {

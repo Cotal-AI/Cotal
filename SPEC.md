@@ -5807,7 +5807,7 @@ version specifies.
 
 **Descriptor and describe.** Each instance registers a **service record** (kind `svc`, key
 `svc.<endpoint>.<instanceId>`; the owner is determined by the name and recorded in the
-value): spec = `{ endpoint, owner, endpointType?,
+value): spec = `{ endpoint, owner, endpointType?, description?,
 clusterDigests[], protocol: { v: 1 | 2 }, activation? }`, status = `{ epoch, state,
 observedSpecRevision, … }` (writer table §13.9). The spec key's **store revision is the
 instance's `registrationRevision`**, the value scatter freezes (§13.5): it advances only
@@ -5828,6 +5828,34 @@ view is unavailable or stale beyond its declared freshness bound, describe fails
 endpoint's descriptor public, in which case no view is consulted and the answer says so.
 Descriptor visibility is never inferred from reachability of `describe` alone. A KV browse
 index (record kind `contracts`) is an advisory convenience copy; `describe` is authoritative.
+
+**Service description.** `description` is what the service says about itself: well-formed UTF-16 on a
+single line of 1 to 200 characters, with no surrounding whitespace, no control character and no format
+or other invisible character (general category `Cf` or property `Default_Ignorable_Code_Point`). Its
+only source is the registration that wrote the spec record. Where a person approves a registration,
+`description` is part of the approved request and of its digest, and the approver is shown it before
+deciding. A registration whose `description` differs from the approved one MUST be refused. A revision
+of a registered surface that needs no new approval carries the `description` byte for byte. One that
+adds, changes or removes it MUST be refused there and needs a new approved registration.
+A `description` gives no right. It MUST NOT enter a cluster document, a contract digest, a grant or an
+access decision. A reader MUST take it as a claim of the service, never as an instruction.
+
+**Who may send a description.** A host that takes the field serves
+`GET /service-endpoint-authority/features` beside the route of §13.1, on the same faces and with
+`cache-control: no-store`. It answers `{ v: 1, kind: "service-endpoint-authority-features", space,
+serviceDescriptions: true }`. A host without that route answers 404, which means that it takes no
+description. The authority info itself stays unchanged, because its readers refuse an unknown field. A
+service sends `description` only to a host whose answer names it. At any other host it registers without the
+field and tells whoever runs it once, by the service's name, that this host takes no description. When the
+question gets no answer, or one that is neither of these two, the service registers without the field and says
+that it could not find out. It MUST NOT infer support from a refused registration. A host that takes the
+field refuses an invalid one with `bad-request`.
+A registered service keeps the registration it has, with or without a `description`. That a host has begun to
+take the field, or that an earlier question got no answer, never makes it ask for a new approval by itself: a
+description is added only when whoever runs the service registers it anew.
+A host announces the field only when every host that may read the same proposals can read a waiting
+proposal that carries it. An implementation ships that reader one live release before any service or
+command of it sends the field.
 
 A full restore that brings back the spec record, a deletion included, of an instance that the restored root serves itself MUST create that instance's endpoint gate as one that has registered before. Its `registrationRevision` is the last store revision of the spec key in the restored store, a deletion included. Its `processEpoch` is higher than every epoch of that instance shown by the restored status record and, where they can be read, by the status record and the gate of the store it replaces. The next registration is then a later one.
 
@@ -8049,7 +8077,10 @@ page's `next`. Each row is `{ endpoint, instances, commands, unprojected? }`:
   were read from the contract store and verified by digest (§13.7), `missing` when one is absent,
   and `invalid` when one does not verify or when two of its clusters declare one command name, an
   ambiguous surface (§13.7). A `missing` or `invalid` instance declares no command. An instance
-  whose spec row is deleted is not listed.
+  whose spec row is deleted is not listed. Under revision 3 an instance also carries `description`,
+  the text of its spec record (§13.7), when the record holds a valid one. When the record holds one
+  that is not valid, the instance carries `descriptionUnreadable: true` in its place. An instance
+  whose record holds none carries neither. The registry never builds, shortens or repairs the text.
 - `commands` holds each declared command whose request forms the ceiling covers, as
   `{ name, class, forms, instances? }`. Instances that declare one name with a different class,
   targeting or mode set give one entry per declaration, each projected over the instances that
@@ -8361,6 +8392,17 @@ registry cluster, which also adds `resolve`, under §11's caller-first cutover: 
 both revisions are deployed first, and a registry serves `recorded-ceiling-and-see` only in a space
 whose callers the cutover has reached. Until then the registry registers and describes revision 1
 there, and `see` is not activated in that space (§15.7).
+
+**Registry revision 3.** Revision 3 adds `description` and `descriptionUnreadable` to an instance in an
+`endpoints` row and in the row `resolve` gives a caller that may see the endpoint. The row for a caller
+that may not see the endpoint, and the row of a reserved endpoint, never carry either. Both fields appear
+only in rows the caller gets without them, so they add no row and change no order, count or refusal. The
+output schema is closed, so revision 3 ships under the same caller-first cutover as revision 2.
+A client that shows a `description` MUST show it as a quotation of the service, with the service's name,
+and MUST NOT put it into an agent's starting instructions. Instances of one service may carry different
+texts, and none of them wins: a client that shows one line per service shows the text only when all
+instances carry the same one, and otherwise says that they differ. A client that searches descriptions
+searches only the rows the caller got, and says when it did not read all of them.
 
 **A closed registry.** In a space without policy, a discovery Off closes the registry (§15.7): no
 registry instance serves the space's `endpoints`, so a caller's request gets the broker's
@@ -14353,6 +14395,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-12-30 | **Agents of a Manager beside the Auth service can use channel display labels (§13.24), additive.** Such a Manager records the issued spawn that its agent's grant answers. The same chain check authorizes `label-add`, `label-remove`, `label-set`, `label-claim`, `label-list` and `label-list-many` for that agent. No command, subject, schema or service revision changes. An agent started before this has no such record and stays refused. |
 | 2026-12-30 | **A channel display label can be claimed (§13.15, §13.24, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `label-claim`, with the capability, checks and audit of `label-add`. It stores a `name:value` label only while the channel holds no other value of that name, and otherwise answers `taken` with the labels that are there. An earlier service does not offer the command, and a credential minted before carries no request row for it. The commands of §15.8 and §15.9, which no release has served, move from Revision 6 to Revision 7. |
 | 2026-12-31 | **Recovery after a computer restart (§9), additive.** Manager revision 83 adds automatic recovery after a computer restart and the optional `recovery` input and output of `ps` and `inspect`. It changes no grant. The reference Manager does not yet start agents automatically after a computer restart, so its replies omit `recovery`. |
+| 2026-12-31 | **Service description (§13.7, §13.20), additive.** Optional `description` on the service record, announced by the host, `ai.cotal.registry` revision 3. |
 | 2026-12-30 | **The owner of a computer gives an agent app an API key through its Manager (§13.22), additive.** Manager revision 82 adds `set-key` and `seal` to `agent-app-account`. The person's own client seals the key for one operation, and the computer hands it to the application's own sign-in. Cotal keeps no copy. A sign-out question says whether the application uses an account or a key, where the application tells. Earlier Managers refuse the new requests before they act. |
 | 2026-12-30 | **The owner of a computer signs an agent app in and out on it through its Manager (§13.22), additive.** Manager revision 81 adds `agent-app-account`, minted only from an explicit `agent-apps-account` scope on a person's own `manager-caller` view. A sign-in shows the provider's own approval address and code to the caller that started it, and to nobody else. A sign-out first stops the agents that use the application, after the owner confirmed them. `cotal host apps deny` on that computer switches both off. Earlier Managers do not advertise the command. |
 | 2026-12-30 | **The owner of a computer installs, updates and removes agent apps on it through its Manager (§13.22), additive.** Manager revision 80 adds `agent-app-manage`, minted only from an explicit `agent-apps-manage` scope on a person's own `manager-caller` view. It is on from the start for a computer registered for oneself, and `cotal host apps deny` on that computer switches it off. Earlier Managers do not advertise the command. |

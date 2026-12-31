@@ -1,6 +1,6 @@
 import {
   EpEnvelopeError, SERVICE_PROPOSAL_MAX_COMMANDS, assertCommandToken, assertDerivedOwnerToken, assertLifecycleToken, assertBoundedOwner,
-  endpointToken, isAccountNkey, isContractDigest, isEpAuthzMode, parseEndpointCapabilities, parseServiceRegistrationWitness, spacePrefix,
+  endpointToken, isAccountNkey, isContractDigest, isEpAuthzMode, isServiceDescription, parseEndpointCapabilities, parseServiceRegistrationWitness, spacePrefix,
   type EpCapability, type EpCommandAuthority, type ServicePrincipal, type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
 import { parseServiceCallerGrant } from "./service-caller-policy.js";
@@ -63,6 +63,8 @@ export interface ServiceProposalView {
   expiresAt: number;
   clusterDigests: string[];
   commands: Array<EpCommandAuthority & { name: string }>;
+  /** What the service says about itself, part of what is approved. Show it as a quotation before a decision. */
+  description?: string;
   nameBinding: ServiceNameView | null;
   /** The approving operation and its immutable assignment coordinate, or null while proposed. */
   decision: { operationId: string; assignmentDigest: string } | null;
@@ -434,8 +436,14 @@ export function parseServiceProposalClusters(raw: unknown): string[] {
   return [...raw] as string[];
 }
 
+/** The description of one proposal, by the rule of SPEC 13.7. */
+export function parseServiceProposalDescription(raw: unknown): string {
+  return isServiceDescription(raw) ? raw : badResult("a proposal's description breaks the rule of SPEC 13.7");
+}
+
 export function parseServiceProposalView(raw: unknown): ServiceProposalView {
-  const o = closed(raw, ["proposalId", "proposalDigest", "owner", "endpoint", "instanceId", "state", "createdAt", "expiresAt", "clusterDigests", "commands", "nameBinding", "decision"]);
+  const o = closed(raw, ["proposalId", "proposalDigest", "owner", "endpoint", "instanceId", "state", "createdAt", "expiresAt", "clusterDigests", "commands", "nameBinding", "decision"], ["description"]);
+  if (Object.hasOwn(o, "description")) parseServiceProposalDescription(o.description);
   hex(o.proposalId, 64, "proposalId"); dig(o.proposalDigest, "proposalDigest"); ownerTok(o.owner); endpointName(o.endpoint); lifecycleTok(o.instanceId, "instanceId");
   oneOf(o.state, ["proposed", "approving"], "live proposal state"); nat(o.createdAt, "createdAt"); nat(o.expiresAt, "expiresAt");
   parseServiceProposalClusters(o.clusterDigests); parseServiceProposalCommands(o.commands); nullable(o.nameBinding, nameView);

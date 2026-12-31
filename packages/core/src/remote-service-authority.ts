@@ -6,6 +6,7 @@ import { EpEnvelopeError } from "./endpoint-error.js";
 import { endpointToken, assertBoundedOwner, assertCommandToken, parseEpSubject, MAX_EP_SUBJECT_BYTES } from "./endpoint-subjects.js";
 import { parseServiceSpec, type ServiceSpec } from "./endpoint-service-spec.js";
 import { isAccountNkey } from "./identity.js";
+import { SERVICE_DESCRIPTION_MAX_CHARACTERS, isServiceDescription } from "./service-description.js";
 import { assertDerivedOwnerToken, assertLifecycleToken, spacePrefix } from "./subjects.js";
 
 import { SERVICE_AUTHORITY_MAX_BYTES, SERVICE_DESCRIBE_QUERY_BUDGET_MS, SERVICE_PROPOSAL_MAX_COMMANDS } from "./service-authority-limits.js";
@@ -66,6 +67,8 @@ export interface ServiceRegistrationWitness {
 }
 
 export interface ServiceRegistration {
+  /** What the service says about itself. Only a host that announces the field takes it (SPEC 13.7). */
+  description?: string;
   clusterDigests: string[];
   contractArtifacts: unknown[];
 }
@@ -349,7 +352,9 @@ export function parseServiceAuthorityRequest(raw: unknown): ServiceAuthorityRequ
     case "register": {
       closed(o, [...COMMON, "registration", "expected"]);
       const registration = record(o.registration, "registration");
-      closed(registration, ["clusterDigests", "contractArtifacts"]);
+      closed(registration, ["clusterDigests", "contractArtifacts"], ["description"]);
+      if (Object.hasOwn(registration, "description") && !isServiceDescription(registration.description))
+        invalid(`description must be one line of 1 to ${SERVICE_DESCRIPTION_MAX_CHARACTERS} characters with no outer whitespace and no control, format or other invisible character; joined emoji, emoji variant selectors and the zero-width non-joiner are invisible characters too`);
       const digests = registration.clusterDigests;
       if (!Array.isArray(digests) || digests.length === 0 || digests.length > CONTRACT_CLOSURE_MAX_ARTIFACTS)
         invalid("clusterDigests must be a bounded nonempty array");
@@ -472,6 +477,7 @@ export function parseServiceAuthorityResult(raw: unknown, expected: ServiceAutho
       const spec = snapshot(o.snapshot, witness);
       if (request.operation !== "register" || canonicalJson([...spec.clusterDigests].sort()) !== canonicalJson([...request.registration.clusterDigests].sort()))
         invalid("registered result does not bind the submitted closure set");
+      if (spec.description !== request.registration.description) invalid("registered result carries another description than the submitted one");
       break;
     }
     case "credential": {

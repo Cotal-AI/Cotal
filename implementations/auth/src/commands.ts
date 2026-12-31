@@ -1,7 +1,7 @@
 import { readAuthResponseJson } from "./response-json.js";
 import { agentBearerCommand } from "./agent-bearer.js";
 import { authCalloutOnlyFlag, authServiceFlags, authSpacesFlag } from "./daemon-flags.js";
-import { SERVICE_ENDPOINT_USAGE, serviceEndpointHostCall, type ServiceEndpointValues } from "./service-host-client.js";
+import { SERVICE_ENDPOINT_USAGE, proposalWords, serviceEndpointHostCall, type ServiceEndpointValues } from "./service-host-client.js";
 /**
  * Self-registering `login` / `logout` commands (the delivery-daemon pattern): importing
  * `@cotal-ai/auth` registers them into the core `Registry`, and the `cotal` binary pulls the
@@ -614,7 +614,7 @@ function grantView(space: string, rows: readonly ReturnType<typeof publicActor>[
 }
 
 const serviceEndpointSubcommands = [
-  { name: "approve", flagNames: ["space", "caller-ceiling", "request-id", "json", "plain"], outputs: ["json", "plain"], summary: "approve a proposed service endpoint registration as its owner", usage: "cotal service-endpoint approve <proposalId> [--caller-ceiling <a,b> | --request-id <hex32>] [--space <s>] [--json|--plain]", examples: [{ command: "cotal service-endpoint approve <proposalId>", note: "approve a service's registration" }] },
+  { name: "approve", flagNames: ["space", "caller-ceiling", "description-read", "request-id", "json", "plain"], outputs: ["json", "plain"], summary: "approve a proposed service endpoint registration as its owner", usage: "cotal service-endpoint approve <proposalId> [--caller-ceiling <a,b> | --request-id <hex32>] [--description-read <code>] [--space <s>] [--json|--plain]", examples: [{ command: "cotal service-endpoint approve <proposalId>", note: "approve a service's registration" }] },
   { name: "refuse", flagNames: ["space", "request-id", "json", "plain"], outputs: ["json", "plain"], summary: "refuse a proposed service endpoint registration as its owner", usage: "cotal service-endpoint refuse <proposalId> [--request-id <hex32>] [--space <s>] [--json|--plain]", examples: [{ command: "cotal service-endpoint refuse <proposalId>", note: "refuse a service's registration" }] },
   { name: "proposal", flagNames: ["space", "json", "plain"], outputs: ["json", "plain"], reads: true, summary: "read a service endpoint registration proposal as its owner", usage: "cotal service-endpoint proposal <proposalId> [--space <s>] [--json|--plain]", examples: [{ command: "cotal service-endpoint proposal <proposalId>", note: "read a request before deciding" }] },
   { name: "operation", flagNames: ["space", "json", "plain"], outputs: ["json", "plain"], reads: true, summary: "read a recorded service endpoint host operation", usage: "cotal service-endpoint operation <operationId> [--space <s>] [--json|--plain]", examples: [{ command: "cotal service-endpoint operation <operationId>", note: "read a recorded host operation" }] },
@@ -638,8 +638,8 @@ function validateServiceEndpointArguments(args: ParsedArgs): void {
   const replayId = values["request-id"];
   if (replayId !== undefined) {
     if (!/^[0-9a-f]{32}$/.test(replayId)) throw new CommandFailure("refused", "USAGE_INVALID", "--request-id is the 32 lowercase hex characters an earlier run printed");
-    if (values["caller-ceiling"] !== undefined || values.owner !== undefined || values.claim !== undefined)
-      throw new CommandFailure("refused", "USAGE_INVALID", "--request-id sends the recorded request as it was; it takes no --caller-ceiling, --owner or --claim");
+    if (values["caller-ceiling"] !== undefined || values["description-read"] !== undefined || values.owner !== undefined || values.claim !== undefined)
+      throw new CommandFailure("refused", "USAGE_INVALID", "--request-id sends the recorded request as it was; it takes no --caller-ceiling, --description-read, --owner or --claim");
   } else if (sub === "name-bind" && (!values.owner || !values.claim)) {
     throw new CommandFailure("refused", "USAGE_INVALID", SERVICE_ENDPOINT_USAGE);
   }
@@ -667,7 +667,7 @@ async function runServiceEndpoint(args: ParsedArgs, target: AuthTarget): Promise
         { kind: "fields" as const, rows: [["Space", space], ["Subject", result.subject], ["State", String((result.answer as { state: string }).state)],
           ...(result.answer.state === "approved" ? [["Root credential expiry at approval", new Date(result.answer.approval.rootExpiresAt * 1000).toJSON() ?? "not displayable"]] : []),
           ...(result.requestId !== undefined ? [["Request id", result.requestId]] : [])] as [string, string][] },
-        { kind: "lines" as const, lines: [...diagnosis, ...(result.note !== undefined ? [result.note] : []), { text: JSON.stringify(result.answer), tone: "hint" as const }] },
+        { kind: "lines" as const, lines: [...proposalWords(result.answer), ...diagnosis, ...(result.note !== undefined ? [result.note] : []), { text: JSON.stringify(result.answer), tone: "hint" as const }] },
       ] }],
     }));
   });
@@ -888,7 +888,7 @@ const authCommands: Command[] = [
     group: "Identity",
     summary: "decide and inspect service endpoint registrations on this space's auth service - approve or refuse a proposal as its owner, grant and revoke its callers; bind a name as the operator",
     examples: [{ command: "cotal service-endpoint proposal <proposalId>", note: "read a request before deciding" }, { command: "cotal service-endpoint approve <proposalId>", note: "approve a service's registration" }, { command: "cotal service-endpoint callers <proposalId>", note: "list who may call it" }],
-    usage: "cotal service-endpoint <approve <proposalId> | refuse <proposalId> | proposal <proposalId> | operation <operationId> | name <endpoint> | name-bind <endpoint> --owner <u_…> --claim <ref> | callers <proposalId> | grant <proposalId> --to <owner.actor> --lifecycle <uid> --commands <a,b> | revoke <grantId> --to <owner.actor> --lifecycle <uid>> [--caller-ceiling a,b] [--request-id <hex32>] [--cursor <c>] [--space <s>] [--json|--plain]",
+    usage: "cotal service-endpoint <approve <proposalId> | refuse <proposalId> | proposal <proposalId> | operation <operationId> | name <endpoint> | name-bind <endpoint> --owner <u_…> --claim <ref> | callers <proposalId> | grant <proposalId> --to <owner.actor> --lifecycle <uid> --commands <a,b> | revoke <grantId> --to <owner.actor> --lifecycle <uid>> [--caller-ceiling a,b] [--description-read <code>] [--request-id <hex32>] [--cursor <c>] [--space <s>] [--json|--plain]",
     positionals: "<approve <proposalId> | refuse <proposalId> | proposal <proposalId> | operation <operationId> | name <endpoint> | name-bind <endpoint> | callers <proposalId> | grant <proposalId> | revoke <grantId>>",
     subcommands: serviceEndpointSubcommands,
     outputs: ["json", "plain"],
@@ -897,6 +897,7 @@ const authCommands: Command[] = [
       { name: "owner", type: "string", value: "<u_…>", description: "name-bind: the derived owner token the name is bound to" },
       { name: "claim", type: "string", value: "<ref>", description: "name-bind: your claim reference for the namespace (the host verifies no domain control)" },
       { name: "caller-ceiling", type: "string", value: "<a,b>", description: "approve: capabilities the proposed commands declare, such as read; callers may be granted every command that declares one (default: none)" },
+      { name: "description-read", type: "string", value: "<code>", description: "approve: the code printed with what the service says about itself; a proposal that carries a description is decided only with it" },
       { name: "request-id", type: "string", value: "<hex32>", description: "approve, refuse, name-bind: send the request an earlier run here recorded under this id again, as it was; the host replays its answer" },
       { name: "to", type: "string", value: "<owner.actor>", description: "grant, revoke: the caller, as owner token and actor name" },
       { name: "lifecycle", type: "string", value: "<uid>", description: "grant, revoke: the caller's exact lifecycle; a respawned agent is a new lifecycle and needs its own grant" },

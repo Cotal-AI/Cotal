@@ -104,9 +104,15 @@ source. See [SPEC §15.7](../SPEC.md#157-endpoint-visibility).
 
 ### Who can see an endpoint
 
-Core clients accept listings from registry revisions 1 and 2. Registry hosts still serve
+Core clients accept listings from registry revisions 1, 2 and 3. Registry hosts still serve
 revision 1. The registry has an internal `resolve` answer engine, but hosts do not subscribe
 to the command and `see` is inactive.
+
+A listing of revision 3 can carry a `description`: one line in which a service says what it is for.
+`cotal_endpoints` returns it inside the listing data and searches it too. It is the claim of that
+service. It gives no right, and nothing puts it into an agent's starting instructions. No service
+sends one yet. The line has 1 to 200 characters. Invisible characters are refused, and with them
+joined emoji, emoji with a variant selector and the zero-width non-joiner that Persian uses.
 
 When a broker refuses the class `describe` publish for a non-reserved endpoint, the agent asks
 the registry to resolve the name if its presented credential proves permission for that request.

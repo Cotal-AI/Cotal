@@ -16,6 +16,7 @@ export * from "./digest-id.js";
 export * from "./endpoint-auth-digest.js";
 export * from "./endpoint-grants.js";
 export * from "./endpoint-coverage.js";
+export * from "./service-description.js";
 export * from "./registry-contract.js";
 export * from "./agent-endpoint.js";
 export { protectedBroker, protectedConnection } from "./broker-protected.js";
