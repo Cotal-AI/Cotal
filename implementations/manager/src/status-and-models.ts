@@ -1,6 +1,6 @@
 import { EpEnvelopeError, loadCotalConfig, rejectionText, resolveAuthProvider, spawnEnvAllow } from "@cotal-ai/core";
 import type { ConnectorModelCatalog, ControlReply, EpCaller } from "@cotal-ai/core";
-import { agentAuthState, agentLifecycleSecretFilePaths, ExtensionLoadError, isTrustedProject, managerMachineId, userAuthStateDir } from "@cotal-ai/workspace";
+import { agentAuthState, agentLifecycleSecretFilePaths, bootIdentity, ExtensionLoadError, isTrustedProject, managerMachineId, userAuthStateDir } from "@cotal-ai/workspace";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -47,6 +47,7 @@ export function hostMachine(): string | undefined {
 const NO_OWNER_MATCHES = "-no-owner-";
 
 import type { AsleepPsRow } from "./sleep-relaunch.js";
+import type { RecoveryResult } from "./restart-recovery.js";
 
 /** A catalog probe that ran out of the read's budget. */
 class ProbeBudgetSpent extends Error {}
@@ -61,6 +62,7 @@ export interface StatusAndModelsDeps {
   accessReason: (...args: Parameters<EndedAccess["reason"]>) => ReturnType<EndedAccess["reason"]>;
   agents: () => Manager["agents"];
   asleepRows: (ownerFilter?: string) => AsleepPsRow[];
+  recoveryFor: (uid: string) => RecoveryResult | { state: "waiting" } | undefined;
   ep: () => Manager["ep"];
   leaseStopping: () => Manager["leaseStopping"];
   maintenanceState: () => Manager["maintenanceState"];
@@ -88,6 +90,7 @@ export function statusAndModelsDeps(m: Manager): StatusAndModelsDeps {
     accessReason: (...args) => m["endedAccess"].reason(...args),
     agents: () => m["agents"],
     asleepRows: (ownerFilter) => m["sleepComponent"].listRows(ownerFilter),
+    recoveryFor: uid => m["sleepComponent"]["recoveryResults"].get(uid),
     ep: () => m["ep"],
     leaseStopping: () => m["leaseStopping"],
     maintenanceState: () => m["maintenanceState"],
@@ -363,7 +366,7 @@ export class StatusAndModels {
    *
    *  `ownerFilter`: restrict to agents whose spawn-time stored `userOwner` equals it (the ps/status
    *  owner-domain bound); undefined = unbounded. {@link NO_OWNER_MATCHES} matches nothing. */
-  list(ownerFilter?: string) {
+  list(ownerFilter?: string, includeRecovery = false) {
     const records = this.ep.getRoster();
     const roster = new Map(records.map((p) => [p.card.name, p]));
     const observedAt = Date.now();
@@ -482,6 +485,18 @@ export class StatusAndModels {
         ...(health && health.state !== "ok" ? { authHealth: health.state, authReason: this.deps.accessReason(a, health.reason) } : {}),
       };
     });
-    return [...liveRows, ...this.deps.asleepRows(ownerFilter)];
+    type Detail = { boot: string } & (RecoveryResult | { state: "waiting" });
+    const rows: ((typeof liveRows[number] | AsleepPsRow) & { recovery?: Detail })[] =
+      [...liveRows, ...this.deps.asleepRows(ownerFilter)];
+    const identity = includeRecovery && bootIdentity();
+    if (!identity) return rows;
+    // Only decorate visible lifecycles. Never expose the host's raw boot identifier.
+    const boot = createHash("sha256").update(JSON.stringify([this.config.space, this.managerInstanceId, identity])).digest("hex");
+    return rows.map(row => {
+      const result = this.deps.recoveryFor(row.lifecycleUid);
+      if (!result) return row;
+      const recovery: Detail = result.state === "not-started" ? { boot, state: result.state, reason: result.reason } : { boot, state: result.state };
+      return { ...row, recovery };
+    });
   }
 }

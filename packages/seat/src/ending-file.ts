@@ -6,6 +6,24 @@ const SIZE = 4096;
 const states = ["running", "requested", "shutdown", "unexplained"] as const;
 export type EndingState = typeof states[number];
 
+const refusalReasons = [
+  "off", "setting-unreadable", "stop-requested", "end-not-explained", "record-missing", "one-task",
+  "conversation-not-reopenable", "former-run-not-proved-ended", "authority-ended", "authority-unreadable",
+  "deadline-passed", "permission-hold", "other-manager", "no-room", "restarted-again", "failed",
+] as const;
+
+type RecoveryDecision =
+  | { boot: string; state: "waiting"; claimed: false; childStarted: false }
+  | { boot: string; state: "claimed" }
+  | { boot: string; state: "not-started"; reason: typeof refusalReasons[number] };
+
+function validDecision(value: RecoveryDecision): boolean {
+  if (typeof value?.boot !== "string" || !value.boot || value.boot.length > 128) return false;
+  if (value.state === "waiting") return value.claimed === false && value.childStarted === false && Object.keys(value).length === 4;
+  if (value.state === "claimed") return Object.keys(value).length === 2;
+  return value.state === "not-started" && refusalReasons.includes(value.reason) && Object.keys(value).length === 3;
+}
+
 export interface RunEnding {
   version: 1;
   lifecycleUid: string;
@@ -16,6 +34,8 @@ export interface RunEnding {
   once: boolean;
   manager?: { pid: number; start: string; processBound: boolean };
   recordDigest: string | null;
+  /** Recovery decisions describe this run only. They never replace its observed ending or a Stop. */
+  recovery?: RecoveryDecision;
   state: EndingState;
   at: number;
   cause?: string;
@@ -34,6 +54,7 @@ function parse(bytes: Buffer): RunEnding {
       typeof row.once !== "boolean" || (row.recordDigest !== null && (typeof row.recordDigest !== "string" || !/^[a-f0-9]{64}$/.test(row.recordDigest))) ||
       (row.manager !== undefined && (!Number.isSafeInteger(row.manager?.pid) || row.manager.pid <= 1 ||
         typeof row.manager.start !== "string" || !row.manager.start || typeof row.manager.processBound !== "boolean")) ||
+      (row.recovery !== undefined && !validDecision(row.recovery)) ||
       (row.cause !== undefined && (typeof row.cause !== "string" || !/^[a-z0-9-]{1,64}$/.test(row.cause))))
     throw new Error("invalid ending file");
   return row;

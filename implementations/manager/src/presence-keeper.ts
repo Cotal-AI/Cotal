@@ -547,6 +547,7 @@ export function buildKeeperAuthorityDeps(
   state: ManagerStartState,
   getRecord: () => AsleepSeatRecord,
   onPersist: (updated: AsleepSeatRecord) => void,
+  preserveEnding = false,
 ): KeeperAuthorityDeps {
   return {
     space: config.space,
@@ -568,7 +569,7 @@ export function buildKeeperAuthorityDeps(
     persistKeepers: (keepers) => {
       const cur = getRecord();
       const next: AsleepSeatRecord = { ...cur, sleep: { ...cur.sleep, keepers } };
-      writeAsleepSeatRecord(config.workspaceRoot, next);
+      writeAsleepSeatRecord(config.workspaceRoot, next, preserveEnding ? cur : undefined);
       onPersist(next);
     },
   };
