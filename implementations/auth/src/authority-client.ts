@@ -904,6 +904,7 @@ function calloutCredentialRefresh(hooks: NonNullable<AuthorityClientOpts["callou
         return;
       } catch (e) {
         if (!(e instanceof ReconnectBusyError)) throw e;
+        if (Date.now() >= deadline) throw new Error("credential reconnect: credential refresh deadline elapsed", { cause: e });
       } finally {
         own = undefined;
       }
