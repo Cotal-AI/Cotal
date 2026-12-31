@@ -22,6 +22,7 @@ import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { uninstallLeftover } from "./install-leftover.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation } from "./held-display.js";
 import type { HeldAgents } from "./held-agents.js";
+import { agentsOutsideService } from "./agents-outside-service.js";
 import { offlineHostedAgents } from "./manager-unit-offline.js";
 import { nativeRun } from "./install-native-run.js";
 import { pendingServiceRemoval } from "./install-removal.js";
@@ -30,6 +31,8 @@ export interface ServiceLine {
   readonly id: string;
   readonly label: string;
   readonly kind: "agent" | "host";
+  /** Known to go on while the service restarts. Absent when a restart ends the agent, or nothing proves that it doesn't. */
+  readonly keepsRunning?: true;
 }
 
 export interface ServicePortrait {
@@ -107,8 +110,8 @@ function uniqueLines(lines: ServiceLine[]): ServiceLine[] {
   });
 }
 
-/** Stop and the service screen name a starting agent host, and each running agent with its space. */
-function listedAgents(status: StatusBody): ServiceLine[] | null {
+/** Stop and the service screen name a starting agent host, and each running agent with its space. `outside` are the agents a restart leaves running. */
+function listedAgents(status: StatusBody, outside?: ReadonlySet<string>): ServiceLine[] | null {
   const lines: ServiceLine[] = [];
   for (const manager of status.managers ?? []) {
     if (manager.state !== "starting" || typeof manager.space !== "string" || !manager.space) continue;
@@ -122,7 +125,8 @@ function listedAgents(status: StatusBody): ServiceLine[] | null {
     for (const agent of inventory.agents) {
       if (agent.state !== "running" || typeof agent.name !== "string" || !agent.name) continue;
       const mark = typeof agent.lifecycleUid === "string" && agent.lifecycleUid ? agent.lifecycleUid : agent.name;
-      lines.push({ id: lineId("agent", space ?? "unknown", mark), label: title ? `${agent.name} in ${title}` : agent.name, kind: "agent" });
+      lines.push({ id: lineId("agent", space ?? "unknown", mark), label: title ? `${agent.name} in ${title}` : agent.name, kind: "agent",
+        ...(typeof agent.lifecycleUid === "string" && outside?.has(agent.lifecycleUid) ? { keepsRunning: true as const } : {}) });
     }
   }
   return uniqueLines(lines);
@@ -276,7 +280,7 @@ async function readServicePortrait(paths: DaemonPaths, home: string | undefined,
   try {
     const reply = await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid });
     if (!reply.ok) return { portrait: portraitOf(identity, "unknown", installed, null), runningVersion: null };
-    const lines = listedAgents(reply.result);
+    const lines = listedAgents(reply.result, agentsOutsideService());
     const runningVersion = versionOf(reply.result.version);
     return { portrait: portraitOf(identity, "running", runningVersion ?? installed, lines), runningVersion };
   } catch (error) {
