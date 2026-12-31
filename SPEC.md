@@ -2127,6 +2127,7 @@ Both answers count against the refused-exchange budget. The host MUST delete the
 days after the removal, and earlier with the space or with an erasure of its owner. Without a record the
 answer is the uniform refusal. A client MUST NOT report a removal on any other answer, on a broker's
 refusal or on silence. The answer grants nothing, ends nothing and changes no retry interval.
+A host MAY leave this off; it then records nothing and answers the uniform refusal.
 
 **User-mode chat sessions.** The auth service is a minting authority for chat sessions only
 (§13.1). A signed-in human opens one with a fresh IdP proof and the SHA-256 of a holder secret the
