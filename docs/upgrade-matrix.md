@@ -324,7 +324,9 @@ the frozen public target, the cell fails rather than certifying the wrong versio
 Each cell runs in a fresh disposable hosted runner. The release matrix has 56 required product
 cells in two jobs with the same steps. The cells that run on an arm64 Mac form their own job, which
 runs at most four at a time, because hosted arm64 Mac machines are short and the release's own
-Mac jobs need two of them as well. The other 38 cells are admitted concurrently. The summary job
+Mac jobs need two of them as well. The other 38 cells are admitted concurrently. Of each
+arm64 Mac cell only one published release is in line for a machine and one waits behind it. A newer
+release replaces the one behind, and that older run then has no result for the cell. The summary job
 waits for both jobs and requires every cell. GitHub runner availability still controls when a job
 starts. The five native builders off arm64 Mac retain their separate concurrency limit. The arm64 Mac
 builder is a job of its own, because the host sometimes gives it no machine and ends it after about 15

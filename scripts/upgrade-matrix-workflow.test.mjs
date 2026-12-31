@@ -42,7 +42,9 @@ test('the cells outside arm64 Macs start together and the arm64 Mac cells run at
   assert.equal(cells.strategy.matrix, '${{ fromJSON(needs.select.outputs.matrix-other) }}');
   assert.equal(arm.strategy.matrix, '${{ fromJSON(needs.select.outputs.matrix-arm-mac) }}');
   assert.equal(cells.concurrency, undefined);
-  assert.equal(arm.concurrency, undefined);
+  assert.equal(arm.concurrency['cancel-in-progress'], false, 'a started cell always finishes');
+  assert.equal(arm.concurrency.queue, undefined, 'a newer release replaces the cell that waits');
+  assert.equal(arm.concurrency.group, "${{ github.event_name == 'workflow_run' && format('upgrade-published-{0}', matrix.id) || format('upgrade-{0}-{1}', matrix.id, github.run_id) }}");
   assert(plan.matrix.include.some(cell => cell.platform === 'darwin'));
   assert(plan.matrix.include.some(cell => cell.platform === 'linux'));
   assert(plan.matrix.include.some(cell => cell.platform === 'win32'));
