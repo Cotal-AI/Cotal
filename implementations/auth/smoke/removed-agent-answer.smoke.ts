@@ -26,7 +26,7 @@ import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 const { check, finish } = createSuite();
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const AWAY = "reconnecting - try again shortly";
-const REFUSED = "the broker refused this sign-in - the agent or its access may have been removed, or the space's auth service is not answering; still retrying";
+const REFUSED = "the broker refused this sign-in - the agent or its access may have been removed, or the space's auth service is busy or not answering; still retrying";
 /** Longer than any cell runs, so that agent's bearer never runs out. */
 const LASTING = 290;
 

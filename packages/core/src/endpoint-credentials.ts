@@ -234,7 +234,7 @@ export class EndpointCredentials {
   signInRefusal(error: unknown): string | undefined {
     const { userMode } = this.identity, bearer = this.cred.currentBearer;
     if (isAuthRejection(error))
-      return `the broker refused this sign-in - the agent or its access may have been removed${userMode ? ", or the space's auth service is not answering" : ""}; still retrying`;
+      return `the broker refused this sign-in - the agent or its access may have been removed${userMode ? ", or the space's auth service is busy or not answering" : ""}; still retrying`;
     // An expired bearer is not presented, so the broker was not asked. What was known before still stands.
     if (!userMode || bearer === undefined || bearerExpiryMs(bearer) > Date.now()) return undefined;
     if (this.cred.bearerRenewalRefusal) return this.cred.bearerRenewalRefusal;
