@@ -55,6 +55,7 @@ function seat(name: string, role = ROLE) {
   const state = { busy: false, takesSteer: true, presence: Promise.resolve() };
   const driver = {
     get busy() { return state.busy; },
+    get currentTurnId() { return state.busy ? "turn" : undefined; },
     thread: "thread",
     nativeRequest: async () => ({ data: [{ items: thread.map((text) => ({ type: "userMessage", content: [{ type: "text", text }] })) }], nextCursor: null }),
     startTurn: async (text: string) => { received.push(text); thread.push(text); state.busy = true; return "turn"; },
@@ -103,8 +104,11 @@ try {
   await op.anycast(ROLE, "ROLE-TASK");
   await until(() => ann.got("ROLE-TASK") + ben.got("ROLE-TASK") > 0);
   const first = ann.got("ROLE-TASK") ? ann : ben, other = first === ann ? ben : ann;
+  check("a role request in the running turn has no stalled-queue clock",
+    first.held("ROLE-TASK") && first.agent.automaticQueueStalledForMs() === undefined);
   await op.unicast(first.agent.id, "STEERED-DM");
   check("instrument: the turn carries the role request and the direct message", await until(() => first.got("STEERED-DM") === 1) && first.got("ROLE-TASK") === 1, first.received);
+  check("a direct message still counts even when in flight", first.agent.automaticQueueStalledForMs() !== undefined);
   await sleep(ACK_WAIT_MS * 3);
   check("the other holder of the role is not handed the request while the turn runs", other.got("ROLE-TASK") === 0, other.received);
   check("the broker delivers the role request once during three ack waits", first.row("ROLE-TASK")?.deliveryCount === 1, first.row("ROLE-TASK")?.deliveryCount);

@@ -3,7 +3,7 @@ import { channelInAllow, isConcreteChannel, partsToText, type AnycastTakeOutcome
 import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
 import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
-import { CHANNEL_CATCHUP_AGE_MS, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey, oldestAutomaticKey, recoveredInbox, wakesForAttention } from "./agent-inbox-model.js";
+import { CHANNEL_CATCHUP_AGE_MS, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey, oldestAutomatic, recoveredInbox, wakesForAttention } from "./agent-inbox-model.js";
 import { CarriedRequests, InboxCommits, safeAck } from "./agent-inbox-commits.js";
 import { RecallWalk } from "./recall-walk.js";
 import { readCommittedEvent } from "./read-committed-event.js";
@@ -232,7 +232,7 @@ export class AgentInbox {
   /** Record head progress when this batch takes the current head of the automatic queue. Call
    *  BEFORE the batch leaves {@link inbox}, since the head is read from the live queue. */
   private noteAutomaticHeadProgress(selected: readonly Pending[]): void {
-    const head = oldestAutomaticKey(this.inbox);
+    const head = oldestAutomatic(this.inbox)?.item.recvKey;
     if (head === undefined) return;
     if (selected.some((p) => !p.pullOnly && p.item.recvKey === head)) this._lastAutomaticHeadDrainedAt = Date.now();
   }
@@ -927,7 +927,7 @@ export class AgentInbox {
    *  this guard exists to close — the unprotected ids sit in the inbox for the whole handoff window
    *  with the overflow valve free to ack them. Declining to surface costs a deferral: the messages
    *  stay buffered and go out on a later frame, once a verdict releases capacity. */
-  holdInFlight(ids: readonly string[]): boolean {
+  holdInFlight(ids: readonly string[], inTurn?: () => boolean): boolean {
     // #624: the keys here are RECEIVE keys. An id-less delivery's wire id is "", so raw-id keying
     // merged the counts of DISTINCT empty-id deliveries, and the eviction valve's in-flight check
     // then deferred acking an evicted id-less item while any other id-less batch was held:
@@ -941,7 +941,10 @@ export class AgentInbox {
       this.keepOwned(id);
     }
     const held = new Set(ids);
-    for (const p of this.inbox) if (held.has(p.item.recvKey)) handOver(p.item);
+    for (const p of this.inbox) if (held.has(p.item.recvKey)) {
+      handOver(p.item);
+      if (inTurn && p.item.kind === "anycast") p.holds = inTurn;
+    }
     return true;
   }
 
@@ -1178,12 +1181,7 @@ export class AgentInbox {
 
   /** Local receive time of the oldest still-buffered automatic delivery, if any. */
   oldestAutomaticReceivedAt(): number | undefined {
-    let oldest: number | undefined;
-    for (const pending of [...this.inbox, ...this.gated]) {
-      if (pending.pullOnly) continue;
-      if (oldest === undefined || pending.receivedAt < oldest) oldest = pending.receivedAt;
-    }
-    return oldest;
+    return oldestAutomatic([...this.inbox, ...this.gated])?.receivedAt;
   }
 
   /** Buffered receive-time lane for one delivery, addressed by its receive key. Undefined means it

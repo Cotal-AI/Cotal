@@ -81,7 +81,8 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   host stops the replacement on the same failure. It does not open the TUI.
 - **At-least-once delivery.** While a turn runs, the host keeps the messages it carries: the broker
   does not deliver them again, no other holder of the role is handed a role request among them, and
-  the bounded inbox does not drop them. They are acked (by exact id) when the turn
+  the bounded inbox does not drop them. A role request that the current turn accepted does not
+  count toward a stalled inbox while that turn runs. Messages are acked (by exact id) when the turn
   completes, and also when the operator interrupts it (Escape in the attached TUI): that dismisses
   the batch rather than redelivering it. A failed turn retries with backoff for three turns total,
   counting the first attempt and two retries for each buffered message. Codex keeps the words of a

@@ -291,13 +291,12 @@ export function ingestDedupKey(id: string): string | undefined {
   return id === "" ? undefined : id;
 }
 
-/** The receive key of the oldest still-queued automatic delivery: the queue's head, and the entry
- *  whose commit counts as progress. */
-export function oldestAutomaticKey(inbox: readonly Pending[]): string | undefined {
+/** The oldest automatic delivery still waiting for a turn. Only a live turn can answer for a role request. */
+export function oldestAutomatic(inbox: readonly Pending[]): Pending | undefined {
   let head: Pending | undefined;
   for (const pending of inbox) {
-    if (pending.pullOnly) continue;
+    if (pending.pullOnly || pending.holds?.()) continue;
     if (head === undefined || pending.receivedAt < head.receivedAt) head = pending;
   }
-  return head?.item.recvKey;
+  return head;
 }
