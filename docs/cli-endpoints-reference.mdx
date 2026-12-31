@@ -727,7 +727,7 @@ Result values are endpoint-provided and are not guaranteed to be secret-redacted
 ## service-endpoint [#service-endpoint]
 
 ```bash
-cotal service-endpoint approve <proposalId> [--caller-ceiling a,b | --request-id <hex32>] [--description-read] [--space <s>] [--json | --plain]
+cotal service-endpoint approve <proposalId> [--caller-ceiling a,b | --request-id <hex32>] [--description-read <code>] [--space <s>] [--json | --plain]
 cotal service-endpoint refuse <proposalId> [--request-id <hex32>] [--space <s>] [--json | --plain]
 cotal service-endpoint proposal <proposalId> | operation <operationId> | name <endpoint> [--space <s>]
 cotal service-endpoint name-bind <endpoint> (--owner <u_…> --claim <ref> | --request-id <hex32>) [--space <s>]
@@ -748,9 +748,11 @@ moved in between is a conflict the host reports, never a decision on something e
 When a proposal carries a description of its service, `cotal service-endpoint proposal` shows it on
 a line of its own that begins with `<endpoint> says about itself`, in quotation marks. It is part of
 what you approve, and the service cannot register with another text under that approval. `approve`
-decides such a proposal only with `--description-read`. Without the flag it shows the text and the
-same command with the flag, exits 1, and decides and records nothing. `refuse` and a proposal
-without a description need no flag.
+decides such a proposal only with `--description-read <code>`, and it prints the code together with the
+text. Without the flag, or with the code of another text, it shows the text and the same command with
+the right code, exits 1, and decides and records nothing. The result of an approval shows the text
+again. Any program that has the text can compute the code, so the code is no proof that a person read
+it. `refuse` needs no flag, and `approve` refuses the flag for a proposal without a description.
 The human approval receipt shows the root credential's expiry in UTC as recorded at approval.
 It is not a fresh readiness check. For an approved proposal, the human `cotal service-endpoint proposal`
 report shows the root and approval deadlines that the host reports for the matching instance when

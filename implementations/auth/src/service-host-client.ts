@@ -23,12 +23,12 @@ type ServiceHostRouteRequest<K extends ServiceHostOperation = ServiceHostOperati
 
 export const SERVICE_ENDPOINT_USAGE = "service-endpoint <approve <proposalId> | refuse <proposalId> | proposal <proposalId> | operation <operationId> | name <endpoint> | name-bind <endpoint> --owner <u_…> --claim <ref> | callers <proposalId> | grant <proposalId> --to <owner.actor> --lifecycle <uid> --commands <a,b> | revoke <grantId> --to <owner.actor> --lifecycle <uid>>";
 
-export type ServiceEndpointValues = { owner?: string; claim?: string; "caller-ceiling"?: string; "description-read"?: boolean; "request-id"?: string;
+export type ServiceEndpointValues = { owner?: string; claim?: string; "caller-ceiling"?: string; "description-read"?: string; "request-id"?: string;
   to?: string; lifecycle?: string; commands?: string; cursor?: string };
 
 /** One `cotal service-endpoint` run: the subcommand, its subject, the id an effectful request went
- *  under, the host's answer, and why nothing was sent when the answer is a read that made the
- *  request unnecessary. */
+ *  under, the host's answer, and a note for the person: the text an approval covered, or why nothing
+ *  was sent when the answer is a read that made the request unnecessary. */
 interface ServiceEndpointCall { request: string; subject: string; requestId?: string; answer: ServiceHostResult; note?: string }
 
 /** What a proposed service says about itself, as the person who decides reads it: its name, then its words in quotation marks. */
@@ -68,7 +68,7 @@ function recordedHostRequest(dir: string, requestId: string): RecordedHostReques
 }
 
 /** The proposal fields a caller ceiling is built from. A closed proposal's tombstone has no commands. */
-type ProposalCommands = { endpoint?: string; instanceId?: string; commands?: readonly { name: string; capability: string; targeted: boolean }[] };
+type ProposalCommands = { description?: string; endpoint?: string; instanceId?: string; commands?: readonly { name: string; capability: string; targeted: boolean }[] };
 
 /** `--caller-ceiling` names capabilities. Each becomes one ceiling entry per proposed command that
  *  declares it, pinned to the proposed instance, as the host admits them. A name no proposed command
@@ -89,13 +89,17 @@ function callerCeilingFor(flag: string | undefined, proposal: ProposalCommands, 
   return picked.map((c) => ({ endpoint: proposal.endpoint!, command: c.name, instanceId: proposal.instanceId!, instanceOnly: true }));
 }
 
-/** What `approve` answers for a proposal with a description until `--description-read` says that the person has read it:
- *  the service's words, and this command with the flag. The words are part of the proposal's body and so of its id, so
+/** What `--description-read` carries: a code that `approve` prints with the text it belongs to. Whoever has the text can
+ *  compute it, so it says only that the text was there before the command was typed. */
+const descriptionCode = (description: string): string => createHash("sha256").update(description, "utf8").digest("hex").slice(0, 8);
+
+/** What `approve` answers for a proposal with a description until `--description-read` carries that description's code:
+ *  the service's words, and this command with the code. The words are part of the proposal's body and so of its id, so
  *  that command decides this text or nothing. */
-function unreadDescription(words: string, proposalId: string, callerCeiling: string | undefined, space: string): ConfirmationRequired {
+function unreadDescription(words: string, code: string, proposalId: string, callerCeiling: string | undefined, space: string): ConfirmationRequired {
   const word = (value: string) => /^[\w.][\w.,:-]*$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
   const ceiling = (callerCeiling ?? "").split(",").map((name) => name.trim()).filter(Boolean).join(",");
-  const again = `cotal service-endpoint approve ${proposalId} --description-read${ceiling ? ` --caller-ceiling ${word(ceiling)}` : ""} --space${space.startsWith("-") ? "=" : " "}${word(space)}`;
+  const again = `cotal service-endpoint approve ${proposalId} --description-read ${code}${ceiling ? ` --caller-ceiling ${word(ceiling)}` : ""} --space${space.startsWith("-") ? "=" : " "}${word(space)}`;
   return new ConfirmationRequired(`read this text before you approve it, because the approval covers it. ${words}. Nothing was decided and no request was recorded`,
     { target: { space, proposalId }, remedy: `when you have read it, run ${codeSpan(again)}` });
 }
@@ -150,14 +154,22 @@ export async function serviceEndpointHostCall(dir: string, space: string, positi
         throw new CommandFailure("refused", "TARGET_NOT_FOUND", `no proposal ${subject} is yours to decide on space "${space}"; nothing was decided`);
       const callerCeiling = callerCeilingFor(values["caller-ceiling"], proposal.record.value, subject);
       const [words] = proposalWords(proposal);
-      if (sub === "approve" && words !== undefined && values["description-read"] !== true) throw unreadDescription(words, subject, values["caller-ceiling"], space);
+      if (sub === "approve") {
+        const { description, commands } = proposal.record.value, given = values["description-read"];
+        // A closed proposal reads back without its commands and its description. The host answers for that one.
+        if (given !== undefined && description === undefined && commands !== undefined)
+          throw new CommandFailure("refused", "USAGE_INVALID", `proposal ${subject} carries no description, so it takes no --description-read; nothing was decided`);
+        if (words !== undefined && description !== undefined && given !== descriptionCode(description))
+          throw unreadDescription(words, descriptionCode(description), subject, values["caller-ceiling"], space);
+      }
       const request = fresh("decide", {
         proposalId: subject, expectedProposalRevision: proposal.record.revision,
         expectedNameRevision: proposal.record.value.nameBinding?.revision ?? 0,
         decision: sub, callerCeiling,
       });
       recordHostRequest(dir, request);
-      return send(request);
+      const decided = await send(request);
+      return sub === "approve" && words !== undefined ? { ...decided, note: words } : decided;
     }
     case "proposal": {
       const result = await read("proposal-read", { proposalId: subject });

@@ -7,7 +7,7 @@
  * publish subjects only, not what a publish on a granted subject does; this suite shows only the
  * engine's own creates and CASes. Records a test writes directly are labelled as simulations; nothing here is
  * native, Cloud or production acceptance, and nothing proves a human decision. */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -2175,7 +2175,7 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
         saveAuthServiceInfo(client, { url, pid: process.pid, cap: "stand-in" });
         const run = async (positionals: string[], values: ServiceEndpointValues = {}) => {
           asked.length = 0;
-          try { return { answer: L((await serviceEndpointHostCall(client, f.space, positionals, values)).answer), asked: [...asked] }; }
+          try { const { answer, note } = await serviceEndpointHostCall(client, f.space, positionals, values); return { answer: L(answer), note, asked: [...asked] }; }
           catch (e) { const { code, message, remedy } = e as { code?: string; message: string; remedy?: string }; return { code, message, remedy, asked: [...asked] }; }
         };
         const recorded = () => { try { return readdirSync(join(client, "service-endpoint-requests")).length; } catch { return 0; } };
@@ -2191,23 +2191,33 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
         const swapped = L(await later.register(ask(rid(), `${words}!`, on)));
         c.check("X5 while one text waits for a decision, the same service cannot put another in its place", swapped.state === "denied" && swapped.reason === "selector-pending", swapped);
 
-        const unread = await run(["approve", id]), ceiling = await run(["approve", id], { "caller-ceiling": " read ," }), after = await proposalOf(id);
-        c.check("X5 approve without --description-read shows the quoted text and the same command with the flag",
-          unread.code === "USAGE_INVALID" && unread.message!.includes(`${quoted}.`) && unread.remedy === `when you have read it, run \`cotal service-endpoint approve ${id} --description-read --space ${f.space}\``
-            && ceiling.code === "USAGE_INVALID" && ceiling.remedy!.includes(`approve ${id} --description-read --caller-ceiling read --space ${f.space}\``), { unread, ceiling });
-        c.check("X5 without the flag no decision is sent and no request is recorded: the proposal keeps its state and its revision",
-          canonicalJson([unread.asked, ceiling.asked]) === canonicalJson([["proposal-read"], ["proposal-read"]]) && recorded() === 0
-            && before?.value.state === "proposed" && after?.value.state === "proposed" && after.revision === before.revision, { unread, ceiling, recorded: recorded(), before, after });
-        const mixed = await run(["approve", id], { "description-read": true, "request-id": rid() });
+        const code = (text: string) => createHash("sha256").update(text, "utf8").digest("hex").slice(0, 8);
+        const madeUp = await run(["approve", id], { "description-read": "00000000" }), otherText = await run(["approve", id], { "description-read": code(`${words}!`) });
+        const unread = await run(["approve", id]), ceiling = await run(["approve", id], { "caller-ceiling": " read ," }), after = await proposalOf(id), early = [madeUp, otherText, unread, ceiling];
+        c.check("X5 approve without the text's code shows the quoted text and the same command with its code: on a first run with a made-up code, with another text's code and without the flag",
+          early.every((r) => r.code === "USAGE_INVALID" && r.message!.includes(`${quoted}.`))
+            && [madeUp, otherText, unread].every((r) => r.remedy === `when you have read it, run \`cotal service-endpoint approve ${id} --description-read ${code(words)} --space ${f.space}\``)
+            && ceiling.remedy!.includes(`approve ${id} --description-read ${code(words)} --caller-ceiling read --space ${f.space}\``), early);
+        c.check("X5 without the text's code no decision is sent and no request is recorded: the proposal keeps its state and its revision",
+          early.every((r) => canonicalJson(r.asked) === canonicalJson(["proposal-read"])) && recorded() === 0
+            && before?.value.state === "proposed" && after?.value.state === "proposed" && after.revision === before.revision, { early, recorded: recorded(), before, after });
+        const needless = await run(["approve", plain.proposalId!], { "description-read": code(words) }), untouched = await proposalOf(plain.proposalId!);
+        c.check("X5 the flag for a proposal without a description is wrong use: nothing is sent and nothing is recorded",
+          needless.code === "USAGE_INVALID" && needless.message!.includes("carries no description") && canonicalJson(needless.asked) === canonicalJson(["proposal-read"])
+            && recorded() === 0 && untouched?.value.state === "proposed", { needless, untouched });
+        const mixed = await run(["approve", id], { "description-read": code(words), "request-id": rid() });
         c.check("X5 --request-id takes no --description-read and sends nothing", mixed.code === "USAGE_INVALID" && mixed.asked.length === 0, mixed);
 
-        const approved = await run(["approve", id], { "description-read": true, "caller-ceiling": "read" }), decided = await proposalOf(id), other = await proposalOf(second.proposalId!);
-        c.check("X5 with the flag the command decides the proposal it showed, under the same digest, and records the request",
-          approved.answer?.state === "approved" && canonicalJson(approved.asked) === canonicalJson(["proposal-read", "decide"]) && recorded() === 1
+        const shown = /--description-read (\S+) --caller-ceiling (\S+) /.exec(ceiling.remedy ?? "");
+        const approved = await run(["approve", id], { "description-read": shown?.[1], "caller-ceiling": shown?.[2] }), decided = await proposalOf(id), other = await proposalOf(second.proposalId!);
+        c.check("X5 the shown command decides the proposal under the same digest, records the request and gives the quoted text back",
+          approved.answer?.state === "approved" && approved.note === quoted && canonicalJson(approved.asked) === canonicalJson(["proposal-read", "decide"]) && recorded() === 1
             && decided?.value.state === "approved" && decided.value.proposalDigest === before?.value.proposalDigest, { approved, decided, before });
         c.check("X5 the changed text of another registration stays undecided", other?.value.state === "proposed" && other.value.description === `${words}!`, other);
         const refused = await run(["refuse", second.proposalId!]), without = await run(["approve", plain.proposalId!]);
-        c.check("X5 refuse, and approve for a proposal without a description, need no flag", refused.answer?.state === "refused" && without.answer?.state === "approved", { refused, without });
+        c.check("X5 refuse, and approve for a proposal without a description, need no flag", refused.answer?.state === "refused" && without.answer?.state === "approved" && without.note === undefined, { refused, without });
+        const again = await run(["approve", id], { "description-read": shown?.[1] });
+        c.check("X5 the shown command for a proposal that is already decided gets the host's answer", again.answer !== undefined && canonicalJson(again.asked) === canonicalJson(["proposal-read", "decide"]), again);
       } finally {
         if (home === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = home;
         route.closeAllConnections(); await new Promise<void>((r) => route.close(() => r()));
