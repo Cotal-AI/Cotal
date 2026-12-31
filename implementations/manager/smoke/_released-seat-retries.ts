@@ -64,7 +64,7 @@ async function seed(root: string, instanceId: string, name: string, id = "c".rep
   writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid, kind: "pty", id });
 }
 
-type Mode = "host 403" | "unreadable 403" | "host 403 then 429" | "429 with Retry-After" | "429 without Retry-After" | "valid 200" | "overlapping valid 200" | "a call during each scan" | "503" | "no answer" | "sign-in 403" | "sign-in 429 until a date" | "refused for good" | "refused after it ended" | "a reference that cannot be read at first" | "a folder that cannot be read at first" | "a folder above that cannot be read at first";
+type Mode = "host 403" | "unreadable 403" | "host 403 then 429" | "429 with Retry-After" | "429 without Retry-After" | "valid 200" | "overlapping valid 200" | "a call during each scan" | "503" | "no answer" | "sign-in 403" | "sign-in 429 until a date" | "refused for good" | "refused after it ended" | "unknown to the service" | "a reference that cannot be read at first" | "a folder that cannot be read at first" | "a folder above that cannot be read at first";
 
 let port = 9000;
 /** Answers the sign-in and Manager requests in this process. An HTTP client's own timers would run on the
@@ -97,10 +97,10 @@ function service(mode: Mode, during: { validation?: (actor: string) => Promise<v
         { status: 429, headers: retryAfter ? { "Retry-After": retryAfter } : {} });
     }
     if (mode === "503") return new Response("unavailable", { status: 503 });
-    if (mode.startsWith("refused")) {
+    if (mode.startsWith("refused") || mode === "unknown to the service") {
       const { space, actor, instanceId, managerLifecycleUid, requestId, registrationProof, serveEpoch, target } = request;
       return Response.json({ v: 1, kind: "manager-retained-agent-refusal", space, owner, actor, instanceId, managerLifecycleUid,
-        requestId, registrationProof, serveEpoch, target, reason: target.actor === "two" ? "superseded" : mode === "refused after it ended" ? "revoked" : "retired" });
+        requestId, registrationProof, serveEpoch, target, reason: mode === "unknown to the service" ? "unknown-lifecycle" : target.actor === "two" ? "superseded" : mode === "refused after it ended" ? "revoked" : "retired" });
     }
     if (mode === "no answer") throw new TypeError("fetch failed", { cause: { code: requests.length <= 2 ? "ECONNRESET" : "ECONNREFUSED" } });
     const { space, actor, instanceId, managerLifecycleUid, requestId, registrationProof, serveEpoch, target } = request;
@@ -155,7 +155,7 @@ async function measure(mode: Mode) {
   /** The first stop of "one" fails, and "two" has not exited when its first stop's wait ends. */
   const adopt = (reference: { kind: "pty"; id: string }): AgentHandle => {
     claims++;
-    if (mode !== "refused for good") throw new Error("fixture cannot prove the process is gone");
+    if (mode !== "refused for good" && mode !== "unknown to the service") throw new Error("fixture cannot prove the process is gone");
     const name = requests.at(-1)!.actor as "one" | "two", seat = seats[name];
     return { name, kind: "pty", reference, status: () => seat.running ? "running" : "exited",
       stop: () => {
@@ -273,6 +273,7 @@ async function measure(mode: Mode) {
       assert.deepEqual(logs.filter((line) => line.startsWith("! : ")), [], "a file with only the ending in its name is not taken for a seat");
       return { counts: [atStart, said, requests.length], claims };
     }
+    if (mode === "unknown to the service") manager.bindService(7);
     const first = manager.reclaimReleasedSeats();
     if (mode === "overlapping valid 200") {
       const overlap = manager.reclaimReleasedSeats();
@@ -287,18 +288,25 @@ async function measure(mode: Mode) {
     let atMinute = 0;
     for (let second = 1; second <= 600; second++) {
       await tick(1_000);
-      if (second === 10 && (mode.includes("429") || mode === "host 403" || mode === "unreadable 403")) await manager.reclaimReleasedSeats();
+      if (second === 10 && (mode.includes("429") || mode === "host 403" || mode === "unreadable 403" || mode === "unknown to the service")) await manager.reclaimReleasedSeats();
       if (second === 60) atMinute = requests.length;
     }
     const atTenMinutes = requests.length;
     for (const name of names) {
       assert(readSeatRecord(root, space, name), "the seat's record stays");
       assert(readReleasedSeatReference(root, space, name));
+      const paths = agentLifecycleSecretFilePaths(root, space, name, readReleasedSeatReference(root, space, name)!.lifecycleUid);
+      assert(existsSync(paths.actorToken) && existsSync(paths.sentinelCreds), "the agent's own sign-in files stay");
     }
-    if (mode === "host 403" || mode === "unreadable 403") {
+    if (mode === "unknown to the service") {
+      assert.deepEqual({ seats, prepared, listed: manager.listed().size }, { seats: { one: { stops: 0, releases: 0, running: true }, two: { stops: 0, releases: 0, running: true } }, prepared: [], listed: 0 },
+        "an agent that the service has no record of keeps running and is not retired");
+      assert.equal(logs.filter((line) => line.includes("the space does not know this agent")).length, 2);
+    }
+    if (mode === "host 403" || mode === "unreadable 403" || mode === "unknown to the service") {
       for (const wait of [600, 1_800, 3_600, 3_599, 1]) await tick(wait * 1_000);
       assert.deepEqual(requests.filter(({ actor }) => actor === "one").map(({ at }) => at / 1000), [0, 300, 1_200, 3_000, 6_600, 10_200]);
-      assert.equal(logs.filter((line) => line.includes("then respawn it with `cotal spawn` if needed")).length, 2);
+      if (mode !== "unknown to the service") assert.equal(logs.filter((line) => line.includes("then respawn it with `cotal spawn` if needed")).length, 2);
       preservation.stopReleasedAdoptionRetry();
       await tick(3_600_000);
       assert.equal(requests.length, 12, "stopping clears the retry timer");
@@ -353,6 +361,7 @@ export async function releasedSeatRetries(): Promise<void> {
     ["sign-in 403", 2, 2, 4, 0],
     ["sign-in 429 until a date", 1, 1, 2, 0],
     ["refused for good", 2, 6, 6, 4],
+    ["unknown to the service", 2, 2, 4, 0],
     ["a reference that cannot be read at first", 0, 1, 6, 6],
     ["a folder that cannot be read at first", 0, 1, 6, 6],
     // Windows reports a folder below a file as missing.
