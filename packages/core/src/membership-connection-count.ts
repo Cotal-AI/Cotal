@@ -1,6 +1,6 @@
 import { isDerivedOwner, parsePrincipalKey, PLATFORM_OWNER_PREFIX, principalFromConnz } from "./subjects.js";
 
-export const CONNECTION_BUCKET_MAX = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 50, 100, 200, Infinity] as const;
+export const CONNECTION_BUCKET_MAX = Object.freeze([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 50, 100, 200, Infinity] as const);
 
 export interface ConnectionDistribution {
   /** Number of people in each bucket, in CONNECTION_BUCKET_MAX order. */
