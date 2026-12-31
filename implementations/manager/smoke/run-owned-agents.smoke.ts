@@ -1599,7 +1599,7 @@ try {
     }
   }
   {
-    const starter = grantActor(hostDir, { owner, actor: "file-starter", scope: ["run", "artifacts"], allowSubscribe: [">"], allowPublish: [">"] });
+    const starter = grantActor(hostDir, { owner, actor: "file_starter", scope: ["run", "artifacts"], allowSubscribe: [">"], allowPublish: [">"] });
     const startWithFiles = async (source: string): Promise<string> => {
       grantActor(hostDir, { ...starter, lifecycleUid: starter.lifecycleUid });
       const fileCaller = await controlFor(state.instanceId, starter.actor, starter.lifecycleUid!);
