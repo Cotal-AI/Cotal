@@ -202,6 +202,7 @@ function formatItem(i: InboxItem, metadata = "", attributionMax?: number): strin
  */
 function redeliveryNote(i: InboxItem): string {
   const n = i.deliveryCount;
+  if (i.possibleRepeat) return "(possible repeat after restart: check what was done before acting) ";
   if (n === undefined || n <= 1) return "";
   const done = i.kind === "anycast" ? ". This request was handed out before, and part of it may already be done" : "";
   if (i.firstDeliveryCount === undefined || i.firstDeliveryCount > 1)

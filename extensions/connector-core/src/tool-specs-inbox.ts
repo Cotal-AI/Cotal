@@ -651,7 +651,11 @@ export function inboxToolSpecs(emptyInboxNote?: (read: readonly string[]) => str
         // reply exists and its caller is still there. A recall that throws or a caller that goes keeps it.
         const storedSeen = agent.storedCopiesFull;
         const omittedSeen = agent.omittedChannelPosts;
-        const lossNotes = [storedSeen ? storedCopiesNote(agent.storedCopiesLimit) : "", omittedSeen ? localOverflowNote(omittedSeen) : ""].filter(Boolean).join("\n");
+        const repeats = agent.inboxPending("pull-only").filter(item => item.possibleRepeat).length;
+        const lossNotes = [
+          repeats ? `${repeats} possible repeat${repeats === 1 ? "" : "s"} after restart. Check what was done before acting.` : "",
+          storedSeen ? storedCopiesNote(agent.storedCopiesLimit) : "", omittedSeen ? localOverflowNote(omittedSeen) : "",
+        ].filter(Boolean).join("\n");
         let gaps: string[] = [];
         const reply = (text: string): ToolResult => {
           if (gaps.length && !keeps()) agent.noteDroppedShown(gaps);

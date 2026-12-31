@@ -35,6 +35,8 @@ import { RetainedAgentRefusalError } from "./remote-authority.js";
 import { watchProvedExit } from "./runtime/index.js";
 import { reopensStoppedRun } from "./seat-custody.js";
 import type { SessionRecovery } from "./session-recovery.js";
+import type { AutomaticWake, lockWake, WakeClaim } from "./wake-claim.js";
+import { recoverAfterRestart, recoverSeats, stopWaitingRecovery, type RecoveryHost, type RecoveryResult } from "./restart-recovery.js";
 import { hostRestartDropText, readHostRestartDrop, rememberHostRestartDrop, type HostRestartDropReason } from "./host-restart-drops.js";
 import { INLINE_OPENCODE_PERMISSION_MISSING, usesInlineOpenCodePermission } from "./inline-opencode-permission.js";
 
@@ -176,7 +178,8 @@ export class ManagerSleep {
     const refusal = stoppedProcessRefusal(record.priorProcesses);
     if (refusal) console.error(`! ${name}: ${refusal}; a wake must check again`);
     writeAsleepSeatRecord(root, record);
-    bindSeatEnding(ending, root, space, name, identity.lifecycleUid);
+    bindSeatEnding(ending, root, space, name, identity.lifecycleUid, undefined,
+      this.recoveryHost && this.claimWake && record.stopped?.reason === "host-restarted" ? bootIdentity() : undefined);
     this.m["turnRelay"].failSeatTurns(name, identity.lifecycleUid, record.stopped!.at);
     if (agent) {
       this.m["agents"].delete(name);
@@ -334,7 +337,41 @@ export class ManagerSleep {
     private readonly config: Readonly<ManagerConfig>,
     private readonly state: ManagerStartState,
     private readonly parts: ManagerParts,
+    // The released Manager does not opt into restart recovery.
+    private claimWake?: typeof lockWake,
+    private readonly recoveryHost?: RecoveryHost,
   ) {}
+
+  private readonly recoveryResults = new Map<string, RecoveryResult | { state: "waiting" }>();
+
+  /** Called after service and workflow startup. A missing host supplies no recovery authority. */
+  recoverAfterBoot(): void {
+    const host = this.recoveryHost;
+    if (!host || !this.claimWake || this.config.execution === "none" || this.m["leaseStopping"]) return;
+    const signal = this.config.shutdownReadiness.signal;
+    const until = performance.now() + 15 * 60_000;
+    const waiting = [];
+    for (const entry of this.asleep.values()) {
+      const { name, record } = entry;
+      const uid = record.agent.identity.lifecycleUid;
+      if (record.stopped?.reason !== "host-restarted" || this.recoveryResults.has(uid)) continue;
+      // A seat already asleep on disk may resume only a matching, unfinished wait.
+      if (entry.recovered && matchingSeatEnding(this.config.workspaceRoot, record.agent.space, name,
+        record.instanceId, uid)?.row.recovery?.state !== "waiting") continue;
+      this.recoveryResults.set(uid, { state: "waiting" });
+      const current = () => this.asleep.get(name) === entry ? entry.record : undefined;
+      const steps = recoverAfterRestart(this.config.workspaceRoot, record, host, signal, current, attempt =>
+        this.serializeSeat(name, async () => {
+          if (!current() || this.m["agents"].has(name)) return wakeDidNotStart(name, "the retained seat changed");
+          const release = this.m["beginLifecycle"]();
+          if (!release) return wakeDidNotStart(name, "the Manager is not ready");
+          try { return await this.wakeSerialized(name, undefined, attempt); }
+          finally { release(); }
+        }), until);
+      waiting.push({ steps, finish: (result: RecoveryResult) => this.recoveryResults.set(uid, result) });
+    }
+    void recoverSeats(waiting, signal, until);
+  }
 
   private serializeSeat<T>(name: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.seatLocks.get(name) ?? Promise.resolve();
@@ -525,14 +562,13 @@ export class ManagerSleep {
     const deps = this.keeperDeps(entry);
     if (prior.length > 0) {
       const fenced = await fencePresenceKeepers(deps, prior);
+      const previous = entry.record;
+      entry.record = { ...previous, sleep: { ...sleep, keepers: fenced.ok ? [] : fenced.remaining } };
+      writeAsleepSeatRecord(this.config.workspaceRoot, entry.record, this.claimWake ? previous : undefined);
       if (!fenced.ok) {
-        entry.record = { ...entry.record, sleep: { ...sleep, keepers: fenced.remaining } };
-        writeAsleepSeatRecord(this.config.workspaceRoot, entry.record);
         console.error(`! ${entry.name}: prior presence-keeper could not be verified evicted at boot: ${fenced.error}`);
         return;
       }
-      entry.record = { ...entry.record, sleep: { ...sleep, keepers: [] } };
-      writeAsleepSeatRecord(this.config.workspaceRoot, entry.record);
     }
     try {
       const keeper = new PresenceKeeper(deps, buildKeeperTarget(this.state.managerInstanceId!, entry.record), []);
@@ -565,7 +601,7 @@ export class ManagerSleep {
       await this.serializeSeat(entry.name, async () => {
         if (this.asleep.get(entry.name) !== entry || entry.record.state !== "asleep" || this.m["retirement"].hasHold(entry.name)) return;
         try {
-          entry.record = await renewSleepingStaticCredIfNeeded(this.m, this.config, this.state, entry.name, entry.record, nextPassSec);
+          entry.record = await renewSleepingStaticCredIfNeeded(this.m, this.config, this.state, entry.name, entry.record, nextPassSec, !!this.claimWake);
         } catch (error) {
           console.error(`! managed cred renewal ${entry.name}: ${rejectionText(error)}`);
         }
@@ -629,8 +665,11 @@ export class ManagerSleep {
       if (denied) return { ok: false, code: "PERMISSION_DENIED", error: denied, outcome: "not-executed" };
       if (sleeping.record.state === "waking") return { ok: false, code: "OPERATION_UNKNOWN", error: heldProcessText(sleeping.record) };
       if (check) return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is asleep already`, outcome: "not-executed" };
+      const { lifecycleUid } = sleeping.record.agent.identity;
+      if (!stopWaitingRecovery(this.config.workspaceRoot, sleeping.record, this.recoveryResults.get(lifecycleUid)))
+        return { ok: false, code: "unavailable", error: `could not confirm cancellation of restart recovery for ${name}` };
       const { at, sessionId, wakeBy } = sleeping.record.sleep;
-      return { ok: true, data: { name, lifecycleUid: sleeping.record.agent.identity.lifecycleUid, sessionId, asleepAt: at, ...(wakeBy !== undefined ? { wakeBy } : {}) } };
+      return { ok: true, data: { name, lifecycleUid, sessionId, asleepAt: at, ...(wakeBy !== undefined ? { wakeBy } : {}) } };
     }
     const a = this.m["agents"].get(name);
     if (!a) return { ok: false, code: "TARGET_NOT_FOUND", error: `no agent ${name} on this Manager`, outcome: "not-executed" };
@@ -1002,7 +1041,7 @@ export class ManagerSleep {
     }
   }
 
-  private async wakeSerialized(name: string, callerOpts?: SleepCaller): Promise<ControlReply> {
+  private async wakeSerialized(name: string, callerOpts?: SleepCaller, automatic?: AutomaticWake): Promise<ControlReply> {
     const live = this.m["agents"].get(name);
     const entry = this.asleep.get(name);
     if (live && !entry) {
@@ -1021,9 +1060,24 @@ export class ManagerSleep {
     const userOwner = entry.record.agent.identity.mode === "user" ? entry.record.agent.identity.owner : undefined;
     const denied = await this.authorizeSeatTarget({ name, spawner: entry.record.agent.spawner, userOwner }, callerOpts);
     if (denied) return { ok: false, code: "PERMISSION_DENIED", error: denied, outcome: "not-executed" };
-    if (!entry.record.stopped && !await this.settleInterruptedWake(entry, live))
-      return { ok: false, code: "OPERATION_UNKNOWN", error: heldProcessText(entry.record) };
+    let claim: WakeClaim | undefined;
+    try { claim = this.claimWake?.(this.config.workspaceRoot, entry.record, automatic); }
+    catch { return wakeDidNotStart(name, "the exclusive wake claim could not be acquired"); }
+    if (automatic && !claim) return wakeDidNotStart(name, "restart recovery is unavailable");
+    try {
+      if (!entry.record.stopped && !await this.settleInterruptedWake(entry, live))
+        return { ok: false, code: "OPERATION_UNKNOWN", error: heldProcessText(entry.record) };
+      const reply = await this.wakeUnderClaim(entry, callerOpts, claim);
+      if (claim?.pending && (reply.ok || reply.code !== "OPERATION_UNKNOWN" && !this.m["agents"].has(name))) {
+        try { claim.finish(reply.ok); }
+        catch { return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm the saved wake outcome for ${name}` }; }
+      }
+      return reply;
+    } finally { claim?.release(); }
+  }
 
+  private async wakeUnderClaim(entry: AsleepSeatEntry, callerOpts: SleepCaller | undefined, claim: WakeClaim | undefined): Promise<ControlReply> {
+    const { name } = entry;
     const sleepInfo = entry.record.sleep;
     const now = Date.now();
     // Read once: the deadline is at least an hour before the retained credential ends, and the start checks the credential again.
@@ -1040,17 +1094,19 @@ export class ManagerSleep {
     const owner = seatOwnerOf(entry.record);
     const occupancy = this.parts.namesCapacity.occupancy();
     if (this.parts.namesCapacity.exceedsCapacity(occupancy)) {
+      claim?.automatic?.refused("no-room");
       return { ok: false, code: "CONFLICT", error: `${this.parts.namesCapacity.capacityRefusal(occupancy)}; ${name} stays asleep and its messages stay kept`, outcome: "not-executed" };
     }
     const overCap = this.parts.namesCapacity.seatCapRefusal(owner);
     if (overCap) {
+      claim?.automatic?.refused("no-room");
       return { ok: false, code: "CONFLICT", error: `${overCap.message}; ${name} stays asleep and its messages stay kept`, details: overCap.details, outcome: "not-executed" };
     }
 
     this.parts.namesCapacity.reserve(name, owner);
     const seen = { joined: false };
     try {
-      const reply = await this.wakeReserved(entry, now, callerOpts?.epCaller, seen);
+      const reply = await this.wakeReserved(entry, now, callerOpts?.epCaller, seen, claim);
       // The Manager does not see which messages the agent read before it was stopped.
       return reply.ok || !seen.joined ? reply
         : { ...reply, error: `${reply.error}; it had joined the mesh, so it may have read waiting messages and acted on them` };
@@ -1059,7 +1115,7 @@ export class ManagerSleep {
     }
   }
 
-  private async wakeReserved(entry: AsleepSeatEntry, now: number, caller: EpCaller | undefined, seen: { joined: boolean }): Promise<ControlReply> {
+  private async wakeReserved(entry: AsleepSeatEntry, now: number, caller: EpCaller | undefined, seen: { joined: boolean }, claim?: WakeClaim): Promise<ControlReply> {
     const { name } = entry;
     const sleepInfo = entry.record.sleep;
     const retained = entry.record.agent;
@@ -1070,12 +1126,15 @@ export class ManagerSleep {
     } catch (error) {
       return wakeDidNotStart(name, error);
     }
-    const preAuth = await preValidateWakeAuthority(this.m, this.config, this.state, name, entry.record);
+    const preAuth = await preValidateWakeAuthority(this.m, this.config, this.state, name, entry.record, !!claim);
     if (!preAuth.ok) return preAuth.reply;
     entry.record = preAuth.record;
     if (entry.record.stopped) {
       const refusal = await this.proveStoppedExecutions(entry);
-      if (refusal) return stoppedWakeRefused(name, refusal);
+      if (refusal) {
+        claim?.automatic?.refused("former-run-not-proved-ended");
+        return stoppedWakeRefused(name, refusal);
+      }
     }
     // The reference names the process that this wake replaces. A later start would adopt it for the new one.
     try { removeReleasedSeatReference(this.config.workspaceRoot, this.config.space, name, entry.record.agent.identity.lifecycleUid); }
@@ -1088,7 +1147,7 @@ export class ManagerSleep {
     }
 
     const relaunched = await relaunchSleepingSeat(
-      { m: this.m, caller, seen, config: this.config, state: this.state, parts: this.parts,
+      { m: this.m, caller, seen, config: this.config, state: this.state, parts: this.parts, claim,
         recordPlacement: (execution) => this.recordWakePlacement(entry, execution) },
       entry.record,
       entry.recovered === true,
@@ -1168,7 +1227,7 @@ export class ManagerSleep {
     }
     const cleared: AsleepSeatRecord = { ...entry.record, sleep: { ...entry.record.sleep, keepers: [] } };
     try {
-      writeAsleepSeatRecord(this.config.workspaceRoot, cleared);
+      writeAsleepSeatRecord(this.config.workspaceRoot, cleared, this.claimWake && !deleteKey ? entry.record : undefined);
     } catch (error) {
       await goOn();
       throw new Error(`the presence-keeper fence completed but the seat record could not be updated (${rejectionText(error)})`, { cause: error });
@@ -1334,7 +1393,7 @@ export class ManagerSleep {
   private keeperDeps(entry: AsleepSeatEntry): KeeperAuthorityDeps {
     return buildKeeperAuthorityDeps(this.m, this.config, this.state, () => entry.record, (updated) => {
       entry.record = updated;
-    });
+    }, !!this.claimWake);
   }
 }
 

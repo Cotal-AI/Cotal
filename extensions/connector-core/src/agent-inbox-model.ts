@@ -8,6 +8,8 @@ import type { LogicPort, ReceiptResult } from "./agent-port.js";
 /** A short reconnect or modest sender-clock skew must not turn a current request into history. */
 export const CHANNEL_CATCHUP_AGE_MS = 5 * 60_000;
 
+/** Internal launch observation. It can only withhold automatic delivery, never grant access. */
+export const recoveredInbox = Symbol("recoveredInbox");
 
 /** The endpoint and host operations the inbox reads when each call runs. */
 export interface AgentInboxDeps {
@@ -72,6 +74,8 @@ export interface InboxItem {
   /** The broker's count on the first copy of this message this session received, 1 for a live copy.
    *  Above 1, an earlier reader, or this session before a restart, may have shown it. */
   firstDeliveryCount?: number;
+  /** The previous run received this message but its disposition is unknown. Explicit reads only. */
+  possibleRepeat?: true;
   /** The broker's count on the copy this session first handed to its host, 0 for a live copy. Below
    *  {@link deliveryCount}, that handoff was never confirmed and the broker delivered it again. */
   handedOverAt?: number;
@@ -86,7 +90,7 @@ export interface InboxItem {
 
 /** Whether attention permits an automatic item to wake the conversation. */
 export function wakesForAttention(item: InboxItem, attention: AttentionMode, skip?: (item: InboxItem) => boolean): boolean {
-  if ((item.kind === "channel" && item.historical) || skip?.(item)) return false;
+  if (item.possibleRepeat || (item.kind === "channel" && item.historical) || skip?.(item)) return false;
   return item.kind !== "channel" || item.mentionsMe || attention === "open";
 }
 
@@ -285,4 +289,15 @@ export function handOver(item: InboxItem): void {
  *  copies of one message, and redelivery after handle) is untouched. */
 export function ingestDedupKey(id: string): string | undefined {
   return id === "" ? undefined : id;
+}
+
+/** The receive key of the oldest still-queued automatic delivery: the queue's head, and the entry
+ *  whose commit counts as progress. */
+export function oldestAutomaticKey(inbox: readonly Pending[]): string | undefined {
+  let head: Pending | undefined;
+  for (const pending of inbox) {
+    if (pending.pullOnly) continue;
+    if (head === undefined || pending.receivedAt < head.receivedAt) head = pending;
+  }
+  return head?.item.recvKey;
 }

@@ -9,7 +9,12 @@ import { processHost } from "./runtime/stopped-processes.js";
 
 export const runEnding = Symbol("runEnding");
 export const UNSAVED_STOP = "the stop was sent, but its ending could not be saved and it may start again after a computer restart";
-export type EndingLaunch = LaunchSpec & { [runEnding]?: RunEndingTarget };
+export const beforeRecoverySpawn = Symbol("beforeRecoverySpawn");
+export type EndingLaunch = LaunchSpec & {
+  [runEnding]?: RunEndingTarget;
+  /** After connector retention, refresh authority and return the synchronous claim and placement step. */
+  [beforeRecoverySpawn]?: () => Promise<() => void>;
+};
 const handleEndings = new WeakMap<AgentHandle, RunEndingTarget>();
 const processBoundHandles = new WeakSet<AgentHandle>();
 
@@ -85,16 +90,28 @@ export function beginSeatEnding(root: string, space: string, instanceId: string,
   } catch { /* No recovery authority came from a partial reservation. */ }
 }
 
-export function bindSeatEnding(target: RunEndingTarget | undefined, root: string, space: string, name: string, lifecycleUid: string): void {
+export function bindSeatEnding(
+  target: RunEndingTarget | undefined, root: string, space: string, name: string, lifecycleUid: string,
+  refresh?: { previousDigest: string; written: string }, initialRecoveryBoot?: string,
+): void {
   if (!target) return;
   try {
     if (!realDirNoSymlink(root, ".cotal", "seat-records", space)) return;
     const bytes = readOwnedPrivateFileBytes(seatRecordPath(root, space, name));
-    if (!bytes) return;
+    if (!bytes || (refresh && !bytes.equals(Buffer.from(refresh.written)))) return;
     const seat = JSON.parse(bytes.toString("utf8"));
     if (seat?.agent?.identity?.lifecycleUid !== lifecycleUid) return;
     const recordDigest = createHash("sha256").update(bytes).digest("hex");
-    updateRunEnding(target, (row) => row.lifecycleUid === lifecycleUid && row.instanceId === seat.instanceId ? { ...row, recordDigest } : row);
+    updateRunEnding(target, (row) => {
+      if (row.lifecycleUid !== lifecycleUid || row.instanceId !== seat.instanceId) return row;
+      if (refresh && row.recordDigest !== refresh.previousDigest) return row;
+      // Publish the first unclaimed wait with the digest, before startup can yield to another Manager.
+      if (initialRecoveryBoot && !row.recovery && row.state !== "requested" && seat.state === "asleep" &&
+          seat.stopped?.reason === "host-restarted") {
+        return { ...row, recordDigest, recovery: { state: "waiting", boot: initialRecoveryBoot, claimed: false, childStarted: false } };
+      }
+      return { ...row, recordDigest };
+    });
   } catch { /* A missing or mismatched digest cannot permit automatic recovery. */ }
 }
 

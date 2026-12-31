@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants, hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { buildExecutionLaunch } from "./execution-connector.js";
 import { keepsLaunchFile } from "./claude-permission-mode.js";
 import { recordedKeptLaunch } from "./kept-launch-options.js";
@@ -43,7 +43,7 @@ import {
   userAuthStateDir,
   decideLaunchConsent,
 } from "@cotal-ai/workspace";
-import type { RetainedAccess } from "./retained-access.js";
+import { retainedAccess, type RetainedAccess } from "./retained-access.js";
 import { authorizeNamedControl } from "./authorize.js";
 import { controlSessionBy } from "./control-session.js";
 import { decideFullAccess } from "./full-access.js";
@@ -65,7 +65,7 @@ import { removeOwned } from "./runtime/index.js";
 import { originalProcessGroup, processHost } from "./runtime/stopped-processes.js";
 import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
 import { EndingNote } from "@cotal-ai/seat";
-import { beginSeatEnding, runEnding, seatEndingOf, stopSeatRun, type EndingLaunch } from "./seat-ending.js";
+import { beforeRecoverySpawn, beginSeatEnding, runEnding, seatEndingOf, stopSeatRun, type EndingLaunch } from "./seat-ending.js";
 
 type WakeRelaunchFailure = { ok: false; error: string } & (
   | { code: "DEPENDENCY_UNAVAILABLE"; outcome: "not-executed" }
@@ -280,11 +280,12 @@ export async function preValidateWakeAuthority(
   state: ManagerStartState,
   name: string,
   record: AsleepSeatRecord,
+  preserveEnding = false,
 ): Promise<{ ok: true; record: AsleepSeatRecord } | { ok: false; reply: ControlReply }> {
   if (record.agent.identity.mode === "static") {
     try {
       if (record.stopped) await m["preservedResumeComponent"].assertStoppedStaticAuthority(record.agent);
-      const updated = await renewSleepingStaticCredIfNeeded(m, config, state, name, record);
+      const updated = await renewSleepingStaticCredIfNeeded(m, config, state, name, record, undefined, preserveEnding);
       await m["validateRetainedAuthority"](updated.agent, updated.stopped ? "keep-stopped" : "wake");
       return { ok: true, record: updated };
     } catch (error) {
@@ -327,6 +328,7 @@ export async function renewSleepingStaticCredIfNeeded(
   name: string,
   record: AsleepSeatRecord,
   nowSec = Math.floor(Date.now() / 1000),
+  preserveEnding = false,
 ): Promise<AsleepSeatRecord> {
   const id = record.agent.identity;
   if (id.mode !== "static" || !state.auth || state.userMode) return record;
@@ -372,7 +374,7 @@ export async function renewSleepingStaticCredIfNeeded(
       },
     },
   };
-  writeAsleepSeatRecord(config.workspaceRoot, updated);
+  writeAsleepSeatRecord(config.workspaceRoot, updated, preserveEnding ? record : undefined);
   return updated;
 }
 
@@ -383,6 +385,7 @@ export interface WokenLaunchDeps {
   config: Readonly<ManagerConfig>;
   state: ManagerStartState;
   parts: ManagerParts;
+  claim?: import("./wake-claim.js").WakeClaim;
   recordPlacement: (process?: AsleepSeatRecord["wakeProcess"]) => void;
   /** Whether the Manager saw the woken agent join the mesh. A second attempt keeps what the first one saw. */
   seen: { joined: boolean };
@@ -421,6 +424,8 @@ export async function relaunchSleepingSeat(
   const match = wakeConversation(record, recovered);
   if ("refusal" in match) return wakeDidNotStart(name, match.refusal);
   const { conversation, owned, sessionFile } = match;
+  if (deps.claim?.automatic && (!record.stopped || conversation !== "same" || !sleepInfo.sessionId))
+    return wakeDidNotStart(name, "automatic recovery requires the recorded conversation");
   const source = await readWakeSource(deps.config, deps.state.managerInstanceId!, record.agent);
   if ("refusal" in source) return wakeDidNotStart(name, source.refusal);
   let tempDir: string | undefined;
@@ -456,7 +461,7 @@ export async function relaunchSleepingSeat(
     const reply = await spawnWokenProcess(deps, record, wakeEntry, origSource, owned, source);
     if (!reply.ok) {
       // Only a proved exit permits a fresh-conversation retry for connectors that support it.
-      if (reply.code === "OPERATION_FAILED" && conversation === "same" && sessionFile !== undefined && !deps.m["agents"].has(name)) {
+      if (!deps.claim?.automatic && reply.code === "OPERATION_FAILED" && conversation === "same" && sessionFile !== undefined && !deps.m["agents"].has(name)) {
         if (inspectSleepSessionFile(sessionFile).state === "missing") {
           removeWakePersona(name, tempDir);
           tempDir = undefined;
@@ -595,7 +600,43 @@ async function prepareWakeStart(
     const readinessTimeoutMs = built.connector.readinessTimeoutMs ?? deps.config.readinessTimeoutMs;
     custody = await deps.m["reserveCustody"](built.runtime);
     if (custody) await deps.m["recordSlotCustody"](seat, custody);
-    if (!record.stopped || built.runtime.workScope?.available !== true) deps.recordPlacement();
+    const claim = deps.claim;
+    const place = () => {
+      // A permitted fresh retry after a confirmed exit is part of the same explicit wake.
+      if (claim && !claim.pending) {
+        if (record.sleep.wakeBy !== undefined && Date.now() >= record.sleep.wakeBy) throw new Error("the wake deadline passed");
+        try { claim.start(record); }
+        catch { throw new Error("the exclusive wake claim could not be confirmed"); }
+      }
+      if (!record.stopped || built.runtime.workScope?.available !== true) deps.recordPlacement();
+    };
+    const automatic = claim?.automatic;
+    delete spec.env.COTAL_RECOVERED_INBOX;
+    if (automatic && claim) {
+      spec.env.COTAL_RECOVERED_INBOX = `${record.instanceId}:${seat.lifecycleUid}`;
+      const launch: EndingLaunch = built.spec;
+      launch[beforeRecoverySpawn] = async () => {
+        if (claim.pending || built.retainedSession !== record.sleep.sessionId) {
+          automatic.refused("conversation-not-reopenable");
+          throw new Error("the retained conversation changed");
+        }
+        await automatic.confirmAuthority(record);
+        const current = await deps.m["validateRetainedAuthority"](record.agent, "keep-stopped");
+        if (current.role !== built.launchOpts.role || current.id !== built.launchOpts.id ||
+            !isDeepStrictEqual(retainedAccess(current.access), retainedAccess(built.launchOpts)))
+          throw new Error("the retained authority changed during recovery");
+        return () => {
+          if (record.agent.identity.mode === "user" && (current.rootExpiresAt === undefined ||
+              !Number.isSafeInteger(current.rootExpiresAt) || current.rootExpiresAt <= Date.now() + USER_SLEEP_WAKE_BY_MARGIN_MS))
+            throw new Error("the retained grant expiry could not be confirmed");
+          if (deps.m["leaseStopping"] || deps.m["retirement"].hasHold(seat.name) || deps.m["agents"].has(seat.name) ||
+              record.instanceId !== deps.state.managerInstanceId || Date.now() >= record.sleep.at + deps.config.sleepMaxDurationMs)
+            throw new Error("the retained seat is no longer available for recovery");
+          place();
+          launch[runEnding] = beginSeatEnding(deps.config.workspaceRoot, deps.config.space, record.instanceId, seat.lifecycleUid, false);
+        };
+      };
+    } else place();
     return { ...built, joinedAfter, adoptedSeed, readinessTimeoutMs, seat, custody };
   } catch (error) {
     removeOwned(wakeEntry.name, ownedLaunchArtifactDirs(spec?.artifacts));
@@ -640,7 +681,8 @@ async function spawnWokenProcess(
   let handle;
   try {
     const endingLaunch: EndingLaunch = spec;
-    endingLaunch[runEnding] = beginSeatEnding(deps.config.workspaceRoot, deps.config.space, record.instanceId, record.agent.identity.lifecycleUid, false);
+    if (!endingLaunch[beforeRecoverySpawn])
+      endingLaunch[runEnding] = beginSeatEnding(deps.config.workspaceRoot, deps.config.space, record.instanceId, record.agent.identity.lifecycleUid, false);
     journalWakeWorkScope(deps, spec);
     handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody, wakeEntry.launch.connector);
   } catch (error) {

@@ -3,7 +3,7 @@ import { channelInAllow, isConcreteChannel, partsToText, type AnycastTakeOutcome
 import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
 import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
-import { CHANNEL_CATCHUP_AGE_MS, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey, wakesForAttention } from "./agent-inbox-model.js";
+import { CHANNEL_CATCHUP_AGE_MS, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey, oldestAutomaticKey, recoveredInbox, wakesForAttention } from "./agent-inbox-model.js";
 import { CarriedRequests, InboxCommits, safeAck } from "./agent-inbox-commits.js";
 import { RecallWalk } from "./recall-walk.js";
 import { readCommittedEvent } from "./read-committed-event.js";
@@ -20,7 +20,9 @@ export class AgentInbox {
   private get port(): LogicPort { return this.deps.port(); }
   private get config(): AgentConfig { return this.deps.config(); }
   private get _transportConnected(): boolean { return this.deps.transportConnected(); }
-  private emit(event: "incoming" | "mention-wake", item: InboxItem): void { this.deps.emit(event, item); }
+  private emit(event: "incoming" | "mention-wake", item: InboxItem): void {
+    if (!item.possibleRepeat) this.deps.emit(event, item);
+  }
   private handleEndpointWarning(error: Error): void { this.deps.warning(error); }
   private noteDirected(item: InboxItem): void { this.deps.noteDirected(item); }
   private inOrder(write: () => Promise<void>): Promise<void> { return this.deps.inOrder(write); }
@@ -227,21 +229,10 @@ export class AgentInbox {
     return this._lastAutomaticHeadDrainedAt;
   }
 
-  /** The receive key of the oldest still-queued automatic delivery: the queue's head, and the entry
-   *  whose commit counts as progress. */
-  private oldestAutomaticKey(): string | undefined {
-    let head: Pending | undefined;
-    for (const pending of this.inbox) {
-      if (pending.pullOnly) continue;
-      if (head === undefined || pending.receivedAt < head.receivedAt) head = pending;
-    }
-    return head?.item.recvKey;
-  }
-
   /** Record head progress when this batch takes the current head of the automatic queue. Call
    *  BEFORE the batch leaves {@link inbox}, since the head is read from the live queue. */
   private noteAutomaticHeadProgress(selected: readonly Pending[]): void {
-    const head = this.oldestAutomaticKey();
+    const head = oldestAutomaticKey(this.inbox);
     if (head === undefined) return;
     if (selected.some((p) => !p.pullOnly && p.item.recvKey === head)) this._lastAutomaticHeadDrainedAt = Date.now();
   }
@@ -371,6 +362,8 @@ export class AgentInbox {
     const historical = meta.historical || (meta.kind === "channel" && delivery.durable && Date.now() - m.ts > CHANNEL_CATCHUP_AGE_MS);
     const item = this.toInboxItem(m, meta.kind, historical);
     if (meta.backlog && historical) item.backlog = true;
+    // Without a connector receipt, count the first broker copy seen here, never a later retry of our own backlog.
+    if (this.config[recoveredInbox] && delivery.durable && (delivery.redelivery?.deliveryCount ?? 1) > 1) item.possibleRepeat = true;
     if (notice) item.notice = notice;
     // A notice asks for nothing and answers nothing. A role request awaiting its take is recorded
     // as asked of us only once it is taken, since a refused take drops it unseen.
@@ -399,6 +392,11 @@ export class AgentInbox {
       // chatFrontier() is asynchronous. Channel traffic retained while entering focus must not also
       // appear in post-watermark recall if it lands after the server captured the frontier.
       if (this.enteringFocus) this.excludeFromFocus(item);
+      if (item.possibleRepeat && cm !== "muted") {
+        this.excludeFromFocus(item);
+        this.buffer(item, delivery, true, idless);
+        return;
+      }
       if (this.dropUnsafe) {
         this.excludeFromFocus(item);
         if (cm !== "muted" && item.mentionsMe && !item.historical) {
@@ -464,7 +462,7 @@ export class AgentInbox {
   ): void {
     const pending: Pending = {
       item, ack: delivery.ack, ...(delivery.durable && delivery.nak ? { nak: delivery.nak } : {}),
-      pullOnly, receivedAt: Date.now(), arrival: this.arrivals++,
+      pullOnly: pullOnly || !!item.possibleRepeat, receivedAt: Date.now(), arrival: this.arrivals++,
     };
     this.own(pending, delivery.redelivery);
     if (idless) pending.idless = { tally: this.focusIdless, ...idless };
@@ -540,7 +538,7 @@ export class AgentInbox {
         // it instead, as a per-id eviction count once did (#807), acked a message the sender had
         // seen stored and the live recipient never read, with one stderr line as the only trace:
         // a seat whose turn ran long lost its oldest DMs exactly that way (#2215).
-        if (!sacrificingDirected) {
+        if (!sacrificingDirected && !evicted.item.possibleRepeat) {
           this.omittedChannelCount++;
           safeAck(evicted.ack);
         }
@@ -734,7 +732,7 @@ export class AgentInbox {
    *  showing: hand the choice to {@link takeChosen}. */
   inboxPreview(scope: InboxScope = "all"): InboxItem[] {
     this.dropLapsedTakes();
-    const askable = scope === "pull-only" ? [] : this.gated.filter((p) => this.mayOffer(p));
+    const askable = this.gated.filter((p) => this.inScope(p, scope) && this.mayOffer(p));
     return [...this.inbox.filter((p) => this.inScope(p, scope)), ...askable].sort((a, b) => a.arrival - b.arrival).map((p) => p.item);
   }
 
@@ -761,8 +759,7 @@ export class AgentInbox {
   ): Promise<InboxItem[]> {
     const chosen = choose(this.inboxPreview(scope));
     const keys = new Set(chosen.map((i) => i.recvKey));
-    const asked = scope === "pull-only" ? [] : this.gated
-      .filter((p) => keys.has(p.item.recvKey) && this.mayOffer(p));
+    const asked = this.gated.filter((p) => this.inScope(p, scope) && keys.has(p.item.recvKey) && this.mayOffer(p));
     for (const p of asked) p.awaited = (p.awaited ?? 0) + 1;
     const runs = asked.map((p) => (p.taking !== undefined && p.takingDrops === this.transportDrops ? p.taking : this.startTake(p)));
     if (runs.length) {
@@ -1147,20 +1144,20 @@ export class AgentInbox {
   /** Receive keys of the pending messages in scope, role requests held for their take included,
    *  for bookkeeping that shows no body. */
   inboxKeys(scope: InboxScope = "all"): string[] {
-    const held = scope === "pull-only" ? [] : this.gated;
+    const held = this.gated.filter((p) => this.inScope(p, scope));
     return [...this.inbox.filter((p) => this.inScope(p, scope)), ...held].map((p) => p.item.recvKey);
   }
 
   /** The pending messages in scope, role requests held for their take included, for a notice that
    *  counts them and shows no body. A held request is shown only through {@link takeChosen}. */
   inboxPending(scope: InboxScope = "all"): InboxItem[] {
-    const held = scope === "pull-only" ? [] : this.gated;
+    const held = this.gated.filter((p) => this.inScope(p, scope));
     return [...this.inbox.filter((p) => this.inScope(p, scope)), ...held].map((p) => p.item);
   }
 
   /** Pending messages in scope, counting role requests still held for their take. */
   inboxCount(scope: InboxScope = "all"): number {
-    const held = scope === "pull-only" ? 0 : this.gated.length;
+    const held = this.gated.filter((p) => this.inScope(p, scope)).length;
     return held + (scope === "all" ? this.inbox.length : this.inbox.filter((p) => this.inScope(p, scope)).length);
   }
 
@@ -1200,7 +1197,7 @@ export class AgentInbox {
    *  (authenticated kind) or a live channel @mention. Pull-only history never counts, including
    *  mentions retained while focused. The Stop→idle flush uses this in `dnd`/`focus`. */
   directedPendingCount(): number {
-    return this.gated.length + this.inbox.filter((p) => !p.pullOnly && (p.item.kind !== "channel" || (!p.item.historical && p.item.mentionsMe))).length;
+    return this.gated.filter((p) => !p.pullOnly).length + this.inbox.filter((p) => !p.pullOnly && (p.item.kind !== "channel" || (!p.item.historical && p.item.mentionsMe))).length;
   }
 
   /** The inbox half of {@link pendingWake}: buffered items that should wake the agent, without run
@@ -1214,7 +1211,7 @@ export class AgentInbox {
     // A copy whose ack wait ran out is dropped first, as a read drops it.
     this.dropLapsedTakes();
     const held = this.mayAskTakes() ? this.gated.filter((p) =>
-      (p.taking === undefined || p.takingDrops !== this.transportDrops) && !skip?.(p.item)).length : 0;
+      !p.pullOnly && (p.taking === undefined || p.takingDrops !== this.transportDrops) && !skip?.(p.item)).length : 0;
     return held + this.inbox.filter((p) => !p.pullOnly && wakesForAttention(p.item, this._attention, skip)).length;
   }
 

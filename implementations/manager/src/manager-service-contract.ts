@@ -434,6 +434,10 @@ export interface ManagerConnectorStatus {
   reason?: string;
 }
 
+/** Preserve the null input used by earlier clients. */
+const PS_INPUT_SCHEMA = { anyOf: [VOID_SCHEMA, {
+  type: "object", additionalProperties: false, required: ["recovery"], properties: { recovery: { const: true } },
+}] } as const;
 const PS_OUTPUT_SCHEMA = { type: "array", items: AGENT_ROW_SCHEMA } as const;
 
 // One durable static-slot observation row (the `StaticSlotObservationDetail` fields minus
@@ -933,7 +937,7 @@ const ROWS: CommandRow[] = [
   { name: "change-agent-skills", grantPolicy: "existing", capability: "manager.skills.write", input: CHANGE_AGENT_SKILLS_INPUT, output: CHANGE_AGENT_SKILLS_OUTPUT, targeted: true, modes: ["owner"], handler: "changeAgentSkills" },
   { name: "vitals", grantPolicy: "current-grant", capability: "manager.vitals", input: VOID_SCHEMA, output: VITALS_OUTPUT_SCHEMA, targeted: false, handler: "vitals" },
   { name: "status", grantPolicy: "current-grant", capability: "manager.read", input: VOID_SCHEMA, output: STATUS_OUTPUT_SCHEMA, targeted: false, handler: "status" },
-  { name: "ps", grantPolicy: "current-grant", capability: "manager.read", input: VOID_SCHEMA, output: PS_OUTPUT_SCHEMA, targeted: false, handler: "ps" },
+  { name: "ps", grantPolicy: "current-grant", capability: "manager.read", input: PS_INPUT_SCHEMA, output: PS_OUTPUT_SCHEMA, targeted: false, handler: "ps" },
   { name: "inspect", grantPolicy: "current-grant", capability: "manager.read", input: INSPECT_INPUT_SCHEMA, output: AGENT_ROW_SCHEMA, targeted: false, handler: "inspect" },
   { name: "slots", grantPolicy: "existing", capability: "manager.read", input: SLOTS_INPUT_SCHEMA, output: SLOTS_OUTPUT_SCHEMA, targeted: false, handler: "slots" },
   { name: "models", grantPolicy: "current-grant", capability: "manager.read", input: MODELS_INPUT_SCHEMA, output: MODELS_OUTPUT_SCHEMA, targeted: false, handler: "models" },
@@ -1281,9 +1285,11 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  81 = `agent-app-account` signs an agent app in with a device approval, or out, for the same person.
  *
- *  82 = `agent-app-account` also takes an API key for an app, sealed by that person's own client. */
+ *  82 = `agent-app-account` also takes an API key for an app, sealed by that person's own client.
+ *
+ *  83 = `ps` and `inspect` accept `recovery: true` for this boot's decision on visible agents. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 82, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 83, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

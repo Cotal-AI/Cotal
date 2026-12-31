@@ -5,6 +5,7 @@ import { MCP_LOOK_AGAIN_ENV } from "./mcp-consent.js";
 import { readMaterial } from "./session-env.js";
 import { brokerLiveRightAsk } from "./live-rights-client.js";
 import { seatGuidance } from "./skill-sync.js";
+import { recoveredInbox } from "./agent-inbox-model.js";
 
 /** Keyed beta intake — used when a `COTAL_FEEDBACK_KEY` is configured. */
 export const FEEDBACK_URL = "https://broker.cotal.ai/v1/feedback";
@@ -19,6 +20,7 @@ export const PUBLIC_FEEDBACK_URL = "https://cotal.ai/v1/feedback";
  */
 export interface AgentConfig {
   space: string;
+  readonly [recoveredInbox]?: true;
   /** Stable agent id (nkey public key) from the launcher; falls back to a random
    *  uuid in the endpoint when absent (unmanaged sessions). */
   id?: string;
@@ -434,6 +436,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     space: env.COTAL_SPACE?.trim() || link?.space || "demo",
     id: credsId ?? declaredId,
     lifecycleUid,
+    ...(managerInstanceId && lifecycleUid && env.COTAL_RECOVERED_INBOX === `${managerInstanceId}:${lifecycleUid}`
+      ? { [recoveredInbox]: true as const } : {}),
     backfillFloor,
     acceptedToken,
     managerInstanceId,
