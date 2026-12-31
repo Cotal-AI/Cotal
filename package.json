@@ -1668,6 +1668,7 @@
     "smoke:artifacts-endpoint": "tsx implementations/delivery/smoke/artifacts-endpoint.smoke.ts",
     "smoke:artifacts-caller": "tsx implementations/delivery/smoke/artifacts-caller.smoke.ts",
     "smoke:artifacts-signed-in": "tsx implementations/auth/smoke/artifacts-signed-in.smoke.ts",
+    "smoke:live-follow": "tsx implementations/delivery/smoke/live-follow.smoke.ts",
     "smoke:live-follow-broker": "pnpm --filter @cotal-ai/auth run smoke:live-follow-broker",
     "smoke:hosted-live-manager": "tsx implementations/auth/smoke/hosted-live-manager.smoke.ts",
     "smoke:opencode2-live-tools:live": "pnpm --filter @cotal-ai/connector-opencode... build && tsx implementations/auth/smoke/hosted-live-manager.smoke.ts --opencode",

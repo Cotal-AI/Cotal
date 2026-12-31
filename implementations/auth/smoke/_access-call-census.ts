@@ -39,6 +39,7 @@ type Site = { readonly kind: Class; readonly uses: readonly string[]; readonly i
 const SITES: Readonly<Record<string, Site>> = {
   "implementations/auth/src/auth-admin.ts": { kind: "serve", uses: ["epServeGrantRows"] },
   "implementations/auth/src/authority-client.ts": { kind: "outside", uses: ["epCallerGrantRows"] },
+  "implementations/auth/src/checked-endpoint-caller.ts": { kind: "evidence", uses: ["epRequestGrantRows", "epRequestSubject"] },
   "implementations/auth/src/service-request-admission.ts": { kind: "evidence", uses: ["epRequestGrantRows", "epRequestSubject"] },
   "implementations/auth/src/current-capability-grant.ts": { kind: "evidence", uses: ["epRequestSubject"] },
   "implementations/auth/src/live-manager-admission.ts": { kind: "evidence", uses: ["epRequestSubject"] },
@@ -50,6 +51,7 @@ const SITES: Readonly<Record<string, Site>> = {
   "implementations/manager/src/run-hosting.ts": { kind: "contract", uses: ["epRequestSubject"] },
   "implementations/registry/src/answer.ts": { kind: "evidence", uses: ["epRequestSubject", "epjSubject"] },
   "packages/core/src/call-forbid.ts": { kind: "permissionsFor", uses: [], inline: true },
+  "packages/core/src/checked-endpoint-receiver.ts": { kind: "serve", uses: ["epRequestSubject"] },
   "packages/core/src/endpoint-binding.ts": { kind: "stream", uses: [], inline: true },
   "packages/core/src/endpoint-call.ts": { kind: "contract", uses: ["epPrincipalRequestSubject", "epRequestSubject"], inline: true },
   "packages/core/src/endpoint-caller.ts": { kind: "contract", uses: ["epRequestSubject"] },
