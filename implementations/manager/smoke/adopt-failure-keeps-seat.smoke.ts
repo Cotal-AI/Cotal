@@ -6,6 +6,7 @@
  *  - C1 live-custodian-keeps-seat: `runtime.adopt` throws while the custodian answers -> no reap/signal, custodian and child stay live, seat record and `.runtime-ref` stay on disk.
  *  - C2 gone-custodian-reaped: custodian proved gone -> reaped as today, custody record removed, lifecycle retired.
  *  - C7 adopted-seat-names-its-start-mode: the record of an adopted Claude Code seat goes on naming the permission mode it was started in.
+ *  - C8 unreadable-reference-waits: an agent whose released reference cannot be read counts as being taken over until it is read.
  *  - C3 to C6: an ended record holds its exact released seat until custody exit is proved and retirement is recorded.
  */
 import { createHash } from "node:crypto";
@@ -16,7 +17,7 @@ import type { RuntimeReference } from "@cotal-ai/core";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { identityVerdict, readRecord, recordPath, SeatClient } from "@cotal-ai/seat";
 import { Preservation, type PreservationDeps } from "../src/preservation.js";
-import { checkSeatRecordLaunch, HeldSeatRecordError, readReleasedSeatReference, readSeatRecord, seatRecordPath, writeEndedSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
+import { checkSeatRecordLaunch, HeldSeatRecordError, readReleasedSeatReference, readSeatRecord, releasedSeatReferencePath, seatRecordPath, writeEndedSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
 import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
 import type { ManagerConfig } from "../src/manager-config.js";
 import type { ManagerStartState } from "../src/manager-start-state.js";
@@ -33,6 +34,7 @@ const LINES = [
   "C5 ended-record-leaves-other-lifecycle-alone",
   "C6 ended-record-retries-when-custody-cannot-be-proved",
   "C7 adopted-seat-names-its-start-mode",
+  "C8 unreadable-reference-waits",
 ] as const;
 
 type Line = (typeof LINES)[number];
@@ -126,15 +128,8 @@ function isHeld(run: () => void): boolean {
   catch (error) { return error instanceof HeldSeatRecordError; }
 }
 
-async function checkAdoptedStartMode() {
-  const root = wsRoot2, space = "demo", name = "modeSeat", instanceId = "inst", uid = "cccccccccccccccccccccccccc";
-  const file = join(root, ".cotal", "run", "inline", `${uid}.claude-permission-mode.auto`);
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeFileSync(file, "", { mode: 0o600 });
-  const { launch, dependencies, ...rest } = seatEntry(root, name, uid);
-  writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId, crashes: [],
-    agent: { ...rest, launch: { ...launch, connector: "claude", unresolvedLaunchOptionKeys: ["permission-mode"] }, dependencies: [...dependencies, file] } });
-  writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid: uid, kind: "pty", id: "c".repeat(32) });
+/** A Manager whose runtime hands back the named seat as running. */
+function adopting(root: string, space: string, name: string, instanceId: string) {
   const agents = new Map<string, ManagedAgent>();
   const runtime = { kind: "pty" as const, adopt: (reference: RuntimeReference) => ({ name, kind: "pty", reference, status: () => "running", stop: () => {}, release: () => {} }) };
   const deps = {
@@ -147,6 +142,35 @@ async function checkAdoptedStartMode() {
   } as unknown as PreservationDeps;
   const config = { workspaceRoot: root, space, execution: "local" } as unknown as ManagerConfig;
   const preservation = new Preservation(config, deps, { managerInstanceId: instanceId, userMode: true } as unknown as ManagerStartState, { seatStop: {} as never });
+  return { agents, preservation };
+}
+
+async function checkUnreadableReference() {
+  const root = wsRoot2, space = "demo", name = "unreadSeat", instanceId = "inst", uid = "dddddddddddddddddddddddddd";
+  writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId, crashes: [], agent: seatEntry(root, name, uid) });
+  writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid: uid, kind: "pty", id: "d".repeat(32) });
+  const file = releasedSeatReferencePath(root, space, name), bytes = readFileSync(file);
+  writeFileSync(file, "{", { mode: 0o600 });
+  const { agents, preservation } = adopting(root, space, name, instanceId);
+  await preservation.adoptReleasedSeats();
+  const waits = !agents.has(name) && preservation.takingOver(name, uid), othersDoNot = !preservation.takingOver("absentSeat", uid);
+  writeFileSync(file, bytes, { mode: 0o600 });
+  await preservation.adoptReleasedSeats();
+  preservation.stopReleasedAdoptionRetry();
+  const adopted = agents.has(name), settled = !preservation.takingOver(name, uid);
+  grade(LINES[7], waits && othersDoNot && adopted && settled, { waits, othersDoNot, adopted, settled });
+}
+
+async function checkAdoptedStartMode() {
+  const root = wsRoot2, space = "demo", name = "modeSeat", instanceId = "inst", uid = "cccccccccccccccccccccccccc";
+  const file = join(root, ".cotal", "run", "inline", `${uid}.claude-permission-mode.auto`);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, "", { mode: 0o600 });
+  const { launch, dependencies, ...rest } = seatEntry(root, name, uid);
+  writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId, crashes: [],
+    agent: { ...rest, launch: { ...launch, connector: "claude", unresolvedLaunchOptionKeys: ["permission-mode"] }, dependencies: [...dependencies, file] } });
+  writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid: uid, kind: "pty", id: "c".repeat(32) });
+  const { agents, preservation } = adopting(root, space, name, instanceId);
   await preservation.adoptReleasedSeats();
   preservation.stopReleasedAdoptionRetry();
   const adopted = agents.has(name), named = agents.get(name)?.launch.claudePermissionMode === "auto";
@@ -393,6 +417,7 @@ try {
   }
   await checkEndedRelease();
   await checkAdoptedStartMode();
+  await checkUnreadableReference();
 } catch {
   fatal = true;
   console.log("FATAL adopt-failure-keeps-seat aborted");
