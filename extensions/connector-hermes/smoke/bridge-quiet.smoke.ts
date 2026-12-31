@@ -21,6 +21,8 @@ class FakeAgent extends EventEmitter {
     { id: "dm", recvKey: "dm", ts: 2, fromId: "d", fromName: "Direct", kind: "dm", mentionsMe: false, historical: false, text: "dm body" },
   ];
   pullOnly = new Set(["quiet"]);
+  // cotal_inbox names these channels in its reply. No earlier post failed to load here.
+  readonly earlierPostsUnread: MeshAgent["earlierPostsUnread"] = new Set();
 
   peekInbox(scope: InboxScope = "all"): InboxItem[] {
     return this.items.filter((item) => scope === "all" || (scope === "pull-only") === this.pullOnly.has(item.id));
