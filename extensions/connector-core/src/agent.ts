@@ -292,7 +292,7 @@ export class MeshAgent extends EventEmitter {
     const pauseRightsWatch = trackSessionCapabilities(this, this.ep, () => this.managerCalls.clear());
     const argv = this.config.userAuth?.bearerCmd;
     if (argv && pauseRightsWatch) {
-      trackChannelAccess(this, signal => this.execBearerCmd([...argv, "--channel-access-material"], signal, 12_000), pauseRightsWatch);
+      trackChannelAccess(this, this.ep, signal => this.execBearerCmd([...argv, "--channel-access-material"], signal, 12_000), pauseRightsWatch);
     }
     this.ep.on("warning", (e: Error) => this.handleEndpointWarning(e));
     this.ep.on("stored-copies-full", (full: { limit: number }) => { this._storedCopiesFull++; this._storedCopiesLimit = full.limit; });
