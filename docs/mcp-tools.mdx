@@ -603,7 +603,7 @@ Send one file from your workspace, or from the folder you were started in, with 
 | `path`      | string | yes      | The file to send, absolute or relative to the folder you work in. It must resolve inside that folder or your workspace, and not in a `.cotal` folder, except where your fetched attachments are saved. |
 | `text`      | string | no       | Optional text to include in the message.                                                                                                                                                               |
 | `name`      | string | no       | The attachment name. Defaults to the file name.                                                                                                                                                        |
-| `mediaType` | string | no       | The attachment media type. Defaults to `application/octet-stream`.                                                                                                                                     |
+| `mediaType` | string | no       | The attachment media type. Without it, the ending of the attachment name decides for common images and texts, and any other file is `application/octet-stream`.                                        |
 
 ## `cotal_artifact_unshare`
 
