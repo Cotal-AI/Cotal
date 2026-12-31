@@ -1269,7 +1269,7 @@ try {
       const orphanId = (second.data as { runId?: string } | undefined)?.runId ?? "";
       if (!await until(async () => pending(await statusB(orphanId), "Ship it?"), 15_000)) throw new Error(`orphan.cotal.js did not park: ${JSON.stringify(second)}`);
       const orphan = async () => (await readRunRecord(kv, "manager", orphanId))?.status?.value;
-      await mgrB.stop({ withAgents: true });
+      await mgrB!.stop({ withAgents: true });
       mgrB = undefined;
       const left = await orphan();
       const holderA = left?.holder.slice(0, left.holder.lastIndexOf(".")) ?? "";
