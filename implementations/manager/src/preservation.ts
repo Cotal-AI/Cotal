@@ -1,6 +1,6 @@
 import { copyPersonaEndpoints, describeCleanupFailures, EpEnvelopeError, principalKey, realDirNoSymlink, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CleanupFailure, CotalEndpoint, RemoteRetainedAgentRefusalReason, RuntimeReference } from "@cotal-ai/core";
-import { bootToken, EndingNote, identityVerdict, parseSeatRecord, readRecord, recordPath, socketPath, type SeatRecord as CustodyRecord } from "@cotal-ai/seat";
+import { bootToken, custodianElsewhere, EndingNote, identityVerdict, parseSeatRecord, readRecord, recordPath, socketPath, type SeatRecord as CustodyRecord } from "@cotal-ai/seat";
 import { agentLifecycleSecretFilePaths, isBootIdentity, LEGACY_MANAGER_RESUME_MAX_AGENTS, shippedPersonaReplaced } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -88,7 +88,7 @@ function custodyBySeatName(space: string, managerInstanceId: string): Map<string
   return byName;
 }
 
-function custodianProvedGoneOrExited(reference: RuntimeReference): boolean {
+async function custodianProvedGoneOrExited(reference: RuntimeReference): Promise<boolean> {
   if (reference.kind !== "pty") return true;
   if (process.platform !== "linux") return false;
   let file: string;
@@ -107,7 +107,7 @@ function custodianProvedGoneOrExited(reference: RuntimeReference): boolean {
   const boot = bootToken();
   if (!isBootIdentity(rec.bootId) || !isBootIdentity(boot) || rec.custodianStart === undefined) return false;
   if (rec.bootId.toLowerCase() !== boot.toLowerCase()) return true;
-  return identityVerdict(rec.custodianPid, rec.custodianStart) === "gone";
+  return identityVerdict(rec.custodianPid, rec.custodianStart) === "gone" && !(await custodianElsewhere(custodyRoot(), rec));
 }
 
 /** Prove exit of the exact ended seat without claiming its custodian or signalling its processes. */
@@ -1118,7 +1118,7 @@ export class Preservation {
     try {
       handle = await runtime.adopt(reference);
     } catch (e) {
-      if (!custodianProvedGoneOrExited(reference)) {
+      if (!(await custodianProvedGoneOrExited(reference))) {
         if (!quiet) console.error(`! ${name}: the released seat was not adopted (${rejectionText(e)}); leaving its record for a later start`);
         return "retry";
       }

@@ -3,6 +3,7 @@ import { connect, type Socket } from "node:net";
 import { adoptSeat } from "./handle.js";
 import { FrameReader, GRACE_MS, encodeFrame, unsupportedTransport } from "./protocol.js";
 import { bootToken, isSeatId, readRecord, recordPath, socketPath, type SeatRecord } from "./record.js";
+import { mayListen } from "./listens.js";
 import { fromEarlierBoot, identityVerdict } from "./reap.js";
 
 /** What ending one held seat did. `not-held` is the one answer for an id that is unknown, not held, or
@@ -86,21 +87,6 @@ export interface SeatsLeft {
 }
 
 const childRuns = (rec: SeatRecord): boolean => rec.childStart !== undefined && identityVerdict(rec.childPid, rec.childStart) === "live";
-
-/** Whether something may listen at `path`. Only a refused connection and a missing socket say that nothing does. */
-function mayListen(path: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const sock = connect(path);
-    const timer = setTimeout(() => answer(true), REPLY_MS);
-    const answer = (listens: boolean) => {
-      clearTimeout(timer);
-      sock.destroy();
-      resolve(listens);
-    };
-    sock.once("connect", () => answer(true));
-    sock.once("error", (e) => answer(!["ECONNREFUSED", "ENOENT"].includes((e as NodeJS.ErrnoException).code ?? "")));
-  });
-}
 
 /** What these Manager instances left in `space`. A seat of another space or instance is not among it. */
 export async function seatsLeftBy(root: string, space: string, instances: ReadonlySet<string>): Promise<SeatsLeft> {
