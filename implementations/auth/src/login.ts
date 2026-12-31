@@ -333,6 +333,16 @@ function looksLikeJwt(s: string): boolean {
   }
 }
 
+/** How long before a device code expires its last poll is sent, so the answer still arrives in time. */
+const LAST_POLL_LEAD_MS = 2_000;
+
+/** The wait before the next poll: the provider's interval. When only one more poll fits, it is sent
+ *  shortly before the code expires instead, if the interval would send it earlier. An approval after
+ *  the last poll would be lost although the code was still valid. */
+function devicePollWait(interval: number, remaining: number): number {
+  return remaining <= 2 * interval ? Math.max(interval, remaining - LAST_POLL_LEAD_MS) : interval;
+}
+
 /** Sign in via the RFC 8628 device flow and return the IdP session. Fail-loud on every non-happy
  *  path: a deny, an expiry, or an unknown poll error is a thrown human sentence, never a retry
  *  loop. Blocks (polling at the server's stated interval) until the human approves. */
@@ -417,10 +427,10 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
   };
   for (;;) {
     const remaining = Math.max(0, deadline - Date.now());
-    const interval = intervalSec * 1000;
-    await sleepUnlessCancelled(Math.min(interval, remaining), opts.signal);
+    const wait = devicePollWait(intervalSec * 1000, remaining);
+    await sleepUnlessCancelled(Math.min(wait, remaining), opts.signal);
     const remainingForPoll = deadline - Date.now();
-    if (remaining <= interval || remainingForPoll <= 0) throw unanswered ?? new IdpDeviceCodeExpiredError(expired);
+    if (remaining <= wait || remainingForPoll <= 0) throw unanswered ?? new IdpDeviceCodeExpiredError(expired);
     let poll: Response;
     try {
       poll = await idpFetch(`${base}/device/token`, {
