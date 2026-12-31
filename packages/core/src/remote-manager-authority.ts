@@ -315,7 +315,8 @@ export interface RemoteManagerAdminAuthorizationResult {
   authorized: boolean;
 }
 
-/** Fresh approval for the issued subject of a skills command on a registered computer. */
+/** Fresh approval for the issued subject of a skills command or an agent app change on a registered computer. The kind
+ *  keeps the name of the commands it was made for. */
 export interface RemoteManagerSkillsAuthorizationRequest extends Omit<RemoteManagerAdminAuthorizationRequest, "kind" | "caller"> {
   kind: "manager-skills-authorization";
   subject: string;

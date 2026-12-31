@@ -372,6 +372,125 @@ reaches the store only after that goes within about four days, or later when the
 in that time.
 A Manager that restarts ends its transfers. Start again from the list then.
 
+## Agent app changes [#agent-app-changes]
+
+`agent-app-manage` installs, updates or removes one agent app on the computer that the Manager runs on. It
+needs the [`agent-apps-manage` scope](identity-user-auth.mdx) on the owner's own signed-in view, and it asks
+the sign-in service at each request, again right before it changes anything, and once more before it answers.
+The computer's background service does the work, and
+[`cotal host apps deny`](cli-agents-reference.mdx#host-apps) switches it off there.
+
+| Request | What it does |
+| --- | --- |
+| `{ op: "start", action, name, operationId, precondition }` | Begins `install`, `update` or `remove`. `precondition` is the state you saw: `{ state: "missing" }` or `{ state: "installed", version }`. |
+| `{ op: "confirm", operationId, confirmation }` | Says yes to a removal, or to an installation that replaces a copy. |
+| `{ op: "read", operationId }` | Tells how it stands. It never starts anything. |
+
+`operationId` is the time in milliseconds, a hyphen and 32 random hexadecimal digits. Make a new one for each
+change you want. The same id sent again never starts the change a second time, and the computer keeps each
+result for a day. An id older than that is refused.
+
+| `phase` | Meaning |
+| --- | --- |
+| `pending` | It is being prepared or it runs. Read it again. An installation can take several minutes. |
+| `needs-user` | Nothing was changed. Show what would be removed or replaced, then send `confirmation` within five minutes. It works once. |
+| `succeeded` | The computer looked again after the change. `app` is what it found. |
+| `refused` | This request changed nothing. `reason` says why. |
+| `unknown` | It may have changed something. Read the installed versions again before you ask for another change. |
+
+| `reason` | What it means |
+| --- | --- |
+| `not-available` | Cotal can't do this for this app on this system. |
+| `switched-off` | The computer's user blocked changes from Cloud. |
+| `not-authorized` | Your right, or the Manager's place on this computer, could not be confirmed before the change. |
+| `stale-id` | The id is too old. Make a new one. |
+| `conflict` | This id already stands for another change. |
+| `precondition-changed` | The app is not in the state you saw. |
+| `busy` | This app or the background service is being changed right now. |
+| `in-use` | Running agents or an open window use the app. |
+| `agents-unconfirmed` | The computer can't read all its running agents, for example because a Manager runs in a terminal. |
+| `not-installed-by-cotal` | Cotal removes only a copy that it installed. |
+| `requirements-missing` | The app's installer needs a program that the computer doesn't have. |
+| `state-unreadable` | The app's state or the computer's own record can't be read. A restart of the computer sets a damaged record aside. |
+| `confirmation-invalid`, `confirmation-expired` | The yes did not match or came too late. Start again. |
+| `interrupted` | It ended before anything was changed. |
+| `unconfirmed` | With `unknown`: nobody saw how it ended. |
+| `change-failed` | With `unknown`: the app's own installer stopped with an error. |
+
+While the end of a change is not known, the computer refuses another change of the same app as `busy`. That
+ends when the earlier installer has ended, at the latest when the computer restarts.
+
+## Agent app sign-in [#agent-app-sign-in]
+
+`agent-app-account` signs one agent app in or out on the computer that the Manager runs on, or gives it an API
+key. It needs the [`agent-apps-account` scope](identity-user-auth.mdx) on the owner's own signed-in view.
+Everything above about who may call, the checks, `operationId` and `cotal host apps deny` holds here too. An id
+counts for one of the two commands only.
+
+| Request | What it does |
+| --- | --- |
+| `{ op: "start", action, name, operationId }` | Begins `sign-in`, `sign-out` or `set-key`. |
+| `{ op: "confirm", operationId, confirmation }` | Says yes to a sign-out. |
+| `{ op: "seal", operationId, sealed }` | Gives the [sealed API key](#seal-an-api-key). |
+| `{ op: "cancel", operationId }` | Ends an open sign-in or a `set-key` that waits for its key, or takes back a question. It has no effect on a sign-out that has begun. |
+| `{ op: "read", operationId }` | Tells how it stands. |
+
+| `phase` | Meaning |
+| --- | --- |
+| `pending` | It is being prepared or it runs. Read it again. |
+| `needs-user`, `approval-required` | Show `approval.url` and `approval.userCode` to the person, with the name of the computer. They open the page themselves and enter the code there. Never store or log the two, and never open the page or approve for them. `expiresAt` is in milliseconds since 1970. |
+| `needs-user`, `key-required` | Ask the person for the API key, seal it with `seal.key` and send it before `seal.expiresAt`. |
+| `needs-user`, `confirmation-required` | Nothing was changed. `agents` is how many running agents a sign-out stops, in every space of the computer. `use` says whether the app uses an `account` or a `key`, if the app tells. Send `confirmation` within five minutes. |
+| `succeeded` | `result` is `signed-in`, `key-set` or `signed-out`, as the app itself reports it. `key-set` doesn't say that the key works. |
+| `incomplete` | The sign-out left something. `reasons` says what. |
+| `refused` | This request changed nothing. `reason` says why. |
+| `unknown` | It may have changed something. Read the app's state again. |
+
+| `reason` | What it means |
+| --- | --- |
+| `already-signed-in`, `already-signed-out`, `not-installed` | There is nothing to do, or no app to do it with. |
+| `already-has-key` | The app uses an API key. Sign it out first. |
+| `unsupported` | This app takes no API key from Cotal. It can be set on the computer itself. |
+| `app-update-needed` | This version of the app can't sign in this way. Update it first. |
+| `manager-update-needed` | A Manager on the computer is too old to keep new agents out during a sign-out. |
+| `device-approval-disabled` | The person has to allow device sign-in in their account at the provider first. |
+| `approval-invalid` | The app gave another address or code than Cotal expects, so it was not shown. |
+| `approval-expired`, `cancelled`, `sign-in-failed` | The sign-in ended without an approval or the app didn't take the key, and nobody was signed in. |
+| `key-not-received`, `key-invalid` | No key came in time, or it could not be opened or is no key. Nothing was changed. Start again. |
+| `other-owner` | An agent of another person uses the app. |
+| `agents-unconfirmed` | The running agents can't all be read, or it can't be told whose they are. Nothing was stopped. |
+| `agents-changed` | Another agent started after the question. Start again. |
+| `sign-in-changed` | The app went from an account to a key or back after the question. Start again. |
+
+The reasons `not-available`, `switched-off`, `not-authorized`, `stale-id`, `conflict`, `busy`,
+`state-unreadable`, `confirmation-invalid`, `confirmation-expired` and `interrupted` mean the same as above.
+
+An `incomplete` sign-out gives one or more of these: `agent-end-unconfirmed` (an agent was not seen to end, so
+the app is still signed in), `environment-sign-in` (a sign-in in the computer's environment, which Cotal can't
+remove), `agent-profile-copy` (another copy in an agent's own profile) and `state-unreadable`.
+
+### Seal an API key [#seal-an-api-key]
+
+Only Codex takes a key this way, and only while it is signed out. Seal the key in the person's own browser, as a
+compact JWE for `seal.key`, and send nothing else:
+
+```js
+import { CompactEncrypt, importJWK } from "jose";
+
+const text = new TextEncoder();
+const sealed = await new CompactEncrypt(text.encode(apiKey))
+  .setProtectedHeader({ alg: "ECDH-ES", enc: "A256GCM" })
+  .setKeyManagementParameters({ apu: text.encode(operationId), apv: text.encode(managerInstanceId) })
+  .encrypt(await importJWK(seal.key, "ECDH-ES"));
+```
+
+- `managerInstanceId` is the Manager that the request goes to. A key sealed for another Manager or operation is
+  refused.
+- The key is one line of at most 512 characters, without spaces.
+- Never store the key, log it, put it in a page address or send it anywhere else.
+- Sealing keeps the key out of what the services on the way store and log. It does not protect against a service
+  that replaces `seal.key`, or against a page that was changed. Don't tell people that it does.
+
 ## Spawn input resolution [#agent-selection-and-spawn-inputs]
 
 The manager's `resolve-agent` command is minted beside `spawn` in the spawn capability and the

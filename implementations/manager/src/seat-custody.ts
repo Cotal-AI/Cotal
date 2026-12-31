@@ -5,7 +5,7 @@ import {
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
 import { EndingNote } from "@cotal-ai/seat";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, resumeAgentSchema, retainConnectorSeat, windowsAgentPath } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, appStartRefusal, resumeAgentSchema, retainConnectorSeat, windowsAgentPath } from "@cotal-ai/workspace";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
 import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
@@ -194,10 +194,15 @@ export class SeatCustody {
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
   async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: EndingLaunch, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false, connector?: string, once = false): Promise<AgentHandle> {
     let holder: Awaited<ReturnType<typeof retainConnectorSeat>> | undefined;
+    const assertStartAllowed = () => {
+      this.assertPlacementAllowed();
+      const refusal = connector && appStartRefusal(connector);
+      if (refusal) throw new SpawnRefused(refusal);
+    };
     try {
-      this.assertPlacementAllowed();
+      assertStartAllowed();
       holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
-      this.assertPlacementAllowed();
+      assertStartAllowed();
     } catch (error) {
       holder?.ended();
       removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));

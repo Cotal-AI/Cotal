@@ -2,15 +2,16 @@ import { closeSync, constants, openSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { inspectLock } from "@cotal-ai/core";
-import { CommandFailure } from "@cotal-ai/workspace";
+import { cloudAppChanges, CommandFailure } from "@cotal-ai/workspace";
 import { pause, stopIfCancelled } from "./cancelled.js";
 import { ensureStateDir, type DaemonPaths } from "./endpoint.js";
+import { appOperationJournalExists, appOperationJournalFile, withAppOperationJournal } from "./remote-agent-app-journal.js";
 
 export const APP_CHANGE_RUNNING = "APP_CHANGE_RUNNING";
 
 /** The same app or the service is still being changed. No native code: a remote repair reads a missing one as "still waiting". */
 export class AppChangeRunning extends CommandFailure {
-  constructor() { super("refused", "LIFECYCLE_BLOCKED", "Wait for the current change to finish, then try again."); }
+  constructor(message = "Wait for the current change to finish, then try again.") { super("refused", "LIFECYCLE_BLOCKED", message); }
 }
 
 const SERVICE_CHANGE = "agent-app.lock";
@@ -62,11 +63,23 @@ export async function withServiceChange<T>(paths: DaemonPaths, run: () => Promis
   try { return await run(); } finally { release(); }
 }
 
+/** Whether this computer once kept a record of the changes from Cotal Cloud. A list that can't be read counts as one. */
+export const hadCloudAppChanges = (): boolean => cloudAppChanges()?.length !== 0;
+
 /** Change one agent app. Changes of different apps run side by side; a second change of the same app is refused. It starts once
  *  no service change runs. A service change that must not end a running app change looks for one with `appChangeRunning` after it
- *  has its own lock, and this looks for a service change after it has its own, so one of the two always sees the other. */
+ *  has its own lock, and this looks for a service change after it has its own, so one of the two always sees the other. The lock ends
+ *  with its process. An installer that a crashed service left behind does not, so the record of the changes from Cotal Cloud is asked for one. */
 export function withAppChange<T>(paths: DaemonPaths, app: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  return holdApp(paths, app, "", run, signal);
+  return holdApp(paths, app, "", async () => {
+    const file = appOperationJournalFile(paths.state);
+    const left = appOperationJournalExists(file) && await withAppOperationJournal(file, hadCloudAppChanges, journal => {
+      journal.settleEnded(Date.now(), app);
+      return journal.dispatched(app);
+    });
+    if (left) throw new AppChangeRunning("An earlier change of this app, which Cotal Cloud asked for, may still be running. Wait for it to end, then try again. If it doesn't end, restart this computer.");
+    return await run();
+  }, signal);
 }
 
 /** Hand a change of one app to the service. The service takes the app's lock itself, once the request has reached it. A service change that

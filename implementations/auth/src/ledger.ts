@@ -54,7 +54,7 @@ import {
   isSessionTransferGrant,
   mintLifecycleUid,
   mkSecretDir,
-  parseActorLedgerSource,
+  parseActorLedgerSource, refusePersonManagerScopes,
   parsePrincipalKey,
   patternInAllow,
   sameManagedGrantCustody,
@@ -780,7 +780,7 @@ function pinnedGrantCut(current: ActorRow, input: ManagedGrantInput, pluginChann
   assertGrantRowAsRead(next);
   if (next.eventPayloads !== undefined && next.eventPayloads !== false)
     throw new EpEnvelopeError("bad-request", "An event payload restriction must be false.");
-  if (next.scope.includes("agent-skills")) throw new Error("The agent-skills scope is only for a signed-in person.");
+  refusePersonManagerScopes(next.scope);
   if (!grantCutWithin(current, next, pluginChannelsEnabled)) return undefined;
   // Mode-dependent cuts still go through admission; enabling split rails can change their reach.
   if (grantCutWithin(next, current, pluginChannelsEnabled) || !grantCutWithin(current, next)) return undefined;
@@ -808,7 +808,7 @@ function admittedStartChain(dir: string, row: ManagedGrantInput, held: ActorRow 
 function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnabled: boolean, originalDelegation?: ManagedParentEdge,
   channelProfile?: ActorRow["channelProfile"]): ActorRow {
   assertRowInputs(row);
-  if (row.scope.includes("agent-skills")) throw new Error("The agent-skills scope is only for a signed-in person.");
+  refusePersonManagerScopes(row.scope);
   assertNotChatAlias(dir, row.owner, row.actor, "grantManagedActor");
   const transfer = sessionTransferOf(row.actor), recorded = row.sessionTransfer;
   if (transfer?.transfer !== recorded?.transfer || transfer?.side !== recorded?.side ||

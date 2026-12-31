@@ -63,7 +63,31 @@ async function compareMint(caller: EpCaller, kind: ActorKind, scope: string[]) {
   assert.ok(compared >= views.length * 5, `${kind}: reached ${compared} Manager request rows`);
 }
 
+/** The rows that let one sign-in change agent apps, or sign them in and out. */
+async function appChangeRows(scope: string[], kind: ActorKind = "interactive", view: UserTokenView | "agent" = "manager-caller"): Promise<string[]> {
+  const project = calloutPermissions(() => ({ lifecycleUid: person.uid, scope, kind, parentHasRun: true }),
+    async () => {}, undefined, ({ mint }) => Promise.resolve(mint(issued)), undefined, undefined,
+    async () => ({ version: 1, epoch: 0, enabled: true }));
+  const nonce = mintLifecycleUid();
+  const projected = await project({
+    space, owner, ver: 1, scope, exp: Math.floor(Date.now() / 1000) + 60,
+    act: { owner, actor: person.actor, scope, lifecycleUid: person.uid, ...(view === "agent" ? {} : { view }), ...(view === "manager-caller" ? { managerInstanceId: instanceId } : {}) },
+  }, nonce, nonce) as { pub: { allow: string[] } };
+  return projected.pub.allow.filter(rule => rule.includes(".agent-app-manage.") || rule.includes(".agent-app-account."));
+}
+
 try {
+  for (const [scope, command] of [["agent-apps-manage", "agent-app-manage"], ["agent-apps-account", "agent-app-account"]] as const) {
+    const [row, ...more] = await appChangeRows([scope]);
+    assert.ok(row?.includes(`.manager.${instanceId}.${command}.`) && more.length === 0, `a person with ${scope} reaches ${command} of one Manager and nothing beside it`);
+    assert.deepEqual(await appChangeRows([scope, "spawn"], "managed-agent"), [], "no agent holds it");
+    for (const view of ["agent", "deployer"] as const) assert.deepEqual(await appChangeRows([scope, "spawn"], "interactive", view), [], `not in the ${view} sign-in`);
+  }
+  assert.deepEqual(await appChangeRows(["spawn", "run", "admin", "agent-apps", "agent-skills"]), [], "no other scope carries them");
+  for (const scope of ["agent-apps-manage", "agent-apps-account", "agent-skills"]) assert.throws(() => grantManagedActor(dir, {
+    owner, actor: "refused", lifecycleUid: mintLifecycleUid(), scope: ["spawn", scope], allowPublish: [], allowSubscribe: [], custody, tokenHash: "c".repeat(64),
+  }), new RegExp(`The ${scope} scope is only for a signed-in person`));
+
   savePerson(["run", "artifacts"]);
   assert.equal(await ask(person, "spawn"), "allowed");
   assert.equal(await ask(person, "resolve-cwd"), "denied");

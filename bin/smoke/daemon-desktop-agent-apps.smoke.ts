@@ -1836,7 +1836,7 @@ esac`;
 const PRIVATE_EMAIL = "synthetic.person@example.invalid";
 const PRIVATE_ORG = "Synthetic Organisation Name";
 
-const STATUS_CELLS = 61;
+const STATUS_CELLS = 62;
 
 type SpawnCell = "sign-in" | "status" | "shell" | "curl" | "curl-missing";
 
@@ -2139,6 +2139,14 @@ async function accountDigestCells(cell: (name: string, run: () => Promise<void>)
     writeFileSync(codex, `#!/bin/sh\nprintf 'Not logged in\\n' >&2\nexit 1\n`, { mode: 0o700 });
     const got = await statusReading(["codex", "login", "status"], codex, sys);
     check(got.reading === "out" && sameKeys(got, ["reading"]), `the return holds ${Object.keys(got).join(",")} and reading ${got.reading}`);
+  });
+  await cell("status: Codex says whether it uses an account or a key, and no part of the key is returned", async () => {
+    const codex = join(folder, "codex");
+    for (const [line, use] of [["Logged in using ChatGPT", "account"], ["API key configured - sk-made-***12345", "key"], ["Logged in using an API key - sk-made-***12345", "key"], ["Logged in using access token", undefined], ["WARNING: made up", undefined]] as const) {
+      writeFileSync(codex, `#!/bin/sh\nprintf '%s\\n' '${line}' >&2\nexit 0\n`, { mode: 0o700 });
+      const got = await statusReading(["codex", "login", "status"], codex, sys);
+      check(got.reading === "in" && got.use === use && sameKeys(got, use ? ["reading", "use"] : ["reading"]) && !JSON.stringify(got).includes("sk-"), `"${line.slice(0, 18)}" gave ${JSON.stringify(got)}`);
+    }
   });
   await cell("digest: neither raw value reaches what the reader writes or returns", async () => {
     const written: string[] = [];

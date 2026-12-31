@@ -45,6 +45,7 @@ import type { ManagerVitals } from "./vitals.js";
 import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
 import { CHAT_RECEIVE_INPUT_SCHEMA, CHAT_RECEIVE_OUTPUT_SCHEMA, CHAT_SEND_INPUT_SCHEMA, CHAT_SEND_OUTPUT_SCHEMA } from "./session-transfer-contract.js";
 import { ADD_SKILL_PACKAGE_INPUT, ADD_SKILL_PACKAGE_OUTPUT, AGENT_SKILLS_INPUT, AGENT_SKILLS_OUTPUT, CHANGE_AGENT_SKILLS_INPUT, CHANGE_AGENT_SKILLS_OUTPUT, SKILL_PACKAGES_INPUT, SKILL_PACKAGES_OUTPUT } from "./manager-skills-contract.js";
+import { AGENT_APP_ACCOUNT_INPUT_SCHEMA, AGENT_APP_ACCOUNT_OUTPUT_SCHEMA, AGENT_APP_MANAGE_INPUT_SCHEMA, AGENT_APP_MANAGE_OUTPUT_SCHEMA } from "./manager-agent-app-contract.js";
 import { AGENT_SESSION_OUTPUT_SCHEMA, SLEEP_INPUT_SCHEMA, SLEEP_OUTPUT_SCHEMA, STOP_KEEP_CHAT_OUTPUT_SCHEMA, WAKE_INPUT_SCHEMA, WAKE_OUTPUT_SCHEMA } from "./sleep-contract.js";
 import {
   RUN_START_INPUT_SCHEMA,
@@ -924,6 +925,8 @@ const SET_LIMITS_OUTPUT = {
 
 const ROWS: CommandRow[] = [
   { name: "agent-apps", grantPolicy: "current-grant", capability: "manager.agent-apps", input: AGENT_APPS_INPUT_SCHEMA, output: AGENT_APPS_OUTPUT_SCHEMA, targeted: false, handler: "agentApps" },
+  { name: "agent-app-manage", grantPolicy: "existing", capability: "manager.agent-apps.manage", input: AGENT_APP_MANAGE_INPUT_SCHEMA, output: AGENT_APP_MANAGE_OUTPUT_SCHEMA, targeted: false, handler: "agentAppManage" },
+  { name: "agent-app-account", grantPolicy: "existing", capability: "manager.agent-apps.account", input: AGENT_APP_ACCOUNT_INPUT_SCHEMA, output: AGENT_APP_ACCOUNT_OUTPUT_SCHEMA, targeted: false, handler: "agentAppAccount" },
   { name: "skill-packages", grantPolicy: "existing", capability: "manager.skills.read", input: SKILL_PACKAGES_INPUT, output: SKILL_PACKAGES_OUTPUT, targeted: false, handler: "skillPackages" },
   { name: "add-skill-package", grantPolicy: "existing", capability: "manager.skills.write", input: ADD_SKILL_PACKAGE_INPUT, output: ADD_SKILL_PACKAGE_OUTPUT, targeted: false, handler: "addSkillPackage" },
   { name: "agent-skills", grantPolicy: "existing", capability: "manager.skills.read", input: AGENT_SKILLS_INPUT, output: AGENT_SKILLS_OUTPUT, targeted: true, modes: ["owner"], handler: "agentSkills" },
@@ -1272,9 +1275,15 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  78 = `sleep` takes `check: true` and answers whether the agent could sleep now, without changing it. The
  *  input schema is closed, so an earlier contract rejects this field.
  *
- *  79 = `agent-session` names the conversation one agent holds, for a caller who may stop that agent. */
+ *  79 = `agent-session` names the conversation one agent holds, for a caller who may stop that agent.
+ *
+ *  80 = `agent-app-manage` installs, updates or removes an agent app, for the signed-in owner of the computer.
+ *
+ *  81 = `agent-app-account` signs an agent app in with a device approval, or out, for the same person.
+ *
+ *  82 = `agent-app-account` also takes an API key for an app, sealed by that person's own client. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 79, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 82, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1327,6 +1336,8 @@ export function managerBrowserContractSource(): BrowserContractSource {
  *  Kept as a narrow interface so the contract module stays broker-free. */
 interface ManagerServiceHandlers {
   agentApps(ctx: EpServeContext): Promise<unknown>;
+  agentAppManage(ctx: EpServeContext): Promise<unknown>;
+  agentAppAccount(ctx: EpServeContext): Promise<unknown>;
   skillPackages(ctx: EpServeContext): Promise<unknown>;
   addSkillPackage(ctx: EpServeContext): Promise<unknown>;
   agentSkills(ctx: EpServeContext): Promise<unknown>;

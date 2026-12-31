@@ -84,7 +84,7 @@ try {
   });
   await cell("a skills question of an unproved Manager throws before anything about the caller is read or answered", async () => {
     const { caller: _caller, ...envelope } = request();
-    const asked = (actor: string) => epRequestSubject("demo", { route: { mode: "inst", instanceId }, endpoint: "manager", command: "skill-packages",
+    const asked = (actor: string, command = "skill-packages") => epRequestSubject("demo", { route: { mode: "inst", instanceId }, endpoint: "manager", command,
       caller: { owner, actor, uid: callerUid, generation: mintGeneration(Math.floor(Date.now() / 1000) + 300) } as IssuedCaller, nonce: "n".repeat(26) });
     const looked: string[] = [];
     const issued = { resolve: async () => { looked.push("issued"); throw new Error("no issuance"); } } as unknown as IssuerSession["store"];
@@ -102,6 +102,17 @@ try {
     assert.equal((await skills("absent")).authorized, false);
     await assert.rejects(skills("skilled"), /no issuance/);
     assert.deepEqual(looked, ["issued"]);
+    // Each scope answers for its own commands. A caller that passes goes on to the record of issued sign-ins, which this fixture lacks.
+    grantActor(dir, { owner, actor: "changer", lifecycleUid: callerUid, scope: ["agent-apps-manage"], allowSubscribe: [], allowPublish: [] });
+    grantActor(dir, { owner, actor: "signer", lifecycleUid: callerUid, scope: ["agent-apps-account"], allowSubscribe: [], allowPublish: [] });
+    grantActor(dir, { owner, actor: "administrator", lifecycleUid: callerUid, scope: ["admin", "spawn", "run", "agent-apps"], allowSubscribe: [], allowPublish: [] });
+    for (const [actor, command] of [["skilled", "agent-app-manage"], ["changer", "skill-packages"], ["changer", "agent-apps"], ["changer", "ps"],
+      ["administrator", "agent-app-manage"], ["administrator", "agent-app-account"], ["administrator", "skill-packages"],
+      ["changer", "agent-app-account"], ["skilled", "agent-app-account"], ["signer", "agent-app-manage"], ["signer", "skill-packages"], ["signer", "ps"]] as const)
+      assert.equal((await skills(actor, { subject: asked(actor, command) })).authorized, false, `${actor}: ${command}`);
+    await assert.rejects(skills("changer", { subject: asked("changer", "agent-app-manage") }), /no issuance/);
+    await assert.rejects(skills("signer", { subject: asked("signer", "agent-app-account") }), /no issuance/);
+    assert.deepEqual(looked, ["issued", "issued", "issued"]);
   });
   await cell("corrupt and unavailable authoritative ledger state throw", async () => {
     const corrupt = mkdtempSync(join(tmpdir(), "cotal-manager-admin-corrupt-"));

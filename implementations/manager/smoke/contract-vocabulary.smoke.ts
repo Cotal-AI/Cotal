@@ -86,6 +86,8 @@ const grantDefs = managerCommandDefs({} as Parameters<typeof managerCommandDefs>
 const grantNames = new Set(grantDefs.map(def => def.command));
 const declared = managerClusterDocument().commands;
 const existingPolicies = {
+  "agent-app-account": "ManagerAgentApps checks current host authority for the computer's owner before every request, before a change and before the reply.",
+  "agent-app-manage": "ManagerAgentApps checks current host authority for the computer's owner before every request, before a change and before the reply.",
   "skill-packages": "ManagerSkills checks current host skills authority before listing packages.",
   "add-skill-package": "ManagerSkills checks current host skills authority before adding a package.",
   "agent-skills": "ManagerSkills checks current host skills authority before reading a seat's selection.",

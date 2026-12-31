@@ -19,6 +19,8 @@ const valid = {
 };
 assert.deepEqual(checkedHarnessInstall("example", ["example"], valid), valid); checks++;
 assert.ok(Object.isFrozen(checkedHarnessInstall("example", ["example"], valid).installers.linux!.env)); checks++;
+const withKey = { ...valid, signIn: { ...valid.signIn, key: { kind: "stdin", argv: ["example", "auth", "key"] } } };
+assert.deepEqual(checkedHarnessInstall("example", ["example"], withKey), withKey); checks++;
 
 const refused: Array<[string, unknown, RegExp, (readonly string[])?]> = [
   ["http address", { ...valid, installers: { linux: { ...valid.installers.linux, script: "http://example.com/install.sh" } } }, /plain https address/],
@@ -34,6 +36,8 @@ const refused: Array<[string, unknown, RegExp, (readonly string[])?]> = [
   ["an unknown system", { ...valid, installers: { freebsd: valid.installers.linux } }, /one or more of darwin, linux, win32/],
   ["no installer at all", { ...valid, installers: {} }, /one or more of/],
   ["a sign-in that runs another executable", { ...valid, signIn: { status: ["sh", "-c", "x"], login: ["example", "login"] } }, /starting with an executable the connector requires/],
+  ["a key that goes to another executable", { ...valid, signIn: { ...valid.signIn, key: { kind: "stdin", argv: ["sh", "-c", "x"] } } }, /signIn\.key needs a stdin command/],
+  ["a key that goes in an argument", { ...valid, signIn: { ...valid.signIn, key: { kind: "argument", argv: ["example", "login"] } } }, /signIn\.key needs a stdin command/],
   ["an update command that runs another executable", { ...valid, update: { linux: { kind: "command", argv: ["sh", "-c", "x"] } } }, /fixed harness command/],
   ["an update installer with caller fields", { ...valid, update: { linux: { kind: "installer", url: "https:\/\/example.test" } } }, /unknown fields/],
   ["maintenance on a system without an installer", { ...valid, installers: { linux: valid.installers.linux }, update: { win32: { kind: "installer" } } }, /no declared installer/],
@@ -61,6 +65,8 @@ assert.deepEqual(official.find(connector => connector.name === "claude")?.instal
   linux: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude/versions"] },
   win32: { kind: "paths", paths: ["%USERPROFILE%\\.local\\bin\\claude.exe", "%USERPROFILE%\\.local\\share\\claude\\versions"] },
 }); checks++;
+// Only Codex takes an API key from Cotal, on its standard input.
+assert.deepEqual(official.flatMap(({ name, install }) => install?.signIn?.key ? [[name, install.signIn.key]] : []), [["codex", { kind: "stdin", argv: ["codex", "login", "--with-api-key"] }]]); checks++;
 // The folder around pi's program holds the person's sign-in, settings and sessions, and so does the one around Jcode's builds.
 const piRemoval = { kind: "paths", paths: ["~/.pi/agent/bin/pi", "~/.pi/agent/install"] };
 assert.deepEqual(official.find(connector => connector.name === "pi")?.install?.remove, { darwin: piRemoval, linux: piRemoval, win32: { kind: "paths", paths: [

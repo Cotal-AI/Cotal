@@ -100,6 +100,37 @@ If the installer asks an unexpected question, Cotal stops it and offers **Check 
 
 If the computer stops answering, wake it, check its network, and make sure the Cotal background service is running. Then choose **Check again** on the computer's page.
 
+## Agent apps from Cotal Cloud
+
+You can install, update and remove agent apps on your own computer from Cotal Cloud, sign them in and out, and
+give Codex an API key, without going to that computer. That is allowed from the start when you register a
+computer for yourself, and only for you: no other member, no space administrator and no agent can do it.
+
+- Cloud offers what Desktop offers for that app on that system. Removing an app, or replacing a copy that is
+  already there, asks you once more first.
+- Agents that use the app must be stopped before it is removed.
+- If the connection drops, the change goes on, and Cloud reads how it ended.
+- [`cotal host apps deny`](cli-agents-reference.mdx#host-apps) on the computer blocks it, also without a
+  connection. `cotal host apps` shows the last changes that were made this way.
+
+### Sign-in from Cotal Cloud [#sign-in-from-cloud]
+
+- **Sign in:** Cloud shows a link and a code. Open the link in your own browser, check that it is the
+  provider's page, and enter the code there. You have ten minutes. The app on the computer gets its sign-in
+  from the provider directly, so no password or token passes through Cotal.
+- This works for Codex 0.118.0 or later. Claude Code has no sign-in of this kind, so sign in to it on the
+  computer itself.
+- **Sign out:** Cloud says how many running agents use the app, in every space on that computer, and stops them
+  after you confirm. If Cotal can't see that one of them has ended, the app stays signed in and Cloud says so.
+  Until it is done, no agent that uses the app can start there, also not with `cotal spawn` in a terminal.
+  An agent of another person on the same computer keeps the app from being signed out.
+- **Switch accounts:** sign out, then sign in again.
+- **API key for Codex:** enter it in Cloud while Codex is signed out. Your browser seals it for that one
+  computer, Codex takes it as its sign-in, and Cotal keeps no copy. Codex doesn't check the key when it takes
+  it, so a wrong one shows at an agent's first turn. To remove it, sign out. To replace it, sign out and enter
+  the new one. Neither revokes the key at OpenAI.
+- A key for Claude Code or another app can't be set from Cloud yet. Set it on the computer itself.
+
 ## Remove a computer
 
 - **From one space:** In Cloud, open the computer and turn off that space under **Spaces**, or use the switch on its row in Desktop. Keep Cotal running so it can apply the change. Agents from that space stop on this computer; other spaces stay enabled.

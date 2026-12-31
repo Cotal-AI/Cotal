@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { drainAndClose } from "@cotal-ai/core";
+import { drainAndClose, isDerivedOwner } from "@cotal-ai/core";
 import { isConnectRefusal, spaceFromSegment, workflowUpdateWait } from "@cotal-ai/workspace";
 import { managerCleanupFile } from "./manager-cleanup.js";
 import { clearMoveNote } from "./manager-move-note.js";
@@ -59,8 +59,10 @@ export class GenerationRefusalError extends Error {
   }
 }
 
-/** `knowsGate` is parsed from the child's own inspect answer and never sent: a boolean `effectInFlight` there is how a child shows it knows the gate operations. */
-export type HostedGenerationWork = { seats: number; workflowsActive: boolean; workflowEffectInFlight?: boolean; knowsGate?: true; runId?: string };
+/** `knowsGate` is parsed from the child's own inspect answer and never sent: a boolean `effectInFlight` there is how a child shows it knows the gate operations.
+ *  `appStartHold` says that the child starts no agent of an app that is being signed out. `person` is the account on this computer that the
+ *  child was registered with, by the computer's own key for it, and what the child's space calls that person. */
+export type HostedGenerationWork = { seats: number; workflowsActive: boolean; workflowEffectInFlight?: boolean; knowsGate?: true; appStartHold?: true; person?: { readonly account: string; readonly owner: string }; runId?: string };
 type StartupDeadline = { reason: string; lastLine?: string; log: (reason: string) => void };
 export interface HostedManagerChildren {
   /** `reason` goes only with a `hold-service`; a Manager that knows it tells refused work why it is held. */
@@ -70,6 +72,11 @@ export interface HostedManagerChildren {
   stopChild: (l: Live, deadline?: StartupDeadline, requestedByCotal?: boolean) => Promise<string | undefined>;
   stopChildCooperative: (l: Live) => Promise<boolean>;
   spaces: (refusals?: boolean) => string[];
+}
+
+function personIn(value: unknown): HostedGenerationWork["person"] {
+  const { account, owner } = (value ?? {}) as Record<string, unknown>;
+  return typeof account === "string" && /^[0-9a-f]{64}$/.test(account) && typeof owner === "string" && isDerivedOwner(owner) ? { account, owner } : undefined;
 }
 
 async function awaitChildExit(exited: Promise<void>, ms: number): Promise<boolean> {
@@ -109,14 +116,15 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
       error ? reject(error) : resolve(work);
     };
     const receive = (raw: unknown) => {
-      const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown; ok?: unknown; seats?: unknown; runId?: unknown; effectInFlight?: unknown; counts?: unknown; words?: unknown; reason?: unknown } | null;
+      const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown; ok?: unknown; seats?: unknown; runId?: unknown; effectInFlight?: unknown; appStartHold?: unknown; person?: unknown; counts?: unknown; words?: unknown; reason?: unknown } | null;
       if (frame?.kind === "machine-generation-result" && frame.attemptId === attemptId && frame.op === op) {
         // A confirmed seat count with ok:false identifies workflow work, not an unreadable fence.
         const seats = typeof frame.seats === "number" && Number.isSafeInteger(frame.seats) && frame.seats >= 0 ? frame.seats : undefined;
         const runId = typeof frame.runId === "string" && /^run-[a-f0-9]{32}$/.test(frame.runId) ? frame.runId : undefined;
         if (op === "inspect") {
           if (seats === undefined || typeof frame.ok !== "boolean") { finish(new Error("hosted Manager did not confirm its seat count")); return; }
-          work = { seats, workflowsActive: !frame.ok, ...(frame.effectInFlight === true ? { workflowEffectInFlight: true } : {}), ...(typeof frame.effectInFlight === "boolean" ? { knowsGate: true as const } : {}), runId };
+          const person = personIn(frame.person);
+          work = { seats, workflowsActive: !frame.ok, ...(frame.effectInFlight === true ? { workflowEffectInFlight: true } : {}), ...(typeof frame.effectInFlight === "boolean" ? { knowsGate: true as const } : {}), ...(frame.appStartHold === true ? { appStartHold: true as const } : {}), ...(person ? { person } : {}), runId };
           finish();
           return;
         }

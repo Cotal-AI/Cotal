@@ -1,22 +1,24 @@
 import { resolve } from "node:path";
 import { resolveAuthProvider, type FlagSpec, type FlagValues, type KeptSignIns, type ParsedArgs } from "@cotal-ai/core";
-import { CommandFailure, FULL_ACCESS_RESET_TEXT, FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, homeCotalDir, jsonFlag, mcpBlockedBy, mcpConsentPath, mcpSetting, plainFlag, presentationOf, readFullAccess, resetMcpConsent, setFullAccess, setMcpConsent, setSkillsConsent, skillsBlockedBy, skillsConsentPath, writeResult, type FullAccessChoice, type Presentation } from "@cotal-ai/workspace";
+import { agentAppsFromCloud, cloudAppChanges, cloudAppChangesPath, CommandFailure, FULL_ACCESS_RESET_TEXT, FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, homeCotalDir, jsonFlag, mcpBlockedBy, mcpConsentPath, mcpSetting, plainFlag, presentationOf, readFullAccess, resetMcpConsent, setFullAccess, setMcpConsent, setSkillsConsent, skillsBlockedBy, skillsConsentPath, writeResult, type FullAccessChoice, type Presentation } from "@cotal-ai/workspace";
 import * as prompts from "../lib/prompts.js";
 import { canPrompt } from "./meshes-wizard.js";
 
 export const hostFlags = [jsonFlag, plainFlag] as const satisfies readonly FlagSpec[];
 
-/** What this computer's user allows: `cotal host skills`, `cotal host mcp` and `cotal host full-access`. */
+/** What this computer's user allows: `cotal host skills`, `cotal host mcp`, `cotal host apps` and `cotal host full-access`. */
 export async function host(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values as FlagValues<typeof hostFlags>);
   const [topic, word, extra] = args.positionals;
   if (extra === undefined && topic === "mcp" && (word === undefined || word === "allow" || word === "deny" || word === "reset")) return mcp(presentation, word);
   if (extra === undefined && topic === "skills" && (word === undefined || word === "allow" || word === "deny")) return skills(presentation, word);
+  if (extra === undefined && topic === "apps" && (word === undefined || word === "allow" || word === "deny")) return apps(presentation, word);
   if (extra === undefined && topic === "full-access" && (word === undefined || word === "allow" || word === "never" || word === "reset")) return fullAccess(presentation, word);
   throw new CommandFailure("refused", "USAGE_INVALID", topic === "full-access"
     ? "usage: cotal host full-access [allow | never | reset]" : topic === "mcp"
     ? "usage: cotal host mcp [allow | deny | reset]" : topic === "skills"
-    ? "usage: cotal host skills [allow | deny]" : "usage: cotal host <skills | mcp | full-access> [choice]");
+    ? "usage: cotal host skills [allow | deny]" : topic === "apps"
+    ? "usage: cotal host apps [allow | deny]" : "usage: cotal host <skills | mcp | apps | full-access> [choice]");
 }
 
 function skills(presentation: Presentation, word: "allow" | "deny" | undefined): void {
@@ -29,6 +31,28 @@ function skills(presentation: Presentation, word: "allow" | "deny" | undefined):
         : `Off. ${path} blocks adding and changing. Run \`cotal host skills allow\` without COTAL_HOME to allow them.`,
       "Reading and switching skills off are still possible.",
     ] }] }] }));
+}
+
+const APP_ACTIONS = { install: "Install", update: "Update", remove: "Remove", "sign-in": "Sign in", "sign-out": "Sign out", "set-key": "Set an API key" } as const;
+const APP_RESULTS = { started: "started, and its end was not seen", done: "done", incomplete: "not complete, a sign-in is still on this computer or could not be checked", failed: "failed", "not-changed": "refused, nothing was changed", unconfirmed: "not confirmed" } as const;
+const SHOWN_CHANGES = 10;
+
+/** `cotal host apps [allow | deny]`: whether the computer's owner may change agent apps here from Cloud and sign them in and out, and what
+ *  was done that way. */
+function apps(presentation: Presentation, word: "allow" | "deny" | undefined): void {
+  if (word !== undefined) agentAppsFromCloud.set(word === "allow");
+  const blockedBy = agentAppsFromCloud.blockedBy(), own = agentAppsFromCloud.path(), path = blockedBy ?? own;
+  const changes = blockedBy === undefined ? "on" : "off", history = cloudAppChanges();
+  writeResult(presentation, { command: "host apps", target: { path }, result: { changes, history: history ?? null }, completeness: history ? "complete" : "partial",
+    warnings: history ? [] : [{ code: "APP_CHANGES_UNREADABLE", target: { path: cloudAppChangesPath() }, message: `The list of earlier changes in ${cloudAppChangesPath()} can't be read.` }] },
+    () => ({ sections: [{ title: "Agent apps from Cloud", blocks: [{ kind: "lines", lines: [
+      changes === "on" ? "On. Only you, signed in to Cotal Cloud, can install, update and remove agent apps here, sign them in and out, and set their API key. Run `cotal host apps deny` to block that."
+        : path === own ? "Off. Nobody can change agent apps here from Cotal Cloud, sign them in or out, or set their API key. Run `cotal host apps allow` to allow it for yourself."
+        : `Off. ${path} blocks it. Run \`cotal host apps allow\` without COTAL_HOME to allow it for yourself.`,
+      ...(history?.length === 0 ? ["No agent app was changed from Cloud so far."] : []),
+    ] }, ...(history?.length ? [{ kind: "table" as const, columns: [{ key: "at", label: "Time" }, { key: "app", label: "App" }, { key: "change", label: "Change" }, { key: "result", label: "Result" }],
+      rows: history.slice(-SHOWN_CHANGES).reverse().map(({ at, app, action, result, version }) =>
+        ({ at: new Date(at).toLocaleString(), app, change: APP_ACTIONS[action], result: `${APP_RESULTS[result]}${version ? `, version ${version}` : ""}` })) }] : [])] }] }));
 }
 
 /** The accounts signed in on this computer account, or undefined where the sign-in provider can't tell. */

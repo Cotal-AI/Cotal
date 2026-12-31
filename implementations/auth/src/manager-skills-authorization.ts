@@ -1,6 +1,6 @@
 import {
-  EpEnvelopeError, isIssuedCaller, issuedPermitsSubject, MANAGER_AGENT_SKILLS_SCOPE, MANAGER_SKILL_COMMANDS,
-  parseActorLedgerSource, parseEpSubject, parseRemoteManagerEnvelope, spacePrefix,
+  EpEnvelopeError, isIssuedCaller, issuedPermitsSubject,
+  parseActorLedgerSource, parseEpSubject, personManagerScope, parseRemoteManagerEnvelope, spacePrefix,
   type IssuerSession, type IssuedSourceRef, type RemoteManagerSkillsAuthorizationRequest, type RemoteManagerSkillsAuthorizationResult,
 } from "@cotal-ai/core";
 import { findInteractiveActor } from "./ledger.js";
@@ -27,11 +27,12 @@ export async function authorizeRemoteManagerSkills(args: ServeTimeManagerArgs & 
   const parsed = parseEpSubject(request.subject);
   if (!request.subject.startsWith(`${spacePrefix(args.space)}.`) || !parsed || parsed.plane !== "request" || parsed.route !== "inst" ||
       parsed.instanceId !== request.instanceId || parsed.endpoint !== "manager" || parsed.caller.owner !== args.managerOwner ||
-      !isIssuedCaller(parsed.caller) || !(MANAGER_SKILL_COMMANDS as readonly string[]).includes(parsed.command)) return reply(false);
-  const caller = parsed.caller;
+      !isIssuedCaller(parsed.caller)) return reply(false);
+  const caller = parsed.caller, scope = personManagerScope(parsed.command);
+  if (scope === undefined) return reply(false);
   const liveGrant = () => {
     const row = findInteractiveActor(args.dir, caller.owner, caller.actor);
-    return row?.lifecycleUid === caller.uid && row.scope.includes(MANAGER_AGENT_SKILLS_SCOPE);
+    return row?.lifecycleUid === caller.uid && row.scope.includes(scope);
   };
   if (!liveGrant()) return reply(false);
   const { evidence } = await args.issued.resolve({ space: args.space, owner: caller.owner, actor: caller.actor, uid: caller.uid, generation: caller.generation }, args.sourceIsLive);

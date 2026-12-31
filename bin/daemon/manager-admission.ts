@@ -3,7 +3,7 @@ import { probeLiveness } from "@cotal-ai/workspace/liveness";
 import { serviceRestarting, tryServiceAdmission } from "./agent-app-admission.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
-import { GenerationRefusalError, HostedWorkflowsActive, type hostedManagerChildren } from "./manager-children.js";
+import { GenerationRefusalError, HostedWorkflowsActive, type HostedGenerationWork, type hostedManagerChildren } from "./manager-children.js";
 import type { ManagerChild } from "./manager-unit.js";
 import type { Live } from "./manager.js";
 
@@ -13,6 +13,14 @@ export async function observeGenerationWork(live: Iterable<Live>, generationCall
     if (!work || l.child !== child) throw new Error(`hosted Manager for ${l.view.space} changed during restart observation`);
     return { l, child, work };
   }));
+}
+
+/** What the sign-out of an agent app has to know of a running Manager here. One that is older starts agents of an app that is being signed
+ *  out (`holdsStarts`). `person` is who it runs for. Without it, the account of its space is not signed in here or can't be told. */
+export interface AppSignOutManager extends Pick<HostedGenerationWork, "person"> { readonly space: string; readonly holdsStarts: boolean }
+
+export async function appSignOutManagers(live: Iterable<Live>, generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"]): Promise<AppSignOutManager[]> {
+  return (await observeGenerationWork(live, generationCall)).map(({ l, work: { appStartHold, person } }) => ({ space: l.view.space, holdsStarts: appStartHold === true, person }));
 }
 
 export async function holdGenerationWorkflows(live: Iterable<Live>, generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"], attempts: Map<ManagerChild, string>): Promise<void> {

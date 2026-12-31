@@ -26,69 +26,71 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 79. 59 commands.
+Cluster `ai.cotal.manager`, revision 82. 61 commands.
 
-| Command                                                   | Capability                  | Class     | Target modes |
-| --------------------------------------------------------- | --------------------------- | --------- | ------------ |
-| [`agent-apps`](#manager-agent-apps)                       | `manager.agent-apps`        | ephemeral | untargeted   |
-| [`skill-packages`](#manager-skill-packages)               | `manager.skills.read`       | ephemeral | untargeted   |
-| [`add-skill-package`](#manager-add-skill-package)         | `manager.skills.write`      | ephemeral | untargeted   |
-| [`agent-skills`](#manager-agent-skills)                   | `manager.skills.read`       | ephemeral | owner        |
-| [`change-agent-skills`](#manager-change-agent-skills)     | `manager.skills.write`      | ephemeral | owner        |
-| [`vitals`](#manager-vitals)                               | `manager.vitals`            | ephemeral | untargeted   |
-| [`status`](#manager-status)                               | `manager.read`              | ephemeral | untargeted   |
-| [`ps`](#manager-ps)                                       | `manager.read`              | ephemeral | untargeted   |
-| [`inspect`](#manager-inspect)                             | `manager.read`              | ephemeral | untargeted   |
-| [`slots`](#manager-slots)                                 | `manager.read`              | ephemeral | untargeted   |
-| [`models`](#manager-models)                               | `manager.read`              | ephemeral | untargeted   |
-| [`list-dir`](#manager-list-dir)                           | `manager.spawn`             | ephemeral | untargeted   |
-| [`resolve-cwd`](#manager-resolve-cwd)                     | `manager.spawn`             | ephemeral | untargeted   |
-| [`resolve-agent`](#manager-resolve-agent)                 | `manager.spawn`             | ephemeral | untargeted   |
-| [`harness-commands`](#manager-harness-commands)           | `manager.spawn`             | ephemeral | untargeted   |
-| [`harness-sessions`](#manager-harness-sessions)           | `manager.sessions.read`     | ephemeral | untargeted   |
-| [`chat-receive`](#manager-chat-receive)                   | `manager.sessions.transfer` | ephemeral | untargeted   |
-| [`chat-send`](#manager-chat-send)                         | `manager.sessions.transfer` | ephemeral | untargeted   |
-| [`spawn`](#manager-spawn)                                 | `manager.spawn`             | ephemeral | untargeted   |
-| [`despawn`](#manager-despawn)                             | `manager.lifecycle`         | ephemeral | owner, any   |
-| [`stop-keep-chat`](#manager-stop-keep-chat)               | `manager.lifecycle`         | ephemeral | owner, any   |
-| [`agent-session`](#manager-agent-session)                 | `manager.lifecycle`         | ephemeral | owner, any   |
-| [`sleep`](#manager-sleep)                                 | `manager.lifecycle`         | ephemeral | owner, any   |
-| [`wake`](#manager-wake)                                   | `manager.lifecycle`         | ephemeral | owner, any   |
-| [`attach`](#manager-attach)                               | `manager.lifecycle`         | ephemeral | owner, any   |
-| [`input`](#manager-input)                                 | `manager.lifecycle`         | ephemeral | owner, any   |
-| [`interrupt`](#manager-interrupt)                         | `manager.lifecycle`         | ephemeral | owner, any   |
-| [`turn`](#manager-turn)                                   | `manager.lifecycle`         | ephemeral | owner, any   |
-| [`turn-participate`](#manager-turn-participate)           | `manager.self`              | ephemeral | self         |
-| [`turn-pending`](#manager-turn-pending)                   | `manager.self`              | ephemeral | self         |
-| [`turn-yield`](#manager-turn-yield)                       | `manager.self`              | ephemeral | self         |
-| [`turn-unconfirmed`](#manager-turn-unconfirmed)           | `manager.self`              | ephemeral | self         |
-| [`cancel`](#manager-cancel)                               | `manager.lifecycle`         | ephemeral | untargeted   |
-| [`stop`](#manager-stop)                                   | `manager.self`              | ephemeral | self         |
-| [`run-start`](#manager-run-start)                         | `manager.run`               | ephemeral | untargeted   |
-| [`run-start-keyed`](#manager-run-start-keyed)             | `manager.run`               | ephemeral | untargeted   |
-| [`run-submission-status`](#manager-run-submission-status) | `manager.run`               | ephemeral | untargeted   |
-| [`run-resume`](#manager-run-resume)                       | `manager.run`               | ephemeral | untargeted   |
-| [`run-cancel`](#manager-run-cancel)                       | `manager.run`               | ephemeral | untargeted   |
-| [`run-answer`](#manager-run-answer)                       | `manager.run`               | ephemeral | self         |
-| [`run-status`](#manager-run-status)                       | `manager.read`              | ephemeral | untargeted   |
-| [`run-ps`](#manager-run-ps)                               | `manager.read`              | ephemeral | untargeted   |
-| [`goal-result`](#manager-goal-result)                     | `manager.read`              | ephemeral | untargeted   |
-| [`define-persona`](#manager-define-persona)               | `manager.persona`           | ephemeral | untargeted   |
-| [`remove-persona`](#manager-remove-persona)               | `manager.persona`           | ephemeral | untargeted   |
-| [`chat-session-open`](#manager-chat-session-open)         | `manager.chat`              | ephemeral | untargeted   |
-| [`chat-session-retire`](#manager-chat-session-retire)     | `manager.chat`              | ephemeral | untargeted   |
-| [`list-personas`](#manager-list-personas)                 | `manager.read`              | ephemeral | untargeted   |
-| [`show-persona`](#manager-show-persona)                   | `manager.read`              | ephemeral | untargeted   |
-| [`purge`](#manager-purge)                                 | `manager.admin`             | ephemeral | untargeted   |
-| [`set-limits`](#manager-set-limits)                       | `manager.admin`             | ephemeral | untargeted   |
-| [`launch`](#manager-launch)                               | `manager.admin`             | ephemeral | untargeted   |
-| [`resume-preserved`](#manager-resume-preserved)           | `manager.admin`             | ephemeral | untargeted   |
-| [`commit-resume`](#manager-commit-resume)                 | `manager.admin`             | ephemeral | untargeted   |
-| [`finalize-resume`](#manager-finalize-resume)             | `manager.admin`             | ephemeral | untargeted   |
-| [`prepare-preservation`](#manager-prepare-preservation)   | `manager.admin`             | ephemeral | untargeted   |
-| [`commit-preservation`](#manager-commit-preservation)     | `manager.admin`             | ephemeral | untargeted   |
-| [`abort-preservation`](#manager-abort-preservation)       | `manager.admin`             | ephemeral | untargeted   |
-| [`transcript-receive`](#manager-transcript-receive)       | `manager.admin`             | ephemeral | untargeted   |
+| Command                                                   | Capability                   | Class     | Target modes |
+| --------------------------------------------------------- | ---------------------------- | --------- | ------------ |
+| [`agent-apps`](#manager-agent-apps)                       | `manager.agent-apps`         | ephemeral | untargeted   |
+| [`agent-app-manage`](#manager-agent-app-manage)           | `manager.agent-apps.manage`  | ephemeral | untargeted   |
+| [`agent-app-account`](#manager-agent-app-account)         | `manager.agent-apps.account` | ephemeral | untargeted   |
+| [`skill-packages`](#manager-skill-packages)               | `manager.skills.read`        | ephemeral | untargeted   |
+| [`add-skill-package`](#manager-add-skill-package)         | `manager.skills.write`       | ephemeral | untargeted   |
+| [`agent-skills`](#manager-agent-skills)                   | `manager.skills.read`        | ephemeral | owner        |
+| [`change-agent-skills`](#manager-change-agent-skills)     | `manager.skills.write`       | ephemeral | owner        |
+| [`vitals`](#manager-vitals)                               | `manager.vitals`             | ephemeral | untargeted   |
+| [`status`](#manager-status)                               | `manager.read`               | ephemeral | untargeted   |
+| [`ps`](#manager-ps)                                       | `manager.read`               | ephemeral | untargeted   |
+| [`inspect`](#manager-inspect)                             | `manager.read`               | ephemeral | untargeted   |
+| [`slots`](#manager-slots)                                 | `manager.read`               | ephemeral | untargeted   |
+| [`models`](#manager-models)                               | `manager.read`               | ephemeral | untargeted   |
+| [`list-dir`](#manager-list-dir)                           | `manager.spawn`              | ephemeral | untargeted   |
+| [`resolve-cwd`](#manager-resolve-cwd)                     | `manager.spawn`              | ephemeral | untargeted   |
+| [`resolve-agent`](#manager-resolve-agent)                 | `manager.spawn`              | ephemeral | untargeted   |
+| [`harness-commands`](#manager-harness-commands)           | `manager.spawn`              | ephemeral | untargeted   |
+| [`harness-sessions`](#manager-harness-sessions)           | `manager.sessions.read`      | ephemeral | untargeted   |
+| [`chat-receive`](#manager-chat-receive)                   | `manager.sessions.transfer`  | ephemeral | untargeted   |
+| [`chat-send`](#manager-chat-send)                         | `manager.sessions.transfer`  | ephemeral | untargeted   |
+| [`spawn`](#manager-spawn)                                 | `manager.spawn`              | ephemeral | untargeted   |
+| [`despawn`](#manager-despawn)                             | `manager.lifecycle`          | ephemeral | owner, any   |
+| [`stop-keep-chat`](#manager-stop-keep-chat)               | `manager.lifecycle`          | ephemeral | owner, any   |
+| [`agent-session`](#manager-agent-session)                 | `manager.lifecycle`          | ephemeral | owner, any   |
+| [`sleep`](#manager-sleep)                                 | `manager.lifecycle`          | ephemeral | owner, any   |
+| [`wake`](#manager-wake)                                   | `manager.lifecycle`          | ephemeral | owner, any   |
+| [`attach`](#manager-attach)                               | `manager.lifecycle`          | ephemeral | owner, any   |
+| [`input`](#manager-input)                                 | `manager.lifecycle`          | ephemeral | owner, any   |
+| [`interrupt`](#manager-interrupt)                         | `manager.lifecycle`          | ephemeral | owner, any   |
+| [`turn`](#manager-turn)                                   | `manager.lifecycle`          | ephemeral | owner, any   |
+| [`turn-participate`](#manager-turn-participate)           | `manager.self`               | ephemeral | self         |
+| [`turn-pending`](#manager-turn-pending)                   | `manager.self`               | ephemeral | self         |
+| [`turn-yield`](#manager-turn-yield)                       | `manager.self`               | ephemeral | self         |
+| [`turn-unconfirmed`](#manager-turn-unconfirmed)           | `manager.self`               | ephemeral | self         |
+| [`cancel`](#manager-cancel)                               | `manager.lifecycle`          | ephemeral | untargeted   |
+| [`stop`](#manager-stop)                                   | `manager.self`               | ephemeral | self         |
+| [`run-start`](#manager-run-start)                         | `manager.run`                | ephemeral | untargeted   |
+| [`run-start-keyed`](#manager-run-start-keyed)             | `manager.run`                | ephemeral | untargeted   |
+| [`run-submission-status`](#manager-run-submission-status) | `manager.run`                | ephemeral | untargeted   |
+| [`run-resume`](#manager-run-resume)                       | `manager.run`                | ephemeral | untargeted   |
+| [`run-cancel`](#manager-run-cancel)                       | `manager.run`                | ephemeral | untargeted   |
+| [`run-answer`](#manager-run-answer)                       | `manager.run`                | ephemeral | self         |
+| [`run-status`](#manager-run-status)                       | `manager.read`               | ephemeral | untargeted   |
+| [`run-ps`](#manager-run-ps)                               | `manager.read`               | ephemeral | untargeted   |
+| [`goal-result`](#manager-goal-result)                     | `manager.read`               | ephemeral | untargeted   |
+| [`define-persona`](#manager-define-persona)               | `manager.persona`            | ephemeral | untargeted   |
+| [`remove-persona`](#manager-remove-persona)               | `manager.persona`            | ephemeral | untargeted   |
+| [`chat-session-open`](#manager-chat-session-open)         | `manager.chat`               | ephemeral | untargeted   |
+| [`chat-session-retire`](#manager-chat-session-retire)     | `manager.chat`               | ephemeral | untargeted   |
+| [`list-personas`](#manager-list-personas)                 | `manager.read`               | ephemeral | untargeted   |
+| [`show-persona`](#manager-show-persona)                   | `manager.read`               | ephemeral | untargeted   |
+| [`purge`](#manager-purge)                                 | `manager.admin`              | ephemeral | untargeted   |
+| [`set-limits`](#manager-set-limits)                       | `manager.admin`              | ephemeral | untargeted   |
+| [`launch`](#manager-launch)                               | `manager.admin`              | ephemeral | untargeted   |
+| [`resume-preserved`](#manager-resume-preserved)           | `manager.admin`              | ephemeral | untargeted   |
+| [`commit-resume`](#manager-commit-resume)                 | `manager.admin`              | ephemeral | untargeted   |
+| [`finalize-resume`](#manager-finalize-resume)             | `manager.admin`              | ephemeral | untargeted   |
+| [`prepare-preservation`](#manager-prepare-preservation)   | `manager.admin`              | ephemeral | untargeted   |
+| [`commit-preservation`](#manager-commit-preservation)     | `manager.admin`              | ephemeral | untargeted   |
+| [`abort-preservation`](#manager-abort-preservation)       | `manager.admin`              | ephemeral | untargeted   |
+| [`transcript-receive`](#manager-transcript-receive)       | `manager.admin`              | ephemeral | untargeted   |
 
 ### manager agent-apps
 
@@ -190,6 +192,733 @@ Output schema:
       }
     }
   }
+}
+```
+
+### manager agent-app-manage
+
+Registered declaration:
+
+```json
+{
+  "name": "agent-app-manage",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "manager.agent-apps.manage",
+  "inputDigest": "sha256:99c79e8a9b951df51097c390e4cec3731b37caa393f9f5c6a7d1be7c8a784bb3",
+  "outputDigest": "sha256:127c2226905c5d243694d9ad95c77e5713a08f8ee7069d48a120b0b9c8a84df7"
+}
+```
+
+Input schema:
+
+```json
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "action",
+        "name",
+        "operationId",
+        "precondition"
+      ],
+      "properties": {
+        "op": {
+          "const": "start"
+        },
+        "action": {
+          "enum": [
+            "install",
+            "update",
+            "remove"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "precondition": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "const": "missing"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state",
+                "version"
+              ],
+              "properties": {
+                "state": {
+                  "const": "installed"
+                },
+                "version": {
+                  "type": "string",
+                  "maxLength": 80,
+                  "pattern": "^[0-9][0-9A-Za-z.+-]{0,79}$"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "operationId",
+        "confirmation"
+      ],
+      "properties": {
+        "op": {
+          "const": "confirm"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "confirmation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{22}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "operationId"
+      ],
+      "properties": {
+        "op": {
+          "const": "read"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        }
+      }
+    }
+  ]
+}
+```
+
+Output schema:
+
+```json
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "pending"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase",
+        "reason",
+        "confirmation"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "needs-user"
+        },
+        "reason": {
+          "const": "confirmation-required"
+        },
+        "confirmation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{22}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase",
+        "app"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "succeeded"
+        },
+        "app": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "const": "missing"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state"
+              ],
+              "properties": {
+                "state": {
+                  "const": "installed"
+                },
+                "version": {
+                  "type": "string",
+                  "maxLength": 80,
+                  "pattern": "^[0-9][0-9A-Za-z.+-]{0,79}$"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase",
+        "reason"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "refused"
+        },
+        "reason": {
+          "enum": [
+            "not-available",
+            "switched-off",
+            "not-authorized",
+            "stale-id",
+            "conflict",
+            "precondition-changed",
+            "busy",
+            "in-use",
+            "agents-unconfirmed",
+            "not-installed-by-cotal",
+            "requirements-missing",
+            "state-unreadable",
+            "confirmation-invalid",
+            "confirmation-expired",
+            "interrupted"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase",
+        "reason"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "unknown"
+        },
+        "reason": {
+          "enum": [
+            "unconfirmed",
+            "change-failed"
+          ]
+        }
+      }
+    }
+  ]
+}
+```
+
+### manager agent-app-account
+
+Registered declaration:
+
+```json
+{
+  "name": "agent-app-account",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "manager.agent-apps.account",
+  "inputDigest": "sha256:00319be186e4f1e230127a0a38decc54796ecc3a6a76fe7fd5e4367ab424f2bb",
+  "outputDigest": "sha256:0b96da535d795d55558eda48adfdf35f81665e965f444f610e557b7da969cf6b"
+}
+```
+
+Input schema:
+
+```json
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "action",
+        "name",
+        "operationId"
+      ],
+      "properties": {
+        "op": {
+          "const": "start"
+        },
+        "action": {
+          "enum": [
+            "sign-in",
+            "sign-out",
+            "set-key"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "operationId",
+        "confirmation"
+      ],
+      "properties": {
+        "op": {
+          "const": "confirm"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "confirmation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{22}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "operationId",
+        "sealed"
+      ],
+      "properties": {
+        "op": {
+          "const": "seal"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "sealed": {
+          "type": "string",
+          "maxLength": 1800,
+          "pattern": "^[A-Za-z0-9_-]{1,1024}\\.\\.[A-Za-z0-9_-]{16}\\.[A-Za-z0-9_-]{1,700}\\.[A-Za-z0-9_-]{22}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "operationId"
+      ],
+      "properties": {
+        "op": {
+          "const": "cancel"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "operationId"
+      ],
+      "properties": {
+        "op": {
+          "const": "read"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        }
+      }
+    }
+  ]
+}
+```
+
+Output schema:
+
+```json
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "pending"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase",
+        "reason",
+        "approval"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "needs-user"
+        },
+        "reason": {
+          "const": "approval-required"
+        },
+        "approval": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "url",
+            "userCode",
+            "expiresAt"
+          ],
+          "properties": {
+            "url": {
+              "type": "string",
+              "maxLength": 300,
+              "pattern": "^https://[a-z0-9.-]{1,253}/[A-Za-z0-9._~/-]*$"
+            },
+            "userCode": {
+              "type": "string",
+              "pattern": "^[A-Z0-9][A-Z0-9-]{1,34}$"
+            },
+            "expiresAt": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase",
+        "reason",
+        "seal"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "needs-user"
+        },
+        "reason": {
+          "const": "key-required"
+        },
+        "seal": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "expiresAt"
+          ],
+          "properties": {
+            "key": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kty",
+                "crv",
+                "x",
+                "y"
+              ],
+              "properties": {
+                "kty": {
+                  "const": "EC"
+                },
+                "crv": {
+                  "const": "P-256"
+                },
+                "x": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{43}$"
+                },
+                "y": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{43}$"
+                }
+              }
+            },
+            "expiresAt": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase",
+        "reason",
+        "confirmation",
+        "agents"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "needs-user"
+        },
+        "reason": {
+          "const": "confirmation-required"
+        },
+        "confirmation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{22}$"
+        },
+        "agents": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "use": {
+          "enum": [
+            "account",
+            "key"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase",
+        "result"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "succeeded"
+        },
+        "result": {
+          "enum": [
+            "signed-in",
+            "key-set",
+            "signed-out"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase",
+        "reasons"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "incomplete"
+        },
+        "reasons": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "agent-end-unconfirmed",
+              "environment-sign-in",
+              "agent-profile-copy",
+              "state-unreadable"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase",
+        "reason"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "refused"
+        },
+        "reason": {
+          "enum": [
+            "not-available",
+            "unsupported",
+            "switched-off",
+            "not-authorized",
+            "stale-id",
+            "conflict",
+            "busy",
+            "not-installed",
+            "already-signed-in",
+            "already-has-key",
+            "already-signed-out",
+            "app-update-needed",
+            "manager-update-needed",
+            "device-approval-disabled",
+            "approval-invalid",
+            "approval-expired",
+            "sign-in-failed",
+            "key-not-received",
+            "key-invalid",
+            "cancelled",
+            "other-owner",
+            "agents-unconfirmed",
+            "agents-changed",
+            "sign-in-changed",
+            "state-unreadable",
+            "confirmation-invalid",
+            "confirmation-expired",
+            "interrupted"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "phase",
+        "reason"
+      ],
+      "properties": {
+        "operationId": {
+          "type": "string",
+          "pattern": "^[0-9]{13}-[a-f0-9]{32}$"
+        },
+        "phase": {
+          "const": "unknown"
+        },
+        "reason": {
+          "enum": [
+            "unconfirmed",
+            "change-failed"
+          ]
+        }
+      }
+    }
+  ]
 }
 ```
 

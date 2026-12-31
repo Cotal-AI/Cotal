@@ -730,8 +730,8 @@ try {
       : "The background service is installed but stopped. Choose Start service to start it.");
     return reply.error?.detail;
   };
-  const settingsFiles = [join(gone.dir, "cotal", "daemon", "mcp-from-cloud.json"), join(gone.dir, "cotal", "daemon", "skills-from-cloud.json"), join(gone.dir, "cotal", "update-settings.json")];
-  const settings = [{ v: 1, allow: false }, { v: 1, allow: false }, { v: 1, auto: false, notify: false }];
+  const settingsFiles = [join(gone.dir, "cotal", "daemon", "mcp-from-cloud.json"), join(gone.dir, "cotal", "daemon", "skills-from-cloud.json"), join(gone.dir, "cotal", "daemon", "agent-apps-from-cloud.json"), join(gone.dir, "cotal", "update-settings.json")];
+  const settings = [{ v: 1, allow: false }, { v: 1, allow: false }, { v: 1, allow: false }, { v: 1, auto: false, notify: false }];
   settingsFiles.forEach((file, at) => { mkdirSync(dirname(file), { recursive: true, mode: 0o700 }); writeFileSync(file, `${JSON.stringify(settings[at])}\n`, { mode: 0o600 }); });
   const kept = settingsFiles.map(file => readFileSync(file, "utf8"));
   assert.deepEqual(await detail(), { installed: true }, "the program is there: the service is installed and down, and nothing says removed");

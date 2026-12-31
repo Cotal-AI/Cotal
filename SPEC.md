@@ -1462,7 +1462,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 79. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 82. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -9561,6 +9561,154 @@ request. `missing` means the executable was not found. `unreported` means the ve
 be established. The service MUST NOT run sign-in checks, inspect chats or install software for
 this read. No executable, argument, path or account detail travels in the request or reply.
 
+**Remote application management.** A hosted Manager MAY declare the untargeted ephemeral command
+`agent-app-manage` with capability `manager.agent-apps.manage`. Only an explicit `agent-apps-manage`
+scope on a `manager-caller` view may mint the command, for that view's one instance, and the view
+MUST come from an `interactive` ledger row of the person who owns that computer. It covers only
+install, update and remove. No other scope, `spawn`, `run`, `admin`, space administration, a
+computer shared with other members, delegation, static mint, operator instrument, managed agent,
+workflow or standing credential confers it. `agent-apps` remains a version-only read. On every
+start, confirmation, read and resubmission the Manager MUST verify the instance route, the
+authenticated caller's current lifecycle and grant, and the registered computer owner. The computer
+service MUST verify its ownership and the current serving Manager for that space and instance. Loss
+of authority before dispatch prevents the effect. Loss before release withholds the result.
+
+**On from the start.** Registering a computer for oneself is what allows this command for its owner.
+No second step on the computer is asked. `cotal` says so in one sentence when it registers a
+computer, and names the way to switch it off. The update that brings this command says the same
+sentence on a computer registered earlier. `cotal host apps deny` on that computer switches changes
+from a distance off, and `cotal host apps allow` switches them on again. Only the computer's user
+sets it, on that computer, also without a connection: no request from a distance changes it. A
+`deny` survives a restart, an update and a new registration of the same computer. A setting that is
+there and cannot be read counts as switched off. The computer service keeps each change made from a
+distance, with its time, application, action and result, where the computer's user can read it.
+
+The closed requests are `{ op: "start", action, name, operationId, precondition }`, `{ op:
+"confirm", operationId, confirmation }` and `{ op: "read", operationId }`. The service MUST
+serialize conflicting local and remote changes to the same installation, check the declared
+precondition against fresh local state before dispatch, and select only a supported operation from
+that application's checked connector declaration. The caller supplies no version, command, path,
+address, environment, provider credential or arbitrary arguments. The operation runs only with the
+computer owner's existing local privileges. Removal and replacement of a prior installation
+additionally require the owner's fresh confirmation. Their start changes nothing and answers
+`needs-user` with a `confirmation` that the service made for this computer, operation and observed
+copy. It is valid once and for at most five minutes, and only for the caller that started the
+operation. The service MUST check the observed copy again before dispatch and refuse if it differs.
+Removal requires a matching Cotal install receipt and version and verified exclusion of running
+seats using the copy through removal. An unsupported operation or unverified prerequisite MUST NOT
+start.
+
+The computer service alone owns the operation record. It MUST bind the caller-generated
+`operationId` to the space, computer, Manager instance and authenticated caller principal and
+lifecycle, and record the request fingerprint and dispatch decision durably before any external
+effect. During declared retention, an authorized resubmission with the same fingerprint returns the
+retained operation without dispatching again. Different input under the same key is `conflict`,
+`not-executed` for the new request. A read never starts work. This command is unsafe to repeat
+(§§13.7–13.8). Loss of an answer or record is not proof of non-execution. An unresolved effect MUST
+block another conflicting dispatch, including under another id or after restart, until the service
+establishes that the prior work can no longer change the installation and verifies fresh state. A
+client MUST NOT automatically repeat an uncertain change.
+
+The closed operation view distinguishes `pending`, `needs-user`, `succeeded`, `refused` and
+`unknown`. A refusal MUST NOT imply that an earlier attempt did not run. Success requires fresh
+confirmation of the declared result. If an effect may have begun and the result cannot be
+established, the outcome is `unknown`. Return only the operation identity, phase, fixed reason, the
+`confirmation` of an operation that waits for its owner, and the declared application state, version
+or service refresh status needed for that action. No credential, account identifier, local path,
+command, chat data or raw child output may appear in a reply, progress event or operation record.
+Sign-in, key management, sign-out and account switching are not authorized by this command.
+
+**Remote sign-in and sign-out of an agent app.** A hosted Manager MAY declare the untargeted
+ephemeral command `agent-app-account` with capability `manager.agent-apps.account`. Only an explicit
+`agent-apps-account` scope on a `manager-caller` view may mint the command, for that view's one
+instance, and the view MUST come from an `interactive` ledger row of the person who owns that
+computer. It covers only the app's own sign-in with a device approval, the app's own sign-out, and
+an API key that the app's own sign-in takes. No other scope confers it, `agent-apps-manage`
+included. Every rule of `agent-app-manage` on who may call, on verifying the caller before an effect
+and before a reply, on the setting of the computer's user that switches changes from a distance off,
+on the operation record, on `operationId`, on uncertain effects and on what a reply may carry holds
+for this command too, except where this section says otherwise.
+
+The closed requests are `{ op: "start", action: "sign-in" | "sign-out" | "set-key", name,
+operationId }`, `{ op: "confirm", operationId, confirmation }`, `{ op: "seal", operationId, sealed
+}`, `{ op: "cancel", operationId }` and `{ op: "read", operationId }`. The caller supplies no
+address, account, token, code or other argument, and an API key only sealed, as below.
+
+**Sign-in.** The computer service MUST start only a sign-in that the application's checked connector
+declaration names as a device approval, and only while the application is installed and reports that
+it is signed out. Any other application or state is refused before anything starts. The operation
+then answers `needs-user` with `approval: { url, userCode, expiresAt }`. `url` MUST equal the one
+address that the declaration fixes for this application, and `userCode` MUST have the declared form;
+anything else ends the sign-in as `refused`. The approval goes only to the caller that started the
+operation, in a direct reply. It MUST NOT appear in an event, a log, the operation record or another
+caller's reply, and a service that carries the reply MUST NOT store it. A client shows it to the
+person together with the name of the computer, and MUST NOT open the address by itself, enter the
+code or approve. The person approves at the provider, in their own browser. No password, token or
+account identifier passes through Cotal: the application on the computer receives its sign-in from
+the provider directly and keeps it where it always does. One sign-in of an application runs at a
+time, one that was begun on the computer itself included. It ends after at most ten minutes, on
+`cancel`, when the computer service stops, or when the caller's authority is lost, and an ended
+approval is never shown again. `succeeded` requires that the application itself reports afterwards
+that it is signed in.
+
+**Sign-out.** `start` changes nothing. It answers `needs-user` with a `confirmation` and `agents`,
+the number of running agents on this computer that use the application, in every space of this
+computer's Managers. If one of them belongs to another person than the caller, the operation is
+refused with a fixed reason and without a number. `confirm` accepts that these agents are stopped.
+The confirmation is bound to exactly those runs; if another one started meanwhile, or the list
+cannot be read, the operation is refused and nothing was stopped or signed out. From the
+confirmation until the operation ends, no agent that uses the application is started on this
+computer. The service stops these agents first, with an ordinary requested Stop, and signs the
+application out only after each of them was seen to have ended. If the end of one is not seen, the
+application stays signed in and the result is `incomplete`. It then runs the application's own
+sign-out and reads the state again. The result is `signed-out`, or `incomplete` with fixed reasons:
+an agent whose end was not seen, a sign-in in the computer's environment that Cotal cannot remove,
+another copy of the sign-in in an agent's profile, or a state that cannot be read. It says nothing
+about whether the provider revoked the sign-in. Switching accounts is a sign-out followed by a
+sign-in, each with its own operation; a sign-in that does not finish leaves the application signed
+out and says so.
+
+An application without a declared device approval is reported as not available for sign-in from a
+distance. Entering a code that the provider shows is not part of this command.
+
+**API key of an agent app.** `agent-app-account` also gives an API key to an application whose
+checked connector declaration names the application's own sign-in command that reads one from its
+standard input. The same scope, caller, computer owner, checks, switch and operation record hold. `{
+op: "start", action: "set-key", name, operationId }` is accepted only while the application is
+installed and reports that it is signed out, so that no account and no other key is replaced without
+a word. For an application without such a declaration the operation is refused as `unsupported`, and
+a key that was set on the computer itself is neither read nor changed.
+
+**The key travels sealed.** The operation answers `needs-user` with `seal: { key, expiresAt }`.
+`key` is the public half of a key pair that the computer service makes for this one operation and
+keeps only in memory, for at most ten minutes. The client seals the API key for it as a compact JWE
+(RFC 7516, `alg` `ECDH-ES`, `enc` `A256GCM`, `apu` the `operationId`, `apv` the Manager instance)
+and sends `{ op: "seal", operationId, sealed }`. The client MUST NOT send the API key to any other
+service, store it or put it in a page address. The service opens it once, checks both names, accepts
+one line of at most 512 printable characters, and forgets the private half with the operation. A
+sealed key that does not open, is late, or was made for another operation or computer ends the
+operation and changes nothing. No service on the way and no operation record keeps the sealed key.
+Sealing keeps the key out of what these services store and log. It does not protect against a
+service on the way that replaces the public key, or against a client that was itself changed, and no
+text may say that it does.
+
+**Where the key goes.** The service hands the key to the application's own sign-in command on its
+standard input and forgets it. Cotal keeps no copy; the application keeps the key where it keeps
+every sign-in of its own. No request, reply, event, log, record or error carries the key or a part
+of it in the clear, and no command line or environment variable carries it. `succeeded` with
+`key-set` requires that the application itself reports afterwards that it is signed in, and that it
+does not name an account. An application may take a key without asking its provider, so the answer
+does not say that the key works.
+
+**Account or key.** An application uses the one it is signed in with, and Cotal never puts the other
+in its place when it fails. Where the application tells which of the two it uses, the question
+before a sign-out carries it as `use: "account" | "key"`, and a sign-in or a new key for an
+application that uses a key is refused as `already-has-key`. If the application uses the other one
+when the yes to a sign-out comes, nothing is stopped or signed out. Removing the key is the sign-out
+of this section, with its question and its agents, and does not revoke the key at the provider.
+Replacing a key, and going from an account to a key or back, is a sign-out followed by a sign-in or
+a new key, each with its own operation.
+
 **Skills of an agent.** Manager revision 69 adds four ephemeral commands with which the owner
 of a computer reads and changes the skill packages of their own agents on it. The Manager keeps one
 list per agent in that agent's own store. The local command line changes the same list under the same
@@ -13928,6 +14076,9 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-12-30 | **The end of a person's own Managers (§13.1, §15.5), additive.** A person's membership end also covers the Manager instances the person runs in the space: their gates are retired, every credential issued to them is revoked at the broker and their connections are evicted, whether or not the computer answers. The Manager's own route asks for the membership like every other issuance path, except for a request that only ends something. `prepare` answers the owner of an instance that ended this way with the reason `instance-retired`, so that the computer can register once more under a new identity. The authority plane decides that by an owner row of its own for each instance. |
 | 2026-12-30 | **Agents of a Manager beside the Auth service can use channel display labels (§13.24), additive.** Such a Manager records the issued spawn that its agent's grant answers. The same chain check authorizes `label-add`, `label-remove`, `label-set`, `label-claim`, `label-list` and `label-list-many` for that agent. No command, subject, schema or service revision changes. An agent started before this has no such record and stays refused. |
 | 2026-12-30 | **A channel display label can be claimed (§13.15, §13.24, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `label-claim`, with the capability, checks and audit of `label-add`. It stores a `name:value` label only while the channel holds no other value of that name, and otherwise answers `taken` with the labels that are there. An earlier service does not offer the command, and a credential minted before carries no request row for it. The commands of §15.8 and §15.9, which no release has served, move from Revision 6 to Revision 7. |
+| 2026-12-30 | **The owner of a computer gives an agent app an API key through its Manager (§13.22), additive.** Manager revision 82 adds `set-key` and `seal` to `agent-app-account`. The person's own client seals the key for one operation, and the computer hands it to the application's own sign-in. Cotal keeps no copy. A sign-out question says whether the application uses an account or a key, where the application tells. Earlier Managers refuse the new requests before they act. |
+| 2026-12-30 | **The owner of a computer signs an agent app in and out on it through its Manager (§13.22), additive.** Manager revision 81 adds `agent-app-account`, minted only from an explicit `agent-apps-account` scope on a person's own `manager-caller` view. A sign-in shows the provider's own approval address and code to the caller that started it, and to nobody else. A sign-out first stops the agents that use the application, after the owner confirmed them. `cotal host apps deny` on that computer switches both off. Earlier Managers do not advertise the command. |
+| 2026-12-30 | **The owner of a computer installs, updates and removes agent apps on it through its Manager (§13.22), additive.** Manager revision 80 adds `agent-app-manage`, minted only from an explicit `agent-apps-manage` scope on a person's own `manager-caller` view. It is on from the start for a computer registered for oneself, and `cotal host apps deny` on that computer switches it off. Earlier Managers do not advertise the command. |
 | 2026-12-30 | **A person can read which conversation an agent holds (§9, §13.21), additive.** Manager revision 79 adds `agent-session`, which gives the harness's own session ID of one agent to a person who may stop that agent. `ps`, `inspect` and presence are unchanged. A connector that cannot observe every change of conversation confirms no ID. Earlier Managers do not advertise the command; a caller then shows no ID. |
 | 2026-12-30 | **A caller can ask whether an agent could sleep now (§9), additive.** Manager revision 78 adds `check: true` to `sleep`. It answers with the refusal that `sleep` would give, or says what the connector knows about work outside a turn, how many terminals are attached and which running agents it started. It changes nothing. Plain `sleep` refuses while the connector reports work outside a turn that sleep would end; `now: true` is unchanged. Earlier Managers refuse the field before they act. |
 | 2026-12-30 | **What the issued read list holds after a repeated start (§4, §7.1), clarification.** The list belongs to the agent's lifecycle and not to one credential. When the same lifecycle is issued again and the issuer reads its current grant, the list keeps what earlier credentials were minted with, so a channel taken away before that can be given back to the same agent. A reader still requires that the live `allowSubscribe` covers the channel. No subject, schema, digest or service revision changes. |

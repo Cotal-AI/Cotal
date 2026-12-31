@@ -93,11 +93,12 @@ export function checkedHarnessInstall(connector: string, requires: readonly stri
   }
   let sign: HarnessInstall["signIn"];
   if (signIn !== undefined) {
-    const { status, login, elsewhere, ...extra } = (signIn && typeof signIn === "object" ? signIn : {}) as Record<string, unknown>;
+    const { status, login, elsewhere, key, ...extra } = (signIn && typeof signIn === "object" ? signIn : {}) as Record<string, unknown>;
     const command = (value: unknown): value is string[] => fixedCommand(value, requires) && value.length > 1;
     if (Object.keys(extra).length || !command(status) || !command(login)) problem("signIn needs a status and a login command, each starting with an executable the connector requires");
     sign = Object.freeze({ status: Object.freeze([...(status as string[])]), login: Object.freeze([...(login as string[])]),
-      ...(elsewhere === undefined ? {} : { elsewhere: deviceSignIn(elsewhere, requires, problem) }) });
+      ...(elsewhere === undefined ? {} : { elsewhere: signInWay("elsewhere", "device-code", elsewhere, requires, problem) }),
+      ...(key === undefined ? {} : { key: signInWay("key", "stdin", key, requires, problem) }) });
   }
   const checkedUpdate = maintenanceFor<HarnessUpdate>("update", update, requires, systems, problem);
   const checkedRemove = maintenanceFor<HarnessRemove>("remove", remove, requires, systems, problem);
@@ -105,10 +106,10 @@ export function checkedHarnessInstall(connector: string, requires: readonly stri
     ...(checkedUpdate ? { update: checkedUpdate } : {}), ...(checkedRemove ? { remove: checkedRemove } : {}) });
 }
 
-function deviceSignIn(raw: unknown, requires: readonly string[], problem: (what: string) => never) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return problem("signIn.elsewhere is not an object");
+function signInWay<Kind extends string>(field: string, expected: Kind, raw: unknown, requires: readonly string[], problem: (what: string) => never) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return problem(`signIn.${field} is not an object`);
   const { kind, argv, ...extra } = raw as Record<string, unknown>;
-  if (Object.keys(extra).length || kind !== "device-code" || !fixedCommand(argv, requires))
-    return problem("signIn.elsewhere needs a device-code command starting with an executable the connector requires");
-  return Object.freeze({ kind, argv: Object.freeze([...argv]) });
+  if (Object.keys(extra).length || kind !== expected || !fixedCommand(argv, requires))
+    return problem(`signIn.${field} needs a ${expected} command starting with an executable the connector requires`);
+  return Object.freeze({ kind: expected, argv: Object.freeze([...argv]) });
 }

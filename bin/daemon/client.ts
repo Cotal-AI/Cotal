@@ -12,6 +12,7 @@ import { closeSync, lstatSync } from "node:fs";
 import { connect as netConnect, type Socket } from "node:net";
 import { validAccountComputerStatus } from "./account-state.js";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { connectPipe, windowsUserSid, type PipePeer } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSupportedPlatform, checkDir, checkSocket, defaultPeerPid, defaultPeerUid, type DaemonPaths, type PeerPid, type PeerUid } from "./endpoint.js";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, type ConnectCheckResult, type HostingCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedManager, type LoginPrompt, type LoginResult, type LogoutChange, type LogoutResult, type LogoutReview, type LogoutRunningAgent, type RegisterResult, type ReviewedLogout, type ServiceConnectionResult } from "./protocol.js";
@@ -20,6 +21,9 @@ import { runningTimer } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
 import type { FileAccessResult, FileAccessTarget } from "./logout-entry-permissions.js";
 import { DISCONNECT_REVIEW_UNREADABLE, readServiceDisconnectReview, type ReviewedServiceDisconnect, type ServiceDisconnectReview } from "./protocol.js";
+import { isAppAccountAnswer, type AppAccountAnswer, type AppAccountRequest, type AppAccountView, type HostedAccountRequest } from "./remote-agent-app-account-contract.js";
+import { isAppManagementAnswer, type AppManagementAnswer, type AppManagementRequest, type AppManagementView, type HostedAppRequest } from "./remote-agent-app-contract.js";
+import type { AppOperationCaller } from "./remote-agent-app-journal.js";
 
 export type LogoutDaemonReply<Result = LogoutResult> =
   | { readonly ok: true; readonly result: Result }
@@ -186,6 +190,47 @@ export async function agentAppVersionsViaDaemon(paths: DaemonPaths, space: strin
       throw new Error("The background service did not return application versions.");
     return reply.result;
   } finally { socket.destroy(); }
+}
+
+/** How long a change is waited for before its caller hears that it goes on. */
+const APP_CHANGE_ANSWER_MS = 4_000;
+
+/** Ask the service for one app change, or read one. When everything is ready and nothing is changed yet, the service asks back, and
+ *  `mayStill` answers for the caller. A change that takes longer goes on without the answer, and a read tells how it ended. A rejection
+ *  that is a refused {@link CommandFailure} started nothing. */
+export const manageAgentAppViaDaemon = (paths: DaemonPaths, caller: AppOperationCaller, request: AppManagementRequest, mayStill: () => Promise<boolean>): Promise<AppManagementView> =>
+  askForApp(paths, "agent-app-manage", caller, request, mayStill) as Promise<AppManagementView>;
+/** The same for a sign-in or a sign-out. The answer can carry a sign-in code, so nothing of it ever stands in an error. */
+export const agentAppAccountViaDaemon = (paths: DaemonPaths, caller: AppOperationCaller, request: AppAccountRequest, mayStill: () => Promise<boolean>): Promise<AppAccountView> =>
+  askForApp(paths, "agent-app-account", caller, request, mayStill) as Promise<AppAccountView>;
+
+async function askForApp(paths: DaemonPaths, op: "agent-app-manage" | "agent-app-account", caller: AppOperationCaller, request: AppManagementRequest | AppAccountRequest, mayStill: () => Promise<boolean>): Promise<AppManagementView | AppAccountView> {
+  const { operationId } = request, isAnswer: (value: unknown, id: string) => value is AppManagementAnswer | AppAccountAnswer = op === "agent-app-manage" ? isAppManagementAnswer : isAppAccountAnswer;
+  const send = async (message: HostedAppRequest | HostedAccountRequest): Promise<AppManagementAnswer | AppAccountAnswer> => {
+    const socket = await openVerified({ paths }).catch((cause: unknown) => { throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "The background service can't be reached.", { cause }); });
+    try {
+      const id = randomUUID();
+      socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op, caller, request: message } as DaemonRequest));
+      const line = await readLine(socket, 100_000);
+      let reply: DaemonResponse;
+      try { reply = JSON.parse(line) as DaemonResponse; } catch { throw new Error("The background service's answer could not be read."); }
+      // The service is being changed itself, and says so before it looks at the request.
+      if (request.op !== "read" && reply.id === id && !reply.ok && ["HANDOFF_BUSY", "DEPENDENCY_UNAVAILABLE"].includes(reply.error.code)) return { view: { operationId, phase: "refused", reason: "busy" } };
+      // A service that doesn't know the request has done nothing with it.
+      if (reply.id === id && !reply.ok && ["UNKNOWN_OP", "BAD_FIELD"].includes(reply.error.code)) throw new CommandFailure("refused", "UNSUPPORTED", reply.error.message);
+      if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || "event" in reply || !isAnswer(reply.result, operationId))
+        throw new Error("The background service did not answer for this app.");
+      return reply.result;
+    } finally { socket.destroy(); }
+  };
+  const run = async (): Promise<AppManagementView | AppAccountView> => {
+    const { view, ask } = await send(request);
+    if (ask === undefined) return view;
+    const may = await mayStill().catch(() => undefined);
+    if (!may) return { operationId, phase: "refused", reason: may === false ? "not-authorized" : "interrupted" };
+    return (await send({ op: "go", operationId, ask })).view;
+  };
+  return request.op === "read" ? run() : Promise.race([run(), delay(APP_CHANGE_ANSWER_MS, { operationId, phase: "pending" } as const, { ref: false })]);
 }
 
 /** Read the live workflow gate, or hold it for this updater while it stops consented seats. */

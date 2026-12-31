@@ -20,6 +20,7 @@ import {
   parseEpSubject,
 } from "./endpoint-subjects.js";
 import { AGENT_CLUSTER, AGENT_ENDPOINT } from "./agent-endpoint.js";
+import { MANAGER_AGENT_APP_ACCOUNT_COMMAND, MANAGER_AGENT_APP_MANAGE_COMMAND, MANAGER_SKILL_COMMANDS } from "./manager-skill-commands.js";
 import { ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_LIST_COMMAND } from "./artifacts-contract.js";
 import { REGISTRY_RESERVED_ENDPOINTS, REGISTRY_RESOLVE_GRANT } from "./registry-contract.js";
 
@@ -256,7 +257,24 @@ export const MANAGER_VITALS_COMMAND = "vitals" as const;
 /** Dedicated scope and command for a single computer's application inventory. */
 export const MANAGER_AGENT_APPS_SCOPE = "agent-apps" as const;
 export const MANAGER_AGENT_SKILLS_SCOPE = "agent-skills" as const;
-export { MANAGER_SKILL_COMMANDS } from "./manager-skill-commands.js";
+/** Installing, updating and removing agent apps on a person's own computer. Reading their versions is {@link MANAGER_AGENT_APPS_SCOPE}. */
+export const MANAGER_AGENT_APPS_MANAGE_SCOPE = "agent-apps-manage" as const;
+/** Signing an agent app in and out on a person's own computer, and giving it an API key. {@link MANAGER_AGENT_APPS_MANAGE_SCOPE} doesn't confer it. */
+export const MANAGER_AGENT_APPS_ACCOUNT_SCOPE = "agent-apps-account" as const;
+export { MANAGER_SKILL_COMMANDS, MANAGER_AGENT_APP_MANAGE_COMMAND, MANAGER_AGENT_APP_ACCOUNT_COMMAND };
+/** Scopes for a person's own signed-in view of one Manager (SPEC 13.22). */
+const PERSON_MANAGER_SCOPES = [MANAGER_AGENT_SKILLS_SCOPE, MANAGER_AGENT_APPS_MANAGE_SCOPE, MANAGER_AGENT_APPS_ACCOUNT_SCOPE] as const;
+/** The scope of a person's own view that a Manager command needs, or undefined for any other command. */
+export function personManagerScope(command: string): typeof PERSON_MANAGER_SCOPES[number] | undefined {
+  if ((MANAGER_SKILL_COMMANDS as readonly string[]).includes(command)) return MANAGER_AGENT_SKILLS_SCOPE;
+  if (command === MANAGER_AGENT_APP_ACCOUNT_COMMAND) return MANAGER_AGENT_APPS_ACCOUNT_SCOPE;
+  return command === MANAGER_AGENT_APP_MANAGE_COMMAND ? MANAGER_AGENT_APPS_MANAGE_SCOPE : undefined;
+}
+/** No managed agent holds one of the scopes that a person's own view of a Manager needs. */
+export function refusePersonManagerScopes(scope: readonly string[]): void {
+  const held = PERSON_MANAGER_SCOPES.find((name) => scope.includes(name));
+  if (held) throw new Error(`The ${held} scope is only for a signed-in person.`);
+}
 /** A row whose whole scope is {@link MANAGER_AGENT_SKILLS_SCOPE} serves the skill commands of one Manager and
  *  nothing else: its only view is `manager-caller`, with `describe` and {@link MANAGER_SKILL_COMMANDS} (SPEC 13.22). */
 export function isSkillsOnlyScope(scope: readonly string[] | undefined): boolean {

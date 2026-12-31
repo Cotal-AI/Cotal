@@ -1,8 +1,9 @@
 import { dirname, join } from "node:path";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, type DaemonRequest, type DaemonResponse, type DaemonStatus, type ServiceConnectionResult } from "./protocol.js";
+import type { DaemonPeerLifetime } from "./lifetime.js";
 
-export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8];
-export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8];
+export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 export const MANAGER_START_ADMISSION_PROTOCOL = 2;
 export const LOGOUT_REVIEW_PROTOCOL = 3;
 export const SERVICE_DISCONNECT_REVIEW_PROTOCOL = 4;
@@ -11,6 +12,11 @@ export const ACCOUNT_DISCONNECT_PROTOCOL = 6;
 /** An older worker turns the space off, whatever else has happened to it. */
 export const TAKE_BACK_PROTOCOL = 7;
 export const DAMAGED_SIGN_IN_PROTOCOL = 8;
+export const REMOTE_APP_MANAGEMENT_PROTOCOL = 9;
+export const REMOTE_APP_ACCOUNT_PROTOCOL = 10;
+/** The oldest worker that knows a request which a Manager passes on for Cotal Cloud. */
+export const remoteAppProtocol = ({ op }: { readonly op: string }): number | undefined =>
+  op === "agent-app-manage" ? REMOTE_APP_MANAGEMENT_PROTOCOL : op === "agent-app-account" ? REMOTE_APP_ACCOUNT_PROTOCOL : undefined;
 
 export type WorkerRequest = Exclude<DaemonRequest, { op: "daemon-stop" | "daemon-retain-stop" | "service-hold-admission" | "restore-lifetime" | "status-watch" | "daemon-handoff" | "ack" }>;
 
@@ -26,6 +32,7 @@ export interface WorkerConnection {
   readonly loginStarted: (attempt: string) => void;
   readonly loginFinished: (attempt: string) => void;
   readonly restartOwner: () => string;
+  readonly peerLifetime?: DaemonPeerLifetime;
   readonly admitManagerStart?: () => Promise<boolean>;
   readonly disconnect?: { readonly watch: (callback: () => void) => () => void; readonly closed: () => boolean };
 }
@@ -59,7 +66,7 @@ export type OwnerToWorker =
   | { kind: "reject"; error: string }
   | { kind: "manager-start-admission"; version: number; id: number; granted: boolean }
   | { kind: "request-disconnected"; version: number; id: number }
-  | { kind: "request"; version: number; id: number; request: WorkerRequest; restartOwner?: string };
+  | { kind: "request"; version: number; id: number; request: WorkerRequest; restartOwner?: string; peerLifetime?: DaemonPeerLifetime };
 
 export function workerProtocolVersions(value: unknown): readonly number[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > 16 || value.some(version => !Number.isSafeInteger(version) || version < 1))
@@ -80,6 +87,8 @@ export const workerSocketPath = (socket: string) => join(dirname(socket), "worke
 export function workerRequestMutates(request: WorkerRequest): boolean {
   if (request.op === "agent-app-sign-out" && "check" in request) return false;
   switch (request.op) {
+    case "agent-app-manage":
+    case "agent-app-account": return request.request.op !== "read";
     case "agent-app-versions":
     case "agent-apps":
     case "connect-check":

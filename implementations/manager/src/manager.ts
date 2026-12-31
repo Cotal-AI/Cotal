@@ -157,6 +157,7 @@ export interface ManagerOptions {
   machineSetupCommand?: string;
   /** Only the machine service can answer for the applications on this computer. */
   readAgentApps?: (space: string, instanceId: string) => Promise<unknown>;
+  manageAgentApp?: import("./manager-agent-apps.js").ManageAgentApp;
   /** Optional, same-user application PATH reader supplied by the hosted composition root. */
   readApplicationPath?: () => Promise<ApplicationPathRead>;
   /** The {@link SecretStore} for EVERY secret this manager touches — the daemon-cred renewal write side
@@ -773,6 +774,7 @@ export class Manager {
     config.expectedConnectorGeneration = MANAGER_VERSION;
     config.machineSetupCommand = opts.machineSetupCommand;
     config.readAgentApps = opts.readAgentApps;
+    config.manageAgentApp = opts.manageAgentApp;
     config.pooled = opts.pooled === true;
     config.execution = opts.execution === "none" ? "none" : "runtime";
     if (!this.config.remoteAuthority) {

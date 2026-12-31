@@ -41,7 +41,7 @@ import {
   brokerRevocationForDaemonEndpoint, DAEMON_ENDPOINT_BOOTSTRAPS,
 } from "@cotal-ai/workspace";
 import { Manager, type ManagerStopOptions } from "./manager.js";
-import { parentGenerationHandler } from "./parent-generation.js";
+import { parentGenerationHandler, type ManagerPerson } from "./parent-generation.js";
 import { preservationOf } from "./preservation.js";
 import { managerSetCommand } from "./manager-set-command.js";
 import { answerConnectorQuestion } from "./hosted-connector-observation.js";
@@ -385,7 +385,7 @@ function shutdownDecision(mgr: Manager, context: { root: string; space: string }
 /** Answer only on the owning daemon's private parent channel. */
 function serveParentGeneration(mgr: Manager, control: MachineManagerControl, stop: (requested: boolean | undefined) => void): void {
   control.terminals?.((request, socket) => mgr.openDirectTerminal(request, socket));
-  const generation = parentGenerationHandler(mgr, control.send);
+  const generation = parentGenerationHandler(mgr, control.send, control.runsFor);
   control.receive((raw: unknown) => {
     if (!raw || typeof raw !== "object") return;
     const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown; requested?: unknown };
@@ -411,7 +411,10 @@ function serveParentGeneration(mgr: Manager, control: MachineManagerControl, sto
 
 export interface MachineManagerControl {
   readonly ownsLocalStop?: (owner: string, instanceId: string) => boolean;
+  /** The person this Manager was registered for, while their account is signed in on this computer. */
+  readonly runsFor?: () => ManagerPerson | undefined;
   readonly readAgentApps?: import("./manager.js").ManagerOptions["readAgentApps"];
+  readonly manageAgentApp?: import("./manager.js").ManagerOptions["manageAgentApp"];
   readonly send: (frame: object) => void;
   readonly receive: (handler: (frame: unknown) => void) => void;
   /** Hands on each request of this account for an agent's terminal, with the connection that will carry it. */
@@ -897,6 +900,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       installedExtensions: true,
       ...(readApplicationPath ? { readApplicationPath } : {}),
       ...(control?.readAgentApps ? { readAgentApps: control.readAgentApps } : {}),
+      ...(control?.manageAgentApp ? { manageAgentApp: control.manageAgentApp } : {}),
       ...(control ? { machineSetupCommand: v["machine-setup-command"] } : {}),
       ...(typeof v["expected-connector-generation"] === "string" ? { expectedConnectorGeneration: v["expected-connector-generation"] } : {}),
       resumeAttemptId: v["resume-attempt"],
