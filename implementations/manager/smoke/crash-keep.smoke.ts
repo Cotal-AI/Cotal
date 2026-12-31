@@ -1202,7 +1202,7 @@ function assertHostRestartOutcome(
   assert.equal(record?.agent.launch.sessionId, first.session, `${name}: saved conversation ID missing or changed after host restart`);
   const reports = logs.filter((line) => line.startsWith(`! ${name}: host restart:`));
   assert.equal(reports.length, 1, `${name}: expected one host restart report`);
-  assert.equal(reports[0], `! ${name}: host restart: kept asleep; use cotal wake ${name} to reopen it`);
+  assert.equal(reports[0], `! ${name}: host restart: kept asleep; use \`cotal wake ${name}\` to reopen it`);
 }
 
 function differentBoot(current: string): string {
