@@ -100,7 +100,8 @@ export function retireReport(reply: ManagerReply, managerInstanceId: string, val
   const base = { connectionClosed: "confirmed", credentialValidUntil: validUntil } as const;
   const valid = `The broker accepts the session's credential until ${new Date(validUntil).toISOString()}; a static mesh cannot revoke it sooner.`;
   if (!reply.ok) {
-    const failure = managerFailure(reply, "chat-session-retire", null);
+    // A no-effect outcome is not a manager's refusal when its answer never came back.
+    const failure = managerFailure(reply.unanswered ? { ...reply, nativeOutcome: "unknown" } : reply, "chat-session-retire", null);
     return failure.outcome === "refused"
       ? { ...base, retirement: "requested", message: `Manager ${managerInstanceId} refused the retirement; the session is not retired: ${reply.error ?? failure.message}. ${valid}` }
       : { ...base, retirement: "unknown", message: `${failure.message}. The session may still be admitted at manager ${managerInstanceId}. ${valid}` };
