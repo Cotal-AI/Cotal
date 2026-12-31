@@ -1153,8 +1153,12 @@ console.log("D2) a poll the provider could not answer waits for the next one, un
 }
 
 console.log("D3) an approval shortly before the code expires is still found");
-{
-  // The code lives 8.5 s and is polled every 3 s. At a steady interval the last poll is at 6 s.
+await Promise.all([
+  // At a steady interval the last poll is at 6 s, before the approval.
+  { lifetime: 8.5, interval: 3, approvedAt: 6_300, name: "an approval 2.2 s before the expiry signs in, and no poll comes before the interval" },
+  // The regular polls at 5 s and 10 s both fit, and the second one finds the approval.
+  { lifetime: 11, interval: 5, approvedAt: 9_500, name: "an approval 1.5 s before the expiry is found by the regular poll after it" },
+].map(async ({ lifetime, interval, approvedAt, name }) => {
   const polledAt: number[] = [];
   let grantedAt = 0;
   const idp = createServer((req, res) => {
@@ -1162,21 +1166,20 @@ console.log("D3) an approval shortly before the code expires is still found");
     const route = new URL(req.url!, "http://x").pathname;
     if (route === "/api/auth/device/code") {
       grantedAt = performance.now();
-      return send(200, { device_code: "d", user_code: "u", verification_uri: "v", verification_uri_complete: "vc", expires_in: 8.5, interval: 3 });
+      return send(200, { device_code: "d", user_code: "u", verification_uri: "v", verification_uri_complete: "vc", expires_in: lifetime, interval });
     }
     const at = performance.now() - grantedAt;
     polledAt.push(at);
-    return at >= 6_300 ? send(200, { access_token: "opaque-late-session", expires_in: 3600 }) : send(400, { error: "authorization_pending" });
+    return at >= approvedAt ? send(200, { access_token: "opaque-late-session", expires_in: 3600 }) : send(400, { error: "authorization_pending" });
   });
   await new Promise<void>((r) => idp.listen(0, "127.0.0.1", r));
   const session = await deviceLogin({ idpUrl: `http://127.0.0.1:${(idp.address() as AddressInfo).port}/api/auth`, clientId: CLIENT_ID, onPrompt: () => {} })
     .then((r) => r, (e) => e);
-  check("an approval 2.2 s before the expiry signs in, and no poll comes before the interval",
-    !(session instanceof Error) && session.token === "opaque-late-session" && polledAt.every((at, i) => at - (polledAt[i - 1] ?? 0) >= 2_950),
+  check(name, !(session instanceof Error) && session.token === "opaque-late-session" && polledAt.every((at, i) => at - (polledAt[i - 1] ?? 0) >= interval * 1000 - 50),
     { session: String(session?.message ?? session?.token), polledAt: polledAt.map(Math.round) });
   idp.closeAllConnections();
   idp.close();
-}
+}));
 
 // ---- a hostile / broken IdP: the client must refuse, never spin or cache ----
 console.log("E) hostile-IdP responses");
