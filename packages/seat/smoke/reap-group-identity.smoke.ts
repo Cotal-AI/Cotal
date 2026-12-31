@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -99,13 +99,19 @@ try {
     try { await reapSeat(elsewhere, other, { graceMs: 400 }); } catch (error) { kind = (error as Error).message; }
     check("a reap of that seat is refused and keeps its record", /runs in another container on this computer/.test(kind) && existsSync(kept));
     await new Promise<void>((resolve) => custodian.close(() => resolve()));
+    // A socket path that leads to itself refuses nobody and answers nobody.
+    symlinkSync(socket, socket);
+    const [unclear] = await drainSeats(elsewhere, { drain: true, graceMs: 400 });
+    check("a seat whose socket gives no clear answer is kept, and its line claims no more than that",
+      unclear?.state === "live-child" && unclear.detail === "its socket gives no clear answer, so its custodian may run in another container on this computer; kept" && existsSync(kept));
+    rmSync(socket);
     const [over] = await drainSeats(elsewhere, { drain: true, graceMs: 400 });
     check("the same record is drained once nothing answers on its socket", over?.state === "drained" && !existsSync(kept));
   } finally {
     custodian.close();
     rmSync(elsewhere, { recursive: true, force: true });
   }
-  assert.equal(checks, 12);
+  assert.equal(checks, 13);
   console.log(`SEAT GROUP IDENTITY (${checks} passed, 0 failed; simulated stale records, real kernel group and socket)`);
 } finally {
   process.kill = realKill;
