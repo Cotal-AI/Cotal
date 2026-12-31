@@ -175,7 +175,10 @@ export class CodexTurnLoop {
       if (turnPeek) parts.push(turnPeek.text);
       if (parts.length === 0) return;
       // The broker redelivers what a turn carries unless it is held until the turn's end.
-      if (!this.agent.holdInFlight(ids)) return;
+      // Keep requests available for a failed turn's retry, but count only those still waiting for a turn.
+      let turnId: string | undefined;
+      if (!this.agent.holdInFlight(ids, () => this.surfaced === ids && this.awaitingTurnEnd &&
+        turnId !== undefined && driver.currentTurnId === turnId)) return;
       if (!this.briefed) {
         this.briefed = true;
         const brief = this.agent.channelBriefing();
@@ -185,7 +188,7 @@ export class CodexTurnLoop {
       this.surfacedEmptyId = hasEmptyId;
       this.awaitingTurnEnd = true;
       this.handedTurns = turnPeek?.goalIds ?? [];
-      await driver.startTurn(parts.join("\n\n"));
+      turnId = await driver.startTurn(parts.join("\n\n"));
       if (override && override === this.pendingPullHint) this.pendingPullHint = undefined;
       this.showHandedTurns();
     } catch (e) {
@@ -218,8 +221,10 @@ export class CodexTurnLoop {
         if (this.swapDraining || items.length === 0 || !driver.busy || !this.awaitingTurnEnd) return;
         const inj = formatInjection(items);
         const keys = items.map((i) => i.recvKey);
-        if (!inj || !this.agent.holdInFlight(keys)) return;
+        const batch = this.surfaced, turnId = driver.currentTurnId;
         let carried = false;
+        if (!inj || !this.agent.holdInFlight(keys, () => carried && this.surfaced === batch && this.awaitingTurnEnd &&
+          turnId !== undefined && driver.currentTurnId === turnId)) return;
         try {
           const rpc = driver.steer(inj);
           this.steerSettled = rpc.catch(() => false);

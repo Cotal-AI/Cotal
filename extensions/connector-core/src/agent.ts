@@ -877,9 +877,10 @@ export class MeshAgent extends EventEmitter {
    *  batch, or protecting none while the caller surfaces anyway, silently reopens exactly the loss
    *  this guard exists to close — the unprotected ids sit in the inbox for the whole handoff window
    *  with the overflow valve free to ack them. Declining to surface costs a deferral: the messages
-   *  stay buffered and go out on a later frame, once a verdict releases capacity. */
-  holdInFlight(ids: readonly string[]): boolean {
-    return this.inboxState.holdInFlight(ids);
+   *  stay buffered and go out on a later frame, once a verdict releases capacity.
+   *  `inTurn` excludes a role request from the stall clock only while the accepting turn still runs. */
+  holdInFlight(ids: readonly string[], inTurn?: () => boolean): boolean {
+    return this.inboxState.holdInFlight(ids, inTurn);
   }
 
   /** Whether this id is currently protected from the overflow valve — i.e. some frame is mid-delivery
