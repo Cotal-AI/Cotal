@@ -617,8 +617,7 @@ export class SeatStart {
     }
     const optionRefusal = launchOptionsRefusal(connector, { name: ref, configPath: opts.resolved ? opts.resolved.personaPath : configPath, launchOptions });
     if (optionRefusal) return optionRefusal;
-    // Checked here, where a refusal still leaves nothing behind. The seat's own list is written below,
-    // once its lifecycle is known.
+    // Check before writing anything. Save the seat's skill list once its lifecycle is known.
     let skills: LaunchSkills;
     try { skills = previewSeatSkills(identityName, skillChoice); }
     catch (error) { return { ok: false, error: rejectionText(error) }; }
