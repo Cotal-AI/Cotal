@@ -89,12 +89,14 @@ interface Row {
   launch: { allowSubscribe: string[]; source: { kind: "persona" } };
 }
 
+interface StopReply { ok: boolean; code?: string; outcome?: string; error?: string; data?: unknown }
+
 interface Internals {
   agents: Map<string, Row>;
   maintenanceState: string;
   unverifiedStops: Array<{ name: string; id: string; handle: AgentHandle; authoritative?: boolean; error?: string }>;
   ep: Record<string, unknown>;
-  opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<{ ok: boolean; error?: string; data?: unknown }>;
+  opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<StopReply>;
   onAgentExit(a: Row): void;
   withRetirementSlot<T>(run: () => Promise<T>): Promise<T>;
   admitControl(caller: string): { refusal?: string; fence?: string; release?: () => void };
@@ -313,9 +315,9 @@ await captureAsync(async () => {
   const { m, rows } = managerWith([w]);
   rows.get("worker")!.spawner = "local.alice";
   let threw = false;
-  const { lines, ret } = await captureAsync(() => m.opStop({ name: "worker" }, "local.alice", false).catch((e: unknown) => { threw = true; return { ok: false, error: String(e) }; }));
-  check("G3 a runtime stop that throws is logged with its reason and does not throw out of opStop",
-    !threw && ret.ok === true && lines.some((l) => l.startsWith("stop worker (") && l.includes("tmux window already gone")), { threw, ret, lines });
+  const { lines, ret } = await captureAsync(() => m.opStop({ name: "worker" }, "local.alice", false).catch((e: unknown): StopReply => { threw = true; return { ok: false, error: String(e) }; }));
+  check("G3 a runtime stop that throws is logged with its reason, and opStop answers that its outcome is unknown",
+    !threw && ret.ok === false && ret.code === "OPERATION_UNKNOWN" && ret.outcome === "unknown" && ret.error === "tmux window already gone" && lines.some((l) => l.startsWith("stop worker (") && l.includes("tmux window already gone")), { threw, ret, lines });
 }
 {
   const w = fakeHandle("worker");
