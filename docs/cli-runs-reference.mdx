@@ -176,7 +176,12 @@ the note, and recovery continues. A cancel during the ordinary backoff reports t
 Two runs can wait out a rate limit at the same time. Cancelling one leaves the other waiting.
 If the manager stops while a retry is still due, its next boot
 continues that recovery for the rest of the 30 minutes. Its next boot also takes back the runs it
-started that are still recorded `running`.
+started that are still recorded `running`. A run whose record or journal cannot be read stays parked,
+and the log names it with the reason. The other runs are taken back.
+
+A run that is taken back keeps the `--timeout` it was started or last resumed with. The manager keeps
+that value in its own project folder, so a manager in another folder that takes the run over applies
+the default of 1h.
 
 A manager that starts leaves a run alone while another live manager has it, and its log says how many
 it left. In a space whose key the computer holds, the manager also looks at runs that no live manager

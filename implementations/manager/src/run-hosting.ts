@@ -42,10 +42,11 @@ import { drainAndClose } from "@cotal-ai/core";
  */
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { describeOutcome, journalDamaged, stopRunScanOnAbort, waitForActivationStatus, withoutFrame } from "./run-hosting-support.js";
+import { describeOutcome, journalDamaged, readRunningRun, recordDamaged, stopRunScanOnAbort, waitForActivationStatus, withoutFrame } from "./run-hosting-support.js";
 import { WorkflowHandoverGate, type WorkflowReleaseOutcome } from "./run-hosting-gate.js";
 import { pendingInterruptedRuns, recoveryHttpStatus, updateInterruptedRunRecovery, type InterruptedRunRecovery } from "./interrupted-run-recovery.js";
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
+import { DEFAULT_CHECKPOINT_TIMEOUT, keepRunTimeout, keptRunTimeout } from "./kept-run-timeout.js";
 import type { HostedRun } from "./hosted-run.js";
 import { mintRunMediatorCreds } from "./plugin-channel-mode.js";
 import { startedBy } from "./run-resume-caller.js";
@@ -166,7 +167,6 @@ export interface RunHostingContext {
  *  set refuses construction, and nothing falls back to a local signer or a bare connection. */
 const REMOTE_CALLBACKS = ["admitRun", "issueAttempt", "issueOperator", "renewRun"] as const;
 
-const DEFAULT_CHECKPOINT_TIMEOUT = "1h";
 const TAKE_BACK_RETRY_DELAYS_MS = [1_000, 5_000, 30_000] as const;
 // Keep trying through a 30-minute outage, with a full minute between attempts after the initial backoff.
 const INTERRUPTED_RUN_RETRY_DELAYS_MS = [0, ...TAKE_BACK_RETRY_DELAYS_MS, ...Array<number>(32).fill(60_000)];
@@ -951,14 +951,16 @@ export class RunHosting {
         for (const key of records.keys()) {
           const [, , runId, kind, extra] = key.split(".");
           if (runId === undefined || kind !== "spec" || extra !== undefined || (retrying && this.runs.has(runId))) continue;
-          if (records.get(`${prefix}${runId}.status`)?.json<RunStatusValue>()?.state !== "running") continue;
-          // The batch only discovers candidates. Re-read their records before checking admission
-          // and deriving the next attempt's epoch and fencing token.
-          const record = await readRunRecord(kv, this.ctx.endpoint, runId);
-          const note = record?.status;
-          if (note === undefined || note.value.state !== "running" || (retrying && this.runs.has(runId))) continue;
-          const status = note.value;
-          const program = await readRunProgram(kv, this.ctx.endpoint, runId);
+          let found: Awaited<ReturnType<typeof readRunningRun>>;
+          try { found = await readRunningRun(kv, this.ctx.endpoint, runId, records.get(`${prefix}${runId}.status`)); }
+          catch (e) {
+            // A damaged record keeps its own run parked and no other, as a damaged journal does below.
+            if (!recordDamaged(e)) throw e;
+            this.ctx.log(`! run ${runId} stays parked, its record cannot be read: ${rejectionText(e)}`);
+            continue;
+          }
+          if (found === undefined || (retrying && this.runs.has(runId))) continue;
+          const { status: note, program } = found, status = note.value;
           if (program === undefined) {
             this.ctx.log(`! run ${runId} is recorded running with no recorded program; it cannot be taken back here - resume it from a terminal with \`cotal run resume ${runId} --local --file <program>\``);
             continue;
@@ -1031,7 +1033,7 @@ export class RunHosting {
         if ((verdict.placements?.length ?? 0) > 1) throw new Error("its placed spawns name more than one manager instance");
         const placements = verdict.placements ?? [];
         const slot = this.claim(r.runId, placements, true);
-        await this.launch(host, { mode: "existing", runId: r.runId, source: r.source, ...(r.file !== undefined ? { file: r.file } : {}), epoch: r.epoch, fencingToken: r.fencingToken, timeout: DEFAULT_CHECKPOINT_TIMEOUT, admission: r.admission, placements, ...(retrying ? { inheritedRevision: r.revision } : {}) }, slot);
+        await this.launch(host, { mode: "existing", runId: r.runId, source: r.source, ...(r.file !== undefined ? { file: r.file } : {}), epoch: r.epoch, fencingToken: r.fencingToken, timeout: keptRunTimeout(this.ctx.stateDir, r.runId, this.ctx.log), admission: r.admission, placements, ...(retrying ? { inheritedRevision: r.revision } : {}) }, slot);
         takenBack++;
       } catch (e) {
         this.ctx.log(`! run ${r.runId} could not be taken back: ${rejectionText(e)}`);
@@ -1339,6 +1341,7 @@ export class RunHosting {
     holder.nc = nc;
     holder.mediatorNc = mediatorNc;
     holder.drive = drive;
+    keepRunTimeout(this.ctx.stateDir, req.runId, req.timeout, this.ctx.log);
     holder.activated = false;
     const activation = waitForActivationStatus(mediator.kv, this.ctx.endpoint, req.runId, req.epoch, drive, resumeActivated)
       .then(() => { holder.activated = true; });
@@ -1348,6 +1351,8 @@ export class RunHosting {
       const recover = out.status === "released" && brokerInterrupted && holder.activated
         && !this.cancelPending(req.runId);
       if (recover) this.recovering.add(req.runId);
+      // A run a stopping manager lets go of stays recorded running, and the next boot takes it back.
+      if (!this.stopping) keepRunTimeout(this.ctx.stateDir, req.runId, DEFAULT_CHECKPOINT_TIMEOUT, this.ctx.log);
       this.free(holder);
       // The activation wait reads the record over this connection; it finishes before the drain.
       await activation.catch(() => undefined);

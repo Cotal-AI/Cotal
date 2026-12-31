@@ -16,7 +16,7 @@
  */
 import { execFile as execFileProc, spawn as spawnProc, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect as connectSocket, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -37,7 +37,7 @@ const {
   mintGeneration, mintAcceptedToken, withIssuerSession, readRunAdmission, EP_UNBOUND_CALLER_AUTHORITY,
   issuedPermitsSubject, issuedPermitsPattern, chatSubject, registry, eventChannel, LEASE_TTL_MS,
   instanceOnlyManagerCapabilities, runCallerCapabilities, createRunAdmission, admissionBucket,
-  activateRun, wfjSubject, createRunSpec, recordRunProgram, readRunRecord, startTimerWriter, writeRunStatus,
+  activateRun, wfjSubject, createRunSpec, recordRunProgram, readRunRecord, recordsBucket, startTimerWriter, writeRunStatus,
 } = await import("../../packages/core/dist/index.js");
 const { jetstream, jetstreamManager } = await import("@nats-io/jetstream");
 type EpCallerT = import("@cotal-ai/core").EpCaller;
@@ -49,7 +49,7 @@ type RunJournalRowT = import("@cotal-ai/core").RunJournalRow;
 type ConnectorT = import("@cotal-ai/core").Connector;
 type LaunchOptsT = import("@cotal-ai/core").LaunchOpts;
 type LaunchSpecT = import("@cotal-ai/core").LaunchSpec;
-const { authDir, saveSpaceAuth, recordMesh, removeMesh, userAuthStateDir } = await import("@cotal-ai/workspace");
+const { authDir, saveSpaceAuth, recordMesh, removeMesh, spaceSegment, userAuthStateDir } = await import("@cotal-ai/workspace");
 const { agentLifecycleSecretFilePaths } = await import("@cotal-ai/workspace");
 const { Manager, RunHosting } = await import("../../implementations/manager/dist/index.js");
 // Importing the runtime is what registers the `cotal-lang` run host the manager resolves.
@@ -1322,6 +1322,96 @@ try {
     await waitForRunGate(callB);
   }
 
+  console.log("A8c. a restart keeps a run's own default timeout, and a damaged record parks only its own run");
+  {
+    const start = async (source: string, file: string, asks: string, extra: Record<string, unknown> = {}): Promise<string> => {
+      const r = await callB("run-start", { source, file, ...extra });
+      const runId = (r.data as { runId?: string } | undefined)?.runId ?? "";
+      if (!await until(async () => pending(await statusB(runId), asks), 15_000)) throw new Error(`${file} did not park: ${JSON.stringify(r)}`);
+      return runId;
+    };
+    const lines: string[] = [];
+    const real = { log: console.log, error: console.error };
+    /** Stop the manager, do something to the records it left, and start it again in the same folder. */
+    const restart = async (meanwhile: () => Promise<void> = async () => {}): Promise<void> => {
+      await mgrB?.stop({ withAgents: true });
+      await meanwhile();
+      lines.length = 0;
+      mgrB = new Manager({ space: spaceA, servers: brokerA.servers, runtime: "pty", workspaceRoot: wsA });
+      await mgrB.start();
+      const next = await resolveService(nc!, spaceA, "manager", caller, { deadlineMs: 10_000 });
+      callB = async (command, args) => (await invokeCommand(nc!, spaceA, next, command, args, { deadlineMs: 30_000, currentEpoch: async () => next.responder.epoch,
+        ...(command === "run-answer" ? { target: { mode: "self" as const } } : {}) })).reply;
+      await waitForRunGate(callB);
+    };
+    const takenBack = async (runId: string, epoch: number) => {
+      const v = await until(async () => { const now = await statusB(runId); return now?.status?.epoch === epoch ? now : undefined; }, 10_000);
+      return v ?? await statusB(runId);
+    };
+    for (const k of ["log", "error"] as const) console[k] = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); real[k](...a); };
+    const reader = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: "manager", takeoverId: newTakeoverId() } }), tls: false }) });
+    try {
+      const TIMED = 'await checkpoint("first", "First?", { timeout: "10m" });\nawait checkpoint("second", "Second?");\nawait checkpoint("third", "Third?");\n';
+      const timed = await start(TIMED, "timed.cotal.js", "First?", { timeout: "20m" });
+      const windowOf = async (asks: string) => {
+        const row = await until(async () => pending(await statusB(timed), asks), 15_000);
+        return row?.deadlineAt === undefined ? undefined : Math.round((row.deadlineAt - row.startedAt) / 60_000);
+      };
+      await restart();
+      await takenBack(timed, 2);
+      await callB("run-answer", { runId: timed, stepKey: "/checkpoint:first#0", value: "go" });
+      const second = await windowOf("Second?");
+      await restart();
+      await takenBack(timed, 3);
+      await callB("run-answer", { runId: timed, stepKey: "/checkpoint:second#0", value: "go" });
+      c("a question first asked after a restart keeps the default timeout the run was started with, and after a second restart too",
+        second === 20 && await windowOf("Third?") === 20, { second, third: await windowOf("Third?") });
+      const kept = join(wsA, ".cotal", spaceSegment(spaceA), "run-timeouts", timed);
+      const during = existsSync(kept);
+      await callB("run-answer", { runId: timed, stepKey: "/checkpoint:third#0", value: "go" });
+      const ended = await until(async () => { const v = await statusB(timed); return stateOf(v) === "completed" ? v : undefined; }, 15_000);
+      c("and nothing of it is left once the run has ended", during && ended !== undefined && !existsSync(kept), { during, after: existsSync(kept), state: ended?.status?.state });
+
+      const whole = await start(CHECKPOINT, "whole.cotal.js", "Ship it?");
+      const program = await start(CHECKPOINT, "newer-program.cotal.js", "Ship it?");
+      const status = await start(CHECKPOINT, "torn-status.cotal.js", "Ship it?");
+      const kv = await openRecordsBucket(reader, spaceA);
+      const key = { program: `program.manager.${program}`, status: `run.manager.${status}.status` };
+      /** Write one record of a run as its driver. */
+      const write = async (runId: string, at: string, body: string): Promise<void> => {
+        const driver = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-driver", { runDriver: { endpoint: "manager", runId, takeoverId: newTakeoverId(), instanceId: mintLifecycleUid(), epoch: 9 } }), tls: false }) });
+        try { await jetstream(driver).publish(`$KV.${recordsBucket(spaceA)}.${at}`, body); }
+        finally { await driver.close(); }
+      };
+      const good = { program: "", status: "" };
+      // One program carries a field this release does not know, and one status is cut off.
+      await restart(async () => {
+        good.program = (await kv.get(key.program))!.string();
+        good.status = (await kv.get(key.status))!.string();
+        await write(program, key.program, JSON.stringify({ ...JSON.parse(good.program) as object, later: true }));
+        await write(status, key.status, good.status.slice(0, -5));
+      });
+      const back = await takenBack(whole, 2);
+      // Past the first retry, which a failed scan would start after a second.
+      await wait(1_500);
+      c("a restart takes back the whole run beside two whose records cannot be read", back?.status?.epoch === 2 && pending(back, "Ship it?") !== undefined, back?.status);
+      const named = (runId: string, why: RegExp) => lines.filter((l) => l.includes(`run ${runId} stays parked, its record cannot be read: `) && why.test(l)).length;
+      c("names each of the two once with its reason, and the scan does not fail",
+        named(program, /carries the unknown field "later"/) === 1 && named(status, /does not decode as JSON/) === 1 && !lines.some((l) => l.includes("boot reconcile failed")), lines);
+      await write(program, key.program, good.program);
+      await write(status, key.status, good.status);
+      await restart();
+      const both = [await takenBack(program, 2), await takenBack(status, 2)];
+      c("and both are taken back by the next start once their records can be read", both.every((v) => v?.status?.epoch === 2 && pending(v, "Ship it?") !== undefined), both.map((v) => v?.status));
+      for (const runId of [whole, program, status]) await callB("run-answer", { runId, stepKey: "/checkpoint:approve#0", value: "go" });
+      const finished = await until(async () => (await Promise.all([whole, program, status].map(async (runId) => stateOf(await statusB(runId))))).every((state) => state === "completed") || undefined, 15_000);
+      c("all three then take their answer and complete", finished === true);
+    } finally {
+      Object.assign(console, real);
+      await reader.close();
+    }
+  }
+
   console.log("A9. the same manager resumes a hosted run after a broker outage");
   {
     const file = join(wsA, "outage.cotal.js");
@@ -1574,7 +1664,7 @@ await successorRelay?.close();
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 136;
+const EXPECTED_CELLS = 142;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;

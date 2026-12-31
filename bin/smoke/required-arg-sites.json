@@ -15,7 +15,7 @@
   "bin/smoke/run-admission-restart-live.smoke.ts": 1,
   "bin/smoke/run-broker-outage-live.smoke.ts": 3,
   "bin/smoke/run-cancel-live.smoke.ts": 2,
-  "bin/smoke/run-host-live.smoke.ts": 22,
+  "bin/smoke/run-host-live.smoke.ts": 24,
   "bin/smoke/run-ps-latency.smoke.ts": 2,
   "bin/smoke/run-resume-modes.smoke.ts": 4,
   "bin/smoke/run-status-program-identity.smoke.ts": 2,

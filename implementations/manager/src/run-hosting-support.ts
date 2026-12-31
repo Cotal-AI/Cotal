@@ -1,6 +1,6 @@
-import type { KV } from "@nats-io/kv";
+import type { KV, KvEntry } from "@nats-io/kv";
 import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
-import { EpEnvelopeError, readRunRecord, rejectionText, RUN_ACTIVATION_WAIT_MS, RunJournalPrefixTruncated, RunJournalRecordMalformed, RunJournalReplayIncomplete, type RunHostDrive, type RunHostOutcome } from "@cotal-ai/core";
+import { decodeEntry, EpEnvelopeError, readRunProgram, readRunRecord, rejectionText, RUN_ACTIVATION_WAIT_MS, RunJournalPrefixTruncated, RunJournalRecordMalformed, RunJournalReplayIncomplete, type RunHostDrive, type RunHostOutcome, type RunStatusValue } from "@cotal-ai/core";
 
 /** Close the scan's dedicated operator connection to end an outstanding broker read. */
 export function stopRunScanOnAbort(nc: NatsConnection, signal: AbortSignal, log: (line: string) => void): () => void {
@@ -17,6 +17,24 @@ export function journalDamaged(error: unknown): boolean {
   } catch {
     return false; // An error that cannot be inspected is none of these, and the caller reports it as it came.
   }
+}
+
+/** Whether a run's record or program was read and is not one. As with a journal, any other failure is about the way to it. */
+export function recordDamaged(error: unknown): boolean {
+  try {
+    return error instanceof EpEnvelopeError && error.code === "internal";
+  } catch {
+    return false;
+  }
+}
+
+/** The status and the program of a run that is recorded running, or `undefined` for any other. `listed` is its status
+ *  in the inventory, which only discovers candidates: the attempt a takeover derives comes from the record read here. */
+export async function readRunningRun(kv: KV, endpoint: string, runId: string, listed: KvEntry | undefined) {
+  if (listed === undefined || decodeEntry<RunStatusValue | null>(listed, listed.key)?.state !== "running") return undefined;
+  const status = (await readRunRecord(kv, endpoint, runId))?.status;
+  if (status === undefined || status.value.state !== "running") return undefined;
+  return { status, program: await readRunProgram(kv, endpoint, runId) };
 }
 
 /** A validation problem without its rendered source frame (the caller holds the source). */
