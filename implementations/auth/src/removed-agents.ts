@@ -8,12 +8,14 @@
  *
  * No line logged here names a file, because the name is the digest of a secret.
  */
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import type { ActorRow } from "./actor-row.js";
 
 const FOLDER = "removed-agents", SWITCH = "on";
+/** The state folders whose service in this process has this off. That holds also where the switch can't be deleted. */
+const off = new Set<string>();
 const KEYS = "actor,lifecycleUid,owner,removedAt,v";
 /** A record counts for 29 days. With a sweep every 12 hours none lies there longer than 30. */
 const KEEP_MS = 29 * 24 * 3_600_000;
@@ -70,12 +72,15 @@ function load(file: string): { at: number; record?: RemovedAgent } | undefined {
 
 const counts = (at: number): boolean => { const age = Date.now() - at; return age >= -AHEAD_MS && age < KEEP_MS; };
 
+const isOn = (dir: string, folder: string): boolean =>
+  !off.has(resolve(dir)) && lstatSync(join(folder, SWITCH), { throwIfNoEntry: false })?.isFile() === true;
+
 /** Record a removal under the digest the grant row holds, where the host has this on. A failure is logged and
  *  never stops the removal. */
 export function recordRemovedAgent(dir: string, row: Pick<ActorRow, "owner" | "actor" | "lifecycleUid" | "tokenHash">): void {
   try {
     const folder = folderOf(dir);
-    if (folder === undefined || !existsSync(join(folder, SWITCH)) || row.lifecycleUid === undefined || !/^[0-9a-f]{64}$/.test(row.tokenHash ?? "")) return;
+    if (folder === undefined || !isOn(dir, folder) || row.lifecycleUid === undefined || !/^[0-9a-f]{64}$/.test(row.tokenHash ?? "")) return;
     writeSecretFileAtomic(join(folder, `${row.tokenHash}.json`),
       JSON.stringify({ v: 1, owner: row.owner, actor: row.actor, lifecycleUid: row.lifecycleUid, removedAt: new Date().toISOString() }));
   } catch (e) {
@@ -127,11 +132,12 @@ export function eraseRemovedAgents(dir: string, whose: { owner: string } | "spac
  *  the folder. Returns what ends that. A failure is logged and stops nothing. */
 export function openRemovedAgents(dir: string, on: boolean, log: (line: string) => void): () => void {
   const folder = join(dir, FOLDER);
+  if (on) off.delete(resolve(dir)); else off.add(resolve(dir));
   const pass = () => {
     try {
       if (!on) {
         // The switch goes first: where an old record can't be deleted, nothing new is recorded all the same.
-        if (lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) { mkSecretDir(folder); rmSync(join(folder, SWITCH), { force: true }); }
+        if (lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) { mkSecretDir(folder); rmSync(join(folder, SWITCH), { recursive: true, force: true }); }
         return eraseRemovedAgents(dir, "space");
       }
       lstatSync(dir); // An erased space is not made again.

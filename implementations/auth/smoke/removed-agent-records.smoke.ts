@@ -228,6 +228,16 @@ try {
     chmodSync(kept, 0o700);
     mock.timers.tick(12 * HOUR);
     check("off again: what could not be deleted is tried again after 12 hours", first && !existsSync(join(off, "removed-agents")));
+    // A switch that could not be deleted is still there.
+    const secret = newActorToken(), row = { owner, actor: "switched", lifecycleUid: mintLifecycleUid(), tokenHash: secret.tokenHash };
+    const inOff = () => readdirSync(join(off, "removed-agents")).sort().join();
+    mkdirSync(join(off, "removed-agents"));
+    writeFileSync(join(off, "removed-agents", "on"), "");
+    recordRemovedAgent(off, row);
+    const still = inOff();
+    openRemovedAgents(off, true, (l) => lines.push(l))();
+    recordRemovedAgent(off, row);
+    check("off again: a switch that can't be deleted turns nothing on, until a service is started with the option", still === "on" && inOff() === [`${secret.tokenHash}.json`, "on"].sort().join(), { still, now: inOff().length });
     stop();
   } finally { mock.timers.reset(); rmSync(off, { recursive: true, force: true }); }
   const leaked = lines.filter((l) => agents.some((x) => l.includes(x.actorToken) || l.includes(x.digest)));
