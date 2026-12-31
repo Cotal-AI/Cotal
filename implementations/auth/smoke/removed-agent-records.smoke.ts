@@ -185,7 +185,7 @@ try {
   eraseRemovedAgents(a.stateDir, { owner });
   const left = [await exchange(mine), await exchange(broken), await exchange(theirs)];
   check("erase: one owner's records and the unreadable one are gone, another owner's stays",
-    readdirSync(folder).join() === `${theirs.digest}.json` && uniform(left[0]!) && uniform(left[1]!) && told(left[2]!, theirs), left);
+    readdirSync(folder).filter((name) => name !== "on").join() === `${theirs.digest}.json` && uniform(left[0]!) && uniform(left[1]!) && told(left[2]!, theirs), left);
   eraseRemovedAgents(a.stateDir, "space");
   check("erase: a space's records go with their folder", !existsSync(folder));
 
@@ -205,10 +205,31 @@ try {
   check("budget: thirty answers that it can't be checked spend it too, and a living agent still signs in", same === 30 && over.status === 429 && signedIn(r), { same, over, living: r.status });
 
   // ---- off again ----
+  mkdirSync(locked, { recursive: true });
+  writeFileSync(join(locked, "x"), "");
+  chmodSync(locked, 0o500);
+  await start();
+  const beside = removed("beside");
+  r = await exchange(beside);
+  check("off again: where an old record can't be deleted, that is logged and nothing new is recorded",
+    existsSync(stuck.file) && !existsSync(beside.file) && uniform(r) && lines.some((l) => l.includes("the records of removed agents could not be deleted (EACCES)")), r);
+  chmodSync(locked, 0o700);
   await start();
   r = await exchange(theirs);
   const later = removed("later");
   check("off again: a start without the option deletes the records, and nothing new is recorded", !existsSync(folder) && uniform(r) && uniform(await exchange(later)), r);
+  const off = mkdtempSync(join(tmpdir(), "removed-agents-")), kept = join(off, "removed-agents", "kept");
+  mkdirSync(kept, { recursive: true });
+  writeFileSync(join(kept, "x"), "");
+  chmodSync(kept, 0o500);
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const stop = openRemovedAgents(off, false, (l) => lines.push(l)), first = existsSync(kept);
+    chmodSync(kept, 0o700);
+    mock.timers.tick(12 * HOUR);
+    check("off again: what could not be deleted is tried again after 12 hours", first && !existsSync(join(off, "removed-agents")));
+    stop();
+  } finally { mock.timers.reset(); rmSync(off, { recursive: true, force: true }); }
   const leaked = lines.filter((l) => agents.some((x) => l.includes(x.actorToken) || l.includes(x.digest)));
   check("no log line holds a secret or its digest", lines.length > 0 && leaked.length === 0, leaked.length);
 } catch (e) {

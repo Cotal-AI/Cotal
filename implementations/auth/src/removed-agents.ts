@@ -3,17 +3,17 @@
  *
  * While a host has this on, removing a managed agent's grant leaves one file,
  * `<state dir>/removed-agents/<SHA-256 of the agent's secret>.json`, which names the agent and the time. Only a
- * caller that still holds the secret finds it. The folder is the switch for every process that removes grants:
- * a service started with the option makes it, a service started without deletes it with all records.
+ * caller that still holds the secret finds it. The file `on` in that folder is the switch for every process that
+ * removes grants: a service started with the option writes it, a service started without deletes it before the records.
  *
  * No line logged here names a file, because the name is the digest of a secret.
  */
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import type { ActorRow } from "./actor-row.js";
 
-const FOLDER = "removed-agents";
+const FOLDER = "removed-agents", SWITCH = "on";
 const KEYS = "actor,lifecycleUid,owner,removedAt,v";
 /** A record counts for 29 days. With a sweep every 12 hours none lies there longer than 30. */
 const KEEP_MS = 29 * 24 * 3_600_000;
@@ -75,7 +75,7 @@ const counts = (at: number): boolean => { const age = Date.now() - at; return ag
 export function recordRemovedAgent(dir: string, row: Pick<ActorRow, "owner" | "actor" | "lifecycleUid" | "tokenHash">): void {
   try {
     const folder = folderOf(dir);
-    if (folder === undefined || row.lifecycleUid === undefined || !/^[0-9a-f]{64}$/.test(row.tokenHash ?? "")) return;
+    if (folder === undefined || !existsSync(join(folder, SWITCH)) || row.lifecycleUid === undefined || !/^[0-9a-f]{64}$/.test(row.tokenHash ?? "")) return;
     writeSecretFileAtomic(join(folder, `${row.tokenHash}.json`),
       JSON.stringify({ v: 1, owner: row.owner, actor: row.actor, lifecycleUid: row.lifecycleUid, removedAt: new Date().toISOString() }));
   } catch (e) {
@@ -101,10 +101,11 @@ export function removedAgentAnswer(dir: string, caller: { owner: string; actor: 
     error: `agent exchange refused: this agent was removed at ${removedAt} - start it again if it should still run` } };
 }
 
-/** Delete every file in the folder that `which` picks. Throws at the end when one could not be deleted. */
+/** Delete every record in the folder that `which` picks. Throws at the end when one could not be deleted. */
 function deleteFrom(folder: string, which: (found: NonNullable<ReturnType<typeof load>>) => boolean): void {
   let failed: string | undefined;
   for (const name of readdirSync(folder)) {
+    if (name === SWITCH) continue;
     try {
       const file = join(folder, name), found = load(file);
       if (found !== undefined && which(found)) rmSync(file, { recursive: true, force: true });
@@ -122,19 +123,24 @@ export function eraseRemovedAgents(dir: string, whose: { owner: string } | "spac
   if (folder !== undefined) deleteFrom(folder, ({ record }) => record === undefined || record.owner === owner);
 }
 
-/** Apply the host's choice to one space: make the folder and delete what is due now and every 12 hours, or delete
+/** Apply the host's choice to one space, now and every 12 hours: make the folder and delete what is due, or delete
  *  the folder. Returns what ends that. A failure is logged and stops nothing. */
 export function openRemovedAgents(dir: string, on: boolean, log: (line: string) => void): () => void {
+  const folder = join(dir, FOLDER);
   const pass = () => {
     try {
-      if (!on) return eraseRemovedAgents(dir, "space");
+      if (!on) {
+        // The switch goes first: where an old record can't be deleted, nothing new is recorded all the same.
+        if (lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) { mkSecretDir(folder); rmSync(join(folder, SWITCH), { force: true }); }
+        return eraseRemovedAgents(dir, "space");
+      }
       lstatSync(dir); // An erased space is not made again.
-      mkSecretDir(join(dir, FOLDER));
-      deleteFrom(folderOf(dir)!, ({ at }) => !counts(at));
+      mkSecretDir(folder);
+      writeSecretFileAtomic(join(folderOf(dir)!, SWITCH), "");
+      deleteFrom(folder, ({ at }) => !counts(at));
     } catch (e) { log(`auth-service: the records of removed agents could not be ${on ? "kept up" : "deleted"} (${codeOf(e)})`); }
   };
   pass();
-  if (!on) return () => {};
   const timer = setInterval(pass, SWEEP_MS);
   timer.unref();
   return () => clearInterval(timer);
