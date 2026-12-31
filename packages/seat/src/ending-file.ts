@@ -107,6 +107,21 @@ export function flushEndingDirectory(dir: string): void {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
+/** A note that says a run has ended is wrong while its program is alive. It says "running" again, or it is removed, so
+ *  that no later start rests on it. */
+export function correctEndedNote(target: RunEndingTarget): void {
+  try {
+    updateRunEnding(target, (row) => {
+      if (row.state === "running" || row.state === "requested") return row;
+      const { cause: _cause, ...open } = row;
+      return { ...open, state: "running", at: Date.now() };
+    });
+  } catch (error) {
+    if (error instanceof DifferentRunEnding || error instanceof BusyRunEnding) return;
+    try { removeRunEnding(target); } catch { /* A note that can be neither read nor removed starts nothing. */ }
+  }
+}
+
 /** A reservation may be torn after a failed in-place write. Its unique run path still belongs to
  * this run. Remove only a private regular file, and do not claim a durable removal without proof. */
 export function removeRunEnding(target: RunEndingTarget): void {
