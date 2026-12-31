@@ -134,10 +134,12 @@ const everything = (): MeshAgent => {
   const agent = everything(), before = waiting(agent);
   const both = await call(agent, { peek: true, discard: "history" }), alone = await call(agent, { channel: "builds" });
   check("peek with discard, and a channel without discard, are refused and clear nothing", both.isError && alone.isError && waiting(agent) === before, { both, alone });
-  const gone = new AbortController();
-  gone.abort();
-  await call(agent, { discard: "history" }, gone.signal);
-  check("a caller that has gone clears nothing", waiting(agent) === before, waiting(agent));
+  const caller = new AbortController(), clearing = call(agent, { discard: "history" }, caller.signal);
+  caller.abort();
+  const { text } = await clearing;
+  check("a caller that goes while the call waits clears nothing", text === "Nothing was cleared, because the caller had gone." && waiting(agent) === before, { text, left: waiting(agent) });
+  const refusal = await call(agent, { discard: "history" }, caller.signal).then(() => "none", (e: Error) => e.name);
+  check("a call whose caller has already gone is refused and clears nothing", refusal === "AbortError" && waiting(agent) === before, { refusal, left: waiting(agent) });
 }
 
 {
