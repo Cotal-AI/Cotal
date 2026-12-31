@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import * as nodeModule from "node:module";
 import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -254,7 +255,7 @@ export function observeExecutionVersion(root: string): string {
   return meta.version;
 }
 
-function executionProgram(root: string, verifyInventory: boolean, warn?: (message: string) => void): { root: string; entry: string; retained: boolean } {
+function executionProgram(root: string, verifyInventory: InventoryCheck, warn?: (message: string) => void): { root: string; entry: string; retained: boolean } {
   const installed = realpathSync.native(root), descriptorPath = executionDescriptorPath(installed);
   const initial = () => ({ root: installed, entry: import.meta.url.endsWith(".ts") && installed === realpathSync.native(dirname(fileURLToPath(import.meta.url)))
     ? join(installed, "cotal-program.ts") : join(installed, "dist", "cotal-program.js"), retained: false });
@@ -337,9 +338,66 @@ function executionProgram(root: string, verifyInventory: boolean, warn?: (messag
 }
 
 type ExecutionProgram = { root: string; entry: string; retained: boolean };
+/** Which files of a retained generation are verified: every one before the start, none, or with "loads" each module only when Node loads it. */
+type InventoryCheck = boolean | "loads";
 type GenerationIdentity = { id: string; version: string; inventorySha256: string };
 
-function retainedProgram(installed: string, generation: GenerationIdentity, verifyInventory: boolean): ExecutionProgram {
+const REINSTALL = "; reinstall with npm install -g cotal-ai@latest";
+/** The files that Node runs as a module. */
+const MODULE_FILE = /\.[cm]?[jt]s$/;
+
+/** Verify a retained generation for one short command, which loads a few of its thousands of modules. Here the names of all files are compared,
+ *  and every file that is no module is verified. A module is verified when Node loads it, and Node runs the bytes that were verified. A changed
+ *  module that the command never loads goes unnoticed; every other command still verifies the whole generation. */
+function verifyWhatLoads(root: string, inventory: ExecutionInventoryEntry[]): void {
+  const listed = new Map<string, ExecutionInventoryEntry>(), found = new Set<string>(), folders = new Set<string>();
+  for (const row of inventory) listed.set(row.path, row);
+  const differs = (name: string): Error => new Error(`retained execution inventory differs: ${name}`);
+  const walk = (directory: string, prefix: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const name = prefix + entry.name;
+      if (entry.isDirectory()) { walk(join(directory, entry.name), `${name}/`); continue; }
+      const row = listed.get(name);
+      if (!row || (row.link === undefined ? !entry.isFile() : readlinkSync(join(directory, entry.name)) !== row.link)) throw differs(name);
+      found.add(name);
+    }
+  };
+  walk(root, "");
+  for (const row of inventory) if (!found.has(row.path)) throw differs(row.path);
+  const protectedFolder = (path: string): void => {
+    if (folders.has(path)) return;
+    folders.add(path);
+    protectedExecutionEntry(path);
+    if (path !== root) protectedFolder(dirname(path));
+  };
+  const verified = (path: string): Buffer => {
+    const name = relative(root, path), row = listed.get(name);
+    if (!row || !row.sha256) throw differs(name);
+    protectedFolder(dirname(path));
+    protectedExecutionEntry(path);
+    const bytes = readFileSync(path);
+    if (executionSha256(bytes) !== row.sha256) throw differs(name);
+    return bytes;
+  };
+  for (const row of inventory) if (row.sha256 && !MODULE_FILE.test(row.path)) verified(join(root, row.path));
+  nodeModule.registerHooks({
+    load: (url, context, next) => {
+      const path = url.startsWith("file:") ? fileURLToPath(url) : "";
+      if (!path.startsWith(root + sep)) return next(url, context);
+      let source: Buffer;
+      try { source = verified(path); }
+      catch (error) {
+        // An error that is thrown to the program here could be caught there, and the program would go on.
+        fs.writeSync(2, `${error instanceof Error ? error.message : String(error)}${REINSTALL}\n`);
+        process.exit(1);
+      }
+      const loaded = next(url, context);
+      return loaded.source === null || loaded.source === undefined ? loaded : { ...loaded, source };
+    },
+  });
+}
+
+function retainedProgram(installed: string, generation: GenerationIdentity, verifyInventory: InventoryCheck): ExecutionProgram {
   const store = executionStore(installed), container = join(store, generation.id), selected = join(container, "cotal-ai");
   for (const path of [store, container, selected]) {
     const info = lstatSync(path);
@@ -347,13 +405,16 @@ function retainedProgram(installed: string, generation: GenerationIdentity, veri
     protectedExecutionEntry(path);
   }
   const canonicalSelected = realpathSync.native(selected);
+  let inventory: unknown;
   if (verifyInventory) {
-    const inventory = executionRecord(join(container, "inventory.json"));
+    inventory = executionRecord(join(container, "inventory.json"));
     if (!Array.isArray(inventory) || executionSha256(JSON.stringify(inventory)) !== generation.inventorySha256 ||
-        JSON.stringify(executionInventory(canonicalSelected)) !== JSON.stringify(inventory)) throw new Error("retained execution inventory differs");
+        (verifyInventory !== "loads" && JSON.stringify(executionInventory(canonicalSelected)) !== JSON.stringify(inventory))) throw new Error("retained execution inventory differs");
   }
   const meta = object(JSON.parse(readFileSync(join(canonicalSelected, "package.json"), "utf8")));
   if (meta.name !== "cotal-ai" || meta.version !== generation.version) throw new Error("retained execution manifest differs");
+  // Last, because the hooks that it sets stay for the whole process.
+  if (verifyInventory === "loads") verifyWhatLoads(canonicalSelected, inventory as ExecutionInventoryEntry[]);
   return { root: canonicalSelected, entry: join(canonicalSelected, "dist", "cotal-program.js"), retained: true };
 }
 
@@ -379,7 +440,7 @@ export function replacedGeneration(installed: string, descriptor: ExecutionDescr
  *  generation, or on the first retained update the installed tree, which publication leaves in place.
  *  Without a recorded one, `counted` requires that no other generation exists, so that the installed
  *  tree is not mistaken for the release before an earlier retained one. */
-function previousProgram(installed: string, descriptor: Record<string, unknown>, verifyInventory: boolean, counted: boolean): ExecutionProgram {
+function previousProgram(installed: string, descriptor: Record<string, unknown>, verifyInventory: InventoryCheck, counted: boolean): ExecutionProgram {
   const generation = object(descriptor.generation);
   if (descriptor.previous !== undefined) {
     const previous = object(descriptor.previous);
@@ -823,12 +884,18 @@ export function handOverToApp(io: HandoverIo, linked = false): void {
   try { io.execve!(decision.command, [decision.command].concat(io.args), io.env); } catch { /* the npm copy runs as before */ }
 }
 
+/** Every running agent starts `agent-bearer` for each renewal of its sign-in, so that command verifies what it loads. Node before 22.15 can't, and
+ *  verifies every file as all other commands do. */
+function startInventoryCheck(): InventoryCheck {
+  return process.argv[2] === "agent-bearer" && typeof nodeModule.registerHooks === "function" ? "loads" : true;
+}
+
 /** The program of this copy that runs, after `handOver` had its turn: what the choice has to say, and an error in it, matter only when nothing took this start over. */
 export function chooseExecutionProgram(root: string, handOver: ((selectedRoot: string, runs: boolean) => void) | undefined, say: (line: string) => void): ReturnType<typeof selectExecutionProgram> | undefined {
   const lines: string[] = [];
   let selected: ReturnType<typeof selectExecutionProgram> | undefined;
-  try { selected = executionProgram(root, true, line => lines.push(line)); }
-  catch (error) { lines.push(`${error instanceof Error ? error.message : String(error)}; reinstall with npm install -g cotal-ai@latest`); }
+  try { selected = executionProgram(root, startInventoryCheck(), line => lines.push(line)); }
+  catch (error) { lines.push(`${error instanceof Error ? error.message : String(error)}${REINSTALL}`); }
   if (handOver) handOver(selected ? selected.root : root, Boolean(selected));
   lines.forEach(say);
   return selected;

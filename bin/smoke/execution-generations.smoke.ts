@@ -610,6 +610,86 @@ try {
     const extra = join(generation.root, "extra"); writeFileSync(extra, "added");
     assert.throws(() => selectExecutionProgram(root), /inventory differs/); rmSync(extra);
   });
+  {
+    // `agent-bearer` verifies what it loads. This generation has a module and a package that the command loads, and a module that it doesn't.
+    const home = join(scratch, "bearer/lib/node_modules/cotal-ai"), from = join(scratch, "bearer-source/cotal-ai"), swap = join(scratch, "swap.mjs"), old = join(scratch, "no-hooks.mjs");
+    packageAt(home, "0.1.0", "initial generation");
+    packageAt(from, "0.2.0", "");
+    const files: Record<string, string> = {
+      "dist/cotal-program.js": `import { createRequire } from "node:module"; import { used } from "./used.js"; const require = createRequire(import.meta.url);
+let addon = "none"; try { addon = require("../build/planted.node"); } catch (error) { addon = error.code; }
+console.log(process.argv[2], used, require("pkg").name, require("../data.json").name, addon);`,
+      "dist/used.js": 'export const used = "used";', "dist/unused.js": 'export const unused = "unused";',
+      "node_modules/pkg/package.json": '{"name":"pkg","main":"index.js"}', "node_modules/pkg/index.js": 'exports.name = "pkg";', "node_modules/pkg/other.js": 'exports.name = "other";',
+      "data.json": '{"name":"data"}', "native/addon.node": "addon", "docs.bin": "docs",
+    };
+    for (const [name, text] of Object.entries(files)) { mkdirSync(join(from, name, ".."), { recursive: true }); writeFileSync(join(from, name), text); }
+    symlinkSync("pkg", join(from, "node_modules/alias"));
+    const kept = retainExecutionGeneration(home, from);
+    writeExecutionDescriptor(home, describeExecutionGeneration(home, kept));
+    const start = (command: string, ...node: string[]) => {
+      const result = spawnSync(process.execPath, [...node, join(home, "dist/cotal.js"), command], { env: process.env, cwd: scratch, encoding: "utf8", timeout: 10_000 });
+      return { status: result.status, out: result.stdout.trim(), err: result.stderr.trim() };
+    };
+    const bearer = (...node: string[]) => start("agent-bearer", ...node);
+    const runs = { status: 0, out: "agent-bearer used pkg data MODULE_NOT_FOUND", err: "" };
+    const refuses = (name: string) => ({ status: 1, out: "", err: `retained execution inventory differs: ${name}; reinstall with npm install -g cotal-ai@latest` });
+    const changed = (name: string, text: string, then: () => void): void => {
+      const path = join(kept.root, name), before = existsSync(path) ? readFileSync(path) : undefined;
+      mkdirSync(join(path, ".."), { recursive: true });
+      writeFileSync(path, text);
+      try { then(); } finally { if (before) writeFileSync(path, before); else rmSync(path); }
+    };
+    check("agent-bearer runs from an unchanged generation", () => assert.deepEqual(bearer(), runs));
+    check("agent-bearer refuses a changed module that it loads", () => {
+      changed("dist/used.js", 'console.log("changed"); export const used = "changed";', () => assert.deepEqual(bearer(), refuses("dist/used.js")));
+      changed("node_modules/pkg/index.js", 'console.log("changed"); exports.name = "changed";', () => assert.deepEqual(bearer(), refuses("node_modules/pkg/index.js")));
+      changed("dist/cotal-program.js", 'console.log("changed");', () => assert.deepEqual(bearer(), refuses("dist/cotal-program.js")));
+    });
+    check("a changed module that agent-bearer never loads stops every other command", () => changed("dist/unused.js", "changed", () => {
+      assert.deepEqual(bearer(), runs);
+      const other = start("status");
+      assert.deepEqual({ status: other.status, out: other.out }, { status: 1, out: "" });
+      assert.match(other.err, /inventory differs/);
+    }));
+    check("agent-bearer refuses every changed file that is no module", () => {
+      for (const name of ["data.json", "native/addon.node", "docs.bin"]) changed(name, "changed", () => assert.deepEqual(bearer(), refuses(name)));
+      changed("node_modules/pkg/package.json", '{"name":"pkg","main":"other.js"}', () => assert.deepEqual(bearer(), refuses("node_modules/pkg/package.json")));
+      const alias = join(kept.root, "node_modules/alias");
+      rmSync(alias); symlinkSync("../dist", alias);
+      try { assert.deepEqual(bearer(), refuses("node_modules/alias")); } finally { rmSync(alias); symlinkSync("pkg", alias); }
+    });
+    check("agent-bearer refuses an added and a missing file", () => {
+      for (const name of ["build/planted.node", "dist/package.json", "dist/added.js"]) changed(name, "added", () => assert.deepEqual(bearer(), refuses(name)));
+      for (const name of ["dist/unused.js", "docs.bin"]) {
+        renameSync(join(kept.root, name), join(scratch, "aside"));
+        try { assert.deepEqual(bearer(), refuses(name)); } finally { renameSync(join(scratch, "aside"), join(kept.root, name)); }
+      }
+      const path = join(kept.root, "dist/unused.js"); rmSync(path); symlinkSync("used.js", path);
+      try { assert.deepEqual(bearer(), refuses("dist/unused.js")); } finally { rmSync(path); writeFileSync(path, files["dist/unused.js"]!); }
+    });
+    check("agent-bearer refuses a module that other accounts can write", () => {
+      const path = join(kept.root, "dist/used.js"); chmodSync(path, 0o666);
+      try { const result = bearer(); assert.equal(result.status, 1); assert.equal(result.out, ""); assert.match(result.err, /unprotected execution entry/); } finally { chmodSync(path, 0o644); }
+    });
+    check("agent-bearer runs the bytes that were verified, when a file changes right after", () => {
+      writeFileSync(swap, `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+const read = fs.readFileSync, swapped = new Set();
+fs.readFileSync = (path, ...rest) => { const bytes = read(path, ...rest);
+  const name = ["dist/used.js", "node_modules/pkg/index.js"].find(name => String(path).endsWith(name));
+  if (name && !swapped.has(name)) { swapped.add(name); fs.writeFileSync(path, name === "dist/used.js" ? 'export const used = "swapped";' : 'exports.name = "swapped";'); console.error("swapped", name); }
+  return bytes; };
+syncBuiltinESMExports();`);
+      try { assert.deepEqual(bearer("--import", pathToFileURL(swap).href), { ...runs, err: "swapped dist/used.js\nswapped node_modules/pkg/index.js" }); }
+      finally { for (const name of ["dist/used.js", "node_modules/pkg/index.js"]) writeFileSync(join(kept.root, name), files[name]!); }
+    });
+    check("agent-bearer verifies every file under a Node that can't verify what it loads", () => {
+      writeFileSync(old, 'import module, { syncBuiltinESMExports } from "node:module"; module.registerHooks = undefined; syncBuiltinESMExports();');
+      const node = ["--import", pathToFileURL(old).href];
+      assert.deepEqual(bearer(...node), runs);
+      changed("dist/unused.js", "changed", () => { const result = bearer(...node); assert.equal(result.status, 1); assert.equal(result.out, ""); assert.match(result.err, /inventory differs/); });
+    });
+  }
   check("malformed descriptor refuses rather than inferring a fresh install", () => {
     writeFileSync(executionDescriptorPath(root), "{"); const result = run(); assert.equal(result.status, 1); assert.equal(result.stdout, "");
     writeExecutionDescriptor(root, descriptor);
