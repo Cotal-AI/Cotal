@@ -7,6 +7,7 @@ import { deriveOwnerForIdpSubject } from "./derive.js";
 import { verifyIdpToken } from "./idp.js";
 import { AGENT_BEARER_TTL_SEC, ledgerAuthorizeAgentExchange } from "./ledger.js";
 import { IssuanceFenced } from "./release-policy.js";
+import { liveChannelProfileIsMediated, requireServiceCheckedEnrollment } from "./live-channel-admission.js";
 import type { HandlerCtx, ManagerCaller } from "./service.js";
 import { readJsonBody, refuseCapability, refuseExchange, send } from "./service-http.js";
 import { grantCoordinates } from "./session-redemption.js";
@@ -270,6 +271,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
       const grant = await ledgerAuthorizeAgentExchange(ctx.dir, owner, actor, actorToken, readRouting);
       if (typeof grant.lifecycleUid !== "string" || !grant.lifecycleUid)
         throw new Error(`actor "${actor}" has no lifecycleUid on its ledger row - respawn it (bearers are lifecycle-bound from v0.4)`);
+      if (grant.channelProfile === "service-checked") await checkServiceCheckedExchange(ctx, { space: ctx.space, owner, actor, lifecycleUid: grant.lifecycleUid }, view !== undefined);
       ctx.connectLimiter.checkVerified({ owner, actor });
       let selectedManagerInstanceId: string | undefined;
       if (view === "manager-caller") {
@@ -305,7 +307,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
         ttlSec: Math.min(ttlSec ?? AGENT_BEARER_TTL_SEC, AGENT_BEARER_TTL_SEC),
       });
       const { exp } = decodeJwt(token);
-      return send(res, 200, { token, owner, exp });
+      return send(res, 200, { token, owner, exp, ...(grant.channelProfile === undefined ? {} : { channelProfile: grant.channelProfile }) });
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
       if (e instanceof IssuanceFenced) return sendFenced(res, e);
@@ -372,6 +374,12 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
 
 function sendFenced(res: ServerResponse, e: IssuanceFenced): void {
   send(res, 503, { code: "FENCED", retryAfterSeconds: e.retryAfterSeconds, error: e.message }, { "retry-after": String(e.retryAfterSeconds) });
+}
+
+async function checkServiceCheckedExchange(ctx: HandlerCtx, target: import("./live-rights-records.js").LiveRightsTarget, scoped: boolean): Promise<void> {
+  requireServiceCheckedEnrollment(ctx.dir, target);
+  if (!scoped && !await liveChannelProfileIsMediated(ctx.dir, target, ctx.liveChannelAdmission, "service-checked"))
+    throw new Error("The issuer cannot verify service-checked enrollment. Update or restore the issuer before starting this agent.");
 }
 
 /** An authenticated exchange whose actor the connect limits refuse. It is not probing, so it spends

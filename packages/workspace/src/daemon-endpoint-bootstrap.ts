@@ -71,8 +71,8 @@ export const DAEMON_ENDPOINT_BOOTSTRAPS: Readonly<Record<string, () => DaemonEnd
 });
 
 /** Use the same explicit post switch as the hosted Delivery service. */
-export function liveChannelBootstrap(post = false, ask = false): DaemonEndpointBootstrap {
-  const { cluster, artifactValues } = liveChannelContracts(post, ask);
+export function liveChannelBootstrap(post = false, ask = false, follow = false): DaemonEndpointBootstrap {
+  const { cluster, artifactValues } = liveChannelContracts(post, ask, follow);
   return { endpoint: LIVE_CHANNEL_ENDPOINT, cluster, artifactValues, storeCreds: [] };
 }
 

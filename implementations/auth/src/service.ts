@@ -7,10 +7,11 @@ export { dispatchManagerAuthorityRequest, handleManagerServiceAuthority, type Ma
 import { send, sendRequestError } from "./service-http.js";
 import { registryStores } from "./lifecycle-registry.js";
 import { makeToolResultConsentRecorder } from "./tool-result-consent.js";
-import { serviceLiveRights, type LiveRightsChannelPolicy } from "./service-live-rights.js";
+import type { LiveRightsChannelPolicy } from "./service-live-rights.js";
+import { assertLiveRightsPlaneProfiles, buildLiveAdmission, buildLiveRights } from "./service-live-rights-plane.js";
 import { handleLiveRightsReview } from "./service-live-rights-review.js";
-import { assertLiveChannelAdmissionPolicy, assertMediatedProfilesServed, liveChannelProfileIsMediated, type LiveChannelAdmissionPolicy } from "./live-channel-admission.js";
-import { claimManagerIngressNonce, makeLiveManagerAdmission, type LiveManagerAdmissionSource } from "./live-manager-admission.js";
+import { assertLiveChannelAdmissionPolicy, type LiveChannelAdmissionPolicy } from "./live-channel-admission.js";
+import type { LiveManagerAdmissionSource } from "./live-manager-admission.js";
 /**
  * The AUTH SERVICE daemon — the one server-side process a user-auth space runs alongside its broker
  * (the delivery-daemon pattern: spawned detached by `cotal up`, pid-filed per space, torn down by
@@ -98,20 +99,23 @@ import { openSessionAuthStore, sessionCredentialRevoker } from "./session-ledger
 import { CorruptNativeIssuanceEvidence, NativeIssuanceWalk, pruneNativeIssuance } from "./native-issuance.js";
 import { rootCredentialPlane } from "./root-credential-plane.js";
 import type { ReleasePolicy } from "./release-policy.js";
-import { activateLifecycleAtUid, observeGate, openLifecycleRegistry, readLifecycleHeadForOperation, tryReserveUid, type LifecycleRegistry } from "./lifecycle-registry.js";
+import { activateLifecycleAtUid, openLifecycleRegistry, readLifecycleHeadForOperation, tryReserveUid, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { type ServiceEndpointHost } from "./service-host-contract.js";
 import { handleServiceManagement } from "./service-management.js";
 import { openServiceHostEffect, openServiceHostOperations, type ServiceHostEffect, type ServiceHostEffectScope, type ServiceHostOperations, type ServiceHostOperationsOptions } from "./service-host-ops.js";
 import { attachRestoreNameReader } from "./native-service-name.js";
 import { SERVICE_ENDPOINT_AUTHORITY_PATH, SERVICE_ENDPOINT_HOST_PATH, type ServiceAuthorityDoor } from "./service-endpoint-authority.js";
 import { serviceRequestAdmission } from "./service-request-admission.js";
+import { openCheckedEndpointIngress } from "./checked-endpoint-open.js";
+import type { CheckedEndpointIngressOptions } from "./checked-endpoint-ingress.js";
 import { openAuthLedgerScannerCandidate } from "./ledger-scanner.js";
 import { openRecordsScannerCandidate } from "./records-scanner.js";
 import { acquirePlaneClaim, makeDeliveryAdminPlaneOracle, scannerDeathCopy, standingLossCopy, planeClaimRefusal, type PlaneClaimHold, type PlaneLivenessOracle } from "./plane-claim.js";
-import { enumerateOperationIntents, resumeAgentTakeover, type EvictPrincipal } from "./credential-ledger.js";
+import type { EvictPrincipal } from "./credential-ledger.js";
 import { makeDeliveryAdminEvictor } from "./barrier-evict.js";
 import { withDeliveryAdminEndpoint } from "./delivery-admin.js";
-import { resumeAgentRetirement, runAgentRetirementBarrier, type RetirementDeps } from "./retirement-barrier.js";
+import { runAgentRetirementBarrier, type RetirementDeps } from "./retirement-barrier.js";
+import { resumeOpenOperations } from "./resume-open-operations.js";
 import { makeRetirementCleaners } from "./retirement-cleaner.js";
 import { makeDrainRepairers } from "./drain-repair.js";
 import { serializedFor } from "./serialized.js";
@@ -241,6 +245,8 @@ export interface AuthServiceRuntimeOptions {
   liveChannelAdmission?: LiveChannelAdmissionPolicy;
   /** An attributed reader separate from native Manager subjects. */
   liveManagerAdmissionSource?: LiveManagerAdmissionSource;
+  /** Private composition only; no checked ingress is opened or minted by default. */
+  checkedEndpointIngress?: CheckedEndpointIngressOptions;
   /** Trusted space restriction applied to every native payload publish grant. */
   eventPayloadsWithheld?: boolean;
   interactiveManagerSelection?: "local-primary";
@@ -272,6 +278,8 @@ export function runtimeSelection(options: AuthServiceRuntimeOptions): AuthServic
     throw new Error("Dedicated manager admission requires a live rights policy and an attributed request reader.");
   if (options.liveChannelAdmission?.managerIngress === true && !options.liveManagerAdmissionSource)
     throw new Error("Dedicated manager request rows require an attributed issuer request reader.");
+  if ((options.checkedEndpointIngress === undefined) !== (options.liveChannelAdmission?.checkedEndpointReady === undefined))
+    throw new Error("Checked endpoint minting requires its own attributed ingress and readiness policy.");
   if (selection !== undefined && selection !== "local-primary")
     throw new Error('interactiveManagerSelection must be "local-primary" when present');
   return selection;
@@ -442,9 +450,9 @@ function retainedLifecycleHeadReader(
 // The issuer connection holds only the contract store's exact-subject Direct Get.
 async function serviceContractReader(nc: NatsConnection, space: string) {
   const contractStore = await contractStoreContext(nc, space);
-  return async (digest: string): Promise<unknown> => {
+  return async (digest: string, label = "the registered contract artifact"): Promise<unknown> => {
     const bytes = await fetchContractArtifact(contractStore, contractRefToHex(digest));
-    if (!bytes) throw new EpEnvelopeError("failed-precondition", `the registered contract artifact ${digest} is not readable`);
+    if (!bytes) throw new EpEnvelopeError("failed-precondition", `${label} ${digest} is not readable`);
     return JSON.parse(new TextDecoder().decode(bytes));
   };
 }
@@ -463,9 +471,10 @@ function registryNameRelease(opts: OpenAuthAuthorityPlaneOptions) {
 /** The body of the plane opener, which owns the unwind of a failed construction. */
 async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwind: (() => Promise<unknown>)[], teardown: { started: boolean }, onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"], releasePolicy?: ReleasePolicy): Promise<AuthAuthorityPlane> {
   const interactiveManagerSelection = runtimeSelection(opts);
-  await assertMediatedProfilesServed(opts.dir, opts.space, opts.liveChannelAdmission, opts.liveRightsChannelPolicy);
+  await assertLiveRightsPlaneProfiles(opts);
   const registryRelease = registryNameRelease(opts);
   const { server, space, dataAccount, log } = opts;
+  if (opts.checkedEndpointIngress && !opts.serviceEndpoints) throw new Error("Checked endpoint ingress requires a native service host.");
   const cancelObservations = new RunCancelObservations(space, opts.runCancelLimits);
   const standingTtl = opts.standingRenewableTtlSeconds ?? STANDING_RENEWABLE_TTL_SEC;
   if (!Number.isSafeInteger(standingTtl) || standingTtl < 5 || standingTtl > STANDING_RENEWABLE_TTL_SEC) {
@@ -478,7 +487,8 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     ...(opts.issuerSessionTtlSeconds !== undefined ? { ttlSeconds: opts.issuerSessionTtlSeconds } : {}),
   });
   unwind.push(() => issuer.close());
-  const writer = await openAuthorityClient({ onConnection, server, space, dataAccount, label: `cotal:auth-mint:${space}`, grants: (id) => authorityWriterGrants(space, id), log });
+  const writer = await openAuthorityClient({ onConnection, server, space, dataAccount, label: `cotal:auth-mint:${space}`,
+    grants: (id) => authorityWriterGrants(space, id, opts.checkedEndpointIngress !== undefined), log });
   unwind.push(() => writer.close());
   await ensureAuthorityStores(await jetstreamManager(writer.nc), new Kvm(writer.nc), space);
   const registry = await openLifecycleRegistry(writer.nc, space);
@@ -519,6 +529,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // fence resolves it, every authority operation refuses from then on, and the composition root
   // downs the daemon. A clean close never resolves it.
   let fatalReason: string | undefined;
+  const refuseIfFenced = () => { if (fatalReason !== undefined || closing) refuseFencedAuthority(space); };
   let registryHost: { refuse(): void; close(): Promise<void> } | undefined;
   const registryFence = new AbortController();
   let settleFatal!: (reason: string) => void;
@@ -548,6 +559,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // leave the plane half-running). First death wins: fence the guard with the ux state-3 copy,
   // close the sibling so a successor's reclaim isn't blocked by a half-dead pair, log loud.
   let serviceHost: ServiceHostOperations | undefined;
+  let checkedIngress: Awaited<ReturnType<typeof openCheckedEndpointIngress>>;
   const fencePlane = (copy: string, sibling?: () => Promise<void>) => {
     // A closing plane or a failed open does not go fatal, but a service host call it is still draining stops here.
     if (closing || teardown.started) { serviceHost?.trip(copy); return; }
@@ -632,10 +644,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // scanner exactly like the boot resume); the listener only authorizes (subject attribution +
   // the FRESH space-manager-lease holder check) and dispatches.
   const labelWiring = { onConnection, server, space, dataAccount, log };
-  const liveRights = opts.liveRightsChannelPolicy ? serviceLiveRights({ dir: opts.dir, space, registry: barrierReg,
-    channelPolicy: opts.liveRightsChannelPolicy, reader: () => reader.current(), assertServing: () => refuseIfFenced(),
-    ...(opts.liveManagerAdmissionSource ? { claimManagerNonce: (target, nonce) => claimManagerIngressNonce(authKv, space, target, nonce) } : {}),
-    channelAdmission: target => liveChannelProfileIsMediated(opts.dir, target, opts.liveChannelAdmission) }) : undefined;
+  const liveRights = buildLiveRights(opts, barrierReg, () => authKv, () => reader.current(), () => refuseIfFenced());
   const labels = await openDisplayLabelService({ ...labelWiring, dir: opts.dir, issuer, registry: barrierReg, ...(liveRights ? { liveRights } : {}),
     reader: () => reader.current(), refuse: () => refuseIfFenced(), sealOwed: () => displayLabelSealOwed(opts.identityRoot, space) }, opts.probeDisplayLabelWriter);
   unwind.push(labels.close);
@@ -778,6 +787,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     await publishCanonicalVoidClosure({ onConnection, server, space, dataAccount, log });
     serviceHost = engine;
     SERVICE_HOST_ENGINES.set(engine.handle, engine);
+    checkedIngress = await openCheckedEndpointIngress(opts, { registry, reader: () => reader.current(), issuer, engine, readContractArtifact, refuseIfFenced, unwind });
     // A fence while the engine was opening latches it now.
     if (fatalReason !== undefined) engine.trip(fatalReason);
     // The native service callout: a service bearer's connect mints only for the current bound
@@ -896,15 +906,6 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       throw new ManagerSelectionRefusal(`the remote manager for owner ${owner} is unavailable (${remoteInstances.length} gate${remoteInstances.length === 1 ? "" : "s"}, none live). On the computer that hosts it, start the Cotal background service or run \`cotal manager start\` if you manage it manually. Then retry.`);
     if (localCandidate !== undefined) return localCandidate;
     throw new ManagerSelectionRefusal(`manager-caller selection found no manager candidate for owner ${owner}`);
-  };
-  // Every authority operation refuses once the plane is fenced: a half-dead plane keeps NO face up.
-  // AUDIENCE SPLIT (ux): these refusals reach a CONNECTING AGENT during the brief fence→exit
-  // window, not the operator — the agent cannot "restart the auth service", so it gets a retryable
-  // unavailability, while the operator's state-3 copy stays on the log and the exit line.
-  const refuseIfFenced = () => {
-    if (fatalReason !== undefined || closing)
-      throw new EpEnvelopeError("unavailable",
-        `the auth service for space "${space}" is momentarily unavailable (it detected a fault and is restarting); retry shortly`);
   };
   const issuerAuth = (): SpaceAuth => dataAccountAuth(space, dataAccount);
   // The source check the issuing host resolves with: an actor-ledger row is attested here, from the
@@ -1062,9 +1063,10 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   });
   // A standing connection lost while the plane was still opening fails the open: the catch unwinds it.
   if (fatalReason !== undefined) throw new EpEnvelopeError("unavailable", fatalReason);
-  const liveAdmission = liveRights && opts.liveManagerAdmissionSource ? makeLiveManagerAdmission(space, dataAccount.pub, opts.liveManagerAdmissionSource, liveRights, authKv) : undefined;
+  const liveAdmission = buildLiveAdmission(opts, dataAccount.pub, liveRights, authKv);
   return {
     ...callout,
+    ...checkedIngress,
     ...(liveRights ? { liveRights } : {}),
     openChatSession: async (args) => {
       refuseIfFenced();
@@ -1220,71 +1222,22 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   };
 }
 
-/**
- * Boot crash-resume (SPEC 13.1): enumerate the durable operation intents and finish every
- * barrier this executor OWES. Owed-ness is the CROSS-OBJECT invariant spanning the gate AND the
- * lifecycle alias head — completed and lost operations leave their intent behind by design and
- * are skipped:
- *  - a TAKEOVER is owed while its gate is still FROZEN by that opId, and complete once the gate
- *    reopened (the head epoch advanced in the same op);
- *  - a RETIREMENT is owed while its gate is still FROZEN by that opId, and ALSO when the gate
- *    terminal landed by that op but the head terminal did not (a crash between the barrier's
- *    last two steps): the head is then `retiring`, which per SPEC 13.1 is non-current AND not
- *    replaceable, so the alias can neither mint nor be replaced on any boot — the gate-only
- *    predicate skipped that intent forever (#878). The head decides completion: `retired` at this
- *    op's uid means the barrier's last step ran (skipped), and a head at ANOTHER uid means a
- *    successor already replaced the retired predecessor (skipped, never touched).
- *
- * A resume always re-enters the SAME operation: a frozen TAKEOVER through
- * {@link resumeAgentTakeover}; a RETIREMENT (either owed cell) through
- * {@link resumeAgentRetirement} with the plane's assembled {@link RetirementDeps} (#29 piece 4),
- * whose gate-retired branch finishes ONLY the head terminal from the durable coordinates — it
- * never re-revokes or re-drains a world past the gate terminal. Session-derived descendants
- * fail loud inside the barrier until the session reconciler is wired (the #29 trigger slice);
- * a resume failure is equally loud and non-fatal.
- */
-async function resumeOpenOperations(reg: LifecycleRegistry, evictPrincipal: EvictPrincipal, retirement: RetirementDeps, log: (line: string) => void): Promise<void> {
-  for (const it of await enumerateOperationIntents(reg)) {
-    const gate = await observeGate(reg, it.lifecycleUid);
-    // Owed by the gate: a freeze by THIS op is the barrier's live claim (the bar of every
-    // barrier). A takeover completed under this predicate reopens the gate, so its completed
-    // intent stays skipped exactly as before.
-    let owed = gate !== undefined && gate.row.state === "frozen" && gate.row.op.opId === it.opId;
-    // #878: a retirement whose gate terminal landed by THIS op but whose head terminal did not.
-    // The head decides the completed cell: `retired` at this uid means the barrier's last step ran
-    // (skip), and a head at ANOTHER uid means a successor already replaced the retired predecessor
-    // — the op completed and is never this resume's touch. A head still `retiring` at this uid is
-    // the wedged crash window, and `active` at this uid is a backward head (impossible; a head
-    // never un-retires) — both resume, so the barrier either finishes the tail or refuses loud; an
-    // absent head is corruption the barrier refuses loud (a head is never deleted, SPEC 13.12).
-    if (!owed && it.kind === "retirement" && gate !== undefined && gate.row.state === "retired" && gate.row.op.opId === it.opId) {
-      const head = await readLifecycleHeadForOperation(reg, it.owner, it.actor);
-      owed = head === undefined
-        || (head.mapping.lifecycleUid === it.lifecycleUid && head.mapping.state !== "retired");
-    }
-    if (!owed) continue;
-    if (it.kind === "retirement") {
-      try {
-        const r = await resumeAgentRetirement(reg, it.opId, retirement);
-        log(`auth-barrier: resumed retirement ${it.opId} for ${it.lifecycleUid} (${r.revokedRows} row(s) revoked, ${r.evictedPrincipals.length} principal(s) verified-evicted, ${r.drainedEndpoints.length} endpoint(s) drained, ${Object.keys(r.cleaned).length} pool(s) cleaned, ${Object.keys(r.frontiers).length} frontier stream(s))`);
-      } catch (e) {
-        log(`auth-barrier: resuming retirement ${it.opId} for ${it.lifecycleUid} FAILED (${e instanceof Error ? e.message : String(e)}) - the gate stays frozen and nothing mints for this alias until a resume succeeds (fail-closed)`);
-      }
-      continue;
-    }
-    try {
-      const r = await resumeAgentTakeover(reg, it.opId, { evictPrincipal });
-      log(`auth-barrier: resumed takeover ${it.opId} for ${it.lifecycleUid} (epoch ${r.toEpoch}, ${r.revokedRows} row(s) revoked, ${r.evictedPrincipals.length} principal(s) verified-evicted)`);
-    } catch (e) {
-      log(`auth-barrier: resuming takeover ${it.opId} for ${it.lifecycleUid} FAILED (${e instanceof Error ? e.message : String(e)}) - the gate stays frozen and nothing mints for this alias until a resume succeeds (fail-closed)`);
-    }
-  }
+// Every authority operation refuses once the plane is fenced: a half-dead plane keeps NO face up.
+// AUDIENCE SPLIT (ux): these refusals reach a CONNECTING AGENT during the brief fence→exit
+// window, not the operator — the agent cannot "restart the auth service", so it gets a retryable
+// unavailability, while the operator's state-3 copy stays on the log and the exit line.
+// Callers can bind while the plane is opening; use the live fence state from their first request.
+function refuseFencedAuthority(space: string): never {
+  throw new EpEnvelopeError("unavailable",
+    `the auth service for space "${space}" is momentarily unavailable (it detected a fault and is restarting); retry shortly`);
 }
+
 /** The HTTP routes authenticate a human, so they only ever supply the human arm. */
 type HumanHolder = Extract<ManagerAuthorityHolder, { scope: string[] }>;
 
 export interface HandlerCtx {
   releasePolicy?: AuthAuthorityPlane["releasePolicy"];
+  liveChannelAdmission?: LiveChannelAdmissionPolicy;
   liveRights?: AuthAuthorityPlane["liveRights"];
   deregisterEndpoint: AuthAuthorityPlane["deregisterEndpoint"];
   /** The callout's connect limits, which the exchange checks before it mints. */

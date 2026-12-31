@@ -51,16 +51,22 @@ function payloadRefused(error: unknown): boolean {
 
 /** Cap on the JSON text a generic endpoint tool returns into the session. */
 const ENDPOINT_RESULT_MAX_CHARS = 200_000;
+const checkedRetryHint = " If this was granted while you were connected, use checked: true with the same instance.";
+const checkedLegacyHint = " This service does not take this as a checked call. Call it without checked. If you got the grant while connected, use cotal_reconnect first.";
+const checkedRouteArg = z.boolean().optional().describe("Use the checked route for one explicit instance. This checks current grants on the existing connection.");
 
 /** A generic endpoint call's failure: the wire error code, its outcome, and the message. A
  *  permission denial names the missing caller grant rather than blaming the endpoint. The message
  *  is held to the same limit as a returned error's: one over it is withheld with its size, so a
  *  refusal that echoes a caller's own oversized input never reaches the session whole. */
-function endpointFailure(action: string, e: unknown): ToolResult {
+function endpointFailure(action: string, e: unknown, offerChecked = false, checked = false): ToolResult {
   if (isPermissionDenied(e))
-    return err(`${action}: this session's credential has no caller grant for that endpoint command. Ask the operator for a caller credential that carries it.`);
+    return err(`${action}: this session's credential has no caller grant for that endpoint command. Ask the operator for a caller credential that carries it.${
+      offerChecked && e instanceof EpEnvelopeError && e.code === "permission-denied" && e.outcome === "not-executed" ? checkedRetryHint : ""}`);
   const head = e instanceof EpEnvelopeError ? `${action}: ${e.code}${e.outcome ? ` (outcome ${e.outcome})` : ""}: ` : `${action}: `;
-  const message = e instanceof Error ? e.message : String(e);
+  const message = (e instanceof Error ? e.message : String(e)) + (checked && e instanceof EpEnvelopeError &&
+    e.code === "unimplemented" && e.outcome === "not-executed" ? checkedLegacyHint : "") +
+    (offerChecked && e instanceof EpEnvelopeError && e.code === "permission-denied" && e.outcome === "not-executed" ? `.${checkedRetryHint}` : "");
   if (head.length + message.length > ENDPOINT_RESULT_MAX_CHARS)
     return err(`${head}the error message is ${message.length} characters, over this tool's ${ENDPOINT_RESULT_MAX_CHARS}-character limit, and was withheld.`);
   return err(head + message);
@@ -286,7 +292,7 @@ function sendChannelRefusal(channel: string): string | undefined {
  *  endpoint name and command a caller passes, so unlike the rest of {@link cotalToolSpecs} they
  *  need none of the config this factory is built for. `tools` is the set a host offers; help names
  *  another of the three only when the set has it. */
-const endpointToolSpecs = (tools?: ReadonlySet<string>): CotalToolSpecDecl[] => [
+const endpointToolSpecs = (admitted: boolean, tools?: ReadonlySet<string>): CotalToolSpecDecl[] => [
   {
     name: "cotal_endpoints",
     title: "Cotal: list the endpoints you can call",
@@ -333,12 +339,22 @@ const endpointToolSpecs = (tools?: ReadonlySet<string>): CotalToolSpecDecl[] => 
       endpoint: z.string().min(1).max(200).describe("The endpoint name, e.g. com.example.orders."),
       instance: endpointInstanceArg,
       refresh: z.boolean().optional().describe("Resolve again instead of using this session's cached surface."),
+      ...(admitted ? { checked: checkedRouteArg } : {}),
     },
-    async run(agent, config, { endpoint, instance, refresh }: { endpoint: string; instance?: string; refresh?: boolean }) {
+    async run(agent, config, { endpoint, instance, refresh, checked }: { endpoint: string; instance?: string; refresh?: boolean; checked?: boolean }) {
       try {
         const staticManager = endpoint === "manager" && config.staticManagerInstancePinned === true;
         const instanceId = instance ?? (staticManager || endpoint === "manager" && !isAuthed(config) ? config.managerInstanceId : undefined);
-        const svc = await logicPortOf(agent).call.describeService(endpoint, { refresh, ...(instanceId !== undefined ? { instanceId } : {}) });
+        const call = logicPortOf(agent).call;
+        let svc;
+        if (checked === true) {
+          if (!admitted || !config.checkedEndpointIngress) return err("This session is not admitted to checked endpoint ingress.");
+          if (instance === undefined) return err("Checked endpoint discovery requires an explicit instance.");
+          if (!call.describeCheckedService) return err("Checked endpoint discovery is unavailable. Try again later.");
+          svc = await call.describeCheckedService(endpoint, instance);
+        } else {
+          svc = await call.describeService(endpoint, { refresh, ...(instanceId !== undefined ? { instanceId } : {}) });
+        }
         const commands = [...svc.commands.values()]
           .sort((a, b) => a.command.localeCompare(b.command))
           .map((c) => ({
@@ -353,7 +369,7 @@ const endpointToolSpecs = (tools?: ReadonlySet<string>): CotalToolSpecDecl[] => 
         const responder = svc.responder ? `, instance ${svc.responder.instanceId}, epoch ${svc.responder.epoch}` : "";
         return endpointData(`${svc.endpoint}: owner ${svc.owner}${responder}, ${commands.length} commands.`, commands);
       } catch (e) {
-        return endpointFailure(`Couldn't describe ${endpoint}`, e);
+        return endpointFailure(`Couldn't describe ${endpoint}`, e, admitted && config.checkedEndpointIngress === true && instance !== undefined && checked !== true, checked === true);
       }
     },
   },
@@ -369,18 +385,27 @@ const endpointToolSpecs = (tools?: ReadonlySet<string>): CotalToolSpecDecl[] => 
       args: z.record(z.string(), z.unknown()).optional().describe("The command's arguments as a JSON object."),
       self: z.boolean().optional().describe("Targeted commands only: act on this session itself."),
       timeoutMs: z.number().int().min(1).max(120000).optional().describe("Reply deadline in milliseconds (default 30000)."),
+      ...(admitted ? { checked: checkedRouteArg } : {}),
     },
-    async run(agent, config, { endpoint, instance, command, args, self, timeoutMs }: { endpoint: string; instance?: string; command: string; args?: Record<string, unknown>; self?: boolean; timeoutMs?: number }) {
+    async run(agent, config, { endpoint, instance, command, args, self, timeoutMs, checked }: { endpoint: string; instance?: string; command: string; args?: Record<string, unknown>; self?: boolean; timeoutMs?: number; checked?: boolean }) {
+      const offerChecked = admitted && config.checkedEndpointIngress === true && instance !== undefined && checked !== true && !self;
       try {
+        if (checked === true && (!admitted || !config.checkedEndpointIngress)) return err("This session is not admitted to checked endpoint ingress.");
+        if (checked === true && instance === undefined) return err("Checked endpoint calls require an explicit instance.");
+        if (checked === true && self) return err("Checked endpoint calls do not accept a target agent.");
         const staticSelf = endpoint === "manager" && self && isBaselineSelfLifecycleCommand(command) && config.staticManagerInstancePinned === true;
         const instanceId = instance ?? (staticSelf || endpoint === "manager" && self && !isAuthed(config) ? config.managerInstanceId : undefined);
-        const r = await agent.invokeEndpoint(endpoint, command, args, { deadlineMs: timeoutMs ?? 30_000, ...(self ? { target: { mode: "self" as const } } : {}), ...(instanceId !== undefined ? { instanceId } : {}) });
+        const r = await agent.invokeEndpoint(endpoint, command, args, { deadlineMs: timeoutMs ?? 30_000,
+          ...(checked === true ? { checked: true } : {}), ...(self ? { target: { mode: "self" as const } } : {}),
+          ...(instanceId !== undefined ? { instanceId } : {}), ...(offerChecked ? { repairPermission: false } : {}) });
         if (r.reply.ok !== true) {
           const e = r.reply.error;
           // An endpoint's error text is bounded like its data: nothing over the limit is cut, and
           // nothing over it reaches the session either.
           const details = e?.details?.length ? JSON.stringify(e.details) : "";
-          const message = e?.message ?? "no message";
+          const hint = e?.outcome !== "not-executed" ? "" : checked === true && e.code === "unimplemented" ? checkedLegacyHint :
+            offerChecked && e.code === "permission-denied" ? checkedRetryHint : "";
+          const message = (e?.message ?? "no message") + hint;
           const head = `${endpoint}.${command} failed: ${e?.code ?? "error"}${e?.outcome ? ` (outcome ${e.outcome})` : ""}: `;
           if (head.length + message.length > ENDPOINT_RESULT_MAX_CHARS)
             return err(`${head}the error message is ${message.length} characters, over this tool's ${ENDPOINT_RESULT_MAX_CHARS}-character limit, and was withheld.`);
@@ -390,7 +415,7 @@ const endpointToolSpecs = (tools?: ReadonlySet<string>): CotalToolSpecDecl[] => 
         }
         return endpointData(`${endpoint}.${command} answered by instance ${r.responder.instanceId} (epoch ${r.responder.epoch}).`, r.reply.data);
       } catch (e) {
-        return endpointFailure(`Couldn't invoke ${endpoint}.${command}`, e);
+        return endpointFailure(`Couldn't invoke ${endpoint}.${command}`, e, offerChecked, checked === true);
       }
     },
   },
@@ -991,7 +1016,7 @@ export function cotalToolSpecs(
       },
     },
     ...managerToolSpecs(config, source, env, offered),
-    ...endpointToolSpecs(offered),
+    ...endpointToolSpecs(config.checkedEndpointIngress === true, offered),
     {
       name: "cotal_reconnect",
       title: "Cotal: reconnect to the mesh",

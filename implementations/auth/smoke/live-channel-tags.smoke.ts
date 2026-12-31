@@ -32,7 +32,7 @@ import {
 import { openAuthorityClient } from "../src/authority-client.js";
 import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
 import { freezeGate, observeGate, openLifecycleRegistry, readLifecycleHeadForOperation, type LifecycleRegistry } from "../src/lifecycle-registry.js";
-import { isMediatedChannelProfile } from "../src/live-channel-admission.js";
+import { isMediatedChannelProfile, recordServiceCheckedEnrollment } from "../src/live-channel-admission.js";
 import type { LiveRightsAuthority } from "../src/live-rights-policy.js";
 import { editLiveRights } from "../src/live-rights.js";
 import { withManagedGrantTransaction } from "../src/ledger.js";
@@ -87,7 +87,7 @@ async function openHost(kind: HostKind, idp: Awaited<ReturnType<typeof signInPro
     const service: AuthServiceHandle = await startAuthService({ context: { accountPublicKey, lifecycleUid: mintLifecycleUid() }, space, servers,
       stateDir: dir, store, storeIdentity: store.identity, publicFace: { port: 0, trustedProxy: false },
       liveRightsChannelPolicy: async () => ({ mediatedChannels: true, isCurrent: () => true, governs: (who, target) => who.owner === target.owner, permits: () => true }),
-      liveChannelAdmission: { mayStartMediated: async target => live.has(target.lifecycleUid), ready: async target => live.has(target.lifecycleUid),
+      liveChannelAdmission: { issuerTopology: "single" as const, mayStartMediated: async target => live.has(target.lifecycleUid), ready: async target => live.has(target.lifecycleUid),
         ...(kind === "issued" ? { managerIngress: true as const, artifactIngress: true as const } : {}) },
       ...(kind === "issued" ? { liveManagerAdmissionSource: { read: async () => undefined, serverIdFor: async () => undefined } } : {}) });
     stops.push(() => service.close());
@@ -111,9 +111,12 @@ async function openHost(kind: HostKind, idp: Awaited<ReturnType<typeof signInPro
       const parent = captureGrantOccurrence(dir, { owner, actor: starter.actor, uid: starter.uid });
       assert.ok(parent, `${starter.actor}: the starter's grant occurrence is recorded`);
       const child = { owner, actor, lifecycleUid: uid }, ceiling = { scope, allowSubscribe: read, allowPublish: [] };
-      withManagedGrantTransaction(dir, tx => tx.grantManaged({ ...child, ...ceiling, parent: `${owner}.${starter.actor}`, tokenHash, custody: hostedCustody() }, false,
-        { v: 1, space, child, grantOccurrence: randomBytes(16).toString("hex"), parent: { ...parent, generation: randomBytes(16).toString("hex") },
-          occurrence: { kind: "issued-spawn", subject: `fixture.${actor}` }, ceiling }));
+      withManagedGrantTransaction(dir, tx => {
+        tx.grantManaged({ ...child, ...ceiling, parent: `${owner}.${starter.actor}`, tokenHash, custody: hostedCustody() }, false,
+          { v: 1, space, child, grantOccurrence: randomBytes(16).toString("hex"), parent: { ...parent, generation: randomBytes(16).toString("hex") },
+            occurrence: { kind: "issued-spawn", subject: `fixture.${actor}` }, ceiling }, checkedLive ? "service-checked" : undefined);
+        if (checkedLive) recordServiceCheckedEnrollment(dir, { space, ...child });
+      });
       if (checkedLive) live.add(uid);
       return { actor, uid, actorToken };
     };

@@ -19,6 +19,7 @@ import { validateServiceRenewalProof } from "./service-renewal.js";
 import { findInteractiveActor } from "./ledger.js";
 import { IssuanceFenced } from "./release-policy.js";
 import type { HandlerCtx } from "./service.js";
+import { handleCheckedReceiver } from "./checked-endpoint-receiver-route.js";
 
 /** Each chat-session route's CLOSED body: an unknown or missing field refuses before any read. */
 const CHAT_SESSION_FIELDS: Readonly<Record<"open" | "bearer" | "retire", { required: readonly string[]; optional: readonly string[] }>> = {
@@ -200,6 +201,13 @@ export async function handleServiceEndpointAuthority(req: IncomingMessage, res: 
   let envelope: ReturnType<typeof parseServiceAuthorityEnvelope>;
   try {
     const raw = await readJsonBody(req, SERVICE_AUTHORITY_MAX_BYTES);
+    if ((raw as { request?: { operation?: unknown } } | null)?.request?.operation === "checked-receiver") {
+      if (!policy.requireCapability || !door.checkedEndpoint) return send(res, 422, { error: "unsupported" }, noStore);
+      return await handleCheckedReceiver(raw, req, res, door.checkedEndpoint, ctx.issuer, door.space, () => {
+        policy.recordFailure(ctx, peer);
+        return send(res, peerThrottled ? 429 : 403, { error: "checked receiver refused" }, noStore);
+      });
+    }
     if ((raw as { request?: { operation?: unknown } } | null)?.request?.operation === "admit-request") {
       if (!policy.requireCapability || !door.admitRequest) return send(res, 422, { error: "unsupported" }, noStore);
       return await handlePrivateRequestAdmission(raw, res, door, ctx.issuer, noStore, (subject) => {

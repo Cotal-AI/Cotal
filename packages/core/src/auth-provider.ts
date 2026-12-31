@@ -780,6 +780,7 @@ export interface AuthTrustFingerprint {
 
 /** Existing managed row returned after retained secret + sentinel validation. */
 export interface RetainedAgentAuthority {
+  channelProfile?: "service-checked";
   owner: string;
   actor: string;
   /** The incarnation UID the CURRENT ledger row carries. The manager binds it against the inventory

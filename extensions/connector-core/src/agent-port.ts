@@ -166,6 +166,9 @@ export interface LogicPort {
     listEndpoints(input: RegistryEndpointsInput): Promise<{ unbound: true } | { unbound?: false; reply: EpAttributedReply; page?: RegistryEndpointsOutput }>;
     /** The resolved command surface of `endpoint`: compiled contracts and the caller, data only. */
     describeService(endpoint: string, opts?: { refresh?: boolean; instanceId?: string }): Promise<DiscoveredService>;
+    describeCheckedService?(endpoint: string, instanceId: string): Promise<DiscoveredService>;
+    invokeCheckedService?(endpoint: string, instanceId: string, command: string, args?: Record<string, unknown>,
+      opts?: { deadlineMs?: number; signal?: AbortSignal }): Promise<EpAttributedReply>;
   };
 
   /** The event plane's view of the endpoint: exactly the members the event emitter uses, each

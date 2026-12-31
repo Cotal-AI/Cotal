@@ -70,6 +70,7 @@ export interface DaemonServedEndpoint {
   sweepGeneration?: () => number | undefined;
   /** Close the installed store connections. */
   close?: () => Promise<void>;
+  stopWaiting?: (generation: number) => void;
   /** delivery-admin `artifactHolders`: what the endpoint's artifact index holds, from a fresh scan, and
    *  why its last stage was refused when it was. Read-only. Absent for an endpoint with no index. */
   holders?: () => Promise<unknown>;
@@ -553,6 +554,7 @@ export class DaemonEndpointBinder {
     const earlier = this.retired();
     const done = (async () => {
       if (served) {
+        this.opts.endpoint.stopWaiting?.(served.generation);
         clearTimeout(served.expiryTimer);
         if (served.dedicated) try { await drainAndClose(served.dedicated, 5_000); } catch { /* already gone */ }
         try { await drainAndClose(served.requests, 5_000); } catch { /* already gone */ }

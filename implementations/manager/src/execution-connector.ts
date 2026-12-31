@@ -14,6 +14,8 @@ type AwaitableHooks<T> = {
 export type ExecutionConnector = Omit<Connector, ExecutionHooks> & AwaitableHooks<Pick<Connector, ExecutionHooks>>;
 
 export function buildManagedLaunch(connector: ExecutionConnector, opts: LaunchOpts): LaunchSpec | Promise<LaunchSpec> {
+  if (opts.userAuth?.channelProfile === "service-checked" && connector.serviceCheckedChannels !== true)
+    throw new Error(`Connector ${connector.name} cannot start a service-checked agent. Update the connector before starting it.`);
   return connector.buildManagedLaunch ? connector.buildManagedLaunch(opts) : connector.buildLaunch(opts);
 }
 

@@ -454,6 +454,7 @@ async function commitEnrollment(res: ServerResponse, ctx: HandlerCtx,
     return send(res, 200, {
       authorized: true, committed: true, wrote: written.wrote, owner: a.owner, actor: t.actor, lifecycleUid: row.lifecycleUid,
       instanceId: a.request.instanceId, serveEpoch: a.request.serveEpoch, parent: row.parent, final: written.final,
+      ...(row.channelProfile === undefined ? {} : { channelProfile: row.channelProfile }),
     });
   } catch (e) { return sendCommitRefusal(res, e); }
 }

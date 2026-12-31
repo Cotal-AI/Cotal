@@ -19,13 +19,14 @@ if (process.argv[2] === "agent-bearer") {
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
+import { pathToFileURL } from "node:url";
 import { setTimeout as deadline } from "node:timers/promises";
 import { dirname, join } from "node:path";
 import { mkdirSync, renameSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
-  displayLabelBucket, displayLabelStream, isStreamNotFound, isJetStreamMissing, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
+  displayLabelBucket, displayLabelStream, dmDurable, dmStream, isStreamNotFound, isJetStreamMissing, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
   EpEnvelopeError, resolveService, invokeCommand, readRunAdmission, withIssuerSession, actorLedgerSource, contractDigest, importNativeSubjectPermissions,
   permissionsFor, connectionAcceptedToken, mintGeneration, writeAcceptedRow, EP_UNBOUND_CALLER_AUTHORITY,
   type EpCaller, type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult, type RemoteRunCancelResult, type RemoteRunRevokeResult,
@@ -34,7 +35,7 @@ import {
   identityFromCreds, credsFromJwt,
   provisionAgentDurables,
   CotalEndpoint, type Connector, type LaunchOpts, type RuntimeProvider, type AgentHandle,
-  runDriverCaller, epRequestSubject, epCall, mintConnectionEvictorCreds, mintMembershipObserverCreds, type IssuedCaller,
+  runDriverCaller, epRequestSubject, epCall, managedRetirementOpId, mintConnectionEvictorCreds, mintMembershipObserverCreds, type IssuedCaller,
   epAuthBucket, parsePrincipalKey, walkKvLatest,
 } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
@@ -50,6 +51,7 @@ import { MANAGER_KEY_PREFIX, parseManagerKeyRow } from "../src/manager-keys.js";
 import { resolveRemoteSpawner } from "../src/managed-agent-enrollment.js";
 import { captureGrantOccurrence, readParentAdmission, runParentAdmissionKey } from "../src/managed-parent-admission.js";
 import { assertWithinRunDelegation, SpawnerGrantRefusal, withManagedGrantTransaction } from "../src/ledger.js";
+import { recordServiceCheckedEnrollment } from "../src/live-channel-admission.js";
 import { Manager, managerClusterArtifacts, managerGrantPolicyFor, registerRemoteManagerAuthority } from "../../manager/src/index.js";
 import { hostedManagerGrantReader } from "../../manager/src/current-grant.js";
 import { decideCurrentCapabilityGrant } from "../src/current-capability-grant.js";
@@ -122,7 +124,10 @@ const names = [
   "an owner sees both requested rights and can approve only the one they hold",
   "a governing delegate sees only the right they hold and cannot decline the whole ask",
   "a person whose sign-in was taken away reads no agent's session on the open connection",
+  "failed service-checked enrollment cleans up, while identical retries keep the admitted lifecycle",
+  "retiring the marked lifecycle lets the previous issuer serve native agents again",
 ];
+const olderAuthEntry = process.env.COTAL_SMOKE_OLDER_AUTH_ENTRY;
 let pass = 0, fail = 0;
 async function cell(index: number, fn: () => Promise<void>) {
   try { await fn(); pass++; console.log(`  ✓ ${names[index]}`); }
@@ -195,6 +200,9 @@ const cli = grantActor(a.stateDir, { owner, actor: "cli", scope: ["admin", "spaw
 const idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "u1-idp" }).setSubject("u1-human").setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
 let service: AuthServiceHandle | undefined;
 let delivery: Awaited<ReturnType<typeof startDeliveryService>> | undefined;
+let checkedChannelReady = true;
+let loseChannelReadinessAfterChoice = false;
+let failedCheckedEnrollmentUid: string | undefined;
 let manager: Manager | undefined;
 let otherManager: Manager | undefined;
 let localManager: Manager | undefined;
@@ -204,7 +212,7 @@ const signed = new Map<string, Record<string, unknown>>();
 const conns: NatsConnection[] = [];
 const endpoints: CotalEndpoint[] = [];
 const launches = new Map<string, LaunchOpts>();
-const connector: Connector = { kind: "connector", name: "u1-fixture", requires: [], buildLaunch: (opts) => {
+const connector: Connector = { kind: "connector", name: "u1-fixture", requires: [], serviceCheckedChannels: true, buildLaunch: (opts) => {
   launches.set(opts.name, opts); return { command: "fixture", args: [] };
 } };
 const runtime: RuntimeProvider = { kind: "runtime", name: "u1-fixture", available: () => true, create: () => ({
@@ -217,6 +225,7 @@ const runtime: RuntimeProvider = { kind: "runtime", name: "u1-fixture", availabl
       const actorToken = readFileSync(files.actorToken, "utf8");
       const exchange = await post<{ token: string }>("/exchange", { owner, actor: name, actorToken });
       const ep = new CotalEndpoint({ space: a.space, servers: fx.servers, bearer: exchange.token, sentinelCreds: a.sentinelCreds,
+        ...(opts.userAuth.channelProfile === "service-checked" ? { mediatedChannels: true } : {}),
         lifecycleUid: opts.lifecycleUid, card: { owner, actor: name, name, kind: "agent" }, channels: [], consume: false, watchChannels: false });
       endpoints.push(ep); ep.on("error", () => {}); await ep.start();
     })().catch((error) => { console.error("managed endpoint fixture refused:", error instanceof Error ? error.message : "unknown"); closed.value = true; });
@@ -368,8 +377,17 @@ try {
         (person.owner === delegateOwner && target.owner === owner && ["delegate_file_request", "channel_starter"].includes(target.actor)),
     }),
     liveChannelAdmission: {
-      mayStartMediated: async target => target.actor === "channel_starter" || target.actor === "partial_rights_peer",
-      ready: async target => target.actor === "channel_starter" || target.actor === "partial_rights_peer",
+      issuerTopology: "single",
+      mayStartMediated: async target => target.actor === "channel_starter" || target.actor === "partial_rights_peer" || target.actor.startsWith("checked_retry"),
+      ready: async target => {
+        if (target.actor === "channel_starter" || target.actor === "partial_rights_peer") return true;
+        const ready = target.actor.startsWith("checked_retry") && checkedChannelReady;
+        if (ready && loseChannelReadinessAfterChoice) {
+          failedCheckedEnrollmentUid = target.lifecycleUid;
+          checkedChannelReady = loseChannelReadinessAfterChoice = false;
+        }
+        return ready;
+      },
     },
     ...(testGrant ? { managerCapabilityAuthority: { policyFor: managerGrantPolicyFor,
       read: ({ query, deadline, signal }) => decideCurrentCapabilityGrant(a.stateDir, query, { deadline, signal }) } } : {}),
@@ -590,6 +608,8 @@ try {
     const started = await manager!.startAgent({ name: starterName, events: false }, `${owner}.cli`);
     assert.ok(started.ok, started.error);
     const row = findManagedActor(a.stateDir, owner, starterName)!;
+    assert.equal(row.channelProfile, "service-checked");
+    assert.equal(launches.get(starterName)?.userAuth?.channelProfile, "service-checked");
     const target = { owner, actor: starterName, lifecycleUid: row.lifecycleUid! };
     const token = readFileSync(agentLifecycleSecretFilePaths(managerRoot, a.space, starterName, target.lifecycleUid).actorToken, "utf8");
     const peer = await dial(starterName, token);
@@ -1414,6 +1434,68 @@ try {
     assert.match(outcome, /to read \[\], and this retry reads \[secret\]/);
     assert.match(outcome, /enroll it again/);
   });
+  await cell(55, async () => {
+    assert.ok(d && caller);
+    const actor = "checked_retry";
+    const attempt = async (secret: ReturnType<typeof newActorToken>) => {
+      const served = await observeSpawn(d!.nc, caller!, `checked${mintLifecycleUid()}`);
+      const request = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch,
+        { actor, tokenHash: secret.tokenHash, allowSubscribe: [] }, { served });
+      return async () => remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+    };
+    const exchange = (actorToken: string) => post<{ token: string; channelProfile?: string }>("/exchange", { owner, actor, actorToken });
+    const failed = newActorToken();
+    const firstAttempt = await attempt(failed);
+    loseChannelReadinessAfterChoice = true;
+    try {
+      await assert.rejects(firstAttempt, /service-checked channel service is not ready/);
+      await assert.rejects(exchange(failed.actorToken));
+    } finally { checkedChannelReady = true; loseChannelReadinessAfterChoice = false; }
+    assert.equal(findManagedActor(a.stateDir, owner, actor), undefined);
+    assert.ok(failedCheckedEnrollmentUid);
+    const stream = dmStream(a.space), durable = dmDurable(owner, actor, failedCheckedEnrollmentUid);
+    const reader = await openAuthorityClient({ server: fx.servers, space: a.space, log: console.error,
+      dataAccount: { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed! }, label: "smoke:failed-checked-enrollment-reader",
+      grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.CONSUMER.INFO.${stream}.${durable}`], subscribe: [`_INBOX_${id}.>`] }) });
+    try {
+      const jsm = await jetstreamManager(reader.nc);
+      await assert.rejects(jsm.consumers.info(stream, durable), error => isJetStreamMissing(error, JetStreamApiCodes.ConsumerNotFound));
+    } finally { await reader.close(); }
+    const { actorToken, tokenHash } = newActorToken();
+    const enroll = await attempt({ actorToken, tokenHash });
+    const [first, second] = await Promise.all([enroll(), enroll()]);
+    assert.equal(first.channelProfile, "service-checked");
+    assert.notEqual(first.lifecycleUid, failedCheckedEnrollmentUid);
+    assert.deepEqual(second, first);
+    const admission = join(a.stateDir, "channel-admissions", `${first.lifecycleUid}.${owner}.${actor}.json`);
+    // Model the durable row left by a process exit before it publishes admission or any bearer.
+    rmSync(admission);
+    await assert.rejects(exchange(actorToken), /service-checked enrollment is missing/);
+    checkedChannelReady = false;
+    try { await assert.rejects(enroll, /service-checked channel service is not ready/); }
+    finally { checkedChannelReady = true; }
+    assert.equal(findManagedActor(a.stateDir, owner, actor)?.lifecycleUid, first.lifecycleUid);
+    assert.deepEqual(await enroll(), first);
+    const bearer = await exchange(actorToken);
+    assert.equal(bearer.channelProfile, "service-checked");
+    checkedChannelReady = false;
+    try { await assert.rejects(exchange(actorToken), /service-checked channel profile is unavailable/); }
+    finally { checkedChannelReady = true; }
+    const renewed = await exchange(actorToken);
+    assert.equal(renewed.channelProfile, "service-checked");
+    assert.equal((decodeJwt(renewed.token).act as { credentialId: string }).credentialId,
+      (decodeJwt(bearer.token).act as { credentialId: string }).credentialId);
+    writeFileSync(admission, "{");
+    await assert.rejects(exchange(actorToken));
+    const nonce = mintLifecycleUid();
+    await assert.rejects(connect({ servers: fx.servers, name: nonce, inboxPrefix: `_INBOX_${nonce}`, maxReconnectAttempts: 0,
+      authenticator: [credsAuthenticator(new TextEncoder().encode(a.sentinelCreds)), tokenAuthenticator(bearer.token)] }), /Authorization Violation/);
+    const retire = remote.remoteManagedAgentPrepareRetirementRequest(state, "cli", proof, registered.processEpoch,
+      { owner, actor, lifecycleUid: first.lifecycleUid }, managedRetirementOpId(first.lifecycleUid));
+    remote.remoteManagedAgentRetirementPrepared(await post("/manager-service-authority", { idpToken, request: retire }), retire);
+    assert.equal(findManagedActor(a.stateDir, owner, actor), undefined);
+    await assert.rejects(exchange(actorToken));
+  });
   await cell(5, async () => {
     grantActor(a.stateDir, { owner, actor: "norun", scope: ["admin", "spawn"], allowSubscribe: [], allowPublish: [] });
     const secret = newActorToken(), lifecycleUid = mintLifecycleUid();
@@ -1697,10 +1779,13 @@ try {
     const lifecycle = { ...target, space: a.space };
     const { actorToken, tokenHash } = newActorToken();
     const ceiling = { scope: [], allowSubscribe: [], allowPublish: [] };
-    withManagedGrantTransaction(a.stateDir, tx => tx.grantManaged({ ...target, ...ceiling, tokenHash, parent: `${partialOwner}.cli`,
-      custody: { kind: "remote-manager", instanceId: state.instanceId } }, false, { v: 1, space: a.space, child: target,
-      grantOccurrence: randomBytes(16).toString("hex"), parent: { ...parent, generation: "a".repeat(32) },
-      occurrence: { kind: "issued-spawn", subject: "fixture" }, ceiling }));
+    withManagedGrantTransaction(a.stateDir, tx => {
+      tx.grantManaged({ ...target, ...ceiling, tokenHash, parent: `${partialOwner}.cli`,
+        custody: { kind: "remote-manager", instanceId: state.instanceId } }, false, { v: 1, space: a.space, child: target,
+        grantOccurrence: randomBytes(16).toString("hex"), parent: { ...parent, generation: "a".repeat(32) },
+        occurrence: { kind: "issued-spawn", subject: "fixture" }, ceiling }, "service-checked");
+      recordServiceCheckedEnrollment(a.stateDir, lifecycle);
+    });
     const provisioner = new CotalEndpoint({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner"),
       channels: [], registerPresence: false, watchPresence: false, consume: false, card: { name: "provisioner", kind: "endpoint" } });
     try {
@@ -1801,6 +1886,44 @@ try {
       await fresh.nc.close();
     }
   });
+  const checkOlderIssuerRollback = async (entry: string) => {
+    const older = await import(pathToFileURL(entry).href) as typeof import("../src/index.js");
+    const actor = "checked_retry_rollback", secret = newActorToken();
+    assert.ok(d && caller);
+    const served = await observeSpawn(d.nc, caller, `rollback${mintLifecycleUid()}`);
+    const enroll = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch,
+      { actor, tokenHash: secret.tokenHash, allowSubscribe: [] }, { served });
+    const enrolled = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request: enroll }), enroll);
+    assert.equal(enrolled.channelProfile, "service-checked");
+    const keeper = { owner, actor: "rollback_native", lifecycleUid: mintLifecycleUid() };
+    const native = newActorToken();
+    grantManagedActor(a.stateDir, { ...keeper, tokenHash: native.tokenHash, custody: { kind: "foreground" }, scope: [], allowSubscribe: [], allowPublish: [] });
+    const openNative = async () => {
+      const { token } = await post<{ token: string }>("/exchange", { owner, actor: keeper.actor, actorToken: native.actorToken });
+      const nonce = mintLifecycleUid();
+      const nc = await connect({ servers: fx.servers, name: nonce, inboxPrefix: `_INBOX_${nonce}`, maxReconnectAttempts: 0,
+        authenticator: [credsAuthenticator(new TextEncoder().encode(a.sentinelCreds)), tokenAuthenticator(token)] });
+      try { await nc.flush(); assert.ok(nc.info?.client_id); } finally { await nc.close(); }
+    };
+    await openNative();
+    assert.throws(() => older.loadActorLedger(a.stateDir), /unknown actor-grant version 4/);
+    for (const name of [actor, "channel_starter"]) {
+      const marked = findManagedActor(a.stateDir, owner, name);
+      if (!marked) continue;
+      const retire = remote.remoteManagedAgentPrepareRetirementRequest(state, "cli", proof, registered.processEpoch,
+        { owner, actor: name, lifecycleUid: marked.lifecycleUid! }, managedRetirementOpId(marked.lifecycleUid!));
+      remote.remoteManagedAgentRetirementPrepared(await post("/manager-service-authority", { idpToken, request: retire }), retire);
+    }
+    await localManager?.stop(); localManager = undefined;
+    await otherManager?.stop(); otherManager = undefined;
+    await manager?.stop(); manager = undefined;
+    await service?.close(); service = undefined;
+    assert(older.loadActorLedger(a.stateDir).some(row => row.lifecycleUid === keeper.lifecycleUid));
+    service = await older.startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space,
+      servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity });
+    await openNative();
+    await assert.rejects(post("/exchange", { owner, actor, actorToken: secret.actorToken }));
+  };
   await cell(34, async () => {
     const actor = "person_run_helper", channel = "workflow.person", unreadable = "workflow.unreadable";
     const person = await labelStarter("labels_run_person", [channel, unreadable]);
@@ -1939,6 +2062,7 @@ try {
       assert.deepEqual(findManagedActor(a.stateDir, owner, actor), row);
     });
   });
+  if (olderAuthEntry) await cell(56, () => checkOlderIssuerRollback(olderAuthEntry));
 } finally {
   await localManager?.stop();
   await otherManager?.stop();
@@ -1953,4 +2077,4 @@ try {
 }
 console.log(`managed run issuance: ${pass} passed, ${fail} failed, cells=${pass + fail}`);
 emitSentinel({ passed: pass, failed: fail });
-process.exitCode = fail || pass !== names.length - (testGrant ? 0 : 1) ? 1 : 0;
+process.exitCode = fail || pass !== names.length - (testGrant ? 0 : 1) - (olderAuthEntry ? 0 : 1) ? 1 : 0;

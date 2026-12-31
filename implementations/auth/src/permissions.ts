@@ -29,6 +29,7 @@ export const NATIVE_GRANTED_GENERATION = "__cotalNativeGeneration";
 export const MEDIATED_CHANNEL_RECHECK = "__cotalMediatedChannelRecheck";
 export const MEDIATED_MANAGER_ADMISSION = "__cotalMediatedManagerIngress";
 export const MEDIATED_ARTIFACT_ADMISSION = "__cotalMediatedArtifactIngress";
+export const CHECKED_ENDPOINT_ADMISSION = "__cotalCheckedEndpointIngress";
 export type EndpointCallerResolver = (t: ValidatedUserToken) => Promise<{ capabilities: NonNullable<MintOpts["endpointCapabilities"]>; expiresAt?: number; recheck?: () => Promise<void> }>;
 type PluginChannelState = PluginChannelSpaceSnapshot["state"];
 
@@ -51,6 +52,7 @@ export type UserCallerIssuer = (args: {
   t: ValidatedUserToken;
   connId: string;
   grantOccurrence?: ParentAdmissionEvidence;
+  checkedEndpointDirectGrants?: true;
   defer?: boolean;
   /** `displayLabels` adds the display label rows for a bearer that holds `tags`. */
   mint: (issued: IssuedBinding, displayLabels?: true) => Record<string, unknown>;
@@ -95,12 +97,13 @@ export type AclResolver = (
 ) => ResolvedAcl | Promise<ResolvedAcl>;
 
 /** What an {@link AclResolver} answers for one bearer. */
-export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "literalSubscribe" | "allowPublish" | "role" | "lifecycleUid" | "eventPayloads"> & {
+export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "literalSubscribe" | "allowPublish" | "role" | "lifecycleUid" | "eventPayloads" | "mediatedChannelFollow"> & {
   /** The actor's CURRENT capability grant (the row's scope), so the mint can re-contain the
    *  bearer's capabilities against the row AS OF THE MINT, not only as of the connect gate. */
   scope: string[];
   /** The row space the actor was found in. */
   kind?: "interactive" | "managed-agent";
+  channelProfile?: "service-checked";
   /** The side of a session's transfer that the row records (SPEC 13.22). */
   sessionTransfer?: { transfer: string; side: SessionTransferSide };
   /** Fresh direct-parent grant, independently of the child's persona-derived scope. An admin
@@ -112,6 +115,7 @@ export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "literalSubscribe" |
   mediatedChannelPost?: true;
   mediatedManagerIngress?: true;
   mediatedArtifactIngress?: true;
+  checkedEndpointIngress?: true;
   recheckMediatedChannels?: () => Promise<void>;
 };
 
@@ -324,16 +328,18 @@ function projectAgent(t: ValidatedUserToken, principal: MintPrincipal, acl: Reso
   const { connId } = principal;
   const seeActivation: SeeActivation = "not-activated";
   const { scope: _rowScope, kind, parentHasRun: _parentHasRun, grantOccurrence, mediatedChannels, mediatedChannelPost,
-    mediatedManagerIngress, mediatedArtifactIngress, recheckMediatedChannels, ...aclOpts } = acl;
+    mediatedManagerIngress, mediatedArtifactIngress, checkedEndpointIngress, recheckMediatedChannels, channelProfile: _channelProfile, ...aclOpts } = acl;
   // `role:<r>` is delegable scope. This agent binds only its own role queue.
   const minted = caps.filter((token) => capabilityRole(token) === undefined);
   const mint = (endpointCapabilities: NonNullable<MintOpts["endpointCapabilities"]> = [], binding?: { listing?: ListingBinding; issued?: IssuedBinding },
     listingEndpointCalls?: true, issuedLabels?: true) => mintPermissionsFor(
     "agent", t.space, { ...principal, lifecycleUid: acl.lifecycleUid },
     { ...aclOpts, capabilities: minted, endpointCapabilities, ...binding, ...(kind !== undefined ? { ledgerKind: kind } : {}),
-      ...(mediatedChannels === true ? { mediatedChannels, ...(mediatedChannelPost === true ? { mediatedChannelPost } : {}) } : {}),
+      ...(mediatedChannels === true ? { mediatedChannels, ...(acl.channelProfile === "service-checked" ? { mediatedOwnEvents: true } : {}),
+        ...(mediatedChannelPost === true ? { mediatedChannelPost } : {}) } : {}),
       ...(mediatedManagerIngress === true ? { mediatedManagerIngress } : {}),
       ...(mediatedArtifactIngress === true ? { mediatedArtifactIngress } : {}),
+      ...(checkedEndpointIngress === true ? { checkedEndpointIngress } : {}),
       ...((binding?.listing || issuedLabels) && kind && t.act.credentialId && minted.includes(TAGS_CAPABILITY) ? { displayLabels: true } : {}),
       ...(binding?.listing && kind === "interactive" && minted.includes(DISPLAY_LABEL_PURGE_SCOPE) ? { displayLabelPurge: true } : {}),
       ...(listingEndpointCalls === true ? { listingEndpointCalls } : {}),
@@ -341,10 +347,11 @@ function projectAgent(t: ValidatedUserToken, principal: MintPrincipal, acl: Reso
   );
   // The listing generation describes the complete set of rows, including endpoint caller rights.
   function issue(endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>): Record<string, unknown> | Promise<Record<string, unknown>> {
-    if (mediatedManagerIngress === true || mediatedArtifactIngress === true) {
+    if (mediatedManagerIngress === true || mediatedArtifactIngress === true || checkedEndpointIngress === true) {
       if (kind !== "managed-agent" || mediatedChannels !== true || !issueUserCaller || !grantOccurrence)
         throw new Error("Dedicated ingress requires an issued managed-agent grant occurrence.");
       const answer = issueUserCaller({ t, connId, grantOccurrence, defer: resolvePluginChannelState !== undefined,
+        ...(checkedEndpointIngress && endpointCapabilities?.length ? { checkedEndpointDirectGrants: true } : {}),
         mint: (issued, displayLabels) => mint(endpointCapabilities, { issued }, undefined, displayLabels) });
       return resolvePluginChannelState ? deferredRows(answer) : answer;
     }
@@ -361,5 +368,6 @@ function projectAgent(t: ValidatedUserToken, principal: MintPrincipal, acl: Reso
   return mediatedChannels === true ? Promise.resolve(result).then(rows => ({ ...rows, [MEDIATED_CHANNEL_ADMISSION]: true,
     [MEDIATED_CHANNEL_RECHECK]: recheckMediatedChannels,
     ...(mediatedManagerIngress === true ? { [MEDIATED_MANAGER_ADMISSION]: true } : {}),
-    ...(mediatedArtifactIngress === true ? { [MEDIATED_ARTIFACT_ADMISSION]: true } : {}) })) : result;
+    ...(mediatedArtifactIngress === true ? { [MEDIATED_ARTIFACT_ADMISSION]: true } : {}),
+    ...(checkedEndpointIngress === true ? { [CHECKED_ENDPOINT_ADMISSION]: true } : {}) })) : result;
 }

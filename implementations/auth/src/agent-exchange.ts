@@ -35,15 +35,26 @@ function missingSpawnerDiagnosis(reason: string | undefined, actor: string, spac
   return `${missing[0]}. Renewal requires that spawner's grant in space ${JSON.stringify(space)}.`;
 }
 
-/** Exchange `body.actorToken` at `exchangeUrl` and return the bearer. `local` is the exchange of this computer's own
- *  auth service. An error carries what {@link AgentExchangeFailure} says. */
-export async function exchangeAgentToken({ exchangeUrl, headers, local, space, body }: {
+interface AgentExchangeOptions {
   exchangeUrl: string;
   headers?: Record<string, string>;
   local?: true;
   space: string;
   body: { owner: string; actor: string; actorToken: string; view?: string; managerInstanceId?: string };
-}): Promise<string> {
+}
+
+/** Exchange `body.actorToken` at `exchangeUrl` and return the bearer. `local` is the exchange of this computer's own
+ *  auth service. An error carries what {@link AgentExchangeFailure} says. */
+export function exchangeAgentToken(options: AgentExchangeOptions): Promise<string> {
+  return exchangeAgentTokenWithProfile(options, false);
+}
+
+export function exchangeServiceCheckedAgentToken(options: AgentExchangeOptions): Promise<string> {
+  return exchangeAgentTokenWithProfile(options, true);
+}
+
+async function exchangeAgentTokenWithProfile({ exchangeUrl, headers, local, space, body }: AgentExchangeOptions,
+  requireServiceChecked: boolean): Promise<string> {
   const failure = (message: string, said: AgentExchangeFailure & { exitCode?: number }) => Object.assign(new Error(message), said);
   const requestBody = JSON.stringify(body);
   let res: Response;
@@ -72,7 +83,9 @@ export async function exchangeAgentToken({ exchangeUrl, headers, local, space, b
     const detail = res.status === 401 ? missingSpawnerDiagnosis(refused.error, body.actor, space) : refused.error;
     throw new Error(`agent-bearer: exchange refused: ${detail ?? `HTTP ${res.status}`}`);
   }
-  const out = (await readAuthResponseJson(res, `agent-bearer: the exchange at ${exchangeUrl}`)) as { token?: string };
+  const out = (await readAuthResponseJson(res, `agent-bearer: the exchange at ${exchangeUrl}`)) as { token?: string; channelProfile?: unknown };
+  if (requireServiceChecked && out.channelProfile !== "service-checked")
+    throw new Error("agent-bearer: the issuer did not confirm service-checked channels. Update the issuer and Manager before starting this agent.");
   if (typeof out.token !== "string" || !out.token)
     throw new Error("agent-bearer: the auth service's exchange returned no token - its build may be stale; restart it with `cotal up`");
   return out.token;

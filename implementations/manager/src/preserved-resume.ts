@@ -893,6 +893,7 @@ export class PreservedResume {
           owner: entry.identity.owner,
           actor: entry.identity.actor,
           sentinelCredsPath: entry.identity.sentinelCredential.path,
+          ...(adopted.channelProfile === undefined ? {} : { channelProfile: adopted.channelProfile }),
           bearerCmd: [
             ...bearerEntryArgv(),
             provider.agentBearerCommand,
@@ -904,6 +905,7 @@ export class PreservedResume {
             "--actor", entry.identity.actor,
             "--token-file", entry.identity.actorToken.path,
             "--health-file", entry.identity.health.path,
+            ...(adopted.channelProfile === "service-checked" ? ["--service-checked-channels"] : []),
           ],
         }, this.remoteAuthority),
       };

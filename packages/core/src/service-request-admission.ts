@@ -1,6 +1,7 @@
 import { EpEnvelopeError } from "./endpoint-error.js";
 import type { EpServeContext } from "./endpoint-serve.js";
 import { isIssuedCaller, parseEpSubject } from "./endpoint-subjects.js";
+import { checkedEndpointEffect } from "./checked-endpoint-receiver.js";
 
 const MAX_WAIT_MS = 700;
 const MAX_SUBJECT_LENGTH = 1024;
@@ -42,6 +43,8 @@ async function admissionDecision(response: Response, subject: string): Promise<"
  *  that nothing ran, even if the first check finishes last.
  *  No answer or bearer is logged or cached. */
 export async function assertServiceRequestAdmitted(ctx: EpServeContext, options: { loopbackUrl: string; accessBearer: string }): Promise<void> {
+  const checked = checkedEndpointEffect(ctx);
+  if (checked) return checked();
   checkedRequests.set(ctx, checkedRequests.has(ctx) ? "multiple" : "first");
   const outcome = () => checkedRequests.get(ctx) === "first" ? "not-executed" : "unknown";
   const unavailable = () => new EpEnvelopeError("unavailable", "could not ask for request admission", undefined, outcome());

@@ -38,7 +38,7 @@ import type { JWTVerifyGetKey, CryptoKey } from "jose";
 import { expiredBearerPrincipal, validateUserToken, type ValidatedUserToken } from "./token.js";
 import { ConnectLimiter, ConnectRateLimited, type ConnectSource } from "./connect-limit.js";
 import { IssuanceFenced } from "./release-policy.js";
-import { SESSION_EXP, ENDPOINT_CALLER_EXP, ENDPOINT_CALLER_RECHECK, MEDIATED_ARTIFACT_ADMISSION, MEDIATED_CHANNEL_ADMISSION, MEDIATED_CHANNEL_RECHECK, MEDIATED_MANAGER_ADMISSION, NATIVE_GRANTED_GENERATION, PERMISSION_FINALIZE, PLUGIN_CHANNEL_RECHECK } from "./permissions.js";
+import { CHECKED_ENDPOINT_ADMISSION, SESSION_EXP, ENDPOINT_CALLER_EXP, ENDPOINT_CALLER_RECHECK, MEDIATED_ARTIFACT_ADMISSION, MEDIATED_CHANNEL_ADMISSION, MEDIATED_CHANNEL_RECHECK, MEDIATED_MANAGER_ADMISSION, NATIVE_GRANTED_GENERATION, PERMISSION_FINALIZE, PLUGIN_CHANNEL_RECHECK } from "./permissions.js";
 import type { NativeIssuanceRecorder } from "./native-issuance.js";
 import { assertNativeServiceCalloutAuthority, issueNativeServiceCallout, type NativeServiceCalloutAuthority } from "./native-service-callout.js";
 import type { ServiceKeys } from "./store.js";
@@ -358,6 +358,20 @@ const ANSWERED = Symbol("answered");
 /** A log field value, quoted when it is not a plain token. */
 const field = (s: string) => (/^[\w.:@|-]+$/.test(s) ? s : JSON.stringify(s));
 
+/** One timed step of a callout's work. Stops the work once something else answered it. */
+const step = async <T>(c: Callout, phase: CalloutPhase, f: () => T | Promise<T>): Promise<T> => {
+  c.phase = phase;
+  const t = performance.now();
+  let out: T;
+  try {
+    out = await f();
+  } finally {
+    c.ms[phase] += performance.now() - t;
+  }
+  if (c.answered) throw ANSWERED;
+  return out;
+};
+
 /** Serve the auth callout on an existing (auth-account) connection. Resolves setup synchronously —
  *  throws on missing/invalid xkey or signing material; returns the running service.
  *
@@ -458,20 +472,6 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
   /** Answer the signed timeout denial: at the deadline, or at once when admission sheds. */
   const refuse = (c: Callout, outcome: "timeout" | "shed", extra: string) => {
     sendTimeoutDenial(c, outcome, extra, seal, send, log, refusing);
-  };
-
-  /** One timed step of a callout's work. Stops the work once something else answered it. */
-  const step = async <T>(c: Callout, phase: CalloutPhase, f: () => T | Promise<T>): Promise<T> => {
-    c.phase = phase;
-    const t = performance.now();
-    let out: T;
-    try {
-      out = await f();
-    } finally {
-      c.ms[phase] += performance.now() - t;
-    }
-    if (c.answered) throw ANSWERED;
-    return out;
   };
 
   const finalCheck = async (c: Callout, exp: number, plugin: unknown, endpoint: unknown): Promise<void> => {
@@ -601,14 +601,16 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       const readerId = calloutReaderId(req.server_id.id, req.client_info?.id as number);
       const { [SESSION_EXP]: sessionExp, [ENDPOINT_CALLER_EXP]: endpointExp, [ENDPOINT_CALLER_RECHECK]: endpointRecheck,
         [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck, [MEDIATED_CHANNEL_ADMISSION]: mediatedChannels, [MEDIATED_CHANNEL_RECHECK]: liveChannelRecheck,
-        [MEDIATED_MANAGER_ADMISSION]: mediatedManagerIngress, [MEDIATED_ARTIFACT_ADMISSION]: mediatedArtifactIngress, [NATIVE_GRANTED_GENERATION]: generation, ...perms } =
+        [MEDIATED_MANAGER_ADMISSION]: mediatedManagerIngress, [MEDIATED_ARTIFACT_ADMISSION]: mediatedArtifactIngress,
+        [CHECKED_ENDPOINT_ADMISSION]: checkedEndpointIngress, [NATIVE_GRANTED_GENERATION]: generation, ...perms } =
         await step(c, "policy", () => preparePermissionRows(opts, preparedPermissions, validated, connId, readerId));
       // #2312: a session-caller connection carries EXACTLY the static arm's expiry, the grant's,
       // and only when the permission builder vouched for it from the live session row.
       const exp = validated.act.view === "session-caller" ? sessionExp : endpointExp === undefined ? validated.exp : Math.min(validated.exp, endpointExp as number);
       if (typeof exp === "number" && exp <= Math.floor(Date.now() / 1000)) throw new Error("callout: endpoint caller authority expired before signing");
       if (typeof exp !== "number" || !Number.isSafeInteger(exp)) throw new Error("callout: no bound expiry for this connection");
-      if ((mediatedManagerIngress === true || mediatedArtifactIngress === true) && (mediatedChannels !== true || typeof generation !== "string"))
+      if ((mediatedManagerIngress === true || mediatedArtifactIngress === true || checkedEndpointIngress === true) &&
+          (mediatedChannels !== true || typeof generation !== "string"))
         throw new Error("Dedicated ingress requires an issued connection.");
       // Stamp the principal into the minted JWT so the live identity is recoverable server-side: the
       // connection's `user_nkey` is a per-connect ephemeral the SERVER generated, not the principal,
@@ -633,6 +635,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
         ...(mediatedChannels === true ? { mediatedChannels } : {}),
         ...(mediatedManagerIngress === true ? { mediatedManagerIngress } : {}),
         ...(mediatedArtifactIngress === true ? { mediatedArtifactIngress } : {}),
+        ...(checkedEndpointIngress === true ? { checkedEndpointIngress } : {}),
         ...(typeof generation === "string" ? { generation } : {}),
         connection: { serverId: req.server_id.id, cid: req.client_info!.id! },
       }));

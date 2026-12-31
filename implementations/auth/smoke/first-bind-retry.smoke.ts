@@ -182,7 +182,7 @@ async function exercise(a: HostedAuthAccount, servers: string, cell: Cell, obser
   const service = await startAuthService({ space, servers, stateDir, store, storeIdentity: store.identity,
     context: { accountPublicKey, lifecycleUid: mintLifecycleUid() },
     ...(cell.id === "C" ? {
-      liveChannelAdmission: { managerIngress: true as const, mayStartMediated: ready, ready },
+      liveChannelAdmission: { issuerTopology: "single" as const, managerIngress: true as const, mayStartMediated: ready, ready },
       liveRightsChannelPolicy: async () => ({ mediatedChannels: true, isCurrent: eligible, governs: () => false, permits: () => false }),
       liveManagerAdmissionSource: observeLiveManagerIngress(space, accountPublicKey, async () => undefined),
     } : {}),

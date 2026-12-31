@@ -153,6 +153,7 @@ function launchSystemText(opts: LaunchOpts, def: AgentDef | undefined, env: Node
  */
 export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } = {
   kind: "connector",
+  serviceCheckedChannels: true,
   name: "claude",
   staticManagerInstanceRoutes: true,
   setup: { kind: "connector-setup", name: "claude" },

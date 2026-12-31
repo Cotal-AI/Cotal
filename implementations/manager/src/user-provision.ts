@@ -353,6 +353,7 @@ export class UserProvision {
         "--actor", name,
         "--token-file", files.actorToken,
         "--health-file", files.health,
+        ...(material.channelProfile === "service-checked" ? ["--service-checked-channels"] : []),
       ];
       await runAgentBearer(bearerCmd);
       if (pending) await secrets.delete(pending.key);
@@ -360,7 +361,8 @@ export class UserProvision {
         owner: material.owner,
         lifecycleUid: material.lifecycleUid,
         files,
-        launch: { owner: material.owner, actor: name, sentinelCredsPath: files.sentinelCreds, bearerCmd },
+        launch: { owner: material.owner, actor: name, sentinelCredsPath: files.sentinelCreds, bearerCmd,
+          ...(material.channelProfile === undefined ? {} : { channelProfile: material.channelProfile }) },
         enrolled: { material, actorToken },
       };
     } catch (e) {
@@ -407,6 +409,8 @@ export class UserProvision {
   /** The one handoff a delegated seat receives, built from values this manager holds: the
    *  enrollment result, the token it generated, and its own registry record. No path crosses. */
   composeManagedHandoff(enrolled: ManagedEnrollment, actorToken: string): ManagedLifecycleHandoff {
+    if (enrolled.channelProfile === "service-checked")
+      throw new Error("This execution host cannot carry the enrolled service-checked profile. Update the execution host before starting this agent.");
     const record = this.delegatedMeshRecord();
     if (enrolled.agentBearerExchangeUrl !== record.userAuth.endpoints?.url)
       throw new Error(`the host enrolled "${enrolled.actor}" against a different exchange than this manager's registry record pins`);

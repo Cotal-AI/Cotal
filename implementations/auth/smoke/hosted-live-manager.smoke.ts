@@ -33,6 +33,7 @@ import {
 import { startHostedAuthFixture, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { findManagedActor, withManagedGrantTransaction } from "../src/ledger.js";
 import { captureGrantOccurrence, generationKey, readParentAdmission, removeEndedSignInNotes } from "../src/managed-parent-admission.js";
+import { recordServiceCheckedEnrollment } from "../src/live-channel-admission.js";
 
 if (process.argv[2] === "agent-bearer") {
   const raw = process.argv.slice(3);
@@ -221,27 +222,35 @@ try {
   grantManagedActor(stateDir, { owner, actor: legacy.actor, lifecycleUid: legacy.lifecycleUid, tokenHash: legacy.tokenHash,
     scope: ["spawn"], allowSubscribe: [], allowPublish: [], custody: { kind: "foreground" } });
   const viewSeat = { owner, actor: "view_seat", lifecycleUid: life(), ...newActorToken() };
-  grantManagedActor(stateDir, { owner, actor: viewSeat.actor, lifecycleUid: viewSeat.lifecycleUid, tokenHash: viewSeat.tokenHash,
-    scope: ["spawn"], allowSubscribe: [], allowPublish: [], custody: { kind: "foreground" } });
+  withManagedGrantTransaction(stateDir, tx => {
+    tx.grantManaged({ ...viewSeat, scope: ["spawn"], allowSubscribe: [], allowPublish: [], custody: { kind: "foreground" } }, false, undefined, "service-checked");
+    recordServiceCheckedEnrollment(stateDir, { space, ...viewSeat });
+  });
   const ceiling = { scope: [], allowSubscribe: [], allowPublish: [] };
   const parent = captureGrantOccurrence(stateDir, { owner, actor: "cli", uid: launcher.lifecycleUid! });
   assert.ok(parent);
-  withManagedGrantTransaction(stateDir, tx => tx.grantManaged({ ...ceiling, owner, actor, lifecycleUid: uid, parent: `${owner}.cli`,
+  withManagedGrantTransaction(stateDir, tx => {
+    tx.grantManaged({ ...ceiling, owner, actor, lifecycleUid: uid, parent: `${owner}.cli`,
     custody: { kind: "remote-manager", instanceId: life() }, tokenHash }, false, { v: 1, space, child: { owner, actor, lifecycleUid: uid },
     grantOccurrence: randomBytes(16).toString("hex"), parent: { ...parent, generation: "a".repeat(32) },
-    occurrence: { kind: "issued-spawn", subject: "fixture" }, ceiling }));
+    occurrence: { kind: "issued-spawn", subject: "fixture" }, ceiling }, "service-checked");
+    recordServiceCheckedEnrollment(stateDir, { space, owner, actor, lifecycleUid: uid });
+  });
   await setupSpaceStreams({ space, servers: fx.servers, creds: await mintCreds(site.auth, newIdentity(), "provisioner") });
-  source = await issuerSource(fx, site);
-  const liveChannelAdmission = { managerIngress: true as const,
-    mayStartMediated: async (target: { lifecycleUid: string }) => [uid, viewSeat.lifecycleUid].includes(target.lifecycleUid),
-    ready: async (target: { lifecycleUid: string }) => [uid, viewSeat.lifecycleUid].includes(target.lifecycleUid) && remote !== undefined };
-  service = await startAuthService({ context: { accountPublicKey, lifecycleUid: life() }, space, servers: fx.servers,
+  const admissionSource = await issuerSource(fx, site);
+  source = admissionSource;
+  const isMediated = (target: { owner: string; actor: string; lifecycleUid: string }) => target.owner === owner &&
+    ((target.actor === actor && target.lifecycleUid === uid) || (target.actor === viewSeat.actor && target.lifecycleUid === viewSeat.lifecycleUid));
+  const liveChannelAdmission = { issuerTopology: "single" as const, managerIngress: true as const,
+    mayStartMediated: async (target: Parameters<typeof isMediated>[0]) => isMediated(target),
+    ready: async (target: Parameters<typeof isMediated>[0]) => isMediated(target) && remote !== undefined };
+  const startService = (serveMediated: boolean) => startAuthService({ context: { accountPublicKey, lifecycleUid: life() }, space, servers: fx!.servers,
     stateDir, store, storeIdentity: store.identity, publicFace: { port: 0, trustedProxy: false },
     managerCapabilityAuthority: { policyFor: managerGrantPolicyFor,
       read: ({ query, deadline, signal }) => decideCurrentCapabilityGrant(stateDir, query, { deadline, signal }) },
-    liveManagerAdmissionSource: { ...source, read: async subject => {
+    liveManagerAdmissionSource: { ...admissionSource, read: async subject => {
       await beforeIssuerRead?.();
-      const observed = await source!.read(subject);
+      const observed = await admissionSource.read(subject);
       if (observed && beforeConnectorIssuerRead) {
         const { args } = JSON.parse(decode.decode(observed.data)) as EndpointRequest;
         if (args?.name === "connector_revoked" || args?.source === 'log("connector revoked");') await beforeConnectorIssuerRead();
@@ -249,8 +258,12 @@ try {
       return observed;
     } },
     liveChannelAdmission,
-    liveRightsChannelPolicy: async () => ({ isCurrent: target => target.owner === owner && [uid, legacy.lifecycleUid, launcher.lifecycleUid].includes(target.lifecycleUid),
+    liveRightsChannelPolicy: async target => ({ ...(serveMediated && isMediated(target) ? { mediatedChannels: true } : {}),
+      isCurrent: target => target.owner === owner && [uid, viewSeat.lifecycleUid, legacy.lifecycleUid, launcher.lifecycleUid].includes(target.lifecycleUid),
       governs: person => person.owner === owner, permits: () => true }) });
+  await assert.rejects(async () => { const unexpected = await startService(false); await unexpected.close(); },
+    /This host cannot serve an existing mediated channel lifecycle/);
+  service = await startService(true);
   assert.ok(service.liveRights);
   delivery = await startConnectorDelivery(fx, site, service.liveRights);
   const root = join(fx.dir, "manager");

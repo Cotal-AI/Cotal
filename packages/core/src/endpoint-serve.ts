@@ -84,6 +84,8 @@ export interface EpServeContext {
   /** After output validation, prepare a final synchronous check which can replace the held reply
    *  with a refusal. No asynchronous work runs between invoking that check and publishing. */
   beforeReply?: (prepare: () => Promise<() => void>) => void;
+  /** Prepare the final authorized payload, then fence its release after validation. */
+  prepareReply?: (prepare: () => Promise<{ data: unknown; release: () => void }>) => void;
 }
 
 const describeContexts = new WeakMap<EpServeContext, DescribeRequestContext>();
@@ -309,6 +311,7 @@ interface RouteSteps<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D 
     publisherConnection?: StatedPublisherConnection;
     obligations: readonly GuardObligation[] | undefined; replyFits: (data: unknown, ceiling: number) => boolean;
     beforeReply: (prepare: () => Promise<() => void>) => void;
+    prepareReply: (prepare: () => Promise<{ data: unknown; release: () => void }>) => void;
   }): C;
   /** The reply subject, derived from this process and the parsed request. */
   replySubject(parsed: P): string;
@@ -351,6 +354,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   let dispatched = false;
   let returned = false;
   let prepareRelease: (() => Promise<() => void>) | undefined;
+  let prepareData: (() => Promise<{ data: unknown; release: () => void }>) | undefined;
   let releasing = false;
   let reply: EndpointReply;
   try {
@@ -391,6 +395,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
       parsed, env, def, subject: msg.subject, original, receivedAtMonotonicMs, obligations, requestBytes: msg.data.byteLength,
       ...(msg.publisherConnection && { publisherConnection: msg.publisherConnection }),
       beforeReply: (prepare) => { prepareRelease = prepare; },
+      prepareReply: (prepare) => { prepareData = prepare; },
       replyFits: (data, ceiling) => {
         const maxPayload = nc.info?.max_payload;
         if (!Number.isSafeInteger(maxPayload) || maxPayload === undefined || maxPayload <= 0)
@@ -407,6 +412,8 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     }
     let data = await def.handler(ctx);
     returned = true;
+    const prepared = prepareData ? await prepareData() : undefined;
+    if (prepared) data = prepared.data;
     if (def.projectOutput) data = def.projectOutput(data);
     // §13.7: the reply validates against the output schema BEFORE it is published, under the
     // same fixed budget as args — an invalid reply is a server bug and fails loud, never
@@ -417,6 +424,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
       const release = await prepareRelease();
       release();
     }
+    prepared?.release();
     reply = successReply(env.id, data);
   } catch (err) {
     if (env && !env.replyExpected) return; // a failed cast stays silent (§13.5 at-most-once)
@@ -744,13 +752,13 @@ export function serveEndpoint(
         await assertTargetCurrent(env, opts.resolveTarget);
       return obligations;
     },
-    context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits, beforeReply, requestBytes, publisherConnection }) => {
+    context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits, beforeReply, prepareReply, requestBytes, publisherConnection }) => {
       const ctx: EpServeContext = {
         identity, subject: parsed, requestSubject: subject, request: env, receivedAtMonotonicMs,
         requestBytes,
         ...(publisherConnection && { publisherConnection }),
         ...(obligations !== undefined ? { obligations } : {}),
-        replyFits, beforeReply,
+        replyFits, beforeReply, prepareReply,
       };
       if (def.command === "describe" && needsDescribeContext) {
         const observed = parseDescribeObservation(space, subject, original);

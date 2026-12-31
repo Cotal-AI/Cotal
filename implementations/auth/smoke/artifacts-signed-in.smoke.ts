@@ -35,6 +35,7 @@ import {
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { decideCurrentCapabilityGrant, deriveOwnerForIdpSubject, grantActor, grantManagedActor, liveArtifactAuthority, liveChannelAuthority, loadOwnerSecret, newActorToken, startAuthService, validateRetainedManagedAgent, type AuthServiceHandle, type LiveRightsEditResult } from "../src/index.js";
 import { findManagedActor, withManagedGrantTransaction } from "../src/ledger.js";
+import { recordServiceCheckedEnrollment } from "../src/live-channel-admission.js";
 import { captureGrantOccurrence } from "../src/managed-parent-admission.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../../delivery/src/index.js";
 import { accountUserCreds } from "../../../packages/core/smoke/_account-user.js";
@@ -42,9 +43,12 @@ import { exerciseLiveFileWrites } from "./_live-file-writes.js";
 import { exerciseStreamedFileGuards, observeJetStreamGuards } from "./_live-file-guards.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { proveClaudeAskRight } from "../../../extensions/connector-claude-code/smoke/_live-ask-right.js";
+import { checkSessionEvents, measureLiveReader, measureNativeReader, rolloutChannels } from "./_service-checked-rollout.js";
 
 const askProof = process.argv.includes("--claude-ask-proof");
-const EXPECTED_CELLS = askProof ? 96 : 92;
+const followProof = process.argv.includes("--service-checked-follow");
+const rolloutProof = followProof || process.argv.includes("--service-checked-rollout");
+const EXPECTED_CELLS = (askProof ? 97 : 93) + (rolloutProof ? 3 : 0) + (followProof ? 2 : 0);
 const { check, finish, passed, failed } = createSuite();
 const enc = (s: string) => new TextEncoder().encode(s);
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -92,13 +96,16 @@ const streamGuards = observeJetStreamGuards();
 try {
   const channel = "work.files";
   const nextChannel = "work.mixed-next";
+  const keptChannel = "work.neighbour";
   const setupCreds = await mintCreds(a.auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: fx.servers, space: a.space, creds: setupCreds });
   await seedChannelRegistry({ servers: fx.servers, space: a.space, creds: setupCreds, file: { channels: {
-    [channel]: { deliveryClass: "durable" }, [nextChannel]: { deliveryClass: "durable" },
+    [channel]: { deliveryClass: "durable" }, [nextChannel]: { deliveryClass: "durable" }, [keptChannel]: { deliveryClass: "durable" },
+    ...(rolloutProof ? Object.fromEntries(rolloutChannels.map(name => [name, { deliveryClass: "durable" as const }])) : {}),
   } } });
   let canAdmit = false;
-  const stockChannelActor = (actor: string) => actor === "ledger_reader" || actor === "mixed_reader" || actor === "mixed_limited" || (canAdmit && actor === "signedreader");
+  const stockChannelActor = (actor: string) => actor === "ledger_reader" || actor === "mixed_reader" || actor === "mixed_limited" || (canAdmit && actor === "signedreader") ||
+    (rolloutProof && actor === "rollout_reader");
   let serveLiveChannels = true;
   service = await startAuthService({
     context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers,
@@ -106,8 +113,10 @@ try {
     liveRightsChannelPolicy: async () => ({ mediatedChannels: serveLiveChannels,
       isCurrent: () => true, governs: (person, target) => person.owner === target.owner, permits: () => true }),
     liveChannelAdmission: {
+      issuerTopology: "single",
       mayStartMediated: async target => stockChannelActor(target.actor),
       ready: async target => stockChannelActor(target.actor), post: true, managerIngress: true, artifactIngress: true,
+      ...(followProof ? { follow: true } : {}),
     },
     liveManagerAdmissionSource: { read: async () => undefined, serverIdFor: async () => undefined },
   });
@@ -184,7 +193,8 @@ try {
   delivery = await startDeliveryService({
     context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers,
     stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, endpoints: [ARTIFACTS_ENDPOINT, LIVE_CHANNEL_ENDPOINT],
-    liveChannels: { authority, expectedServerIds: [testBrokerId], post: true, rights, ...(askProof ? { ask: true } : {}) },
+    liveChannels: { authority, expectedServerIds: [testBrokerId], post: true, rights, ...(askProof ? { ask: true } : {}),
+      ...(followProof ? { follow: true } : {}) },
     authorizeArtifacts: async ({ caller, command, deadline, signal }) => caller.actor === "worker"
       ? (await decideCurrentCapabilityGrant(a.stateDir, { artifactCaller: { owner: caller.owner, actor: caller.actor, uid: caller.lifecycleUid },
         command, space: a.space }, { deadline, signal })).decision : "allowed",
@@ -234,7 +244,7 @@ try {
     void (async () => { for await (const s of nc.status()) if (s.type === "disconnect" || s.type === "close") drops++; })().catch(() => {});
     return { nc, caller: { owner, actor, uid }, connectionName: nonce, dropped: () => drops };
   };
-  const cli = grantActor(a.stateDir, { owner, actor: "cli", scope: ["spawn", ARTIFACTS_CAPABILITY], allowSubscribe: [channel, "retained.base", nextChannel], allowPublish: [channel, nextChannel] });
+  const cli = grantActor(a.stateDir, { owner, actor: "cli", scope: ["spawn", ARTIFACTS_CAPABILITY], allowSubscribe: [channel, "retained.base", nextChannel, keptChannel], allowPublish: [channel, nextChannel, keptChannel] });
   const managed = async (actor: string, scope: string[]): Promise<Member> => {
     const lifecycleUid = mintLifecycleUid(), { actorToken, tokenHash } = newActorToken();
     grantManagedActor(a.stateDir, { owner, actor, lifecycleUid, scope, allowSubscribe: [channel], allowPublish: [channel], tokenHash, parent: `${owner}.cli`, custody: { kind: "foreground" } });
@@ -365,7 +375,8 @@ try {
   const writerPrincipal = { owner, actor: "writer" };
   const writerTarget = { ...writerPrincipal, lifecycleUid: writerUid };
   await provisionAgentDurables(provisioner, writerTarget, { subscribe: [], allowSubscribe: [] });
-  const writerCreds = await mintCreds(a.auth, writerIdentity, "agent", { principal: writerPrincipal, lifecycleUid: writerUid, allowPublish: [channel, "work.neighbour"], capabilities: [ARTIFACTS_CAPABILITY] });
+  const writerCreds = await mintCreds(a.auth, writerIdentity, "agent", { principal: writerPrincipal, lifecycleUid: writerUid,
+    allowPublish: [channel, "work.neighbour", ...(rolloutProof ? rolloutChannels : [])], capabilities: [ARTIFACTS_CAPABILITY] });
   const reader = new CotalEndpoint({ space: a.space, servers: fx.servers, creds: readerCreds, lifecycleUid: readerUid,
     mediatedChannels: true, card: { owner, actor: "reader", name: "reader", kind: "agent" }, consume: false, registerPresence: false, watchPresence: false });
   reader.on("warning", (error) => console.error(`live channel fixture: ${String(error)}`));
@@ -374,7 +385,10 @@ try {
     card: { ...writerPrincipal, name: "writer", kind: "agent" }, consume: false, registerPresence: false, watchPresence: false });
   const ledgerUid = mintLifecycleUid(), { actorToken: ledgerToken, tokenHash: ledgerHash } = newActorToken();
   const ledgerActor = "ledger_reader";
-  grantManagedActor(a.stateDir, { owner, actor: ledgerActor, lifecycleUid: ledgerUid, scope: [], allowSubscribe: ["retained.base"], allowPublish: [], tokenHash: ledgerHash, custody: { kind: "foreground" } });
+  withManagedGrantTransaction(a.stateDir, tx => {
+    tx.grantManaged({ owner, actor: ledgerActor, lifecycleUid: ledgerUid, scope: [], allowSubscribe: ["retained.base"], allowPublish: [], tokenHash: ledgerHash, custody: { kind: "foreground" } }, false, undefined, "service-checked");
+    recordServiceCheckedEnrollment(a.stateDir, { space: a.space, owner, actor: ledgerActor, lifecycleUid: ledgerUid });
+  });
   await provisionAgentDurables(provisioner, { owner, actor: ledgerActor, lifecycleUid: ledgerUid }, { subscribe: [], allowSubscribe: [] });
   const ledgerBearer = await exchange({ owner, actor: ledgerActor, actorToken: ledgerToken, ttlSec: 35 });
   const newLedgerReader = (bearer: string) => new CotalEndpoint({ space: a.space, servers: fx.servers, lifecycleUid: ledgerUid,
@@ -395,7 +409,7 @@ try {
       const responder = await refusal(nativeProbe.request(request, enc("{}"), { timeout: 1_000 }));
       check("the post request cannot be consumed by the legacy-only Delivery deployment", /no responders/i.test(responder), responder);
     } finally { await nativeProbe.close(); }
-    await bootstrapDaemonEndpoint({ auth: a.auth, servers: fx.servers, space: a.space, store: a.store, log: () => {} }, liveChannelBootstrap(true, askProof));
+    await bootstrapDaemonEndpoint({ auth: a.auth, servers: fx.servers, space: a.space, store: a.store, log: () => {} }, liveChannelBootstrap(true, askProof, followProof));
     {
       const durableProvisioner = provisioner;
       const limited = grantActor(a.stateDir, { owner, actor: "mixed_starter", scope: ["spawn"], allowSubscribe: [channel], allowPublish: [channel] });
@@ -404,7 +418,11 @@ try {
         const target = { owner, actor, lifecycleUid };
         const initial = { ...target, parent: `${owner}.${parent}`, scope: [], allowSubscribe: [channel], allowPublish: [channel],
           tokenHash, custody: { kind: "foreground" as const } };
-        const before = grantManagedActor(a.stateDir, initial);
+        const before = withManagedGrantTransaction(a.stateDir, tx => {
+          const row = tx.grantManaged(initial, false, undefined, "service-checked");
+          recordServiceCheckedEnrollment(a.stateDir, { space: a.space, ...target });
+          return row;
+        });
         await provisionAgentDurables(durableProvisioner, target, { subscribe: [], allowSubscribe: [channel] });
         const bearer = await exchange({ owner, actor, actorToken });
         const ep = new CotalEndpoint({ space: a.space, servers: fx.servers, bearer, sentinelCreds: a.sentinelCreds, lifecycleUid,
@@ -742,12 +760,15 @@ try {
 
     const signedUid = mintLifecycleUid(), signedActor = "signedreader", signedTarget = { space: a.space, owner, actor: signedActor, lifecycleUid: signedUid };
     const signedToken = newActorToken(), parent = captureGrantOccurrence(a.stateDir, { owner, actor: "cli", uid: cli.lifecycleUid! })!;
-    const ceiling = { scope: [], allowSubscribe: [], allowPublish: [] };
-    withManagedGrantTransaction(a.stateDir, tx => tx.grantManaged({ ...signedTarget, ...ceiling, parent: `${owner}.cli`, tokenHash: signedToken.tokenHash,
+    const ceiling = { scope: [], allowSubscribe: [keptChannel], allowPublish: [] };
+    withManagedGrantTransaction(a.stateDir, tx => {
+      tx.grantManaged({ ...signedTarget, ...ceiling, parent: `${owner}.cli`, tokenHash: signedToken.tokenHash,
       custody: { kind: "remote-manager", instanceId: mintLifecycleUid() } }, false, { v: 1, space: a.space,
       child: { owner, actor: signedActor, lifecycleUid: signedUid }, grantOccurrence: "a".repeat(32),
-      parent: { ...parent, generation: "a".repeat(32) }, occurrence: { kind: "issued-spawn", subject: "fixture" }, ceiling }));
-    await provisionAgentDurables(provisioner, signedTarget, { subscribe: [], allowSubscribe: [] });
+      parent: { ...parent, generation: "a".repeat(32) }, occurrence: { kind: "issued-spawn", subject: "fixture" }, ceiling }, "service-checked");
+      recordServiceCheckedEnrollment(a.stateDir, signedTarget);
+    });
+    await provisionAgentDurables(provisioner, signedTarget, { subscribe: [], allowSubscribe: [keptChannel] });
     canAdmit = true;
     const retainedInput = { store: a.store, dir: a.stateDir, ...signedTarget, actorToken: signedToken.actorToken, sentinelCreds: a.sentinelCreds };
     const openSigned = async () => {
@@ -766,6 +787,10 @@ try {
       const denied = await refusal(signed.readHistory(channel));
       check("the stock ledger refuses a right absent at sign-in", /does not permit/.test(denied), denied);
       const person = { kind: "person" as const, owner, actor: "cli", lifecycleUid: cli.lifecycleUid! };
+      const receivedKept: string[] = [];
+      signed.on("message", (msg, delivery) => { if (msg.channel === keptChannel) receivedKept.push(msg.id); delivery.ack(); });
+      await signed.joinChannel(keptChannel);
+      const beforeEdit = await writer.multicast("before the channel addition", { channel: keptChannel });
       const edit = await service!.liveRights!.edit(signedTarget, person, { kind: "add", operationId: "2".repeat(32), expectedRevision: 0,
         rights: [{ kind: "channel", action: "read", channel }, { kind: "channel", action: "post", channel }], expiresAt: Date.now() + 60_000 });
       const added = await signed.readHistory(channel);
@@ -773,6 +798,7 @@ try {
       const signedPost = await signed.multicastWithAck("signed and granted", { channel });
       check("the hosted authority grant opens a sender-attributed post on the same connection", signedPost.seq > 0 && signedPost.msg.from.id === `${owner}.${signedActor}`);
       const signedMembership = await joinLiveChannel(signed, channel);
+      const duringEdit = await writer.multicast("while the added channel is readable", { channel: keptChannel });
       serveLiveChannels = false;
       const cut = await service!.liveRights!.edit(signedTarget, person, { kind: "remove", grantId: edit.grantId!, operationId: "3".repeat(32), expectedRevision: edit.revision });
       serveLiveChannels = true;
@@ -781,6 +807,13 @@ try {
         signedConnection.cid === signed.nativeConnections()[0]?.cid);
       const noPost = await refusal(signed.multicast("signed and revoked", { channel }));
       check("the hosted authority removes posting at the next call without reconnect", /does not permit/.test(noPost) && signedConnection.cid === signed.nativeConnections()[0]?.cid);
+      const afterEdit = await writer.multicast("after the channel removal", { channel: keptChannel });
+      const history = (await signed.readHistory(keptChannel)).items;
+      for (let attempt = 0; attempt < 120 && !receivedKept.includes(afterEdit.id); attempt++) await wait(50);
+      check("channel edits preserve the retained channel's messages and the signed-in connection",
+        [beforeEdit, duringEdit, afterEdit].every(message => history.filter(item => item.id === message.id).length === 1) &&
+        [beforeEdit, duringEdit, afterEdit].every(message => receivedKept.filter(id => id === message.id).length === 1) &&
+        signedConnection.cid === signed.nativeConnections()[0]?.cid && signed.serviceRailCaller().uid === signedUid);
       const between = await writer.multicast("between explicit rights revisions", { channel });
       const readRight = [{ kind: "channel", action: "read", channel }] as const;
       const shortGrant = await service!.liveRights!.edit(signedTarget, person, { kind: "add", operationId: "4".repeat(32), expectedRevision: cut.revision,
@@ -861,6 +894,41 @@ try {
             throw new Error("unexpected retained posts or attachment from Claude");
         },
       });
+    }
+    if (rolloutProof) {
+      const actor = "rollout_reader", lifecycleUid = mintLifecycleUid(), { actorToken, tokenHash } = newActorToken();
+      const target = { owner, actor, lifecycleUid };
+      withManagedGrantTransaction(a.stateDir, tx => {
+        tx.grantManaged({ ...target, scope: [], allowSubscribe: rolloutChannels, allowPublish: [], tokenHash,
+          custody: { kind: "foreground" } }, false, undefined, "service-checked");
+        recordServiceCheckedEnrollment(a.stateDir, { space: a.space, ...target });
+      });
+      await provisionAgentDurables(provisioner, target, { subscribe: [], allowSubscribe: rolloutChannels });
+      const bearer = await exchange({ owner, actor, actorToken });
+      const endpoint = new CotalEndpoint({ servers: fx.servers, space: a.space, bearer, sentinelCreds: a.sentinelCreds, lifecycleUid,
+        mediatedChannels: true, issuedUserAuthority: true, consume: false, registerPresence: false, watchPresence: false,
+        card: { owner, actor, name: actor, kind: "agent" } });
+      endpoint.on("error", error => console.error(`rollout reader: ${error.message}`));
+      try {
+        await endpoint.start();
+        const probe = await dial(actor, lifecycleUid, bearer);
+        try {
+          await checkSessionEvents({ auth: a.auth, servers: fx.servers, endpoint, check,
+            denied: (subjects, operation) => brokerRefuses(probe.nc, subjects, operation) });
+        } finally { await probe.nc.close(); }
+        await measureLiveReader(endpoint, writer, check, followProof);
+        if (followProof) {
+          const principal = { owner, actor: "rollout_native_reader" }, uid = mintLifecycleUid();
+          const channels = [rolloutChannels.at(-1)!];
+          await provisionAgentDurables(provisioner, { ...principal, lifecycleUid: uid }, { subscribe: channels, allowSubscribe: channels });
+          const creds = await mintCreds(a.auth, newIdentity(), "agent", { principal, lifecycleUid: uid, allowSubscribe: channels });
+          const native = new CotalEndpoint({ servers: fx.servers, space: a.space, creds, lifecycleUid: uid, channels, allowSubscribe: channels,
+            consume: true, registerPresence: false, watchPresence: false, card: { ...principal, name: principal.actor, kind: "agent" } });
+          native.on("error", error => console.error(`native timing reader: ${error.message}`));
+          try { await native.start(); await measureNativeReader(native, writer, check); }
+          finally { await native.stop(); }
+        }
+      } finally { await endpoint.stop(); }
     }
   } finally { await ledgerReader.stop(); await reader.stop(); await writer.stop(); }
 } catch (e) {

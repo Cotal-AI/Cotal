@@ -15,6 +15,8 @@ import { trackServiceReply } from "./endpoint-service-replies.js";
 import { assertDisplayLabelReply } from "./display-label-reply.js";
 import type { RegistryForm } from "./registry-contract.js";
 import { coversProjectedCall, projectedCallValues, ProjectedCallRefusal } from "./registry-call-coverage.js";
+import { assertCheckedEndpointTime, checkedOutcomeUnknown, CHECKED_ENDPOINT_INGRESS, type CheckedEndpointRequest } from "./checked-endpoint-contract.js";
+import type { IssuedCaller } from "./endpoint-subjects.js";
 
 // ---- shared request construction ---------------------------------------------------------------
 
@@ -640,6 +642,36 @@ async function exchange(
     if (timer !== undefined) clearTimeout(timer);
     denialWatch?.release();
     if (onAbort) x.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/** One checked request and one observation, with no retry or direct fallback. */
+export async function exchangeCheckedEndpoint(nc: NatsConnection, space: string, caller: IssuedCaller,
+  request: CheckedEndpointRequest, signal?: AbortSignal): Promise<EndpointReply> {
+  signal?.throwIfAborted();
+  const now = Date.now();
+  assertCheckedEndpointTime(request, now);
+  const n = nonce(), body = new TextEncoder().encode(JSON.stringify(request));
+  const subject = epRequestSubject(space, { ...CHECKED_ENDPOINT_INGRESS, caller, nonce: n, route: { mode: "one" } });
+  if (body.byteLength + EP_REQUEST_HEADER_ALLOWANCE > (nc.info?.max_payload ?? 0))
+    throw new EpEnvelopeError("bad-request", "The checked request does not fit the broker payload.", undefined, "not-executed");
+  try {
+    const msg = await exchange(nc, { subject, body, requestId: request.id, deadlineMs: request.deadline - now, signal,
+      replyFilter: replySubjectFor(space, caller, n), sentinel: noRespondersReplyTo(space, caller, n), what: "checked endpoint request",
+      unanswered: { kind: EP_UNANSWERED, endpoint: request.target.endpoint, command: request.op === "invoke" ? request.target.command : "describe" },
+      accepts: reply => { const at = parseEpSubject(reply); return at?.plane === "reply" && at.endpoint === CHECKED_ENDPOINT_INGRESS.endpoint; },
+      refusal: () => new EpEnvelopeError("permission-denied", "The connection was not admitted to checked endpoint ingress.", undefined, "not-executed"),
+    });
+    const reply = parseEndpointReply(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(msg.data)));
+    if (reply.id !== request.id) throw checkedOutcomeUnknown(request.id);
+    return reply;
+  } catch (error) {
+    if (error instanceof EpEnvelopeError && error.outcome === "not-executed") {
+      if (error.code === "unavailable") throw new EpEnvelopeError("unavailable", "Checked endpoint ingress is unavailable. Try again later.", undefined, "not-executed");
+      throw error;
+    }
+    if (request.op === "describe") throw new EpEnvelopeError("unavailable", "Checked endpoint discovery is unavailable. Try again later.", undefined, "not-executed");
+    throw checkedOutcomeUnknown(request.id);
   }
 }
 

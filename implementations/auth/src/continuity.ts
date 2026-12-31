@@ -197,6 +197,7 @@ export async function validateRetainedManagedAgent(input: {
     owner: row.owner,
     actor: row.actor,
     lifecycleUid: row.lifecycleUid,
+    ...(row.channelProfile === undefined ? {} : { channelProfile: row.channelProfile }),
     scope: [...row.scope],
     allowSubscribe: [...row.allowSubscribe],
     allowPublish: [...row.allowPublish],

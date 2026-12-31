@@ -9,7 +9,7 @@ import { assertLifecycleToken } from "@cotal-ai/core/subjects";
 import type { AgentAuthHealth } from "@cotal-ai/workspace";
 import { CONVERSATION_RESUME_PREFIX, conversationDeviceKeyPath, conversationResumeToken } from "@cotal-ai/workspace/conversation-resume";
 import { probeLiveness } from "@cotal-ai/workspace/liveness";
-import { agentExchangeUrl, exchangeAgentToken, type AgentExchangeFailure } from "./agent-exchange.js";
+import { agentExchangeUrl, exchangeAgentToken, exchangeServiceCheckedAgentToken, type AgentExchangeFailure } from "./agent-exchange.js";
 import { loadAuthServiceInfo } from "./store-file.js";
 
 /** Record one `agent-bearer` attempt in the manager-composed health file, 0o600 and never through a
@@ -28,7 +28,7 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
   const v = args.values as {
     dir?: string; space?: string; owner?: string; actor?: string;
     "token-file"?: string; "health-file"?: string; "exchange-url"?: string;
-    "manager-call"?: boolean; "manager-instance"?: string;
+    "manager-call"?: boolean; "manager-instance"?: string; "service-checked-channels"?: boolean;
   };
   const { dir, space, owner, actor } = v;
   const tokenFile = v["token-file"];
@@ -84,7 +84,8 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
       exchangeUrl = `${info.url}/exchange`;
       headers = { authorization: `Bearer ${info.cap}` };
     }
-    const token = await exchangeAgentToken({
+    const exchange = v["service-checked-channels"] === true ? exchangeServiceCheckedAgentToken : exchangeAgentToken;
+    const token = await exchange({
       exchangeUrl, headers, space, ...(remote ? {} : { local: true as const }),
       body: { owner, actor, actorToken, ...(managerCall ? { view: "manager-caller", ...(managerInstance !== undefined ? { managerInstanceId: managerInstance } : {}) } : {}) },
     }).catch(async (e: Error & AgentExchangeFailure) => {
@@ -122,6 +123,7 @@ export const agentBearerCommand: Command = {
     { name: "health-file", type: "string", value: "<path>", description: "write each attempt's outcome here (read by the manager's ps)" },
     { name: "manager-call", type: "boolean", description: "mint a token bound to one manager instance" },
     { name: "manager-instance", type: "string", value: "<id>", description: "select the manager instance for --manager-call" },
+    { name: "service-checked-channels", type: "boolean", description: "require issuer confirmation of the enrolled channel profile" },
   ],
   // Every failure is one stderr sentence, never a stack: the seat surfaces the sentence. It exits 1,
   // or 2 for a rate limit.

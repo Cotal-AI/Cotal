@@ -243,6 +243,7 @@
   "cli:agent-bearer--manager-call": "internal:frozen bearer entry a running seat execs on each token refresh",
   "cli:agent-bearer--manager-instance": "internal:frozen bearer entry a running seat execs on each token refresh",
   "cli:agent-bearer--owner": "internal:frozen bearer entry a running seat execs on each token refresh",
+  "cli:agent-bearer--service-checked-channels": "internal:frozen bearer entry a running seat execs on each token refresh",
   "cli:agent-bearer--space": "internal:frozen bearer entry a running seat execs on each token refresh",
   "cli:agent-bearer--token-file": "internal:frozen bearer entry a running seat execs on each token refresh",
   "cli:app-identity": "internal:plumbing the Claude app connector's local server runs per conversation",

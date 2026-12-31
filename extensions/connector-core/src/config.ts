@@ -88,12 +88,14 @@ export interface AgentConfig {
   liveRightsAsk?: boolean;
   /** Set by the host for a connection admitted to the dedicated file ingress. */
   mediatedArtifacts?: true;
+  channelProfile?: "service-checked";
   /** Supplied by a host only for a connection whose issuer enables requests. Never read from env. */
   liveRightAskTransport?: import("./live-rights-client.js").LiveRightAskTransport;
   /** The host admits file and manager calls through live request ingress on this connection. */
   mediatedCapabilityIngress?: true;
   /** The issued profile admitting dedicated Manager starts on the session's connection. */
   mediatedManagerIngress?: true;
+  checkedEndpointIngress?: true;
   /** Credential scope for Manager tools that have no dedicated live request route. */
   standingManagerCapabilities?: readonly string[];
   /** The endpoint commands this session was handed at launch. A launcher always writes
@@ -441,6 +443,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     userAuth,
     ...(material?.userAuth?.mediatedManagerIngress ? { mediatedManagerIngress: true, mediatedCapabilityIngress: true, liveRightAskTransport: brokerLiveRightAsk } : {}),
     ...(material?.userAuth?.mediatedArtifacts ? { mediatedArtifacts: true } : {}),
+    ...(material?.userAuth?.checkedEndpointIngress ? { checkedEndpointIngress: true } : {}),
+    ...(material?.userAuth?.channelProfile ? { channelProfile: material.userAuth.channelProfile } : {}),
     name,
     ...(displayName !== undefined && displayName !== name ? { displayName } : {}),
     ...(envFlag(env, "COTAL_AUTO_NAME") === true && displayName === undefined ? { autoName: true } : {}),

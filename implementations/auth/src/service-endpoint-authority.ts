@@ -40,7 +40,10 @@ export function serviceHostGranterFor(request: { operation: unknown; input: unkn
 
 /** What one face serves: the receiver's own account and space, the engine its plane opened, and
  *  the issuer that signs serving material once the engine has fixed its bounds. */
-export interface ServiceAuthorityDoor { space: string; accountPublicKey: string; engine: ServiceHostOperations; material?: ServiceMaterialIssuer; admitRequest?: ServiceRequestAdmission }
+export interface ServiceAuthorityDoor {
+  space: string; accountPublicKey: string; engine: ServiceHostOperations; material?: ServiceMaterialIssuer; admitRequest?: ServiceRequestAdmission;
+  checkedEndpoint?: ReturnType<typeof import("./checked-endpoint-authority.js").checkedEndpointAuthority>;
+}
 
 /** Private arm of the existing authority door. A service bearer supplies the entire selector. */
 export async function answerServiceRequestAdmission(door: ServiceAuthorityDoor, subject: string, token: ValidatedUserToken): Promise<ServiceAuthorityReply> {
