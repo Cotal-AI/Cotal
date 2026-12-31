@@ -1,5 +1,9 @@
 # @cotal-ai/core
 
+## 0.255.0
+
+No changes in this release.
+
 ## 0.254.0
 
 ### Minor Changes

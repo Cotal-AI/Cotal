@@ -1,5 +1,19 @@
 # @cotal-ai/manager
 
+## 0.255.0
+
+### Patch Changes
+
+- 912e63b: Containers that share the seats folder no longer take each other's agents for ended. A Linux seat's record
+  names its processes by number, and each container counts its own, so `cotal manager seats --drain` in one
+  container removed the record of an agent that still ran in another one, and a Manager could retire such an
+  agent when it started. Cotal now asks the seat's socket first, and keeps the seat while its custodian answers.
+- bd7b8a6: In a space with sign-in, an agent that you ended with `cotal manager seats --stop-held` is retired by the next start of its Manager again. In 0.254.0 the start said so but left the agent's sign-in, its files and its record in place. An agent that went on running because its sleep, or the stop before an update, did not complete is taken back by the next start again. In 0.254.0 that start ended the agent's program.
+- Updated dependencies [912e63b]
+  - @cotal-ai/seat@0.255.0
+  - @cotal-ai/core@0.255.0
+  - @cotal-ai/workspace@0.255.0
+
 ## 0.254.0
 
 ### Minor Changes

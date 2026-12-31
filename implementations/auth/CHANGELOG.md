@@ -1,5 +1,17 @@
 # @cotal-ai/auth
 
+## 0.255.0
+
+### Minor Changes
+
+- 4a2fb15: Let a host tell a removed agent that it was removed. With `removedAgentAnswers: true`, an `/exchange` with the secret of a removed agent answers `AGENT_REMOVED` with the lifecycle ID and the time, and `AGENT_STATE_UNAVAILABLE` when that can't be read. Every other caller keeps the uniform refusal. The option is off by default. Records are deleted within 30 days, and `eraseRemovedAgents` deletes those of one owner or of a space.
+
+### Patch Changes
+
+- @cotal-ai/core@0.255.0
+  - @cotal-ai/lang@0.255.0
+  - @cotal-ai/workspace@0.255.0
+
 ## 0.254.0
 
 ### Minor Changes

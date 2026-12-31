@@ -1,5 +1,15 @@
 # @cotal-ai/cli
 
+## 0.255.0
+
+### Patch Changes
+
+- Updated dependencies [912e63b]
+  - @cotal-ai/seat@0.255.0
+  - @cotal-ai/core@0.255.0
+  - @cotal-ai/owner-session@0.255.0
+  - @cotal-ai/workspace@0.255.0
+
 ## 0.254.0
 
 ### Minor Changes
