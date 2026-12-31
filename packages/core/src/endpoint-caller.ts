@@ -25,6 +25,10 @@ const nonce = (): string => base64url(globalThis.crypto.getRandomValues(new Uint
  *  is found within 2 s of registering. */
 const DESCRIBE_RETRY_MS = 250;
 const DESCRIBE_RETRY_MAX_MS = 2000;
+/** How many answers of other members make a describe for one class responder ask again at once. The class queue
+ *  hands each request to one random member, so waiting for the timed re-publish would only slow the search. Past this
+ *  many answers the timed re-publish goes on alone until the deadline. */
+const CLASS_RESPONDER_REASKS = 128;
 
 /** Format a caught value on a path that cannot afford to throw (timer/callback). A
  *  poisoned `Error.message` getter or `toString` must not escape the catch; the
@@ -202,9 +206,12 @@ export async function describeEndpoint(
           catch { return; } // a malformed body on our nonce is not a usable answer; wait for a valid one
           if (reply.id !== requestId) return;
           // Static managed seats hold class-only rows. A sibling's attributed reply cannot
-          // select a replacement for their launching manager. The existing read-only retry
-          // stays inside the original deadline and never retries a command here.
-          if (opts.classInstanceId !== undefined && parsed.instanceId !== opts.classInstanceId) return;
+          // select a replacement for their launching manager. The read-only describe is asked
+          // again inside the original deadline, and a command is never retried here.
+          if (opts.classInstanceId !== undefined && parsed.instanceId !== opts.classInstanceId) {
+            if (++otherAnswers <= CLASS_RESPONDER_REASKS) republish();
+            return;
+          }
           if (opts.minEpoch !== undefined && parsed.epoch < opts.minEpoch) return;
           resolve({ body: reply as unknown as Record<string, unknown>, responder: { instanceId: parsed.instanceId, epoch: parsed.epoch } });
         },
@@ -215,6 +222,14 @@ export async function describeEndpoint(
         if (sentinel === undefined) nc.publish(subject, request);
         else nc.publish(subject, request, { reply: sentinel });
       };
+      let otherAnswers = 0;
+      const republish = (): boolean => {
+        try { publish(); return true; }
+        catch (e) {
+          reject(new EpEnvelopeError("unavailable", `the describe retry for ${endpoint} could not publish: ${caughtText(e, "unknown publish failure")}`));
+          return false;
+        }
+      };
       publish();
       // The first publish may precede the responder's subscription during startup. Re-publish the
       // SAME read-only describe under the SAME request binding until one answer wins or the original
@@ -222,16 +237,12 @@ export async function describeEndpoint(
       // `publish` throws synchronously after close/drain. A timer throw escapes the caller's promise
       // and crashes the process, so make transport loss settle this describe instead.
       let gapMs = DESCRIBE_RETRY_MS;
-      const republish = () => {
-        try { publish(); }
-        catch (e) {
-          reject(new EpEnvelopeError("unavailable", `the describe retry for ${endpoint} could not publish: ${caughtText(e, "unknown publish failure")}`));
-          return;
-        }
+      const retry = () => {
+        if (!republish()) return;
         gapMs = Math.min(gapMs * 2, DESCRIBE_RETRY_MAX_MS);
-        retryTimer = setTimeout(republish, gapMs);
+        retryTimer = setTimeout(retry, gapMs);
       };
-      retryTimer = setTimeout(republish, gapMs);
+      retryTimer = setTimeout(retry, gapMs);
       timer = setTimeout(() => reject(unanswered(deadlineMs)), deadlineMs);
     });
     const { body: reply, responder } = await Promise.race([got, denialWatch.denied, cancelled]);

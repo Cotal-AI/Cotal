@@ -56,13 +56,13 @@ interface SeatWatchHandler {
 export interface SeatWatchDeps {
   self(): unknown;
   binding(): MeshHandlerBinding;
-  roster(): ReadonlyMap<string, { uid: string; owner?: string; actor?: string; goalId?: string; host?: string }>;
   managerServices(): Map<string, Promise<ResolvedService>>;
   now(): number;
   nc(): NatsConnection;
   actionCtx(): Promise<ActionContext>;
   presenceRegistry(): Promise<KV>;
   seatAddress(name: string, uid?: string): { address: SeatAddress; why?: undefined } | { address?: undefined; why: "not-in-roster" | "no-floor" };
+  allocatorOf(uid: string): Promise<string | undefined>;
   checkParticipantAdmission(): Promise<void>;
   manager(command: string, instanceId?: string): Promise<ResolvedService>;
   invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; participant?: boolean }): Promise<EpAttributedReply>;
@@ -75,7 +75,6 @@ export class SeatWatch {
 
   private get handler(): SeatWatchHandler { return this.deps.self() as SeatWatchHandler; }
   private get binding(): MeshHandlerBinding { return this.deps.binding(); }
-  private get roster() { return this.deps.roster(); }
   private get managerServices() { return this.deps.managerServices(); }
   private now(): number { return this.deps.now(); }
   private actionCtx(): Promise<ActionContext> { return this.deps.actionCtx(); }
@@ -178,7 +177,7 @@ export class SeatWatch {
     if (reply.reply.ok === false) {
       const err = reply.reply.error;
       if (err.code === "expired")
-        throw new EffectError("L4002", kind, `${kind}(${step}): ${name}#${uid} ${seatDownReading(err, seat.host)} before its relay began: ${err.message}`);
+        throw new EffectError("L4002", kind, `${kind}(${step}): ${name}#${uid} ${seatDownReading(reply, seat.host, await this.deps.allocatorOf(uid))} before its relay began: ${err.message}`);
       if (isAsleepRefusal(err)) {
         // A relay on record landed, also when the seat has fallen asleep since.
         if ((await readGoalStatus(actx, ref)) !== undefined) return;
@@ -339,11 +338,7 @@ export class SeatWatch {
    *  cancellation, deadline or terminal, so once `decided` holds nothing stands and no refusal is
    *  raised: that authority decides at the caller's next check. */
   private async lapseStands(name: string, uid: string, decided: () => Promise<boolean>): Promise<boolean> {
-    const entry = this.roster.get(name);
-    const spawned = entry?.uid === uid && entry.goalId !== undefined
-      ? await readGoalResult(await this.actionCtx(), { endpoint: this.binding.endpoint, caller: this.binding.caller, goalId: entry.goalId })
-      : undefined;
-    const allocator = spawned?.committer?.instanceId;
+    const allocator = await this.deps.allocatorOf(uid);
     for (let attempt = 0; attempt <= MANAGER_ROUTE_ATTEMPTS; attempt += 1) {
       if (await decided()) return false;
       let answer: EpAttributedReply;

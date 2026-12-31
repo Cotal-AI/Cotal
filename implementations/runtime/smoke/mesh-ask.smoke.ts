@@ -949,9 +949,68 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
   await withDeadline(asked, 15_000, "ask cleanup");
 }
 
+{
+  console.log("• 15 — a question reaches its agent in a space with four Managers, three of which do not run it");
+  const h = mk("ak-15");
+  const seat = await spawnSeat(h, "15");
+  let siblingRuns = 0;
+  const siblings = await Promise.all(["x", "y", "w"].map(async (tag) => {
+    const at = { endpoint: EP, instanceId: tag.repeat(26) };
+    await provisionEndpointGateOpen(authKv, { ...at, principal: "local.mgr" });
+    await registerServiceInstance(kv, {
+      space: SPACE, spec: { endpoint: EP, owner: "local", clusterDigests: [CLOSURE_DIGEST], protocol: { v: 1 } },
+      instanceId: at.instanceId, registrant: { owner: "local" }, authority, readClusterArtifact,
+      barrier: endpointRegistrationBarrier(authKv, SPACE, { ...at, opId: at.instanceId }),
+    });
+    const epoch = (await serveIssuanceGateKv(authKv, SPACE, at).observe())!.processEpoch;
+    const siblingGrant = await authorizeServeGrant(kv, {
+      space: SPACE, ...at, epoch, holder: { owner: "local" }, authority, readProcessEpoch: () => epoch, readClusterArtifact,
+    });
+    return serveEndpoint(nc, SPACE, siblingGrant, defs.map((d) => ({ ...d, handler: () => {
+      siblingRuns += 1;
+      throw new EpEnvelopeError("internal", "a Manager without the agent ran a command");
+    } })), { public: true }, { resolveTarget: () => undefined });
+  }));
+  await nc.flush();
+  const ask = (tok: string, deadline = "1m") => safe(h.ask({ agent: seat, schema: { estimate: "number" }, deadline } as never, stepCtx(tok).ctx));
+
+  const QUESTIONS = 24;
+  const failed: string[] = [];
+  for (let i = 0; i < QUESTIONS; i += 1) {
+    const tok = token(`q15n${String(i).padStart(2, "0")}`);
+    const asked = ask(tok);
+    let settled = false;
+    void asked.then(() => { settled = true; });
+    while (!settled && !turnInvokes.some(({ goalId }) => goalId === tok)) await wait(20);
+    if (!settled) await answerToken(tok, { estimate: i });
+    const got = await withDeadline(asked, 30_000, `question ${i}`) as { estimate?: unknown; code?: string; message?: string } | undefined;
+    if (got?.estimate !== i) failed.push(`${i}: ${got?.code ?? ""} ${got?.message?.slice(0, 90) ?? JSON.stringify(got)}`);
+  }
+  c(`all ${QUESTIONS} questions reach the agent and get their answer`, failed.length === 0, { failed: failed.length, first: failed[0] });
+  c("and no other Manager runs anything", siblingRuns === 0, siblingRuns);
+
+  const alloc = allocations.find((a) => `${a.name}#${a.uid}` === seat.agent);
+  const key = `local.${alloc?.actor}`;
+  const mapping = mappings.get(key);
+  mappings.delete(key);
+  const gone = await withDeadline(ask(token("q15gone")), 60_000, "the question to an agent that is gone") as { code?: string; message?: string } | undefined;
+  c("an agent its own Manager no longer runs is L4002, and the error names that Manager's answer",
+    gone?.code === "L4002" && gone.message?.includes(`down on the manager that started it, ${MGR_IID}`) === true, JSON.stringify(gone));
+
+  if (mapping !== undefined) mappings.set(key, mapping);
+  await serve.stop();
+  await nc.flush();
+  const before = Date.now();
+  const away = await withDeadline(ask(token("q15away")), 60_000, "the question while the Manager is away") as { code?: string; message?: string } | undefined;
+  c("an agent whose Manager does not answer is L4002, and the error names the Manager that is silent",
+    away?.code === "L4002" && away.message?.includes(`the manager that started it, ${MGR_IID}, did not answer`) === true, JSON.stringify(away));
+  c("and that takes less than half a minute", Date.now() - before < 30_000, Date.now() - before);
+  await Promise.allSettled(siblings.map((s) => s.stop()));
+}
+
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
-const EXPECTED_CELLS = 59;
+const EXPECTED_CELLS = 64;
 const ran = ok + fail;
 console.log(`mesh-ask.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

@@ -103,6 +103,7 @@ export interface TurnAskDeps {
   manager(command: string, instanceId?: string, limitMs?: number): Promise<ResolvedService>;
   invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; participant?: boolean }): Promise<EpAttributedReply>;
   relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "turn", label: string, signal: CancelSignal, deadlineAt?: number): Promise<ResolvedService>;
+  allocatorOf(uid: string): Promise<string | undefined>;
   checkParticipantAdmission(): Promise<void>;
   arm(ref: CheckpointRef, deadline: number): Promise<void>;
   /** `arm`, answering `true` when the deadline had passed before anything was minted for it. */
@@ -275,10 +276,10 @@ export class TurnAsk {
         if (submissionDeadline !== undefined && err?.code === "deadline-exceeded" && this.now() >= submissionDeadline)
           return new EffectError("L4003", "turn-deadline", `turn(${name}#${uid}) deadline elapsed before delivery`);
         // `expired` is the serve boundary's "target is not a live managed agent". From the placed
-        // host that is the seat's own manager answering about it. From the class rail it is only
-        // the members this call reached, so the message does not claim more than that.
+        // host or the manager that started the seat, that is the seat's own manager answering about
+        // it. From another member it is only that member, so the message does not claim more.
         if (err?.code === "expired")
-          return new EffectError("L4002", "turn", `turn(${name}#${uid}) ${seatDownReading(err, host)} before the relay began: ${err.message}`);
+          return new EffectError("L4002", "turn", `turn(${name}#${uid}) ${seatDownReading(r, host, await this.deps.allocatorOf(uid))} before the relay began: ${err.message}`);
         // The agent went to sleep after its presence was read. A turn on record was submitted, so it is not reported as unsent.
         if (err !== undefined && isAsleepRefusal(err) && (await readGoalStatus(await this.actionCtx(), ref)) === undefined) return new EffectError(AGENT_ASLEEP_CODE, "turn", err.message);
         return new Error(resubmitted
