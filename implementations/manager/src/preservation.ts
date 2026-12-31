@@ -329,6 +329,8 @@ export class Preservation {
   private adoptionScan?: Promise<void>;
   private adoptionRescan = false;
   private readonly releasedAdoptions = new Map<string, ReleasedAdoption>();
+  /** Lifecycles whose process has custody here while their seat record is held back. */
+  private readonly heldLifecycles = new Set<string>();
   private adoptionLimitUntil = 0;
   private adoptionLimitFailures = 0;
   private adoptionLimitedAt?: string;
@@ -930,11 +932,12 @@ export class Preservation {
   }
 
   /** Whether a seat this Manager does not hold may still be taken back: a scan is under way or paused, the seats could not
-   *  be listed, or this one waits for its next check. */
+   *  be listed, its record is held back, or it waits for its next check. A seat whose record could not be read names no
+   *  lifecycle, and waits too. */
   takingOver(name: string, lifecycleUid: string): boolean {
-    if (this.adoptionScan || Date.now() < this.adoptionLimitUntil || this.releasedAdoptions.has("")) return true;
-    const key = this.releasedAdoptions.get(name)?.key;
-    return !!key && (JSON.parse(key) as unknown[])[0] === lifecycleUid;
+    if (this.adoptionScan || Date.now() < this.adoptionLimitUntil || this.releasedAdoptions.has("") || this.heldLifecycles.has(lifecycleUid)) return true;
+    const waiting = this.releasedAdoptions.get(name);
+    return waiting !== undefined && (!waiting.key || (JSON.parse(waiting.key) as unknown[])[0] === lifecycleUid);
   }
 
   /** Try each released seat that is due. Returns when the next one is, or Infinity. */
@@ -952,6 +955,7 @@ export class Preservation {
     for (const name of this.releasedAdoptions.keys()) {
       if (!names.includes(name)) this.releasedAdoptions.delete(name);
     }
+    this.heldLifecycles.clear();
     if (!names.length) {
       this.clearAdoptionLimit();
       return Infinity;
@@ -992,8 +996,10 @@ export class Preservation {
         }
         next = Math.min(next, attempt.retryAt);
       } catch (e) {
-        if (e instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, e);
-        else next = Math.min(next, this.failedAdoption(name, `${name}: the released seat was not adopted`, e));
+        if (e instanceof HeldSeatRecordError) {
+          reportHeldSeatRecord(this.state, e);
+          for (const seat of custody.get(name) ?? []) if (seat.lifecycleUid) this.heldLifecycles.add(seat.lifecycleUid);
+        } else next = Math.min(next, this.failedAdoption(name, `${name}: the released seat was not adopted`, e));
       }
     }
     this.clearAdoptionLimit();
