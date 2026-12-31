@@ -104,8 +104,8 @@ const receiverEntry = new URL("../../implementations/manager/src/parent-generati
 /**
  * The unit's main: the real serveManagerUnit over a host whose attestation is a file (each read waits
  * while the hold file exists), or, in mode `unsupported`, a host with no attestation method. The
- * launch pins come from argv (`-` for none). Every effect a frame can have (the stop signal, a frame
- * handed to the Manager) is appended to the events file. In mode `starting` nothing listens for a stop.
+ * launch pins come from argv (`-` for none). Every frame that reaches the Manager, a stop too, is
+ * appended to the events file. In mode `starting` nothing listens for a stop.
  */
 const FIXTURE = `
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -115,7 +115,6 @@ import { parentGenerationHandler } from ${JSON.stringify(receiverEntry)};
 const [mode, dir, pinUnit, pinInvocation] = process.argv.slice(2, 6);
 const pins = pinUnit === "-" ? undefined : { unit: pinUnit, invocation: pinInvocation };
 const record = (event) => appendFileSync(dir + "/events.jsonl", JSON.stringify(event) + "\\n");
-if (mode !== "starting") process.on("SIGTERM", () => record({ kind: "stop-signal" }));
 setInterval(() => {}, 1000);
 const where = { file: dir + "/manager-unit.json", identity: dir + "/manager-unit.json.pid", socket: dir + "/m.sock", unit: "cotal-manager-" + mode + ".service" };
 const refuse = async () => { throw new Error("not used by this suite"); };
@@ -161,7 +160,7 @@ if (mode === "receiver") {
     abortPreservation: () => {},
   }, (frame) => control.send(frame));
   control.receive((frame) => { record({ kind: frame.kind, op: frame.op, attemptId: frame.attemptId }); void generation(frame); });
-} else control.receive((frame) => {
+} else if (mode !== "starting") control.receive((frame) => {
   record({ kind: frame.kind, op: frame.op, attemptId: frame.attemptId });
   if (frame.kind === "machine-generation") control.send({ kind: "machine-generation-result", attemptId: frame.attemptId, op: frame.op, ok: true, seats: 0 });
   if (frame.kind === "machine-agents") control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: true, agents: [] });
@@ -313,7 +312,7 @@ async function guardedOps(unit: Unit, named: Peer, attested: Peer): Promise<void
   const results: Record<string, boolean> = {};
   for (const op of GUARDED) {
     const o = await outcome(unit, () => attested.send(unit, frameFor(op)));
-    results[op] = !o.refused && o.effects.some((e) => op === "stop" ? e.kind === "stop-signal" : e.op === op);
+    results[op] = !o.refused && o.effects.some((e) => op === "stop" ? e.kind === "manager-unit-stop" : e.op === op);
   }
   check("G6 every guarded op from the attested supervisor takes effect", Object.values(results).every(Boolean), results);
 }
@@ -671,17 +670,17 @@ async function stops(fixture: string, peerFile: string): Promise<void> {
     { hello: hello.reply?.version, running, answer, ended, code: child.exitCode, signal: child.signalCode });
   const listening = new Unit("listening", pins);
   await listening.start(fixture);
-  const signals = () => listening.effects().filter((e) => e.kind === "stop-signal").length;
+  const handed = () => listening.effects().filter((e) => e.kind === "manager-unit-stop").length;
   await supervisor.hold(listening);
-  // The peer holds the connection for 5 s, so a signal within 3 s didn't come from its close.
+  // The peer holds the connection for 5 s, so a stop within 3 s didn't come from its close.
   const asked = supervisor.keepOpen(listening, frameFor("stop"), 5_000);
   await wait(500);
-  const early = signals();
-  const whileOpen = await until(() => signals() === 1, 2_500);
+  const early = handed();
+  const whileOpen = await until(() => handed() === 1, 2_500);
   await asked;
   await wait(400);
   check("S2 a stop from a peer that keeps its connection open reaches the Manager after a second, and not again when the connection closes",
-    early === 0 && whileOpen && signals() === 1, { early, whileOpen, signals: signals() });
+    early === 0 && whileOpen && handed() === 1, { early, whileOpen, handed: handed() });
   await supervisor.exit();
 }
 
