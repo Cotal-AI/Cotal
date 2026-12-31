@@ -133,11 +133,14 @@ try {
   check("D: a bearer that ran out while the exchange did not answer still says to try again shortly", says(AWAY)(now), now);
 
   const away = await connected("away", LASTING);
+  // Closed first: the services end their work at the broker.
+  await service.close();
+  await delivery.close();
+  service = delivery = undefined;
   await fx.stopBroker();
   await away.ep.reconnect().catch(() => {});
   now = await until(away.ep, says(AWAY), 10_000);
   check("E: with the broker away a call says to try again shortly", says(AWAY)(now), now);
-  await fx.restartBroker(); // The services below close against it.
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? String(e)}`, false);
 } finally {
