@@ -468,6 +468,7 @@ export class SessionRecovery {
           }
         };
         const handle = await this.deps.spawnCustodied(runtime, a.name, spec, a.launch.cwd, custody, a.agent);
+        if (spec.startupNotice) console.warn(spec.startupNotice);
         replacement = handle;
         launchingReplacement = false;
         // Jcode proves the session only after its provider-backed readiness check, which can take
@@ -499,6 +500,7 @@ export class SessionRecovery {
         }
         a.handle = handle;
         a.control = spec.control;
+        if (spec.startupNotice) a.startupNotice = spec.startupNotice;
         await this.deps.recordSlotRuntime(a);
         replacement = undefined;
         restart.sessionStatePath = spec.sessionStatePath ?? restart.sessionStatePath;

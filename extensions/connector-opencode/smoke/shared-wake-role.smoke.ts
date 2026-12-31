@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { discardLaunchArtifacts, mintLifecycleUid, type LaunchOpts } from "@cotal-ai/core";
+import { discardLaunchArtifacts, EpEnvelopeError, mintLifecycleUid, type LaunchOpts } from "@cotal-ai/core";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { mintSessionStatePath } from "../src/session-continuation.js";
@@ -46,6 +46,21 @@ async function stoppedSeat(name: string, rights: Partial<LaunchOpts> = {}) {
 const STRANGER = "shared OpenCode requires the stopped original seat";
 const general = { subscribe: ["general"], allowSubscribe: ["general"], allowPublish: ["general"] };
 try {
+  {
+    let builds = 0;
+    const launch = sharedLaunch(() => { builds++; throw new Error("must refuse before build"); }, {
+      ...scope, directories: [root], routes: join(root, "routes"), routeToken: "fixture", retainedDirectory: sharedDirectory(scope),
+      url: "http://127.0.0.1:1", auth: "fixture", signal: new AbortController().signal,
+      version: "fixture", shim: "unused", model: "smoke/model", bin: "unused", admitting: () => true,
+    });
+    let error: unknown;
+    try { await launch({ ...scope, workspaceRoot: root, cwd: root, name: "shared-denial", id: "shared-denial",
+      lifecycleUid: mintLifecycleUid(), model: "smoke/model", events: false, launchOptions: { permissions: null } }); }
+    catch (caught) { error = caught; }
+    check("opencode-permissions shared: bad-request not-executed; no launch spec",
+      error instanceof EpEnvelopeError && error.code === "bad-request" && error.outcome === "not-executed"
+      && error.message.startsWith('Persona "shared-denial": OpenCode does not support `launchOptions.permissions`.') && builds === 0, error);
+  }
   const plain = await stoppedSeat("plain");
   const empty = await plain.reopen({ role: "" });
   check("a seat with no role reopens with the explicit empty role", empty === "", empty);

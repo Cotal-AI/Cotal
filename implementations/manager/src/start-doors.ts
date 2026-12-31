@@ -1,4 +1,4 @@
-import { MAX_SCHEDULE_MS, parsePrincipalKey, rejectionText } from "@cotal-ai/core";
+import { controlReplyFromThrown, EpEnvelopeError, MAX_SCHEDULE_MS, parsePrincipalKey, rejectionText } from "@cotal-ai/core";
 import type { ControlReply, EpCaller, FirstCommand, InlinePersona, LaunchModes } from "@cotal-ai/core";
 import { manifestPersonaLaunchOptionsRefusal } from "@cotal-ai/workspace";
 import { authorizeLaunch } from "./authorize.js";
@@ -25,6 +25,7 @@ function notTheirs(callerOwner: string | undefined): { reason: string; remedy: s
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface StartDoorsDeps {
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
+  resolveConnector: (...args: Parameters<Manager["resolveConnector"]>) => ReturnType<Manager["resolveConnector"]>;
   startAgent: (...args: Parameters<Manager["startAgent"]>) => ReturnType<Manager["startAgent"]>;
 }
 
@@ -33,6 +34,7 @@ export interface StartDoorsDeps {
 export function startDoorsDeps(m: Manager): StartDoorsDeps {
   return {
     executionRefusal: (...args) => m["executionRefusal"](...args),
+    resolveConnector: (...args) => m["resolveConnector"](...args),
     startAgent: (...args) => m["startAgent"](...args),
   };
 }
@@ -176,8 +178,6 @@ export class StartDoors {
         const requested = spec.agents.find((a) => a.name === name);
         const refusal = requested && manifestPersonaLaunchOptionsRefusal(requested.personaPath, requested.launchOptions);
         if (refusal) return { ok: false, error: refusal };
-        hooks?.onEffect?.();
-        persistLaunchSpec(this.config.workspaceRoot, spec);
       } catch (e) {
         return { ok: false, error: rejectionText(e) };
       }
@@ -203,10 +203,16 @@ export class StartDoors {
     }
     let configPath: string;
     try {
+      if (la.launchOptions) {
+        const connector = await this.deps.resolveConnector(la.agent, !this.userMode && !this.remoteAuthority);
+        connector.validateLaunchOptions?.({ name: la.name, configPath: la.personaPath, launchOptions: la.launchOptions });
+      }
       hooks?.onEffect?.();
+      if (args.spec !== undefined) persistLaunchSpec(this.config.workspaceRoot, spec);
       configPath = materializePersona(this.config.workspaceRoot, runId, la);
     } catch (e) {
-      return { ok: false, error: rejectionText(e) };
+      const error = rejectionText(e);
+      return e instanceof EpEnvelopeError ? controlReplyFromThrown(e, error) : { ok: false, error };
     }
     const reply = await this.startAgent({ ...launchAgentToStartOpts(la, configPath, spec.owner, runId), route }, caller, hooks);
     if (reply.ok)

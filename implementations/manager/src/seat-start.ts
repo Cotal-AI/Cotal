@@ -1,4 +1,4 @@
-import { buildManagedLaunch, type ExecutionConnector } from "./execution-connector.js";
+import { buildManagedLaunch, launchOptionsRefusal, type ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
@@ -616,6 +616,8 @@ export class SeatStart {
       skillChoice = personaSkillChoice(def);
       launchOptions = mergeLaunchOptions(def.launchOptions, opts.launchOptions);
     }
+    const optionRefusal = launchOptionsRefusal(connector, { name: ref, configPath: opts.resolved ? opts.resolved.personaPath : configPath, launchOptions });
+    if (optionRefusal) return optionRefusal;
     // Checked here, where a refusal still leaves nothing behind. The seat's own list is written below,
     // once its lifecycle is known.
     let skills: LaunchSkills;

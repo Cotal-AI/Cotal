@@ -689,6 +689,7 @@ async function spawnWokenProcess(
       endingLaunch[runEnding] = beginSeatEnding(deps.config.workspaceRoot, deps.config.space, record.instanceId, record.agent.identity.lifecycleUid, false);
     journalWakeWorkScope(deps, spec);
     handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody, wakeEntry.launch.connector);
+    if (spec.startupNotice) console.warn(spec.startupNotice);
   } catch (error) {
     // A runtime can lose the handle after starting a child. Only SpawnRefused proves no handoff.
     if (error instanceof SpawnRefused) return refuseWakeWithCustody(deps.m, seat, custody, error, record.sleep);
@@ -749,6 +750,7 @@ async function spawnWokenProcess(
     keepAfterHostRestart: true,
     handle,
     control,
+    ...(spec.startupNotice ? { startupNotice: spec.startupNotice } : {}),
     launch: {
       runtime: wakeEntry.launch.runtime,
       ...(wakeEntry.launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),

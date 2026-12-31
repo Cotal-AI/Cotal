@@ -56,6 +56,7 @@ Repeat `--opt key=value` to pass native options. Each key overrides the same key
 </Callout>
 
 See [native launch option behavior](cli-agents-reference.mdx#launch-options) for connector support and precedence. In Claude Code, a nonempty native `model` option overrides even `--model`.
+OpenCode refuses `launchOptions.permissions`. Use its [persona permission map](opencode-connector-reference.mdx#permissions).
 
 ## Choose a runtime [#choose-a-runtime]
 

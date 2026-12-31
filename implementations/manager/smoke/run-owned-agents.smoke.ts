@@ -374,6 +374,7 @@ import { LegacyPtyRuntime } from "../src/runtime/pty.js";
 import "@cotal-ai/runtime";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { hostTimerWriter } from "./_timer-writer.js";
+import { installUnlaunchableOpenCode } from "./_unlaunchable-opencode.js";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, killAndAwaitExit, privateUserHome } from "@cotal-ai/smoke-kit";
 privateUserHome();
 
@@ -666,6 +667,7 @@ const observingRunHost: RunHost = { ...nativeRunHost, drive: (planes, request, m
 } };
 registry.register(observingRunHost);
 
+const opencode = installUnlaunchableOpenCode(scratch);
 try {
   // Native Better Auth users and sessions. No guessed JWT, callout rule copy or artificial issuance.
   const betterRoot = new URL("../../auth/node_modules/better-auth/", import.meta.url);
@@ -851,6 +853,7 @@ try {
   await started.start();
   return { manager: started, participationAuthority: remoteAuthority };
   };
+  await import("@cotal-ai/connector-opencode");
   const primary = await remoteManager(root, state);
   manager = primary.manager;
   const connectorBoundary = manager as unknown as { resolveConnector: (agent: string) => Promise<Connector> };
@@ -873,6 +876,32 @@ try {
   const hosting = (manager as unknown as { runHosting: RunHosting }).runHosting;
   const start = async (source: string) => String(successful(await endpoint.invokeService("manager", "run-start", { source, file: "native-u4.cotal.js" }, { deadlineMs: 20_000 })).runId);
   const status = async (runId: string) => successful(await endpoint.invokeService("manager", "run-status", { runId }, { deadlineMs: 10_000 }));
+  {
+    const { trustProject } = await import("@cotal-ai/workspace");
+    const name = "workflow_denial";
+    const path = join(root, ".cotal", "agents", `${name}.md`);
+    const configHome = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = join(scratch, "workflow-denial-config");
+    try {
+      trustProject(root);
+      writeFileSync(path, `---\nname: ${name}\nagent: opencode\nlaunchOptions: {permissions: []}\n---\n`);
+      const before = enrollments;
+      const run = await start(`await spawn(${JSON.stringify(name)});`);
+      await until(async () => ((await status(run)).status as { state?: string })?.state === "failed", "workflow helper denial settled");
+      const snapshot = await status(run);
+      const journal = snapshot.journal as Array<{ effect?: string; state?: string; status?: string; errorCode?: string; errorMessage?: string }>;
+      const launched = opencode.launched();
+      if (launched) console.error(`OpenCode harness was launched during workflow refusal; arguments:\n${opencode.recordedArgs()}`);
+      check("opencode-permissions workflow helper: named refusal before enrollment; no row or process",
+        journal.some((entry) => entry.effect === "spawn" && entry.state === "settled" && entry.status === "failed" && entry.errorCode === "L4000"
+          && entry.errorMessage?.includes(`Persona file ${JSON.stringify(path)}: OpenCode does not support \`launchOptions.permissions\`.`))
+        && !(successful(await endpoint.invokeService("manager", "ps")) as unknown as { name: string }[]).some((row) => row.name === name)
+        && enrollments === before && !launched);
+    } finally {
+      if (configHome === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = configHome;
+    }
+  }
   const runCount = async () => (successful(await endpoint.invokeService("manager", "run-ps")) as unknown as Array<{ runId: string }>).length;
   // #3959: a second live remote manager for the same owner makes every unpinned manager-caller
   // exchange ambiguous. The owner's CLI runs from the root `cotal up --user-auth` records, signed in
@@ -1877,6 +1906,7 @@ try {
   if (broker) await killAndAwaitExit(broker).catch(() => {});
   if (idpServer) await new Promise<void>((r) => idpServer!.close(() => r()));
   if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome;
+  opencode.dispose();
   rmSync(scratch, { recursive: true, force: true });
 }
 console.log(`RUN OWNED AGENTS SMOKE (${passed} passed, ${failed} failed)`);

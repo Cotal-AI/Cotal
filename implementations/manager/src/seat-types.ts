@@ -363,8 +363,7 @@ export interface ManagedAgent {
    *  and who is behind that stop when it was deliberate. The task is cancelled with both when the
    *  seat's exit is proved before it ended. */
   once?: { ref: GoalRef; stopReason?: string; stoppedBy?: OnceStopper; retire?: string };
-  /** The connector's clause when this seat's startup ended `ready` on a connector whose idle wake
-   *  needs a confirmed startup: mesh traffic does not wake the seat. On the spawn reply and the ps row. */
+  /** Non-secret startup notice for the ps row, also included in the reply when a new spawn sets it. */
   startupNotice?: string;
   /** Non-secret connector diagnostics retained from launch or the live seat's status. */
   startupDiagnostics?: {

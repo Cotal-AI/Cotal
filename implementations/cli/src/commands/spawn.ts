@@ -84,7 +84,7 @@ import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from ".
 import { c, stderrLine } from "../ui.js";
 import { checkStarterReadOverride, parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
 import { withPluginChannelProvisioner } from "../lib/provisioner.js";
-import { checkLaunch, launchModes } from "../lib/launch-modes.js";
+import { checkLaunch, checkLaunchOptions, launchModes } from "../lib/launch-modes.js";
 import { displayCmd, displayProjectTrustFailure } from "../lib/self-exec.js";
 import { completedFlagValue, completingFlagValue, hasCompletedFlagValue, positionalsForCompletion } from "../lib/completion.js";
 import { preflightOrExit, resolveTargetOrExit } from "../lib/connect.js";
@@ -657,6 +657,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     stderrLine("✗ ", `${(e as Error).message}`, c.red);
     process.exit(1);
   }
+  checkLaunchOptions(connector, { name: ref, configPath: path, launchOptions }, { space, path });
   const unavailable = connector.launchUnavailable?.({ resume: values.resume });
   if (unavailable) throw new CommandFailure("refused", "UNSUPPORTED", unavailable, { target: { space, path } });
   const { binaries: desktopPrograms, missing, unread } = harnessPrograms(connector, installedProviderPackage(connector));

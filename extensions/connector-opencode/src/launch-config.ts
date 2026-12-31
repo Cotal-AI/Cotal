@@ -4,12 +4,31 @@
  * sequence of refusals and assignments rather than the config's own assembly.
  */
 import { join, resolve } from "node:path";
-import type { LaunchOpts } from "@cotal-ai/core";
+import { EpEnvelopeError, type LaunchOpts } from "@cotal-ai/core";
 import { connectorLaunchOptions, launchSkillLinks } from "@cotal-ai/connector-core";
 import { MODE_AGENTS, planAgentConfig } from "./options2.js";
 import { RULES_END } from "./permission-rules.js";
 import { RECONNECT_COMMAND } from "./reconnect-command.js";
 import { SEAT_CONFIG_ENV } from "./seat-own-env.js";
+
+const hasPermissionList = (options: LaunchOpts["launchOptions"]): boolean => options !== undefined && Object.hasOwn(options, "permissions");
+
+export function validateOpenCodeLaunchOptions({ name, configPath, launchOptions }: Pick<LaunchOpts, "name" | "configPath" | "launchOptions">): void {
+  if (!hasPermissionList(launchOptions)) return;
+  const persona = configPath ? `Persona file ${JSON.stringify(configPath)}: ` : `Persona ${JSON.stringify(name)}: `;
+  throw new EpEnvelopeError("bad-request", persona +
+    "OpenCode does not support `launchOptions.permissions`. Use `launchOptions.permission` as a map, for example `permission: {shell: deny}` on OpenCode 2.x or `permission: {bash: deny}` on OpenCode 1.x.",
+    undefined, "not-executed");
+}
+
+export function openCodeLaunchNotice(opts: LaunchOpts): string | undefined {
+  if (opts.fromRetainedRecord !== true) {
+    validateOpenCodeLaunchOptions(opts);
+    return undefined;
+  }
+  if (!hasPermissionList(opts.launchOptions)) return undefined;
+  return `\`${opts.name}\` was started with \`launchOptions.permissions\`, which OpenCode ignores. The rule in it isn't in force. To apply it, write it as a map under \`launchOptions.permission\` and start a new agent from the corrected persona.`;
+}
 
 /** The permission rules of a launch with `askPermissions`. Every tool asks except the ones always
  *  allowed and the agent's own `cotal_*` tools. The last matching rule wins, so the catch-all is first. */

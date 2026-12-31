@@ -418,6 +418,21 @@ try {
   check("a foreground subscription outside the persona policy refuses before launch and explains how to retry",
     outside.exited === 1 && outside.opts === undefined && outside.stderr.includes('subscribe "other" is not within allowSubscribe') &&
     outside.stderr.includes("omit the conflicting channel override"), outside.stderr);
+  {
+    const binary = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url));
+    const connector = new URL("../../../extensions/connector-opencode/dist/index.js", import.meta.url).href;
+    const file = join(root, "foreground-denial.md");
+    writeFileSync(file, "---\nname: foreground-denial\nagent: opencode\nlaunchOptions: {permissions: []}\n---\n");
+    const { code, err: stderr } = await foregroundCliProbe(binary, connector, caller, {
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("COTAL_"))),
+      COTAL_HOME: home, COTAL_NO_PROMPT: "1", COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1",
+    }, ["spawn", "--foreground", "--file", file, "--server", server, "--space", "fgevents"]);
+    check("opencode-permissions foreground: bad-request not-executed; no process",
+      code === 1 && stderr.includes(`Persona file ${JSON.stringify(file)}: OpenCode does not support \`launchOptions.permissions\`.`)
+      && /Native code:\s+bad-request/.test(stderr) && /Native outcome:\s+not-executed/.test(stderr)
+      && !stderr.includes("spawning foreground-denial") && !existsSync(join(root, ".cotal", "opencode-boot"))
+      && !/^Usage\s*$/m.test(stderr), stderr);
+  }
   // CONTROL FIRST. Without it every assertion below could be passing because the launch never
   // reached the connector at all, which is exactly how the first draft of this suite fooled itself.
   {
@@ -643,7 +658,7 @@ try {
   rmSync(store, { recursive: true, force: true });
 }
 
-const EXPECTED = process.platform === "win32" ? 46 : process.platform === "linux" ? 59 : 57;
+const EXPECTED = process.platform === "win32" ? 47 : process.platform === "linux" ? 60 : 58;
 check(`every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 console.log(`SUITE COMPLETE: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

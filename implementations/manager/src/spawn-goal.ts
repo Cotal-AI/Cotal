@@ -77,14 +77,14 @@ export class SpawnGoal {
   private executionRefusal(...args: Parameters<Manager["executionRefusal"]>): ReturnType<Manager["executionRefusal"]> { return this.deps.executionRefusal(...args); }
   private settleOnceTurn(...args: Parameters<Manager["settleOnceTurn"]>): ReturnType<Manager["settleOnceTurn"]> { return this.deps.settleOnceTurn(...args); }
 
-  /** A spawn's refusal reaches only its caller's terminal, so the manager also writes one line for it
-   *  to its own log, naming the request ID the caller printed, the persona and the reason. */
+  /** A start refused before acceptance reaches only its caller. The Manager logs its request ID,
+   *  persona and reason. */
   async loggedSpawnRefusal<T>(ctx: EpServeContext, serve: () => Promise<T>): Promise<T> {
     try { return await serve(); }
     catch (e) {
       if (heldSeatDiagnosticReported(this.state, rejectionText(e))) throw e;
       const persona = (ctx.request.args as { name?: unknown } | undefined)?.name;
-      console.error(oneLine(`! spawn request ${ctx.request.id} for persona "${String(persona ?? "")}" refused (${e instanceof EpEnvelopeError ? e.code : "error"}): ${rejectionText(e)}`));
+      console.error(oneLine(`! ${ctx.subject.command} request ${ctx.request.id} for persona "${String(persona ?? "")}" refused (${e instanceof EpEnvelopeError ? e.code : "error"}): ${rejectionText(e)}`));
       throw e;
     }
   }
