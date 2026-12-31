@@ -1119,7 +1119,7 @@ export class Preservation {
     if (running) return this.takeBackRunningSeat(runtime, current, identity, running, text, refused?.reason);
     const stop = this.recordedStop(name, identity.lifecycleUid, reference);
     if (stop === "unsettled") return "retry";
-    let end: EndedForGood | undefined = refused?.reason ?? (stop === "final" ? "stop-asked" : undefined);
+    const end: EndedForGood | undefined = refused?.reason ?? (stop === "final" ? "stop-asked" : undefined);
     let handle: AgentHandle;
     try {
       handle = await runtime.adopt(reference);
@@ -1140,7 +1140,6 @@ export class Preservation {
         return "retry";
       }
       console.error(`! ${name}: the released seat is gone (${rejectionText(e)}); retiring its lifecycle`);
-      end ??= "stop-asked";
       handle = {
         name,
         kind: runtime.kind,
