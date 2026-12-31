@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1358,
+    "total": 1360,
     "honest-text": 78,
     "presence-only-glyph/count": 146,
     "command-ack": 27,
-    "non-render/control": 1107
+    "non-render/control": 1109
   },
   "grantOutputs": {
     "extensions/connector-core/src/tool-specs-manager.ts": "A live start reports acceptance without claiming the helper has joined.",
@@ -8830,6 +8830,20 @@
       "anchor": "ter((p) => p.status !== \"offline\" && p.status !== \"asleep",
       "class": "non-render/control",
       "rationale": "Excludes sleepers from running status without changing the seat's name occupancy."
+    },
+    {
+      "path": "implementations/cli/src/lib/restore-gates.ts",
+      "kind": "derived-output",
+      "anchor": "evidence[endpoint] = {\n        revision: spec?.revision ?? 0,\n        ...(status && !(\"deleted\" in status) ? { statusEpoch: parseServiceStatus(status.value).epoch } : {}),\n      }",
+      "class": "non-render/control",
+      "rationale": "Records the restored service revision and epoch for the restore decision."
+    },
+    {
+      "path": "implementations/cli/src/lib/restore-gates.ts",
+      "kind": "derived-output",
+      "anchor": "evidence[endpoint] = {\n          revision: 0,\n          ...(status && !(\"deleted\" in status) ? { statusEpoch: parseServiceStatus(status.value).epoch } : {}),\n          ...(gate ? { gateEpoch: gate.processEpoch } : {}),\n        }",
+      "class": "non-render/control",
+      "rationale": "Collects the previous store's service and gate epochs without displaying agent activity."
     },
     {
       "path": "implementations/web/client/src/lib/roster.ts",

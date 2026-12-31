@@ -902,6 +902,12 @@ async function openRestoreTarget(
   } finally { releaseMaintenanceLock(lock); }
 }
 
+function recordInspectionResources(root: string, input: { owners?: readonly ProcessOwner[]; ownedPaths?: readonly AttemptOwnedPath[] }) {
+  const lock = acquireMaintenanceLock(root);
+  try { recordRestoreAttemptResources(lock, input); }
+  finally { releaseMaintenanceLock(lock); }
+}
+
 /** Recheck the validated launch under the operation lock, before staging. `progress` receives the
  *  seat admission lines, which `backup restore` routes to stderr to keep stdout for its receipt. */
 export async function prepareRestore(root: string, flags: RestoreFlags, validateLaunch?: (launch: RestoreLaunch, controller: boolean) => Promise<void>, { progress, presentation = "rich" }: { progress?: (line: string) => void; presentation?: Presentation } = {}): Promise<PreparedRestore> {
@@ -928,14 +934,6 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
   let broker: IsolatedBroker | undefined;
   let quarantineBroker: IsolatedBroker | undefined;
   let targetPath: string | undefined;
-  const recordResources = (input: { owners?: readonly ProcessOwner[]; ownedPaths?: readonly AttemptOwnedPath[] }) => {
-    const resourceLock = acquireMaintenanceLock(root);
-    try {
-      recordRestoreAttemptResources(resourceLock, input);
-    } finally {
-      releaseMaintenanceLock(resourceLock);
-    }
-  };
   // From here an interrupt leaves whatever this attempt journaled; the notice names it and its recovery.
   const releaseNotice = noticeOnInterrupt(() => restoreInterruptNotice(root, attemptId));
   let handedOff = false;
@@ -1179,7 +1177,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     broker = undefined;
     const previousStore = (readMaintenanceJournal(root) as RestoreReadyRecord | undefined)?.restore.previousSource?.identity.path;
     const previous = previousStore
-      ? await inspectPreviousStore({ root, previousStore, attemptId, space: journal.space, mode: journal.mode, auth, restoredDefault, recordedStreams: artifact.manifest.streams, compareNewer: Boolean(restoredRuns), deadline, record: recordResources, gateIdentities: gateHistory?.identities })
+      ? await inspectPreviousStore({ root, previousStore, attemptId, space: journal.space, mode: journal.mode, auth, restoredDefault, recordedStreams: artifact.manifest.streams, compareNewer: Boolean(restoredRuns), deadline, record: (input) => recordInspectionResources(root, input), gateIdentities: gateHistory?.identities })
       : undefined;
     const restoreGates = gateHistory && chooseRestoreGateProofs(gateHistory.identities, gateHistory.evidence, previous?.gateEvidence,
       [artifact.manifest.createdAt, journal.cut.intentAt, journal.cutCompletion.observedAt]);
