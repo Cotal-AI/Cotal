@@ -6,6 +6,7 @@ import { DescribeNoResponders } from "./endpoint-caller.js";
 import { LIVE_RIGHTS_ASK_COMMAND, LIVE_RIGHTS_ASK_MINT_ENABLED, MAX_LIVE_RIGHTS_WAIT_MS, type LiveRightsAskStatus, type LiveRightsWireAsk, type LiveRightsWireQuery, type LiveRightsWireView } from "./live-rights-wire.js";
 import type { CotalEndpoint } from "./endpoint.js";
 import type { HistoryPage } from "./endpoint-options.js";
+import type { ChannelPostsOptions, ChannelPostsPage } from "./channel-posts.js";
 import { assertPartsSerializable, type MulticastOptions } from "./endpoint-messaging.js";
 import { isConcreteChannel } from "./subjects.js";
 import type { CotalMessage, Delivery, MessageMeta } from "./types.js";
@@ -83,6 +84,15 @@ export async function readLiveChannelPage(endpoint: Endpoint, channel: string, o
 export async function readLiveChannelHistory(endpoint: Endpoint, channel: string, limit?: number, signal?: AbortSignal): Promise<HistoryPage> {
   const { entries, complete } = await readLiveChannelPage(endpoint, channel, { limit, signal });
   return { items: entries.map(entry => entry.message), complete };
+}
+
+/** The newest posts of a channel, in a space whose channels are read through its delivery service. That
+ *  service gives no positions to page back from, so an earlier page is refused. */
+export async function readLiveChannelPosts(endpoint: Endpoint, channel: string, { limit, before, signal }: ChannelPostsOptions): Promise<ChannelPostsPage> {
+  if (before !== undefined)
+    throw new EpEnvelopeError("unimplemented", "this space gives only the newest posts of a channel", undefined, "not-executed");
+  const { entries, complete } = await readLiveChannelPage(endpoint, channel, { limit, signal });
+  return { posts: entries.map(({ sequence, message }) => ({ seq: sequence, at: message.ts, msg: message })), older: !complete, replay: true };
 }
 
 interface Subscription extends LiveChannelJoin {

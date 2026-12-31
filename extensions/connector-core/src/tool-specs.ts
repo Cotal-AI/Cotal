@@ -21,6 +21,7 @@ import { buildOrientation, presenceLiveness, renderOrientation, type Orientation
 import { runDocs } from "./docs.js";
 import { connectorVersion } from "./connector-version.js";
 import { awayNotice, ok, err, type CotalToolSpec, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
+import { historyToolSpec } from "./tool-specs-history.js";
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs, runReadToolSpecs } from "./tool-specs-manager.js";
@@ -657,6 +658,7 @@ export function cotalToolSpecs(
     },
     overviewToolSpec,
     ...inboxToolSpecs(emptyInboxNote),
+    historyToolSpec,
     {
       name: "cotal_send",
       title: "Cotal: broadcast to a channel",

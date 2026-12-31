@@ -10,6 +10,8 @@ import type {
   CardMetaChanges,
   ChannelConfig,
   ChannelMode,
+  ChannelPostsOptions,
+  ChannelPostsPage,
   ControlReply,
   CotalMessage,
   Delivery,
@@ -131,6 +133,8 @@ export interface LogicPort {
     mediatedChannels?(): boolean;
     channelFrontier(channel: string): Promise<number>;
     recallChannel(channel: string, sinceSeq: number): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }>;
+    /** One page of a channel's retained posts, as far back as the channel replays. */
+    channelPosts(channel: string, options: ChannelPostsOptions): Promise<ChannelPostsPage>;
     /** The broker's live message limit. Throws when not connected. */
     maxPayload(): number;
   };

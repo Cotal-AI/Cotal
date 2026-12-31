@@ -46,7 +46,7 @@ export function discardHistory(agent: MeshAgent, listed: ReadonlySet<string>, ch
   const one = old.length === 1;
   return [
     `Cleared ${counted(old.length, "old channel post")} from your inbox without showing ${one ? "it" : "them"}: ${byChannel(old)}.`,
-    `${one ? "It stays" : "They stay"} in the channel's history as long as the channel keeps ${one ? "it" : "them"}. No cotal_* tool reads it, so if you need ${one ? "that post" : "those posts"}, ask the user.`,
+    `${one ? "It stays" : "They stay"} in the channel's history as long as the channel keeps ${one ? "it" : "them"}. If you need ${one ? "that post" : "those posts"}, cotal_history reads the channel's history.`,
     failed ? `The server did not confirm ${failed} of them, so ${failed === 1 ? "it" : "they"} may come back.` : "",
     rest,
   ].filter(Boolean).join(" ");

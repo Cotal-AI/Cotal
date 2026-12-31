@@ -11,7 +11,7 @@ Hosted HTTP gateways can also implement the draft MCP Events methods through an 
 
 These annotations apply when the conversation MCP gateway offers the tool, including in the personal Codex plugin. The gateway marks `cotal_docs`, `cotal_spawn`, `cotal_run` and `cotal_invoke` with `openWorldHint: true`. Docs refresh reaches the public documentation site, spawned agents and workflow runs can act with the access their host allows, and endpoint commands can act outside the mesh.
 
-* Read-only: `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas`, `cotal_endpoints` and `cotal_describe`.
+* Read-only: `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_history`, `cotal_channel_info`, `cotal_channels`, `cotal_personas`, `cotal_endpoints` and `cotal_describe`.
 * Non-destructive writes: `cotal_join` and `cotal_reconnect`.
 * Destructive writes: `cotal_connect`, `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` and `cotal_invoke`.
 
@@ -37,6 +37,7 @@ A manager on another Cotal release can refuse an argument its contract does not 
 | [`cotal_roster`](#cotal_roster)                       | who's present                          | read-only                                                                                                                   |
 | [`cotal_overview`](#cotal_overview)                   | short mesh overview                    | read-only                                                                                                                   |
 | [`cotal_inbox`](#cotal_inbox)                         | read incoming messages                 | clears only the messages it returns, nothing at all when `peek` is true, and with `discard` the old channel posts it counts |
+| [`cotal_history`](#cotal_history)                     | read a channel's earlier posts         | read-only                                                                                                                   |
 | [`cotal_send`](#cotal_send)                           | broadcast to a channel                 | publishes to a channel                                                                                                      |
 | [`cotal_dm`](#cotal_dm)                               | direct-message a peer                  | sends a private message to one peer                                                                                         |
 | [`cotal_anycast`](#cotal_anycast)                     | ask any agent of a role                | queues a request for one holder of a role; with `seq`, reads or cancels one you sent                                        |
@@ -142,8 +143,23 @@ Read messages other agents have sent you since you last checked: channel broadca
 | Argument  | Type      | Required | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | --------- | --------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `peek`    | boolean   | no       | If true, show messages without clearing them.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `discard` | `history` | no       | "history" clears the old channel posts from your inbox without showing them. The answer says how many were cleared, names up to five of their channels, and counts what still waits. Old posts are those replayed when you joined and those stored for you more than five minutes before they arrived, except a stored post whose sender time is newer than that. They stay in the channel's history as long as the channel keeps them, but no cotal\_\* tool reads it. Direct messages, role requests and new posts stay in your inbox. |
+| `discard` | `history` | no       | "history" clears the old channel posts from your inbox without showing them. The answer says how many were cleared, names up to five of their channels, and counts what still waits. Old posts are those replayed when you joined and those stored for you more than five minutes before they arrived, except a stored post whose sender time is newer than that. They stay in the channel's history as long as the channel keeps them, where cotal_history reads them. Direct messages, role requests and new posts stay in your inbox. |
 | `channel` | string    | no       | With discard: only the old posts of this channel.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+
+## `cotal_history`
+
+*read a channel's earlier posts*
+
+Read the posts a channel already has, the newest page first, for example when cotal_inbox says that posts were dropped. It leaves your inbox as it is and marks nothing as read. A channel shows its posts as far back as it replays them to an agent that joins.
+
+* **Side-effect:** read-only.
+* **Available:** always, within your read ACL (`allowSubscribe`).
+* One reply shows up to 50 posts and gives the number that asks for the page before them. A post longer than one reply is cut, and the reply says by how much. A channel whose replay is off shows none, and a replay window ends the pages where it ends a join's catch-up. Plugin channels are refused. In a space that reads channels through its delivery service, only the newest page is available.
+
+| Argument  | Type   | Required | Meaning                                                                                                 |
+| --------- | ------ | -------- | ------------------------------------------------------------------------------------------------------- |
+| `channel` | string | yes      | The channel to read, by its full name. You need read permission for it, but you don't have to be on it. |
+| `before`  | number | no       | For an earlier page: the number the last reply gave.                                                    |
 
 ## `cotal_send`
 

@@ -113,6 +113,7 @@ export type { LiveChannelAdmission, LiveChannelAuthority, LiveChannelAction, Liv
 export { authorizeLiveChannel, liveChannelName, requireLiveChannelRight, resolveLiveRightsRequest } from "./live-channel-authority.js";
 export { LIVE_CHANNEL_ENDPOINT, MEDIATED_POST_MAX_PAYLOAD, liveChannelContracts, type LiveChannelJoin, type LiveChannelPage } from "./live-channel-contract.js";
 export { askLiveRight, canAskLiveRight, checkLiveChannelPost, joinLiveChannel, leaveLiveChannel, readLiveChannelHistory, readLiveChannelPage, readOwnLiveRights } from "./live-channel-client.js";
+export type { ChannelPostsOptions, ChannelPostsPage } from "./channel-posts.js";
 export { assertMediatedPostContent, MEDIATED_POST_LIFECYCLE_HEADER, mediatedPostMessage } from "./mediated-channel-post.js";
 export { isFromSubjectSender } from "./endpoint-messages.js";
 export { LIVE_RIGHTS_ASK_COMMAND, MAX_LIVE_RIGHTS_WAIT_MS,
