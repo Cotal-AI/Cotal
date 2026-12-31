@@ -336,12 +336,11 @@ function looksLikeJwt(s: string): boolean {
 /** How long before a device code expires its last poll is sent, so the answer still arrives in time. */
 const LAST_POLL_LEAD_MS = 2_000;
 
-/** The wait before the next poll: at least the provider's interval, and long enough that the polls
- *  that still fit end shortly before the code expires. At a steady interval, an approval after the
- *  last poll would be lost although the code was still valid. */
+/** The wait before the next poll: the provider's interval. When only one more poll fits, it is sent
+ *  shortly before the code expires instead, if the interval would send it earlier. An approval after
+ *  the last poll would be lost although the code was still valid. */
 function devicePollWait(interval: number, remaining: number): number {
-  const span = remaining - LAST_POLL_LEAD_MS;
-  return span < interval ? interval : span / Math.floor(span / interval);
+  return remaining <= 2 * interval ? Math.max(interval, remaining - LAST_POLL_LEAD_MS) : interval;
 }
 
 /** Sign in via the RFC 8628 device flow and return the IdP session. Fail-loud on every non-happy
