@@ -8,18 +8,23 @@
  * are removed. `unknown-lifecycle` proves nothing of the kind, because a host restored from a backup has no
  * record of a younger agent. That seat stays held, untouched, for a later check, as it does after any untyped
  * failure, a read error or timeout included. A seat that a person ended while no Manager held it is retired the
- * same way, whatever its program still does when the Manager starts. The lines below start no process: the runtime
+ * same way, whatever its program still does when the Manager starts. A stop that was not meant for good, such as that of
+ * a sleep that did not complete, ends nothing: that seat is taken back. The lines below start no process: the runtime
  * and the Manager's hooks are fakes, and the records live under a temporary workspace root. The cases of
  * `_released-seat-retries.ts` run first, through a real Manager; one of them starts two seats that end at once.
  * Those of `_ended-access-row.ts` follow: what the list says about an agent that this Manager runs.
  *
- * Lines (T1 to T3 one per final reason, S1 to S4, W1, P1, U1 to U3 guards):
+ * Lines (T1 to T3 one per final reason, S1 to S7, W1, P1, U1 to U3 guards):
  *  - Tn a final refusal: the seat is claimed, stopped, deprovisioned, and its record and reference removed;
  *  - S1 a seat with a recorded stop request is retired: its retirement is written down after its exit, it is
  *    deprovisioned, and its record, reference, token and credential file are removed;
  *  - S2 so is one whose program still runs, after it was stopped;
  *  - S3 so is one whose access was revoked as well, once;
  *  - S4 guard: one that the service does not know stays held, as in U3;
+ *  - S5 a seat that still runs after a sleep that did not complete is taken back, not stopped, and its note says that it
+ *    runs when it is claimed, because its custodian ends a program whose note asks for a stop;
+ *  - S6 so is one that outlived the stop before an update;
+ *  - S7 one that a person ended after such a sleep is retired once, though its note still names the sleep;
  *  - W1 a refused seat whose pending retirement cannot be written down is still cleaned up, once;
  *  - P1 a typed refusal of a seat with a live retained control endpoint sends that endpoint no request;
  *  - U1 guard: an untyped refusal leaves the seat unclaimed, running, and its record and reference on disk;
@@ -27,7 +32,7 @@
  *  - U3 guard: so does the typed answer that the service does not know the lifecycle.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONTROL_PROTOCOL_VERSION, REMOTE_RETAINED_AGENT_REFUSAL_REASONS, type AgentHandle, type ControlEndpoint, type RemoteRetainedAgentRefusalResult } from "@cotal-ai/core";
@@ -37,7 +42,7 @@ import { makeSeatRoot } from "@cotal-ai/smoke-kit";
 import { writeRetainedControlRecord } from "../src/control-custody.js";
 import { Preservation, type PreservationDeps } from "../src/preservation.js";
 import { RetainedAgentRefusalError } from "../src/remote-authority.js";
-import { beginSeatEnding, bindSeatEnding } from "../src/seat-ending.js";
+import { beginSeatEnding, bindSeatEnding, matchingSeatEnding } from "../src/seat-ending.js";
 import { readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
 import type { ManagerConfig } from "../src/manager-config.js";
 import type { ManagerStartState } from "../src/manager-start-state.js";
@@ -56,6 +61,7 @@ const grade = (line: string, ok: boolean, facts: Record<string, unknown>): void 
 };
 
 const root = mkdtempSync(join(tmpdir(), "cotal-adopt-typed-refusal-"));
+const custody = process.env.COTAL_SEAT_ROOT = join(root, "seats");
 const space = "refusal-space";
 const owner = `u_${"a".repeat(26)}`;
 const MATERIAL = "retained-refusal-fixture";
@@ -88,16 +94,16 @@ function seed(name: string, lifecycleUid: string, id: string): void {
   writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid, kind: "pty", id });
 }
 
-type Seat = { claims: number; stops: number; running: boolean };
+type Seat = { claims: number; stops: number; running: boolean; noteAtClaim?: string };
 function refusalOf(name: string, lifecycleUid: string, reason: (typeof REMOTE_RETAINED_AGENT_REFUSAL_REASONS)[number]): RetainedAgentRefusalError {
   return new RetainedAgentRefusalError({ v: 1, kind: "manager-retained-agent-refusal", space, owner, actor: name, instanceId: INSTANCE,
     managerLifecycleUid: uidOf(99), requestId: "r", registrationProof: "p", serveEpoch: 1, target: { owner, actor: name, lifecycleUid }, reason } as RemoteRetainedAgentRefusalResult);
 }
 
 /** One Manager start and a second check over one released seat, whose authority read fails with `failure`, if any. Its stop
- *  was `asked` for, or not. Its pending retirement can be written down only when `written`. The program ends a moment
+ *  was `asked` for, with that cause, or not. `endedHeld` is what custody records when a person ends a held seat. Its pending retirement can be written down only when `written`. The program ends a moment
  *  after its stop, and `retirements` says for each retirement written down whether it had ended by then. */
-async function start(name: string, lifecycleUid: string, failure: Error | undefined, { written = true, asked = false, running = true } = {}): Promise<{ seat: Seat; retirements: boolean[]; deprovisions: number; adopted: boolean; authorityChecks: number }> {
+async function start(name: string, lifecycleUid: string, failure: Error | undefined, { written = true, asked, endedHeld = false, running = true }: { written?: boolean; asked?: string; endedHeld?: boolean; running?: boolean } = {}): Promise<{ seat: Seat; retirements: boolean[]; deprovisions: number; adopted: boolean; authorityChecks: number }> {
   const id = `${"c".repeat(31)}${lifecycleUid.slice(-1)}`;
   seed(name, lifecycleUid, id);
   const seat: Seat = { claims: 0, stops: 0, running };
@@ -105,7 +111,11 @@ async function start(name: string, lifecycleUid: string, failure: Error | undefi
     const ending = beginSeatEnding(root, space, INSTANCE, lifecycleUid, false);
     if (!ending) throw new Error("the stop note could not be written");
     bindSeatEnding(ending, root, space, name, lifecycleUid);
-    EndingNote.requested(ending, "held-seat-stop");
+    EndingNote.requested(ending, asked);
+  }
+  if (endedHeld) {
+    mkdirSync(join(custody, id), { recursive: true, mode: 0o700 });
+    writeFileSync(join(custody, id, "exit.json"), JSON.stringify({ code: 0, requested: true }), { mode: 0o600 });
   }
   const exits = new Set<() => void>();
   const handle = (): AgentHandle => ({
@@ -122,7 +132,7 @@ async function start(name: string, lifecycleUid: string, failure: Error | undefi
   let deprovisions = 0;
   let authorityChecks = 0;
   let pending = false;
-  const runtime = { kind: "pty" as const, adopt: () => { seat.claims++; return handle(); }, reap: async () => ({ outcome: "reaped", detail: "fake" }) };
+  const runtime = { kind: "pty" as const, adopt: () => { seat.claims++; seat.noteAtClaim = matchingSeatEnding(root, space, name, INSTANCE, lifecycleUid)?.row.state; return handle(); }, reap: async () => ({ outcome: "reaped", detail: "fake" }) };
   const deps = {
     agents: () => agents,
     recordedRuntime: async () => runtime,
@@ -180,7 +190,7 @@ try {
     const line = `S${n} a seat with a recorded stop request whose program ${running ? "still runs" : "ended"}${revoked ? " and whose access was revoked" : ""} is retired once, after its exit, and its record, reference and secret files are removed`;
     lines.push(line);
     const name = `asked_${n}`, uid = uidOf(i++);
-    const { seat, retirements, deprovisions, adopted } = await start(name, uid, revoked ? refusalOf(name, uid, "revoked") : undefined, { asked: true, running });
+    const { seat, retirements, deprovisions, adopted } = await start(name, uid, revoked ? refusalOf(name, uid, "revoked") : undefined, { asked: "held-seat-stop", running });
     const disk = onDisk(name), secrets = secretsLeft(name);
     grade(line, !seat.running && retirements.length === 1 && retirements[0] === true && deprovisions === 1 && !disk.record && !disk.reference && secrets === 0 && !adopted,
       { claims: seat.claims, stops: seat.stops, running: seat.running, exitedBeforeRetirement: retirements, deprovisions, ...disk, secrets, adopted });
@@ -189,13 +199,33 @@ try {
     const line = "S4 guard: a seat with a recorded stop request that the service does not know stays held, with its record, reference and secret files";
     lines.push(line);
     const name = "asked_4", uid = uidOf(i++);
-    const { seat, retirements, deprovisions, adopted } = await start(name, uid, refusalOf(name, uid, "unknown-lifecycle"), { asked: true });
+    const { seat, retirements, deprovisions, adopted } = await start(name, uid, refusalOf(name, uid, "unknown-lifecycle"), { asked: "held-seat-stop" });
     const disk = onDisk(name), secrets = secretsLeft(name);
     grade(line, seat.claims === 0 && seat.stops === 0 && seat.running && retirements.length === 0 && deprovisions === 0 && disk.record && disk.reference && secrets === 2 && !adopted,
       { claims: seat.claims, stops: seat.stops, retirements: retirements.length, deprovisions, ...disk, secrets, adopted });
     removeSeatRecord(root, space, name, uid);
     removeReleasedSeatReference(root, space, name, uid);
   }
+  for (const [n, cause, what] of [[5, "sleep", "a sleep that did not complete"], [6, "preservation", "the stop before an update"]] as const) {
+    const line = `S${n} a seat that still runs after ${what} is taken back and not stopped, with its record and secret files, and its note says that it runs when it is claimed`;
+    lines.push(line);
+    const name = `outlived_${n}`, uid = uidOf(i++);
+    const { seat, retirements, deprovisions, adopted } = await start(name, uid, undefined, { asked: cause });
+    const disk = onDisk(name), secrets = secretsLeft(name);
+    grade(line, seat.claims === 1 && seat.stops === 0 && seat.running && seat.noteAtClaim === "running" && retirements.length === 0 && deprovisions === 0 && disk.record && secrets === 2 && adopted,
+      { claims: seat.claims, stops: seat.stops, running: seat.running, noteAtClaim: seat.noteAtClaim, retirements: retirements.length, deprovisions, ...disk, secrets, adopted });
+    removeSeatRecord(root, space, name, uid);
+    removeReleasedSeatReference(root, space, name, uid);
+  }
+  if (process.platform === "linux") {
+    const line = "S7 a seat that a person ended after a sleep that did not complete is retired once, and its record, reference and secret files are removed";
+    lines.push(line);
+    const name = "outlived_7", uid = uidOf(i++);
+    const { seat, retirements, deprovisions, adopted } = await start(name, uid, undefined, { asked: "sleep", endedHeld: true, running: false });
+    const disk = onDisk(name), secrets = secretsLeft(name);
+    grade(line, retirements.length === 1 && deprovisions === 1 && !disk.record && !disk.reference && secrets === 0 && !adopted,
+      { claims: seat.claims, stops: seat.stops, retirements: retirements.length, deprovisions, ...disk, secrets, adopted });
+  } else console.log(`S7 not run on ${process.platform}: custody records an ended seat only on Linux`);
   {
     const line = "W1 a refused seat whose retirement cannot be written down is cleaned up once and keeps its record, and the next check leaves it to that retirement";
     lines.push(line);
@@ -248,4 +278,4 @@ try {
 let passed = 0, failed = 0;
 for (const line of lines) { if (graded.get(line)) passed++; else failed++; }
 console.log(`adopt typed refusal: ${passed} passed, ${failed} failed`);
-process.exitCode = failed === 0 && !fatal && lines.length === REMOTE_RETAINED_AGENT_REFUSAL_REASONS.length + 7 + (process.platform === "linux" ? 1 : 0) ? 0 : 1;
+process.exitCode = failed === 0 && !fatal && lines.length === REMOTE_RETAINED_AGENT_REFUSAL_REASONS.length + 9 + (process.platform === "linux" ? 2 : 0) ? 0 : 1;

@@ -33,6 +33,29 @@ export function seatEndingOf(handle: AgentHandle): RunEndingTarget | undefined {
   return handleEndings.get(handle);
 }
 
+/** The causes of a stop that ends its agent for good. Every other cause leaves the agent to go on: a sleep and the stop
+ *  before an update keep it, and a cause that is not listed proves no request to end it. */
+const FINAL_STOP_CAUSES: ReadonlySet<string> = new Set([
+  "stopped-requested", "stopped-self", "stopped-reap", "stopped-shutdown", "stopped-once",
+  "held-seat-stop", "asleep-seat-stop", "stopped-agent-finish", "delegated-retirement",
+]);
+
+export function stoppedForGood(row: RunEnding): boolean {
+  return row.state === "requested" && row.cause !== undefined && FINAL_STOP_CAUSES.has(row.cause);
+}
+
+/** Note that a run goes on after a stop that was not meant for good. The note is rewritten in place: the seat's
+ *  custodian reads this file before it admits a Manager, and ends a program whose note asks for a stop. */
+export function reopenSeatEnding(target: RunEndingTarget): boolean {
+  try {
+    return updateRunEnding(target, (row) => {
+      if (row.state !== "requested" || stoppedForGood(row)) return row;
+      const { cause: _cause, ...open } = row;
+      return { ...open, state: "running", at: Date.now() };
+    }).state === "running";
+  } catch { return false; }
+}
+
 export function observedSeatEndAt(handle: AgentHandle, fallback: number): number {
   const target = seatEndingOf(handle);
   if (target) {
