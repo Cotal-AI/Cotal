@@ -19,6 +19,8 @@ export const httpSidebarTitles = {
     'auth-health': 'Health',
     'auth-jwks': 'Verification keys',
     'auth-exchange': 'Exchange token',
+    'auth-channel-access': 'Wait for added channel access',
+    'auth-channel-access-admitted': 'Read admitted permissions',
     'auth-manager-service-authority': 'Manager authority',
     'auth-manager-instances': 'Manager instances',
     'auth-endpoint-deregister': 'Remove Manager registration',
