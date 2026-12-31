@@ -7,12 +7,15 @@
  * that carries it clears it. A read that throws, or whose caller goes before the reply, keeps it, and a
  * limit seen while a reply is being built is said by the next read.
  *
+ * The channels whose earlier posts could not all be read at the start are named by the same reply, once.
+ *
  * No broker: a real MeshAgent that never starts, whose own endpoint emits the event. channel-family-auth
  * covers the endpoint saying it against a real broker. Focus mode is entered by stubbing the attention
  * getter and recall, since entering it for real needs a connection.
  *
  * Run: `pnpm smoke:stored-copies-notice`
  */
+import { EarlierPostsUnreadError } from "@cotal-ai/core";
 import { MeshAgent } from "../src/agent.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
 import type { AgentConfig } from "../src/config.js";
@@ -74,6 +77,14 @@ check("a read that shows a message carries the notice once", count(shown) === 1 
 full(250);
 const at250 = await read();
 check("the notice names the count the endpoint reported", at250.split(noteAt(250)).length - 1 === 1 && count(at250) === 0, at250);
+
+const UNREAD = "When this session started, the earlier posts of #flood.a, #flood.b could not all be read. cotal_history reads them, one channel at a time.";
+agent.ep.emit("error", new EarlierPostsUnreadError(["flood.a", "flood.b"], new Error("cut")));
+const unreadPeek = await read({ peek: true });
+const unreadRead = await read();
+const unreadAgain = await read();
+check("a peek and the next read name the channels whose earlier posts were not read", unreadPeek.includes(UNREAD) && unreadRead.includes(UNREAD), { unreadPeek, unreadRead });
+check("the read after it names none", !unreadAgain.includes("earlier posts"), unreadAgain);
 
 // Focus mode reads recall instead of the live buffer; the notice rides there too.
 Object.defineProperty(agent, "attention", { get: () => "focus" });

@@ -526,17 +526,24 @@ function partReply(opts: {
  */
 function droppedNote(channels: readonly string[]): string {
   if (!channels.length) return "";
+  return `⚠ Some earlier chatter could not be recalled completely on ${namedChannels(channels)} (retention or local safety bounds were reached, or recall could not read the channel).`;
+}
+
+function namedChannels(channels: readonly string[]): string {
   const named = channels.slice(0, NAMED_DROPPED).map((c) => `#${attributionSafe(c).slice(0, 40)}`).join(", ");
   const rest = channels.length - Math.min(NAMED_DROPPED, channels.length);
-  return `⚠ Some earlier chatter could not be recalled completely on ${named}${rest ? `, and ${rest} more channel${rest === 1 ? "" : "s"}` : ""} (retention or local safety bounds were reached, or recall could not read the channel).`;
+  return `${named}${rest ? `, and ${rest} more channel${rest === 1 ? "" : "s"}` : ""}`;
 }
+
+/** Said once after an agent started without all the posts its channels already had. */
+const earlierPostsNote = (channels: readonly string[]): string => `⚠ When this session started, the earlier posts of ${namedChannels(channels)} could not all be read. cotal_history reads them, one channel at a time.`;
 
 /** Said once after this session's stored copies reached their limit (#5404). NATS reports no discard,
  *  so it says "may". */
 const storedCopiesNote = (limit: number): string => `⚠ Your stored copies reached their limit of ${limit}, so earlier channel posts may have been dropped before they reached you. Channel history may still hold them, within the space's history limit: cotal_history reads it, one channel at a time.`;
 const localOverflowNote = (count: number): string => `⚠ ${count} unread channel ${count === 1 ? "post was" : "posts were"} omitted because the local inbox was full. Channel history may still hold them: cotal_history reads it, one channel at a time.`;
 
-/** How many channels the recall warning names before it starts counting them instead. */
+/** How many channels a warning names before it starts counting them instead. */
 const NAMED_DROPPED = 5;
 
 /** Every note in a reply starts at column zero, so any peer-controlled text it names goes through
@@ -612,12 +619,13 @@ function clearRead(agent: MeshAgent, items: readonly InboxItem[]): void {
   if (items.length) lastRead.set(agent, items.map((i) => i.id));
 }
 
-/** What a reply says beside its messages: possible repeats, and stored copies or posts that were dropped. */
-function readNotes(agent: MeshAgent, storedSeen: number, omittedSeen: number): string {
+/** What a reply says beside its messages: possible repeats, and posts that were dropped or never read. */
+function readNotes(agent: MeshAgent, storedSeen: number, omittedSeen: number, unreadSeen: readonly string[]): string {
   const repeats = agent.inboxPending("pull-only").filter(item => item.possibleRepeat).length;
   return [
     repeats ? `${repeats} possible repeat${repeats === 1 ? "" : "s"} after restart. Check what was done before acting.` : "",
     storedSeen ? storedCopiesNote(agent.storedCopiesLimit) : "", omittedSeen ? localOverflowNote(omittedSeen) : "",
+    unreadSeen.length ? earlierPostsNote(unreadSeen) : "",
   ].filter(Boolean).join("\n");
 }
 
@@ -660,12 +668,14 @@ export function inboxToolSpecs(emptyInboxNote?: (read: readonly string[]) => str
         // reply exists and its caller is still there. A recall that throws or a caller that goes keeps it.
         const storedSeen = agent.storedCopiesFull;
         const omittedSeen = agent.omittedChannelPosts;
-        const lossNotes = readNotes(agent, storedSeen, omittedSeen);
+        const unreadSeen = [...agent.earlierPostsUnread];
+        const lossNotes = readNotes(agent, storedSeen, omittedSeen, unreadSeen);
         let gaps: string[] = [];
         const reply = (text: string): ToolResult => {
           if (gaps.length && !keeps()) agent.noteDroppedShown(gaps);
           if (storedSeen && !keeps()) agent.clearStoredCopiesFull(storedSeen);
           if (omittedSeen && !keeps()) agent.clearOmittedChannelPosts(omittedSeen);
+          if (!keeps()) for (const channel of unreadSeen) agent.earlierPostsUnread.delete(channel);
           return ok(text);
         };
         if (!focused) {
