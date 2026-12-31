@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1360,
+    "total": 1358,
     "honest-text": 78,
     "presence-only-glyph/count": 146,
     "command-ack": 27,
-    "non-render/control": 1109
+    "non-render/control": 1107
   },
   "grantOutputs": {
     "extensions/connector-core/src/tool-specs-manager.ts": "A live start reports acceptance without claiming the helper has joined.",
@@ -8130,20 +8130,6 @@
       "anchor": "`Another update installed cotal-ai@${installed}; rechecking the installed CLI`",
       "class": "non-render/control",
       "rationale": "The notice reports a verified installed release and CLI recheck, not an agent's presence or work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "rt.prepareExecution(targetVersion, root)",
-      "class": "non-render/control",
-      "rationale": "Staged execution preparation receives a release and installation root before publication, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "rt.spawnGlobal(\n    root,\n    \"install\",\n    \"npm\",\n    npmInstall,\n    rt.env,\n    false,\n  )",
-      "class": "non-render/control",
-      "rationale": "The legacy path starts a guarded npm installation process whose status is an exit code, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/update.ts",
