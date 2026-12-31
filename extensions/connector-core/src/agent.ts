@@ -56,6 +56,7 @@ import {
   MAX_ENDPOINT_NOTICES,
   missingInboxIssue,
   notConnectedText,
+  STALLED_BY_DELIVERY,
   pauseAnswerCandidate, wakesAfterManagerRecovery,
   waitForStop,
   type ConnectionState,
@@ -392,28 +393,15 @@ export class MeshAgent extends EventEmitter {
     return this.inboxState.lastAutomaticHeadDrainedAt;
   }
 
-  /**
-   * How long a non-empty automatic queue has been making no progress, or `undefined`.
-   *
-   * PROGRESS AT THE HEAD, not depth and not throughput. The queue is not stalled because it is deep;
-   * it is stalled because the entries at the front of it are not coming off. The clock therefore
-   * starts at the later of the arrival of the oldest still-queued delivery and the last commit that
-   * took the queue's head, so a seat that is steadily draining keeps resetting it however busy it
-   * is, and a seat that has not moved its head since that queue formed accrues from the moment it
-   * formed.
-   *
-   * Keyed on the HEAD rather than on any automatic commit (#1526). The reported session held 96
-   * deliveries with the oldest over two hours old and reported `ready` throughout: it was committing
-   * fresh arrivals, and under a looser measure each of those reset the clock for the backlog behind
-   * them. A seat that serves only its newest traffic is skipping its queue, not draining it, and the
-   * messages that are actually undelivered are the ones the measure must speak for.
-   *
-   * Measured from the oldest ARRIVAL rather than from session start so a session that never drained
-   * anything is still measurable — that is precisely the shape of a seat whose first soft interrupt
-   * timed out.
-   */
+  /** How long a non-empty automatic queue has been making no progress, or `undefined`. Measured at the queue's
+   *  head: {@link AgentInbox.automaticQueueStalledForMs}. */
   automaticQueueStalledForMs(now = Date.now()): number | undefined {
     return this.inboxState.automaticQueueStalledForMs(now);
+  }
+
+  /** Why this session reads `stalled` although it may be working, or `undefined`: it is still delivering the oldest message. */
+  get stallReason(): string | undefined {
+    return this.connectionState === "stalled" && this.inboxState.oldestAutomaticIsInFlight() ? STALLED_BY_DELIVERY : undefined;
   }
 
   /** Whether {@link stop} has been called. Terminal, and never cleared: a stopped session does not
@@ -804,7 +792,7 @@ export class MeshAgent extends EventEmitter {
       const queued = this.inboxCount("automatic");
       const stalled =
         held !== undefined && held >= AUTOMATIC_QUEUE_STALL_MS && queued > 0
-          ? ` Note: this session's ${queued} queued automatic ${queued === 1 ? "delivery has" : "deliveries have"} made no progress for ${Math.round(held / 60_000)} minutes. Reconnecting did not deliver ${queued === 1 ? "it" : "them"}: the connection was not what was holding ${queued === 1 ? "it" : "them"} up.`
+          ? ` Note: this session's ${queued} queued automatic ${queued === 1 ? "delivery has" : "deliveries have"} made no progress for ${Math.round(held / 60_000)} minutes. Reconnecting did not deliver ${queued === 1 ? "it" : "them"}: the connection was not what was holding ${queued === 1 ? "it" : "them"} up.${this.stallReason ? ` ${this.stallReason}` : ""}`
           : "";
       const channelIssue = this.channelDeliveryIssue;
       const message = channelIssue

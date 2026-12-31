@@ -195,6 +195,11 @@ export type ConnectionState = "ready" | "stalled" | "degraded" | "connecting" | 
  */
 export const AUTOMATIC_QUEUE_STALL_MS = 600_000;
 
+/** Why a queue stands still while this session delivers its oldest message. */
+export const STALLED_BY_DELIVERY =
+  "This session is delivering the oldest waiting message. A long turn can keep it in the queue. " +
+  "Reconnecting does not clear that hold. Use `cotal_inbox` with `peek: true` to see what waits.";
+
 /** One {@link MeshAgent.readRoster}: the roster, and why it is last-known when the read failed. */
 export interface RosterRead {
   roster: Presence[];

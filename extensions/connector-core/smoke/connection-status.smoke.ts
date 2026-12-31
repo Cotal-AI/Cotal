@@ -491,6 +491,24 @@ check(
     wedged,
   );
 
+  // The most reported case: the seat works in one long turn, and the delivery to that turn still holds the head.
+  check("a stalled queue whose head no delivery holds gives no reason", !("stallReason" in wedged), wedged);
+  const hold = (key: string): void => { if (!wedgedAgent.holdInFlight([key])) throw new Error(`${key} was not held`); };
+  hold("wedged-next");
+  const second = await wedgedStatus();
+  check("a hold on a later message only is not given as the reason", second.state === "stalled" && !("stallReason" in second), second);
+  hold("wedged-head");
+  const delivering = await wedgedStatus();
+  check(
+    "a hold on the head is given as the reason, without a promise about its end, and the state stays stalled",
+    delivering.state === "stalled" && delivering.stallReason === "This session is delivering the oldest waiting message. A long turn can keep it in the queue. "
+      + "Reconnecting does not clear that hold. Use `cotal_inbox` with `peek: true` to see what waits.",
+    delivering,
+  );
+  wedgedAgent.releaseInFlight(["wedged-head", "wedged-next"]);
+  const released = await wedgedStatus();
+  check("a head whose hold was released gives no reason", released.state === "stalled" && !("stallReason" in released), released);
+
   // THE REFUSING CELL. The seat keeps working: fresh traffic arrives and IS committed, turn after
   // turn, over a head it never delivers. Committing that fresh entry is real work and it moves
   // `lastAutomaticDrainedAt`, which is why a progress measure keyed on any automatic commit reports
@@ -531,7 +549,7 @@ check(
 
 await Promise.all([client.close(), server.close()]);
 
-const EXPECTED_CELLS = 40;
+const EXPECTED_CELLS = 44;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);
