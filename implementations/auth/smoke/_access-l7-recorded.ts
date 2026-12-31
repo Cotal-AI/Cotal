@@ -51,7 +51,7 @@ export const L7_RECORDED: readonly L7Recorded[] = [
   { key: "profile session-ledger", was: "profile session-ledger", digest: "acfcbea55b5b810bd09a09ff7da2227f5baabd16224a03a14a6c966a5ef95cbf" },
   { key: "profile session-serving", was: "profile session-serving", digest: "dae1949f90dc34d2510df4a7ddfcb86995f6eade105cd3cb0eb692d3bc420857" },
   { key: "profile run-driver", was: "profile run-driver", digest: "25fac0667bed685d26dbec7c46364c81bf56e429785f0361830d3208e8e2b738" },
-  { key: "profile run-mediator", was: "profile run-mediator", digest: "a6d3e6f51a15bbcc3ae01e42265a3b630d944d25e6d49e5e3ab5cb8a55e6b3bf" },
+  { key: "profile run-mediator", was: "profile run-mediator", digest: "4f175e232254fadb06fbb39425e32550e0d698e9580be70edbd662958ca7404a" },
   { key: "profile run-operator", was: "profile run-operator", digest: "86994e64518cf4d3ecf6dfc8774f5dbe9b820bf28b633530c20f79df53d9e0ec" },
   { key: "profile endpoint-evictor", was: "profile endpoint-evictor", digest: "8058055f4dd2e31eec1f2d504513e1fe93ead65186acb2ba53dbc7540f9c802a" },
   { key: "profile issuer", was: "profile issuer", digest: "d4856dfe9edc1f0bdc57a2bb32372e4b90abc2adcd15929a4cb6eb263ef0358f" },

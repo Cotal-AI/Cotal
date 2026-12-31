@@ -561,6 +561,12 @@ try {
     }
   };
 
+  /** Writes a stored row back with a change. The authority numbers restriction changes itself, so the write leaves that number out. */
+  const writeBack = (stored: NonNullable<ReturnType<typeof findManagedActor>>, change: { scope?: string[]; allowPublish?: string[]; lifecycleUid?: string } = {}) => {
+    const { restrictionRevision: _revision, ...row } = stored;
+    return grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, ...change, tokenHash: stored.tokenHash! });
+  };
+
   const runHelperRow = (starter: IssuedCaller, actor: string, channel: string) => {
     const row = findManagedActor(a.stateDir, owner, actor);
     assert.ok(row?.lifecycleUid);
@@ -1157,7 +1163,7 @@ try {
     } finally { await reader.close(); }
     // The starter gains `secret` after the run began. The walk over its current row now passes, so
     // only the admission's frozen grant refuses the helper.
-    grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, allowPublish: [...row.allowPublish, "secret"], tokenHash: row.tokenHash! });
+    writeBack(row, { allowPublish: [...row.allowPublish, "secret"] });
     try {
       assert.ok((await call(d, caller, "run-answer", { runId, stepKey: "/checkpoint:widen#0", value: true })).ok);
       let view: RunStatusView | undefined;
@@ -1171,7 +1177,7 @@ try {
       assert.match(JSON.stringify(view), /held when the run was admitted/);
       assert.equal(findManagedActor(a.stateDir, owner, "late"), undefined);
     } finally {
-      grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, tokenHash: row.tokenHash! });
+      writeBack(row);
     }
   });
   // A host platform that writes its own grants asks the loopback verify door, which decides the
@@ -1210,14 +1216,14 @@ try {
     await readyStatus(d, caller, runId, "pending", "/checkpoint:verifywiden#0");
     // The starter gains `secret` after the run began, so only the admission's frozen grant refuses.
     const row = findManagedActor(a.stateDir, owner, "runner")!;
-    grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, allowPublish: [...row.allowPublish, "secret"], tokenHash: row.tokenHash! });
+    writeBack(row, { allowPublish: [...row.allowPublish, "secret"] });
     try {
       const served = await observeSpawn(mediators.get(runId)!.nc, runDriverCaller(runId, owner), `verifyrun${mintLifecycleUid()}`);
       const request = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch,
         { actor: "verifyrun", tokenHash: newActorToken().tokenHash, label: "verifyrun", allowSubscribe: [], allowPublish: ["secret"] }, { served, runId });
       await assert.rejects(verify(request), /held when the run was admitted/);
     } finally {
-      grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, tokenHash: row.tokenHash! });
+      writeBack(row);
     }
     assert.ok((await call(d, caller, "run-answer", { runId, stepKey: "/checkpoint:verifywiden#0", value: true })).ok);
     await readyStatus(d, caller, runId, "completed");
@@ -1230,7 +1236,7 @@ try {
     const runId = (started.data as { runId: string }).runId;
     await readyStatus(d, caller, runId, "pending", "/checkpoint:pinwiden#0");
     const row = findManagedActor(a.stateDir, owner, "runner")!;
-    grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, allowPublish: [...row.allowPublish, "secret"], tokenHash: row.tokenHash! });
+    writeBack(row, { allowPublish: [...row.allowPublish, "secret"] });
     try {
       const refusal = new RegExp(`^HTTP 403: agent "(pinverify|pinenroll)" would exceed what run ${runId}'s starter "${owner}\\.runner" held when the run was admitted - a run hands on only that: post \\[secret\\] beyond \\[[^\\]]*\\] - start the run from a caller that holds these, or spawn the helper without them$`);
       for (const [actor, door] of [["pinverify", verify], ["pinenroll", (request: RemoteManagedAgentEnrollmentRequest) => post("/manager-service-authority", { idpToken, request })]] as const) {
@@ -1242,13 +1248,13 @@ try {
         assert.equal(findManagedActor(a.stateDir, owner, actor), undefined);
       }
     } finally {
-      grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, tokenHash: row.tokenHash! });
+      writeBack(row);
     }
     assert.ok((await call(d, caller, "run-answer", { runId, stepKey: "/checkpoint:pinwiden#0", value: true })).ok);
     await readyStatus(d, caller, runId, "completed");
   });
   const filePersona = (name: string, list = "") => writeFileSync(join(managerRoot, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nagent: u1-fixture\n${list}---\n`);
-  const hold = (row: NonNullable<ReturnType<typeof findManagedActor>>, scope: string[]) => grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, scope, tokenHash: row.tokenHash! });
+  const hold = (row: NonNullable<ReturnType<typeof findManagedActor>>, scope: string[]) => writeBack(row, { scope });
   await cell(31, async () => {
     assert.ok(d && caller);
     for (const name of ["files_all", "files_read", "files_none"]) filePersona(name);
@@ -1305,7 +1311,7 @@ try {
     // Both hold `run` alone, which carries the right to start an agent.
     for (const [row, token, hold] of [
       [agent, readFileSync(agentLifecycleSecretFilePaths(managerRoot, a.space, "starting", agent.lifecycleUid!).actorToken, "utf8"),
-        (scope: string[]) => grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...agent, scope, tokenHash: agent.tokenHash! })],
+        (scope: string[]) => writeBack(agent, { scope })],
       [person, undefined, (scope: string[]) => grantActor(a.stateDir, { ...person, scope })],
     ] as const) {
       const dialed = await dial(row.actor, token);
@@ -1555,9 +1561,9 @@ try {
     const same = await dial("runner", grant.actorToken, d.nonce);
     assert.deepEqual(await issuedUserCaller(same.nc, a.space, same.nonce, { owner, actor: "runner", uid }), caller);
     const row = findManagedActor(a.stateDir, owner, "runner")!;
-    grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, scope: ["run"], tokenHash: row.tokenHash! });
+    writeBack(row, { scope: ["run"] });
     await assert.rejects(dial("runner", grant.actorToken, d.nonce), /Authorization Violation/);
-    grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, tokenHash: row.tokenHash! });
+    writeBack(row);
   });
   await cell(23, async () => {
     // The generation and accepted row a callout without the listing row issued for this nonce.
@@ -1879,7 +1885,7 @@ try {
         const row = findManagedActor(a.stateDir, owner, "runner")!;
         revokeManagedActor(a.stateDir, owner, "runner");
         await assert.rejects(session.store.resolve(ref, sourceIsLive), /no longer live/);
-        grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, lifecycleUid: mintLifecycleUid(), tokenHash: row.tokenHash! });
+        writeBack(row, { lifecycleUid: mintLifecycleUid() });
         await assert.rejects(session.store.resolve(ref, sourceIsLive), /no longer live/);
       });
     } finally {
