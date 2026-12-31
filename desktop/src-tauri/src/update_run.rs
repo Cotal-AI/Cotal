@@ -372,7 +372,9 @@ mod tests {
         let reader = held_open(&path, Duration::from_millis(400));
         assert!(matches!(begin(&path, std::process::id(), "now".into()).unwrap(), Begin::Started(_)));
         reader.join().unwrap();
-        assert_eq!(held(&path.with_extension("previous")), run);
+        // The reader can close the file between two of the names that are tried, so any of them can be the one that takes it.
+        let kept: Vec<Run> = KEPT.iter().filter_map(|name| read(&path.with_extension(name)).unwrap()).collect();
+        assert_eq!(kept, [run]);
     }
 
     /// The record kept under each name, by its id.
