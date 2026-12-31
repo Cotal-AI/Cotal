@@ -5,7 +5,7 @@ import { EpEnvelopeError } from "./endpoint-error.js";
 import { assertCommandToken, assertLifecycleToken, endpointToken, type IssuedCaller } from "./endpoint-subjects.js";
 import type { SchemaBundle } from "./schema-profile.js";
 
-export const CHECKED_ENDPOINT_INGRESS = { endpoint: "checked-endpoint", command: "live-call" } as const;
+export const CHECKED_ENDPOINT_INGRESS = Object.freeze({ endpoint: "checked-endpoint", command: "live-call" } as const);
 export const CHECKED_ENDPOINT_LIFETIME_MS = 30_000;
 export const CHECKED_ENDPOINT_CLOCK_MS = 5_000;
 export const CHECKED_ENDPOINT_RETENTION_MS = CHECKED_ENDPOINT_LIFETIME_MS + CHECKED_ENDPOINT_CLOCK_MS;
