@@ -1,5 +1,46 @@
 # @cotal-ai/delivery
 
+## 0.254.0
+
+### Minor Changes
+
+- 0a1bffd: Let an enabled service-checked agent wait for messages across its joined channels in one request. Delivery checks each channel before releasing a batch and resumes only a cursor from the same uncut membership. Hosted waiting reads remain off unless the issuer and Delivery explicitly enable them.
+
+### Patch Changes
+
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+- ea18c59: The delivery service can check stored access rules before it hands anything out. Nothing uses this yet.
+- 0a1bffd: Waiting channel reads on service-checked connections are off by default.
+- Updated dependencies [664d6fe]
+- Updated dependencies [922f300]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [08b02f1]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [e944238]
+- Updated dependencies [a69a82a]
+- Updated dependencies [37cd17c]
+- Updated dependencies [34f2378]
+- Updated dependencies [15e48a8]
+- Updated dependencies [df9ade1]
+- Updated dependencies [d4fcc32]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [bbf585b]
+- Updated dependencies [9615fe2]
+- Updated dependencies [56c04e5]
+- Updated dependencies [842b49b]
+- Updated dependencies [d5a1247]
+- Updated dependencies [54fe6f9]
+- Updated dependencies [6b2099b]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [37032d6]
+- Updated dependencies [ea18c59]
+- Updated dependencies [fb8a1a1]
+- Updated dependencies [0a1bffd]
+  - @cotal-ai/core@0.254.0
+  - @cotal-ai/workspace@0.254.0
+
 ## 0.253.0
 
 ### Patch Changes

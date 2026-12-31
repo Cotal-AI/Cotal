@@ -1,5 +1,54 @@
 # @cotal-ai/runtime
 
+## 0.254.0
+
+### Patch Changes
+
+- 664d6fe: A workflow run that waits for the broker says so in the Manager's log, once per outage and with its run
+  id. Since 0.242.0 it waited without a word until the broker was back.
+- 922f300: A Manager that starts no longer takes over workflow runs that another live Manager drives. In a space with a static
+  key and several Managers, every start or restart of one Manager took all running workflows of the others. The starting
+  Manager now leaves those runs alone. A run that no live Manager drives is still taken over, one minute after the
+  start.
+  
+  A workflow step no longer stays open for ever when an earlier attempt of the run had withdrawn its turn. The step now
+  fails, so the program can catch it and go on. Before, a race with such a turn waited for its other branch.
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+- 54fe6f9: A workflow's turn or question reaches its agent in a space with several Managers. When the program named no
+  placement for the agent, the run looked for the agent's Manager by chance and gave up after 17 tries, so with four
+  Managers about one question in three failed as "down or unreachable" while the agent was alive. The run now keeps to
+  the Manager that started the agent, and an error names that Manager.
+- Updated dependencies [664d6fe]
+- Updated dependencies [922f300]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [08b02f1]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [e944238]
+- Updated dependencies [a69a82a]
+- Updated dependencies [37cd17c]
+- Updated dependencies [34f2378]
+- Updated dependencies [15e48a8]
+- Updated dependencies [df9ade1]
+- Updated dependencies [d4fcc32]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [bbf585b]
+- Updated dependencies [9615fe2]
+- Updated dependencies [56c04e5]
+- Updated dependencies [842b49b]
+- Updated dependencies [d5a1247]
+- Updated dependencies [54fe6f9]
+- Updated dependencies [6b2099b]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [37032d6]
+- Updated dependencies [ea18c59]
+- Updated dependencies [fb8a1a1]
+- Updated dependencies [0a1bffd]
+  - @cotal-ai/core@0.254.0
+  - @cotal-ai/workspace@0.254.0
+  - @cotal-ai/lang@0.254.0
+
 ## 0.253.0
 
 ### Minor Changes

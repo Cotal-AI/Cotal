@@ -1,5 +1,11 @@
 # @cotal-ai/herdr
 
+## 0.254.0
+
+### Patch Changes
+
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+
 ## 0.253.0
 
 No changes in this release.

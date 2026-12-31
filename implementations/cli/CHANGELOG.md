@@ -1,5 +1,60 @@
 # @cotal-ai/cli
 
+## 0.254.0
+
+### Minor Changes
+
+- fd9890b: A signed-in person can sign an agent app in and out on their own computer from a client such as Cotal Cloud. For Codex the client shows a link and a code, and you approve it in your own browser. Signing out first says how many running agents use the app and stops them after your yes; if one of them can't be seen to end, the app stays signed in. Until the sign-out is done, no agent that uses the app starts on that computer, also not with `cotal spawn` in a terminal. `cotal host apps deny` on the computer switches it off, and `cotal host apps` lists what was done.
+
+### Patch Changes
+
+- bbf585b: After an automatic update, Claude Code could keep loading the old Cotal plugin when the update did not find Claude Code, for example
+  because only your login shell knows its folder. The background service now looks again about a minute after it starts and once a day, and
+  brings an old copy up to date. The same goes for Hermes, OpenCode and Pi. Start a new conversation to use the new copy.
+- a8554e6: When an update left agents asleep in a local space and can't go on, `cotal update` and `cotal status` now name a restart that keeps them: `cotal down`, then `cotal up`, which wakes them. Before, they named `cotal down --with-agents`, which ends sleeping agents too. In a space that signs in elsewhere, where the restart they name does end them, they say so.
+- 37cd17c: A full backup taken after a second start now restores to a ready stack instead of stopping in degraded recovery.
+- 34f2378: The background service now moves a Manager with running agents to the installed version on macOS and Windows too. Once every agent has been idle for a minute, they go to sleep, the Manager moves, and they wake in their conversations. An agent that works, or that cannot sleep without losing work, keeps the Manager as it is, and `cotal daemon status` names it.
+- a10c867: A chat identity that a computer signed itself, before a person had to approve each connection, does not connect again.
+  It can only be disconnected. No published version made such an identity, so nobody has to do anything.
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+- d5a1247: When a Manager drops an agent's record after a host restart, an authorized `cotal wake` caller can see why the agent could not be kept.
+- fb8a1a1: `cotal update` works again in a local space with sign-in. Its own checks no longer use up the space's connect limit, which kept eight idle agents from going to sleep. It no longer fails with "the user-auth service … did not answer … (fetch failed)" while that service runs. When your grant has no `admin` scope, which the move of the agent host needs, it says so before it puts any agent to sleep. Before, it left them asleep.
+- dca12b5: `cotal update` says every 15 seconds that it is still installing the new version. Before, it printed nothing until npm was done, which takes minutes on some Windows computers.
+- 57f6af3: `cotal update` no longer says that a Manager "keeps its loaded execution generation; no restart or seat stop is requested" before it moves that Manager to the new version. What the update did with a Manager, and what a person has to do for one that stays, is said once, by the lines that know it.
+- Updated dependencies [664d6fe]
+- Updated dependencies [922f300]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [08b02f1]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [e944238]
+- Updated dependencies [93ceb03]
+- Updated dependencies [a69a82a]
+- Updated dependencies [37cd17c]
+- Updated dependencies [34f2378]
+- Updated dependencies [15e48a8]
+- Updated dependencies [df9ade1]
+- Updated dependencies [d4fcc32]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [bbf585b]
+- Updated dependencies [9615fe2]
+- Updated dependencies [56c04e5]
+- Updated dependencies [842b49b]
+- Updated dependencies [d5a1247]
+- Updated dependencies [54fe6f9]
+- Updated dependencies [6b2099b]
+- Updated dependencies [8ea2553]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [37032d6]
+- Updated dependencies [ea18c59]
+- Updated dependencies [fb8a1a1]
+- Updated dependencies [0a1bffd]
+  - @cotal-ai/core@0.254.0
+  - @cotal-ai/workspace@0.254.0
+  - @cotal-ai/seat@0.254.0
+  - @cotal-ai/owner-session@0.254.0
+
 ## 0.253.0
 
 ### Minor Changes

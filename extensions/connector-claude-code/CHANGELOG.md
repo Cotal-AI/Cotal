@@ -1,5 +1,18 @@
 # @cotal-ai/connector-claude-code
 
+## 0.254.0
+
+### Patch Changes
+
+- bbf585b: After an automatic update, Claude Code could keep loading the old Cotal plugin when the update did not find Claude Code, for example
+  because only your login shell knows its folder. The background service now looks again about a minute after it starts and once a day, and
+  brings an old copy up to date. The same goes for Hermes, OpenCode and Pi. Start a new conversation to use the new copy.
+- 08b02f1: An agent can now read the posts a channel already has. The new tool `cotal_history` shows up to 50 posts of one channel, the newest page first, and gives the number for the page before. It needs no new permission: it reads channels the agent may already read, as far back as the channel replays its posts. It leaves the inbox as it is. When a full inbox drops channel posts, the notice now names this tool.
+- ae76d61: When a Claude Code conversation can't be sent to a manager because that manager has no sign-in for it, the message now also names the `spawn.env` setting. Without that setting, a manager started by `cotal up` never gets the variable the message asks for.
+- ae76d61: A Claude Code conversation sent to a manager on a Windows computer starts there now. It runs without Claude Code's terminal, as other managed agents on Windows do. Before, it stopped at Claude Code's question whether to trust the folder, which nobody could answer.
+- 0a1bffd: A host can choose service-checked channels before a new managed agent connects. The agent keeps that channel profile for its lifecycle, and a host that cannot verify or serve it refuses the connection. The profile is off by default.
+- dd3b7fe: A Claude Code agent started with `--share-tools none`, or with named servers only, no longer gets the Claude in Chrome tools when you turned those on by default in Claude Code. For an agent with a terminal, `--opt chrome=` gives them back.
+
 ## 0.253.0
 
 ### Patch Changes
