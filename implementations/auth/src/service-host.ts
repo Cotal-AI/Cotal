@@ -143,6 +143,7 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
     // selection exactly as before. A hosted context passes no local manager at all.
     localManager: () => loadManagerInstanceIdentity(root, space),
     eventPayloadsWithheld: options.eventPayloadsWithheld,
+    standingChannelAccess: options.standingChannelAccess,
     ...(interactiveManagerSelection !== undefined ? { interactiveManagerSelection } : {}),
     ...(options.runCancelLimits !== undefined ? { runCancelLimits: options.runCancelLimits } : {}),
     ...(options.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: options.liveRightsChannelPolicy } : {}),
@@ -246,6 +247,7 @@ async function openAuthServiceLane(o: {
     ...(endpoints.option !== undefined ? { serviceEndpoints: endpoints.option } : {}),
     localManager: () => loadManagerInstanceIdentity(root, space),
     eventPayloadsWithheld: o.runtime.eventPayloadsWithheld,
+    standingChannelAccess: o.runtime.standingChannelAccess,
     ...(selection !== undefined ? { interactiveManagerSelection: selection } : {}),
     ...(o.runtime.runCancelLimits !== undefined ? { runCancelLimits: o.runtime.runCancelLimits } : {}),
     ...(o.runtime.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: o.runtime.liveRightsChannelPolicy } : {}),
@@ -448,6 +450,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
   /** Default off. Forwarded unchanged to {@link openAuthAuthorityPlane}. No CLI flag sets it. */
   serviceEndpoints?: OpenAuthAuthorityPlaneOptions["serviceEndpoints"];
   liveRightsChannelPolicy?: AuthServiceRuntimeOptions["liveRightsChannelPolicy"];
+  standingChannelAccess?: AuthServiceRuntimeOptions["standingChannelAccess"];
   liveChannelAdmission?: AuthServiceRuntimeOptions["liveChannelAdmission"];
   liveManagerAdmissionSource?: AuthServiceRuntimeOptions["liveManagerAdmissionSource"];
   checkedEndpointIngress?: AuthServiceRuntimeOptions["checkedEndpointIngress"];
@@ -517,6 +520,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
     ...(inputs.toolResultConsents !== undefined ? { toolResultConsents: inputs.toolResultConsents } : {}),
     ...(inputs.serviceEndpoints !== undefined ? { serviceEndpoints: inputs.serviceEndpoints } : {}),
     ...(inputs.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: inputs.liveRightsChannelPolicy } : {}),
+    standingChannelAccess: inputs.standingChannelAccess,
     ...(inputs.liveChannelAdmission !== undefined ? { liveChannelAdmission: inputs.liveChannelAdmission } : {}),
     ...(inputs.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: inputs.liveManagerAdmissionSource } : {}),
     ...(inputs.checkedEndpointIngress !== undefined ? { checkedEndpointIngress: inputs.checkedEndpointIngress } : {}),
@@ -651,6 +655,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     log,
     localManager: o.localManager,
     eventPayloadsWithheld: o.eventPayloadsWithheld,
+    standingChannelAccess: o.standingChannelAccess,
     ...(o.interactiveManagerSelection !== undefined ? { interactiveManagerSelection: o.interactiveManagerSelection } : {}),
     ...(o.runCancelLimits !== undefined ? { runCancelLimits: o.runCancelLimits } : {}),
     ...(o.standingRenewableTtlSeconds !== undefined ? { standingRenewableTtlSeconds: o.standingRenewableTtlSeconds } : {}),
@@ -732,6 +737,8 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     const ctx: HandlerCtx = {
       connectLimiter,
       ...(o.liveChannelAdmission === undefined ? {} : { liveChannelAdmission: o.liveChannelAdmission }),
+      readManagedChannelAccess: plane.readManagedChannelAccess,
+      readAdmittedChannelAccess: plane.readAdmittedChannelAccess,
       ...(plane.liveRights !== undefined ? { liveRights: plane.liveRights } : {}),
       ...(issueToolResultConsent ? { issueToolResultConsent } : {}),
       ...(serviceEngine !== undefined ? { serviceAuthority: { space, accountPublicKey: keys.dataAccount.pub, engine: serviceEngine, material: issuer,

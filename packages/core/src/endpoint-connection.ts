@@ -91,6 +91,7 @@ export class EndpointConnection {
   private readonly kvWatchBinds = new Set<Promise<unknown>>();
   private readonly projectionWires = new WeakMap<NatsConnection, ReturnType<typeof watchNativeConnection>>();
   private readonly admittedProjection = new WeakMap<NatsConnection, NativeConnectionBinding & { permissions?: IssuedSubjectPermissions }>();
+  private userChannelAccess?: { view: ChannelAccess; current: () => boolean };
   /** The rights the presented credential states: no `permissions` when it states none, `undefined` when they cannot be read. */
   private readonly presentedPermissions = new WeakMap<NatsConnection, () => PresentedCredential["rights"]>();
   private readonly presentedScope = new WeakMap<NatsConnection, () => readonly string[] | undefined>();
@@ -190,6 +191,8 @@ export class EndpointConnection {
   }
 
   channelAccess(): ChannelAccess {
+    const user = this.userChannelAccess;
+    if (user) return user.current() ? user.view : { ...user.view, state: "last-known", canRead: () => false, canPost: () => false };
     const last = this.lastChannelAccess;
     const ended = last && !last.current() ? { ended: true as const } : undefined;
     if (last?.access) return ended ? { ...last.access.view, ...ended, state: "last-known", canRead: () => false, canPost: () => false } : last.access.view;
@@ -199,6 +202,16 @@ export class EndpointConnection {
     if (!this.authed || ((last || this.identity.userMode) && this.identity.allowSubscribe !== undefined && this.identity.allowPublish !== undefined))
       return { ...declaredChannelAccess(this.identity.allowSubscribe ?? [], this.identity.allowPublish ?? [], this.authed ? "last-known" : "open"), ...ended };
     return { ...declaredChannelAccess([], [], "unknown"), ...ended };
+  }
+
+  installChannelAccess(binding: NativeConnectionBinding, permissions: IssuedSubjectPermissions): boolean {
+    const nc = this.conn.nc;
+    const admitted = nc && this.admittedProjection.get(nc);
+    if (!this.identity.userMode || !nc || !admitted || admitted.serverId !== binding.serverId || admitted.cid !== binding.cid ||
+        !this.isAdmittedWire(nc, admitted)) return false;
+    this.userChannelAccess = { view: acceptedChannelAccess(this.identity, permissions, this.conn.pluginChannelsEnabled).view,
+      current: () => this.isAdmittedWire(nc, admitted) };
+    return true;
   }
 
   acceptedChannelAccess(): (AcceptedChannelAccess & { current: () => boolean }) | undefined {

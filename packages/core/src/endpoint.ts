@@ -336,20 +336,16 @@ export class CotalEndpoint extends EventEmitter {
     off: (event, listener) => { this.off(event, listener); },
   }, this.parts);
 
-  /** The credential this endpoint presents on its next connect, checked as {@link credsForWire}
-   *  checks it. A second connection under the same identity reads it on every attempt, so it
-   *  presents each credential this endpoint adopts and never an expired one. */
+  /** The credential for the next connection, checked by {@link credsForWire} on every attempt. */
   wireCreds(): string {
     return this.credentials.wireCreds();
   }
 
-  /** Fetch and adopt from the credential source, then refresh the connection
-   * once outgoing mux and named-reply requests are quiet. A busy timeout retains the connection
-   * and adopted credential. Call again to retry. This does not tear down endpoint bindings.
-   * A dropped connection that is being re-established carries no request, so it redials now
-   * instead of after its backoff; the rebuild re-fetches a stale credential from the source. */
-  refreshCredsRequestSafe(): Promise<void> {
-    return this.credentials.refreshCredsRequestSafe();
+  /** Adopt credentials, then refresh once outgoing mux and named-reply requests are quiet.
+   * A busy timeout keeps the connection, bindings and adopted credential for a retry.
+   * A dropped connection redials immediately, fetching fresh credentials if needed. */
+  refreshCredsRequestSafe(adoptChannelAccess?: Parameters<EndpointCredentials["refreshCredsRequestSafe"]>[0]): Promise<void> {
+    return this.credentials.refreshCredsRequestSafe(adoptChannelAccess);
   }
 
   /** EXPLICIT credential reload — the auditable adoption step of D5 class-2 standing renewal (served
@@ -1921,6 +1917,10 @@ export class CotalEndpoint extends EventEmitter {
   /** The latest channel access known to this endpoint, with its currency on the resident wire. */
   channelAccess(): ChannelAccess {
     return this.connection.channelAccess();
+  }
+
+  installChannelAccess(...args: Parameters<EndpointConnection["installChannelAccess"]>): boolean {
+    return this.connection.installChannelAccess(...args);
   }
 
   /** Save a position for recall on this isolated plugin channel only. */

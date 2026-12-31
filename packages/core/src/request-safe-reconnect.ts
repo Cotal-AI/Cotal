@@ -65,6 +65,7 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
       if (typeof mux?.size !== "function")
         throw new Error("credential reconnect: native request multiplexer unavailable; connection retained");
       const pending = mux.size() + additionalPending();
+      if (options.drain && Date.now() >= deadline) throw new ReconnectBusyError("credential reconnect: the quiet wait elapsed; connection retained");
       if (pending === 0) break;
       if (options.deadline !== undefined && Date.now() >= options.deadline)
         throw new Error("credential reconnect: credential refresh deadline elapsed");

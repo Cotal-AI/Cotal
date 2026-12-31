@@ -846,10 +846,12 @@ function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnab
   const startChain = admittedStartChain(dir, row, sameLifecycle);
   const revision = sameLifecycle?.restrictionRevision;
   const profile = channelProfile ?? sameLifecycle?.channelProfile;
+  const channelListsChanged = sameLifecycle !== undefined &&
+    (!sameChannelList(sameLifecycle.allowSubscribe, row.allowSubscribe) || !sameChannelList(sameLifecycle.allowPublish, row.allowPublish));
   const full: ActorRow = { ...row, lifecycleUid: row.lifecycleUid, custody: row.custody, grantedAt: new Date().toISOString(),
     ...(profile === undefined ? {} : { channelProfile: profile }),
     ...(originalDelegation !== undefined ? { originalDelegation } : {}), ...(startChain !== undefined ? { startChain } : {}),
-    ...(revision !== undefined ? { restrictionRevision: nextGrantRevision(revision) } : {}),
+    ...(revision !== undefined || channelListsChanged ? { restrictionRevision: nextGrantRevision(revision ?? 0) } : {}),
     // The ID stays with its lifecycle. Another lifecycle under this name is a new agent.
     ...(sameLifecycle?.agentUid !== undefined ? { agentUid: sameLifecycle.agentUid, linkOperationId: sameLifecycle.linkOperationId } : {}) };
   writeRow(dir, "managed-agent", full);
@@ -981,6 +983,11 @@ function nextGrantRevision(revision: number): number {
   const next = revision + 1;
   if (!Number.isSafeInteger(next)) throw new EpEnvelopeError("resource-exhausted", "The grant revision cannot advance.");
   return next;
+}
+
+function sameChannelList(left: readonly string[], right: readonly string[]): boolean {
+  const entries = new Set(left);
+  return entries.size === new Set(right).size && right.every(entry => entries.has(entry));
 }
 
 /** Revoke a row in one space. Returns false when there was nothing to revoke. NOTE: this stops NEW
@@ -1359,6 +1366,14 @@ export function readAgentExchangeRow(dir: string, owner: string, actor: string, 
   const presented = Buffer.from(hashActorToken(actorToken), "hex");
   const stored = Buffer.from(row.tokenHash, "hex");
   return presented.length === stored.length && timingSafeEqual(presented, stored) ? row : undefined;
+}
+
+/** Read standing channel authority for an authenticated managed lifecycle, without issuing anything. */
+export function readManagedChannelAccess(dir: string, target: { owner: string; actor: string; lifecycleUid: string; actorToken: string }, enabled: boolean) {
+  const row = readAgentExchangeRow(dir, target.owner, target.actor, target.actorToken);
+  if (!row || row.lifecycleUid !== target.lifecycleUid) return undefined;
+  const { allowSubscribe, allowPublish } = standingGrant(dir, row, enabled);
+  return { allowSubscribe, allowPublish, revision: row.restrictionRevision ?? 0, agentUid: row.agentUid };
 }
 
 /** Authorize one AGENT exchange (`{ owner, actor, actorToken }`, no IdP proof) — MANAGED rows only,

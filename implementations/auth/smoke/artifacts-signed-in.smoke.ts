@@ -14,9 +14,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { writeFileSync } from "node:fs";
+import { validator } from "@exodus/schemasafe";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { connect, credsAuthenticator, PermissionViolationError, tokenAuthenticator, type Msg, type NatsConnection } from "@nats-io/transport-node";
+import { jetstreamManager } from "@nats-io/jetstream";
 import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, CotalEndpoint, REQUEST_INFO_HEADER, invokeCommand,
@@ -25,16 +27,16 @@ import {
   DEV_OWNER, LIVE_CHANNEL_ENDPOINT, LIVE_RIGHTS_ASK_COMMAND, EpEnvelopeError, chatHistDurable, chatStream, chatSubject, mediatedChatSubject, type EpCaller, type LiveChannelAuthority,
   joinLiveChannel, readLiveChannelPage, seedChannelRegistry,
   ARTIFACTS_READ_CAPABILITY, ARTIFACTS_FETCH_BEGIN_COMMAND,
-  epRequestSubject, isIssuedCaller, readOwnLiveRights, type LiveRightsWireAuthority,
-  ARTIFACT_CHUNK_MAX, ARTIFACTS_CONTRACTS, confirmAttach, epCall, fetchArtifact, issuedUserCaller, putArtifact,
-  ARTIFACTS_COMMANDS, ARTIFACT_MAX_STAGED_UPLOADS,
+  epRequestObservationFilter, epRequestSubject, isIssuedCaller, parseEpSubject, readOwnLiveRights, type LiveRightsWireAuthority,
+  ARTIFACT_CHUNK_MAX, ARTIFACTS_CONTRACTS, confirmAttach, dmDurable, dmStream, epCall, fetchArtifact, issuedUserCaller, putArtifact, registryListingCaller,
+  ARTIFACTS_COMMANDS, ARTIFACT_MAX_STAGED_UPLOADS, idFromCreds,
 } from "@cotal-ai/core";
 import {
   DAEMON_ENDPOINT_BOOTSTRAPS, askArtifactsEndpoint, bootstrapDaemonEndpoint, connectionEvictorCredsKey, deliveryCredsKey, liveChannelBootstrap, membershipObserverCredsKey, membershipRwCredsKey, mintRequestReader, readRequestAccount,
 } from "@cotal-ai/workspace";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { decideCurrentCapabilityGrant, deriveOwnerForIdpSubject, grantActor, grantManagedActor, liveArtifactAuthority, liveChannelAuthority, loadOwnerSecret, newActorToken, startAuthService, validateRetainedManagedAgent, type AuthServiceHandle, type LiveRightsEditResult } from "../src/index.js";
-import { findManagedActor, withManagedGrantTransaction } from "../src/ledger.js";
+import { findManagedActor, narrowAttestedManagedChild, restoreAttestedManagedChannels, withManagedGrantTransaction } from "../src/ledger.js";
 import { recordServiceCheckedEnrollment } from "../src/live-channel-admission.js";
 import { captureGrantOccurrence } from "../src/managed-parent-admission.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../../delivery/src/index.js";
@@ -44,11 +46,16 @@ import { exerciseStreamedFileGuards, observeJetStreamGuards } from "./_live-file
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { proveClaudeAskRight } from "../../../extensions/connector-claude-code/smoke/_live-ask-right.js";
 import { checkSessionEvents, measureLiveReader, measureNativeReader, rolloutChannels } from "./_service-checked-rollout.js";
+import { proveChannelAccessBackoff, proveChannelAccessRecovery, proveNativePostBaseline, proveNativePostRefresh, proveOwnerPostWidening, proveWithdrawnChannelAccess } from "./_owner-post-widening.js";
+import { saveAuthServiceInfo } from "../src/store-file.js";
 
 const askProof = process.argv.includes("--claude-ask-proof");
 const followProof = process.argv.includes("--service-checked-follow");
 const rolloutProof = followProof || process.argv.includes("--service-checked-rollout");
-const EXPECTED_CELLS = (askProof ? 97 : 93) + (rolloutProof ? 3 : 0) + (followProof ? 2 : 0);
+const wideningProof = process.argv.includes("--owner-post-widening");
+const nativeBaseline = process.argv.includes("--owner-native-post-red");
+const nativeNotice = process.argv.includes("--native-channel-notice");
+const EXPECTED_CELLS = (askProof ? 97 : 93) + (rolloutProof ? 3 : 0) + (followProof ? 2 : 0) + (wideningProof ? 2 : 0) + (nativeBaseline ? 3 : 0) + (nativeNotice ? 21 : 0);
 const { check, finish, passed, failed } = createSuite();
 const enc = (s: string) => new TextEncoder().encode(s);
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -107,9 +114,17 @@ try {
   const stockChannelActor = (actor: string) => actor === "ledger_reader" || actor === "mixed_reader" || actor === "mixed_limited" || (canAdmit && actor === "signedreader") ||
     (rolloutProof && actor === "rollout_reader");
   let serveLiveChannels = true;
-  service = await startAuthService({
+  let standingChannelAccess: boolean | "unreadable" = nativeNotice;
+  const startFixtureAuth = (enable = nativeNotice) => startAuthService({
     context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers,
     stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, publicFace: { port: 0, trustedProxy: false },
+    ...(enable ? { standingChannelAccess: async () => {
+      if (standingChannelAccess === "unreadable") {
+        standingChannelAccess = true;
+        throw new Error("test policy read failure");
+      }
+      return standingChannelAccess;
+    } } : {}),
     liveRightsChannelPolicy: async () => ({ mediatedChannels: serveLiveChannels,
       isCurrent: () => true, governs: (person, target) => person.owner === target.owner, permits: () => true }),
     liveChannelAdmission: {
@@ -120,6 +135,17 @@ try {
     },
     liveManagerAdmissionSource: { read: async () => undefined, serverIdFor: async () => undefined },
   });
+  const access = (body: object, path = "") => globalThis.fetch(`${service!.publicUrl}/exchange/access${path}`, { method: "POST",
+    headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  if (nativeNotice) {
+    service = await startFixtureAuth(false);
+    const notice = await access({}), admission = await access({}, "/admitted");
+    check("a hosted start without a policy leaves both channel routes off", notice.status === 404 && admission.status === 404 &&
+      (await notice.json()).error === "Channel access notice is unsupported." &&
+      (await admission.json()).error === "Admitted channel access is unsupported.");
+    await service.close();
+  }
+  service = await startFixtureAuth();
   const composition = { injected: true as const };
   await a.store.put(deliveryCredsKey(a.space, composition), await mintCreds(a.auth, newIdentity(), "delivery", { mediatedChannelPost: true }));
   await a.store.put(membershipRwCredsKey(a.space, composition), await mintCreds(a.auth, newIdentity(), "membership-rw"));
@@ -134,8 +160,12 @@ try {
   let holdReadCheck: (() => Promise<void>) | undefined;
   let endedFixture = false;
   const rightsReaders = new Map<number, { owner: string; actor: string; lifecycleUid: string }>();
+  let holdNativeInvoke: (() => Promise<void>) | undefined;
+  let nativeInvokeCid: number | undefined;
+  let nativeRefreshTarget: { owner: string; actor: string; lifecycleUid: string } | undefined;
   let rightsReads = 0;
   let holdPostCheck: (() => Promise<void>) | undefined;
+  let holdSignedRead: (() => Promise<void>) | undefined;
   let unreadablePost = false;
   let beforeClaudeAttach: (() => Promise<void>) | undefined;
   let claudeFileChecks = 0;
@@ -153,6 +183,7 @@ try {
     },
     async readLiveChannel(target, action, requestedChannel) {
       if (askProof && target.actor === "signedreader" && action === "post" && unreadablePost) return { decision: "unavailable" };
+      if (target.actor === "signedreader" && action === "read") await holdSignedRead?.();
       if (stockChannelActor(target.actor) || target.actor === "signedreader") return service!.liveRights!.readLiveChannel(target, action, requestedChannel);
       if (action === "read") await holdReadCheck?.();
       if (endedFixture) return { decision: "denied" };
@@ -167,8 +198,13 @@ try {
   const rights: LiveRightsWireAuthority = {
     async resolveLiveRightsCaller({ owner, actor, cid, serverId, generation }) {
       if (actor === "ledger_reader" || actor === "signedreader") return service!.liveRights!.resolveLiveRightsCaller({ owner, actor, cid, serverId, generation });
-      const target = rightsReaders.get(cid);
+      const target = actor === nativeRefreshTarget?.actor ? nativeRefreshTarget : rightsReaders.get(cid);
       if (!target || target.owner !== owner || target.actor !== actor) throw new EpEnvelopeError("permission-denied", "no rights admission");
+      if (actor === "native_post" && cid === nativeInvokeCid) {
+        const hold = holdNativeInvoke;
+        holdNativeInvoke = undefined;
+        await hold?.();
+      }
       return { space: a.space, ...target };
     },
     async current(target) {
@@ -215,8 +251,18 @@ try {
       }),
     },
   });
-  provisioner = new CotalEndpoint({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner"), channels: [], registerPresence: false, watchPresence: false, consume: false, card: { name: "provisioner", kind: "endpoint" } });
+  const makeProvisioner = async () => new CotalEndpoint({ space: a.space, servers: fx.servers,
+    creds: await mintCreds(a.auth, newIdentity(), "provisioner"), channels: [], registerPresence: false,
+    watchPresence: false, consume: false, card: { name: "provisioner", kind: "endpoint" } });
+  provisioner = await makeProvisioner();
   await provisioner.start();
+  const provisionLateInbox = async (target: { owner: string; actor: string; lifecycleUid: string }) => {
+    const endpoint = await makeProvisioner();
+    try {
+      await endpoint.start();
+      await provisionAgentDurables(endpoint, target, { subscribe: [], allowSubscribe: [] });
+    } finally { await endpoint.stop(); }
+  };
 
   const exchange = async (body: Record<string, unknown>): Promise<string> => {
     const r = await fetch(`${service!.url}/exchange`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service!.cap}` }, body: JSON.stringify(body) });
@@ -224,10 +270,12 @@ try {
     if (!r.ok || typeof answer.token !== "string") throw new Error(`exchange ${r.status}: ${answer.error ?? "no token"}`);
     return answer.token;
   };
-  const ownerRequest = async <T>(operation: "review" | "edit", body: object): Promise<T> => {
-    const r = await fetch(`${service!.url}/live-rights/${operation}`, { method: "POST",
+  const signedOwnerRequest = async (operation: "review" | "edit", body: object) =>
+    fetch(`${service!.url}/live-rights/${operation}`, { method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${service!.cap}` },
       body: JSON.stringify({ ...body, idpToken: await idpToken() }) });
+  const ownerRequest = async <T>(operation: "review" | "edit", body: object): Promise<T> => {
+    const r = await signedOwnerRequest(operation, body);
     const result = await r.json();
     if (!r.ok) throw new Error(`live rights ${operation} ${r.status}: ${JSON.stringify(result)}`);
     return result as T;
@@ -363,7 +411,7 @@ try {
       reply.error?.code === "permission-denied" && reply.error?.outcome === "not-executed", reply);
   } finally { await local.close(); }
   check("every earlier member is still connected", early.dropped() === 0 && agent.dropped() === 0 && person.dropped() === 0);
-  await inside.close();
+  if (!nativeNotice) await inside.close();
 
   const readerIdentity = newIdentity(), writerIdentity = newIdentity(), readerUid = mintLifecycleUid();
   await provisionAgentDurables(provisioner, { owner, actor: "reader", lifecycleUid: readerUid }, { subscribe: [channel], allowSubscribe: [channel] });
@@ -374,9 +422,10 @@ try {
   const writerUid = mintLifecycleUid();
   const writerPrincipal = { owner, actor: "writer" };
   const writerTarget = { ...writerPrincipal, lifecycleUid: writerUid };
-  await provisionAgentDurables(provisioner, writerTarget, { subscribe: [], allowSubscribe: [] });
+  const writerRead = wideningProof || nativeNotice ? [channel] : [];
+  await provisionAgentDurables(provisioner, writerTarget, { subscribe: [], allowSubscribe: writerRead });
   const writerCreds = await mintCreds(a.auth, writerIdentity, "agent", { principal: writerPrincipal, lifecycleUid: writerUid,
-    allowPublish: [channel, "work.neighbour", ...(rolloutProof ? rolloutChannels : [])], capabilities: [ARTIFACTS_CAPABILITY] });
+    allowSubscribe: writerRead, allowPublish: [channel, "work.neighbour", ...(rolloutProof ? rolloutChannels : [])], capabilities: [ARTIFACTS_CAPABILITY] });
   const reader = new CotalEndpoint({ space: a.space, servers: fx.servers, creds: readerCreds, lifecycleUid: readerUid,
     mediatedChannels: true, card: { owner, actor: "reader", name: "reader", kind: "agent" }, consume: false, registerPresence: false, watchPresence: false });
   reader.on("warning", (error) => console.error(`live channel fixture: ${String(error)}`));
@@ -784,6 +833,12 @@ try {
       const signedConnection = signed.nativeConnections()[0]!;
       const proof = await service!.liveRights!.resolveLiveRightsCaller({ owner, actor: signedActor, ...signedConnection, mediatedChannels: true });
       check("the stock callout records the exact admitted mediated connection", proof.lifecycleUid === signedUid);
+      if (nativeNotice) {
+        const notice = await access({ owner, actor: signedActor, actorToken: signedToken.actorToken, lifecycleUid: signedUid,
+          allowSubscribe: [keptChannel], allowPublish: [] });
+        check("a mediated connection cannot also request standing channel access", notice.status === 404 &&
+          (await notice.json()).error === "Channel access notice is unsupported.");
+      }
       const denied = await refusal(signed.readHistory(channel));
       check("the stock ledger refuses a right absent at sign-in", /does not permit/.test(denied), denied);
       const person = { kind: "person" as const, owner, actor: "cli", lifecycleUid: cli.lifecycleUid! };
@@ -862,6 +917,180 @@ try {
         await liveChannelAuthority(service!.liveRights!).channelProfile(signedTarget) === "mediated" &&
         (await service!.liveRights!.readLiveChannel(signedTarget, "read", channel)).decision === "unavailable");
     } finally { await signed.stop(); }
+    if (nativeBaseline || nativeNotice) {
+      const target = { owner, actor: "native_post", lifecycleUid: mintLifecycleUid() };
+      const { actorToken, tokenHash } = newActorToken();
+      const standing = { scope: nativeNotice ? [ARTIFACTS_CAPABILITY] : [], allowSubscribe: [], allowPublish: [channel] };
+      withManagedGrantTransaction(a.stateDir, tx => tx.grantManaged({ ...target, ...standing, parent: `${owner}.cli`, tokenHash,
+        custody: { kind: "remote-manager", instanceId: mintLifecycleUid() } }, false, { v: 1, space: a.space,
+        child: target, grantOccurrence: randomBytes(16).toString("hex"), parent: { ...parent, generation: "a".repeat(32) },
+        occurrence: { kind: "issued-spawn", subject: "fixture" }, ceiling: standing }));
+      let cut = narrowAttestedManagedChild(a.stateDir, target, findManagedActor(a.stateDir, owner, target.actor)!, { allowPublish: [] });
+      await provisionLateInbox(target);
+      if (nativeNotice) {
+        const proof = { ...target, actorToken, allowSubscribe: [], allowPublish: [] };
+        const bearer = await exchange({ owner, actor: target.actor, actorToken });
+        const connected = await dial(target.actor, target.lifecycleUid, bearer);
+        const binding = { serverId: connected.nc.info!.server_id!, cid: connected.nc.info!.client_id! };
+        const listing = await registryListingCaller(connected.nc, a.space, connected.caller, { connId: connected.connectionName, exp: decodeJwt(bearer).exp });
+        if (!listing) throw new Error("The native connector has no admission listing");
+        const admissionProof = { ...target, actorToken, ...binding, generation: listing.generation };
+        const denied = await refusal(service!.liveRights!.resolveLiveRightsCaller({ owner, actor: target.actor, ...binding, mediatedChannels: true }));
+        check("a native connection cannot use the mediated channel route", await service!.liveRights!.channelProfile({ ...target, space: a.space }) === "native" &&
+          denied === "This connection is not admitted for the current lifecycle.");
+        const contract = JSON.parse(readFileSync(new URL("../openapi.json", import.meta.url), "utf8").replaceAll("#/components/schemas/", "#/definitions/"));
+        const success = (path: string) => validator({ $schema: "http://json-schema.org/draft-07/schema#",
+          ...contract.paths[path].post.responses[200].content["application/json"].schema, definitions: contract.components.schemas }, { allowUnusedKeywords: true });
+        const admitted = await access(admissionProof, "/admitted");
+        check("the admitted native connection returns the documented permissions", admitted.status === 200 &&
+          success("/exchange/access/admitted")(await admitted.json()));
+        check("a wrong actor secret gets no notice", (await access({ ...proof, actorToken: "wrong" })).status === 401);
+        standingChannelAccess = false;
+        check("a host that cannot establish standing policy answers unsupported", (await access(proof)).status === 404);
+        standingChannelAccess = true;
+        const noChange = await access(proof);
+        check("an unchanged native grant produces an empty wait reply", noChange.status === 204 && await noChange.text() === "");
+        standingChannelAccess = "unreadable";
+        const unavailableAdmission = await access(admissionProof, "/admitted");
+        check("a failed policy read on the admission route is retryable", unavailableAdmission.status === 503 &&
+          unavailableAdmission.headers.get("retry-after") === "30" && !("publish" in await unavailableAdmission.json()));
+        standingChannelAccess = "unreadable";
+        const unavailableNotice = await access(proof);
+        check("a failed policy read on the notice route is retryable", unavailableNotice.status === 503 &&
+          unavailableNotice.headers.get("retry-after") === "30" && !("revision" in await unavailableNotice.json()));
+        const restored = restoreAttestedManagedChannels(a.stateDir, target, cut, { allowPublish: [channel] }, false);
+        const changed = await access(proof);
+        const revision = await changed.json();
+        check("the same native connection gets a revision-only addition notice after the policy read recovers", changed.status === 200 && success("/exchange/access")(revision) &&
+          JSON.stringify(revision) === JSON.stringify({ revision: restored.restrictionRevision }) && !connected.nc.isClosed() &&
+          connected.dropped() === 0 && connected.nc.info?.server_id === binding.serverId && connected.nc.info?.client_id === binding.cid, revision);
+        cut = narrowAttestedManagedChild(a.stateDir, target, restored, { allowPublish: [] });
+        const withdrawn = await access(proof);
+        check("withdrawing that addition before a refresh leaves nothing to adopt", withdrawn.status === 204 && await withdrawn.text() === "");
+        await connected.nc.close();
+      }
+      if (nativeBaseline) await proveNativePostBaseline({ target, space: a.space, servers: fx.servers, channel, check, sentinelCreds: a.sentinelCreds,
+        bearer: () => exchange({ owner, actor: target.actor, actorToken }),
+        edit: () => signedOwnerRequest("edit", { target, edit: { kind: "add", operationId: randomBytes(16).toString("hex"), expectedRevision: 0,
+          rights: [{ kind: "channel", action: "post", channel }], expiresAt: Date.now() + 60_000 } }),
+        restore: () => restoreAttestedManagedChannels(a.stateDir, target, cut, { allowPublish: [channel] }, false) });
+      if (nativeNotice) {
+        if (nativeBaseline) cut = narrowAttestedManagedChild(a.stateDir, target, findManagedActor(a.stateDir, owner, target.actor)!, { allowPublish: [] });
+        nativeRefreshTarget = target;
+        const inboxCreds = await mintCreds(a.auth, newIdentity(), "provisioner");
+        const inboxWire = await connect({ servers: fx.servers, authenticator: credsAuthenticator(enc(inboxCreds)),
+          inboxPrefix: `_INBOX_${idFromCreds(inboxCreds)}`, maxReconnectAttempts: 0 });
+        conns.push(inboxWire);
+        const inboxBroker = await jetstreamManager(inboxWire, { checkAPI: false });
+        const inboxStream = dmStream(a.space);
+        const inboxName = dmDurable(owner, target.actor, target.lifecycleUid);
+        await inboxBroker.consumers.update(inboxStream, inboxName, { ack_wait: 30_000_000_000 });
+        const tokenFile = join(fx.dir, "native-post-proof.token");
+        const counter = join(fx.dir, "native-post-bearer-starts");
+        writeFileSync(tokenFile, actorToken, { mode: 0o600 });
+        const entry = new URL("./_agent-bearer-entry.ts", import.meta.url);
+        const nativeInvokeRequests: { cid: number; waitMs?: number }[] = [];
+        for (const route of ["one", "inst"] as const) for (const issued of [false, true]) {
+          const filter = epRequestObservationFilter(a.space, { route, endpoint: LIVE_CHANNEL_ENDPOINT, command: "list", issued });
+          inside.subscribe(filter, { callback: (error, msg) => {
+            if (error) return;
+            const publisher = statedPublisherConnection(msg.headers, a.accountPublicKey);
+            const parsed = parseEpSubject(msg.subject);
+            if (publisher?.principal !== `${owner}.${target.actor}` || parsed?.plane !== "request" || parsed.caller.uid !== target.lifecycleUid) return;
+            const { args } = msg.json<{ args?: { rights?: { waitMs?: number } } }>();
+            nativeInvokeRequests.push({ cid: publisher.cid, waitMs: args?.rights?.waitMs });
+          } });
+        }
+        await inside.flush();
+        await proveNativePostRefresh({ target, space: a.space, servers: fx.servers, channel, check, peer: writer,
+          sentinelCreds: a.sentinelCreds, bearer: () => exchange({ owner, actor: target.actor, actorToken }),
+          bearerStarts: () => readFileSync(counter, "utf8").trim().split("\n").length,
+          dmConsumer: () => inboxBroker.consumers.info(inboxStream, inboxName),
+          watching: cid => nativeInvokeRequests.some(call => call.cid === cid && (call.waitMs ?? 0) > 0),
+          bearerCmd: [process.execPath, "--import", "tsx", entry.pathname, counter, "--exchange-url", service!.publicUrl!,
+            "--space", a.space, "--owner", owner, "--actor", target.actor, "--token-file", tokenFile],
+          holdInvoke(cid) {
+            nativeInvokeCid = cid;
+            let enter!: () => void;
+            let release!: () => void;
+            const entered = new Promise<void>(resolve => { enter = resolve; });
+            const held = new Promise<void>(resolve => { release = resolve; });
+            holdNativeInvoke = async () => { enter(); await held; };
+            return { entered, release, calls: () => nativeInvokeRequests.filter(call => call.waitMs === 0).length };
+          },
+          restore: () => restoreAttestedManagedChannels(a.stateDir, target, cut, { allowPublish: [channel] }, false) });
+        await inboxWire.close();
+        nativeRefreshTarget = undefined;
+        cut = narrowAttestedManagedChild(a.stateDir, target, findManagedActor(a.stateDir, owner, target.actor)!, { allowPublish: [] });
+        const publishAuthInfo = (auth: AuthServiceHandle) => saveAuthServiceInfo(a.stateDir, { url: auth.url, cap: auth.cap, pid: process.pid });
+        publishAuthInfo(service!);
+        const localBearer = [process.execPath, "--import", "tsx", entry.pathname, counter, "--dir", a.stateDir,
+          "--space", a.space, "--owner", owner, "--actor", target.actor, "--token-file", tokenFile];
+        await proveChannelAccessRecovery({ target, space: a.space, servers: fx.servers, channel, check,
+          sentinelCreds: a.sentinelCreds, bearer: () => exchange({ owner, actor: target.actor, actorToken }), bearerCmd: localBearer,
+          bearerStarts: () => readFileSync(counter, "utf8").trim().split("\n").length,
+          async restartAuth() {
+            const old = service!;
+            await old.close();
+            service = await startFixtureAuth();
+            check("10496: restarting the local auth host rotates its loopback capability", service.cap !== old.cap);
+            publishAuthInfo(service);
+          },
+          restore: () => restoreAttestedManagedChannels(a.stateDir, target, cut, { allowPublish: [channel] }, false) });
+        cut = narrowAttestedManagedChild(a.stateDir, target, findManagedActor(a.stateDir, owner, target.actor)!, { allowPublish: [] });
+        let refuseAdmission = false;
+        let withdrawal: (() => void) | undefined;
+        let sentWidening = false;
+        const upstream = service!.publicUrl!;
+        const proxy = createServer((req, res) => {
+          if (req.url === "/exchange/access/admitted" && refuseAdmission) {
+            req.resume();
+            res.writeHead(503, { "retry-after": "30" }).end();
+            return;
+          }
+          void (async () => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of req as AsyncIterable<Buffer>) chunks.push(chunk);
+            if (req.url === "/exchange/access" && sentWidening && withdrawal) {
+              withdrawal();
+              withdrawal = undefined;
+            }
+            const answer = await globalThis.fetch(`${upstream}${req.url}`, { method: "POST", redirect: "error",
+              headers: { "content-type": "application/json" }, body: Buffer.concat(chunks) });
+            const text = await answer.text();
+            if (req.url === "/exchange/access" && answer.status === 200 && withdrawal) sentWidening = true;
+            res.writeHead(answer.status, { "content-type": "application/json" }).end(text);
+          })().catch(() => { if (!res.headersSent) res.writeHead(502); res.end(); });
+        });
+        await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+        try {
+          const origin = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+          const proxyFixture = { target, space: a.space, servers: fx.servers, channel, check,
+            sentinelCreds: a.sentinelCreds, bearer: () => exchange({ owner, actor: target.actor, actorToken }),
+            bearerCmd: [process.execPath, "--import", "tsx", entry.pathname, counter, "--exchange-url", origin,
+              "--space", a.space, "--owner", owner, "--actor", target.actor, "--token-file", tokenFile] };
+          let resolveWithdrawal!: () => void;
+          const withdrawn = new Promise<void>(resolve => { resolveWithdrawal = resolve; });
+          await proveWithdrawnChannelAccess({ ...proxyFixture,
+            restore() {
+              const restored = restoreAttestedManagedChannels(a.stateDir, target, cut, { allowPublish: [channel] }, false);
+              withdrawal = () => {
+                cut = narrowAttestedManagedChild(a.stateDir, target, restored, { allowPublish: [] });
+                resolveWithdrawal();
+              };
+              return restored;
+            },
+            withdrawnDuringRecheck: () => withTimeout(withdrawn, 45_000),
+          });
+          await proveChannelAccessBackoff({ ...proxyFixture,
+            refuseAdmission: () => { refuseAdmission = true; },
+            restore: () => restoreAttestedManagedChannels(a.stateDir, target, cut, { allowPublish: [channel] }, false) });
+        } finally {
+          proxy.closeAllConnections();
+          await new Promise<void>(resolve => proxy.close(() => resolve()));
+        }
+      }
+    }
     if (askProof) {
       canAdmit = true;
       const target = { owner, actor: signedActor, lifecycleUid: signedUid };
@@ -930,6 +1159,35 @@ try {
         }
       } finally { await endpoint.stop(); }
     }
+    if (wideningProof) {
+      canAdmit = true;
+      const target = { owner, actor: signedActor, lifecycleUid: signedUid };
+      const right = (action: "read" | "post") => ({ kind: "channel", action, channel });
+      const grant = async (action: "read" | "post") => {
+        const { revision } = await ownerRequest<{ revision: number }>("review", { target });
+        return editAsOwner(target, { kind: "add", operationId: randomBytes(16).toString("hex"), expectedRevision: revision,
+          rights: [right(action)], expiresAt: Date.now() + 60_000 });
+      };
+      await grant("read");
+      const stream = chatStream(a.space);
+      const get = `$JS.API.STREAM.MSG.GET.${stream}`;
+      const info = `$JS.API.STREAM.INFO.${stream}`;
+      const inbox = "_INBOX_owner_post_proof";
+      const auditCreds = await accountUserCreds(a.auth.account, "owner-post-proof", { pub: { allow: [get, info] }, sub: { allow: [`${inbox}.>`] } });
+      const audit = await connect({ servers: fx.servers, authenticator: credsAuthenticator(enc(auditCreds)), inboxPrefix: inbox });
+      try {
+        const broker = await jetstreamManager(audit, { checkAPI: false });
+        await proveOwnerPostWidening({ target, space: a.space, servers: fx.servers, channel, check, peer: writer,
+          readFrontier: async () => (await broker.streams.info(stream)).state.last_seq,
+          readStoredPost: async () => {
+            const stored = await broker.streams.getMessage(stream, { last_by_subj: mediatedChatSubject(a.space, owner, signedActor, channel) });
+            if (!stored) throw new Error("The broker did not retain the acknowledged owner post.");
+            return { sequence: stored.seq, message: stored.json() };
+          },
+          sentinelCreds: a.sentinelCreds, bearer: () => exchange({ owner, actor: signedActor, actorToken: signedToken.actorToken }),
+          grantPost: () => grant("post"), holdRead: hook => { holdSignedRead = hook; } });
+      } finally { canAdmit = false; await audit.close(); }
+    }
   } finally { await ledgerReader.stop(); await reader.stop(); await writer.stop(); }
 } catch (e) {
   check("the cell ran to completion", false, (e as Error).stack ?? String(e));
@@ -948,11 +1206,11 @@ if (passed() + failed() !== EXPECTED_CELLS) {
   process.exitCode = 1;
 }
 
-async function withTimeout<T>(work: Promise<T>): Promise<T> {
+async function withTimeout<T>(work: Promise<T>, timeoutMs = 6_000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([work, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("the expected delivery did not arrive")), 6_000);
+      timer = setTimeout(() => reject(new Error("the expected delivery did not arrive")), timeoutMs);
     })]);
   } finally { clearTimeout(timer); }
 }

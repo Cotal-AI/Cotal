@@ -1667,6 +1667,8 @@
     "smoke:artifact-index-stores": "tsx packages/core/smoke/artifact-index-stores.smoke.ts",
     "smoke:artifacts-endpoint": "tsx implementations/delivery/smoke/artifacts-endpoint.smoke.ts",
     "smoke:artifacts-caller": "tsx implementations/delivery/smoke/artifacts-caller.smoke.ts",
+    "smoke:channel-access-waits": "tsx implementations/auth/smoke/channel-access-waits.smoke.ts",
+    "smoke:channel-access-refresh-model": "tsx implementations/auth/smoke/channel-access-refresh-model.smoke.ts",
     "smoke:artifacts-signed-in": "tsx implementations/auth/smoke/artifacts-signed-in.smoke.ts",
     "smoke:live-follow": "tsx implementations/delivery/smoke/live-follow.smoke.ts",
     "smoke:live-follow-broker": "pnpm --filter @cotal-ai/auth run smoke:live-follow-broker",

@@ -51,14 +51,14 @@ export interface RightsQuestionPace { pauseMs: number; longestMs: number }
 export const rightsQuestionPace = (longestMs: number): RightsQuestionPace => ({ pauseMs: FIRST_PAUSE_MS, longestMs });
 
 export async function watchOwnLiveRights(
-  endpoint: Pick<CotalEndpoint, "invokeService">,
+  read: (afterRevision: number | undefined, signal: AbortSignal) => Promise<LiveRightsResult>,
   signal: AbortSignal,
   pace: RightsQuestionPace,
   update: (result: LiveRightsResult) => void | Promise<void>,
 ): Promise<void> {
   let revision: number | undefined;
   while (!signal.aborted) {
-    const result = await readOwnLiveRights(endpoint, revision, signal);
+    const result = await read(revision, signal);
     if (signal.aborted) return;
     if (result === undefined) { await update(undefined); return; }
     if (result === "unavailable" || (revision !== undefined && result.revision < revision)) {
