@@ -21,6 +21,9 @@ export interface ServiceSpec {
   /** The serving owner — determined by the NAME (§13.2 single-owner names), recorded here. */
   owner: string;
   endpointType?: string;
+  /** What the service says about itself, as its registration wrote it (§13.7). Readers show it through
+   *  `serviceDescriptionOf`, which tells a valid text from one that breaks the rule. */
+  description?: string;
   /** Complete-closure digests of the served cluster documents (§13.7). */
   clusterDigests: string[];
   /** The discovery protocol version — additive evolution only (§13.7). */

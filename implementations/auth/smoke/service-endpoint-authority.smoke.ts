@@ -129,7 +129,7 @@ try {
   };
   const request = (operation: string, fields: object, instanceId: string, requestId = rid()) =>
     ({ v: 1, kind: "service-endpoint-authority", operation, requestId, space, accountPublicKey, endpoint, instanceId, ...fields }) as ServiceAuthorityRequest;
-  const register = (instanceId: string, reg: { clusterDigests: string[]; contractArtifacts: unknown[] } = registration(orders), requestId = rid()) =>
+  const register = (instanceId: string, reg: { clusterDigests: string[]; contractArtifacts: unknown[]; description?: string } = registration(orders), requestId = rid()) =>
     request("register", { registration: reg, expected: { state: "unregistered" } }, instanceId, requestId);
   const status = (instanceId: string, requestId: string) => request("status", { target: { kind: "operation", operation: "register", requestId } }, instanceId);
   const viaProvider = async (who: "a" | "b" | "c", r: ServiceAuthorityRequest): Promise<ServiceAuthorityResult> => {
@@ -161,6 +161,14 @@ try {
   c.check("B3 the info names the issuer and the same public Ed25519 keys GET /jwks publishes, on both faces",
     identity.issuer.length > 0 && identity.keys.length === jwks.keys.length && identity.keys.every((k, i) => k.kid === jwks.keys[i]!.kid && k.x === jwks.keys[i]!.x)
     && JSON.stringify(pubInfo) === JSON.stringify(info), { info, jwks });
+
+  // What a service says about itself (SPEC 13.7): this release reads it and takes no new registration that carries it.
+  const features = await Promise.all([on.url, pub].map(async (base) => (await fetch(`${base}/service-endpoint-authority/features`)).status));
+  c.check("B4 a host that takes no descriptions announces no features: 404 on both faces", features.every((status) => status === 404), features);
+  const describing = register(rid(), { ...registration(orders), description: "Creates orders" });
+  const describedPost = await raw(on.url, { request: describing, proof: await idpProof("a") }), describedOp = await opRead(engineOp(ownerA, describing));
+  c.check("B5 a new registration with a description is refused bad-request (422) and binds nothing",
+    describedPost.status === 422 && describedPost.body.state === "denied" && describedPost.body.reason === "bad-request" && describedOp.state === "absent", { describedPost, describedOp });
 
   // ---- C: register through the provider ----
   const i1 = rid(), i2 = rid(), i3 = rid(), i4 = rid();

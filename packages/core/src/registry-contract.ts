@@ -2,13 +2,14 @@
  * The registry's wire contract (SPEC 13.20). `registry` is a registered endpoint that answers
  * discovery questions: one untargeted, ephemeral, read-only command per question, each behind its
  * own capability so the broker checks a grant per question. Revision 1 defines `endpoints`;
- * revision 2 adds `resolve` and a visibility-filtered listing source.
+ * revision 2 adds `resolve` and a visibility-filtered listing source; revision 3 adds what a service says about itself.
  */
 import { buildClusterArtifacts, buildClusterDocument, type ClusterCommand, type ClusterDocument } from "./endpoint-cluster.js";
 import type { EpCapability } from "./endpoint-grants.js";
 import { EP_AUTHZ_MODES } from "./endpoint-subjects.js";
 import type { ContractClosureManifest } from "./contract-manifest.js";
 import { serviceContractTable } from "./schema-profile.js";
+import { SERVICE_DESCRIPTION_SCHEMA, type ShownServiceDescription } from "./service-description.js";
 import { LIFECYCLE_TOKEN } from "./subject-grammar.js";
 
 export const REGISTRY_ENDPOINT = "registry";
@@ -42,8 +43,9 @@ export interface RegistryEndpointsInput {
 }
 
 /** One registered instance as its records state it. `state` is the recorded serving state, not
- *  a liveness check; `artifacts` says whether its command declarations could be read. */
-export interface RegistryInstance {
+ *  a liveness check; `artifacts` says whether its command declarations could be read. The description
+ *  fields come with revision 3, and never on a reserved endpoint or a hidden row. */
+export interface RegistryInstance extends ShownServiceDescription {
   instanceId: string;
   state: string | null;
   artifacts: "verified" | "missing" | "invalid";
@@ -318,19 +320,69 @@ const ROWS = [
   { name: REGISTRY_ENDPOINTS_COMMAND, capability: REGISTRY_ENDPOINTS_CAPABILITY, input: ENDPOINTS_INPUT, output: ENDPOINTS_OUTPUT, targeted: false },
 ];
 
+const ENDPOINTS_SOURCE_V2 = { enum: [...ENDPOINTS_OUTPUT.properties.source.enum, SEE_SOURCE] };
+
 const ROWS_V2 = [
   {
     ...ROWS[0]!,
     output: {
       ...ENDPOINTS_OUTPUT,
-      properties: { ...ENDPOINTS_OUTPUT.properties, source: { enum: [...ENDPOINTS_OUTPUT.properties.source.enum, SEE_SOURCE] } },
+      properties: { ...ENDPOINTS_OUTPUT.properties, source: ENDPOINTS_SOURCE_V2 },
     },
   },
   { name: REGISTRY_RESOLVE_COMMAND, capability: REGISTRY_RESOLVE_CAPABILITY, input: RESOLVE_INPUT, output: RESOLVE_OUTPUT, targeted: false },
 ];
 
+/** An instance that may carry its service's own words, or say that they cannot be shown. */
+const described = <P extends object>(instance: { readonly properties: P }) => ({
+  ...instance,
+  properties: { ...instance.properties, description: SERVICE_DESCRIPTION_SCHEMA, descriptionUnreadable: { const: true } },
+  not: { required: ["description", "descriptionUnreadable"] },
+});
+
+const ROWS_V3 = [
+  {
+    ...ROWS_V2[0]!,
+    output: {
+      ...ENDPOINTS_OUTPUT,
+      properties: {
+        ...ENDPOINTS_OUTPUT.properties,
+        rows: {
+          ...ENDPOINTS_OUTPUT.properties.rows,
+          items: {
+            ...ENDPOINTS_ROW,
+            properties: { ...ENDPOINTS_ROW.properties, instances: { type: "array", items: described(INSTANCE) } },
+            if: { properties: { endpoint: RESERVED_NAME } },
+            then: { properties: { instances: { items: { properties: { description: false, descriptionUnreadable: false } } } } },
+          },
+        },
+        source: ENDPOINTS_SOURCE_V2,
+      },
+    },
+  },
+  {
+    ...ROWS_V2[1]!,
+    output: {
+      ...RESOLVE_OUTPUT,
+      properties: {
+        ...RESOLVE_OUTPUT.properties,
+        rows: {
+          ...RESOLVE_OUTPUT.properties.rows,
+          items: {
+            oneOf: [
+              { ...RESOLVE_VISIBLE_ROW, properties: { ...RESOLVE_VISIBLE_ROW.properties, instances: { type: "array", items: described(RESOLVE_VISIBLE_INSTANCE) } } },
+              RESOLVE_RESERVED_ROW, RESOLVE_HIDDEN_ROW,
+            ],
+          },
+        },
+      },
+    },
+  },
+];
+
 const TABLE = serviceContractTable(ROWS);
 const TABLE_V2 = serviceContractTable(ROWS_V2);
+const TABLE_V3 = serviceContractTable(ROWS_V3);
 
 /** The compiled input/output pair per command, compiled on first access. */
 export const REGISTRY_CONTRACTS = TABLE.contracts;
@@ -340,6 +392,9 @@ export const registryContractArtifactValues = TABLE.artifactValues;
 
 export const REGISTRY_CONTRACTS_V2 = TABLE_V2.contracts;
 export const registryContractArtifactValuesV2 = TABLE_V2.artifactValues;
+
+export const REGISTRY_CONTRACTS_V3 = TABLE_V3.contracts;
+export const registryContractArtifactValuesV3 = TABLE_V3.artifactValues;
 
 /** The cluster document for the registry's served commands. Revision 1: `endpoints`. */
 export function registryClusterDocument(): ClusterDocument {
@@ -359,4 +414,14 @@ export function registryClusterDocumentV2(): ClusterDocument {
 /** Revision 2 cluster and its two digests. The default registry artifacts remain revision 1. */
 export function registryClusterArtifactsV2(): ReturnType<typeof registryClusterArtifacts> {
   return buildClusterArtifacts(registryClusterDocumentV2());
+}
+
+/** Registry revision 3 for caller-first preparation (SPEC 13.20). No registry serves it yet. */
+export function registryClusterDocumentV3(): ClusterDocument {
+  return buildClusterDocument(REGISTRY_CLUSTER_URN, 3, ROWS_V3);
+}
+
+/** Revision 3 cluster and its two digests. The default registry artifacts remain revision 1. */
+export function registryClusterArtifactsV3(): ReturnType<typeof registryClusterArtifacts> {
+  return buildClusterArtifacts(registryClusterDocumentV3());
 }

@@ -12,7 +12,7 @@ import type { EpAttributedReply } from "./endpoint-verbs.js";
 import { issuedCallerOfToken, listingAcceptedToken } from "./issued-authority.js";
 import { isPermissionDenied } from "./permission-denied.js";
 import {
-  REGISTRY_CONTRACTS, REGISTRY_CONTRACTS_V2, REGISTRY_ENDPOINTS_COMMAND, REGISTRY_RESOLVE_COMMAND,
+  REGISTRY_CONTRACTS, REGISTRY_CONTRACTS_V2, REGISTRY_CONTRACTS_V3, REGISTRY_ENDPOINTS_COMMAND, REGISTRY_RESOLVE_COMMAND,
   type RegistryEndpointsInput, type RegistryEndpointsOutput, type RegistryResolveInput, type RegistryResolveOutput,
 } from "./registry-contract.js";
 
@@ -22,7 +22,7 @@ type RegistryCallOptions = { deadlineMs?: number; signal?: AbortSignal };
 
 function checkContract(service: ResolvedService, command: string): void {
   const theirs = service.commands.get(command)?.contract;
-  if ([REGISTRY_CONTRACTS, REGISTRY_CONTRACTS_V2].some((contracts) => {
+  if ([REGISTRY_CONTRACTS, REGISTRY_CONTRACTS_V2, REGISTRY_CONTRACTS_V3].some((contracts) => {
     const ours = contracts[command];
     return ours !== undefined && theirs?.input.closureDigest === ours.input.closureDigest
       && theirs.output.closureDigest === ours.output.closureDigest;
@@ -104,7 +104,7 @@ export async function listRegistryEndpoints(
   return { reply, ...(reply.reply.ok === true ? { page: reply.reply.data as RegistryEndpointsOutput } : {}) };
 }
 
-/** Ask revision 2 `resolve` on the listing generation. A responder refusal stays in `reply`;
+/** Ask `resolve` of revision 2 or 3 on the listing generation. A responder refusal stays in `reply`;
  *  a broker refusal or an absent responder throws. Before invoking a resolved instance, the
  *  consumer must check that it implements the instance's `protocol.v` (SPEC 13.20). */
 export async function resolveRegistryEndpoint(

@@ -1,10 +1,10 @@
-import { assertLifecycleToken, endpointNameOf, endpointToken, parseServiceSpec, parseServiceStatus, readSvcRecordLeader, recordsBucket } from "@cotal-ai/core";
+import { assertLifecycleToken, endpointNameOf, endpointToken, parseServiceSpec, parseServiceStatus, readSvcRecordLeader, recordsBucket, serviceDescriptionOf, type ShownServiceDescription } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { CommandFailure, isCommandFailure, isConnectRefusal, type OutputWarning } from "@cotal-ai/workspace";
 import { openEndpointConnection } from "./endpoint-client.js";
 
 const MAX_REGISTRATION_READS = 1000;
-export interface EndpointRegistration {
+export interface EndpointRegistration extends ShownServiceDescription {
   endpoint: string;
   instanceId: string;
   owner: string;
@@ -46,7 +46,7 @@ export async function readEndpointInventory(values: { space?: string; server?: s
         const record = await readSvcRecordLeader(jsm, space, key);
         if (!record || "deleted" in record) continue;
         const spec = parseServiceSpec(record.value, { endpoint });
-        const row: EndpointRegistration = { endpoint, instanceId, owner: spec.owner, registrationRevision: record.revision, epoch: null, reportedState: null, projection: "missing", liveness: "not-checked", response: "not-checked" };
+        const row: EndpointRegistration = { endpoint, instanceId, owner: spec.owner, registrationRevision: record.revision, epoch: null, reportedState: null, projection: "missing", liveness: "not-checked", response: "not-checked", ...serviceDescriptionOf(spec) };
         items.push(row);
         try {
           const statusRecord = await readSvcRecordLeader(jsm, space, `svc.${token}.${instanceId}.status`);

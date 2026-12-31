@@ -9,10 +9,11 @@ export type ListingPage = { page: RegistryEndpointsOutput } | { failed: ToolResu
 /** A search starts no further page after this long. */
 const SEARCH_MS = 20_000;
 
-/** Every word occurs in the endpoint's name or in the name of one of its commands. */
+/** Every word occurs in the endpoint's name, in the name of one of its commands or in what one of its instances says about itself. */
 function matches(row: RegistryEndpointRow, words: readonly string[]): boolean {
-  const names = [row.endpoint, ...row.commands.map((command) => command.name), ...(row.unprojected ?? [])].map((name) => name.toLowerCase());
-  return words.every((word) => names.some((name) => name.includes(word)));
+  const texts = [row.endpoint, ...row.commands.map((command) => command.name), ...(row.unprojected ?? []),
+    ...row.instances.flatMap((instance) => instance.description ?? [])].map((text) => text.toLowerCase());
+  return words.every((word) => texts.some((text) => text.includes(word)));
 }
 
 /** Search the pages after `after`. `label` names whose view it is. A first page that fails is the answer.
@@ -54,7 +55,7 @@ export async function searchEndpoints(
   const header = cut === undefined
     ? rows.length
       ? `${rows.length} of the ${searched} endpoints ${scope} match ${shown} (source: ${source}). All ${searched} were searched.`
-      : `None of the ${searched} endpoints ${scope} matches ${shown} (source: ${source}). All ${searched} were searched. A search looks at the names of endpoints and commands, and every word has to occur.`
+      : `None of the ${searched} endpoints ${scope} matches ${shown} (source: ${source}). All ${searched} were searched. A search looks at the names of endpoints and commands and at the descriptions listed with them, and every word has to occur.`
     : `${rows.length || "No"} match${rows.length === 1 ? "" : "es"} for ${shown} in the first ${searched} endpoints ${scope} (source: ${source}). Not all were searched: ${cut}. Pass the same query with after="${next}" to go on.`;
   return { header, page: { rows, ...(cut !== undefined && next !== undefined ? { next } : {}), source: source! } };
 }

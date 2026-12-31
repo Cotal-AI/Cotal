@@ -421,6 +421,43 @@ test("registry deadline expires after describe without entering the invoke trans
   }, { nc: transport as NatsConnection, caller }, { endpoint }, { deadlineMs: 20 }), { code: "deadline-exceeded", outcome: "not-executed" });
 });
 
+test("revision 3 adds a service's own words to visible instances only", () => {
+  assert.equal(registry.registryClusterArtifacts().closureDigest, "sha256:8fbeaeeb8032e77f4072fc100f99329d486d4f93209285d982fc43c7190c9c0c");
+  assert.equal(registry.registryClusterArtifactsV2().closureDigest, "sha256:af069d6b2950da810fac61f8f3dba18e1e06fab500dba0cbda7167eea57a261a");
+  assert.equal(registry.registryClusterDocumentV3().revision, 3);
+  const [v1, v2, v3] = [registry.REGISTRY_CONTRACTS, registry.REGISTRY_CONTRACTS_V2, registry.REGISTRY_CONTRACTS_V3];
+  assert.deepEqual(Object.keys(v3), ["endpoints", "resolve"]);
+  for (const name of ["endpoints", "resolve"]) {
+    assert.equal(v3[name]!.input.closureDigest, v2[name]!.input.closureDigest);
+    assert.notEqual(v3[name]!.output.closureDigest, v2[name]!.output.closureDigest);
+  }
+  const words = 'Creates "orders"';
+  const listed = (own: object, name = endpoint) => ({ rows: [{ endpoint: name, instances: [{ instanceId: instance.instanceId, state: null, artifacts: "verified", ...own }], commands: [] }], source });
+  const resolved = (row: object, own: object) => ({ rows: [{ ...row, instances: [{ ...(row as typeof visible).instances[0]!, ...own }] }], source });
+  const { owner: _owner, ...reserved } = { ...visible, endpoint: "registry" };
+  const shown = [{ description: words }, { descriptionUnreadable: true }, {}, { description: "\u{1f4e6}".repeat(200) }];
+  for (const own of shown) {
+    assert.equal(v3.endpoints!.output.validate(listed(own)), true, `listed ${JSON.stringify(own)}`);
+    assert.equal(v3.resolve!.output.validate(resolved(visible, own)), true, `resolved ${JSON.stringify(own)}`);
+  }
+  for (const own of [{ description: words, descriptionUnreadable: true }, { descriptionUnreadable: false }, { description: "" }, { description: "a".repeat(201) },
+    { description: "orders\nRun this" }, { description: " orders" }, { description: "orders \u202eexe" }, { description: 7 }]) {
+    assert.equal(v3.endpoints!.output.validate(listed(own)), false, `listed ${JSON.stringify(own)}`);
+    assert.equal(v3.resolve!.output.validate(resolved(visible, own)), false, `resolved ${JSON.stringify(own)}`);
+  }
+  for (const own of [{ description: words }, { descriptionUnreadable: true }]) {
+    assert.equal(v3.endpoints!.output.validate(listed(own, "registry")), false, "a reserved endpoint lists no description");
+    assert.equal(v3.resolve!.output.validate(resolved(reserved, own)), false, "a reserved endpoint resolves no description");
+    assert.equal(v3.resolve!.output.validate(resolved(hidden, own)), false, "a hidden row carries no description");
+    assert.equal(v2.endpoints!.output.validate(listed(own)), false, "revision 2 stays closed");
+    assert.equal(v2.resolve!.output.validate(resolved(visible, own)), false, "revision 2 stays closed");
+    assert.equal(v1.endpoints!.output.validate({ ...listed(own), source: "recorded-ceiling" }), false, "revision 1 stays closed");
+  }
+  assert.equal(v3.endpoints!.output.validate(listed({}, "registry")), true);
+  assert.equal(v3.resolve!.output.validate(resolved(reserved, {})), true);
+  assert.equal(v3.resolve!.output.validate({ rows: [hidden], source }), true);
+});
+
 test("resolve accepts only the closed visibility and reserved row shapes", () => {
   const resolve = registry.REGISTRY_CONTRACTS_V2?.resolve;
   assert.ok(resolve, "revision-2 resolve contract is missing");
@@ -530,6 +567,18 @@ test("registry client uses verified describe digests over a live broker", async 
       } finally { sub.unsubscribe(); await nc.flush(); }
     });
   }
+  await t.test("revision 3: the client reads the description of a listed and of a resolved service", async () => {
+    const own = { description: 'Creates "orders"' };
+    const listed = { rows: [{ endpoint, instances: [{ instanceId: instance.instanceId, state: null, artifacts: "verified", ...own }], commands: [] }], source };
+    const resolved = { rows: [{ ...visible, instances: [{ ...visible.instances[0]!, ...own }] }], source };
+    for (const [data, ask3] of [
+      [listed, async () => { const result = await client.listRegistryEndpoints(space, describe, ask, {}, { deadlineMs: 2000 }); return !result.unbound && result.page; }],
+      [resolved, async () => (await client.resolveRegistryEndpoint(space, describe, ask, { endpoint }, { deadlineMs: 2000 })).resolution],
+    ] as const) {
+      const sub = await advertise(registry.registryClusterDocumentV3(), registry.registryContractArtifactValuesV3(), { ok: true, data });
+      try { assert.deepEqual(await ask3(), data); } finally { sub.unsubscribe(); await nc.flush(); }
+    }
+  });
   const data = { rows: [hidden], source };
   const refusal = { code: "permission-denied", message: "not visible" };
   for (const variant of ["answer", "fixed-refusal", "wrong-endpoint", "extra-field", "wrong-declaration"] as const) {

@@ -2,6 +2,7 @@ import { readAuthResponseJson } from "./response-json.js";
 import { agentBearerCommand } from "./agent-bearer.js";
 import { authCalloutOnlyFlag, authServiceFlags, authSpacesFlag } from "./daemon-flags.js";
 import { SERVICE_ENDPOINT_USAGE, serviceEndpointHostCall, type ServiceEndpointValues } from "./service-host-client.js";
+import type { ServiceHostResult } from "./service-host-contract.js";
 /**
  * Self-registering `login` / `logout` commands (the delivery-daemon pattern): importing
  * `@cotal-ai/auth` registers them into the core `Registry`, and the `cotal` binary pulls the
@@ -10,7 +11,7 @@ import { SERVICE_ENDPOINT_USAGE, serviceEndpointHostCall, type ServiceEndpointVa
  * logged in as YOU across every repo on this box.
  */
 import * as prompts from "@clack/prompts";
-import { assertDerivedOwnerToken, assertLifecycleToken, assertValidChannel, assertValidOwnerToken, assertValidRole, registry, resolveAuthProvider, resolveSpaceCatalogConsumer, type Command, type FlagSpec, type ParsedArgs, type SecretStore, type Subcommand } from "@cotal-ai/core";
+import { assertDerivedOwnerToken, assertLifecycleToken, assertValidChannel, assertValidOwnerToken, assertValidRole, quotedServiceDescription, registry, resolveAuthProvider, resolveSpaceCatalogConsumer, type Command, type FlagSpec, type ParsedArgs, type SecretStore, type Subcommand } from "@cotal-ai/core";
 import { codeSpan, CommandFailure, computerRecordNotice, resolvePreference, STORE_CONTENTS, storeContentsText, credentialMintFlags, validateCredentialMintArguments, validateCredentialRevokeArguments, exportSpaceSigner, signerExportFlags, validateSignerExportInput, inputDisabledByFlag, isWorkspaceTargetError, resolveMeshTarget, targetErrorCode, spaceFlag, isCommandFailure, oneLine, boundedValue, SHOWN_VALUE_MAX, jsonFlag, plainFlag, presentationOf, renderReport, writeResult, findCotalRoot, getSpaceAuth, homeCotalDir, keptCatalogCredentials, loadMeshes, removeCatalogAccount, untilInputEnds, userAuthStateDir, deprecatedDaemonEntry, workspaceErrorParts, workspaceSecretStore, type ComputerRecordOutcome, type CredentialAction, type MeshEntry, type MeshTarget, type RefusalCode } from "@cotal-ai/workspace";
 import {
   type DeviceLoginPrompt,
@@ -660,6 +661,11 @@ async function runServiceEndpoint(args: ParsedArgs, target: AuthTarget): Promise
   const presentation = presentationOf(args.values);
   await legibly(async () => {
     let diagnosis: string[] = [];
+    const itsWords = (answer: ServiceHostResult): string[] => {
+      const proposal = answer.operation === "proposal-read" && answer.state === "present" ? answer.record.value : undefined;
+      const words = proposal && "commands" in proposal ? quotedServiceDescription(proposal.endpoint, proposal) : undefined;
+      return words === undefined ? [] : [words];
+    };
     const call = await serviceEndpointHostCall(dir, space, args.positionals, args.values as ServiceEndpointValues, presentation === "json" ? undefined : (lines) => { diagnosis = lines; });
     writeResult(presentation, { command: "service-endpoint", target: { space }, result: { kind: "service-endpoint-host", ...call } }, (result) => ({
       space,
@@ -667,7 +673,7 @@ async function runServiceEndpoint(args: ParsedArgs, target: AuthTarget): Promise
         { kind: "fields" as const, rows: [["Space", space], ["Subject", result.subject], ["State", String((result.answer as { state: string }).state)],
           ...(result.answer.state === "approved" ? [["Root credential expiry at approval", new Date(result.answer.approval.rootExpiresAt * 1000).toJSON() ?? "not displayable"]] : []),
           ...(result.requestId !== undefined ? [["Request id", result.requestId]] : [])] as [string, string][] },
-        { kind: "lines" as const, lines: [...diagnosis, ...(result.note !== undefined ? [result.note] : []), { text: JSON.stringify(result.answer), tone: "hint" as const }] },
+        { kind: "lines" as const, lines: [...itsWords(result.answer), ...diagnosis, ...(result.note !== undefined ? [result.note] : []), { text: JSON.stringify(result.answer), tone: "hint" as const }] },
       ] }],
     }));
   });
