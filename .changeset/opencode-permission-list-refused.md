@@ -1,6 +1,7 @@
 ---
 "@cotal-ai/core": minor
 "@cotal-ai/connector-opencode": minor
+"@cotal-ai/connector-core": patch
 "@cotal-ai/manager": minor
 "@cotal-ai/cli": minor
 ---
