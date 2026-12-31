@@ -245,7 +245,7 @@ export const linuxManagerHost: ManagerHost = {
     return { file, identity: `${file}.pid`, socket, unit: `cotal-manager-${tag}-${ticket?.nonce.slice(0, 12)}.service` };
   },
   assertAvailable: () => assertUserManagerAnswers(),
-  readRecord: file => readUnixManagerRecord(file, 4096),
+  readRecord: file => readUnixManagerRecord(file, 16 * 1024),
   async prepareLaunch() {
     if (!processGroup(process.pid)) throw new Error("Independent hosted Managers require unified cgroup v2");
     await linuxManagerHost.assertAvailable();
