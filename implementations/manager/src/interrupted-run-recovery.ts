@@ -3,7 +3,7 @@
  * reads it and continues those retries. The note is this process's own bookkeeping, not a run record.
  * It lives under the space's own directory, so another space on the same root never reads it.
  */
-import { createPrivateRecord, inspectLock, mkSecretDir, processStartToken, WaitBudget } from "@cotal-ai/core";
+import { createPrivateRecord, inspectLock, mkSecretDir, processStartToken, rejectionText, WaitBudget } from "@cotal-ai/core";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -177,4 +177,27 @@ export function recoveryRetryAfterSeconds(error: unknown): number | undefined {
   if (recoveryHttpStatus(error) !== 429) return undefined;
   const seconds = (error as { retryAfterSeconds?: unknown }).retryAfterSeconds;
   return typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined;
+}
+
+/** Runs this manager released and was still retrying when it stopped, inside the retry window. */
+export async function pendingInterruptedRuns(dir: string | undefined, log: (line: string) => void): Promise<InterruptedRunRecovery[]> {
+  if (dir === undefined) return [];
+  const now = Date.now();
+  const live = (read: InterruptedRunRecoveryRead) => read.notes.filter((row) => row.until > now);
+  let first: InterruptedRunRecoveryRead;
+  try { first = readInterruptedRunRecovery(dir); }
+  catch (error) {
+    log(`! automatic recovery could not read its note of released runs and left the file as it is: ${rejectionText(error)}. Resume a run that is still released with \`cotal run resume <runId>\``);
+    return [];
+  }
+  const read = !first.corrupt && first.dropped === 0 && live(first).length === first.notes.length
+    ? first
+    : await updateInterruptedRunRecovery(dir, (current) => live(current)).catch((error: unknown) => {
+      log(`! automatic recovery could not record its note: ${rejectionText(error)}`);
+      return first;
+    });
+  if (read.corrupt) log("! automatic recovery could not read its note of released runs; those runs stay released. Resume one with `cotal run resume <runId>`");
+  else if (read.dropped > 0) log(`! automatic recovery skipped ${read.dropped} unreadable note${read.dropped === 1 ? "" : "s"}; resume a run that is still released with \`cotal run resume <runId>\``);
+  for (const row of read.notes) if (row.until <= now) log(`! run ${row.runId} is still released: its automatic recovery window ended while this manager was stopped. Resume it with \`cotal run resume ${row.runId}\``);
+  return live(read);
 }

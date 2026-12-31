@@ -574,6 +574,7 @@ export class ManagerBoot {
         instanceId: this.managerInstanceId,
         holder: { id: this.ep.ref().id, lifecycleUid: this.config.managerLifecycleUid },
         auth: this.auth,
+        liveManagers: () => this.ep.readManagerLeases(),
         shutdownSignal: this.config.shutdownReadiness.signal,
         canClaimInternally: () => this.deps.maintenanceState() === "active" && !this.leaseStopping,
         log: (line) => console.error(line),

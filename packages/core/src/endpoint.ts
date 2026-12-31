@@ -1533,19 +1533,14 @@ export class CotalEndpoint extends EventEmitter {
    *  presence/existence check for the CLI's `spawn -f` reuse and `waitLeaseGone`, which only need "is any
    *  manager here". Open-only — never creates the bucket, so a probe that finds no manager leaves none
    *  behind. (Instance-precise enumeration for the class scatter comes from the registration records KV
-   *  in 3b-4, not this liveness bucket.)
-   *
-   *  MULTI-INSTANCE EXACT, and it has to be read that way rather than as a point get. Several managers
-   *  may hold one space, each renewing its own `lease.<instanceId>`. A single `last_by_subj` over
-   *  `lease.*` returns the newest message under the wildcard REGARDLESS OF KEY — so a stopping peer's
-   *  DEL tombstone, being newest, answered "no manager here" while a sibling was alive and renewing.
-   *  Only an explicit `kv.delete` writes that tombstone: a manager whose lease TTL-expires is removed by
-   *  limits and leaves nothing behind, so the poisoning case was the ORDINARY one (stop a manager
-   *  cleanly, then `spawn -f`), not the crash. Enumerating live entries collapses to the greatest
-   *  revision PER KEY and drops keys whose final state is a marker, so a peer's DEL can only retire that
-   *  peer's own key and can never mask a live one. */
+   *  in 3b-4, not this liveness bucket.) */
   async readManagerLease(): Promise<ManagerLeaseInfo | undefined> {
     return this.durableBackstop.readManagerLease();
+  }
+  /** Every live manager liveness lease of the space, the newest write first. A read that could not be
+   *  completed throws: it says nothing about who is live. */
+  async readManagerLeases(): Promise<ManagerLeaseInfo[]> {
+    return this.durableBackstop.readManagerLeases();
   }
 
   /** Privileged: one owner's NON-TOMBSTONED durable memberships as `{channel, generation, activated}` —

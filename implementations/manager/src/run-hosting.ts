@@ -44,11 +44,12 @@ import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { describeOutcome, journalDamaged, stopRunScanOnAbort, waitForActivationStatus, withoutFrame } from "./run-hosting-support.js";
 import { WorkflowHandoverGate, type WorkflowReleaseOutcome } from "./run-hosting-gate.js";
-import { readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery, type InterruptedRunRecovery, type InterruptedRunRecoveryRead } from "./interrupted-run-recovery.js";
+import { pendingInterruptedRuns, recoveryHttpStatus, updateInterruptedRunRecovery, type InterruptedRunRecovery } from "./interrupted-run-recovery.js";
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
 import type { HostedRun } from "./hosted-run.js";
 import { mintRunMediatorCreds } from "./plugin-channel-mode.js";
 import { startedBy } from "./run-resume-caller.js";
+import { ORPHAN_WAIT_MS, runOwner } from "./run-owner.js";
 import { liveManagerEffectCheck } from "./live-ingress.js";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
@@ -69,6 +70,7 @@ import {
   type RunCancelResult,
   type RunCancelAuthority,
   readRunRevocation,
+  type ManagerLeaseInfo,
   type RunRevocation,
   withIssuerSession,
   epRequestSubject,
@@ -121,6 +123,10 @@ export interface RunHostingContext {
   readonly holder: { readonly id: string; readonly lifecycleUid: string };
   /** The space signer on an auth mesh; undefined on an open mesh (bare connections). */
   readonly auth: SpaceAuth | undefined;
+  /** The liveness rows of the space's Managers. A host with a signer reads them before it takes back a run. */
+  readonly liveManagers?: () => Promise<ManagerLeaseInfo[]>;
+  /** How long a run that no live Manager has is left alone when another one started it. Default: one minute. */
+  readonly orphanWaitMs?: number;
   readonly log: (line: string) => void;
   /** Private directory for the note of a released run this process is still retrying.
    *  The next boot continues that recovery. Without it, a stop during recovery does not. */
@@ -910,9 +916,10 @@ export class RunHosting {
     }
   }
 
-  private scheduleTakeBackRetry(attempt: number): void {
+  /** With `orphans`, the one later look at runs that no live Manager had at boot. */
+  private scheduleTakeBackRetry(attempt: number, orphans = false): void {
     if (this.stopping) return;
-    const delay = TAKE_BACK_RETRY_DELAYS_MS[attempt];
+    const delay = orphans ? this.ctx.orphanWaitMs ?? ORPHAN_WAIT_MS : TAKE_BACK_RETRY_DELAYS_MS[attempt];
     if (delay === undefined) {
       this.ctx.log("! workflow-run boot reconcile retries exhausted. Restart the manager or run `cotal run resume <runId>` once the broker is reachable.");
       return;
@@ -920,19 +927,20 @@ export class RunHosting {
     this.takeBackRetry = setTimeout(() => {
       this.takeBackRetry = undefined;
       if (this.stopping) return;
-      void this.takeBack(true).then((scanned) => {
-        if (!scanned) this.scheduleTakeBackRetry(attempt + 1);
+      void this.takeBack(true, orphans).then((scanned) => {
+        if (!scanned) this.scheduleTakeBackRetry(orphans ? 0 : attempt + 1);
       }).catch((e) => this.ctx.log(`! workflow-run boot reconcile retry stopped: ${rejectionText(e)}`));
     }, delay);
     this.takeBackRetry.unref();
   }
 
   /** Retry the inventory read, not individual launch failures. No drive is launched until the
-   *  scan completes, so repeating a failed scan cannot repeat a partial set of launches. */
-  private async takeBack(retrying = false): Promise<boolean> {
+   *  scan completes, so repeating a failed scan cannot repeat a partial set of launches. With
+   *  `orphans`, a run that another Manager started and no live one has is taken too. */
+  private async takeBack(retrying = false, orphans = false): Promise<boolean> {
     if (this.stopping || this.ctx.canClaimInternally?.() === false) return false;
     let inherited: { runId: string; revision: number; epoch: number; fencingToken: number; source: string; file?: string; admission: RunAdmissionView }[] = [];
-    let elsewhere = 0;
+    let elsewhere = 0, orphaned = 0, live: readonly ManagerLeaseInfo[] | undefined;
     try {
       inherited = await this.withOperator({}, async (planes, kv) => {
         const out: typeof inherited = [];
@@ -977,7 +985,11 @@ export class RunHosting {
           }
           // Every manager of the space records its runs on this endpoint. The issuing host gives a signerless manager authority only over
           // runs admitted on its own instance, so asking for another manager's run would refuse and end the scan before this one's runs.
-          if (this.remote && admission.admission.instanceId !== this.ctx.instanceId) { elsewhere++; continue; }
+          const own = this.ctx.instanceId, startedOn = admission.admission.instanceId;
+          const owner = this.remote ? startedOn === own ? "own" : "elsewhere"
+            : runOwner({ startedOn, holder: status.holder }, own, live ??= await this.ctx.liveManagers!());
+          if (owner === "elsewhere") { elsewhere++; continue; }
+          if (owner === "orphan" && !orphans) { orphaned++; continue; }
           // A damaged journal keeps its own run parked and no other. The run stays recorded running, so the next boot tries it again.
           let activation: RunJournalActivation | undefined;
           try {
@@ -999,7 +1011,11 @@ export class RunHosting {
       return false;
     }
     if (this.stopping) return true;
-    if (elsewhere > 0) this.ctx.log(`workflow-run boot reconcile: left ${elsewhere} run(s) recorded running to the managers that admitted them`);
+    if (elsewhere > 0) this.ctx.log(`workflow-run boot reconcile: left ${elsewhere} run(s) recorded running to the managers that ${this.remote ? "admitted" : "have"} them`);
+    if (orphaned > 0) {
+      this.ctx.log(`workflow-run boot reconcile: ${orphaned} run(s) recorded running belong to a manager that is not live; this manager takes them over in a minute if no other has them by then`);
+      this.scheduleTakeBackRetry(0, true);
+    }
     if (inherited.length === 0) {
       await this.continueInterruptedRecovery();
       return true;
@@ -1028,7 +1044,7 @@ export class RunHosting {
 
   /** Resume released runs this manager was still retrying. A run already held, or already retrying, is left alone. */
   private async continueInterruptedRecovery(): Promise<void> {
-    for (const pending of await this.pendingInterruptedRecovery()) {
+    for (const pending of await pendingInterruptedRuns(this.ctx.stateDir, (line) => this.ctx.log(line))) {
       if (this.stopping || this.runs.has(pending.runId) || this.recovering.has(pending.runId)) continue;
       this.recovering.add(pending.runId);
       void this.resumeInterruptedRun(pending.runId, pending.timeout,
@@ -1424,30 +1440,6 @@ export class RunHosting {
     if (dir === undefined) return;
     await updateInterruptedRunRecovery(dir, (read) => read.notes.filter((row) => row.runId !== runId))
       .catch((error: unknown) => { this.ctx.log(`! run ${runId}: automatic recovery could not record its note: ${rejectionText(error)}`); });
-  }
-
-  /** Runs this manager released and was still retrying when it stopped, inside the retry window. */
-  private async pendingInterruptedRecovery(): Promise<InterruptedRunRecovery[]> {
-    const dir = this.ctx.stateDir;
-    if (dir === undefined) return [];
-    const now = Date.now();
-    const live = (read: InterruptedRunRecoveryRead) => read.notes.filter((row) => row.until > now);
-    let first: InterruptedRunRecoveryRead;
-    try { first = readInterruptedRunRecovery(dir); }
-    catch (error) {
-      this.ctx.log(`! automatic recovery could not read its note of released runs and left the file as it is: ${rejectionText(error)}. Resume a run that is still released with \`cotal run resume <runId>\``);
-      return [];
-    }
-    const read = !first.corrupt && first.dropped === 0 && live(first).length === first.notes.length
-      ? first
-      : await updateInterruptedRunRecovery(dir, (current) => live(current)).catch((error: unknown) => {
-        this.ctx.log(`! automatic recovery could not record its note: ${rejectionText(error)}`);
-        return first;
-      });
-    if (read.corrupt) this.ctx.log("! automatic recovery could not read its note of released runs; those runs stay released. Resume one with `cotal run resume <runId>`");
-    else if (read.dropped > 0) this.ctx.log(`! automatic recovery skipped ${read.dropped} unreadable note${read.dropped === 1 ? "" : "s"}; resume a run that is still released with \`cotal run resume <runId>\``);
-    for (const row of read.notes) if (row.until <= now) this.ctx.log(`! run ${row.runId} is still released: its automatic recovery window ended while this manager was stopped. Resume it with \`cotal run resume ${row.runId}\``);
-    return live(read);
   }
 
   /** One served read or answer over a one-shot `run-operator` connection (open mesh: bare). The

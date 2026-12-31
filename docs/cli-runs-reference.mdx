@@ -175,8 +175,14 @@ once the revocation is recorded, and it adds no log line. A cancel that does not
 the note, and recovery continues. A cancel during the ordinary backoff reports the revocation.
 Two runs can wait out a rate limit at the same time. Cancelling one leaves the other waiting.
 If the manager stops while a retry is still due, its next boot
-continues that recovery for the rest of the 30 minutes. Its next boot also takes back runs still
-recorded `running`.
+continues that recovery for the rest of the 30 minutes. Its next boot also takes back the runs it
+started that are still recorded `running`.
+
+A manager that starts leaves a run alone while another live manager has it, and its log says how many
+it left. In a space whose key the computer holds, the manager also looks at runs whose manager is
+gone. It waits one minute after its start and then takes over the runs that no live manager has. In a
+space joined by signing in, a manager takes back only its own runs.
+
 The manager scans run records in batches. It checks programs, admissions and journals only for
 runs recorded `running`, so finished runs do not each require a separate broker round trip.
 
