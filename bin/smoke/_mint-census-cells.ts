@@ -106,10 +106,18 @@ const SCOPED_ADD_LOGIN: readonly string[] = [
 /** The scope each isolated broker is started with. */
 const INITIAL_SCOPES: readonly string[] = [
   "implementations/cli/src/commands/backup.ts :: backup",
+  "implementations/cli/src/lib/restore-target-broker.ts :: restore/validate",
   "implementations/cli/src/lib/restore.ts :: restore/<operation>",
   "implementations/cli/src/lib/restore.ts :: restore/initiate",
-  "implementations/cli/src/lib/restore.ts :: restore/validate",
   "implementations/cli/src/lib/rolled-back-runs.ts :: restore/journal",
+];
+
+/** The files that add a login to an isolated broker. restore-gates.ts adds only its own two gate logins, to read and to create the recorded endpoint gates. */
+const BROKER_HOLDERS: readonly string[] = [
+  "implementations/cli/src/commands/backup.ts",
+  "implementations/cli/src/lib/restore-gates.ts",
+  "implementations/cli/src/lib/restore-streams.ts",
+  "implementations/cli/src/lib/rolled-back-runs.ts",
 ];
 
 /** Where startIsolatedBroker is called: the private loopback broker of a backup, a restore and the rolled-back-run inspection. */
@@ -396,10 +404,11 @@ function scopedRowCells(cell: CellFn, sources: readonly Parsed[]): void {
   const members = usesOf(sources, ["addLogin"]).filter((u) => u.kind === "declaration").map((u) => u.file);
   cell(`the ${scopedAdd.length} addLogin calls that name restore or backup, the ${logins.initial.length} initial scopes and the ${starts.length} startIsolatedBroker calls are exactly the pinned ones`,
     diffAdd.added.length + diffAdd.removed.length + diffInitial.added.length + diffInitial.removed.length + diffStarts.added.length + diffStarts.removed.length === 0, { diffAdd, diffInitial, diffStarts });
-  const brokerTypes = ["implementations/cli/src/lib/restore-streams.ts", "implementations/cli/src/lib/rolled-back-runs.ts", "implementations/cli/src/commands/backup.ts"]
+  const diffHolders = listDiff(recv, BROKER_HOLDERS.map((f) => `${f} :: broker`));
+  const brokerTypes = BROKER_HOLDERS
     .flatMap((f) => usesOf([file(f)], ["IsolatedBroker"]).filter((u) => u.kind !== "import").map(() => f));
-  cell(`addLogin is declared once, in isolated-broker.ts, and every call is made on a receiver named broker in the three files that hold an IsolatedBroker (${recv.length} files, ${brokerTypes.length} uses of the type)`,
-    members.length === 2 && members.every((f) => f === "implementations/cli/src/lib/isolated-broker.ts") && recv.length === 3 && recv.every((r) => r.endsWith(" :: broker")) && brokerTypes.length > 10, { members, recv });
+  cell(`addLogin is declared once, in isolated-broker.ts, and every call is made on a receiver named broker in the ${BROKER_HOLDERS.length} pinned files that hold an IsolatedBroker (${brokerTypes.length} uses of the type)`,
+    members.length === 2 && members.every((f) => f === "implementations/cli/src/lib/isolated-broker.ts") && diffHolders.added.length + diffHolders.removed.length === 0 && brokerTypes.length > 10, { members, diffHolders });
   const synthLogin = loginSites([parseText("implementations/cli/src/lib/new.ts", 'async function f(b) { await b.addLogin({ profile: "restore", scope: { operation: "initiate", stream } }); }')]).added
     .filter((s) => s.includes(" :: restore/"));
   cell("control: a synthetic addLogin of a restore scope in another file is reported as a site that is not pinned", listDiff(synthLogin, SCOPED_ADD_LOGIN).added.length === 1, synthLogin);
