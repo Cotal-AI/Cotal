@@ -196,6 +196,9 @@ export interface ManagerOptions {
    * manager follows the remote authority path. */
   remoteAuthority?: import("./session-signer.js").RemoteSessionSigner & import("./other-person.js").RegisteredAccount & {
     owner: string;
+    /** The actor of the sign-in this Manager's requests name. The service stores that sign-in as the starter of an agent
+     *  that nobody else asked for (SPEC 13.6). Absent: this Manager can't name it. */
+    signInActor?: string;
     actors: import("@cotal-ai/core").RemoteManagerActors;
     instanceId: string;
     lifecycleUid: string;

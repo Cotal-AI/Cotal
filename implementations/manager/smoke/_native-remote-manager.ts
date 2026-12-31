@@ -34,7 +34,7 @@ export async function nativeRemoteManager(args: {
   const supervisorCreds = r.materialCredential(prepared, "supervisor", state.identities.supervisor);
   const standing = r.remoteStandingBundleRenewal({ state, owner, registrationProof: proof, supervisorCreds, call: args.call });
   const remote: NonNullable<ManagerOptions["remoteAuthority"]> = {
-    ...standing, owner, actors: active.actors, instanceId: state.instanceId, lifecycleUid: state.lifecycleUid, identities: state.identities,
+    ...standing, owner, signInActor: "cli", actors: active.actors, instanceId: state.instanceId, lifecycleUid: state.lifecycleUid, identities: state.identities,
     supervisorCreds, executorCreds: r.materialCredential(prepared, "executor", state.identities.executor), serveCreds: r.materialCredential(active, "serve", state.identities.serve), goalWriterCreds: r.materialCredential(active, "goalWriter", state.identities.goalWriter), sessionLedgerCreds: r.materialCredential(active, "sessionLedger", state.identities.sessionLedger), serveGrant: registered.serveGrant,
     agentBearerExchangeUrl: args.exchangeUrl,
     ...(active.managerCapabilityAuthorizationVersion === 1 ? { readCurrentGrant: hostedManagerGrantReader({

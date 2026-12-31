@@ -1098,13 +1098,17 @@ export class Preservation {
     try {
       // The process already exists. Keep every identity, integrity, authority and ACL check, but do
       // not require its launch form to be replayable until a path actually starts a new process.
-      const { access, role } = await (running ? withTimeout(this.validateRetainedAuthority(record.agent, "adopt-running"), 8_000,
+      const { access, role, starter } = await (running ? withTimeout(this.validateRetainedAuthority(record.agent, "adopt-running"), 8_000,
         "the sign-in service did not confirm the retained agent") : this.validateRetainedAuthority(record.agent, "adopt-running"));
-      current = { ...record, agent: { ...record.agent, role: role || undefined, launch: { ...record.agent.launch, ...access } } };
+      current = { ...record, agent: { ...record.agent, role: role || undefined, authorityParent: starter ?? record.agent.authorityParent, launch: { ...record.agent.launch, ...access } } };
     } catch (e) {
       // The validation names the agent in an error of its own and carries the service's refusal as the cause.
       const answer = e instanceof Error && e.cause instanceof RetainedAgentRefusalError ? e.cause : e;
-      if (!(answer instanceof RetainedAgentRefusalError)) return retainedRetry(e, this.config.space);
+      if (!(answer instanceof RetainedAgentRefusalError)) {
+        const outcome = retainedRetry(e, this.config.space);
+        if (outcome === "retry" && !quiet) console.error(`! ${name}: the running agent was not taken over (${rejectionText(e)}); the Manager tries again`);
+        return outcome;
+      }
       if (answer.reason === "unknown-lifecycle") return "unknown";
       refused = answer;
       // Its retirement names the registration this Manager serves under, so it waits until there is one.
