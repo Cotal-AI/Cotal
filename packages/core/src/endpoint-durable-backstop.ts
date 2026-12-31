@@ -17,6 +17,8 @@ import { ReadRulesUnavailable, type ReadRuleOptions } from "./read-rules.js";
 import { chatStream, dinboxSubject, FANOUT_DURABLE, isConcreteChannel, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, managerLeaseKey, memberKey, parsePrincipalKey } from "./subjects.js";
 import type { DeliveryClass, MembershipRecord, Plane3Entry } from "./types.js";
 
+const leaseOf = (row: Uint8Array): ManagerLeaseInfo => JSON.parse(new TextDecoder().decode(row)) as ManagerLeaseInfo;
+
 /** What the durable backstop reads from its endpoint. State is read when it is used, never copied,
  *  and every method is looked up on the endpoint at call time. The connection-scoped handles stay
  *  fields of the endpoint, which drops them on reconnect; the component reads and sets them there. A peer
@@ -282,7 +284,18 @@ export class EndpointDurableBackstop {
    *  revision PER KEY and drops keys whose final state is a marker, so a peer's DEL can only retire that
    *  peer's own key and can never mask a live one. */
   async readManagerLease(): Promise<ManagerLeaseInfo | undefined> {
-    if (!this.conn.nc) return undefined;
+    // The newest row alone is decoded, so a damaged one of another manager does not fail the probe.
+    const [newest] = await this.managerLeaseRows();
+    return newest === undefined ? undefined : leaseOf(newest);
+  }
+  /** Every live manager liveness lease of the space, the newest write first. A damaged row throws, as a failed
+   *  read does: without it nobody can say who is live. */
+  async readManagerLeases(): Promise<ManagerLeaseInfo[]> {
+    return (await this.managerLeaseRows()).map(leaseOf);
+  }
+  /** The live rows of {@link readManagerLeases}, not decoded. Absence and a failed read are told apart. */
+  private async managerLeaseRows(): Promise<Uint8Array[]> {
+    if (!this.conn.nc) return [];
     try {
       const jsm = this.conn.jsm ?? (this.conn.jsm = await jetstreamManager(this.conn.nc));
       const stream = `KV_${managerBucket(this.identity.space)}`;
@@ -293,7 +306,7 @@ export class EndpointDurableBackstop {
       // consumer here is a permissions violation for the very callers this probe serves, and no
       // open-mesh test can see that, because an open mesh has no permissions to violate.
       const info = await jsm.streams.info(stream, { subjects_filter: `${prefix}*` });
-      let newest: { data: Uint8Array; seq: number } | undefined;
+      const live: { data: Uint8Array; seq: number }[] = [];
       for (const subject of Object.keys(info.state.subjects ?? {})) {
         // `last_by_subj` is CORRECT PER KEY and wrong across keys. Scoped to one instance's subject
         // it returns that instance's latest state, so a DEL here retires only its own key. The
@@ -311,10 +324,9 @@ export class EndpointDurableBackstop {
         // denial or failed read is not absence and is rethrown.
         const op = m.header?.get("KV-Operation");
         if (op === "DEL" || op === "PURGE" || m.data.length === 0) continue;
-        if (newest === undefined || m.seq > newest.seq) newest = { data: m.data, seq: m.seq };
+        live.push({ data: m.data, seq: m.seq });
       }
-      if (newest === undefined) return undefined;
-      return JSON.parse(new TextDecoder().decode(newest.data)) as ManagerLeaseInfo;
+      return live.sort((a, b) => b.seq - a.seq).map((row) => row.data);
     } catch (e) {
       // ABSENCE MUST BE PROVEN, NOT INFERRED FROM A FAILED READ. Exactly two outcomes mean "genuinely
       // no manager": 10037, no message on the subtree, and a missing bucket — this probe is open-only
@@ -327,8 +339,8 @@ export class EndpointDurableBackstop {
       // degrade (AGENTS.md: no fallbacks). This is the wider of the two doors the point-get fix closes:
       // it needs only a transient error, where the tombstone path needed a peer to stop.
       const code = (e as { code?: unknown }).code;
-      if (code === 10037) return undefined;
-      if (code === 404 || /stream not found/i.test((e as Error)?.message ?? "")) return undefined;
+      if (code === 10037) return [];
+      if (code === 404 || /stream not found/i.test((e as Error)?.message ?? "")) return [];
       throw e;
     }
   }

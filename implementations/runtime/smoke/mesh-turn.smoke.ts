@@ -256,12 +256,14 @@ const spawnHandler = async (ctx: EpServeContext): Promise<unknown> => {
  *  a `complete succeeded` proving the SEAT's live executor currency (the goal is target-pinned),
  *  and a deadline is a DENY over the goal-bound hold's recorded expired settle — there is no
  *  complete-failed arm at all, because a dead target has no honest early terminal (SPEC 13.6
- *  item 7). An answer the relay never saved is a `readiness` terminal past the deadline. An empty
+ *  item 7). An answer the relay never saved is a `readiness` terminal past the deadline. A turn
+ *  withdrawn by its caller, which is the run, is a `cancel` nobody told this step about. An empty
  *  queue scripts NO ending (the deadline and death cells need a turn nobody answers). */
 type TurnEnding =
   | { state: "succeeded"; status: "done" | "blocked" | "handoff"; to?: string; note?: string; delayMs?: number }
   | { state: "deadline"; delayMs?: number; agentDownAt?: number }
-  | { state: "uncertain"; delayMs?: number };
+  | { state: "uncertain"; delayMs?: number }
+  | { state: "withdrawn"; delayMs?: number };
 const turnEndings: TurnEnding[] = [];
 const turnAccepts = new Map<string, Record<string, unknown>>();
 /** Scripted faults for the NEXT turn invokes, one per invoke, in order. `entry` throws before the
@@ -326,6 +328,14 @@ const turnHandler = async (ctx: EpServeContext): Promise<unknown> => {
           committer: { instanceId: MGR_IID, epoch: EXEC_EPOCH },
           executor: { lifecycleUid: t.lifecycleUid, epoch: 0 },
           resolveCurrentEpoch: () => 0,
+        });
+        return;
+      }
+      if (ending.state === "withdrawn") {
+        await requestGoalCancel(goalCtx, { request: ctx.subject, goalId, mode: "graceful" });
+        await commitGoalResult(goalCtx, {
+          ref, now: Date.now(), cause: "cancel", data: { cancelledBy: "caller" },
+          committer: { instanceId: MGR_IID, epoch: EXEC_EPOCH },
         });
         return;
       }
@@ -843,6 +853,31 @@ if (!placedHostOnly) {
   }
 }
 
+// ── 14b) a withdrawn turn fails the step of a branch nobody cancelled ─────────────────────────
+// An earlier attempt of the run gave the turn up and ended before its journal said so. The other
+// arm waits for a person, so a race whose turn arm only unwinds never ends.
+{
+  console.log("• 14b: a turn that an earlier attempt withdrew fails its step, and the race goes on");
+  turnEndings.push({ state: "withdrawn", delayMs: 2_000 });
+  const out = await withDeadline(driven({
+    space: SPACE, endpoint: EP, kv, runId: "tn-14b", lease: lease(),
+    source: `const b = await spawn("builder");
+const work = async () => {
+  try { return (await turn(b, { name: "review", deadline: "5m" })).status; }
+  catch (e) { return e.code + ": " + e.message; }
+};
+const done = await race({ work, stop: () => checkpoint("stop", "stop?", { timeout: "24h", onExpiry: "proceed" }) }, { name: "work-or-stop" });
+log("raced", done.index, done.value);`,
+    handler: mk("tn-14b"),
+  }), 25_000, "the race over the withdrawn turn");
+  const step = (await journalEntries("tn-14b", "turn")).find((e) => e.state === "settled");
+  const raced = (await journalEntries("tn-14b", "race")).find((e) => e.state === "settled");
+  c("the run completes instead of waiting for the other arm", out?.status === "completed", { out, step, raced });
+  c("the step is recorded as failed, and its message names the withdrawal",
+    step?.status === "failed" && step.error?.code === "L4000" && step.error.message.includes("was withdrawn before a yield"), step);
+  c("the arm's own catch decided the race", raced?.status === "ok" && JSON.stringify(raced.result).includes("was withdrawn before a yield"), raced);
+}
+
 // ── 15) adoption seeds the memos: a rebuilt handler honors a recorded handoff ─────────────────
 {
   console.log("• 15 — an adopted run rebuilds its roster and handoff memos from the journal alone");
@@ -1158,6 +1193,15 @@ if (!placedHostOnly) {
     const settled = await readCheckpointSettle(jsm, SPACE, { endpoint: EP, token: goalId });
     c("cancellation during retry still claims the armed timer", settled !== undefined, settled);
   } finally { restore(); }
+
+  // The loop above withdrew this turn. A later attempt reads that in an arm its race has just cancelled.
+  const withdrawnId = token("poll-always-readGoalResult");
+  const lost = stepCtx(withdrawnId, { resume: { goalId: withdrawnId, deadlineAt: Date.now() + 300_000, noticeIds: [] } });
+  const restoreLost = await inject(handler, "readGoalResult", withdrawnId, () => lost.cancel("a sibling branch won the race"));
+  try {
+    const got = await withDeadline(safe(handler.turn({ agent: a, deadline: "5m" }, lost.ctx)), 20_000, "the losing arm's withdrawn turn");
+    c("a withdrawn turn unwinds as Cancelled in an arm its scope cancelled", (got as { name?: string })?.name === "Cancelled", got);
+  } finally { restoreLost(); }
 
   const faultId = token("poll-genuine-fault");
   let faults = 0;
@@ -1618,7 +1662,7 @@ if (!placedHostOnly) {
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = placedHostOnly ? 21 : 132;
+const EXPECTED_CELLS = placedHostOnly ? 21 : 136;
 const ran = ok + fail;
 console.log(`mesh-turn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

@@ -686,6 +686,8 @@ try {
     c("run-resume of a run that was never started is not-found", missing.ok === false && missing.error?.code === "not-found", missing.error);
   }
 
+  /** The instance id of the manager in `wsA`, which a restart keeps. */
+  const instanceA = (mgr as unknown as { managerInstanceId: string }).managerInstanceId;
   console.log("A5. a manager restart takes a parked run back from its journal");
   let callB: (command: string, args?: Record<string, unknown>) => Promise<ReplyT> = call;
   const statusB = async (id2: string): Promise<RunStatusViewT | undefined> => {
@@ -868,7 +870,7 @@ try {
       const address = relay.address();
       if (!address || typeof address === "string") throw new Error("relay has no TCP address");
       const successor = hosting = new RunHosting({
-        space: spaceA, servers: `nats://127.0.0.1:${address.port}`, endpoint: "manager", instanceId: mintLifecycleUid(),
+        space: spaceA, servers: `nats://127.0.0.1:${address.port}`, endpoint: "manager", instanceId: instanceA, liveManagers: async () => [],
         holder: { id: principalKey(DEV_OWNER, newIdentity().id).key, lifecycleUid: mintLifecycleUid() }, auth, log: (line) => void logs.push(line),
       });
       await successor.revoke(revokedId, "operator", "withdrawn before takeover");
@@ -928,7 +930,7 @@ try {
     // nowhere else.
     const hostLog: string[] = [];
     const hosting = new RunHosting({
-      space: spaceA, servers: brokerA.servers, endpoint: "manager", instanceId: mintLifecycleUid(),
+      space: spaceA, servers: brokerA.servers, endpoint: "manager", instanceId: instanceA, liveManagers: async () => [],
       holder: { id: principalKey(DEV_OWNER, newIdentity().id).key, lifecycleUid: mintLifecycleUid() }, auth, log: (line: string) => void hostLog.push(line),
     });
     const code = (e: unknown) => (e as { code?: string })?.code;
@@ -1229,6 +1231,97 @@ try {
     }
   }
 
+  console.log("A8b. a manager that starts leaves the runs of a live one alone, and takes over those of one that is gone");
+  {
+    const started = await callB("run-start", { source: CHECKPOINT, file: "beside.cotal.js" });
+    const runId = (started.data as { runId?: string } | undefined)?.runId ?? "";
+    if (!await until(async () => pending(await statusB(runId), "Ship it?"), 15_000)) throw new Error(`beside.cotal.js did not park: ${JSON.stringify(started)}`);
+    const reader = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: "manager", takeoverId: newTakeoverId() } }), tls: false }) });
+    const lines: string[] = [];
+    const real = { log: console.log, error: console.error };
+    const hosts: InstanceType<typeof RunHosting>[] = [];
+    let beside: InstanceType<typeof Manager> | undefined;
+    try {
+      const kv = await openRecordsBucket(reader, spaceA);
+      const recorded = async () => (await readRunRecord(kv, "manager", runId))?.status?.value;
+      const before = await recorded();
+      const wsQ = mkdtempSync(join(tmpdir(), "cotal-runhost-wsQ-"));
+      scratch.push(wsQ);
+      mkdirSync(join(wsQ, ".cotal", "agents"), { recursive: true });
+      saveSpaceAuth(authDir(wsQ), auth);
+      for (const k of ["log", "error"] as const) console[k] = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); real[k](...a); };
+      beside = new Manager({ space: spaceA, servers: brokerA.servers, runtime: "pty", workspaceRoot: wsQ });
+      await beside.start();
+      const scanned = await until(async () => lines.find((l) => /workflow-run boot reconcile: (left|took back) /.test(l)), 15_000);
+      await wait(1_500);
+      const after = await recorded();
+      c("a second manager that starts leaves the run with the live manager that drives it",
+        before?.state === "running" && after?.state === "running" && after.epoch === before.epoch && after.holder === before.holder, { before, after });
+      c("and its log says that it left the run", /left \d+ run\(s\) recorded running to the managers that have them/.test(scanned ?? ""), scanned);
+      await beside.stop({ withAgents: true });
+      beside = undefined;
+      const answered = await callB("run-answer", { runId, stepKey: "/checkpoint:approve#0", value: "go" });
+      await until(async () => (await recorded())?.state === "completed" || undefined, 15_000);
+      const done = await recorded();
+      c("the run then takes its answer and completes where it was started", answered.ok && done?.state === "completed" && done.epoch === before?.epoch, { answered, done });
+
+      const second = await callB("run-start", { source: CHECKPOINT, file: "orphan.cotal.js" });
+      const orphanId = (second.data as { runId?: string } | undefined)?.runId ?? "";
+      if (!await until(async () => pending(await statusB(orphanId), "Ship it?"), 15_000)) throw new Error(`orphan.cotal.js did not park: ${JSON.stringify(second)}`);
+      const orphan = async () => (await readRunRecord(kv, "manager", orphanId))?.status?.value;
+      await mgrB!.stop({ withAgents: true });
+      mgrB = undefined;
+      const left = await orphan();
+      const holderA = left?.holder.slice(0, left.holder.lastIndexOf(".")) ?? "";
+      const row = (instanceId: string, holder: string) => ({ instanceId, holder, runtime: "pty", root: "/elsewhere", pid: 1, since: Date.now() });
+      const hostFor = (live: ReturnType<typeof row>[], instanceId = mintLifecycleUid()) => {
+        const id = principalKey(DEV_OWNER, newIdentity().id).key;
+        const host = new RunHosting({
+          space: spaceA, servers: brokerA.servers, endpoint: "manager", instanceId, liveManagers: async () => live, orphanWaitMs: 1_500,
+          holder: { id, lifecycleUid: mintLifecycleUid() }, auth, log: (line: string) => void lines.push(line),
+        });
+        hosts.push(host);
+        return { host, live: row(instanceId, id) };
+      };
+      const takenBy = async (host: InstanceType<typeof RunHosting>, epoch: number) =>
+        await until(async () => { const v = await host.status({ runId: orphanId }); return v.status?.epoch === epoch ? v : undefined; }, 15_000);
+      const first = left?.epoch ?? 0;
+      // The live manager that drives the run started it, or took it over.
+      for (const live of [[row(instanceA, holderA)], [row(mintLifecycleUid(), holderA)]]) await hostFor(live).host.reconcile();
+      await wait(4_000);
+      c("a run stays with the live manager that drives it", (await orphan())?.epoch === first && hosts.every((h) => h.liveCount === 0), { left, now: await orphan() });
+
+      // The starter is gone and another manager takes the run. The starter comes back and leaves it there. Then the other one restarts.
+      const instanceB = mintLifecycleUid();
+      const heir = hostFor([], instanceB);
+      await heir.host.reconcile();
+      c("a run that no live manager drives is not taken at once", heir.host.liveCount === 0 && (await orphan())?.epoch === first, { left, now: await orphan() });
+      const taken = await takenBy(heir.host, first + 1);
+      c("and is taken over after the wait, with its question still open", taken !== undefined && pending(taken, "Ship it?") !== undefined, { left, now: await orphan() });
+      const starter = hostFor([heir.live], instanceA);
+      await starter.host.reconcile();
+      await wait(4_000);
+      const kept = await orphan();
+      await heir.host.stop();
+      const restarted = hostFor([starter.live], instanceB);
+      await restarted.host.reconcile();
+      const back = await takenBy(restarted.host, first + 2);
+      c("a manager that restarts gets back a run it took over, also when the one that started it is live without it",
+        kept?.epoch === first + 1 && starter.host.liveCount === 0 && back !== undefined && pending(back, "Ship it?") !== undefined, { kept, now: await orphan() });
+    } finally {
+      Object.assign(console, real);
+      await beside?.stop({ withAgents: true });
+      for (const host of hosts) await host.stop();
+      await reader.close();
+    }
+    mgrB = new Manager({ space: spaceA, servers: brokerA.servers, runtime: "pty", workspaceRoot: wsA });
+    await mgrB.start();
+    const again = await resolveService(nc, spaceA, "manager", caller, { deadlineMs: 10_000 });
+    callB = async (command, args) => (await invokeCommand(nc!, spaceA, again, command, args, { deadlineMs: 30_000, currentEpoch: async () => again.responder.epoch,
+      ...(command === "run-answer" ? { target: { mode: "self" as const } } : {}) })).reply;
+    await waitForRunGate(callB);
+  }
+
   console.log("A9. the same manager resumes a hosted run after a broker outage");
   {
     const file = join(wsA, "outage.cotal.js");
@@ -1481,7 +1574,7 @@ await successorRelay?.close();
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 129;
+const EXPECTED_CELLS = 136;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;
