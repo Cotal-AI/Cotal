@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+import * as nodeCrypto from "node:crypto";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import * as nodeModule from "node:module";
 import net from "node:net";
@@ -70,7 +71,8 @@ export interface ExecutionDescriptor {
 }
 export interface ExecutionInventoryEntry { path: string; sha256?: string; link?: string }
 export const executionDescriptorName = ".cotal-execution.json";
-export const executionSha256 = (bytes: string | Buffer): string => createHash("sha256").update(bytes).digest("hex");
+/** Node before 20.12 has no call that hashes at once. */
+export const executionSha256 = (bytes: string | Buffer): string => typeof nodeCrypto.hash === "function" ? nodeCrypto.hash("sha256", bytes, "hex") : createHash("sha256").update(bytes).digest("hex");
 const MAX_RECORD_BYTES = 4 * 1024 * 1024;
 const HASH = /^[a-f0-9]{64}$/;
 const ID = /^[a-f0-9]{32}$/;
@@ -161,6 +163,19 @@ export function executionStore(root: string): string {
 export function executionInventory(root: string, installedSource = false): ExecutionInventoryEntry[] {
   const physical = realpathSync.native(root);
   const rows: ExecutionInventoryEntry[] = [];
+  // All files go through one buffer. This list is made at every start, over thousands of files, and a new buffer for each costs more than the reading.
+  let room = Buffer.allocUnsafeSlow(1 << 20);
+  const sha256 = (path: string): string => {
+    const file = openSync(path, "r");
+    try {
+      let size = 0;
+      for (let got = 1; got > 0; size += got) {
+        if (size === room.length) room = Buffer.concat([room], 2 * size);
+        got = readSync(file, room, size, room.length - size, null);
+      }
+      return executionSha256(room.subarray(0, size));
+    } finally { closeSync(file); }
+  };
   const check = (path: string): void => {
     if (installedSource) {
       const info = lstatSync(path);
@@ -180,7 +195,7 @@ export function executionInventory(root: string, installedSource = false): Execu
         if (isAbsolute(target) || suffix === ".." || suffix.startsWith(`..${sep}`) || isAbsolute(suffix))
           throw new Error(`execution inventory link escapes its package: ${name}`);
         rows.push({ path: name, link: target });
-      } else if (entry.isFile()) rows.push({ path: name, sha256: executionSha256(readFileSync(path)) });
+      } else if (entry.isFile()) rows.push({ path: name, sha256: sha256(path) });
       else throw new Error(`unsupported execution inventory entry: ${name}`);
     }
   };
