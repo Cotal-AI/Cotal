@@ -239,7 +239,7 @@ export class ManagerSleep {
           ...(attempt ? { replacementProcesses: [replacementExecution(attempt)] } : {}),
         });
         await this.commitStoppedRecord(kept);
-        if (bootChanged) console.error(`! ${agent.name}: host restart: kept asleep; use cotal wake ${agent.name} to reopen it`);
+        if (bootChanged) console.error(`! ${agent.name}: host restart: kept asleep; use \`cotal wake ${agent.name}\` to reopen it`);
         return true;
       } catch (error) {
         console.error(`! ${agent.name}: not kept after ${bootChanged ? "host restart" : "its process ended"}: ${rejectionText(error)}`);
@@ -771,7 +771,7 @@ export class ManagerSleep {
       return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: rejectionText(error), outcome: "not-executed" };
     }
     if (!connector.supportsSleep && connector.name === "claude" && process.platform === "win32") {
-      return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on Windows; use cotal stop ${name} to end the agent`, outcome: "not-executed" };
+      return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on Windows; use \`cotal stop ${name}\` to end the agent`, outcome: "not-executed" };
     }
     // A seat whose session is not proved (its launch named no state file, or its host never confirmed
     // the session the launch pinned) cannot continue it either.

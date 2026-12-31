@@ -247,7 +247,7 @@ const baseCommands: Command[] = [
     positionals: "<skills | mcp | apps | full-access> [<choice>]",
     flags: hostFlags,
     outputs: ["json", "plain"],
-    examples: [{ command: "cotal host skills deny", note: "block adding and changing skills from Cloud" }, { command: "cotal host mcp", note: "read the setting" }, { command: "cotal host mcp allow", note: "let Cloud add MCP servers to all agents started from now on" }, { command: "cotal host mcp deny", note: "switch it off, for your own agents too" }, { command: "cotal host mcp reset", note: "back to your own agents only" }, { command: "cotal host apps deny", note: "block changing agent apps from Cloud" }, { command: "cotal host full-access allow", note: "read the warning and let Claude Code run without asking" }],
+    examples: [{ command: "cotal host skills deny", note: "block adding and changing skills from Cloud" }, { command: "cotal host mcp", note: "read the setting" }, { command: "cotal host full-access allow", note: "read the warning and let Claude Code run without asking" }],
     run: host,
   },
   {

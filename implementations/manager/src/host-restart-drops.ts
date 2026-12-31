@@ -17,7 +17,7 @@ export function hostRestartDropText({ name, reason }: HostRestartDrop): string {
     "launch-unavailable": "its recorded launch could not be used again",
     "authority-ended": "its grant for this lifecycle had ended",
   }[reason];
-  return `Agent ${name} could not be kept after the host restarted: ${why}. Its Manager seat record was dropped, so cotal wake cannot reopen it.`;
+  return `Agent ${name} could not be kept after the host restarted: ${why}. Its Manager seat record was dropped, so \`cotal wake\` cannot reopen it.`;
 }
 
 function directory(space: string, validatedInstanceId: string): string[] {

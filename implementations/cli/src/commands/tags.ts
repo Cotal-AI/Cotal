@@ -126,7 +126,6 @@ export const tagsCommand: Command = {
   examples: [
     { command: "cotal tags list general", note: "list a channel's display labels" },
     { command: "cotal tags add general triage", note: "add a display label to a channel" },
-    { command: "cotal tags set general status:ready", note: "replace the values of one label category" },
     { command: "cotal tags claim general owner:ana", note: "take a channel's work while nobody has it" },
   ],
   validate: (args) => { parse(args); }, run,

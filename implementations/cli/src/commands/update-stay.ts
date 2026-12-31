@@ -79,9 +79,9 @@ export function restartStep(manager: LocalManager, stack: ManagerStack = manager
 export function restartAsleepStep(manager: LocalManager, stack: ManagerStack = managerStack(manager)): string | undefined {
   const space = shellPath(manager.space);
   if (stack === "remote") return undefined;
-  const down = `cd ${shellPath(manager.root)} && cotal down`;
-  if (stack === "recorded") return `\`${down} --space ${space} && cotal up --space ${space}\`.`;
-  return `\`${down}\`, then start it again the way you started it and run \`cotal update\`.`;
+  const inFolder = `cd ${shellPath(manager.root)} && `;
+  if (stack === "recorded") return `\`${inFolder}cotal down --space ${space} && cotal up --space ${space}\`.`;
+  return `\`${inFolder}cotal down\`, then start it again the way you started it and run \`cotal update\`.`;
 }
 
 /** The Manager an update leaves on its earlier version. */
