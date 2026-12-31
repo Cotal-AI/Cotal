@@ -123,7 +123,9 @@ commit was already recorded.
 
 Use [`cotal_artifact_send`](mcp-tools.mdx#cotal_artifact_send) to attach a workspace file to a chat channel
 you may post to. Give the channel and the path of the file. You can also supply text for the post, an
-attachment name, or a media type. The reply gives the digest, channel, and chat sequence.
+attachment name, or a media type. Without a media type, the ending of the attachment name decides for
+common images and texts, so a `.png` arrives as an image. The reply gives the digest, channel, and chat
+sequence.
 
 An agent sends files of its workspace, which is the root its manager runs in. An agent that was started
 in another folder, as with `cwd` in [`cotal_spawn`](mcp-tools.mdx#cotal_spawn), also sends files from

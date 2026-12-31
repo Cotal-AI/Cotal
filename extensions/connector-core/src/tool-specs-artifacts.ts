@@ -30,7 +30,7 @@
  */
 import { constants, realpathSync } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import {
   AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, EpEnvelopeError, mayFetchArtifacts, createPrivateFileParts, createPrivateRecord, ensureDirNoSymlink, fetchArtifactTo, hardenPrivate,
@@ -280,6 +280,14 @@ export function artifactUnshareSpec(): CotalToolSpecDecl {
   };
 }
 
+/** The type of a file whose sender names none, by the ending of its name: the images and texts that a reader shows.
+ *  It is a label like the one a sender names. */
+const TYPE_BY_ENDING: ReadonlyMap<string, string> = new Map([
+  [".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".gif", "image/gif"], [".webp", "image/webp"],
+  [".txt", "text/plain"], [".log", "text/plain"], [".md", "text/markdown"], [".csv", "text/csv"], [".json", "application/json"],
+]);
+const typeByName = (name: string): string => TYPE_BY_ENDING.get(extname(name).toLowerCase()) ?? "application/octet-stream";
+
 type SendArtifactArgs = { channel?: string; to?: string; path: string; text?: string; name?: string; mediaType?: string };
 
 export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: AttachmentFolders): CotalToolSpecDecl {
@@ -299,9 +307,9 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
       path: z.string().min(1).describe("The file to send, absolute or relative to the folder you work in. It must resolve inside that folder or your workspace, and not in a `.cotal` folder, except where your fetched attachments are saved."),
       text: z.string().optional().describe("Optional text to include in the message."),
       name: z.string().min(1).max(256).optional().describe("The attachment name. Defaults to the file name."),
-      mediaType: z.string().min(1).max(256).optional().describe("The attachment media type. Defaults to `application/octet-stream`."),
+      mediaType: z.string().min(1).max(256).optional().describe("The attachment media type. Without it, the ending of the attachment name decides for common images and texts, and any other file is `application/octet-stream`."),
     },
-    async run(agent, config, { channel, to, path, text, name = basename(path), mediaType = "application/octet-stream" }: SendArtifactArgs, call) {
+    async run(agent, config, { channel, to, path, text, name = basename(path), mediaType = typeByName(name) }: SendArtifactArgs, call) {
       const launch = env ?? process.env;
       const workspace = folders ? workspaceRoot({ COTAL_WORKSPACE_ROOT: folders.send }) : workspaceRoot(launch);
       const seat = folders ? undefined : absolute(launch.COTAL_SEAT_CWD);

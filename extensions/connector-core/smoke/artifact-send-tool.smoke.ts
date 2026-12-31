@@ -141,7 +141,25 @@ async function exercise(sender: MeshAgent, reader: MeshAgent, workspace: string,
       { kind: "artifact", name: "data.bin", mediaType: "application/x-test", digest: receipt.digest, size: bytes.length },
     ]) && attachments.rows.length === 1 && attachments.rows[0]?.digest === receipt.digest, { chat, attachments });
 
-  await checkRefusals(sender, reader, workspace, args, receipt.seq);
+  const last = await typesByName(send, reader, workspace, receipt.seq);
+  await checkRefusals(sender, reader, workspace, args, last);
+}
+
+/** The type a file gets whose sender names none. Answers with the sequence of the last post. */
+async function typesByName(send: ReturnType<typeof toolFor>, reader: MeshAgent, workspace: string, since: number): Promise<number> {
+  writeFileSync(join(workspace, "Shot.PNG"), Buffer.from("89504e470d0a1a0a", "hex"));
+  const sent = [{ path: "Shot.PNG" }, { path: "Shot.PNG", name: "notes.md" }, { path: "Shot.PNG", name: "shot" }, { path: "Shot.PNG", mediaType: "application/x-own" }];
+  let last = since;
+  for (const one of sent) {
+    const result = await send({ channel, ...one });
+    assert.ok(!result.isError, result.text);
+    last = (result.structured as { seq: number }).seq;
+  }
+  const posted = await reader.ep.recallChannel(channel, since);
+  const types = posted.messages.map(({ parts }) => parts.map((part) => part.kind === "artifact" ? part.mediaType : part.kind).join());
+  check("without a type the ending of the attachment name decides, any other ending gets the general type, and a named type wins", !posted.unanswered &&
+    JSON.stringify(types) === JSON.stringify(["image/png", "text/markdown", "application/octet-stream", "application/x-own"]), types);
+  return last;
 }
 
 async function checkRefusals(sender: MeshAgent, reader: MeshAgent, workspace: string, args: { channel: string; path: string }, since: number): Promise<void> {
