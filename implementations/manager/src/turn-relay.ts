@@ -220,6 +220,8 @@ export interface TurnRelayDeps {
   lastStoppedAt?(seat: PendingTurn["seat"]): number | undefined;
   /** Says why a seat that is asleep, or whose stop for a sleep has begun, takes no new turn. */
   sleepRefusal?(seat: { name: string; uid: string }): string | undefined;
+  /** Whether a restarted manager may still take this seat back from the one before it. */
+  takingOver?(seat: PendingTurn["seat"]): boolean;
   /** Refuses terminal writes whose accepted epoch is no longer current. */
   assertGoalWriterEpochCurrent(epoch: number): Promise<void>;
   /** Publishes advisory progress without changing the durable terminal outcome. */
@@ -681,6 +683,7 @@ export class TurnRelay {
     const gw = this.goalWriter;
     if (!gw) throw new EpEnvelopeError("unavailable", "the manager goal-writer connection is not standing (SPEC 13.6)");
     if (p.seatDiedAt !== undefined) throw new EpEnvelopeError("expired", `turn "${p.goalId}" cannot yield after its process stopped`);
+    this.assertSeatTaken(p.seat);
     await this.claimTurnHold(p);
     const epoch = this.serviceServe?.grant.epoch ?? 0;
     await this.deps.assertGoalWriterEpochCurrent(epoch);
@@ -730,6 +733,12 @@ export class TurnRelay {
     }
     throw new EpEnvelopeError("not-found", `no pending turn "${goalId}" on this manager`);
   }
+  /** The commit of a seat's answer proves that this manager holds the seat. While it may still take the seat back, the
+   *  answer is refused before its hold is claimed, as one that can pass, and the seat sends it again. */
+  private assertSeatTaken(seat: PendingTurn["seat"]): void {
+    if (this.deps.takingOver?.(seat) && this.deps.turnExecutorEpoch(seat.name, seat.owner, seat.actor, seat.uid) === null)
+      throw new EpEnvelopeError("unavailable", `the manager is still taking over ${seat.name}`, undefined, "not-executed");
+  }
   /** Claim a pending turn's deadline hold before the seat's answer commits: one use, and a hold
    *  that already expired drives the deadline terminal instead and refuses the answer. A once task
    *  with no deadline has no hold. */
@@ -769,6 +778,7 @@ export class TurnRelay {
     if (!p) return this.settledTurnAnswer(key, goalId);
     if (!p.once)
       throw new EpEnvelopeError("failed-precondition", `turn "${goalId}" is a run's turn; turn-unconfirmed reports only a once task, and a run's turn is offered again`);
+    this.assertSeatTaken(p.seat);
     await this.claimTurnHold(p);
     const epoch = this.serviceServe?.grant.epoch ?? 0;
     await this.deps.assertGoalWriterEpochCurrent(epoch);
