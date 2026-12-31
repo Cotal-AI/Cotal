@@ -757,7 +757,7 @@ try {
   // ---- old clients -----------------------------------------------------------------------------------
   const r58 = JSON.parse(readFileSync(new URL("./fixtures/manager-r58-digests.json", import.meta.url), "utf8")) as { commands: Record<string, { input: string; output: string; capability: string }> };
   const current = new Map(managerClusterDocument().commands.map(c => [c.name, c]));
-  const changedInputs = new Set(["prepare-preservation", "run-status", "spawn", "define-persona"]);
+  const changedInputs = new Set(["prepare-preservation", "run-status", "spawn", "define-persona", "ps", "inspect"]);
   const changedOutputs = new Set(["status", "ps", "inspect", "run-status", "show-persona", "list-personas", "vitals"]);
   const drifted = Object.entries(r58.commands).filter(([name, d]) => {
     const c = current.get(name);
