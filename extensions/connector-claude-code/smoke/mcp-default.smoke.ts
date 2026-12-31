@@ -69,6 +69,9 @@ try {
 
   const none = build({ mcpServersExclusive: true, mcpServers: {} });
   check("an explicit empty selection isolates native MCP sources", none.args.includes("--strict-mcp-config") && Object.keys(config(none).mcpServers).join() === "cotal");
+  check("only an exclusive selection turns Claude's own browser tools off", none.args.includes("--no-chrome") && !ordinary.args.includes("--no-chrome"));
+  const browser = build({ mcpServersExclusive: true, mcpServers: {}, launchOptions: { chrome: "" } }).args;
+  check("browser tools asked for by name come after that and win", browser.lastIndexOf("--chrome") > browser.lastIndexOf("--no-chrome"));
   check("an exclusive selection does not forward native user MCP secrets", none.env?.USER_MCP_SECRET === undefined);
   const shared = { declared: { command: "node", env: { TOKEN: "${SHARED_MCP_SECRET}" } } };
   const selected = build({ mcpServersExclusive: true, mcpServers: shared });

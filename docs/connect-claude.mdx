@@ -566,7 +566,8 @@ To load Cotal alone, use:
 cotal spawn --harness claude --share-tools none
 ```
 
-These selections use Claude's strict MCP configuration mode.
+These selections use Claude's strict MCP configuration mode and turn off Claude in Chrome.
+Add `--opt chrome=` to give that agent browser tools.
 Carried resumes also use strict mode in their private home.
 They do not copy your connected-account credentials or other operator profiles.
 
