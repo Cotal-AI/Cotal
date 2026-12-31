@@ -309,7 +309,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
         launchOptions: z
           .record(z.string(), z.unknown())
           .optional()
-          .describe("Optional connector-specific launch options: an opaque key→value map the chosen connector forwards raw to its own host form (claude CLI flags, OpenCode agent config); a connector with no option surface (Hermes) rejects any, and malformed keys are refused."),
+          .describe("Options for the chosen connector. Malformed keys are refused. Hermes takes no options. For OpenCode, use the `permission` map. New starts reject `permissions`; see [OpenCode permissions](opencode-connector-reference.mdx#permissions)."),
         cwd: z
           .string()
           .optional()
