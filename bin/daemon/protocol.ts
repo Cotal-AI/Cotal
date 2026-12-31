@@ -355,6 +355,8 @@ export interface HostedManager {
   readonly unitUnconfirmedSince?: number;
   readonly reason?: string;
   readonly lastRefusal?: string;
+  /** The space refused this instance of the agent host and gave no reason. A person can register this computer again in its place. */
+  readonly refusedInstance?: string;
   readonly next?: string;
   readonly lastStop?: "graceful" | "terminated" | "killed";
   readonly observedAt?: string;

@@ -608,5 +608,5 @@ const STEPS: Record<string, string> = {
   applications: "Looking for your agent apps…",
 };
 const DOING: Record<string, string> = {
-  "Finish turning it off": "Turning it off…", "Remove old registration": "Removing the old registration…", "Try again": "Trying again…",
+  "Finish turning it off": "Turning it off…", "Remove old registration": "Removing the old registration…", "Register again": "Registering this computer again…", "Try again": "Trying again…",
 };

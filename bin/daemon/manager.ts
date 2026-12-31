@@ -45,7 +45,7 @@ import { hostedManagerChildren, hostToWithdraw, HostedWorkflowsActive } from "./
 import { generationRetries } from "./generation-retry.js";
 import { appendManagerLog, managerExitReason, managerLogLines, managerStartupLine, managerStderrTail, observeChildExit, redactConsoleLinks, safeDiagnostic } from "./manager-unit-log.js";
 import { nextExitRun, type ExitRun } from "./manager-exits.js";
-import { connectorRefusal, isManagerStartFailureCode, isManagerStatusScopeRefused, ManagerStartupError, managerStartupCode, managerStatusScopeRefusal, repairConnectorGeneration, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { authorityRefusalNext, connectorRefusal, isManagerStartFailureCode, isManagerStatusScopeRefused, ManagerStartupError, managerStartupCode, managerStatusScopeRefusal, repairConnectorGeneration, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import {
   observeGenerationWork,
   holdGenerationWorkflows,
@@ -169,6 +169,7 @@ export interface Live {
   accessObservation?: { child: ManagerChild; observedAt: string };
   timer?: ReturnType<typeof setTimeout>;
   retryAt?: number; // when `timer` starts this Manager again
+  registersAgain?: string; // the refused instance that the person chose to replace, for the next launch
   asking?: AbortController; // while a start asks whether this is still the same space
   healthTimer?: ReturnType<typeof setTimeout>;
   healthTask?: Promise<void>;
@@ -702,8 +703,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const refuse = (l: Live, reason: string, next: string, code?: ManagerStartFailureCode, deferredWindowsTarget?: string) => {
     reason = safeDiagnostic(reason).slice(0, 1500);
     l.startupFailure = code;
-    l.deferredWindowsTarget = deferredWindowsTarget;
-    l.view = { ...l.view, state: "refused", startupPhase: undefined, connection: undefined, reason, lastRefusal: reason, next };
+    l.deferredWindowsTarget = deferredWindowsTarget; l.registersAgain = undefined;
+    l.view = { ...l.view, state: "refused", startupPhase: undefined, connection: undefined, reason, lastRefusal: reason, next, refusedInstance: code === "permission-denied" ? l.view.refusedInstance : undefined };
     persistRefusal(l);
     notify();
     return l.view;
@@ -960,7 +961,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (entry.mode !== "user" || entry.userAuth?.remote !== true) return refuse(l, "hosted Managers require a registered user-auth participant space", "use `cotal manager start` from the folder that hosts the space", "space-unavailable");
     if (!loadIdpSession(home, entry.userAuth.idp.url)) return refuse(l, "the daemon has no sign-in for this space's provider", `run \`cotal daemon login --idp ${entry.userAuth.idp.url}\`, then \`cotal daemon setup --space ${space}\``, "sign-in-required");
     // However the space stood before, it is on its way from here on.
-    l.view = { ...l.view, state: "starting", connection: undefined, reason: undefined, lastRefusal: undefined, next: undefined, observedAt: undefined };
+    l.view = { ...l.view, state: "starting", connection: undefined, reason: undefined, lastRefusal: undefined, refusedInstance: undefined, next: undefined, observedAt: undefined };
     try { await named(l, "connectors", writer.reconcile(space), notify); }
     catch (error) {
       const reason = `${CONNECTOR_SETUP_REFUSAL}: ${error instanceof Error ? error.message : String(error)}`;
@@ -1011,17 +1012,17 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let nativeReason: string | undefined, nativeCode: ManagerStartFailureCode | undefined;
     let authorityTerminal = false;
     let authorityStatus: number | undefined;
-    let authorityDenial: ManagerAuthorityDenialKind | undefined;
+    let authorityDenial: ManagerAuthorityDenialKind | undefined, refusedInstance: string | undefined;
     const stderr = managerStderrTail();
     const env = managerLaunchEnv(version);
-    const args = [...argv, "__machine-manager", "--space", space, "--runtime", "pty", "--console-port", "0", "--session-directory", home, "--expected-connector-generation", version, ...(daemonHome !== undefined ? ["--explicit-daemon-home"] : [])];
+    const args = [...argv, "__machine-manager", "--space", space, "--runtime", "pty", "--console-port", "0", "--session-directory", home, "--expected-connector-generation", version, ...(daemonHome !== undefined ? ["--explicit-daemon-home"] : []), ...(l.registersAgain !== undefined ? ["--register-again", l.registersAgain] : [])];
     const session = independentUnits ? loadIdpSession(home, entry.userAuth.idp.url) : undefined;
     const login = session?.sub ? managerLogin(entry.userAuth.idp.url, session.sub, session.token) : undefined;
     const savedBinding = login ? readSavedSpaces(join(home, "daemon", "account-spaces.json")).spaces[space] : undefined;
     const binding = login && { ...login, id: entry.catalogId ?? space, revision: savedBinding?.owner === login.owner ? savedBinding.revision : 0 };
     if (closed || generationPending || l.stopping) return held(l);
     const launched = await launchPinned(beforeLaunch(l, pins), () => closed || generationPending || l.stopping || l.takingBack ? undefined : acquireManagerAdmission(home, daemonHome), (pinArgs): ManagerChild | Promise<ManagerChild> => {
-      l.launched = true; l.launchedAt = performance.now();
+      l.launched = true; l.launchedAt = performance.now(); l.registersAgain = undefined;
       if (independentUnits) writeSecretFileAtomic(daemonManagerIntentFile(space, home), JSON.stringify({ v: 1, space }));
       return independentUnits ? launchManagerUnit(home, space, independentUnits, version, node!, [...args, ...pinArgs], root, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, binding, undefined, control) : spawn(node!, args, {
         cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
@@ -1045,6 +1046,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         authorityTerminal = frame.terminal === true;
         authorityStatus = typeof frame.status === "number" ? frame.status : undefined;
         authorityDenial = managerAuthorityDenialKind(frame.refusal);
+        refusedInstance = authorityStatus === 403 && typeof frame.instanceId === "string" ? frame.instanceId : undefined;
         return;
       }
       if (frame.kind === "manager-ready" && frame.instanceId === instanceId && instanceId !== undefined) {
@@ -1158,11 +1160,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const reason = plainManagerReason(safeDiagnostic(nativeReason ?? (last instanceof Error ? last.message : typeof last === "string" ? last : "the Manager exited before answering status")), "the Manager exited before answering status").slice(0, 1500);
     l.startupFailure = nativeCode ?? managerStartupCode(last);
     if (nativeCode === "manager-cleanup-repair-required") return refuse(l, reason, CLEANUP_REPAIR, nativeCode);
-    if (authorityTerminal) return refuse(l, reason, authorityStatus === 403
-      ? `${authorityDenial === "scope-missing" ? "ask the space owner to grant your cli actor the supervise scope"
-        : authorityDenial === "instance-owned-by-another" ? `sign in with the account that registered this computer's Manager, using \`cotal daemon login --idp ${entry.userAuth.idp.url}\``
-        : "ask the space owner to help with this refusal"}, then run \`cotal daemon setup --space ${space}\``
-      : `run \`cotal daemon login --idp ${entry.userAuth.idp.url}\`, correct the reported cause, then run \`cotal daemon setup --space ${space}\``, l.startupFailure);
+    if (authorityTerminal) {
+      l.view = { ...l.view, refusedInstance };
+      return refuse(l, reason, authorityRefusalNext(space, entry.userAuth.idp.url, { status: authorityStatus, denial: authorityDenial, refusedInstance }), l.startupFailure);
+    }
     l.exits = nextExitRun(l.exits, l.startupFailure);
     const connection = nativeCode === "space-unavailable" && !ready && child.exitCode === 1 && child.signalCode === null &&
       await brokerUnavailable(entry.server, entry.tlsRequired === true) ? await describeLoss(space) : undefined;
@@ -1172,13 +1173,13 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return { ...l.view };
   }
   /** A Manager looks for agent apps when it is launched. One that runs and found none is launched again, unless that was after `asked`. */
-  const start = async (space: string, begun?: () => void, asked = performance.now()): Promise<HostedManager> => {
-    const started = await startRaw(space, asked, begun);
+  const start = async (space: string, begun?: () => void, asked = performance.now(), again?: string): Promise<HostedManager> => {
+    const started = await startRaw(space, asked, begun, again);
     return isWorkflowUpdateWait(started.reason) ? { ...status(space), reason: started.reason } : status(space);
   };
   const generationPendingRefusal = (space: string) => new HostedManagerRefusal("GENERATION_PENDING", "the daemon is stopping or preparing an installed generation transition", command(`wait for the installed generation transition, then run \`cotal daemon setup --space ${space}\``));
   /** `begun` is called once `disconnect` finds this start and can end it. */
-  const startRaw = async (space: string, asked: number, begun: () => void = () => {}): Promise<HostedManager> => {
+  const startRaw = async (space: string, asked: number, begun: () => void = () => {}, again?: string): Promise<HostedManager> => {
     if (attachingUnits) await attachingUnits;
     if (blockedUnits.has(space)) await retryAdoption();
     if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", blockedUnits.get(space)!, "The background service will keep the existing Manager registration.");
@@ -1240,7 +1241,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     }
     if (l.timer) { clearTimeout(l.timer); l.timer = undefined; }
     if (l.healthTask) await l.healthTask;
-    l.stopping = false;
+    l.stopping = false; l.registersAgain = again;
     l.starting = tryLaunch(l);
     begun();
     return l.starting;

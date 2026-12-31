@@ -36,6 +36,7 @@ process.argv[1] = resolve("bin/cotal.ts");
 const control = join(home, "startup-mode");
 writeFileSync(control, "crash");
 const launches = join(home, "exit-launches");
+const chosen = join(home, "register-again");
 // Two spaces whose host exits at every start. `mixed-proof` cycles three different endings; `timeout-proof`
 // ends every start the same way: a typed failure frame, then the authority timeout line.
 const payload = `import { appendFileSync, readFileSync } from 'node:fs';
@@ -52,7 +53,11 @@ if (process.argv.includes('__machine-manager')) {
     if (step === 0) process.stderr.write('Error: Cannot find module node-pty (synthetic crash)\\n', () => process.exit(3));
     else if (step === 1) process.send({ kind: 'manager-start-failure', code: 'space-unavailable' }, () => process.stderr.write(refused, () => process.exit(1)));
     else process.stderr.write(refused, () => process.exit(1));
-  } else if (mode().startsWith('refused:')) process.send({ kind: 'manager-refusal', reason: 'the space refused this Manager', terminal: true, status: 403, code: 'permission-denied', ...JSON.parse(mode().slice(8)) }, () => process.exit(1));
+  } else if (mode().startsWith('refused:')) {
+    const at = process.argv.indexOf('--register-again');
+    appendFileSync(${JSON.stringify(chosen)}, (at < 0 ? 'nothing' : process.argv[at + 1]) + '\\n');
+    process.send({ kind: 'manager-refusal', reason: 'the space refused this Manager', terminal: true, status: 403, code: 'permission-denied', ...JSON.parse(mode().slice(8)) }, () => process.exit(1));
+  }
   else if (mode() === 'outage') process.send({ kind: 'manager-start-failure', code: 'space-unavailable' }, () => process.exit(1));
   else {
     process.stderr.write('Error: Cannot find module node-pty (synthetic crash)\\n');
@@ -121,8 +126,33 @@ try {
     assert.equal(refused.reason, "the space refused this Manager", "the host's own sentence stays the reason");
     assert.match(refused.next ?? "", next, JSON.stringify(answer));
   }
-  writeFileSync(control, "crash");
   console.log("PASS a refused start names the next step for the host's typed reason and a neutral one without it");
+
+  // The Manager names the instance that the space refused without a reason. The person can have that one replaced, and only their own
+  // start says so, to one launch.
+  const launchedWith = () => readFileSync(chosen, "utf8").trim().split("\n").at(-1);
+  const refusing = async (answer: object, again?: string) => {
+    writeFileSync(control, `refused:${JSON.stringify(answer)}`);
+    const { state, refusedInstance, next } = await managers.start("startup-proof", undefined, undefined, again);
+    assert.equal(state, "refused");
+    return { refusedInstance, next, with: launchedWith() };
+  };
+  const named = await refusing({ instanceId: "refused-instance" }), offered = /^choose Register again on this space in the app, or run `cotal daemon repair`; if the space refuses that too, /;
+  assert.deepEqual([named.refusedInstance, named.with], ["refused-instance", "nothing"]);
+  assert.match(named.next ?? "", offered);
+  assert.equal(JSON.parse(readFileSync(join(home, "daemon", spaceSegment("startup-proof"), "manager-refusal.json"), "utf8")).refusedInstance, "refused-instance", "the next service still knows it");
+  assert.equal((await refusing({ instanceId: "refused-instance" })).with, "nothing", "a start by itself asks for no new registration");
+  const second = await refusing({}, "refused-instance");
+  assert.deepEqual([second.refusedInstance, second.with], [undefined, "refused-instance"], "the space refused the new one too");
+  assert.match(second.next ?? "", /^ask the space owner to help with this refusal, then run /);
+  assert.equal((await refusing({ instanceId: "refused-instance" })).with, "nothing", "the choice counts for one launch");
+  for (const other of [{ status: 400, code: "start-failed" }, { status: 401, code: "sign-in-required" }, { status: 404, code: "start-failed" }])
+    assert.equal((await refusing({ instanceId: "refused-instance", ...other })).refusedInstance, undefined, JSON.stringify(other));
+  writeFileSync(control, "crash");
+  assert.equal((await managers.start("startup-proof")).refusedInstance, undefined, "a start that fails another way offers it no more");
+  await refusing({});
+  writeFileSync(control, "crash");
+  console.log("PASS an instance refused without a reason can be replaced, by the person's own start and once");
 
   // A host that exits at every start. The row says how many exits in a row, never a reason that belongs
   // to only some of them, and the agent list says the host is not running yet, not "could not read".

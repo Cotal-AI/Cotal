@@ -1,3 +1,4 @@
+import type { ManagerAuthorityDenialKind } from "@cotal-ai/auth";
 import { openConnectorFolder } from "./connector-folder.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { CONNECTOR_SETUP_REFUSAL, type HostedManager } from "./protocol.js";
@@ -51,6 +52,16 @@ export function connectorRefusal(error: unknown, reason: string): [reason: strin
   catch { /* The folder couldn't be looked at. The failure keeps its own name. */ }
   return open ? [`${CONNECTOR_SETUP_REFUSAL}: ${open}`, "close the folder to other accounts; the daemon retries automatically", "folder-protection"]
     : [reason, "correct the connector failure and retry setup; the daemon will also retry automatically", code];
+}
+
+/** What the space's own refusal of a start leaves to do. `refusedInstance`: it refused this instance and gave no reason, so a new registration may settle it. */
+export function authorityRefusalNext(space: string, idpUrl: string, { status, denial, refusedInstance }: { status?: number; denial?: ManagerAuthorityDenialKind; refusedInstance?: string }): string {
+  const setup = `then run \`cotal daemon setup --space ${space}\``;
+  if (status !== 403) return `run \`cotal daemon login --idp ${idpUrl}\`, correct the reported cause, ${setup}`;
+  if (denial === "scope-missing") return `ask the space owner to grant your cli actor the supervise scope, ${setup}`;
+  if (denial === "instance-owned-by-another") return `sign in with the account that registered this computer's Manager, using \`cotal daemon login --idp ${idpUrl}\`, ${setup}`;
+  if (refusedInstance) return "choose Register again on this space in the app, or run `cotal daemon repair`; if the space refuses that too, ask the space owner to help";
+  return `ask the space owner to help with this refusal, ${setup}`;
 }
 
 export function managerStartupCode(error: unknown, fallback: ManagerStartFailureCode = "start-failed"): ManagerStartFailureCode {

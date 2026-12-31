@@ -129,6 +129,7 @@ export const ROW_COPY = {
   systemSilent: "This computer took too long to start it.",
   silent: "This space hasn't answered for a while.",
   stopped: "Stopped. Choose Try again to connect it.",
+  registrationRefused: "This space refused this computer's registration. Choose Register again to ask for a new one.",
   savedUnusable: "Cotal can't use what this computer saved about this space.",
   folderRefused: "Cotal can't use a folder it needs on this computer.",
   signIn: "Sign in again to use this space.",
