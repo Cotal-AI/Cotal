@@ -1825,7 +1825,7 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          expected=(desktop-release-Linux-X64 desktop-release-Windows-X64 desktop-release-macOS-X64 desktop-release-macOS-ARM64)
+          expected=(desktop-release-Linux-X64 desktop-release-Windows-X64)
           if ! gh release view "$TAG" > /dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes 'Desktop installer validation packages. Check each platform signature before distribution.' \
               || gh release view "$TAG" > /dev/null
@@ -1842,16 +1842,14 @@ jobs:
             native_ok=false
             linux_ok=false
             linux_ended=false
-            mac_ok=false
-            mac_ended=false
             running=1
             # Read the jobs before the artifacts: a build that has ended has already staged what it will stage.
             if native=$(gh api "$jobs_url" --paginate \
-              -q '.jobs[] | select((.name | startswith("native-build")) and .status != "completed") | .name'); then
+              -q '.jobs[] | select((.name | startswith("native-build (windows")) and .status != "completed") | .name'); then
               native_ok=true
               running=$(grep -c . <<< "$native" || true)
             else
-              failed+=("the read of the native builds")
+              failed+=("the read of the Windows build")
             fi
             # Linux is several jobs, and a job that waits for the others is not listed until they have ended. Its stage job
             # stages the artifact, so Linux has ended when that job has completed, or when any Linux job has completed with
@@ -1863,17 +1861,7 @@ jobs:
             else
               failed+=("the read of the Linux jobs")
             fi
-            # macOS stages in two jobs that wait for the builds and the proofs, so they are not listed until those have ended. macOS
-            # has ended when both stage jobs have completed, or when any build or macOS job has completed with a conclusion other
-            # than success: the stage jobs then never run, listed or not.
-            if mac=$(gh api "$jobs_url" --paginate \
-              -q '.jobs[] | select((.name | startswith("mac-")) or (.name | startswith("native-build"))) | "\(.name) \(.status) \(.conclusion // "-")"'); then
-              mac_ok=true
-              if awk '/^mac-stage \(/ && / completed / { stages++ } / completed / && !/ completed success$/ { failed = 1 } END { exit !(stages >= 2 || failed) }' <<< "$mac"; then mac_ended=true; fi
-            else
-              failed+=("the read of the macOS jobs")
-            fi
-            [ "$native_ok" = true ] && [ "$linux_ok" = true ] && [ "$mac_ok" = true ] && [ "$running" -eq 0 ] && [ "$linux_ended" = true ] && [ "$mac_ended" = true ] && final=true
+            [ "$native_ok" = true ] && [ "$linux_ok" = true ] && [ "$running" -eq 0 ] && [ "$linux_ended" = true ] && final=true
             for name in "${expected[@]}"; do
               [[ "$attached" == *" $name "* ]] && continue
               if ! id=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?name=$name" -q '[.artifacts[] | select(.expired | not)] | max_by(.created_at) | .id // empty'); then
@@ -1925,6 +1913,45 @@ jobs:
             $final && { echo "::error::Builds ended without installers for: ${missing[*]}"; exit 1; }
             sleep 30
           done
+      - name: Report incomplete installer publication
+        if: failure()
+        run: echo '::notice::Installer publication failed. This run did not change GitHub Latest.'
+
+  # The macOS installers can come many hours after the others, when jobs wait for the few Mac machines. A job that waits by `needs`
+  # has no time limit and holds no machine, so this one starts once both processors' installers are staged and the others attached.
+  release-mac:
+    needs: [release, mac-stage]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: desktop-release-{macOS,Windows}-*
+          path: installers
+      # The upload replaces a file of the same name, so repeating it is safe.
+      - name: Attach the macOS installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          for name in desktop-release-macOS-ARM64 desktop-release-macOS-X64; do
+            mapfile -d '' packages < <(find "installers/$name" -type f -print0)
+            test "${#packages[@]}" -gt 0
+            for try in 1 2 3; do
+              if gh release upload "$TAG" --clobber "${packages[@]}"; then
+                echo "Attached ${#packages[@]} installers from $name."
+                continue 2
+              fi
+              if (( try < 3 )); then sleep 30; fi
+            done
+            echo "::error::the upload of the installers from $name failed 3 times in a row, so the release is not complete"
+            exit 1
+          done
       # Installed Mac and Windows apps poll releases/latest/download/desktop-latest.json. It is attached
       # after every update bundle it names, and only when all three are there.
       - name: Publish the app update feed
@@ -1954,7 +1981,7 @@ jobs:
         run: echo '::notice::Installer publication failed. This run did not change GitHub Latest.'
 
   promote-release:
-    needs: [native-build, release, mac-proofs, mac-stage, linux-package, linux-daemon, linux-systemd-installed, linux-systemd-hosted, linux-desktop-unit,
+    needs: [native-build, release, release-mac, mac-proofs, mac-stage, linux-package, linux-daemon, linux-systemd-installed, linux-systemd-hosted, linux-desktop-unit,
             linux-rpm-files, linux-rpm-command, linux-deb, linux-deb-service, linux-stage]
     runs-on: ubuntu-24.04
     concurrency:
