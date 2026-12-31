@@ -204,6 +204,11 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
       }
     }
 
+    const chosen = planOf({ mcpServersExclusive: true, mcpServers: {} }).plan.args;
+    check("a seat limited to the servers its launch names also turns the browser tools off", chosen.includes("--strict-mcp-config") && chosen.includes("--no-chrome"), chosen.join(" "));
+    const open = planOf({}).plan.args;
+    check("a seat whose launch names none keeps the person's servers and browser setting", !open.includes("--strict-mcp-config") && !open.includes("--no-chrome"), open.join(" "));
+
     // The first turn, and the conversation a launch keeps.
     const first = planOf({ prompt: "  Read the notes  " });
     check("the first message of a launch with a name travels in the private plan, not in Claude's arguments or the seat's environment", first.plan.prompt === "Read the notes" &&

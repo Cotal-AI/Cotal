@@ -1718,7 +1718,9 @@ override takes precedence; changing the native definition does not rewrite an ov
 An empty Cotal sharing map leaves native discovery enabled.
 
 Use `--share-tools tavily,figma` to load only those declared servers plus Cotal, or
-`--share-tools none` for Cotal alone. These explicit selections use `--strict-mcp-config`.
+`--share-tools none` for Cotal alone. These explicit selections use `--strict-mcp-config` and
+`--no-chrome`, so browser tools you turned on by default with `/chrome` stay out. For an agent with a
+terminal, add `--opt chrome=` to give it browser tools. Claude Code's own artifact server can still load.
 Carried sessions also stay strict and keep their seat-private home; operator profiles and
 connected-account credentials are not copied into them. Native managed policy still applies.
 

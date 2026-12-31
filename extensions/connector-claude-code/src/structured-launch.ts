@@ -178,6 +178,8 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   if (opts.model) args.push("--model", opts.model);
   if (opts.variant) args.push("--effort", opts.variant);
   if (opts.mcpServersExclusive || opts.claudeSeatMode === "first-run-structured" && !folderSettings) args.push("--strict-mcp-config");
+  // Named servers only, so Claude's built-in browser server stays out too, whatever Claude does by default here.
+  if (opts.mcpServersExclusive) args.push("--no-chrome");
   if (!folderSettings) args.push("--setting-sources", "user");
   args.push(...skillPluginArgs(opts.skills), ...ownRecordArgs(opts.workspaceRoot));
   if (opts.resume !== undefined) args.push("--resume", opts.resume, "--fork-session");

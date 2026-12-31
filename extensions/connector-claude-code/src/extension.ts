@@ -132,7 +132,8 @@ function pushMcpConfigArgs(
     // removes after the child exits.
     mcpConfig = writeLaunchArtifact(artifacts, "cotal-mcp-", "mcp.json", JSON.stringify({ mcpServers }, null, 2));
   }
-  if (exclusive) args.push("--strict-mcp-config");
+  // `--strict-mcp-config` leaves Claude's built-in browser server on for a person who enabled it by default.
+  if (exclusive) args.push("--strict-mcp-config", "--no-chrome");
   args.push("--mcp-config", mcpConfig);
 }
 

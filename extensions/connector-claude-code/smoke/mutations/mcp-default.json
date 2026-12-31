@@ -10,8 +10,8 @@
   "mutations": [
     {
       "file": "extensions/connector-claude-code/src/extension.ts",
-      "find": "if (exclusive) args.push(\"--strict-mcp-config\");",
-      "replace": "args.push(\"--strict-mcp-config\");",
+      "find": "if (exclusive) args.push(\"--strict-mcp-config\", \"--no-chrome\");",
+      "replace": "args.push(\"--strict-mcp-config\", \"--no-chrome\");",
       "expectRed": "default launch retains native MCP discovery",
       "name": "restore unconditional strict native exclusion"
     },
