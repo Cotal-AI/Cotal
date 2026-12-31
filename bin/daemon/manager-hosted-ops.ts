@@ -84,16 +84,20 @@ type ApplicationRefresh = {
   refusal: (space: string) => Error;
   stopChild: (l: Live) => Promise<unknown>;
   launch: (l: Live) => Promise<HostedManager>;
+  schedule: (l: Live) => void;
+  /** Whether the space is still turned on here. Turning it off withdraws that before it stops the Manager. */
+  hosted: () => boolean;
   observe: (l: Live) => void;
   /** Called once the Manager's new start is under way. */
   begun: () => void;
 };
 
 export async function refreshHostedApplications(l: Live, child: ManagerChild, deps: ApplicationRefresh): Promise<HostedManager> {
-  const { command, generationCall, generationAttempts, retries, pending, refusal, stopChild, launch, observe, begun } = deps;
+  const { command, generationCall, generationAttempts, retries, pending, refusal, stopChild, launch, schedule, hosted, observe, begun } = deps;
   const { space } = l.view;
   const work = await generationCall(child, randomUUID(), "inspect");
   const changed = () => new Error("the hosted Manager changed before its applications could be refreshed");
+  const turnedOff = () => new HostedManagerRefusal("MANAGER_UNAVAILABLE", `${space} was turned off while its applications were being refreshed`, command(`run \`cotal daemon setup --space ${space}\` to turn it on again`));
   if (work === undefined || l.child !== child) throw changed();
   if (work.workflowsActive) return { ...l.view, reason: new HostedWorkflowsActive(space, work.runId).message };
   if (work.seats > 0) throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${space} holds ${work.seats} active seat(s); its applications cannot be refreshed`, command(`stop the seats through Manager ${l.view.instanceId} in space ${space}, then run \`cotal daemon setup --space ${space}\``));
@@ -115,20 +119,30 @@ export async function refreshHostedApplications(l: Live, child: ManagerChild, de
       if (l.child !== child) throw changed();
       await stopChild(l);
       generationAttempts.delete(child);
+      if (!hosted()) throw turnedOff();
       l.stopping = false;
       l.view = { ...l.view, state: "starting", restarts: l.view.restarts + 1 };
       l.starting = ownStart(l, launch(l).catch((error: unknown) => { l.startupFailure = managerStartupCode(error); throw error; }));
       relaunched = true;
       begun();
       return await l.starting;
+    } catch (error) {
+      if (relaunched) throw error;
+      if (!hosted()) throw turnedOff();
+      if (l.child) throw error;
+      // The Manager has ended by itself, and its exit left the next start to this refresh.
+      l.stopping = false;
+      l.view = { ...l.view, reason: safeDiagnostic(error instanceof Error ? error.message : String(error)).slice(0, 1500) };
+      schedule(l);
+      return { ...l.view };
     } finally {
-      // From its new start on, `stopping` is set by whoever turns the space off meanwhile.
-      if (!relaunched) l.stopping = false;
+      // From its new start on, and once the space is turned off, `stopping` is set by whoever turned it off.
+      if (!relaunched && hosted()) l.stopping = false;
       if (l.child === child) {
         try {
           if (attempt !== undefined) {
             try { await generationCall(child, attempt, "abort"); retries.settle(child, attempt); }
-            catch (error) { retries.keep(child, attempt, error); throw error; }
+            catch (error) { retries.keep(child, attempt, error); }
           }
         } finally { observe(l); }
       }

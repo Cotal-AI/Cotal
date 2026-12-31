@@ -37,6 +37,9 @@
  * (h) A start that was asked for before the running Manager was launched doesn't restart it: that Manager has
  *     looked for the space's applications since. In (d) and (f) the same Manager is restarted by a later start.
  * (i) A refresh says when its new start is under way, and the space can be turned off from then on.
+ * (j) A space that is turned off while its refresh waits for the prepare or for the Manager's end stays off.
+ * (k) A Manager that ends during a refresh, before the refresh stops it, is started again.
+ * (l) A refresh that gives way to an update says so, also when its own rollback is lost.
  *
  * "Another space" is a second loopback participant space on the same broker. A cell that expects its
  * start to work asserts that its Manager starts and answers a status read; a cell that expects a
@@ -204,6 +207,67 @@ async function checkUpdateDuringRefresh(managers: ReturnType<typeof createHosted
   if (!managers.hasLiveChild(space)) await (managers.startWaiting(space) ?? managers.start(space));
 }
 
+/** Begin a refresh and hold it at its Manager's prepare reply. */
+async function refreshHeldAtPrepare(managers: ReturnType<typeof createHostedManagers>, space: string) {
+  const running = await startsAndAnswersWithin(managers, space, 60_000), { pid } = managers.status(space);
+  assert(running.ok && pid, `the space's Manager did not answer: ${JSON.stringify(running.detail)}`);
+  const ipc = holdGenerationReplies(), prepare = ipc.hold(pid, "prepare");
+  const refresh = managers.start(space).then(view => ({ state: view.state, reason: view.reason }), (error: { code?: string; message: string }) => ({ code: error.code, message: error.message }));
+  assert.equal(await Promise.race([prepare.arrived.then(() => "held"), refresh]), "held");
+  return { pid, ipc, prepare, refresh };
+}
+
+async function checkRemovalDuringRefresh(managers: ReturnType<typeof createHostedManagers>, space: string, phase: "prepare" | "stop") {
+  const { pid, ipc, prepare, refresh } = await refreshHeldAtPrepare(managers, space);
+  const gates = [prepare];
+  try {
+    if (phase === "stop") {
+      const retirement = ipc.hold(pid, "inspect");
+      gates.push(retirement);
+      prepare.release();
+      assert.equal(await Promise.race([retirement.arrived.then(() => "held"), refresh]), "held");
+    }
+    const removal = managers.disconnect(space).then(() => "off", (error: Error) => error.message);
+    const withdrawn = await waitFor(() => !managers.status(space).hostingIntent, 5_000);
+    for (const gate of gates) gate.release();
+    const [removed, refreshed] = await Promise.all([removal, refresh]);
+    const { state, hostingIntent, pid: left } = managers.status(space);
+    check(`(j) a space that is turned off during the refresh's ${phase} wait stays off`,
+      withdrawn && removed === "off" && state === "stopped" && !hostingIntent && !managers.hasLiveChild(space), { withdrawn, removed, refreshed, state, hostingIntent, left, live: managers.hasLiveChild(space) });
+  } finally {
+    for (const gate of gates) gate.release();
+    ipc.restore();
+  }
+}
+
+async function checkExitDuringRefresh(managers: ReturnType<typeof createHostedManagers>, space: string) {
+  const { pid, ipc, refresh } = await refreshHeldAtPrepare(managers, space);
+  try {
+    switches.set("exit", space);
+    const ended = await waitFor(() => !managers.hasLiveChild(space), 10_000), refreshed = await refresh;
+    const back = await waitFor(() => managers.status(space).state === "answering" && managers.hasLiveChild(space), 60_000), after = managers.status(space);
+    check("(k) a Manager that ends during a refresh is started again", ended && back && after.pid !== pid, { ended, refreshed, after });
+  } finally { ipc.restore(); }
+}
+
+async function checkRefusalWithLostRollback(managers: ReturnType<typeof createHostedManagers>, space: string) {
+  const { ipc, prepare, refresh } = await refreshHeldAtPrepare(managers, space);
+  const update = owner("update-lost-rollback");
+  try {
+    const preparing = managers.prepareGenerationRestart(update).then(() => "prepared", (error: Error) => error.message);
+    await nextTurn();
+    switches.set("drop-abort", space);
+    prepare.release();
+    const [prepared, result] = await Promise.all([preparing, refresh]);
+    check("(l) a refresh that gives way to an update says so, also when its rollback is lost",
+      prepared === "prepared" && !switches.pending("drop-abort", space) && "code" in result && result.code === "GENERATION_PENDING", { prepared, result });
+  } finally {
+    prepare.release();
+    ipc.restore();
+    await managers.abortGenerationRestart(update);
+  }
+}
+
 try {
   await withInstalledServiceSpaces("abort-retry", home, project, ["supervise", "spawn"], 2, async ([space, other]) => {
     // Only the system's own programs, so no agent program of this computer is found.
@@ -281,6 +345,9 @@ try {
 
       await checkRefreshDuringUpdate(managers, space!, other!);
       for (const phase of ["health", "prepare", "stop"] as const) await checkUpdateDuringRefresh(managers, space!, other!, phase);
+      await checkRefusalWithLostRollback(managers, space!);
+      await checkExitDuringRefresh(managers, space!);
+      for (const phase of ["prepare", "stop"] as const) await checkRemovalDuringRefresh(managers, space!, phase);
 
       // (i) The refresh starts the Manager again, and the space is turned off as soon as that start is under way.
       const running = await startsAndAnswersWithin(managers, space!, 60_000), old = managers.status(space!).pid;
