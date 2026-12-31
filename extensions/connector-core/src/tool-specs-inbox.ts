@@ -529,8 +529,15 @@ function droppedNote(channels: readonly string[]): string {
   return `⚠ Some earlier chatter could not be recalled completely on ${namedChannels(channels)} (retention or local safety bounds were reached, or recall could not read the channel).`;
 }
 
+/** A session can follow a pattern, which is no channel that `cotal_history` could read. */
+function channelName(channel: string): string {
+  if (channel === ">") return "every channel";
+  const under = channel.endsWith(".>");
+  return `${under ? "the channels under " : ""}#${attributionSafe(under ? channel.slice(0, -2) : channel).slice(0, 40)}`;
+}
+
 function namedChannels(channels: readonly string[]): string {
-  const named = channels.slice(0, NAMED_DROPPED).map((c) => `#${attributionSafe(c).slice(0, 40)}`).join(", ");
+  const named = channels.slice(0, NAMED_DROPPED).map(channelName).join(", ");
   const rest = channels.length - Math.min(NAMED_DROPPED, channels.length);
   return `${named}${rest ? `, and ${rest} more channel${rest === 1 ? "" : "s"}` : ""}`;
 }

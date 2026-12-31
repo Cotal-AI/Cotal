@@ -619,6 +619,14 @@ for (const status of ["blocked", "handoff"] as const) {
       check("a result that the manager never records is let go with the turn's deadline, and nothing asks on",
         state.faults === 4 && state.pulls === before + 1 && a.activeTurnCount() === 0, { left: state.faults, pulls: state.pulls - before, held: a.activeTurnCount() });
     })(),
+    (async () => {
+      const { a, state } = await seat("away-16");
+      state.faults = 1;
+      const said = await cotalToolSpecs(cfg, "smoke").find((t) => t.name === "cotal_yield")!.run(a, cfg, { status: "blocked", note: "no key" });
+      await sleep(TURN_PULL_RETRY_MS + 1_000);
+      check("a yield the manager did not confirm says that its result is kept and sent again, and it is",
+        said.isError === true && said.text === "Couldn't yield: not now. The result is kept, and this session sends it again by itself while the turn is open." && state.yields.join() === "away-16 blocked no key", { said, yields: state.yields });
+    })(),
   ]);
 }
 
@@ -1982,7 +1990,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 109;
+const EXPECTED_CELLS = 110;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

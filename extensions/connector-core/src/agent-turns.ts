@@ -69,6 +69,10 @@ interface YieldResult { status: "done" | "blocked" | "handoff"; to?: string; not
 const canPass = (code: string | undefined): boolean =>
   code === undefined || ["unavailable", "deadline-exceeded", "resource-exhausted", "internal"].includes(code);
 
+/** The manager's reply to a yield. A refusal that can pass also says that the seat sends the result again. */
+const sayingKept = (r: ControlReply): ControlReply => r.ok || !canPass(r.code) ? r
+  : { ...r, error: `${(r.error ?? "the manager did not confirm it").replace(/\.$/, "")}. The result is kept, and this session sends it again by itself while the turn is open.` };
+
 /** One relayed run turn this seat has pulled and not yet yielded. `surfaced` flips when the
  *  payload has been handed to the host session as context — only a surfaced turn auto-yields
  *  `done` at the turn boundary (an unseen payload was never worked on). */
@@ -678,7 +682,7 @@ export class AgentTurns {
     // The surfaced gate holds for an explicit id too: a yield for a payload the session has not
     // been shown would record work nobody did.
     if (!t.surfaced) return { ok: false, error: this.unshownTurns().includes(t) ? unshownTurnError(t.goalId) : `turn "${t.goalId}" has not been surfaced into this session yet; nothing was seen, so nothing can be yielded for it` };
-    const r = await this.sendYield(t.goalId, result);
+    const r = sayingKept(await this.sendYield(t.goalId, result));
     if (!r.ok) {
       if (canPass(r.code)) { t.result = result; this.pullLater(); }
       return r;

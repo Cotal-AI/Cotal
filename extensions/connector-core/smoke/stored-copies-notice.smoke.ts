@@ -78,8 +78,8 @@ full(250);
 const at250 = await read();
 check("the notice names the count the endpoint reported", at250.split(noteAt(250)).length - 1 === 1 && count(at250) === 0, at250);
 
-const UNREAD = "When this session started, the earlier posts of #flood.a, #flood.b could not all be read. cotal_history reads them, one channel at a time.";
-agent.ep.emit("error", new EarlierPostsUnreadError(["flood.a", "flood.b"], new Error("cut")));
+const UNREAD = "When this session started, the earlier posts of #flood.a, #flood.b, the channels under #team could not all be read. cotal_history reads them, one channel at a time.";
+agent.ep.emit("error", new EarlierPostsUnreadError(["flood.a", "flood.b", "team.>"], new Error("cut")));
 const unreadPeek = await read({ peek: true });
 const unreadRead = await read();
 const unreadAgain = await read();
