@@ -1,5 +1,11 @@
 # @cotal-ai/pi
 
+## 0.255.1
+
+### Patch Changes
+
+- ff79a26: Pi no longer reports a stalled inbox when its current turn has accepted a role request and spends ten minutes working on it.
+
 ## 0.255.0
 
 No changes in this release.
