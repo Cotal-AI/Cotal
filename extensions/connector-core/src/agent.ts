@@ -38,7 +38,7 @@ import { applyAgentHandoff, exportAgentHandoff } from "./agent-handoff.js";
 import { AgentSupervision } from "./agent-supervision.js";
 import { AgentChannels } from "./agent-channels.js";
 import { AgentMessaging, type DmOptions } from "./agent-messaging.js";
-import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js";
+import { AgentTurns, untold, type ActiveTurn, type SettledTurn } from "./agent-turns.js";
 import { AgentPresence } from "./agent-presence.js";
 import { AgentQuiesce } from "./agent-quiesce.js";
 import { AgentOwner } from "./agent-owner.js";
@@ -1005,7 +1005,7 @@ export class MeshAgent extends EventEmitter {
     if (this.quiesced) return 0;
     // An unsurfaced run turn is directed-strength: it wakes regardless of attention, exactly like
     // a DM — a run is waiting on this seat, and holding it costs the run its deadline.
-    const turns = [...this.activeTurns.values()].filter((t) => t.outlived === "ask" || (!t.surfaced && this.offerable(t))).length;
+    const turns = [...this.activeTurns.values()].filter((t) => untold(t) || (!t.surfaced && this.offerable(t))).length;
     return turns + this.inboxWake(skip);
   }
 
@@ -1428,7 +1428,7 @@ export class MeshAgent extends EventEmitter {
   private readonly turns = new AgentTurns({
     _connected: () => this._connected,
     _stopping: () => this._stopping,
-    quiesced: () => this.quiesced,
+    quiesced: () => this.quiesced, drainedAt: () => this.lastInboxDrainedAt,
     activeTurns: () => this.activeTurns,
     claimTurns: (...args) => this.claimTurns(...args),
     config: () => this.config,
@@ -1482,7 +1482,7 @@ export class MeshAgent extends EventEmitter {
     config: () => this.config,
     presence: () => this.logicPort.presence,
     requireConnected: (...args) => this.requireConnected(...args),
-    endTurn: (...args) => this.turns.endTurn(...args), keepTurn: (id) => this.turns.keepTurn(id),
+    endTurn: (...args) => this.turns.endTurn(...args), keepTurn: (...args) => this.turns.keepTurn(...args),
   });
   private inOrder(write: () => Promise<void>, forDeparture = false): Promise<void> { return this.presence.inOrder(write, forDeparture); }
   abandonPresenceWrites(): void { return this.presence.abandonPresenceWrites(); }

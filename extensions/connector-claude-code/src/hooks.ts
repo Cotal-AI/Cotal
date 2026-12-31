@@ -34,7 +34,7 @@ import type { ClaudeEntry } from "./agui-map.js";
 import { recordCarriedFork } from "./carried.js";
 import { recordPermissionMode, recordSessionState } from "./session-state.js";
 import { watchForInterrupt } from "./interrupt-watch.js";
-import { claudeGoesOn } from "./session-gate.js";
+import { claudeTurnEnd } from "./session-gate.js";
 import { TurnRequests } from "./turn-requests.js";
 
 const STOP_TRANSCRIPT_WAIT_MS = 750;
@@ -689,7 +689,6 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     const completed = turnOpen && event === "Stop" && deps.delivery === false;
     closeTurn(agent, event === "Stop");
     const stoppedAt = Date.now();
-    const steps = event === "Stop" && claudeGoesOn(ev) ? "kept" : undefined;
     const finish = async (position?: string | null): Promise<void> => {
       flushEvents(ev.transcript_path);
       // THE TURN TERMINAL, and it has to be a second call rather than part of the flush. The
@@ -709,7 +708,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
       if (position !== null) await closeEvents(stoppedAt, failed, position);
       const condition = failureCondition(ev);
       if (condition) await safeCondition(agent, condition);
-      await safeStatus(agent, "idle", undefined, condition && failureNote(condition), steps);
+      await safeStatus(agent, "idle", undefined, condition && failureNote(condition), claudeTurnEnd(ev));
       // Now idle: if ambient channel chatter was held while we were busy, ask the channel to
       // wake one turn so its UserPromptSubmit surfaces the batch. (Ack sites are two: the
       // delivery verdict in onReply, and the focus ingest ack-drop for ambient/mentions a focus
@@ -732,7 +731,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // Nothing awaits this turn end, so a fault in it has no caller to reach. The run is
           // still closed where it was checked, the seat still reads idle and the queue is told.
           if (position !== null) await closeEvents(stoppedAt, undefined, position);
-          await safeStatus(agent, "idle", undefined, undefined, steps);
+          await safeStatus(agent, "idle", undefined, undefined, claudeTurnEnd(ev));
           deps.idle?.();
         }
       }).catch(() => {});

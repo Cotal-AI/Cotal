@@ -457,6 +457,7 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async () => {}, setCondition: async () => {} }) as never,
     requireConnected: async () => {},
+    keepTurn: () => false,
     endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); },
   });
   let inFlight = 1;
@@ -491,6 +492,7 @@ function deletionSeat() {
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async (st: string) => { published.push(st); }, setCondition: async () => {} }) as never,
     requireConnected: async () => {},
+    keepTurn: () => false,
     endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); },
   });
   let inFlight = 0;
@@ -585,6 +587,7 @@ function boundarySeat() {
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async () => {}, setCondition: async () => {} }) as never,
     requireConnected: async () => {},
+    keepTurn: () => false,
     endTurn: (goalId, { status: st, note }) => { yielded.push([goalId, st, note].filter(Boolean).join(":")); turns.delete(goalId); },
   });
   let inFlight = 1;
@@ -707,6 +710,7 @@ async function submittedSeat() {
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async (st: string) => { if (st === "offline") atOffline = [...yielded]; published.push(st); }, setCondition: async () => {} }) as never,
     requireConnected: async () => {},
+    keepTurn: () => false,
     endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); turns.delete(goalId); },
   });
   let inFlight = 1;
@@ -820,6 +824,7 @@ function deliverySeat() {
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async () => {}, setCondition: async () => {} }) as never,
     requireConnected: async () => {},
+    keepTurn: () => false,
     endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); turns.delete(goalId); },
   });
   let inFlight = 1;
@@ -956,6 +961,7 @@ function deliverySeat() {
     // The idle write is held until `open()`.
     presence: () => ({ setStatus: async (st: string) => { if (st === "idle") await held; }, setCondition: async () => {} }) as never,
     requireConnected: async () => {},
+    keepTurn: () => false,
     endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); turns.delete(goalId); },
   });
   let inFlight = 1;

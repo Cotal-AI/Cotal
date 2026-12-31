@@ -97,7 +97,7 @@ export class AgentPresence {
    *  another try. `turns` names the run turns that end here, for a status that is written later than
    *  it was reached: the seat may have been shown others since. `"kept"` says that work the agent
    *  started goes on and that its harness begins another host turn when it ends: the run turns shown
-   *  stay open for it, unless the turn failed.
+   *  stay open for it, unless the turn failed ({@link AgentTurns.keepTurn}).
    *
    *  Without a connection this rejects after the wait, but the status counts: the endpoint publishes
    *  it when it binds, and the run turns that end here are yielded then. */
@@ -123,7 +123,7 @@ export class AgentPresence {
       // instead of per connector. `waiting` is not a boundary — a seat blocked on a permission has
       // not finished, and its deadline is what bounds a stuck one.
       if (prev === "working" && (status === "idle" || failure !== undefined))
-        this.endRunTurns(turns === "kept" && failure === undefined ? ends.filter((id) => !this.deps.keepTurn(id)) : ends, failure);
+        this.endRunTurns(failure === undefined ? ends.filter((id) => !this.deps.keepTurn(id, turns === "kept")) : ends, failure);
     }
     if (away) throw away;
     });
