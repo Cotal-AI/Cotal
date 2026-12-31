@@ -233,7 +233,7 @@ export class MeshHandler {
         throw new EpEnvelopeError("unavailable", "the admitting Manager's managed relay generation is not serving", undefined, "not-executed");
       return invokeCommand(this.nc, this.binding.space, service, command, args, opts);
     }
-    if (command === "turn" && service.pinnedInstanceId === undefined && opts.target?.lifecycleUid !== undefined) {
+    if (command === "turn" && service.pinnedInstanceId === undefined && opts.target !== undefined && opts.target.mode !== "self") {
       const allocator = await this.allocatorOf(opts.target.lifecycleUid);
       const reply = allocator === undefined ? undefined : await this.invokeAllocator(allocator, command, args, opts);
       if (reply !== undefined) return reply;

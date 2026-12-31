@@ -954,7 +954,9 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
   const h = mk("ak-15");
   const seat = await spawnSeat(h, "15");
   let siblingRuns = 0;
-  const siblings = await Promise.all(["x", "y", "w"].map(async (tag) => {
+  const siblings: Array<{ stop: () => Promise<unknown> }> = [];
+  // One after the other: two registrations of one endpoint at the same moment refuse each other.
+  for (const tag of ["x", "y", "w"]) {
     const at = { endpoint: EP, instanceId: tag.repeat(26) };
     await provisionEndpointGateOpen(authKv, { ...at, principal: "local.mgr" });
     await registerServiceInstance(kv, {
@@ -966,11 +968,11 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
     const siblingGrant = await authorizeServeGrant(kv, {
       space: SPACE, ...at, epoch, holder: { owner: "local" }, authority, readProcessEpoch: () => epoch, readClusterArtifact,
     });
-    return serveEndpoint(nc, SPACE, siblingGrant, defs.map((d) => ({ ...d, handler: () => {
+    siblings.push(serveEndpoint(nc, SPACE, siblingGrant, defs.map((d) => ({ ...d, handler: () => {
       siblingRuns += 1;
       throw new EpEnvelopeError("internal", "a Manager without the agent ran a command");
-    } })), { public: true }, { resolveTarget: () => undefined });
-  }));
+    } })), { public: true }, { resolveTarget: () => undefined }));
+  }
   await nc.flush();
   const ask = (tok: string, deadline = "1m") => safe(h.ask({ agent: seat, schema: { estimate: "number" }, deadline } as never, stepCtx(tok).ctx));
 
