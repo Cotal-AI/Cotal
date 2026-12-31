@@ -5,6 +5,7 @@ import { watchDaemonGeneration } from "./generation.js";
 import { HostedWorkflowsActive } from "./manager-children.js";
 import { askUntilKnown } from "./ownership.js";
 import { keepProgramCache } from "./program-cache.js";
+import { clearOldRuntimes } from "./old-runtimes-watch.js";
 import { automaticUpdateOutsideDaemon } from "./update-scope.js";
 import { readWorkerTicket, serveWorkerProcess } from "./worker-process.js";
 import type { DaemonPaths } from "./endpoint.js";
@@ -16,6 +17,7 @@ export async function runNativeDaemonWorker(paths: DaemonPaths, home: string | u
   let updates: ReturnType<typeof automaticUpdates> | undefined;
   let stopWatching: (() => void) | undefined;
   let appNode: ReturnType<typeof followAppNode> | undefined;
+  let oldRuntimes: ReturnType<typeof clearOldRuntimes> | undefined;
   let asking = new AbortController();
   const retainUpdate = holdUpdateForRetainStop(() => updates);
   try {
@@ -29,6 +31,7 @@ export async function runNativeDaemonWorker(paths: DaemonPaths, home: string | u
         if (home === undefined) {
           void keepProgramCache(log);
           appNode = followAppNode(paths, version, log);
+          oldRuntimes = clearOldRuntimes(paths, homeCotalDir(), log);
         }
         let owned: boolean | "pending" = "pending";
         asking = new AbortController();
@@ -45,7 +48,7 @@ export async function runNativeDaemonWorker(paths: DaemonPaths, home: string | u
         }, log, (next, reason, meta) => worker.generationPending(next, reason, meta), true, workflowWait, retainUpdate.held);
       },
       holdRetainStop: retainUpdate.hold,
-      async pause() { asking.abort(); appNode?.close(); appNode = undefined; stopWatching?.(); stopWatching = undefined; await updates?.close(); updates = undefined; },
+      async pause() { asking.abort(); appNode?.close(); oldRuntimes?.close(); appNode = oldRuntimes = undefined; stopWatching?.(); stopWatching = undefined; await updates?.close(); updates = undefined; },
     });
-  } finally { asking.abort(); appNode?.close(); stopWatching?.(); await updates?.close(); }
+  } finally { asking.abort(); appNode?.close(); oldRuntimes?.close(); stopWatching?.(); await updates?.close(); }
 }
