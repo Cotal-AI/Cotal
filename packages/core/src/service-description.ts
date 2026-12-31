@@ -10,7 +10,7 @@ export const SERVICE_DESCRIPTION_MAX_CHARACTERS = 200;
  *  bidirectional formatting characters, and whitespace at either end. */
 export const SERVICE_DESCRIPTION_SCHEMA = {
   type: "string", minLength: 1, maxLength: SERVICE_DESCRIPTION_MAX_CHARACTERS,
-  pattern: "^[^\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cs}\\p{Bidi_Control}]+$", not: { pattern: "^\\s|\\s$" },
+  pattern: "^[^\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cs}\\p{Bidi_Control}]+$", not: { pattern: "^(?:\\s|.*\\s$)" },
 } as const;
 const ONE_LINE = new RegExp(SERVICE_DESCRIPTION_SCHEMA.pattern, "u");
 const OUTER_SPACE = new RegExp(SERVICE_DESCRIPTION_SCHEMA.not.pattern, "u");
