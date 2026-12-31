@@ -142,9 +142,32 @@ Install and sign in to [Claude Code](https://code.claude.com/docs/en/setup).
 Managed launches need the terminal `claude` executable on the manager host, or the Claude Code that Claude Desktop downloads.
 
 For a container or CI host without a saved login, provide Claude credentials in the host environment.
-The connector forwards `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and supported cloud-provider credentials.
+The connector forwards `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, and supported cloud-provider credentials.
+A manager that a Cotal command started has them only when you [list their names](#provider-variables).
 See the [deployment example](https://github.com/Cotal-AI/Cotal/blob/main/deploy/README.md) for the environment policy.
 Carried session resumes have [stricter authentication requirements](#resume-a-session).
+
+### Provider variables [#provider-variables]
+
+A managed agent takes its provider variables from its manager's environment. When `cotal up`,
+`cotal manager start` or `cotal acp` starts the manager, a variable you exported in the shell reaches it
+only if `spawn.env` lists the name.
+
+To run Claude Code through a model gateway, add the names to the operator's
+[config file](config-reference.mdx), `~/.config/cotal/config.json` on Linux and macOS. `cotal setup`
+has usually written this file already, so keep its other entries and add this one beside them:
+
+```json
+"spawn": { "env": ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"] }
+```
+
+Then set both variables in the shell that runs `cotal up`. The file holds names, and the values come
+from that shell. List any other credential the same way, such as `CLAUDE_CODE_OAUTH_TOKEN`. Without the
+names the agent starts and joins, and its turns fail because Claude Code is not signed in. A name you
+add later reaches agents once the manager starts again from a shell that sets the variable.
+
+On a computer that runs Cotal's background service, list the names in the same file and set the variables
+[where that service gets its environment](config-reference.mdx#launcher-variables).
 
 ### Install the plugin
 
@@ -520,7 +543,7 @@ where to carry the conversation.
 Before carrying a session:
 
 - Install Claude Code 2.1.234 or later on the manager host.
-- Set `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, or a supported cloud-provider selection in the manager's environment.
+- Set `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, or a supported cloud-provider selection in the [manager's environment](#provider-variables).
   `ANTHROPIC_API_KEY` alone is refused because the seat's private Claude home has no saved approval.
 - On a user-auth mesh, use an operator login with `admin` scope for the transcript transfer.
 

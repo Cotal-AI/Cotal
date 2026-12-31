@@ -1694,8 +1694,8 @@ the seat is available again.
   that name with its id, SHA-256 and modification time. An id this host does not hold resolves
   against the **manager host's** `~/.claude`, as before.
 - A seat-private home holds no login. The manager host needs `CLAUDE_CODE_OAUTH_TOKEN` (from
-  `claude setup-token`), `ANTHROPIC_AUTH_TOKEN`, or a cloud provider selection in its
-  environment; `ANTHROPIC_API_KEY` alone is refused. The private home trusts the authorized
+  `claude setup-token`), `ANTHROPIC_AUTH_TOKEN`, or a cloud provider selection in
+  [its environment](connect-claude.mdx#provider-variables); `ANTHROPIC_API_KEY` alone is refused. The private home trusts the authorized
   launch directory without changing the manager's home. Claude must be 2.1.234 or later.
 - The manager waits for a real outcome: `✓ started` means the agent *joined the mesh*,
   `✗ exited on launch` carries Claude's last output and the seat's exit diagnostic, such as a
