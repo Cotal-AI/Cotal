@@ -404,7 +404,9 @@ const check = (name: string, condition: unknown): void => {
   else { failed++; console.error(`  ✗ FAIL: ${name}`); }
 };
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-async function until(fn: () => boolean | Promise<boolean>, label: string, ms = 25_000): Promise<void> {
+/** Wait for `fn`, a minute by default. A started agent reports after about ten seconds on an idle
+ *  machine with two cores, and after more than twenty on a busy one. */
+async function until(fn: () => boolean | Promise<boolean>, label: string, ms = 60_000): Promise<void> {
   const end = Date.now() + ms;
   while (!await fn()) { if (Date.now() > end) throw new Error(label); await wait(100); }
 }
