@@ -196,6 +196,9 @@ export interface ManagerOptions {
    * manager follows the remote authority path. */
   remoteAuthority?: import("./session-signer.js").RemoteSessionSigner & import("./other-person.js").RegisteredAccount & {
     owner: string;
+    /** The actor of the sign-in this Manager's requests name. The service stores that sign-in as the starter of an agent
+     *  that nobody else asked for (SPEC 13.6). Absent: this Manager can't name it. */
+    signInActor?: string;
     actors: import("@cotal-ai/core").RemoteManagerActors;
     instanceId: string;
     lifecycleUid: string;
@@ -547,6 +550,7 @@ export class Manager {
       onceSeatReconciling: (uid) => this.staticLifecycle.pendingLifecycle(uid),
       lastStoppedAt: (seat) => this.sleepComponent.lastStoppedAt(seat),
       sleepRefusal: (seat) => this.sleepComponent.turnRefusal(seat),
+      takingOver: (seat) => this.preservationComponent.takingOver(seat.name, seat.uid),
       assertGoalWriterEpochCurrent: (epoch) => this.assertGoalWriterEpochCurrent(epoch),
       emitGoalProgress: (ref, epoch, event) => this.emitGoalProgress(ref, epoch, event),
       noticeSeatTurns: (seat) => this.noticeSeatTurns(seat),

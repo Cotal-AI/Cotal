@@ -607,6 +607,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         owner: material.owner,
         account, accountServer,
         actors,
+        signInActor: activateRequest.actor,
         instanceId: state.instanceId,
         lifecycleUid: state.lifecycleUid,
         identities: state.identities,

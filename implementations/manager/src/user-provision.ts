@@ -13,6 +13,7 @@ import {
 } from "@cotal-ai/workspace";
 import { caughtEnvelope } from "./turn-relay.js";
 import { pendingEnrollment, unlabelled } from "./pending-enrollment.js";
+import { enrolledStarter } from "./recorded-starter.js";
 import type { RunHosting } from "./run-hosting.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { Manager } from "./manager.js";
@@ -62,13 +63,14 @@ export interface ProvisionUserAgentOpts {
   onEnrolled?: (enrolled: Pick<ProvisionedUserAgent, "owner" | "lifecycleUid" | "files">) => void;
 }
 
-/** A provisioned user-mode agent, from either arm. Only the hosted arm sets `enrolled`. */
+/** A provisioned user-mode agent, from either arm. Only the hosted arm sets `enrolled`, whose `starter` is the one the
+ *  sign-in service stores. */
 export interface ProvisionedUserAgent {
   owner: string;
   lifecycleUid: string;
   files: { actorToken: string; sentinelCreds: string; health: string };
   launch: UserAuthLaunch;
-  enrolled?: { material: ManagedEnrollment; actorToken: string };
+  enrolled?: { material: ManagedEnrollment; actorToken: string; starter?: string };
 }
 
 /** A user-mode provisioning refusal. `refused` is the host's code when the host refused the
@@ -275,6 +277,9 @@ export class UserProvision {
       return { error: rejectionText(e) };
     }
     const secrets = this.config.secrets;
+    // The spawn request names its run, and the run is admitted for as long as it asks.
+    const starter = opts.delegatedIntent?.parent ?? enrolledStarter(this.remoteAuthority!, opts.spawnRequest && {
+      caller: opts.caller, runStarter: opts.spawnRequest.runId && opts.caller ? this.runHosting?.runAdmission(opts.caller)?.caller : undefined });
     const input = {
       target: {
         actor: name,
@@ -363,7 +368,7 @@ export class UserProvision {
         files,
         launch: { owner: material.owner, actor: name, sentinelCredsPath: files.sentinelCreds, bearerCmd,
           ...(material.channelProfile === undefined ? {} : { channelProfile: material.channelProfile }) },
-        enrolled: { material, actorToken },
+        enrolled: { material, actorToken, starter },
       };
     } catch (e) {
       // Remove launch-file materializations, but retain the pending token and request when the

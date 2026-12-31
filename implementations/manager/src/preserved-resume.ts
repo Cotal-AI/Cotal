@@ -23,6 +23,7 @@ import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { readRetainedSource } from "./retained-source.js";
 import { keptOptionsFile, withoutKeptOptions } from "./kept-launch-options.js";
 import { claudePermissionModePath } from "./launch.js";
+import { sameStarter } from "./recorded-starter.js";
 import { retainedAccess, type RetainedAccess } from "./retained-access.js";
 import { foreignEventChannels } from "./seat-launch.js";
 import type { ManagedAgent } from "./seat-types.js";
@@ -66,7 +67,7 @@ interface PreparedResume {
 }
 
 type MaterializedResume = PreparedResume & { spec: LaunchSpec };
-type RetainedLaunchAuthority = Pick<LaunchOpts, "id" | "creds" | "userAuth" | "role"> & { access: RetainedAccess; rootExpiresAt?: number };
+type RetainedLaunchAuthority = Pick<LaunchOpts, "id" | "creds" | "userAuth" | "role"> & { access: RetainedAccess; rootExpiresAt?: number; starter?: string };
 type RetainedAuthorityPurpose = "relaunch" | "wake" | "adopt-running" | "keep-stopped" | "restart-in-process" | "stop";
 
 /** What {@link PreservedResume} reads from the Manager. Every entry is read at use, so a field the Manager
@@ -866,7 +867,7 @@ export class PreservedResume {
       // The role selects a broker task queue provisioned at spawn.
       if (purpose !== "stop" && adopted.role !== undefined && adopted.role !== entry.role)
         throw new ChangedRetainedAuthority(`retained user authority for ${principal} changed its role from ${entry.role ?? "none"} to ${adopted.role}`);
-      if (adopted.parent !== entry.authorityParent)
+      if (!sameStarter(entry.authorityParent, adopted.parent, this.remoteAuthority))
         throw new ChangedRetainedAuthority(`retained user authority for ${principal} no longer matches the inventory's starter`);
       if (adopted.rootExpiresAt !== undefined && adopted.rootExpiresAt <= Date.now())
         throw new EpEnvelopeError("expired", "the retained agent grant expired", undefined, "not-executed");
@@ -881,6 +882,7 @@ export class PreservedResume {
         access,
         role: adopted.role ?? "",
         rootExpiresAt: adopted.rootExpiresAt,
+        starter: adopted.parent,
         userAuth: attestLaunchOwner({
           owner: entry.identity.owner,
           actor: entry.identity.actor,

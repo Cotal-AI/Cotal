@@ -1244,7 +1244,7 @@ export class SeatStart {
         ...(issued ? { issued } : {}),
         spawner: spawner ?? this.ep.ref().id,
         ...(authenticatedCaller ? { spawnerLifecycleUid: authenticatedCaller.uid } : {}),
-        authorityParent: userLaunch && spawner && parsePrincipalKey(spawner) ? spawner : undefined,
+        authorityParent: enrolled ? enrolled.starter : userLaunch && spawner && parsePrincipalKey(spawner) ? spawner : undefined,
         startedAt: Date.now(),
         control: spec?.control,
         ...(spec ? {} : { handedOff: true as const }),

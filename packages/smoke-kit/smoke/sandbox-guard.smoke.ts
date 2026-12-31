@@ -320,6 +320,7 @@ try {
   );
 
   const semanticDownOnly = new Set([
+    "bin/smoke/update-service-down.smoke.ts",
     "implementations/runtime/smoke/agent-arguments.smoke.ts",
     "implementations/runtime/smoke/mesh-wait.smoke.ts",
     "implementations/runtime/smoke/mesh-monitor.smoke.ts",
