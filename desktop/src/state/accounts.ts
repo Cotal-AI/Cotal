@@ -46,6 +46,8 @@ const without = <T>(all: Readonly<Record<string, T>>, provider: string): Readonl
 export class Accounts extends Store<AccountsState> {
   /** What was said about MCP servers after a sign-in, and how many sign-ins there were then. */
   private mcp: { readonly notice: number; readonly signIns?: number } | undefined;
+  /** What was said after signing out of an account, and what of it still holds once the person is signed in there again. */
+  private readonly signOuts = new Map<string, { readonly notice: number; readonly holds: string }>();
 
   constructor(private readonly app: Context, private readonly service: Service, private readonly spaces: Spaces, private readonly approvals: Approvals, private readonly fixes: Fixes) {
     super({ questions: {}, outcomes: {} });
@@ -75,6 +77,7 @@ export class Accounts extends Store<AccountsState> {
       // The service names the account first, so that the list counts as its own.
       await this.service.read();
       await this.spaces.load(true);
+      this.signedInAgain(provider);
       const kept = keptCredentialsNotice(result);
       if (kept) this.app.tell(kept);
       if (typeof result.mcpNotice === "string" && result.mcpNotice) this.mcp = { notice: this.app.tell(result.mcpNotice), signIns: this.spaces.signIns()?.length };
@@ -143,6 +146,13 @@ export class Accounts extends Store<AccountsState> {
     if (status?.signInFileReadable === true || restarted) return this.cancelRepair();
     // Nothing was known about the service when it was asked, so the first run that is seen stands for the one that refused.
     if (repairRestart !== undefined && repairRun === undefined && run !== undefined) this.set({ repairRun: run });
+  }
+
+  /** The message of the last sign-out goes, except for what still holds. One that the person closed stays closed. */
+  private signedInAgain(provider: string): void {
+    const said = this.signOuts.get(provider);
+    this.signOuts.delete(provider);
+    if (said && this.app.untell(said.notice) && said.holds) this.app.tell(said.holds);
   }
 
   /** What was said about several sign-ins goes once somebody signed out and at most one is left. */
@@ -241,7 +251,7 @@ export class Accounts extends Store<AccountsState> {
 
   private signOut(provider: string, { review, file }: Extract<AccountQuestion, { kind: "sign-out" }>): Promise<void> {
     const target = { provider, localFile: file };
-    const left = (result: Record<string, unknown>, unfinished = false) => conversationLogoutNotice(result, hostOf(provider), this.spaces.label, { address: addressToType(provider), unfinished });
+    const left = (result: Record<string, unknown>, how: { unfinished?: boolean; back?: boolean } = {}) => conversationLogoutNotice(result, hostOf(provider), this.spaces.label, { address: addressToType(provider), ...how });
     return this.app.operations.run(accountKey(provider), { label: `Signing out of ${hostOf(provider)}…`, failure: "Cotal couldn't finish signing out", way: "leave" }, async ({ update }) => {
       try {
         const result = await this.app.bridge.request(logoutRequest(target, reviewedLogout(review)), { onEvent: frame => { if (frame.event === "logout-cleanup") update({ line: "Ending saved conversations…" }); } });
@@ -250,13 +260,13 @@ export class Accounts extends Store<AccountsState> {
         else {
           this.spaces.signedOut(provider);
           const notice = file ? localOnlyLogoutNotice(result) : left(result);
-          if (notice) this.app.tell(notice);
+          if (notice) this.signOuts.set(canonicalProvider(provider), { notice: this.app.tell(notice), holds: left(result, { back: true }) });
         }
       } catch (error) {
         const again = error instanceof DaemonRefusal && error.code === "REVIEW_REQUIRED" && error.review !== undefined ? this.changed(provider, review, error, file) : false;
         const cleared = error instanceof DaemonRefusal && error.code === "OPERATION_PARTIAL" && error.changed?.some(item => item.kind === "local-login" && item.cleared === true && sameProvider(item.idp, provider));
         // The check that follows finds what is left and offers to finish it.
-        if (cleared) { this.spaces.signedOut(provider); this.put("outcomes", provider, { text: left({ ...error.detail, serverRevoked: error.changed!.some(item => item.kind === "idp-session" && item.revoked === true) }, true), action: { kind: "none" }, problem: true }); void this.fixes.watch(); }
+        if (cleared) { this.spaces.signedOut(provider); this.put("outcomes", provider, { text: left({ ...error.detail, serverRevoked: error.changed!.some(item => item.kind === "idp-session" && item.revoked === true) }, { unfinished: true }), action: { kind: "none" }, problem: true }); void this.fixes.watch(); }
         else if (!again) this.refused(provider, error, file, false);
       }
       await this.settle();
