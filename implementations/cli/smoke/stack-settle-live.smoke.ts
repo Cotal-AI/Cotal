@@ -200,7 +200,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { assertSmokeSandboxDown, assertSmokeSandboxTargetDown, createSuite, freePort, listenOn, recordSmokeSandbox, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
 import { CotalEndpoint, deliveryLeaseHolderFor, idFromCreds, LEASE_TTL_MS, leaseKey, mintCreds, mintLifecycleUid, newIdentity, openDeliveryRegistry, type DeliveryLeaseInfo } from "@cotal-ai/core";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
-import { agentLifecycleSecretFilePaths, canonicalLocalProcessPath, codeSpan, shellPath, deliveryCredsKey, findMesh, getSpaceAuth, isCommandFailure, processStopped, resolveOnPath, workspaceSecretStore, MANAGER_DELIVERY_AWARE_MARKER, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, readServiceStopRequest, spaceSegment, stopReservationPath, acquireMaintenanceLock, releaseMaintenanceLock } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, canonicalLocalProcessPath, codeSpan, shellPath, deliveryCredsKey, findMesh, getSpaceAuth, isCommandFailure, processStopped, resolveOnPath, workspaceSecretStore, MANAGER_DELIVERY_AWARE_MARKER, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, readServiceStopReceipts, readServiceStopRequest, spaceKey, spaceSegment, stopReservationPath, acquireMaintenanceLock, releaseMaintenanceLock, type NativeServiceStopRequest } from "@cotal-ai/workspace";
 import { execWords } from "../src/lib/exec-words.js";
 import { findNatsServer } from "../src/lib/nats-bin.js";
 
@@ -1648,21 +1648,53 @@ try {
     const manager = serviceInstances(space, "stack-manager")[0];
     const pid = manager?.record.value.process?.pid ?? null;
     const states = serviceInstanceStore(space).directory();
+    const hook = join(home, "freeze-unconfirmedagents-manager.cjs");
+    const frozenMarker = join(home, "unconfirmedagents-manager-frozen");
+    let first: Run;
     let frozen = false;
-    const watcher = states && pid !== null ? watch(states, (_event, name) => {
-      if (frozen || !String(name ?? "").endsWith(".stop.json")) return;
-      frozen = true;
-      try { process.kill(pid, "SIGSTOP"); } catch { /* the checks below report it */ }
-    }) : undefined;
-    const first = await cliAsync(root, "down", "--with-agents", "--yes", "--json");
-    watcher?.close();
-    let request: string | undefined;
-    try { request = manager && states ? readServiceStopRequest({ space, instanceId: manager.name, launchRequestId: manager.record.value.launchRequestId, stateDirectory: states })?.requestId : undefined; } catch { request = undefined; }
+    if (pid !== null) {
+      writeFreezeBeforeSigtermHook(hook, frozenMarker, pid);
+      const downEnv: NodeJS.ProcessEnv = {
+        ...env,
+        NODE_OPTIONS: `${process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : ""}--require ${JSON.stringify(hook)}`,
+      };
+      try {
+        first = cliAs(downEnv, root, "down", "--with-agents", "--yes", "--json");
+        frozen = existsSync(frozenMarker);
+      } finally {
+        rmSync(hook, { force: true });
+        rmSync(frozenMarker, { force: true });
+      }
+    } else {
+      first = cli(root, "down", "--with-agents", "--yes", "--json");
+    }
     const intent = canonicalLocalProcessPath(MANAGER_SHUTDOWN_INTENT, { root, space });
     const armed = () => { try { return lstatSync(intent).isFile(); } catch { return false; } };
-    if (pid !== null) process.kill(pid, "SIGKILL");
+    if (pid !== null) {
+      try { process.kill(pid, "SIGKILL"); }
+      catch (error: unknown) {
+        if (!(typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH")) throw error;
+      }
+    }
     await until(() => gone(space, "stack-manager"), 10_000);
-    check(`${space}: the unconfirmed --with-agents stop leaves its shutdown intent armed after the manager exits`, started.status === 0 && frozen && first.env?.outcome === "unknown" && request !== undefined && armed(), { up: shown(started), frozen, first: shown(first), request, armed: armed() });
+    const stopContext = manager && states
+      ? { space, instanceId: manager.name, launchRequestId: manager.record.value.launchRequestId, stateDirectory: states }
+      : undefined;
+    let stopRequest: NativeServiceStopRequest | undefined;
+    try { stopRequest = stopContext ? readServiceStopRequest(stopContext) : undefined; } catch { stopRequest = undefined; }
+    const request = stopRequest?.requestId;
+    const receipts = stopContext ? readStopReceiptPhases(stopContext, stopRequest) : [];
+    const isArmed = armed();
+    const detail = { up: shown(started), frozen, first: shown(first), request, receipts, armed: isArmed };
+    if (!frozen || receipts.includes("accepted")) {
+      check(`${space}: setup missed: the manager was not held before the --with-agents stop reached it`, false, detail);
+    } else {
+      check(
+        `${space}: the unconfirmed --with-agents stop leaves its shutdown intent armed after the manager exits`,
+        started.status === 0 && frozen && first.env?.outcome === "unknown" && request !== undefined && isArmed,
+        detail,
+      );
+    }
     const abandoned = cli(root, "down", "--abandon-stop", request ?? "none", "--yes", "--json");
     check(`${space}: down --abandon-stop removes that intent with the request and stops the stack`, abandoned.status === 0 && abandoned.env?.outcome === "ok" && !armed() && gone(space, "stack-broker") && findMesh(space) === undefined, { ...shown(abandoned), armed: armed() });
     const again = cli(root, "up", "--json");
@@ -2507,4 +2539,67 @@ function checkMovedStackRemedies(root: string, moved: string, space: string, pat
   check(`status --space there names the same step with ${launcher}`, status.status === 0 && ((status.env?.result?.hints as string[] | undefined) ?? []).includes(way), status.env?.result?.hints ?? shown(status));
   check(`history --follow there names the same step with ${launcher}`, follow.status === 2 && follow.stdout.includes(JSON.stringify(way)), follow.stdout || shown(follow));
   return status;
+}
+
+/** Preload hook for `down`: freezes the manager and confirms stopped state `T` before sending `SIGTERM`. */
+function writeFreezeBeforeSigtermHook(hookPath: string, markerPath: string, pid: number): void {
+  writeFileSync(hookPath, `
+    const fs = require("node:fs");
+    const { spawnSync } = require("node:child_process");
+    const { syncBuiltinESMExports } = require("node:module");
+    const pid = ${pid};
+    const marker = ${JSON.stringify(markerPath)};
+    const kill = process.kill.bind(process);
+    const word = new Int32Array(new SharedArrayBuffer(4));
+    function stopped() {
+      if (process.platform === "linux") {
+        const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8");
+        return stat[stat.lastIndexOf(")") + 2] === "T";
+      }
+      if (process.platform === "darwin") {
+        const out = spawnSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" });
+        return out.status === 0 && typeof out.stdout === "string" && out.stdout.trim().startsWith("T");
+      }
+      throw new Error("cannot confirm SIGSTOP state on " + process.platform);
+    }
+    function waitForStopped() {
+      const deadline = Date.now() + 20000;
+      while (!stopped()) {
+        if (Date.now() >= deadline) throw new Error("manager SIGSTOP barrier timed out");
+        Atomics.wait(word, 0, 0, 5);
+      }
+    }
+    let frozen = false;
+    process.kill = function (target, signal) {
+      if (target === pid && signal === "SIGTERM" && !frozen) {
+        kill(pid, "SIGSTOP");
+        waitForStopped();
+        frozen = true;
+        fs.writeFileSync(marker, "");
+      }
+      return kill(target, signal);
+    };
+    syncBuiltinESMExports();
+  `);
+}
+
+/** Read every stop-receipt phase present for one manager launch, verifying against the stop request when available. */
+function readStopReceiptPhases(
+  context: { space: string; instanceId: string; launchRequestId: string; stateDirectory: string },
+  stopRequest: NativeServiceStopRequest | undefined,
+): string[] {
+  if (stopRequest) {
+    try { return readServiceStopReceipts(context, stopRequest).map((row) => row.phase); }
+    catch { /* fall back to phase filenames below so diagnostics still list present receipts */ }
+  }
+  const prefix = `.${spaceKey(context.instanceId)}.${spaceKey(context.launchRequestId)}.`;
+  const phases: string[] = [];
+  try {
+    for (const file of readdirSync(context.stateDirectory)) {
+      if (!file.startsWith(prefix)) continue;
+      const phase = /\.(accepted|refused|completed|failed)\.json$/.exec(file)?.[1];
+      if (phase !== undefined && !phases.includes(phase)) phases.push(phase);
+    }
+  } catch { /* directory unreadable */ }
+  return phases;
 }
