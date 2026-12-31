@@ -12,7 +12,7 @@ import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import type { ManagerBinding, ManagerInvocation } from "./manager-withdrawal.js";
 import type { ManagerHost, ManagerIdentity as Identity, ManagerLocation, ManagerTicket as Ticket } from "./manager-host.js";
 import { platformManagerHost } from "./manager-host-platform.js";
-import { logManagerUnit } from "./manager-unit-log.js";
+import { logManagerUnit, safeDiagnostic } from "./manager-unit-log.js";
 import { ManagerStartProgress } from "./manager-start-progress.js";
 import { daemonManagerRoot } from "./manager-root.js";
 import { decodeExternalFrame, guardedFrame, supervisorGate, type SupervisorPins } from "./manager-supervisor.js";
@@ -43,13 +43,16 @@ function readIdentity(host: ManagerHost, file: string, ticket: Ticket): Identity
 
 const launchId = (ticket: Ticket) => createHash("sha256").update(ticket.nonce).digest("hex");
 const exitFile = (where: ManagerLocation) => `${where.identity}.exit`;
+/** Why a start failed. The service asks a running Manager for what it said, and one whose start failed can end before it is asked. */
+const failureFrames = new Set<unknown>(["manager-start-failure", "manager-refusal"]);
 
 function readExit(host: ManagerHost, where: ManagerLocation, id: Identity) {
   try {
-    const row = host.readRecord(exitFile(where)) as { pid?: unknown; launch?: unknown; birth?: unknown; code?: unknown; stderr?: unknown };
+    const row = host.readRecord(exitFile(where)) as { pid?: unknown; launch?: unknown; birth?: unknown; code?: unknown; stderr?: unknown; failure?: unknown };
     if (row?.launch === id.launch && row.pid === id.pid && row.birth === id.birth &&
         typeof row.code === "number" && Number.isSafeInteger(row.code) && typeof row.stderr === "string" && row.stderr.length <= 902) {
-      return { code: row.code, stderr: row.stderr };
+      const failure = Array.isArray(row.failure) ? row.failure.filter((frame): frame is Frame => failureFrames.has((frame as Frame | null)?.kind)) : [];
+      return { code: row.code, stderr: row.stderr, failure };
     }
   } catch { /* Missing or unreadable evidence cannot establish an exit code. */ }
   return undefined;
@@ -97,6 +100,7 @@ export class ManagerUnit extends EventEmitter {
       if (this.requested !== true) this.noteEnding("unexplained", "service-observed-manager-exit");
       const observed = readExit(host, where, id);
       this.exitCode = observed?.code ?? null;
+      for (const frame of observed?.failure ?? []) this.emit("message", frame);
       this.emit("exit", this.exitCode, null, observed?.stderr ?? "");
     }, 250).unref();
   }
@@ -429,7 +433,10 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
     if (startup.line(line)) observations.set("manager-startup-line", { kind: "manager-startup-line", line });
   });
   process.once("exit", (code) => {
-    try { writeSecretFileCreateOnly(exitFile(where), JSON.stringify({ pid: identity.pid, birth, launch: identity.launch, code, stderr: flushLog() })); }
+    // A Manager that became ready got over what it was refused before, so its end has another cause.
+    const failure = (observations.has("manager-ready") ? [] : [...observations.values()] as Frame[]).filter(frame => failureFrames.has(frame.kind))
+      .map(frame => typeof frame.reason === "string" ? { ...frame, reason: safeDiagnostic(frame.reason).slice(0, 1500) } : frame);
+    try { writeSecretFileCreateOnly(exitFile(where), JSON.stringify({ pid: identity.pid, birth, launch: identity.launch, code, stderr: flushLog(), failure })); }
     catch { /* Exit diagnostics cannot affect the Manager's exit. */ }
   });
   return {
