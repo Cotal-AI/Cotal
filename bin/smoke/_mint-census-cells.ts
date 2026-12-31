@@ -15,7 +15,7 @@ import { smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { DAEMON_ENDPOINT_BOOTSTRAPS, REMINTABLE_DAEMON_CREDS } from "@cotal-ai/workspace";
 import {
   BIN_EXCLUDED, argumentsAt, binScripts, binSources, collectCalls, configVocabulary, constInitializer, functionText, listDiff, literalBranches, loginSites, loginsWithKey, namesIn, nonLiteralSites, objectsWithKeys, paramType,
-  parseText, propertyReads, receivers, scopedSites, shippedSources, siteLabel, usesOf, type Parsed, type Site,
+  parseText, propertyReads, receivers, scopedLabel, scopedSites, shippedSources, siteLabel, usesOf, type Parsed, type Site,
 } from "./_mint-source-census.js";
 
 export type CellFn = (name: string, ok: boolean, detail?: unknown) => void;
@@ -52,6 +52,14 @@ const MINT_CREDS_NON_LITERAL: readonly string[] = [
   // A module const naming control-caller-privileged.
   "packages/workspace/src/control/manager.ts :: SCATTER_PROFILE",
 ];
+
+/**
+ * The one shipped call that mints a restore scoped login. verifyLiveRestoreGates reads the recorded endpoint gates of the
+ * restored space with it, on the listener that is already up. Its scope admits message reads of the space's authority
+ * bucket and nothing else, and the login is never handed out. A second call, another scope or another file is red.
+ */
+const GATE_CHECK_FILE = "implementations/cli/src/lib/restore-gates.ts";
+const SCOPED_MINTS: readonly string[] = [`mintCreds @ ${GATE_CHECK_FILE} :: "restore" restore/authority-evidence`];
 
 /** The callers that pass a non-literal role into connectOrThrow, connectOrExit or connectTargetOrThrow. */
 const CONNECT_NON_LITERAL: readonly string[] = [
@@ -98,18 +106,26 @@ const SCOPED_ADD_LOGIN: readonly string[] = [
 /** The scope each isolated broker is started with. */
 const INITIAL_SCOPES: readonly string[] = [
   "implementations/cli/src/commands/backup.ts :: backup",
+  "implementations/cli/src/lib/restore-target-broker.ts :: restore/validate",
   "implementations/cli/src/lib/restore.ts :: restore/<operation>",
   "implementations/cli/src/lib/restore.ts :: restore/initiate",
-  "implementations/cli/src/lib/restore.ts :: restore/validate",
   "implementations/cli/src/lib/rolled-back-runs.ts :: restore/journal",
+];
+
+/** The files that add a login to an isolated broker. restore-gates.ts adds only its own two gate logins, to read and to create the recorded endpoint gates. */
+const BROKER_HOLDERS: readonly string[] = [
+  "implementations/cli/src/commands/backup.ts",
+  "implementations/cli/src/lib/restore-gates.ts",
+  "implementations/cli/src/lib/restore-streams.ts",
+  "implementations/cli/src/lib/rolled-back-runs.ts",
 ];
 
 /** Where startIsolatedBroker is called: the private loopback broker of a backup, a restore and the rolled-back-run inspection. */
 const BROKER_STARTS: readonly string[] = [
   "implementations/cli/src/commands/backup.ts :: createBackup",
+  "implementations/cli/src/lib/restore-target-broker.ts :: startTargetBroker",
   "implementations/cli/src/lib/restore.ts :: openRestoreTarget",
   "implementations/cli/src/lib/restore.ts :: prepareRestore",
-  "implementations/cli/src/lib/restore.ts :: startTargetBroker",
   "implementations/cli/src/lib/rolled-back-runs.ts :: inspectPreviousStore",
 ];
 
@@ -151,9 +167,20 @@ function sourceCells(cell: CellFn, sources: readonly Parsed[]): { mint: Site[]; 
   const { mint, publicJwt, perms, connect, all } = callsOf(sources);
   const literal = mint.filter((s) => s.literal !== undefined).length;
   console.log(`  read ${sources.length} shipped source files: ${mint.length} mintCreds calls (${literal} with a literal profile, ${mint.length - literal} without), ${publicJwt.length} mintPublicUserJwt, ${perms.length} permissionsFor, ${connect.length} profile-taking connect helpers`);
-  const flagged = scopedSites(all).map(siteLabel);
-  cell(`no shipped call of mintCreds, mintPublicUserJwt, permissionsFor or a profile-taking connect helper names restore or backup, or passes a restore or backup scope (${all.length} calls read)`,
-    all.length > 100 && mint.length > 100 && flagged.length === 0, { calls: all.length, flagged });
+  const flagged = scopedSites(all).map(scopedLabel), diffScoped = listDiff(flagged, SCOPED_MINTS);
+  cell(`no shipped call of mintCreds, mintPublicUserJwt, permissionsFor or a profile-taking connect helper names restore or backup, or passes a restore or backup scope, except the one read-only gate check in restore-gates.ts (${all.length} calls read)`,
+    all.length > 100 && mint.length > 100 && diffScoped.added.length + diffScoped.removed.length === 0, { calls: all.length, flagged, diffScoped });
+  const oneMore = (file: string, call: string) =>
+    listDiff([...flagged, ...scopedSites(collectCalls([parseText(file, `async function f() { ${call}; }`)], "mintCreds", 2, 3)).map(scopedLabel)], SCOPED_MINTS).added.length;
+  const gateCheck = 'await mintCreds(auth, id, "restore", { restore: { operation: "authority-evidence" } })';
+  const more = [
+    oneMore("implementations/cli/src/lib/new.ts", gateCheck),
+    oneMore(GATE_CHECK_FILE, gateCheck),
+    oneMore(GATE_CHECK_FILE, 'await mintCreds(auth, id, "restore", { restore: { operation: "initiate", stream } })'),
+    oneMore(GATE_CHECK_FILE, 'await mintCreds(auth, id, "restore", { restore })'),
+  ];
+  cell(`control: the gate check's own call is flagged in another file, a second time in its own file, and there with another or an unreadable scope (${more.join(",")})`,
+    more.every((n) => n === 1), { more });
   const synth = (call: string) => scopedSites(collectCalls([parseText("synthetic.ts", `async function f() { ${call}; }`)], "mintCreds", 2, 3)).length;
   const known = mint.some((s) => s.file === "implementations/cli/src/commands/up-stores.ts" && s.literal === "provisioner");
   const controls = [
@@ -377,10 +404,11 @@ function scopedRowCells(cell: CellFn, sources: readonly Parsed[]): void {
   const members = usesOf(sources, ["addLogin"]).filter((u) => u.kind === "declaration").map((u) => u.file);
   cell(`the ${scopedAdd.length} addLogin calls that name restore or backup, the ${logins.initial.length} initial scopes and the ${starts.length} startIsolatedBroker calls are exactly the pinned ones`,
     diffAdd.added.length + diffAdd.removed.length + diffInitial.added.length + diffInitial.removed.length + diffStarts.added.length + diffStarts.removed.length === 0, { diffAdd, diffInitial, diffStarts });
-  const brokerTypes = ["implementations/cli/src/lib/restore-streams.ts", "implementations/cli/src/lib/rolled-back-runs.ts", "implementations/cli/src/commands/backup.ts"]
+  const diffHolders = listDiff(recv, BROKER_HOLDERS.map((f) => `${f} :: broker`));
+  const brokerTypes = BROKER_HOLDERS
     .flatMap((f) => usesOf([file(f)], ["IsolatedBroker"]).filter((u) => u.kind !== "import").map(() => f));
-  cell(`addLogin is declared once, in isolated-broker.ts, and every call is made on a receiver named broker in the three files that hold an IsolatedBroker (${recv.length} files, ${brokerTypes.length} uses of the type)`,
-    members.length === 2 && members.every((f) => f === "implementations/cli/src/lib/isolated-broker.ts") && recv.length === 3 && recv.every((r) => r.endsWith(" :: broker")) && brokerTypes.length > 10, { members, recv });
+  cell(`addLogin is declared once, in isolated-broker.ts, and every call is made on a receiver named broker in the ${BROKER_HOLDERS.length} pinned files that hold an IsolatedBroker (${brokerTypes.length} uses of the type)`,
+    members.length === 2 && members.every((f) => f === "implementations/cli/src/lib/isolated-broker.ts") && diffHolders.added.length + diffHolders.removed.length === 0 && brokerTypes.length > 10, { members, diffHolders });
   const synthLogin = loginSites([parseText("implementations/cli/src/lib/new.ts", 'async function f(b) { await b.addLogin({ profile: "restore", scope: { operation: "initiate", stream } }); }')]).added
     .filter((s) => s.includes(" :: restore/"));
   cell("control: a synthetic addLogin of a restore scope in another file is reported as a site that is not pinned", listDiff(synthLogin, SCOPED_ADD_LOGIN).added.length === 1, synthLogin);

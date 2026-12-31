@@ -480,7 +480,10 @@ try {
         // A refusal is written straight to the process's own stderr, which the runs above don't see. So the command itself is asked.
         const entry = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url)), connector = new URL("../../../extensions/connector-codex/dist/index.js", import.meta.url).href;
         const free = holdAppStarts("codex");
-        const told = await foregroundCliProbe(entry, connector, caller, { ...process.env, NO_COLOR: "1", COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_CODEX_BIN: process.execPath, COTAL_TELEMETRY: "off" },
+        const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1" };
+        for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
+        Object.assign(env, { COTAL_HOME: home, COTAL_NO_PROMPT: "1", COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_CODEX_BIN: process.execPath, COTAL_TELEMETRY: "off" });
+        const told = await foregroundCliProbe(entry, connector, caller, env,
           ["spawn", "--foreground", "--agent", "codex", "--file", persona, "--server", server, "--space", "fgevents"]).finally(free);
         check("the person whose foreground start is held back reads why", told.code === 2 && told.err.replace(/\s+/g, " ").includes("codex is being signed out on this computer"), told);
       }

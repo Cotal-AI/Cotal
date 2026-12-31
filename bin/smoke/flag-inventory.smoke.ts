@@ -426,8 +426,9 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // `--manager-call` / `--manager-instance` (2026-09): mint a token bound to one manager instance.
   "agent-bearer": {
     flags: [
-      "actor:string", "dir:string", "exchange-url:string", "health-file:string", "manager-call:boolean",
-      "manager-instance:string", "owner:string", "space:string", "token-file:string",
+      "actor:string", "channel-access-material:boolean", "dir:string", "exchange-url:string", "health-file:string",
+      "manager-call:boolean", "manager-instance:string", "owner:string", "service-checked-channels:boolean",
+      "space:string", "token-file:string",
     ],
     positionals: false,
   },
