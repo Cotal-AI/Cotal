@@ -318,7 +318,7 @@ export class CommandDispatch {
   private async epAnyModeAdmin(ctx: EpServeContext): Promise<boolean> {
     if (ctx.subject.target?.mode !== "any") return false;
     if (!(await this.epAdminReach(ctx.subject.caller)))
-      throw new EpEnvelopeError("permission-denied", `an any-mode ${ctx.subject.command} is operator reach; the caller's current ledger grant does not carry "admin" (SPEC 13.2)`);
+      throw new EpEnvelopeError("permission-denied", `an any-mode ${ctx.subject.command} is operator reach; the caller's current ledger grant does not carry "admin" (SPEC 13.2)`, undefined, "not-executed");
     return true;
   }
 
