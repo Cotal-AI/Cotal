@@ -82,7 +82,8 @@ class RowManager extends Manager {
   }
 
   says(name: string): string | undefined {
-    return this.list().find((row) => row.name === name)!.authReason;
+    const row = this.list().find((one) => one.name === name)!;
+    return "authReason" in row ? row.authReason : undefined;
   }
 }
 
