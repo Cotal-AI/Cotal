@@ -176,6 +176,15 @@ test("a verified Linux install already running in the service only needs the app
   assert.equal(view({ app }, linux, ready({ version: OLD, generation: { state: "not-confirmed" } })).summary, "Cotal couldn't confirm the new version is running.", "control: it runs the version before");
   assert.equal(view({ app }, linux, ready({ version: OLD })).summary, expected, "the service still runs the version before");
   assert.equal(view({ app, receipt }, linux, phase("silent")).summary, expected, "the service doesn't answer");
+  const ahead = ready({ version: NEXT, generation: { state: "not-confirmed" } }), newer = `The background service runs Cotal ${NEXT}, which is newer than this app.`;
+  assert.equal(view({ app }, linux, ahead).older, undefined, "one line is enough");
+  for (const known of [{ phase: "idle" }, { phase: "available", version: NEXT }, { phase: "current" }] as const) {
+    const early = view({ app: known }, linux, ahead);
+    assert.doesNotMatch(JSON.stringify(early), /couldn't confirm/, `${known.phase}: the new version runs, and only the updater hasn't been read yet`);
+    assert.equal(early.older?.text, newer, known.phase);
+  }
+  assert.equal(view({ app: { phase: "installing", version: NEXT } }, linux, ahead).progress?.text, `Installing Cotal ${NEXT}…`, "the updater isn't through yet");
+  assert.equal(view({ app: { phase: "idle" } }, linux, ready({ version: OLD, generation: { state: "not-confirmed" } })).summary, "Cotal couldn't confirm the new version is running.", "control: the service runs an older version than this window");
   assert.equal(view({ app: { ...app, version: VERSION } }, linux).summary, `Cotal ${VERSION} is installed.`, "control: this window runs it already");
   assert.doesNotMatch(view({ app: { ...app, installPause: "running" } }, linux, ready({ version: NEXT })).summary, /open this app again/, "control: another install still runs");
   assert.equal(noReceipt.older?.text, `The background service runs Cotal ${NEXT}, which is newer than this app.`);

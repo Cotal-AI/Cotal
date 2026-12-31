@@ -640,9 +640,9 @@ test("Linux: an install that the system made while the window was open is told w
     it.replies["update-policy"] = { policy: "on", schedule: "scheduled", notify: true };
   }, "linux");
   assert.equal(row(it).state, "available");
+  await it.say(working({ version: NEXT }));
   receipt = { ...installed, target: NEXT };
   view = ready;
-  await it.say(working({ version: NEXT }));
   const checks = it.called("app_update_check").length;
   await it.pass(60_000);
   assert.deepEqual([row(it).state, row(it).button], ["reopen-app", undefined], row(it).summary);
@@ -650,6 +650,28 @@ test("Linux: an install that the system made while the window was open is told w
   assert.equal(it.called("app_update_check").length, checks + 1, "the new record starts one check");
   await it.pass(60_000);
   assert.equal(it.called("app_update_check").length, checks + 1, "the same record starts no other");
+});
+
+test("Linux: once the service runs the version that the system installed, the window reads at once how that update stands", async context => {
+  let receipt: object | null = null, view: object = { phase: "idle" };
+  const it = await offered(context, it => {
+    it.commands.app_update_receipt = () => receipt;
+    it.commands.app_update_check = () => view;
+    it.replies["update-policy"] = { policy: "on", schedule: "scheduled", notify: true };
+  }, "linux");
+  const switched = working({ version: NEXT, generation: { state: "not-confirmed" } }), checks = it.called("app_update_check").length;
+  receipt = { ...installed, target: NEXT, phase: "installing" };
+  view = { phase: "installing", version: NEXT };
+  await it.say(switched);
+  assert.equal(it.app.update().progress?.text, `Installing Cotal ${NEXT}…`, "the updater still waits for the service");
+  assert.equal(it.called("app_update_check").length, checks + 1);
+  await it.say(switched);
+  assert.equal(it.called("app_update_check").length, checks + 1, "the same version is no news");
+  receipt = { ...installed, target: NEXT };
+  view = ready;
+  await it.pass(1_000);
+  assert.match(row(it).summary, /^Cotal 0\.231\.0 is installed\. Quit and open this app again to use the new version\.$/);
+  assert.equal(it.app.update().older, undefined);
 });
 
 test("Linux: Check again reads the current view after recovering the first receipt", async context => {
@@ -660,12 +682,12 @@ test("Linux: Check again reads the current view after recovering the first recei
   }, "linux");
   await it.pass(60_000);
   await it.pass(60_000);
+  await it.say(working({ version: NEXT }));
   assert.equal(row(it).button, "Check again");
   const checks = it.called("app_update_check").length;
   await it.app.updates.again();
   assert.equal(it.called("app_update_check").length, checks, "without a new receipt the check is not due");
   receipt = { ...installed, target: NEXT };
-  await it.say(working({ version: NEXT }));
   it.commands.app_update_check = () => {
     assert.equal(it.app.operations.busy("update"), false, "the result operation has ended");
     return ready;
