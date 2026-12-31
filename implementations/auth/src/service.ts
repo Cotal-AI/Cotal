@@ -252,6 +252,9 @@ export interface AuthServiceRuntimeOptions {
   checkedEndpointIngress?: CheckedEndpointIngressOptions;
   /** Trusted space restriction applied to every native payload publish grant. */
   eventPayloadsWithheld?: boolean;
+  /** Tell a removed agent that still holds its secret that it was removed (SPEC §10). Default off: nothing is
+   *  recorded and the refusal stays uniform. No CLI flag sets it. */
+  removedAgentAnswers?: boolean;
   interactiveManagerSelection?: "local-primary";
   /** Process-lifetime cancellation custody quotas. No eviction or automatic restart on exhaustion. */
   runCancelLimits?: RunCancelLimits;
@@ -273,6 +276,8 @@ export function runtimeSelection(options: AuthServiceRuntimeOptions): AuthServic
     throw new Error("Channel access notices require a trusted standing-channel policy reader.");
   if (options.eventPayloadsWithheld !== undefined && typeof options.eventPayloadsWithheld !== "boolean")
     throw new Error("eventPayloadsWithheld must be a boolean when present");
+  if (options.removedAgentAnswers !== undefined && typeof options.removedAgentAnswers !== "boolean")
+    throw new Error("removedAgentAnswers must be a boolean when present");
   if (options.liveRightsChannelPolicy !== undefined && typeof options.liveRightsChannelPolicy !== "function")
     throw new Error("Live rights requires a trusted channel policy reader.");
   assertLiveChannelAdmissionPolicy(options.liveChannelAdmission);
@@ -1294,6 +1299,7 @@ export interface HandlerCtx {
   space: string;
   /** The provider state dir — the AGENT grant type reads its ledger rows fresh per exchange. */
   dir: string;
+  removedAgentAnswers?: boolean;
   /** The authority plane's root-credential ensure — the agent-exchange arm stamps from it (the
    *  human arm stamps inside the bridge). */
   mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string; interactive?: boolean; renewal?: boolean }) => Promise<string>;

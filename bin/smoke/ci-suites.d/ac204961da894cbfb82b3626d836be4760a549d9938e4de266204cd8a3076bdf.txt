@@ -1,0 +1,2 @@
+# What a host records about a removed agent and answers to it: real broker and sign-in service.
+smoke:removed-agent-records:auth

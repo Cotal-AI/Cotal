@@ -2114,6 +2114,21 @@ with a signed denial whose reason names the fence. Neither answer counts against
 refused-exchange budget or a connect limit. A chat session route's 503 body still carries its
 effect outcome.
 
+**Removed agent.** When a host removes a managed agent's grant, it records the removal under the SHA-256
+of that agent's actor secret. The record names the owner, the actor, the lifecycle UID and the time, and
+never the secret. A failure to write this record MUST NOT keep the grant. An agent `/exchange` for a
+bearer whose secret matches no live grant, and whose SHA-256 names a recorded removal of exactly that
+`owner` and `actor`, MUST answer HTTP 401 with the body `{code: "AGENT_REMOVED", lifecycleUid,
+removedAt, error}`. Every other such exchange that fails on the agent or its secret MUST keep one uniform
+HTTP 401 without a `code`, so a caller without the secret learns nothing about whether an agent exists,
+existed or was removed. A host that cannot tell whether the SHA-256 names a recorded removal MUST answer
+HTTP 503 with the body `{code: "AGENT_STATE_UNAVAILABLE", error}` and MUST NOT answer `AGENT_REMOVED`.
+Both answers count against the refused-exchange budget. The host MUST delete the record at the latest 30
+days after the removal, and earlier with the space or with an erasure of its owner. Without a record the
+answer is the uniform refusal. A client MUST NOT report a removal on any other answer, on a broker's
+refusal or on silence. The answer grants nothing, ends nothing and changes no retry interval.
+A host MAY leave this off; it then records nothing and answers the uniform refusal.
+
 **User-mode chat sessions.** The auth service is a minting authority for chat sessions only
 (§13.1). A signed-in human opens one with a fresh IdP proof and the SHA-256 of a holder secret the
 client keeps in memory. The service derives the owner, draws the actor `chat_<26 base32>` and a
