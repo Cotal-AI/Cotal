@@ -125,7 +125,7 @@ export interface RunHostingContext {
   readonly auth: SpaceAuth | undefined;
   /** The liveness rows of the space's Managers. A host with a signer reads them before it takes back a run. */
   readonly liveManagers?: () => Promise<ManagerLeaseInfo[]>;
-  /** How long a run that no live Manager has is left alone when another one started it. Default: one minute. */
+  /** How long a run that no live Manager drives is left alone when another one started it. Default: one minute. */
   readonly orphanWaitMs?: number;
   readonly log: (line: string) => void;
   /** Private directory for the note of a released run this process is still retrying.
@@ -916,7 +916,7 @@ export class RunHosting {
     }
   }
 
-  /** With `orphans`, the one later look at runs that no live Manager had at boot. */
+  /** With `orphans`, the one later look at runs that no live Manager drove at boot. */
   private scheduleTakeBackRetry(attempt: number, orphans = false): void {
     if (this.stopping) return;
     const delay = orphans ? this.ctx.orphanWaitMs ?? ORPHAN_WAIT_MS : TAKE_BACK_RETRY_DELAYS_MS[attempt];
@@ -936,7 +936,7 @@ export class RunHosting {
 
   /** Retry the inventory read, not individual launch failures. No drive is launched until the
    *  scan completes, so repeating a failed scan cannot repeat a partial set of launches. With
-   *  `orphans`, a run that another Manager started and no live one has is taken too. */
+   *  `orphans`, a run that another Manager started and no live one drives is taken too. */
   private async takeBack(retrying = false, orphans = false): Promise<boolean> {
     if (this.stopping || this.ctx.canClaimInternally?.() === false) return false;
     let inherited: { runId: string; revision: number; epoch: number; fencingToken: number; source: string; file?: string; admission: RunAdmissionView }[] = [];
@@ -1013,7 +1013,7 @@ export class RunHosting {
     if (this.stopping) return true;
     if (elsewhere > 0) this.ctx.log(`workflow-run boot reconcile: left ${elsewhere} run(s) recorded running to the managers that ${this.remote ? "admitted" : "have"} them`);
     if (orphaned > 0) {
-      this.ctx.log(`workflow-run boot reconcile: ${orphaned} run(s) recorded running belong to a manager that is not live; this manager takes them over in a minute if no other has them by then`);
+      this.ctx.log(`workflow-run boot reconcile: ${orphaned} run(s) recorded running are driven by no live manager; this manager takes them over in a minute if none drives them by then`);
       this.scheduleTakeBackRetry(0, true);
     }
     if (inherited.length === 0) {

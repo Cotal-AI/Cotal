@@ -1274,23 +1274,40 @@ try {
       const left = await orphan();
       const holderA = left?.holder.slice(0, left.holder.lastIndexOf(".")) ?? "";
       const row = (instanceId: string, holder: string) => ({ instanceId, holder, runtime: "pty", root: "/elsewhere", pid: 1, since: Date.now() });
-      const hostFor = (live: ReturnType<typeof row>[]) => {
+      const hostFor = (live: ReturnType<typeof row>[], instanceId = mintLifecycleUid()) => {
+        const id = principalKey(DEV_OWNER, newIdentity().id).key;
         const host = new RunHosting({
-          space: spaceA, servers: brokerA.servers, endpoint: "manager", instanceId: mintLifecycleUid(), liveManagers: async () => live, orphanWaitMs: 1_500,
-          holder: { id: principalKey(DEV_OWNER, newIdentity().id).key, lifecycleUid: mintLifecycleUid() }, auth, log: (line: string) => void lines.push(line),
+          space: spaceA, servers: brokerA.servers, endpoint: "manager", instanceId, liveManagers: async () => live, orphanWaitMs: 1_500,
+          holder: { id, lifecycleUid: mintLifecycleUid() }, auth, log: (line: string) => void lines.push(line),
         });
         hosts.push(host);
-        return host;
+        return { host, live: row(instanceId, id) };
       };
-      // The manager that started the run is live again under a new process, or another live one took the run over.
-      for (const live of [[row(instanceA, "local.restarted")], [row(mintLifecycleUid(), holderA)]]) await hostFor(live).reconcile();
+      const takenBy = async (host: InstanceType<typeof RunHosting>, epoch: number) =>
+        await until(async () => { const v = await host.status({ runId: orphanId }); return v.status?.epoch === epoch ? v : undefined; }, 15_000);
+      const first = left?.epoch ?? 0;
+      // The live manager that drives the run started it, or took it over.
+      for (const live of [[row(instanceA, holderA)], [row(mintLifecycleUid(), holderA)]]) await hostFor(live).host.reconcile();
       await wait(4_000);
-      c("a run stays alone when its manager is live again, and when another live manager has it", (await orphan())?.epoch === left?.epoch && hosts.every((h) => h.liveCount === 0), { left, now: await orphan() });
-      const heir = hostFor([]);
-      await heir.reconcile();
-      c("a run that no live manager has is not taken at once", heir.liveCount === 0 && (await orphan())?.epoch === left?.epoch, { left, now: await orphan() });
-      const taken = await until(async () => { const v = await heir.status({ runId: orphanId }); return v.status?.epoch === (left?.epoch ?? 0) + 1 ? v : undefined; }, 15_000);
+      c("a run stays with the live manager that drives it", (await orphan())?.epoch === first && hosts.every((h) => h.liveCount === 0), { left, now: await orphan() });
+
+      // The starter is gone and another manager takes the run. The starter comes back and leaves it there. Then the other one restarts.
+      const instanceB = mintLifecycleUid();
+      const heir = hostFor([], instanceB);
+      await heir.host.reconcile();
+      c("a run that no live manager drives is not taken at once", heir.host.liveCount === 0 && (await orphan())?.epoch === first, { left, now: await orphan() });
+      const taken = await takenBy(heir.host, first + 1);
       c("and is taken over after the wait, with its question still open", taken !== undefined && pending(taken, "Ship it?") !== undefined, { left, now: await orphan() });
+      const starter = hostFor([heir.live], instanceA);
+      await starter.host.reconcile();
+      await wait(4_000);
+      const kept = await orphan();
+      await heir.host.stop();
+      const restarted = hostFor([starter.live], instanceB);
+      await restarted.host.reconcile();
+      const back = await takenBy(restarted.host, first + 2);
+      c("a manager that restarts gets back a run it took over, also when the one that started it is live without it",
+        kept?.epoch === first + 1 && starter.host.liveCount === 0 && back !== undefined && pending(back, "Ship it?") !== undefined, { kept, now: await orphan() });
     } finally {
       Object.assign(console, real);
       await beside?.stop({ withAgents: true });
@@ -1557,7 +1574,7 @@ await successorRelay?.close();
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 135;
+const EXPECTED_CELLS = 136;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;

@@ -17,6 +17,8 @@ import { ReadRulesUnavailable, type ReadRuleOptions } from "./read-rules.js";
 import { chatStream, dinboxSubject, FANOUT_DURABLE, isConcreteChannel, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, managerLeaseKey, memberKey, parsePrincipalKey } from "./subjects.js";
 import type { DeliveryClass, MembershipRecord, Plane3Entry } from "./types.js";
 
+const leaseOf = (row: Uint8Array): ManagerLeaseInfo => JSON.parse(new TextDecoder().decode(row)) as ManagerLeaseInfo;
+
 /** What the durable backstop reads from its endpoint. State is read when it is used, never copied,
  *  and every method is looked up on the endpoint at call time. The connection-scoped handles stay
  *  fields of the endpoint, which drops them on reconnect; the component reads and sets them there. A peer
@@ -282,11 +284,17 @@ export class EndpointDurableBackstop {
    *  revision PER KEY and drops keys whose final state is a marker, so a peer's DEL can only retire that
    *  peer's own key and can never mask a live one. */
   async readManagerLease(): Promise<ManagerLeaseInfo | undefined> {
-    return (await this.readManagerLeases())[0];
+    // The newest row alone is decoded, so a damaged one of another manager does not fail the probe.
+    const [newest] = await this.managerLeaseRows();
+    return newest === undefined ? undefined : leaseOf(newest);
   }
-  /** Every live manager liveness lease of the space, the newest write first. Absence and a failed read are told
-   *  apart as {@link readManagerLease} does. */
+  /** Every live manager liveness lease of the space, the newest write first. A damaged row throws, as a failed
+   *  read does: without it nobody can say who is live. */
   async readManagerLeases(): Promise<ManagerLeaseInfo[]> {
+    return (await this.managerLeaseRows()).map(leaseOf);
+  }
+  /** The live rows of {@link readManagerLeases}, not decoded. Absence and a failed read are told apart. */
+  private async managerLeaseRows(): Promise<Uint8Array[]> {
     if (!this.conn.nc) return [];
     try {
       const jsm = this.conn.jsm ?? (this.conn.jsm = await jetstreamManager(this.conn.nc));
@@ -318,7 +326,7 @@ export class EndpointDurableBackstop {
         if (op === "DEL" || op === "PURGE" || m.data.length === 0) continue;
         live.push({ data: m.data, seq: m.seq });
       }
-      return live.sort((a, b) => b.seq - a.seq).map((row) => JSON.parse(new TextDecoder().decode(row.data)) as ManagerLeaseInfo);
+      return live.sort((a, b) => b.seq - a.seq).map((row) => row.data);
     } catch (e) {
       // ABSENCE MUST BE PROVEN, NOT INFERRED FROM A FAILED READ. Exactly two outcomes mean "genuinely
       // no manager": 10037, no message on the subtree, and a missing bucket — this probe is open-only
