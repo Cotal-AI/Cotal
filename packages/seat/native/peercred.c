@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <sys/file.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -299,7 +300,15 @@ static napi_value ExecCurrentProcess(napi_env env, napi_callback_info info) {
     }
   }
   if (!failure && args[0][0] != '/') failure = "native executable must be absolute";
-  if (!failure) { execv(args[0], args); failure = strerror(errno); }
+  if (!failure) {
+    /* Node marks its standard handles close-on-exec. Without this the new program starts with none of them. */
+    for (int fd = 0; fd <= 2; fd++) {
+      int flags = fcntl(fd, F_GETFD);
+      if (flags >= 0) fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC);
+    }
+    execv(args[0], args);
+    failure = strerror(errno);
+  }
   for (uint32_t i = 0; i < count; i++) free(args[i]);
   napi_throw_error(env, NULL, failure);
   return NULL;

@@ -708,6 +708,9 @@ try {
       && bounded.includes("<redacted>") && !bounded.includes("eyJ") && !bounded.includes("COTAL_IDP_TIMEOUT_MS")
       && bounded.startsWith("daemon service launch ") && /x\n\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z <redacted>\n$/.test(bounded)
       && Buffer.byteLength(bounded) <= 64 * 1024 + 128, bounded.slice(0, 200));
+    check("the journal, or a terminal, gets the same text as the log, credentials replaced too", logging.stdout.length === 100_026
+      && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z x{100000}\n$/.test(logging.stdout) && logging.stderr.endsWith(" <redacted>\n") && bounded.endsWith(logging.stderr),
+    { out: logging.stdout.slice(0, 60), error: logging.stderr });
     check("native launch log is private", process.platform === "win32" || (lstatSync(log).mode & 0o777) === 0o600);
     check("previous native log retains the refusal", existsSync(previousLog) && readFileSync(previousLog, "utf8") === refusalLog);
     const restarted = launchNative();
@@ -772,6 +775,9 @@ try {
     check("each line of one chunk is stamped, and a trailing partial line is stamped when the process ends",
       stampOf(stampLines[5])?.[2] === "first" && stampOf(stampLines[6])?.[2] === "second" && stampOf(stampLines[7])?.[2] === "no newline at the end" && stampLines.length === 8 && stampText.endsWith("\n"), stampLines.slice(4));
     if (process.platform !== "win32") {
+      check("each stream gets its own lines as the log has them, a trailing partial line at the end of the process included",
+        stampRun.stderr === [1, 2, 3, 5, 6].map(at => `${stampLines[at]}\n`).join("") && stampRun.stdout === [4, 7].map(at => `${stampLines[at]}\n`).join(""),
+        { out: stampRun.stdout, error: stampRun.stderr });
       // The macOS service: launchd opens daemon.log, append only, and hands it to the daemon as stdout and stderr.
       // The daemon stamps in place, through those streams. It starts no launch line, no rotation and no second file.
       const macState = join(root, "launchd-state");

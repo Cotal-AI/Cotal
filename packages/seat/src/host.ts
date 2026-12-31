@@ -85,7 +85,7 @@ function native<K extends keyof HostNative>(name: K): NonNullable<HostNative[K]>
   return fn as NonNullable<HostNative[K]>;
 }
 
-/** Replace the Linux process without changing its systemd MainPID. */
+/** Replace the Linux process without changing its systemd MainPID. The new program keeps its standard input and output. */
 export function execCurrentProcess(args: string[]): never {
   return native("execCurrentProcess")(args);
 }
