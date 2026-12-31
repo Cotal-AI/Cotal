@@ -345,10 +345,11 @@ export function restStayLines(manager: StayingManager, rest: Exclude<RestOutcome
 export function restingLines(record: RestRecord | undefined, root: string, finish = true): string[] {
   if (!record || record.agents.length === 0) return [];
   const names = record.agents.map((agent) => agent.name), since = new Date(Math.min(...record.agents.map((agent) => agent.askedAt))).toISOString();
+  const host = { space: record.space, root }, keep = restartAsleepStep(host);
   return [
     `An update to Cotal ${record.targetVersion} put ${named(names)} to sleep on the agent host for ${record.space} at ${since}. Messages for ${names.length > 1 ? "them" : "it"} are kept.`,
     ...holderLines(record.space, record.waitingFor, ({ since: from }) => `Waiting since ${new Date(from).toISOString()}: `),
-    ...(record.waitingFor.some(({ never }) => never) ? [`The update can't go on while that agent runs. To restart the agent host, which ends the agents that still run: ${restartAsleepStep({ space: record.space, root })}`] : []),
+    ...(record.waitingFor.some(({ never }) => never) ? [`The update can't go on while that agent runs. To restart the agent host, which ends ${keep ? "the agents that still run" : "its agents, the sleeping ones too"}: ${keep ?? restartStep(host)}`] : []),
     ...(finish ? [`Run \`cotal update\` to finish it. That wakes ${names.length > 1 ? "them" : "it"}.`] : []),
   ];
 }

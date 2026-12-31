@@ -74,10 +74,11 @@ export function restartStep(manager: LocalManager, stack: ManagerStack = manager
 }
 
 /** The same where agents sleep for an update. `cotal down` leaves them asleep, and `--with-agents` would end them too.
- *  They wake once the Manager runs the installed version. */
-export function restartAsleepStep(manager: LocalManager, stack: ManagerStack = managerStack(manager)): string {
+ *  They wake once the Manager runs the installed version. Undefined in a space that signs in elsewhere, where no such
+ *  step is known: {@link restartStep} ends the sleeping agents there. */
+export function restartAsleepStep(manager: LocalManager, stack: ManagerStack = managerStack(manager)): string | undefined {
   const space = shellPath(manager.space);
-  if (stack === "remote") return `${restartStep(manager, stack)}.`;
+  if (stack === "remote") return undefined;
   const down = `cd ${shellPath(manager.root)} && cotal down`;
   if (stack === "recorded") return `\`${down} --space ${space} && cotal up --space ${space}\`.`;
   return `\`${down}\`, then start it again the way you started it and run \`cotal update\`.`;
@@ -134,12 +135,13 @@ export function noMoveLines(manager: StayingManager, right: Exclude<MoveRight, "
   const effect = asleep
     ? startsAgents ? "" : " No new agent can start there until it restarts."
     : ` Its agents keep working${startsAgents ? "" : ", but no new agent can start there until it restarts"}.`;
+  const keep = asleep ? restartAsleepStep(manager, manager.stack) : undefined;
   return [
     `${stay} Moving it needs the \`admin\` scope in this space, which your grant does not have.${effect}`,
     "To finish the update, whoever runs this space stores your grant again with `cotal auth grant` and `admin` added to its `--scope`. That replaces the whole grant, so they name its other fields as `cotal auth grants` shows them. Then run `cotal update` again.",
-    asleep
-      ? `To restart it instead: ${restartAsleepStep(manager, manager.stack)} That wakes the agents an update had put to sleep. \`cotal down\` ends an agent that is not asleep.`
-      : `To restart it instead, which ends its agents: ${restartStep(manager, manager.stack)}`,
+    keep
+      ? `To restart it instead: ${keep} That wakes the agents an update had put to sleep. \`cotal down\` ends an agent that is not asleep.`
+      : `To restart it instead, which ends its agents${asleep ? ", the sleeping ones too" : ""}: ${restartStep(manager, manager.stack)}`,
   ];
 }
 

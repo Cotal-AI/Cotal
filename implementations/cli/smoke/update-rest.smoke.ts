@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { daemonManagerRoot, homeCotalDir, localProcessPath, shellPath, stackJournalPath } from "@cotal-ai/workspace";
+import { daemonManagerRoot, homeCotalDir, localProcessPath, recordMesh, shellPath, stackJournalPath } from "@cotal-ai/workspace";
 import type { ManagerReply } from "@cotal-ai/workspace/control";
 import { readRestRecord, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestDeps, type RestHost } from "../src/commands/update-rest.js";
 import { updateServices } from "../src/commands/update-services.js";
@@ -450,6 +450,8 @@ try {
       " Its agents keep working.", " Its agents keep working, but no new agent can start there until it restarts.", " No new agent can start there until it restarts.", "",
     ]);
     check("where an update left agents asleep, the restart it names keeps them");
+    const elsewhere = `\`cd ${shellPath(at.root)} && cotal manager restart --with-agents --yes --space lab\``;
+    assert.equal(noMoveLines({ ...staying, stack: "remote" }, "denied", false, true)[2], `To restart it instead, which ends its agents, the sleeping ones too: ${elsewhere}`);
   }
   {
     process.env.COTAL_HOME = join(folder, "home");
@@ -460,6 +462,13 @@ try {
     assert.equal(serviceMovesLine(hosted), "The background service is moving the agent host for lab to Cotal 9.9.9 and has put its agents to sleep for that. It wakes them by itself. `cotal daemon status` shows how it goes.");
     assert.equal(serviceMovesLine(stack), undefined, "the record of a stack is the update's own");
     check("agents that the background service has asleep for a move are left to it");
+    recordMesh({
+      space: "lab", server: "nats://127.0.0.1:9", mode: "user", root: stack.root, origin: "manual", ts: new Date(0).toISOString(),
+      userAuth: { provider: "cotal", idp: { url: "https://idp.example.test", issuer: "https://idp.example.test", audience: "cotal-mesh" }, remote: true, sentinelCredsPath: join(folder, "sentinel.creds") },
+    });
+    const lines = restingLines({ v: 1, space: "lab", targetVersion: "9.9.9", agents: [{ name: "first", lifecycleUid: "uid-first", round: 0, askedAt: 1 }], waitingFor: [{ agent: "second", reason: "second cannot sleep", never: true, since: 1 }] }, stack.root);
+    assert.ok(lines.includes(`The update can't go on while that agent runs. To restart the agent host, which ends its agents, the sleeping ones too: \`cd ${shellPath(stack.root)} && cotal manager restart --with-agents --yes --space lab\``), lines.join("\n"));
+    check("in a space that signs in elsewhere, the restart it names is said to end the sleeping agents too");
   }
 } finally { rmSync(folder, { recursive: true, force: true }); }
 emitSentinel({ passed: counted.cells(), failed: 0 });
