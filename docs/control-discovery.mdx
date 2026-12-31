@@ -85,7 +85,10 @@ recorded for the caller's credential and does not check that the ceiling's sourc
 so the broker or the endpoint can still refuse a listed command. The answer says this with
 `source: "recorded-ceiling"`. On an open mesh every registered endpoint is listed and `source` is
 `no-permission-system`. Each endpoint row also lists its registered instances, the state each one
-recorded, and whether its command declarations verified. A page holds up to 100 endpoints. When
+recorded, and whether its command declarations verified. A page holds up to 100 endpoints. With
+`query` the tool reads the pages itself and shows the endpoints where every word occurs in the
+endpoint's name or in a command's name. It searches only what this listing shows the agent, and says
+when it did not reach the last page. When
 the registry does not answer, the tool says so and lists nothing; it does not build a list from
 `describe` or presence. A listing drops the session's cached `describe` of every endpoint it lists.
 On a user-auth mesh manager commands ride a separate manager-call credential, so
