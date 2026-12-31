@@ -662,8 +662,10 @@ export class EndpointConnection {
   async connectAndBind(refreshStatic = false): Promise<void> {
     try {
       await this.bindConnection(refreshStatic);
+      this.lifecycle.signInRefusal = undefined;
       if (!this.lifecycle.stopped) this.parts.reconnection.resetRetryDelay();
     } catch (error) {
+      this.lifecycle.signInRefusal = this.parts.credentials.signInRefusal(error);
       if (isAuthRejection(error) || error instanceof PermissionViolationError) this.parts.reconnection.blockRetryHint();
       await this.closeFailedBind();
       throw error;

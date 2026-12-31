@@ -20,6 +20,9 @@ export interface LifecycleState {
   reconnecting: boolean;
   /** One reestablishLoop at a time; concurrent triggers coalesce via rebuild(). */
   reestablishing: boolean;
+  /** Why the latest connect attempt could not sign in, said to every call while the endpoint retries.
+   *  Undefined when that attempt failed for another reason. */
+  signInRefusal?: string;
   /** Wakes for the membership retry loops' pauses (see {@link EndpointReconnect.membershipPause}); stop() runs them all. */
   readonly membershipPauses: Set<() => void>;
   startPromise?: Promise<void>;

@@ -1235,11 +1235,12 @@ export class CotalEndpoint extends EventEmitter {
 
   /** The error message for a guard that finds the endpoint unbound: "reconnecting" during a
    *  rebuild's null window OR an inter-retry backoff (so a concurrent op reports the real
-   *  reason, not "not started" — `reestablishing` spans the whole retry loop incl. backoff),
+   *  reason, not "not started" — `reestablishing` spans the whole retry loop incl. backoff), the
+   *  refusal of the sign-in instead when the last attempt met one,
    *  else "endpoint not started" (genuine pre-start). */
   private notLiveMsg(): string {
     return this.lifecycle.reconnecting || this.lifecycle.reestablishing
-      ? "reconnecting - try again shortly"
+      ? this.lifecycle.signInRefusal ?? "reconnecting - try again shortly"
       : "endpoint not started";
   }
 
