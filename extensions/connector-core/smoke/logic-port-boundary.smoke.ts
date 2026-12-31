@@ -53,7 +53,7 @@ const AGENT_OWNER_SIDE: Record<string, string> = {
   'this.ep.on("connection", (e: { connected: boolean }) => {': "edge listener",
   "return this.ep.presenceWriteFailure();": "lifecycle: connection health",
   "const { owner, actor } = this.ep.principal;": "lifecycle: the local consumer claim",
-  "await this.ep.start();": "lifecycle",
+  "if (!this._connected) await this.ep.start();": "lifecycle",
   "await this.ep.stop();": "lifecycle",
   "const presence = this._transportConnected ? this.ep.presenceWriteFailure() : undefined;": "lifecycle: connection health",
   "const served = await openAgentEndpoint(this.ep, this.agentEndpointOptions());": "principal serve: the agent endpoint",
