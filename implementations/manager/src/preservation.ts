@@ -1221,7 +1221,8 @@ export class Preservation {
     });
     if (canPlace && !canPlace()) return "done";
     const currentEnding = matchingSeatEnding(root, space, name, this.managerInstanceId, identity.lifecycleUid);
-    if (currentEnding?.row.state === "requested") {
+    const stopAsked = currentEnding?.row.state === "requested";
+    if (stopAsked && canPlace) {
       stopSeatRun(handle, EndingNote.requested(currentEnding.target, "takeover-stop"), true);
       await this.awaitHandleExit(handle);
       return "done";
@@ -1275,10 +1276,11 @@ export class Preservation {
         ...recordedKeptLaunch(this.config.workspaceRoot, this.managerInstanceId, record.agent),
       },
     };
-    const ending = currentEnding?.row.state === "running" ? currentEnding.target : (handle.status() === "running" && !currentEnding
+    const ending = stopAsked || currentEnding?.row.state === "running" ? currentEnding?.target : (handle.status() === "running" && !currentEnding
       ? beginSeatEnding(root, space, this.managerInstanceId, identity.lifecycleUid, false) : undefined);
     trackSeatEnding(handle, ending);
-    if (refused) return this.endRefusedSeat(agent, refused);
+    if (refused) return this.endSeatForGood(agent, refused);
+    if (stopAsked) return this.endSeatForGood(agent, "stop-asked");
     this.agents.set(name, agent);
     const { state: _state, ...live } = record;
     try {
@@ -1302,22 +1304,23 @@ export class Preservation {
     return "done";
   }
 
-  /** Stop a seat whose lifecycle the service refused for good. It is never listed as an agent of this Manager.
-   *  Until its exit is proved both of its records stay, so the next check finds the same seat again. After that
-   *  nothing is left to check. */
-  private async endRefusedSeat(a: ManagedAgent, reason: RemoteRetainedAgentRefusalReason): Promise<ReleasedAdoptionOutcome> {
+  /** End a released seat whose lifecycle the service refused for good, or whose stop was asked for while no Manager
+   *  held it. It is never listed as an agent of this Manager. Until its exit is proved both of its records stay, so
+   *  the next check finds the same seat again. After that nothing is left to check. */
+  private async endSeatForGood(a: ManagedAgent, reason: RemoteRetainedAgentRefusalReason | "stop-asked"): Promise<ReleasedAdoptionOutcome> {
+    const seat = reason === "stop-asked" ? "stopped seat" : "refused seat";
     const unstopped = this.stopHandle(a, true, { kind: "stopped-shutdown" });
     try {
       if (unstopped !== undefined) throw new Error(unstopped);
       await this.awaitHandleExit(a.handle);
     } catch (e) {
       a.handle.release?.();
-      console.error(`! ${a.name}: the refused seat's exit is not proved (${rejectionText(e)}); its record stays and the Manager tries again`);
+      console.error(`! ${a.name}: the ${seat}'s exit is not proved (${rejectionText(e)}); its record stays and the Manager tries again`);
       return "retry";
     }
     const target = this.parts.seatStop.teardownTarget(a);
-    // A revoked lifecycle can still be active at the service. The other reasons say that nothing is left to retire.
-    const owed = reason === "revoked";
+    // A stopped or revoked lifecycle can still be active at the service. The other reasons say that nothing is left to retire.
+    const owed = reason === "stop-asked" || reason === "revoked";
     // From here the retirement goes on by itself. Only a record whose retirement could not be written down stays.
     if (!owed || this.deps.recordPendingRetirement(target, true)) this.dropSeatRecord(a);
     this.logSeatReaped(a, { kind: "stopped-shutdown" });
@@ -1329,7 +1332,7 @@ export class Preservation {
     const failure = await this.deprovision(target).then(() => undefined, rejectionText);
     const left = [unshredded.length ? describeCleanupFailures(unshredded) : undefined, failure].filter(Boolean).join("; ");
     if (left)
-      console.error(`! ${a.name}: the refused seat ended, but the cleanup of its lifecycle ${a.lifecycleUid} did not finish (${left}); it is ${owed ? "" : "not "}tried again`);
+      console.error(`! ${a.name}: the ${seat} ended, but the cleanup of its lifecycle ${a.lifecycleUid} did not finish (${left}); it is ${owed ? "" : "not "}tried again`);
     return "done";
   }
 }

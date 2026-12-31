@@ -1,5 +1,5 @@
 /**
- * A typed refusal of a released seat's lifecycle ends its wait, and nothing else does
+ * A typed refusal of a released seat's lifecycle ends its wait, and so does a stop that a person asked for
  * (`implementations/manager/smoke/adopt-typed-refusal.smoke.ts`).
  *
  * At start, a Manager validates each released seat's lifecycle before it takes the seat back. When the host
@@ -7,13 +7,16 @@
  * claims it, stops it gracefully and retires it as a despawn does, and its seat record and released reference
  * are removed. `unknown-lifecycle` proves nothing of the kind, because a host restored from a backup has no
  * record of a younger agent. That seat stays held, untouched, for a later check, as it does after any untyped
- * failure, a read error or timeout included. The lines below start no process: the runtime
+ * failure, a read error or timeout included. A seat that a person ended while no Manager held it is retired the
+ * same way, whatever its program still does when the Manager starts. The lines below start no process: the runtime
  * and the Manager's hooks are fakes, and the records live under a temporary workspace root. The cases of
  * `_released-seat-retries.ts` run first, through a real Manager; one of them starts two seats that end at once.
  * Those of `_ended-access-row.ts` follow: what the list says about an agent that this Manager runs.
  *
- * Lines (T1 to T3 one per final reason, W1, P1, U1 to U3 guards):
+ * Lines (T1 to T3 one per final reason, S1, S2, W1, P1, U1 to U3 guards):
  *  - Tn a final refusal: the seat is claimed, stopped, deprovisioned, and its record and reference removed;
+ *  - S1 a seat with a recorded stop request is deprovisioned, and its record and reference removed;
+ *  - S2 so is one whose program still runs, after it was stopped;
  *  - W1 a refused seat whose pending retirement cannot be written down is still cleaned up, once;
  *  - P1 a typed refusal of a seat with a live retained control endpoint sends that endpoint no request;
  *  - U1 guard: an untyped refusal leaves the seat unclaimed, running, and its record and reference on disk;
@@ -26,10 +29,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONTROL_PROTOCOL_VERSION, REMOTE_RETAINED_AGENT_REFUSAL_REASONS, type AgentHandle, type ControlEndpoint, type RemoteRetainedAgentRefusalResult } from "@cotal-ai/core";
 import { startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
+import { EndingNote } from "@cotal-ai/seat";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
 import { writeRetainedControlRecord } from "../src/control-custody.js";
 import { Preservation, type PreservationDeps } from "../src/preservation.js";
 import { RetainedAgentRefusalError } from "../src/remote-authority.js";
+import { beginSeatEnding, bindSeatEnding } from "../src/seat-ending.js";
 import { readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
 import type { ManagerConfig } from "../src/manager-config.js";
 import type { ManagerStartState } from "../src/manager-start-state.js";
@@ -54,6 +59,7 @@ const MATERIAL = "retained-refusal-fixture";
 const DIGEST = createHash("sha256").update(MATERIAL).digest("hex");
 const fileRef = (path: string) => ({ kind: "file" as const, path, sha256: DIGEST });
 const uidOf = (i: number) => String(i).padStart(26, "u");
+const INSTANCE = uidOf(98);
 
 function seed(name: string, lifecycleUid: string, id: string): void {
   const configPath = join(root, `${name}.md`);
@@ -62,7 +68,7 @@ function seed(name: string, lifecycleUid: string, id: string): void {
   for (const path of [configPath, tokenPath, sentinelPath]) writeFileSync(path, MATERIAL, { mode: 0o600 });
   writeSeatRecord(root, {
     version: "cotal-seat-record/v1",
-    instanceId: "refusal-instance",
+    instanceId: INSTANCE,
     crashes: [],
     agent: {
       space, name,
@@ -81,16 +87,22 @@ function seed(name: string, lifecycleUid: string, id: string): void {
 
 type Seat = { claims: number; stops: number; running: boolean };
 function refusalOf(name: string, lifecycleUid: string, reason: (typeof REMOTE_RETAINED_AGENT_REFUSAL_REASONS)[number]): RetainedAgentRefusalError {
-  return new RetainedAgentRefusalError({ v: 1, kind: "manager-retained-agent-refusal", space, owner, actor: name, instanceId: "refusal-instance",
+  return new RetainedAgentRefusalError({ v: 1, kind: "manager-retained-agent-refusal", space, owner, actor: name, instanceId: INSTANCE,
     managerLifecycleUid: uidOf(99), requestId: "r", registrationProof: "p", serveEpoch: 1, target: { owner, actor: name, lifecycleUid }, reason } as RemoteRetainedAgentRefusalResult);
 }
 
-/** One Manager start and a second check over one released seat, whose authority read fails with `failure`. Its pending
- *  retirement can be written down only when `written`. */
-async function start(name: string, lifecycleUid: string, failure: Error, written = true): Promise<{ seat: Seat; deprovisions: number; adopted: boolean; authorityChecks: number }> {
+/** One Manager start and a second check over one released seat, whose authority read fails with `failure`, or answers when
+ *  its stop was `asked` for. Its pending retirement can be written down only when `written`. */
+async function start(name: string, lifecycleUid: string, failure: Error | { asked: true; running: boolean }, written = true): Promise<{ seat: Seat; deprovisions: number; adopted: boolean; authorityChecks: number }> {
   const id = `${"c".repeat(31)}${lifecycleUid.slice(-1)}`;
   seed(name, lifecycleUid, id);
-  const seat: Seat = { claims: 0, stops: 0, running: true };
+  const seat: Seat = { claims: 0, stops: 0, running: failure instanceof Error || failure.running };
+  if (!(failure instanceof Error)) {
+    const ending = beginSeatEnding(root, space, INSTANCE, lifecycleUid, false);
+    if (!ending) throw new Error("the stop note could not be written");
+    bindSeatEnding(ending, root, space, name, lifecycleUid);
+    EndingNote.requested(ending, "held-seat-stop");
+  }
   const exits = new Set<() => void>();
   const handle = (): AgentHandle => ({
     name, kind: "pty", reference: { kind: "pty", id },
@@ -112,7 +124,8 @@ async function start(name: string, lifecycleUid: string, failure: Error, written
     fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
     validateRetainedAuthority: async (entry: { name: string; identity: { lifecycleUid: string } }) => {
       if (entry.name === name && entry.identity.lifecycleUid === lifecycleUid) authorityChecks++;
-      throw failure;
+      if (failure instanceof Error) throw failure;
+      return { access: {} };
     },
     watchExit: () => {},
     recordContinuityAtStop: () => {},
@@ -130,7 +143,7 @@ async function start(name: string, lifecycleUid: string, failure: Error, written
     deprovision: async () => { deprovisions++; },
   } as unknown as PreservationDeps;
   const config = { workspaceRoot: root, space, execution: "local", preserveStopTimeoutMs: 2_000 } as unknown as ManagerConfig;
-  const state = { managerInstanceId: "refusal-instance", userMode: true } as unknown as ManagerStartState;
+  const state = { managerInstanceId: INSTANCE, userMode: true } as unknown as ManagerStartState;
   const preservation = new Preservation(config, deps, state, { seatStop: { teardownTarget: (a: ManagedAgent) => ({ name: a.name, lifecycleUid: a.lifecycleUid }) } } as never);
   const quiet = console.error;
   console.error = () => {};
@@ -155,6 +168,15 @@ try {
     grade(line, seat.claims === 1 && seat.stops === 1 && !seat.running && deprovisions === 1 && !disk.record && !disk.reference && !adopted,
       { claims: seat.claims, stops: seat.stops, deprovisions, ...disk, adopted });
   }
+  for (const [n, running] of [[1, false], [2, true]] as const) {
+    const line = `S${n} a seat with a recorded stop request whose program ${running ? "still runs" : "ended"} is deprovisioned, and its record and reference removed`;
+    lines.push(line);
+    const name = `asked_${n}`, uid = uidOf(i++);
+    const { seat, deprovisions, adopted } = await start(name, uid, { asked: true, running });
+    const disk = onDisk(name);
+    grade(line, !seat.running && deprovisions === 1 && !disk.record && !disk.reference && !adopted,
+      { claims: seat.claims, stops: seat.stops, running: seat.running, deprovisions, ...disk, adopted });
+  }
   {
     const line = "W1 a refused seat whose retirement cannot be written down is cleaned up once and keeps its record, and the next check leaves it to that retirement";
     lines.push(line);
@@ -175,7 +197,7 @@ try {
     server.on("connection", () => { connections++; });
     await new Promise<void>((resolve, reject) => { server.once("listening", () => resolve()); server.once("error", reject); });
     try {
-      writeRetainedControlRecord(root, { version: 1, space, name, lifecycleUid: uid, instanceId: "refusal-instance", control });
+      writeRetainedControlRecord(root, { version: 1, space, name, lifecycleUid: uid, instanceId: INSTANCE, control });
       const { seat, deprovisions, adopted } = await start(name, uid, refusalOf(name, uid, "revoked"));
       grade(line, connections === 0 && seat.stops === 1 && deprovisions === 1 && !adopted,
         { connections, sessionReads, stops: seat.stops, deprovisions, adopted });
@@ -207,4 +229,4 @@ try {
 let passed = 0, failed = 0;
 for (const line of lines) { if (graded.get(line)) passed++; else failed++; }
 console.log(`adopt typed refusal: ${passed} passed, ${failed} failed`);
-process.exitCode = failed === 0 && !fatal && lines.length === REMOTE_RETAINED_AGENT_REFUSAL_REASONS.length + 3 + (process.platform === "linux" ? 1 : 0) ? 0 : 1;
+process.exitCode = failed === 0 && !fatal && lines.length === REMOTE_RETAINED_AGENT_REFUSAL_REASONS.length + 5 + (process.platform === "linux" ? 1 : 0) ? 0 : 1;
