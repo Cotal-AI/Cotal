@@ -612,6 +612,15 @@ function clearRead(agent: MeshAgent, items: readonly InboxItem[]): void {
   if (items.length) lastRead.set(agent, items.map((i) => i.id));
 }
 
+/** What a reply says beside its messages: possible repeats, and stored copies or posts that were dropped. */
+function readNotes(agent: MeshAgent, storedSeen: number, omittedSeen: number): string {
+  const repeats = agent.inboxPending("pull-only").filter(item => item.possibleRepeat).length;
+  return [
+    repeats ? `${repeats} possible repeat${repeats === 1 ? "" : "s"} after restart. Check what was done before acting.` : "",
+    storedSeen ? storedCopiesNote(agent.storedCopiesLimit) : "", omittedSeen ? localOverflowNote(omittedSeen) : "",
+  ].filter(Boolean).join("\n");
+}
+
 /** The `cotal_inbox` tool spec. `emptyInboxNote` is `cotalToolSpecs`'s parameter of that name. */
 export function inboxToolSpecs(emptyInboxNote?: (read: readonly string[]) => string | undefined): CotalToolSpecDecl[] {
   return [
@@ -651,11 +660,7 @@ export function inboxToolSpecs(emptyInboxNote?: (read: readonly string[]) => str
         // reply exists and its caller is still there. A recall that throws or a caller that goes keeps it.
         const storedSeen = agent.storedCopiesFull;
         const omittedSeen = agent.omittedChannelPosts;
-        const repeats = agent.inboxPending("pull-only").filter(item => item.possibleRepeat).length;
-        const lossNotes = [
-          repeats ? `${repeats} possible repeat${repeats === 1 ? "" : "s"} after restart. Check what was done before acting.` : "",
-          storedSeen ? storedCopiesNote(agent.storedCopiesLimit) : "", omittedSeen ? localOverflowNote(omittedSeen) : "",
-        ].filter(Boolean).join("\n");
+        const lossNotes = readNotes(agent, storedSeen, omittedSeen);
         let gaps: string[] = [];
         const reply = (text: string): ToolResult => {
           if (gaps.length && !keeps()) agent.noteDroppedShown(gaps);
