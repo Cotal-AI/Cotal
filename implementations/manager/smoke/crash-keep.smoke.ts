@@ -563,7 +563,7 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
   const expectedReads = ["boot-other-rights", "boot-retired", "boot-revoked", "boot-signed-out", "boot-unknown"];
   if (unreadableAuthority) expectedReads.push("boot-sign-in-unreadable");
   assert.deepEqual(asked.sort(), expectedReads.sort());
-  const wake = await preValidateWakeAuthority(successor, successor["config"], successor["startState"], "boot-unknown", unknown);
+  const wake = await preValidateWakeAuthority(successor, successor["config"], successor["startState"], "boot-unknown", unknown as AsleepSeatRecord);
   assert.ok(!wake.ok && wake.reply.ok === false && /boot-unknown is still asleep: the space does not know this agent\./.test(wake.reply.error ?? ""), JSON.stringify(wake));
   assert.ok(readSeatRecord(root, space, "boot-unknown"), "a refused wake keeps the record");
   if (unreadableAuthority) {
