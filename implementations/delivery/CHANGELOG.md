@@ -1,5 +1,12 @@
 # @cotal-ai/delivery
 
+## 0.255.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.255.0
+  - @cotal-ai/workspace@0.255.0
+
 ## 0.254.0
 
 ### Minor Changes

@@ -1,5 +1,11 @@
 # @cotal-ai/connector-codex
 
+## 0.255.0
+
+### Patch Changes
+
+- d96da9c: Codex no longer reports a stalled inbox just because a turn spends ten minutes working on a role request.
+
 ## 0.254.0
 
 ### Minor Changes

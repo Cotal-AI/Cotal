@@ -1,5 +1,26 @@
 # cotal-ai
 
+## 0.255.0
+
+### Patch Changes
+
+- d812bbe: When a space refuses this computer, its row says why and what to do next. Before, the installed background service could miss that answer and only say that the agent host ended and is tried again.
+- Updated dependencies [912e63b]
+- Updated dependencies [bd7b8a6]
+- Updated dependencies [d96da9c]
+- Updated dependencies [4a2fb15]
+  - @cotal-ai/seat@0.255.0
+  - @cotal-ai/manager@0.255.0
+  - @cotal-ai/connector-core@0.255.0
+  - @cotal-ai/auth@0.255.0
+  - @cotal-ai/cli@0.255.0
+  - @cotal-ai/delivery@0.255.0
+  - @cotal-ai/registry@0.255.0
+  - @cotal-ai/runtime@0.255.0
+  - @cotal-ai/core@0.255.0
+  - @cotal-ai/owner-session@0.255.0
+  - @cotal-ai/workspace@0.255.0
+
 ## 0.254.0
 
 ### Minor Changes
