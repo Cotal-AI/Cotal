@@ -214,6 +214,40 @@ try {
       agent.kill("SIGKILL");
     }
   }
+  {
+    const { root, base, home, generations } = installation("manager", 4), store = executionStore(root), config = join(base, "config");
+    const versionOf = (id: string): string => JSON.parse(readFileSync(join(store, id, "cotal-ai/package.json"), "utf8")).version;
+    const running = generations().find(id => versionOf(id) === "0.2.0")!, configBefore = process.env.XDG_CONFIG_HOME;
+    // A process that runs the version, as a Manager without agents does.
+    const manager = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      const [logicalEntry, loadedEntry, workspace] = process.argv.slice(1);
+      Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), { value: Object.freeze({ logicalEntry, launchEntry: logicalEntry, loadedEntry }) });
+      const { keepRunningVersion, retainConnectorConfig } = await import(workspace);
+      retainConnectorConfig();
+      await keepRunningVersion(line => console.log(line));
+      console.log("recorded");
+      process.on("SIGTERM", () => process.exit(0));
+      setInterval(() => {}, 1000);
+    `, join(root, "dist/cotal.js"), join(store, running, "cotal-ai/dist/cotal.js"), import.meta.resolve("@cotal-ai/workspace")],
+    { cwd: join(repo, "bin"), env: { ...cleanEnv, COTAL_HOME: home, XDG_CONFIG_HOME: config }, stdio: ["ignore", "pipe", "inherit"], timeout: 120_000 });
+    try {
+      assert.equal(String((await once(manager.stdout!, "data"))[0]).trim(), "recorded");
+      process.env.XDG_CONFIG_HOME = config;
+      check("a version stays while a Manager runs it, also one that never started an agent", () => {
+        assert.equal(retireSupersededGenerations(root, () => {}).length, 1);
+        assert.deepEqual(generations().map(versionOf).sort(), ["0.2.0", "0.4.0", "0.5.0"]);
+      });
+      manager.kill("SIGTERM");
+      await once(manager, "exit");
+      check("the version goes once that Manager has ended, which takes its record along", () => {
+        assert.deepEqual(readdirSync(join(config, "cotal/installs", readdirSync(join(config, "cotal/installs"))[0]!, "sets/0.2.0/holders")), []);
+        assert.deepEqual(retireSupersededGenerations(root, () => {}), [running]);
+      });
+    } finally {
+      if (configBefore === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = configBefore;
+      manager.kill("SIGKILL");
+    }
+  }
   check("marks go with their generation: none outlives the generation it names", () => {
     const { root, start, publish, generations } = installation("marks", 1);
     start("confirm");

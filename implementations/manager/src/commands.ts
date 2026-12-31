@@ -38,7 +38,7 @@ import {
   ConfirmationRequired, findMesh, folderSpace, folderSpaceHeld, getCurrent, targetErrorCode, targetErrorSpace, workspaceErrorParts, type MeshEntry, type MeshTargetError, type SeatCap,
   deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster, migrateProjectTrust,
   managerMaxAgentsFlag, parseManagerMaxAgentsFlag, inspectManagerMaxAgents, recordManagerMaxAgents,
-  brokerRevocationForDaemonEndpoint, DAEMON_ENDPOINT_BOOTSTRAPS,
+  brokerRevocationForDaemonEndpoint, DAEMON_ENDPOINT_BOOTSTRAPS, keepRunningVersion,
 } from "@cotal-ai/workspace";
 import { Manager, type ManagerStopOptions } from "./manager.js";
 import { parentGenerationHandler, type ManagerPerson } from "./parent-generation.js";
@@ -1000,6 +1000,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // The control capability precedes the settled record. A managed child already owns the
   // starting PID slot; this records the same process now that its endpoint is ready.
   releaseSettledRecord = recordManagerPid(managerRoot, space);
+  void keepRunningVersion((line) => console.error(`• manager: ${line}`));
   publishManagerSpareCapability(managerContext, mgr.spareSeats);
   if (remoteAuthority) control?.send({ kind: "manager-ready", instanceId: remoteAuthority.instanceId });
   recordManagerStartSettings(managerContext, v, name, seatCap);
