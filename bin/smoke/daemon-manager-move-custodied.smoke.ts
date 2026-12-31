@@ -148,6 +148,7 @@ const LINES = [
   "C2d retry-note-expires-without-an-attempt",
   "C2e transient-idle-probe-keeps-custodied-note",
   "C6a3 no-successor-when-old-manager-exits-after-hold",
+  "C6a4 space-turned-off-after-hold-stays-off",
   "T1 transition-0206-active-workflow-no-gate-no-stopping-then-moves-when-idle",
   "T2 transition-0206-effect-in-flight-no-arm-gate-no-stopping",
   "C10 transition-old-runtime-recovery",
@@ -1451,6 +1452,20 @@ try {
       const accurateLog = f.logged.length === 1 && f.logged[0].includes("The old Manager exited before the move could finish.");
       const noStop = f.count("release-custody") === 0 && f.count("stop") === 0;
       grade("C6a3 no-successor-when-old-manager-exits-after-hold", accurateLog && noStop && f.note() === undefined, { accurateLog, noStop });
+    } finally { f.done(); }
+  }
+
+  {
+    const f = createMoverFixture({
+      seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+      // The removal of a space: its hosting file goes first, then the Manager is marked as stopping and stopped.
+      onHoldService: async () => { rmSync(join(f.root, "manager-host.json")); f.live.stopping = true; f.live.child = undefined; },
+    });
+    try {
+      await f.tick(0);
+      await f.ticks(60);
+      const noStart = f.scheduled() === 0 && f.count("launch") === 0, markStays = f.live.stopping;
+      grade("C6a4 space-turned-off-after-hold-stays-off", f.count("hold-service") === 1 && noStart && markStays, { held: f.count("hold-service"), scheduled: f.scheduled(), markStays });
     } finally { f.done(); }
   }
 
