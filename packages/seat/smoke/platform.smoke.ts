@@ -133,8 +133,8 @@ if (process.platform !== "linux") {
     !existsSync(join(pkgRoot, "binding.gyp")),
   );
   check(
-    "published files list is the prebuilt output, not the compiler sources",
-    JSON.stringify(manifest.files) === JSON.stringify(["dist", "build"]),
+    "published files list is the prebuilt output without its source maps, not the compiler sources",
+    JSON.stringify(manifest.files) === JSON.stringify(["dist", "!dist/**/*.map", "build"]),
     manifest.files,
   );
 
