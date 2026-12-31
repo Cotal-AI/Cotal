@@ -72,7 +72,9 @@ export class EndedAccess {
       return reported ? `${reported} (${unchecked})` : unchecked;
     }
     const again = answer === "unknown-lifecycle" ? ", and `cotal spawn` can then start it again" : "";
-    return `${ENDED[answer]}. Its program still runs on this computer. \`cotal stop ${a.name} --space ${this.config.space}\` ends it${again}.`;
+    // A newer agent can have the name on another Manager, so the command names this one.
+    const stop = `cotal stop ${a.name} --space ${this.config.space} --on ${this.config.remoteAuthority!.instanceId}`;
+    return `${ENDED[answer]}. Its program still runs on this computer. \`${stop}\` ends it${again}.`;
   }
 
   private async check(): Promise<void> {

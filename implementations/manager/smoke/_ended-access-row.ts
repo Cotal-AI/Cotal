@@ -86,7 +86,7 @@ class RowManager extends Manager {
   }
 }
 
-const stopLine = (name: string) => `Its program still runs on this computer. \`cotal stop ${name} --space ${space}\` ends it`;
+const stopLine = (m: RowManager, name: string) => `Its program still runs on this computer. \`cotal stop ${name} --space ${space} --on ${m["config"].remoteAuthority!.instanceId}\` ends it`;
 const unchecked = `${failed} (whether its access was taken away could not be checked)`;
 
 const cases: readonly [string, (m: RowManager, one: ManagedAgent) => Promise<void>][] = [
@@ -95,7 +95,7 @@ const cases: readonly [string, (m: RowManager, one: ManagedAgent) => Promise<voi
     await m.pass(2 * MINUTE);
     assert.deepEqual([m.asked.length, m.says("one")], [0, failed]);
     await m.pass(MINUTE);
-    assert.deepEqual([m.asked.length, m.says("one")], [1, `Its access to this space was taken away. ${stopLine("one")}.`]);
+    assert.deepEqual([m.asked.length, m.says("one")], [1, `Its access to this space was taken away. ${stopLine(m, "one")}.`]);
     await m.pass(9 * MINUTE);
     assert.equal(m.asked.length, 1);
     await m.pass(MINUTE);
@@ -103,9 +103,9 @@ const cases: readonly [string, (m: RowManager, one: ManagedAgent) => Promise<voi
   }],
   ["each final answer has its own words", async (m) => {
     for (const [answer, words] of [
-      ["retired", `The space has ended this agent. ${stopLine("one")}.`],
-      ["superseded", `A newer agent has taken over its name. ${stopLine("one")}.`],
-      ["unknown-lifecycle", `The space does not know this agent. ${stopLine("one")}, and \`cotal spawn\` can then start it again.`],
+      ["retired", `The space has ended this agent. ${stopLine(m, "one")}.`],
+      ["superseded", `A newer agent has taken over its name. ${stopLine(m, "one")}.`],
+      ["unknown-lifecycle", `The space does not know this agent. ${stopLine(m, "one")}, and \`cotal spawn\` can then start it again.`],
     ] as const) {
       m.answer = answer;
       await m.pass(11 * MINUTE);

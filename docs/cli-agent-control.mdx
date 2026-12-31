@@ -257,8 +257,9 @@ An agent whose access was taken away leaves the mesh, but its program keeps runn
 been off the mesh for two minutes and its sign-in renewal fails, a manager that signs in to a remote space
 asks the space whether the agent still has access, at most once in ten minutes. The row's sign-in reason then
 says what the space answered: the access was taken away, the space ended the agent, a newer agent has its
-name, or the space does not know it. It also names the `cotal stop` command that ends the program. When the
-space gives no clear answer, the row says that this could not be checked. The manager ends nothing by itself.
+name, or the space does not know it. It also gives the `cotal stop` command that ends the program, with this
+manager's `--on` so that it never reaches a newer agent of the same name. When the space gives no clear
+answer, the row says that this could not be checked. The manager ends nothing by itself.
 
 **Mode split (chosen up front, never try-scatter-then-degrade):**
 
