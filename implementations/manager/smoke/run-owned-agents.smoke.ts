@@ -691,7 +691,9 @@ try {
   broker = spawn("nats-server", ["-c", join(scratch, "server.conf")], { stdio: "ignore" });
   teardownOnSignal(broker, scratch);
   await until(() => isReachable(servers), "broker readiness");
-  const provisioner = await mintCreds(auth, newIdentity(), "provisioner");
+  // The later cells still read run records over recordsNc, and a provisioner sign-in ends after five
+  // minutes by default. The suite takes longer than that on a slow machine.
+  const provisioner = await mintCreds(auth, newIdentity(), "provisioner", { expiresInSeconds: 60 * 60 });
   await setupSpaceStreams({ servers, space, creds: provisioner });
   const recordsNc = await connect({ servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }), maxReconnectAttempts: 0 });
   connections.push(recordsNc);
@@ -1854,7 +1856,9 @@ try {
   fatal = error instanceof Error ? error.message : String(error);
   console.log(`U4 native seat trace: ${JSON.stringify(trace()).slice(0, 2400)}`);
   failed++;
-  console.error(`  ✗ FAIL: U4 native fixture completed all requested cells: ${fatal.replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+\b/g, "[redacted]").slice(0, 500)}`);
+  const redacted = (text: string): string => text.replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+\b/g, "[redacted]");
+  console.error(`  ✗ FAIL: U4 native fixture completed all requested cells: ${redacted(fatal).slice(0, 500)}`);
+  if (error instanceof Error && error.stack) console.error(redacted(error.stack).slice(0, 2000));
   }
 } finally {
   await timerWriter?.stop().catch(() => {});
