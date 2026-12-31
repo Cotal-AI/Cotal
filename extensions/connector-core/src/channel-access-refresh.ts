@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { isCredentialTransportUrl, readIssuedSubjectPermissions, type ChannelAccess } from "@cotal-ai/core";
+import { isCredentialTransportUrl, readIssuedSubjectPermissions, type ChannelAccess, type CotalEndpoint } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 
 const activeCalls = new WeakMap<MeshAgent, number>();
@@ -106,8 +106,7 @@ function holdAccessCalls(agent: MeshAgent, stopping: AbortSignal): { signal: Abo
   return { signal: lifetime.signal, end };
 }
 
-function channelAccessReader(agent: MeshAgent, lifecycleUid: string, signal: AbortSignal, wireEpoch: () => number) {
-  const ep = agent.ep;
+function channelAccessReader(agent: MeshAgent, ep: CotalEndpoint, lifecycleUid: string, signal: AbortSignal, wireEpoch: () => number) {
   let lastAccess: ChannelAccess | undefined;
   let admittedEpoch: number | undefined;
   const notice = async (access: AccessMaterial, requestSignal = signal): Promise<number | "unchanged" | "unsupported"> => {
@@ -146,7 +145,7 @@ function channelAccessReader(agent: MeshAgent, lifecycleUid: string, signal: Abo
   return { notice, adopt, hasAccess: () => lastAccess !== undefined, admittedEpoch: () => admittedEpoch };
 }
 
-async function watchChannelAccess(agent: MeshAgent, lifecycleUid: string, loadMaterial: (signal: AbortSignal) => Promise<string>,
+async function watchChannelAccess(agent: MeshAgent, ep: CotalEndpoint, lifecycleUid: string, loadMaterial: (signal: AbortSignal) => Promise<string>,
   signal: AbortSignal, wireEpoch: () => number, pauseRightsWatch: () => Promise<() => void>): Promise<void> {
   let unsupported: { epoch: number; retryAt: number } | undefined;
   let nextAttempt = 0;
@@ -160,7 +159,7 @@ async function watchChannelAccess(agent: MeshAgent, lifecycleUid: string, loadMa
   let access: AccessMaterial | undefined;
   let materialRetryAt = 0;
   let mayLoad = true;
-  const reader = channelAccessReader(agent, lifecycleUid, signal, wireEpoch);
+  const reader = channelAccessReader(agent, ep, lifecycleUid, signal, wireEpoch);
   const isBusy = () => (activeCalls.get(agent) ?? 0) > 0;
   const markUnsupported = () => { unsupported = { epoch: wireEpoch(), retryAt: performance.now() + MAX_ADMISSION_RETRY_MS }; };
   const deferAdoption = () => {
@@ -182,7 +181,7 @@ async function watchChannelAccess(agent: MeshAgent, lifecycleUid: string, loadMa
     try {
       if (signal.aborted || !agent.transportConnected) return;
       if (epoch === wireEpoch()) {
-        await agent.ep.refreshCredsRequestSafe({ isBusy, holdNewCalls: () => { hold = holdAccessCalls(agent, signal); }, stillWidening: async () => {
+        await ep.refreshCredsRequestSafe({ isBusy, holdNewCalls: () => { hold = holdAccessCalls(agent, signal); }, stillWidening: async () => {
           if (signal.aborted || epoch !== wireEpoch()) return false;
           const answer = await reader.notice(access, AbortSignal.any([signal, AbortSignal.timeout(2_000)]));
           if (answer === "unsupported") markUnsupported();
@@ -296,10 +295,10 @@ async function watchChannelAccess(agent: MeshAgent, lifecycleUid: string, loadMa
   }
 }
 
-export function trackChannelAccess(agent: MeshAgent, loadMaterial: (signal: AbortSignal) => Promise<string>,
+export function trackChannelAccess(agent: MeshAgent, ep: CotalEndpoint, loadMaterial: (signal: AbortSignal) => Promise<string>,
   pauseRightsWatch: () => Promise<() => void>): void {
   const lifecycleUid = agent.config.lifecycleUid;
-  if (!lifecycleUid || agent.ep.mediatedChannels) return;
+  if (!lifecycleUid || ep.mediatedChannels) return;
   const stop = new AbortController();
   const { signal } = stop;
   let started = false;
@@ -309,7 +308,7 @@ export function trackChannelAccess(agent: MeshAgent, loadMaterial: (signal: Abor
     if (connected && !started && !signal.aborted) {
       started = true;
       activeCalls.set(agent, 0);
-      void watchChannelAccess(agent, lifecycleUid, loadMaterial, signal, () => epoch, pauseRightsWatch).catch(() => {}).finally(() => {
+      void watchChannelAccess(agent, ep, lifecycleUid, loadMaterial, signal, () => epoch, pauseRightsWatch).catch(() => {}).finally(() => {
         activeCalls.delete(agent);
         pendingBinds.delete(agent);
       });
