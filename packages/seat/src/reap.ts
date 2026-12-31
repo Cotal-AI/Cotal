@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { discardSeatArtifacts } from "./artifacts.js";
 import { bootToken, exitPath, isSeatId, processStartToken, processStatFields, readRecord, recordPath, type SeatRecord } from "./record.js";
 import { readHoldDisplay } from "./hold.js";
-import { custodianElsewhere } from "./listens.js";
+import { elsewhereReason } from "./listens.js";
 import { RUN_MARKER_FLAG } from "./launcher.js";
 import { unsupportedTransport, type SeatExit } from "./protocol.js";
 
@@ -210,8 +210,8 @@ export async function reapSeat(root: string, id: string, opts: { graceMs?: numbe
   // A pinned record without a child identity means the child was gone before custody began.
   const childLive = (): boolean => !earlierBoot && rec.childStart !== undefined && identityVerdict(rec.childPid, rec.childStart) === "live";
   const custodianLive = (): boolean => !earlierBoot && identityVerdict(rec.custodianPid, custodianStart) === "live";
-  if (!earlierBoot && await custodianElsewhere(root, rec))
-    throw new Error(`seat ${id}: its custodian answers on its socket and is not pid ${rec.custodianPid} here, so the seat runs in another container on this computer; nothing was signalled and its custody record is kept`);
+  const elsewhere = earlierBoot ? undefined : await elsewhereReason(root, rec);
+  if (elsewhere) throw new Error(`seat ${id}: ${elsewhere}; nothing was signalled and its custody record is kept`);
 
   // The child first: node-pty made it a session and process-group leader, so signalling the group
   // takes its descendants (a connector host's TUI and bridges) with it. A child that is no longer a
@@ -284,8 +284,8 @@ export async function reapSeat(root: string, id: string, opts: { graceMs?: numbe
 }
 
 /** One custody record as {@link drainSeats} found it. `live-child`: the child still holds its
- *  recorded start identity, or its custodian answers from another container, so the seat is a running
- *  agent and is never signalled. `childless`: the child is gone, so a drain would retire the seat. `drained`: a drain proved the seat gone and
+ *  recorded start identity, or its custodian runs or may run in another container, so the seat counts as a
+ *  running agent and is never signalled. `childless`: the child is gone, so a drain would retire the seat. `drained`: a drain proved the seat gone and
  *  removed its record. `refused`: the record could not be read, carries no start or boot identity,
  *  this host publishes no boot identity, or the reap did not prove exit; the record stays on disk. */
 export interface SeatInventoryEntry {
@@ -308,7 +308,7 @@ export interface SeatInventoryEntry {
  * (#1391).
  *
  * A seat whose child still holds its recorded start identity is reported and left alone: it is a
- * running agent, and a manager may still adopt it. So is one whose custodian runs in another container. Only a seat whose child is proved gone reaches
+ * running agent, and a manager may still adopt it. So is one whose custodian runs or may run in another container. Only a seat whose child is proved gone reaches
  * {@link reapSeat}. A record is written once, and a start identity that is gone never comes back, so
  * the reap that follows finds the child gone too and signals at most a custodian whose identity
  * matches the record. A record from an earlier boot names processes that ended with that boot, so it
@@ -342,11 +342,12 @@ export async function drainSeats(root: string, opts: { drain?: boolean; graceMs?
     }
     const earlierBoot = fromEarlierBoot(rec, boot!);
     const visible = rec.childStart !== undefined && identityVerdict(rec.childPid, rec.childStart) === "live";
-    if (!earlierBoot && (visible || await custodianElsewhere(root, rec))) {
+    const elsewhere = earlierBoot || visible ? undefined : await elsewhereReason(root, rec);
+    if (!earlierBoot && (visible || elsewhere)) {
       const hold = readHoldDisplay(recordPath(root, id));
       out.push(hold && !hold.ended
         ? { ...seen, state: "held", instanceId: hold.instanceId, lifecycleUid: hold.lifecycleUid, releasedAt: hold.releasedAt, detail: `held for the next start of Manager ${hold.instanceId} since ${hold.releasedAt}; lifecycle ${hold.lifecycleUid}` }
-        : { ...seen, state: "live-child", detail: visible ? `child ${rec.childPid} is running; kept` : "its custodian runs in another container on this computer; kept" });
+        : { ...seen, state: "live-child", detail: `${visible ? `child ${rec.childPid} is running` : elsewhere}; kept` });
       continue;
     }
     // A held seat a person ended keeps its record for its Manager's next start, which retires its
