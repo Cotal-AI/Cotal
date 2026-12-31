@@ -61,7 +61,9 @@ function seat(name: string) {
         driver.onAgentStart(ctx);
         driver.onMessageStart(custom);
         driver.onContext([custom]);
+        check("a role request awaiting provider acceptance still counts as waiting", mesh.automaticQueueStalledForMs() !== undefined);
         driver.onProviderResponse(200);
+        check("the active turn's accepted request is off the stall clock", driver.activeTurn !== undefined && mesh.automaticQueueStalledForMs() === undefined);
       });
     },
   };

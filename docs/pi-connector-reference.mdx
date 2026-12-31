@@ -67,7 +67,9 @@ evicted. Missing confirmed IDs are marked handled and tombstoned so late copies 
 
 A dispatched batch stays in flight from dispatch until that commit, including while the driver holds
 it for a continuation. The mesh agent renews its durable ack wait, so a long turn keeps a role request
-and the broker never hands it to another holder of the role. The overflow valve also never evicts a
+and the broker never hands it to another holder of the role. Once Pi confirms the batch, the role
+request no longer counts as waiting while that turn runs. A queued steer still counts.
+The overflow valve also never evicts a
 batch in flight. At the in-flight ceiling, a new batch waits for a commit instead of going out
 unprotected.
 

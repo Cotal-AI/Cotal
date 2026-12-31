@@ -61,6 +61,7 @@ interface Batch {
   content: string;
   started: boolean;
   confirmed: boolean;
+  confirmedTurn?: object;
   /** Pi's session holds the batch: it stays there when the model then fails, so its content is sent once. */
   inSession?: true;
   watchdog?: ReturnType<typeof setTimeout>;
@@ -564,6 +565,9 @@ export class PiDriver {
       return;
     }
 
+    // A queued steer is still waiting. Only the turn that accepted this batch can take it off the stall clock.
+    let batch: Batch | undefined;
+    const inTurn = () => batch?.confirmedTurn !== undefined && batch.confirmedTurn === this.activeTurn && this._state !== "held";
     let ids: string[] = [];
     let content: string | undefined;
     let nudge: string | undefined;
@@ -575,7 +579,7 @@ export class PiDriver {
       const items = taken.filter((item) => live.has(item.recvKey));
       ids = items.map((item) => item.recvKey);
       // Held for its turn like any other batch, or its ack wait runs out mid-turn (#5637).
-      if (ids.length > 0 && !this.mesh.holdInFlight(ids)) return;
+      if (ids.length > 0 && !this.mesh.holdInFlight(ids, inTurn)) return;
       content = items.length > 0 ? formatInjection(items) : undefined;
     } else if (this.nudges.length > 0) {
       content = nudge = this.nudges.splice(0).join("\n");
@@ -597,7 +601,7 @@ export class PiDriver {
       ids = items.map((item) => item.recvKey);
       // The batch stays this seat's until its turn commits it: unheld, a role request's ack wait runs
       // out mid-turn and the broker hands it to another holder (#5637). At the hold ceiling, defer.
-      if (ids.length > 0 && !this.mesh.holdInFlight(ids)) return;
+      if (ids.length > 0 && !this.mesh.holdInFlight(ids, inTurn)) return;
       content = items.length > 0 ? formatInjection(items) : undefined;
     }
     // The turns' permit, right before the dispatch with no await between. Without it, a once task
@@ -606,7 +610,7 @@ export class PiDriver {
     if (turns) content = content ? `${content}\n\n${turns.text}` : turns.text;
     if (!content) return;
 
-    const batch: Batch = { id: randomUUID(), ids, content, started: false, confirmed: false,
+    batch = { id: randomUUID(), ids, content, started: false, confirmed: false,
       ...(turns ? { turnIds: turns.goalIds, ...(turns.once ? { once: true } : {}) } : {}), ...(nudge ? { nudge } : {}) };
     this.lastWasCommand = false;
     this.batches.push(batch);
@@ -665,6 +669,7 @@ export class PiDriver {
    *  turn is refused for a turn that is not surfaced yet. */
   private confirm(batch: Batch): void {
     batch.confirmed = true;
+    batch.confirmedTurn = this.currentTurn;
     if (batch.turnIds) this.mesh.commitSurfacedTurns(batch.turnIds);
   }
 
