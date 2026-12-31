@@ -614,10 +614,15 @@ await h.waitForExit();
       refused = (e as Error).message;
     }
     check("a record with no start identity refuses to signal", /no process start identity/.test(refused) && state(rec.childPid) !== "gone", refused);
-    // A forged identity proves the pids are not the recorded processes: nothing is signalled and
-    // the record is forgotten as already-gone custody.
+    // A forged identity proves the pids are not the recorded processes. While a custodian answers on the
+    // seat's socket, it runs in another container, and the record is kept. Without one, nothing is
+    // signalled and the record is forgotten as already-gone custody.
     const forged = { ...rec, custodianStart: "1", childStart: "1" };
     writeFileSync(join(root, rec.id, "record.json"), `${JSON.stringify(forged)}\n`);
+    let elsewhere = "";
+    try { await reapSeat(root, rec.id); } catch (e) { elsewhere = (e as Error).message; }
+    check("a real custodian that answers keeps its record, whatever its pid is here", /runs in another container/.test(elsewhere) && state(rec.childPid) !== "gone" && existsSync(join(root, rec.id, "record.json")), elsewhere);
+    rmSync(rec.socket);
     const evidence = await reapSeat(root, rec.id).catch((e: Error) => e);
     check("a pid whose start identity differs from the record is treated as gone, never signalled", !(evidence instanceof Error) && evidence.outcome === "reaped" && state(rec.childPid) !== "gone" && state(rec.custodianPid) !== "gone", { evidence: evidence instanceof Error ? evidence.message : evidence, child: state(rec.childPid) });
   }

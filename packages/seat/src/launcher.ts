@@ -273,7 +273,7 @@ export function loadSeat(root: string, id: string): SeatRecord {
   const record = readRecord(path);
   if (existsSync(exitPath(path))) throw new Error(`seat ${id} has exited (its custodian recorded the exit); reap it instead of adopting it`);
   if (record.custodianStart !== undefined && processStartToken(record.custodianPid) !== record.custodianStart)
-    throw new Error(`seat ${id} cannot be adopted: its custodian (pid ${record.custodianPid}) is gone; reap it instead`);
+    throw new Error(`seat ${id} cannot be adopted: no process here is its custodian (pid ${record.custodianPid})`);
   return record;
 }
 

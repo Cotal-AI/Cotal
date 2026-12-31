@@ -14,6 +14,7 @@ export { launchSeat, loadSeat, RUN_MARKER_FLAG, runMarker, runMarkerOf, type Lau
 export { adoptSeat, adoptSeatSync, type SeatHandle, type SeatAttachSession } from "./handle.js";
 export { assertSeatId, bootToken, parseSeatRecord, processEnded, processStartToken, processStatFields, readRecord, recordPath, seatId, socketPath, statRuns, type SeatRecord } from "./record.js";
 export { readHeldSeats, type HeldSeat, type HeldSeatsLimits, type HeldSeatsRead } from "./held-seats.js";
+export { custodianElsewhere } from "./listens.js";
 export { censusCustodians, drainSeats, identityVerdict, reapSeat, type CustodianSighting, type SeatInventoryEntry, type SeatReapEvidence } from "./reap.js";
 export { seatsLeftBy, stopHeldSeat, stopSeatsOf, type SeatsLeft, type StopHeldOutcome } from "./stop-held.js";
 export { SeatClient, type ReleaseOutcome } from "./client.js";
