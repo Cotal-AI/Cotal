@@ -362,6 +362,11 @@ handle, re-describes and re-issues, for a bounded number of attempts; after them
 surfaces as the effect's own failure and still states that nothing ran. A spawn that names a
 `placement` addresses one instance by name and needs no class routing repair.
 
+Only the Manager that started an agent can pass it a turn, a question or an escalated checkpoint. When
+the spawn names no `placement`, the run sends the request on the shared queue until that Manager has
+answered. If the agent is gone there, or the Manager stays silent, the step fails with the catchable
+L4002, and the message names the Manager.
+
 When a helper's name is still reserved for retirement, the workflow repeats the spawn only if the
 Manager's refusal says `blockedOp=retirement`, `remedy=retry` and `not-executed`. The Manager checks
 the rights again for each request. The workflow waits 500 milliseconds before the first retry and

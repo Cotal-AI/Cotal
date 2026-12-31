@@ -32,6 +32,7 @@ import {
   invokeCommand,
   invokeRepairingSplit,
   replyRefusedBeforeEffect,
+  replyTargetUnmapped,
   readGoalResult,
   readGoalStatus,
   resolveService,
@@ -93,6 +94,7 @@ import {
   type AgentPermits,
   CheckpointAnswerMissing,
   GOAL_POLL_MS,
+  ALLOCATOR_TRIPS,
   MANAGER_ROUTE_ATTEMPTS,
   parseAgentHandle,
   readPermits,
@@ -232,10 +234,61 @@ export class MeshHandler {
         throw new EpEnvelopeError("unavailable", "the admitting Manager's managed relay generation is not serving", undefined, "not-executed");
       return invokeCommand(this.nc, this.binding.space, service, command, args, opts);
     }
+    if (command === "turn" && service.pinnedInstanceId === undefined && opts.target !== undefined && opts.target.mode !== "self") {
+      const first = await invokeCommand(this.nc, this.binding.space, service, command, args, opts);
+      const unmapped = replyTargetUnmapped(first.reply.error);
+      if (!unmapped && !replyRefusedBeforeEffect(first.reply.error)) return first;
+      // Nothing ran. Another member's word says nothing about the seat, so the manager that started it is asked.
+      const allocator = await this.allocatorOf(opts.target.lifecycleUid);
+      const reply = allocator === undefined || unmapped && first.responder.instanceId === allocator
+        ? undefined : await this.invokeAllocator(allocator, command, args, opts);
+      if (reply !== undefined) return reply;
+      if (unmapped) return first;
+    }
     return invokeRepairingSplit(this.nc, this.binding.space, service, command, args, opts, () => {
       this.managerServices.delete(command);
       return this.manager(command);
     });
+  }
+
+  /**
+   * One command to the manager that started a seat the program did not place, on the class rail.
+   *
+   * The class queue hands each request to one random member. {@link invokeRepairingSplit} describes
+   * again before every try, so both trips have to reach that manager: one chance in m^2 per try in a
+   * space of m managers. Here the bind stays on that manager and only the request is sent again, one
+   * chance in m. A member the bind does not name refuses before anything runs (SPEC 13.2), and the
+   * caller's request id makes the repeats one submission. `undefined` means that the manager did not
+   * answer, and says nothing about the seat.
+   */
+  private async invokeAllocator(
+    allocator: string,
+    command: string,
+    args: Record<string, unknown> | undefined,
+    opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string },
+  ): Promise<EpAttributedReply | undefined> {
+    const resolve = () => resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, {
+      classInstanceId: allocator, commands: [command], deadlineMs: Math.min(opts.deadlineMs ?? DESCRIBE_DEADLINE_MS, DESCRIBE_DEADLINE_MS),
+    }).catch((err: unknown) => {
+      if (unansweredRequest(err)) return undefined;
+      throw err;
+    });
+    let service = await resolve();
+    for (let trip = 0; service !== undefined && trip < ALLOCATOR_TRIPS; trip += 1) {
+      const reply = await invokeCommand(this.nc, this.binding.space, service, command, args, opts);
+      if (!replyRefusedBeforeEffect(reply.reply.error)) return reply;
+      // Its own refusal of the bind means that it restarted since the describe.
+      if (reply.responder.instanceId === allocator) service = await resolve();
+    }
+    return undefined;
+  }
+
+  /** The manager instance that started this run's seat `uid`, as the terminal of its spawn names it. */
+  private async allocatorOf(uid: string): Promise<string | undefined> {
+    const goalId = [...this.roster.values()].find((entry) => entry.uid === uid)?.goalId;
+    if (goalId === undefined) return undefined;
+    const spawned = await readGoalResult(await this.actionCtx(), { endpoint: this.binding.endpoint, caller: this.binding.caller, goalId });
+    return spawned?.committer?.instanceId;
   }
 
   /** The branded goal-fact context over this handler's own connection, memoized the same way. */
@@ -1240,7 +1293,6 @@ export class MeshHandler {
     checkParticipantAdmission: () => this.checkParticipantAdmission(),
     self: () => this,
     binding: () => this.binding,
-    roster: () => this.roster,
     managerServices: () => this.managerServices,
     now: () => this.now(),
     nc: () => this.nc,
@@ -1250,6 +1302,7 @@ export class MeshHandler {
     manager: (command, instanceId) => this.manager(command, instanceId),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
     relayManagerBeforeSubmit: (...args) => this.relayManagerBeforeSubmit(...args),
+    allocatorOf: (uid) => this.allocatorOf(uid),
   });
 
   private async relayEscalation(req: CheckpointRequest, ctx: EffectContext, token: string, deadlineAt: number): Promise<void> { return this.seatWatch.relayEscalation(req, ctx, token, deadlineAt); }
@@ -1280,6 +1333,7 @@ export class MeshHandler {
     manager: (command, instanceId, limitMs) => this.manager(command, instanceId, limitMs),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
     relayManagerBeforeSubmit: (...args) => this.relayManagerBeforeSubmit(...args),
+    allocatorOf: (uid) => this.allocatorOf(uid),
     arm: (ref, deadline) => this.arm(ref, deadline),
     armUnlessDue: (ref, deadline, signal) => this.armUnlessDue(ref, deadline, signal),
     expired: (ref) => this.expired(ref),

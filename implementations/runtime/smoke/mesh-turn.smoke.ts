@@ -1316,8 +1316,8 @@ if (!placedHostOnly) {
       JSON.stringify({ placedTurn, invokes: turnInvokes.length - before, decoyRuns }));
     const unplacedTurn = unplaced === undefined ? undefined
       : await withDeadline(safe(handler.turn({ agent: unplaced, deadline: "5m" }, stepCtx(token("Q19v")).ctx)), 60_000, "the unplaced turn");
-    c("19b UNPLACED keeps the class rail: its live seat comes back L4002 'down or unreachable', and no member ran it",
-      (unplacedTurn as { code?: string })?.code === "L4002" && String((unplacedTurn as { message?: string })?.message).includes("down or unreachable")
+    c("19b UNPLACED keeps the class rail: the manager that started its live seat is silent there, so it comes back L4002 'unreachable', and no member ran it",
+      (unplacedTurn as { code?: string })?.code === "L4002" && String((unplacedTurn as { message?: string })?.message).includes(`unreachable (the manager that started it, ${MGR_IID}, did not answer`)
         && turnInvokes.length === before + 1 && decoyRuns === 0,
       JSON.stringify({ unplacedTurn, decoyRuns }));
     // The placed seat itself leaves its host's map: the host is live and answers, and has no seat.
