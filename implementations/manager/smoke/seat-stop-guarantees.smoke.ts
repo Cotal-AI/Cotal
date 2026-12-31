@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEV_OWNER, EpEnvelopeError, type AgentHandle, type AttachSession } from "@cotal-ai/core";
 import { Manager } from "../src/manager.js";
+import { lockWake } from "../src/wake-claim.js";
 
 let failures = 0;
 let checks = 0;
@@ -241,6 +242,15 @@ await captureAsync(async () => {
     denied.code === "permission-denied" && denied.outcome === "not-executed" &&
     !denied.message.includes("process stopped") && fixture.seat.stops.length === 1, String(denied));
   await checkExplicitRetirementRetry(fixture, "explicit Stop's retirement failure");
+});
+
+await captureAsync(async () => {
+  const fixture = retirementFailureFixture();
+  fixture.manager["sleepComponent"]["claimWake"] = lockWake;
+  const error = await stopDoor(fixture, "stop-keep-chat");
+  check("restart verification preserves the executed outcome when retirement alone failed",
+    isProvedStopFailure(error) && fixture.seat.handle.status() === "exited", String(error));
+  await checkExplicitRetirementRetry(fixture, "Stop with restart verification");
 });
 
 await captureAsync(async () => {

@@ -1651,6 +1651,14 @@ only, before any part of the agent can run and when it takes over a running agen
 replaces the state of any earlier run. If it cannot be written, the agent starts as before and is not recoverable.
 At a takeover the state then stays as it is.
 
+A reservation made before launch, including a state named `running`, does not establish that an agent ran.
+Only after the runtime confirms this execution, the connector confirms the original native conversation, and
+the Manager has saved the matching live record MAY the Manager mark that run confirmed. It MUST bind the
+confirmation to the computer, boot, space, owner, durable Manager identity, lifecycle, run, process
+occurrence, work scope and digest of that record. Only the current run may be confirmed. A late confirmation
+MUST NOT replace a stop, observed end, newer placement or recovery decision. A takeover MUST prove continuity
+of that execution. A legacy record or uncertain writer history supplies no confirmation.
+
 Before the Manager signals an agent to end because a person, a command or a rule of this specification asked for it,
 it MUST write `requested`. The same holds for every agent that ends because the Manager carries out a request to
 stop itself, also when the request did not name the agents. Whoever ends a Manager by force while such a request is
@@ -1680,6 +1688,32 @@ requested stop: recovery starts no agent whose record names one. The reply MUST 
 only when one of these records is confirmed. Otherwise it MUST report a failure that says the agent has ended, that
 this could not be saved and that the agent may start again after a computer restart. Whoever carries out the stop
 keeps trying to save it as long as it runs.
+
+All paths that can acknowledge Stop, sleep or removal MUST serialize the decision with placement, takeover and
+wake for that lifecycle. Before acknowledging it, they MUST confirm a durable exclusion of automatic start for
+the affected run. A saved `requested` state, durable removal of the sole matching state, a durably kept record
+naming the requested stop, or confirmed permanent retirement of that lifecycle at its authority suffices only
+when every later automatic entry observes the exclusion. A stop of several agents MUST account for every
+affected run. An agent handed over and still running is not an ended run.
+
+This rule applies also before the first recovery scan, while waiting, after an interrupted claim and when the
+agent appears already asleep. A missing lookup result, busy writer, failed read, ambiguous match or absence
+from memory is not proof of cancellation. Stop must either establish exclusion for the identified run or
+report that cancellation could not be confirmed. A check-only request changes nothing. A stop received before
+placement wins; if execution has begun, the stop targets that occurrence and requires its normal exit proof. A
+prior claim never authorizes another launch.
+
+Confirm a local write by serializing against the current identity and revision, flushing the necessary file
+data and directory entries including newly created parents, and verifying the resulting identity and content
+or absence. An unsupported or failed required flush is not confirmation. A later write, removal or retry MUST
+NOT expose an older eligible run. An unreadable, incomplete, conflicting or rolled-back history establishes no
+eligibility. Where durability and continuity cannot be established, the hard-cut rule is unavailable.
+
+Ordinary sleep still refuses before signalling if it cannot record the stop. Mandatory stops, including forced
+sleep, still proceed. If the end is unproved, report an unknown outcome. If the agent ended but no exclusion
+was confirmed, report that the agent ended, the stop could not be saved and it may start after restart. Keep
+trying to save the stop while able. Neither a successful signal nor an observed exit alone is an accepted
+stop.
 
 After a change of boot the Manager judges an `unexplained` end by the operating system's own record of the earlier
 boot. It counts as a shutdown only if that record shows that an orderly shutdown had begun before the end and led to

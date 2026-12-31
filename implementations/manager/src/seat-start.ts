@@ -149,9 +149,8 @@ export class SeatStart {
         if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
         else return await this.failSuperviseRecord(managed, error, hooks);
       }
-    } else {
-      this.seatCustody.refreshSeatRecord(managed);
-    }
+    } else this.seatCustody.refreshSeatRecord(managed);
+    this.sessionRecovery.confirmRecordedRun(managed);
     return undefined;
   }
 

@@ -547,8 +547,9 @@ On a user-auth mesh, a retained agent starts with the capabilities and channel p
 lifecycle holds at resume time. It joins only channels it may still read.
 
 The reference Manager leaves agents asleep after a computer restart. Automatic recovery is off.
-Before the first recovery check, if the Manager temporarily cannot read the record of how an
-agent ended, Stop can report success for an agent already asleep without saving the request.
+A Manager that checks for automatic recovery must save a Stop even before its first recovery
+check. If it cannot identify the run or confirm the cancellation, it reports `unavailable`.
+A launch reservation alone does not prove that the agent ran or opened its conversation.
 
 The Manager records restart decisions on the computer that ran the agent. Backups don't contain
 these local records. After a restore an agent that ended without a start stays asleep.

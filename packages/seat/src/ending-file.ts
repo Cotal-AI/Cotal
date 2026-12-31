@@ -34,6 +34,8 @@ export interface RunEnding {
   once: boolean;
   manager?: { pid: number; start: string; processBound: boolean };
   recordDigest: string | null;
+  /** A post-readiness observation of this run and its live record. Never evidence of how the run ended. */
+  confirmed?: { version: 1; liveDigest: string };
   /** Recovery decisions describe this run only. They never replace its observed ending or a Stop. */
   recovery?: RecoveryDecision;
   state: EndingState;
@@ -54,6 +56,8 @@ function parse(bytes: Buffer): RunEnding {
       typeof row.once !== "boolean" || (row.recordDigest !== null && (typeof row.recordDigest !== "string" || !/^[a-f0-9]{64}$/.test(row.recordDigest))) ||
       (row.manager !== undefined && (!Number.isSafeInteger(row.manager?.pid) || row.manager.pid <= 1 ||
         typeof row.manager.start !== "string" || !row.manager.start || typeof row.manager.processBound !== "boolean")) ||
+      (row.confirmed !== undefined && (row.confirmed?.version !== 1 || Object.keys(row.confirmed).length !== 2 ||
+        typeof row.confirmed.liveDigest !== "string" || !/^[a-f0-9]{64}$/.test(row.confirmed.liveDigest))) ||
       (row.recovery !== undefined && !validDecision(row.recovery)) ||
       (row.cause !== undefined && (typeof row.cause !== "string" || !/^[a-z0-9-]{1,64}$/.test(row.cause))))
     throw new Error("invalid ending file");

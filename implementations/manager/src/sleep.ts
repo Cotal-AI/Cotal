@@ -1,6 +1,7 @@
 import type { ExecutionConnector } from "./execution-connector.js";
 import { existsSync, readdirSync } from "node:fs";
-import { hostname } from "node:os";
+import { heldProcessText, interruptedExecution, interruptedWakeState } from "./interrupted-wake.js";
+import { confirmedKeptStop, confirmedSeatRemoval } from "./confirmed-run.js";
 import { join } from "node:path";
 import { DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, parsePrincipalKey, presenceText, principalKey, registry, rejectionText, type Connector, type ControlReply, type EpCaller, type RuntimeReference } from "@cotal-ai/core";
 import { bootIdentity, isBootIdentity, previewSeatSkills } from "@cotal-ai/workspace";
@@ -171,7 +172,8 @@ export class ManagerSleep {
     };
   }
 
-  private async commitStoppedRecord(record: AsleepSeatRecord, agent?: ManagedAgent): Promise<void> {
+  private async commitStoppedRecord(record: AsleepSeatRecord, agent?: ManagedAgent): Promise<boolean> {
+    let childrenConfirmed = true;
     const { name, identity } = record.agent;
     const root = this.config.workspaceRoot, space = this.config.space;
     const ending = (agent && seatEndingOf(agent.handle)) ?? matchingSeatEnding(root, space, name, record.instanceId, identity.lifecycleUid)?.target;
@@ -192,11 +194,17 @@ export class ManagerSleep {
       entry.stopTrackingGroup = trackHeadlessGroup(agent.handle);
     }
     if (agent) {
-      try { this.m["reapChildrenOf"](this.m["managedPrincipal"](agent)); }
-      catch (error) { console.error(`! ${name}: could not finish stopping its managed children (${rejectionText(error)})`); }
+      const proofs: Promise<void>[] | undefined = this.verifiesStops && record.stopped?.reason === "requested" ? [] : undefined;
+      try { this.m["reapChildrenOf"](this.m["managedPrincipal"](agent), proofs); }
+      catch (error) {
+        if (proofs) proofs.push(Promise.reject(error));
+        else console.error(`! ${name}: could not finish stopping its managed children (${rejectionText(error)})`);
+      }
+      if (proofs) childrenConfirmed = (await Promise.allSettled(proofs)).every(result => result.status === "fulfilled");
     }
     // Before the registration, recoverBootSleepers starts the keeper.
     if (this.keepersCanStart) await this.startStoppedKeeper(entry);
+    return childrenConfirmed;
   }
 
   private async startStoppedKeeper(entry: AsleepSeatEntry): Promise<void> {
@@ -323,6 +331,8 @@ export class ManagerSleep {
   ownsSleepExit(agent: ManagedAgent): boolean {
     return this.stopping.has(agent);
   }
+
+  get verifiesStops(): boolean { return this.claimWake !== undefined; }
 
   needsStopProof(agent: ManagedAgent): boolean {
     return this.unconfirmedSleepStops.get(agent) === agent.handle;
@@ -666,7 +676,7 @@ export class ManagerSleep {
       if (sleeping.record.state === "waking") return { ok: false, code: "OPERATION_UNKNOWN", error: heldProcessText(sleeping.record) };
       if (check) return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is asleep already`, outcome: "not-executed" };
       const { lifecycleUid } = sleeping.record.agent.identity;
-      if (!stopWaitingRecovery(this.config.workspaceRoot, sleeping.record, this.recoveryResults.get(lifecycleUid)))
+      if (!stopWaitingRecovery(this.config.workspaceRoot, sleeping.record, this.verifiesStops))
         return { ok: false, code: "unavailable", error: `could not confirm cancellation of restart recovery for ${name}` };
       const { at, sessionId, wakeBy } = sleeping.record.sleep;
       return { ok: true, data: { name, lifecycleUid, sessionId, asleepAt: at, ...(wakeBy !== undefined ? { wakeBy } : {}) } };
@@ -845,8 +855,15 @@ export class ManagerSleep {
       const stopped = observedStop(a.handle, "requested");
       record.stopped = stopped;
       record.sleep.at = stopped.at;
-      await this.commitStoppedRecord(record, a);
+      const childrenConfirmed = await this.commitStoppedRecord(record, a);
+      if (!childrenConfirmed) return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: "a child stop could not be confirmed; the child may start again after a computer restart" };
       if (scopeRefusal) return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: `${a.name} was kept after Stop: ${scopeRefusal}` };
+      if (this.verifiesStops && (!ending || !note.confirmed && failure !== undefined)) {
+        const kept = this.asleep.get(a.name)?.record;
+        if (!kept || kept.agent.identity.lifecycleUid !== a.lifecycleUid || kept.stopped?.at !== stopped.at ||
+            !confirmedKeptStop(this.config.workspaceRoot, kept))
+          return { ok: false, code: "unavailable", error: `${a.name} ended, but its stop could not be saved and it may start again after a computer restart` };
+      }
       return { ok: true, data: { name: a.name, lifecycleUid: a.lifecycleUid, sessionId: record.sleep.sessionId, asleepAt: stopped.at, ...(record.sleep.wakeBy !== undefined ? { wakeBy: record.sleep.wakeBy } : {}) } };
     } catch (error) {
       const detail = privateSessionError(error, sessionId ?? a.launch.sessionId);
@@ -1184,6 +1201,7 @@ export class ManagerSleep {
     }
     this.asleep.delete(name);
     entry.stopTrackingGroup?.();
+    this.m["sessionRecovery"].confirmRecordedRun(managed);
     managed.suppressCleanup = false;
     this.m["watchExit"](managed);
     return {
@@ -1273,6 +1291,8 @@ export class ManagerSleep {
     this.asleep.delete(entry.name);
     entry.stopTrackingGroup?.();
     await retireFencedSleepingSeat(this.m, this.config, this.state, entry.name, entry.record);
+    if (this.verifiesStops && !confirmedSeatRemoval(this.config.workspaceRoot, entry.record))
+      return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: `${entry.name} ended, but its removal could not be confirmed on disk` };
     return { ok: true, data: { name: entry.name, stopped: true, graceful } };
   }
 
@@ -1412,42 +1432,6 @@ export function quiesceRefusedText(name: string, reason: string): string {
   if (reason === "a repeating wake-up is scheduled") return `${name} has a repeating wake-up scheduled, and sleep can drop it. \`cotal sleep ${name} --now\` puts it to sleep now.`;
   if (TURN_RUNS.test(reason)) return `${name} is in a turn (${reason}); it can sleep when the turn ends`;
   return `${name} cannot sleep now: ${reason}`;
-}
-
-function interruptedExecution(record: AsleepSeatRecord, confirmedExit = false): StoppedExecution {
-  const { wakeProcess, wakeBoot, wakeHost } = record;
-  return {
-    boot: wakeProcess?.boot ?? wakeBoot, host: wakeProcess?.host ?? wakeHost,
-    group: wakeProcess?.group, workReference: wakeProcess?.workReference,
-    process: wakeProcess?.pid !== undefined && wakeProcess.start !== undefined ? { pid: wakeProcess.pid, start: wakeProcess.start } : undefined,
-    unconfirmed: !confirmedExit && interruptedWakeState(record) !== "ended" ? true : undefined,
-  };
-}
-
-/** What is proved about the run of an interrupted wake. In a work container, the recorded process can be
- *  the one that only started the agent, so its end does not prove the end of the run. */
-function interruptedWakeState(record: AsleepSeatRecord): "ended" | "starter-ended" | "running" | "unknown" {
-  const { wakeProcess: identity, wakeBoot, wakeHost } = record;
-  const host = identity?.host ?? wakeHost;
-  if (stoppedOnEarlierBoot({ boot: identity?.boot ?? wakeBoot, host })) return "ended";
-  // As in recoverStoppedLaunch: a process number of an unnamed computer proves nothing.
-  if (host === undefined || host !== processHost()) return "unknown";
-  if (identity?.boot?.toLowerCase() !== bootIdentity()?.toLowerCase() || !identity?.boot || identity.pid === undefined || identity.start === undefined) return "unknown";
-  if (record.stopped && stoppedProcessRefusal(identity)) return "unknown";
-  if (!recordedProcessExited({ pid: identity.pid, start: identity.start })) return "running";
-  return identity.workReference ? "starter-ended" : "ended";
-}
-
-/** Why a seat is neither woken nor removed while its process may still run, and what a person can do about it. */
-function heldProcessText(record: AsleepSeatRecord): string {
-  const { wakeProcess, wakeBoot, wakeHost } = record;
-  const held = `${record.agent.name}'s process has not confirmed exit; custody was kept`;
-  if (interruptedWakeState(record) === "running")
-    return `${held}. Process ${wakeProcess!.pid} still runs on ${hostname()}: end it there, then try again`;
-  // A later boot of the same computer proves the exit where nothing else does.
-  const host = wakeProcess?.host ?? wakeHost;
-  return host !== undefined && host === processHost() && isBootIdentity(wakeProcess?.boot ?? wakeBoot)
-    ? `${held}. It can be woken or stopped once ${hostname()} has been restarted` : held;
 }
 
 function replacementExecution(replacement: FailedReplacement): StoppedExecution {

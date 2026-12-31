@@ -259,6 +259,8 @@ export class SeatStop {
   private async stopWithExitProof(a: ManagedAgent, graceful: boolean, floor: boolean, cause: FreeSlotStopCause, refusal: string, recorded = false, beforeFree?: () => void): Promise<void> {
     const handle = a.handle;
     const lifecycleUid = a.lifecycleUid;
+    // Adoption can succeed without an unambiguous ending. That does not prove a durable Stop.
+    const missingEnding = this.deps.sleep().verifiesStops && !seatEndingOf(handle);
     if (a.once) noteOnceStop(a.once, cause);
     const failure = this.stopHandle(a, graceful, cause);
     this.lifecycleInFlight++;
@@ -291,7 +293,7 @@ export class SeatStop {
     } finally {
       this.releaseLifecycle();
     }
-    if (failure === UNSAVED_STOP) throw new EpEnvelopeError("unavailable", failure, undefined, "unknown");
+    if (missingEnding || failure === UNSAVED_STOP) throw new EpEnvelopeError("unavailable", UNSAVED_STOP, undefined, "unknown");
   }
 
   private recordUnverifiedStop(a: ManagedAgent, detail: string): void {
@@ -588,17 +590,54 @@ export class SeatStop {
    * (P4b). Every descendant remains managed until the runtime's authoritative wait proves exit; the
    * wait participates in the lifecycle drain, so preservation can never omit a child that may still
    * be alive. Recursive descendants are scheduled before their parent slot can disappear. */
-  reapChildrenOf(parentId: string): void {
+  reapChildrenOf(parentId: string, proofs?: Promise<void>[]): void {
     for (const child of [...this.agents.values()]) {
       if (child.spawner !== parentId) continue;
-      this.reapChildrenOf(this.managedPrincipal(child));
+      this.reapChildrenOf(this.managedPrincipal(child), proofs);
       const cause = { kind: "stopped-reap", parent: parentId } as const;
       // A child that is already being stopped has its start ended by whoever stops it.
       const ending = child.terminalizing === true;
-      this.stopHandle(child, false, cause);
-      this.trackStoppedHandle(child, true, cause, true);
+      if (proofs) {
+        if (ending) {
+          this.stopHandle(child, false, cause);
+          proofs.push(Promise.reject(new Error("a prior child stop is still unconfirmed")));
+        } else proofs.push(this.stopWithExitProof(child, false, true, cause, "a child did not confirm exit", provesRecordedProcesses(child)));
+      } else {
+        this.stopHandle(child, false, cause);
+        this.trackStoppedHandle(child, true, cause, true);
+      }
       if (!ending) void this.cancelAgentGoal(child.name, "terminate", cause);
     }
+  }
+
+  /** A self-stop is tied to the handle that made the request even if it waits behind a wake. */
+  stopSelfWithProof(agent: ManagedAgent, graceful: boolean): ControlReply | Promise<ControlReply> | undefined {
+    const sleep = this.deps.sleep();
+    if (!sleep.verifiesStops) return;
+    const { handle, name } = agent;
+    return sleep.orderDespawn(name, () => {
+      if (this.agents.get(name) !== agent || agent.handle !== handle || agent.terminalizing)
+        return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: "the requesting process changed before Stop" };
+      return this.stopTreeWithProof(agent, graceful, true, { kind: "stopped-self" });
+    }, true);
+  }
+
+  /** Start all mandatory stops before waiting. A proved parent cannot stand in for an unproved child. */
+  private async stopTreeWithProof(agent: ManagedAgent, graceful: boolean, floor: boolean, cause: FreeSlotStopCause, beforeFree?: () => void): Promise<ControlReply> {
+    const proofs: Promise<void>[] = [];
+    this.reapChildrenOf(this.managedPrincipal(agent), proofs);
+    const own = this.stopWithExitProof(agent, graceful, floor, cause, "the agent did not confirm exit", provesRecordedProcesses(agent), beforeFree);
+    void this.cancelAgentGoal(agent.name, graceful ? "graceful" : "terminate", cause);
+    const [parent, ...children] = await Promise.allSettled([own, ...proofs] as const);
+    if (parent.status === "rejected") throw parent.reason;
+    const failures = children.filter(result => result.status === "rejected");
+    if (failures.length) {
+      const unsaved = failures.some(result => result.reason instanceof Error && result.reason.message === UNSAVED_STOP);
+      const error = `${agent.name} ended, but Stop could not be confirmed for ${failures.length} of its descendants` +
+        (unsaved ? "; a child ended but its stop could not be saved and it may start again after a computer restart" : "");
+      return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error };
+    }
+    return { ok: true, data: { name: agent.name, stopped: true, graceful } };
   }
 
   /** A managed agent's process exited: on its own (crash, /exit, finished), or after a stop this
@@ -708,7 +747,7 @@ export class SeatStop {
     try {
       return await this.despawnCore(a, caller, admin, args.graceful !== false);
     } catch (error) {
-      if (error instanceof EpEnvelopeError && error.outcome === "executed")
+      if (error instanceof EpEnvelopeError && (error.outcome === "executed" || (this.deps.sleep().verifiesStops && error.outcome === "unknown")))
         return { ok: false, code: error.code, outcome: error.outcome, error: error.message };
       if (error instanceof EpEnvelopeError && error.outcome === "unknown" && this.deps.sleep().needsStopProof(a))
         return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: error.message };
@@ -786,8 +825,9 @@ export class SeatStop {
     a = live;
     // The exit watcher reaps only a seat whose slot it still finds, and a stop frees the slot
     // itself, so the stop reaps the seat's children.
-    this.reapChildrenOf(this.managedPrincipal(a));
     const cause = { kind: "stopped-requested", requester: caller } as const;
+    if (sleep.verifiesStops) return this.stopTreeWithProof(a, graceful, trackNonAdmin, cause, beforeFree);
+    this.reapChildrenOf(this.managedPrincipal(a));
     const windows = process.platform === "win32" && a.handle.kind === "pty";
     const recorded = provesRecordedProcesses(a);
     if (beforeFree || windows || recorded || sleep.needsStopProof(a)) {
