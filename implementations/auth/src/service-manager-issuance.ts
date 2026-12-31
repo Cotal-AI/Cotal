@@ -7,6 +7,9 @@ import { CREDENTIAL_LIFETIMES, lifecycleHeadKey, parseLifecycleHead, parseServic
 import { dialerFor, commitSiblingIssuance, EpEnvelopeError, epAuthBucket, managedRetirementOpId, mintCreds, mintPublicUserJwt, newIdentity, observeHostedRunAttempt, openRecordsBucket, parseEndpointGate, credentialIdOf, reconcileEndpointGate, recordsBucket, remoteManagerActors, remoteManagerServePrincipal, runDriverCaller, serveIssuanceGateKv, standaloneConnectOpts, withIssuerSession, acceptedReadGrant, connectionAcceptedToken, importNativeSubjectPermissions, mintGeneration, writeAcceptedRow, callerTokens, issuedBucket, walkKvLatest, type IssuedAuthorityRef, type IssuerSession, principalKey, provisionEndpointGateOpen, type EpGateState, type RemoteManagerAuthorityMaterial, type RemoteManagerAuthorityRequest, type SpaceAuth, epgateKey, isCasLoss } from "@cotal-ai/core";
 import { decodeJwt } from "jose";
 import { platformSupervisorEnded } from "./platform-supervisor.js";
+import { ownManagerEndOpId } from "./manager-end.js";
+import { recordedManagerOwner, type ManagerKeyRecorder } from "./manager-keys.js";
+export { openManagerIssuanceStore } from "./manager-keys.js";
 import type { managerGateReads } from "./callout-authority.js";
 import { authorizeRemoteManagerRenewal, isRenewal, holdsRunFence, issueRemoteManagerAuthority } from "./manager-authority.js";
 import { assertCurrentManagerGate, assertCurrentManagerRegistration, assertManagerGateNotRetired, assertManagerGatePrincipal, remoteManagerCurrentRegistrationProof } from "./retained-manager-validation.js";
@@ -273,6 +276,7 @@ export interface ManagerIssuanceDeps {
   remoteIssuer: AuthorityClient;
   scanner: AuthLedgerScanner;
   authKv: Awaited<ReturnType<Kvm["open"]>>;
+  recordManagerKeys: ManagerKeyRecorder;
   managerIssuanceGate: (instanceId: string) => ReturnType<typeof serveIssuanceGateKv>;
   observeManagerGate: ReturnType<typeof managerGateReads>["observeManagerGate"];
   observeLegacyManagerGate: ReturnType<typeof managerGateReads>["observeLegacyManagerGate"];
@@ -355,7 +359,9 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
           // Principal and not retired: prepare carries no registration proof and resumes a frozen gate.
           if (r.operation === "prepare" && existing !== null) {
             assertManagerGatePrincipal(existing, r.instanceId, owner, "manager-service prepare");
-            assertManagerGateNotRetired(existing, r.instanceId, "manager-service prepare");
+            // The kind goes to the owner that the plane itself recorded for the instance, whoever the gate names.
+            const ended = existing.op?.opId === ownManagerEndOpId(r.instanceId) && await recordedManagerOwner(authKv, r.instanceId) === owner;
+            assertManagerGateNotRetired(existing, r.instanceId, "manager-service prepare", ended ? "instance-retired" : undefined);
           }
           if (r.operation === "prepare" && existing === null) {
             await provisionEndpointGateOpen(authKv, {
@@ -541,6 +547,8 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
       });
       if (holder.supervisorExpiresAt !== undefined)
         await recordSupervisorGenerations(deps, owner, holder.request, material, holder.supervisorExpiresAt);
+      // The platform's own control Manager belongs to no person, so no person's end reaches it (SPEC 13.1).
+      if (holder.holder !== "platform") await deps.recordManagerKeys(owner, holder.request.instanceId, Object.values(material.credentials));
       if (activated) await prepareActivatedManagerTransferStore(deps, owner, activated.request, activated.observed);
       return material;
     },

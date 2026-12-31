@@ -8,14 +8,16 @@ import { registry, type AuthProvider } from "@cotal-ai/core";
 import { remoteManagerClient } from "@cotal-ai/manager";
 import { adoptSeat, launchSeat, processStartToken, type SeatRecord } from "@cotal-ai/seat";
 import { makeSeatRoot, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { workspaceSecretStore } from "@cotal-ai/workspace";
+import { recordMesh, workspaceSecretStore } from "@cotal-ai/workspace";
 import { createAccountReconciler } from "../daemon/account-reconcile.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { AgentsStillRun } from "../daemon/left-agents.js";
 import { processBirth } from "../daemon/lifetime.js";
 import { reviewAgentRows } from "../daemon/logout-computer.js";
-import { managerCleanupFile, readManagerCleanup, writeManagerCleanup } from "../daemon/manager-cleanup.js";
+import { bindManagerCleanup, managerCleanupFile, readManagerCleanup, writeManagerCleanup } from "../daemon/manager-cleanup.js";
 import { platformManagerHost } from "../daemon/manager-host-platform.js";
+import { recoverHostedManagerCleanup } from "../daemon/manager-hosted-ops.js";
+import { managerRenewal } from "../daemon/manager-renewal.js";
 import { createHostedManagers, daemonManagerRoot } from "../daemon/manager.js";
 import { recordedManagerInvocation, type ManagerControl } from "../daemon/manager-unit.js";
 import { clearWithdrawal, daemonManagerIntentFile, withdrawalFile, withdrawalFor, writeManagerWithdrawal, type ManagerInvocation } from "../daemon/manager-withdrawal.js";
@@ -33,12 +35,15 @@ const scratch = makeSeatRoot("cotal-left-");
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 // The custody folder lies under HOME, and a socket's path has to stay short.
 const home = join(scratch, ".cotal"), seatRoot = join(home, "seats"), seats: SeatRecord[] = [];
-Object.assign(process.env, smokeTelemetryOff, { HOME: scratch, COTAL_HOME: home, XDG_CONFIG_HOME: join(scratch, "config"), COTAL_SKIP_CONNECTOR_SEED: "1" });
+Object.assign(process.env, smokeTelemetryOff, { HOME: scratch, XDG_CONFIG_HOME: join(scratch, "config"), COTAL_SKIP_CONNECTOR_SEED: "1" });
+process.env.COTAL_HOME = home;
 mkdirSync(seatRoot, { recursive: true, mode: 0o700 });
 
 /** The space's own answer when it is asked to forget this computer's Manager. */
 const removals: string[] = [];
+let stillAnswers = false;
 const provider = { kind: "auth-provider", name: "left-fixture", deregisterEndpoint: async ({ request }: { request: { space: string; instanceId: string } }) => {
+  if (stillAnswers) return { ...request, state: "refused", condition: "instance-answered" };
   removals.push(request.space);
   return { v: 1, kind: "endpoint-deregister", space: request.space, endpoint: "manager", instanceId: request.instanceId, state: "removed", removedSpecRevision: 1, removedStatusRevision: null };
 } } as unknown as AuthProvider;
@@ -69,6 +74,22 @@ function stuck(digit: string, like: SeatRecord, spaceName: string, managerInstan
   return () => rmSync(dir, { recursive: true });
 }
 const refusalOf = (run: Promise<unknown>) => run.then(() => undefined, (error: unknown) => error instanceof AgentsStillRun ? error : assert.fail(String(error)));
+/** A Manager's start in a space that ended the instances in `retired` together with the person's access, with everything the daemon's entry does around it. */
+function renewedStart(name: string, retired: (instanceId: string, asked: number) => string | undefined, hooks = managerRenewal(home, name)) {
+  const root = daemonManagerRoot(name, home), asked: { instanceId: string; keys: string[]; saved: string | undefined; bound: string | undefined; agents: number }[] = [];
+  recordMesh({ space: name, server: "nats://127.0.0.1:9", root, mode: "user", userAuth: { provider: provider.name, idp: { url: "http://127.0.0.1:9", issuer: "http://127.0.0.1:9", audience: "left" } }, origin: "manual", ts: new Date().toISOString() });
+  const run = remoteManagerClient.prepareRemoteManager({ root, space: name, ended: hooks.identityEnded, replaced: hooks.identityReplaced,
+    prepare: async (identity) => {
+      const bound = readManagerCleanup(home, name)?.instanceId;
+      bindManagerCleanup(home, name, identity.instanceId);
+      asked.push({ instanceId: identity.instanceId, keys: [identity.lifecycleUid, ...Object.values(identity.identities).map(({ id }) => id)], saved: remoteManagerClient.loadRemoteManagerInstanceId(root, name), bound,
+        agents: seats.filter(rec => rec.space === name && alive(rec)).length });
+      const refusal = retired(identity.instanceId, asked.length);
+      if (refusal) throw Object.assign(new Error(`refused: ${refusal}`), { status: 403, refusal });
+      return "material";
+    } });
+  return { root, asked, run };
+}
 const native = { verify: platformManagerHost.verify, signal: platformManagerHost.signal }, printed = console.error;
 
 try {
@@ -124,6 +145,28 @@ try {
   console.error = printed;
   check("with nobody listening it is passed over, stays where it is and is logged once", existsSync(record) && log.filter(line => line.includes(record)).length === 1);
   check("the other space's agent ended once that space was left", !alive(others[0]!) && alive(others[1]!));
+
+  // A space that ended this computer's Manager with the person's access, which the person has again.
+  const back = space("back"), backAgent = await held("back", "back", back, "backagentlifecycleuid000001"), refused403 = (run: Promise<unknown>) => run.then(() => "started", (error: Error) => error.message);
+  const other403 = renewedStart("back", () => "scope-missing");
+  check("control: another refusal starts nothing, and the identity, the agent and the registration stay", await refused403(other403.run) === "refused: scope-missing" && other403.asked.length === 1
+    && remoteManagerClient.loadRemoteManagerInstanceId(other403.root, "back") === back && alive(backAgent) && !removals.includes("back"));
+  const cut = renewedStart("back", id => id === back ? "instance-retired" : undefined, { ...managerRenewal(home, "back"), identityEnded: async () => { throw new Error("cut off"); } });
+  check("a start that is cut off before the agents have ended leaves the old identity, by which the next one finds them", await refused403(cut.run) === "cut off" && remoteManagerClient.loadRemoteManagerInstanceId(cut.root, "back") === back && alive(backAgent));
+  const renewed = renewedStart("back", id => id === back ? "instance-retired" : undefined), { state, material } = await renewed.run, [old, fresh] = renewed.asked;
+  check("an ended Manager is replaced once: the new one asks under its own id, its own lifecycle and five new keys", material === "material" && renewed.asked.length === 2 && old!.instanceId === back && fresh!.instanceId === state.instanceId && state.instanceId !== back
+    && fresh!.keys.length === 6 && new Set([...old!.keys, ...fresh!.keys]).size === 12);
+  check("before it asks, the old agents have ended, the space has forgotten the old registration, and both records name the new one", old!.agents === 1 && fresh!.agents === 0 && removals.filter(name => name === "back").length === 1
+    && fresh!.saved === state.instanceId && fresh!.bound === state.instanceId && readManagerCleanup(home, "back")?.phase === "hosted");
+  const always = renewedStart("back", () => "instance-retired");
+  check("a second refusal of the same kind ends the start and makes no third identity", await refused403(always.run) === "refused: instance-retired" && always.asked.length === 2
+    && remoteManagerClient.loadRemoteManagerInstanceId(always.root, "back") === always.asked[1]!.instanceId);
+  const before = readManagerCleanup(home, "back")!.instanceId!;
+  stillAnswers = true;
+  const kept = renewedStart("back", id => id === before ? "instance-retired" : undefined), keptWhy = await refused403(kept.run);
+  check("a registration that the space doesn't give up stops the start, and its record stays for the next one", /still answers in back/.test(keptWhy) && kept.asked.length === 1 && readManagerCleanup(home, "back")?.instanceId === before && remoteManagerClient.loadRemoteManagerInstanceId(kept.root, "back") !== before);
+  stillAnswers = false;
+  check("which removes it", await recoverHostedManagerCleanup(home, "back", undefined) === undefined && readManagerCleanup(home, "back")?.instanceId === remoteManagerClient.loadRemoteManagerInstanceId(kept.root, "back"));
 
   // The record of a removal, which tells a Manager why it stops.
   const binding = { owner: "a".repeat(64), session: "b".repeat(64), id: "fixture-space", revision: 1 };
@@ -184,7 +227,7 @@ try {
   const next = await service();
   check("the next service goes on with the same Manager and stops nothing", next.hasLiveChild(name) && stops() === 1 && JSON.parse(readFileSync(where.identity, "utf8")).pid === process.pid);
   await next.close(() => true);
-  assert.equal(checks, 21);
+  assert.equal(checks, 28);
   console.log(`LEFT AGENTS (${checks} checks)`);
 } finally {
   console.error = printed;

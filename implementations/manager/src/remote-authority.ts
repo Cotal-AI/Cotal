@@ -6,6 +6,7 @@ import {
   credsFromJwt,
   admissionSnapshot,
   revocationSnapshot,
+  writeSecretFileAtomic,
   type RemoteRunRevokeRequest,
   type RemoteRunCancelRequest,
   type RemoteRunCancelResult,
@@ -376,20 +377,52 @@ export function loadRemoteManagerInstanceId(root: string, space: string): string
 export function loadOrCreateRemoteManagerIdentity(root: string, space: string, beforeCreate?: () => void): RemoteManagerIdentityState {
   return claimIdentityRecord(stateFile(root, space), "the remote manager authority state", remoteManagerStateOf(space), () => {
     beforeCreate?.();
-    return {
-      v: 1,
-      space,
-      instanceId: mintLifecycleUid(),
-      lifecycleUid: mintLifecycleUid(),
-      identities: {
-        supervisor: newIdentity(),
-        executor: newIdentity(),
-        serve: newIdentity(),
-        goalWriter: newIdentity(),
-        sessionLedger: newIdentity(),
-      },
-    };
+    return newRemoteManagerIdentity(space);
   });
+}
+
+function newRemoteManagerIdentity(space: string): RemoteManagerIdentityState {
+  return {
+    v: 1,
+    space,
+    instanceId: mintLifecycleUid(),
+    lifecycleUid: mintLifecycleUid(),
+    identities: {
+      supervisor: newIdentity(),
+      executor: newIdentity(),
+      serve: newIdentity(),
+      goalWriter: newIdentity(),
+      sessionLedger: newIdentity(),
+    },
+  };
+}
+
+/**
+ * Load this computer's Manager identity and make its first authority request, `prepare`. The space may
+ * answer that it ended this instance together with the person's access (`instance-retired`). Nothing is
+ * ever issued to that instance again, so the recorded identity is replaced by a new one, once, and the
+ * new one asks. Everything after that is an ordinary first registration. `ended` runs before the new
+ * identity is recorded, `replaced` after it and before the new one asks.
+ */
+export async function prepareRemoteManager<T>(args: {
+  root: string;
+  space: string;
+  beforeCreate?: () => void;
+  ended?: () => Promise<void>;
+  replaced?: () => Promise<void>;
+  prepare: (state: RemoteManagerIdentityState) => Promise<T>;
+}): Promise<{ state: RemoteManagerIdentityState; material: T }> {
+  const { root, space, prepare } = args;
+  const state = loadOrCreateRemoteManagerIdentity(root, space, args.beforeCreate);
+  try { return { state, material: await prepare(state) }; }
+  catch (error) { if ((error as { refusal?: unknown } | null)?.refusal !== "instance-retired") throw error; }
+  await args.ended?.();
+  if (loadRemoteManagerInstanceId(root, space) !== state.instanceId)
+    throw new Error("the recorded remote Manager identity changed while it was being replaced");
+  const next = newRemoteManagerIdentity(space);
+  writeSecretFileAtomic(stateFile(root, space), JSON.stringify(next, null, 2));
+  await args.replaced?.();
+  return { state: next, material: await prepare(next) };
 }
 
 export function remoteManagerAuthorityRequest(

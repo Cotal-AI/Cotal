@@ -58,7 +58,7 @@ import { custodyRoot } from "./runtime/custodial-pty.js";
 import { runStopHeld, validateSeatsFlags } from "./seats-stop-held.js";
 import { drainSeats } from "@cotal-ai/seat";
 import { readLocalManagerStatuses, seatsOutsideCustodyLines } from "@cotal-ai/workspace/control";
-import { currentRegistrationProof, loadOrCreateRemoteManagerIdentity, materialCredential, remoteStandingBundleRenewal, remoteManagedAgentEnrollmentMaterial, remoteManagedAgentEnrollmentRequest, remoteManagedAgentPrepareRetirementRequest, remoteManagedAgentRetirementPrepared, remoteManagerAdminAuthorizationRequest, remoteManagerAdminAuthorized, remoteManagerParticipationAuthorizationRequest, remoteManagerParticipationAuthorized, remoteManagerAuthorityRequest, remoteManagerGoalIndexEntries, remoteManagerGoalIndexScanRequest, remoteManagerMaintenanceRequest, remoteManagerMaintenanceResult, remotePresenceKeeperAuthority, remoteRetainedAgentValidationRequest, retainedAgentAuthority, remoteRunHosting } from "./remote-authority.js";
+import { currentRegistrationProof, prepareRemoteManager, materialCredential, remoteStandingBundleRenewal, remoteManagedAgentEnrollmentMaterial, remoteManagedAgentEnrollmentRequest, remoteManagedAgentPrepareRetirementRequest, remoteManagedAgentRetirementPrepared, remoteManagerAdminAuthorizationRequest, remoteManagerAdminAuthorized, remoteManagerParticipationAuthorizationRequest, remoteManagerParticipationAuthorized, remoteManagerAuthorityRequest, remoteManagerGoalIndexEntries, remoteManagerGoalIndexScanRequest, remoteManagerMaintenanceRequest, remoteManagerMaintenanceResult, remotePresenceKeeperAuthority, remoteRetainedAgentValidationRequest, retainedAgentAuthority, remoteRunHosting } from "./remote-authority.js";
 import { remoteManagerSkillsAuthorizationRequest, remoteManagerSkillsAuthorized } from "./remote-authority.js";
 import { registerRemoteManagerAuthority } from "./remote-register.js";
 import { managerClusterArtifacts } from "./manager-service-contract.js";
@@ -419,6 +419,10 @@ export interface MachineManagerControl {
   /** Why this stop is the last one: the computer leaves the space, or it leaves without telling the space. */
   readonly withdrawal?: () => "space" | "local" | undefined;
   readonly beforeIdentityCreate?: () => void;
+  /** The space ended this Manager's instance with the person's access. Runs while the identity file still names it. */
+  readonly identityEnded?: () => Promise<void>;
+  /** The identity file names the new instance, which hasn't asked for anything yet. */
+  readonly identityReplaced?: () => Promise<void>;
 }
 
 /** The machine daemon's private composition path can supply its same-user PATH reader. */
@@ -488,10 +492,9 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   if (target.remoteUser) {
     try {
       const root = managerRoot;
-      const state = loadOrCreateRemoteManagerIdentity(root, space, control?.beforeIdentityCreate);
       const provider = resolveAuthProvider();
       // Every provider call shares this one context: a call that resolved the root again could land on
-      // a different `.cotal/` than the one the identity above was loaded from.
+      // a different `.cotal/` than the one the identity below is loaded from.
       const providerCall = { store: workspaceSecretStore(root), dir: userAuthStateDir(root, space) };
       // For the requests up to activation only. Renewals and everything the running Manager asks use providerCall.
       const startCall = { ...providerCall, starting: true };
@@ -507,14 +510,24 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         throw new Error(`the registered auth provider "${provider.name}" does not implement the host-owned manager admin authorization protocol`);
       if (!provider.requestRemoteRunAdmission || !provider.requestRemoteRunAttempt)
         throw new Error(`the registered auth provider "${provider.name}" does not implement both closed hosted-run admission and issuance calls`);
-      const request = remoteManagerAuthorityRequest(state, "cli", "prepare");
       const agentBearerExchangeUrl = target.agentBearerExchangeUrl;
       if (typeof agentBearerExchangeUrl !== "string" || !agentBearerExchangeUrl)
         throw new Error(`registered space "${space}" has no pinned public exchange URL for retained managed agents`);
-      console.error(`manager startup: requesting remote authority for ${state.instanceId}`);
       // The account whose sign-in proved this request, also when another one replaces it meanwhile.
       let account: string[] | undefined, accountServer: string[] | undefined;
-      let material = await provider.managerServiceAuthority({ ...startCall, request, signedInAs: (keys, server) => { account = keys; accountServer = server; } });
+      const started = await prepareRemoteManager({ root, space, beforeCreate: control?.beforeIdentityCreate,
+        prepare: (identity) => {
+          console.error(`manager startup: requesting remote authority for ${identity.instanceId}`);
+          return provider.managerServiceAuthority!({ ...startCall, request: remoteManagerAuthorityRequest(identity, "cli", "prepare"), signedInAs: (keys, server) => { account = keys; accountServer = server; } });
+        },
+        ended: async () => {
+          console.error("Your access to this space was renewed. This computer registers as a new Manager.");
+          await control?.identityEnded?.();
+        },
+        replaced: control?.identityReplaced,
+      });
+      const { state } = started;
+      let { material } = started;
       const actors = remoteManagerActors(state.instanceId);
       if (material.owner.length === 0 || material.instanceId !== state.instanceId || material.lifecycleUid !== state.lifecycleUid ||
           JSON.stringify(material.actors) !== JSON.stringify(actors))

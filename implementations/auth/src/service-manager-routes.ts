@@ -6,6 +6,7 @@ import { deriveOwnerForIdpSubject } from "./derive.js";
 import { verifyIdpToken } from "./idp.js";
 import { findInteractiveActor, ledgerAuthorizeGrant } from "./ledger.js";
 import { ManagerAuthorityDenied } from "./manager-authority-denial.js";
+import { IssuanceFenced, releasedToPerson } from "./release-policy.js";
 import { checkRetainedRootExpiry, retainedRootExpiry, settleRetainedAgentValidation } from "./retained-agent-settlement.js";
 import { LOCAL_RETAINED_STATUS_PATH } from "./retained-manager-validation.js";
 import { liveManagerRequest } from "./live-manager-admission.js";
@@ -13,7 +14,14 @@ import { readJsonBody, REFUSAL_STATUS, refuseCapability, refuseExchange, Request
 import type { ExchangePolicy } from "./service-exchange-routes.js";
 import type { HandlerCtx, ManagedLifecycleActivationRequest, ManagedLifecycleActivationResult } from "./service.js";
 
-type ManagerAuthorityDispatchCtx = Pick<HandlerCtx, "space" | "dir" | "secrets" | "liveRights" | "managerServiceAuthority" | "maintainRemoteManager" | "validateRetainedAgent" | "readRetainedLifecycleHead" | "readRetainedRootExpiresAt" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerCapability" | "authorizeManagerSkills" | "authorizeManagerParticipation" | "admitManagerRun" | "submitManagerRun" | "issueManagerRunAttempt" | "revokeManagerRun" | "cancelManagerRun">;
+type ManagerAuthorityDispatchCtx = Pick<HandlerCtx, "releasePolicy" | "space" | "dir" | "secrets" | "liveRights" | "managerServiceAuthority" | "maintainRemoteManager" | "validateRetainedAgent" | "readRetainedLifecycleHead" | "readRetainedRootExpiresAt" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerCapability" | "authorizeManagerSkills" | "authorizeManagerParticipation" | "admitManagerRun" | "submitManagerRun" | "issueManagerRunAttempt" | "revokeManagerRun" | "cancelManagerRun">;
+
+const ENDING_KINDS: ReadonlySet<unknown> = new Set(["manager-run-cancel", "manager-run-revoke", "manager-managed-agent-prepare-retirement"]);
+
+/** A request that only ends something hands nobody a credential, so it waits for no access change and
+ *  for no readable policy. It still needs the person's grant. */
+const onlyEnds = (request: { kind?: unknown; operation?: unknown }): boolean => ENDING_KINDS.has(request.kind)
+  || (request.kind === "manager-service-maintenance" && request.operation === "evict-family-principal");
 
 /** Dispatch one already-authenticated manager-authority body through the fixed host validator. */
 export async function dispatchManagerAuthorityRequest(
@@ -23,9 +31,20 @@ export async function dispatchManagerAuthorityRequest(
 ): Promise<unknown> {
   if (body.request === null || typeof body.request !== "object" || Array.isArray(body.request))
     throw new Error("manager-service authority request must be an object");
-  const request = body.request as { kind?: unknown; actor?: unknown };
-  if (typeof request.actor !== "string") throw new Error("manager-service authority request requires an actor");
+  const { kind, actor } = body.request as { kind?: unknown; actor?: unknown };
+  if (typeof actor !== "string") throw new Error("manager-service authority request requires an actor");
+  return releasedToPerson(onlyEnds(body.request) ? undefined : ctx.releasePolicy, owner, () => dispatchForPerson(ctx, owner, { kind, actor }, body));
+}
+
+async function dispatchForPerson(ctx: ManagerAuthorityDispatchCtx, owner: string, request: { kind?: unknown; actor: string }, body: { request: unknown }): Promise<unknown> {
   const row = ledgerAuthorizeGrant(ctx.dir)(owner, request.actor);
+  /** The end of a person's Managers begins by taking this grant away. While it still stands after the
+   *  work, the gate and the key rows written meanwhile lie before that end, which finds them. */
+  const stillGranted = <T>(answer: T): T => {
+    if (ledgerAuthorizeGrant(ctx.dir)(owner, request.actor).lifecycleUid !== row.lifecycleUid)
+      throw new EpEnvelopeError("permission-denied", `the grant of ${owner}/${request.actor} was replaced while this request ran; send it again`);
+    return answer;
+  };
   // #1972: this service owns the ledger and the space's provisioning authority, so it is the host
   // that enrolls a remote manager's managed agent and prepares its terminal release.
   if (request.kind === "manager-managed-agent-enrollment")
@@ -78,14 +97,14 @@ export async function dispatchManagerAuthorityRequest(
     return ctx.revokeManagerRun({ owner, scope: row.scope ?? [], request: body.request });
   }
   if (request.kind === "manager-run-attempt")
-    return ctx.issueManagerRunAttempt({ owner, scope: row.scope ?? [], request: body.request });
+    return stillGranted(await ctx.issueManagerRunAttempt({ owner, scope: row.scope ?? [], request: body.request }));
   if (request.kind === "manager-service-maintenance")
     return ctx.maintainRemoteManager({ owner, scope: row.scope ?? [], request: body.request as RemoteManagerMaintenanceRequest });
   const lifecycle = body.request as RemoteManagerAuthorityRequest;
   if (ctx.liveRights && lifecycle.operation === "activate" &&
       (!ctx.authorizeManagerCapability || lifecycle.managerCapabilityAuthorizationVersion !== 1))
     throw new EpEnvelopeError("unavailable", "This space uses live restrictions. The Manager must bind a current-grant reader before it can serve native commands.", undefined, "not-executed");
-  const answer = await ctx.managerServiceAuthority({ owner, scope: row.scope ?? [], request: lifecycle });
+  const answer = stillGranted(await ctx.managerServiceAuthority({ owner, scope: row.scope ?? [], request: lifecycle }));
   return ctx.authorizeManagerCapability && (lifecycle.operation === "prepare" || lifecycle.managerCapabilityAuthorizationVersion === 1)
     ? { ...answer, managerCapabilityAuthorizationVersion: 1 } : answer;
 }
@@ -375,46 +394,51 @@ export async function handleVerifyManagedAgentEnrollment(
     // caller. An ungranted actor throws the ledger's own operator-exact sentence.
     const row = ledgerAuthorizeGrant(ctx.dir)(owner, request.actor);
     const scope = row.scope ?? [];
-    if (runtimeKind) {
-      // The plane re-reads the same ledger row itself: the runtime decision never takes a scope.
-      const decision = await ctx.verifyManagedAgentRuntime({
+    // The commit asks the policy itself before it writes. Its answer hands out nothing, and a refusal
+    // after the write would say that nothing was written.
+    if (commit !== undefined)
+      return await commitEnrollment(res, ctx, { owner, scope, request: raw.request as import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest, commit });
+    return send(res, 200, await releasedToPerson(onlyEnds(request) ? undefined : ctx.releasePolicy, owner, async () => {
+      if (runtimeKind) {
+        // The plane re-reads the same ledger row itself: the runtime decision never takes a scope.
+        const decision = await ctx.verifyManagedAgentRuntime({
+          owner,
+          request: raw.request as import("@cotal-ai/core").RemoteManagedAgentRuntimeRequest,
+        });
+        return { authorized: true, ...decision };
+      }
+      if (request.kind === "manager-managed-agent-enrollment") {
+        const enrollment = raw.request as import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest;
+        const { request: verified, parent, attested, receiver } = await ctx.verifyManagedAgentEnrollment({ owner, scope, request: enrollment });
+        return {
+          authorized: true,
+          owner,
+          actor: verified.target.actor,
+          instanceId: verified.instanceId,
+          serveEpoch: verified.serveEpoch,
+          parent,
+          attested,
+          ...(receiver && { receiver }),
+        };
+      }
+      const verified = await ctx.verifyManagedAgentPrepareRetirement({
         owner,
-        request: raw.request as import("@cotal-ai/core").RemoteManagedAgentRuntimeRequest,
+        scope,
+        request: raw.request as import("@cotal-ai/core").RemoteManagedAgentPrepareRetirementRequest,
       });
-      return send(res, 200, { authorized: true, ...decision });
-    }
-    if (request.kind === "manager-managed-agent-enrollment") {
-      const enrollment = raw.request as import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest;
-      if (commit !== undefined) return await commitEnrollment(res, ctx, { owner, scope, request: enrollment, commit });
-      const { request: verified, parent, attested, receiver } = await ctx.verifyManagedAgentEnrollment({ owner, scope, request: enrollment });
-      return send(res, 200, {
+      return {
         authorized: true,
         owner,
         actor: verified.target.actor,
         instanceId: verified.instanceId,
         serveEpoch: verified.serveEpoch,
-        parent,
-        attested,
-        ...(receiver && { receiver }),
-      });
-    }
-    const verified = await ctx.verifyManagedAgentPrepareRetirement({
-      owner,
-      scope,
-      request: raw.request as import("@cotal-ai/core").RemoteManagedAgentPrepareRetirementRequest,
-    });
-    return send(res, 200, {
-      authorized: true,
-      owner,
-      actor: verified.target.actor,
-      instanceId: verified.instanceId,
-      serveEpoch: verified.serveEpoch,
-    });
+      };
+    }));
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e);
     console.error(`auth-service: refused managed agent enrollment verification: ${reason}`);
     if (commit !== undefined) return sendCommitRefusal(res, e);
-    const status = e instanceof EpEnvelopeError ? (VERIFY_ENROLLMENT_STATUS[e.code] ?? 403) : 403;
+    const status = e instanceof IssuanceFenced ? 503 : e instanceof EpEnvelopeError ? (VERIFY_ENROLLMENT_STATUS[e.code] ?? 403) : 403;
     return send(res, status, { error: reason });
   }
 }
@@ -517,6 +541,8 @@ export async function handleManagerServiceAuthority(req: IncomingMessage, res: S
       if (e.code === "unavailable") return send(res, 503, { error: e.message, code: e.code, outcome: e.outcome });
       if (e.code === "permission-denied") return send(res, 403, { error: e.message, code: e.code, outcome: e.outcome });
     }
+    if (e instanceof IssuanceFenced)
+      return send(res, 503, { error: reason, code: "unavailable", outcome: e.outcome, retryAfterSeconds: e.retryAfterSeconds }, { "retry-after": String(e.retryAfterSeconds) });
     if (e instanceof EpEnvelopeError && e.code === "unavailable") {
       if (kind === "manager-run-attempt" || (kind === "manager-service-authority" && request?.operation === "renewRunDriver"))
         return send(res, 503, { error: reason });

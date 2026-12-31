@@ -209,6 +209,8 @@ export {
 } from "./connect-reader.js";
 export { revokeRemoteRun, parseRemoteRunRevokeRequest, admitRemoteRun, authorizeRemoteRunAttempt, parseRemoteRunAttemptRequest, type RemoteRunAttemptGrant, parseRemoteRunAdmissionRequest, authorizeRemoteManagerRenewal, issueRemoteManagerAuthority, parseRemoteManagerAuthorityRequest, type IssueRemoteManagerAuthorityArgs, type ObserveManagerRun } from "./manager-authority.js";
 export { parseRemoteManagerMaintenanceRequest, authorizeRemoteManagerMaintenance, completeRemoteManagerMaintenance } from "./manager-maintenance.js";
+export { endOwnManagers, ownManagerInstances, type EndOwnManagersArgs, type EndedManagers, type OwnManagersArgs } from "./manager-end.js";
+export { forgetManagerKeysSince } from "./manager-keys.js";
 export {
   parseRemoteRetainedAgentValidationRequest,
   authorizeRemoteRetainedAgentValidation,

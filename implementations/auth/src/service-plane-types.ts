@@ -18,6 +18,9 @@ import type { ServiceLiveRights } from "./service-live-rights.js";
  *  arm through the supervised, shape-proved reader — and (b) the exchange-time root-credential
  *  ensure both exchange arms stamp `act.credentialId` from. */
 export interface AuthAuthorityPlane extends CalloutAuthority {
+  /** The policy this plane was opened with, for the routes whose requests the plane doesn't bind to a
+   *  person itself. Whoever serves them with a context of their own passes it on. */
+  releasePolicy?: import("./release-policy.js").ReleasePolicy;
   liveRights?: ServiceLiveRights;
   deregisterEndpoint: (request: unknown, granter: EndpointDeregisterGranter) => Promise<import("@cotal-ai/core").RemoteEndpointDeregisterResult>;
   recordToolResultConsent: ToolResultConsentRecorder;

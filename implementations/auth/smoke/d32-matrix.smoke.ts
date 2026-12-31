@@ -385,6 +385,9 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
     "$KV.cotal_records_d32m.uid.>",
     "$KV.cotal_auth_d32m.epgate.manager.>",
     "$KV.cotal_auth_d32m.epcred.manager.>",
+    // One row per user key signed for a Manager instance, and the time since when they are written.
+    "$KV.cotal_auth_d32m.epkey.manager.*.*",
+    "$KV.cotal_auth_d32m.epkey.since",
     // #12490: the hand-off rows the issuer writes for one hosted child (prepared, admitted,
     // released, consumed). Each key is one digest token, so the wildcard is a single token.
     "$KV.cotal_auth_d32m.agentlinkchildprepared.*",

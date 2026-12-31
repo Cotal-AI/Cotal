@@ -35,6 +35,7 @@ import {
   provisionAgentDurables,
   CotalEndpoint, type Connector, type LaunchOpts, type RuntimeProvider, type AgentHandle,
   runDriverCaller, epRequestSubject, epCall, mintConnectionEvictorCreds, mintMembershipObserverCreds, type IssuedCaller,
+  epAuthBucket, parsePrincipalKey, walkKvLatest,
 } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import {
@@ -45,6 +46,7 @@ import {
   type AuthServiceHandle,
 } from "../src/index.js";
 import { openAuthorityClient, remoteManagerRegistrationProof } from "../src/authority-client.js";
+import { MANAGER_KEY_PREFIX, parseManagerKeyRow } from "../src/manager-keys.js";
 import { resolveRemoteSpawner } from "../src/managed-agent-enrollment.js";
 import { captureGrantOccurrence, readParentAdmission, runParentAdmissionKey } from "../src/managed-parent-admission.js";
 import { assertWithinRunDelegation, SpawnerGrantRefusal, withManagedGrantTransaction } from "../src/ledger.js";
@@ -56,6 +58,7 @@ import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import "../../runtime/src/index.js";
 import { startDeliveryService } from "../../delivery/src/index.js";
 import { JetStreamApiCodes, jetstreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
 import { decode, encodeUser, type AuthorizationRequest, type AuthorizationResponse } from "@nats-io/jwt";
 import { fromCurveSeed, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { agentLifecycleSecretFilePaths, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, putSpaceAuth, recordMesh, userAuthStateDir } from "@cotal-ai/workspace";
@@ -404,11 +407,13 @@ try {
   const inventoryRequested = new Promise<void>((resolve) => { markInventoryRequested = resolve; });
   const inventoryReleased = new Promise<void>((resolve) => { releaseInventory = resolve; });
   const attempts = new Map<string, NonNullable<import("@cotal-ai/core").RemoteRunAttemptRequest["attempt"]>>();
+  const operatorKeys: string[] = [];
   const runHosting = remote.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: a.accountPublicKey, processEpoch: registered.processEpoch,
     requestRunAdmission: (request) => post<RemoteRunAdmissionResult>("/manager-service-authority", { idpToken, request }),
     requestRunAttempt: async request => {
       const result = await post<RemoteRunAttemptResult>("/manager-service-authority", { idpToken, request });
       if (request.attempt) attempts.set(request.attempt.runId, request.attempt);
+      if (request.operator) operatorKeys.push(request.operator.id);
       return result;
     },
     requestRunCancel: (request) => post<RemoteRunCancelResult>("/manager-service-authority", { idpToken, request }),
@@ -949,6 +954,18 @@ try {
     assert.equal(runEdge?.occurrence.kind, "run-admission");
     assert.ok((await call(human, humanCaller, "run-answer", { runId, stepKey: "/checkpoint:child#0", value: true })).ok);
     await readyStatus(human, humanCaller, runId, "completed");
+    // The plane recorded each key it signed for this Manager's runs before it answered (SPEC 13.1).
+    const { driverId, mediatorId } = attempts.get(runId)!, bucket = epAuthBucket(a.space);
+    const reader = await openAuthorityClient({ server: fx.servers, space: a.space, log: console.error,
+      dataAccount: { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed! }, label: "smoke:manager-key-reader",
+      grants: id => ({ publish: [`$JS.API.STREAM.MSG.GET.KV_${bucket}`], subscribe: [`_INBOX_${id}.>`] }) });
+    try {
+      const prefix = `${MANAGER_KEY_PREFIX}${state.instanceId}.`;
+      const recorded = new Map((await walkKvLatest(await new Kvm(reader.nc).open(bucket, { allow_direct: false }), `${prefix}*`))
+        .map(entry => [entry.key.slice(prefix.length), parseManagerKeyRow(entry)]));
+      assert.ok(operatorKeys.length > 0);
+      for (const key of [driverId, mediatorId, ...operatorKeys]) assert.equal(parsePrincipalKey(recorded.get(key)?.principal ?? "")?.owner, owner, key);
+    } finally { await reader.close(); }
   });
   // The person's `cli` (explicit `tags` and read of every channel) asks the real Manager to spawn a child with `tags` and
   // read of one channel. The child exchanges its own secret and calls `label-add` on that channel with its own credential.
