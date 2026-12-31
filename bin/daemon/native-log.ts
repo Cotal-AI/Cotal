@@ -151,7 +151,29 @@ function lineStamper() {
   };
 }
 
-/** Start a fresh private log for this launch. Keep stdout/stderr behavior for manual diagnosis. */
+/** Stamps and redacts each line of this process's output once. `save` and the place that the service manager gave
+ *  the process for its output get the same text. A partial line waits for its end, or for the end of the process. */
+function stampOutput(save: (text: string) => void): void {
+  const tails: (() => void)[] = [];
+  for (const stream of [process.stdout, process.stderr]) {
+    const original = stream.write.bind(stream);
+    const stamper = lineStamper();
+    tails.push(() => { const text = stamper.flush(); if (text) { save(text); Reflect.apply(original, stream, [text]); } });
+    stream.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
+      const text = stamper.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      if (!text) {
+        const done = args.find((arg): arg is () => void => typeof arg === "function");
+        if (done) process.nextTick(done);
+        return true;
+      }
+      save(text);
+      return Reflect.apply(original, stream, [text, ...args]);
+    }) as typeof stream.write;
+  }
+  process.once("exit", () => { for (const tail of tails) tail(); });
+}
+
+/** Start a fresh private log for this launch. The system journal, or a terminal, gets the same lines. */
 export function captureNativeDaemonOutput(state: string): void {
   if (capturing) return;
   const file = nativeDaemonLog(state);
@@ -160,21 +182,8 @@ export function captureNativeDaemonOutput(state: string): void {
   writeSecretFile(file, header);
   const log = launchLog(file, header);
   capturing = true;
-  const tails: (() => string)[] = [];
-  for (const stream of [process.stdout, process.stderr]) {
-    const original = stream.write.bind(stream);
-    const stamper = lineStamper();
-    tails.push(stamper.flush);
-    stream.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
-      const stamped = stamper.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
-      if (stamped) log.write(Buffer.from(stamped));
-      return Reflect.apply(original, stream, [chunk, ...args]);
-    }) as typeof stream.write;
-  }
-  process.once("exit", () => {
-    for (const tail of tails) { const text = tail(); if (text) log.write(Buffer.from(text)); }
-    log.close();
-  });
+  stampOutput(text => log.write(Buffer.from(text)));
+  process.once("exit", () => log.close());
   if (!archived) process.stderr.write("daemon: could not save the previous service log\n");
 }
 
@@ -188,20 +197,5 @@ export function privateLaunchdLog(state: string): void {
   closeSync(openPrivateAppend(nativeDaemonLog(state)));
   if (stampingInPlace) return;
   stampingInPlace = true;
-  const tails: (() => void)[] = [];
-  for (const stream of [process.stdout, process.stderr]) {
-    const original = stream.write.bind(stream);
-    const stamper = lineStamper();
-    tails.push(() => { const text = stamper.flush(); if (text) Reflect.apply(original, stream, [text]); });
-    stream.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
-      const text = stamper.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
-      if (!text) {
-        const done = args.find((arg): arg is () => void => typeof arg === "function");
-        if (done) process.nextTick(done);
-        return true;
-      }
-      return Reflect.apply(original, stream, [text, ...args]);
-    }) as typeof stream.write;
-  }
-  process.once("exit", () => { for (const tail of tails) tail(); });
+  stampOutput(() => {});
 }
