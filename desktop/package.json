@@ -15,7 +15,7 @@
     "check:runtime": "node scripts/check-runtime.mjs",
     "check:size": "node scripts/check-bundle-size.mjs",
     "app:dev": "tauri dev",
-    "app:build": "tauri build"
+    "app:build": "node scripts/msi-version.mjs && tauri build --config src-tauri/msi-version.json"
   },
   "dependencies": {
     "@hugeicons/core-free-icons": "^4.3.5",
