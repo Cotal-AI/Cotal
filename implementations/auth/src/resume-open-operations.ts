@@ -3,27 +3,11 @@ import { observeGate, readLifecycleHeadForOperation, type LifecycleRegistry } fr
 import { resumeAgentRetirement, type RetirementDeps } from "./retirement-barrier.js";
 
 /**
- * Boot crash-resume (SPEC 13.1): enumerate the durable operation intents and finish every
- * barrier this executor OWES. Owed-ness is the CROSS-OBJECT invariant spanning the gate AND the
- * lifecycle alias head — completed and lost operations leave their intent behind by design and
- * are skipped:
- *  - a TAKEOVER is owed while its gate is still FROZEN by that opId, and complete once the gate
- *    reopened (the head epoch advanced in the same op);
- *  - a RETIREMENT is owed while its gate is still FROZEN by that opId, and ALSO when the gate
- *    terminal landed by that op but the head terminal did not (a crash between the barrier's
- *    last two steps): the head is then `retiring`, which per SPEC 13.1 is non-current AND not
- *    replaceable, so the alias can neither mint nor be replaced on any boot — the gate-only
- *    predicate skipped that intent forever (#878). The head decides completion: `retired` at this
- *    op's uid means the barrier's last step ran (skipped), and a head at ANOTHER uid means a
- *    successor already replaced the retired predecessor (skipped, never touched).
- *
- * A resume always re-enters the SAME operation: a frozen TAKEOVER through
- * {@link resumeAgentTakeover}; a RETIREMENT (either owed cell) through
- * {@link resumeAgentRetirement} with the plane's assembled {@link RetirementDeps} (#29 piece 4),
- * whose gate-retired branch finishes ONLY the head terminal from the durable coordinates — it
- * never re-revokes or re-drains a world past the gate terminal. Session-derived descendants
- * fail loud inside the barrier until the session reconciler is wired (the #29 trigger slice);
- * a resume failure is equally loud and non-fatal.
+ * At boot, resume the operation that froze each gate (SPEC 13.1). Retirement can also stop
+ * between retiring the gate and retiring the alias head. A `retiring` head prevents both minting
+ * and replacement, so {@link resumeAgentRetirement} finishes that last write without repeating
+ * revocation or draining. A completed operation or a successor needs no work.
+ * Report failures and continue with the other intents.
  */
 export async function resumeOpenOperations(reg: LifecycleRegistry, evictPrincipal: EvictPrincipal, retirement: RetirementDeps, log: (line: string) => void): Promise<void> {
   for (const it of await enumerateOperationIntents(reg)) {
@@ -32,7 +16,7 @@ export async function resumeOpenOperations(reg: LifecycleRegistry, evictPrincipa
     // barrier). A takeover completed under this predicate reopens the gate, so its completed
     // intent stays skipped exactly as before.
     let owed = gate !== undefined && gate.row.state === "frozen" && gate.row.op.opId === it.opId;
-    // #878: a retirement whose gate terminal landed by THIS op but whose head terminal did not.
+    // The retirement gate can be terminal while its head still needs the final write.
     // The head decides the completed cell: `retired` at this uid means the barrier's last step ran
     // (skip), and a head at ANOTHER uid means a successor already replaced the retired predecessor
     // — the op completed and is never this resume's touch. A head still `retiring` at this uid is
