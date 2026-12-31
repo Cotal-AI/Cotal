@@ -2,4 +2,4 @@
 "@cotal-ai/connector-core": patch
 ---
 
-`cotal_connection_status` says why it reads `stalled` when one long turn is the cause. A turn keeps its messages in the queue until it ends, so any turn over ten minutes gave the word "stalled" without a reason, and agents reported it as lost delivery or reconnected for nothing. The new field `stallReason` names the running turn, and the note of `cotal_reconnect` carries the same sentence. The state itself is unchanged: a queue nobody works on still reads `stalled`, without that field.
+`cotal_connection_status` says when this session is still delivering its oldest waiting message while it reads `stalled`. A long turn can keep its messages in the queue, so a turn over ten minutes gave the word "stalled" without a reason, and agents reported it as lost delivery or reconnected for nothing. The new field `stallReason` says that a delivery is under way and that reconnecting does not clear it, and the note of `cotal_reconnect` carries the same words. The state itself is unchanged, and a queue whose oldest message nothing is delivering reads `stalled` without that field.

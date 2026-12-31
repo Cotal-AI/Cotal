@@ -491,22 +491,23 @@ check(
     wedged,
   );
 
-  // The most reported case: the seat works in one long turn, and that turn holds the head until it ends.
-  check("a stalled queue whose head no turn holds gives no reason", !("stallReason" in wedged), wedged);
+  // The most reported case: the seat works in one long turn, and the delivery to that turn still holds the head.
+  check("a stalled queue whose head no delivery holds gives no reason", !("stallReason" in wedged), wedged);
   const hold = (key: string): void => { if (!wedgedAgent.holdInFlight([key])) throw new Error(`${key} was not held`); };
   hold("wedged-next");
   const second = await wedgedStatus();
-  check("a turn that holds only a later delivery is not named as the reason", second.state === "stalled" && !("stallReason" in second), second);
+  check("a hold on a later message only is not given as the reason", second.state === "stalled" && !("stallReason" in second), second);
   hold("wedged-head");
-  const inTurn = await wedgedStatus();
+  const delivering = await wedgedStatus();
   check(
-    "a turn that holds the head is named as the reason, and the state stays stalled",
-    inTurn.state === "stalled" && String(inTurn.stallReason).startsWith("A turn of this session that has not ended already holds the oldest waiting message."),
-    inTurn,
+    "a hold on the head is given as the reason, without a promise about its end, and the state stays stalled",
+    delivering.state === "stalled" && delivering.stallReason === "This session is delivering the oldest waiting message. A long turn can keep it in the queue. "
+      + "Reconnecting does not clear that hold. Use `cotal_inbox` with `peek: true` to see what waits.",
+    delivering,
   );
   wedgedAgent.releaseInFlight(["wedged-head", "wedged-next"]);
   const released = await wedgedStatus();
-  check("a head the turn gave back is no longer explained by it", released.state === "stalled" && !("stallReason" in released), released);
+  check("a head whose hold was released gives no reason", released.state === "stalled" && !("stallReason" in released), released);
 
   // THE REFUSING CELL. The seat keeps working: fresh traffic arrives and IS committed, turn after
   // turn, over a head it never delivers. Committing that fresh entry is real work and it moves

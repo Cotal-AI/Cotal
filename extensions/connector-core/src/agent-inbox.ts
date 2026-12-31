@@ -1182,8 +1182,8 @@ export class AgentInbox {
   /** Local receive time of the oldest still-buffered automatic delivery, if any. */
   oldestAutomaticReceivedAt(): number | undefined { return oldestAutomatic([...this.inbox, ...this.gated])?.receivedAt; }
 
-  /** Whether a turn that has not ended holds that delivery ({@link holdInFlight}). It leaves the queue when the turn ends. */
-  turnHoldsOldestAutomatic(): boolean {
+  /** Whether a delivery that has not settled holds that message ({@link holdInFlight}), as a long turn does. */
+  oldestAutomaticIsInFlight(): boolean {
     const oldest = oldestAutomatic([...this.inbox, ...this.gated]);
     return oldest !== undefined && this.isInFlight(oldest.item.recvKey);
   }

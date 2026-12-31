@@ -499,9 +499,9 @@ export function cotalToolSpecs(
         "Report this session's mesh connection as one of six states, plus the raw facts it is " +
         "derived from. `ready` is bound with a live transport, no repeated presence write failures, and a progressing queue. `stalled` is " +
         "bound with a live transport while automatic deliveries have been queued with no progress " +
-        "for over ten minutes: the connection is fine and peer messages are piling up. One turn longer than " +
-        "that is enough, because a turn keeps its messages in the queue until it ends: `stallReason` says so " +
-        "when a turn of this session holds the oldest one. Without `stallReason`, the seat is not consuming. Progress is measured at the HEAD of the queue, so a seat " +
+        "for over ten minutes: the connection is fine and peer messages are piling up. A turn longer than " +
+        "that can be the cause, because it can keep its messages in the queue: `stallReason` is there while this session is " +
+        "delivering the oldest one. Without `stallReason`, no delivery of the oldest one is under way. Progress is measured at the HEAD of the queue, so a seat " +
         "that keeps committing fresh arrivals while its oldest deliveries never come off reports " +
         "`stalled` rather than `ready`. `degraded` is bound while the transport is down or two or more " +
         "consecutive presence writes have failed. A live core NATS connection does not prove JetStream " +

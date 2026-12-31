@@ -56,7 +56,7 @@ import {
   MAX_ENDPOINT_NOTICES,
   missingInboxIssue,
   notConnectedText,
-  STALLED_BY_TURN,
+  STALLED_BY_DELIVERY,
   pauseAnswerCandidate, wakesAfterManagerRecovery,
   waitForStop,
   type ConnectionState,
@@ -399,9 +399,9 @@ export class MeshAgent extends EventEmitter {
     return this.inboxState.automaticQueueStalledForMs(now);
   }
 
-  /** Why this session reads `stalled` although it works, or `undefined`: a turn of its own holds the oldest delivery. */
+  /** Why this session reads `stalled` although it may be working, or `undefined`: it is still delivering the oldest message. */
   get stallReason(): string | undefined {
-    return this.connectionState === "stalled" && this.inboxState.turnHoldsOldestAutomatic() ? STALLED_BY_TURN : undefined;
+    return this.connectionState === "stalled" && this.inboxState.oldestAutomaticIsInFlight() ? STALLED_BY_DELIVERY : undefined;
   }
 
   /** Whether {@link stop} has been called. Terminal, and never cleared: a stopped session does not
