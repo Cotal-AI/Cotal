@@ -14,6 +14,7 @@ import { brandIcons, connectorIcons } from '../src/lib/connector-icons.mjs';
 import { httpReferences } from '../src/http-references.js';
 import { publishHttpReferences } from './publish-http.mjs';
 import { assertReferenceCurrent } from './http-api.mjs';
+import { BUDGET, splitDocument } from './split-spec.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, '..', '..');
@@ -145,6 +146,7 @@ const knownSlugs = new Map(publications.map(({ source: rel }) => [rel, `${sectio
 for (const reference of httpReferences) knownSlugs.set(reference.docSource, reference.base);
 if (new Set(knownSlugs.values()).size !== sources.length) throw new Error('duplicate published page URL');
 const fragmentLinks = [];
+const SPEC = 'SPEC.md';
 
 // Only pages in the navigation tree are published on the site; SPEC.md and internal docs stay on GitHub.
 const isSitePage = (rel) => knownSlugs.has(rel);
@@ -179,6 +181,10 @@ function rewriteTarget(target, rel) {
     return url.href.slice(GITHUB_BLOB.length);
   }
   if (repoPath === 'docs/README.md') return `/${suffix}`;
+  if (repoPath === SPEC && url.hash) {
+    fragmentLinks.push([rel, repoPath, url.hash]);
+    return specAddress(url.hash, rel);
+  }
   if (knownSlugs.has(repoPath)) {
     if (url.hash) fragmentLinks.push([rel, repoPath, url.hash]);
     return `/${knownSlugs.get(repoPath)}/${suffix}`;
@@ -239,8 +245,9 @@ function* htmlEdits(node, offset, rel) {
 // parser's text, where a NUL is already U+FFFD: its backslash escapes and character references
 // are decoded and the result is percent-encoded as the renderer encodes it, so URL parsing
 // neither strips whitespace nor reads a backslash as a path separator. The rewritten one is
-// escaped so it parses back to the same address.
-function rewriteLinks(md, rel, extensions) {
+// escaped so it parses back to the same address. A page cut from a longer document passes
+// `elsewhere`, which gives the address of an anchor that another of its pages carries.
+function rewriteLinks(md, rel, extensions, elsewhere) {
   // micromark skips one leading BOM and counts offsets from after it, so none may remain.
   md = md.replace(/^\uFEFF+/, '');
   const events = postprocess(parse({ extensions }).document().write(preprocess()(md, undefined, true)));
@@ -257,7 +264,11 @@ function rewriteLinks(md, rel, extensions) {
     if (kind !== 'enter') continue;
     if (type === 'resourceDestinationString' || type === 'definitionDestinationString') {
       const target = normalizeUri(decodeString(context.sliceSerialize(token)));
-      if (target.startsWith('#')) fragmentLinks.push([rel, rel, target]);
+      if (target.startsWith('#')) {
+        fragmentLinks.push([rel, rel, target]);
+        const moved = elsewhere?.(target);
+        if (moved) edits.set(start.offset, [end.offset, moved]);
+      }
       if (!isRepoRelative(target)) continue;
       edits.set(start.offset, [end.offset, rewriteTarget(target, rel).replace(/[&()]/g, '\\$&')]);
     } else if (type === 'htmlFlow' || type === 'htmlText') {
@@ -324,11 +335,53 @@ copyFileSync(join(repoRoot, 'spec', 'cotal.schema.json'), join(pubDir, 'cotal.sc
 // never drift from the one people audit on GitHub.
 copyFileSync(join(repoRoot, 'install.sh'), join(pubDir, 'install.sh'));
 
-for (const [rel, document] of documents) {
-  if (referenceSources.has(rel)) continue;
-  const slug = slugFor(basename(rel).replace(/\.mdx?$/, ''));
+// An agent reads a page in one piece and drops what does not fit, and the specification is many
+// times that long. It is published one section per page (split-spec.mjs), and /docs/spec/ lists
+// the pages. A link to one of its anchors goes to the page that carries the heading.
+const specUrl = slug => `/docs/spec-${slug}/`;
+const spec = splitDocument(documents.get(SPEC).content, { href: specUrl });
+const specHome = new Map();
+for (const page of spec.pages) {
+  if (page.content.length > BUDGET) throw new Error(`specification page is over ${BUDGET} characters and has no place to cut: ${page.title}`);
+  const heading = page.heading && `## ${page.heading}\n`;
+  const [own] = heading ? anchorsOf({ content: heading, markdown: heading }) : [];
+  if (own && !specHome.has(own)) specHome.set(own, specUrl(page.slug));
+  for (const id of anchorsOf({ content: page.content, markdown: page.content })) {
+    if (!specHome.has(id)) specHome.set(id, `${specUrl(page.slug)}#${id}`);
+  }
+}
+function specAddress(hash, rel) {
+  const address = specHome.get(decodeURIComponent(hash.slice(1)));
+  if (!address) throw new Error(`${rel}: link to ${SPEC}${hash}, an anchor no specification page carries`);
+  return address;
+}
+const firstParagraph = content => {
+  const paragraph = marked.lexer(content).find(token => token.type === 'paragraph');
+  return paragraph ? textOf(parseFragment(marked.parseInline(paragraph.text))).replace(/\s+/g, ' ').trim() : undefined;
+};
+function specPublications(whole) {
+  const { title, kind } = whole.document.metadata;
+  const publication = (slug, url, metadata, content) => ({
+    rel: SPEC, slug,
+    document: { format: 'md', metadata: { ...metadata, kind }, content, markdown: `# ${metadata.title}\n\n${content}` },
+    elsewhere: hash => { const address = specAddress(hash, SPEC); return address.startsWith(`${url}#`) ? undefined : address; },
+  });
+  const description = 'The normative Cotal wire contract, published one section per page.';
+  const index = `${description} The complete text in one file is [SPEC.md](${GITHUB_BLOB}/${SPEC}).\n\n${spec.index}`;
+  return [
+    publication(whole.slug, `/docs/${whole.slug}/`, { title, description }, index),
+    ...spec.pages.map(page => publication(`spec-${page.slug}`, specUrl(page.slug), { title: page.title, description: firstParagraph(page.content) }, page.content)),
+  ];
+}
+const published = [...documents].filter(([rel]) => !referenceSources.has(rel)).flatMap(([rel, document]) => {
+  const whole = { rel, slug: slugFor(basename(rel).replace(/\.mdx?$/, '')), document };
+  return rel === SPEC ? specPublications(whole) : [whole];
+});
+if (new Set(published.map(({ rel, slug }) => `${sectionFor(rel)}/${slug}`)).size !== published.length) throw new Error('duplicate published page URL');
+
+for (const { rel, slug, document, elsewhere } of published) {
   const extensions = document.format === 'mdx' ? [mdxjs(), gfm()] : [gfm()];
-  const body = rewriteLinks(document.content, rel, extensions);
+  const body = rewriteLinks(document.content, rel, extensions, elsewhere);
   const section = sectionFor(rel);
   const metadata = { ...document.metadata, icon: slug };
   const frontmatter = ['---', ...Object.entries(metadata)
@@ -407,11 +460,11 @@ writeFileSync(
 );
 
 console.log(
-  `sync-docs: wrote ${sources.length} pages + cotal.schema.json + ${assetRefs.size} images + ${skills.length} skills`,
+  `sync-docs: wrote ${published.length + referenceSources.size} pages + cotal.schema.json + ${assetRefs.size} images + ${skills.length} skills`,
 );
 
 
-const textOf = node => node.nodeName === '#text' ? node.value : (node.childNodes ?? []).map(textOf).join('');
+function textOf(node) { return node.nodeName === '#text' ? node.value : (node.childNodes ?? []).map(textOf).join(''); }
 function anchorsOf(document) {
   const label = text => textOf(parseFragment(marked.parseInline(text))).replace(/\s+/g, ' ').trim();
   const explicit = new Map();
@@ -470,11 +523,10 @@ const http = publishHttpReferences({
   outDir, pubDir, genDir, documents,
   rewriteMarkdown: (markdown, rel) => rewriteLinks(markdown, rel, [gfm()]),
 });
-const pages = [...documents].filter(([rel]) => !referenceSources.has(rel)).map(([rel, document]) => {
-  const slug = slugFor(basename(rel).replace(/\.mdx?$/, ''));
-  return { slug, title: document.metadata.title, section: sectionFor(rel), url: `/${sectionFor(rel)}/${slug}/`,
-    markdown: rewriteLinks(document.markdown, rel, [gfm()]) };
-});
+const pages = published.map(({ rel, slug, document, elsewhere }) => (
+  { slug, title: document.metadata.title, section: sectionFor(rel), url: `/${sectionFor(rel)}/${slug}/`,
+    markdown: rewriteLinks(document.markdown, rel, [gfm()], elsewhere) }
+));
 pages.push(...http.pages);
 const agents = await readDocument(join(here, '../src/content/docs/docs-for-agents.mdx'));
 const routeAgentLinks = text => text.replace(/\/([a-z-]+)(\/|\.md)/g, (match, slug, end) => {
@@ -486,10 +538,14 @@ const agentsFrontmatter = ['---', ...Object.entries({ ...agents.metadata, icon: 
 writeFileSync(join(outDir, 'docs/docs-for-agents.mdx'), agentsFrontmatter + routeAgentLinks(agents.content));
 pages.push({ slug: 'docs-for-agents', title: agents.metadata.title, section: 'docs', url: '/docs/docs-for-agents/', markdown: routeAgentLinks(agents.markdown) });
 const publishedNavigation = navigation.map(section => {
-  const convert = node => node.kind === 'page'
-    ? { kind: 'page', url: `/${knownSlugs.get(node.source)}/` }
-    : { kind: 'group', title: node.title, children: node.children.map(convert) };
-  const children = section.children.map(convert);
+  const specNode = node => node.kind === 'page'
+    ? { kind: 'page', url: specUrl(node.slug) }
+    : { kind: 'group', title: node.title, children: node.children.map(specNode) };
+  const convert = node => node.kind === 'group'
+    ? [{ kind: 'group', title: node.title, children: node.children.flatMap(convert) }]
+    : [{ kind: 'page', url: `/${knownSlugs.get(node.source)}/` },
+      ...(node.source === SPEC ? [{ kind: 'group', title: 'Sections', children: spec.navigation.map(specNode) }] : [])];
+  const children = section.children.flatMap(convert);
   if (section.section === 'api-reference') children.push(...http.navigation);
   if (section.section === 'docs') children.push({ kind: 'group', title: 'For agents', children: [{ kind: 'page', url: '/docs/docs-for-agents/' }] });
   const order = pages.filter(page => page.section === section.section).map(page => page.slug);
