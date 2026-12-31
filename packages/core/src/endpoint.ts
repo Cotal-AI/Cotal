@@ -126,6 +126,7 @@ export {
   type DmOnlyOptions,
   DmDurableMissingError,
   DmBindRefusedError,
+  EarlierPostsUnreadError,
   type TransportState,
   type HistoryPage,
   fitHistoryPage,

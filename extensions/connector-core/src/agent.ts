@@ -5,7 +5,7 @@ import {
   resolvePeer as resolvePeerInRoster,
   peerLabel,
   CotalEndpoint,
-  DmDurableMissingError,
+  DmDurableMissingError, EarlierPostsUnreadError,
   acquireLocalConsumer,
   type HeldLock,
   BASELINE_LIFECYCLE_ENDPOINT,
@@ -112,6 +112,8 @@ export class MeshAgent extends EventEmitter {
   /** How many times the endpoint saw this session's stored copies at their limit (#5404) since a
    *  cotal_inbox reply last carried the notice. */
   private _storedCopiesFull = 0;
+  /** Channels whose earlier posts could not all be read at the start, until a cotal_inbox reply names them. */
+  readonly earlierPostsUnread = new Set<string>();
   /** The count those stored copies held, from the latest copy that found them full. */
   private _storedCopiesLimit = 0;
   private _connected = false;
@@ -470,9 +472,7 @@ export class MeshAgent extends EventEmitter {
     this._storedCopiesFull = Math.max(0, this._storedCopiesFull - seen);
   }
 
-  get omittedChannelPosts(): number {
-    return this.inboxState.omittedChannelPosts;
-  }
+  get omittedChannelPosts(): number { return this.inboxState.omittedChannelPosts; }
 
   clearOmittedChannelPosts(seen: number): void {
     this.inboxState.clearOmittedChannelPosts(seen);
@@ -1305,7 +1305,8 @@ export class MeshAgent extends EventEmitter {
     // connectionIssue is the bounded readiness diagnostic documented above: retain failures only
     // while the endpoint has not bound. Post-bind consumer/permission faults are still logged, but
     // presenting one as the current connection failure after readiness succeeded is stale and false.
-    if (!this._connected && !this._stopping) this.lastConnectionError = error.message;
+    if (error instanceof EarlierPostsUnreadError) for (const channel of error.channels) this.earlierPostsUnread.add(channel);
+    else if (!this._connected && !this._stopping) this.lastConnectionError = error.message;
     this.logEndpointNotice("error", error);
   }
 

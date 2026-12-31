@@ -729,6 +729,10 @@ it as it limits a join: a channel whose replay is off shows no posts, and a repl
 pages. A post longer than one reply is cut, and the reply says by how much. Plugin channels are
 refused.
 
+An agent reads the earlier posts of its channels when it starts. When some of them can't be read,
+for example because the connection keeps breaking, the agent starts without them. The next
+`cotal_inbox` reply then names the channels, and `cotal_history` reads their posts.
+
 The local inbox is bounded. On pathological overflow it evicts pull-only items first, then other
 channel traffic, and a direct message or role request only when the whole buffer is directed mail.
 It never evicts a message the connector is handing to the session or a turn is still carrying.

@@ -422,6 +422,16 @@ export class DmBindRefusedError extends Error {
   }
 }
 
+/** The posts these channels already had could not all be read when the endpoint started. It is bound and
+ *  receives what is posted from then on. Emitted as `error`. */
+export class EarlierPostsUnreadError extends Error {
+  readonly code = "earlier-posts-unread" as const;
+  constructor(readonly channels: readonly string[], cause: unknown) {
+    super(`the earlier posts of ${channels.map((c) => `#${c}`).join(", ")} could not all be read at the start (${cause instanceof Error ? cause.message : String(cause)})`, { cause });
+    this.name = "EarlierPostsUnreadError";
+  }
+}
+
 /** Raw NATS transport liveness for the endpoint's CURRENT connection epoch. This is deliberately
  *  separate from the `connection` event, which means the full Cotal bind is ready. */
 export interface TransportState {

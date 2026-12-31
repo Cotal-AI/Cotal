@@ -15,7 +15,7 @@ import {
   createSpaceAuth, serverConfig, mintCreds, newIdentity,
   setupSpaceStreams, seedChannelRegistry, provisionAgent, CotalEndpoint,
   principalKey, DEV_OWNER, mintLifecycleUid, chatStream, inboxStream, dinboxSubject,
-  type CotalMessage, type Delivery, type MessageMeta,
+  EarlierPostsUnreadError, type CotalMessage, type Delivery, type MessageMeta,
 } from "../src/index.js";
 import type { EndpointDurable } from "../src/endpoint-durable.js";
 const counted = countedAssert(nodeAssert);
@@ -23,7 +23,7 @@ const assert: typeof nodeAssert = counted.assert;
 const cells = counted.cells;
 
 // A history read whose link breaks after the broker has sent the posts. The broker sends each post once on the reader's
-// consumer, so the ones that were on their way are gone. A join, a recall and a stored copy then read them again and are
+// consumer, so the ones that were on their way are gone. A join, a start, a recall and a stored copy then read them again and are
 // whole, with each post once. On a link that loses every post each time, each of them ends and says that it isn't whole.
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const port = await pickFreePort();
@@ -121,17 +121,20 @@ async function posts(): Promise<{ seq: number; text: string }[]> {
 }
 const allowSub = ["log", "incident"], acl = new Map<string, string[]>(), agents: CotalEndpoint[] = [];
 await dlv.startPlane3((who) => acl.get(who));
-async function newAgent(name: string) {
+/** An agent on a link of its own. With `start` it reads `incident` from the start, over that link. */
+async function newAgent(name: string, start?: typeof LINKS[number]) {
   const link = await faultyLink("chathist_"), uid = mintLifecycleUid(), ident = newIdentity();
   const creds = await provisionAgent(mgr, auth, ident, { subscribe: ["log"], allowSubscribe: allowSub, lifecycleUid: uid });
-  const owner = principalKey(DEV_OWNER, ident.id).key, seen: { text: string; historical: boolean }[] = [];
+  const owner = principalKey(DEV_OWNER, ident.id).key, seen: { text: string; historical: boolean }[] = [], unread: (readonly string[])[] = [];
   acl.set(owner, allowSub);
-  const agent = new CotalEndpoint({ space, servers: link.url, creds, card: { name, kind: "agent", id: ident.id }, channels: ["log"], lifecycleUid: uid });
-  agent.on("error", (e: Error) => console.log(`${name} err:`, e.message));
+  const agent = new CotalEndpoint({ space, servers: link.url, creds, card: { name, kind: "agent", id: ident.id }, channels: [start ? "incident" : "log"], lifecycleUid: uid });
+  agent.on("error", (e: Error) => { console.log(`${name} err:`, e.message); if (e instanceof EarlierPostsUnreadError) unread.push(e.channels); });
   agent.on("message", (m: CotalMessage, d: Delivery, { historical }: MessageMeta) => { if (m.channel === "incident") seen.push({ text: textOf(m), historical: historical === true }); d.ack(); });
+  const expected = start && arm(link, start, "a start");
   await agent.start();
+  mend(link);
   agents.push(agent);
-  return { agent, link, uid, owner, actor: ident.id, seen };
+  return { agent, link, uid, owner, actor: ident.id, seen, unread, expected };
 }
 
 const say = (text: string) => async () => { await poster.multicast(text, { channel: "incident" }); };
@@ -164,6 +167,14 @@ for (const test of LINKS) {
   }
   assert.deepEqual(first, { joined: true, backfilled: before.length }, `a join over ${test.on} replays every earlier post`);
   assert.deepEqual(seen, before.map(({ text }) => ({ text, historical: true })), `${test.on}: the agent has every earlier post, once and in order`);
+}
+for (const test of LINKS) {
+  // A start reads what was posted before it. It binds in each case, and names the channel it couldn't read whole.
+  const before = await posts(), { link, seen, unread, expected } = await newAgent(`start-${LINKS.indexOf(test)}`, test);
+  assert.deepEqual([link.state.breaks, link.state.connections - 1], expected, `control: start over ${test.on}`);
+  const whole = !("always" in test);
+  assert.deepEqual(seen.filter((m) => m.historical).map((m) => m.text), whole ? before.map((m) => m.text) : [], `a start over ${test.on} ${whole ? "reads every earlier post" : "reads none of them"}`);
+  assert.deepEqual(unread, whole ? [] : [["incident"]], `a start over ${test.on} ${whole ? "names no channel" : "names the channel"}`);
 }
 for (const test of LINKS) {
   const { agent, link } = await newAgent(`recall-${LINKS.indexOf(test)}`), expected = arm(link, test, "a recall");

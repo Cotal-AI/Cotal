@@ -171,8 +171,8 @@ try {
     const refused = await reader.run("cotal_history", { channel });
     check(`"${channel}" is refused`, refused.isError && refused.text.includes(why), refused);
   }
-  const gone = await reader.run("cotal_history", { channel: "general" }, AbortSignal.abort());
-  check("a caller that is gone gets no page", gone.isError && !rows(gone.text).length, gone);
+  const gone = await reader.run("cotal_history", { channel: "general" }, AbortSignal.abort()).then(({ text }) => text, (e: Error) => e.name);
+  check("a call whose caller is already gone ends as cancelled, without a page", gone === "AbortError", gone);
   check("the tool still reads after that", (await reader.run("cotal_history", { channel: "general" })).text === pages[0]);
 
   // A space that reads channels through its delivery service has no position to page back from.

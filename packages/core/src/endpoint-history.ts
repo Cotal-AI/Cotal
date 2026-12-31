@@ -14,6 +14,7 @@ import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { endpointChannelRoute, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS, storedLongAgo } from "./endpoint-channel-route.js";
 import type { CotalMessage, DmHistoryRead, HistoryMessage, Delivery, MessageMeta, PluginMentionPointer } from "./types.js";
 import type { HistoryPage } from "./endpoint.js";
+import { EarlierPostsUnreadError } from "./endpoint-options.js";
 import { readStored } from "./pull-window.js";
 import { readDeliveryWindow } from "./delivery-history.js";
 import { readChannelPosts, type ChannelPostsOptions, type ChannelPostsPage } from "./channel-posts.js";
@@ -1215,10 +1216,12 @@ export class EndpointHistory {
       await this.collectHistory(subject, start, { untilSeq: upToSeq, active, visitPage });
     } catch (error) {
       if (!active()) return n;
-      this.deps.emitReplayError(error as Error);
-      if (isPermissionDenied(error)) throw error;
       // An interrupted boot must retry, but an ordinary read failure does not prevent binding.
-      if (!runtime && this.conn.nc === nc && !nc?.isClosed()) {
+      const binds = !runtime && !isPermissionDenied(error) && this.conn.nc === nc && !nc?.isClosed();
+      const unread = binds ? group.filter((entry) => joined(entry) && examined < entry.frontier).map((entry) => entry.channel) : [];
+      this.deps.emitReplayError(unread.length ? new EarlierPostsUnreadError(unread, error) : error as Error);
+      if (isPermissionDenied(error)) throw error;
+      if (binds) {
         for (const entry of group) entry.frontier = Math.min(entry.frontier, examined);
         return n;
       }
