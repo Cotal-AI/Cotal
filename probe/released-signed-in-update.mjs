@@ -101,6 +101,18 @@ export async function packageUpdate(options) {
     const previous = runPointer('last-install.json');
     let invocation;
     console.log('STAND-IN: package updater timer | starting the installed scheduled unit as root.');
+    // Every sentence that the open window shows about the update, with the time since the package was replaced.
+    let replaced, watching = true, last = '';
+    const watch = (async () => {
+      if (!page) return;
+      await page.locator('#view-settings').click({ timeout: 10_000 }).catch(() => {});
+      while (watching) {
+        if (!replaced && await packageVersion().catch(() => '') === target) { replaced = Date.now(); console.log('WINDOW: the package manager names the new version now'); }
+        const text = (await page.locator(settings).innerText({ timeout: 2_000 }).catch(() => last)).replace(/\s+/g, ' ');
+        if (text !== last) console.log(`WINDOW ${replaced ? `${((Date.now() - replaced) / 1000).toFixed(1)} s after` : 'before'}: ${text}`);
+        last = text; await new Promise(done => setTimeout(done, 250));
+      }
+    })();
     await execute('sudo', ['-n', 'systemctl', 'start', 'cotal-package-update@scheduled.service'], { env, timeout: 590_000 });
     await until(async () => {
       const current = runPointer('last-install.json');
@@ -113,6 +125,8 @@ export async function packageUpdate(options) {
       await page.locator('#view-settings').click({ timeout: 10_000 });
       await until(async () => (await page.locator(settings).innerText({ timeout: 2_000 }).catch(() => '')).includes(`Cotal ${target} is installed.`), 90_000,
         'The open window did not say Cotal 0.255.1 is installed.');
+      await new Promise(done => setTimeout(done, 20_000)); watching = false; await watch;
+      check(last.includes(`Cotal ${target} is installed. Quit and open this app again to use the new version.`), `The open window did not name the next step: ${last}`);
       // What does the window of the old version say about itself, and what does it answer to a press?
       const words = async view => { await page.locator(view).click({ timeout: 10_000 }).catch(() => {}); await new Promise(done => setTimeout(done, 4_000)); return (await page.locator('main').innerText({ timeout: 5_000 }).catch(error => String(error))).replace(/\s+/g, ' ').slice(0, 1_500); };
       console.log('old window, Settings:', await words('#view-settings'));
