@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -373,6 +373,9 @@ function fakeMaker(home: string): void {
   const tools = join(home, "tools");
   mkdirSync(tools, { recursive: true, mode: 0o700 });
   const path = `${tools}:/usr/bin:/bin`;
+  // The service also looks in the folder of the Node it runs on, and a real agent app can lie beside that one.
+  symlinkSync(process.execPath, join(tools, "node"));
+  process.execPath = join(tools, "node");
   Object.assign(process.env, { HOME: home, PATH: path, COTAL_DAEMON_NATIVE_SERVICE: "1" });
   for (const key of ["ZDOTDIR", "BASH_ENV", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) delete process.env[key];
   for (const profile of [".profile", ".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(home, profile), `export PATH='${path}'\n`);
