@@ -6,7 +6,7 @@ import Headless from "@xterm/headless";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { discardSeatArtifacts } from "./artifacts.js";
 import { ControllerFence, assignmentOf } from "./controller-fence.js";
-import { EndingNote, readRunEnding, type RunEndingTarget } from "./ending-file.js";
+import { correctEndedNote, EndingNote, readRunEnding, type RunEnding, type RunEndingTarget } from "./ending-file.js";
 import { hostShutdownObserved } from "./host-shutdown.js";
 import { SeatHold, holdLifecycleOf, holdPath } from "./hold.js";
 import { peerCredentials } from "./peercred.js";
@@ -107,15 +107,18 @@ function startTerminal(launch: CustodianLaunch): pty.IPty {
   return proc;
 }
 
+/** Only a readable note of this run that asks for a stop refuses a takeover, and then the program ends. A note that is
+ *  missing, damaged or of another run says nothing about this one, and the next Manager has to be able to stop it. */
 function authorizeRunningClaim(target: RunEndingTarget | undefined, stop: (ending: EndingNote) => void): void {
   if (!target) return;
-  const ending = readRunEnding(target.path);
-  if (ending.runId !== target.runId) throw new Error("the seat's run record changed");
+  let ending: RunEnding;
+  try { ending = readRunEnding(target.path); } catch { return; }
+  if (ending.runId !== target.runId || ending.state === "running") return;
   if (ending.state === "requested") {
     stop(EndingNote.requested(target, "takeover-stop"));
     throw new Error("the seat has a recorded stop request");
   }
-  if (ending.state !== "running") throw new Error("the seat's run has ended");
+  correctEndedNote(target);
 }
 
 function recordObservedExit(target: RunEndingTarget | undefined): void {

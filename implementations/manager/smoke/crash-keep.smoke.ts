@@ -28,7 +28,7 @@ import { createSuite, emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { endingState, printEndingEvidence, type EndingEvidence } from "./_restart-ending-evidence.js";
-import { bindSeatEnding, matchingSeatEnding } from "../src/seat-ending.js";
+import { bindSeatEnding, matchingSeatEnding, seatEndingOf } from "../src/seat-ending.js";
 import type { RecoveryHost } from "../src/restart-recovery.js";
 import { restartEnding } from "../src/restart-ending.js";
 import { readRestartSetting } from "../src/restart-setting.js";
@@ -1437,6 +1437,37 @@ async function checkEndedWhileAway(manager: TestManager, root: string, space: st
   return manager;
 }
 
+/** The next Manager takes a running agent over and controls it, also when nothing can be read from the note of its run:
+ *  its terminal opens, and a stop that asks for proof of the exit gets it. */
+async function checkTakeoverWithoutRunNote(manager: TestManager, root: string, space: string, restart: RestartManager): Promise<void> {
+  const own = manager["runtime"];
+  const hosted = createRuntime("pty", "note-lost", { space, managerInstanceId: manager["managerInstanceId"] });
+  useRuntime(manager, hosted);
+  const lost: ReadonlyArray<readonly [string, (path: string) => void]> = [
+    ["note-missing", (path) => rmSync(path)],
+    ["note-damaged", (path) => writeFileSync(path, Buffer.alloc(4096, "x"))],
+  ];
+  const agents: Array<{ name: string; pid: number; agentPid: number; born: string; lose: () => void }> = [];
+  for (const [name, lose] of lost) {
+    const { pid, agentPid } = await start(manager, root, name);
+    const note = seatEndingOf(manager.agent(name).handle), born = processStartToken(agentPid);
+    assert.ok(note && born);
+    agents.push({ name, pid, agentPid, born, lose: () => lose(note.path) });
+  }
+  manager = await restart(async () => { for (const { lose } of agents) lose(); }, hosted);
+  const seen: unknown[] = [];
+  for (const { name, pid, agentPid, born } of agents) {
+    assert.equal(manager.row(name)?.pid, pid);
+    const agent = manager.agent(name), ended = () => identityVerdict(agentPid, born) === "gone";
+    const terminal = await Promise.resolve(agent.handle.attach().backlog()).then(() => "opened", (error: Error) => error.message);
+    const stop = await Promise.resolve(manager["seatStopComponent"].stopKeepingChat(agent, "owner")).then((reply) => reply.ok || reply.error, (error: Error) => error.message);
+    seen.push({ name, terminal, stop, ended: ended() });
+    if (!ended()) process.kill(agentPid, "SIGKILL");
+  }
+  assert.deepEqual(seen, agents.map(({ name }) => ({ name, terminal: "opened", stop: true, ended: true })));
+  useRuntime(manager, own);
+}
+
 async function checkRenewedAdoptedExit(manager: TestManager, root: string, space: string): Promise<void> {
   const name = "renewed-adopted";
   const first = await start(manager, root, name);
@@ -2433,6 +2464,7 @@ async function main(): Promise<void> {
       await cell(checkFailedKeepDuringStop(manager, root));
     }
     if (process.platform === "linux") await cell(checkEndedWhileAway(manager, root, space, restart));
+    if (process.platform === "linux") await cell(checkTakeoverWithoutRunNote(manager, root, space, restart));
     const support = probeWorkScopes();
     if (support.runner) {
       for (const name of ["scoped-direct", "scoped-restart", "scoped-failed", "scoped-escaped"])
