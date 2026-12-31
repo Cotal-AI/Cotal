@@ -33,6 +33,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "build"
   ],
   "publishConfig": {

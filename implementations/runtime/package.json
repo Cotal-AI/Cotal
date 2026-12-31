@@ -32,7 +32,8 @@
     "@nats-io/transport-node": "3.5.0"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "devDependencies": {
     "@cotal-ai/smoke-kit": "workspace:*"

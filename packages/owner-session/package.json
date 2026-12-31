@@ -32,7 +32,8 @@
     "esbuild": "^0.28.1"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "publishConfig": {
     "access": "public"
