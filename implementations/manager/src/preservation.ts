@@ -1117,7 +1117,8 @@ export class Preservation {
     const runtime = await this.deps.recordedRuntime(reference.kind);
     if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return "done";
     if (running) return this.takeBackRunningSeat(runtime, current, identity, running, text, refused?.reason);
-    const stop = this.recordedStop(name, identity.lifecycleUid, reference);
+    // A note never holds up a refused seat. If it asks for a stop, the custodian ends the program at the claim.
+    const stop = refused ? "none" : this.recordedStop(name, identity.lifecycleUid, reference);
     if (stop === "unsettled") return "retry";
     const end: EndedForGood | undefined = refused?.reason ?? (stop === "final" ? "stop-asked" : undefined);
     let handle: AgentHandle;
@@ -1159,7 +1160,7 @@ export class Preservation {
    *  a sleep that did not complete, is reopened, so its agent is taken back like one that nobody stopped. */
   private recordedStop(name: string, lifecycleUid: string, reference: RuntimeReference): "final" | "none" | "unsettled" {
     const ending = matchingSeatEnding(this.config.workspaceRoot, this.config.space, name, this.managerInstanceId, lifecycleUid);
-    // The note keeps its first cause, so only custody knows that a person ended the seat after such a stop.
+    // The custodian does not replace the cause in the note, so only custody knows that a person ended a held seat.
     if (custodyStopWasRequested(reference) || (ending && stoppedForGood(ending.row))) return "final";
     if (ending?.row.state !== "requested") return "none";
     return reopenSeatEnding(ending.target) ? "none" : "unsettled";
@@ -1198,7 +1199,7 @@ export class Preservation {
         observed.custodianStart === running.custodianStart && observed.token === running.token;
     };
     if (readOwnedPrivateFile(path) !== text || this.deps.retirementPending(identity.lifecycleUid) || !exactCustody() || !pointerStillAbsent()) return "retry";
-    if (this.recordedStop(name, identity.lifecycleUid, { kind: "pty", id: running.id }) === "unsettled") return "retry";
+    if (!refused && this.recordedStop(name, identity.lifecycleUid, { kind: "pty", id: running.id }) === "unsettled") return "retry";
     const handle = await runtime.claimRunning(running);
     let superseded = false;
     const unsubscribe = handle.onSuperseded(() => { superseded = true; });

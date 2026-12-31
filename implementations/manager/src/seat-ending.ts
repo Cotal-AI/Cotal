@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fsyncSync, openSync, readdirSync, rmdirSync } from "node:fs";
+import { closeSync, constants, existsSync, fsyncSync, openSync, readdirSync, rmdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { assertLifecycleToken, ensureDirNoSymlink, mintLifecycleUid, realDirNoSymlink, writeSecretFileCreateOnly, type AgentHandle, type LaunchSpec } from "@cotal-ai/core";
 import { endingBytes, EndingNote, flushEndingDirectory, readRunEnding, retireRunEnding, updateRunEnding, type RunEnding, type RunEndingTarget } from "@cotal-ai/seat";
@@ -42,6 +42,20 @@ const FINAL_STOP_CAUSES: ReadonlySet<string> = new Set([
 
 export function stoppedForGood(row: RunEnding): boolean {
   return row.state === "requested" && row.cause !== undefined && FINAL_STOP_CAUSES.has(row.cause);
+}
+
+/** Note a stop before it is sent. A cause that is meant for good replaces one that is not, never the other way round: a
+ *  person can stop an agent whose sleep did not complete. Unconfirmed while the note still names the earlier cause. */
+export function requestStop(target: RunEndingTarget | undefined, cause: string): EndingNote {
+  const note = EndingNote.requested(target, cause);
+  if (!target || !note.confirmed || !FINAL_STOP_CAUSES.has(cause)) return note;
+  try {
+    updateRunEnding(target, (row) => stoppedForGood(row) ? row : { ...row, state: "requested", cause });
+  } catch {
+    // A note that could not be written is removed, and then nothing names another cause.
+    if (existsSync(target.path)) return EndingNote.requested(undefined, cause);
+  }
+  return note;
 }
 
 /** Note that a run goes on after a stop that was not meant for good. The note is rewritten in place: the seat's

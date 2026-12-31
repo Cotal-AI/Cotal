@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { DEV_OWNER, isDerivedOwner, managedRetirementOpId, parsePrincipalKey, principalKey, rejectionText, spawnNameError, writeSecretFileAtomic, type AgentHandle } from "@cotal-ai/core";
 import { EndingNote } from "@cotal-ai/seat";
 import { z } from "zod";
-import { matchingSeatEnding } from "./seat-ending.js";
+import { matchingSeatEnding, requestStop } from "./seat-ending.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay } from "./released-adoption-retry.js";
@@ -338,7 +338,7 @@ export class PendingRetirements {
       const outcome = await settleStoppedAgent(stopped, (kind) => this.deps.runtimeOf(kind), () => {
         if (!this.mayEnd(entry, stopped)) return;
         const ending = matchingSeatEnding(this.config.workspaceRoot, this.config.space, name, entry.record.instanceId, lifecycleUid);
-        return ending ? EndingNote.requested(ending.target, "stopped-agent-finish") : EndingNote.unrecordedRequest();
+        return ending ? requestStop(ending.target, "stopped-agent-finish") : EndingNote.unrecordedRequest();
       });
       entry.watched = outcome === "open";
       if (outcome === "open" || outcome === "unknown") return;

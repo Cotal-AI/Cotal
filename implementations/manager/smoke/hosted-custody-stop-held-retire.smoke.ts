@@ -6,23 +6,25 @@
  * `cotal manager seats --stop-held` ends a held seat's process and leaves its secrets and its authority for
  * the next start of the Manager that released it. This suite proves that start retires them. A real broker,
  * auth service, delivery daemon and two hosted Managers on one root run one after the other in this
- * process, with two Pi seats on a local mock model. The first Manager spawns the seats under custodians and
- * ends through its own default stop, which leaves both held. The published binary then ends the first held
+ * process, with three Pi seats on a local mock model. The first Manager spawns the seats under custodians and
+ * ends through its own default stop, which leaves them held. The published binary then ends the first held
  * seat. On the second one the suite writes the stop note that a sleep leaves behind when it does not complete,
- * through the function a sleep uses. The second Manager starts on the same root.
+ * and on the third one the note of a person's stop after such a sleep, through the function a Manager uses.
+ * The second Manager starts on the same root.
  *
  * It runs only where a user service manager answers on this login, since only there is a seat custodied,
  * and refuses to start otherwise. It starts real `cotal-seat-*` scopes, so it needs a machine to itself:
  * the unit-count guard compares the login's units before and after.
  *
  * Lines:
- *  - R0 control: a user service manager answers, and both seats run under a custodian with a custody reference;
+ *  - R0 control: a user service manager answers, and the seats run under a custodian with a custody reference;
  *  - R1 after the first Manager's default stop, --stop-held ends the held seat, its process is gone, and the census lists it as ended;
  *  - R2 control: until the next start, the lifecycle is not retired and the seat's actor token file remains;
  *  - R3 the next start of that Manager retires the lifecycle at the auth service, removes the actor token
  *    and sentinel credential files and the seat record and released reference, and the census no longer lists the seat;
  *  - R4 the same start takes back the seat whose note names a sleep: the same program still runs a while later under the
  *    same lifecycle, its note says that it runs, and nothing retires it;
+ *  - R5 that Manager retires the third seat: its custodian ends the program, and its files and records are gone;
  *  - G  guard: the login lists as many `cotal-seat-*` units after the run as before it.
  * A line after one it depends on that did not pass is NOT REACHED, which fails the suite.
  *
@@ -42,7 +44,7 @@ import {
   invokeCommand, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, resolveService, setupSpaceStreams, standaloneConnectOpts,
   type AgentHandle, type Presence,
 } from "@cotal-ai/core";
-import { drainSeats, EndingNote, processStartToken } from "@cotal-ai/seat";
+import { drainSeats, processStartToken } from "@cotal-ai/seat";
 import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import "../../../extensions/pi/dist/index.js";
 import * as authPkg from "../../auth/dist/index.js";
@@ -51,7 +53,7 @@ import { startHostedAuthFixture } from "../../auth/smoke/_hosted-auth-fixture.js
 import { nativeRemoteManager } from "./_native-remote-manager.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { readReleasedSeatReference, seatRecordPath } from "../src/resume.js";
-import { matchingSeatEnding } from "../src/seat-ending.js";
+import { matchingSeatEnding, requestStop } from "../src/seat-ending.js";
 
 const repoRoot = resolve(import.meta.dirname, "../../..");
 const bin = join(repoRoot, "bin", "dist", "cotal.js");
@@ -62,11 +64,12 @@ process.argv[1] = bin;
 process.execArgv = [];
 
 const LINES = [
-  "R0 control: a user service manager answers, and both seats run under a custodian with a custody reference",
+  "R0 control: a user service manager answers, and the seats run under a custodian with a custody reference",
   "R1 after the first Manager's default stop, --stop-held ends the held seat, its process is gone, and the census lists it as ended",
   "R2 control: until the next start, the lifecycle is not retired and the seat's actor token file remains",
   "R3 the next start of that Manager retires the lifecycle, removes the actor token and sentinel credential files, the seat record and released reference, and the census no longer lists the seat",
   "R4 the same start takes back the seat whose note names a sleep, with the same program and lifecycle, and nothing retires it",
+  "R5 that Manager retires the seat that a person stopped after such a sleep, and its program, files and records are gone",
   "G guard: the login lists as many cotal-seat units after the run as before it",
 ] as const;
 type Line = typeof LINES[number];
@@ -150,7 +153,7 @@ const origin = `http://127.0.0.1:${(idp.address() as { port: number }).port}`;
 
 const fx = await startHostedAuthFixture("stop-held-retire", 1);
 const acc = fx.accounts[0]!;
-const name = "ended_seat", kept = "kept_seat";
+const name = "ended_seat", kept = "kept_seat", stopped = "stopped_seat";
 let authService: Awaited<ReturnType<typeof authPkg.startAuthService>> | undefined;
 let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
 let ctlMgr: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
@@ -169,7 +172,7 @@ try {
   const userRoot = realpathSync(mkdtempSync(join(scratch, "ws-user-")));
   const controlRoot = realpathSync(mkdtempSync(join(scratch, "ws-ctl-")));
   mkdirSync(join(userRoot, ".cotal", "agents"), { recursive: true });
-  for (const who of [name, kept]) writeFileSync(join(userRoot, ".cotal", "agents", `${who}.md`),
+  for (const who of [name, kept, stopped]) writeFileSync(join(userRoot, ".cotal", "agents", `${who}.md`),
     `---\nname: ${who}\nmodel: mock/gpt-6.2-sol\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nYou are ${who}. Reply concisely.\n`);
   const ownerSecret = (await authPkg.loadOwnerSecret(acc.store, acc.space))!;
   const owner = authPkg.deriveOwnerForIdpSubject(ownerSecret, origin, "owner");
@@ -221,10 +224,10 @@ try {
   const spawn = async (who: string) => (await invokeCommand(callerNc!, acc.space, svc, "spawn", { name: who, agent: "pi", model: "mock/gpt-6.2-sol", events: false }, { deadlineMs: 30_000 })).reply.ok === true &&
     await until(() => agentsOf(m1).get(who)?.handle.status() === "running" &&
       m1.manager["ep"].getRoster().some((p: Presence) => p.card.name === who && p.status === "idle"), 30_000);
-  const idle = await spawn(name) && await spawn(kept);
-  const held = agentsOf(m1).get(name), outlived = agentsOf(m1).get(kept);
-  const reference = held?.handle.reference, keptReference = outlived?.handle.reference;
-  grade(LINES[0], idle && reference !== undefined && keptReference !== undefined, { idle, reference: reference !== undefined, keptReference: keptReference !== undefined });
+  const idle = await spawn(name) && await spawn(kept) && await spawn(stopped);
+  const held = agentsOf(m1).get(name), outlived = agentsOf(m1).get(kept), asked = agentsOf(m1).get(stopped);
+  const reference = held?.handle.reference, keptReference = outlived?.handle.reference, askedReference = asked?.handle.reference;
+  grade(LINES[0], idle && reference !== undefined && keptReference !== undefined && askedReference !== undefined, { idle, reference: reference !== undefined, keptReference: keptReference !== undefined, askedReference: askedReference !== undefined });
   if (!passed(LINES[0])) throw Object.assign(new Error("precondition"), { code: "NOT_REACHED" });
   const pid = held!.handle.pid!, start = processStartToken(pid);
   const lifecycleUid = held!.lifecycleUid;
@@ -232,6 +235,8 @@ try {
   const keptPid = outlived!.handle.pid!, keptStart = processStartToken(keptPid), keptLifecycle = outlived!.lifecycleUid;
   recordedUnits.add(`cotal-seat-${lifecycleUid}-${reference!.id}.scope`);
   recordedUnits.add(`cotal-seat-${keptLifecycle}-${keptReference!.id}.scope`);
+  const askedPid = asked!.handle.pid!, askedStart = processStartToken(askedPid), askedLifecycle = asked!.lifecycleUid, askedPaths = asked!.secretPaths;
+  recordedUnits.add(`cotal-seat-${askedLifecycle}-${askedReference!.id}.scope`);
 
   await m1.manager.stop();
   firstStopped = true;
@@ -248,7 +253,10 @@ try {
   if (!passed(LINES[2])) throw Object.assign(new Error("precondition"), { code: "NOT_REACHED" });
 
   const keptNote = () => matchingSeatEnding(userRoot, acc.space, kept, m1.state.instanceId, keptLifecycle);
-  const noted = EndingNote.requested(keptNote()?.target, "sleep").confirmed && keptNote()?.row.cause === "sleep";
+  const noted = requestStop(keptNote()?.target, "sleep").confirmed && keptNote()?.row.cause === "sleep";
+  const askedNote = () => matchingSeatEnding(userRoot, acc.space, stopped, m1.state.instanceId, askedLifecycle);
+  const askedNoted = requestStop(askedNote()?.target, "sleep").confirmed && requestStop(askedNote()?.target, "stopped-requested").confirmed && askedNote()?.row.cause === "stopped-requested";
+  const askedAlive = askedStart !== undefined && processStartToken(askedPid) === askedStart;
 
   second = await hosted();
   const m2 = second;
@@ -265,6 +273,13 @@ try {
   const keptState = await lifecycleState(kept);
   grade(LINES[4], noted && takenBack && alive && back?.lifecycleUid === keptLifecycle && back.handle.pid === keptPid && keptNote()?.row.state === "running" && keptState !== undefined && keptState !== "retired",
     { noted, takenBack, alive, sameLifecycle: back?.lifecycleUid === keptLifecycle, note: keptNote()?.row.state ?? null, lifecycle: keptState ?? null });
+
+  const askedRetired = await until(async () => (await lifecycleState(stopped)) === "retired", 60_000);
+  const askedGone = await until(() => processStartToken(askedPid) !== askedStart, 10_000);
+  const askedClean = await until(() => ![askedPaths?.actorToken, askedPaths?.sentinelCreds].some((path) => path !== undefined && existsSync(path)) &&
+    !existsSync(seatRecordPath(userRoot, acc.space, stopped)) && readReleasedSeatReference(userRoot, acc.space, stopped) === undefined, 30_000);
+  grade(LINES[5], askedNoted && askedAlive && askedRetired && askedGone && askedClean && !agentsOf(m2).has(stopped),
+    { noted: askedNoted, aliveBefore: askedAlive, retired: askedRetired, gone: askedGone, clean: askedClean, adopted: agentsOf(m2).has(stopped) });
 } catch (error) {
   const code = (error as { code?: unknown } | undefined)?.code;
   if (code !== "NOT_REACHED") {
@@ -295,7 +310,7 @@ try {
 }
 
 const unitsAfter = seatUnits();
-grade(LINES[5], unitsAfter !== undefined && unitsAfter.length === unitsBefore.length, { before: unitsBefore.length, after: unitsAfter?.length ?? null });
+grade(LINES[6], unitsAfter !== undefined && unitsAfter.length === unitsBefore.length, { before: unitsBefore.length, after: unitsAfter?.length ?? null });
 
 let ok = 0, failed = 0, notReached = 0;
 for (const line of LINES) {

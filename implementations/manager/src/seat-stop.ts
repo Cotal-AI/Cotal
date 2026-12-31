@@ -18,7 +18,7 @@ import type { ManagedAgent, ManagedLaunch } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
-import { seatEndingOf, stopSeatRun, UNSAVED_STOP } from "./seat-ending.js";
+import { requestStop, seatEndingOf, stopSeatRun, UNSAVED_STOP } from "./seat-ending.js";
 
 function provesRecordedProcesses(a: ManagedAgent): boolean {
   return recordsItsStop(a.handle);
@@ -230,12 +230,12 @@ export class SeatStop {
       if (a.handedOff) this.trackDeprovision(this.teardownTarget(a));
       else {
         const ending = seatEndingOf(a.handle), why = typeof cause === "string" ? "manager-seat-stop" : cause.kind;
-        const note = EndingNote.requested(ending, why);
+        const note = requestStop(ending, why);
         if (!stopSeatRun(a.handle, note, graceful) && ending) {
           endingFailure = UNSAVED_STOP;
           console.error(`stop ${a.name} (${a.id}): ${endingFailure}`);
           const retry = setInterval(() => {
-            if (EndingNote.requested(ending, why).confirmed) clearInterval(retry);
+            if (requestStop(ending, why).confirmed) clearInterval(retry);
           }, 1_000);
           retry.unref();
         }
