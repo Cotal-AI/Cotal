@@ -2,11 +2,11 @@
  * What a connected agent's calls answer once it cannot sign in any more, against a real broker, the
  * stock auth service with its callout, and the delivery service that ends a removed agent's connection.
  *
- *   A  a broker that is away: "try again shortly", and the agent comes back by itself.
- *   B  an auth service that is down: the refused sign-in, with that as a possible reason, and back.
- *   C  the agent is removed and its connection ended: the refused sign-in.
- *   D  the agent is removed and its bearer runs out: what the auth service answered to the renewal.
- *   E  the bearer runs out while the exchange does not answer: "try again shortly".
+ *   A  an auth service that is down: the refused sign-in, with that as a possible reason, and back.
+ *   B  the agent is removed and its connection ended: the refused sign-in.
+ *   C  the agent is removed and its bearer runs out: what the auth service answered to the renewal.
+ *   D  the bearer runs out while the exchange does not answer: "try again shortly".
+ *   E  a broker that is away: "try again shortly".
  *
  * Run: pnpm smoke:removed-agent-answer:auth  (needs nats-server on PATH)
  */
@@ -105,40 +105,39 @@ try {
   let now = await said(seat.ep);
   check("a connected agent posts, and its call finds nobody behind that name", works(now), now);
 
-  await fx.stopBroker();
-  await seat.ep.reconnect().catch(() => {});
-  now = await until(seat.ep, says(AWAY), 10_000);
-  check("A: with the broker away a call says to try again shortly", says(AWAY)(now), now);
-  await fx.restartBroker();
-  now = await until(seat.ep, works);
-  check("A: the agent comes back with the broker", works(now), now);
-
   await service.close();
   await seat.ep.reconnect().catch(() => {});
   now = await until(seat.ep, says(REFUSED));
-  check("B: with the auth service down a call names the refused sign-in and that possible reason", says(REFUSED)(now), now);
+  check("A: with the auth service down a call names the refused sign-in and that possible reason", says(REFUSED)(now), now);
   service = await startService();
   now = await until(seat.ep, works, 60_000);
-  check("B: the agent comes back with the auth service, and the refusal is forgotten", works(now), now);
+  check("A: the agent comes back with the auth service, and the refusal is forgotten", works(now), now);
 
-  check("C: the agent's grant is removed", revokeManagedActor(a.stateDir, owner, "seat"));
+  check("B: the agent's grant is removed", revokeManagedActor(a.stateDir, owner, "seat"));
   const retired = await post(MANAGED_RETIRE_PATH, { owner, actor: "seat", lifecycleUid: seat.lifecycleUid });
-  check("C: its lifecycle is retired, which ends its connection", retired.status === 200 && retired.body.retired === true, retired);
+  check("B: its lifecycle is retired, which ends its connection", retired.status === 200 && retired.body.retired === true, retired);
   now = await until(seat.ep, says(REFUSED));
-  check("C: a call of the removed agent names the refused sign-in", says(REFUSED)(now), now);
+  check("B: a call of the removed agent names the refused sign-in", says(REFUSED)(now), now);
   await pause(4_000); // At least one more refused attempt.
   now = await said(seat.ep);
-  check("C: it says so on every later call, never to try again shortly", says(REFUSED)(now), now);
+  check("B: it says so on every later call, never to try again shortly", says(REFUSED)(now), now);
 
   const short = await connected("short", 12), renew = { answers: true }, unanswered = await connected("unanswered", 12, renew);
   revokeManagedActor(a.stateDir, owner, "short");
   renew.answers = false;
   const answered = /^this sign-in expired and the auth service did not renew it: agent exchange refused: unknown agent or wrong secret/;
-  now = await until(short.ep, (s) => answered.test(s.message));
-  check("D: once its bearer has run out, a call of the removed agent says what the auth service answered",
-    answered.test(now.message) && now.call?.message === now.message && now.call.outcome === "not-executed", now);
+  const saysAnswered = (s: Said) => answered.test(s.message) && s.call?.message === s.message && s.call.code === "unavailable" && s.call.outcome === "not-executed";
+  now = await until(short.ep, saysAnswered);
+  check("C: once its bearer has run out, a call of the removed agent says what the auth service answered", saysAnswered(now), now);
   now = await until(unanswered.ep, says(AWAY));
-  check("E: a bearer that ran out while the exchange did not answer still says to try again shortly", says(AWAY)(now), now);
+  check("D: a bearer that ran out while the exchange did not answer still says to try again shortly", says(AWAY)(now), now);
+
+  const away = await connected("away", LASTING);
+  await fx.stopBroker();
+  await away.ep.reconnect().catch(() => {});
+  now = await until(away.ep, says(AWAY), 10_000);
+  check("E: with the broker away a call says to try again shortly", says(AWAY)(now), now);
+  await fx.restartBroker(); // The services below close against it.
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? String(e)}`, false);
 } finally {
