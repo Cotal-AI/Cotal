@@ -15,6 +15,7 @@ import { Manager } from "../src/manager.js";
 import { CustodialPtyRuntime, observedCustodyExit } from "../src/runtime/custodial-pty.js";
 import { preValidateWakeAuthority } from "../src/sleep-relaunch.js";
 import { ChangedRetainedAuthority } from "../src/preserved-resume.js";
+import { RetainedAgentRefusalError } from "../src/remote-authority.js";
 import { checkSeatRecordLaunch, readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference, seatRecordPath, type AsleepSeatRecord, type SeatRecord, writeAsleepSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
 import { spawnHeadless } from "../src/runtime/headless.js";
 import type { AsleepSeatEntry } from "../src/sleep.js";
@@ -496,11 +497,17 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
   // The template's credential files went with it; keep the real launch-option check.
   successor["inventoryReferenceError"] = (agent) => successor["preservationComponent"].inventoryRelaunchError(agent);
   const running = { version: 1, sessionId: "saved", status: "running" }, asked: string[] = [];
+  const refusal = (actor: string, reason: "retired" | "unknown-lifecycle") => new RetainedAgentRefusalError({
+    v: 1, kind: "manager-retained-agent-refusal", space, owner: "u_fixture", actor, instanceId, managerLifecycleUid: mintLifecycleUid(),
+    requestId: "r", registrationProof: "p", serveEpoch: 1, target: { owner: "u_fixture", actor, lifecycleUid: mintLifecycleUid() }, reason,
+  });
   const cells: { name: string; state?: object; harness: string; authority?: Error; unresolvedLaunchOptionKeys?: string[]; kept: boolean }[] = [
     { name: "boot-quit", state: { version: 1, sessionId: "saved", status: "quit" }, harness: connector, kept: false },
     { name: "boot-no-state", state: undefined, harness: connector, kept: false },
     { name: "boot-harness-away", state: running, harness: "missing-fixture", kept: true },
     { name: "boot-revoked", state: running, harness: connector, authority: new EpEnvelopeError("expired", "the retained agent grant was revoked", undefined, "not-executed"), kept: false },
+    { name: "boot-retired", state: running, harness: connector, authority: refusal("boot-retired", "retired"), kept: false },
+    { name: "boot-unknown", state: running, harness: connector, authority: refusal("boot-unknown", "unknown-lifecycle"), kept: true },
     { name: "boot-signed-out", state: running, harness: connector, authority: new EpEnvelopeError("unauthenticated", "the sign-in ended", undefined, "not-executed"), kept: true },
     { name: "boot-permission-map", state: running, harness: connector, unresolvedLaunchOptionKeys: ["permission"], kept: false },
     { name: "boot-other-rights", state: running, harness: connector, kept: true },
@@ -535,7 +542,8 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
   }
   const launchCount = launches.length;
   const { logs } = await observeBoot(() => successor["sleepComponent"].recoverBootSleepers());
-  const denied: [name: string, reason: string][] = [["boot-revoked", "the retained agent grant was revoked"], ["boot-signed-out", "the sign-in ended"]];
+  const denied: [name: string, reason: string][] = [["boot-revoked", "the retained agent grant was revoked"], ["boot-signed-out", "the sign-in ended"],
+    ["boot-retired", "retired"], ["boot-unknown", "unknown-lifecycle"]];
   if (unreadableAuthority) denied.push(["boot-sign-in-unreadable", "the sign-in service could not be read"]);
   for (const [name, reason] of denied) {
     const reports = logs.filter((line) => line.startsWith(`! ${name}:`) && line.includes(reason));
@@ -545,14 +553,19 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
   assert.equal(logs.filter((line) => line === "! boot-permission-map: not kept after host restart: imperative launch options have no non-secret durable source (permission)").length,
     1, "boot-permission-map: expected one report for the unreplayable permission map");
   assert.equal(launches.length, launchCount, "a boot refusal launched a connector");
+  const unknown = readSeatRecord(root, space, "boot-unknown");
+  assert.ok(unknown?.state === "asleep", "an agent that the sign-in service has no record of stays asleep with its record");
   const released = readSeatRecord(root, space, "boot-released");
   assert.ok(released);
   assert.equal(await successor["sleepComponent"].recoverStoppedLaunch(released), false);
   assert.equal(readReleasedSeatReference(root, space, "boot-released")?.lifecycleUid, released.agent.identity.lifecycleUid);
   removeReleasedSeatReference(root, space, "boot-released", released.agent.identity.lifecycleUid);
-  const expectedReads = ["boot-other-rights", "boot-revoked", "boot-signed-out"];
+  const expectedReads = ["boot-other-rights", "boot-retired", "boot-revoked", "boot-signed-out", "boot-unknown"];
   if (unreadableAuthority) expectedReads.push("boot-sign-in-unreadable");
   assert.deepEqual(asked.sort(), expectedReads.sort());
+  const wake = await preValidateWakeAuthority(successor, successor["config"], successor["startState"], "boot-unknown", unknown);
+  assert.ok(!wake.ok && wake.reply.ok === false && /boot-unknown is still asleep: the space does not know this agent\./.test(wake.reply.error ?? ""), JSON.stringify(wake));
+  assert.ok(readSeatRecord(root, space, "boot-unknown"), "a refused wake keeps the record");
   if (unreadableAuthority) {
     const record = readSeatRecord(root, space, "boot-sign-in-unreadable");
     assert.ok(record?.state === "asleep", "the record should remain available for an authorized explicit wake");
@@ -580,7 +593,7 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
     if (!kept) checkSeatRecordLaunch(root, space, name);
     else {
       // Every start asks this first, whoever the caller is.
-      const asleep = name === "boot-other-rights" || name === "boot-signed-out" || name === "boot-sign-in-unreadable";
+      const asleep = name === "boot-other-rights" || name === "boot-signed-out" || name === "boot-unknown" || name === "boot-sign-in-unreadable";
       assert.throws(() => checkSeatRecordLaunch(root, space, name), asleep ? /asleep seat/ : /different live lifecycle/, name);
       rmSync(seatRecordPath(root, space, name));
     }
