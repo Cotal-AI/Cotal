@@ -2126,6 +2126,7 @@
   "tool:cotal_dm.text": "current:send",
   "tool:cotal_dm.to": "current:send",
   "tool:cotal_endpoints": "pending:endpoints",
+  "tool:cotal_endpoints.query": "pending:endpoints --query",
   "tool:cotal_endpoints.after": "pending:endpoints --after",
   "tool:cotal_endpoints.limit": "pending:endpoints --limit",
   "tool:cotal_endpoints.view": "pending:endpoints --view",

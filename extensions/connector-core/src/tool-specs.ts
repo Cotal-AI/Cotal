@@ -8,7 +8,7 @@
  * truth, so the cotal_* surface can't drift across adapters.
  */
 import { z } from "zod";
-import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, isBaselineSelfLifecycleCommand, type ChannelAccess, type PresenceStatus } from "@cotal-ai/core";
+import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, isBaselineSelfLifecycleCommand, type ChannelAccess, type PresenceStatus, type RegistryEndpointsInput } from "@cotal-ai/core";
 import type { MeshAgent, InboxItem } from "./agent.js";
 // The neutralization and the per-item rendering live in `framing.ts`, one convention shared with
 // the auto-injected block, and are used here rather than restated. See that file for the rule.
@@ -20,6 +20,7 @@ import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
 import { buildOrientation, presenceLiveness, renderOrientation, type OrientationTool } from "./orientation.js";
 import { runDocs } from "./docs.js";
 import { connectorVersion } from "./connector-version.js";
+import { searchEndpoints, type ListingPage } from "./endpoint-search.js";
 import { awayNotice, ok, err, type CotalToolSpec, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 import { historyToolSpec } from "./tool-specs-history.js";
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
@@ -289,6 +290,42 @@ function sendChannelRefusal(channel: string): string | undefined {
   return `"${channel}" is a pattern, and a post goes to one concrete channel. ${reach}To reach several channels, post to each by name; cotal_channels lists the existing ones. Nothing was sent.`;
 }
 
+interface EndpointListingArgs { query?: string; after?: string; limit?: number; view?: "session" | "manager"; instance?: string }
+
+/** `cotal_endpoints`: one page of the listing, or a search over its pages. */
+async function runEndpointListing(agent: MeshAgent, { query, after, limit, view, instance }: EndpointListingArgs): Promise<ToolResult> {
+  if (instance !== undefined && view !== "manager") return err("`instance` selects the manager for view=\"manager\" only.");
+  const label = view === "manager" ? "the manager-call credential" : "this session";
+  const read = async (input: RegistryEndpointsInput): Promise<ListingPage> => {
+    try {
+      const r = view === "manager" ? await agent.listManagerEndpoints(input, instance) : await logicPortOf(agent).call.listEndpoints(input);
+      if ("none" in r) return { failed: err(`There is no manager view: ${r.none}.`) };
+      if (r.unbound)
+        return { failed: err(`The credential of ${label} has no listing binding, so the registry cannot list what it may call. A credential issued before the listing existed, or one with no expiry, has none; a new credential does.`) };
+      if (r.reply.reply.ok !== true) {
+        const e = r.reply.reply.error;
+        return { failed: err(`The registry refused the listing: ${e?.code ?? "error"}: ${e?.message ?? "no message"}`) };
+      }
+      return { page: r.page! };
+    } catch (e) {
+      if (e instanceof EpEnvelopeError && e.details?.some((d) => d.kind === EP_UNANSWERED))
+        return { failed: err("The registry did not answer, so nothing is listed. The space may run no registry, or it is down; other tools are unaffected.") };
+      return { failed: endpointFailure("Couldn't list endpoints", e) };
+    }
+  };
+  if (query !== undefined) {
+    if (!query.trim()) return err("`query` needs at least one word.");
+    const found = await searchEndpoints(query, label, { after, limit }, read);
+    if ("failed" in found) return found.failed;
+    return found.page.rows.length ? endpointData(found.header, found.page) : ok(found.header);
+  }
+  const answer = await read({ ...(after !== undefined ? { after } : {}), ...(limit !== undefined ? { limit } : {}) });
+  if ("failed" in answer) return answer.failed;
+  const { page } = answer;
+  const more = page.next !== undefined ? ` More endpoints follow; pass after="${page.next}".` : "";
+  return endpointData(`${page.rows.length} endpoints ${label} can call (source: ${page.source}).${more}`, page);
+}
+
 /** The three generic endpoint-calling tools (list / describe / invoke). Each acts only on the
  *  endpoint name and command a caller passes, so unlike the rest of {@link cotalToolSpecs} they
  *  need none of the config this factory is built for. `tools` is the set a host offers; help names
@@ -300,35 +337,15 @@ const endpointToolSpecs = (admitted: boolean, tools?: ReadonlySet<string>): Cota
     description:
       "List the endpoints registered in this space that this session can call, and for each one the commands its grants cover and the request forms they allow. The space's registry answers from the grants recorded when this session's credential was issued, so the broker or the endpoint can still refuse a listed command. Endpoints where this session holds no command are left out, and so are endpoints whose command declarations cannot be read. A command whose grants are too many to list form by form is named under `unprojected`. On a user-auth mesh manager commands ride a separate manager-call credential; pass view=\"manager\" to list what that credential can call. " +
       (tools?.has("cotal_describe") ?? true ? "Call cotal_describe for a command's input schema. " : "") +
-      "A page holds up to 100 endpoints; pass the previous page's `next` as `after` for the next one.",
+      "A page holds up to 100 endpoints; pass the previous page's `next` as `after` for the next one. Pass `query` to search all pages by endpoint and command name.",
     schema: {
-      after: z.string().min(1).max(128).optional().describe("The `next` value from the previous page."),
-      limit: z.number().int().min(1).max(REGISTRY_PAGE_LIMIT).optional().describe(`Endpoints per page (default ${REGISTRY_PAGE_LIMIT}).`),
+      query: z.string().min(1).max(128).optional().describe("Show only the endpoints where every word of this text occurs in the endpoint's name or in a command's name. The answer says when not all pages could be searched."),
+      after: z.string().min(1).max(128).optional().describe("The `next` value from the previous page or search."),
+      limit: z.number().int().min(1).max(REGISTRY_PAGE_LIMIT).optional().describe(`Endpoints per page, or matches with \`query\` (default ${REGISTRY_PAGE_LIMIT}).`),
       view: z.enum(["session", "manager"]).optional().describe("`session` (default): this session's own credential. `manager`: its manager-call credential."),
       instance: z.string().min(1).max(64).optional().describe("Manager view only: the manager instance whose call credential to use."),
     },
-    async run(agent, _config, { after, limit, view, instance }: { after?: string; limit?: number; view?: "session" | "manager"; instance?: string }) {
-      if (instance !== undefined && view !== "manager") return err("`instance` selects the manager for view=\"manager\" only.");
-      const label = view === "manager" ? "the manager-call credential" : "this session";
-      try {
-        const input = { ...(after !== undefined ? { after } : {}), ...(limit !== undefined ? { limit } : {}) };
-        const r = view === "manager" ? await agent.listManagerEndpoints(input, instance) : await logicPortOf(agent).call.listEndpoints(input);
-        if ("none" in r) return err(`There is no manager view: ${r.none}.`);
-        if (r.unbound)
-          return err(`The credential of ${label} has no listing binding, so the registry cannot list what it may call. A credential issued before the listing existed, or one with no expiry, has none; a new credential does.`);
-        if (r.reply.reply.ok !== true) {
-          const e = r.reply.reply.error;
-          return err(`The registry refused the listing: ${e?.code ?? "error"}: ${e?.message ?? "no message"}`);
-        }
-        const page = r.page!;
-        const more = page.next !== undefined ? ` More endpoints follow; pass after="${page.next}".` : "";
-        return endpointData(`${page.rows.length} endpoints ${label} can call (source: ${page.source}).${more}`, page);
-      } catch (e) {
-        if (e instanceof EpEnvelopeError && e.details?.some((d) => d.kind === EP_UNANSWERED))
-          return err("The registry did not answer, so nothing is listed. The space may run no registry, or it is down; other tools are unaffected.");
-        return endpointFailure("Couldn't list endpoints", e);
-      }
-    },
+    run: (agent, _config, args: EndpointListingArgs) => runEndpointListing(agent, args),
   },
   {
     name: "cotal_describe",
