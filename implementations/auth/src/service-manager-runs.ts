@@ -60,7 +60,7 @@ async function issueRunAttemptCredentials(deps: ManagerRunDeps, request: ReturnT
   const caller = runDriverCaller(admission.runId, admission.caller.owner);
   const opts = { principal: { owner, actor: caller.actor }, lifecycleUid: request.managerLifecycleUid, expiresInSeconds: deps.standingTtl };
   const driver = await mintPublicUserJwt(deps.issuerAuth(), grant.driver.id, "run-driver", { ...opts, runDriver: grant.driver.runDriver });
-  const mediator = await mintPublicUserJwt(deps.issuerAuth(), grant.mediator.id, "run-mediator", { ...opts, runMediator: grant.mediator.runMediator });
+  const mediator = await mintPublicUserJwt(deps.issuerAuth(), grant.mediator.id, "run-mediator", { ...opts, runMediator: { ...grant.mediator.runMediator, channelPart: "none" } });
   await deps.recordRunCaller(admission, mediator.exp, grant.mediator.runMediator.placement?.instanceId);
   return { driver, mediator };
 }
