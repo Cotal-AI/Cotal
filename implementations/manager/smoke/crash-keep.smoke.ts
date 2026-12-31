@@ -859,10 +859,6 @@ async function checkScopedStop(manager: TestManager, root: string, remove: boole
 
 async function checkBootWake(manager: TestManager, root: string, space: string, restart: RestartManager): Promise<void> {
   const name = "boot-recovery";
-  if (process.platform === "win32") {
-    console.log("SKIP boot-recovery: this cell requires a recorded boot and machine identity on the test host");
-    return;
-  }
   const first = await start(manager, root, name);
   const live = readSeatRecord(root, space, name);
   assert.ok(live?.version === "cotal-seat-record/v2" && live.state === "live" && live.launchBoot && live.launchHost);
