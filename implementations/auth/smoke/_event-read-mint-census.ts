@@ -196,7 +196,7 @@ const AUTHORITY_CALLERS: readonly string[] = [
   "openAuthorityClient @ implementations/auth/src/drain-repair.ts in function makeDrainRepairers: drainReconcilerGrants",
   "openAuthorityClient @ implementations/auth/src/drain-repair.ts in function makeDrainRepairers: drainCancellerGrants",
   "openAuthorityClient @ implementations/auth/src/ledger-scanner.ts in function openAuthLedgerScannerCandidate: authorityScannerGrants",
-  "openAuthorityClient @ implementations/auth/src/manager-end.ts in function endOwnManagers: managerEndGrants",
+  "openAuthorityClient @ implementations/auth/src/manager-end.ts in function onAuthStore: managerEndGrants",
   "openAuthorityClient @ implementations/auth/src/manager-keys.ts in function forgetManagerKeysSince: managerKeysSinceGrants",
   "openAuthorityClient @ implementations/auth/src/manager-transfer-store.ts in function provisionManagerTransferStore: Boolean, managerTransferStoreGrants",
   "openAuthorityClient @ implementations/auth/src/policy-read-steps.ts in function withClient: readRemovalGrants",
