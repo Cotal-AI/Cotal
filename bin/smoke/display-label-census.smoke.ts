@@ -42,7 +42,7 @@ const EXPECTED_MINTS = 63;
 /** The one login that writes label rows without an Auth service in front of it (`staticLabelPurgerCreds`). */
 const STATIC_PURGER = "static-label-purger";
 const NON_PROFILE_KINDS = ["membership-observer", "account-census", "connection-evictor"];
-const EXPECTED_CELLS = 37;
+const EXPECTED_CELLS = 38;
 
 const space = SWEEP_SPACE;
 const L = displayLabelStream(space);
