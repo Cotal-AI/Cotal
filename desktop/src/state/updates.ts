@@ -3,7 +3,7 @@ import type { Handover } from "../fixes-model";
 import type { Handle, Operation } from "../lib/operations";
 import { pause } from "../lib/pause";
 import { Store } from "../lib/store";
-import { installerLink, latestReleaseUrl, newestKnown, serviceUpdates, type ReleaseCheck } from "../updates";
+import { installerLink, latestReleaseUrl, newerVersion, newestKnown, serviceUpdates, type ReleaseCheck } from "../updates";
 import { uncertain } from "../lib/bridge";
 import { DaemonRefusal } from "../model";
 import type { Context } from "./context";
@@ -90,6 +90,8 @@ export class Updates extends Store<UpdatesState> {
   /** The version whose download the person cancelled. It isn't downloaded by itself again until the app is opened again. */
   private declined: string | undefined;
   private lookedForService = false;
+  /** The newer version that the service was last heard to run. */
+  private overtaken: string | undefined;
   private asked = false;
   /** The request behind `unconfirmed`. What the updater says later can settle it. */
   private doubt: Doubt | undefined;
@@ -103,7 +105,7 @@ export class Updates extends Store<UpdatesState> {
   constructor(private readonly app: Context, private readonly service: Service) {
     super({ auto: undefined, checking: false, finished: false, noService: false, slow: false, dismissed: saved("localStorage", DISMISSED) });
     // The first reading without agents is the moment to try again. By the next tick another one may have started.
-    service.subscribe(() => { this.settle(); if (this.freed()) void this.automatic(true); });
+    service.subscribe(() => { this.settle(); if (this.freed()) void this.automatic(true); this.overtake(); });
   }
 
   private get linux(): boolean { return this.app.facts.get().platform === "linux"; }
@@ -140,6 +142,16 @@ export class Updates extends Store<UpdatesState> {
     const { app, auto } = this.get();
     if ((auto === "unreadable" || auto === "unknown") && this.managed() && app?.version && !app.moveRequired && ["available", "ready"].includes(app.phase)) await this.readPolicy();
     await this.automatic(true);
+  }
+
+  /** Linux: the system's updater works without this window, which first hears of it when the service goes over to the new version. How
+   *  that update stands is read then, and not at the next tick. */
+  private overtake(): void {
+    const { phase, status } = this.service.get(), version = phase === "ready" ? String(status?.version) : undefined;
+    if (!this.system || !version || version === this.overtaken || !newerVersion(version, this.app.facts.get().version ?? "")) return;
+    this.overtaken = version;
+    this.nextCheck = 0;
+    void this.tick().catch(() => undefined);
   }
 
   /** Ask again how the last update ended. */

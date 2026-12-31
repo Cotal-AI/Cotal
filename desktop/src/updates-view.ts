@@ -113,9 +113,15 @@ function policyView({ updates, facts }: UpdateInput, managed: boolean, known: Up
 /** Whether the person wants to hear of new versions, or nothing while nobody could say. On Linux without a package the service keeps it. */
 const notifies = (updates: UpdatesState, facts: Facts, known: UpdateStatus | undefined): boolean | undefined => facts.platform === "linux" ? known?.notify : updates.notify ?? known?.notify;
 
-function olderView({ service, facts, busy }: UpdateInput): UpdateView["older"] {
+/** Linux: the service went over to a newer version than this window's. The window compares the service with itself, so it reads that as not confirmed. */
+const overtook = (status: ServiceState["status"], facts: Facts): boolean => facts.platform === "linux"
+  && (status?.generation as { state?: unknown } | undefined)?.state === "not-confirmed" && newerVersion(String(status!.version), facts.version ?? "");
+
+function olderView({ updates: { app }, service, facts, busy }: UpdateInput): UpdateView["older"] {
   const status = answering(service), { pickup, portrait } = service;
-  if (!status || status.generation != null || !anotherVersion(status, facts)) return undefined;
+  if (!status || !anotherVersion(status, facts)) return undefined;
+  // Once the updater has that version in place, the update row says what to do.
+  if (status.generation != null && (!overtook(status, facts) || app?.phase === "ready" && app.version === status.version)) return undefined;
   if (newerVersion(String(status.version), facts.version ?? "")) return { text: `The background service runs Cotal ${status.version}, which is newer than this app.`, ...(busy ? {} : { action: { step: "check", label: "Check for updates" } }) };
   const runs = `The background service still runs Cotal ${status.version}.`;
   if (pickup?.reason === "another-installation" || portrait?.identityKnown === true && portrait.availability !== "absent" && !portrait.own) return { text: `${runs} Another copy of Cotal set it up, so this app can't update it.`, action: { step: "take-over", label: "Use this app" } };
@@ -188,8 +194,7 @@ export function updateView(input: UpdateInput): UpdateView {
   const wrong = receipt?.phase === "failed" || receipt?.phase === "installed" && (!linux && receipt.target !== facts.version || !!continuityLoss(receipt));
   const again = Boolean(app?.version) && ["available", "ready", "failed"].includes(app!.phase);
   // A service of another version has a row of its own, which says when it changes over.
-  // This window compares the service with itself, so on Linux one that runs the newly installed version already is not unconfirmed.
-  const switched = linux && app?.phase === "ready" && status?.version === app.version && newerVersion(app.version, facts.version ?? "");
+  const switched = overtook(status, facts) || linux && app?.phase === "ready" && status?.version === app.version && newerVersion(app.version, facts.version ?? "");
   const activation = status && !switched && (status.generation != null || !older) ? activationSummary(status, receipt) : undefined;
   const ended: UpdateView["ended"] = progress || older && !wrong && receipt?.phase === "installed" ? undefined : activation ? { text: activation, ...((status?.generation as { state?: unknown } | undefined)?.state === "attempt-failed" ? { problem: true } : { problem: false, waits: true }) }
     : said ? { text: updates.retrying && receipt?.phase === "failed" ? RETRYING : said, problem: wrong, ...(wrong && !continuityLoss(receipt) && !updates.retrying && (!updateWentBack(receipt) || tookBack(receipt, app)) ? { action: again ? { step: "update", label: "Try again", ...(linux ? {} : { intent: updateIntent(app!, receipt) }) } as const : INSTALLER } : {}) } : undefined;
