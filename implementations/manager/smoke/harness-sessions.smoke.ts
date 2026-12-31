@@ -620,9 +620,13 @@ try {
     const admins = remote.authorizeAdmin;
     remote.authorizeAdmin = authorizeAdmin;
     const demoted = await sessionOf({ nc, service: svc }, foreignTarget);
+    const { reply: demotedStop } = await invokeCommand(nc, a.space, svc, "stop-keep-chat", {}, { deadlineMs: 30000, target: foreignTarget });
     remote.authorizeAdmin = admins;
     cell("an operator reads the session of another owner's agent, and not once the admin right is gone",
       operator.id === stoppedSession && demoted.refused === "permission-denied", { operator, demoted });
+    cell("a Stop of another owner's agent without the admin right is refused as not executed, and the agent runs on",
+      !demotedStop.ok && demotedStop.error?.code === "permission-denied" && demotedStop.error.outcome === "not-executed" &&
+      readSeatRecord(root, a.space, foreignSeat.actor)?.state === "live", demotedStop);
     const result = await invokeCommand(nc, a.space, svc, "stop-keep-chat", {}, { deadlineMs: 30000,
       target: { mode: "any", ...foreignSeat } });
     const ended = readSeatRecord(root, a.space, foreignSeat.actor);
@@ -753,7 +757,7 @@ try {
   // ---- old clients -----------------------------------------------------------------------------------
   const r58 = JSON.parse(readFileSync(new URL("./fixtures/manager-r58-digests.json", import.meta.url), "utf8")) as { commands: Record<string, { input: string; output: string; capability: string }> };
   const current = new Map(managerClusterDocument().commands.map(c => [c.name, c]));
-  const changedInputs = new Set(["prepare-preservation", "run-status", "spawn", "define-persona"]);
+  const changedInputs = new Set(["prepare-preservation", "run-status", "spawn", "define-persona", "ps", "inspect"]);
   const changedOutputs = new Set(["status", "ps", "inspect", "run-status", "show-persona", "list-personas", "vitals"]);
   const drifted = Object.entries(r58.commands).filter(([name, d]) => {
     const c = current.get(name);
