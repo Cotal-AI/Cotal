@@ -50,6 +50,7 @@ const controlState = remoteManagerClient.loadOrCreateRemoteManagerIdentity(contr
 const assignment = { v: 1 as const, space: a.space, accountPublicKey: a.accountPublicKey, instanceId: controlState.instanceId, lifecycleUid: controlState.lifecycleUid, assignmentRevision: 1, state: "assigned" as const };
 const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(a.store, a.space))!, origin, "owner");
 grantActor(a.stateDir, { owner, actor: "cli", lifecycleUid: mintLifecycleUid(), scope: ["supervise", "spawn"], allowSubscribe: ["team"], allowPublish: ["team"] });
+grantActor(a.stateDir, { owner, actor: "launcher", lifecycleUid: mintLifecycleUid(), scope: ["spawn"], allowSubscribe: ["team"], allowPublish: ["team"] });
 
 const seatFile = (name: string, uid: string, what: string) => join(seats, `${name}.${uid}.${what}`);
 registry.register({ kind: "connector", name: "repeated", requires: ["node"], buildLaunch: (o) => {
@@ -102,13 +103,13 @@ try {
   assert.equal(manager.owner, owner);
 
   /** The person's calls to the Manager, on a view that the real service issues for it. */
-  const caller = async () => {
-    const instanceId = manager!.state.instanceId, issued = await post("/exchange", { actor: "cli", view: "manager-caller", managerInstanceId: instanceId });
+  const caller = async (actor = "cli") => {
+    const instanceId = manager!.state.instanceId, issued = await post("/exchange", { actor, view: "manager-caller", managerInstanceId: instanceId });
     assert.ok(issued.ok, issued.body.error);
     const options = standaloneConnectOpts({ bearer: issued.body.token, sentinelCreds: a.sentinelCreds, tls: false });
     const nc = await connect({ servers: fx.servers, ...options });
     connections.push(nc);
-    const who = await issuedUserCaller(nc, a.space, String(options.name), { owner, actor: "cli", uid: (decodeJwt(issued.body.token) as any).act.lifecycleUid });
+    const who = await issuedUserCaller(nc, a.space, String(options.name), { owner, actor, uid: (decodeJwt(issued.body.token) as any).act.lifecycleUid });
     const resolved = await resolveService(nc, a.space, "manager", who, { instanceId });
     return async (command: string, args?: Record<string, unknown>, target?: any): Promise<{ ok: boolean; data?: any; text: string }> => {
       try {
@@ -160,6 +161,17 @@ try {
   call = await caller();
   const after = await start(call, "restarted");
   check("it also goes on when the Manager restarted in between", after.ok && after.data.uid === kept && await answers(call, "restarted", kept), after);
+
+  const launcher = await caller("launcher");
+  const abandoned = await lose(launcher, "stranded");
+  await connections.at(-1)!.close();
+  const sentBefore = sent.length;
+  const blocked = await start(call, "stranded");
+  check("another caller cannot take over an unanswered start", !blocked.ok && /earlier enrollment with different launch authority/.test(blocked.text)
+    && sent.length === sentBefore && row("stranded")?.lifecycleUid === abandoned, blocked.text);
+  // Named Stop resolves the target through inspect before sending despawn.
+  const info = await call("inspect", { name: "stranded" });
+  check("the owner can resolve the earlier attempt for Stop after its caller leaves", info.ok && info.data?.lifecycleUid === abandoned, info.text);
 } catch (e) {
   check("the suite ran to its end", false, (e as Error).stack);
 } finally {
