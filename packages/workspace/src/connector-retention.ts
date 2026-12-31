@@ -54,6 +54,17 @@ function setHasHolders(path: string, unpublished = false): boolean {
   return liveHolderRoots(path, unpublished).size > 0;
 }
 
+/** Whether a Manager or an agent started under `version` of the installation at `logicalEntry` still runs, by the
+ *  holder files of that version's connector set alone. Anything unreadable counts as running. No set: nothing to hold. */
+export function connectorSetHeld(logicalEntry: string, version: string): boolean {
+  try {
+    const set = join(globalConfigDir(), "installs", connectorSetKey(logicalEntry), "sets", version);
+    if (!lstatSync(set, { throwIfNoEntry: false })) return false;
+    ownedAncestors(set);
+    return setHasHolders(set);
+  } catch { return true; }
+}
+
 /** Reserve before launch so even a Manager killed during spawn leaves a conservative holder. */
 export async function retainConnectorSeat(manager: string, agent: string, localLaunch = false): Promise<SeatHolder> {
   if (!windowsPin()) {

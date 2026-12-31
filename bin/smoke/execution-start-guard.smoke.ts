@@ -1,6 +1,7 @@
 import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -169,6 +170,50 @@ try {
     assert.equal(generations().length, 2, "steady state is two generations, however many updates");
     assert.equal(existsSync(join(base, "prefix/lib/node_modules/cotal-ai/package.json")), true);
   });
+  {
+    const { root, base, home, generations } = installation("held", 4), store = executionStore(root), config = join(base, "config");
+    const versionOf = (id: string): string => JSON.parse(readFileSync(join(store, id, "cotal-ai/package.json"), "utf8")).version;
+    const named = (version: string): string => generations().find(id => versionOf(id) === version)!;
+    const held = named("0.2.0"), idle = named("0.3.0"), configBefore = process.env.XDG_CONFIG_HOME, lines: string[] = [];
+    // The agent is a process of its own. Its version's own code records it, as a Manager of that version does at a start.
+    const agent = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", env: cleanEnv });
+    try {
+      const recorded = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+        const [logicalEntry, loadedEntry, workspace, pid] = process.argv.slice(1);
+        Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), { value: Object.freeze({ logicalEntry, launchEntry: logicalEntry, loadedEntry }) });
+        const { retainConnectorConfig, retainConnectorSeat } = await import(workspace);
+        retainConnectorConfig();
+        const seat = await retainConnectorSeat("manager", "agent");
+        seat.launched(Number(pid));
+        console.log(seat.active);
+      `, join(root, "dist/cotal.js"), join(store, held, "cotal-ai/dist/cotal.js"), import.meta.resolve("@cotal-ai/workspace"), String(agent.pid)],
+      { cwd: join(repo, "bin"), env: { ...cleanEnv, COTAL_HOME: home, XDG_CONFIG_HOME: config }, encoding: "utf8", timeout: 60_000 });
+      assert.equal(recorded.stdout.trim(), "true", `the agent's start is recorded: ${recorded.stderr}`);
+      process.env.XDG_CONFIG_HOME = config;
+      const retire = (): string[] => { lines.length = 0; return retireSupersededGenerations(root, line => lines.push(line)); };
+      check("a version whose agent still runs stays through the clean-up, which says so; one without an agent goes", () => {
+        assert.deepEqual(retire(), [idle]);
+        assert.equal(generations().includes(held), true);
+        assert.deepEqual(lines.filter(line => line.startsWith("kept")), ["kept Cotal 0.2.0: a Manager or an agent started under it still runs, or its end could not be shown"]);
+      });
+      agent.kill("SIGKILL");
+      await once(agent, "exit");
+      const holders = join(config, "cotal/installs", readdirSync(join(config, "cotal/installs"))[0]!, "sets/0.2.0/holders"), broken = join(holders, "broken.json");
+      check("a record that cannot be read counts as a running agent", () => {
+        assert.equal(readdirSync(holders).length, 1, "the ended agent left its record");
+        writeFileSync(broken, "{", { mode: 0o600 });
+        assert.deepEqual(retire(), []);
+        rmSync(broken);
+      });
+      check("the version goes at a later start of the service, once its agent has ended", () => {
+        assert.deepEqual(retire(), [held]);
+        assert.deepEqual(generations().map(versionOf).sort(), ["0.4.0", "0.5.0"]);
+      });
+    } finally {
+      if (configBefore === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = configBefore;
+      agent.kill("SIGKILL");
+    }
+  }
   check("marks go with their generation: none outlives the generation it names", () => {
     const { root, start, publish, generations } = installation("marks", 1);
     start("confirm");
