@@ -1,10 +1,12 @@
 import {
   discardLaunchArtifacts,
+  ownedLaunchArtifactDirs,
   reclaimWithChild,
   registry,
   SpawnRefused,
   type AgentHandle,
   type AttachSession,
+  type LaunchSpec,
   type Runtime,
   type RuntimeKind,
   type RuntimeProvider,
@@ -13,12 +15,36 @@ import {
 } from "@cotal-ai/core";
 import { CustodialPtyRuntime } from "./custodial-pty.js";
 import { LegacyPtyRuntime } from "./pty.js";
-import { unsupportedTransport } from "@cotal-ai/seat";
+import { ptyPlatformRefusal } from "./pty-platform.js";
+import { HostedPtyRuntime } from "./hosted-pty.js";
+import { unsupportedTransport, type EndingNote } from "@cotal-ai/seat";
+import { manifestExtensionNames, materializeFromManifest, runtimeInstallHint } from "@cotal-ai/workspace";
 
 export type { Runtime, RuntimeKind, AgentHandle, AttachSession } from "@cotal-ai/core";
 
+/** Creating a seat handle can cross a private executor boundary. The runtime plugin interface
+ * remains synchronous; the Manager waits for ownership before it exposes the new handle. */
+export type ExecutionRuntime = Omit<Runtime, "spawn" | "spawnDelegated" | "adopt" | "reserve"> & {
+  spawn(...args: Parameters<Runtime["spawn"]>): AgentHandle | Promise<AgentHandle>;
+  spawnDelegated?(...args: Parameters<NonNullable<Runtime["spawnDelegated"]>>): AgentHandle | Promise<AgentHandle>;
+  adopt?(...args: Parameters<NonNullable<Runtime["adopt"]>>): AgentHandle | Promise<AgentHandle>;
+  reserve?(): RuntimeReference | Promise<RuntimeReference>;
+};
+
+export interface RuntimeExecution {
+  defaultRuntime: ExecutionRuntime;
+  loadRuntime(kind: string): Promise<ExecutionRuntime>;
+}
+
+export async function materializeSeatRuntime(asked: string, version: string, localLaunch = false): Promise<void> {
+  if (!manifestExtensionNames("runtime").includes(asked)) throw new Error(runtimeInstallHint(asked));
+  await materializeFromManifest<RuntimeProvider>({ kind: "runtime", name: asked }, { hint: ref => runtimeInstallHint(ref.name), expectedGeneration: version, localLaunch });
+}
+
 /** Adopt a durable handle, or refuse by name when this runtime has no adopt method. */
-export function requireRuntimeAdopt(runtime: Runtime, reference: RuntimeReference): AgentHandle {
+export function requireRuntimeAdopt(runtime: Runtime, reference: RuntimeReference): AgentHandle;
+export function requireRuntimeAdopt(runtime: ExecutionRuntime, reference: RuntimeReference): AgentHandle | Promise<AgentHandle>;
+export function requireRuntimeAdopt(runtime: ExecutionRuntime, reference: RuntimeReference): AgentHandle | Promise<AgentHandle> {
   if (typeof runtime.adopt !== "function")
     throw new Error(`runtime "${runtime.kind}" does not support adopt`);
   return runtime.adopt(reference);
@@ -72,10 +98,10 @@ export interface CustodialRuntime extends Runtime {
   reap(reference: RuntimeReference): Promise<RuntimeReapEvidence>;
 }
 
-/** Whether this backend custodies its own processes. Both methods are required together: a runtime
- *  that could mint references but never prove them gone would have the manager record references no
- *  successor can act on, which is worse than recording none. */
-export function isCustodialRuntime(runtime: Runtime): runtime is CustodialRuntime {
+/** Whether this backend can hand off process custody. */
+export function isCustodialRuntime(runtime: Runtime): runtime is CustodialRuntime;
+export function isCustodialRuntime(runtime: ExecutionRuntime): runtime is ExecutionRuntime & { reserve: NonNullable<ExecutionRuntime["reserve"]>; reap: CustodialRuntime["reap"] };
+export function isCustodialRuntime(runtime: ExecutionRuntime): boolean {
   const r = runtime as Partial<CustodialRuntime>;
   return typeof r.reserve === "function" && typeof r.reap === "function";
 }
@@ -84,8 +110,9 @@ export function isCustodialRuntime(runtime: Runtime): runtime is CustodialRuntim
  *  own processes. Absent means REFUSE, never "assume gone": the lifecycle stays held rather than
  *  retiring over a live seat. */
 export async function requireRuntimeReap(
-  runtime: Runtime,
+  runtime: ExecutionRuntime,
   reference: RuntimeReference,
+  ending: EndingNote,
 ): Promise<{ outcome: "reaped"; detail: string }> {
   if (typeof (runtime as Partial<CustodialRuntime>).reap !== "function")
     throw new Error(`runtime "${runtime.kind}" does not support reap; the orphaned process for ${reference.kind}:${reference.id} cannot be proved gone`);
@@ -95,14 +122,15 @@ export async function requireRuntimeReap(
   // instead left each one free to describe an unread record as a reaped process, which is what both
   // of them did.
   if (evidence.outcome === "absent") throw new RuntimeReapUnproven(runtime.kind, reference);
+  if (!ending.confirmed && ending.kind === "requested")
+    throw new Error("the seat ended, but its ending could not be saved and it may start again after a computer restart");
   return evidence;
 }
 
 /**
  * The built-in `pty` runtime on every platform. It spawns in-process and never starts a custodian
  * (#1391). On Linux it still adopts and reaps seats that an earlier `CustodialPtyRuntime` launched,
- * so a manager can drain custody records left by a pre-repair manager. It has no `reserve`, so the
- * manager records no custody reference for a new spawn.
+ * so a manager can drain custody records left by a pre-repair manager.
  */
 class PtyRuntime extends LegacyPtyRuntime {
   private custodial?: CustodialPtyRuntime;
@@ -128,27 +156,16 @@ export type RuntimeMode = RuntimeKind | "auto";
 
 /** Build the runtime a manager will spawn through. `pty` ships with the manager and is what `auto`
  *  resolves to. Every other name resolves a self-registered {@link RuntimeProvider}; an explicit
- *  provider that is absent or unreachable throws, never a silent fallback to pty. */
-export function createRuntime(mode: RuntimeMode, session: string): Runtime {
-  return ownLaunchArtifacts(createBackend(mode, session));
+ *  provider that is absent or unreachable throws, never a silent fallback to pty. A `recorded` seat's
+ *  provider may be unreachable: its reference tells whether it still runs, and a spawn checks again. */
+export function createRuntime(mode: RuntimeMode, session: string, hosted?: { space: string; managerInstanceId: string }, recorded = false): Runtime {
+  const backend = ownLaunchArtifacts(createBackend(mode, session, recorded));
+  // A Manager in a service unit of its own keeps its terminal seats under custodians outside it.
+  if (hosted && process.platform === "linux" && backend instanceof PtyRuntime) return new HostedPtyRuntime(backend, hosted);
+  return backend;
 }
 
-/** The bundled Linux node-pty can import on musl but crash the manager on its first spawn. */
-export function ptyPlatformRefusal(): string | undefined {
-  if (process.platform !== "linux") return undefined;
-  const report = process.report as NodeJS.ProcessReport & { excludeNetwork: boolean };
-  const { excludeNetwork } = report;
-  report.excludeNetwork = true;
-  try {
-    const { header } = report.getReport() as { header: { glibcVersionRuntime?: string; glibcVersionCompiler?: string } };
-    // A statically linked glibc Node may only report the compiler's glibc version.
-    const glibc = header.glibcVersionRuntime ?? header.glibcVersionCompiler;
-    if (typeof glibc === "string" && /^\d+\.\d+(?:\.\d+)*$/.test(glibc)) return undefined;
-  } finally { report.excludeNetwork = excludeNetwork; }
-  return "Cotal's built-in PTY runtime requires glibc on Linux. Alpine and other musl distributions cannot start this runtime. Use a glibc distribution or container such as Debian, Ubuntu, or Fedora.";
-}
-
-function createBackend(mode: RuntimeMode, session: string): Runtime {
+function createBackend(mode: RuntimeMode, session: string, recorded: boolean): Runtime {
   const kind: RuntimeKind = mode === "auto" ? "pty" : mode;
   if (kind === "pty") {
     // node-pty's native spawn-helper hangs before exec under Bun — it never becomes the child, so
@@ -172,7 +189,7 @@ function createBackend(mode: RuntimeMode, session: string): Runtime {
       `unknown runtime "${kind}" - install its integration with \`cotal ext add <npm-package>\`, or import it in this composition root`,
     );
   }
-  if (!provider.available())
+  if (!recorded && !provider.available())
     throw new Error(`${kind} runtime requested but it is not reachable`);
   return provider.create({ session });
 }
@@ -182,7 +199,7 @@ function createBackend(mode: RuntimeMode, session: string): Runtime {
  * holds for every backend: a spec's private files are removed only once the runtime has proved its
  * child gone.
  *
- * - A custodial runtime (one with `reserve` and `reap`; the built-in pty is not one) hands the files
+ * - A runtime that launches under a custodian hands the files
  *   to the seat's custodian, the parent of the child: it removes them when it sees that child exit,
  *   so they go on exit, stop and the custodian's own unattended timeout whether or not any manager
  *   is still alive. The runtime removes them on a refusal made before any process existed. The end
@@ -205,14 +222,26 @@ function ownLaunchArtifacts(runtime: Runtime): Runtime {
   if (isCustodialRuntime(runtime)) return runtime;
   const spawn = runtime.spawn.bind(runtime);
   runtime.spawn = (name, spec, cwd, reference) => {
+    let launch: LaunchSpec;
+    try {
+      launch = reclaimWithChild(spec);
+    } catch (error) {
+      removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));
+      throw new SpawnRefused(rejectionText(error));
+    }
     let handle: AgentHandle;
     try {
-      handle = spawn(name, reclaimWithChild(spec), cwd, reference);
+      handle = spawn(name, launch, cwd, reference);
     } catch (e) {
       if (e instanceof SpawnRefused) removeOwned(name, spec.artifacts);
       throw e;
     }
-    if (spec.artifacts?.length) discardOnExit(name, handle, spec.artifacts);
+    try {
+      if (spec.artifacts?.length) discardOnExit(name, handle, spec.artifacts);
+    } catch (error) {
+      if (error instanceof SpawnRefused) throw new Error(rejectionText(error), { cause: error });
+      throw error;
+    }
     return handle;
   };
   return runtime;
@@ -224,7 +253,7 @@ const EXIT_POLL_MS = 5_000;
 
 /** Remove artifacts whose child is proved gone or never started. Ownership ends when the removal
  *  succeeds, not when it is tried: a failure keeps a timer retrying it. */
-function removeOwned(name: string, artifacts: readonly string[] | undefined): void {
+export function removeOwned(name: string, artifacts: readonly string[] | undefined): void {
   if (!artifacts?.length) return;
   let retry: ReturnType<typeof setInterval> | undefined;
   const attempt = () => {
@@ -318,13 +347,15 @@ export function pollProvedExit(handle: AgentHandle, onExit: () => void, watching
  *  runs, while `status()` throws, or when the handle has no `waitForExit`. */
 export function exitProof(handle: AgentHandle): Promise<void> | undefined {
   const wait = handle.waitForExit?.bind(handle);
-  if (!wait) return undefined;
-  let exited: boolean;
-  try {
-    exited = handle.status() === "exited";
-  } catch {
-    return undefined;
-  }
   // Called from a continuation so a wait that throws becomes a rejection.
-  return exited ? Promise.resolve().then(wait) : undefined;
+  return wait && saysExited(handle) ? Promise.resolve().then(wait) : undefined;
+}
+
+/** Whether `handle`'s `status()` says that its child exited. A status that throws says nothing. */
+export function saysExited(handle: AgentHandle): boolean {
+  try {
+    return handle.status() === "exited";
+  } catch {
+    return false;
+  }
 }

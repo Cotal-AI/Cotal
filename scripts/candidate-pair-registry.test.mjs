@@ -34,6 +34,25 @@ async function fixture(count = 2) {
   return { dirs, manifests, cleanup };
 }
 
+test('holding tmux metadata records the request before serving it and leaves CLI metadata online', async t => {
+  const {dirs, cleanup} = await fixture();
+  const registry = await candidatePairRegistry(...dirs);
+  t.after(async () => { try { await registry.close(); } finally { cleanup(); } });
+  const hold = registry.holdMetadata('@cotal-ai/tmux');
+  let answered = false;
+  const reply = fetch(`${registry.url}/%40cotal-ai%2Ftmux`, {signal: AbortSignal.timeout(15000)})
+    .then(result => { answered = true; return result; });
+  // Let the server receive the held request before asking for the unrelated package.
+  for (let i = 0; !hold.request() && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  try {
+    assert.equal(hold.request()?.path, '@cotal-ai/tmux');
+    const cli = await fetch(`${registry.url}/cotal-ai`, {signal: AbortSignal.timeout(10000)});
+    assert.equal(cli.status, 200);
+    assert.equal(answered, false);
+  } finally { hold.release(); }
+  assert.equal((await reply).status, 200);
+});
+
 test('real public metadata plus 50 or 75 original archives, explicit recovery selectors and controlled latest', { timeout: 180000 }, async t => {
   const { dirs, manifests, cleanup } = await fixture(3);
   // The composed registry deliberately refuses local upstreams. This is a real

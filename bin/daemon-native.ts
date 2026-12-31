@@ -16,7 +16,9 @@ captureNativeDaemonOutput(paths.state);
 process.env.COTAL_DAEMON_NATIVE_SERVICE = "1";
 if (process.platform === "win32") {
   const { windowsApplicationPath } = await import("./daemon/desktop-path.js");
-  process.env.PATH = await windowsApplicationPath();
+  const { path, pathNote } = windowsApplicationPath();
+  if (pathNote) console.log(`daemon: ${pathNote}`);
+  process.env.PATH = path;
 }
 const entry = new URL("./cotal.js", import.meta.url);
 process.argv[1] = fileURLToPath(entry);

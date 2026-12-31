@@ -45,8 +45,9 @@ there they refuse `CONFLICT` (exit 2), name the address and leave the cut unchan
 private attempt clone, and opens only that clone on a random loopback bootstrap broker with an
 independent parent/deadline watchdog. A bootstrap broker that does not accept connections within
 15 seconds fails the command. Each maintenance-login reload waits for the broker's acknowledgement
-for up to 15 seconds, bounded by the operation deadline. A rejection, broker exit or missing
-acknowledgement fails the command before the next phase receives its login.
+for up to 15 seconds, bounded by the operation deadline. On Windows, the CLI requests the reload
+through a dedicated login on the isolated broker that cannot access the backup data. A rejection,
+broker exit or missing acknowledgement fails the command before the next phase receives its login.
 Creation returns one JSON/plain receipt after cleanup.
 A published artifact plus incomplete cleanup is partial and retains the artifact and original
 attempt; it is not a reason to repeat creation blindly. It validates the canonical stream and pull-consumer inventory,
@@ -54,9 +55,8 @@ writes native snapshots with consumers excluded, and stores conservative contigu
 checkpoints separately. The presence bucket is memory-backed, so it does not survive the cut and
 the clone may lack it. Every other stream must be present. The original store is never opened by
 the backup broker, and the stack is not restarted implicitly. Artifact destinations must not overlap
-the preserved source or maintenance
-attempt tree. Restore artifacts and targets likewise cannot nest inside or contain each other, the
-preserved source, or the maintenance attempt tree.
+the preserved source or maintenance attempt tree. A restore target cannot overlap the artifact or
+the maintenance attempt tree. It can overlap the preserved source only by replacing it at the same path.
 
 `backup create` checks its preconditions before it claims the cut or creates any maintenance state.
 If it receives an option it does not accept, such as `--yes`, it names the option and asks you to remove it.
@@ -70,14 +70,23 @@ refuses and names that state and its space. A create during a restore that still
 to wait for it. A create that finds the root's maintenance lock held, such as by another
 `backup create`, names the operation that holds it, its pid and since when it has held the lock.
 Neither refusal journaled anything, so it names no attempt of its own. A destination that already exists is a `CONFLICT`
-refusal, because create writes only a new directory. A destination whose folder does not exist
-refuses `TARGET_NOT_FOUND` (exit 2) and names that folder; create makes only the artifact's own
-folder. A destination check that finds a non-directory parent (`ENOTDIR`) or a symbolic-link loop
-(`ELOOP`) refuses `USAGE_INVALID` (exit 1), naming the destination and its parent. Choose a destination
+refusal, because create writes only a new directory. If an otherwise eligible destination's parent
+does not exist, create refuses `TARGET_NOT_FOUND` (exit 2) and names that parent. Create makes only
+the artifact's own folder. If a link on the way to that parent has no target, the refusal names the
+link. Repair the linked folder or choose a destination in an existing directory.
+A destination check that finds a non-directory parent (`ENOTDIR`) or a
+symbolic-link loop (`ELOOP`) refuses `USAGE_INVALID` (exit 1), naming the destination and its parent. Choose a destination
 with a directory parent; no attempt was started and the preservation journal is unchanged.
+A destination that overlaps the maintenance attempt directory refuses `USAGE_INVALID` (exit 1),
+even when its parent does not yet exist. Choose a destination outside that directory. The same refusal covers the maintenance journal
+directory `.cotal/maintenance/v1`, the lock path `.cotal/maintenance/lock.json`, and the lock
+recovery path `.cotal/maintenance/lock-reaper.json`, including a destination that is either lock
+path. A backup stored directly under `.cotal/maintenance`, beside those paths, is still accepted.
+The refusal does not start a backup or change a ready cut.
 A destination inside the preserved store refuses `USAGE_INVALID` (exit 1). So does one
 inside a path `clean all` removes, such as `.cotal/auth` or the space's `.cotal/space.<hex>`
-folder, because that cleanup would remove the backup with them. If this account cannot write or
+folder, because that cleanup would remove the backup with them. For either refusal, choose another
+location even if the destination's parent does not exist. If this account cannot write or
 search the destination's parent folder, create refuses `PERMISSION_DENIED` (exit 2) and names
 that folder without changing the preserved cut. Next suggests `chmod u+w` for missing write
 access or `chmod u+x` for missing search access on the parent, with a shell-quoted path when it can
@@ -86,9 +95,10 @@ A `--store-dir` that is not the cut's preserved store, such as an empty folder,
 refuses `CONFLICT` (exit 2) and names both stores. A process that listens at the cut's recorded
 address refuses `CONFLICT` (exit 2), as `backup restore` and a resuming `up` refuse it, and its Next
 says to stop the process that listens there and run the same `backup create` again. Retry commands
-quote the destination and any `--store-dir` path for a POSIX shell when both can be displayed
-unchanged. Otherwise, Next asks you to rerun your original command. Run either from the same
-project folder. Any other refusal or failure shows the check's own sentence as its native detail.
+quote the destination and any `--store-dir` path for POSIX shells, or for PowerShell and `cmd.exe`
+on Windows, when both paths can be displayed and copied unchanged. Otherwise, Next asks you to
+rerun your original command. The retry keeps `--json` or `--plain` if you requested it. Run it from the same project folder. Any other refusal or failure
+shows the check's own sentence as its native detail.
 A failure that removed what it wrote leaves the preserved cut ready, and its Next names the same
 `backup create` to run again once that cause is fixed.
 A create that runs out of disk space (`ENOSPC`) or quota (`EDQUOT`) after it claims the cut removes
@@ -120,15 +130,27 @@ declared file that is not a regular file. It does not hash snapshot or checkpoin
 are read-only: no staging directory, broker, restore or secret upload. A path through a linked
 folder is read at its real path, as `backup restore` reads it, and the report names that path.
 Reports omit snapshot bytes, configuration bodies and trust material. JSON retains
-the declared metadata; terminal file lists are bounded and state their omissions. When a declared
-file is missing, an undeclared file is present, a declared file is not a regular file, such as a
-symbolic link or a FIFO, or a file does not match its declared size and SHA-256, the refusal names
-that file and the fault, and its JSON target carries `file` and `fault`. A declared name that is
-not a plain file name in the folder, such as one with `../` or an absolute path, has the fault
-`invalid-name` and is not printed. A `manifest.json` that is not a regular file, is larger than
-1 MiB or is not a valid manifest has the fault `manifest-not-regular`, `manifest-too-large` or
-`manifest-invalid`. `backup restore` and `up --restore` refuse each of these `SCHEMA_INVALID` with
-the same file and fault, before they stage or change anything.
+the declared metadata; terminal file lists are bounded and state their omissions.
+
+If the operating system denies opening a declared file for reading, `backup verify`, `backup restore`
+and `up --restore` refuse `PERMISSION_DENIED` (exit 2), name the file, and ask you to restore read
+access and retry or use a readable copy. Where JSON output is available, its target names the file
+in `file` and reports `unreadable` in `fault`. If the operating system denies read access to
+`manifest.json` itself, these commands and `backup inspect` refuse `PERMISSION_DENIED` (exit 2)
+and name the manifest path.
+
+When a declared file is missing, an undeclared file is present, a declared file is not regular,
+or a file does not match its declared size and SHA-256, the refusal names that file and its JSON
+target carries `file` and `fault`. A declared name that is not a plain file name in the folder,
+such as one with `../` or an absolute path, has the fault `invalid-name` and is not printed.
+A `manifest.json` that is not a regular file, is larger than 1 MiB or is not a valid manifest
+has the fault `manifest-not-regular`, `manifest-too-large` or
+`manifest-invalid`. `backup restore` and `up --restore` refuse these schema and integrity faults
+with `SCHEMA_INVALID` and the same file and fault as `backup verify`. The suggested verification command keeps the requested JSON or plain output. File diagnostics stay local; command telemetry keeps the refusal code without the diagnostic message or stack.
+For a ready cut, these permission, schema and integrity refusals do not claim or move the
+preserved store. Restore removes any partial stage it made. If restore finds a stale earlier
+attempt, it can roll that attempt back before checking the artifact contents. This can move the
+preserved store back to its original path and update the journal even if the artifact is refused.
 A directory with no `manifest.json` that holds files a `backup create` writes is refused as an
 incomplete artifact with the fault `manifest-missing`. The refusal names the real directory even
 when the supplied path is a symbolic link. The refusal names `backup recover` only when the current
@@ -142,16 +164,23 @@ interrupted before it wrote a file is still an incomplete artifact. A path that 
 `TARGET_NOT_FOUND` (exit 2) and says in `missing` whether its folder or the artifact is missing, as
 `backup restore` does. If this account cannot search the path to the artifact, these commands refuse
 `PERMISSION_DENIED` (exit 2) before reading the artifact or staging a restore. Grant search access on
-the folder that blocks traversal, or use an accessible copy. A path through a symbolic-link loop
+the folder that blocks traversal, or use an accessible copy. `backup inspect`, `backup verify`,
+`backup restore` and `up --restore` need both read and search access on the artifact folder itself.
+If either is denied, they report `PERMISSION_DENIED`, name the folder and leave the backup unchanged. A path through a symbolic-link loop
 refuses `USAGE_INVALID` (exit 1) before the artifact is read or a restore attempt is staged. Fix the
 link or use a path that avoids it.
 A full artifact of an authenticated space
 restores only into a root that still holds the trust state it was taken under, so it cannot move to
 another machine or a fresh root. `backup create`, `backup inspect` and `backup verify` say so in a
-`Restores into` row, and their JSON carries `trustBound`. A registry restore does not check the trust
-state, so `--only registry` still restores such an artifact's channel settings. When a full restore
-refuses `CONFLICT` because the trust state moved, its Next names that `--only registry` restore for an
-artifact that holds the registry.
+`Restores into` row, and their JSON carries `trustBound`. A full restore can succeed after later
+revocations of the same account. The root records revocations from `cotal auth revoke-credential`
+and from the files service taking over a registration when the space starts. It keeps the last 64
+records per space. Restore reports how many revocations occurred since the backup. It refuses if
+the backup needs a record beyond those 64 or if an intervening change was never recorded.
+A backup taken before a revocation that an earlier release did not record still cannot be restored in full.
+A registry restore does not check the trust state, so `--only registry` still restores such an
+artifact's channel settings. When a full restore refuses `CONFLICT` because the trust state moved,
+its Next names that `--only registry` restore for an artifact that holds the registry.
 
 File integrity is not a signature or a restore proof. Matching a manifest does not authenticate
 its author, verify snapshot semantics or prove existing trust will accept a restore. `backup
@@ -166,44 +195,72 @@ process and every recorded watchdog and broker are proven dead, and either every
 started is proven gone or the claim's deadline has passed. Commit intent forbids rollback. The
 receipt names `cotal up`, which resumes the space from its preserved state, and
 `cotal backup restore <directory>`, which tries the restore again, as its next steps.
+For an interrupted restore that an earlier release began, whose commit intent recorded no label cut and
+whose stopped target holds a display label stream, `backup recover` takes one other step. `--dry-run` reads
+the journal and the stream's folder, names the stream, says what `--yes` does on an empty stream that `cotal up` accepts (it refuses, removes nothing and names `cotal up`) and opens nothing. `--yes` opens the stopped target
+privately under the lock, prints the stream name and the rows it holds, and removes that one stream only if it
+is not an empty display label stream that `cotal up` accepts (sealed, or left unsealed and empty by a crash).
+For such a stream it refuses, removes nothing, and the next step is `cotal up`. Its result kind is `backup-label-stream-removed`. It changes no
+other stream, the journal or the previous store, and `cotal up` then creates the stream sealed and empty and
+continues the attempt. In every other state `recover` answers as before.
+When `cotal up` resumes a restore, and when this step opens the stopped target, a record of a maintenance broker start that was interrupted is removed: an empty record older than 30 seconds with no broker log written beside it. The command prints `removed the leftover record of an interrupted start: <path>` on stderr. A younger empty record refuses and stays, and so does an empty record whose time lies in the future. No command removes it while its time is ahead of the computer's clock. After that it is treated like any other empty record.
 `backup cleanup-fallback <full-attempt-id>` selects the fallback recorded for that attempt. It does
 not take `--store-dir`. It requires the matching healthy active restore and
 removes only its unchanged retained old-store identity; it never removes the restored target.
 It removes that store by its store entries, as `clean store` does. When the old store also holds
 anything else, such as a file you put in a custom store directory or in the fallback folder, its
 `--dry-run` names those entries, and the cleanup refuses `CONFLICT` (exit 2), names them and deletes
-nothing; move them out and run it again. A restore into the preserved store's own path moves that
-store aside whole, so it refuses `CONFLICT` (exit 2) the same way before anything moves.
-A restore made with `--accept-missing-source` replaced a missing source and retains no old store,
-so its cleanup removes nothing and only retires the journal. A later `down --preserve-state` then
+nothing. Move those entries out before retrying. The retry includes `--discard-history` only if
+it was given in the original command. If the store holds the only copy of data the restore left
+out, the refusal tells you to keep that store unless you choose to discard the data.
+A restore into the preserved store's own path moves that store aside whole, so it refuses
+`CONFLICT` (exit 2) the same way before anything moves.
+A restore made with `--accept-missing-source` replaced a missing source and retains no old store.
+Run `cotal backup cleanup-fallback <attempt> --yes` to retire its journal without removing a store.
+A later `down --preserve-state` then
 starts a new backup cycle. A registry restore leaves every other stream out, chat and DM history
 and workflow runs included. A full restore of an artifact with no workflow runs leaves the runs out,
-and a full restore of an artifact made before the state it replaced was preserved leaves out what
-was written after the artifact. A full backup from a different store generation may omit chat and
-DM history or workflow runs from the previous store even if the backup is newer. A backup holds
-one account, so any restore also leaves out the
-streams of another account in the store it replaced, such as an open mesh's account beside a static
-space's after both ran in one folder. In each case its old store holds or may hold data the restore
-left out. Its `--dry-run` warns with `HISTORY_ONLY_IN_PREVIOUS_STORE` and names the data at risk,
-with those accounts in `otherAccounts`. The cleanup refuses
+and a full restore of an older artifact can leave out newer messages, workflow runs, channel
+settings, access grants, members, or history limits. A full restore of an artifact made from another
+store, such as an independent mesh with the same space name, can leave out all of these, however new
+the artifact is. A backup holds one account, so any restore also
+leaves out the streams of another account in the store it replaced, such as an open mesh's account
+beside a static space's after both ran in one folder. When the restore retained an old store, that store holds the
+only copy of what it left out. In that case, `--dry-run` warns with
+`HISTORY_ONLY_IN_PREVIOUS_STORE` and names what it left out, with those accounts in `otherAccounts`, and the cleanup refuses
 `USAGE_INVALID` (exit 1) and deletes nothing unless `--discard-history` is given.
 That refusal names the flag and does not print the command help.
+If the restore cannot rule out additional display label history in the retained store, the review
+names possible display label history and cleanup requires `--discard-history`.
+The age difference or the other store alone does not require consent if restore verifies that the
+replaced cut held no additional backed-up state.
 Both review full paths and default to Cancel. Scripts need `--yes`; `--dry-run` reads the plan
-without taking a maintenance lock or writing. Apply rechecks the reviewed journal revision under
+without taking a maintenance lock or writing. Passing both flags refuses `USAGE_INVALID` (exit 1)
+before looking up the attempt. Use `--dry-run` to review or `--yes` to apply.
+Apply rechecks the reviewed journal revision under
 the native lock, preserves unknown outcomes and never retries a deletion. No live-owner override
 or process kill is supplied.
 A restore's full attempt id has the form `restore-<uuid>`. `backup recover` also takes an
 interrupted create's `backup-<uuid>`, as described above. `cotal status` shows the attempt a root
-holds under Maintenance, with its state and next step. For a restore that left history or workflow
-runs out that step includes `--discard-history`. The legacy `clean restore-fallback` also refuses a
+holds under Maintenance, with its state and next step. That step includes `--discard-history` when
+describing the consent needed to delete data the restore left out. The command it prints in that
+case previews cleanup. For a registry restore with no retained store,
+it says that chat and DM history and workflow runs start empty. The legacy `clean restore-fallback` also refuses a
 matching pre-commit attempt without deleting anything and points to `backup recover`. A refusal for
 the wrong state names the next step for the recorded one. A completed `cleanup-fallback` retires the
-journal. When the current root holds no restore attempt, cleanup refuses with `TARGET_NOT_FOUND`
+journal. If the attempt ID does not match an active restore that retained data, the
+`TARGET_NOT_FOUND` remedy previews cleanup for the recorded attempt. It carries an explicitly given
+`--discard-history` only on that read-only preview, not on a deletion command for a different
+attempt. When the current root holds no restore attempt, cleanup refuses with `TARGET_NOT_FOUND`
 and asks you to check that you are in the original project folder. The refusal does not confirm that
 cleanup already ran.
 
 
 ## Restore receipts
+
+![Terminal output of cotal backup restore and cotal backup cleanup-fallback --dry-run showing the restored stack summary and the preview plan for retiring the old store](../assets/backup-restore-dry-run.webp)
+
+On the retained launcher, `up --restore <dir> --json` refuses before staging a restore. Its `target` names the project root and the preserved space, even when you omit `--space`. If `up --restore` refuses `--json` or `--plain`, repeat the restore from the same working directory without that output flag. Keep the artifact, store and other options unchanged. A fresh project has no preserved cut to restore.
 
 `backup restore <dir>` is the canonical restore. It runs the same guarded restore as
 `up --restore <dir>`, with the same lock, claim, trust and space proofs and the same resume, and
@@ -225,22 +282,33 @@ restore brought back and the ones it recreated empty. A restore brings back the 
 artifact recorded for channel posts, DMs, the delivery inbox and stored copies: it creates each of
 those streams with no age limit and the recorded count, checks the restored state, and only then
 applies each recorded age. A registry restore brings back channel settings only, so chat and DM
-history and workflow runs start empty. Its receipt says so with a `HISTORY_NOT_RESTORED` warning, and `previousStore`
-names the store the restore set aside, which holds the only copy of them. Its next step says
-that `backup cleanup-fallback` deletes that store only with `--discard-history`. A full restore of
+history and workflow runs start empty. Its receipt says so with a `HISTORY_NOT_RESTORED` warning.
+If the restore set aside a store, `previousStore` names it and the receipt says that
+`backup cleanup-fallback` deletes it only with `--discard-history`. A full restore of
 an artifact made before the state it replaced was preserved, such as a backup taken before a later
-`cotal up` and `down --preserve-state`, leaves out the chat and DM history and workflow runs written
-after the artifact. Its receipt says so with a `NEWER_HISTORY_NOT_RESTORED` warning that names the
-store it set aside, which holds their only copy, and its next step includes `--discard-history` too.
-A full backup that is as recent as the preserved cut or newer, but comes from a different store
-generation, gets a `HISTORY_NOT_RESTORED` warning. It names the previous store, which may hold
-history or runs the backup lacks. Its next step also includes `--discard-history`. The date of
-the backup does not prove it contains another store's history.
+`cotal up` and `down --preserve-state`, can omit changes to channel settings, display labels, access grants, members,
+history limits, message history, or workflow runs. When the full artifact includes the workflow
+journal, restore checks the newer cut on an isolated copy. A fresh cut can qualify if its streams
+hold no additional state, its history limits match the backup, and any initial channel-default
+entry matches the restored copy. A cut with consumers does not qualify. Cuts made in auth mode or
+user mode have consumers and do not qualify for cleanup without consent based on this check. If restore verifies that
+the cut qualifies, the plain receipt says so, and cleanup does not require `--discard-history` for
+the age difference alone. If the check finds additional state or cannot rule it out, the receipt warns with
+`NEWER_HISTORY_NOT_RESTORED` and cleanup still requires `--discard-history`.
+The same check runs for an artifact made from another store than the one it replaces. Its date says
+nothing about what that store held. If the check finds state there or cannot rule it out, the receipt
+warns with `HISTORY_NOT_RESTORED`, and cleanup requires `--discard-history`. A restore made by an
+earlier release did not record this, so its cleanup does not ask.
 When the store a restore replaced also held another account's streams, the receipt says they are not
 restored and names the accounts in `otherAccounts`. That is an `OTHER_ACCOUNTS_NOT_RESTORED` warning,
-or the warning above when the restore also left out history or workflow runs, and its next step
-includes `--discard-history` as well. `previousStore` names the store a restore set aside when that
-store holds or may hold data the restore left out, and is null otherwise. A restore
+or the warning above when the restore also left out history or workflow runs. A restore that left out
+display label history, because the previous store's display label stream was written to or could not be inspected, also
+warns with `DISPLAY_LABEL_HISTORY_NOT_RESTORED`, next to `HISTORY_NOT_RESTORED`,
+`NEWER_HISTORY_NOT_RESTORED`, `RUNS_NOT_RESTORED` or `OTHER_ACCOUNTS_NOT_RESTORED` when one of those
+applies, and alone when label history is all it left out. A restore with no label history to leave out
+prints only the warnings it always printed. Deleting the previous
+store requires `--discard-history` in either case. `previousStore` names the store the restore set
+aside, or is null if it retained no store. A restore
 made by an earlier release recorded no other accounts. For it, `status`, the cleanup preview and
 the cleanup read them from the store it set aside while that store is still the one the restore
 recorded, and name only the accounts the restore's auth mode rules out: every account but `$G` after
@@ -250,9 +318,25 @@ cleanup, list the previous store's `jetstream` folder: each folder there is one 
 When that restore brought the workflow runs back, it also names each run it rolled back and each
 step that was answered after the artifact and is open again, and says that answer is only in the
 store it set aside. A reopened step accepts an answer again. `cotal status` and the
-`backup cleanup-fallback` preview name the same runs. To find them, the restore copies the store it
-sets aside and reads its run journals on one more isolated broker, so such a restore takes longer
-and needs disk space for that copy.
+`backup cleanup-fallback` preview name the same runs. Restore checks for additional state and reads
+the prior run journals on the same isolated copy of the store it sets aside, so such a restore takes
+longer and needs disk space for that copy.
+When a restore retains the previous store, it also checks display label history on an isolated copy,
+which takes time and disk space. If the check cannot inspect that store, the restore usually continues, the
+receipt and cleanup preview say so, and deleting the previous store requires `--discard-history`. They
+keep every other reason the restore left history out, name the store once, and say that it may hold the
+only copy. When the check found the label stream written to and the restore brought no label history
+back, they say that the store has a display label stream that was written to and may hold the only copy of its
+display label history, and a cleanup with `--discard-history` reports `historyDiscarded: true`. Without
+a proof that the labels were there, that cleanup leaves `historyDiscarded` out of the JSON and warns with
+`DISPLAY_LABEL_HISTORY_DISCARDED_UNPROVED`. A previous label stream whose broker reports lost messages cannot be inspected. If the restore
+journal cannot be read, or does not hold the restore after it was activated, the receipt warns with
+`PREVIOUS_DISPLAY_LABEL_HISTORY_UNKNOWN` and leaves `previousStore` out of the JSON instead of
+reporting `null`. A registry restore still says that display label history starts empty. If the receipt
+itself cannot be read, the warning is `DISPLAY_LABEL_RECEIPT_UNAVAILABLE`.
+
+Restore refuses `USAGE_INVALID` (exit 1) before staging if `--store-dir` names a symbolic link or a regular file, or if a regular file blocks the path. The only store path allowed inside `.cotal` is the project's default store. For an alternate store, choose an unused path in an existing writable directory outside `.cotal`. The restore creates the store directory.
+
 `up --restore --restore-only registry` prints the same two lines. Without `--store-dir`, a restore
 creates its store at `.cotal/nats`, also when the cut's store is elsewhere, as after
 `up --store-dir`; only a controller root restores into its recorded store. The preserved store stays
@@ -260,7 +344,10 @@ where it is until `backup cleanup-fallback` deletes it, so to keep the space on 
 new store there with `--store-dir`. `--store-dir` names a store the restore creates, so a path that
 already exists, whose parent does not resolve to an existing directory, or that contains a
 symbolic-link loop or exceeds filesystem path limits refuses `USAGE_INVALID` (exit 1) before
-anything is staged. If access
+anything is staged. A store path that overlaps the backup artifact or sits inside the preserved
+store also refuses `USAGE_INVALID` (exit 1) before the restore starts. Choose an absent path outside
+both the backup artifact and the preserved store. On a controller root, a restore to another store
+changes the store path in the broker configuration and keeps its JetStream limits. If access
 is denied while checking `--store-dir`, both restore forms refuse `PERMISSION_DENIED` (exit 2), name
 the blocking directory when it can be identified and leave the preserved cut unchanged. Restore
 search access there or choose a new store path under a parent this account can search and write.
@@ -270,15 +357,19 @@ create it. Restore needs the stopped preserved cut from `down --preserve-state`.
 maintenance journal refuses before the restore takes its
 maintenance lock. Both `backup restore`
 and `up --restore` leave the project folder and the connector installation unchanged in that case.
-The refusal says to start a stack a plain `cotal down` stopped with `cotal up` first, since that stop
+If the root is prepared for its first controller start, the refusal points to `cotal space show`
+and explains that starting it does not make preservation or restore available. On a legacy root,
+the refusal says to start a stack a plain `cotal down` stopped with `cotal up` first, since that stop
 records no cut. An artifact path that names nothing refuses `TARGET_NOT_FOUND` (exit 2) at the same
 point. It names the path, and its JSON
 target says in `missing` whether the folder that should hold the artifact (`folder`) or only the
 artifact (`artifact`) is missing. A path that is not an artifact, or is an incomplete one, refuses
-there too, as `backup verify` refuses it. A path that is, holds or sits inside the preserved store
-or `.cotal/maintenance`, such as `.` in this folder, refuses `USAGE_INVALID` (exit 1) there, naming
-that store or folder. The restore checks the path again once it holds the maintenance lock, because a
-link in it may name another folder by then, and refuses the same way. A restore that fails after it
+there too, as `backup verify` refuses it. A restore artifact can sit in `.cotal/maintenance`, beside
+the attempt and journal directories. It must not overlap the preserved store or any of these paths:
+`.cotal/maintenance/attempts`, `.cotal/maintenance/v1`, `.cotal/maintenance/lock.json`, and
+`.cotal/maintenance/lock-reaper.json`. If paths overlap, restore refuses `USAGE_INVALID` (exit 1)
+and names the protected path. Restore repeats this check under the maintenance lock because a link
+may name another folder by then. A restore that fails after it
 began names its attempt in the text and in the JSON target, which also carries `journalState`, and
 its remedy gives the next step for that state. The listener endpoint must be a bare `nats://` or
 `tls://` URL without credentials, a query, a fragment or a path. Its refusal does not repeat the
@@ -286,33 +377,70 @@ endpoint value, including when it came from a preserved launch. `up --restore`
 remains as the equivalent startup form. It refuses `--no-manager` with `USAGE_INVALID` (exit 1)
 before staging. A restore needs the manager to commit its state, so run it without `--no-manager`.
 The preserved store and its ready journal stay unchanged. After their startup lines, both foreground and detached
-starts name the restore attempt and give the cleanup step that retires it, with `--discard-history`
-for a restore that left history or workflow runs out. When `up --restore --root` selects another
+starts name the restore attempt and give the cleanup step. If the retained store holds data the
+restore left out, the step previews cleanup and explains that deleting the store requires
+`--discard-history`. When `up --restore --root` selects another
 project, the cleanup step starts with `cd <project> &&` so you can run it from the folder where you
 ran the restore. `backup restore` defers connector reconciliation to startup, as `up --restore` does.
 
 Three commands refuse an active restore. `down --preserve-state`, in each of its forms, refuses
 `LIFECYCLE_BLOCKED` (exit 2) and stops nothing: a new cut begins only after the restore journal is
-retired, so it names the attempt and `backup cleanup-fallback` as the next step, with
-`--discard-history` after a restore that left history or workflow runs out. `team boot`
+retired, so it names the attempt and `backup cleanup-fallback` as the next step. If the retained
+store holds data the restore left out, the command it prints previews cleanup. `team boot`
 resumes only a stopped stack whose manager never launched, and a restored stack's manager already
 ran, so start it with bare `cotal up` instead. `cotal up -f` boots a fresh mesh, so it starts only
 once the restore is retired. While the restored broker runs, it refuses `CONFLICT`, exit 2, naming
 the broker's PID, and its Next is `cotal down`, then `backup cleanup-fallback <attempt> --yes`, then
-`cotal up -f` again. After a restore that left history or workflow runs out, that cleanup step
-includes `--discard-history` and says it deletes the previous store. Once that stack is stopped, it refuses `LIFECYCLE_BLOCKED`, exit 2, and names
+`cotal up -f` again. If the retained store holds data the restore left out, the refusal names
+cleanup as a separate choice and explains that deleting the previous store requires `--discard-history`.
+Once that stack is stopped, it refuses `LIFECYCLE_BLOCKED`, exit 2, and names
 the cleanup. Nothing is started either way. While the restored broker runs, any other `cotal up`,
 bare or with `--server`, refuses `CONFLICT` too, naming its PID, and leaves the restore journal as it
-was. Its Next is `cotal down`, then `cotal up`, which starts the restored stack again.
+was. Its Next is `cotal down`, then `cotal up`. Once the broker stops, `cotal up` checks the store's
+identity and reopens the store recorded in the active restore journal. You do not need to repeat
+`--store-dir` or retire the journal to restart.
 
 
 ## Artifact contents
 
+In an authenticated space with plugin channels switched on, or switched off with their history
+retained, a full backup includes the plugin history and the delivery consumer’s checkpoint. A
+registry-only backup omits both.
+
+Plugin channels have two switch records: the server's, and the client record in the channel
+registry. In authenticated and open mode, `backup create --only registry` and a restore accept them
+only when the server record is not on and the client record is absent or off. They refuse with
+`UNSUPPORTED` (exit 2) when either record is on, or when the client record cannot be read, is
+malformed or was deleted. A restore checks the store it restored before it commits. This includes a
+full restore. A full backup does not read the client record, so a store whose client record is on,
+malformed or deleted can still be backed up in full, and restoring that backup is refused with
+reason `plugin-channels-restore-artifact`.
+
+You can verify a backup containing plugin history, but this release refuses to restore it, also
+with `--only registry`. On a root that preserved the same space, `backup restore` and
+`up --restore` answer `UNSUPPORTED` (exit 2) before anything is staged. Keep the backup and the
+original store.
+On a space with authentication, if inspection of the previous store finds plugin channels switched
+on, restore refuses with `UNSUPPORTED` too, even when you select only the registry or the backup contains only the registry.
+The preserved store is left as it was, and `cotal up` starts it again.
+
 Full backups retain tool arguments and results in the EVP payload stream. Restore preserves their
 owner and actor subjects without widening payload read permissions. Registry-only restores recreate
 EVP empty, as they do the other message streams.
-New artifacts use `cotal-space-backup/v3`. Restore also accepts `v2` artifacts without EVP and
-`v1` artifacts without EVP or workflow stores, recreating those omitted streams empty.
+New artifacts use `cotal-space-backup/v4`. Older releases cannot read backups written by this
+release. Restore still accepts `v3`, `v2` without EVP, and `v1` without EVP or workflow stores.
+An interrupted restore from an earlier release is finished by plain `cotal up` on this version and ends with display label history starting empty, which loses nothing because an earlier release could not back up or restore a space that had labels. Cleanup after such a recovery asks for the same consent as after any restore that left nothing else out, because the attempt was begun by an earlier release and its previous store was never inspected for labels. A journal that keeps a previous store only because it may hold display label history is written as journal version 2, so an earlier release refuses it instead of cleaning that store; running an earlier release's binary on a journal this release wrote is not supported.
+While `cotal up` serves the live listener of such a restore, display labels are off for that space: reads, edits and a purge that would clear labels are refused by name and write nothing, and one `cotal down` and `cotal up` makes the labels available read-only. A hosted composition that starts the auth service with its own state directory reads that mark from its state directory, so it never sees a mark that a `cotal up` wrote elsewhere. A hosted box has no `up` adoption.
+When plain `cotal up` adopts the listener that an earlier release's interrupted restore left running, the
+display label store is sealed at the next start of that space, and until then the receipt says "The display
+label store is not sealed yet. It is sealed the next time this space starts." Both cleanup commands and the
+cleanup preview refuse with `LIFECYCLE_BLOCKED` until then, delete nothing, and say to start the space once
+with `cotal up`, stopping it first with `cotal down` if it runs, and then to run the cleanup again.
+Resuming an interrupted restore that
+recorded a seal checks the sealed label stream again in the stopped target before any listener starts,
+and refuses by name if it is missing or not sealed. A restore that was already retired is not checked
+again: if its label stream later disappears from disk, startup does not notice.
+An active restore whose journal records a display label state without its label cut is refused by `cotal up` with `<stream>: restore attempt <attempt> recorded a display label state without its label cut, so its seal cannot be checked; nothing was started`.
 
 Stopped client-managed KV ordered consumers are ephemeral read residue, not backup state. Backup
 ignores only the pinned client's exact stopped shapes: ordinary last-value watchers, a watcher of one
@@ -322,12 +450,46 @@ filter outside its bucket, another inbox, lifetime, or other config is still ref
 
 `full` is the default and indivisible: channel registry, CHAT/EVP/DM/TASK/INBOX/DLV, ACL, MEMBERS, on
 a static-auth or open mesh the workflow run stores (the WFJ step journal, the records store and the
-run admission store), and validated durable checkpoints. `registry` is the sole partial artifact. Presence, derived membership
+run admission store), and validated durable checkpoints. If the display label store exists, a full
+backup snapshots it with the channel registry at the same stopped cut. This preserves retained
+edits, empty purge records and historical attribution, even if the channel was purged after the cut. A
+present empty store is snapshotted too. `registry` is the sole partial artifact. Presence, derived membership
 feed, leases, native ephemeral/history consumers, credentials, keys, tokens, owner secrets, and actor
 ledger files are excluded. The other endpoint stores are nonportable control state: endpoint
 submissions, facts, events, timer requests and fires, work pools, contract artifacts, and the
 auth, session and issued-authority stores. Restore recreates those streams empty with their
 canonical configs before exposing the normal listener, so endpoint sessions do not cross a backup.
+
+A registry backup contains channel settings only; it contains no display label history. This also
+applies when restoring only the registry from a full backup: restore checks the label snapshot in
+isolation and leaves it out of the target. Display label history starts empty after a registry
+restore or a full restore of an artifact with no label snapshot. The restored store is read-only
+until a later release. A restore receipt gives the stopped cut for a label snapshot, including a
+snapshot of an empty store. If the backup did not record the label cut, the receipt says so. For an
+archive or selection that holds no label snapshot, the receipt instead says that label history starts
+empty and that the store is read-only. In JSON, `displayLabels.history` is `snapshot` or `empty`,
+`readOnly` is `true`, and `cut` is `null` when there is no recorded label cut to show.
+Before opening the normal listener, restore seals the stream in the broker. The seal and the
+stream description survive a restart and cleanup of the restore journal. The description records
+one of these three outcomes:
+
+- `Cotal restored display labels; read-only; cut <timestamp>` for a snapshot with a recorded cut.
+- `Cotal restored display labels; read-only; snapshot cut not recorded` for an undated snapshot.
+- `Cotal restored display labels; read-only; history started empty at restore` when no snapshot was restored.
+
+Backup refuses a display label stream whose broker reports lost messages, in a full and in a registry
+selection, because its history cannot be read in full.
+
+In a space that runs without authentication, the receipt adds: "This space runs without authentication: any client can replace the display label store."
+
+A restored label is the value in the restored space, and cannot create a channel or grant access. It is the value at the backup's cut, not necessarily the last value before the outage.
+A channel purge in a restored space refuses when the channel has saved labels, and removes nothing, because the sealed store's rows cannot change. A channel with no saved labels purges as usual.
+When `space delete` cannot read a space's display label stream, it fails with `OPERATION_FAILED` (exit 5) before it deletes anything and says `could not read display label stream <stream>; absence and impact were not inferred`.
+A full backup from before a channel purge can still contain the labels and channel as they were at
+its cut.
+A full backup includes the checkpoint of an open-space DM inbox that is still present after its
+seat disconnects, if the inbox has the standard inactivity threshold or none. A full restore
+recreates the inbox at the checkpoint's replay position with the standard inactivity threshold.
 The delivery daemon's anycast request records are control state too and come back empty. A full
 restore brings back the requests the TASK queue held at the cut and recreates its durables from
 checkpoints, so a role request a holder had taken and not yet acked at the cut is on its role's
@@ -387,6 +549,19 @@ anything starts, naming the value given and the recorded one. The Next resumes w
 
 ## Seat checkpoint admission
 
+On a user-auth mesh, a retained agent starts with the capabilities and channel permissions its
+lifecycle holds at resume time. It joins only channels it may still read.
+
+The reference Manager leaves agents asleep after a computer restart. Automatic recovery is off.
+A Manager that checks for automatic recovery must save a Stop even before its first recovery
+check. If it cannot identify the run or confirm the cancellation, it reports `unavailable`.
+A launch reservation alone does not prove that the agent ran or opened its conversation.
+
+The Manager records restart decisions on the computer that ran the agent. Backups don't contain
+these local records. After a restore an agent that ended without a start stays asleep.
+A whole-disk rollback can replace the local records too. A restored access ledger cannot prove
+whether someone revoked access after the backup.
+
 **Admitting a seat checkpoint.** An ordinary `up` from a preserved cut admits that cut's seat
 checkpoints before it journals the resume attempt and before any process starts, so a refusal costs
 nothing. Three gates run in order, each naming what it saw.
@@ -399,8 +574,10 @@ nothing. Three gates run in order, each naming what it saw.
    this host's. A differing revision is refused with both digests and the remedy, and there is no
    override: the checkpoint carries the recorded digest and not the config bytes, so nothing could
    run the seat under the recorded revision, and the manager re-digests the same file and refuses
-   drift on its own. This gate has no blanket override, which is the only reason the next one may
-   have one.
+   drift on its own. The shipped default persona is an exception at both places: an update replaces
+   an untouched older copy, and an agent that started from it resumes with the permissions it had.
+   A launch config that is now a link, or anything else that is not a regular file, is refused too.
+   This gate has no blanket override, which is the only reason the next one may have one.
 3. *Recency.* `capturedAt` is compared to this host's clock against the horizon the record carries.
    Inside it, the seat resumes. Outside it, `up` refuses and prints the capture instant, the clock
    reading and the horizon; `--accept-stale-checkpoint` admits it anyway and the exercised consent
@@ -439,14 +616,15 @@ single generation is claimed, `up` puts each admitted seat's captured bytes back
 costs nothing for the same reason a gate failure does: no claim has been made and nothing has
 started.
 
-A restore never moves or replaces the destination's own control directory. A checkpoint excludes
-`.cotal/` by design, so a seat whose `cwd` holds one, which is the layout an operator gets by
-running `up` and `spawn` in a single directory, is refused before anything is staged: promoting a
-tree that cannot contain `.cotal/` over that `cwd` would carry this host's live trust material and
-maintenance state away with the superseded tree. The refusal names the control directory it found
-and the remedy, which is to give the seat a working tree that is not a workspace root.
+A folder-only checkpoint leaves the working folder in place. The folder must already exist and can
+be the Manager's workspace root with its `.cotal/` directory. Resume places any captured session
+files and claims custody as usual.
 
-Each seat is staged beside its own `cwd`, in `<cwd>.incoming`:
+A Git checkpoint replaces the entire working directory. Before staging it, restore refuses if the
+working directory holds its own `.cotal/` or would move the active workspace's `.cotal/` aside. The
+refusal names the control directory.
+
+Each Git working tree is staged beside its own `cwd`, in `<cwd>.incoming`:
 
 1. every recorded digest is verified again over the files as they are now;
 2. the bundle is cloned into `<cwd>.incoming`, which is refused when that path already exists;
@@ -457,7 +635,7 @@ Each seat is staged beside its own `cwd`, in `<cwd>.incoming`:
    worktree, and `--allow-empty` is why a seat with a clean tree is still restorable;
 5. the untracked archive is extracted.
 
-Every seat stages before any seat is promoted. Promotion moves an existing `cwd` aside to
+Every Git working tree is staged before any is promoted. Promotion moves an existing `cwd` aside to
 `<cwd>.superseded.<timestamp>` and renames the staging directory into place, then puts the session
 pointer and store files where the destination's connector reads them, then re-reads
 `git status --porcelain` in the promoted tree and compares it to the status the checkpoint recorded.
@@ -497,8 +675,9 @@ Authenticated restores validate the complete
 space trust bundle before staging, including nkeys, seed matches, JWTs, signers, and space binding;
 full restores commit to the validated operator, system-account, data-account, and active-signer root
 chain in addition to the static/user authority fingerprint. Because the system account is part of that
-commitment, a [`cotal up --rotate-sys`](cli-startup.mdx#up) makes every full artifact taken before it unrestorable
-against this root: take a fresh full backup after each rotation. [`cotal clean all`](cli-shutdown.mdx#clean) removes
+commitment, a [`cotal up --rotate-sys`](cli-startup-reference.mdx#up) makes every full artifact taken before it unrestorable
+against this root. Take a fresh full backup after each rotation. A change to the services the account
+imports also blocks a full restore of a backup taken before that change. [`cotal clean all`](cli-shutdown.mdx#clean) removes
 the space trust itself, so it does the same. Such an artifact still restores its registry with
 `--only registry`, and chat and DM history start empty. The composed commitment is revalidated
 immediately before store mutation and never includes secret seeds. Restore never creates fresh auth.
@@ -517,6 +696,13 @@ state into attempt-owned sanitized files, and the target is restored solely from
 the attempt-owned target; after it, ambiguity preserves both stores and records forward-repair
 recourse. The cooperative maintenance lock excludes Cotal commands, not arbitrary raw NATS processes.
 
+A full restore gives the local Manager and files service a new epoch when the backup contains their
+registration and the root has their serving identity. If the replaced store's epochs cannot be read,
+the restore uses the clock and the evidence it could read. If startup is interrupted, `cotal up` from
+the same folder continues with the recorded epoch.
+Registry restores still start with empty service records. A restore already begun by an older release
+keeps that release's recovery behavior. The new epoch does not revoke old credentials or prove that
+it was never used if all newer evidence was lost.
 
 ## Bootstrap broker authority
 
@@ -529,7 +715,8 @@ authorities. Every checkpoint carries the source stream's message/first/last seq
 match its snapshot record before mutation; core then derives and validates the only allowed start
 policy. TASK is not a CLI exception: the same core checkpoint API recreates its canonical `DeliverAll`
 WorkQueue durable because acknowledged tasks are absent from retention and NATS forbids a
-start-sequence policy there. Registry-only restore creates every omitted canonical stream and transient
+start-sequence policy there. The login that reads the plugin channel switch records holds two leader
+reads, one on the records store and one on the channel registry, and its own inbox. Registry-only restore creates every omitted canonical stream and transient
 bucket on the isolated target before the normal listener is exposed. It deliberately does not resume
 retained agents or recreate their DM/DLV/TASK/ACL state; their identity material stays retained and
 stopped rather than being reprovisioned into a partial restore.
@@ -539,8 +726,10 @@ stopped rather than being reprovisioned into a partial restore.
 
 After listener readiness, the manager starts attempt-bound, validates retained credentials/tokens
 without granting or reprovisioning, and resumes the exact persisted principals under cleanup
-suppression. Registry-only restore uses the same flow with an empty agent set. On a user-auth mesh
-these manager calls run as the logged-in operator's `cli` actor, the caller the preserve cut used, so
+suppression. It checks every retained seat before starting the first one and leaves their session
+pointer files intact if preflight refuses. Connectors that support launch validation also check
+their launch options during preflight. Registry-only restore uses the same flow with an empty agent set.
+On a user-auth mesh these manager calls run as the logged-in operator's `cli` actor, the caller the preserve cut used, so
 that actor needs a current `admin` grant. `commitResume` is an
 idempotent validation barrier only: success must be `awaitingFinalize` with an attempt-bound 64-hex
 commit token and does not release suppression. Under the workspace lock, the CLI first fsyncs that
@@ -583,13 +772,18 @@ On a legacy root, a restore uses the cap recorded in the preserved state unless 
 receives an explicit `--max-file-store <bytes>`. The restore journals the cap it uses so re-entry
 keeps it. If SIGINT, SIGTERM or SIGHUP interrupts a restore after commit intent and before the listener
 starts, the command names the attempt and tells you to run bare `cotal up` from that root. If SIGINT
-or SIGTERM makes foreground `up --restore` stop its listener before it answers, the command gives
-the same recovery step and exits 130 or 143, respectively. Bare `cotal up` continues the same attempt.
+or SIGTERM stops foreground `up --restore` before it records the manager commit, the command waits
+for its stack to stop, gives the same recovery step, and exits 130 or 143, respectively. Bare
+`cotal up` continues the same attempt. Once the manager commit is recorded, an interrupt lets the
+restore finish and print its receipt before stopping the stack and exiting with the signal's status.
 If no listener was bound to the attempt, it starts one only when no process of this account names
 the attempt and the recorded port is free. A listener spawned and never bound may still be opening
 the restored store, and NATS does not stop a second server from opening it too. While such a process
-runs, `up` names its pid, refuses to start and preserves the attempt. A host that cannot read command
-lines refuses the same way. A later ordinary startup may pass an `active` restore only when its details
+runs, `up` names its pid, refuses to start and preserves the attempt. On a host that cannot read
+command lines, `up` can start a listener when the journal proves startup has not begun, or when
+the published process identity proves the previous listener is gone. It refuses if the last spawn
+may have started but did not publish its PID. A closed port does not prove that listener is gone.
+A later ordinary startup may pass an `active` restore only when its details
 prove manager commit and its exact recorded listener is dead.
 
 

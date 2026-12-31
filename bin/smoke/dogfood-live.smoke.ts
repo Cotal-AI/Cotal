@@ -132,13 +132,26 @@ async function checkDefaultObserver() {
         data += decoder.decode(chunk.value, { stream: true });
       }
       ok("the default observer still receives live channel messages", data.includes(live));
+      const headers = { cookie: cookie! };
+      const dms = await web("/api/dms", { headers });
+      const dmError = (await dms.json()) as { error?: string };
+      ok("the default observer reports refused DM history", dms.status === 503 &&
+        /^direct messages: the read failed:.*permissions? violation/i.test(dmError.error ?? ""), dms.status);
+      const activity = await web("/api/activity", { headers });
+      const page = await activity.json() as { partial?: boolean; missing?: string[]; entries?: unknown[] };
+      ok("observer Activity keeps chat and reports missing DMs", activity.status === 200 && page.partial === true &&
+        page.missing?.join() === "direct messages" && JSON.stringify(page.entries).includes(live), page);
+      const guide = readFileSync(join(REPO, "docs", "watch-a-mesh.mdx"), "utf8");
+      const activityRow = guide.split("\n").find((line) => line.startsWith("| Activity |"));
+      ok("the Activity guide describes the live feed without promising a pause control",
+        activityRow !== undefined && /\blive feed\b/i.test(activityRow) && !/\bpause\b/i.test(activityRow), activityRow);
     } finally { await reader.cancel().catch(() => {}); }
     const broker = readFileSync(join(root, ".cotal", "nats.log"), "utf8");
     ok("the observer requests neither unauthorized messaging rail", !output.includes("endpoint reported an error") && !broker.split("\n").some((line) =>
       line.includes("Subscription Violation") && ["inst", "svc"].some((plane) => line.includes(`Subject "cotal.${SPACE}.${plane}.>"`))));
   } finally {
     foreground.kill("SIGTERM");
-    await closed;
+    ok("the foreground dashboard ends with its command", await Promise.race([closed.then(() => true), sleep(60_000).then(() => false)]));
     cotal(["service", "remove", "web", "--space", SPACE, "--yes"]);
   }
 }
@@ -149,6 +162,12 @@ async function checkForegroundRepeat() {
   const start = ["service", "start", "dash", "--space", SPACE];
   const preview = cotal([...start, "--foreground", "--no-open", "--dry-run", "--plain"]);
   ok("a custom dashboard accepts a manual foreground preview", preview.status === 0 && /Definition:\s+dash/.test(preview.stdout), out(preview));
+  for (const args of [[...start, "--help"], ["help", "--", ...start]]) {
+    const help = cotal(args);
+    ok(`${args.join(" ")} lists --no-open for a saved dashboard`, help.status === 0 && /^  --no-open\b/m.test(help.stdout), out(help));
+  }
+  const missingSpace = cotal(["help", "--", "service", "start", "dash", "--space=missing-dashboard-help-space"]);
+  ok("start help does not use the project's dashboard for another space", missingSpace.status === 0 && !/^  --no-open\b/m.test(missingSpace.stdout), out(missingSpace));
   const foreground = spawn(realNode, [join(REPO, "bin", "dist", "cotal.js"), ...start, "--foreground", "--no-open", "--plain"],
     { env, cwd: root, stdio: ["ignore", "pipe", "pipe"] });
   const closed = new Promise((resolve) => foreground.once("close", resolve));
@@ -157,7 +176,7 @@ async function checkForegroundRepeat() {
   foreground.stderr.on("data", (chunk) => { output += chunk; });
   try {
     const sessionPath = () => /^\s*Read-only dashboard\. Private browser bootstrap file: (.+)$/m.exec(output)?.[1];
-    for (let i = 0; i < 150 && foreground.exitCode === null && (!sessionPath() || !output.includes("Owned service process running")); i++) await sleep(100);
+    for (let i = 0; i < 600 && foreground.exitCode === null && (!sessionPath() || !output.includes("Owned service process running")); i++) await sleep(100);
     const path = sessionPath();
     ok("foreground startup names its private bootstrap file", path !== undefined && existsSync(path));
     const readUrl = () => (JSON.parse(readFileSync(path!, "utf8")) as { launchUrl: string }).launchUrl;
@@ -176,7 +195,7 @@ async function checkForegroundRepeat() {
     ok("the original browser session still works", !!cookie && (await web("/", { headers: { cookie } })).status === 200);
   } finally {
     foreground.kill("SIGTERM");
-    await closed;
+    ok("the foreground dashboard ends with its command", await Promise.race([closed.then(() => true), sleep(60_000).then(() => false)]));
     cotal(["service", "remove", "dash", "--space", SPACE, "--yes"]);
   }
 }
@@ -319,6 +338,10 @@ try {
     const script = /(?:src)="(\/assets\/[^"]+\.js)"/.exec(html)?.[1];
     const asset = script === undefined ? undefined : await web(script, { headers: authed });
     ok("the page's script under /assets/ serves as JavaScript", asset?.status === 200 && (asset.headers.get("content-type") ?? "").startsWith("text/javascript"), { script, status: asset?.status, type: asset?.headers.get("content-type") });
+    const icon = /<link\b[^>]*\brel="icon"[^>]*\bhref="(\/assets\/[^"]+\.svg)"/.exec(html)?.[1];
+    const favicon = icon === undefined ? undefined : await web(icon, { headers: authed });
+    ok("the dashboard declares a favicon and serves it as SVG", favicon?.status === 200
+      && favicon.headers.get("content-type") === "image/svg+xml" && (await favicon.text()).includes("<svg"), icon);
     const metaRes = await web("/api/meta", { headers: authed });
     const meta = (await metaRes.json()) as { space?: string; pid?: number; channelDeleteSupported?: boolean };
     ok("/api/meta names the space and serving pid, and no channel delete", metaRes.status === 200 && meta.space === SPACE && meta.pid === webPid && meta.channelDeleteSupported === false, { meta, webPid });
@@ -339,7 +362,8 @@ try {
     const activity = (await activityRes.json()) as { entries?: { mode: string; msg: Message }[]; partial?: boolean };
     ok("the activity feed carries the message from a complete read", activityRes.status === 200 && activity.partial === false && activity.entries?.some((e) => e.mode === "chat" && isNonce(e.msg)) === true, activity);
     const dms = await web("/api/dms", { headers: authed });
-    ok("the direct-message history answers for the admin credential", dms.status === 200 && Array.isArray(await dms.json()), dms.status);
+    const emptyDms = await dms.json();
+    ok("an authorized empty DM history is still a successful empty list", dms.status === 200 && Array.isArray(emptyDms) && emptyDms.length === 0, emptyDms);
     const del = await web("/api/channel/delete", {
       method: "POST",
       headers: { ...authed, origin: `http://127.0.0.1:${WEB_PORT}`, "content-type": "application/json" },

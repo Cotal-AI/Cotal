@@ -2,9 +2,13 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { assertValidOwnerToken } from "@cotal-ai/core";
 import { decodeJwt } from "jose";
 import { ConnectRateLimited } from "./connect-limit.js";
+import { checkConversationResumeExchange } from "./conversation-resume-exchange.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { verifyIdpToken } from "./idp.js";
-import { AGENT_BEARER_TTL_SEC, ledgerAuthorizeAgentExchange } from "./ledger.js";
+import { AGENT_BEARER_TTL_SEC, hashActorToken, ledgerAuthorizeAgentExchange } from "./ledger.js";
+import { AgentExchangeRefusal, removedAgentAnswer } from "./removed-agents.js";
+import { IssuanceFenced } from "./release-policy.js";
+import { liveChannelProfileIsMediated, requireServiceCheckedEnrollment } from "./live-channel-admission.js";
 import type { HandlerCtx, ManagerCaller } from "./service.js";
 import { readJsonBody, refuseCapability, refuseExchange, send } from "./service-http.js";
 import { grantCoordinates } from "./session-redemption.js";
@@ -171,6 +175,20 @@ async function selectExchangeManagerInstance(
   }
 }
 
+interface ExchangeBody {
+  idpToken?: unknown;
+  actor?: unknown;
+  actorToken?: unknown;
+  owner?: unknown;
+  ttlSec?: unknown;
+  view?: unknown;
+  managerInstanceId?: unknown;
+  sessionGrant?: unknown;
+  transferWriter?: unknown;
+  conversationResume?: unknown;
+  conversationResumeGrant?: unknown;
+}
+
 /** The exchange body, shared by every face; `policy` says how this face proves and attributes the
  *  caller, and whether authenticated manager-selection refusals use the public face's two
  *  per-principal class windows (`pinned` and `unpinned`) or the loopback face's existing
@@ -213,17 +231,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
     const reason = "exchange body must be a JSON object";
     return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused an exchange: ${reason}`, 400, { error: reason });
   }
-  const { idpToken, actor, actorToken, owner, ttlSec, view, managerInstanceId, sessionGrant, transferWriter } = body as {
-    idpToken?: unknown;
-    actor?: unknown;
-    actorToken?: unknown;
-    owner?: unknown;
-    ttlSec?: unknown;
-    view?: unknown;
-    managerInstanceId?: unknown;
-    sessionGrant?: unknown;
-    transferWriter?: unknown;
-  };
+  const { idpToken, actor, actorToken, owner, ttlSec, view, managerInstanceId, sessionGrant, transferWriter, conversationResume, conversationResumeGrant } = body as ExchangeBody;
   if ((view === "session-caller") !== (sessionGrant !== undefined))
     return send(res, 400, { error: 'view "session-caller" and sessionGrant come together or not at all' });
   if ((view === "transfer-writer") !== (transferWriter !== undefined))
@@ -252,11 +260,20 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
       return send(res, 400, { error: "the managed (agent-secret) exchange never mints elevated views - views ride a signed-in human exchange" });
     if (typeof owner !== "string" || !owner || typeof actor !== "string" || !actor || typeof actorToken !== "string" || !actorToken)
       return send(res, 400, { error: "agent exchange needs { owner: string, actor: string, actorToken: string, ttlSec?: number }" });
+    const readRouting = () => ctx.resolvePluginChannelState(ctx.space);
+    if (req.headers["cotal-conversation-resume"] === "1") {
+      if (view !== undefined || ttlSec !== undefined) return send(res, 400, { error: "conversation resume cannot mint a bearer" });
+      const answer = await checkConversationResumeExchange(ctx.dir, owner, actor, actorToken, conversationResume, readRouting, conversationResumeGrant === true);
+      if (answer.status === 401) return refuseExchange(res, ctx, policy, peer, peerThrottled, "refused an agent exchange: conversation resume was refused", 401, answer.body);
+      if (answer.status === 503) console.error("auth-service: could not complete a verified conversation resume check");
+      return send(res, answer.status, answer.body);
+    }
     try {
-      const grant = ledgerAuthorizeAgentExchange(ctx.dir, owner, actor, actorToken);
+      const grant = await ledgerAuthorizeAgentExchange(ctx.dir, owner, actor, actorToken, readRouting);
       if (typeof grant.lifecycleUid !== "string" || !grant.lifecycleUid)
         throw new Error(`actor "${actor}" has no lifecycleUid on its ledger row - respawn it (bearers are lifecycle-bound from v0.4)`);
-      ctx.connectLimiter.check({ owner, actor });
+      if (grant.channelProfile === "service-checked") await checkServiceCheckedExchange(ctx, { space: ctx.space, owner, actor, lifecycleUid: grant.lifecycleUid }, view !== undefined);
+      ctx.connectLimiter.checkVerified({ owner, actor });
       let selectedManagerInstanceId: string | undefined;
       if (view === "manager-caller") {
         selectedManagerInstanceId = await selectExchangeManagerInstance(
@@ -274,7 +291,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
       // Credential-BIND the bearer (SPEC 13.1, R1): the incarnation's live root credential is
       // ensured (minted release-last on first exchange) BEFORE the bearer bytes are signed,
       // and rides act.credentialId — the connect arm requires it against the LIVE cred row.
-      const credentialId = await ctx.mintConnectCredential({ owner, actor, lifecycleUid: grant.lifecycleUid });
+      const credentialId = await ctx.mintConnectCredential({ owner, actor, lifecycleUid: grant.lifecycleUid }).catch(error => ctx.connectLimiter.rememberFence({ owner, actor }, error));
       const token = await ctx.issuer.issue({
         owner,
         space: ctx.space,
@@ -291,15 +308,19 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
         ttlSec: Math.min(ttlSec ?? AGENT_BEARER_TTL_SEC, AGENT_BEARER_TTL_SEC),
       });
       const { exp } = decodeJwt(token);
-      return send(res, 200, { token, owner, exp });
+      return send(res, 200, { token, owner, exp, ...(grant.channelProfile === undefined ? {} : { channelProfile: grant.channelProfile }) });
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
+      if (e instanceof IssuanceFenced) return sendFenced(res, e);
       if (e instanceof ConnectRateLimited) return sendRateLimited(res, e);
       if (e instanceof ManagerSelectionRefusal) {
         console.error(`auth-service: refused an agent exchange: ${reason}`);
         return send(res, 401, { error: reason });
       }
-      return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused an agent exchange: ${reason}`, 401, { error: reason });
+      const removed = ctx.removedAgentAnswers === true && e instanceof AgentExchangeRefusal && e.noGrant
+        ? removedAgentAnswer(ctx.dir, { owner, actor, digest: hashActorToken(actorToken) }) : undefined;
+      const { status, body: answer } = removed ?? { status: 401, body: { error: reason } };
+      return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused an agent exchange: ${answer.error}`, status, answer);
     }
   }
   if (typeof idpToken !== "string" || !idpToken || typeof actor !== "string" || !actor)
@@ -343,9 +364,9 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
     });
     return send(res, 200, r);
   } catch (e) {
-    // A refused exchange (bad IdP token, ungranted actor, expired proof) is an AUTHENTICATED
-    // denial with the reason — the client shows it to the operator verbatim.
+    // The operator sees the reason for an authenticated refusal verbatim.
     const reason = e instanceof Error ? e.message : String(e);
+    if (e instanceof IssuanceFenced) return sendFenced(res, e);
     if (e instanceof ConnectRateLimited) return sendRateLimited(res, e);
     if (e instanceof ManagerSelectionRefusal) {
       console.error(`auth-service: refused an exchange: ${reason}`);
@@ -353,6 +374,16 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
     }
     return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused an exchange: ${reason}`, 401, { error: reason });
   }
+}
+
+function sendFenced(res: ServerResponse, e: IssuanceFenced): void {
+  send(res, 503, { code: "FENCED", retryAfterSeconds: e.retryAfterSeconds, error: e.message }, { "retry-after": String(e.retryAfterSeconds) });
+}
+
+async function checkServiceCheckedExchange(ctx: HandlerCtx, target: import("./live-rights-records.js").LiveRightsTarget, scoped: boolean): Promise<void> {
+  requireServiceCheckedEnrollment(ctx.dir, target);
+  if (!scoped && !await liveChannelProfileIsMediated(ctx.dir, target, ctx.liveChannelAdmission, "service-checked"))
+    throw new Error("The issuer cannot verify service-checked enrollment. Update or restore the issuer before starting this agent.");
 }
 
 /** An authenticated exchange whose actor the connect limits refuse. It is not probing, so it spends

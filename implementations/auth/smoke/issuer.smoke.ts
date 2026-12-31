@@ -8,7 +8,7 @@
  * and the pinned resolver rejects a non-https non-loopback origin.
  * Run: pnpm smoke:auth-issuer
  */
-import { SignJWT, decodeProtectedHeader } from "jose";
+import { SignJWT, decodeJwt, decodeProtectedHeader } from "jose";
 import { assertDerivedOwnerToken } from "@cotal-ai/core";
 import {
   MAX_TOKEN_TTL_SEC,
@@ -47,6 +47,7 @@ const t1 = await issuer.issue({ owner, space: SPACE, actor: "agent_1", scope: ["
 const v1 = await validateUserToken(t1, V);
 check("minted bearer validates; owner/space/actor/scope/ver round out",
   v1.owner === owner && v1.space === SPACE && v1.act.actor === "agent_1" && v1.scope.join() === "chat" && v1.ver === USER_TOKEN_VER);
+check("issuer still mints bearer version 1", decodeJwt(t1).ver === 1);
 check("minted header pins alg=EdDSA and carries a kid", (() => {
   const h = decodeProtectedHeader(t1);
   return h.alg === USER_TOKEN_ALG && h.kid === issuer.activeKid() && h.kid === key1.kid;
@@ -152,6 +153,28 @@ check("issued owner is a well-formed derived token", assertDerivedOwnerToken(v1.
     .sign(key2.privateKey);
   await rejects("a multi-audience bearer is rejected — aud must be exactly the space, not contain it",
     () => validateUserToken(multiAud, V), "aud");
+}
+
+// ---- linked bearer read compatibility ----
+{
+  const now = Math.floor(Date.now() / 1000);
+  const act = { owner, actor: "linked", lifecycleUid: "a".repeat(26), agentUid: `ag_${"b".repeat(26)}`, credentialId: "root0001" };
+  const sign = (ver: number, claims: object, signingKey = key2.privateKey) => new SignJWT({ scope: [], ver, act: claims })
+    .setProtectedHeader({ alg: USER_TOKEN_ALG, kid: key2.kid })
+    .setSubject(owner).setIssuer(ISS).setAudience(SPACE)
+    .setIssuedAt(now).setNotBefore(now).setExpirationTime(now + 60).sign(signingKey);
+  const linked = await validateUserToken(await sign(2, act), V);
+  check("version 2 bearer preserves the signed lifecycle, credential and permanent agent ID",
+    linked.ver === 2 && linked.act.agentUid === act.agentUid && linked.act.lifecycleUid === act.lifecycleUid && linked.credentialId === act.credentialId);
+  check("version 1 still discards the extra agentUid claim", (await validateUserToken(await sign(1, act), V)).act.agentUid === undefined);
+  await rejects("version 2 bearer with a bad signature is refused", async () =>
+    validateUserToken(await sign(2, act, key1.privateKey), V), "signature verification failed");
+  for (const [claim, value] of Object.entries({ agentUid: "ag_bad", lifecycleUid: undefined, view: "admin" })) {
+    await rejects(`version 2 bearer with invalid ${claim} is refused`, async () =>
+      validateUserToken(await sign(2, { ...act, [claim]: value }), V), "user token: version 2 requires act.agentUid and act.lifecycleUid without a view");
+  }
+  await rejects("version 3 bearer keeps the existing unsupported-shape refusal", async () =>
+    validateUserToken(await sign(3, act), V), "user token: ver 3 != 1");
 }
 
 // ---- pinned JWKS resolver origin guard ----

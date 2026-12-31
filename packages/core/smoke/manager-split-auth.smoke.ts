@@ -69,6 +69,7 @@ import {
   BASELINE_LIFECYCLE_ENDPOINT,
   eprStreamName,
   artifactBucket,
+  artifactIndexStreamNames,
   objectStoreStream,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
@@ -271,9 +272,17 @@ try {
   // against the broker's `max_file_store`) and UPDATES a store left at the legacy stock 4 GiB to -1, so
   // an existing mesh releases that reservation. `Objm.create` cannot change an existing bucket's cap,
   // so the reconcile needs this grant or the first `cotal up` after the upgrade dies on a permissions
-  // violation. Apart from the four history streams below, it is the only non-TTL, non-authority stream
-  // the provisioner may update.
+  // violation. Apart from the artifact index buckets and the four history streams below, it is the only
+  // non-TTL, non-authority stream the provisioner may update.
   check("STREAM.UPDATE the artifact object store ALLOWED (legacy cap reconcile)", await tryPublish(provCreds, `$JS.API.STREAM.UPDATE.${objectStoreStream(artifactBucket(space))}`, prov.id) === "allowed");
+  // The three artifact index buckets: setup lets their deletion markers expire (`ensureArtifactIndexStores`), and holds
+  // nothing else on them. Neither the supervisor nor a daemon credential may change them.
+  for (const stream of artifactIndexStreamNames(space)) {
+    check(`STREAM.UPDATE ${stream} ALLOWED (deletion markers expire)`, await tryPublish(provCreds, `$JS.API.STREAM.UPDATE.${stream}`, prov.id) === "allowed");
+    for (const [what, subject] of [["purge", `$JS.API.STREAM.PURGE.${stream}`], ["delete", `$JS.API.STREAM.DELETE.${stream}`], ["read a row of", `$JS.API.STREAM.MSG.GET.${stream}`], ["write a row of", `$KV.${stream.slice(3)}.a`]] as const)
+      check(`${what} ${stream} DENIED`, await tryPublish(provCreds, subject, prov.id) === "denied");
+    check(`STREAM.UPDATE ${stream} as the supervisor DENIED`, await tryPublish(supCreds, `$JS.API.STREAM.UPDATE.${stream}`, sup.id) === "denied");
+  }
   // CHAT, INBOX, DLV and DM: `cotal history limit` sets their history limits (SPEC §8). TASK, the
   // work queue, takes no limit and stays create-only.
   for (const [label, stream] of [["CHAT", CHAT], ["INBOX", inboxStream(space)], ["DLV", DLV], ["DM", DM]] as const)

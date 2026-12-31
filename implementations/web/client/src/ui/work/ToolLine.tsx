@@ -88,5 +88,5 @@ export function ToolLine({ call, state, shimmer = true, className, payloadRead }
       )}
     </TraceLine>
   );
-  return <div className="ox-call">{state !== "failed" ? line : <FailedTip line={line} words={call.kind === "command" ? FAILED_COMMAND : FAILED_OTHER} />}<ToolPayloads call={call} payloadRead={payloadRead} /></div>;
+  return <div className="ox-call">{state !== "failed" ? line : <FailedTip line={line} words={call.kind === "command" ? FAILED_COMMAND : FAILED_OTHER} />}{call.run !== undefined && <p className="ox-call-run">Started run <code>{call.run}</code></p>}<ToolPayloads call={call} payloadRead={payloadRead} /></div>;
 }

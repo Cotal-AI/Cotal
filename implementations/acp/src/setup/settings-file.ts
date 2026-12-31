@@ -4,9 +4,11 @@
  * file it copies the old one beside it, and it writes the new one atomically, through a temporary
  * file renamed over the old. A file it cannot parse is refused, never rewritten.
  */
+import { isUtf8 } from "node:buffer";
 import { randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
+import { CommandFailure } from "@cotal-ai/workspace";
 import { applyEdits, modify, parse, printParseErrorCode, type JSONPath, type ParseError } from "jsonc-parser";
 
 export interface SettingsFile {
@@ -25,15 +27,21 @@ export interface SettingsChange {
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
+function readSettingsText(path: string): string {
+  const bytes = readFileSync(path);
+  if (!isUtf8(bytes)) throw new CommandFailure("refused", "SCHEMA_INVALID", `${path} is not valid UTF-8, so Cotal left it alone. Save the settings as UTF-8, then retry.`);
+  return bytes.toString("utf8");
+}
+
 /** The settings at `path`, `{}` when there is none. `app` names the application in a refusal. */
 export function readSettings(path: string, app: string): SettingsFile {
   if (!existsSync(path)) return { path, text: undefined, value: {} };
-  const text = readFileSync(path, "utf8");
+  const text = readSettingsText(path);
   const errors: ParseError[] = [];
   const value: unknown = text.trim() ? parse(text, errors, { allowTrailingComma: true }) : {};
   const first = errors[0];
-  if (first) throw new Error(`${path} is not valid ${app} settings (${printParseErrorCode(first.error)} at offset ${first.offset}), so Cotal left it alone. Fix it, then run \`cotal setup\` again.`);
-  if (!isObject(value)) throw new Error(`${path} does not hold a settings object, so Cotal left it alone. Fix it, then run \`cotal setup\` again.`);
+  if (first) throw new CommandFailure("refused", "SCHEMA_INVALID", `${path} is not valid ${app} settings (${printParseErrorCode(first.error)} at offset ${first.offset}), so Cotal left it alone. Fix it, then retry the original command.`);
+  if (!isObject(value)) throw new CommandFailure("refused", "SCHEMA_INVALID", `${path} does not hold a settings object, so Cotal left it alone. Fix it, then retry the original command.`);
   return { path, text, value };
 }
 
@@ -41,7 +49,7 @@ export function readSettings(path: string, app: string): SettingsFile {
 export function objectAt(file: SettingsFile, key: string): Record<string, unknown> {
   const found = file.value[key];
   if (found === undefined) return {};
-  if (!isObject(found)) throw new Error(`${file.path} has a "${key}" that is not an object, so Cotal left it alone. Fix it, then run \`cotal setup\` again.`);
+  if (!isObject(found)) throw new CommandFailure("refused", "SCHEMA_INVALID", `${file.path} has a "${key}" that is not an object, so Cotal left it alone. Fix it, then retry the original command.`);
   return found;
 }
 
@@ -107,13 +115,13 @@ export function writeSettings(file: SettingsFile, changes: readonly SettingsChan
     } finally {
       closeSync(fd);
     }
-    const now = existsSync(target) ? readFileSync(target, "utf8") : undefined;
-    if (now !== file.text) throw new Error(`${file.path} changed while Cotal was editing it, so Cotal left the new version alone. Run \`cotal setup\` again.`);
+    const now = existsSync(target) ? readSettingsText(target) : undefined;
+    if (now !== file.text) throw new Error(`${file.path} changed while Cotal was editing it, so Cotal left the new version alone. Review the changes, then retry the original command.`);
     renameSync(tmp, target);
   } catch (e) {
     rmSync(tmp, { force: true });
     const code = (e as NodeJS.ErrnoException).code;
-    if (code === "EACCES" || code === "EPERM" || code === "EROFS") throw new Error(`Cotal may not write ${file.path} (${code}). Make it writable, then run \`cotal setup\` again.`);
+    if (code === "EACCES" || code === "EPERM" || code === "EROFS") throw new CommandFailure("refused", "PERMISSION_DENIED", `Cotal may not write ${file.path} (${code}). Check write access to the settings file and its folder, then retry the original command.`);
     throw e;
   }
   return { changed: true, ...(backup ? { backup } : {}) };

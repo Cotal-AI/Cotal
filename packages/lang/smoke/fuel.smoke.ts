@@ -293,11 +293,15 @@ log(votes.a.status);
     },
   }) as SimHandler;
 
-  let stops = 0;
+  // RELEASE ON EFFECTS PERFORMED, never on calls to this function. An earlier version counted its
+  // own invocations and released on the fourth, which held only while the interpreter asked once
+  // per effect. It asks twice: `perform.ts` reads `shouldStop` before anything is begun, and again
+  // after the entry is begun and before the handler is dispatched. So the fourth call arrived
+  // inside the second effect and released after one dispatch, failing a cell named for three.
   const first = await run(SIX, {
     runId: "r-ceil", handler: counting, pins,
     journal: new Journal({ run: "r-ceil", store }),
-    shouldStop: () => (stops++ >= 3 ? "released" : undefined),
+    shouldStop: () => (dispatched >= 3 ? "released" : undefined),
   }).then(() => null, (e: unknown) => e as Error);
   ok("the first activation is released after three effects, well inside the ceiling",
     first?.name === "RunReleased" && dispatched === 3, { first: first?.name, dispatched });

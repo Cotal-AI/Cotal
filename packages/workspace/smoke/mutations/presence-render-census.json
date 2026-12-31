@@ -86,7 +86,7 @@
     {
       "name": "M10 the narrowed agent.ts anchor regresses to the bare working token",
       "file": "packages/workspace/smoke/fixtures/presence-render-sinks.json",
-      "find": "      \"anchor\": \"one.\\n      if (prev === \\\"working\\\" && status === \\\"idle\\\") t\"",
+      "find": "      \"anchor\": \"one.\\n      if (prev === \\\"working\\\" && (status === \\\"idle\\\" |\"",
       "replace": "      \"anchor\": \"\\\"working\\\"\"",
       "expectRed": "manifest anchor must exist exactly once in extensions/connector-core/src/agent.ts but occurs 3 time(s)"
     },

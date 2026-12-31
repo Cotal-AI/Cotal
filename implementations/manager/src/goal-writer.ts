@@ -2,7 +2,7 @@
 import { goalKey } from "./turn-relay.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
-import { DEV_OWNER, EpEnvelopeError, GOAL_TERMINAL_STATES, actionContext, clearGoalIndex, commitSiblingIssuance, credentialIdOf, drainAndClose, ensureAuthorityStores, epAuthBucket, epeSubject, goalProgressTopic, inspectCredHealth, listGoalIndex, mintCreds, newIdentity, principalKey, readGoalSpec, readGoalStatus, recordsBucket, rejectionText, serveIssuanceGateKv, settleGoalUncertain, standaloneConnectOpts } from "@cotal-ai/core";
+import { DEV_OWNER, EpEnvelopeError, GOAL_TERMINAL_STATES, actionContext, clearGoalIndex, commitSiblingIssuance, credentialIdOf, drainAndClose, ensureAuthorityStores, epAuthBucket, epeSubject, goalProgressTopic, inspectCredHealth, listGoalIndex, mintCreds, newIdentity, outlastOutages, principalKey, readGoalSpec, readGoalStatus, recordsBucket, rejectionText, serveIssuanceGateKv, settleGoalUncertain, standaloneConnectOpts } from "@cotal-ai/core";
 import type { ActionContext, EpIssuanceGate, GoalIndexEntry, GoalRef, Identity } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
@@ -25,6 +25,9 @@ export interface GoalWriterDeps {
   renewRemoteBeforeRedial: (...args: Parameters<Manager["renewRemoteBeforeRedial"]>) => ReturnType<Manager["renewRemoteBeforeRedial"]>;
   retireConnection: (...args: Parameters<Manager["retireConnection"]>) => ReturnType<Manager["retireConnection"]>;
   withEndpointServeExecutor: <T>(fn: (kvs: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>) => Promise<T>;
+  /** One instance's liveness lease row: a row when the read completed and found one, `undefined` when
+   *  it completed and found none, a throw when it could not be completed. */
+  readInstanceLease: (instanceId: string) => Promise<{ revision: number } | undefined>;
 }
 
 /** Builds the {@link GoalWriterDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -40,6 +43,7 @@ export function goalWriterDeps(m: Manager): GoalWriterDeps {
     renewRemoteBeforeRedial: (...args) => m["renewRemoteBeforeRedial"](...args),
     retireConnection: (...args) => m["retireConnection"](...args),
     withEndpointServeExecutor: (fn) => m["withEndpointServeExecutor"](fn),
+    readInstanceLease: (instanceId) => m["ep"].readOwnManagerLease(instanceId),
   };
 }
 
@@ -142,6 +146,9 @@ export class GoalWriter {
       inboxPrefix: `_INBOX_${gw.identity.id}`,
       maxReconnectAttempts: -1,
     });
+    // An acceptance and an ending are several writes each. A goal that a lost answer left halfway would be refused to
+    // every later submission of it.
+    outlastOutages(nc, () => this.leaseStopping);
     nc.closed().then((err) => { void this.onGoalWriterConnectionClosed(err ?? undefined); });
     this.parts.brokerTransport.trackTransport(nc);
     gw.nc = nc;
@@ -254,20 +261,34 @@ export class GoalWriter {
           await drainAndClose(nc);
         }
       }
-      // Single-manager: EVERY inherited entry belongs to a DEAD predecessor (only one manager
-      // at a time), so all are reconciled. The `iid` field is the hook the multi-instance sweep
-      // filters on (skip a goal whose accepting `iid` is a still-LIVE sibling — never settle its goal).
+      // An entry with THIS host's instance id was accepted by a dead predecessor: the id persists
+      // across a restart. Those are settled. An entry of another instance is never settled here
+      // (reconcileOneGoal), so the walk only clears such an entry whose goal already ended. A
+      // sibling that holds its liveness lease clears its own, and its goals draw no request.
+      const live = await this.liveSiblings(entries);
+      let examined = 0;
+      let skipped = 0;
+      let lastProgressAt = -Infinity;
       for (const entry of entries) {
         const key = goalKey(entry.ref);
-        if (this.goalAcceptances.has(key) || this.turnRelay.hasAcceptance(key)) continue; // never settle a goal THIS incarnation drives
         try {
+          if (live.has(entry.iid)) { skipped++; continue; }
+          if (this.goalAcceptances.has(key) || this.turnRelay.hasAcceptance(key)) continue; // never settle a goal THIS incarnation drives
           // A note marks a TURN entry: its relay is rebuilt (the hold is its bounded ending), never
           // settled uncertain — the spawn arm's readiness window is the wrong ending for a relay.
           if (entry.note !== undefined) await this.adoptTurnGoal(entry);
           else await this.reconcileOneGoal(entry.ref, entry.iid);
         }
         catch (e) { console.error(`! goal reconcile for ${entry.ref.goalId}: ${rejectionText(e)}`); }
+        finally {
+          const now = performance.now();
+          if (++examined === entries.length || now - lastProgressAt >= 5000) {
+            console.error(`manager startup: examined ${examined} of ${entries.length} predecessor goals`);
+            lastProgressAt = now;
+          }
+        }
       }
+      if (skipped) console.error(`goal-index boot reconcile: left ${skipped} goal(s) to ${live.size} other live instance(s)`);
       if (entries.length) console.error(`goal-index boot reconcile: swept ${entries.length} inherited goal(s)`);
     } catch (e) {
       console.error(`! goal-index boot reconcile failed: ${rejectionText(e)} - accepted goals from a predecessor may stay unsettled until the next restart`);
@@ -279,6 +300,22 @@ export class GoalWriter {
       const seats = this.turnRelay.pendingSeats();
       for (const seat of seats) this.noticeSeatTurns(seat);
     }
+  }
+  /** The other instances whose liveness lease row exists: their goals are left alone with no request.
+   *  One read per distinct other instance, never one per goal, and never of this host's own id, whose
+   *  predecessor's row may still be there. A read that could not be completed proves nothing about
+   *  that instance, so it is neither skipped nor called dead: its goals are examined one by one, as
+   *  they are for an instance with no row. */
+  private async liveSiblings(entries: readonly { iid: string }[]): Promise<Set<string>> {
+    const live = new Set<string>();
+    const asked = new Set<string>([this.managerInstanceId]);
+    for (const { iid } of entries) {
+      if (asked.has(iid)) continue;
+      asked.add(iid);
+      try { if (await this.deps.readInstanceLease(iid) !== undefined) live.add(iid); }
+      catch (e) { console.error(`goal reconcile: could not read the liveness lease of instance "${iid}" (${rejectionText(e)}); its goals are examined one by one`); }
+    }
+    return live;
   }
   /** Settle ONE inherited goal by evidence: no goal record (a crash between the index write and the
    *  goal-record create) leaves the pointer untouched (never settle a goal that was never accepted,

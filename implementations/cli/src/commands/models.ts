@@ -1,9 +1,10 @@
-import { type CompletionResult, type ConnectorModelCatalog, type FlagSpec, type FlagValues, type ModelInfo, type ParsedArgs } from "@cotal-ai/core";
+import { type CompletionResult, type ConnectorModelCatalog, type FlagSpec, type FlagValues, type ModeInfo, type ModelInfo, type ParsedArgs } from "@cotal-ai/core";
 import { brokerAddressForDisplay, CommandFailure, jsonFlag, plainFlag, presentationOf, targetFlags, writeResult, type Block, type Report, type Section, resolveControlTarget } from "@cotal-ai/workspace";
 import { extensionNames } from "../ext-loader.js";
 import { cliControl, onFlag, onRerun, refuseControlCreds } from "../lib/control.js";
 import { managerPin } from "../lib/manager-choice.js";
 import { completingFlagValue } from "../lib/completion.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { askManager, readFailure, refuseUnregisteredManager, refuseWithoutLiveManager } from "@cotal-ai/workspace/control";
 
 export const modelsFlags = [
@@ -23,8 +24,9 @@ export function modelsComplete(argv: string[]): CompletionResult {
 
 /** What `cotal models` read: each connector's catalog exactly as the manager returned it. A
  *  connector that exposes no catalog says so (`supported: false`, with the reason in `unavailable`
- *  when it implements a catalog this install cannot list); one whose catalog could not be
- *  read, or that the manager could not load, carries its `error` and makes the read partial. */
+ *  when it implements a catalog this install cannot list, or its application's programs are not on
+ *  the manager's PATH); one whose catalog could not be read, or that the manager could not load,
+ *  carries its `error` and makes the read partial. */
 export interface ModelsResult {
   readonly space: string;
   readonly requestedManagerInstanceId: string | null;
@@ -48,7 +50,13 @@ export async function models(args: ParsedArgs): Promise<void> {
   const v = args.values as FlagValues<typeof modelsFlags>;
   const presentation = presentationOf(v);
   refuseControlCreds(v.creds, v.space);
-  const on = await managerPin(v, onRerun("cotal models", v, v.harness === undefined ? [] : ["--harness", v.harness]));
+  const option = (flag: string, value: string) => value.startsWith("-") ? [`${flag}=${value}`] : [flag, value];
+  const harness = v.harness === undefined ? [] : option("--harness", v.harness);
+  const output = presentation === "rich" ? [] : [`--${presentation}`];
+  const retry = v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server
+    ? { remedy: "replace only the --on value in the original command with the full manager instance id" }
+    : onRerun("cotal models", v, [...harness, ...(v.refresh ? ["--refresh"] : []), ...output]);
+  const on = await managerPin(v, retry);
   const t = await resolveControlTarget(v, "control-caller-privileged", on, { onRefusal: "throw" });
   const target = { space: t.space, harness: v.harness ?? null, requestedInstanceId: on ?? null };
   const live = on === undefined && t.auth.bearer === undefined ? await refuseWithoutLiveManager(t.space, t.server, t.auth, target, "list its model catalogs") : undefined;
@@ -73,17 +81,19 @@ export async function models(args: ParsedArgs): Promise<void> {
         : {}),
     },
     (result) => {
-      const option = (flag: string, value: string) => value.startsWith("-") ? [`${flag}=${value}`] : [flag, value];
-      const base = onRerun("cotal models", {}, [...option("--space", result.space), ...(v.harness === undefined ? [] : option("--harness", v.harness))]);
+      const scope = option("--space", result.space);
+      const base = onRerun("cotal models", {}, [...scope, ...harness, ...output]);
+      const defaults = onRerun("cotal cfg", {}, [...scope, ...output]);
       const server = v.server === undefined ? undefined : t.server;
       const atBroker = (command: string) => server !== undefined && brokerAddressForDisplay(server) !== server
         ? `${command} --server <url>` : onRerun(command, { server });
-      return modelsView(result, atBroker(v.refresh ? `${base} --refresh` : base), atBroker(`${base}${v.harness === undefined ? " -H <application>" : ""} --refresh`));
+      return modelsView(result, atBroker(v.refresh ? `${base} --refresh` : base), atBroker(`${base}${v.harness === undefined ? " -H <application>" : ""} --refresh`), defaults);
     },
   );
+  if (failed.length) recordTelemetryFailure("partial", "OPERATION_PARTIAL", "one or more model catalogs could not be read");
 }
 
-function modelsView(result: ModelsResult, read: string, refresh: string): Report {
+function modelsView(result: ModelsResult, read: string, refresh: string, defaults: string): Report {
   const instance = result.requestedManagerInstanceId ?? result.answeringManagerInstanceId;
   const token = (value: string) => /^[A-Za-z0-9_-]+$/.test(value);
   const selected = instance && token(instance) ? instance : "<manager-instance>";
@@ -94,13 +104,23 @@ function modelsView(result: ModelsResult, read: string, refresh: string): Report
       ...(notAsked.length ? [{ text: `This space has ${notAsked.length + 1} live managers, and only the answering one was asked.`, tone: "hint" } as const] : []),
     ] }] },
     // A manager lists a row for every application its install names, so an empty list means it has none.
-    ...(result.items.length ? result.items.map(catalogSection) : [{ title: "Models", blocks: [{ kind: "lines" as const, lines: ["No model catalogs were returned: the answering manager has no agent application installed."] }] }]),
+    ...(result.items.length ? [...result.items.map(catalogSection), ...noCatalogSection(result.items)] : [{ title: "Models", blocks: [{ kind: "lines" as const, lines: ["No model catalogs were returned: the answering manager has no agent application installed."] }] }]),
     { title: "Next", blocks: [{ kind: "commands", items: [
       ...(result.space && token(result.space) ? notAsked.filter(token).map((id) => ({ command: `${read} --on ${id}`, description: "Ask a manager this read did not ask" })) : []),
       { command: `${refresh} --on ${selected}`, description: "Refresh one application's catalog on the selected manager" },
-      { command: "cotal cfg", description: "See your launch defaults" },
+      { command: defaults, description: "See your launch defaults" },
     ] }] },
   ] };
+}
+
+/** One closing sentence when no application listed a catalog and none failed, so the rows' reasons
+ *  are not the only thing the person sees. */
+function noCatalogSection(items: readonly ConnectorModelCatalog[]): Section[] {
+  if (!items.every((row) => !row.supported && !row.error)) return [];
+  const text = items.length === 1
+    ? `The only application this manager knows, ${items[0]!.agent}, listed no model catalog. Its reason is shown above.`
+    : `None of the ${items.length} applications this manager knows listed a model catalog: ${items.map((row) => row.agent).join(", ")}. The reason for each is shown above.`;
+  return [{ blocks: [{ kind: "lines", lines: [text] }] }];
 }
 
 function catalogSection(row: ConnectorModelCatalog): Section {
@@ -110,23 +130,43 @@ function catalogSection(row: ConnectorModelCatalog): Section {
   else if (!row.supported) blocks.push({ kind: "lines", lines: [{ text: row.unavailable ?? "no model catalog exposed", tone: "hint" }] });
   else if (!row.models.length) blocks.push({ kind: "lines", lines: [{ text: "(no models reported)", tone: "hint" }] });
   else {
-    const named = row.models.some((m) => m.name && m.name !== m.id);
+    const named = row.models.some((m) => (m.name && m.name !== m.id) || m.isDefault);
     const variants = row.models.some((m) => m.variants?.length);
+    const defaults = row.models.some((m) => m.defaultVariant !== undefined);
+    const modes = row.models.some((m) => m.modes?.length);
     blocks.push({
       kind: "table",
       columns: [
         { key: "id", label: "Model" },
         ...(named ? [{ key: "name", label: "Name" }] : []),
         ...(variants ? [{ key: "variants", label: "Variants" }] : []),
+        ...(defaults ? [{ key: "defaultVariant", label: "Default variant" }] : []),
+        ...(modes ? [{ key: "modes", label: "Modes" }] : []),
       ],
       rows: row.models.map((m) => ({
         id: m.id,
-        name: m.name && m.name !== m.id ? { text: m.name, tone: "hint" } : "",
+        name: modelName(m),
         variants: modelVariants(m) ?? "",
+        defaultVariant: m.defaultVariant ?? "",
+        modes: (m.modes ?? []).map(modeChoices).join(", "),
       })),
     });
   }
   return { title: row.agent, blocks };
+}
+
+/** A model's name, marked when it is the harness default. */
+function modelName(m: ModelInfo): string | { text: string; tone: "hint" } {
+  const text = [m.name && m.name !== m.id ? m.name : "", m.isDefault ? "(default)" : ""].filter(Boolean).join(" ");
+  return text ? { text, tone: "hint" } : "";
+}
+
+/** A mode as `--mode` takes it, with its default: `fast=true|false (default false)`, or the reason
+ *  the account cannot run it: `fast (unavailable: <reason>)`. */
+function modeChoices(mode: ModeInfo): string {
+  if (mode.unavailable !== undefined) return `${mode.id} (unavailable: ${mode.unavailable})`;
+  const values = mode.kind === "toggle" ? ["true", "false"] : mode.options.map((o) => o.id);
+  return `${mode.id}=${values.join("|")} (default ${String(mode.default)})`;
 }
 
 const JCODE_DECLARED_WARNING = "declared by Jcode config; provider acceptance is validated only at launch";

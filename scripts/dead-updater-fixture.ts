@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { inspectInstalledUpdateRoute } from "./daemon-cell-diagnostics.mjs";
@@ -35,6 +35,37 @@ export async function prepareDeadUpdater(context: Context) {
   const paths = daemonPaths(env, cotalHome);
   const pin = (pid: number) => { const start = processBirth(pid); assert(start, `native birth unavailable: ${pid}`); return { pid, start }; };
   const query = async (label: string) => { const row = await queryDaemon({ paths }); assert(row.ok, JSON.stringify(row)); e.observations.push({ label, at: Date.now(), value: row.result }); return row.result; };
+  const nativeIdentity = (daemon: any) => {
+    const manager = daemon.managers.find((row: any) => row.space === e.space);
+    return { daemon: pin(daemon.pid), manager: { ...pin(manager.pid), instanceId: manager.instanceId } };
+  };
+  const assertUnfenced = (daemon: any) => {
+    assert.equal(daemon.hostedHandoff, true);
+    assert.deepEqual(daemon.update.restartEvidence, { prepared: false, managers: [] });
+    assert.equal(daemon.version, report.source);
+    assert.deepEqual(nativeIdentity(daemon), e.before);
+  };
+  const probeGlobalLock = async (phase: "held" | "released") => {
+    const workspace = pathToFileURL(join(pkg, "node_modules/@cotal-ai/workspace/dist/index.js")).href;
+    const script = `import{claimGlobalNpmUpdateLock,inspectLock}from${JSON.stringify(workspace)};import{join}from'node:path';const[root,phase]=process.argv.slice(1);const path=join(root,'.cotal-update.lock');const before=inspectLock(path);let release,refusal;try{release=claimGlobalNpmUpdateLock(root)}catch(error){if(phase!=='held')throw error;refusal=error.message}try{console.log(JSON.stringify({path,pid:process.pid,before,after:inspectLock(path),acquired:!!release,refusal}))}finally{release?.()}`;
+    const call = successful(await context.call(`dead updater global lock ${phase}`, process.execPath, ["--input-type=module", "-e", script, dirname(pkg), phase]));
+    const proof = JSON.parse(call.stdout);
+    if (phase === "held") {
+      assert.equal(proof.before.state, "active");
+      assert.equal(proof.before.owner.pid, e.producer.pid);
+      assert.equal(proof.acquired, false);
+      assert.match(proof.refusal, /another cotal-ai update/);
+      assert.deepEqual(proof.after, proof.before);
+      e.heldLock = proof;
+    } else {
+      assert(["absent", "stale"].includes(proof.before.state));
+      assert.equal(proof.acquired, true);
+      assert.equal(proof.after.state, "active");
+      assert.equal(proof.after.owner.pid, proof.pid);
+      assert.notEqual(proof.after.owner.nonce, e.heldLock.before.owner.nonce);
+      e.releasedLock = proof;
+    }
+  };
   const status = async (label: string, timeout = 30000) => {
     const script = `import{pathToFileURL}from'node:url';const p=${JSON.stringify(pkg)};await import(pathToFileURL(p+'/node_modules/@cotal-ai/auth/dist/index.js').href);const{control}=await import(pathToFileURL(p+'/node_modules/@cotal-ai/workspace/dist/control/index.js').href);console.log(JSON.stringify(await control({versionSkew:s=>s,roster:async()=>{throw Error('ambiguous fixture Manager')}},{space:${JSON.stringify(e.space)}},'managerStatus')));`;
     const call = successful(await context.call(label, process.execPath, ["--input-type=module", "-e", script], timeout));
@@ -65,7 +96,7 @@ export async function prepareDeadUpdater(context: Context) {
         e.sourceEntry = cli;
         e.sourceEntrySha256 = createHash("sha256").update(readFileSync(cli)).digest("hex");
         const manager = await managerViaDaemon({ paths }, { op: "manager-start", space: e.space });
-        assert.equal(manager.state, "answering");
+        assert.equal(manager.state, "answering", `initial Manager start returned ${manager.state}: ${JSON.stringify({ reason: manager.reason, lastRefusal: manager.lastRefusal, startupFailure: manager.startupFailure })}`);
         const daemon = await query("initial daemon");
         assert.equal(daemon.pid, report.daemonBefore.pid);
         assert.equal(daemon.version, report.source);
@@ -87,17 +118,15 @@ export async function prepareDeadUpdater(context: Context) {
         e.heldObservedAt = Date.now();
         e.stoppedProcess = successful(await context.call("dead updater native stopped state", "ps", ["-o", "stat=", "-p", String(producer.pid)]));
         assert.match(e.stoppedProcess.stdout.trim(), /^T/, "native updater must actually be stopped");
-        e.prepared = (await query("live owner held daemon")).update.restartEvidence;
-        assert.equal(e.prepared.prepared, true);
-        assert(e.prepared.managers.length > 0 && e.prepared.managers.every((m: any) => m.fenced && m.seats === 0));
-        e.heldPs = await cotal("dead updater held ps", ["ps", "--space", e.space, "--json"]);
-        assert.equal(e.heldPs.exit, 2, "current main read gate must refuse while fenced");
-        assert.equal(e.heldPs.signal, null); assert.equal(e.heldPs.timeout, false);
-        assert.match(e.heldPs.stdout + e.heldPs.stderr, /preserv|fenc|maintenance/i);
+        assertUnfenced(await query("live owner held daemon"));
+        await probeGlobalLock("held");
+        e.heldPs = successful(await cotal("dead updater held ps", ["ps", "--space", e.space, "--json"], 15000));
+        e.heldStatus = await status("live owner Manager active", 15000);
         assert.deepEqual(pin(producer.pid), { pid: producer.pid, start: producer.start });
-        assert.equal((await query("live owner still prepared")).update.restartEvidence.prepared, true);
+        assertUnfenced(await query("live owner still held daemon"));
         assert.equal(JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).version, report.source);
         e.pausedExecution = inspectInstalledUpdateRoute(pkg, process.platform);
+        assert.equal(e.pausedExecution.selectedCliVersion, report.source);
         e.pausedRecovery = existsSync(join(cotalHome, "update-recovery.json")) ? JSON.parse(readFileSync(join(cotalHome, "update-recovery.json"), "utf8")) : null;
         e.killRequestedAt = Date.now(); await kill(); e.killedAt = Date.now();
         let recovered = false, attempt = 0;
@@ -108,12 +137,11 @@ export async function prepareDeadUpdater(context: Context) {
         }
         assert(recovered, "public ps must recover autonomously within 15s");
         e.recoveredStatus = await status("autonomous Manager active", Math.max(1, 15000 - (Date.now() - e.killedAt)));
+        await probeGlobalLock("released");
         e.recoveredAt = Date.now(); assert(e.recoveredAt - e.killedAt <= 15000);
         const restored = await query("autonomous daemon recovery");
-        const row = restored.managers.find((m: any) => m.space === e.space);
-        e.recovered = { daemon: pin(restored.pid), manager: { ...pin(row.pid), instanceId: row.instanceId } };
-        assert.deepEqual(e.recovered, e.before);
-        assert.equal(restored.update.restartEvidence.prepared, false);
+        assertUnfenced(restored);
+        e.recovered = nativeIdentity(restored);
       } catch (error) { await close(); throw error; }
     },
     async afterUpdate(update: any) {

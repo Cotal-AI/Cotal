@@ -182,6 +182,15 @@ function assertAnchorShape(a: unknown, keyId: string): SignerAnchor {
   return o as unknown as SignerAnchor;
 }
 
+/** Parse an anchor read from a published record, with the shape rules of a resolver result. A
+ *  record without a `keyId` names no key and never authorizes. */
+export function parseSignerAnchor(raw: unknown): SignerAnchor {
+  const keyId = isRec(raw) ? raw.keyId : undefined;
+  if (typeof keyId !== "string" || keyId.length === 0)
+    throw new EpEnvelopeError("failed-precondition", "an anchor record has no keyId; an unreadable anchor record never authorizes (SPEC 13.10)");
+  return assertAnchorShape(raw, keyId);
+}
+
 /**
  * Resolve an anchor FRESH for one use and enforce the §13.10 gate (fail closed): unknown key,
  * revocation (immediate for new verifications), role mismatch, and window are all refusals.

@@ -4,6 +4,7 @@ import { decode, encodeOperator, encodeAccount, encodeUser, fmtCreds, type Accou
 import { createOperator, createAccount, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { token, principalKey, principalTags, assertInboxConnId, DEV_OWNER, presenceKeySubject, type DeprovisionTarget, connzRequestSubject, accountCensusInboxPrefix } from "./subjects.js";
 import { type EpCapability } from "./endpoint-grants.js";
+import type { CallForbid } from "./call-forbid.js";
 import { assertServeGrantMintable, finalizeServeIssuance, type EpServeGrant, type EpIssuanceGate } from "./endpoint-service.js";
 import { parseServiceConnectionBinding, type ServiceConnectionBinding } from "./service-gate.js";
 import { SERVICE_ACCESS_TTL_SECONDS } from "./service-authority-limits.js";
@@ -14,7 +15,8 @@ import { isEnvironmentManagerProfile, type EnvironmentManagerGrantPin } from "./
 import { credsClaims, isAccountNkey, isUserNkey, type Identity } from "./identity.js";
 import { type BackupPermissionScope, type RestorePermissionScope } from "./backup.js";
 import type { Profile } from "./provision-permissions.js";
-import { INSTRUMENT_PROFILES, connectionEvictorPermissions, endpointServePermissions, membershipObserverPermissions, permissionsFor } from "./provision-permissions.js";
+import { INSTRUMENT_PROFILES, connectionEvictorPermissions, endpointServePermissions, membershipObserverPermissions, mintPermissionsFor, refuseRemovedMintOptions } from "./provision-permissions.js";
+import { withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 
 
 export type CredentialLifetimeClass =
@@ -39,6 +41,7 @@ export interface CredentialLifetimePolicy {
 }
 
 const FIVE_MINUTES = 5 * 60;
+const MAX_BOUNDARY_PAUSER_TTL_SEC = 10 * 60;
 
 /** The broker's pre-auth control-line cap, in bytes (`max_control_line` in the generated config —
  *  `openServerConfig` and `serverConfig` below both render this literal, so the cap and the
@@ -89,26 +92,35 @@ export const CREDENTIAL_LIFETIMES: Record<CredentialKind, CredentialLifetimePoli
   admin: { class: "static-operator-managed", note: "out-of-band elevated dashboard/audit credential from `cotal mint`" },
   supervisor: { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "manager's always-on endpoint; the manager holds the DATA seed and self-remints via the endpoint creds source" },
   delivery: { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "server-side Plane-3 daemon; seed-less - the manager re-signs .cotal/delivery.creds for the SAME nkey, requests delivery-admin reloadCreds for explicit adoption, and the endpoint source re-read is only a backstop" },
+  "artifact-data": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "the delivery daemon's artifacts request-path store connection; seed-less, re-signed for the SAME nkey by the signer holder and adopted through delivery-admin, like delivery.creds" },
+  "artifact-sweeper": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "the delivery daemon's artifacts sweep connection, used only while it holds the lease; seed-less, renewed and adopted like artifact-data" },
   "membership-rw": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "membership feed writer; seed-less - the manager re-signs the membership-rw.creds store key for the SAME nkey, the feed adopts it on a 75% preflight-proven renewal timer (its active self-heal), and delivery-admin reloadCreds is the explicit adoption on top" },
   provisioner: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "setup/spawn provisioning window only" },
   deprovisioner: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "target-pinned teardown window only" },
+  "boundary-pauser": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "target-pinned legacy boundary-hold pause window only; five-minute default, hard-capped at 600 seconds at mint" },
   "retirement-requester": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one despawn's retirement request window; request+reply only" },
+  "presence-keeper": { class: "one-shot", defaultTtlSeconds: 60 * 60, note: "one sleeping agent's presence-key heartbeat window; confined by JWT to one <owner>.<actor> key while the holding manager/authority checks lifecycle ownership, writes `asleep`, re-mints before expiry, and closes/revokes before wake or handoff" },
   "lifecycle-executor": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one static lifecycle operation's 13.1 state-write window (activation / terminal / renewal ledger append)" },
   "endpoint-serve-executor": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one endpoint registration/serve-mint window (13.1 epgate CAS + epcred stage/revoke + eprepair cursor for one (endpoint, instanceId))" },
   operator: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "send/dm/join/probe-style operator command" },
   purger: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "history purge command" },
   backup: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "offline snapshot phase; exact stream and delivery subject, memory-only" },
-  restore: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "offline restore initiation or exact-ID upload phase, memory-only" },
+  restore: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one restore phase or recovery evidence read, memory-only" },
   "space-quiescence-reader": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "host-only idle-work observation; no writes, ACKs, consumer creation or renewal" },
   probe: { class: "one-shot", defaultTtlSeconds: 60, note: "connect-only preflight" },
   "channel-writer": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "channel registry mutation command" },
   "channel-purger": { class: "mixed", note: "one-shot for CLI, standing inside web; split or renewal required before default exp" },
+  "static-label-purger": { class: "mixed", note: "one-shot for CLI and workspace, standing inside web" },
+  "display-label-history-reader": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "host-only read of one space's whole label store" },
   teardown: { class: "one-shot", note: "space teardown can be long/destructive; needs TTL budget/remint guard before default exp" },
   "membership-store-recreate": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one stopped-space conversion of the derived membership stream from File to Memory; exact stream info/delete only" },
   "issued-store-recreate": { class: "one-shot", defaultTtlSeconds: 30 * 60, note: "one `up --recreate-issued-stores` step: snapshot and delete the two pre-retention issued-authority stores of one space; 30 minutes bounds a large store's snapshot" },
   "control-caller-privileged": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "ps/start control call" },
   "control-caller-admin": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "stop/attach admin control call" },
   deployer: { class: "one-shot", note: "manifest deploy spans planning/launch/ledger; needs near-expiry guard or remint before default exp" },
+  "agent-caller": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "the minting command", note: "the person's caller of their agents' `agent` endpoints on a static space (SPEC 13.21); the command that holds it, such as `cotal acp`, keeps it in memory and re-mints it for the SAME nkey through the endpoint's creds source" },
+  "file-sharer": { class: "standing-renewable", defaultTtlSeconds: 60 * 60, renewalOwner: "the service's host", note: "a service that stores files and shares each with one agent (SPEC 13.23); `openFileSharer` mints it and renews it for the SAME nkey and lifecycle, and refuses once `closeFileSharer` ended that lifecycle" },
+  "session-transfer": { class: "mixed", note: "one side of a saved session's transfer (SPEC 13.22): the auth callout mints it for a name the space's host gave out, bound to the bearer's expiry; renewed by re-exchange until the transfer ends, never a standing credential" },
   "endpoint-serve": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "per-instance endpoint serve credential (SPEC 13.9); the managing authority re-mints on renewal and on takeover (new epoch), and the 13.1 barrier revokes the superseded one" },
   "goal-writer": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "self-mediated goal-writer for spawn-as-action; the manager re-mints for the SAME nkey on renewal, disjoint from the serve credential" },
   "session-caller": { class: "one-shot", defaultTtlSeconds: 24 * 60 * 60, note: "per-session console/CLI caller cred: rails-only for ONE §13.6 session; TTL-BOUND to the session (the face mints with expiresAt = the session exp; the 24h default is the SESSION_GRANT_MAX_TTL ceiling, never a standing lifetime); NEVER renewed - a new session mints a new cred" },
@@ -420,6 +432,22 @@ export interface IssuedBinding {
 
 /** Options shaping a minted user's permissions. */
 export interface MintOpts {
+  /** Omit native channel access for agents served by a trusted channel mediator. */
+  mediatedChannels?: true;
+  /** A service-checked managed lifecycle keeps its own forge-locked session event rail. */
+  mediatedOwnEvents?: true;
+  /** Enable bounded waiting reads on the mediated Delivery route. */
+  mediatedChannelFollow?: true;
+  /** Enable the reviewed post request or its delivery-only publish subject on the respective profile. */
+  mediatedChannelPost?: true;
+  /** Exact dedicated Manager asks, enabled only by a trusted hosted admission. */
+  mediatedManagerIngress?: true;
+  mediatedArtifactIngress?: true;
+  checkedEndpointIngress?: true;
+  /** Opt-in issuance or teardown write to one offline-address lifecycle marker. */
+  dmAddressFence?: { owner: string; actor: string; lifecycleUid: string };
+  /** Routing decision from trusted space state. Omission preserves legacy channel grants. */
+  pluginChannelsEnabled?: boolean;
   /** Trusted issuance restriction: exclude the tool-payload publish rail when false. */
   eventPayloads?: boolean;
   /** The owner+actor principal to mint for. Omitted ⇒ the no-login dev default (owner `"local"`, actor
@@ -438,6 +466,26 @@ export interface MintOpts {
    *  resolved by the caller). Each becomes a `chat.<id>.<ch>` publish grant. **Default-deny**:
    *  omitted/empty ⇒ no chat publish grant at all — publishing must be declared. */
   allowPublish?: string[];
+  /** Channel names and patterns an access rule lowered for read, besides the exact grants in
+   *  {@link MintOpts.allowSubscribe}. Plain data from the issuer: each one is a live read row and
+   *  a history create, and none confers a payload read (SPEC 15.4). */
+  literalSubscribe?: string[];
+  /** The same for post, besides the exact grants in {@link MintOpts.allowPublish}. */
+  literalPublish?: string[];
+  /** Channels and patterns a read forbid denies on live subscribe (SPEC 15.4). */
+  denySubscribe?: string[];
+  /** Channels and patterns a post forbid denies on publish (SPEC 15.4). */
+  denyPublish?: string[];
+  /** The `call` forbids stored against the principal: each names one endpoint instance and its commands. The
+   *  mint denies every request form that can reach them and drops the grants those denies cover (SPEC 15.4). Only
+   *  the profiles whose minted rows hold an endpoint request row accept it, and the mint refuses a value that is no array or forbids that leave no publish allow row. Omitted leaves the credential as built. An empty list does too on a profile that accepts the input, and every other profile refuses any value, an empty list included. */
+  callForbids?: readonly CallForbid[];
+  /** The actors of the principal's own owner whose event channels its read forbids leave open. A
+   *  read deny that overlaps a wide payload or event row replaces that row with one per actor. */
+  eventActors?: string[];
+  /** The channel read rules of an observer or admin credential (SPEC 15.4). Each list means what the
+   *  agent option of the same name means. */
+  governedRead?: { allowSubscribe: string[]; literalSubscribe: string[]; denySubscribe: string[]; eventActors: string[] };
   /** The agent's role — scopes its TASK-queue consumer to svc_<role>. */
   role?: string;
   /** Capabilities declared in the agent file (e.g. `"spawn"`). Each gates a set of manager ep
@@ -450,8 +498,12 @@ export interface MintOpts {
    *  caller's own reply-rail read row. Requires {@link MintOpts.lifecycleUid} — the rows pin
    *  the full caller triple. Default-deny when absent. */
   endpointCapabilities?: EpCapability[];
-  /** `manager-caller` profile only: the one manager instance every request row pins. */
+  /** `manager-caller` profile: the one manager instance every request row pins. On a static
+   *  `agent` mint, the trusted launcher-selected instance that replaces the six baseline self
+   *  lifecycle class routes with exact instance routes. Ignored by every other profile. */
   managerInstanceId?: string;
+  /** Omit these rows when a local instrument narrows a standing credential that lacks them. */
+  omitManagerSleepWake?: boolean;
   /** The caller's lifecycle UID (SPEC §13.1), minted by the managing authority BEFORE the
    *  entity is reachable. REQUIRED with `endpointCapabilities` — every endpoint-rail row
    *  forge-locks it as the third caller token. */
@@ -488,6 +540,10 @@ export interface MintOpts {
    *  never a peer's, never the role-shared `svc_<role>`, and structurally never a same-alias
    *  successor's (its names carry a different uid). Ignored by every other profile. */
   deprovisionTarget?: DeprovisionTarget;
+  /** `boundary-pauser` profile only: the live lifecycle (`{principal, lifecycleUid}`) whose
+   *  `dm_<o>-<a>-<uid>` and `dlv_<o>-<a>-<uid>` durables this one-shot pause credential may pause,
+   *  resume, and inspect. REQUIRED for that profile (it throws without one); ignored by every other. */
+  boundaryTarget?: DeprovisionTarget;
   /** `retirement-requester` profile only: the REQUESTING CALLER TRIPLE (the current space-manager's
    *  own `owner`/`actor`/`uid`) whose auth-endpoint request subject the credential may publish, and
    *  whose reply rail it may read. The subject IS the attribution: the auth plane's rail derives
@@ -504,6 +560,15 @@ export interface MintOpts {
      *  `handle` target, so the grant pins it: a leaked requester cannot be re-aimed. */
     target: { owner: string; actor: string; lifecycleUid: string };
   };
+  /** `presence-keeper` profile only: the `{owner, actor, lifecycleUid}` pin for one sleeping
+   *  agent's presence key. REQUIRED for that profile (it throws without one); ignored by every
+   *  other. `owner` and `actor` derive the single `$KV.cotal_presence_<space>.<owner>.<actor>`
+   *  publish row, while `lifecycleUid` is syntax-validated on the mint pin. Because the broker JWT
+   *  neither inspects KV headers/payloads on that key nor binds `lifecycleUid`, verifying the
+   *  `asleep` table or current lifecycle head before minting, writing `status: "asleep"`, re-minting
+   *  before expiry, and closing/revoking the keeper before wake or handoff are enforced by the
+   *  holding Manager and authority. */
+  presenceKeeper?: { owner: string; actor: string; lifecycleUid: string };
   /** `lifecycle-executor` profile only (the static §13.1 executor): the ONE incarnation
    *  whose lifecycle-state keys this credential may write — the head `lifecycle.<owner>.<actor>`,
    *  the reservation `uid.<lifecycleUid>`, the gate `gate.<lifecycleUid>`, the ledger family
@@ -521,7 +586,7 @@ export interface MintOpts {
    *  (endpoint, instanceId) — none is a caller literal — so the manager drives the gate CAS + serve
    *  mint through THIS scoped executor and nothing else (the standing seed connection never writes
    *  the epgate or the epcred family). Ignored by every other profile. */
-  endpointServeExecutor?: { endpoint: string; instanceId: string };
+  endpointServeExecutor?: { endpoint: string; instanceId: string; changeArtifactsDeadline?: true };
   /** `goal-writer` profile only (spawn-as-action): the endpoint whose action goals this
    *  standing connection may bind + commit ({@link goalWriterGrants}). REQUIRED for that profile;
    *  ignored by every other. */
@@ -533,9 +598,12 @@ export interface MintOpts {
   sessionCaller?: { endpoint: string; sessionId: string; epoch: number };
   /** `session-serving` profile only: the ONE §13.6 session this SERVING credential may
    *  serve — same three coordinates as {@link sessionCaller}, with the rail directions swapped.
-   *  REQUIRED for that profile; ignored by every other. The `session-ledger` profile takes no pin
-   *  at all: it holds no rail, so it has nothing to pin. */
+   *  REQUIRED for that profile; ignored by every other. */
   sessionServing?: { endpoint: string; sessionId: string; epoch: number };
+  /** `session-ledger` profile only: the serving instance whose session rows this ledger credential
+   *  may write. REQUIRED for that profile; ignored by every other. It pins no session, because the
+   *  §13.6 revocation authority outlives any one of them, and no rail, because it holds none. */
+  sessionLedger?: { instanceId: string };
   /** `run-driver` profile only (SPEC 14.6): the ONE run this credential drives, the takeover attempt
    *  it is minted for (names the replay durable), and the driving instance's id and epoch (the
    *  coordinates its timer schedules are addressed by). REQUIRED for that profile; ignored by every
@@ -578,6 +646,13 @@ export interface MintOpts {
    *  for every row and gains exactly {@link listingGrantRows}. `agent` and `manager-caller` only,
    *  and never beside {@link MintOpts.issued}, whose own generation carries the listing. */
   listing?: ListingBinding;
+  /** Private composition: mirror explicit endpoint request rows on this agent's listing rail. */
+  listingEndpointCalls?: true;
+  /** Adds display-label callers to the generation the ordinary user-auth callout issued: the listing generation, or the
+   *  credential's own when it carries the listing. */
+  displayLabels?: true;
+  /** Adds only the purge command to an ordinary user-auth listing generation. */
+  displayLabelPurge?: true;
   /** The issuer handles a static `agent` mint decides its listing generation over. The horizon is
    *  the credential's own expiry, so a mint with no expiry gets no listing generation. */
   listingSeam?: ListingSeam;
@@ -589,6 +664,11 @@ export interface MintOpts {
    *  interrupts its owner's agents. It never comes from a scope token, which a parent could hand to
    *  the agents it spawns. A static mint refuses it. */
   ledgerKind?: "interactive" | "managed-agent";
+  /** Static `agent` mints only: whether the credential serves its own `agent` endpoint on the
+   *  principal route (SPEC 13.21). Absent means it does. A renewal passes `false` when the issuance it
+   *  renews was made without the rows, because its ceiling must stay byte-identical (SPEC 13.15). A
+   *  callout mint and every other profile refuse it. */
+  principalServe?: boolean;
   /** The durable half of an issuance, REQUIRED beside {@link MintOpts.issued} on {@link mintCreds}:
    *  the credential is built first, then its evidence is staged create-only, the existing
    *  finalizer runs, and the attempt activates by CAS at the revision the stage observed; only
@@ -603,8 +683,8 @@ export interface MintOpts {
   transferWriter?: { instanceId: string; hex: string };
   /** `transfer-reader` profile only: the manager instance whose own transfer bucket this reads. */
   transferReader?: { instanceId: string };
-  /** `teardown` profile only: the space's transfer streams, listed before the mint, that this
-   *  teardown may inspect and delete by name ({@link deleteSpace} lists and names them). */
+  /** `teardown` profile only: observed transfer streams and the exact plugin history stream of
+   *  this space. Teardown may inspect and delete only those requested by name. */
   transferStreams?: string[];
   /** `backup` profile only: one discriminated inspector or snapshot phase. */
   backup?: BackupPermissionScope;
@@ -627,6 +707,8 @@ function userTags(profile: Profile, pr: MintPrincipal): string[] {
  *  — `membership-observer` / `connection-evictor`, which are kinds, not profiles — thread the same
  *  bounded-lifetime policy instead of minting non-expiring $SYS creds. */
 function userValidDates(kind: CredentialKind, opts: MintOpts): { exp?: number } {
+  // Every mint that takes options comes through here before it signs.
+  refuseRemovedMintOptions(opts);
   if (isEnvironmentManagerProfile(kind)) {
     const now = Math.floor(Date.now() / 1000);
     const admissionExpiry = opts.environmentManager?.expiresAt;
@@ -642,11 +724,15 @@ function userValidDates(kind: CredentialKind, opts: MintOpts): { exp?: number } 
   if (opts.expiresAt !== undefined) {
     if (!Number.isInteger(opts.expiresAt) || opts.expiresAt < 0)
       throw new Error("mintCreds: expiresAt must be a non-negative integer timestamp (seconds)");
+    if (kind === "boundary-pauser" && opts.expiresAt > Math.floor(Date.now() / 1000) + MAX_BOUNDARY_PAUSER_TTL_SEC)
+      throw new Error("mintCreds: boundary-pauser expiresAt cannot exceed 600 seconds");
     return { exp: opts.expiresAt };
   }
   const ttl = opts.expiresInSeconds ?? LIFETIME_TTL_SNAP.get(kind);
   if (ttl === undefined) return {};
   if (!Number.isInteger(ttl) || ttl <= 0) throw new Error("mintCreds: expiresInSeconds must be a positive integer");
+  if (kind === "boundary-pauser" && ttl > MAX_BOUNDARY_PAUSER_TTL_SEC)
+    throw new Error("mintCreds: boundary-pauser expiresInSeconds cannot exceed 600");
   return { exp: Math.floor(Date.now() / 1000) + ttl };
 }
 
@@ -725,8 +811,8 @@ export async function mintCreds(
   const validDates = userValidDates(profile, opts);
   const listing = await prepareStaticListing(auth.space, profile, pr, opts, validDates.exp);
   const perms = profile === "endpoint-serve"
-    ? endpointServePermissions(auth.space, pr, opts)
-    : listing?.permissions ?? permissionsFor(profile, auth.space, pr, opts);
+    ? withLegacyPluginChannelDeny(auth.space, endpointServePermissions(auth.space, pr, opts), opts.pluginChannelsEnabled)
+    : listing?.permissions ?? mintPermissionsFor(profile, auth.space, pr, { ...opts, seeActivation: "not-activated" });
   const userJwt = await encodeUser(
     profile,
     fromPublic(identity.id),
@@ -751,9 +837,12 @@ export async function mintCreds(
   const userJwtBytes = Buffer.byteLength(userJwt, "utf8");
   if (userJwtBytes > MAX_MINTED_JWT_BYTES) {
     const channelCount = (opts.allowSubscribe?.length ?? 0) + (opts.allowPublish?.length ?? 0);
+    // Name the capability tokens too: a token such as `artifacts` adds rows, so a channel set that fit
+    // without it can stop fitting with it. The refusal says which, and drops no row to make it fit.
+    const tokens = opts.capabilities?.length ? `, capabilities [${opts.capabilities.join(", ")}]` : "";
     throw new Error(
       `mintCreds: minted JWT is ${userJwtBytes} bytes, exceeding the ${MAX_MINTED_JWT_BYTES}-byte ` +
-        `mint bound (${channelCount} allowSubscribe+allowPublish channel(s)) - the composed credential ` +
+        `mint bound (${channelCount} allowSubscribe+allowPublish channel(s)${tokens}) - the composed credential ` +
         `would exceed the broker's CONNECT line and the connect would hang silently (issue #375)`,
     );
   }
@@ -787,6 +876,8 @@ export async function mintCreds(
       // lineage is the root anchor (not owner/actor principal components).
       sourceChain: ["root"],
       ...(validDates.exp !== undefined ? { exp: validDates.exp } : {}),
+      // The issue time travels with the key, so the ledger row can name both for a broker revocation.
+      iat: credsClaims(creds).iat!,
     });
   }
   return creds;
@@ -804,8 +895,8 @@ async function prepareStaticListing(space: string, profile: Profile, pr: MintPri
   if (!pr.lifecycleUid) throw new Error("mintCreds: a listing generation is lifecycle-keyed; mint with opts.lifecycleUid");
   return prepareListing(
     seam,
-    { space, owner: pr.owner, actor: pr.actor, uid: pr.lifecycleUid, connId: pr.connId, horizon: exp, sources: [], expiresAt: exp },
-    (binding) => permissionsFor(profile, space, pr, { ...opts, ...(binding ? { listing: binding } : {}) }),
+    { space, owner: pr.owner, actor: pr.actor, uid: pr.lifecycleUid, connId: pr.connId, horizon: exp, sources: [], expiresAt: exp, seeActivation: "not-activated" },
+    (binding) => mintPermissionsFor(profile, space, pr, { ...opts, ...(binding ? { listing: binding } : {}), seeActivation: "not-activated" }),
   );
 }
 
@@ -869,8 +960,9 @@ export async function mintPublicUserJwt(
   profile: Profile,
   opts: MintOpts,
 ): Promise<{ jwt: string; exp: number }> {
+  refuseRemovedMintOptions(opts); // before the options are copied below, which reads accessors
   if (!isUserNkey(publicId)) throw new Error("mintPublicUserJwt: publicId must be a user nkey");
-  if (!isEnvironmentManagerProfile(profile) && !["remote-manager", "endpoint-serve", "goal-writer", "session-ledger", "session-serving", "retirement-requester", "run-driver", "run-mediator", "run-operator", "transfer-reader"].includes(profile))
+  if (!isEnvironmentManagerProfile(profile) && !["remote-manager", "endpoint-serve", "goal-writer", "session-ledger", "session-serving", "retirement-requester", "presence-keeper", "run-driver", "run-mediator", "run-operator", "transfer-reader"].includes(profile))
     throw new Error(`mintPublicUserJwt: profile "${profile}" is not part of the closed remote manager protocol`);
   const pr: MintPrincipal = {
     owner: opts.principal?.owner ?? DEV_OWNER,
@@ -879,8 +971,8 @@ export async function mintPublicUserJwt(
     ...(opts.lifecycleUid ? { lifecycleUid: opts.lifecycleUid } : {}),
   };
   const perms = profile === "endpoint-serve"
-    ? endpointServePermissions(auth.space, pr, opts)
-    : permissionsFor(profile, auth.space, pr, opts);
+    ? withLegacyPluginChannelDeny(auth.space, endpointServePermissions(auth.space, pr, opts), opts.pluginChannelsEnabled)
+    : mintPermissionsFor(profile, auth.space, pr, { ...opts, seeActivation: "not-activated" });
   const validDates = userValidDates(profile, opts);
   if (validDates.exp === undefined) throw new Error(`mintPublicUserJwt: profile "${profile}" must be bounded`);
   const jwt = await encodeUser(profile, fromPublic(publicId), fromPublic(auth.account.pub),
@@ -923,6 +1015,7 @@ export async function mintServiceCalloutJwt(
     serve: EpServeGrant; gate: EpIssuanceGate; principal: { owner: string; actor: string };
     connection: ServiceConnectionBinding; inboxNonce: string;
     admittedAt: number; accessExpiresAt: number; expiresAt: number;
+    pluginChannelsEnabled?: boolean;
   },
 ): Promise<{ jwt: string; credentialId: string; iat: number; exp: number }> {
   const connection = parseServiceConnectionBinding(args.connection), inboxNonce = assertInboxConnId(args.inboxNonce);
@@ -938,7 +1031,7 @@ export async function mintServiceCalloutJwt(
   const permissions = endpointServePermissions(auth.space, { ...principal, connId: inboxNonce },
     { endpointServe: serve, serveIssuance: gate });
   const jwt = await encodeUser(identity.name, fromPublic(connection.userNkey), fromPublic(auth.account.pub),
-    { ...permissions, tags: principalTags(principal.owner, principal.actor) },
+    { ...withLegacyPluginChannelDeny(auth.space, permissions, args.pluginChannelsEnabled), tags: principalTags(principal.owner, principal.actor) },
     { signer: nativeNkeySigner(new TextEncoder().encode(auth.account.signingSeed)), exp: expiresAt });
   if (Buffer.byteLength(jwt, "utf8") > MAX_MINTED_JWT_BYTES)
     throw new Error("service callout mint exceeds the native JWT byte limit");
@@ -998,6 +1091,47 @@ export async function mintAccountCensusCreds(
   }, { signer: nativeNkeySigner(new TextEncoder().encode(auth.sys.signingSeed)), exp });
   if (exp <= Math.floor(Date.now() / 1000)) throw new Error("account census credential expired before release");
   return new TextDecoder().decode(fmtCreds(jwt, user));
+}
+
+/** Mint a one-push SYSTEM-account user that may only update ONE account's claim and read its own replies:
+ *  `$SYS.REQ.ACCOUNT.<account>.CLAIMS.UPDATE` and `_INBOX_<key>.>`. Valid 60 s, never stored: the
+ *  broker-revocation step mints one per publication (SPEC 13.1). Its subject grant scopes the account,
+ *  not the content of the claim; the content's authority is the operator signature on the claim. */
+export async function mintClaimsUpdaterCreds(sys: { pub: string; signingSeed: string }, accountPub: string, identity: Identity): Promise<string> {
+  if (!isAccountNkey(accountPub)) throw new Error("mintClaimsUpdaterCreds: not an account public key");
+  const user = fromSeed(new TextEncoder().encode(identity.seed));
+  if (!isUserNkey(identity.id) || user.getPublicKey() !== identity.id) throw new Error("mintClaimsUpdaterCreds: the identity does not match its user key");
+  const jwt = await encodeUser("claims-updater", fromPublic(identity.id), fromPublic(sys.pub), {
+    pub: { allow: [`$SYS.REQ.ACCOUNT.${accountPub}.CLAIMS.UPDATE`] }, sub: { allow: [`_INBOX_${identity.id}.>`] },
+  }, { signer: nativeNkeySigner(new TextEncoder().encode(sys.signingSeed)), exp: Math.floor(Date.now() / 1000) + 60 });
+  return new TextDecoder().decode(fmtCreds(jwt, user));
+}
+
+/** Re-sign `accountJwt` (an account claim this broker's operator signed) with each `{ key, at }` added to
+ *  its revocations where the key is not already revoked; an existing entry is kept as it stands, unless the
+ *  entry is marked `raise`, which advances an earlier entry to `at` and never lowers it (a key no JWT is
+ *  signed on again, SPEC 13.1). Each `prune` entry is removed only where the claim still revokes that key at
+ *  that same `at` and `keys` does not name it. A key named twice in `keys` refuses. Every other claim field
+ *  is carried over, including the claim's own expiry. Every `at` must be a positive whole number of seconds. */
+export async function addAccountRevocations(operatorSeed: string, accountJwt: string, keys: readonly { key: string; at: number; raise?: true }[], prune: readonly { key: string; at: number }[] = []): Promise<string> {
+  if (!operatorSeed) throw new Error("addAccountRevocations: the broker operator seed is required - a stripped broker cannot re-sign the space account");
+  for (const { key, at } of [...keys, ...prune]) {
+    if (!isUserNkey(key)) throw new Error("addAccountRevocations: not a user public key");
+    if (!Number.isSafeInteger(at) || at <= 0) throw new Error("addAccountRevocations: at must be a positive whole number of seconds");
+  }
+  if (new Set(keys.map((k) => k.key)).size !== keys.length) throw new Error("addAccountRevocations: a key is named more than once");
+  const claims = decode<Account>(accountJwt);
+  const okp = fromSeed(new TextEncoder().encode(operatorSeed));
+  if (claims.iss !== okp.getPublicKey() || !isAccountNkey(claims.sub ?? ""))
+    throw new Error("addAccountRevocations: the account was not signed by this broker's operator - refusing to re-sign it");
+  const revocations = { ...(claims.nats.revocations ?? {}) };
+  for (const { key, at } of prune)
+    if (revocations[key] === at && !keys.some((k) => k.key === key)) delete revocations[key];
+  for (const { key, at, raise } of keys)
+    if (revocations[key] === undefined || (raise && revocations[key]! < at)) revocations[key] = at;
+  return encodeAccount(claims.name, claims.sub!, { ...claims.nats, revocations }, {
+    signer: okp, ...(claims.exp !== undefined ? { exp: claims.exp } : {}), ...(claims.nbf !== undefined ? { nbf: claims.nbf } : {}),
+  });
 }
 
 /** Mint the scoped `connection-evictor` creds — the kick-only SYSTEM-account user for live

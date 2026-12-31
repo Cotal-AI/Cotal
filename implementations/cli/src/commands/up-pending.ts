@@ -1,4 +1,4 @@
-import { type JsonValue, type ManagerCommitEvidence, type ListenerProof } from "@cotal-ai/workspace";
+import { type ManagerCommitEvidence, type ListenerProof } from "@cotal-ai/workspace";
 import { type PreparedRestore } from "../lib/restore.js";
 
 export const pendingRestores = new Map<string, PreparedRestore>();
@@ -14,7 +14,8 @@ export interface PendingOrdinaryResume {
   maxFileStore?: number;
   runtime?: string;
   detached: boolean;
-  inventory: JsonValue;
+  /** The resume document's inventory as read, handed to the Manager, which parses it again. */
+  inventory: unknown;
   journalState: "resume-intent" | "resume-active" | "resume-committed" | "resume-degraded";
   managerCommit?: ManagerCommitEvidence;
   serverName: string;

@@ -24,15 +24,16 @@ import type { StoredMessage } from "../state/types.js";
 import { partsToText } from "./parts.js";
 import type { Status } from "./roster.js";
 import { hhmm } from "./time.js";
-import { toolResultOf } from "./toolResult.js";
+import { compactionLineOf, compactionOf } from "./compaction.js";
+import { runStartedOf, toolResultOf } from "./toolResult.js";
 
 export type TurnSource = "prompt" | "mesh" | "continuation" | "notification";
 export interface SessionFrame { id: string; ts: number; events: unknown[]; live: boolean }
 
 /** What a call is, from its short name, for its words: `toolKind`. */
 export type ToolKind = "command" | "edit" | "write" | "read" | "send" | "dm" | "inbox" | "other";
-/** One tool call. `failed` is set, true or false, exactly when its `cotal.toolResult` marker arrived;
- *  `end` is that marker's time, when it had one. Neither is ever inferred. */
+/** One tool call. `failed` is set exactly when its `cotal.toolResult` marker arrived: true when the
+ *  marker says the call failed, false otherwise. `end` is that marker's time, when it had one. */
 export interface ToolCall {
   key: string;
   /** Its `toolCallId`, "" when the START carried none. */
@@ -47,6 +48,8 @@ export interface ToolCall {
   end?: number;
   /** Its marker's isError. */
   failed?: boolean;
+  /** The run it started, from its `cotal.runStarted` reference. */
+  run?: string;
   live: boolean;
   input?: string;
   result?: string;
@@ -215,6 +218,9 @@ function flatten(frames: readonly SessionFrame[]): { flat: Flat[]; marked: boole
   const calls = new Map<string, ToolCall>();
   const pendingPayloads = new Map<string, { input?: string; result?: string; live: boolean }>();
   let marked = false;
+  /** The step each compaction attempt's end is drawn as, across frames: the reader rule of SPEC 13.19 lets a
+   *  completed or failed take over a skipped in place, and a second end draws nothing. */
+  const compactionEnds = new Map<string, { phase: string; label: { label: string } }>();
 
   const touch = (map: Map<string, Stream>, id: string, key: string, at: number | undefined, live: boolean): Stream => {
     const s = map.get(id);
@@ -352,9 +358,32 @@ function flatten(frames: readonly SessionFrame[]): { flat: Flat[]; marked: boole
             const latest = calls.get(marker.toolCallId);
             if (latest !== undefined) {
               if (at !== undefined) latest.end = at;
-              latest.failed = marker.isError;
+              latest.failed = marker.isError === true;
               latest.live = latest.live && live;
             }
+            break;
+          }
+          // A well-formed run reference adds no step either: it names the run its call started.
+          const started = runStartedOf(e);
+          if (started !== undefined) {
+            const latest = calls.get(started.toolCallId);
+            if (latest !== undefined) latest.run = started.runId;
+            break;
+          }
+          const line = compactionLineOf(e);
+          if (line !== undefined) {
+            const m = compactionOf(e)!;
+            const had = m.phase === "started" ? undefined : compactionEnds.get(m.attemptId);
+            if (had !== undefined) {
+              if (had.phase === "skipped" && m.phase !== "skipped") {
+                had.label.label = line;
+                had.phase = m.phase;
+              }
+              break;
+            }
+            const item = { kind: "unknown" as const, key, label: line, ts: at };
+            if (m.phase !== "started") compactionEnds.set(m.attemptId, { phase: m.phase, label: item });
+            flat.push({ item, at, live });
             break;
           }
           flat.push({ item: { kind: "unknown", key, label: `Custom event ${str(e.name) === undefined ? "(unnamed)" : JSON.stringify(e.name)}`, ts: at }, at, live });
@@ -488,7 +517,7 @@ export type CallState = "running" | "pending" | "noResult" | "done" | "failed" |
 
 /** A call's state. With a marker, `failed` or `done`. Without one: `called` when the connector reports
  *  no tool status or when the call is not trailing; else `noResult` when it has no turn, or its turn
- *  ended or was superseded; else by presence: working `running`, waiting `pending`, idle or offline
+ *  ended or was superseded; else by presence: working `running`, waiting `pending`, and otherwise
  *  `noResult`. `trailing` means the call sits in its turn's last `tools` step and nothing but calls
  *  follows it. Never `failed` without the marker's isError. */
 export function callState(call: ToolCall, at: { turn?: Turn; trailing: boolean; status: Status; toolStatus: boolean }): CallState {

@@ -3,28 +3,32 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
-  issuedUserCaller, mintCreds, mintLifecycleUid, mintGeneration, mintAcceptedToken, newIdentity, setupSpaceStreams,
-  withIssuerSession, standaloneConnectOpts,
+  actorLedgerSource, issuedUserCaller, mintCreds, mintLifecycleUid, mintGeneration, mintAcceptedToken, newIdentity, setupSpaceStreams,
+  withIssuerSession, standaloneConnectOpts, runDriverCaller,
   resolveService, invokeCommand, registry, type RuntimeProvider, type IssuedCaller,
   RUN_HOST_KIND, COTAL_LANG_RUN_HOST, recordsBucket, recordStatusKey, RECORD_KINDS, admissionBucket, revocationKey, type RunHost,
-  type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult,
-  type RemoteRunCancelResult, type RunCancelResult, type RunStatusView, type EndpointReply,
+  type RemoteManagerAuthorityMaterial, type RemoteManagerCapabilityAuthorizationRequest, type RemoteRunAdmissionResult, type RemoteRunAttemptResult,
+  type RunCancelResult, type RunStatusView, type EndpointReply,
 } from "@cotal-ai/core";
-import { emitSentinel } from "@cotal-ai/smoke-kit";
+import { emitSentinel, privateUserHome } from "@cotal-ai/smoke-kit";
+import { homeCotalDir } from "@cotal-ai/workspace";
 import {
-  deriveOwnerForIdpSubject, ensurePinnedIdp, grantActor, loadOwnerSecret, startAuthService,
+  cotalAuthProvider, deriveOwnerForIdpSubject, ensurePinnedIdp, findActorUnified, grantActor, grantManagedActor, loadOwnerSecret, newActorToken, saveAuthServiceInfo, saveIdpSession, startAuthService,
   type AuthServiceHandle,
 } from "../src/index.js";
 import { remoteManagerRegistrationProof } from "../src/authority-client.js";
-import { Manager, managerClusterArtifacts, registerRemoteManagerAuthority } from "../../manager/src/index.js";
+import { decideCurrentCapabilityGrant } from "../src/current-capability-grant.js";
+import { Manager, managerClusterArtifacts, managerGrantPolicyFor, registerRemoteManagerAuthority } from "../../manager/src/index.js";
+import { hostedManagerGrantReader, managerCapabilityActivationConfirmed } from "../../manager/src/current-grant.js";
 import * as remote from "../../manager/src/remote-authority.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import "../../runtime/src/index.js";
 import { printRunDetail } from "../../runtime/src/workflow-views.js";
+privateUserHome();
 
 function renderDetail(space: string, view: RunStatusView) {
   const output: string[] = [];
@@ -60,6 +64,11 @@ let completionHold: { entered: ReturnType<typeof deferred<string>>; release: Ret
 let postMarkerHold: { entered: ReturnType<typeof deferred<void>>; release: ReturnType<typeof deferred<void>> } | undefined;
 let nextOperatorHold: typeof postMarkerHold;
 let failStatusMarkerRead = false;
+let grantLookups = 0;
+let grantFailed = false;
+let grantFault: "lost" | "throttled" | "wrong-caller" | "old-backend" | undefined;
+const grantSamples: number[] = [];
+const testGrant = !process.argv.includes("--without-grant-check");
 const realHost = registry.resolve<RunHost>(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
 registry.unregister(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
 const observedHost: RunHost = { ...realHost, drive: (planes, request, mediator) => {
@@ -103,11 +112,15 @@ async function cell(name: string, check: () => Promise<void>) {
 }
 const fx = await startHostedAuthFixture("cancel", 1);
 const account = fx.accounts[0]!;
+const previousHome = process.env.COTAL_HOME;
+const cliHome = join(fx.dir, "cli-home");
+mkdirSync(cliHome);
+process.env.COTAL_HOME = cliHome;
 const { publicKey, privateKey } = await generateKeyPair("EdDSA");
 const jwk = { ...await exportJWK(publicKey), kid: "cancel-idp", alg: "EdDSA" };
-const idp = createServer((_req, res) => {
+const idp = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
-  res.end(JSON.stringify({ keys: [jwk] }));
+  res.end(JSON.stringify(req.url === "/api/auth/token" ? { token: idpToken } : { keys: [jwk] }));
 });
 await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${(idp.address() as import("node:net").AddressInfo).port}`;
@@ -116,6 +129,7 @@ ensurePinnedIdp(account.stateDir, `${origin}/api/auth`);
 const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(account.store, account.space))!, origin, "cancel-human");
 const cli = grantActor(account.stateDir, { owner, actor: "cli", scope: ["admin", "spawn", "run", "supervise"], allowSubscribe: [">"], allowPublish: [">"] });
 const operator = grantActor(account.stateDir, { owner, actor: "operator", scope: ["run"], allowSubscribe: [">"], allowPublish: [">"] });
+const deployer = grantActor(account.stateDir, { owner, actor: "deployer", scope: ["spawn"], allowSubscribe: [], allowPublish: [] });
 const idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "cancel-idp" }).setSubject("cancel-human").setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
 const runtime: RuntimeProvider = { kind: "runtime", name: "cancel-fixture", available: () => true, create: () => ({
   kind: "cancel-fixture", streamsTerminal: false, spawn: () => { throw new Error("this fixture starts no agent processes"); },
@@ -154,15 +168,20 @@ type Client = { nc: NatsConnection; caller: IssuedCaller };
 /** The human manager-caller view has no channel rows. This separate fixture-owned issuer uses
  * the supported agent profile with one declared channel. It tests channel cancellation, not the
  * human callout's channel issuance or interactive-owner authority. */
-async function channelClient(): Promise<Client> {
+async function channelClient(saved = true, instrument = false): Promise<Client> {
   const identity = newIdentity(), uid = mintLifecycleUid();
+  // Both source-less callers choose the same name; only the mint's presence row decides their standing.
+  const actor = saved ? "channel" : "instrument";
+  if (saved) grantManagedActor(account.stateDir, { owner, actor, lifecycleUid: uid, scope: ["run"],
+    allowSubscribe: ["cancel-window"], allowPublish: [], tokenHash: newActorToken().tokenHash, parent: `${owner}.cli`, custody: { kind: "foreground" },
+  });
   const issued = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 172_800), acceptedToken: mintAcceptedToken() };
-  const caller: IssuedCaller = { owner, actor: "channel", uid, generation: issued.generation };
+  const caller: IssuedCaller = { owner, actor, uid, generation: issued.generation };
   const creds = await withIssuerSession({ servers: fx.servers, space: account.space, auth: account.auth, tls: false }, session =>
-    mintCreds(account.auth, identity, "agent", { principal: { owner, actor: "channel" }, lifecycleUid: uid,
+    mintCreds(account.auth, identity, instrument ? "control-caller-privileged" : "agent", { principal: { owner, actor }, lifecycleUid: uid,
       capabilities: ["run"], allowSubscribe: ["cancel-window"], issued, expiresInSeconds: 300,
       endpointCapabilities: ["describe", "run-start", "run-status", "run-cancel"].map(command => ({ endpoint: "manager", command, instanceId: state.instanceId, instanceOnly: true })),
-      issuance: { mode: "issue", store: session.store, accepted: session.accepted, sources: [] } }));
+      issuance: { mode: "issue", store: session.store, accepted: session.accepted, sources: saved ? [actorLedgerSource(account.space, owner, actor, uid)] : [] } }));
   const nc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: 0 });
   connections.push(nc);
   return { nc, caller };
@@ -170,7 +189,9 @@ async function channelClient(): Promise<Client> {
 async function call(client: Client, command: string, args: Record<string, unknown>): Promise<EndpointReply> {
   const target = await resolveService(client.nc, account.space, "manager", client.caller, { instanceId: state.instanceId, deadlineMs: 10000 });
   if (command === "run-cancel") cancellationCalls.set(client.caller.uid, (cancellationCalls.get(client.caller.uid) ?? 0) + 1);
-  return (await invokeCommand(client.nc, account.space, target, command, args, { deadlineMs: 15000 })).reply;
+  return (await invokeCommand(client.nc, account.space, target, command, args, {
+    deadlineMs: 15000, ...(command === "run-answer" ? { target: { mode: "self" } } : {}),
+  })).reply;
 }
 async function status(client: Client, runId: string, wanted: "pending" | "released" | "completed"): Promise<RunStatusView> {
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -195,20 +216,55 @@ async function start(client: Client, source: string) {
 try {
   await setupSpaceStreams({ servers: fx.servers, space: account.space, creds: await mintCreds(account.auth, newIdentity(), "provisioner") });
   service = await startAuthService({ context: { accountPublicKey: account.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: account.space,
-    servers: fx.servers, stateDir: account.stateDir, store: account.store, storeIdentity: account.store.identity, publicFace: { port: 0, trustedProxy: false } });
+    servers: fx.servers, stateDir: account.stateDir, store: account.store, storeIdentity: account.store.identity, publicFace: { port: 0, trustedProxy: false },
+    ...(testGrant ? { managerCapabilityAuthority: { policyFor: managerGrantPolicyFor, read: ({ query, signal, deadline }) => {
+      grantLookups++;
+      if (grantFailed) return { decision: "unavailable" };
+      return decideCurrentCapabilityGrant(account.stateDir, query, { signal, deadline });
+    } } } : {}),
+  });
+  // What the provider reads to reach the local service: its discovery file and this machine's IdP session.
+  saveAuthServiceInfo(account.stateDir, { url: service.url, pid: process.pid, cap: service.cap });
+  saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: "fixture-session", expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "cancel-human" });
   const prepared = await authority(remote.remoteManagerAuthorityRequest(state, "cli", "prepare"));
   const registered = await registerRemoteManagerAuthority({ space: account.space, server: fx.servers, owner, instanceId: state.instanceId,
     serveActor: prepared.actors.serve, prepareCreds: remote.materialCredential(prepared, "executor", state.identities.executor), tlsRequired: false, evict: async () => [] });
   const cluster = managerClusterArtifacts(), contractArtifacts = [cluster.document, cluster.manifest];
-  const activated = await authority(remote.remoteManagerAuthorityRequest(state, "cli", "activate", { registrationProof: remoteManagerRegistrationProof(owner, state, contractArtifacts), contractArtifacts }));
+  assert.equal(prepared.managerCapabilityAuthorizationVersion, testGrant ? 1 : undefined);
+  const activation = remote.remoteManagerAuthorityRequest(state, "cli", "activate", {
+    registrationProof: remoteManagerRegistrationProof(owner, state, contractArtifacts), contractArtifacts,
+    ...(prepared.managerCapabilityAuthorizationVersion === 1 ? { managerCapabilityAuthorizationVersion: 1 } : {}),
+  });
+  const activated = await authority(activation);
+  const enabled = managerCapabilityActivationConfirmed(activation, activated, owner);
+  assert.equal(enabled, testGrant);
+  assert.equal(managerCapabilityActivationConfirmed(activation, { ...activated, requestId: mintLifecycleUid() }, owner), false);
+  assert.equal(managerCapabilityActivationConfirmed({ ...activation, managerCapabilityAuthorizationVersion: undefined }, activated, owner), false);
   const proof = remote.currentRegistrationProof(activated);
   const supervisorCreds = remote.materialCredential(prepared, "supervisor", state.identities.supervisor);
-  const standing = remote.remoteStandingBundleRenewal({ state, owner, registrationProof: proof, supervisorCreds, call: authority });
+  let renewalsWithoutVersion = 0;
+  const standing = remote.remoteStandingBundleRenewal({ state, owner, registrationProof: proof, supervisorCreds, call: async request => {
+    const material = await authority(request);
+    assert.equal(material.managerCapabilityAuthorizationVersion, undefined);
+    renewalsWithoutVersion++;
+    return material;
+  } });
   const root = join(fx.dir, "manager-root");
   mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
   const unused = async (): Promise<never> => { throw new Error("this fixture opens no agent or terminal session"); };
   manager = new Manager({ space: account.space, servers: fx.servers, workspaceRoot: root, runtime: runtime.name, remoteAuthority: {
     ...standing, owner, actors: prepared.actors, instanceId: state.instanceId, lifecycleUid: state.lifecycleUid, identities: state.identities, supervisorCreds,
+    ...(enabled ? { readCurrentGrant: hostedManagerGrantReader({ state, actor: "cli", owner, accountPublicKey: account.accountPublicKey, registrationProof: proof,
+      request: async (request: RemoteManagerCapabilityAuthorizationRequest, signal, budgetMs) => {
+        if (grantFault === "lost") return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+        const started = performance.now();
+        const reply = await cotalAuthProvider.authorizeRemoteManagerCapability!({ store: account.store, dir: account.stateDir, request, signal, budgetMs });
+        if (grantFault === undefined) grantSamples.push(performance.now() - started);
+        if (grantFault === "old-backend") return { managerCapabilityAuthorizationVersion: undefined };
+        if (grantFault === "wrong-caller") return { ...(reply as object), subject: request.subject.replace(`.${operator.actor}.`, ".another-actor.") };
+        return reply;
+      },
+    }) } : {}),
     executorCreds: remote.materialCredential(prepared, "executor", state.identities.executor),
     renewExecutor: async () => remote.materialCredential(await authority(remote.remoteManagerAuthorityRequest(state, "cli", "renew", { registrationProof: proof })), "executor", state.identities.executor),
     serveCreds: remote.materialCredential(activated, "serve", state.identities.serve),
@@ -248,7 +304,7 @@ try {
       },
       requestRunCancel: async request => {
         stages.push({ stage: request.stage, runId: request.cancel.runId });
-        const result = await post<RemoteRunCancelResult>("/manager-service-authority", { idpToken, request });
+        const result = await cotalAuthProvider.requestRemoteRunCancel!({ store: account.store, dir: account.stateDir, request });
         if (result.stage === "commit" && result.result.kind === "committed" && postMarkerHold) {
           nextOperatorHold = postMarkerHold;
           postMarkerHold = undefined;
@@ -274,12 +330,85 @@ try {
   } });
   await manager.start();
   const original = await dial("cli", cli.lifecycleUid!);
+  if (testGrant) await cell("hosted run admission checks the same open connection after a grant cut and restoration", async () => {
+    const starter = await dial(operator.actor, operator.lifecycleUid!);
+    const runId = await start(starter, 'await checkpoint("standing", "Keep this run parked");');
+    grantActor(account.stateDir, { ...operator, scope: ["spawn"] });
+    try {
+      const request = { source: 'log("must not run");' };
+      const cut = await call(starter, "run-start", request);
+      assert.deepEqual([cut.ok, cut.error?.code, cut.error?.outcome], [false, "permission-denied", "not-executed"], JSON.stringify(cut));
+      const cancel = { runId, reason: "current right required" };
+      const refusedCancel = await call(starter, "run-cancel", cancel);
+      assert.deepEqual([refusedCancel.ok, refusedCancel.error?.code, refusedCancel.error?.outcome], [false, "permission-denied", "not-executed"], JSON.stringify(refusedCancel));
+      assert.equal((await status(original, runId, "pending")).revoked, undefined);
+      grantFailed = true;
+      const outage = await call(starter, "run-start", request);
+      assert.deepEqual([outage.ok, outage.error?.code, outage.error?.outcome], [false, "unavailable", "not-executed"], JSON.stringify(outage));
+      const unavailableCancel = await call(starter, "run-cancel", cancel);
+      assert.deepEqual([unavailableCancel.ok, unavailableCancel.error?.code, unavailableCancel.error?.outcome], [false, "unavailable", "not-executed"], JSON.stringify(unavailableCancel));
+    } finally { grantFailed = false; grantActor(account.stateDir, operator); }
+    const cancelled = await call(starter, "run-cancel", { runId, reason: "run right restored" });
+    assert.ok(cancelled.ok, JSON.stringify(cancelled));
+    const restored = await call(starter, "run-start", { source: 'log("restored");' });
+    assert.ok(restored.ok, JSON.stringify(restored));
+    await status(original, (restored.data as { runId: string }).runId, "completed");
+  });
+  if (testGrant) {
+    const starter = await dial(operator.actor, operator.lifecycleUid!);
+    await cell("enabled Manager retains the capability check after a standing renewal without the version field", async () => {
+      const before = renewalsWithoutVersion;
+      await standing.renewStandingBundle(0);
+      assert.equal(renewalsWithoutVersion, before + 1);
+      const reads = grantLookups;
+      const answer = await call(starter, "run-start", { source: 'log("after renewal");' });
+      assert.ok(answer.ok, JSON.stringify(answer));
+      assert.equal(grantLookups, reads + 1);
+      await status(original, (answer.data as { runId: string }).runId, "completed");
+    });
+    for (const fault of ["lost", "throttled", "wrong-caller", "old-backend"] as const) await cell(`enabled Manager refuses ${fault} capability answer without fallback`, async () => {
+      grantFault = fault;
+      const fetchOriginal = globalThis.fetch;
+      let throttledReads = 0;
+      if (fault === "throttled") globalThis.fetch = async (input, init) => {
+        const body = typeof init?.body === "string" && init.body.includes('"kind":"manager-capability-authorization"');
+        if (!body) return fetchOriginal(input, init);
+        throttledReads++;
+        return Response.json({ error: "fixture rate limit" }, { status: 429, headers: { "retry-after": "30" } });
+      };
+      try {
+        const answer = await call(starter, "run-start", { source: 'log("must not run");' });
+        assert.deepEqual([answer.ok, answer.error?.code, answer.error?.outcome], [false, "unavailable", "not-executed"], JSON.stringify(answer));
+        if (fault === "throttled") assert.equal(throttledReads, 1, "Retry-After exceeds the whole request budget");
+      } finally { grantFault = undefined; globalThis.fetch = fetchOriginal; }
+    });
+  }
+  await cell(`source-less issued agent ${testGrant ? "is refused with a grant remedy" : "still starts a run with the check off"}`, async () => {
+    const caller = await channelClient(false);
+    const answer = await call(caller, "run-start", { source: 'log("source-less fixture");' });
+    if (testGrant) {
+      assert.deepEqual([answer.ok, answer.error?.code, answer.error?.outcome], [false, "permission-denied", "not-executed"], JSON.stringify(answer));
+      assert.match(answer.error!.message, /no saved grant.*ask the space operator for a grant and sign in again/i);
+    } else {
+      assert.ok(answer.ok, JSON.stringify(answer));
+      await status(original, (answer.data as { runId: string }).runId, "completed");
+    }
+  });
+  if (testGrant) await cell("the source-less operator instrument still starts a run", async () => {
+    const caller = await channelClient(false, true);
+    const answer = await call(caller, "run-start", { source: 'log("operator instrument");' });
+    assert.ok(answer.ok, JSON.stringify(answer));
+    await status(original, (answer.data as { runId: string }).runId, "completed");
+  });
   let firstRun = "";
   let firstResult: RunCancelResult | undefined;
   let renderedMarker: ReturnType<typeof renderDetail> | undefined;
   let renderedUnreadable: ReturnType<typeof renderDetail> | undefined;
   await cell("original caller cancels a parked checkpoint through issuer inspect and commit", async () => {
     firstRun = await start(original, 'await checkpoint("parked", "Await input"); log("must not execute");');
+    const driver = runDriverCaller(firstRun, owner);
+    const record = join(account.stateDir, "run-callers", `${driver.uid}.${owner}.${driver.actor}.json`);
+    assert.ok(JSON.parse(readFileSync(record, "utf8")).exp > Math.floor(Date.now() / 1000));
     const reply = await call(original, "run-cancel", { runId: firstRun, reason: "checkpoint fixture finished" });
     assert.ok(reply.ok, reply.error?.message);
     firstResult = reply.data as RunCancelResult;
@@ -287,6 +416,7 @@ try {
     assert.equal(firstResult.observed.phase, "stopped");
     assert.equal(firstResult.observed.driveOutcome?.status, "released");
     assert.equal(firstResult.duplicate, false);
+    assert.ok(JSON.parse(readFileSync(record, "utf8")).revokedUntil > Math.floor(Date.now() / 1000));
     assert.deepEqual(stages.filter(s => s.runId === firstRun).map(s => s.stage), ["inspect", "commit"]);
     const final = await status(original, firstRun, "released");
     console.log(`status marker observation: ${JSON.stringify({ recordedState: final.status?.state,
@@ -346,6 +476,32 @@ try {
     assert.equal(result.authority, "owner-interactive");
     assert.equal(result.revocation?.by, `${owner}.operator`);
     await status(original, runId, "released");
+  });
+  await cell("with run removed the original starter cannot cancel their own or another run", async () => {
+    const caller = await dial(operator.actor, operator.lifecycleUid!);
+    const ownRun = await start(caller, 'await checkpoint("own", "Await input");');
+    grantActor(account.stateDir, { ...operator, scope: ["spawn"] });
+    try {
+      assert.deepEqual(findActorUnified(account.stateDir, owner, operator.actor)?.scope, ["spawn"]);
+      const own = await call(caller, "run-cancel", { runId: ownRun, reason: "own run" });
+      assert.deepEqual([own.ok, own.error?.code, own.error?.outcome], [false, "permission-denied", "not-executed"], JSON.stringify(own));
+      assert.equal((await status(original, ownRun, "pending")).revoked, undefined);
+      const otherRun = await start(original, 'await checkpoint("other", "Await input");');
+      const other = await call(caller, "run-cancel", { runId: otherRun, reason: "another starter's run" });
+      assert.deepEqual([other.ok, other.error?.code, other.error?.outcome], [false, "permission-denied", "not-executed"], JSON.stringify(other));
+      assert.equal((await status(original, otherRun, "pending")).revoked, undefined);
+      assert.ok((await call(original, "run-cancel", { runId: otherRun, reason: "fixture cleanup" })).ok);
+    } finally { grantActor(account.stateDir, operator); }
+    assert.ok((await call(caller, "run-cancel", { runId: ownRun, reason: "restored run right" })).ok);
+  });
+  await cell("a spawn-only person can answer an open checkpoint without a pending ask", async () => {
+    const caller = await dial(deployer.actor, deployer.lifecycleUid!);
+    assert.deepEqual(findActorUnified(account.stateDir, owner, deployer.actor)?.scope, ["spawn"]);
+    const runId = await start(original, 'const result = await checkpoint("unaddressed", "Who can answer?"); log(result.value);');
+    const answer = await call(caller, "run-answer", { runId, stepKey: "/checkpoint:unaddressed#0", value: "spawn-only answer" });
+    assert.ok(answer.ok, JSON.stringify(answer));
+    assert.equal((answer.data as { settle: { settle: string } }).settle.settle, "resumed");
+    await status(original, runId, "completed");
   });
   await cell("lost commit reply converges through marker readback without claiming creation", async () => {
     const runId = await start(original, 'await checkpoint("lost", "Await input");');
@@ -528,6 +684,21 @@ try {
       }
     });
   }
+  await cell("an issuer refusal at inspect reaches the caller as permission-denied with nothing executed", async () => {
+    const runId = await start(original, 'await checkpoint("refused", "Await input");');
+    const stranger = await channelClient(false, true);
+    const before = stages.length;
+    const reply = await call(stranger, "run-cancel", { runId, reason: "caller without authority over the run" });
+    const seen = stages.slice(before).map(s => s.stage);
+    console.log(`inspect refusal observation: ${JSON.stringify({ ok: reply.ok, code: reply.error?.code ?? null, outcome: reply.error?.outcome ?? null, message: reply.error?.message ?? null, stages: seen })}`);
+    assert.deepEqual(seen, ["inspect"], "the issuer was asked once, at inspect, and never at commit");
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error?.code, "permission-denied");
+    assert.equal(reply.error?.outcome, "not-executed");
+    assert.equal(reply.error?.message, "run-cancel request is not authorized");
+    const pending = await status(original, runId, "pending");
+    assert.equal(pending.revoked, undefined, "a refused inspect leaves no marker");
+  });
   await cell("issuer quota refusal names its local budget without caller data", async () => {
     const warnings: string[] = [];
     const warn = console.warn;
@@ -555,9 +726,17 @@ try {
   await service?.close();
   await new Promise<void>((resolve, reject) => idp.close(error => error ? reject(error) : resolve()));
   await fx.stopBroker();
+  if (previousHome === undefined) delete process.env.COTAL_HOME;
+  else process.env.COTAL_HOME = previousHome;
   registry.unregister(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
   registry.register(realHost);
   // Keep the private fixture root as evidence until the lane's cleanup barrier is established.
   console.log(`retained fixture root: ${fx.dir}`);
+}
+if (testGrant) {
+  grantSamples.sort((a, b) => a - b);
+  assert.ok(grantSamples.length > 10, "the enabled fixture exercised the real HTTP reader");
+  const percentile = (fraction: number) => grantSamples[Math.ceil(grantSamples.length * fraction) - 1]!.toFixed(3);
+  console.log(`hosted Manager HTTP grant lookup: n=${grantSamples.length} median=${percentile(0.5)}ms p95=${percentile(0.95)}ms`);
 }
 emitSentinel({ passed, failed: 0 });

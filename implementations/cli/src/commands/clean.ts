@@ -16,10 +16,12 @@ import {
   assertSingleSpaceBroker,
   authDir,
   cleanupRestoreFallback,
+  DISPLAY_LABEL_SEAL_OWED_REFUSAL,
   codeSpan,
   deleteSpaceAuth,
   localProcessPath,
   foreignStoreEntries,
+  isConnectRefusal,
   localMeshesForRoot,
   oneLine,
   presentationOf,
@@ -41,19 +43,23 @@ import {
   type LocalProcess,
   type LocalProcessContext,
   restoreLeftOut,
+  restoreLeftOutParts,
   restoreLeftOutReason,
+  restoreOnlyCopyClause,
   userAuthSpacesOnDisk,
 } from "@cotal-ai/workspace";
-import { connectOrExit, userViewAuthOrExit } from "../lib/connect.js";
+import { connectOrExit, userViewAuthOrThrow, type UserViewAuth } from "../lib/connect.js";
 import { reportOnInterrupt } from "../lib/interrupt-report.js";
 import { c, stderrLine } from "../ui.js";
 import { cotalRoot, linkedCotalRefusal } from "../lib/paths.js";
 import { pidfileState, pidfileTargets } from "./down.js";
+import { hasLocalPluginHistory } from "./history-clear.js";
 import { localProcessSurface } from "../ext-loader.js";
 import { readStackJournal, recordResetStore, STACK_DEFINITION, stackJournalPath } from "../lib/stack-journal.js";
 import { rollbackRestoreWithBroker } from "../lib/controller-restore.js";
 import { maintenanceNextStep, restoreNextStep } from "../lib/restore.js";
 import { displayCmd, displayRemedy } from "../lib/self-exec.js";
+import { FlagValueRefusal } from "../lib/flag-value-refusal.js";
 import { MissingFlags } from "../lib/missing-flags.js";
 import { attemptProcessesGone } from "../lib/isolated-broker.js";
 import { observeServiceProcess, serviceInstances } from "../lib/service-instances.js";
@@ -72,9 +78,19 @@ const USER_AUTH_TRUST = "(IdP trust and actor ledger)";
 
 /** What removing a user-auth space's IdP trust and actor ledger leaves the next start to do. */
 export function userAuthTrustNote(done: boolean): string {
-  return `${done ? "Removed" : "Removes"} the IdP trust and the actor ledger of this user-auth space, so every actor grant is lost. A later up needs \`cotal up --user-auth --idp <auth base URL>\`, and each actor needs \`cotal actor grant\` again.`;
+  return displayRemedy(`${done ? "Removed" : "Removes"} the IdP trust and the actor ledger of this user-auth space, so every actor grant is lost. A later \`up\` from the stack's project folder needs \`cotal up --user-auth --idp <auth base URL>\`, and each actor needs \`cotal actor grant\` again.`);
 }
 type Target = (typeof TARGETS)[number];
+type CleanValues = {
+  server?: string; space?: string; creds?: string; dms?: boolean; force?: boolean; "store-dir"?: string; attempt?: string; "discard-history"?: boolean; "dry-run"?: boolean;
+};
+
+function linkedCleanRetry(target: Target, values: CleanValues): string {
+  // The retry runs in a different folder, so pin any relative store path to this invocation's cwd.
+  const store = values["store-dir"] === undefined ? "" : ` --store-dir ${shellWord(resolve(values["store-dir"]))}`;
+  const attempt = values.attempt === undefined ? "" : ` --attempt${values.attempt.startsWith("-") ? "=" : " "}${shellWord(values.attempt)}`;
+  return `${displayCmd({ fromAnyFolder: true })} clean ${target}${store}${attempt}${values["dry-run"] === true ? " --dry-run" : ""}${values.force ? " --force" : ""}${values["discard-history"] ? " --discard-history" : ""}${values.dms ? " --dms" : ""}`;
+}
 
 /** The Next a restore verb's refusal gives: the attempt this root's maintenance record names and its
  *  step, or `none` when the root records no maintenance state. */
@@ -88,6 +104,10 @@ export function validateCleanArguments(args: ParsedArgs): void {
   const target = args.positionals[0];
   if ((target === "history" || target === "store" || target === "all") && args.values.attempt !== undefined)
     throw new CommandFailure("refused", "USAGE_INVALID", `clean ${target} cannot be scoped by --attempt. That option selects a restore for clean restore-attempt or clean restore-fallback. Nothing was ${target === "history" ? "purged" : "removed"}.`, { selfContained: true });
+  if (args.values.dms !== undefined && target !== "history" && TARGETS.some((name) => name === target))
+    throw new CommandFailure("refused", "USAGE_INVALID", `clean ${target} does not take --dms. Nothing was removed.`, {
+      remedy: `use \`cotal clean history --dms\` to include DMs alongside channel history. To ${target === "store" || target === "all" ? "remove local state, drop --dms and review the preview with --dry-run" : "clean the selected restore, drop --dms"}.`, selfContained: true,
+    });
   if (args.values["store-dir"] === undefined) return;
   if (target === "history")
     throw new CommandFailure("refused", "USAGE_INVALID", "clean history targets a running mesh. Nothing was purged. Only clean store and clean all take --store-dir.", { selfContained: true });
@@ -99,7 +119,7 @@ export function validateCleanArguments(args: ParsedArgs): void {
 
 /** `cotal clean <history|store|all>` - one configurable cleanup verb.
  *   - `history`: purge the retained message backlog on the RUNNING broker (CHAT, plus DMs with
- *     `--dms`) via the least-privilege purger cred. `cotal history clear` is a thin alias.
+ *     `--dms`) via the least-privilege purger cred. `cotal history clear` is the structured history command.
  *   - `store`: delete the STOPPED mesh's JetStream store (`.cotal/nats` or `--store-dir`) - streams,
  *     durables, and messages. The reset for stale on-disk state (e.g. durables minted by an older,
  *     incompatible protocol generation). A store directory that holds anything else is refused.
@@ -111,9 +131,7 @@ export function validateCleanArguments(args: ParsedArgs): void {
  *  Personas (`.cotal/agents`) are source and are never touched. */
 export async function clean(args: ParsedArgs): Promise<void> {
   const target = args.positionals[0] as Target | undefined;
-  const values = args.values as {
-    server?: string; space?: string; creds?: string; dms?: boolean; force?: boolean; "store-dir"?: string; attempt?: string; "discard-history"?: boolean; "dry-run"?: boolean;
-  };
+  const values = args.values as CleanValues;
   if (!target || !TARGETS.includes(target))
     throw new CommandFailure("refused", "USAGE_INVALID", target ? `clean has no target "${target}"; it takes ${TARGETS.join(", ")}` : `clean needs a target: ${TARGETS.join(", ")}`);
   if (args.positionals.length > 1)
@@ -157,7 +175,7 @@ export async function clean(args: ParsedArgs): Promise<void> {
   // left `restore-attempt`/`restore-fallback` a broker-wide bypass.
   // Nothing is read or removed through a `.cotal` link, and one that leads nowhere is not passed
   // over to the records of a folder above it.
-  const linked = linkedCotalRefusal("clean");
+  const linked = linkedCotalRefusal("clean", undefined, () => linkedCleanRetry(target, values));
   if (linked) throw linked;
   const root = cotalRoot();
   assertSingleSpaceBroker(authDir(root), `cotal clean ${target}`);
@@ -206,6 +224,8 @@ export async function clean(args: ParsedArgs): Promise<void> {
           target: { root, attemptId: values.attempt, state: journal.state },
           remedy: restoreNextStep(journal.state, values.attempt),
         });
+      if (journal.state === "active" && journal.launch.displayLabelSealOwed === true)
+        throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", DISPLAY_LABEL_SEAL_OWED_REFUSAL, { target: { root, attemptId: values.attempt, state: journal.state }, remedy: restoreNextStep(journal.state, values.attempt, journal) });
       const active = journal.state === "active" && journal.restore.attemptId === values.attempt && !journal.restore.cleanup ? journal : undefined;
       const leftOut = active ? restoreLeftOut(active) : undefined;
       const onlyCopy = leftOut ? active?.restore.previousSource?.identity.path : undefined;
@@ -213,7 +233,7 @@ export async function clean(args: ParsedArgs): Promise<void> {
       const foreign = oldStoreForeignEntries(oldStore);
       if (foreign.length) throw foreignEntriesRefusal(oldStore!, foreign, "the previous store", "nothing was deleted", `\`cotal clean restore-fallback --attempt ${values.attempt} --force${values["discard-history"] ? " --discard-history" : ""}\``, { root, attemptId: values.attempt });
       if (onlyCopy && !values["discard-history"])
-        throw new MissingFlags(`${values.attempt}: ${restoreLeftOutReason(active!)}, so the previous store at ${onlyCopy} holds the only copy of the ${leftOut} it left out; nothing was deleted`, `keep that store, or delete it and the ${leftOut} it holds with \`cotal clean restore-fallback --attempt ${values.attempt} --force --discard-history\``);
+        throw new MissingFlags(`${values.attempt}: ${restoreLeftOutReason(active!)}, so the previous store at ${onlyCopy} ${restoreOnlyCopyClause(restoreLeftOutParts(active!), "hold", { tail: " it left out" })}; nothing was deleted`, `keep that store, or delete it and the ${leftOut} it holds with \`cotal clean restore-fallback --attempt ${values.attempt} --force --discard-history\``);
       const record = cleanupRestoreFallback(lock, values.attempt, { discardHistory: values["discard-history"] === true });
       console.log(c.green(record.restore.method === "disaster" ? `✓ retired restore ${record.restore.attemptId}; it replaced a missing source, so no old store was removed` : `✓ removed retained source for restore ${record.restore.attemptId}`));
     } finally {
@@ -245,6 +265,7 @@ export async function clean(args: ParsedArgs): Promise<void> {
     : new CommandFailure("failed", "OPERATION_FAILED", `clean ${target} was interrupted before it removed anything`, { target: { root }, remedy: `run ${cleanCommand(false)} again` }),
   () => { if (lock) releaseMaintenanceLock(lock); });
   let removed: string[];
+  let controllerOwned = false;
   try {
     lock = dryRun ? undefined : acquireMaintenanceLock(root);
     const maintenance = readMaintenanceJournal(root);
@@ -275,6 +296,7 @@ export async function clean(args: ParsedArgs): Promise<void> {
     checkCleanStorePath(root, requested);
     // An absent store was not removed by this clean. Leave unexpected loss visible in status.
     const stack = readStackJournal(root)?.journal;
+    controllerOwned = stack !== undefined;
     const recordedStore = stack?.broker?.storeDir;
     const recordedIdentity = recordedStore === undefined ? undefined : lstatSync(recordedStore, { bigint: true, throwIfNoEntry: false });
     const requestedPath = recordedIdentity?.isDirectory() && existsSync(requested) ? realpathSync.native(requested) : undefined;
@@ -296,23 +318,26 @@ export async function clean(args: ParsedArgs): Promise<void> {
     if (lock) releaseMaintenanceLock(lock);
     stopReporting?.();
   }
+  if (dryRun && values.force)
+    stderrLine("! ", "Preview only: --force is ignored when --dry-run is set. Use --force without --dry-run to apply.", c.yellow);
   if (removed.length === 0) {
     console.log(c.dim("nothing to clean - no local state found"));
     return;
   }
   const trustRemoved = removed.some((path) => path.endsWith(SPACE_TRUST));
   const userAuthRemoved = removed.some((path) => path.endsWith(USER_AUTH_TRUST));
+  const controllerBackupWarning = "! Backup creation and restore, including registry-only restore, are unavailable on this controller-owned stack.";
   if (dryRun) {
     for (const path of removed) console.log(`would remove ${path}`);
     console.log(c.dim(`dry run - nothing was removed; ${codeSpan(`cotal clean ${target}${storeFlag} --force`)} removes these`));
     if (userAuthRemoved) console.error(c.yellow("! this clean would remove the IdP trust and the actor ledger of this user-auth space, so every actor grant would be lost. A later up would need `cotal up --user-auth --idp <auth base URL>`, and each actor `cotal actor grant` again"));
-    if (trustRemoved) console.error(c.yellow("! full backups taken before this clean would no longer restore into this root: each is bound to the space trust it removes. Only their registry would restore, with backup restore <dir> --only registry, and chat and DM history would start empty"));
+    if (trustRemoved) console.error(c.yellow(controllerOwned ? controllerBackupWarning : "! full backups taken before this clean would no longer restore into this root: each is bound to the space trust it removes. Only their registry would restore, with backup restore <dir> --only registry, and chat and DM history would start empty"));
     return;
   }
   for (const path of removed) console.log(c.green(`✓ removed ${path}`));
   if (target === "all") console.log(c.dim(`a fresh space identity is minted on the next \`cotal up${userAuthRemoved ? " --user-auth --idp <auth base URL>" : ""}\``));
   if (userAuthRemoved) console.error(c.yellow("! this clean removed the IdP trust and the actor ledger of this user-auth space, so every actor grant is lost. A later up needs `cotal up --user-auth --idp <auth base URL>`, and each actor needs `cotal actor grant` again"));
-  if (trustRemoved) console.error(c.yellow("! full backups taken before this clean no longer restore into this root: each is bound to the space trust it removed. Only their registry restores, with backup restore <dir> --only registry, and chat and DM history start empty. Take a new full backup after the next `cotal up`"));
+  if (trustRemoved) console.error(c.yellow(controllerOwned ? controllerBackupWarning : "! full backups taken before this clean no longer restore into this root: each is bound to the space trust it removed. Only their registry restores, with backup restore <dir> --only registry, and chat and DM history start empty. Take a new full backup after the next `cotal up`"));
 }
 
 /** Check the requested path without following its final component, even if it is a dangling link. */
@@ -321,6 +346,24 @@ function checkCleanStorePath(root: string, requested: string): void {
   try { stat = lstatSync(requested, { throwIfNoEntry: false }); }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ELOOP") {
+      throw new FlagValueRefusal(`the --store-dir path ${requested} cannot be used: a parent has a symbolic-link loop or too many links. Nothing was removed.`,
+        "correct the links or retry with the intended real store path as --store-dir");
+    }
+    if (code === "ENOTDIR") {
+      let blocked: string | undefined;
+      for (let dir = dirname(requested); dir !== dirname(dir); dir = dirname(dir)) {
+        try {
+          if (!statSync(dir).isDirectory()) blocked = dir;
+          break;
+        } catch (cause) {
+          if ((cause as NodeJS.ErrnoException).code !== "ENOTDIR") break;
+        }
+      }
+      const problem = blocked ? `${blocked} is not a directory` : "a parent is not a directory";
+      throw new FlagValueRefusal(`the store path ${requested} cannot be used: ${problem}; nothing was removed`,
+        "correct --store-dir, or omit it if you intend to use the recorded store");
+    }
     if (code !== "EACCES" && code !== "EPERM") throw error;
     let blocked: string | undefined, chmod: string | undefined;
     for (let dir = dirname(requested); dir !== dirname(dir); dir = dirname(dir)) {
@@ -352,23 +395,34 @@ function checkCleanStorePath(root: string, requested: string): void {
   });
 }
 
-/** The live-purge half, shared with the `cotal history clear` alias. Resolves the running mesh (from
+/** The live-purge half of `cotal clean history`. Resolves the running mesh (from
  *  any dir) + a least-privilege PURGER cred - `--creds` is a raw off-registry connect. Purge-only and
  *  destructive, so it mints exactly the purge grant (STREAM.PURGE on CHAT + DM), not the broad
  *  operator cred. In USER MODE the purge rides a one-shot "purger" VIEW bearer, exchange-gated on
  *  ledger scope "admin" (the refusal names the exact re-grant). */
 export async function purgeHistory(values: { server?: string; space?: string; creds?: string; dms?: boolean }): Promise<void> {
   const conn = await connectOrExit(values, "purger");
-  const user = conn.bearer ? await userViewAuthOrExit(conn, "purger") : undefined;
+  const pluginChannels = await hasLocalPluginHistory(conn);
+  // A command without structured output: the kernel reports a bare ConnectRefusal as one line with
+  // exit 1, so the refusal becomes its classified failure, and the report keeps the refusal's own
+  // words. clean is hidden, and hidden commands arm no telemetry, so nothing is recorded.
+  let user: UserViewAuth | undefined;
+  try { user = conn.bearer ? await userViewAuthOrThrow(conn, "purger") : undefined; }
+  catch (e) {
+    if (!isConnectRefusal(e)) throw e;
+    throw e.failure();
+  }
   const { server, space, creds } = conn;
   const result = await clearSpaceHistory({
     servers: server,
     space,
+    tls: conn.tls,
     ...(user ? { bearer: user.bearer, sentinelCreds: user.sentinelCreds } : { creds }),
     includeDms: values.dms,
   });
   const dm = result.dm === undefined ? "" : `, ${result.dm} DM message${result.dm === 1 ? "" : "s"}`;
   console.log(c.green(`✓ cleared ${result.chat} channel message${result.chat === 1 ? "" : "s"}${dm} from "${space}"`));
+  if (pluginChannels) console.log("Plugin channel history was not purged.");
 }
 
 /** The recorded mesh process that may still be running under this root, as a "label, pid N" string -

@@ -66,7 +66,7 @@ function isPlacementPair(v: unknown): v is { endpoint: string; instanceId: strin
  */
 const INLINE_STRINGS = ["role", "model", "variant", "description"] as const;
 
-const INLINE_LISTS = ["subscribe", "allowSubscribe", "allowPublish", "capabilities"] as const;
+const INLINE_LISTS = ["subscribe", "allowSubscribe", "allowPublish", "capabilities", "tags"] as const;
 
 const INLINE_KEYS: readonly string[] = ["name", "prompt", ...INLINE_STRINGS, ...INLINE_LISTS, "endpoints", "save"];
 
@@ -376,6 +376,11 @@ export async function dispatchPrimitive(host: EffectHost, name: string, args: un
       }
       assertCrossable(arg, `argument ${i + 1} of \`${name}\``);
     } catch (e) {
+      if (e instanceof NotCrossable && e.why === "undefined" && name === "wait" && i === 0 &&
+          arg !== null && typeof arg === "object" && !Array.isArray(arg) && option(arg, "event") === "message" &&
+          Object.hasOwn(arg, "channel") && option(arg, "channel") === undefined) {
+        throw new RuntimeFault("L3041", 'argument 1 of `wait`.channel is undefined: message() takes a channel handle, not a channel name. Write wait(message(channel("name")))');
+      }
       if (e instanceof NotCrossable) throw new RuntimeFault(e.why === "function" ? "L3042" : "L3041", e.message);
       throw e;
     }

@@ -30,6 +30,7 @@ const VIEWS: View[] = [
 export interface Places {
   channel: string | null;
   dm: { peer: string; with: string } | null;
+  dmUnavailable?: string;
 }
 
 /** Why an item that leads nowhere yet is disabled: the empty state the reader would find there. */
@@ -67,12 +68,12 @@ const CHOICES: { value: Theme; label: string }[] = [
   { value: "dark", label: "Dark" },
 ];
 
-/** The Settings item at the foot of the rail and the menu it opens: the theme, System, Light or Dark,
+/** The Settings item and the menu it opens: the theme, System, Light or Dark,
  *  as radio items with the chosen one checked. Picking one applies it and closes the menu. The menu
  *  owns its keys, Escape and outside click, and gives focus back to Settings when it closes. Up and
  *  Down wrap at the ends, which Radix does only when the content gets `loop`. The theme comes from
  *  `ThemeProvider`. */
-function Settings() {
+export function Settings({ side = "right" }: { side?: "right" | "top" }) {
   const label = useId();
   const { theme, setTheme } = useTheme();
   return (
@@ -88,7 +89,7 @@ function Settings() {
         </TooltipTrigger>
         <TooltipContent side="right">Settings</TooltipContent>
       </Tooltip>
-      <DropdownMenuContent side="right" align="end" loop>
+      <DropdownMenuContent side={side} align="end" loop>
         <DropdownMenuGroup aria-labelledby={label}>
           <DropdownMenuLabel id={label}>Theme</DropdownMenuLabel>
           <DropdownMenuRadioGroup
@@ -131,7 +132,7 @@ export function Rail({ route, places }: { route: Route; places: Places }) {
               {VIEWS.map(({ label, icon, view }) => {
                 const to = leadsTo(view, route, places);
                 const here = route.view === view || (view === "agents" && route.view === "agent");
-                const why = EMPTY_TITLE[view];
+                const why = (view === "dm" ? places.dmUnavailable : undefined) ?? EMPTY_TITLE[view];
                 return (
                   <SidebarMenuItem key={view}>
                     {to ? (

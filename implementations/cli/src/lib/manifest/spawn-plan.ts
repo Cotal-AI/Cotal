@@ -56,7 +56,7 @@ export interface AgentPlanEntry {
   disposition: AgentDisposition;
   /** The prior ledger entry, for `already-owned` / `stale`. */
   prior?: PriorAgent;
-  /** Whether the prior spawned agent is currently present on the mesh (stale wording). */
+  /** Whether the prior name has a running peer, for inspection only. */
   running?: boolean;
 }
 
@@ -71,13 +71,13 @@ export interface AgentPlan {
  *  not previously created → `will-create`; previously created + same resolved hash → `already-owned`
  *  (no-op); previously created + hash changed → `stale` (restart required). */
 export function classifyAgents(agents: PreparedAgent[], roster: Presence[], prior?: MeshLedger): AgentPlan {
-  const present = new Set(roster.filter((p) => p.status !== "offline").map((p) => p.card.name));
+  const runningNames = new Set(roster.filter((p) => p.status !== "offline" && p.status !== "asleep").map((p) => p.card.name));
   const priorByKey = new Map((prior?.created.agents ?? []).map((a) => [a.requested, a]));
   const entries: AgentPlanEntry[] = agents.map((agent) => {
     const hash = hashAgent(agent);
     const p = priorByKey.get(agent.name); // PreparedAgent.name is the manifest `agents:` key
     if (!p) return { agent, hash, disposition: "will-create" };
-    const running = present.has(p.name);
+    const running = runningNames.has(p.name);
     return { agent, hash, disposition: p.hash === hash ? "already-owned" : "stale", prior: p, running };
   });
   return {

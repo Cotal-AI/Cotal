@@ -20,8 +20,8 @@
  *
  * Run: pnpm smoke:runtime-run-command   (needs nats-server on PATH; part of smoke:ci)
  */
-import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
@@ -30,8 +30,10 @@ import { Kvm } from "@nats-io/kv";
 import {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity, standaloneConnectOpts,
   replayRunJournal, openRecordsBucket, readRunRecord, admissionBucket, revocationKey, recordsBucket, listRunMigrations,
-  revokeRunAdmission, recordAtomicKey, recordStatusKey, RECORD_KINDS, mintLifecycleUid, EpEnvelopeError,
-  activateRun, lastActivation, writeRunStatus, findCommand, parseCommandArgs, registry, type Command, type RunStatusView,
+  revokeRunAdmission, recordAtomicKey, recordSpecKey, recordStatusKey, RECORD_KINDS, mintLifecycleUid, EpEnvelopeError,
+  buildClusterArtifacts, buildClusterDocument, contractArtifactCanonicalBytes, contractStoreContext, deriveReplySubject,
+  ensureContractStore, openServerConfig, parseEpSubject, publishContractArtifact, singleDocumentClosure,
+  activateRun, lastActivation, writeRunStatus, findCommand, parseCommandArgs, readCheckpointStatus, registry, type Command, type RunStatusView,
 } from "@cotal-ai/core";
 import { authDir, clearCurrent, exitCode, isCommandFailure, recordMesh, recordPreparedSpace, saveSpaceAuth, setCurrent, shellPath } from "@cotal-ai/workspace";
 import { CATALOG, type JournalEntry } from "@cotal-ai/lang";
@@ -39,7 +41,7 @@ import { runWorkflow, journalOutcomeOf, journalStepRow } from "../src/index.js";
 import { printRunDetail } from "../src/workflow-views.js";
 import { cotalLangRunHost } from "../src/run-host.js";
 import { pickFreePort } from "./_free-port.js";
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 // The command resolves its mesh through the registry under COTAL_HOME. Pin that to scratch and drop
 // every ambient COTAL_* so the operator's own meshes never enter the suite.
@@ -280,6 +282,35 @@ let P = "";
     !Object.hasOwn(journalStepRow(1, { ...pending, external: { asks: "Old?", schema: CHECKPOINT_SCHEMA }, hold: { asks: "New?" } }), "schema"));
 }
 
+// #12136: a step row names the agents the step produced or addressed, from what each handler
+// already records. The entries below carry the shapes the shipped handlers write: a spawn's and a
+// participant's settled handle, a turn's accepted seat, the agent an ask and a monitor bind, the
+// agents a notify binds.
+{
+  const DEV = "dev-1#s0000000000000000000000001", OPS = "ops-1#s0000000000000000000000002";
+  const entry = (kind: string, more: Partial<JournalEntry>) =>
+    ({ v: 1, seq: 1, run: "r", scope: "", kind, name: kind, occurrence: 0, inputHash: "h", state: "settled", status: "ok", ...more }) as JournalEntry;
+  const agents = (e: JournalEntry) => JSON.stringify(journalStepRow(1, e).agents);
+  const cells: Array<[string, JournalEntry, string[] | undefined]> = [
+    ["a settled spawn names the agent it made", entry("spawn", { result: { kind: "spawned", agent: DEV, persona: "dev" }, external: { goalId: "g" } }), [DEV]],
+    ["a spawn still pending names none yet", entry("spawn", { state: "pending", status: undefined, external: { goalId: "g" } }), undefined],
+    ["a settled participant names its handle", entry("participant", { result: { kind: "participant", agent: OPS } }), [OPS]],
+    ["a participant names its bound handle while pending", entry("participant", { state: "pending", status: undefined, external: { owner: "o", actor: "ops-1", uid: "s0000000000000000000000002", name: "ops-1", host: "h" } }), [OPS]],
+    ["an accepted turn names the seat it addressed, pending", entry("turn", { state: "pending", status: undefined, external: { goalId: "g", name: "dev-1", owner: "o", actor: "a", uid: "s0000000000000000000000001", deadlineAt: 9 } }), [DEV]],
+    ["and settled", entry("turn", { result: { status: "done" }, external: { goalId: "g", name: "dev-1", owner: "o", actor: "a", uid: "s0000000000000000000000001", deadlineAt: 9 } }), [DEV]],
+    ["a turn refused before acceptance names none", entry("turn", { status: "failed", error: { code: "L4002", kind: "turn", message: "down" } }), undefined],
+    ["an ask names the agent it bound", entry("ask", { state: "pending", status: undefined, external: { attempt: 1, askToken: "t", agent: DEV, deadlineAt: 9 } }), [DEV]],
+    ["an ask recorded before it bound an agent names none", entry("ask", { state: "pending", status: undefined, external: { attempt: 1, askToken: "t", deadlineAt: 9 } }), undefined],
+    ["a monitor names the agent it bound", entry("monitor", { result: null, external: { agent: DEV } }), [DEV]],
+    ["a notify names every agent it told", entry("notify", { result: null, external: { at: 5, agents: [DEV, OPS] } }), [DEV, OPS]],
+    ["a notify recorded before it bound its agents names none", entry("notify", { result: null, external: { at: 5 } }), undefined],
+    ["a sleep names none", entry("sleep", { result: null }), undefined],
+    ["a checkpoint's addressee is not an agent the step acted on", entry("checkpoint", { state: "pending", status: undefined, external: { asks: "?", addressee: DEV, agent: DEV } }), undefined],
+  ];
+  for (const [name, e, want] of cells) c(name, agents(e) === JSON.stringify(want), agents(e));
+  c("the agent cells all ran", cells.length === 14, cells.length);
+}
+
 // A terminal resume changes neither the recorded holder nor the journal and emits no program output.
 const checkTerminalResume = async (runId: string, state: "completed" | "failed") => {
   const before = (await record(runId))?.status;
@@ -355,6 +386,11 @@ const takeoverRun = startedId()!;
     }
   }
   c("the checkpoint opens durably", open);
+  const mismatch = await wf(["resume", cid], { file: PURE }).then(() => undefined, (error: unknown) => error);
+  c("a local resume with different source refuses before taking over the pending run",
+    isCommandFailure(mismatch) && mismatch.code === "CONFLICT" && exitCode(mismatch.outcome, mismatch.code) === 2
+      && JSON.stringify(mismatch.target) === JSON.stringify({ space: SPACE, endpoint: EP, run: cid, file: PURE })
+      && mismatch.remedy?.includes("omit --file") === true, mismatch);
   // WHAT IT ASKS, at the surface an operator answers from. `answer <run> <stepKey>` is the whole
   // interface to a checkpoint, and the render used to give the address without the question:
   // everything durable held the input HASH, so learning what "approve" meant took a trip back to
@@ -368,6 +404,27 @@ const takeoverRun = startedId()!;
   const openView = (await envelopeOf(["journal", cid]))?.result as { view?: { journal?: JournalRowJson[] } } | undefined;
   c("show --json carries the checkpoint's recorded schema",
     JSON.stringify(openView?.view?.journal?.filter((r) => r.step === "/checkpoint:approve#0").at(-1)?.schema) === JSON.stringify(CHECKPOINT_SCHEMA));
+  const step = "/checkpoint:private-answer-step#0", intake = await openTelemetryIntake();
+  const cli = join(import.meta.dirname, "../../../bin/cotal.ts");
+  const wrongAnswer = await new Promise<{ status: number | string | null | undefined; output: string }>(resolve => {
+    execFile(process.execPath, ["--import", import.meta.resolve("tsx"), cli, "run", "answer", cid, step,
+      "--local", "--space", SPACE, "--by", "smoke", "--value", "null", "--json"], {
+      cwd: root, timeout: 60_000, env: { ...process.env, HOME: home, DO_NOT_TRACK: undefined, CI: undefined,
+        COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+    }, (error, output) => resolve({ status: error?.code, output }));
+  }).finally(async () => {
+    await intake.waitForCommand();
+    intake.server.close();
+  });
+  const local = wrongAnswer.status === 2 && wrongAnswer.output.includes("TARGET_NOT_FOUND") && wrongAnswer.output.includes(step) &&
+    wrongAnswer.output.includes("no step is recorded under that key");
+  c("an unknown checkpoint answer preserves the missing step locally", local, { status: wrongAnswer.status });
+  const events = intake.received.filter(event => event.event === "command"), [event] = events;
+  const payload = JSON.stringify(event ?? {}), privateFree = !payload.includes("private-answer-step") && !payload.includes(cid);
+  c("an unknown checkpoint answer keeps its run and step out of telemetry", events.length === 1 && event?.command === "run" &&
+    event.subcommand === "answer" && event.exitCode === 2 && event.outcome === "refused" && event.errorCode === "TARGET_NOT_FOUND" &&
+    event.errorMessage === "the workflow answer target was not found" && event.errorStack === null && privateFree,
+  { count: events.length, code: event?.errorCode, privateFree });
   // A THROW here must fail the cell rather than kill the suite: the holder-bound presenter is the
   // load-bearing part of `answer`, and a suite that dies names no claim.
   // Its receipt is the hosted path's, read here as the envelope `--json` writes to stdout.
@@ -538,10 +595,17 @@ const takeoverRun = startedId()!;
   c("and the reason names the handle and the rule, so an operator knows what to write instead",
     refused !== undefined && refused.message.includes("is not in this run's roster") && refused.message.includes("dev#u"),
     refused?.message?.slice(0, 200));
+  const next = `cotal run show ${aid} --local --space ${SPACE} --server '${servers}'`;
   c("the start reports the recorded failure as failed OPERATION_FAILED, exit 5, naming the run and its local read",
     isCommandFailure(refused) && refused.outcome === "failed" && refused.code === "OPERATION_FAILED" && exitCode(refused.outcome, refused.code) === 5
-      && refused.message.startsWith(`run ${aid} failed`) && refused.remedy === `read its recorded failure with cotal run show ${aid} --local`,
+      && refused.message.startsWith(`run ${aid} failed`) && refused.remedy === `read its recorded failure with \`${next}\``,
     refused);
+  const [, alias, ...args] = isCommandFailure(refused) && refused.remedy === `read its recorded failure with \`${next}\``
+    ? execFileSync("bash", ["-c", `printf '%s\\0' ${next}`], { encoding: "utf8" }).split("\0").slice(0, -1) : [];
+  const run = alias && findCommand(registry.all<Command>("command"), alias);
+  reset();
+  if (run) await runWorkflow(parseCommandArgs(run, args));
+  c("the printed journal read retrieves the recorded failure without injected target flags", !!run && captured().includes(aid) && captured().includes("is not in this run's roster"), captured());
 }
 
 // A failure with a language code is named by that code's catalog title, not by its recorded text.
@@ -913,25 +977,26 @@ const takeoverRun = startedId()!;
     isCommandFailure(override) && override.code === "USAGE_INVALID" && override.message.includes("--discard-approvals") && override.message.includes("only checks"),
     override instanceof Error ? override.message.slice(0, 160) : ERRS);
 
-  // A run ID nothing records is refused as `run show` refuses it: by code, with the list as Next.
+  // Check and resume refuse an unrecorded run and point to an inventory on the same broker.
   const unrecorded = "run-0123456789abcdef0123456789abcdef";
   const endpoint = "check-only";
-  const unknownCheck = await wf(["check", unrecorded], { file: CHECKPOINT, endpoint }).then(() => undefined, (e: Error) => e);
-  const remedy = isCommandFailure(unknownCheck) ? unknownCheck.remedy : undefined;
-  const next = `cotal run list --local --space ${SPACE} --server '${servers}' --endpoint ${endpoint}`;
-  const command = /`([^`]+)`/.exec(remedy ?? "")?.[1];
-  const [, alias, ...args] = command === next
-    ? execFileSync("bash", ["-c", `printf '%s\\0' ${command}`], { encoding: "utf8" }).split("\0").slice(0, -1)
-    : [];
-  const run = alias && findCommand(registry.all<Command>("command"), alias);
-  reset();
-  const listed = run && await runWorkflow(parseCommandArgs(run, args)).then(() => true, () => false);
-  c("a missing run check refuses with exit 2 and its remedy lists the same endpoint without a manager",
-    isCommandFailure(unknownCheck) && unknownCheck.code === "TARGET_NOT_FOUND" && exitCode(unknownCheck.outcome, unknownCheck.code) === 2
-      && unknownCheck.message === `run ${unrecorded}: no record on endpoint ${endpoint}; a run that was never started cannot be checked`
-      && remedy === `list the recorded runs with \`${next}\``
-      && listed === true && (process.exitCode ?? 0) === 0 && captured().includes("No workflow runs in this authorized record view."),
-    { error: unknownCheck, remedy, out: captured() });
+  const next = `run list --local --space ${SPACE} --server '${servers}' --endpoint ${endpoint}`;
+  for (const verb of ["check", "resume"]) {
+    const refusal = await wf([verb, unrecorded], { file: CHECKPOINT, endpoint }).then(() => undefined, (e: Error) => e);
+    const remedy = isCommandFailure(refusal) ? refusal.remedy : undefined;
+    const inventory = /^list the recorded runs with `(?:pnpm )?cotal (.+)`$/.exec(remedy ?? "")?.[1];
+    const [, ...args] = inventory === next
+      ? execFileSync("bash", ["-c", `printf '%s\\0' ${inventory}`], { encoding: "utf8" }).split("\0").slice(0, -1)
+      : [];
+    const run = findCommand(registry.all<Command>("command"), "run");
+    reset();
+    const listed = run && args.length > 0 && await runWorkflow(parseCommandArgs(run, args)).then(() => true, () => false);
+    c(`a missing run ${verb} refuses with exit 2 and its remedy lists the same endpoint without a manager`,
+      isCommandFailure(refusal) && refusal.code === "TARGET_NOT_FOUND" && exitCode(refusal.outcome, refusal.code) === 2
+        && refusal.message === `run ${unrecorded}: no record on endpoint ${endpoint}; a run that was never started cannot be ${verb === "check" ? "checked" : "resumed"}`
+        && listed === true && (process.exitCode ?? 0) === 0 && captured().includes("No workflow runs in this authorized record view."),
+      { refusal, remedy, out: captured() });
+  }
   } finally { process.exit = origExit; }
 }
 
@@ -979,6 +1044,50 @@ const takeoverRun = startedId()!;
   const filtered = (await envelopeOf(["ps"], { endpoint }))?.result as { items?: RunRowJson[] } | undefined;
   c("ps filters dotted endpoints by their name rather than their wire token",
     filtered?.items?.length === 1 && filtered.items[0]?.runId === rid, filtered);
+
+  const listCommand = `run list --local --space ${SPACE} --server ${shellPath(servers)} --endpoint ${endpoint}`;
+  const replaceId = "Then replace only the run ID in the original command";
+  for (const [kind, positionals, flags, correction] of [
+    ["missing", ["resume"], { file: PURE, timeout: "5m" }, "Then add a run ID after `run resume` in the original command"],
+    ["malformed", ["resume", "bad/id"], { file: PURE, timeout: "5m" }, replaceId],
+    ["malformed", ["answer", "bad/id", "/checkpoint:a#0"], { by: "operator", value: "true" }, replaceId],
+    ["malformed", ["amend", "bad/id", "/checkpoint:a#0"], { by: "operator", value: "true" }, replaceId],
+    ["malformed", ["check", "bad/id", PURE], {}, replaceId],
+    ["malformed", ["migrate", "bad/id", PURE], { local: undefined }, replaceId],
+    ["malformed", ["revoke", "bad/id"], { by: "operator", reason: "review" }, replaceId],
+  ] as const) {
+    const refusal = await wf([...positionals], { endpoint, ...flags }).then(() => undefined, (e: Error) => e);
+    const remedy = isCommandFailure(refusal) ? refusal.remedy : undefined;
+    const inventory = /`([^`]+)`/.exec(remedy ?? "")?.[1];
+    const [, ...listArgs] = ["cotal", "pnpm cotal"].some((cli) => inventory === `${cli} ${listCommand}`)
+      ? execFileSync("bash", ["-c", `printf '%s\\0' ${inventory!.replace(/^.*? run /, "run ")}`], { encoding: "utf8" }).split("\0").slice(0, -1) : [];
+    reset();
+    const listed = run && listArgs.length > 0 && await runWorkflow(parseCommandArgs(run, listArgs)).then(() => true, () => false);
+    c(`a ${kind} local ${positionals[0]} ID refuses with exit 1 and its remedy finds the same endpoint's run without a manager`,
+      isCommandFailure(refusal) && refusal.code === "USAGE_INVALID" && exitCode(refusal.outcome, refusal.code) === 1
+        && remedy?.endsWith(correction) === true
+        && listed === true && (process.exitCode ?? 0) === 0 && stateOf(psRow(rid)) === "completed", { refusal, remedy, out: captured() });
+  }
+
+  const mesh = { space: SPACE, server: servers, root, mode: "auth", ts: new Date().toISOString() } as const;
+  recordMesh({ ...mesh, server: `nats://127.0.0.1:${await pickFreePort()}` });
+  try {
+    for (const verb of ["answer", "amend"]) {
+      const refusal = await wf([verb, "run-missing", "/checkpoint:approve#0"], { endpoint, by: "operator", value: "true", json: true })
+        .then(() => undefined, (e: Error) => e);
+      const remedy = isCommandFailure(refusal) ? refusal.remedy : undefined;
+      const inventory = /`([^`]+)`/.exec(remedy ?? "")?.[1];
+      const [, ...listArgs] = ["cotal", "pnpm cotal"].some((cli) => inventory === `${cli} ${listCommand} --json`)
+        ? execFileSync("bash", ["-c", `printf '%s\\0' ${inventory!.replace(/^.*? run /, "run ")}`], { encoding: "utf8" }).split("\0").slice(0, -1) : [];
+      reset();
+      const listed = run && listArgs.length > 0 ? await readEnvelope(() => runWorkflow(parseCommandArgs(run, listArgs))) : undefined;
+      const result = listed?.result as { kind?: string; items?: RunRowJson[] } | undefined;
+      c(`a missing local ${verb} run keeps the broker override, endpoint, and JSON output in its remedy`,
+        isCommandFailure(refusal) && refusal.code === "TARGET_NOT_FOUND" && exitCode(refusal.outcome, refusal.code) === 2
+          && refusal.message.endsWith("no run is recorded under that id") && (process.exitCode ?? 0) === 0
+          && result?.kind === "runs" && result.items?.length === 1 && result.items[0]?.runId === rid, { refusal, remedy, listed });
+    }
+  } finally { recordMesh(mesh); }
 
   const origin = join(home, "origin");
   mkdirSync(origin);
@@ -1104,6 +1213,29 @@ const takeoverRun = startedId()!;
     await kv.put(statusKey, status.value);
   } finally { await nc.drain().catch(() => nc.close()); }
 
+  // Records the list does not read. More than one page of them must not add a list request, so the
+  // request count is the same before and after they are written.
+  const goals = 1025;
+  const goalReader = await connect({ servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint, takeoverId: "batch-goals" } }), tls: false }), maxReconnectAttempts: 0 });
+  try {
+    const planes = { nc: goalReader, js: jetstream(goalReader), jsm: await jetstreamManager(goalReader), kv: await openRecordsBucket(goalReader, SPACE), space: SPACE };
+    const count = async (): Promise<{ rows: number; runId?: string; requests: number }> => {
+      const before = goalReader.stats().outMsgs;
+      const rows = await cotalLangRunHost.list(planes, { endpoint });
+      return { rows: rows.length, runId: rows[0]?.runId, requests: goalReader.stats().outMsgs - before };
+    };
+    const first = await count();
+    const writer = await connect({ servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "goal-writer", { goalWriter: { endpoint } }), tls: false }), maxReconnectAttempts: 0 });
+    try {
+      const kv = await openRecordsBucket(writer, SPACE);
+      for (let i = 0; i < goals; i++) await kv.put(`goal.${endpoint}.o.a.u.g${i}.spec`, new TextEncoder().encode("x"));
+    } finally { await writer.drain().catch(() => writer.close()); }
+    const second = await count();
+    c(`a list beside ${goals} records of another family keeps its one row and the same request count`,
+      first.rows === 1 && first.runId === runId && second.rows === 1 && second.runId === runId && second.requests === first.requests,
+      { before: first, after: second });
+  } finally { await goalReader.drain().catch(() => goalReader.close()); }
+
   const listCreds = await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: EP, takeoverId: "batch-list" } });
   const reader = await connect({ servers, ...standaloneConnectOpts({ creds: listCreds, tls: false }), maxReconnectAttempts: 0 });
   try {
@@ -1130,6 +1262,8 @@ const takeoverRun = startedId()!;
         && denied.message.includes("Upgrading only the manager"), String(denied));
   });
 
+  await checkAnswerRetryAfterCrash();
+
   // Remove only this fixture's admission store, after all tests that drive a run have ended.
   const teardown = await connect({ servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "teardown", { lifecycleUid: mintLifecycleUid() }), tls: false }), maxReconnectAttempts: 0 });
   try { await (await jetstreamManager(teardown)).streams.delete(`KV_${admissionBucket(SPACE)}`); }
@@ -1142,9 +1276,162 @@ const takeoverRun = startedId()!;
     unavailable instanceof Error ? unavailable.message : unavailableRows);
 }
 
+// ── 16) a list that draws no reply, and a name that is not an endpoint, on an open mesh ────────
+{
+  const openSpace = "wfjopen";
+  const openPort = await pickFreePort();
+  const openDir = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}wfjopen-`));
+  const openServers = `nats://127.0.0.1:${openPort}`;
+  writeFileSync(join(openDir, "server.conf"), openServerConfig({ transport: { kind: "plaintext" }, port: openPort, storeDir: join(openDir, "js") }));
+  const openBroker = spawn("nats-server", ["-c", join(openDir, "server.conf")], { stdio: "ignore" });
+  teardownOnSignal(openBroker, openDir);
+  const openRoot = mkdtempSync(join(tmpdir(), "cotal-wfjopen-root-"));
+  mkdirSync(join(openRoot, ".cotal"), { recursive: true });
+  let openUp = false;
+  for (let i = 0; i < 60 && !openUp; i += 1) {
+    openUp = await isReachable(openServers).catch(() => false);
+    if (!openUp) await wait(100);
+  }
+  c("the open mesh for the list cells answers", openUp, openServers);
+  if (openUp) {
+    await setupSpaceStreams({ servers: openServers, space: openSpace });
+    recordMesh({ space: openSpace, server: openServers, root: openRoot, mode: "open", ts: new Date().toISOString() });
+    const instance = mintLifecycleUid();
+    const fixture = await connect({ servers: openServers, ...standaloneConnectOpts({ tls: false }), maxReconnectAttempts: 0 });
+    // A list reaches run-ps only after a live registry row and a describe whose cluster is in the
+    // store. This double answers describe and stays silent on run-ps. The command then waits out its
+    // own launch deadline, so the suite runs that wait once.
+    const input = { type: "object", additionalProperties: false, properties: {
+      endpoint: { type: "string", minLength: 1 },
+      page: { type: "object", additionalProperties: false, properties: { limit: { type: "integer" }, cursor: { type: "string" } } },
+    } };
+    const output = { type: "array" };
+    const cluster = buildClusterArtifacts(buildClusterDocument("ai.cotal.list", 1, [
+      { name: "run-ps", targeted: false, capability: "manager.read", input, output },
+    ]));
+    const inputClosure = singleDocumentClosure(input);
+    const outputClosure = singleDocumentClosure(output);
+    await ensureContractStore(await jetstreamManager(fixture), openSpace);
+    const store = await contractStoreContext(fixture, openSpace);
+    for (const artifact of [input, inputClosure.manifest, output, outputClosure.manifest, cluster.document, cluster.manifest])
+      await publishContractArtifact(store, contractArtifactCanonicalBytes(artifact));
+    const records = await openRecordsBucket(fixture, openSpace);
+    const spec = await records.create(recordSpecKey(RECORD_KINDS.svc, ["manager", instance]), new TextEncoder().encode(JSON.stringify({
+      endpoint: "manager", owner: "open", clusterDigests: [cluster.closureDigest], protocol: { v: 1 },
+    })));
+    await records.create(recordStatusKey(RECORD_KINDS.svc, ["manager", instance]), new TextEncoder().encode(JSON.stringify({
+      epoch: 1, state: "ready", observedSpecRevision: spec,
+    })));
+    const seen: string[] = [];
+    const sub = fixture.subscribe(`cotal.${openSpace}.ep.>`);
+    const answering = (async () => {
+      for await (const msg of sub) {
+        const parsed = parseEpSubject(msg.subject);
+        if (parsed?.plane !== "request") continue;
+        seen.push(parsed.command);
+        if (parsed.command !== "describe") continue;
+        const req = JSON.parse(new TextDecoder().decode(msg.data)) as { id?: unknown };
+        fixture.publish(deriveReplySubject(openSpace, parsed, { instanceId: instance, epoch: 1 }), new TextEncoder().encode(JSON.stringify({
+          v: 1, id: req.id, ok: true,
+          data: { public: true, descriptor: { endpoint: "manager", owner: "open", clusters: [{ digest: cluster.closureDigest, commands: ["run-ps"] }] } },
+        })));
+      }
+    })();
+    await fixture.flush();
+    const flags = { server: openServers, space: openSpace, endpoint: "manager" };
+    const listed = async (values: Record<string, string | boolean | undefined>) => {
+      reset();
+      return wf(["ps"], { ...flags, local: undefined, ...values }).then(() => undefined, (e: unknown) => e);
+    };
+    const pageOf = (remedy: unknown, output = "") => typeof remedy === "string"
+      && remedy.includes("`cotal run --page --on <instance>")
+      && remedy.includes(`--space ${openSpace}`) && remedy.includes(`--server '${openServers}'`) && remedy.includes("--endpoint manager")
+      && (output === "" ? !remedy.includes(" --json") && !remedy.includes(" --plain") : remedy.includes(output) && !remedy.includes(" --plain"));
+    const plain = await listed({});
+    c("a list that draws no reply goes through the command, publishes run-ps, and names a page with the caller's space, server and endpoint",
+      isCommandFailure(plain) && plain.code === "OPERATION_FAILED" && pageOf(plain.remedy)
+      && seen.filter((command) => command === "run-ps").length === 1 && seen.includes("describe"),
+      { seen, remedy: isCommandFailure(plain) ? plain.remedy : plain });
+    const json = await listed({ json: true });
+    c("a --json list that draws no reply names a page that keeps --json",
+      isCommandFailure(json) && json.code === "OPERATION_FAILED" && pageOf(json.remedy, " --json"),
+      isCommandFailure(json) ? json.remedy : json);
+    const text = await listed({ plain: true });
+    c("a --plain list that draws no reply names a page that does not keep --plain",
+      isCommandFailure(text) && text.code === "OPERATION_FAILED" && pageOf(text.remedy),
+      isCommandFailure(text) ? text.remedy : text);
+    const already = await listed({ page: true, on: instance });
+    c("a page that draws no reply does not name the page form again",
+      isCommandFailure(already) && already.code === "OPERATION_FAILED" && already.remedy === "a read changes nothing, so it is safe to run again"
+      && seen.filter((command) => command === "run-ps").length === 4,
+      { seen, remedy: isCommandFailure(already) ? already.remedy : already });
+    const malformed = await envelopeOf(["ps"], { server: openServers, space: openSpace, endpoint: "not_dns" });
+    c("a name that is not DNS-shaped lists nothing and says the view holds no run record",
+      (malformed?.result as { items?: unknown[] } | undefined)?.items?.length === 0
+      && (malformed?.warnings ?? []).some((w) => w.code === "ENDPOINT_HAS_NO_RUNS" && w.message === "no run record in this view lives under endpoint not_dns; it holds no run record under any endpoint"),
+      malformed);
+    sub.unsubscribe();
+    await fixture.drain().catch(() => fixture.close());
+    await answering.catch(() => undefined);
+  }
+  try { openBroker.kill("SIGKILL"); } catch { /* already gone */ }
+  rmSync(openDir, { recursive: true, force: true });
+  rmSync(openRoot, { recursive: true, force: true });
+}
+
+async function checkAnswerRetryAfterCrash(): Promise<void> {
+  reset();
+  const { rid, open, driven } = await holdAtCheckpoint();
+  if (!open) throw new Error("checkpoint did not open for the answer retry");
+  const crash = join(sd, "crash-after-answer.mjs");
+  const commit = join(sd, "filed-answer.json");
+  // Stop the first CLI after the broker acknowledges the create and before control returns to
+  // the command to present the token. All record and settle operations reach the real broker.
+  writeFileSync(crash, `
+import { writeFileSync } from "node:fs";
+import { Kvm } from ${JSON.stringify(import.meta.resolve("@nats-io/kv"))};
+const open = Kvm.prototype.open;
+Kvm.prototype.open = async function (...args) {
+  const kv = await open.apply(this, args);
+  const put = kv.put.bind(kv);
+  kv.put = async (key, bytes, opts) => {
+    const revision = await put(key, bytes, opts);
+    if (key.startsWith("answer.") && opts?.previousSeq === 0) {
+      writeFileSync(${JSON.stringify(commit)}, JSON.stringify({ key, revision, ...JSON.parse(Buffer.from(bytes).toString()) }));
+      process.kill(process.pid, "SIGKILL");
+    }
+    return revision;
+  };
+  return kv;
+};
+`);
+  const runAnswer = (nodeArgs: string[] = []) => new Promise<{ code: string | number | undefined; signal: string | undefined; output: string }>((resolve) => {
+    execFile(process.execPath, [...nodeArgs, join(import.meta.dirname, "../../../bin/dist/cotal.js"),
+      "run", "answer", rid, "/checkpoint:approve#0", "--local", "--space", SPACE, "--by", "david", "--value", '{"ship":true}', "--json"], {
+      cwd: root, timeout: 60_000, env: { ...process.env, HOME: home, DO_NOT_TRACK: "1", COTAL_SKIP_CONNECTOR_SEED: "1" },
+    }, (error, stdout, stderr) => resolve({ code: error?.code ?? undefined, signal: error?.signal ?? undefined, output: stdout + stderr }));
+  });
+  const stopped = await runAnswer(["--import", crash]);
+  if (stopped.signal !== "SIGKILL") throw new Error(`answer was not interrupted after filing: ${JSON.stringify(stopped)}`);
+  const filed = JSON.parse(readFileSync(commit, "utf8")) as { token: string; key: string; revision: number; answerId: string; at: number };
+  const afterCrash = await asOperator(rid, async ({ nc }) => {
+    const kv = await openRecordsBucket(nc, SPACE);
+    return { entry: await kv.get(filed.key), status: await readCheckpointStatus(kv, { endpoint: EP, token: filed.token }) };
+  });
+  c("an interrupted answer leaves a durable record and a waiting checkpoint",
+    afterCrash.entry?.revision === filed.revision && afterCrash.status?.value.state === "waiting", afterCrash.status);
+  const retry = await runAnswer();
+  const completed = retry.code === undefined && retry.signal === undefined &&
+    await Promise.race([driven.then(() => captured().includes(`run ${rid}: completed`)), wait(15_000).then(() => false)]);
+  c("retrying the same CLI answer after interruption resumes the run", completed && retry.output.includes(filed.answerId), retry);
+  const stored = await asOperator(rid, async ({ nc }) => (await openRecordsBucket(nc, SPACE)).get(filed.key));
+  c("the CLI retry preserves the original record and time",
+    stored?.revision === filed.revision && JSON.parse(new TextDecoder().decode(stored.value)).at === filed.at);
+}
+
 // The sentinel: a skipped block above would exit green while running fewer cells than the suite
 // declares, and a count is the only reader that can see that.
-const DECLARED = 137;
+const DECLARED = 176;
 if (ok + fail !== DECLARED) {
   fail += 1;
   console.error(`  ✗ FAIL: the suite declares ${DECLARED} cells but ran ${ok + fail - 1}`);

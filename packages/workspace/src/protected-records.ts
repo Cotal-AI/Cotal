@@ -3,7 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { acquireLock, ensureDirNoSymlink, hardenPrivate, mkSecretDir, realDirNoSymlink, writeSecretFileAtomic } from "@cotal-ai/core";
+import { assertWindowsHomeWriters, keepPrivateDir } from "./private-dir.js";
 import { CommandFailure, isCommandFailure } from "./output.js";
+import type { ProtectedLinkChecks } from "./protected-link-write.js";
 import { homeCotalDir } from "./cotal-home.js";
 import { spaceKey } from "./auth-paths.js";
 
@@ -52,9 +54,16 @@ function privateDirectoryGap(path: string, stat: Stats): { reason: string; remed
  *  home or a folder above it (the rule of {@link protectedLocalEntry}), the write is refused, naming
  *  each path with the chmod that fixes it, and nothing is written. Otherwise the home is created, or an
  *  owned home others can only read is tightened, to the private folder the record store requires.
- *  Windows keeps its access-list model, so only POSIX checks. */
+ *  On Windows the existing home is checked through its access list. */
 export function prepareCotalHomeForWrite(): void {
+  const home = assertCotalHomeWriteProtection();
+  keepPrivateDir(home);
+}
+
+/** Verify the Cotal home path for a write without creating or tightening any directory. */
+export function assertCotalHomeWriteProtection(): string {
   const home = homeCotalDir();
+  if (localRecordAccess() === "windows-acl") assertWindowsHomeWriters(home);
   if (localRecordAccess() === "posix") {
     let dir = home;
     while (!lstatSync(dir, { throwIfNoEntry: false }) && dirname(dir) !== dir) dir = dirname(dir);
@@ -66,7 +75,7 @@ export function prepareCotalHomeForWrite(): void {
       throw new CommandFailure(e.outcome, e.code, `${e.message}; nothing was written`, { remedy: e.remedy, target: e.target });
     }
   }
-  mkSecretDir(home);
+  return home;
 }
 
 /** A permission error reading the record store at `path`, as the refusal that names the folder
@@ -176,6 +185,8 @@ function assertLocalNameServices(text: string): void {
   }
 }
 
+const PROOF_UNAVAILABLE = "the private-group proof is unavailable";
+
 /** Debian OpenSSH's user-private-group rule (user-group-modes.patch): the group is the caller's
  *  primary group, it lists no other member, and no other account has it as its primary group.
  *  The account list counts only when /etc/nsswitch.conf names local sources alone.
@@ -193,7 +204,7 @@ export function privateGroupGap(accounts: AccountDatabase, uid: number, gid: num
     if (all.some((row) => row.gid === gid && row.uid !== uid)) return "another account has its group as its primary group";
     return undefined;
   } catch (error) {
-    return `the private-group proof is unavailable: ${(error as Error).message}`;
+    return `${PROOF_UNAVAILABLE}: ${(error as Error).message}`;
   }
 }
 
@@ -217,9 +228,9 @@ export function protectedPathPolicy(accounts: AccountDatabase, extendedAcl: (pat
 /** Runs a system read from PATH with a 2 second limit and a 4 MiB output limit. Proving a group
  *  takes up to three `getent` reads, and each group-writable path a `getfacl` read or, when
  *  getfacl is absent, a Python extended-attribute read. */
-function boundedRead(label: string, command: "getent" | "getfacl" | "python3", args: readonly string[]): string {
+function boundedRead(label: string, command: "getent" | "getfacl" | "python3", args: readonly string[], inherited?: number): string {
   if (process.platform !== "linux") throw new Error("it is checked only on Linux");
-  const result = spawnSync(command, args, { encoding: "utf8", timeout: 2000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+  const result = spawnSync(command, args, { encoding: "utf8", timeout: 2000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "ignore", ...(inherited === undefined ? [] : [inherited])] });
   const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
   if (code === "ENOENT") throw Object.assign(new Error(`${command} is not installed`), { code });
   if (code === "ETIMEDOUT") throw new Error(`${label} timed out`);
@@ -253,15 +264,15 @@ const systemAccounts: AccountDatabase = {
   group: (gid) => boundedRead("getent group", "getent", ["group", String(gid)]),
   users: () => boundedRead("getent passwd", "getent", ["passwd"]),
 };
-/** Read ACL presence without getfacl, retaining the same fail-closed bounded system read. */
-function pythonAcl(path: string): string {
-  return boundedRead("python3 ACL read", "python3", ["-I", "-c", "import os,sys; attrs=os.listxattr(sys.argv[1], follow_symlinks=False); sys.stdout.write('extended ACL' if any(a in attrs for a in ('system.posix_acl_access', 'system.posix_acl_default')) else '')", path]);
-}
-const systemAcl = (path: string): string => {
-  try { return boundedRead("getfacl", "getfacl", ["--skip-base", "--absolute-names", "--", path]); }
+/** The access list of a path, or of an open folder, which the reading child holds as its descriptor 3
+ *  (`stdio` numbers its entries from 0). Python reads it only where getfacl is absent, under the same bounds. */
+const systemAcl = (entry: string | { fd: number }): string => {
+  const [path, inherited] = typeof entry === "string" ? [entry, undefined] : ["/proc/self/fd/3", entry.fd];
+  try { return boundedRead("getfacl", "getfacl", ["--skip-base", "--absolute-names", "--", path], inherited); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return pythonAcl(path);
+    const attrs = inherited === undefined ? "os.listxattr(sys.argv[1], follow_symlinks=False)" : "os.listxattr(3)";
+    return boundedRead("python3 ACL read", "python3", ["-I", "-c", `import os,sys; attrs=${attrs}; sys.stdout.write('extended ACL' if any(a in attrs for a in ('system.posix_acl_access', 'system.posix_acl_default')) else '')`, path], inherited);
   }
 };
 
@@ -271,14 +282,14 @@ const systemPolicy = (): ProtectedPathPolicy => processPolicy ??= protectedPathP
 type EntryStat = Pick<Stats, "uid" | "gid" | "mode" | "isDirectory" | "isSymbolicLink">;
 
 /** One entry another local account could replace or write, and the kind of change that fixes it. */
-type ProtectionGap = { path: string; reason: string; fix: "physical" | "o-w" | "g-w" | "go-w" | "g-w-or-acl" };
+type ProtectionGap = { path: string; reason: string; fix: "physical" | "o-w" | "g-w" | "go-w" | "g-w-or-acl"; owned: boolean };
 
 /** Why an existing entry is not protected against other local writers, or nothing when it is. Root
  *  or the caller must own it. Group write needs the caller's proven user private group and no
  *  extended ACL, unless the directory is below an ancestor other accounts cannot search. World
  *  write is never accepted. An `ancestor` walk also accepts a root-owned sticky directory such as /tmp. */
 function protectionGap(path: string, stat: EntryStat, options: { ancestor?: boolean; policy?: ProtectedPathPolicy; privateAncestor?: boolean }): ProtectionGap | undefined {
-  const gap = (reason: string, fix: ProtectionGap["fix"]): ProtectionGap => ({ path, reason, fix });
+  const gap = (reason: string, fix: ProtectionGap["fix"]): ProtectionGap => ({ path, reason, fix, owned: stat.uid === (options.policy?.uid ?? process.getuid?.()) });
   if (stat.isSymbolicLink()) return gap("is a symbolic link", "physical");
   if (stat.uid !== 0 && stat.uid !== (options.policy?.uid ?? process.getuid!())) return gap("is owned by another account", "physical");
   if (options.ancestor && stat.isDirectory() && stat.uid === 0 && (stat.mode & 0o1000) !== 0) return undefined;
@@ -292,7 +303,7 @@ function protectionGap(path: string, stat: EntryStat, options: { ancestor?: bool
   if (group) return gap(`is group-writable and ${group}`, "g-w");
   let acl: string;
   try { acl = policy.extendedAcl(path); }
-  catch (error) { return gap(`is group-writable and the private-group proof is unavailable: ${(error as Error).message}`, "g-w-or-acl"); }
+  catch (error) { return gap(`is group-writable and ${PROOF_UNAVAILABLE}: ${(error as Error).message}`, "g-w-or-acl"); }
   return acl === "" ? undefined : gap("is group-writable and has an extended ACL", "g-w");
 }
 
@@ -302,18 +313,20 @@ const checkedPath = (path: CheckedPath): string => typeof path === "string" ? pa
 /** One refusal naming every gap, so a single change fixes them all. Paths that share a reason are
  *  listed together, and each kind of fix is one command over its paths. When links are the only
  *  gaps a physical path fixes, the remedy names the `checked` path with its links resolved. */
-function protectionRefusal(what: string, gaps: readonly ProtectionGap[], checked?: CheckedPath): CommandFailure {
+function protectionRefusal(what: string, gaps: readonly ProtectionGap[], checked?: CheckedPath, config = false): CommandFailure {
   const reasons = [...new Set(gaps.map((gap) => gap.reason))].map((reason) => {
     const paths = gaps.filter((gap) => gap.reason === reason).map((gap) => gap.path);
     return paths.length === 1 ? `${paths[0]} ${reason}` : `${paths.slice(0, -1).join(", ")} and ${paths.at(-1)} ${reason.replace(/^is /, "are ")}`;
   });
   // Once one entry needs `chmod go-w`, the other group and world gaps join that command, so the
   // refusal names one chmod.
-  const fixOf = (gap: ProtectionGap): ProtectionGap["fix"] => gaps.some((other) => other.fix === "go-w") && (gap.fix === "o-w" || gap.fix === "g-w") ? "go-w" : gap.fix;
-  const remedies = [...new Set(gaps.map(fixOf))].map((fix) => {
-    const paths = gaps.filter((gap) => fixOf(gap) === fix).map((gap) => shellPath(gap.path)).join(" ");
+  const repairable = config ? gaps.filter((gap) => gap.owned || gap.reason === "is a symbolic link") : gaps;
+  const fixOf = (gap: ProtectionGap): ProtectionGap["fix"] => repairable.some((other) => other.fix === "go-w") && (gap.fix === "o-w" || gap.fix === "g-w") ? "go-w" : gap.fix;
+  const remedies = [...new Set(repairable.map(fixOf))].map((fix) => {
+    const paths = repairable.filter((gap) => fixOf(gap) === fix).map((gap) => shellPath(gap.path)).join(" ");
     return fix === "physical" ? physicalRemedy(gaps, checked) : fix === "g-w-or-acl" ? `chmod g-w ${paths}, or install acl` : `chmod ${fix} ${paths}`;
   });
+  if (repairable.length !== gaps.length) remedies.push("use a folder you own, or ask its owner to protect it");
   const path = gaps[0]!.path;
   return new CommandFailure("refused", "PERMISSION_DENIED", `${what} is not protected against other local writers: ${reasons.join("; ")}`, { remedy: remedies.join("; "), target: gaps.length === 1 ? { path } : { path, paths: gaps.map((gap) => gap.path) } });
 }
@@ -342,6 +355,19 @@ export function localWriterGap(path: string, stat: EntryStat, ancestor = false):
   return { reason: gap.reason, ...(chmod ? { chmod } : {}) };
 }
 
+/** Why another local account could write the folder open as `fd`, or nothing when none can: the rule of
+ *  {@link protectionGap}, with nothing kept from an earlier check. The group's members are read now, and
+ *  the owner, the mode and the access list come from the descriptor, so they describe one folder. Throws
+ *  when that evidence could not be read, which says nothing about the folder. */
+export function openFolderWriterGap(fd: number): string | undefined {
+  if (localRecordAccess() !== "posix") throw new Error("is a folder whose writers this system cannot name");
+  const stat = fstatSync(fd), uid = process.getuid!();
+  if (!stat.isDirectory()) return "is not a folder";
+  const reason = protectionGap("", stat, { policy: { uid, privateGroupGap: (gid) => privateGroupGap(systemAccounts, uid, gid), extendedAcl: () => systemAcl({ fd }) } })?.reason;
+  if (reason?.includes(PROOF_UNAVAILABLE)) throw new Error(reason);
+  return reason;
+}
+
 /** Refuse an existing entry that another local account could replace or write; see
  *  {@link protectionGap} for the rule. `what` names the path the caller checks, for the refusal.
  *  These are POSIX owner, mode and link checks, so the Windows model skips them. */
@@ -356,49 +382,92 @@ export function assertProtectedEntry(what: string, path: string, stat: EntryStat
  *  the path for the refusal, such as "the project root". With `parentOf`, check the directory chain
  *  but keep the filename in the physical-path remedy. Returns whether an ancestor bars other local accounts. */
 export function protectedLocalDirectory(path: CheckedPath, what = "the path", policy?: ProtectedPathPolicy): boolean {
+  return checkLocalDirectory(path, what, false, policy);
+}
+
+function checkLocalDirectory(path: CheckedPath, what: string, config: boolean, policy?: ProtectedPathPolicy): boolean {
   const { gaps, privateAncestor } = directoryChainGaps(checkedPath(path), what, policy);
-  if (gaps.length) throw protectionRefusal(what, gaps, path);
+  if (gaps.length) throw protectionRefusal(what, gaps, path, config);
   return privateAncestor;
 }
 
 /** Resolve an existing directory only after checking each link's physical parent chain. The
  *  target and every path in its resolution chain must be protected against other local writers. */
 export function protectedResolvedDirectory(path: string, what = "the path"): string {
+  return resolveProtectedDirectory(path, what, false);
+}
+
+function resolveProtectedDirectory(path: string, what: string, config: boolean, leaf?: string): string {
   if (requireLocalRecordAccess() !== "posix") return realpathSync(path);
-  let pending = resolve(path), links = 0;
+  let pending = resolve(path), links = 0, link: string | undefined;
   for (;;) {
     let parent = resolve(sep);
     const segments = pending.slice(parent.length).split(sep).filter(Boolean);
     let followed = false;
     for (let index = 0; index < segments.length; index++) {
       if (segments[index] === ".") continue;
-      if (segments[index] === "..") { parent = dirname(parent); continue; }
+      if (segments[index] === "..") {
+        if (config) checkLocalDirectory(parent, what, true);
+        parent = dirname(parent);
+        continue;
+      }
       const entry = join(parent, segments[index]!);
-      if (lstatSync(entry).isSymbolicLink()) {
-        protectedLocalEntry(parent, what);
+      let stat: Stats;
+      try { stat = lstatSync(entry); }
+      catch (error) {
+        if (!config || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        const remedy = lstatSync(parent).uid !== process.getuid!() ? "use a path that exists inside a folder you own" : `create ${shellPath(entry)}, or use a path that exists`;
+        const detail = link === undefined ? `${entry} does not exist` : `${link} is a symbolic link to ${entry}, which does not exist`;
+        throw new CommandFailure("refused", "PERMISSION_DENIED", `${what} is not protected against other local writers: ${detail}`, { target: { path: entry }, remedy });
+      }
+      if (stat.isSymbolicLink()) {
+        if (config) checkConfigLink(entry, stat, parent, what);
+        else protectedLocalEntry(parent, what);
         if (++links > 40) throw new CommandFailure("refused", "PERMISSION_DENIED", `${what} has too many symbolic links`, { target: { path } });
+        link = entry;
         const target = readlinkSync(entry);
-        pending = `${isAbsolute(target) ? target : `${parent}${sep}${target}`}${sep}${segments.slice(index + 1).join(sep)}`;
+        const joined = isAbsolute(target) ? target : `${parent}${sep}${target}`;
+        pending = `${joined}${sep}${segments.slice(index + 1).join(sep)}`;
         followed = true;
         break;
       }
       parent = entry;
     }
     if (followed) continue;
-    protectedLocalDirectory(parent, what);
-    return parent;
+    // Check the final directory chain as a unit, including any leaf we must not follow.
+    const directory = leaf === undefined ? parent : join(parent, leaf);
+    checkLocalDirectory(directory, what, config);
+    return directory;
   }
 }
+
+/** The owner check makes the sticky-ancestor allowance safe for a config link. */
+function checkConfigLink(entry: string, stat: Stats, parent: string, what: string): void {
+  if (stat.uid !== 0 && stat.uid !== process.getuid!()) throw new CommandFailure("refused", "PERMISSION_DENIED", `${what} is not protected against other local writers: ${entry} is a symbolic link owned by another account`, { target: { path: entry }, remedy: "use a path whose links you or root own" });
+  const parentStat = lstatSync(parent);
+  if (parentStat.isDirectory() && parentStat.uid === 0 && (parentStat.mode & 0o1000) !== 0) checkLocalDirectory(parent, what, true);
+  else checkLocalEntry(parent, what, true);
+}
+
+/** Link traversal and ownership-sensitive remedies for preferences and trust files only. */
+export const configLinkChecks: ProtectedLinkChecks = {
+  resolved: (path, what, leaf) => resolveProtectedDirectory(path, what, true, leaf),
+  spelled: (path, what) => checkLocalDirectory(path, what, true),
+};
 
 /** {@link protectedLocalDirectory} for an existing file or directory and every directory above it,
  *  read together so one refusal names each gap in both. The entry itself is not accepted for being
  *  a root-owned sticky directory, as an ancestor is. */
 export function protectedLocalEntry(path: string, what = "the path", policy?: ProtectedPathPolicy): void {
+  checkLocalEntry(path, what, false, policy);
+}
+
+function checkLocalEntry(path: string, what: string, config: boolean, policy?: ProtectedPathPolicy): void {
   const entry = lstatSync(path);
   const { gaps, privateSubtree } = directoryChainGaps(dirname(path), what, policy);
   const gap = requireLocalRecordAccess() === "posix" ? protectionGap(path, entry, { policy, privateAncestor: privateSubtree && resolve(path) === path }) : undefined;
   if (gap) gaps.unshift(gap);
-  if (gaps.length) throw protectionRefusal(what, gaps, path);
+  if (gaps.length) throw protectionRefusal(what, gaps, path, config);
 }
 
 /** {@link protectedLocalEntry} for a directory together with the named entries in it, read together
@@ -411,7 +480,7 @@ export function protectedLocalEntries(directory: string, names: readonly string[
 }
 
 /** Every gap on `path` and the directories above it, deepest first. */
-function directoryChainGaps(path: string, what: string, policy?: ProtectedPathPolicy): { gaps: ProtectionGap[]; privateAncestor: boolean; privateSubtree: boolean } {
+function directoryChainGaps(path: string, what: string, policy?: ProtectedPathPolicy, descriptors?: ReadonlyMap<string, number>): { gaps: ProtectionGap[]; privateAncestor: boolean; privateSubtree: boolean } {
   const posix = requireLocalRecordAccess() === "posix";
   const gaps: ProtectionGap[] = [];
   const parents = [path];
@@ -424,7 +493,7 @@ function directoryChainGaps(path: string, what: string, policy?: ProtectedPathPo
   // other has search permission, an ACL cannot give it to a named user either.
   const checkSearch = posix && process.platform === "linux" && resolve(path) === path;
   for (const parent of parents.reverse()) {
-    const directory = lstatSync(parent);
+    const directory = descriptors ? fstatSync(descriptors.get(parent)!) : lstatSync(parent);
     if (!directory.isDirectory() && !directory.isSymbolicLink()) throw new CommandFailure("refused", "PERMISSION_DENIED", `${what} is not protected against other local writers: ${parent} is not a directory`, { target: { path: parent } });
     privateAncestor = privateSubtree;
     const gap = posix ? protectionGap(parent, directory, { ancestor: true, policy, privateAncestor }) : undefined;
@@ -432,6 +501,31 @@ function directoryChainGaps(path: string, what: string, policy?: ProtectedPathPo
     if (checkSearch && !gap && directory.isDirectory() && (directory.mode & 0o011) === 0) privateSubtree = true;
   }
   return { gaps: gaps.reverse(), privateAncestor, privateSubtree };
+}
+
+/** The one folder on the way to `paths` whose write access for others can be taken away so that all of them pass, or nothing when
+ *  more than one folder stands in the way or one needs another change. `descriptors` holds every folder of each path, opened. */
+export function directoryWriteRepair(paths: readonly string[], descriptors: ReadonlyMap<string, number>): { path: string; remove: number; group?: string } | undefined {
+  const uid = process.geteuid?.();
+  if (process.platform !== "linux" || !uid || uid !== process.getuid?.()) return;
+  const policy: ProtectedPathPolicy = {
+    uid,
+    privateGroupGap: gid => privateGroupGap(systemAccounts, uid, gid),
+    extendedAcl: entry => systemAcl({ fd: descriptors.get(entry)! }),
+  };
+  const gaps = new Map(paths.flatMap(path => directoryChainGaps(path, "the folder", policy, descriptors).gaps).map(gap => [gap.path, gap]));
+  const [gap] = gaps.values();
+  if (!gap || gaps.size !== 1) return;
+  const fd = descriptors.get(gap.path)!;
+  if (!gap.owned || gap.reason.includes(PROOF_UNAVAILABLE) || !["o-w", "g-w", "go-w"].includes(gap.fix) || systemAcl({ fd }) !== "") return;
+  const { gid, mode } = fstatSync(fd);
+  if (mode & 0o5000 || ((mode & 0o2000) && gid !== process.getegid?.() && !process.getgroups?.().includes(gid))) return;
+  if (gap.fix !== "g-w") return { path: gap.path, remove: gap.fix === "go-w" ? 0o022 : 0o002 };
+  const row = systemAccounts.group(gid);
+  groupMembers(row, gid); // Require exactly one entry that names the checked gid.
+  const group = row.split(":", 1)[0]!;
+  if (!/^[A-Za-z0-9_.-]{1,128}$/.test(group)) return;
+  return { path: gap.path, remove: 0o020, group };
 }
 
 export function protectedCredentialReference(path: string): void {
@@ -506,8 +600,15 @@ export class ProtectedRecordStore<T> {
   ) {}
 
   directory(create = false): string | undefined {
+    return this.directoryAt(homeCotalDir(), create);
+  }
+
+  readDirectoryAt(home: string): string | undefined {
+    return this.directoryAt(home, false);
+  }
+
+  private directoryAt(home: string, create: boolean): string | undefined {
     const access = requireLocalRecordAccess();
-    let home = homeCotalDir();
     if (create) prepareCotalHomeForWrite();
     try { privateDirectory(home, access); }
     catch (error) {
@@ -530,9 +631,9 @@ export class ProtectedRecordStore<T> {
     return found;
   }
 
-  read(name: string): LocalRecordSnapshot<T> | undefined {
+  read(name: string, home?: string): LocalRecordSnapshot<T> | undefined {
     localRecordName(name);
-    const dir = this.directory();
+    const dir = home === undefined ? this.directory() : this.readDirectoryAt(home);
     if (!dir) return undefined;
     const path = join(dir, `${spaceKey(name)}.json`);
     const bytes = readLocalRecordSource(path, RECORD_LIMIT, true);

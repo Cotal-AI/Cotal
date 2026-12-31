@@ -1,0 +1,3 @@
+# A Codex seat's approval policy and sandbox held to what its launch allows: set-option, a client
+# that widens behind the seat, and a relaunch outside the set.
+smoke:codex-fixed-options

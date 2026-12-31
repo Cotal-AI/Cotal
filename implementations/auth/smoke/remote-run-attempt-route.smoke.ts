@@ -21,8 +21,8 @@ import { connect } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  admissionBucket, contractArtifactCanonicalBytes, contractStoreContext, createEndpointStreams, createRunAdmission, createRunSpec, createSpaceAuth,
-  ensureAdmissionStore, ensureAuthorityStores, ensureIssuedStores, epAuthBucket, epRequestSubject,
+  admissionBucket, admissionKey, contractArtifactCanonicalBytes, contractStoreContext, createEndpointStreams, createRunAdmission, createRunSpec, createSpaceAuth,
+  ensureAdmissionStore, ensureAuthorityStores, ensureIssuedStores, epAuthBucket, EpEnvelopeError, epRequestSubject,
   epgateKey, mintCheckpoint, mintGeneration, mintLifecycleUid, newIdentity, openRecordsBucket,
   publishContractArtifact, recordSpecKey, RECORD_KINDS, remoteManagerActors, revokeRunAdmission, standaloneConnectOpts, wfjSubject, writeRunStatus,
   type IssuedCaller, type RemoteRunAttemptResult, type RemoteRunAttemptRequest,
@@ -101,6 +101,7 @@ try {
     ...gate, generation: 1, nameAuthorityRevision: 0,
   })));
 
+  let stopLedger: (() => Promise<void>) | undefined;
   const plane = await openAuthAuthorityPlane({
     server: servers,
     space: SPACE,
@@ -108,6 +109,7 @@ try {
     identityRoot: authDir,
     dataAccount: { pub: auth.account.pub, signingSeed: auth.account.signingSeed },
     log: () => {},
+    probePlaneDeath: ({ ledger }) => { stopLedger = ledger; },
   });
 
   const cap = "operator-cap-secret";
@@ -124,6 +126,7 @@ try {
     prepareManagedAgentRetirement: plane.prepareManagedAgentRetirement,
     scanManagerGoalIndex: plane.scanManagerGoalIndex,
     authorizeManagerAdmin: plane.authorizeManagerAdmin,
+    authorizeManagerSkills: plane.authorizeManagerSkills,
     admitManagerRun: plane.admitManagerRun,
     issueManagerRunAttempt: plane.issueManagerRunAttempt,
     secrets: new Map() as never,
@@ -508,6 +511,34 @@ try {
   c("unrecorded run without admission record refuses",
     unadmitRes.status === 403 && String(unadmitRes.body.error).includes("no admission record"), unadmitRes);
 
+  {
+    const unreadableRun = newRun();
+    await admissions.create(admissionKey("manager", unreadableRun), new TextEncoder().encode('{"version":1,'));
+    const request = {
+      ...baseReq,
+      requestId: `req-${mintLifecycleUid()}`,
+      registrationProof: proof,
+      attempt: { runId: unreadableRun, takeoverId: "t".repeat(16), epoch: 1, fencingToken: 1, driverId: newIdentity().id, mediatorId: newIdentity().id },
+    };
+    // The HTTP body carries only the sentence. Observe the native code before the route maps it.
+    let code: EpEnvelopeError["code"] | undefined;
+    httpCtx.issueManagerRunAttempt = async (args) => {
+      try {
+        return await plane.issueManagerRunAttempt(args);
+      } catch (error) {
+        if (error instanceof EpEnvelopeError) code = error.code;
+        throw error;
+      }
+    };
+    const unreadableRes = await postHttp(request).finally(() => {
+      httpCtx.issueManagerRunAttempt = plane.issueManagerRunAttempt;
+    });
+    const sentence = unreadableRes.body.error;
+    console.log(`unreadable attempt admission: status=${unreadableRes.status} code=${code} error=${JSON.stringify(sentence)}`);
+    c("attempt with an unreadable admission refuses as unavailable without mentioning cancel",
+      unreadableRes.status === 503 && code === "unavailable" && typeof sentence === "string" && sentence.length > 0 && !/cancel/i.test(sentence));
+  }
+
   // 18. Revocation refuses new attempts but leaves the read-only status operator available.
   const revRun = newRun();
   await admit(revRun);
@@ -556,6 +587,13 @@ try {
   c("request with both attempt and operator, or neither, refuses",
     bothRes.status === 403 && String(bothRes.body.error).includes("exactly one") &&
     neitherRes.status === 403 && String(neitherRes.body.error).includes("exactly one"), { bothRes, neitherRes });
+
+  await stopLedger!();
+  await plane.fenced;
+  const restarting = await postHttp({ ...baseReq, requestId: `req-${mintLifecycleUid()}`, registrationProof: proof,
+    operator: { id: newIdentity().id, takeoverId: "o".repeat(16), runId: first } });
+  c("a fenced issuer answers run credential issuance with HTTP 503", restarting.status === 503 &&
+    String(restarting.body.error).includes("is restarting"), restarting);
 
   await new Promise((r) => httpServer.close(r));
   await plane.close();

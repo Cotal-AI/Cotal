@@ -1,5 +1,5 @@
-import { CotalEndpoint, formatChatAge, parseSubject, partsToText, spacePrefix, chatSubject, type CompletionResult, type CotalMessage, type FlagSpec, type FlagValues, type ParsedArgs, type Subcommand, DEV_OWNER, chatHistDurable, chatStream, credsClaims, idFromCreds, subjectMatches } from "@cotal-ai/core";
-import { PermissionViolationError } from "@nats-io/transport-node";
+import { CotalEndpoint, PLUGIN_CHANNEL_ROOT, channelInAllow, channelRoute, formatChatAge, isConcreteChannel, parseSubject, partsToText, spacePrefix, chatWildcard, type CompletionResult, type CotalMessage, type FlagSpec, type FlagValues, type ParsedArgs, type Subcommand, DEV_OWNER, chatHistDurable, chatStream, pluginChannelStream, credsClaims, idFromCreds, subjectMatches } from "@cotal-ai/core";
+import { PermissionViolationError, TimeoutError } from "@nats-io/transport-node";
 import {
   brokerAddressForDisplay,
   CommandFailure,
@@ -27,21 +27,26 @@ import {
   spaceStreamsExpected,
   shownTime,
   concreteChannelProblem,
+  namedHistoryFilter,
 } from "@cotal-ai/workspace";
 import { credentialEnded } from "../lib/connect.js";
+import { dialEnded } from "../lib/dial-ended.js";
+import { spaceChoiceRemedy } from "../lib/choose-target.js";
 import { c } from "../ui.js";
 import { historyClear } from "./history-clear.js";
-import { historySetupFailureRecords } from "../lib/follow-setup-failure.js";
+import { exitAfterStreamSetupFailure, historySetupFailureRecords } from "../lib/stream-setup-failure.js";
 import { HISTORY_LIMIT_FLAGS, historyLimit, historyLimitRequest } from "./history-limit.js";
 import { declaredFrom } from "./send.js";
 import { completingFlagValue, positionalsForCompletion } from "../lib/completion.js";
 import { listDeclaredChannels } from "../lib/personas.js";
 import { streamsAbsent } from "../lib/space-streams.js";
+import { missingStreams } from "../lib/transient.js";
 import { brokerStoreWrite, storeDamageNotice } from "../lib/broker-store-health.js";
 import { scriptLine } from "../watch-data.js";
 import { registryFailure } from "../lib/registry-errors.js";
-import { displayRemedy, hasMovedStackRemedy } from "../lib/self-exec.js";
-import { recordTelemetryFailure } from "../telemetry.js";
+import { crossFolderRemedy, displayRemedy, hasMovedStackRemedy } from "../lib/self-exec.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
+import { terminalText } from "../lib/terminal-text.js";
 
 const dmsFlag = { name: "dms", type: "boolean", description: "read all accessible channels and DMs (needs a DM read grant). With clear, also clear DMs" } as const;
 const forceFlag = { name: "force", type: "boolean", description: "removed flag. Omit it from reads and previews" } as const;
@@ -81,14 +86,13 @@ const SEEN_IDS = 10_000;
 /** How many code units of a message a text or plain row shows. */
 const ROW_TEXT = 500;
 
-/** A message's text as a row shows it: whole up to `ROW_TEXT` code units, else cut there and marked
- *  with the code units not shown. `--limit` bounds messages, and one message can be close to a megabyte.
- *  `--json` carries the text as it was sent. The count is code units, the same measure `watch` uses. */
+/** A message's display row strips terminal controls from at most `ROW_TEXT` code units and marks
+ *  a cut with the number not shown. `--json` carries the full, unfiltered rendered text. */
 function rowText(text: string): string {
-  if (text.length <= ROW_TEXT) return text;
+  if (text.length <= ROW_TEXT) return terminalText(text);
   let head = text.slice(0, ROW_TEXT);
   if (/[\uD800-\uDBFF]/u.test(head.at(-1)!)) head = head.slice(0, -1);
-  return `${head}… (${text.length - head.length} text code units not shown; --json carries the whole text)`;
+  return `${terminalText(head)}… (${text.length - head.length} text code units not shown; --json carries the whole text)`;
 }
 /** How long a `--dms` read waits for the roster that names DM recipients before it shows principals. */
 const ROSTER_MS = 2_000;
@@ -98,6 +102,7 @@ const ROSTER_MS = 2_000;
 export interface HistoryItem {
   readonly seq: number | null;
   readonly id: string;
+  readonly replyTo?: string;
   readonly ts: string;
   readonly channel: string | null;
   readonly to: string | null;
@@ -196,6 +201,7 @@ function itemOf(msg: CotalMessage, where: { seq?: number; channel?: string }): H
   return {
     seq: where.seq ?? null,
     id: msg.id,
+    ...(typeof msg.replyTo === "string" ? { replyTo: msg.replyTo } : {}),
     ts: new Date(msg.ts).toISOString(),
     channel: where.channel ?? msg.channel ?? null,
     to: msg.to ?? null,
@@ -204,41 +210,56 @@ function itemOf(msg: CotalMessage, where: { seq?: number; channel?: string }): H
   };
 }
 
+function historyGrepText(text: string): string {
+  // Greek capital sigma lowercases to final sigma at the end of a word.
+  return text.toLowerCase().replaceAll("ς", "σ");
+}
+
 /** The window filters: `--since` against the sequence or time, `--from` against the sender's name or
  *  id, `--grep` against the text. */
 function keep(item: HistoryItem, since: Since | undefined, from: string | undefined, grep: string | undefined): boolean {
   if (since?.kind === "seq" && (item.seq === null || item.seq <= since.seq)) return false;
   if (since?.kind === "time" && Date.parse(item.ts) <= since.ms) return false;
   if (from !== undefined && item.from.name !== from && item.from.id !== from) return false;
-  if (grep !== undefined && !item.text.toLowerCase().includes(grep.toLowerCase())) return false;
+  if (grep !== undefined && !historyGrepText(item.text).includes(historyGrepText(grep))) return false;
   return true;
 }
 
 const denial = (e: unknown): boolean => /permission|not authori[sz]ed|read acl|may not read/i.test(e instanceof Error ? e.message : String(e));
 
-/** How a raw credential reads chat history, from the grants it carries. One that holds the bare
+type RoutingMode = ReturnType<CotalEndpoint["channelRoutingMode"]>;
+const reserved = (channel: string) => channel === PLUGIN_CHANNEL_ROOT || channel.startsWith(`${PLUGIN_CHANNEL_ROOT}.`);
+
+/** How a raw credential reads channel history, from the grants it carries. One that holds the bare
  *  multi-filter consumer create, as the observer and admin profiles do, reads across channels and
  *  gets `undefined`. An agent's reads one channel at a time through its own
  *  `chathist_<owner>-<actor>-<uid>` consumer: that lifecycle UID, and the channels the create grant
  *  names. One that may create no chat consumer at all reads no channel: no UID, and no channels. Any
  *  other shape, and a user bearer, gets `undefined`; a bearer's own lifecycle comes with the
  *  connection. */
-function credentialReader(conn: Connection): { lifecycleUid: string | undefined; channels: string[] } | undefined {
+function credentialReader(conn: Connection, mode?: RoutingMode): { lifecycleUid: string | undefined; channels: string[] } | undefined {
   if (conn.creds === undefined || conn.bearer !== undefined) return undefined;
   const allow = credsClaims(conn.creds).nats?.pub?.allow ?? [];
   const create = `$JS.API.CONSUMER.CREATE.${chatStream(conn.space)}`;
+  const pluginCreate = `$JS.API.CONSUMER.CREATE.${pluginChannelStream(conn.space)}`;
   if (allow.some((row) => subjectMatches(row, create))) return undefined;
-  const actor = idFromCreds(conn.creds), filter = `${spacePrefix(conn.space)}.chat.*.*.`;
+  const actor = idFromCreds(conn.creds);
   let lifecycleUid: string | undefined;
   const channels: string[] = [];
   for (const row of allow) {
-    if (!row.startsWith(`${create}.chathist_`)) continue;
-    const [name = "", ...tail] = row.slice(create.length + 1).split(".");
+    const prefix = row.startsWith(`${pluginCreate}.chathist_`) ? pluginCreate : create;
+    if (!row.startsWith(`${prefix}.chathist_`)) continue;
+    const [name = "", ...tail] = row.slice(prefix.length + 1).split(".");
     const uid = name.slice(name.lastIndexOf("-") + 1);
     try { if (name !== chatHistDurable(DEV_OWNER, actor, uid)) continue; } catch { continue; }
-    lifecycleUid ??= uid;
+    if (lifecycleUid !== undefined && lifecycleUid !== uid) return { lifecycleUid: undefined, channels: [] };
+    lifecycleUid = uid;
     const subject = tail.join(".");
-    if (subject.startsWith(filter)) channels.push(subject.slice(filter.length));
+    const parsed = parseSubject(subject);
+    if (!parsed || (parsed.kind !== "chat" && parsed.kind !== PLUGIN_CHANNEL_ROOT)) continue;
+    if (reserved(parsed.rest) && (mode === undefined || (mode === "isolated") !== (parsed.kind === PLUGIN_CHANNEL_ROOT))) continue;
+    const route = channelRoute(conn.space, "*", "*", parsed.rest, mode ?? "legacy");
+    if (route.subject === subject && prefix === `$JS.API.CONSUMER.CREATE.${route.stream}`) channels.push(parsed.rest);
   }
   if (lifecycleUid !== undefined) return { lifecycleUid, channels };
   return allow.some((row) => row.startsWith(`${create}.`) || subjectMatches(row, `${create}.reader`)) ? undefined : { lifecycleUid, channels };
@@ -311,14 +332,22 @@ export async function history(args: ParsedArgs): Promise<void> {
   } catch (error) {
     if (!v.follow || presentation !== "json" || snapshotWritten) throw error;
     // A refusal before the snapshot still belongs to the follow protocol, not a finite read.
+    const spaceRemedy = isConnectRefusal(error) ? spaceChoiceRemedy(error.cause, "history", args, args.raw) : undefined;
     const failure = isCommandFailure(error) ? error
-      : isConnectRefusal(error) ? error.failure(hasMovedStackRemedy(error.cause) ? displayRemedy : undefined)
+      : isConnectRefusal(error) ? error.failure(spaceRemedy !== undefined ? () => spaceRemedy
+        : error.parts?.restartRoot !== undefined ? crossFolderRemedy : hasMovedStackRemedy(error.cause) ? displayRemedy : undefined)
       : isMeshRegistryError(error) ? registryFailure(error)
       : new CommandFailure("unknown", "OPERATION_UNKNOWN", error instanceof Error ? error.message : String(error));
     recordTelemetryFailure(failure.outcome, failure.code, error);
-    for (const record of historySetupFailureRecords(args, failure)) writeStreamRecord(record);
-    process.exitCode = exitCode(failure.outcome, failure.code);
+    exitAfterStreamSetupFailure(historySetupFailureRecords(args, failure), exitCode(failure.outcome, failure.code));
   }
+}
+
+/** A named channel's refusal names the space, the channel and the credential's grant. Telemetry gets
+ *  fixed text instead; the local refusal keeps every word. */
+function channelRefusal(telemetryText: string, failure: CommandFailure): CommandFailure {
+  recordTelemetryError(telemetryText);
+  return failure;
 }
 
 async function readHistory(v: FlagValues<typeof historyFlags>, channel: string | undefined, limit: number, since: Since | undefined, presentation: ReturnType<typeof presentationOf>, markSnapshot: () => void): Promise<void> {
@@ -327,6 +356,7 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
   recordOperationSpace(conn.space);
   const errors: string[] = [];
   const reader = credentialReader(conn);
+  let connected = false;
   const ep = new CotalEndpoint({
     space: conn.space,
     servers: conn.server,
@@ -334,7 +364,10 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     ...(conn.mode === "user" ? { lifecycleUid: conn.epCaller?.uid } : reader?.lifecycleUid ? { lifecycleUid: reader.lifecycleUid } : {}),
     channels: [],
     consume: false,
+    readChannelRoutingProjection: true,
     registerPresence: false,
+    omitFromLiveMembership: true,
+    onConnection: () => { connected = true; },
     // A DM carries only its recipient's principal, so the roster names a recipient that sent nothing.
     watchPresence: Boolean(v.dms),
     card: { name: "history", kind: "endpoint" },
@@ -344,20 +377,36 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     await ep.start();
   } catch (e) {
     await ep.stop().catch(() => {});
+    const missing = await missingStreams(conn, e);
+    if (missing) throw missing;
+    const ended = connected ? undefined : dialEnded(e);
+    if (ended)
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the history reader's broker connection ${ended}`, {
+        target, cause: e, remedy: "Check the broker connection, then retry.",
+      });
     throw e;
   }
   let stopping = false;
   try {
     // A follow taps before it reads, so nothing sent between the read and the tap is lost; the
     // snapshot and the live feed are reconciled by message id.
-    const live = v.follow ? openLive(ep, conn, channel, Boolean(v.dms), reader?.channels, target) : undefined;
-    const { result, warnings } = await readWindow(ep, conn, { channel, dms: Boolean(v.dms), limit, since, from: v.from, grep: v.grep, target }).catch((e: unknown) => {
+    const mode = ep.channelRoutingMode();
+    if (channel !== undefined && reserved(channel)) {
+      if (mode === undefined) throw new CommandFailure("refused", "PERMISSION_DENIED", "the channel route is unknown", { target });
+      if (mode === "isolated" && since?.kind === "seq") throw usage("a chat stream sequence cannot select plugin history; give --since a time");
+    }
+    const live = v.follow ? openLive(ep, conn, channel, Boolean(v.dms), credentialReader(conn, mode)?.channels, target, mode) : undefined;
+    const { result, warnings } = await readWindow(ep, conn, { channel, dms: Boolean(v.dms), limit, since, from: v.from, grep: v.grep, target }, mode).catch((e: unknown) => {
       if (e instanceof CommandFailure) throw e;
+      if (e instanceof TimeoutError)
+        throw new CommandFailure("failed", "OPERATION_FAILED", "the history read timed out after connecting to the broker", {
+          target, cause: e, remedy: "Check the broker connection, then retry.",
+        });
       throw new CommandFailure("failed", "OPERATION_FAILED", `history could not be read: ${e instanceof Error ? e.message : String(e)}`, { target });
     });
     // Damage the space's broker on this machine logged since it started is named. A broker whose log
     // is not on this machine is not checked.
-    const damage = conn.root ? brokerStoreWrite(conn.root, conn.space) : undefined;
+    const damage = conn.root ? brokerStoreWrite(conn.root, conn.space, conn.server) : undefined;
     if (damage?.state === "damaged") warnings.push({ code: "STORE_DAMAGE_LOGGED", target, message: storeDamageNotice(damage) });
     // A channel the space lacks was read in full, and the stream was read as the broker serves it;
     // only the other warnings name a part not read.
@@ -396,33 +445,56 @@ interface WindowRequest {
   readonly target: unknown;
 }
 
-export async function readWindow(ep: CotalEndpoint, conn: Connection, req: WindowRequest): Promise<{ result: HistoryResult; warnings: OutputWarning[] }> {
-  const warnings: OutputWarning[] = [];
-  const user = conn.mode === "user";
-  // A credential that reads one channel at a time reads as a user-auth identity does.
-  const reader = user ? undefined : credentialReader(conn);
-  if (user && req.dms)
+/** The refusals a window takes from who is asking and what cursor it carries, before anything is
+ *  read. Each names the grant the identity does not hold, rather than the read that would fail. */
+function refuseUnreadableWindow(req: WindowRequest, who: { user: boolean; reader: boolean; namedPlugin: boolean }): void {
+  if (who.namedPlugin && !who.user && !who.reader)
+    throw new CommandFailure("refused", "PERMISSION_DENIED", "this credential has no scoped plugin history reader", { target: req.target });
+  if (who.user && req.dms)
     throw new CommandFailure("refused", "PERMISSION_DENIED", "DM history is readable only with the space signer's audit credential; a user-auth identity holds no DM read grant", { target: req.target });
-  if (reader && req.dms)
+  if (who.reader && req.dms)
     throw new CommandFailure("refused", "PERMISSION_DENIED", "DM history is readable only with the space signer's audit credential; this credential holds no DM read grant", { target: req.target });
-  if (user && req.since?.kind === "seq")
+  if (who.user && req.since?.kind === "seq")
     throw new CommandFailure("refused", "UNSUPPORTED", "stream-sequence cursors are not supported for user-auth history; give --since a time", { target: req.target });
-  if (reader && req.since?.kind === "seq")
+  if (who.reader && req.since?.kind === "seq")
     throw new CommandFailure("refused", "UNSUPPORTED", "stream-sequence cursors are not supported for a credential that reads one channel at a time; give --since a time", { target: req.target });
+}
 
-  // The channel list with its retained counts. A named channel needs it only for the count, so a
-  // failure there is a part not read; reading every channel needs it to know what to read.
-  let listed: { channel: string; messages: number }[] | undefined;
+/** The channel list with its retained counts. A named channel needs it only for the count, so a
+ *  failure there is a part not read; reading every channel needs it to know what to read. */
+async function listRetainedChannels(
+  ep: CotalEndpoint, conn: Connection, req: WindowRequest,
+  who: { mode?: RoutingMode; isolated: boolean; user: boolean; reader: boolean; namedPlugin: boolean },
+  warnings: OutputWarning[],
+): Promise<{ channel: string; messages: number }[] | undefined> {
+  if (who.namedPlugin) return undefined;
   try {
-    listed = await ep.listChannels();
+    return (await ep.listChannels()).filter(({ channel }) => {
+      if (!reserved(channel)) return true;
+      if (who.mode === "legacy") return true;
+      return who.isolated && (who.user || who.reader) && isConcreteChannel(channel);
+    });
   } catch (e) {
     if (req.channel === undefined) {
       if (denial(e)) throw new CommandFailure("refused", "PERMISSION_DENIED", `this identity may not list the channels of ${conn.space}: ${(e as Error).message}`, { target: req.target });
       throw e;
     }
     warnings.push({ code: "CHANNELS_UNREAD", target: req.target, message: `the channel list could not be read, so its retained count is unknown: ${(e as Error).message}` });
+    return undefined;
   }
-  const channels = req.channel !== undefined ? [req.channel] : (listed ?? []).map((row) => row.channel);
+}
+
+export async function readWindow(ep: CotalEndpoint, conn: Connection, req: WindowRequest, mode?: RoutingMode): Promise<{ result: HistoryResult; warnings: OutputWarning[] }> {
+  const warnings: OutputWarning[] = [];
+  const user = conn.mode === "user";
+  const isolated = mode === "isolated";
+  const namedPlugin = isolated && req.channel !== undefined && reserved(req.channel);
+  // A credential that reads one channel at a time reads as a user-auth identity does.
+  const reader = user ? undefined : credentialReader(conn, mode);
+  refuseUnreadableWindow(req, { user, reader: !!reader, namedPlugin });
+
+  const listed = await listRetainedChannels(ep, conn, req, { mode, isolated, user, reader: !!reader, namedPlugin }, warnings);
+  let channels = req.channel !== undefined ? [req.channel] : (listed ?? []).map((row) => row.channel);
 
   let read: HistoryItem[] = [];
   let olderRetained: boolean | null = null;
@@ -433,7 +505,14 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
     try {
       // One extra matching post locates the boundary even when other channels interleave.
       const limit = req.since?.kind === "seq" ? Math.min(req.limit + 1, Number.MAX_SAFE_INTEGER) : req.limit;
-      rows = await ep.multiChannelHistory(channels, { limit });
+      const filter = req.channel === undefined && conn.creds && !conn.bearer ? namedHistoryFilter(conn.space, credsClaims(conn.creds)) : undefined;
+      if (filter) {
+        const named = channels.filter(filter);
+        if (channels.length && !named.length) throw new CommandFailure("refused", "PERMISSION_DENIED", "this credential has no usable named history grant for the listed channels", { target: req.target });
+        if (named.length < channels.length) warnings.push({ code: "CHANNELS_DENIED", target: req.target, message: "channel history is limited to the channels this credential's reader grants cover" });
+        channels = named;
+      }
+      rows = await ep.multiChannelHistory(channels, filter ? { limit, batch: 1 } : { limit });
     } catch (e) {
       if (denial(e)) throw new CommandFailure("refused", "PERMISSION_DENIED", `this identity may not read ${req.channel ? `#${req.channel}` : "channel history"} in ${conn.space}: ${(e as Error).message}`, { target: req.target });
       if (/wildcard|not a valid channel|channel name/i.test((e as Error).message)) throw usage((e as Error).message);
@@ -445,46 +524,59 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
     olderRetained = previousSeq !== undefined ? true : retained === undefined ? null : retained > read.length;
     if (req.dms) {
       const dmLimit = Math.min(req.limit + 1, Number.MAX_SAFE_INTEGER);
-      const dms = await ep.dmHistory({ limit: dmLimit });
-      const direct = dms.slice(-req.limit).map((msg) => itemOf(msg, {})).sort((a, b) => a.ts.localeCompare(b.ts));
-      if (dms.length > req.limit || read.length + direct.length > req.limit) olderRetained = true;
-      // Channel rows arrive in broker sequence order. Compare timestamps only to choose between
-      // the two streams, taking from the end so the window keeps the newest channel posts first.
-      const merged: HistoryItem[] = [];
-      while (merged.length < req.limit && (read.length || direct.length)) {
-        const chat = read.at(-1);
-        const dm = direct.at(-1);
-        merged.push(!dm || (chat && chat.ts.localeCompare(dm.ts) > 0) ? read.pop()! : direct.pop()!);
-      }
-      read = merged.reverse();
-      // An absent stream reads as no messages. That is a missing read, not an empty history.
-      try {
-        if (!(await ep.dmStreamPresent()))
-          warnings.push({ code: "DM_STREAM_ABSENT", target: req.target, message: `the direct-message stream of ${conn.space} is not on its broker, so direct messages are not shown` });
-      } catch (e) {
-        warnings.push({ code: "DM_STREAM_UNREAD", target: req.target, message: `the direct-message stream could not be read, so whether it is present is unknown: ${(e as Error).message}` });
+      const dms = await ep.dmHistory({ limit: dmLimit, throwOnDenied: true }).catch((e: unknown) => {
+        if (!denial(e)) throw e;
+        warnings.push({ code: "DM_STREAM_UNREAD", target: req.target, message: `direct-message history could not be read: ${(e as Error).message}` });
+        return undefined;
+      });
+      if (dms !== undefined) {
+        const direct = dms.slice(-req.limit).map((msg) => itemOf(msg, {})).sort((a, b) => a.ts.localeCompare(b.ts));
+        if (dms.length > req.limit || read.length + direct.length > req.limit) olderRetained = true;
+        // Channel rows arrive in broker sequence order. Compare timestamps only between streams.
+        const merged: HistoryItem[] = [];
+        while (merged.length < req.limit && (read.length || direct.length)) {
+          const chat = read.at(-1);
+          const dm = direct.at(-1);
+          merged.push(!dm || (chat && chat.ts.localeCompare(dm.ts) > 0) ? read.pop()! : direct.pop()!);
+        }
+        read = merged.reverse();
+        // An absent stream reads as no messages. That is a missing read, not an empty history.
+        try {
+          if (!(await ep.dmStreamPresent()))
+            warnings.push({ code: "DM_STREAM_ABSENT", target: req.target, message: `the direct-message stream of ${conn.space} is not on its broker, so direct messages are not shown` });
+        } catch (e) {
+          warnings.push({ code: "DM_STREAM_UNREAD", target: req.target, message: `the direct-message stream could not be read, so whether it is present is unknown: ${(e as Error).message}` });
+        }
       }
     }
   } else {
     // Use this connection's broker-confined channel grant, not the delivery ACL mirror that human
     // CLI actors do not enroll in. One budget covers the whole serial channel walk.
     const signal = AbortSignal.timeout(30_000);
+    const checkRoute = (ch: string) => {
+      if (reserved(ch) && (mode === undefined || mode !== ep.channelRoutingMode()))
+        throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the channel route changed while reading history", { target: req.target });
+    };
     let incomplete = false;
     for (const ch of channels) {
       // A credential whose own grant leaves the channel out is told what it does grant, unread.
-      if (reader && !reader.channels.some((granted) => subjectMatches(granted, ch))) {
+      if (reader && !channelInAllow(reader.channels, ch, isolated)) {
+        if (namedPlugin)
+          throw channelRefusal("the credential may not read the requested channel", new CommandFailure("refused", "PERMISSION_DENIED", `this credential may not read #${ch} in ${conn.space}`, { target: req.target }));
         if (req.channel !== undefined)
-          throw new CommandFailure("refused", "PERMISSION_DENIED", `this credential may not read #${ch} in ${conn.space}: its history grant is ${grantedText(reader.channels)}`, { target: req.target, remedy: `read a channel it grants, or mint one that reads #${ch} with \`cotal auth mint <label> --space ${conn.space} --allow-subscribe ${ch} --out <file>\`` });
+          throw channelRefusal("the credential may not read the requested channel", new CommandFailure("refused", "PERMISSION_DENIED", `this credential may not read #${ch} in ${conn.space}: its history grant is ${grantedText(reader.channels)}`, { target: req.target, remedy: `read a channel it grants, or mint one that reads #${ch} with \`cotal auth mint <label> --space ${conn.space} --allow-subscribe ${ch} --out <file>\`` }));
         denied.push(ch);
         continue;
       }
       try {
+        checkRoute(ch);
         const page = await ep.channelHistoryPage(ch, { limit: req.limit, signal });
+        checkRoute(ch);
         read.push(...page.items.map((msg) => itemOf(msg, { channel: ch })));
         if (!page.complete) incomplete = true;
       } catch (e) {
         if (req.channel !== undefined) {
-          if (denial(e)) throw new CommandFailure("refused", "PERMISSION_DENIED", `this identity may not read #${ch} in ${conn.space}: ${(e as Error).message}`, { target: req.target });
+          if (denial(e)) throw channelRefusal("the identity may not read the requested channel", new CommandFailure("refused", "PERMISSION_DENIED", `this identity may not read #${ch} in ${conn.space}: ${(e as Error).message}`, { target: req.target }));
           throw e;
         }
         if (denial(e)) denied.push(ch);
@@ -501,7 +593,7 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
   let retention: HistoryResult["retention"] = null;
   let chat: boolean | undefined;
   let lastSeq: number | undefined;
-  try {
+  if (!namedPlugin) try {
     const held = await ep.chatRetention();
     chat = held.stream;
     lastSeq = held.lastSeq;
@@ -550,7 +642,7 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
   );
   // A named channel with nothing read and no registry entry is one the space does not have. Its
   // replay row would show the space default as if it existed, so it says so and shows no policy.
-  const absent = req.channel !== undefined && read.length === 0 && policies[0]?.registered === false;
+  const absent = !namedPlugin && req.channel !== undefined && read.length === 0 && policies[0]?.registered === false;
   if (absent) {
     const held = (listed ?? []).filter((row) => row.messages > 0).map((row) => `#${row.channel}`);
     warnings.push({ code: "CHANNEL_NOT_FOUND", target: req.target, message: `#${req.channel} has no retained messages and no saved entry in ${conn.space}${held.length ? `; channels with retained messages: ${held.join(", ")}` : ""}` });
@@ -581,7 +673,7 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
 
 /** The live half of `--follow`: taps the selection's subjects and records connection gaps.
  *  A dropped connection whose credential can no longer connect ends it with that credential's refusal. */
-function openLive(ep: CotalEndpoint, conn: Connection, channel: string | undefined, dms: boolean, granted: readonly string[] | undefined, target: unknown) {
+function openLive(ep: CotalEndpoint, conn: Connection, channel: string | undefined, dms: boolean, granted: readonly string[] | undefined, target: unknown, mode: RoutingMode) {
   const queue: { item?: HistoryItem; gap?: string; error?: string; lost?: true }[] = [];
   let wake: (() => void) | undefined;
   const push = (entry: { item?: HistoryItem; gap?: string; error?: string; lost?: true }) => {
@@ -589,8 +681,9 @@ function openLive(ep: CotalEndpoint, conn: Connection, channel: string | undefin
     wake?.();
   };
   const prefix = spacePrefix(conn.space);
-  const chatSubjects = new Set(channel !== undefined ? [chatSubject(conn.space, "*", "*", channel)]
-    : granted === undefined ? [`${prefix}.chat.>`] : granted.map((ch) => chatSubject(conn.space, "*", "*", ch)));
+  const selected = channel === undefined ? granted : [channel];
+  const chatSubjects = new Set(selected === undefined ? [chatWildcard(conn.space)] :
+    selected.map((ch) => channelRoute(conn.space, "*", "*", ch, mode ?? "legacy").subject));
   if (chatSubjects.size === 0)
     throw new CommandFailure("refused", "PERMISSION_DENIED", `this credential may not follow channel history in ${conn.space}: its history grant is no channel`, { target, remedy: "use a credential that grants read access to the channel you want to follow" });
   let down = false;
@@ -626,8 +719,10 @@ function openLive(ep: CotalEndpoint, conn: Connection, channel: string | undefin
   const receive = (subject: string, msg: CotalMessage | undefined) => {
     if (!msg) return;
     const p = parseSubject(subject);
-    if (p?.kind === "chat") push({ item: itemOf(msg, { channel: p.rest }) });
-    else if (p?.kind === "inst") push({ item: itemOf(msg, {}) });
+    if (p?.kind === "chat" || p?.kind === PLUGIN_CHANNEL_ROOT) {
+      if (reserved(p.rest) && ep.channelRoutingMode() !== (p.kind === "chat" ? "legacy" : "isolated")) return;
+      push({ item: itemOf(msg, { channel: p.rest }) });
+    } else if (p?.kind === "inst") push({ item: itemOf(msg, {}) });
   };
   for (const subject of chatSubjects) ep.tap(receive, { subject });
   if (dms) ep.tap((subject, msg) => { if (msg && parseSubject(subject)?.kind === "inst") push({ item: itemOf(msg, {}) }); }, { subject: `${prefix}.inst.>` });
@@ -699,7 +794,10 @@ function openLive(ep: CotalEndpoint, conn: Connection, channel: string | undefin
         process.exitCode = exitCode(failure.outcome, failure.code);
       }
       if (presentation === "json") writeStreamRecord(streamRecord("history", "end", target, { reason: failure ? "refused" : ended ?? "stopped" }));
-      if (!failure && ended) process.exitCode = ended === "interrupted" ? 130 : 143;
+      if (!failure && ended) {
+        process.exitCode = ended === "interrupted" ? 130 : 143;
+        recordTelemetryError(ended === "interrupted" ? "history follow ended after SIGINT" : "history follow ended after SIGTERM");
+      }
     },
   };
 }

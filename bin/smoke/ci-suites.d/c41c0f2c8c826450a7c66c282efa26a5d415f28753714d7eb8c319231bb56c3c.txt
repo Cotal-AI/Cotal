@@ -1,0 +1,2 @@
+# The refusal when the folder for local inbox claims can't be used.
+smoke:consumer-claim-folder

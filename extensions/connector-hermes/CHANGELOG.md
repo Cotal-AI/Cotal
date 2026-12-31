@@ -1,5 +1,751 @@
 # @cotal-ai/connector-hermes
 
+## 0.255.1
+
+No changes in this release.
+
+## 0.255.0
+
+No changes in this release.
+
+## 0.254.0
+
+### Patch Changes
+
+- 12795d2: Codex, OpenCode, Pi, Hermes and Jcode agents now report work that goes on after a turn, as Claude Code agents did. `cotal sleep` refuses while a background command or subagent runs, and `--now` still puts the agent to sleep and ends that work. Codex, OpenCode, Pi and Hermes agents with nothing in the background no longer keep a Manager of the background service on its old version.
+
+## 0.253.0
+
+No changes in this release.
+
+## 0.252.0
+
+No changes in this release.
+
+## 0.251.0
+
+No changes in this release.
+
+## 0.250.2
+
+No changes in this release.
+
+## 0.250.1
+
+### Patch Changes
+
+- 2ef253e: A Hermes chat you connected with `cotal_connect` shows as working while it runs a turn, in a space whose settings publish the turns of connected chats. A turn the model provider refused shows why in the roster until the next one starts. Until now it always showed as idle. Restart the Hermes gateway after `cotal update` to load the new plugin.
+- 53c29bf: A workflow step, or a prompt from the owner, that reaches a Hermes agent while its gateway is still starting stays open until Hermes has worked on it. Hermes puts such a turn aside, reports it as finished, and runs it once it is up. The step ended as `blocked` at that first report, with "Hermes ended the turn without asking its model.", and the agent then did the work with no step to report it to.
+- 3ce0d4c: A Hermes agent now gets its workflow steps. Each step runs in the agent's operator chat and ends with that turn: `done` when the turn succeeded, or `blocked` with the reason. Until now the model never saw a step, and the step ended at its deadline.
+  
+  A Hermes agent is shown as idle once none of its chats has a turn in progress. The end of one chat's turn used to show it as idle while another chat was still working. A gateway reconnect or a newly started chat can still show it as idle for a moment.
+- c82a845: An idle agent on a host without live rights asks the delivery service for them less and less often, up to five minutes apart, instead of every ten seconds. An agent that lost its channel tags tool doesn't see the tool again while its current rights can't be read.
+
+## 0.250.0
+
+### Patch Changes
+
+- 0641d5d: Channel posts can link to the earlier message they reply to.
+- 7d84acc: A managed Hermes agent starts on Hermes 0.21 too. Hermes 0.21.5 refused its gateway because it expects one gateway per computer.
+- 8cea5cb: A Hermes agent shows why its model provider refuses it. The roster names the cause, such as `auth`, `billing` or `rate_limit`, until the model answers again, and a workflow step whose turn failed this way ends as blocked instead of done. Hermes's own background review of a chat no longer shows the agent as working and no longer ends the step of a workflow that runs meanwhile.
+
+## 0.249.2
+
+No changes in this release.
+
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+
+## 0.248.0
+
+No changes in this release.
+
+## 0.247.0
+
+No changes in this release.
+
+## 0.246.0
+
+No changes in this release.
+
+## 0.245.0
+
+### Patch Changes
+
+- b3194c9: The roster names the kind of work an agent does. A Codex agent that runs a command shows "shell command" instead of the command, and an agent that waits for an answer shows "question", "input" or "permission".
+
+## 0.244.0
+
+No changes in this release.
+
+## 0.243.1
+
+No changes in this release.
+
+## 0.243.0
+
+No changes in this release.
+
+## 0.242.0
+
+### Patch Changes
+
+- 3ef65fb: A direct message that an agent read with `cotal_inbox` and `peek` and then answered by its id is not given to it again. Until now it came once more when the running turn was over, marked as an earlier handoff that was not confirmed, and the agent could do the work twice. A message that was only peeked at, or answered without `replyTo`, still comes.
+
+## 0.241.0
+
+### Patch Changes
+
+- 929af5a: You can stop and take over a retained agent after its capabilities or channel permissions change. A new process starts with the lifecycle's current grant. Seats on a shared host that pins launch permissions still require a matching grant to start again.
+
+## 0.240.0
+
+### Patch Changes
+
+- 64ce5bd: A computer that can't reach the npm registry can connect its first space. The connectors that come with Cotal are installed without the registry. Saved Claude chats, the history of structured Claude agents and forks of Claude sessions need one more package. Cotal says when it couldn't get that, and `cotal ext seed --repair` tries again.
+- b890398: A busy Hermes agent keeps every message. When several of them waited behind a turn, Hermes overwrote one after every fourth turn, and it dropped everything after the 32nd waiting message of one peer or channel, although Cotal had already counted them as delivered. Now Hermes gets one waiting message at a time for each peer or channel. The later ones stay in the agent's Cotal inbox until their turn, in order, and a gateway that stops does not take them with it.
+
+## 0.239.1
+
+### Patch Changes
+
+- c48fc05: A Hermes agent no longer posts its gateway's notices to the mesh. Provider retries and context compression go to the gateway log, and the managed profile turns off "Interrupting current task" and "Working" notices. Each of them reached the peer that asked, or everyone in the channel, as one more message. For a profile you adopt with `COTAL_HERMES_ADOPT_HOME`, the docs name the two settings to add.
+- a1c49f4: When the Hermes gateway quits while an agent starts, the start now ends with the gateway's own error. Before, a later note about the gateway's process replaced it.
+
+## 0.239.0
+
+### Patch Changes
+
+- 013ec99: Managed Hermes agents can sleep and wake with all their conversations on Linux and macOS. Their private profile survives restarts, and wake refuses if the Manager's recorded profile cannot be reopened.
+- d4bd2aa: `cotal_inbox` of a Pi or Hermes agent that Cotal runs now takes `peek`, as on the other connectors. A peek shows the messages that wait for automatic delivery and clears nothing. The tool's reply told the agent to peek, but these two connectors offered no such argument, so an agent could not read a waiting message during a long turn.
+
+## 0.238.0
+
+No changes in this release.
+
+## 0.237.0
+
+### Patch Changes
+
+- e910333: Changing an agent's skills handles five small cases better:
+  
+  - A skill you choose and take off again before the agent could take it is no longer reported as still listed when the program has a skill of its own by that name.
+  - A change of a Claude Code agent's skills that Claude Code confirmed is no longer reported as failed when the folder of the earlier set cannot be removed, for example because a program on Windows has it open.
+  - An agent gets the templates of its Operating Model also when the guidance file of its role is blank.
+  - When you take the persona and the limits of a Hermes agent away, the profile it keeps for a continued conversation no longer holds the old text in `SOUL.md`.
+  - A skill package whose `plugin.json` has `"displayName": null` is refused, as it is for any other value that is not text.
+
+## 0.236.1
+
+No changes in this release.
+
+## 0.236.0
+
+No changes in this release.
+
+## 0.235.0
+
+### Minor Changes
+
+- db33f59: Each agent now has its own list of skills, and you can change the list while the agent runs. `cotal library` shows, checks and adds skill packages, and `cotal agent selection <agent>` adds a skill, changes its version, switches it off or chooses an Operating Model. The change takes effect between turns, and Cotal says a skill is gone only when the application's own list no longer shows it. Your own skills stay as they are. An application that cannot change its skills while it runs asks for a restart of the agent. The list survives sleep and restart, so a skill you switched off stays off. `stacks: [coding]` in an agent file keeps working.
+
+### Patch Changes
+
+- ea3c496: On Windows, Cotal no longer offers to install agent apps that your spaces can't use there. **Agent apps** now says that Cotal can't run Jcode agents on Windows, and that Hermes agents run only in a terminal there. A Manager on Windows lists both as unavailable with that reason, also when they are installed, so nobody picks one for a new agent and sees it fail.
+- 1db34c9: On Linux and macOS, a stop that arrives while a Hermes agent's gateway is being started now ends the gateway too. Before, the launcher could end at once in that moment and leave the gateway running.
+
+## 0.234.0
+
+### Patch Changes
+
+- fd4f16e: Takes in the published security fixes of the npm packages Cotal uses: MCP SDK 1.32.3, `zod` 4.6.7, `ws` 8.23.4 and `semver` 7.8.6. In Claude Code and Codex, arguments that don't fit the input schema of a `cotal_*` tool are now refused in plain words, such as `Unrecognized key: "owner"`, instead of a JSON list. An agent that was already running shows this after its next start.
+
+## 0.233.0
+
+No changes in this release.
+
+## 0.232.1
+
+### Patch Changes
+
+- 1482b24: A question or request with a long text can be answered from Cotal also when an emoji stands where its title is cut. Before, the title ended in half an emoji and Cotal opened no prompt: Codex cancelled the MCP server's request, Hermes told the model to ask in its reply, and OpenCode asked only in its own dialog.
+
+## 0.232.0
+
+### Minor Changes
+
+- 3e6e932: `cotal_connection_status` reports `eventChannelIssue` when the session's event publisher has failed and has not finished recovering: when the failure was first seen, and the latest reason, cut at 300 characters. Before, the status said `ready` with no sign of it. The field is not a health check, so activity can still go unpublished without it. A structured Claude Code seat does not report it.
+
+## 0.231.0
+
+No changes in this release.
+
+## 0.230.0
+
+### Patch Changes
+
+- 5a54b0d: `cotal status` is about a quarter of a second faster once the connectors are installed. The CLI and the Manager load a connector's entry without the tool code that only a running agent uses.
+
+## 0.229.1
+
+No changes in this release.
+
+## 0.229.0
+
+No changes in this release.
+
+## 0.228.1
+
+No changes in this release.
+
+## 0.228.0
+
+No changes in this release.
+
+## 0.227.1
+
+No changes in this release.
+
+## 0.227.0
+
+### Minor Changes
+
+- bc8397b: An agent that a manager started in another folder than its own workspace root can now send files from that folder with `cotal_artifact_send`. Until now it could send only files under the manager's root, so an agent with its own checkout could not attach what it made there.
+  
+  Two things change for existing agents. A relative path now starts at the folder the agent was started in, so an agent in another folder has to give the absolute path of a file under the manager's root. And no file in a `.cotal` folder is sent any more, except from `.cotal/attachments` in the root, where fetched attachments are saved, because such a folder can hold a sign-in.
+
+## 0.226.0
+
+### Patch Changes
+
+- b559c93: Static managed seats on connector builds that declare support now send self lifecycle and workflow-turn calls directly to the Manager that launched them.
+  
+  New credentials replace the six baseline self class routes with exact instance routes, while old class-only credentials retain their existing behavior.
+
+## 0.225.0
+
+No changes in this release.
+
+## 0.224.7
+
+No changes in this release.
+
+## 0.224.6
+
+No changes in this release.
+
+## 0.224.5
+
+No changes in this release.
+
+## 0.224.4
+
+No changes in this release.
+
+## 0.224.3
+
+No changes in this release.
+
+## 0.224.2
+
+No changes in this release.
+
+## 0.224.1
+
+No changes in this release.
+
+## 0.224.0
+
+No changes in this release.
+
+## 0.223.1
+
+No changes in this release.
+
+## 0.223.0
+
+No changes in this release.
+
+## 0.222.0
+
+No changes in this release.
+
+## 0.221.0
+
+No changes in this release.
+
+## 0.220.0
+
+No changes in this release.
+
+## 0.219.1
+
+No changes in this release.
+
+## 0.219.0
+
+No changes in this release.
+
+## 0.218.0
+
+No changes in this release.
+
+## 0.217.0
+
+### Minor Changes
+
+- 22d0396: A persona can ask its harness to load a bundled stack of agent skills for its own launch.
+  
+  An agent file takes a new `stacks:` list, and the one stack shipped today is `coding`: 17 skills for
+  tracing, designing, building, fixing, reviewing, migrating, releasing and handing over a change. The
+  launcher carries the list from the persona to the connector, and every relaunch path resolves it
+  again, so a seat keeps its stacks across restart, resume, wake and upgrade. An agent whose persona
+  names no stack gets none, whichever harness it runs on.
+  
+  Each harness loads the stack through its own on-demand skill loading, which lists a skill's name and
+  description and reads its body only when the agent uses it: Claude Code takes a second plugin
+  directory, pi a skill directory, OpenCode the inline configuration's skill folders in the shape its
+  resolved line reads, Hermes the managed profile's external skill directories, and Jcode and Codex
+  links in the private home Cotal owns for the seat. Nothing is copied into a person's own skill
+  folders, no configuration of theirs is edited, nothing is installed machine-wide, no skill text
+  enters a prompt, a relaunch leaves no duplicate, and live sessions are not restarted. A harness that
+  cannot load the stack for a launch refuses the launch and names the harness and the stack, as Hermes
+  does for a launch pointed at a person's own profile. A Jcode or Codex seat's private home outlives
+  one launch, so a launch of that seat whose persona has dropped the stack removes the links the
+  earlier launch made.
+  
+  The published binary ships the stack once through its workspace package. The Manager and direct CLI
+  launch resolve each name to that bundle before calling a connector, so built-in and later-installed
+  connectors receive the same absolute bundle root without looking for data beside their own bundle.
+  
+  A manifest launch and an inline persona record carry no stacks: both are closed records with no
+  field for them. A `stacks` list in the prompt frontmatter of a new `cotal_persona` definition is saved
+  to the catalog and reaches a later spawn of that persona by name. A redefinition keeps the stored
+  list whatever its prompt says, as it keeps the stored grants, so a saved persona's stacks change
+  only in its file on the Manager's host.
+
+## 0.216.0
+
+No changes in this release.
+
+## 0.215.0
+
+### Minor Changes
+
+- 9c0b435: Claude Code seats that Cotal launches can now keep MCP servers added from Cotal Cloud for their next
+  start. A saved server goes into a file in the seat's private folder, and Claude Code never reads it:
+  each launch checks the file, its folders and every entry again, consent included, and passes Claude
+  Code a private copy of the servers that still pass, before the operator's own configs. Each saved
+  server shows as its own row with whether it was passed and why not. Both seat modes offer saved changes
+  when the computer's user ran `cotal host mcp allow`; a structured seat also offers session changes. A
+  saved server may refer only to variables from the seat's approved `spawn.env` that Claude Code
+  receives, a write past 256 KiB or 256 entries is refused `full`, and a seat launched with exclusive MCP
+  gets no seat file. Saved servers are not offered on Windows.
+  
+  Across connectors, a connector's native-controls lookups now change only when the lane admits the
+  page they came from, and a connector whose page commit is not synchronous loses that kind of native
+  control until the agent restarts.
+
+## 0.214.0
+
+No changes in this release.
+
+## 0.213.2
+
+No changes in this release.
+
+## 0.213.1
+
+No changes in this release.
+
+## 0.213.0
+
+### Patch Changes
+
+- ed353a7: Hermes: stop a reply streaming a second time after it was saved
+  
+  A draft holds no id until the stream consumer runs it, so the count of ids taken at the moment a
+  response was saved could not cover a draft still queued: it arrived above that count, the guard
+  passed it, and the text of record streamed a second time under a key the record does not name.
+  
+  The chat is now sealed when its record is written and unsealed when its next model request starts,
+  so the drop is a fact about the chat rather than about an id. Hermes calls that hook once per API
+  request, inside its retry loop, so a turn that breaks for a tool call starts each later stretch
+  through it and the next stretch still streams. Closing the stream and sealing the chat are one
+  critical section, so a draft cannot arrive between them.
+
+## 0.212.0
+
+No changes in this release.
+
+## 0.211.3
+
+No changes in this release.
+
+## 0.211.2
+
+No changes in this release.
+
+## 0.211.1
+
+No changes in this release.
+
+## 0.211.0
+
+### Patch Changes
+
+- f5b4174: The six built-in agent connectors take less disk space. They keep their TypeScript declarations and omit maps to source files the packages do not ship.
+
+## 0.210.0
+
+No changes in this release.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+### Patch Changes
+
+- 7505c21: Hermes Gateway chats without a working directory can now request an approval link. Cotal uses the Hermes profile directory to look up the default space for those chats.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
+## 0.207.0
+
+### Minor Changes
+
+- 6de4a18: Owners can connect an existing Hermes gateway chat and read that session and its saved transcript in Cotal. Setup installs the opt-in plugin and the connection stays bound to the approved native session.
+- 91899bd: Hermes owners can compact and resume their operator chat, switch how a managed gateway handles busy messages, and manage its configured MCP servers. An adopted profile also supports switching the operator chat's model and effort without changing the profile defaults.
+
+### Patch Changes
+
+- 2e29a61: An agent app installed in a folder that only your account's PATH reaches runs from the Manager with your account's PATH added after the service's, so the programs it starts by name are found. This covers its agents, model list, command list, seat modes, saved sessions, and the Claude Code setup the Manager runs for it, which can install a plugin. The options a connector receives for a launch and for those reads also carry `resolvedPath`, the PATH its binaries were found on; a connector that ignores it behaves as before.
+
+## 0.206.0
+
+No changes in this release.
+
+## 0.205.2
+
+No changes in this release.
+
+## 0.205.1
+
+No changes in this release.
+
+## 0.205.0
+
+No changes in this release.
+
+## 0.204.0
+
+### Patch Changes
+
+- 98e6b79: An agent holding the `artifacts` capability can now fetch a file attached in a channel it reads with the new `cotal_artifact_fetch` tool, which saves it in the agent's workspace. The tool takes the artifact's digest and channel. It checks the bytes against the digest before writing anything, and saves the file privately at `.cotal/attachments/<digest>/<name>` under the session's workspace root. A symbolic link or another user's file on the way is refused, and the attachments folder holds an ignore file so fetched files stay out of the workspace's commits. A PNG, JPEG, GIF or WebP image of up to 2 MiB also comes back as an image in hosts that show tool images: Claude Code, Codex, Jcode and pi. OpenCode and Hermes give the path. A session started outside a manager has no workspace root, and the tool refuses there.
+  
+  Each connector now passes the workspace root to every managed session, including one with events off. Only `COTAL_EVENTS` turns on the event plane, as before.
+  
+  For integrators, `@cotal-ai/core` adds `beginPut` and `commitPut`, the two ends of an artifact put for a caller that hashes the bytes itself and sends them to the upload link, such as a browser. `putArtifact` is unchanged and now uses them. Tool results in `@cotal-ai/connector-core` can carry images.
+
+## 0.203.6
+
+No changes in this release.
+
+## 0.203.5
+
+No changes in this release.
+
+## 0.203.4
+
+No changes in this release.
+
+## 0.203.3
+
+No changes in this release.
+
+## 0.203.2
+
+No changes in this release.
+
+## 0.203.1
+
+No changes in this release.
+
+## 0.203.0
+
+No changes in this release.
+
+## 0.202.8
+
+No changes in this release.
+
+## 0.202.7
+
+No changes in this release.
+
+## 0.202.6
+
+No changes in this release.
+
+## 0.202.5
+
+No changes in this release.
+
+## 0.202.4
+
+No changes in this release.
+
+## 0.202.3
+
+No changes in this release.
+
+## 0.202.2
+
+No changes in this release.
+
+## 0.202.1
+
+No changes in this release.
+
+## 0.202.0
+
+No changes in this release.
+
+## 0.201.1
+
+No changes in this release.
+
+## 0.201.0
+
+No changes in this release.
+
+## 0.200.0
+
+No changes in this release.
+
+## 0.199.7
+
+No changes in this release.
+
+## 0.199.6
+
+No changes in this release.
+
+## 0.199.5
+
+No changes in this release.
+
+## 0.199.4
+
+No changes in this release.
+
+## 0.199.3
+
+No changes in this release.
+
+## 0.199.2
+
+No changes in this release.
+
+## 0.199.1
+
+No changes in this release.
+
+## 0.199.0
+
+### Patch Changes
+
+- c819996: OpenCode terminal controls, Pi saved-session reads and ACP sign-in recovery now avoid opening extra console windows on Windows.
+
+## 0.198.0
+
+No changes in this release.
+
+## 0.197.1
+
+No changes in this release.
+
+## 0.197.0
+
+No changes in this release.
+
+## 0.196.0
+
+### Minor Changes
+
+- c47384c: On Linux, a managed Hermes 0.19.0 seat can be forked while it runs. The seat serves the Manager's fork-source request with an export of its operator session, at most 2 MiB, read only while no operator turn runs and refused when one started during the read. The new seat checks the export against the approved revision, folder and session, and copies it into its own profile before its first turn.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+No changes in this release.
+
+## 0.193.1
+
+No changes in this release.
+
+## 0.193.0
+
+### Minor Changes
+
+- 40c6f6e: Let owners of Hermes seats read the gateway's MCP servers, plugins and skills, sessions, saved history and approval mode, and rename, archive or unarchive a session on a managed profile. The seat no longer lists or runs `/yolo` or any other command that widens the approvals its launch set.
+
+### Patch Changes
+
+- 4358e36: See the message ID for each successful DM or channel post and a short quote with the original send time when a reply answers a recent message you sent.
+- 1fc544b: Verify an approved Hermes fork source against the directory, store, and revision in the read that copies its transcript. Explicit resume is unchanged, and the saved-session picker remains unavailable for Hermes.
+- dac86e6: Refresh native Checkpoints when a managed Hermes operator turn finishes and its conversation points are readable.
+- 4de7276: Show read-only conversation points for the current idle session on managed Hermes 0.19.0 seats.
+- c9afebf: Distinguish Hermes 0.19.0 plugin load failures from disabled or unselected plugins in Session Extensions without exposing native diagnostics.
+- 948417f: Show whether automatic context compression is enabled for the current operator session on a managed Hermes 0.19.0 seat. The setting is read-only and stays absent until Hermes has loaded the session's agent.
+- 575686e: Let owners search the running provider's models and Hermes effort settings on managed Hermes 0.19.0 seats on Linux with a custom Chat Completions endpoint. Search does not start a turn or change settings.
+- 75d84a4: Use a local opaque reference for a Hermes fork created from an approved saved-session source. Recover only the retained copy and refuse if it is missing or changed. Explicit ID resumes are unchanged, and the Hermes picker remains unavailable.
+- 189ae72: Offer closed saved sessions from the exact selected directory in the owner launch picker for locally installed Linux Hermes 0.19.0. Open the approved snapshot as a new fork, without previewing transcript content or exposing the native source ID.
+- 1c5a72b: Show the current session's background delegation status in Tasks on managed Hermes 0.19.0 seats, with no actions or task content.
+- 4107fac: Use Hermes's native Cotal-platform skill policy in Session. Show discovered disabled skills as Off and leave them out of the runnable command catalog.
+
+## 0.192.0
+
+No changes in this release.
+
+## 0.191.0
+
+No changes in this release.
+
+## 0.190.0
+
+### Minor Changes
+
+- 2f99281: A Hermes agent's owner can now switch the model and the reasoning effort it runs with `set-model`. The switch applies to the whole gateway, in every chat, from each chat's next turn. The variant is Hermes's reasoning effort, as at launch. The connector checks the effort against the efforts Hermes takes and the model against the provider's list, and refuses with nothing changed. It writes both to the managed profile, clears any `/model` or `/reasoning` a chat ran on its own, and answers with what Hermes resolves afterwards. An adopted profile is the operator's own and is not edited, so it still answers `unimplemented`.
+
+## 0.189.0
+
+No changes in this release.
+
+## 0.188.0
+
+No changes in this release.
+
+## 0.187.0
+
+### Patch Changes
+
+- c118b78: A Hermes seat now publishes a view with the arguments of its terminal, file, patch, search and web tool calls, so a client shows the command, the file and each edit's diff without knowing Hermes's tools. `todo` and MCP tools carry no view.
+
+## 0.186.0
+
+No changes in this release.
+
+## 0.185.4
+
+No changes in this release.
+
+## 0.185.3
+
+No changes in this release.
+
+## 0.185.2
+
+No changes in this release.
+
+## 0.185.1
+
+No changes in this release.
+
+## 0.185.0
+
+No changes in this release.
+
+## 0.184.1
+
+No changes in this release.
+
+## 0.184.0
+
+No changes in this release.
+
+## 0.183.1
+
+No changes in this release.
+
+## 0.183.0
+
+### Patch Changes
+
+- a0e9aae: Run a foreground Hermes seat with a disposable managed profile in Windows PowerShell or Command Prompt.
+
+## 0.182.1
+
+### Patch Changes
+
+- 8eead0e: The desktop app has an Agent apps screen. It lists the application each connector runs (Claude Code, Codex, OpenCode, pi, Hermes and Jcode) with its logo, version and whether it is signed in, and installs a missing one with its maker's own installer in one click, with no terminal. Before you install, each app says which site it downloads from, and a connector that is not one of Cotal's own also shows its package name. When an installer leaves its folder off PATH, the app adds it, and the background service picks the application up. Claude Code and Codex sign in from the app through their own browser sign-in. A connector declares all this in a new `install` field beside `requires`, which the extensions manifest caches and checks.
+
+## 0.182.0
+
+### Patch Changes
+
+- 2494ea2: The Hermes guide shows how to launch an existing profile with a separate agent file that leaves its `SOUL.md` intact.
+- 9f63fee: Keep Windows consoles from opening during background extension installs, updates, and helper commands.
+
+## 0.181.0
+
+No changes in this release.
+
+## 0.180.0
+
+No changes in this release.
+
+## 0.179.0
+
+### Minor Changes
+
+- 3b5bde1: T3 Code and other ACP clients now get from every Cotal agent what that harness's own provider shows: replies streamed as they are written, tool calls with their arguments, results and diffs, plans, approvals, questions, the agent's own commands, cancel, later prompts with images, context usage, reasoning, and the model and effort pickers.
+  
+  - Core: the `agent` endpoint is at revision 5, with `turn` (the owner's next prompt, with images) and `usage` (context and cost). Presence gains `agentEndpoint: { interrupt, turn, images, usage }`, which says what a process serves now, so a caller picks one path per agent before it sends anything. `ModelCatalogOpts.envAllow` gives a model catalog read the `spawn.env` names a launch receives.
+  - Manager: cluster revision 56. `spawn` takes the opt-in `askPermissions` (ask before tool use) and `reasoningEvents` (publish the model's reasoning), and every `status.connectors` row says whether its connector takes them. Update Managers and their callers together. `@cotal-ai/workspace` carries the two fields in a managed launch and in the cached connector rows.
+  - connector-core: a delta journal beside each thread's journal streams harness text and reasoning before the harness saves it, merged into the durable source, and a connector may journal records of its own there. `JsonlFileSource.holdsSync` tells whether a cursor is on the file at the path now. A tool result marker may leave out `isError`, and `web` reads one without it.
+  - Claude Code: reply text streams while the command mod runs; the owner's turns take images as files the model reads; usage, both launch fields, `AskUserQuestion` as a question form, and the model list read with the launch's `spawn.env` names. Reply text that Claude Code does not show, such as "No response requested.", is not published. The release plugin tree now ships `hooks/stream.js`. The to-do tools stay off as Claude Code's terminal has them for current models; an operator turns them on with `CLAUDE_CODE_ENABLE_TODO_TOOLS` through `spawn.env`.
+  - Codex: replies and reasoning summaries stream; turns with images and usage; approval requests, questions, permissions requests and MCP elicitations go to the prompt desk; `askPermissions` launches in the approval-required mode; a code-mode script's calls and plan show as their own tool calls while they run. Codex now publishes reasoning only for a launch with `reasoningEvents`, where before it published every summary it recorded.
+  - Hermes: turns, interrupt, usage and the gateway's slash commands on the agent endpoint; streamed replies; reasoning with `reasoningEvents`; `askPermissions` for the commands Hermes stops; `clarify` questions on the prompt desk; the models of the provider a launch's environment selects, with Hermes's reasoning efforts as variants; tools run in the seat's folder; and a run shared by several messages ends with the outcome of the message that ends it.
+  - Jcode: native session commands, interrupt, turns with images, usage and streamed text and reasoning; a failed turn closes its run with the error; the seat's real home, so the shell tool runs on Jcode 1.1; and streaming keeps going across a journal fold that reuses the file's inode.
+  - OpenCode: agent commands and interrupt on 1.x; turns with images and usage, permission asks and questions on the agent endpoint, both launch fields, streamed replies and running tool calls on 2.x and 1.x. On 1.x, usage reads the newest step, and a command whose turn never starts frees the seat after 5 seconds. Before launch, `harness-commands` lists a 1.x install's commands and skills too, from a private server it starts and stops. The 2.x model list read stops its private server's whole process group, reports OpenCode's own error when that server fails to start, and gives up after 10 seconds in all.
+  - Pi: tool arguments and results on the payload rail, turns and usage, `askPermissions`, streamed replies, thinking with `reasoningEvents`, and the model catalog read with the launch's `spawn.env` names.
+  - `cotal acp`: picks each agent's cancel, prompt, image and usage path from its presence; sends a turn's usage before the prompt answers; gives each model's reasoning choices in the session's model state, so T3 shows the effort picker before a thread runs; launches with the two fields where the connector takes them; shows tool details, plans, Codex's change approvals as diffs, and the agent's own commands; asks an agent's approvals and questions, also ones it opens between the thread's turns, and asks a prompt again when its first read fails; keeps a prompt queued behind the agent's other work open until the agent runs it, and a cancel takes it out of the queue; never defaults a thread to another computer's manager; offers a short persona and channel select plus `/persona` and `/join` where the lists are too long for a select; and says what it cannot replay when an agent's tool details cannot be read.
+  - `cli`: the Hermes model remedy no longer suggests `--no-events`.
+- ec1890f: Hermes seats now publish an AG-UI event plane, so ACP clients such as T3 Code and dashboards can show Hermes turns. The plane is armed by default like the other connectors' and `--no-events` turns it off. Hermes keeps no transcript a reader can resume at a cursor, so the plugin writes a turn journal from the gateway's message processing and the `post_api_request` and `post_tool_call` hooks, and the launcher reads it through connector-core's emitter. A run covers the messages the gateway processes at once, and shows the model's text and each tool call, with the call's arguments and result on the payload rail. A run shared by several messages ends with the outcome of the message that ends it, so a lone failed message ends its run with an error.
+- 472e5dc: Hermes seats now accept an initial prompt, so `cotal spawn --prompt`, a manifest `prompt` and an ACP client's first message start a Hermes turn. The launcher hands the text to the gateway once, as the user's own words, in the adapter's `operator` chat. That chat has no mesh target, so the reply shows on the seat's event plane and is not posted to the mesh.
+
+## 0.178.0
+
+No changes in this release.
+
+## 0.177.0
+
+No changes in this release.
+
+## 0.176.6
+
+### Patch Changes
+
+- 7f38d9d: Hermes seats share one session per Cotal channel across all senders. Direct messages still keep a session per peer, and correlated answers return to the session that asked.
+
+## 0.176.5
+
+No changes in this release.
+
 ## 0.176.4
 
 No changes in this release.

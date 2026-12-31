@@ -244,7 +244,7 @@ try {
     recordIssuance: async () => {},
     authorizeActor: () => {},
     permissionsFor: calloutPermissions(
-      ledgerAclResolver(isolatedCotalRoot),
+      ledgerAclResolver(isolatedCotalRoot, plane.links),
       async () => {},
       plane.verifySession,
       plane.issueUserCaller,

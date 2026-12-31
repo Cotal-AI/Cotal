@@ -1,5 +1,883 @@
 # @cotal-ai/connector-opencode
 
+## 0.255.1
+
+No changes in this release.
+
+## 0.255.0
+
+No changes in this release.
+
+## 0.254.0
+
+### Patch Changes
+
+- 12795d2: Codex, OpenCode, Pi, Hermes and Jcode agents now report work that goes on after a turn, as Claude Code agents did. `cotal sleep` refuses while a background command or subagent runs, and `--now` still puts the agent to sleep and ends that work. Codex, OpenCode, Pi and Hermes agents with nothing in the background no longer keep a Manager of the background service on its old version.
+
+## 0.253.0
+
+### Minor Changes
+
+- 60bd920: A managed OpenCode v2 seat can schedule a workflow turn in its own conversation. It uses `participant()` to bind itself and passes that handle to `turn()`. A wake whose deadline passes while the Manager is down is not delivered.
+
+## 0.252.0
+
+No changes in this release.
+
+## 0.251.0
+
+No changes in this release.
+
+## 0.250.2
+
+### Patch Changes
+
+- b64cd14: An OpenCode 2 agent's list of Cotal tools now follows its rights while it runs. On a host that checks rights live, the list was built once before the agent signed in, so tools for files, starting agents, workflows and tags stayed missing.
+
+## 0.250.1
+
+### Patch Changes
+
+- 8563e2e: An OpenCode agent's permission rules now hold for the helpers it starts. If a persona's `launchOptions` deny a tool, such as `permission: {bash: deny}`, a helper the agent started with OpenCode's subagent tool could still use it. Tools the rules don't match keep their existing permissions. A rule that allows a tool now holds for the helpers as well, also where your OpenCode config denies it. An agent definition of your own that allows a tool keeps it. Restart the agent for the rules to apply.
+- f0b8de1: The Cotal app offers Remove for OpenCode, and it removes the program for real. OpenCode's own uninstaller leaves the program in place, so Cotal now deletes the files it installed itself. If another copy of OpenCode is still on the computer, that one stays and the app says so.
+- c82a845: An idle agent on a host without live rights asks the delivery service for them less and less often, up to five minutes apart, instead of every ten seconds. An agent that lost its channel tags tool doesn't see the tool again while its current rights can't be read.
+- 1044409: A workflow step that an agent finishes while its mesh connection is away now ends once the connection is back, with its own result: `done`, `blocked` with the reason, or what the agent yielded itself. Until now that result was sent once and then dropped. The step stayed open until its deadline or took the result of the agent's next turn, and the roster went on showing the agent as working.
+
+## 0.250.0
+
+### Patch Changes
+
+- 9353299: Let a Claude Code or OpenCode agent read every file of the skills chosen for it without asking. Those files lie outside the agent's folder, so a Claude Code agent in a mode other than Auto, Plan or Full access was refused or had to ask, and so did an OpenCode agent that asks before it uses a tool.
+- 0641d5d: Channel posts can link to the earlier message they reply to.
+- 4b01c88: On Linux, OpenCode 2 answers nothing when the user has no file watcher left (`fs.inotify.max_user_instances`). A new agent then failed after two minutes with a message about first-run dependencies. The start now ends at once and says that no file watcher is left and what helps. Listing OpenCode 2's models, commands and skills works without a file watcher.
+- 31c6c2a: An OpenCode 1.x agent whose model key was refused shows `auth` in the roster, not only `failed`. The same goes for a rate limit, an unpaid account, a refused request and an error on the provider's side.
+- 259ae5a: Start an agent on a shared OpenCode host again after its channels changed. Its start compared the rights of the first start with the present ones and refused with "shared OpenCode requires the stopped original seat". An agent that an older version started has to start once with its earlier rights first. An agent that got a capability now reads that a shared host gives none.
+
+## 0.249.2
+
+### Patch Changes
+
+- 47d13e7: The first OpenCode 1 agent on a computer gets up to 400 seconds to start, also while OpenCode's server answers nothing. OpenCode 1.19.6 installs its own dependencies first and is silent while it does, so a start that needed more than two minutes was stopped, and the next one began the installation again.
+
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+
+## 0.248.0
+
+### Patch Changes
+
+- 5f056ae: An agent can clear old channel posts from its inbox without reading them: `cotal_inbox` with `discard: "history"`, and `channel` for one channel. The answer shows none of them: it says how many were cleared, names up to five of their channels, and counts what still waits. Direct messages, role requests and new posts stay. The agent's start card now counts old posts apart from new messages, for example `unread: 0 new, 200 history`.
+- 2f06b16: An OpenCode 1.x agent goes on when OpenCode closes and reopens its project. OpenCode does that when someone signs in to a provider with `/connect` in the agent's terminal, or when a global setting changes. Until now the agent ended there. OpenCode cancels a turn that was running. The agent reports that turn as failed and goes on with its messages afterwards. A turn that a person or the agent's first prompt started is not repeated.
+- f0fccc2: A `deny` rule in your OpenCode config or a project's now holds for the agents Cotal starts. Until now a launch allowed every tool and overrode it, on OpenCode 1.x and 2.x. Some agents can therefore do less after this update. An `ask` rule in your config or a project's still counts as `allow`, so agents don't stop to ask. One that you give to a single agent, or in `launchOptions.permission`, still asks. OpenCode's helper agents keep their own limits too: `explore` can no longer edit files or use Cotal tools. With `"*": "deny"` as your last rule for all tools in your config or a project's, an agent keeps the four tools it needs to read messages, answer, post and end its turn; name any other tool it should have. In `launchOptions.permission`, or in the rules of a single agent, `"*": "deny"` takes those four too, unless you name them there. `launchOptions.permission` and `askPermissions` work as before. This needs a supported OpenCode: 1.16 or later in 1.x, 2.1.2 or later in 2.x.
+- 16dfc7b: When OpenCode ends while its agent is running, Cotal now says so and says why where it knows: the last line of the agent's boot log under `.cotal/opencode-boot` has OpenCode's exit code, and the reason when the agent ended because OpenCode had unloaded the Cotal plugin. Until now an agent in a terminal left no line at all, and one without a terminal said that OpenCode had ended before the session was ready.
+- 7ff47c7: An agent on OpenCode 2.6.7 no longer ends when your list of OpenCode plugins changes, or when the Cotal plugin's files change while it runs. OpenCode sets its plugins up again then, and the agent goes on in the same session. Until now that worked on OpenCode 2.4.3 and 2.5.1 only; on 2.6.7 the agent left the mesh and ended with exit code 1.
+- f854a18: On Linux and macOS, `cotal setup` installs the OpenCode plugin while another user of the computer has OpenCode open. It asks you to close OpenCode only when one of your own OpenCode programs runs.
+- b7da370: Switching a running OpenCode 1 agent to a model of a provider without a sign-in is now refused, and the answer says what to do. Before, the switch went through and the next turn failed.
+
+## 0.247.0
+
+### Patch Changes
+
+- f831a90: A Codex or OpenCode chat you connected with `cotal_connect` shows as working while it runs a turn. When a turn fails, the roster names the kind of failure, such as a used-up quota or a refused key, until the next turn starts. Until now it always showed as idle.
+
+## 0.246.0
+
+### Patch Changes
+
+- 466435c: A workflow step whose agent's turn failed, such as one the model provider refused, now ends as `blocked` with the reason for Codex and OpenCode agents too. A Codex or OpenCode agent reported such a step as `done`, so the workflow went on as if the work had happened. The same holds for the one task of a `once` helper.
+
+## 0.245.0
+
+### Patch Changes
+
+- b3194c9: The roster names the kind of work an agent does. A Codex agent that runs a command shows "shell command" instead of the command, and an agent that waits for an answer shows "question", "input" or "permission".
+- 74f55da: The condition of a failed turn no longer holds the model provider's own text. It has a fixed sentence, which names the cause when the agent's application reports one, such as "The model provider refused the sign-in (401).". ACP clients show the sentence, and the roster shows the short code, such as `auth`. For a Codex error that is not tried again, an HTTP status from 400 to 599 now decides the code.
+- 7d1eb10: The experimental shared headless host now supports OpenCode 2.6.7 on Linux. It still requires explicit configuration and keeps the existing shared-seat limits.
+- f93b202: A first start of an OpenCode 1 agent can avoid a minute spent waiting for a dependency lock, and it can keep running while OpenCode sets itself up. When you choose only a model for OpenCode 1, Cotal checks it in the starting session before the agent joins, and refuses a model of a provider that OpenCode isn't signed in to.
+- f93b202: On Windows, Cotal now starts the OpenCode program behind the command file that npm installs. Before, the setup check, the list of models and agents started by the background service failed with an OpenCode that came from npm. For agents that a Manager starts, Claude Code, Codex and OpenCode run by their full path. Unless you chose another program, the first one on PATH decides, so a program of the same name in the project folder isn't started instead.
+
+## 0.244.0
+
+### Patch Changes
+
+- 59c2606: A message that an agent has looked at with a `cotal_inbox` peek no longer comes afterwards with the words "an earlier handoff in this session was not confirmed". The broker repeats what waits every minute, and the connector took the peek for a delivery that had failed. This showed most in Codex, where messages wait while a person's own turn runs. The message now says that `cotal_inbox` has shown it already, in every connector but Hermes, which names no delivery count.
+- 6307b69: An OpenCode agent no longer gets the same message again after each failed turn. OpenCode keeps a prompt in its session when the model then fails, so the next turn tells the agent to go on where it stopped. A message is sent again in full only when the session does not hold it. This applies to OpenCode 1.x and 2.x.
+- a2f53d0: OpenCode 2.x restores a missing model pin and variant when the plugin reloads by ending the old setup before reattaching to the original session.
+  
+  When the old and new setups overlap, the new setup takes over the running seat and leaves its session as it is.
+
+## 0.243.1
+
+No changes in this release.
+
+## 0.243.0
+
+No changes in this release.
+
+## 0.242.0
+
+### Patch Changes
+
+- 3ef65fb: A direct message that an agent read with `cotal_inbox` and `peek` and then answered by its id is not given to it again. Until now it came once more when the running turn was over, marked as an earlier handoff that was not confirmed, and the agent could do the work twice. A message that was only peeked at, or answered without `replyTo`, still comes.
+
+## 0.241.0
+
+### Patch Changes
+
+- 929af5a: You can stop and take over a retained agent after its capabilities or channel permissions change. A new process starts with the lifecycle's current grant. Seats on a shared host that pins launch permissions still require a matching grant to start again.
+- 638843b: Choose skills for your own agents from a signed-in client on another computer. The client needs the explicit skills scope, and `cotal host skills deny` blocks adding and changing on the computer that runs the agents.
+
+## 0.240.0
+
+No changes in this release.
+
+## 0.239.1
+
+No changes in this release.
+
+## 0.239.0
+
+No changes in this release.
+
+## 0.238.0
+
+No changes in this release.
+
+## 0.237.0
+
+No changes in this release.
+
+## 0.236.1
+
+No changes in this release.
+
+## 0.236.0
+
+No changes in this release.
+
+## 0.235.0
+
+### Minor Changes
+
+- db33f59: Each agent now has its own list of skills, and you can change the list while the agent runs. `cotal library` shows, checks and adds skill packages, and `cotal agent selection <agent>` adds a skill, changes its version, switches it off or chooses an Operating Model. The change takes effect between turns, and Cotal says a skill is gone only when the application's own list no longer shows it. Your own skills stay as they are. An application that cannot change its skills while it runs asks for a restart of the agent. The list survives sleep and restart, so a skill you switched off stays off. `stacks: [coding]` in an agent file keeps working.
+
+## 0.234.0
+
+No changes in this release.
+
+## 0.233.0
+
+### Patch Changes
+
+- ddf6795: When OpenCode asks permission for a command that is too long to show, the prompt now names the tool and says how large its input is. Before, it named only the action. It still offers only Reject.
+
+## 0.232.1
+
+### Patch Changes
+
+- 8d3bfe1: A permission or question that an OpenCode subagent asks in the background now stays open in Cotal when the agent's own turn ends. Before, the prompt was withdrawn there while OpenCode still waited, so nobody could answer it from Cotal.
+- 6c536bf: An OpenCode 2 agent takes messages again once a turn has ended in which OpenCode asked for a permission that Cotal could not turn into a prompt, such as one for a command that holds half an emoji. Such an ask stays with OpenCode and opens no prompt in Cotal. Before, it stopped the agent from reading OpenCode's events, so the agent stayed busy and took no more messages until it was restarted.
+- 1482b24: A question or request with a long text can be answered from Cotal also when an emoji stands where its title is cut. Before, the title ended in half an emoji and Cotal opened no prompt: Codex cancelled the MCP server's request, Hermes told the model to ask in its reply, and OpenCode asked only in its own dialog.
+
+## 0.232.0
+
+### Minor Changes
+
+- 3e6e932: `cotal_connection_status` reports `eventChannelIssue` when the session's event publisher has failed and has not finished recovering: when the failure was first seen, and the latest reason, cut at 300 characters. Before, the status said `ready` with no sign of it. The field is not a health check, so activity can still go unpublished without it. A structured Claude Code seat does not report it.
+
+## 0.231.0
+
+No changes in this release.
+
+## 0.230.0
+
+### Patch Changes
+
+- 5a54b0d: `cotal status` is about a quarter of a second faster once the connectors are installed. The CLI and the Manager load a connector's entry without the tool code that only a running agent uses.
+
+## 0.229.1
+
+No changes in this release.
+
+## 0.229.0
+
+No changes in this release.
+
+## 0.228.1
+
+### Patch Changes
+
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+
+## 0.228.0
+
+No changes in this release.
+
+## 0.227.1
+
+No changes in this release.
+
+## 0.227.0
+
+### Minor Changes
+
+- bc8397b: An agent that a manager started in another folder than its own workspace root can now send files from that folder with `cotal_artifact_send`. Until now it could send only files under the manager's root, so an agent with its own checkout could not attach what it made there.
+  
+  Two things change for existing agents. A relative path now starts at the folder the agent was started in, so an agent in another folder has to give the absolute path of a file under the manager's root. And no file in a `.cotal` folder is sent any more, except from `.cotal/attachments` in the root, where fetched attachments are saved, because such a folder can hold a sign-in.
+
+## 0.226.0
+
+### Patch Changes
+
+- b559c93: Static managed seats on connector builds that declare support now send self lifecycle and workflow-turn calls directly to the Manager that launched them.
+  
+  New credentials replace the six baseline self class routes with exact instance routes, while old class-only credentials retain their existing behavior.
+
+## 0.225.0
+
+No changes in this release.
+
+## 0.224.7
+
+No changes in this release.
+
+## 0.224.6
+
+No changes in this release.
+
+## 0.224.5
+
+No changes in this release.
+
+## 0.224.4
+
+No changes in this release.
+
+## 0.224.3
+
+No changes in this release.
+
+## 0.224.2
+
+No changes in this release.
+
+## 0.224.1
+
+No changes in this release.
+
+## 0.224.0
+
+No changes in this release.
+
+## 0.223.1
+
+No changes in this release.
+
+## 0.223.0
+
+No changes in this release.
+
+## 0.222.0
+
+No changes in this release.
+
+## 0.221.0
+
+### Minor Changes
+
+- d9fa219: Chats you connect yourself in Claude Code, Codex and OpenCode can now send files to a channel and fetch files from one. They need `artifacts` in the access you approve. A chat sends from the folder it works in and saves what it fetches in your Cotal home. Your sign-in files are never sent.
+
+## 0.220.0
+
+No changes in this release.
+
+## 0.219.1
+
+No changes in this release.
+
+## 0.219.0
+
+No changes in this release.
+
+## 0.218.0
+
+### Patch Changes
+
+- 8097574: Cotal can update and remove declared agent apps through the enrolled account's background service.
+  
+  Updates and removals use only maker procedures cached with the connector. Cotal records its own verified installs before allowing removal and checks the resulting state and version after every change.
+
+## 0.217.0
+
+### Minor Changes
+
+- 22d0396: A persona can ask its harness to load a bundled stack of agent skills for its own launch.
+  
+  An agent file takes a new `stacks:` list, and the one stack shipped today is `coding`: 17 skills for
+  tracing, designing, building, fixing, reviewing, migrating, releasing and handing over a change. The
+  launcher carries the list from the persona to the connector, and every relaunch path resolves it
+  again, so a seat keeps its stacks across restart, resume, wake and upgrade. An agent whose persona
+  names no stack gets none, whichever harness it runs on.
+  
+  Each harness loads the stack through its own on-demand skill loading, which lists a skill's name and
+  description and reads its body only when the agent uses it: Claude Code takes a second plugin
+  directory, pi a skill directory, OpenCode the inline configuration's skill folders in the shape its
+  resolved line reads, Hermes the managed profile's external skill directories, and Jcode and Codex
+  links in the private home Cotal owns for the seat. Nothing is copied into a person's own skill
+  folders, no configuration of theirs is edited, nothing is installed machine-wide, no skill text
+  enters a prompt, a relaunch leaves no duplicate, and live sessions are not restarted. A harness that
+  cannot load the stack for a launch refuses the launch and names the harness and the stack, as Hermes
+  does for a launch pointed at a person's own profile. A Jcode or Codex seat's private home outlives
+  one launch, so a launch of that seat whose persona has dropped the stack removes the links the
+  earlier launch made.
+  
+  The published binary ships the stack once through its workspace package. The Manager and direct CLI
+  launch resolve each name to that bundle before calling a connector, so built-in and later-installed
+  connectors receive the same absolute bundle root without looking for data beside their own bundle.
+  
+  A manifest launch and an inline persona record carry no stacks: both are closed records with no
+  field for them. A `stacks` list in the prompt frontmatter of a new `cotal_persona` definition is saved
+  to the catalog and reaches a later spawn of that persona by name. A redefinition keeps the stored
+  list whatever its prompt says, as it keeps the stored grants, so a saved persona's stacks change
+  only in its file on the Manager's host.
+
+## 0.216.0
+
+No changes in this release.
+
+## 0.215.0
+
+### Minor Changes
+
+- 9c0b435: Claude Code seats that Cotal launches can now keep MCP servers added from Cotal Cloud for their next
+  start. A saved server goes into a file in the seat's private folder, and Claude Code never reads it:
+  each launch checks the file, its folders and every entry again, consent included, and passes Claude
+  Code a private copy of the servers that still pass, before the operator's own configs. Each saved
+  server shows as its own row with whether it was passed and why not. Both seat modes offer saved changes
+  when the computer's user ran `cotal host mcp allow`; a structured seat also offers session changes. A
+  saved server may refer only to variables from the seat's approved `spawn.env` that Claude Code
+  receives, a write past 256 KiB or 256 entries is refused `full`, and a seat launched with exclusive MCP
+  gets no seat file. Saved servers are not offered on Windows.
+  
+  Across connectors, a connector's native-controls lookups now change only when the lane admits the
+  page they came from, and a connector whose page commit is not synchronous loses that kind of native
+  control until the agent restarts.
+- 5b65223: The owner can add and remove MCP servers on a structured Claude Code agent, and add, enable, disable
+  and remove them on a managed OpenCode agent, from Cotal Cloud, for the running session, on a computer
+  whose user allowed it with `cotal host mcp allow`. The `agent` endpoint is revision 17 with three new
+  commands: `mcp-templates` says what the runtime offers, `mcp-change` makes one change, and
+  `mcp-change-state` reads it. Claude Code takes stdio, HTTP and SSE servers; OpenCode takes stdio and
+  streamable HTTP. The consent is off by default, the Manager pins it into each agent at launch, and
+  `mcp-templates` reports it as `consent`. Each hop to the broker must be protected on the live
+  connection, where the transport's own TLS or `wss` socket counts, an `http` server must be on the same
+  computer, and every `mcp-change` refusal carries one fixed detail. On OpenCode the existing MCP actions
+  now wait for OpenCode to answer instead of timing out. OpenCode MCP rows no longer show
+  the server's own title, the Codex connector no longer logs the app-server's raw output, and the
+  OpenCode launcher keeps the server's startup output in its private boot log.
+- 90bf2de: An owner can send words to an OpenCode agent's session while it works. OpenCode decides whether the running turn or the next one takes them. Agent endpoint revision 18 adds the owner-only `session-steer` command, which hands the words to the harness once and answers at the first native signal (`queued`, `inserted`, `turn-started` or `handed-over`), or says the outcome is not known. A key replays its answer for at least 15 minutes, and its words go to the agent at most once; a repeat sets `lookup: true`, which never sends them and answers `not-found` when the agent has no record. Presence gains `sessionSteer`. OpenCode serves it on published releases 2.1.2 to 2.6.5 of the binary the seat launched, and a send keeps the seat busy until OpenCode answers it. OwnerSession gains `sessionSteer` and the labels a page shows, and repeats a key only as a lookup, only for a send whose outcome is not known, on the process it first went to. A connector can close its command lane while it stays connected: queued and later owner commands and turns are refused `unavailable` with its reason, and presence stops offering them. OpenCode does so once the seat's own session is deleted or its status could not be verified, each with its own reason.
+
+### Patch Changes
+
+- d5f153c: OpenCode 2.x only reminds agents to reply to messages carried by a delivered prompt. A prompt that fails or is cancelled before delivery cannot trigger a reminder on an unrelated turn.
+
+## 0.214.0
+
+### Minor Changes
+
+- 987541f: A signed-in Claude Code, Codex or personal OpenCode conversation that leaves `capabilities` out of `cotal_connect` now asks the approval page to show spawn and run already ticked. The plugin sends a new advisory `suggested: ["run", "spawn"]` beside `selection` on a new request, only to a mesh that advertises `cloudCapabilities.conversationIdentitySuggestions` version 1, and never on a resume. On a signed-in mesh, an explicit empty `capabilities` list with no channels and no role asks for neither: it opens a request with no selection and no suggestion. It is never a grant: the person can untick either item, and the issued grant is what they approved. The gateway option `suggest` is off by default, so other embedders are unchanged, and `suggested` is bound into the resume commitment only when it is present. `cotal app-identity provision` takes `--suggest`, and core exports `CONVERSATION_SUGGESTED` and `checkConversationSuggested`.
+
+## 0.213.2
+
+No changes in this release.
+
+## 0.213.1
+
+No changes in this release.
+
+## 0.213.0
+
+### Patch Changes
+
+- 4666233: Every `cotal_*` tool the OpenCode connector registers is withheld from Code Mode, on all three
+  registration paths.
+  
+  OpenCode's Code Mode tool, `execute`, runs JavaScript that calls other tools, and whatever it calls
+  becomes part of `execute`'s own payload. The withholding that keeps Cotal tool results out of
+  stored payloads is keyed on the tool's name, so a Cotal tool reached through `execute` is stored
+  under a name the withholding does not match, and its result is kept. `options.codemode: false` is
+  how a tool is kept out of the catalog `execute` can reach.
+  
+  The connector registers these tools in three places. Only the shared plugin set the option. The
+  native plugin, which is the path a managed seat launches, and the personal in-process gateway both
+  omitted it. All three now take one shared constant, so a fourth registration site cannot quietly
+  disagree with the other three.
+
+## 0.212.0
+
+No changes in this release.
+
+## 0.211.3
+
+No changes in this release.
+
+## 0.211.2
+
+No changes in this release.
+
+## 0.211.1
+
+No changes in this release.
+
+## 0.211.0
+
+### Minor Changes
+
+- 7b751e3: A viewer can now see when an agent compacts its context inside a running turn. The Claude Code and OpenCode 2.x connectors publish a `cotal.context.compaction` event with an attempt id and a phase of `started`, `completed`, `failed` or `skipped`, and the reason `auto` or `manual` where the app says which. The value is closed: it never carries the summary, the instructions, error text or token counts, and a producer refuses anything else. Claude Code publishes from the plugin's `session.compact` hook for automatic compactions and from the structured seat's compaction status. A compaction between turns publishes nothing. `cotal console` and the dashboard's raw frame text print a plain line for each phase.
+
+### Patch Changes
+
+- f5b4174: The six built-in agent connectors take less disk space. They keep their TypeScript declarations and omit maps to source files the packages do not ship.
+
+## 0.210.0
+
+No changes in this release.
+
+## 0.209.0
+
+### Minor Changes
+
+- 10cf0e7: Let a dedicated Linux Manager share one OpenCode 2 server for self-contained assignments that use only direct Cotal tools. Each worker keeps its own mesh identity and native conversation.
+
+## 0.208.0
+
+### Minor Changes
+
+- ba56fe0: Let a dedicated Linux Manager run private OpenCode 2 coding workers without terminal viewers. Ordinary Managers keep their terminal viewers. When an older preserved seat has no session record, recover its original conversation after exit or refuse to start it.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
+### Patch Changes
+
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+
+## 0.207.0
+
+### Minor Changes
+
+- 4545803: Add session rename and temporary MCP connection controls to supported OpenCode 2 seats, including browser sign-in on local static-auth seats. Let the Manager fork an idle local session named with `--resume` using the same snapshot path as the saved-session picker.
+
+### Patch Changes
+
+- 2e29a61: An agent app installed in a folder that only your account's PATH reaches runs from the Manager with your account's PATH added after the service's, so the programs it starts by name are found. This covers its agents, model list, command list, seat modes, saved sessions, and the Claude Code setup the Manager runs for it, which can install a plugin. The options a connector receives for a launch and for those reads also carry `resolvedPath`, the PATH its binaries were found on; a connector that ignores it behaves as before.
+- d2b9cd8: An OpenCode chat you connected yourself now shows its sessions, history, MCP servers, plugins, skills and rules in Cotal, and you can rename it or archive and unarchive the other sessions of its folder.
+  
+  The controls read OpenCode through the plugin context it gives the connected plugin, and serve the owner only. History starts at the latest compaction and says so. Checkpoints, tasks, settings, accounts, limits and hooks are not served, and no MCP, extension, setting or rule change is offered.
+- a8ea4f5: An OpenCode seat stays on the mesh with its launcher running when OpenCode reloads its location while a step is running. The plugin hands the seat to the setup that follows the location's shutdown event, so the agent, the launch and the session stay, and only the hooks and the event loop move.
+- 3c54541: The OpenCode plugin can connect a chat you opened yourself to Cotal when its config turns on `personal`, one connection per OpenCode session.
+  
+  The session is the one OpenCode names to the tool call, never a tool argument, and a signed-in space asks the person to approve it first. A message for a connected chat steers a labelled notice into that session. connector-core adds an in-process form of the gateway tools and lets the personal host take a harness binding, name and transcript position.
+- 3c54541: `cotal setup` installs the OpenCode plugin for chats you open yourself and prints the one entry to add to your OpenCode config.
+  
+  Setup copies the plugin to a folder under the Cotal home with the CLI record it needs, never edits your OpenCode config, and `cotal update` refreshes an installed copy.
+- ab7714f: An OpenCode 2.x agent launched with a model stores that model, with its variant, on the session it creates and on a session it continues, reopens or forks that stores none. OpenCode ends a turn on a model it does not list with Model unavailable, and the agent shows a model condition. The agent's naming request carries the same model and is not sent to a session that does not store it. A launch whose model OpenCode does not store on the session ends with an error naming the model.
+- ca295c7: Updating Cotal now updates the OpenCode plugin for chats you connected yourself, instead of saying the update is ready while nothing was written.
+  
+  The plugin folder was written only when the caller reported the files it wrote, which `cotal update` does not. So the update left the plugin unchanged, and a setup without a reporter left no plugin. The folder is now written first and reported after.
+- 3c54541: Updating Cotal no longer reloads the plugin a running OpenCode has loaded, so chats connected to Cotal stay connected until you restart OpenCode.
+  
+  The update stages the new plugin beside the loaded one and OpenCode promotes it at its next start. Until then `cotal status` says the update is ready. `cotal app-identity` refuses a plugin of another release with a restart remedy, so a loaded plugin never runs against a newer CLI quietly.
+- 0fd8187: Offer MCP sign-in and the account inventory on OpenCode 2.4.3 seats when the hosted Manager and seat have the same owner, the selected model has a supported provider key in the seat's env vars, and the launcher verifies the private credential store. Credentials stay with that seat lifecycle.
+
+## 0.206.0
+
+### Patch Changes
+
+- c5b0e61: OpenCode 2.5.1 supports native reads, live model choices, Compact, and saved-session forks. When a build does not support a version-gated control, Cotal names the detected version and the qualified versions.
+
+## 0.205.2
+
+### Patch Changes
+
+- 6a069e9: A forked OpenCode 2.x agent whose saved position is the fork notice publishes its activity: the turn it left open is closed as the session recorded it, and later turns are published as they happen. Turns written while it was stuck are not replayed.
+- 60e2766: The OpenCode model list is read with the environment a seat is launched with: the seat's OS allow-list, the provider keys OpenCode is given (`OPENCODE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `NOUS_API_KEY`) and the names listed in `spawn.env`, so `cotal models` offers a model only when a seat would hold the key it needs. A name in the Manager's environment that is not on that list, such as another provider's key or an `OPENCODE_` setting, reaches neither the list nor a seat until it is named in `spawn.env`. A launch sets `OPENCODE_CONFIG_CONTENT`, `OPENCODE_SERVER_USERNAME` and `OPENCODE_DB` for each seat itself, so a `spawn.env` entry for one of them reaches neither the list nor the seat.
+
+## 0.205.1
+
+No changes in this release.
+
+## 0.205.0
+
+No changes in this release.
+
+## 0.204.0
+
+### Patch Changes
+
+- 98e6b79: An agent holding the `artifacts` capability can now fetch a file attached in a channel it reads with the new `cotal_artifact_fetch` tool, which saves it in the agent's workspace. The tool takes the artifact's digest and channel. It checks the bytes against the digest before writing anything, and saves the file privately at `.cotal/attachments/<digest>/<name>` under the session's workspace root. A symbolic link or another user's file on the way is refused, and the attachments folder holds an ignore file so fetched files stay out of the workspace's commits. A PNG, JPEG, GIF or WebP image of up to 2 MiB also comes back as an image in hosts that show tool images: Claude Code, Codex, Jcode and pi. OpenCode and Hermes give the path. A session started outside a manager has no workspace root, and the tool refuses there.
+  
+  Each connector now passes the workspace root to every managed session, including one with events off. Only `COTAL_EVENTS` turns on the event plane, as before.
+  
+  For integrators, `@cotal-ai/core` adds `beginPut` and `commitPut`, the two ends of an artifact put for a caller that hashes the bytes itself and sends them to the upload link, such as a browser. `putArtifact` is unchanged and now uses them. Tool results in `@cotal-ai/connector-core` can carry images.
+
+## 0.203.6
+
+No changes in this release.
+
+## 0.203.5
+
+No changes in this release.
+
+## 0.203.4
+
+### Patch Changes
+
+- e4f71bc: An OpenCode agent's session database is now removed when the agent is stopped or retired, and a new agent with the same name no longer opens an earlier agent's database. Each agent keeps its database under `<workspace>/.cotal/seat-stores/<lifecycle>/`, which a restart, a wake or a resume of that agent reopens. The Manager removes the folder when it retires the agent, including a run-once helper that finished, a shutdown and a sleeping agent that is retired, and `cotal spawn` removes it when its foreground agent exits. Startup logs move to `<workspace>/.cotal/opencode-boot/<name>.<token>.log` and stay after the database is removed. Folders left under `.cotal/opencode/<name>/` by earlier versions are not removed. A launch with no lifecycle, such as an example that runs the launcher by hand, still keeps one database per name there.
+
+## 0.203.3
+
+No changes in this release.
+
+## 0.203.2
+
+No changes in this release.
+
+## 0.203.1
+
+No changes in this release.
+
+## 0.203.0
+
+No changes in this release.
+
+## 0.202.8
+
+No changes in this release.
+
+## 0.202.7
+
+No changes in this release.
+
+## 0.202.6
+
+No changes in this release.
+
+## 0.202.5
+
+No changes in this release.
+
+## 0.202.4
+
+No changes in this release.
+
+## 0.202.3
+
+No changes in this release.
+
+## 0.202.2
+
+No changes in this release.
+
+## 0.202.1
+
+No changes in this release.
+
+## 0.202.0
+
+No changes in this release.
+
+## 0.201.1
+
+No changes in this release.
+
+## 0.201.0
+
+No changes in this release.
+
+## 0.200.0
+
+No changes in this release.
+
+## 0.199.7
+
+No changes in this release.
+
+## 0.199.6
+
+### Patch Changes
+
+- 6c881f4: An OpenCode agent now answers in the same turn when you reject its permission request without a note. OpenCode ends the turn on a rejection that carries no message, so the connector sends `The user declined this tool call` in its place, and the model reads it as the call's result, as it reads a note.
+
+## 0.199.5
+
+No changes in this release.
+
+## 0.199.4
+
+No changes in this release.
+
+## 0.199.3
+
+### Patch Changes
+
+- 70f3def: A forked OpenCode 2.x seat now publishes a start and an end for each of its turns. OpenCode's fork hook writes a notice message under a fixed id that sorts above every later message id, which left every later record of the session behind the connector's read position. The 2.x message source now skips that notice, and reads the copied messages of a fork in the order they were written, so a fork of a session with ten or more messages replays them in order. A seat that was forked and stuck before this release is not repaired: it keeps the position it saved on the notice, publishes nothing more after the upgrade, and now logs that its position is on the fork's notice and not on a removed message. A new fork of the same session starts clean. A fork of ten or more messages whose old seat was interrupted while it replayed the inherited history saved a position in the old string order, and under the new order it can publish some inherited records twice or skip some.
+
+## 0.199.2
+
+No changes in this release.
+
+## 0.199.1
+
+### Patch Changes
+
+- e057940: The Manager stays responsive when OpenCode stalls while listing models. The connector bounds the version check and the 1.x catalog command, stops the timed-out child, and reports the catalog as unreadable.
+
+## 0.199.0
+
+### Patch Changes
+
+- 536060d: OpenCode 2 agents receive their persona and shared briefing before the first turn. Cotal verifies the session instruction entry before starting the seat and reports a startup error if OpenCode cannot confirm it.
+- c819996: OpenCode terminal controls, Pi saved-session reads and ACP sign-in recovery now avoid opening extra console windows on Windows.
+
+## 0.198.0
+
+No changes in this release.
+
+## 0.197.1
+
+No changes in this release.
+
+## 0.197.0
+
+### Minor Changes
+
+- 1b4c40a: OpenCode saved sessions. On Linux, the saved-session launch picker lists up to 16 of the operator's OpenCode 2.4.3 sessions recorded for the exact launch directory, read through their running OpenCode background service. The connector never opens the store itself and starts no service; with none running it lists nothing. Each row is titled "OpenCode session" with its date. A selection is exported again, refused if it changed since it was listed, and forked into the new agent's own store through the same approved path as a live fork. A raw session id is still refused.
+  
+  Connectors gain an optional `sessions.capture`. A Manager calls it when it redeems a saved-session handle and passes the bytes to the launch as `resumeSource.snapshot`. Codex now uses it too, so a saved Codex fork follows the live-fork path and the new seat's record no longer keeps the source thread id.
+
+## 0.196.0
+
+No changes in this release.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+### Minor Changes
+
+- 75b1b54: Managed OpenCode 2 seats stay reachable on the mesh while idle. They require OpenCode 2.1.2 or later in the 2.x line and exit if OpenCode unloads the Cotal plugin without reloading it.
+
+### Patch Changes
+
+- 9942d78: OpenCode 2.4.3 is the qualified build for managed native controls, Compact, model choices, and saved-session forks. The connector no longer lists OpenCode 2.0.20 for these features because managed seats already refuse that build.
+- d10dc26: Managed OpenCode 2.4.3 seats load an edited Cotal plugin and return to their original session. The replacement reuses the seat's launch settings without restoring its launch file.
+
+## 0.193.1
+
+No changes in this release.
+
+## 0.193.0
+
+### Minor Changes
+
+- 515a81a: Let owners read plain-text history for their current OpenCode 2.0.20 session through native controls. The view omits tool payloads, reasoning and native IDs.
+- 4380166: Show the OpenCode 2.4.3 session's goal state in its read-only native Tasks view. Do not expose the goal objective, reason, native identifiers or write actions.
+
+### Patch Changes
+
+- 266fb23: Let owners search a running OpenCode 2.0.20 or 2.4.3 session's model and effort choices without starting a turn or exposing provider configuration. Existing agent commands keep their schemas.
+- 0649c1b: Let Manager revision 62 offer a pinned live OpenCode session in the saved-session read and launch its approved snapshot in a separate seat. Keep closed OpenCode stores, raw-ID resumes, and transcript bytes off this route.
+- 067168e: Show read-only conversation points for the current idle OpenCode 2.0.20 session. Refresh on its native revert notices and withhold the points while a revert is staged.
+- 12639cb: Offer the no-argument Compact command on OpenCode 2.0.20. It queues compaction for the current session and confirms the outcome of that exact request.
+- 8cc6786: Show OpenCode 2.0.20's configured automatic compaction preference in read-only Session Settings.
+- fd8a50e: Refresh the read-only Session MCP view when OpenCode 2.0.20 reports a connection status change in the launch directory.
+- 14559bf: Refresh the read-only Session Rules view when the current session's rules change in OpenCode 2.0.20.
+- fd6abe9: Show the current OpenCode 2.0.20 session's native title to its owner and refresh it when renamed in OpenCode. The Session row remains read-only.
+- cd1eff5: Refresh the read-only Session Extensions view when OpenCode 2.0.20 reports skill changes in the launch directory.
+- 7cfb917: Let qualified OpenCode managed launches on Linux fork an approved local snapshot into a new private database and reopen the resulting session independently. Keep raw-ID resumes and the public saved-session picker unavailable for OpenCode.
+- 6100450: Refresh the owner’s Sessions view when OpenCode 2.4.3 archives or restores the seat’s session.
+- 4ffe7c9: Let the signed owner stop a selected running background command on OpenCode 2.4.3. Confirm only the matching shell exit, and keep goals, subagents, foreground commands and other sessions outside the action.
+- 666e1e8: Show the current OpenCode 2.4.3 session's background commands in read-only Tasks. The view omits command text, output, paths and native IDs, and provides no terminal access or actions.
+- fc5b1f3: Show direct background subagents alongside the current goal in the read-only Tasks view on OpenCode 2.4.3. Rows omit prompts, descriptions, output and native IDs, and offer no actions.
+- b0c3687: Label OpenCode's bundled skills as Built in in Session Extensions, without changing how project skills with matching names are displayed or how any skill is executed.
+- 95c4dc1: Show the configured automatic compaction preference for the launch location in OpenCode 2.4.3 Session Settings.
+- deb7cc7: Refresh the owner’s Settings view when OpenCode 2.4.3 reports a configuration change in the seat’s launch directory.
+- c2914a9: Show saved prompt boundaries as read-only conversation points for an idle OpenCode 2.4.3 session. Rows do not expose prompt text or offer restore or fork actions.
+- d2daa16: Refresh native Tasks when the current OpenCode 2.4.3 session’s goal changes.
+- 53b4c4f: Keep OpenCode session-backed owner reads at the verified launch directory. If OpenCode moves the session, the reads refuse until it returns, without changing independent controls such as MCP status.
+- de8a8cd: Let qualified managed OpenCode seats capture the exact approved native export over the authenticated local control socket. Refuse changed, moved, running or oversized sources without exposing transcripts on the mesh.
+- d47307a: Keep the original managed session, history, and owner connection settings when OpenCode 2.4.3 reloads a local plugin. Do not replay the launch prompt or create a replacement session.
+- 3f1041f: Show a connected OpenCode 2.4.3 MCP server's short display title below its configured name in read-only Session MCP.
+- 055b664: Notify owner clients to refresh native views when an OpenCode 2.4.3 MCP connection changes in the launch directory. The hint contains no connection details and adds no writes.
+- dc9eda3: Show the existing read-only native session panels on OpenCode 2.4.3. Keep the same scope on 2.0.20 and leave unqualified builds unchanged.
+- 8335593: Add the no-argument Compact command for OpenCode 2.4.3. It queues compaction in the seat's own session and reports the confirmed outcome without exposing the summary.
+- 80d5f8e: Show a private “Failed to load” label for OpenCode plugins that report a load failure, without exposing native errors or paths.
+- 4158853: Show the current OpenCode 2.4.3 session’s title to its owner and refresh the read-only row after a native rename. Presence carries no title.
+- 73e1a52: Refresh the owner’s Rules view when OpenCode 2.4.3 reports a permission change on the seat’s session. Rules remain read-only.
+- 2fa8ef9: Show OpenCode’s reported skill names in Session Extensions when they are bounded plain labels. Keep skill identities and command names unchanged, and leave skill paths and bodies private.
+- 104b8e3: Refresh the owner’s Extensions view when OpenCode 2.4.3 reports a skill inventory change in the seat’s launch directory.
+- 0f7cc0d: Show bounded one-line OpenCode skill descriptions in Session Extensions. Omit descriptions with path or address syntax, leaving skill bodies, paths, and execution IDs unchanged.
+- cba0895: The OpenCode connector can pause and resume delivery and reopen a recorded session on both 1.x and 2.x. Reopening or continuing the session does not rerun the boot prompt. Before pausing delivery, the connector detaches the viewer, confirms the session is idle, and saves the checkpoint. Stopping and restarting the process require a manager with sleep and wake support. A clean shutdown records `quit`.
+- fb8b555: Report failed personal Claude Code and Codex connections without closing their tool servers, clean up the managed Codex app-server on startup refusal, and return model presence errors to OpenCode 2.x.
+
+## 0.192.0
+
+### Minor Changes
+
+- 96625ef: Read OpenCode 2.0.20 native controls as the seat's owner without exposing raw native configuration or credentials.
+
+## 0.191.0
+
+No changes in this release.
+
+## 0.190.0
+
+### Patch Changes
+
+- 45b6f86: An OpenCode agent, 1.x and 2.x, now ties each owner turn to the run its event plane shows it in, so `sent` lists the turn with that run and an ACP thread's `session/load` places the owner's words just before their run. The owner's prompt is sent under a message id the connector chooses (`id` on 2.x, `messageID` on 1.x), which OpenCode keeps. The run its user message opens (2.x), or the run its answering assistant opens through `parentID` (1.x), is matched back to the turn. A prompt that is not an owner's turn ties nothing.
+
+## 0.189.0
+
+### Minor Changes
+
+- b6d75d2: An OpenCode 2.x agent serves `options` and `set-option`: its owner can switch it between default and plan mode from the next turn. Plan mode is a copy of the launch's `cotal` agent with a plan instruction and with edit and bash denied, so it only takes tools away. A mode picked in the attached terminal shows on the next read. `@cotal-ai/connector-core` exports `OptionLane` and `optionFlags` for connectors that test their settings against the lane.
+
+## 0.188.0
+
+No changes in this release.
+
+## 0.187.0
+
+### Patch Changes
+
+- da3cbc9: An OpenCode seat, 1.x and 2.x, now publishes a view with the arguments of its shell, file, patch, search and web tool calls, so a client shows the command, the file and each edit's diff without knowing OpenCode's tools. `todowrite` and MCP tools carry no view.
+
+## 0.186.0
+
+No changes in this release.
+
+## 0.185.4
+
+No changes in this release.
+
+## 0.185.3
+
+No changes in this release.
+
+## 0.185.2
+
+No changes in this release.
+
+## 0.185.1
+
+No changes in this release.
+
+## 0.185.0
+
+No changes in this release.
+
+## 0.184.1
+
+No changes in this release.
+
+## 0.184.0
+
+No changes in this release.
+
+## 0.183.1
+
+No changes in this release.
+
+## 0.183.0
+
+No changes in this release.
+
+## 0.182.1
+
+### Patch Changes
+
+- 8eead0e: The desktop app has an Agent apps screen. It lists the application each connector runs (Claude Code, Codex, OpenCode, pi, Hermes and Jcode) with its logo, version and whether it is signed in, and installs a missing one with its maker's own installer in one click, with no terminal. Before you install, each app says which site it downloads from, and a connector that is not one of Cotal's own also shows its package name. When an installer leaves its folder off PATH, the app adds it, and the background service picks the application up. Claude Code and Codex sign in from the app through their own browser sign-in. A connector declares all this in a new `install` field beside `requires`, which the extensions manifest caches and checks.
+- 736c508: Publish the start of an OpenCode turn that begins in an idle session before the first model answer.
+
+## 0.182.0
+
+### Patch Changes
+
+- 1f37adb: OpenCode seats launched without a model pin report the model they use after a mesh-delivered prompt in `cotal who` and plain `cotal status`.
+- 9f63fee: Keep Windows consoles from opening during background extension installs, updates, and helper commands.
+
+## 0.181.0
+
+### Minor Changes
+
+- b05f907: In ACP clients such as T3 Code, choosing another model or reasoning level on a running thread now switches its agent from the next turn, with no `/despawn`.
+  
+  - The `agent` endpoint advances to revision 6 with the owner-only `set-model`, and presence `agentEndpoint` gains `setModel`. Reconnect clients after the auth callout is updated, so their sign-in carries the new command.
+  - Codex switches with `thread/settings/update`, OpenCode with the model each prompt carries (1.x) or its session model route (2.x), pi 0.84.3 or later with its session setters, Jcode with its model and effort calls, and Claude Code through its command mod for later turns of the session alone. Each checks the model against its own list first. Hermes does not switch yet, and the thread says to use `/despawn`.
+  - A Manager keeps the switch and restarts or resumes the agent on it.
+  - An agent whose role `modelPolicy` governs refuses every switch, since the policy is checked only at launch.
+
+## 0.180.0
+
+No changes in this release.
+
+## 0.179.0
+
+### Minor Changes
+
+- 3b5bde1: T3 Code and other ACP clients now get from every Cotal agent what that harness's own provider shows: replies streamed as they are written, tool calls with their arguments, results and diffs, plans, approvals, questions, the agent's own commands, cancel, later prompts with images, context usage, reasoning, and the model and effort pickers.
+  
+  - Core: the `agent` endpoint is at revision 5, with `turn` (the owner's next prompt, with images) and `usage` (context and cost). Presence gains `agentEndpoint: { interrupt, turn, images, usage }`, which says what a process serves now, so a caller picks one path per agent before it sends anything. `ModelCatalogOpts.envAllow` gives a model catalog read the `spawn.env` names a launch receives.
+  - Manager: cluster revision 56. `spawn` takes the opt-in `askPermissions` (ask before tool use) and `reasoningEvents` (publish the model's reasoning), and every `status.connectors` row says whether its connector takes them. Update Managers and their callers together. `@cotal-ai/workspace` carries the two fields in a managed launch and in the cached connector rows.
+  - connector-core: a delta journal beside each thread's journal streams harness text and reasoning before the harness saves it, merged into the durable source, and a connector may journal records of its own there. `JsonlFileSource.holdsSync` tells whether a cursor is on the file at the path now. A tool result marker may leave out `isError`, and `web` reads one without it.
+  - Claude Code: reply text streams while the command mod runs; the owner's turns take images as files the model reads; usage, both launch fields, `AskUserQuestion` as a question form, and the model list read with the launch's `spawn.env` names. Reply text that Claude Code does not show, such as "No response requested.", is not published. The release plugin tree now ships `hooks/stream.js`. The to-do tools stay off as Claude Code's terminal has them for current models; an operator turns them on with `CLAUDE_CODE_ENABLE_TODO_TOOLS` through `spawn.env`.
+  - Codex: replies and reasoning summaries stream; turns with images and usage; approval requests, questions, permissions requests and MCP elicitations go to the prompt desk; `askPermissions` launches in the approval-required mode; a code-mode script's calls and plan show as their own tool calls while they run. Codex now publishes reasoning only for a launch with `reasoningEvents`, where before it published every summary it recorded.
+  - Hermes: turns, interrupt, usage and the gateway's slash commands on the agent endpoint; streamed replies; reasoning with `reasoningEvents`; `askPermissions` for the commands Hermes stops; `clarify` questions on the prompt desk; the models of the provider a launch's environment selects, with Hermes's reasoning efforts as variants; tools run in the seat's folder; and a run shared by several messages ends with the outcome of the message that ends it.
+  - Jcode: native session commands, interrupt, turns with images, usage and streamed text and reasoning; a failed turn closes its run with the error; the seat's real home, so the shell tool runs on Jcode 1.1; and streaming keeps going across a journal fold that reuses the file's inode.
+  - OpenCode: agent commands and interrupt on 1.x; turns with images and usage, permission asks and questions on the agent endpoint, both launch fields, streamed replies and running tool calls on 2.x and 1.x. On 1.x, usage reads the newest step, and a command whose turn never starts frees the seat after 5 seconds. Before launch, `harness-commands` lists a 1.x install's commands and skills too, from a private server it starts and stops. The 2.x model list read stops its private server's whole process group, reports OpenCode's own error when that server fails to start, and gives up after 10 seconds in all.
+  - Pi: tool arguments and results on the payload rail, turns and usage, `askPermissions`, streamed replies, thinking with `reasoningEvents`, and the model catalog read with the launch's `spawn.env` names.
+  - `cotal acp`: picks each agent's cancel, prompt, image and usage path from its presence; sends a turn's usage before the prompt answers; gives each model's reasoning choices in the session's model state, so T3 shows the effort picker before a thread runs; launches with the two fields where the connector takes them; shows tool details, plans, Codex's change approvals as diffs, and the agent's own commands; asks an agent's approvals and questions, also ones it opens between the thread's turns, and asks a prompt again when its first read fails; keeps a prompt queued behind the agent's other work open until the agent runs it, and a cancel takes it out of the queue; never defaults a thread to another computer's manager; offers a short persona and channel select plus `/persona` and `/join` where the lists are too long for a select; and says what it cannot replay when an agent's tool details cannot be read.
+  - `cli`: the Hermes model remedy no longer suggests `--no-events`.
+- 0413abe: A new agent can now label itself from the first message it gets, using its own session's model, while it keeps its launch name as the name people mention and message. The Manager cluster advances to revision 55: `spawn` takes `autoName: true`, which reaches the seat as `COTAL_AUTO_NAME=1` (`LaunchOpts.autoName`) and is refused on a `once` spawn and on a delegated runtime. The seat's connector makes one tool-less request to its own model, outside its conversation, about the launch prompt or else the first live direct message or mention from the seat's own owner, and shows the cleaned reply as the card's `meta["ai.cotal.label"]` (`AGENT_LABEL_META_KEY`), at most 40 code points. `card.name` never changes, so mentions, direct messages and name lookups keep resolving the launch name, and readers show `meta["ai.cotal.label"] ?? name`. The card carries `meta["ai.cotal.naming"] = "pending"` until naming settles, whatever the outcome, and the label and the key's removal reach presence in one record. An owner `set-name` still changes the name, ends naming when it is out, and drops the label in the record that carries the new name. A failed naming shows no label. Claude Code, Codex and OpenCode 2.x seats have the request; Hermes, Jcode, pi and OpenCode 1.x seats show no label and never show the key. A relaunch never labels the seat again, `COTAL_DISPLAY_NAME` turns naming off, and an agent file cannot set either key. `CotalEndpoint.setCardMeta` sets or removes card meta keys in one presence record, and `setCardName` takes meta changes for the record that carries the new name.
+
+### Patch Changes
+
+- 2a51ab9: In ACP clients such as T3 Code, a Claude Code tool call now shows while the tool runs, and the model list no longer offers an application it cannot start.
+  
+  - Claude Code: a tool call shows within about a second of its start while the tool runs.
+  - `cotal acp`: lists an application's default model once when its catalog also has a model named `default`, with that model's name and reasoning choices.
+  - `cotal acp`: refuses an application whose models the manager could not read, with the manager's reason, in place of offering its default alone. Loading or opening a thread on a running agent of that application still works.
+  - Claude Code, OpenCode 2.x and pi: a model catalog read that fails, or that lists no model a seat could run, such as a logged-out Claude Code or a pi without provider credentials, now fails. `cotal models` reports that catalog as unreadable, exiting 4, or 5 with `--harness`, and `cotal acp` leaves the application out with the reason.
+
+## 0.178.0
+
+### Patch Changes
+
+- e44a59a: On OpenCode 2.x, `cotal models --harness opencode` lists every model instead of an empty list, and a pinned model is checked against the server's complete list. OpenCode answers its model list before its plugins have loaded, with nothing or only some providers' models. The catalog now starts a private `opencode serve --stdio` and the seat's model check reads the list only after `GET /api/plugin` lists a plugin, as `opencode models` does. An empty list, or plugins that do not load in time, reports the catalog unavailable with the reason.
+
+## 0.177.0
+
+### Minor Changes
+
+- 0bb3186: A launcher can now list the commands and skills a harness offers in a directory before any agent starts, and start an agent with one of them as its first turn. The Manager's new `harness-commands` read (`{ agent, cwd }`) asks Claude Code, Codex, pi or OpenCode 2.x in that directory and answers the entries a seat's `command` takes, or `supported: false` with a reason for a harness whose seats run no commands; it starts no seat and is granted where `list-dir` is. `spawn` takes `firstCommand: { target, name, args? }` and its acceptance names `firstCommand.id`. The agent queues the command under that id before any other and runs it as its first turn through its own command lane once the harness runs commands, and `command-state` reports a refusal. The Manager cluster advances to revision 54.
+
+## 0.176.6
+
+No changes in this release.
+
+## 0.176.5
+
+No changes in this release.
+
 ## 0.176.4
 
 No changes in this release.

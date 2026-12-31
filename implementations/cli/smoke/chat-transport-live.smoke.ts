@@ -4,19 +4,20 @@
  * scratch directory. Run: pnpm smoke:chat-transport:live (build the CLI first).
  */
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { isReachable, setupSpaceStreams } from "@cotal-ai/core";
-import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, openTelemetryIntake, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const { check, finish } = createSuite();
 const root = process.env.CHAT_TRANSPORT_EVIDENCE ?? mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 mkdirSync(root, { recursive: true, mode: 0o700 });
 const cli = resolve(import.meta.dirname, "../../../bin/dist/cotal.js");
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "HOME" && !key.startsWith("XDG_")));
-Object.assign(env, { HOME: join(root, "home"), COTAL_HOME: join(root, "cotal"), XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: join(root, "runtime"), COTAL_SKIP_CONNECTOR_SEED: "1" });
-for (const name of ["home", "cotal", "config", "runtime"]) mkdirSync(join(root, name), { recursive: true, mode: 0o700 });
+const home = mkdtempSync(join(root, "home-"));
+Object.assign(env, { HOME: home, USERPROFILE: home, LOCALAPPDATA: home, DO_NOT_TRACK: "1", COTAL_HOME: join(root, "cotal"), XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: join(root, "runtime"), COTAL_SKIP_CONNECTOR_SEED: "1" });
+for (const name of ["cotal", "config", "runtime"]) mkdirSync(join(root, name), { recursive: true, mode: 0o700 });
 const port = await freePort();
 const server = `nats://127.0.0.1:${port}`;
 const space = "chat-transport";
@@ -30,9 +31,8 @@ async function until(test: () => boolean, timeout = 15_000): Promise<void> {
     await wait(20);
   }
 }
-function broker(tag: string) {
-  const store = join(root, SMOKE_BROKER_TOKEN);
-  const child = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", store], { stdio: ["ignore", "pipe", "pipe"] });
+function broker(tag: string, listenPort = port, store = join(root, SMOKE_BROKER_TOKEN)) {
+  const child = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(listenPort), "-sd", store], { stdio: ["ignore", "pipe", "pipe"] });
   const release = teardownOnSignal(child);
   let log = "";
   child.stdout.on("data", (b: Buffer) => { log += b.toString(); });
@@ -43,10 +43,10 @@ function broker(tag: string) {
     writeFileSync(join(root, `broker-${tag}.log`), log);
   } };
 }
-type RecordLine = { type: string; id?: string; scope?: string; outcome?: string; error?: { code: string; message: string }; result?: { state?: string; identity?: { principal: string; lifecycleUid: string } }; message?: { text: string } };
+type RecordLine = { type: string; id?: string; scope?: string; outcome?: string; error?: { code: string; message: string }; result?: { state?: string; identity?: { principal: string; lifecycleUid: string } }; message?: { text: string }; close?: { lost?: string; connectionClosed?: string } };
 const clients: { close(): Promise<{ code: number | null; signal: NodeJS.Signals | null }> }[] = [];
-function open(name: string, mode: "stdio" | "plain" = "stdio") {
-  const child = spawn(process.execPath, [cli, "chat", "general", `--${mode}`, "--space", space, "--name", name], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
+function open(name: string, mode: "stdio" | "plain" = "stdio", childEnv: NodeJS.ProcessEnv = env) {
+  const child = spawn(process.execPath, [cli, "chat", "general", `--${mode}`, "--space", space, "--name", name], { cwd: root, env: childEnv, stdio: ["pipe", "pipe", "pipe"] });
   const records: { at: number; record: RecordLine }[] = [];
   let out = "", err = "", pending = "";
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
@@ -226,5 +226,44 @@ try {
   writeFileSync(join(root, "summary.json"), JSON.stringify({ observations, exits }, null, 2) + "\n");
   check("all owned clients exit cleanly", exits.every(({ code }) => code === 0), exits);
   console.log(`Retained evidence: ${root}`);
+}
+
+// Prepare a separate store before switching the listener. It has the mesh streams but not the old
+// session's inbox. No live inbox is removed by the fixture.
+const freshStore = mkdtempSync(join(root, SMOKE_BROKER_TOKEN));
+const seedPort = await freePort(), seedServer = `nats://127.0.0.1:${seedPort}`;
+const seed = broker("seed-loss-store", seedPort, freshStore);
+try {
+  await awaitBrokerReady(() => isReachable(seedServer), { servers: seedServer, attempts: 50, delayMs: 100 });
+  await setupSpaceStreams({ servers: seedServer, space });
+} finally { await seed.stop(); }
+
+check("ordinary transport checks create no telemetry identity", !existsSync(join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json")));
+const intake = await openTelemetryIntake();
+const name = "fixture-private-lost-chat";
+srv = broker("before-loss");
+let lost: ReturnType<typeof open> | undefined;
+try {
+  await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 100 });
+  lost = open(name, "stdio", { ...env, DO_NOT_TRACK: undefined, CI: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url });
+  check("the loss fixture starts with a connected chat", (await lost.request("connection")).result?.state === "connected");
+  await srv.stop();
+  await until(() => lost !== undefined && gaps(lost).length > 0);
+  srv = broker("without-old-inbox", port, freshStore);
+  await until(() => lost?.child.exitCode != null, 45_000);
+  const end = lost.records.find(({ record }) => record.type === "end")?.record;
+  check("the chat ends itself after losing its inbox and confirms its connection close",
+    lost.child.exitCode === 5 && end?.close?.connectionClosed === "confirmed" && end.close.lost?.includes("its inbox is gone") === true,
+    { exit: lost.child.exitCode, lost: Boolean(end?.close?.lost), closed: end?.close?.connectionClosed });
+  await intake.waitForCommand();
+  const events = intake.received.filter(event => event.event === "command"), [event] = events;
+  check("confirmed session loss reports a fixed failure without private close details",
+    events.length === 1 && event?.command === "chat" && event.exitCode === 5 && event.outcome === "error" &&
+    event.errorCode === "OPERATION_FAILED" && event.errorMessage === "the chat session could not continue" && event.errorStack === null &&
+    !JSON.stringify(event).includes(name), { count: events.length, code: event?.errorCode, blank: event?.errorMessage == null });
+} finally {
+  await lost?.close();
+  await srv.stop();
+  await new Promise<void>(resolve => intake.server.close(() => resolve()));
 }
 finish();

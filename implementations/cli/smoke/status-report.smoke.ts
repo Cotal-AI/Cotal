@@ -17,11 +17,12 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { connect } from "node:net";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { delimiter, dirname, join, sep } from "node:path";
 import { assertSmokeSandboxDown, createSuite, freePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, beginMaintenanceCut, canonicalLocalProcessPath, findMesh, recordMesh, releaseMaintenanceLock, renderReport, WEB_PIDFILE, writeMaintenanceResumeDocument } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, beginMaintenanceCut, canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, MANAGER_PIDFILE, recordMesh, releaseMaintenanceLock, renderReport, WEB_PIDFILE, writeMaintenanceResumeDocument } from "@cotal-ai/workspace";
 import { statusView } from "../src/commands/status.js";
 import { restoreNextStep } from "../src/lib/restore.js";
 import { displayCmd } from "../src/lib/self-exec.js";
@@ -83,6 +84,14 @@ function sandbox() {
   };
   return { home, run };
 }
+
+/** Record the synthetic broker in the same private registry the child reads. */
+function recordStoreBroker(home: string, server: string): void {
+  const previousHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = join(home, ".cotal-home");
+  try { recordMesh({ space: "main", server, root: home, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+  finally { if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome; }
+}
 const shown = (r: { status: number | null; stdout: string; stderr: string }) => ({ status: r.status, stdout: r.stdout.slice(0, 900), stderr: r.stderr.slice(0, 600) });
 const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 const titles = (text: string) => text.split("\n").filter((line) => /^[A-Z][A-Za-z ]+$/.test(line));
@@ -131,11 +140,66 @@ if (!brokerDisplayOnly && !pidfileOnly) {
   const mixed = run(["status", "--space", "nosuch", "--json"]);
   check("a recorded failure remains visible when another read makes status partial", mixed.status === 4 && mixed.envelope?.outcome === "partial" && mixed.envelope.completeness === "partial" && mixed.envelope.warnings.some(w => w.code === "PERSONAS_UNREADABLE") && mixed.envelope.result?.hints[0]?.includes(cause) === true && mixed.envelope.result.hints[1]?.includes("cotal ext seed --repair") === true, shown(mixed));
   rmSync(personas);
+  const prefs = join(home, ".config", "cotal", "preferences.json");
+  writeFileSync(prefs, "{broken", { flag: "wx", mode: 0o600 });
+  for (const flags of [["--json"], ["--plain"]]) {
+    const report = run(["status", ...flags], { NO_COLOR: "1" });
+    const next = flags[0] === "--json" ? report.envelope?.result?.hints.join("\n") ?? "" : report.stdout.split("\nNext\n").at(-1) ?? "";
+    const fix = next.indexOf(`fix or remove ${prefs}`);
+    check(`status ${flags[0]} names the blocked preferences before seed repair`, report.status === 4 && next.includes(cause.split("\n")[0]!) &&
+      fix >= 0 && fix < next.indexOf("ext seed --repair") && readFileSync(prefs, "utf8") === "{broken", shown(report));
+  }
+  rmSync(prefs);
   check("all diagnostic forms leave the seed cursor unchanged", readFileSync(cursor, "utf8") === original);
   writeFileSync(cursor, "{broken\n");
   const corrupt = run(["status", "--json"]);
   check("a corrupt cursor names the unreadable file with the existing extension warning", corrupt.status === 4 && corrupt.envelope?.outcome === "partial" && corrupt.envelope.warnings.some(w => w.code === "EXTENSIONS_UNREADABLE" && w.message.includes(cursor)), shown(corrupt));
   check("reading a corrupt cursor does not quarantine or repair it", readFileSync(cursor, "utf8") === "{broken\n");
+}
+if (!brokerDisplayOnly && !pidfileOnly) {
+  const { home, run } = sandbox();
+  const ext = run(["ext", "root"]);
+  const prefix = ext.stdout.trim();
+  if (ext.status !== 0 || !prefix.startsWith(join(home, ".config") + sep)) throw new Error(`extension root is not inside the sandbox: ${JSON.stringify(shown(ext))}`);
+  const manifest = join(prefix, "extensions.json");
+  mkdirSync(prefix, { recursive: true, mode: 0o700 });
+  const original = '{"extensions":[]}\n';
+  writeFileSync(manifest, original, { mode: 0o600 });
+  const control = run(["status", "--json"]);
+  check("valid empty inventory keeps the report complete", control.status === 0 && control.envelope?.completeness === "complete" && control.envelope.result?.extensions?.items?.length === 0, shown(control));
+  if (process.platform !== "win32" && process.getuid && process.getuid() !== 0) {
+    chmodSync(manifest, 0o000);
+    const remedy = "restore this account's read access to the extensions manifest and its path, then retry";
+    try {
+      const json = run(["status", "--json"]);
+      const env = json.envelope;
+      check("an unreadable extension inventory produces one partial infrastructure envelope with no stderr",
+        json.status === 4 && json.stderr === "" && env?.command === "status" && env.outcome === "partial" && env.completeness === "partial"
+        && env.result?.kind === "infrastructure" && env.result.extensions?.items === null && env.result.machine.nats !== "", shown(json));
+      check("the extension warning names the unreadable file and asks to restore access, not repair the inventory",
+        env?.warnings.some(w => w.code === "EXTENSIONS_UNREADABLE" && w.message.includes(manifest) && w.message.includes("EACCES") && w.message.includes(remedy) && !w.message.includes("ext seed --repair")) === true, env?.warnings);
+      const plain = run(["status", "--plain"]);
+      check("plain status keeps readable observations and gives the same access remedy",
+        plain.status === 4 && plain.stdout.includes("This machine") && plain.stderr.includes(manifest) && plain.stderr.includes(remedy) && !plain.stderr.includes("ext seed --repair"), shown(plain));
+      check("status leaves the inventory permissions unchanged", (statSync(manifest).mode & 0o777) === 0);
+    } finally { chmodSync(manifest, 0o600); }
+    check("status leaves the inventory bytes unchanged", readFileSync(manifest, "utf8") === original);
+  }
+  const damaged = "{}\n";
+  writeFileSync(manifest, damaged);
+  const json = run(["status", "--json"]);
+  const env = json.envelope;
+  check("a corrupt extension inventory produces one partial infrastructure envelope with no stderr",
+    json.status === 4 && json.stderr === "" && env?.command === "status" && env.outcome === "partial" && env.completeness === "partial"
+    && env.result?.kind === "infrastructure" && env.result.extensions?.items === null && env.result.machine.nats !== "", shown(json));
+  check("the extension warning names the corrupt file and its repair step",
+    env?.warnings.some(w => w.code === "EXTENSIONS_UNREADABLE" && w.message.includes(manifest) && w.message.includes("ext seed --repair")) === true, env?.warnings);
+  for (const flags of [[], ["--plain"]]) {
+    const text = run(["status", ...flags], { NO_COLOR: "1" });
+    check(`status ${flags.join(" ") || "human"} keeps readable observations and reports the damaged inventory`,
+      text.status === 4 && text.stdout.includes("This machine") && text.stderr.includes("corrupt extensions manifest"), shown(text));
+  }
+  check("status leaves the corrupt inventory unchanged", readFileSync(manifest, "utf8") === damaged);
 }
 // Component pidfile reads share the folder report's path-bearing diagnostics.
 if (!brokerDisplayOnly) {
@@ -144,7 +208,7 @@ if (!brokerDisplayOnly) {
   const server = `nats://127.0.0.1:${await freePort()}`;
   const previousHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = join(home, ".cotal-home");
-  try { recordMesh({ space, server, root: home, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+  try { recordMesh({ space, server, root: home, mode: "open", origin: "up", ts: new Date().toISOString() }); }
   finally { if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome; }
   const webPid = canonicalLocalProcessPath(WEB_PIDFILE, { root: home, space, userAuth: false });
   const args = ["status", "--space", space, "--verbose", "--components"];
@@ -156,6 +220,25 @@ if (!brokerDisplayOnly) {
   const empty = run(args, { NO_COLOR: "1" });
   check("component control: an empty web pidfile has the same classification as a missing file",
     empty.status === missing.status && component(empty, "web") === component(missing, "web"), shown(empty));
+  const brokerPid = join(home, ".cotal", "nats.pid");
+  writeFileSync(brokerPid, "not-a-pid");
+  const malformedBroker = run(args, { NO_COLOR: "1" });
+  check("the refused broker row identifies a malformed PID record and leaves it unchanged", malformedBroker.status === 3
+    && /broker\s+refused.*unattributable pidfile/.test(component(malformedBroker, "broker")) && readFileSync(brokerPid, "utf8") === "not-a-pid", component(malformedBroker, "broker"));
+  rmSync(brokerPid);
+  mkdirSync(brokerPid, { mode: 0o700 });
+  const blocked = run(["status", "--space", space, "--json"]);
+  const report = blocked.envelope;
+  check("a directory at the legacy broker PID path preserves the partial JSON report", blocked.status === 4
+    && report?.completeness === "partial" && report.error?.code === "OPERATION_PARTIAL" && report.result?.selected?.space === space
+    && !!report.result.machine.nats && report.warnings.filter(w => w.code === "PIDFILE_UNREADABLE" && w.message.includes(brokerPid)).length === 1);
+  check("status identifies the directory without suggesting chmod", report?.result?.folder.processes?.some(row => row.name === "nats" && row.state === "unreadable") === true
+    && report.result.hints.some(hint => hint.includes("the broker PID file path is a directory")) && !report.result.hints.some(hint => hint.includes("chmod") && hint.includes(brokerPid)));
+  const blockedComponents = run(args, { NO_COLOR: "1" });
+  check("component status reports the unreadable broker record alongside the other rows", blockedComponents.status === 3
+    && /broker\s+refused.*pidfile unreadable/.test(component(blockedComponents, "broker")) && !!component(blockedComponents, "web") && !!component(blockedComponents, "manager"));
+  check("both reads leave the PID directory unchanged", statSync(brokerPid).isDirectory() && (process.platform === "win32" || (statSync(brokerPid).mode & 0o777) === 0o700));
+  rmdirSync(brokerPid);
   writeFileSync(webPid, "not-a-pid");
   const malformed = run(args, { NO_COLOR: "1" });
   check("component control: a malformed web pidfile is refused, not absent",
@@ -169,6 +252,20 @@ if (!brokerDisplayOnly) {
     unreadable.stdout.includes(`pidfile unreadable · cannot read ${webPid}: EISDIR`), shown(unreadable));
   check("the component row names the unreadable web pidfile",
     component(unreadable, "web").includes(`pidfile unreadable: cannot read ${webPid}: EISDIR`), component(unreadable, "web"));
+}
+if (!brokerDisplayOnly) for (const [component, template] of [["manager", MANAGER_PIDFILE], ["delivery", DELIVERY_PIDFILE]] as const) {
+  const { home, run } = sandbox(), space = "runtime-record";
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  const registered = run(["space", "add", space, "--root", home, "--mode", "open", "--server", server, "--force", "--json"]);
+  const args = ["status", "--space", space];
+  const before = run([...args, "--json"]);
+  check(`${component} scope control: missing record permits a complete inventory`, registered.status === 0 && before.status === 0 && before.envelope?.completeness === "complete", shown(before));
+  const path = canonicalLocalProcessPath(template, { root: home, space });
+  mkdirSync(path);
+  const json = run([...args, "--json"]), report = json.envelope;
+  check(`unreadable ${component} record leaves the folder runtime inventory partial`, json.status === 4 && report?.completeness === "partial" && report.error?.code === "OPERATION_PARTIAL" && report.result?.folder.processes === null && report.warnings.some(w => w.code === "FOLDER_RUNTIME_UNREADABLE" && w.message.includes(path)), shown(json));
+  const health = run([...args, "--components"]);
+  check(`component health still refuses the unreadable ${component} record`, health.status === 3 && new RegExp(`^\\s*${component}\\s+refused`, "m").test(health.stdout) && statSync(path).isDirectory(), shown(health));
 }
 if (!pidfileOnly) {
 let brokerDisplayCases = 0;
@@ -319,7 +416,7 @@ if (!brokerDisplayOnly) {
   const plain = run(["status", "--space", "alpha", "--plain"]);
   const next = plain.stdout.split("\nNext\n")[1] ?? "";
   check("an unreachable manual registration names its broker recovery instead of a live roster",
-    plain.status === 0 && next.includes(`start it where it runs, or \`${displayCmd()} space forget alpha\` to unregister it`) && !next.includes("See the live roster"), { status: plain.status, next, stderr: plain.stderr });
+    plain.status === 0 && next.includes(`To unregister this space, run \`${displayCmd()} space forget alpha\``) && next.includes("check the address and connection to the host") && !next.includes("See the live roster"), { status: plain.status, next, stderr: plain.stderr });
   const NOT_DIALED = `Unselected spaces are not dialed - \`${displayCmd()} status --all\` dials each`;
   check("the other registration carries no connection state, and one note says why, once",
     /^ {2}beta +open, not checked$/m.test(plain.stdout) && !/^ {2}\S+ +not checked/m.test(plain.stdout) &&
@@ -504,7 +601,20 @@ if (!brokerDisplayOnly) {
   check("control: alpha is registered", add.status === 0, shown(add));
   const clean = run(["status", "--space", "alpha", "--json"]);
   check("control: with every registry file readable the run is complete", clean.status === 0 && clean.envelope?.completeness === "complete", shown(clean));
-  const record = join(home, ".cotal-home", "meshes", "space.dead.json");
+  const dir = join(home, ".cotal-home", "meshes");
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const mode = statSync(dir).mode & 0o777;
+    chmodSync(dir, 0o300);
+    try {
+      const listed = run(["space", "--json"]), error = listed.envelope?.error;
+      check("a registry directory this account cannot list needs access, not record removal", listed.status === 2 && error?.code === "PERMISSION_DENIED" && error.message.includes(dir) && error.remedy?.includes("access to list and enter") === true && !error.remedy.includes("remove"), shown(listed));
+      const components = run(["status", "--components", "--space", "alpha"]);
+      check("component health names the directory access refusal", components.status === 3 && /target\s+refused/.test(components.stdout) && components.stdout.includes("PERMISSION_DENIED") && components.stdout.includes(dir), shown(components));
+    } finally { chmodSync(dir, mode); }
+    const restored = run(["status", "--space", "alpha", "--json"]);
+    check("restoring directory access returns the original registration", restored.status === 0 && restored.envelope?.result?.selected.space === "alpha", shown(restored));
+  }
+  const record = join(dir, "space.dead.json");
   writeFileSync(record, "{not json");
   const json = run(["status", "--space", "alpha", "--json"]);
   const env = json.envelope;
@@ -518,14 +628,14 @@ if (!brokerDisplayOnly) {
 // ── a folder this account cannot read is the one gap, named with its chmod ───────────────────────
 if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const { home } = sandbox();
-  // No `.cotal` above it, so the folder is its own root, as a fresh project folder is.
   const outside = mkdtempSync(join(tmpdir(), "cotal-status-unreadable-"));
   roots.push(outside);
   const folder = join(outside, "project notes");
   mkdirSync(folder, { mode: 0o700 });
+  mkdirSync(join(folder, ".cotal"), { mode: 0o700 });
   const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal-home"), COTAL_SKIP_CONNECTOR_SEED: "1" };
-  // The shell enters the folder before its mode drops, as it would for an operator already in it.
-  const r = spawnSync("/bin/sh", ["-c", 'cd "$0" && chmod 000 . && exec "$@"', folder, process.execPath, BIN, "status", "--json"], { env, encoding: "utf8", timeout: 120_000 });
+  // Keep search permission so root discovery sees this project's marker, but deny reads of the root.
+  const r = spawnSync("/bin/sh", ["-c", 'cd "$0" && chmod 100 . && exec "$@"', folder, process.execPath, BIN, "status", "--json"], { env, encoding: "utf8", timeout: 120_000 });
   chmodSync(folder, 0o700);
   const envelope = (r.stdout ?? "").startsWith("{") ? (JSON.parse(r.stdout) as Envelope) : undefined;
   const shownR = { status: r.status, stdout: (r.stdout ?? "").slice(0, 900), stderr: (r.stderr ?? "").slice(0, 600) };
@@ -536,12 +646,54 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("…and its chmod suggestion quotes the folder as one argument", (envelope?.result?.hints ?? []).includes(`make it readable by you, for example with chmod u+rx '${folder.replaceAll("'", "'\\''")}'`), envelope?.result?.hints);
 }
 
+// Follow printed retries, including for a registration made before leading hyphens were refused.
+{
+  const { home, run } = sandbox();
+  const port = await freePort();
+  const server = `nats://127.0.0.1:${port}`;
+  const override = `nats://127.0.0.2:${port}`;
+  const previous = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = join(home, ".cotal-home");
+  try {
+    for (const space of ["-old", "ordinary"]) {
+      recordMesh({ space, server, root: home, mode: "open", origin: "manual", ts: new Date().toISOString() });
+      const flag = `--space=${space}`;
+      const refused = run(["ps", flag, "--server", override, "--json"]);
+      const option = /retry with `([^`]+)`/.exec(refused.envelope?.error?.remedy ?? "")?.[1];
+      const recovered = option && run(["ps", ...option.split(" "), "--json"]);
+      check(`the broker override retry reaches the recorded broker for ${space}`,
+        refused.status === 2 && refused.envelope?.error?.message.includes(override) === true &&
+        !!recovered && recovered.status === 2 && recovered.envelope?.target?.space === space &&
+        recovered.envelope.error?.code === "TARGET_UNAVAILABLE" && recovered.envelope.error.message.includes(server));
+      const ps = run(["ps", flag, "--on=", "--json"]);
+      const roster = /`(?:pnpm )?cotal (ps [^`]+)`/.exec(ps.envelope?.error?.message ?? "")?.[1];
+      const listed = roster && run(roster.split(" "));
+      check(`the roster retry reaches ${space}`, ps.status === 1 && !!listed && listed.status === 2 &&
+        listed.envelope?.error?.code === "TARGET_UNAVAILABLE" && listed.envelope.target.space === space);
+      const status = run(["status", "--components", flag, "--json"]);
+      const retry = /`(?:pnpm )?cotal (status --components[^`]*)`/.exec(status.envelope?.error?.remedy ?? "")?.[1];
+      const report = retry && run(retry.split(" "));
+      check(`the component retry reads ${space}`, status.status === 1 && !!report &&
+        report.stdout.startsWith(`Mesh: ${space}\n`) && report.stdout.includes("Component Health"));
+    }
+  } finally {
+    if (previous === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previous;
+  }
+}
+
 // ── usage ────────────────────────────────────────────────────────────────────────────────────────
 {
   const { home, run } = sandbox();
   for (const args of [["--components", "--json"], ["--components", "--plain", "--json"], ["--components", "--all", "--json"], ["--plain", "--json"]]) {
     const r = run(["status", ...args]);
     check(`status ${args.join(" ")} is one USAGE_INVALID envelope, exit 1`, r.status === 1 && r.envelope?.error?.code === "USAGE_INVALID", shown(r));
+  }
+  for (const [option, value] of [["--on", "a".repeat(26)], ["--creds", "unused-fixture.creds"]] as const) {
+    const args = ["status", "--components", option, value];
+    const refused = run([...args, "--json"]), advice = refused.envelope?.error?.remedy ?? "";
+    const retry = run(args);
+    check(`component format advice does not discard ${option}`, refused.status === 1 && advice.includes("original command") && advice.includes(option) && !advice.includes(value) && !advice.includes("`"), shown(refused));
+    check(`removing only the format keeps the ${option} refusal`, retry.stdout === "" && retry.stderr.includes(option) && retry.status === (option === "--on" ? 1 : 2), shown(retry));
   }
   const plainOnly = run(["status", "--components", "--plain"]);
   check("status --components --plain is refused before any probe, exit 1", plainOnly.status === 1 && plainOnly.stdout === "" && /--components checks the selected mesh/.test(plainOnly.stderr), shown(plainOnly));
@@ -560,6 +712,16 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
       [prepared, alternate, selected].every((r) => r.status === 0) && refused.status === 1 && retry === "status --components --space component-target"
         && retried?.status === 1 && retried.stdout.startsWith("Mesh: component-target\n") && retried.stdout.includes("Component Health"), { refused, retried });
   }
+  const reportArgs = ["status", "--space", "component-target", "--json"];
+  const refused = run([...reportArgs, "--creds", "missing.creds"], {}, other);
+  const retry = run(reportArgs, {}, other);
+  check("infrastructure status refuses --creds and tells the caller to keep the other arguments",
+    refused.status === 2 && refused.stderr === "" && refused.envelope?.outcome === "refused"
+      && refused.envelope.target.space === "component-target" && refused.envelope.error?.code === "UNSUPPORTED"
+      && refused.envelope.error.remedy === "remove --creds and its value, then rerun the same command with the remaining arguments unchanged", shown(refused));
+  check("removing only --creds and its value keeps the requested space and JSON output",
+    retry.status === 0 && retry.stderr === "" && retry.envelope?.outcome === "ok"
+      && retry.envelope.result?.selected.space === "component-target" && retry.envelope.result.meshes.current === "component-other", shown(retry));
   for (const args of [["myagent", "--json", "--plain"], ["myagent", "--wide", "--json"], ["myagent", "--verbose", "--json"], ["myagent", "-v", "--json"]]) {
     const r = run(["status", ...args]);
     check(`status ${args.join(" ")} is refused as USAGE_INVALID before any target lookup, exit 1`, r.status === 1 && r.envelope?.error?.code === "USAGE_INVALID", shown(r));
@@ -573,9 +735,11 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
 // ── a store write failure the running local broker logged is shown with its cause and file ───────
 {
   const { home, run } = sandbox();
-  const server = ["--server", `nats://127.0.0.1:${await freePort()}`];
+  const address = `nats://127.0.0.1:${await freePort()}`;
+  const server = ["--server", address];
+  recordStoreBroker(home, address);
   const none = run(["status", ...server, "--json"]);
-  check("control: with no broker recorded here, the store is not checked", none.envelope?.result?.store?.state === "not-checked", shown(none));
+  check("control: a recorded address without a running broker record has an unchecked store", none.status === 0 && none.envelope?.result?.store?.state === "not-checked", shown(none));
   // A legacy root's broker: its pidfile names a live process, and its log holds an earlier broker's
   // error, one logged before this broker's start under the same process ID, then this broker's own.
   const pid = process.pid, stamp = "2026/10/23 19:38:44.773287";
@@ -593,6 +757,10 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const failed = run(["status", ...server, "--json"]);
   const store = failed.envelope?.result?.store;
   check("status --json names this broker's store write failure with its time, cause and file", store?.state === "write-failed" && store.at === "2026/10/23 19:38:44" && store.cause === "no space left on device" && store.path === "/store/msgs/1.blk", shown(failed));
+  const alternate = `nats://127.0.0.1:${await freePort()}`;
+  const other = run(["status", "--space", "main", "--server", alternate, "--json"]);
+  check("an explicit alternate broker does not inherit the recorded broker's store failure",
+    other.status === 0 && other.envelope?.result?.selected.server === alternate && other.envelope.result.store === undefined, shown(other));
   const plain = run(["status", ...server, "--plain"]);
   check("the report shows a Store row and leads Next with down, after freeing space on the disk for a full one", /Store: +write failed at 2026\/10\/23 19:38:44: no space left on device - \/store\/msgs\/1\.blk/.test(plain.stdout) && /cotal down +First free space on the disk that holds \S+; then /.test(plain.stdout) && plain.stdout.includes(`then \`${displayCmd()} up\` starts the broker again with the history it kept`), plain.stdout);
   // The repair follows the cause: a permission is given back, not disk space freed.
@@ -606,13 +774,17 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const limited = run(["status", ...server, "--json"]).envelope?.result?.store;
   check("the native stream-write error preserves the issuance path and leaves JetStream enabled", limited?.state === "write-failed" && limited.cause === "write .cotal/nats/jetstream/A/streams/KV_cotal_issued_s/msgs/1.blk: file too large" && limited.jetStreamDisabled === false, limited);
   appendFileSync(log, `[1] ${stamp} [WRN] Filesystem permission denied while writing msg, disabling JetStream: open /foreign: permission denied\n`);
-  check("another broker's native warning cannot replace the owned broker's observation", run(["status", ...server, "--json"]).envelope?.result?.store?.cause === limited?.cause);
+  const afterForeign = run(["status", ...server, "--json"]).envelope?.result?.store;
+  check("another broker's native warning cannot replace the owned broker's observation",
+    limited?.state === "write-failed" && afterForeign?.state === "write-failed" && afterForeign.cause === limited.cause, afterForeign);
 }
 
 // ── damage the running local broker found in a stored file is shown in its own words ────────────
 {
   const { home, run } = sandbox();
-  const server = ["--server", `nats://127.0.0.1:${await freePort()}`];
+  const address = `nats://127.0.0.1:${await freePort()}`;
+  const server = ["--server", address];
+  recordStoreBroker(home, address);
   const pid = process.pid, stamp = "2026/10/25 01:24:11.149803";
   writeFileSync(join(home, ".cotal", "nats.pid"), `${pid}\n`, { mode: 0o600 });
   const log = join(home, ".cotal", "nats.log");
@@ -904,4 +1076,39 @@ if (process.platform !== "win32") {
 
 if (brokerDisplayOnly) check("broker display profile reaches all five fixtures", brokerDisplayCases === 5);
 }
+
+if (process.platform === "linux" && !brokerDisplayOnly && !pidfileOnly) {
+  const { home, run } = sandbox();
+  const bin = join(home, "apps");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "aa-bin"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const manifest = join(home, ".config", "cotal", "extensions");
+  mkdirSync(join(manifest, "node_modules", "@fixture", "aa", "node_modules", "@cotal-ai"), { recursive: true });
+  writeFileSync(join(manifest, "node_modules", "@fixture", "aa", "package.json"), JSON.stringify({ name: "@fixture/aa", version: VERSION, type: "module" }));
+  writeFileSync(join(manifest, "node_modules", "@fixture", "aa", "index.js"), `import { registry } from "@cotal-ai/core";
+registry.register({ kind: "connector", name: "aa", requires: ["aa-bin"], buildLaunch: () => ({ command: "aa-bin", args: [] }) });
+`);
+  symlinkSync(dirname(fileURLToPath(import.meta.resolve("@cotal-ai/core"))), join(manifest, "node_modules", "@fixture", "aa", "node_modules", "@cotal-ai", "core"));
+  writeFileSync(join(manifest, "extensions.json"), JSON.stringify({ extensions: [{
+    pkg: "@fixture/aa", version: VERSION, spec: `@fixture/aa@${VERSION}`,
+    provides: [{ kind: "connector", name: "aa" }], commands: [],
+    connectors: [{ name: "aa", requires: ["aa-bin"], eventPlane: false, setup: null }],
+  }] }));
+  const project = join(home, "project");
+  mkdirSync(project);
+  const onPath = { PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` };
+  const status = run(["status", "--space", "nosuch", "--plain"], onPath);
+  const statusLine = status.stdout.split("\n").find(line => /^ {2}Agent applications:/.test(line)) ?? "";
+  check("status lists the application and does not name a repair without a service report",
+    status.status === 0 && statusLine.includes("aa") && !status.stdout.includes("background service cannot see") && !status.stdout.includes("daemon setup"), shown(status));
+  const setup = spawnSync(process.execPath, [BIN, "setup", "--destination", "local", "--harness", "aa", "--project", project, "--space", "seen", "--no-input", "--plain"], {
+    cwd: project,
+    env: { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal-home"), COTAL_SKIP_CONNECTOR_SEED: "1", ...onPath, NO_COLOR: "1" },
+    encoding: "utf8", timeout: 120_000,
+  });
+  const setupLine = (setup.stdout ?? "").split("\n").find(line => line.includes("application:")) ?? "";
+  check("setup lists the application and does not name a repair without a service report",
+    setup.status === 0 && setupLine.includes("aa") && !(setup.stdout ?? "").includes("background service cannot see") && !(setup.stdout ?? "").includes("daemon setup"), { status: setup.status, stdout: (setup.stdout ?? "").slice(0, 900), stderr: (setup.stderr ?? "").slice(0, 600) });
+}
+
 finish();

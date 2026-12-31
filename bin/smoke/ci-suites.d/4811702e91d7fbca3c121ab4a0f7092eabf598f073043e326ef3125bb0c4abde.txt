@@ -1,0 +1,2 @@
+# The end of a person's own Managers: keys refused, connections closed, nothing signed after it.
+smoke:manager-end

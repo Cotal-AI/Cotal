@@ -31,7 +31,10 @@ for (const dir of entryPoints) {
   const manifest = JSON.parse(read(new URL(`${dir}/package.json`, repoRoot)));
   const pkg = packages.get(manifest.name);
   assert(pkg, `TypeScript reference lists ${manifest.name}`);
-  const keys = Object.keys(manifest.exports ?? { '.': manifest.main });
+  // An export that names a data file, such as a .bin, is not a module.
+  const keys = Object.entries(manifest.exports ?? { '.': manifest.main })
+    .filter(([, target]) => typeof target !== 'string' || /\.(?:js|mjs|cjs)$/.test(target))
+    .map(([key]) => key);
   const modules = pkg.children?.filter(node => node.kind === 2) ?? [];
   if (keys.length === 1) assert.equal(modules.length, 0, `${manifest.name} is documented as one module`);
   else {

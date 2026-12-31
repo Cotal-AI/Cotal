@@ -17,6 +17,7 @@ import {
   type PlatformControlAuthorityResult,
   type PlatformControlInnerRequest,
 } from "@cotal-ai/core";
+import { ManagerAuthorityDenied } from "./manager-authority-denial.js";
 
 /** Who an issuance is for. A human holder carries its fresh ledger scope; a platform holder carries
  * the assignment the door read for this call. The platform arm never carries a scope. */
@@ -34,7 +35,7 @@ export function requireManagerAuthorityHolder(h: ManagerAuthorityHolder, instanc
       throw new EpEnvelopeError("permission-denied", `platform control instance ${instanceId} is not the current assignment's instance`);
     return;
   }
-  if (!h.scope.includes("supervise")) throw new EpEnvelopeError("permission-denied", humanRefusal);
+  if (!h.scope.includes("supervise")) throw new ManagerAuthorityDenied("scope-missing", humanRefusal);
 }
 
 const INNER_KINDS = new Set([

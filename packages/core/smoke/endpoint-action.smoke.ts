@@ -11,10 +11,11 @@
  *
  * Run: pnpm smoke:ep-action   (needs nats-server on PATH; part of smoke:ci)
  */
-import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { connect, headers } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
@@ -58,6 +59,41 @@ const specOf = (fingerprint: string, over: Record<string, unknown> = {}) => ({
 const NOW = 1_000_000;
 const enc = (s: string) => new TextEncoder().encode(s);
 
+function checkPrunedRelease(server: string): void {
+  // Use a private copy of the emitted modules so the broker-backed suite never removes shared build files.
+  const release = mkdtempSync(join(import.meta.dirname, ".action-release-"));
+  try {
+    cpSync(new URL("../dist/", import.meta.url), release, { recursive: true });
+    const entry = (name: string) => JSON.stringify(pathToFileURL(join(release, name)).href);
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import { rmSync } from "node:fs";
+      import { connect } from ${JSON.stringify(import.meta.resolve("@nats-io/transport-node"))};
+      import { jetstreamManager } from ${JSON.stringify(import.meta.resolve("@nats-io/jetstream"))};
+      import { Kvm } from ${JSON.stringify(import.meta.resolve("@nats-io/kv"))};
+      import { actionContext, listGoalIndex, recordGoalIndex } from ${entry("endpoint-action.js")};
+      import { admissionBucket, ensureAdmissionStore } from ${entry("run-admission.js")};
+      const nc = await connect({ servers: ${JSON.stringify(server)}, reconnect: false });
+      try {
+        const kvm = new Kvm(nc), jsm = await jetstreamManager(nc), space = "prunedrelease";
+        await kvm.create("cotal_records_" + space);
+        const ctx = await actionContext(nc, space), ref = ${JSON.stringify(ref("pruned"))};
+        await recordGoalIndex(ctx, ref, "fixture");
+        rmSync(new URL(${entry("kv-scan.js")}));
+        rmSync(new URL(${entry("space-resource-definitions.js")}));
+        rmSync(new URL(${entry("space-resource-creation.js")}), { force: true });
+        assert.deepEqual(await listGoalIndex(ctx.kv, ref.endpoint), [{ ref, iid: "fixture" }]);
+        await ensureAdmissionStore(jsm, kvm, space);
+        assert.equal((await jsm.streams.info("KV_" + admissionBucket(space))).config.allow_direct, false);
+      } finally { await nc.close(); }
+    `], { encoding: "utf8", timeout: 15_000 });
+    c("a loaded release scans pending goals and creates the admission store after its files are pruned",
+      child.status === 0, child.error?.message ?? child.stderr);
+  } finally {
+    rmSync(release, { recursive: true, force: true });
+  }
+}
+
 // ── broker-free: the state machine table ──
 c("the §13.6 machine: accepted → running ⇄ waiting; cancelling from any non-terminal; only a terminal leaves cancelling",
   isLegalGoalTransition("accepted", "running") && isLegalGoalTransition("running", "waiting")
@@ -79,6 +115,7 @@ try {
   let up = false;
   for (let i = 0; i < 50 && !up; i++) { up = await isReachable(`nats://127.0.0.1:${PORT}`); if (!up) await wait(100); }
   if (!up) throw new Error("broker did not come up");
+  checkPrunedRelease(`nats://127.0.0.1:${PORT}`);
   const nc = await connect({ servers: `nats://127.0.0.1:${PORT}` });
   const js = jetstream(nc);
   const jsm = await jetstreamManager(nc);

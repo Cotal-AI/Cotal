@@ -1,5 +1,7 @@
-import { drainAndClose, dialerFor, DEFAULT_SERVER, mintCreds, mintLifecycleUid, DEV_OWNER, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
+import { drainAndClose, dialerFor, DEFAULT_SERVER, mintCreds, mintLifecycleUid, DEV_OWNER, newIdentity, slowConnectWithin, standaloneConnectOpts } from "@cotal-ai/core";
+import { reportHeldResumeEntries } from "../lib/held-seat-records.js";
 import { randomUUID } from "node:crypto";
+import { localDiagnostic } from "../telemetry.js";
 import { createConnection } from "node:net";
 import { hostname } from "node:os";
 import { readFileSync, existsSync, lstatSync } from "node:fs";
@@ -26,6 +28,7 @@ import {
   markOrdinaryResumeDegraded,
   localProcessOwnerStatus,
   readMaintenanceJournal,
+  parseResumeInventory,
   readMaintenanceResumeDocument,
   readStoreIdentity,
   recordOrdinaryResumeManagerCommit,
@@ -51,8 +54,7 @@ import {
   connectUserControlOrThrow,
   userViewAuth,
   recordOperationWarning,
-  restoreLeftOut,
-  restoreReplacedDifferentStore,
+  restoreLeftOutParts,
   NATS_PIDFILE,
   type ControlAuth,
 } from "@cotal-ai/workspace";
@@ -80,6 +82,7 @@ import { serviceDefinitionStore } from "../lib/service-definitions.js";
 import { MissingFlags } from "../lib/missing-flags.js";
 import {
   bindPreparedRestoreListener,
+  completeRestoreGates,
   isManagerCommitResult,
   isManagerFinalizeResult,
   isManagerCommittedRestore,
@@ -90,8 +93,10 @@ import {
   journaledRestoredStreams,
   leftOutNotes,
   restoreComposition,
+  displayLabelSealOwedNote,
+  restoreDisplayLabelReceipt,
+  restoreHistory,
   restoreNextStep,
-  restoreOnlyCopy,
   type PreparedRestore,
 } from "../lib/restore.js";
 import { freshStackServer } from "../lib/up-broker-address.js";
@@ -101,21 +106,31 @@ import { pendingRestores, type PendingOrdinaryResume, pendingOrdinaryResumes } f
 import { adoptedTlsRequired } from "./up-transport.js";
 import { reconcileHostAndServer } from "./up-host.js";
 import { recreateAdoptedMemoryBuckets } from "./up-stores.js";
-import { startUserAuthService, startDeliveryWithBroker, attachHostFor, maxSessionsFor, recordOurMesh } from "./up-detach.js";
+import { startUserAuthService, startDeliveryWithBroker, attachHostFor, maxSessionsFor, serveFor, recordOurMesh } from "./up-detach.js";
 import type { RestoreStartupResult } from "./up.js";
 
 /** The human receipt for a completed `up --restore`. `backup restore` prints its own receipt. */
 export function printRestoreReceipt(restored: PreparedRestore, invokedRoot?: string): void {
   console.log(c.green(`✓ restored the backup ${restored.selection === "registry" ? "registry" : "in full"} as restore attempt ${restored.attemptId}`));
-  const composition = restoreComposition(restored.space, restored.restoredStreams, restored.mode);
+  const { displayLabels, warning } = restoreDisplayLabelReceipt(restored.root, restored.attemptId, restored.selection);
+  if (warning) console.log(c.yellow(warning.message));
+  const composition = restoreComposition(restored.space, restored.restoredStreams, restored.mode, displayLabels !== undefined);
   console.log(c.dim(`restored: ${composition.restoredWords}; recreated empty: ${composition.emptyWords}`));
   if (composition.note) console.log(c.yellow(composition.note));
+  for (const note of displayLabels?.notes ?? []) console.log(c.yellow(note));
+  const owedNote = displayLabelSealOwedNote(restored.root, restored.attemptId);
+  if (owedNote) console.log(c.yellow(owedNote));
   const cleanupRoot = invokedRoot && invokedRoot !== canonicalRoot(restored.root) ? restored.root : undefined;
   const cmd = displayCmd();
-  for (const line of leftOutNotes(restored.attemptId, restored.selection, restoreOnlyCopy(restored.root, restored.attemptId), cleanupRoot, cmd)) console.log(c.yellow(line));
-  const journal = readMaintenanceJournal(restored.root);
-  if (journal && "restore" in journal && journal.restore.attemptId === restored.attemptId)
-    console.log(c.dim(`next: ${restoreNextStep(journal.state, restored.attemptId, restoreLeftOut(journal), cleanupRoot, cmd, restoreReplacedDifferentStore(journal))}`));
+  const { onlyCopy, emptyNote, warning: historyWarning } = restoreHistory(restored.root, restored.attemptId);
+  if (historyWarning) console.log(c.yellow(historyWarning.message));
+  if (emptyNote) console.log(c.dim(emptyNote));
+  for (const line of leftOutNotes(restored.attemptId, restored.selection, onlyCopy, cleanupRoot, cmd)) console.log(c.yellow(line));
+  try {
+    const journal = readMaintenanceJournal(restored.root);
+    if (journal && "restore" in journal && journal.restore.attemptId === restored.attemptId)
+      console.log(c.dim(`next: ${restoreNextStep(journal.state, restored.attemptId, journal, { cleanupRoot, cmd })}`));
+  } catch { /* the history warning above already says the journal could not be read */ }
 }
 
 /** The address of a prepared stack that neither a journal nor a registration records, as after a
@@ -137,26 +152,26 @@ export async function unrecordedStackServer(root: string, space: string, host: s
 /** A start over the broker a committed restore left running here. `up -f` boots a fresh mesh, so its
  *  way out also retires the restore with `retire`. */
 export function restoredBrokerRuns(root: string, attempt: string, pid: number, manifest?: string, retire?: string): CommandFailure {
-  return new CommandFailure("refused", "CONFLICT", `the broker that restore attempt ${attempt} started still runs here (pid ${pid}), and a new start does not run beside it; nothing was started`, {
+  return localDiagnostic(new CommandFailure("refused", "CONFLICT", `the broker that restore attempt ${attempt} started still runs here (pid ${pid}), and a new start does not run beside it; nothing was started`, {
     target: { root, attempt, pid },
     remedy: manifest !== undefined ? `stop the restored stack with \`cotal down\`, retire the restore with ${retire}, then run \`cotal up -f ${manifest}\` again` : "stop the restored stack with `cotal down`, then run `cotal up` again",
-  });
+  }));
 }
 
-/** The cleanup that retires an active restore. One that left something out keeps its only copy in the
- *  previous store, so its cleanup deletes that store only with `--discard-history`. */
-function retireRestore(attempt: string, leftOut: string | undefined): string {
-  return leftOut
-    ? `\`cotal backup cleanup-fallback ${attempt} --yes --discard-history\`, which deletes the previous store and the ${leftOut} only it holds`
+/** The cleanup that retires an active restore. If its previous store holds data the restore left
+ *  out, cleanup deletes that store only with `--discard-history`. */
+function retireRestore(attempt: string, parts: ReturnType<typeof restoreLeftOutParts> | undefined): string {
+  return parts && (parts.sure || parts.maybe)
+    ? `\`cotal backup cleanup-fallback ${attempt}\` only if you choose to discard ${[...(parts.sure ? [`the ${parts.sure} held only in the previous store`] : []), ...(parts.maybe ? [parts.known ? "the previous store's display label stream, which was written to and may hold the only copy of its display label history" : "any display label history, of which the previous store may hold the only copy"] : [])].join(", and ")} (deletion requires --discard-history)`
     : `\`cotal backup cleanup-fallback ${attempt} --yes\``;
 }
 
 /** `manifest` is the `up -f` file, which boots a fresh mesh and so needs the restore retired first. */
-export function assertOrdinaryUpAllowed(root: string, storeDir?: string, manifest?: string): void {
+export function assertOrdinaryUpAllowed(root: string, storeDir?: string, manifest?: string): string | undefined {
   const maintenance = readMaintenanceJournal(root);
-  if (!maintenance) return;
+  if (!maintenance) return storeDir;
   if (maintenance.state === "active") {
-    const attempt = maintenance.restore.attemptId, retire = retireRestore(attempt, restoreLeftOut(maintenance));
+    const attempt = maintenance.restore.attemptId, retire = retireRestore(attempt, maintenance.restore.previousSource ? restoreLeftOutParts(maintenance) : undefined);
     if (!isManagerCommittedRestore(maintenance))
       throw new Error(`restore attempt ${attempt} is active without durable manager commit evidence`);
     if (!maintenance.listenerProof)
@@ -171,13 +186,13 @@ export function assertOrdinaryUpAllowed(root: string, storeDir?: string, manifes
         target: { root, attempt },
         remedy: `retire the restore with ${retire}, then run \`cotal up -f ${manifest}\` again; bare \`cotal up\` starts the restored stack instead`,
       });
-    // Relaunching after restore must serve the exact recorded active target, not whatever store the
-    // caller happens to name — the journal's provenance would otherwise describe a different mesh.
-    if (!storeDir)
-      throw new Error(`restore attempt ${attempt} is active; relaunch with bare \`cotal up\` over the recorded target ${maintenance.restore.target.path}`);
-    if (!sameStoreIdentity(readStoreIdentity(resolve(storeDir)), maintenance.restore.target))
-      throw new Error(`ordinary startup after restore must use the recorded active target store ${maintenance.restore.target.path}, not ${storeDir}`);
-    return;
+    const target = maintenance.restore.target;
+    const selected = storeDir ?? target.path;
+    const requested = resolve(selected);
+    // A restart serves the journal's exact target, whether or not the caller names a store.
+    if (!sameStoreIdentity(readStoreIdentity(requested), target))
+      throw new Error(`ordinary startup after restore must use the recorded active target store ${target.path}, not ${requested}`);
+    return selected;
   }
   // A preserved cut resumes only through bare `up`, which journals the resume attempt. Nothing has
   // started here, so this is a refusal.
@@ -289,7 +304,7 @@ function readNatsInfo(label: string, endpoint: string, timeoutMs = 2_000): Promi
       rejectInfo(new Error(`${label} has an invalid listener endpoint ${endpoint}`));
       return;
     }
-    socket = createConnection({ host: url.hostname, port: Number(url.port) || 4222 });
+    socket = createConnection({ host: url.hostname, port: Number(url.port) || 4222, ...slowConnectWithin(timeoutMs) });
     socket.setTimeout(timeoutMs);
     let input = "";
     socket.on("data", (chunk: Buffer) => {
@@ -403,7 +418,7 @@ export async function resumeControllerStack(lock: MaintenanceLock, root: string,
   const cut = cutController(journal.cut)!;
   const space = journal.space;
   const inventory = readMaintenanceResumeDocument(root, journal.resume).inventory;
-  const agents = (inventory as { agents?: Array<{ launch?: { runtime?: unknown } }> }).agents ?? [];
+  const agents = parseResumeInventory(journal.cut.attemptId, inventory).agents;
   // A restore's inputs were checked and journaled by `prepareRestore`; a resume takes them from the cut.
   if (!("restore" in journal)) {
     if (values.server !== undefined && values.server !== journal.cut.launch.server) throw new CommandFailure("refused", "USAGE_INVALID", "a controller resume takes its broker address from the cut; --server is refused", { target: { root, space } });
@@ -438,10 +453,13 @@ export async function resumeControllerStack(lock: MaintenanceLock, root: string,
   const launch = ("ordinaryResume" in journal ? journal.ordinaryResume.launch : (journal as CommitIntentRecord).launch) as { server: string; serverName: string; serverNonce: string; runtime: string; detached: boolean; maxFileStore?: number };
   try {
     if (journal.state === "resume-intent" || journal.state === "commit-intent") {
+      if (journal.state === "commit-intent" && journal.launch.restoreGates !== undefined && !attempt.started.some((row) => row.role === "broker"))
+        await completeRestoreGates(root, attemptId, lock);
       await startControllerMembers(lock, root, space, launch.serverName);
       const brokerInfo = await readNatsInfo(`${restoring ? "restore" : "resume"} attempt ${attemptId}`, launch.server);
       if (brokerInfo.server_name !== launch.serverName) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the resumed broker reports another server name than this attempt recorded; nothing further was started", { target: { root, space } });
       bindControllerBroker(lock, root, space, launch);
+      if (journal.state === "commit-intent") await completeRestoreGates(root, attemptId, lock, { tls: adoptedTlsRequired(root) });
       await startControllerMember(lock, root, space, "manager", managerResumeAttempt(root));
     } else if (journal.state === "resume-committed" || journal.state === "manager-committed") {
       assertControllerMembersLive(root, space, "manager");
@@ -497,17 +515,19 @@ export async function resumeControllerStack(lock: MaintenanceLock, root: string,
       restoredStreams: journaledRestoredStreams(restored.launch, space, restored.mode),
       targetPath, runtime: launch.runtime, brokerPid: broker.pid, delivery: has("delivery"), authService: has("auth"), controlPlane: true, manager: true,
     };
-    const composition = restoreComposition(space, result.restoredStreams, result.mode);
+    const { displayLabels, warning } = restoreDisplayLabelReceipt(root, attemptId);
+    const composition = restoreComposition(space, result.restoredStreams, result.mode, displayLabels !== undefined);
+    const { onlyCopy, emptyNote, warning: historyWarning } = restoreHistory(root, attemptId);
     if (restoreSink) restoreSink(result);
-    else writeResult(presentationOf(values), { command: "up", target: { root, space, server: launch.server }, result: { kind: "controller-stack-restore", root, space, server: launch.server, attemptId, targetPath, selection: result.selection, restored: composition.restored, recreatedEmpty: composition.recreatedEmpty, retiredBrokerRemoved: attempt.brokerRequired } }, (row) => ({ sections: [{ title: "Controller stack restored", blocks: [
+    else writeResult(presentationOf(values), { command: "up", target: { root, space, server: launch.server }, warnings: [...(warning ? [warning] : []), ...(historyWarning ? [historyWarning] : [])], result: { kind: "controller-stack-restore", root, space, server: launch.server, attemptId, targetPath, selection: result.selection, restored: composition.restored, recreatedEmpty: composition.recreatedEmpty, ...(displayLabels ? { displayLabels } : {}), retiredBrokerRemoved: attempt.brokerRequired } }, (row) => ({ sections: [{ title: "Controller stack restored", blocks: [
       { kind: "fields", rows: [["Space", row.space], ["Root", row.root], ["Broker", row.server], ["Attempt", row.attemptId], ["Store", row.targetPath], ["Selection", row.selection], ["Restored", composition.restoredWords], ["Recreated empty", composition.emptyWords]] },
-      { kind: "lines", lines: ["Each recorded member was started or adopted for this attempt, and the retained agents were resumed under the same principals. The restore journal stays active until its fallback is cleaned up. This is not agent or task readiness.", ...(composition.note ? [composition.note] : []), ...leftOutNotes(attemptId, result.selection, restoreOnlyCopy(root, attemptId))] },
+      { kind: "lines", lines: ["Each recorded member was started or adopted for this attempt. Agents that resumed kept their original principals. The restore journal stays active until its fallback is cleaned up. This is not agent or task readiness.", ...(composition.note ? [composition.note] : []), ...(displayLabels?.notes ?? []), ...(emptyNote ? [emptyNote] : []), ...leftOutNotes(attemptId, result.selection, onlyCopy)] },
     ] }] }));
     return values.foreground === true && !restoreSink;
   }
   writeResult(presentationOf(values), { command: "up", target: { root, space, server: launch.server }, result: { kind: "controller-stack-resume", root, space, server: launch.server, attemptId, seatResume: agents.length ? "requested" : "not-requested" } }, (row) => ({ sections: [{ title: "Controller stack resumed", blocks: [
     { kind: "fields", rows: [["Space", row.space], ["Root", row.root], ["Broker", row.server], ["Attempt", row.attemptId], ["Retained agents", row.seatResume]] },
-    { kind: "lines", lines: ["Each recorded member was started or adopted from its own recorded instance, and the retained agents were resumed under the same principals. This is not agent or task readiness."] },
+    { kind: "lines", lines: ["Each recorded member was started or adopted from its own recorded instance. Agents that resumed kept their original principals. This is not agent or task readiness."] },
   ] }] }));
   return values.foreground === true;
 }
@@ -587,6 +607,10 @@ export async function adoptProvenListener(
   heldLock?: MaintenanceLock,
   channels?: string,
 ): Promise<void> {
+  if ("targetPath" in attempt) {
+    if (!heldLock) throw new Error(`restore attempt ${attempt.attemptId}: no maintenance lock for gate verification`);
+    await completeRestoreGates(attempt.root, attempt.attemptId, heldLock, { tls: adoptedTlsRequired(attempt.root) });
+  }
   await recreateAdoptedMemoryBuckets(attempt.root, attempt.space, attempt.server, attempt.mode, channels);
   const svc = await ensureRecoveredUserAuth(attempt);
   // Read the recorded exposure BEFORE re-recording: `recordOurMesh` writes the entry whole, so a
@@ -594,6 +618,7 @@ export async function adoptProvenListener(
   // below would then be launched loopback-only from an entry that no longer remembers otherwise.
   const attachHost = attachHostFor(attempt.space);
   const maxSessions = maxSessionsFor(attempt.space);
+  const serve = serveFor(attempt.space);
   // Adopted from the recorded policy: an adopted listener was started from it, never from a default.
   const tlsRequired = adoptedTlsRequired(attempt.root);
   recordOurMesh({
@@ -605,6 +630,7 @@ export async function adoptProvenListener(
     ...(svc.userAuth ? { userAuth: svc.userAuth } : {}),
     ...(attachHost ? { attachHost } : {}),
     ...(maxSessions !== undefined ? { maxSessions } : {}),
+    ...(serve ? { serve } : {}),
     ...(attempt.maxFileStore !== undefined ? { maxFileStore: attempt.maxFileStore } : {}),
     storeDir: resolve(storeDir),
     ts: new Date().toISOString(),
@@ -613,6 +639,7 @@ export async function adoptProvenListener(
     runtime: attempt.runtime,
     attachHost,
     maxSessions,
+    ...(serve ? { serve } : {}),
     resumeAttempt: attempt.attemptId,
     resumeCommit: commitTokenHandoff(attempt.root, attempt.managerCommit !== undefined, heldLock),
   });
@@ -649,6 +676,7 @@ export async function completeResumeActivation(
   server: string,
   heldLock?: MaintenanceLock,
   retireBroker?: () => void,
+  waitForRestoreStop?: () => Promise<void> | undefined,
 ): Promise<void> {
   if (!attemptId) return;
   const ordinary = pendingOrdinaryResumes.get(attemptId);
@@ -695,12 +723,14 @@ export async function completeResumeActivation(
   const auth = await resumeControlAuth(pending.root, pending.mode);
   const readinessDeadline = Date.now() + 20_000;
   for (;;) {
+    await waitForRestoreStop?.();
     const ready = await askManager(cliControl, pending.space, server, "ps", undefined, auth, "any", 2_000);
     // Wait only while nothing ANSWERS (the manager is still coming up). Any answer, including a
     // refusal, ends the wait: a refusal will not heal by waiting, and the resume call right after
     // this fails loud on it with its own message.
     if (!ready.unanswered) break;
     if (Date.now() >= readinessDeadline) {
+      await waitForRestoreStop?.();
       const why = ready.error ?? "no manager answered within the readiness deadline";
       markPendingResumeDegraded(attemptId, why, heldLock);
       throw new Error(why);
@@ -716,10 +746,13 @@ export async function completeResumeActivation(
       userAuth ??= await userManagerAuth(pending.space);
       return await userAuth();
     } catch (e) {
-      if (degrade) markPendingResumeDegraded(attemptId, e instanceof Error ? e.message : String(e), heldLock);
+      if (!degrade) throw e;
+      await waitForRestoreStop?.();
+      markPendingResumeDegraded(attemptId, e instanceof Error ? e.message : String(e), heldLock);
       throw e;
     }
   };
+  await waitForRestoreStop?.();
   const resumed = await askManager(
     cliControl,
     pending.space,
@@ -735,12 +768,14 @@ export async function completeResumeActivation(
     "any",
     10 * 60 * 1000,
   );
+  await waitForRestoreStop?.();
   if (!resumed.ok) {
     const detail = resumed.data ? ` (${JSON.stringify(resumed.data)})` : "";
     const message = `${resumed.error ?? "retained-agent resume failed"}${detail}`;
     markPendingResumeDegraded(attemptId, message, heldLock);
     throw new Error(message);
   }
+  reportHeldResumeEntries(pending, resumed.data);
   if (restored && process.env.COTAL_SMOKE_EXIT_AFTER_RESUME_PRESERVED === "1") process.exit(88);
   if (ordinary && !managerCommit) {
     const lock = heldLock ?? acquireMaintenanceLock(ordinary.root);
@@ -770,6 +805,7 @@ export async function completeResumeActivation(
       "any",
       40_000,
     );
+    await waitForRestoreStop?.();
     if (!committed.ok) {
       const message = committed.error ?? "manager resume commit failed";
       markPendingResumeDegraded(attemptId, message, heldLock);

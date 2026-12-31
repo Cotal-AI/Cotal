@@ -2,8 +2,9 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { infrastructureMaintenancePermissions, startIsolatedBroker } from "../src/lib/isolated-broker.js";
-import { endpointPlaneStreamNames, hardenedAuthorityStreamNames } from "@cotal-ai/core";
+import { connectIsolatedBroker, infrastructureMaintenancePermissions, startIsolatedBroker } from "../src/lib/isolated-broker.js";
+import { omittedInfrastructure } from "../src/lib/restore-streams.js";
+import { hardenedAuthorityStreamNames, spaceBackupInventory } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 const { check, finish, passed, failed } = createSuite();
@@ -18,20 +19,23 @@ check("the named update stream gets exactly one UPDATE grant", count("$JS.API.ST
 check("a non-update stream gets no UPDATE grant", count("$JS.API.STREAM.UPDATE.EPJ_space") === 0, allow);
 check("the infrastructure principal gets no wildcard JetStream authority", !allow.some((entry) => entry.includes(">") || entry.includes("*")), allow);
 
-// The restore-side login must carry an UPDATE row for every store the creation seam hardens, and
-// core names those in one list: a store added to the hardening step without its grant broke the
-// live restore at the listener-bind boundary ("Permissions Violation for Publish to
+// The restore-side login must carry an UPDATE row for every store the creation seam updates, and
+// core names those stores: one added to the hardening step without its grant broke the live
+// restore at the listener-bind boundary ("Permissions Violation for Publish to
 // $JS.API.STREAM.UPDATE.KV_cotal_issued_<space>"), which no unit of either side could see alone.
+// So this reads the scope the restore itself uses.
 {
   const space = "scope";
   const hardened = hardenedAuthorityStreamNames(space);
-  const live = infrastructureMaintenancePermissions("SCOPE_TEST", [...endpointPlaneStreamNames(space)], hardened);
+  // A full restore, which leaves nothing of the backup's own streams to create.
+  const { create, excluded, update } = omittedInfrastructure(space, spaceBackupInventory(space).full, false);
+  const live = infrastructureMaintenancePermissions("SCOPE_TEST", [...create, ...excluded], update);
   const liveAllow = ((live as { pub?: { allow?: string[] } }).pub?.allow ?? []);
   check("the hardened list names the records, issued, accepted and admission stores",
     hardened.length === 4 && hardened.every((s) => /^KV_cotal_(records|issued|accepted|admission)_scope$/.test(s)), hardened);
-  check("the restore login carries exactly one UPDATE row per hardened store and none for any other endpoint stream",
-    hardened.every((s) => liveAllow.filter((e) => e === `$JS.API.STREAM.UPDATE.${s}`).length === 1)
-      && liveAllow.filter((e) => e.startsWith("$JS.API.STREAM.UPDATE.")).length === hardened.length, liveAllow.filter((e) => e.includes("UPDATE")));
+  check("the restore login carries exactly one UPDATE row per hardened store and per artifact index store, and none for any other stream",
+    [...hardened, "KV_cotal_artattach_scope", "KV_cotal_artpossess_scope", "KV_cotal_artreserve_scope"].every((s) => liveAllow.filter((e) => e === `$JS.API.STREAM.UPDATE.${s}`).length === 1)
+      && liveAllow.filter((e) => e.startsWith("$JS.API.STREAM.UPDATE.")).length === hardened.length + 3, liveAllow.filter((e) => e.includes("UPDATE")));
 }
 
 let outside = "";
@@ -50,9 +54,42 @@ try {
 }
 check("an invalid maintenance stream name is rejected", invalid.includes("invalid maintenance stream name"), invalid);
 
+{
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-smoke-isolated-watchdog-")));
+  const options = {
+    root, storeDir: join(root, "store"), space: "watchdog", mode: "open", label: "backup",
+    deadline: new Date(Date.now() + 60_000), initialScope: { profile: "infrastructure", streams: ["WATCHDOG"] },
+  } satisfies Parameters<typeof startIsolatedBroker>[0];
+  const preload = join(root, "fail-watchdog.cjs");
+  writeFileSync(preload, "throw new Error('watchdog startup diagnostic');\n");
+  const nodeOptions = process.env.NODE_OPTIONS;
+  let detail = "";
+  try {
+    process.env.NODE_OPTIONS = `--require ${JSON.stringify(preload.replaceAll("\\", "/"))}`;
+    try { await (await startIsolatedBroker(options)).stop(); }
+    catch (error) { detail = (error as Error).message; }
+  } finally {
+    if (nodeOptions === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = nodeOptions;
+  }
+  try {
+    check("a watchdog startup failure includes its diagnostic", detail.includes("watchdog startup diagnostic"), detail);
+    const broker = await startIsolatedBroker(options);
+    try {
+      const next = await broker.addLogin(options.initialScope);
+      const current = await connectIsolatedBroker(broker, next);
+      await current.close();
+      let retired = false;
+      try { await (await connectIsolatedBroker(broker, broker.initialLogin)).close(); }
+      catch { retired = true; }
+      check("the isolated broker installs the next login and retires its initial login", retired);
+    } finally { await broker.stop(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
 // A listener that stays alive but never accepts connections must end at the 15 s boot bound, not
 // at the operation deadline backup, restore and quarantine pass (30 minutes in the CLI).
-{
+if (process.platform !== "win32") {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-isolated-boot-")));
   const pidFile = join(root, "fake.pid");
   const bin = join(root, "bin");

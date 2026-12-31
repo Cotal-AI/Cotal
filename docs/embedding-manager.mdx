@@ -60,6 +60,93 @@ row (runtime, pid, root, holder, since) and `sameRoot` says whether that root is
 whose predecessor on this root is dead, including this process's own earlier start, waits for the
 old key to expire instead. A lease that could not be read or written is a plain `Error`.
 
+### Sleeping seats
+
+An embedding can call `mgr.sleep(name)` and `mgr.wake(name)` for an idle managed Pi, Codex,
+OpenCode, Claude Code, Hermes or Jcode seat on the built-in PTY runtime in an authenticated space.
+Hermes and Claude Code support sleep on Linux and macOS, Hermes with a managed profile. A seat on any
+other connector refuses to sleep and keeps running. A sleeping seat keeps its name, lifecycle and
+queued messages without using a live seat slot. Wake reopens the saved conversation when it can
+verify it. For Pi, the Manager checks the file recorded at ordinary sleep, even after a restart.
+If it verifies that the file is absent, it starts a new conversation under the same lifecycle and
+gives the agent a notice. An inconclusive file check leaves the seat asleep. For Pi records written
+by an older Manager, Pi must reopen the conversation by ID for the wake to succeed.
+
+A Codex seat woken by a Manager that restarted while it slept reopens its conversation by its
+thread ID in the seat's own Codex home. If Codex cannot reopen that thread, the wake refuses, no
+new conversation starts, and the seat stays asleep with its messages kept. The Manager that put the
+seat to sleep checks the recorded file first. If the file is absent, it refuses the wake before it
+starts Codex. Put the file back and wake the seat again, or remove the seat and start a new one.
+
+OpenCode checks the recorded session ID against its own store. If it cannot reopen that session,
+the seat stays asleep.
+
+On Linux and macOS, a Jcode seat reopens its saved conversation by ID inside its private home. If
+the conversation cannot be reopened, the seat stays asleep. Ordinary sleep requires a headless seat.
+
+A Claude Code seat is held to the conversation it started with. It refuses to sleep, and is retired
+rather than restarted if it exits, when Claude has not confirmed that conversation, when the seat
+was opened at Claude's session picker or with a bare continue, or when the conversation changed
+inside the seat, for example after `/clear` or `/resume`. When its saved conversation is gone, a Claude
+Code seat's wake refuses and the seat stays asleep. The connector checks the conversation's file
+before Claude opens it, as the operating-system account that runs the seat. Every process of that
+account is trusted: the check does not isolate seats that share an account.
+
+A client offering **Stop** for a running seat can call the targeted `stop-keep-chat` command when the Manager lists it.
+It ends the named lifecycle through the same terminal path as `despawn` and confirms the process
+exited before replying. When the connector can identify the Claude Code conversation in the seat's
+launch store, the Manager retains the ended seat record and can return `savedChat: { title, handle }` to its
+owner. Pass the handle as `resume` in a new `spawn` on the same Manager, with the same caller and
+working directory, within two minutes. The new start forks the saved chat and is a separate action.
+The reply carries no native session ID or path. A user-auth Manager offers handles only to the owner it
+is registered for. An already sleeping seat can be woken with `wake` or retired with `despawn`.
+If Stop's outcome is unknown, check the seat before asking for another operation; do not replay Stop.
+
+`agent-session` is a targeted command with the same callers as `stop-keep-chat`. It answers the
+harness's own ID of the conversation one agent holds now, or, for a sleeping agent, the one that `wake` opens:
+`{ name, lifecycleUid, sessionId? }`. Claude Code, Codex and Pi confirm theirs. The reply leaves `sessionId`
+out for every other harness, and whenever the agent can't confirm it at that moment, for example between two
+conversations. The Manager keeps the ID in no list, event or log. The ID opens nothing by itself, so
+don't store it in place of the agent.
+
+A Hermes wake reopens the profile that holds all of its chats. If the recorded profile cannot be
+reopened, the seat stays asleep.
+
+A user-auth seat can sleep only if its authority reports the retained root expiry. `wakeBy` is one
+hour before that expiry, or earlier if the embedding sets `sleepMaxDurationMs`. The Manager refuses
+sleep before touching the process if it cannot establish the expiry or there are fewer than five
+minutes available. A sleep that is refused after the agent paused for it lets the agent go on. If the
+agent does not confirm that, the reply is `OPERATION_UNKNOWN` and says so. On a local user-auth mesh,
+the auth service reads the expiry from its existing lifecycle registry. On restart, the Manager
+restores sleeping seats without launching them. If the Manager ended while it put an agent to sleep,
+the next one first checks that the agent's process has exited. While it still runs, wake and stop
+refuse with `OPERATION_UNKNOWN`, so no second process starts for the agent. The refusal names the
+process and its computer. Once that process has been ended, both work again. A failed
+wake can return a seat to sleep when the Manager proves no process started or proves that the
+process it started has exited. If the record is `waking`, no process started, and writing it back to
+`asleep` fails, the Manager keeps custody and replies `OPERATION_UNKNOWN`. When a wake fails after
+passing the presence-keeper fence step and the seat stays asleep or returns to sleep, the Manager
+tries to start a new presence keeper. When a wake or stop is refused at the fence step itself, the
+present keeper goes on with the credential it holds, so the seat stays in the roster as `asleep` and
+no credential is added. While the broker cannot be reached, the keeper tries again with that credential
+until it is about to expire. A later wake or stop that reaches this step tries the fence again; when the
+same Manager recovers the seat on restart, it must fence any listed credentials before trying to
+start a new keeper, and a wake that arrives meanwhile waits for that. When the
+first process has exited and a second attempt does not start, the `OPERATION_FAILED` reply reports
+both failures if the seat returns to sleep. If the Manager had seen the agent join the mesh before the
+wake failed, the reply ends by saying that the agent may have read waiting messages and acted on them.
+A later wake does not offer the messages again that it had confirmed.
+For a proved launch refusal that leaves the seat `asleep` without starting a process during the wake,
+the reply is `DEPENDENCY_UNAVAILABLE` with outcome `not-executed`: “`<name>`'s wake did not start;
+`<name>` is still asleep: `<cause>`”. The did-not-start reply can also report a failed custody
+reservation clear. When the broker refuses the
+clear, an unused reservation can stay on the seat's slot until a later wake replaces it; no shipped
+runtime reserves custody on a wake. If a wake leaves the seat `waking` with no tracked process or
+recorded process identity, later wake and stop refuse with `OPERATION_UNKNOWN` and report that
+custody was kept. The Manager does not start a presence keeper while that state persists. The
+refusal says what can be done: after a restart of the computer no such process can run, so the next
+Manager shows the seat as `asleep`, and it can be woken or removed again.
+
 
 ### Signer custody
 
@@ -100,6 +187,10 @@ signing seed lands on the hosted disk. What remains is signer **isolation**. The
 in-process at the manager's uid. That issue needs an OS sandbox or remote signer; it is no longer a
 custody problem. The other knobs are `workspaceRoot` and the process-global `COTAL_HOME`.
 
+If the delivery renewal claim is refused during a renewal pass, the manager logs the refusal and
+skips delivery-owned credentials. It still checks its own credentials and its managed static seats'
+credentials for renewal in the same pass.
+
 ### Rejection handling
 
 A store, runtime, extension or host callback the manager calls may reject with any value, including
@@ -129,13 +220,13 @@ composition's closed contract, not a rule for every retirement entry point; inte
 keeps its existing operation identity and remains compatible. The `retireLifecycle` rail independently
 recomputes the managed id from its broker-pinned target before any gate, head, intent, or barrier
 access, so mint-time validation is not the terminal boundary. A failure keeps
-the alias held. This does not expose the auth barrier or give the participant signer authority.
+the alias held, and the manager calls both steps again with the same operation id, after a restart too. This does not expose the auth barrier or give the participant signer authority.
 Between prepare and the terminal request, the manager removes the agent's actor token, sentinel
 credential and health file from its own secret store and disk. The hosted enrollment wrote them
 there, so the host cannot remove them. Every removal is attempted, and a failed one keeps the alias
 held before the terminal request.
 
-If the participant disappears after prepare, the host finishes the retirement itself on the auth
+If the participant disappears after prepare and does not return, the host finishes the retirement itself on the auth
 service's loopback face: `POST /managed-lifecycle/retire` (exported as `MANAGED_RETIRE_PATH` from
 `@cotal-ai/auth`) with the `Bearer <cap>` from `auth-service.json` and only
 `{ owner, actor, lifecycleUid }`. It has the interactive door's guards (POST only, no `Origin`, JSON,
@@ -150,6 +241,40 @@ the host call converge on one barrier.
 | `active`/`retiring` at another uid | `409` |
 | `retired` at this uid | `200 { retired: true, lifecycleUid, alreadyRetired: true }` |
 | `active`/`retiring` at this uid | the barrier runs, then `200 { retired: true, lifecycleUid }` |
+
+### Revoke a managed grant subtree
+
+A trusted host that owns the actor ledger can revoke a managed grant and its named managed
+descendants in two steps. This removes ledger rows only. The host still owns broker cleanup and
+lifecycle retirement.
+
+1. Call `snapshotManagedGrantSubtree(dir, owner, actor, expectedLifecycleUid?)` from `@cotal-ai/auth`.
+   It returns `absent` if there is no managed root, or `superseded` if the root has a different
+   lifecycle UID from the one requested. Otherwise it returns `{ root, descendants }` without
+   deleting any grant. Every coordinate contains `owner`, `actor`, and `lifecycleUid`. Each
+   descendant also contains its `parent` principal. Descendants are ordered leaves first. The
+   snapshot includes grants with no corresponding host database row and descendants under other
+   owners when the ledger records those links. A cycle in the subtree throws.
+2. Record the host's retirement intents for the returned coordinates. Then call
+   `commitManagedGrantSubtreeRevoke(dir, snapshot)`. It checks the root lifecycle and the complete
+   managed subtree under the same lock that grant writers take. If a row is missing or has a
+   different lifecycle, a descendant was added or changed parents, or a cycle closed after the
+   snapshot, the commit returns `{ status: "changed" }` without deleting anything. Take a fresh
+   snapshot and reconcile the intents before retrying. Bound the retry count, because steadily
+   arriving grants under a live root can keep returning `changed` without a guarantee that the
+   loop ends. On success it returns `{ status: "removed", removed }` with the exact coordinates
+   deleted, leaves first and the root last.
+
+An unreadable row anywhere in the ledger, or a descendant without a lifecycle UID, makes the
+snapshot or the commit throw without deleting anything.
+
+If deletion fails, `ManagedGrantSubtreeRevokeError` carries the coordinates already deleted in
+`removed`. The failed grant's ancestors have not been deleted. The host can use the reported
+coordinates to reconcile its retirement intents.
+
+This API does not retire interactive grants. A snapshot of a subtree that contains an interactive
+grant throws, and an interactive grant added to the subtree after a snapshot makes the commit
+return `changed`.
 
 
 ### Durable cleanup results
@@ -190,11 +315,31 @@ A host that resumes retained managed actors also implements
 `remoteAuthority.validateRetainedAgent`. The participant sends back the actor token and sentinel it
 already holds, plus the `nextRegistrationProof` returned by the activation response. That proof is
 host-issued after registration and binds the manager owner, actor, lifecycle, identity nkeys, current
-registration revision, and serving epoch. The host checks it against the current open manager gate,
-validates the retained secrets against its current managed row, and returns only the non-secret
-authority shape. The manager binds every result coordinate and the returned authority back to its
-inventory before use. Do not copy the provider's `issuer.json` or `callout.json` into the participant
+registration revision, and serving epoch. The host checks that proof against the current open manager gate and owner scope. When the retained
+secrets match the current managed row at the target lifecycle, the host returns the non-secret
+`manager-retained-agent-validation` authority shape. When the host can confirm from its ledger and
+lifecycle registry that the target lifecycle is revoked, superseded, retired or absent from both stores, it
+returns a closed `manager-retained-agent-refusal` answer with the echoed coordinates and `reason`
+set to `revoked`, `superseded`, `retired`, or `unknown-lifecycle`. Token mismatches at the target lifecycle,
+contradictions between the ledger and the registry, active or retiring heads with no ledger row,
+and registry read faults stay untyped refusals so a damaged local token or a registry fault never
+stops a live seat. The manager stops a seat that an earlier manager left running when the reason is `revoked`,
+`superseded` or `retired`. A host whose stores were restored from a backup withholds these three until they
+are reconciled. `unknown-lifecycle` stops nothing: such a host has no record of a seat that is younger than
+the backup. The manager leaves that seat and its files as they are, says so in its log and asks again
+later. The manager binds every result coordinate back to its inventory before it acts on the answer.
+
+When an agent that the manager runs has been off the mesh for two minutes and its own sign-in renewal
+fails, the manager sends the same request, at most once in ten minutes for each agent. It shows the
+answer in the agent's row and stops nothing. Do not copy the provider's `issuer.json` or `callout.json` into the participant
 store. Both contain private signing or exchange authority.
+
+The Manager sends `includeRootExpiresAt: true` when it prepares to sleep an agent, keeps one that
+stopped unexpectedly, or wakes one whose expiry it could not read then. The host checks
+that the same instance holds the target lifecycle and adds only `authority.rootExpiresAt`, the
+current root credential's expiry in Unix milliseconds, when known. This read mints no credential.
+The Manager refuses sleep if it cannot verify the expiry. Ordinary retained validation omits this
+option and the reply omits the expiry.
 
 The same composition supplies `remoteAuthority.agentBearerExchangeUrl`, the pinned public auth-service
 base used by retained children. Remote adoption launches `agent-bearer --exchange-url <base>`; it must
@@ -237,6 +382,10 @@ provisions that UID's durables, and returns the daemon's public exchange URL as
 `agentBearerExchangeUrl`; a daemon started without `--exchange-public-port` refuses enrollment.
 Before launching the child, the manager requires HTTPS or an HTTP loopback IP literal for this URL,
 using the same rule as `cotal agent-bearer`. A name such as `localhost` does not qualify for HTTP.
+Stock v1 HTTP enrollment, and retained validation without `includeRootExpiresAt: true`, omit
+`rootExpiresAt`, so older Managers can still read those answers. An embedded auth host can use the authority plane's
+`readRetainedRootExpiresAt` to read the current root expiry in epoch milliseconds without minting
+a credential. If no root exists, the lookup returns `undefined`.
 A retry with the same token digest answers the same UID while its parent's current grant covers it,
 and a fresh enrollment's refusal otherwise. While the agent's grant stands, an enrollment
 with another digest is refused with `conflict` until that lifecycle's retirement is prepared. A
@@ -252,7 +401,12 @@ and asks the auth service for the decision at
 `@cotal-ai/auth`) with the `Bearer <cap>` from `auth-service.json` and only `{ owner, request }`. That
 door has the managed retirement door's guards, derives the caller's scope from the local ledger rather
 than the body, checks the manager gate and registration proof in-process, and answers
-`{ authorized: true, owner, actor, instanceId, serveEpoch, parent }`. `parent` is the ledger
+`{ authorized: true, owner, actor, instanceId, serveEpoch, parent, attested }`. A served issued spawn or
+an admitted workflow run's spawn can be attested when its recorded parent admission matches the
+starter's current grant and the name is free, already held by this start, or held by the enrollment
+that this start repeats. `attested: true` means the start has recorded proof for an attested
+enrollment; the agent's permission to use tags is checked again on every call. Reading `attested` does
+not prepare a handoff, claim a UID or write a grant. A host that predates the field leaves it out, which reads as false. `parent` is the ledger
 principal the helper is bounded by: the caller the auth service saw send the manager's `spawn`
 request, the run's starter for a run's spawn, or the manager. The door refuses a target wider than
 that parent's grant. It counts a list the target leaves out as empty, so the platform fills such a
@@ -262,6 +416,127 @@ revoking the parent reaches the helper. A retry of the same enrollment gets the 
 and `authorizeRemoteManagedAgentPrepareRetirement` are exported too, for a host that composes the
 decision without the HTTP hop. Both require ledger scope `supervise`; `spawn` and `admin` do not
 imply it.
+
+The same door takes one more input, `commit: { lifecycleUid, narrower? }`, and only with the
+enrollment kind. Without `commit` the door answers as above and writes nothing. With it the door
+writes the managed row with its recorded parent edge and answers `{ authorized: true, committed: true,
+wrote, owner, actor, lifecycleUid, instanceId, serveEpoch, parent, final }`; provision from `final`
+only. `narrower` can only narrow what the request asked for. Any other field, at either level, is a 400
+before anything is read or written; a `narrower` value of the wrong type is the same 400. A refusal answers
+`{ error, code, state }`, and `state` says which writes landed. A refusal never falls back to a
+name-only enrollment. Read `state` outside `found`: if any step is `"unknown"`, retry once with the same
+request and the same `lifecycleUid`, which answers `wrote: false` for an exact replay and holds for any
+other change. If every step is `true` or `false`, the refusal is terminal for that attempt: provision
+nothing, release the reservation and start again with a new spawn. A `state` that is missing or
+malformed counts as unknown. A refusal with `code: "unavailable"` answers 503. A claim, consume or
+write that did not complete leaves its step `"unknown"`, and a host with no child handoff store leaves
+every step `false`. If the store doesn't answer the first read of the run's admission, the door also
+answers 503 (a missing or damaged admission answers 403).
+Without `commit`, the body is `{ error }` and the spawn stays reserved for this helper: ask again
+with the same `target.actor` and `target.tokenHash`, because the door refuses any other. With `commit`,
+`observationTaken` is `"unknown"`, so retry once with the same request and `lifecycleUid`. With `commit`,
+the door also checks the start again while it admits the handoff. If that check fails or can't be read,
+the answer is 412 with `handoffPrepared`, `handoffAdmitted` and `handoffReleased` `"unknown"`. Retry once
+as well. Neither of these two refusals claims the UID, consumes the handoff or writes the row, so a
+refused retry is terminal as above when its `uidClaimed`, `handoffConsumed`, `rowWritten` and
+`pinWritten` are all `false`. If any of them is `true` or `"unknown"`, the retry got further: handle its
+`state` by the rule above, with the same request and `lifecycleUid`.
+When the answer to a commit is lost and the agent is started again, the manager repeats the enrollment
+with the same `target` under a new spawn. Commit it with the same `lifecycleUid` and the same `narrower`.
+The door answers `wrote: false` with the rights the agent has now, so a right that was taken away does
+not come back. The new spawn enrolls no other agent after that. The door refuses the repeat with
+`conflict` when another agent asked for the new spawn, when the request asks for other rights than the
+agent was enrolled with, when a handoff is on record for the new spawn, or when the spawn came by the
+live route or from another workflow run.
+An older host answers `commit` with a 400 for an unknown field, so treat that as attested enrollment
+being unavailable. If provisioning fails after a commit, retire the agent through the managed
+retirement door.
+
+An agent that records a parent edge, whether it was enrolled with `commit` or by an earlier release,
+loses the rights that depend on the link once the original parent grant is replaced. Label edits and
+lists depend on that link: its exchange no longer issues the `tags` capability, and granting authority to a
+replacement occurrence of the same parent does not restore it. The agent keeps its read and post
+access and its role. An agent with no recorded edge keeps its rights.
+
+`grantActor` always starts a new occurrence, also when the grant only gets wider. To add rights to a
+person's grant without ending those links, call `widenInteractiveGrant(dir, row, expected)` with the
+full current row as `expected`. It keeps the occurrence. It refuses and writes nothing unless the new
+row keeps the same lifecycle and every right of the stored one. `InteractiveGrantNotWidened` means that
+the row takes something away or changes another field than the label, or that the stored occurrence is
+not confirmed: `grantActor` can still write it, and the links end. Another or a removed role, another
+`parent`, a changed `eventPayloads`, another person's event channel that only a pattern still covers, and
+a field the function doesn't know are such changes too. `StoredGrantChanged` means that the grant changed
+since it was read: read it again and decide again.
+
+A stop between the two writes of a grant, a restored file or a moved folder leaves a grant whose
+occurrence is not confirmed. The grant still counts, but an agent started under it gets no recorded link.
+`confirmGrantOccurrence(dir, expected)` from `@cotal-ai/auth` repairs that. Under the grant lock it writes
+the same grant again with a new occurrence and returns `written`. It returns `confirmed` and writes nothing
+when the occurrence stands, and it throws `StoredGrantChanged` as above. Agents started before the repair
+don't get their link back.
+`grantOccurrenceConfirmed(dir, row)` answers the question alone, without the lock, so don't write a grant
+because of it. Both throw when the occurrence can't be read. Leave the grant as it is then, and ask again later. After
+`written`, ask `grantOccurrenceConfirmed` once more: it stays false when the new occurrence could not be stored. A cut
+through `grantActor` and a revoke go on when the old occurrence can't be read or removed. A cut of an attested
+managed agent stops with an error when that agent's own occurrence is missing or can't be read. Revoke
+the agent then.
+
+A grant can name the event channel of another person's agent and still give only the activity there,
+without tool details. `unsupportedEventReads(read, row)` from `@cotal-ai/auth` returns those channels for
+one managed agent's row. `read(owner, actor)` returns the current row of a starter, or `undefined`. A host
+that lists access can mark them the way `cotal actor list` does, with `(activity only)`.
+
+A trusted host can remove rights from an ordinary, attested or linked managed grant with
+`narrowManagedActor(dir, target, expected, restriction)` from `@cotal-ai/auth`.
+It requires the full current row and the exact owner, actor and lifecycle UID. The host authorizes
+the change before calling it. A cut does not recheck the starter chain. Omitted fields stay as they
+are; `role: null` removes the role. `narrowManagedActor` refuses any increase, including an edit that
+adds and removes rights. A concrete event channel owned by someone else must already appear in the
+read list as written. A wildcard does not grant its structured payloads. The existing
+`narrowAttestedManagedChild` entry point remains available for unlinked attested grants.
+For ordinary, linked and attested grants, every scope kept by a cut must already appear word for
+word in the stored row. A cut can replace `artifacts` with `artifacts-read`.
+If the cut also removes the retained role's `role:<name>` scope, it must explicitly remove the role.
+The immutable admission edge and the grant occurrence stay the same. Replaying the enrollment
+can return only the persisted narrower grant. The call does not evict broker connections. For
+trusted history reads, pass a fresh read of the narrowed lifecycle to `narrowGrantedReads`.
+Before using `narrowManagedActor` or making a pinned reduction through `grantManagedActor`, upgrade
+every reader of the ledger. Both paths record the restriction revision, including on an ordinary
+managed grant. Older readers can refuse such rows during lookup, listing and revocation. Keep a
+version that supports these rows as the rollback floor.
+For an ordinary managed grant, `grantManagedActor` checks the whole proposed row against the starter
+when a pinned edit both adds and removes rights. A write that adds rights starts a new grant
+occurrence. If the starter check refuses the addition, the edit writes nothing, and the host can
+send the removal alone without rechecking the starter. An edit pinned to the current grant of the
+same lifecycle and starter keeps a stored `eventPayloads: false` when the field is omitted.
+`grantManagedActor` still rechecks the starter when a channel edit reduces access only in the
+space's current routing mode, or when adding `spawn` to a grant that holds only `admin` or `run`
+as its authority to spawn. An explicit `spawn` adds owner-mode grants.
+
+A cut changes only the named lifecycle. Cut affected descendants deepest first, including their
+trusted-history ACLs, then cut their starter. A descendant can otherwise retain access on a live
+broker connection: its starters are checked again only at its next connect or sign-in renewal.
+Eviction and connection replacement are separate host operations.
+
+If an interrupted write leaves the occurrence unconfirmed, authorization reads refuse that grant
+and its descendant label proof, while existing connections can retain already-issued broker rights.
+Copying the state directory, or changing ownership or mode on a restricted row file, can also
+invalidate its occurrence pin and block the space's ledger listing. Use the normal managed
+retirement preparation door on a current reader to remove the exact lifecycle and its held custody,
+then complete retirement and start again with new enrollment proof. Do not restore an older grant
+to recover it: stock cannot detect a rollback that preserves both the row and its matching file identity.
+
+`restoreAttestedManagedChannels(dir, target, expected, channels, pluginChannelsEnabled)` can restore
+channel reads and posts up to the original admission ceiling and the starter's current delegation
+authority. Read `enabled` from the space's own record through the Auth plane's
+`resolvePluginChannelState` immediately before restoring; if that read fails or is unclear, do not
+call the writer. Narrowing uses the conservative split-rail bound for new entries regardless of
+routing mode and can keep exact entries already stored. A replaced
+starter occurrence refuses restoration. This operation keeps the current capabilities, role and
+event-payload restriction, and cannot widen the broker permissions of a connection already issued.
+Narrowing a starter and then restoring its channels with these two functions preserves the original
+grant occurrence. Descendants can tag those channels again once each grant fits within its starter's
+current grant and every link still holds `tags` and has issued read access to the channel.
 
 Every door that checks a manager's current registration does it the same way, after its own space,
 scope and target checks. It refuses an absent or non-open gate with `failed-precondition`, then a
@@ -319,6 +594,15 @@ over the context's own connection, so the host opens no second data-account conn
 observation for the decision: the consuming CAS and the writers still apply their own checks. The
 consuming CAS pins the incarnation of the host process that runs the flight as the executor, never
 the auth plane's, because the two can restart independently.
+
+Since `@cotal-ai/auth` 0.185.1, hosts that call `authorizeDelegatedUserIntentAdmission` directly
+must supply a leader read through `resolvePluginChannelState`. Pass the method from the
+`AuthServiceHandle` for that space:
+`resolvePluginChannelState: authService.resolvePluginChannelState`. Launch admission calls it
+with the space to read the current plugin channel state from the leader before resolving read
+permissions. This release supports only the off state, but the callback must still read the
+leader rather than return a hard-coded `{ enabled: false }`. A failed read makes launch admission
+return `unavailable`. Hosts that only call `startAuthService` do not supply the callback.
 
 ### Host registration artifacts
 
@@ -426,10 +710,12 @@ each replacement connection.
 [hosted runtime contract](design/hosted-runtime-contracts.md) records the bounded additions and
 their ownership; it is not a shipped pooled service.
 
-A standing-family renewal has a ten-second aggregate budget for the host response, all five broker
+A standing-family renewal has a thirty-second aggregate budget for the host response, all five broker
 preflights and the post-adoption reconnect wait. Failed preparation retains the current family and
 reports renewal debt. When the authority answers HTTP 503, the Manager retries after two seconds if
-another renewal has not started. Each attempt has its own ten-second budget. A hosted run read that
+another renewal has not started. Each attempt has its own thirty-second budget. A Manager that
+stops after it has started waits at most ten seconds for a renewal in flight, which can then adopt nothing.
+A stop during the start waits for the start itself, with its first renewal. A hosted run read that
 cannot obtain an operator credential because of HTTP 503 reports `unavailable` and asks the caller
 to retry the read in a few seconds. A late host response cannot adopt credentials. Timeout does not cancel host
 issuance or prove it failed; the host still owns that operation, and all five held subjects are
@@ -440,7 +726,7 @@ and are not replayed. The current serving transport stays intact.
 After adoption, reconnect timeout leaves the adopted family and native transport reconnects intact.
 Existing requests retain their original outcomes and are never replayed by this recovery.
 
-Each remote closed-serve recovery attempt also has a ten-second budget across joining renewal and
+Each remote closed-serve recovery attempt also has a thirty-second budget across joining renewal and
 dialing. The existing retries wait one, five and thirty seconds before their attempts. Exhaustion
 releases the manager lease and exits loudly. Executor maintenance joins the same bounded family
 renewal before it submits maintenance work. Healthy old transports keep serving during preparation;
@@ -451,7 +737,7 @@ expired credentials are still refused. This budget does not remove planned recon
 **Signer isolation needs an OS sandbox.** The default pty runtime
 runs agent children under the *same* OS uid and the *same* `workspaceRoot`, so mode-0600 on
 the trust records does not stop a hostile same-uid agent from reading their absolute paths. The reference
-[deploy](deploy.mdx) tree does not solve this: it mounts the signer into the agent's own container, so
+[deploy](operate-and-upgrade.mdx) tree does not solve this: it mounts the signer into the agent's own container, so
 its phase-1 boundary isolates agents from each other, not the signer from the agent. A hosted
 composition must run the manager/minter that holds the signer in a different uid, container, or mount
 namespace from the agent children, which mount no signer at all; that split is future

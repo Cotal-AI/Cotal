@@ -1,6 +1,8 @@
 /**
  * The preflight mechanics in `@cotal-ai/workspace` (`preflight.ts`), shared by the CLI's
- * `connectOrExit` and the manager's control commands. All broker-free:
+ * `connectOrExit` and the manager's control commands. All broker-free (the one cell that needs a
+ * real listener — the TLS-vs-unreachable distinction, #4181 — runs separately as
+ * `smoke:preflight-tls:live`, `preflight-tls-live.smoke.ts`):
  *
  *  • classifyPreflightFailure — the (source × reason × has-auth) decision tree. The load-bearing
  *    invariant: a NON-registry source (flag-server / local-space, or a raw `--creds`) is NEVER
@@ -25,6 +27,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
+import { ConnectionError, TimeoutError } from "@nats-io/transport-node";
 import type { MeshTarget, PreflightFailure } from "@cotal-ai/workspace"; // erased at runtime — safe before the COTAL_HOME sandbox
 
 // Sandbox the registry BEFORE importing core — homeCotalDir() reads COTAL_HOME per call, so the
@@ -49,6 +52,7 @@ const {
   renderWorkspaceError,
   reachableOrThrow,
   ConnectRefusal,
+  isCommandFailure,
   isWorkspaceTargetError,
   resolveControlTarget,
   resolveTargetOrThrow,
@@ -67,6 +71,23 @@ const check = (name: string, cond: boolean, extra?: unknown) => {
   pass++;
   console.log(`  ✓ ${name}`);
 };
+
+const { controlPreparationError } = await import("../src/control/preparation-error.js");
+const controlTarget = { space: "alpha", mode: "auth" } as const;
+const timeout = new TimeoutError();
+const preparation = controlPreparationError(timeout, controlTarget);
+check("a transport timeout preparing manager access identifies the unsent request and selected space",
+  isCommandFailure(preparation) && preparation.outcome === "refused" && preparation.code === "TARGET_UNAVAILABLE" && preparation.cause === timeout &&
+  preparation.message.includes("the request was not sent") && preparation.remedy?.includes("JetStream") === true && (preparation.target as { space?: string })?.space === "alpha");
+const handshake = new ConnectionError("error connecting - node provided an undefined error");
+const interrupted = controlPreparationError(handshake, controlTarget);
+check("a failed preparation dial identifies the selected space and unsent request", isCommandFailure(interrupted) &&
+  interrupted.code === "TARGET_UNAVAILABLE" && interrupted.cause === handshake && interrupted.message.includes("request was not sent") &&
+  (interrupted.target as { space?: string })?.space === "alpha");
+for (const unchanged of [new Error(handshake.message), new ConnectionError("server does not support 'tls'")])
+  check("other preparation errors retain their own classification", controlPreparationError(unchanged, controlTarget) === unchanged);
+const other = new Error("timeout");
+check("an error with timeout wording alone keeps its original classification", controlPreparationError(other, controlTarget) === other);
 
 // Spy on the builtin the built workspace imports, while retaining real filesystem operations.
 async function registryListings<T>(run: () => Promise<T>): Promise<{ value: T; listings: number }> {
@@ -401,7 +422,7 @@ removeMesh("catalog-kept");
 const manualT = { ...T, space: "theirs", origin: "manual" as const };
 check("unreachable copy for a registered mesh names `cotal space forget`, not legacy removal or `cotal up`", (() => {
   const m = preflightMessage("unreachable", manualT, false);
-  return m.includes("cotal space forget theirs") && !m.includes("cotal meshes rm") && !m.includes("cotal up");
+  return m.includes("from this machine") && !m.includes("mesh is not up") && m.includes("cotal space forget theirs") && !m.includes("cotal meshes rm") && !m.includes("cotal up");
 })(), preflightMessage("unreachable", manualT, false));
 check("unreachable catalog copy names provider removal and sync, not locally refused forget", (() => {
   const m = preflightMessage("unreachable", { ...manualT, origin: "catalog" }, false);
@@ -478,41 +499,9 @@ check("stale-auth-root copy claims a removal only when one happened", (() => {
   await refuse.close();
 }
 
-// A real listener without TLS must be distinguished from one that never answered (#4181).
-{
-  const { spawn } = await import("node:child_process");
-  const { probeConnect } = await import("@cotal-ai/core");
-  const { freePort, SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit, awaitBrokerReady } = await import("@cotal-ai/smoke-kit");
-  const store = mkdtempSync(join(home, SMOKE_BROKER_TOKEN));
-  const port = await freePort();
-  const server = `nats://127.0.0.1:${port}`;
-  const child = spawn("nats-server", ["-a", "127.0.0.1", "-p", String(port), "-js", "-sd", store], { stdio: "ignore" });
-  const release = teardownOnSignal(child, store);
-  try {
-    await awaitBrokerReady(async () => (await probeConnect(server)).ok, { servers: server, attempts: 20, delayMs: 100 });
-    check("TLS diagnostic control: the real broker answers without a TLS requirement", (await probeConnect(server)).ok);
-    const probe = await probeConnect(server, { tls: true });
-    check("TLS diagnostic: public probe names the unsupported TLS requirement", !probe.ok && probe.reason === "tls-unsupported", probe);
-    for (const source of [...REGISTRY, ...NON_REGISTRY]) {
-      const classified = classifyPreflightFailure(source, "tls-unsupported", false);
-      check(`TLS diagnostic: ${source} keeps its record`, classified.kind === "tls-unsupported" && !classified.prune, classified);
-    }
-    recordMesh({ space: "tls-refusal", server, root: home, mode: "open", origin: "up", tlsRequired: true, ts: new Date(0).toISOString() });
-    const target: MeshTarget = { ...T, space: "tls-refusal", server, root: home, origin: "up", tlsRequired: true };
-    const before = readFileSync(meshFile("tls-refusal"));
-    const refused = await preflightOrThrow(target).then(() => undefined, (e: unknown) => e);
-    check("TLS diagnostic: registered refusal names TLS rather than an outage or credentials", refused instanceof ConnectRefusal && refused.code === "DEPENDENCY_UNAVAILABLE" && refused.rendered.includes("does not offer the required TLS") && !refused.rendered.includes("no broker answered"), String(refused));
-    check("TLS diagnostic: registered refusal preserves the exact record", before.equals(readFileSync(meshFile("tls-refusal"))));
-    const raw = await reachableOrThrow(server, { tls: true }).then(() => undefined, (e: unknown) => e);
-    check("TLS diagnostic: raw refusal names TLS without registry wording", raw instanceof ConnectRefusal && raw.code === "DEPENDENCY_UNAVAILABLE" && raw.rendered.includes("does not offer the required TLS") && !raw.rendered.includes("registry"), String(raw));
-    check("TLS diagnostic control: the same broker still answers", (await probeConnect(server)).ok);
-    removeMesh("tls-refusal");
-  } finally {
-    await killAndAwaitExit(child);
-    release();
-    rmSync(store, { recursive: true, force: true });
-  }
-}
+// A real listener without TLS must be distinguished from one that never answered (#4181): see
+// `preflight-tls-live.smoke.ts` (`pnpm smoke:preflight-tls:live`), the one cell here that needs a
+// real broker.
 
 // ── S10 delayed-INFO confirm: first 1s INFO read misses; second longer read must still save. ─────
 // A TCP peer that greets with INFO {tls_required:true} only after 1.5s and then answers the TLS
@@ -697,8 +686,8 @@ check("stale-auth-root copy claims a removal only when one happened", (() => {
   }
   const s12bElapsed = Date.now() - t12b0;
   check(
-    "S12 held-open plain peer: a peer that took the connection and never greets is not answering, not \"is it running\" (the gate still requires the greeting on a socket it owns, #2156)",
-    s12bMsg !== undefined && s12bMsg.includes("is not answering") && s12bMsg.includes("did not complete within") && !s12bMsg.includes("is it running"),
+    "S12 held-open plain peer: a peer that took the connection and never greets is not answering, not unreachable (the gate still requires the greeting on a socket it owns, #2156)",
+    s12bMsg !== undefined && s12bMsg.includes("is not answering") && s12bMsg.includes("did not complete within") && !s12bMsg.includes("can't reach a broker"),
     s12bMsg,
   );
   check(
@@ -717,8 +706,8 @@ check("stale-auth-root copy claims a removal only when one happened", (() => {
   }
   const s12cElapsed = Date.now() - t12c0;
   check(
-    "S12 dead port: the raw refusal still says is-it-running and spends no confirm budget (#709)",
-    s12cMsg !== undefined && s12cMsg.includes("is it running"),
+    "S12 dead port: the raw refusal still says the broker can't be reached at that address and spends no confirm budget (#709)",
+    s12cMsg !== undefined && s12cMsg.includes(`can't reach a broker at ${DEAD}`) && s12cMsg.includes("check that address and that a broker runs there"),
     s12cMsg,
   );
   check(

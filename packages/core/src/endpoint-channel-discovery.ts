@@ -5,8 +5,9 @@
 import type { ChannelRegistryState } from "./endpoint-channel-registry-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
-import { JetStreamApiCodes, type ConsumerInfo } from "@nats-io/jetstream";
-import type { KV, KvEntry } from "@nats-io/kv";
+import type { EndpointParts } from "./endpoint-parts.js";
+import { JetStreamApiCodes } from "@nats-io/jetstream";
+import type { KvEntry } from "@nats-io/kv";
 import {
   openChannelRegistry,
   effectiveReplay,
@@ -16,16 +17,17 @@ import {
   decodeChannelEntry,
 } from "./channels.js";
 import { isPublishPermissionDenied } from "./endpoint-dial.js";
+import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isJetStreamMissing } from "./jetstream-missing.js";
 import { lastKvEntries } from "./kv-scan.js";
 import { CHANNEL_DEFAULTS_KEY, channelBucket, isConcreteChannel } from "./subjects.js";
+import { PLUGIN_CHANNEL_PROJECTION_KEY } from "./plugin-channel-projection.js";
 import type { ChannelConfig, ChannelDefaults, DeliveryClass } from "./types.js";
 
 /** What the channel discovery component reads from its endpoint. State is read when it is used,
  *  never copied, and every method is looked up on the endpoint at call time. */
 export interface EndpointChannelDiscoveryDeps {
   notLiveMsg: () => string;
-  bindKvWatch: (kv: KV) => Promise<{ iter: Awaited<ReturnType<KV["watch"]>>; info: ConsumerInfo } | undefined>;
   emitRecoverable: (err: Error) => void;
   emit: (event: string, ...args: unknown[]) => boolean;
 }
@@ -34,10 +36,9 @@ export interface EndpointChannelDiscoveryDeps {
  *  replay and delivery-class policy they answer, and the registry watch or one-shot read that keeps
  *  the cache. Internal: `CotalEndpoint` keeps the public methods and forwards to it. */
 export class EndpointChannelDiscovery {
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly channelRegistry: ChannelRegistryState, private readonly deps: EndpointChannelDiscoveryDeps) {}
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly channelRegistry: ChannelRegistryState, private readonly deps: EndpointChannelDiscoveryDeps, private readonly parts: Pick<EndpointParts, "connection">) {}
 
   private notLiveMsg() { return this.deps.notLiveMsg(); }
-  private bindKvWatch(kv: KV) { return this.deps.bindKvWatch(kv); }
   private emitRecoverable(err: Error) { this.deps.emitRecoverable(err); }
   private emit(event: string, ...args: unknown[]) { return this.deps.emit(event, ...args); }
 
@@ -50,7 +51,7 @@ export class EndpointChannelDiscovery {
   /**
    * Read the channel registry from the broker now, for a consumer that reads presence on demand. One
    * batched Direct Get that binds no consumer, decoded as the watch decodes; the result replaces the
-   * cache, so an entry removed since the last read is gone. {@link listChannels} and a join or leave
+   * cache, so an entry removed since the last read is gone. {@link listChannels} and a join
    * read through here first; other cache readers see the last read.
    *
    * Calls made while a read is in flight share it, and every other call reads anew. A failed read
@@ -88,19 +89,25 @@ export class EndpointChannelDiscovery {
 
   /** This channel's registry config from the local cache (undefined if unset). */
   getChannelConfig(channel: string): ChannelConfig | undefined {
-    return this.channelRegistry.channelConfigs.get(channel);
+    return isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel) ? undefined : this.channelRegistry.channelConfigs.get(channel);
+  }
+
+  /** Every channel's registry config from the local cache, by channel name: what {@link getChannelConfig}
+   *  answers for one. A copy, so it doesn't follow later changes. */
+  channelConfigs(): ReadonlyMap<string, ChannelConfig> {
+    return new Map([...this.channelRegistry.channelConfigs].filter(([channel]) => !isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel)));
   }
 
   /** Effective replay-on-join policy for a channel: per-channel override ?? space default ??
    *  true. Reads the live cache, so it reflects runtime registry edits. */
   channelReplay(channel: string): boolean {
-    return effectiveReplay(this.channelRegistry.channelConfigs.get(channel), this.channelRegistry.channelDefaults);
+    return effectiveReplay(this.getChannelConfig(channel), this.channelRegistry.channelDefaults);
   }
 
   /** Effective replay window for a channel (per-channel override ?? space default), or undefined
    * for the full retained window. Only meaningful when {@link channelReplay} is true. */
   channelReplayWindow(channel: string): string | undefined {
-    return this.channelRegistry.channelConfigs.get(channel)?.replayWindow ?? this.channelRegistry.channelDefaults.replayWindow;
+    return this.getChannelConfig(channel)?.replayWindow ?? this.channelRegistry.channelDefaults.replayWindow;
   }
 
   /** A channel's effective replay policy read straight from the registry bucket, for a caller that
@@ -114,7 +121,8 @@ export class EndpointChannelDiscovery {
     let defaults: ChannelDefaults | undefined;
     try {
       [cfg, defaults] = await Promise.all([
-        isConcreteChannel(channel) ? readChannelConfig(kv, channel) : Promise.resolve(undefined),
+        isConcreteChannel(channel) && !isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel)
+          ? readChannelConfig(kv, channel) : Promise.resolve(undefined),
         readChannelDefaults(kv),
       ]);
     } catch (e) {
@@ -128,7 +136,7 @@ export class EndpointChannelDiscovery {
    *  from the live watch cache — drives the non-gating delivery-health surface (only durable-class
    *  channels have a Plane-3 backstop to report on). */
   channelDeliveryClass(channel: string): DeliveryClass {
-    return effectiveDeliveryClass(this.channelRegistry.channelConfigs.get(channel), this.channelRegistry.channelDefaults);
+    return effectiveDeliveryClass(this.getChannelConfig(channel), this.channelRegistry.channelDefaults);
   }
 
   /** Watch the channel registry: replay existing keys, then stream updates, into the local
@@ -136,7 +144,7 @@ export class EndpointChannelDiscovery {
    *  reported as a `warning` and dropped, so its channel resolves to the default policy. */
   async startChannelWatch(): Promise<void> {
     if (!this.conn.channelKv) return;
-    const bound = await this.bindKvWatch(this.conn.channelKv);
+    const bound = await this.parts.connection.bindKvWatch(this.conn.channelKv);
     if (!bound) return;
     const { iter } = bound;
     this.conn.channelWatchIter = iter;
@@ -152,11 +160,13 @@ export class EndpointChannelDiscovery {
   }
 
   private handleChannelEntry(e: KvEntry): void {
+    if (e.key === PLUGIN_CHANNEL_PROJECTION_KEY) return;
     // Cleared before the decode, so an entry that does not decode resolves to the default as the
     // fresh registry reads do.
     const isDefaults = e.key === CHANNEL_DEFAULTS_KEY;
     if (isDefaults) this.channelRegistry.channelDefaults = {};
     else this.channelRegistry.channelConfigs.delete(e.key);
+    if (isRoutedPluginChannel(this.conn.pluginChannelsEnabled, e.key)) return;
     if (e.operation === "DEL" || e.operation === "PURGE") return;
     try {
       if (isDefaults) this.channelRegistry.channelDefaults = decodeChannelEntry(e);

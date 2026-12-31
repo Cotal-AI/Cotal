@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, realpathSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, realpathSync, rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
@@ -10,10 +10,30 @@ import {execFile} from 'node:child_process';
 import {captureDaemonDiagnostics} from './daemon-cell-diagnostics.mjs';
 import {evaluateManualDaemonState} from './daemon-manual-acceptance.mjs';
 import {matchSource16410Refusal, source16410Refusals} from './source-16410-refusal.mjs';
-import {candidateSourceIdentity, hostedManagerRestored, intermediateWholeMachine, verifyCandidateNextEvidence} from './candidate-next-evidence.mjs';
+import {candidateSourceIdentity, hostedManagerRestored, intermediateWholeMachine, manualNpmOfflineLaunchPassed, verifyCandidateNextEvidence} from './candidate-next-evidence.mjs';
+import {manualNpmProbeFixture} from './candidate-manual-npm-test-fixture.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const write = (path, value) => writeFileSync(path, JSON.stringify(value), {mode: 0o600});
+
+test('offline manual npm launch requires success, a stderr remedy, all seven built-ins and a stale runtime refusal', () => {
+  const previous = '1.2.2', target = '1.2.3';
+  const packages = ['connector-claude-code', 'connector-opencode', 'connector-codex', 'connector-hermes', 'connector-jcode', 'pi', 'web', 'tmux'];
+  const extensions = packages.map(name => ({pkg: `@cotal-ai/${name}`, version: name === 'tmux' ? previous : target}));
+  const command = {exit: 0, signal: null, timeout: false, stderr: `! Could not reconcile @cotal-ai/tmux@${previous} to ${target} after npm's registry attempts. Run \`cotal update\` when the registry is reachable.\n`};
+  const tmux = {name: 'tmux', state: 'installed', package: '@cotal-ai/tmux', reachable: null, error: `@cotal-ai/tmux is ${previous} and this cotal is ${target} - run \`cotal update --self\` to reconcile this installation`};
+  const runtimes = {exit: 4, signal: null, timeout: false, stdout: JSON.stringify({result: {items: [tmux]}})};
+  const evidence = {command, runtimes, extensions, installedExtensions: extensions};
+  assert.equal(manualNpmOfflineLaunchPassed(evidence, previous, target), true);
+  for (const changed of [
+    {command: {...command, exit: 2}},
+    {command: {...command, stdout: command.stderr, stderr: ''}},
+    {command: {...command, stderr: command.stderr.replace(/Run.*/, '')}},
+    {installedExtensions: extensions.slice(1)},
+    {extensions: [{...extensions[0], version: previous}, ...extensions.slice(1)]},
+    {runtimes: {...runtimes, stdout: JSON.stringify({result: {items: [{...tmux, error: null}]}})}},
+  ]) assert.equal(manualNpmOfflineLaunchPassed({...evidence, ...changed}, previous, target), false);
+});
 
 function hostedCapture(output, stage, at, change = () => {}) {
   const evidence = {space: 'proof-space',
@@ -40,8 +60,14 @@ function archiveHostedObservations(f) {
   evidence.commands.sha256 = hash(bytes);
 }
 
-function hostedObservations(attempts = 2, {
-  output = realpathSync(mkdtempSync(join(tmpdir(), 'hosted-observations-'))),
+function tempDirectory(t, prefix) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  return root;
+}
+
+function hostedObservations(t, attempts = 2, {
+  output = realpathSync(tempDirectory(t, 'hosted-observations-')),
   start = Date.parse('2026-11-14T18:00:00.000Z'),
 } = {}) {
   const iso = offset => new Date(start + offset).toISOString();
@@ -70,9 +96,9 @@ function hostedObservations(attempts = 2, {
   return f;
 }
 
-test('hosted observations accept archived single answer and two attempts with the stated 1 s delay', () => {
+test('hosted observations accept archived single answer and two attempts with the stated 1 s delay', t => {
   for (const attempts of [1, 2]) {
-    const f = hostedObservations(attempts);
+    const f = hostedObservations(t, attempts);
     const before = JSON.stringify(f);
     assert.deepEqual(hostedManagerRestored(f), {passed: true, space: 'proof-space', instanceId: 'current-manager'});
     assert.equal(JSON.stringify(f), before);
@@ -82,9 +108,9 @@ test('hosted observations accept archived single answer and two attempts with th
   }
 });
 
-test('hosted observations reject a changed STARTING reason even when archive and actual call agree', () => {
+test('hosted observations reject a changed STARTING reason even when archive and actual call agree', t => {
   for (const reason of ['unreachable', 'actor manager of owner proof_owner is over its limit of 60 connects a minute - retry in 1s - only actor "cli" is limited, not the account\'s other actors', undefined]) {
-    const f = hostedObservations();
+    const f = hostedObservations(t);
     const status = f.evidence.observations[0].status;
     const body = JSON.parse(status.stdout);
     body.result.managers[0].reason = reason;
@@ -94,7 +120,7 @@ test('hosted observations reject a changed STARTING reason even when archive and
   }
 });
 
-test('hosted observations require the complete archive and bind every actual status call', () => {
+test('hosted observations require the complete archive and bind every actual status call', t => {
   const cases = [
     ['missing observations', f => { delete f.evidence.observations; }],
     ['missing first refusal', f => { f.evidence.observations.shift(); }],
@@ -107,17 +133,17 @@ test('hosted observations require the complete archive and bind every actual sta
     ['final status differs', f => { f.evidence.status.stderr = 'unbound'; }],
   ];
   for (const [name, change] of cases) {
-    const f = hostedObservations();
+    const f = hostedObservations(t);
     change(f);
     archiveHostedObservations(f);
     assert.throws(() => hostedManagerRestored(f), assert.AssertionError, name);
   }
-  const f = hostedObservations();
+  const f = hostedObservations(t);
   f.evidence.observations[0].observedAt++;
   assert.throws(() => hostedManagerRestored(f), assert.AssertionError, 'archive must retain observation timestamps');
 });
 
-test('hosted observations reject early retry, widened deadlines and invalid call or observation timestamps', () => {
+test('hosted observations reject early retry, widened deadlines and invalid call or observation timestamps', t => {
   const cases = [
     ['early retry', f => { f.calls[1].startedAt = new Date(f.evidence.observations[0].observedAt + 999).toISOString(); }],
     ['widened timeout', f => { f.evidence.timeoutMs++; f.evidence.observationWindow.deadline++; }],
@@ -131,21 +157,21 @@ test('hosted observations reject early retry, widened deadlines and invalid call
     ['seats before after', f => { f.calls.at(-1).startedAt = new Date(Date.parse(f.after) - 1).toISOString(); }],
   ];
   for (const [name, change] of cases) {
-    const f = hostedObservations();
+    const f = hostedObservations(t);
     change(f);
     archiveHostedObservations(f);
     assert.throws(() => hostedManagerRestored(f), assert.AssertionError, name);
   }
 });
 
-test('hosted observations bind the initial refusal to the same after-update time boundary', () => {
-  const f = hostedObservations();
+test('hosted observations bind the initial refusal to the same after-update time boundary', t => {
+  const f = hostedObservations(t);
   f.after = new Date(f.evidence.observationWindow.startedAt + 1).toISOString();
   assert.throws(() => hostedManagerRestored(f), /predates.*update/);
 });
 
-test('hosted Manager helper reopens replies and rejects missing, stale, relabeled and altered receipts', () => {
-  const output = realpathSync(mkdtempSync(join(tmpdir(), 'hosted-evidence-')));
+test('hosted Manager helper reopens replies and rejects missing, stale, relabeled and altered receipts', t => {
+  const output = realpathSync(tempDirectory(t, 'hosted-evidence-'));
   const f = hostedCapture(output, 'between hops', '2026-11-14T18:00:00.000Z');
   assert.deepEqual(hostedManagerRestored(f), {passed: true, space: 'proof-space', instanceId: 'current-manager'});
   for (const change of [
@@ -168,8 +194,8 @@ test('hosted Manager helper reopens replies and rejects missing, stale, relabele
   }
 });
 
-test('hosted Manager helper rejects unknown outcomes, unready Managers and false empty-seat evidence', () => {
-  const output = realpathSync(mkdtempSync(join(tmpdir(), 'hosted-state-')));
+test('hosted Manager helper rejects unknown outcomes, unready Managers and false empty-seat evidence', t => {
+  const output = realpathSync(tempDirectory(t, 'hosted-state-'));
   for (const change of [
     e => { e.status.exit = 2; },
     e => { e.status.signal = 'SIGTERM'; },
@@ -191,8 +217,8 @@ test('hosted Manager helper rejects unknown outcomes, unready Managers and false
     assert.equal(passed, false);
   }
 });
-function installed() {
-  const pkg = mkdtempSync(join(tmpdir(), 'candidate-source-'));
+function installed(t) {
+  const pkg = tempDirectory(t, 'candidate-source-');
   mkdirSync(join(pkg, 'dist'), {mode: 0o700});
   const cli = join(pkg, 'dist/cotal.js');
   write(join(pkg, 'package.json'), {name: 'cotal-ai', version: '1.2.3'});
@@ -205,8 +231,8 @@ function installed() {
   const loadedFiles = Object.fromEntries(['package.json', 'dist/update.js'].map(name => [name, hash(readFileSync(join(loadedRoot, name)))]));
   return {pkg, cli, argv: [cli, 'update', '--self'], identity: {sourceVersion: '1.2.3', sourcePackages: [{name: 'cotal-ai', files}, {name: '@cotal-ai/cli', files: loadedFiles}]}};
 }
-test('candidate source binds real installed package, entry, version and argv without changing bytes', () => {
-  const f = installed();
+test('candidate source binds real installed package, entry, version and argv without changing bytes', t => {
+  const f = installed(t);
   const before = ['package.json', 'dist/cotal.js'].map(name => readFileSync(join(f.pkg, name)));
   assert.deepEqual(candidateSourceIdentity(f), {path: realpathSync(f.cli), sha256: hash(before[1]), packageSha256: hash(before[0]), name: 'cotal-ai', version: '1.2.3', argv: f.argv, loadedCli: {path: realpathSync(join(f.pkg, 'node_modules/@cotal-ai/cli/dist/update.js')), member: 'dist/update.js', sha256: f.identity.sourcePackages[1].files['dist/update.js'], packageSha256: f.identity.sourcePackages[1].files['package.json'], name: '@cotal-ai/cli', version: '1.2.3'}});
   for (const change of [
@@ -230,13 +256,16 @@ test('candidate source binds real installed package, entry, version and argv wit
 async function capture(t, {recovery, stage = 'between-hops'} = {}) {
   assert.equal(process.platform, 'linux');
   const temporaryHome = mkdtempSync(join(tmpdir(), 'candidate-state-'));
+  const server = createServer(peer => peer.destroy());
+  t.after(async () => {
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    rmSync(temporaryHome, {recursive: true, force: true});
+  });
   const home = realpathSync(temporaryHome);
   const dirs = Object.fromEntries(['output', 'cotalHome', 'daemonHome', 'config', 'pkg', 'globalRoot', 'tmp'].map(key => [key, join(home, key)]));
   for (const dir of Object.values(dirs)) mkdirSync(dir, {mode: 0o700});
   const socketPath = join(temporaryHome, 'daemon.sock');
-  const server = createServer(peer => peer.destroy());
   server.listen(socketPath); await once(server, 'listening');
-  t.after(() => new Promise(resolve => server.close(resolve)));
   const socket = lstatSync(socketPath);
   const stat = readFileSync(`/proc/${process.pid}/stat`, 'utf8');
   const start = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)[19];
@@ -247,7 +276,7 @@ async function capture(t, {recovery, stage = 'between-hops'} = {}) {
     execFile(process.execPath, ['-e', `process.stdout.write(${JSON.stringify(stdout)})`], {cwd: home, env: {PATH: '/usr/bin:/bin', HOME: home, COTAL_HOME: dirs.cotalHome, XDG_CONFIG_HOME: dirs.config, TMPDIR: dirs.tmp}, timeout: bounds.timeoutMs, maxBuffer: bounds.maxBuffer, encoding: 'utf8'}, (error, stdout, stderr) => resolve({exit: error ? error.code : 0, stdout, stderr}));
   });
   const diagnostics = await captureDaemonDiagnostics({...dirs, home, platform: 'linux', id: 'candidate', stage, startedAt: new Date().toISOString(), plan: {globalRoot: dirs.globalRoot, unit: 'cotal-daemon.service'}, run: (_file, _args, bounds) => run(`LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\nMainPID=${process.pid}\n`, bounds), daemonStatus: bounds => run(JSON.stringify({result: {state: 'ready', pid: process.pid, version: '1.2.3'}}), bounds)});
-  return {diagnostics, output: dirs.output, target: '1.2.3', platform: 'linux', status: {exit: 0, stdout: JSON.stringify({result: {state: 'ready', version: '1.2.3', update: {lastResult: 'completed', restartEvidence: {prepared: false}}}})}, updateCheck: {exit: 0, timeout: false, signal: null}};
+  return {diagnostics, output: dirs.output, target: '1.2.3', platform: 'linux', status: {exit: 0, timeout: false, signal: null, stdout: JSON.stringify({result: {state: 'ready', version: '1.2.3', pid: process.pid, startedAt: diagnostics.capturedAt, update: {lastResult: 'completed', restartEvidence: {prepared: false}}}})}, updateCheck: {exit: 0, timeout: false, signal: null}};
 }
 test('intermediate capture requires ready A, no pause, clear fence and successful public update check', async t => {
   const f = await capture(t);
@@ -277,7 +306,7 @@ test('intermediate capture fails closed on real archived unresolved recovery', a
   assert.equal(intermediateWholeMachine(await capture(t, {recovery: {phase: 'paused'}})).passed, false);
 });
 test('hosted consent chain requires both timed Manager stages and exact first-hop consent', async t => {
-  const f = await capture(t, {stage: 'after-update'}), source = installed();
+  const f = await capture(t, {stage: 'after-update'}), source = installed(t);
   const at = f.diagnostics.capturedAt;
   const pair = {...source.identity, source: 'synthetic-sha', sourceManifestSha256: 'source-manifest', targetManifestSha256: 'target-manifest', targetVersion: '1.2.3'};
   const contract = source16410Refusals.find(row => row.platform === 'linux' && row.layout === 'npm');
@@ -310,7 +339,7 @@ test('hosted consent chain requires both timed Manager stages and exact first-ho
     daemonDiagnostics: {'between-hops': f.diagnostics, 'after-update': f.diagnostics}};
   const args = {report, cell: {scenario: 'agent-stop-consent', sourceSHA: pair.source, platform: 'linux', channel: 'npm'}, output: f.output, sourceManifestSha256: pair.sourceManifestSha256, targetManifestSha256: pair.targetManifestSha256};
   assert.deepEqual(verifyCandidateNextEvidence(args), {sourceIdentity: true, firstRefusal: true, intermediateWhole: true, nextHopSuccess: true, hostedManagerRestored: true});
-  const retryMiddle = hostedObservations(2, {output: f.output, start: Date.parse(at)});
+  const retryMiddle = hostedObservations(t, 2, {output: f.output, start: Date.parse(at)});
   const retryReport = structuredClone(report);
   retryReport.nextHop.intermediate.hostedManager = retryMiddle.evidence;
   retryReport.calls.splice(4, 2, ...retryMiddle.calls);
@@ -394,7 +423,7 @@ test('hosted consent chain requires both timed Manager stages and exact first-ho
   }
 });
 test('candidate evidence binds captured artifacts, public command receipts and default measured refusal', async t => {
-  const f = await capture(t, {stage: 'after-update'}), source = installed();
+  const f = await capture(t, {stage: 'after-update'}), source = installed(t);
   const pair = {...source.identity, source: 'synthetic-sha', sourceManifestSha256: 'source-manifest', targetManifestSha256: 'target-manifest', targetVersion: '1.2.3'};
   const report = {candidateNext: pair, candidateSourceInvocation: candidateSourceIdentity(source), source: '1.2.3', target: '1.2.3', calls: [{label: 'upgrade under test', argv: source.argv, exit: 0, signal: null, timeout: false}], nextHop: {mode: 'candidate', finalTargetVersion: '1.2.3', secondHop: {update: {exit: 0, signal: null, timeout: false}}}, daemonDiagnostics: {'after-update': f.diagnostics}};
   const args = {report, cell: {sourceSHA: pair.source, platform: 'linux', channel: 'npm'}, output: f.output, sourceManifestSha256: pair.sourceManifestSha256, targetManifestSha256: pair.targetManifestSha256};
@@ -474,49 +503,22 @@ test('candidate evidence binds captured artifacts, public command receipts and d
     if (followOnAction === 'self') {
       follow.calls.push({label: 'candidate follow-on self update under test', argv: source.argv, ...okCall, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt});
     } else if (followOnAction === 'npm') {
-      const bareVersion = {exit: 0, signal: null, timeout: false, stdout: 'cotal-ai 1.2.3\n  Reconciliation pending: Run `cotal update` to reconcile this home\'s extensions.\n', stderr: ''};
-      const reconciledVersion = {exit: 0, signal: null, timeout: false, stdout: 'cotal-ai 1.2.3\n', stderr: ''};
-      const bareRuntimes = {exit: 0, signal: null, timeout: false, stdout: JSON.stringify({result: {items: [{name: 'tmux', state: 'installed', package: '@cotal-ai/tmux', reachable: null, error: `@cotal-ai/tmux is ${follow.candidateNext.targetVersion} and this cotal is 1.2.3 - run \`cotal update --self\` to reconcile this installation`}]}}), stderr: ''};
-      const reconciledRuntimes = {exit: 0, signal: null, timeout: false, stdout: JSON.stringify({result: {items: [{name: 'tmux', state: 'installed', package: '@cotal-ai/tmux', reachable: true, error: null}]}}), stderr: ''};
-      const bareDaemonStatus = {exit: 0, signal: null, timeout: false, stdout: JSON.stringify({result: {state: 'ready', version: '1.2.3', pid: process.pid}}), stderr: ''};
+      const bareDaemonStatus = {exit: 0, signal: null, timeout: false, stdout: JSON.stringify({result: {state: 'ready', version: '1.2.3', pid: process.pid, startedAt: f.diagnostics.capturedAt}}), stderr: ''};
       const bareRoute = {name: 'cotal-ai', version: '1.2.3', selectedCliVersion: '1.2.3', packageManagerRecordVersion: '1.2.3', updateRoute: 'in-place'};
-      const bExtensions = [{pkg: '@cotal-ai/tmux', version: follow.candidateNext.targetVersion}, ...Array.from({length: 7}, (_, i) => ({pkg: `@cotal-ai/ext-${i}`, version: follow.candidateNext.targetVersion}))];
-      const cExtensions = [{pkg: '@cotal-ai/tmux', version: '1.2.3'}, ...Array.from({length: 7}, (_, i) => ({pkg: `@cotal-ai/ext-${i}`, version: '1.2.3'}))];
+      const probes = manualNpmProbeFixture({previous: follow.candidateNext.targetVersion, target: '1.2.3', cli: source.cli, ready: bareDaemonStatus,
+        before: f.status, calls: follow.calls, at: f.diagnostics.capturedAt, ok: okCall});
+      follow.registryRequests = [probes.service.request];
       const bareBytes = Buffer.from(JSON.stringify({
-        version: bareVersion,
+        ...probes,
         daemonStatus: bareDaemonStatus,
-        runtimes: bareRuntimes,
         route: bareRoute,
         recovery: null,
-        extensions: bExtensions,
-        installedExtensions: bExtensions,
-        launchGateRefusal: {
-          command: {exit: 2, signal: null, timeout: false, stdout: '', stderr: '✗ failed to reconcile @cotal-ai/tmux@1.2.3 - run `cotal update --self` to reconcile this installation\n'},
-          extensions: bExtensions,
-          installedExtensions: bExtensions,
-        },
-        launchGateReconcile: {
-          command: {exit: 2, signal: null, timeout: false, stdout: '', stderr: ''},
-          version: reconciledVersion,
-          runtimes: reconciledRuntimes,
-          extensions: cExtensions,
-          installedExtensions: cExtensions,
-        },
-        scheduledReconcile: {
-          pendingBefore: bareVersion,
-          attempt: {version: '1.2.3', failures: 0, result: 'updated to 1.2.3', next: Date.now() + 86400000},
-          version: reconciledVersion,
-          runtimes: reconciledRuntimes,
-          daemonStatus: bareDaemonStatus,
-          extensions: cExtensions,
-          installedExtensions: cExtensions,
-        },
       }));
       writeFileSync(join(f.output, 'bare-manual-npm.txt'), bareBytes, {mode: 0o600});
       follow.nextHop.followOn.bareNpmObservation = {passed: true, commands: {artifact: 'bare-manual-npm.txt', bytes: bareBytes.length, sha256: hash(bareBytes)}};
       follow.calls.push(
         {label: 'manual npm install follow-on target', argv: ['install', '-g', '--prefix', '/prefix', 'cotal-ai@1.2.3'], ...okCall, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
-        {label: 'bare manual npm CLI version observation', argv: [source.cli, '--version'], ...bareVersion, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
+        {label: 'bare manual npm CLI version observation', argv: [source.cli, '--version'], ...probes.version, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
         {label: 'bare manual npm daemon status', argv: [source.cli, 'daemon', 'status', '--json'], ...bareDaemonStatus, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
         {label: 'reconcile manual npm follow-on target', argv: source.argv, ...okCall, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
       );
@@ -531,10 +533,29 @@ test('candidate evidence binds captured artifacts, public command receipts and d
     missingCall.calls.pop();
     assert.throws(() => verifyCandidateNextEvidence({...followArgs, report: missingCall}));
     if (followOnAction === 'npm') {
+      for (const label of [
+        'isolated manual npm daemon absent before probes', 'isolated manual npm stale runtimes',
+        'bare manual npm launch gate when registry unreachable', 'bare manual npm runtimes while registry unreachable',
+        'bare manual npm runtimes after launch gate', 'native manual npm status during held tmux request',
+        'native manual npm runtimes at daemon readiness', 'manual npm runtimes after scheduled reconciliation',
+      ]) {
+        const unbound = structuredClone(follow);
+        unbound.calls = unbound.calls.filter(call => call.label !== label);
+        assert.equal(verifyCandidateNextEvidence({...followArgs, report: unbound}).bareManualNpm, false, label);
+      }
+      for (const edit of [
+        report => { report.registryRequests = []; },
+        report => { report.calls.find(call => call.label === 'isolated manual npm stale runtimes').home = '/native'; },
+        report => { report.calls.find(call => call.label === 'native manual npm runtimes at daemon readiness').startedAt = '2000-01-01T00:00:00.000Z'; },
+      ]) {
+        const unbound = structuredClone(follow);
+        edit(unbound);
+        assert.equal(verifyCandidateNextEvidence({...followArgs, report: unbound}).bareManualNpm, false);
+      }
       const silentStale = structuredClone(follow);
       const staleVersion = {exit: 0, signal: null, timeout: false, stdout: 'cotal-ai 1.2.3\n', stderr: ''};
       const staleExtensions = Array.from({length: 8}, (_, i) => ({pkg: `@cotal-ai/ext-${i}`, version: '1.2.2'}));
-      const staleDaemonStatus = {exit: 0, signal: null, timeout: false, stdout: JSON.stringify({result: {state: 'ready', version: '1.2.3', pid: process.pid}}), stderr: ''};
+      const staleDaemonStatus = silentStale.calls.find(row => row.label === 'bare manual npm daemon status');
       const staleRoute = {name: 'cotal-ai', version: '1.2.3', selectedCliVersion: '1.2.3', packageManagerRecordVersion: '1.2.3', updateRoute: 'in-place'};
       const staleBytes = Buffer.from(JSON.stringify({version: staleVersion, daemonStatus: staleDaemonStatus, route: staleRoute, recovery: null, extensions: staleExtensions, installedExtensions: staleExtensions}));
       writeFileSync(join(f.output, 'stale-manual-npm.txt'), staleBytes, {mode: 0o600});

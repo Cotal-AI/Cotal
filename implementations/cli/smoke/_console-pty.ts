@@ -78,7 +78,7 @@ const { Terminal } = managerRequire("@xterm/headless") as {
  *  into one, so a line wider than the terminal reads as wider. ConPTY can encode padding as cursor
  *  moves, so read the display, not a CSI-stripped byte stream. */
 export async function screen(raw: string, cols: number, rows: number): Promise<string> {
-  const terminal = new Terminal({ cols, rows, scrollback: 1000, allowProposedApi: true });
+  const terminal = new Terminal({ cols, rows, scrollback: 10_000, allowProposedApi: true });
   try {
     await new Promise<void>((done) => terminal.write(raw, done));
     const lines: string[] = [];

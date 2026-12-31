@@ -30,6 +30,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { hardenPrivate } from "@cotal-ai/core";
+import { shippedPersonaReplaced } from "./default-persona.js";
 
 export const SEAT_CHECKPOINT_FORMAT = "cotal-seat-checkpoint/v1" as const;
 export const SEAT_CHECKPOINT_RECORD = "checkpoint.json";
@@ -78,8 +79,8 @@ export interface SeatCheckpointFile {
   readonly restore?: SeatCheckpointDestination;
 }
 
-/** The repository half: a bundle anchored on a named base, plus the delta the bundle cannot carry. */
-export interface SeatCheckpointRepository {
+/** The repository half of a seat whose folder is a repository: a bundle anchored on a named base, plus the delta the bundle cannot carry. */
+interface SeatCheckpointGitRepository {
   /** Full object id. A destination refuses a bundle that does not contain this commit. */
   readonly base: string;
   /** The exact selection rule the untracked set was produced under. A destination that cannot
@@ -96,6 +97,13 @@ export interface SeatCheckpointRepository {
   readonly worktreeDiff: SeatCheckpointFile;
   readonly untracked: SeatCheckpointFile;
 }
+
+/** The repository half of a seat whose folder is no repository. Nothing of the folder is captured and a restore leaves the folder where it is. */
+interface SeatCheckpointNoRepository {
+  readonly kind: "none";
+}
+
+export type SeatCheckpointRepository = SeatCheckpointGitRepository | SeatCheckpointNoRepository;
 
 /** The harness half: an opaque file set plus the session id it is expected to reopen. Cotal does
  *  not parse a transcript, so the store travels as bytes and nothing here interprets it. */
@@ -326,6 +334,9 @@ export function parseSeatCheckpoint(value: unknown): SeatCheckpoint {
   // a gate.
   if (typeof record.capturedAt !== "string" || Number.isNaN(Date.parse(record.capturedAt)))
     fail(`seat checkpoint capturedAt is not a readable instant: ${JSON.stringify(record.capturedAt)}`);
+  // The identity gate compares this digest with the destination's file.
+  if (typeof record.profile?.configSha256 !== "string" || !/^[0-9a-f]{64}$/.test(record.profile.configSha256))
+    fail(`seat checkpoint profile.configSha256 is not a sha256 digest: ${JSON.stringify(record.profile?.configSha256)}`);
   const session = record.session;
   if (!session || typeof session !== "object")
     fail("seat checkpoint record has no session block");
@@ -345,6 +356,12 @@ export function parseSeatCheckpoint(value: unknown): SeatCheckpoint {
   const repository = record.repository;
   if (!repository || typeof repository !== "object")
     fail("seat checkpoint record has no repository block");
+  // A seat whose folder is no repository records `{ kind: "none" }` and nothing else, so a block that names a base but also says none is refused, not read as either.
+  if ("kind" in repository) {
+    if (repository.kind !== "none" || Object.keys(repository).length !== 1)
+      fail(`seat checkpoint repository block is neither a repository nor ${JSON.stringify({ kind: "none" })}`);
+    return record;
+  }
   if (typeof repository.base !== "string" || !/^[0-9a-f]{40,64}$/.test(repository.base))
     fail(`seat checkpoint repository base is not a full object id: ${JSON.stringify(repository.base)}`);
   if (typeof repository.untrackedSelection !== "string" || !repository.untrackedSelection)
@@ -362,11 +379,9 @@ export function parseSeatCheckpoint(value: unknown): SeatCheckpoint {
 
 /** Every file a checkpoint names, in one list, so gate 1 cannot miss one by walking the shape. */
 export function seatCheckpointFiles(record: SeatCheckpoint): readonly SeatCheckpointFile[] {
+  const repository = record.repository;
   return [
-    record.repository.bundle,
-    record.repository.indexDiff,
-    record.repository.worktreeDiff,
-    record.repository.untracked,
+    ...("kind" in repository ? [] : [repository.bundle, repository.indexDiff, repository.worktreeDiff, repository.untracked]),
     ...(record.session.pointer ? [record.session.pointer] : []),
     ...record.session.store,
   ];
@@ -492,7 +507,8 @@ export function assertSeatCheckpointIdentity(record: SeatCheckpoint, admission: 
   // could run the seat under the recorded revision even if an operator consented; the manager
   // re-digests the same file and refuses drift on its own. A flag that admitted here and was
   // refused there would be consent that changes no outcome, so the refusal names the remedy.
-  if (current !== undefined && current !== record.profile.configSha256)
+  // Like the manager, it takes the current shipped persona for an older one that an update replaced.
+  if (current !== undefined && current !== record.profile.configSha256 && !shippedPersonaReplaced(record.profile.configSha256, current))
     fail(`checkpoint identity: this destination's profile revision is ${current}, the checkpoint was cut at ${record.profile.configSha256}; restore the launch config to its recorded revision, then resume`);
 }
 

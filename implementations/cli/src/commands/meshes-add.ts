@@ -1,12 +1,13 @@
 import { statSync } from "node:fs";
 import { connect as netConnect } from "node:net";
 import { join, resolve } from "node:path";
-import { mkSecretDir, probeConnect, token, writeSecretFileAtomic, type SpaceAuth } from "@cotal-ai/core";
+import { mkSecretDir, probeConnect, slowConnectWithin, token, writeSecretFileAtomic, type SpaceAuth } from "@cotal-ai/core";
 import {
   assertPinnedFetchUrl,
   authDir,
   canonicalRoot,
   classifyJoinTarget,
+  codeSpan,
   findCotalRoot,
   findMesh,
   findPreparedSpace,
@@ -17,6 +18,7 @@ import {
   openSpaceNames,
   personaDir,
   pinnedFetch,
+  pinnedRegistrationFetch,
   PinnedFetchRefused,
   JoinRefusal,
   preflightCode,
@@ -140,9 +142,14 @@ export function checkDialPolicy(server: string, policy: DialPolicy): Check<JoinT
 export function checkRoot(flag: string | undefined, cwd: string): Check<string> {
   if (flag) {
     const dir = resolve(flag);
-    return isDir(dir)
-      ? good(dir)
-      : bad(`✗ --root ${dir} is not a directory - pass an existing folder; for an open space it may be empty`, "USAGE_INVALID");
+    try {
+      if (statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return good(dir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return { ok: false, code: code === "EACCES" || code === "EPERM" ? "PERMISSION_DENIED" : "TARGET_UNAVAILABLE",
+        message: "✗ this account could not inspect the registration root", remedy: `check access to ${codeSpan(dir)} and its parent directories, then retry` };
+    }
+    return { ok: false, code: "USAGE_INVALID", message: "✗ --root must name an existing directory", remedy: `pass an existing folder instead of ${codeSpan(dir)}; for an open space it may be empty` };
   }
   const root = findCotalRoot(cwd);
   if (!isDir(join(root, ".cotal")) || canonicalRoot(join(root, ".cotal")) === canonicalRoot(homeCotalDir()))
@@ -221,8 +228,10 @@ export function checkEnforcement(mode: MeshEntry["mode"], enforces: "auth" | "op
       message: `the broker at ${server} requires auth, but "${space}" is registered in open mode`,
       remedy: `restore the broker at ${server} to its recorded open mode, then rerun the check unchanged`,
     };
-    if (others.length)
-      return bad(`✗ the broker at ${server} requires auth, and ${authDir(root)} holds the trust for "${others.join('", "')}", not "${space}" - register the space it holds under its own name, or point --root at where "${space}"'s trust is`, "DEPENDENCY_UNAVAILABLE");
+    if (others.length) return {
+      ok: false, code: "DEPENDENCY_UNAVAILABLE", message: "✗ the broker requires auth, but this folder holds trust for a different space",
+      remedy: `${authDir(root)} holds the trust for "${others.join('", "')}", not "${space}"; register the intended space at ${server} under its own name with the root that holds its trust`,
+    };
     return bad(`✗ the broker at ${server} requires auth, so it cannot be registered as an open mesh - copy that mesh's account + creds under ${authDir(root)} and re-run with --mode auth` + CA_COST + SEEDLESS, "CONFLICT");
   }
   if (mode === "user" && enforces === "open")
@@ -257,7 +266,8 @@ export function userExchangeIssuer(space: string): string {
  *  different authority, however reachable) and `/jwks` must serve a non-empty key set (the
  *  verification material the pins promise). Nothing here trusts the response beyond consistency
  *  with the pins the operator supplied. */
-export async function verifyUserExchange(base: string, issuer: string): Promise<Check<void>> {
+export async function verifyUserExchange(base: string, issuer: string, purpose: "registration" | "spawn-enrollment"): Promise<Check<void>> {
+  const read = purpose === "registration" ? pinnedRegistrationFetch : pinnedFetch;
   const url = (p: string) => new URL(p, base.endsWith("/") ? base : `${base}/`).toString();
   // The exchange base is a PIN. It must be an https URL (or loopback), and neither probe below
   // may be redirected off it — otherwise the "pinned" exchange is whatever a 302 chooses.
@@ -269,7 +279,7 @@ export async function verifyUserExchange(base: string, issuer: string): Promise<
   }
   let health: { ok?: boolean; issuer?: string };
   try {
-    const res = await pinnedFetch(url("health"), `the pinned exchange at ${base}`);
+    const res = await read(url("health"), `the pinned exchange at ${base}`);
     if (!res.ok) return bad(`✗ the pinned exchange at ${base} answered /health with ${res.status} - it is not serving as the bundle promises`, "TARGET_UNAVAILABLE");
     health = (await res.json()) as never;
   } catch (e) {
@@ -279,7 +289,7 @@ export async function verifyUserExchange(base: string, issuer: string): Promise<
   if (health.issuer !== issuer)
     return bad(`✗ the exchange at ${base} answers for issuer ${JSON.stringify(health.issuer)} but the bundle pins ${JSON.stringify(issuer)} - a different issuer is a different authority; nothing was registered`, "CONFLICT");
   try {
-    const res = await pinnedFetch(url("jwks"), `the pinned exchange at ${base}`);
+    const res = await read(url("jwks"), `the pinned exchange at ${base}`);
     if (!res.ok) return bad(`✗ the pinned exchange at ${base} answered /jwks with ${res.status}`, "TARGET_UNAVAILABLE");
     const jwks = (await res.json()) as { keys?: unknown[] };
     if (!Array.isArray(jwks.keys) || jwks.keys.length === 0)
@@ -465,7 +475,7 @@ async function unreachableAt(server: string, what: string, { recheck }: Registra
  *  not answer in time, `unresolved` when the host name does not resolve. */
 function portAnswer(host: string, port: number): Promise<"accepted" | "silent" | "unresolved"> {
   return new Promise((done) => {
-    const socket = netConnect({ host, port });
+    const socket = netConnect({ host, port, ...slowConnectWithin(SCHEME_PROBE_TIMEOUT_MS) });
     const finish = (answer: "accepted" | "silent" | "unresolved") => { socket.destroy(); done(answer); };
     socket.setTimeout(SCHEME_PROBE_TIMEOUT_MS, () => finish("silent"));
     socket.once("connect", () => finish("accepted"));

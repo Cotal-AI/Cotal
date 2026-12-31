@@ -75,4 +75,6 @@ def format_injection(msg: dict) -> str:
     # lease, so it is labelled as that and not as a peer's DM, as connector-core's fmtItem does.
     if msg.get("notice") in ("anycast", "mention"):
         return f"[{msg['notice']} notice from the delivery daemon] {history}{body_safe(msg.get('text'))}"
-    return f"[{kind} from {who}] {history}{body_safe(msg.get('text'))}"
+    excerpt = msg.get("replyExcerpt")
+    reply = f"{body_safe(excerpt)} " if excerpt else ""
+    return f"[{kind} from {who}] {history}{reply}{body_safe(msg.get('text'))}"

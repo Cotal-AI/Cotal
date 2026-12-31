@@ -13,7 +13,7 @@ export class CheckpointNotOpen extends Error {
   constructor(
     readonly runId: string,
     readonly stepKey: string,
-    readonly why: "no-run" | "unknown" | "settled" | "cancelled" | "not-a-checkpoint" | "no-identity",
+    readonly why: "no-run" | "unknown" | "settled" | "cancelled" | "turn" | "not-a-checkpoint" | "no-identity",
     readonly lostRace?: { readonly race: string; readonly winner?: string },
   ) {
     super(
@@ -25,6 +25,7 @@ export class CheckpointNotOpen extends Error {
           cancelled: lostRace === undefined ? "that step was cancelled"
             : lostRace.winner === undefined ? `that step was cancelled when the race ${lostRace.race} settled`
             : `that step was cancelled because branch ${lostRace.winner} won the race ${lostRace.race}`,
+          turn: "that step is a turn, which takes no answer; the agent that has it ends it by yielding",
           "not-a-checkpoint": "that step is neither a checkpoint nor an ask",
           "no-identity": "that step is pending but carries no request id, so the checkpoint it is waiting on cannot be named",
         }[why]
@@ -118,7 +119,7 @@ export function openCheckpointToken(
   const entry = records.at(-1);
   if (entry === undefined) throw new CheckpointNotOpen(runId, stepKey, "unknown");
   if (!records.some((e) => e.hold !== undefined) && entry.kind !== "checkpoint" && entry.kind !== "ask")
-    throw new CheckpointNotOpen(runId, stepKey, "not-a-checkpoint");
+    throw new CheckpointNotOpen(runId, stepKey, entry.kind === "turn" ? "turn" : "not-a-checkpoint");
   if (entry.state !== "pending") {
     if (entry.status === "cancelled") throw new CheckpointNotOpen(runId, stepKey, "cancelled", lostRaceOf(entries, stepKey));
     throw new CheckpointNotOpen(runId, stepKey, "settled");

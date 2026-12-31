@@ -1,0 +1,8 @@
+# The presence-keeper credential's broker confinement (sleep and wake step 4, cell 10): the
+# one-shot keeper mints with a validated {owner, actor, lifecycleUid} pin, is confined by the
+# broker JWT to $JS.API.INFO, its own _INBOX_<connId>.> reply inbox, and that one <owner>.<actor>
+# presence key (admitting KV writes on that key without inspecting KV headers/payloads or binding
+# lifecycleUid, which the holding Manager and authority enforce), and is denied every other
+# presence key, bucket wildcard, message plane, native subscription, consumer verb, and JetStream
+# stream-admin API verb on a real JWT broker.
+smoke:presence-keeper

@@ -54,6 +54,8 @@ try {
   handles.push(first, second);
   ok(JSON.stringify(await first.readiness()) === JSON.stringify({ state: "ready", context: inputs[0].context }), "A ready with its assigned context");
   ok(JSON.stringify(await second.readiness()) === JSON.stringify({ state: "ready", context: inputs[1].context }), "B ready with its assigned context");
+  ok((await first.resolvePluginChannelState(a.space)).enabled === false, "the full auth handle reads its space's off routing state without platform control");
+  await refuses(first.resolvePluginChannelState(b.space), /channel routing state belongs to a different space/, "the auth handle refuses a sibling space's routing read");
   const [issA, issB] = [await health(first), await health(second)];
   ok(issA !== undefined && issB !== undefined && issA !== issB, "each context serves its own issuer on its own listener");
 
@@ -120,3 +122,4 @@ await import("./hosted-auth-start-close.smoke.js");
 await import("./auth-public-closure.smoke.js");
 await import("./plane-claim-public.smoke.js");
 await import("./account-liveness-public.smoke.js");
+await import("./hosted-auth-callout-drain.smoke.js");

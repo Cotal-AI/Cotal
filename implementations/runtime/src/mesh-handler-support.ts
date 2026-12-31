@@ -36,6 +36,7 @@ export interface RunMeshServices {
    * channel reads it mediates. A mediated run with no reader admits no channel effect.
    */
   readonly admission: () => Promise<RunAdmissionView>;
+  readonly managedParticipant?: () => import("@cotal-ai/core").RunHostDriveRequest["managedParticipant"];
   readonly cancellationObserved?: () => string | undefined;
 }
 
@@ -110,6 +111,9 @@ export function foldEntries(entries: readonly JournalEntry[]): readonly JournalE
   if (first === undefined) return entries;
   return new Journal({ run: first.run, entries, readOnly: true }).entries();
 }
+/** Who is ending the seats of a discharge: `discharge` is a run's own cancellation sweep, and
+ *  `migration` is a person's migration releasing a seat by name. */
+export type SeatEnd = "discharge" | "migration";
 /** Total unanswered attempts per seat. Separate from class routing so an outage is bounded. */
 export const SPAWN_DISCHARGE_UNANSWERED_ATTEMPTS = 3;
 /** The terminal wait a discharge grants a goal whose entry recorded no readiness window (the

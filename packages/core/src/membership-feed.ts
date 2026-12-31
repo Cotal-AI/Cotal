@@ -1,4 +1,5 @@
 import { drainAndClose } from "./connection-cleanup.js";
+import { MembershipConnectionCount, type ConnectionDistribution, type ConnzConnection, type ConnzReply } from "./membership-connection-count.js";
 import { watchNativeConnection, type NativeConnectionBinding } from "./native-connection.js";
 /**
  * Authoritative channel-membership feed — the broker-sourced "who is subscribed to each channel"
@@ -31,6 +32,7 @@ import { watchNativeConnection, type NativeConnectionBinding } from "./native-co
  */
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { dialerFor } from "./endpoint.js";
+import { OBSERVER_CONN_NAME_PREFIX, OBSERVER_INBOX_NONCE_PREFIX, isBoundObserverInbox } from "./endpoint-identity.js";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
   membershipBucket,
@@ -49,9 +51,12 @@ import {
 import { openMembersRegistry } from "./members.js";
 import { KvReadView } from "./kv-read-view.js";
 import { credsClaims, credsFingerprint, credsRenewalDelayMs, idFromCreds } from "./identity.js";
+import { standaloneConnectOpts } from "./standalone-connect.js";
 import { withDeadline } from "./deadline.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
 import type { ChannelMembership, MembershipRecord } from "./types.js";
+
+export { CONNECTION_BUCKET_MAX, type ConnectionDistribution } from "./membership-connection-count.js";
 
 /** Whether a feed record's `durable` list covers `channel`: the channel's own row, or a family row
  *  above it (`team.>`, #5404). A family stores copies only for the durable-class channels under it, so
@@ -63,6 +68,8 @@ export function durableCovers(durable: readonly string[], channel: string, famil
 
 export interface MembershipFeedOpts {
   servers: string;
+  /** Whether the feed and its credential renewal probes must require TLS. */
+  tls: boolean;
   space: string;
   /** DATA account public key — the CONNZ request + CONNECT/DISCONNECT event subjects pin this account. */
   accountId: string;
@@ -94,6 +101,8 @@ export interface MembershipFeedOpts {
   pageLimit?: number;
   /** Structured log sink (defaults to a `! membership:`-prefixed console.error). */
   log?: (msg: string) => void;
+  /** Aggregate observation from each CONNZ sweep, or undefined when completeness is unproven. */
+  onConnectionSweep?: (distribution: ConnectionDistribution | undefined) => void;
 }
 
 export interface MembershipFeedHandle {
@@ -150,9 +159,9 @@ const MEMBERSHIP_CREDS_RETRY_MS = 60_000;
  *  proof-of-record for conn B. `reconnect:false` + `maxReconnectAttempts:0` so a refused cred
  *  REJECTS fast instead of entering a retry loop; a genuine accept returns true. Presents exactly
  *  the candidate, so the proof is unambiguous. */
-async function brokerAcceptsCreds(servers: string, creds: string, timeoutMs: number): Promise<boolean> {
+async function brokerAcceptsCreds(servers: string, creds: string, timeoutMs: number, transport: ReturnType<typeof standaloneConnectOpts>): Promise<boolean> {
   try {
-    const probe = await dialerFor(servers)({ servers, timeout: timeoutMs, reconnect: false, maxReconnectAttempts: 0, authenticator: credsAuthenticator(enc(creds)) });
+    const probe = await dialerFor(servers)({ servers, ...transport, timeout: timeoutMs, reconnect: false, maxReconnectAttempts: 0, authenticator: credsAuthenticator(enc(creds)) });
     await probe.close();
     return true;
   } catch {
@@ -205,6 +214,7 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
   const maxWaitMs = opts.maxWaitMs ?? 1_500;
   const pageLimit = opts.pageLimit ?? 1024;
   const { space, accountId } = opts;
+  const transport = standaloneConnectOpts({ tls: opts.tls });
 
   // ---- conn A (observer) credential: the last BROKER-PROVEN cache, renewed like conn B's ----
   const obsIsSource = typeof opts.observerCreds === "function";
@@ -236,6 +246,7 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
   };
   const connectObs = () => dialerFor(opts.servers)({
     servers: opts.servers,
+    ...transport,
     authenticator: (nonce?: string) => { refuseExpiredObsCreds(); return credsAuthenticator(enc(currentObsCreds))(nonce); },
     name: "cotal-membership-observer",
     inboxPrefix: MEMBERSHIP_INBOX_PREFIX, // scoped reply inboxes — the cred only allows `<prefix>.>`
@@ -287,6 +298,7 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
   // advance `currentRwCreds` only AFTER a disposable preflight proves the broker accepts the candidate.
   const connectRw = () => dialerFor(opts.servers)({
     servers: opts.servers,
+    ...transport,
     authenticator: (nonce?: string) => { refuseExpiredRwCreds(); return credsAuthenticator(enc(currentRwCreds))(nonce); },
     name: "cotal-membership-rw",
     // The rw cred's sub.allow is `_INBOX_<id>.>`, so the connection's inbox prefix MUST match it — else
@@ -381,7 +393,7 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
     // differing only in their seed block are the same generation too.
     if (credsFingerprint(candidate) === credsFingerprint(currentRwCreds) && delay <= 0)
       throw new Error("reloadRwCreds: the rw source still holds the previous generation past its renewal point (the renewal owner has not re-signed it - run `cotal doctor auth --fix` or restart the manager); nothing adopted");
-    if (!(await brokerAcceptsCreds(opts.servers, candidate, Math.max(500, Math.min(MEMBERSHIP_PREFLIGHT_MS, a.deadline - Date.now())))))
+    if (!(await brokerAcceptsCreds(opts.servers, candidate, Math.max(500, Math.min(MEMBERSHIP_PREFLIGHT_MS, a.deadline - Date.now())), transport)))
       throw new Error("reloadRwCreds: the broker did not accept the re-signed rw credential; nothing adopted");
     if (Date.now() > a.deadline)
       throw new Error("reloadRwCreds: the proof exceeded the daemon deadline; nothing adopted"); // fence a late commit
@@ -473,7 +485,7 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
     const delay = credsRenewalDelayMs(candidate);
     if (credsFingerprint(candidate) === credsFingerprint(currentObsCreds) && delay <= 0)
       throw new Error("observer creds refresh: the source still holds the previous generation past its renewal point (the signer owner has not re-minted it); nothing adopted");
-    if (!(await brokerAcceptsCreds(opts.servers, candidate, Math.max(500, Math.min(MEMBERSHIP_PREFLIGHT_MS, deadline - Date.now())))))
+    if (!(await brokerAcceptsCreds(opts.servers, candidate, Math.max(500, Math.min(MEMBERSHIP_PREFLIGHT_MS, deadline - Date.now())), transport)))
       throw new Error("observer creds refresh: the broker did not accept the candidate; nothing adopted");
     if (Date.now() > deadline) throw new Error("observer creds refresh: the proof exceeded the deadline; nothing adopted");
     if (rwStopped) throw new Error("observer creds refresh: the feed stopped during the proof; nothing adopted");
@@ -525,41 +537,15 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
   let reqSeq = 0;
   let clusterWarned = false; // log the multi-server completeness limit at most once (never fires at N=1)
 
-  /** One CONNZ round: publish the account request, collect every server's reply within the window. */
-  async function connzRound(offset: number): Promise<ConnzReply[]> {
-    return new Promise<ConnzReply[]>((resolve) => {
-      const inbox = `${MEMBERSHIP_INBOX_PREFIX}.${reqSeq++}`;
-      const out: ConnzReply[] = [];
-      let settle: ReturnType<typeof setTimeout> | undefined;
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        if (settle) clearTimeout(settle);
-        clearTimeout(hard);
-        try { sub.unsubscribe(); } catch { /* draining */ }
-        resolve(out);
-      };
-      const sub = connA.subscribe(inbox, {
-        callback: (err, msg) => {
-          if (err) return;
-          try { out.push(msg.json<ConnzReply>()); } catch { /* skip undecodable */ }
-          if (settle) clearTimeout(settle);
-          settle = setTimeout(finish, settleMs);
-        },
-      });
-      const hard = setTimeout(finish, maxWaitMs);
-      connA.publish(connzRequestSubject(accountId), enc(JSON.stringify({ subscriptions: true, auth: true, offset, limit: pageLimit })), { reply: inbox });
-    });
-  }
-
   /** Fan-out + per-server pagination + union-dedupe → nkey → live channel-subscription patterns.
    *  God-view taps (a connection holding the whole-chat/space wildcard) are excluded entirely. Returns
    *  `complete:false` for a sweep that didn't fully drain (zero replies = broker unreachable/denied, or a
    *  MAX_PAGES truncation) so the caller can skip the write — a PARTIAL CONNZ read must never prune real
    *  members or stamp a fresh heartbeat (truthium). */
-  async function liveFromConnz(): Promise<{ live: Map<string, Set<string>>; complete: boolean }> {
+  async function liveFromConnz(): Promise<{ live: Map<string, Set<string>>; complete: boolean; distribution?: ConnectionDistribution }> {
     const live = new Map<string, Set<string>>();
+    const count = opts.onConnectionSweep ? new MembershipConnectionCount() : undefined;
+    let invalidReply = false;
     const serverMore = new Set<string>(); // server ids still reporting a full page this round
     const serversSeen = new Set<string>(); // distinct responders across the whole sweep
     let gotReply = false, exhausted = false, seenSelf = false;
@@ -567,7 +553,9 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
     const downBefore = connBDown;
     for (let page = 0; page < MAX_PAGES; page++) {
       const offset = page * pageLimit;
-      const replies = await connzRound(offset);
+      const round = await connzRound(connA, { accountId, offset, pageLimit, settleMs, maxWaitMs, seq: reqSeq++ });
+      const replies = round.replies;
+      invalidReply ||= round.invalidReply;
       if (replies.length === 0) {
         if (page === 0) log(`CONNZ returned no replies (offset 0) - broker unreachable or cred denied; keeping last membership this tick`);
         break;
@@ -575,10 +563,12 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
       gotReply = true;
       serverMore.clear();
       for (const r of replies) {
+        count?.page(r, offset, pageLimit);
         const sid = r.server?.id ?? r.data?.server_id ?? "?";
         serversSeen.add(sid);
         const conns = r.data?.connections ?? [];
         for (const c of conns) {
+          count?.row(c);
           if (c.authorized_user === rwSelfId) seenSelf = true; // our own conn B must be in a complete read
           addConn(space, live, c);
         }
@@ -612,11 +602,23 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
       clusterWarned = true;
       log(`multi-server cluster detected (${serversSeen.size} responders) - membership completeness uses the conn-B floor only; a silent peer server can under-report (multi-broker accounting deferred, see core-sub-fabric.md)`);
     }
-    return { live, complete: gotReply && exhausted && seenSelf };
+    const complete = gotReply && exhausted && seenSelf;
+    return { live, complete, distribution: complete && !invalidReply ? count?.distribution() : undefined };
+  }
+
+  async function observeConnz(): ReturnType<typeof liveFromConnz> {
+    let distribution: ConnectionDistribution | undefined;
+    try {
+      const result = await liveFromConnz();
+      distribution = result.distribution;
+      return result;
+    } finally {
+      try { opts.onConnectionSweep?.(distribution); } catch { /* observation must not interrupt membership writes */ }
+    }
   }
 
   async function reconcile(): Promise<void> {
-    const { live, complete } = await liveFromConnz();
+    const { live, complete } = await observeConnz();
     // A partial CONNZ sweep (unreachable / truncated) would prune real members and lie about freshness —
     // keep the last good state untouched and don't stamp the heartbeat. Self-heals on the next full poll.
     if (!complete) return;
@@ -764,6 +766,40 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
 
 // ---- internals ----
 
+/** Publish one CONNZ page request and collect every server's reply within the window. */
+async function connzRound(
+  observer: NatsConnection,
+  { accountId, offset, pageLimit, settleMs, maxWaitMs, seq }: {
+    accountId: string; offset: number; pageLimit: number; settleMs: number; maxWaitMs: number; seq: number;
+  },
+): Promise<{ replies: ConnzReply[]; invalidReply: boolean }> {
+  return new Promise((resolve) => {
+    const inbox = `${MEMBERSHIP_INBOX_PREFIX}.${seq}`;
+    const out: ConnzReply[] = [];
+    let invalidReply = false;
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (settle) clearTimeout(settle);
+      clearTimeout(hard);
+      try { sub.unsubscribe(); } catch { /* draining */ }
+      resolve({ replies: out, invalidReply });
+    };
+    const sub = observer.subscribe(inbox, {
+      callback: (err, msg) => {
+        if (err) { invalidReply = true; return; }
+        try { out.push(msg.json<ConnzReply>()); } catch { invalidReply = true; }
+        if (settle) clearTimeout(settle);
+        settle = setTimeout(finish, settleMs);
+      },
+    });
+    const hard = setTimeout(finish, maxWaitMs);
+    observer.publish(connzRequestSubject(accountId), enc(JSON.stringify({ subscriptions: true, auth: true, offset, limit: pageLimit })), { reply: inbox });
+  });
+}
+
 /** The durable arm of the feed includes only open, activated memberships. */
 function durableFromMembers(view: KvReadView): Map<string, Set<string>> {
   const members = new Map<string, Set<string>>();
@@ -787,17 +823,6 @@ function observerProfile(creds: string): { iss: string; perms: string } {
   return { iss: c.iss, perms: JSON.stringify({ pub: norm(p.pub), sub: norm(p.sub), issuer_account: p.issuer_account ?? null }) };
 }
 
-interface ConnzConnection {
-  authorized_user?: string;
-  subscriptions_list?: string[];
-  name?: string;
-  tags?: string[];
-}
-interface ConnzReply {
-  server?: { id?: string };
-  data?: { server_id?: string; total?: number; offset?: number; limit?: number; connections?: ConnzConnection[] };
-}
-
 /** Fold one CONNZ connection into the live map: keyed by the connection's PRINCIPAL dot-form
  *  (`<owner>.<actor>`), recovered via {@link principalFromConnz} — a STATICALLY-minted user surfaces
  *  its `principal:` tag, while a CALLOUT-minted (user-mode) connection surfaces the principal
@@ -815,12 +840,14 @@ interface ConnzReply {
  *  delivery cred / the manager hold no chat sub at all. The ONLY subscription that yields the whole-chat
  *  `>` pattern is an AGENT's own `chat.*.*.>` (allowSubscribe `[">"]` — e.g. the default persona), which is
  *  a legitimate broad reader the feed MUST surface (the source-of-truth goal), NOT drop. So no shape-based
- *  exclusion: a `>` pattern is recorded as-is and the dashboard renders it as a "reads-all" node (a badge,
- *  not a spoke to every hub) rather than expanding it. */
+ *  exclusion of broad participant reads: a `>` pattern is recorded as-is and the dashboard renders
+ *  it as a "reads-all" node (a badge, not a spoke to every hub) rather than expanding it. */
 function addConn(space: string, live: Map<string, Set<string>>, c: ConnzConnection): void {
+  // Scoped taps can use the same subjects as joins. The client-chosen marker is for display only.
+  if (c.name?.startsWith(OBSERVER_CONN_NAME_PREFIX) || c.name?.startsWith(OBSERVER_INBOX_NONCE_PREFIX)) return;
   const subs = c.subscriptions_list ?? [];
   const id = principalFromConnz(c); // tag (static) OR authorized_user name-form (callout) — see doc above
-  if (!id) return; // no attributable principal (open mode / legacy / infra) — not a member here
+  if (!id || isBoundObserverInbox(c.name, id)) return;
   const patterns = subs
     .map((s) => channelFromChatSubscription(space, s))
     .filter((x): x is string => x !== null);

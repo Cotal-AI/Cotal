@@ -1,0 +1,2 @@
+# A command that waits out another process's space catalog sync: the refusal for each kind of lock record, exit 2 for a JSON-output command and exit 1 otherwise, and the telemetry code for both.
+smoke:catalog-lock-refusal

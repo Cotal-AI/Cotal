@@ -1,9 +1,11 @@
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants, cpSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { accessSync, chmodSync, closeSync, constants, copyFileSync, cpSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { claimGlobalNpmUpdateLock, readUpdateRecovery, resolveOnPath } from "@cotal-ai/workspace";
 import { inspectLock, processStartToken } from "@cotal-ai/core";
 import { executionBinding, executionDescriptorPath, executionInventory, executionLocation, executionRecord, executionSha256, executionShared, executionStore, protectedExecutionEntry, type ExecutionDescriptor } from "./cotal.js";
+import { protectExecutionCopy } from "./execution-copy-modes.js";
 
 export interface RetainedExecutionGeneration {
   id: string;
@@ -59,16 +61,46 @@ export function writableExecutionStore(installed: string, shared: boolean): stri
   return store;
 }
 
-/** Remove group and other write from a tree this process just created. Node before 24.22 applies the
- *  process umask to the folders a recursive `cpSync` creates, not the source modes, so a umask of 0002
- *  leaves them group-writable. A copy that stands in for a package other accounts run is readable by
- *  them whatever the umask. */
-function withoutSharedWrite(path: string, shared: boolean): void {
-  const info = lstatSync(path);
-  if (info.isSymbolicLink()) return;
-  const mode = (info.mode & 0o7755) | (shared ? (info.isDirectory() || (info.mode & 0o100) !== 0 ? 0o055 : 0o044) : 0);
-  if (mode !== (info.mode & 0o7777)) chmodSync(path, mode);
-  if (info.isDirectory()) for (const name of readdirSync(path)) withoutSharedWrite(join(path, name), shared);
+/** The package folder of the generation this installation selects, or undefined when no readable one is selected. */
+function selectedGeneration(installedRoot: string, store: string): string | undefined {
+  try {
+    const { generation } = executionRecord(executionDescriptorPath(installedRoot)) as ExecutionDescriptor;
+    if (!/^[a-f0-9]{32}$/.test(generation.id)) return undefined;
+    const container = join(store, generation.id), root = join(container, "cotal-ai");
+    for (const path of [container, root]) {
+      if (!lstatSync(path).isDirectory()) return undefined;
+      protectedExecutionEntry(path);
+    }
+    return root;
+  } catch { return undefined; }
+}
+
+/** Whether a copy of `source` at `target` can share its disk blocks. Leaves nothing at `target`. */
+function clonesFiles(source: string, target: string): boolean {
+  // macOS's `cp -c` finds out by itself, and makes a full copy where the filesystem cannot clone.
+  if (process.platform === "darwin") return true;
+  try { copyFileSync(source, target, constants.COPYFILE_FICLONE_FORCE); return true; }
+  catch { return false; }
+  finally { rmSync(target, { force: true }); }
+}
+
+/** Clone files into a directory. Node can do that on Linux only; macOS has it in its own `cp`. */
+function cloneFiles(files: readonly string[], directory: string): void {
+  if (process.platform !== "darwin") {
+    for (const file of files) copyFileSync(file, join(directory, basename(file)), constants.COPYFILE_FICLONE);
+    return;
+  }
+  // In parts, because a command line has a length limit.
+  for (let start = 0; start < files.length; start += 1_000)
+    execFileSync("/bin/cp", ["-c", ...files.slice(start, start + 1_000), directory], { stdio: "ignore", windowsHide: true });
+}
+
+/** Whether two paths are regular files with the same bytes. */
+function sameFile(source: string, kept: string): boolean {
+  try {
+    const next = lstatSync(source), old = lstatSync(kept);
+    return next.isFile() && old.isFile() && next.size === old.size && readFileSync(source).equals(readFileSync(kept));
+  } catch { return false; }
 }
 
 /** Prepare one complete, caller-verified package. Does not change the active artifact or run npm. */
@@ -93,8 +125,23 @@ export function retainExecutionGeneration(installedRoot: string, verifiedSource:
   const staging = mkdtempSync(join(store, ".preparing-"));
   try {
     const root = join(staging, "cotal-ai");
-    cpSync(verifiedSource, root, { recursive: true, dereference: false, verbatimSymlinks: true });
-    withoutSharedWrite(root, shared);
+    // Most files of a release are those of the selected one. Cloned from there, they take no disk space of their own, and the
+    // two stay separate files: a write to one never reaches the other.
+    const selected = selectedGeneration(installedRoot, store), unchanged = new Map<string, string[]>();
+    const changed = selected && clonesFiles(join(selected, "package.json"), join(staging, "clone")) && ((from: string, to: string): boolean => {
+      const kept = join(selected, relative(verifiedSource, from)), directory = dirname(to);
+      if (!sameFile(from, kept)) return true;
+      const files = unchanged.get(directory);
+      if (files) files.push(kept); else unchanged.set(directory, [kept]);
+      return false;
+    });
+    cpSync(verifiedSource, root, { recursive: true, dereference: false, verbatimSymlinks: true, ...(changed ? { filter: changed } : {}) });
+    for (const [directory, files] of unchanged) {
+      cloneFiles(files, directory);
+      const source = join(verifiedSource, relative(root, directory));
+      for (const name of files.map(file => basename(file))) chmodSync(join(directory, name), lstatSync(join(source, name)).mode & 0o7777);
+    }
+    protectExecutionCopy(root, shared);
     if (JSON.stringify(before) !== JSON.stringify(executionInventory(root)) ||
         JSON.stringify(before) !== JSON.stringify(executionInventory(verifiedSource))) throw new Error("verified execution source changed during retention");
     const meta = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { name?: unknown; version?: unknown };
@@ -117,6 +164,7 @@ export function retainExecutionGeneration(installedRoot: string, verifiedSource:
 export function describeExecutionGeneration(installedRoot: string, generation: RetainedExecutionGeneration): ExecutionDescriptor {
   return { v: 1, binding: executionBinding(installedRoot), generation: {
     id: generation.id, version: generation.version, inventorySha256: generation.inventorySha256,
+    platform: process.platform, arch: process.arch, abi: process.versions.modules,
   } };
 }
 

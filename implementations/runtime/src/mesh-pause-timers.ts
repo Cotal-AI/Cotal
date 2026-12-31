@@ -3,8 +3,8 @@
  *  pause's one-use settlement. The mesh handler composes it and passes its connections, binding,
  *  watcher and run services, each read at its use. */
 import {
-  EpEnvelopeError, chatStream, eptStreamName, eptSubject, handleCheckpointFire, heartbeatCheckpoint, mintCheckpoint,
-  readCheckpointSettle, readCheckpointSpec, readCheckpointStatus, reconcileCheckpointSchedule, resumeCheckpoint,
+  EpEnvelopeError, chatStream, eptStreamName, eptSubject, handleCheckpointFire, hasStoredOrigin, heartbeatCheckpoint, mintCheckpoint,
+  readCheckpointSettle, readCheckpointSpec, readCheckpointStatus, readCheckpointStatusLeader, reconcileCheckpointSchedule, resumeCheckpoint,
   type CheckpointRef, type CheckpointSettleFact, type CotalMessage,
 } from "@cotal-ai/core";
 import { Cancelled, type CancelSignal } from "@cotal-ai/lang";
@@ -41,6 +41,8 @@ export interface PauseTimerDeps {
   lag(): LoopLagObserver;
   onStarved(note: string): void;
   now(): number;
+  /** Whether the broker is out of reach and `until` has not passed. */
+  awayUntil(until: number): Promise<boolean>;
   withdrawCancelledRelay(goalId: string, deadlineAt?: number): Promise<void>;
 }
 
@@ -160,16 +162,30 @@ export class PauseTimers {
   }
 
   /** Push a live deadline out — the idle window restarting. The heartbeat CAS-advances the
-   *  generation before replacing the timer, so a fire from the old one no-ops rather than racing. */
+   *  generation before replacing the timer, so a fire from the old one no-ops rather than racing.
+   *  A window that ended before the push reached its record, as in an outage, has ended: the plane
+   *  refuses to extend it, and the wait's next look finds its end. */
   async push(ref: CheckpointRef, deadline: number): Promise<void> {
-    if (this.services) return this.services.pauses.heartbeat(ref.token, deadline);
-    await heartbeatCheckpoint(this.kv, this.js, this.jsm, this.binding.space, {
-      ref,
-      instanceId: this.binding.instanceId,
-      epoch: this.binding.epoch,
-      deadline,
-      now: this.now(),
-    });
+    try {
+      if (this.services) return await this.services.pauses.heartbeat(ref.token, deadline);
+      await heartbeatCheckpoint(this.kv, this.js, this.jsm, this.binding.space, {
+        ref,
+        instanceId: this.binding.instanceId,
+        epoch: this.binding.epoch,
+        deadline,
+        now: this.now(),
+      });
+    } catch (e) {
+      if (!(e instanceof EpEnvelopeError && e.code === "failed-precondition")) throw e;
+      const end = await this.recordedEnd(ref);
+      if (end === undefined || this.now() < end) throw e;
+    }
+  }
+
+  /** The deadline this pause's record names now. */
+  private async recordedEnd(ref: CheckpointRef): Promise<number | undefined> {
+    if (this.services) return this.services.pauses.readDeadline(ref.token);
+    return (await readCheckpointStatusLeader(this.jsm, this.binding.space, ref))?.value.deadline;
   }
 
   /**
@@ -278,6 +294,8 @@ export class PauseTimers {
     if (m === null || m === undefined) {
       throw new Error(`the message this wait matched (sequence ${seq}) is no longer on the channel's stream; a recorded match cannot be re-read`);
     }
+    if (hasStoredOrigin(m.header))
+      throw new Error("the recorded wait message carries stored-message headers. Start a new run and have the sender post a fresh message.");
     const msg = decodeMessage(m.data);
     if (msg === undefined) throw new Error(`the message at sequence ${seq} did not decode; a recorded match cannot be re-read`);
     return msg;
@@ -296,8 +314,14 @@ export class PauseTimers {
     // is where a starved host was reporting its own scheduling as the effect's failure. The pause
     // and its timer are durable facts on the plane; re-reading them observes the same world, and a
     // sleep whose deadline passed while this process was blocked settles `ok`, late.
+    // The recorded end bounds how long an outage is waited out. A resume computes another one, so it
+    // is read off the record. Only a `wait` moves its end, and that polls instead of settling here.
+    // An outage that began before the first read is waited out whole: the run can record no failure
+    // while it lasts, and the read that follows it finds the end.
+    let end = Number.POSITIVE_INFINITY;
     try {
-      return await servedDespiteStarvation(() => this.settleOnce(ref, signal), this.lag, `waiting on the pause ${ref.token}`, this.onStarved);
+      return await servedDespiteStarvation(() => this.settleOnce(ref, (recorded) => { end = recorded ?? end; }, signal), this.lag, `waiting on the pause ${ref.token}`, this.onStarved,
+        async () => !signal?.cancelled && await this.deps.awayUntil(end));
     } catch (e) {
       // An `ask` attempt or an escalation may have relayed this token to a seat.
       if (e instanceof Cancelled && relayed) await this.withdrawCancelledRelay(ref.token);
@@ -305,9 +329,10 @@ export class PauseTimers {
     }
   }
 
-  private async settleOnce(ref: CheckpointRef, signal?: CancelSignal): Promise<CheckpointSettleFact> {
+  private async settleOnce(ref: CheckpointRef, foundEnd: (recorded: number | undefined) => void, signal?: CancelSignal): Promise<CheckpointSettleFact> {
     const already = this.services ? await this.services.pauses.readSettle(ref.token) : await readCheckpointSettle(this.jsm, this.binding.space, ref);
     if (already !== undefined) return already;
+    foundEnd(await this.recordedEnd(ref));
     // The watcher waits for the FACT. For a pause with an answer the fact arrives because somebody
     // answered; for a pause nobody answers - a `sleep`, or a `checkpoint` whose timeout wins - it
     // arrives only because this process took the fire and the plane wrote it. So the two run

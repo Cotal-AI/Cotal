@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installAgentSkills } from "../src/lib/agent-skills.js";
-import { setupProviderAvailable } from "../src/commands/setup.js";
+import { setupProviderAvailable } from "../src/commands/setup-harness-readiness.js";
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;

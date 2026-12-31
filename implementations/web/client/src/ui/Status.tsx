@@ -1,15 +1,15 @@
-import { HourglassIcon, Loading03Icon, Moon02Icon, UnavailableIcon } from "@hugeicons/core-free-icons";
+import { HourglassIcon, Loading03Icon, Moon01Icon, Moon02Icon, UnavailableIcon } from "@hugeicons/core-free-icons";
 import type { IconSvgElement } from "@hugeicons/react";
 import { Icon } from "../icons/Icon.tsx";
 import { Badge } from "#client/ui/shadcn/badge.tsx";
 import { statusLabel, type RosterRow, type Status } from "../lib/roster.js";
 
-/** Each status's own shape, so a status never rests on colour alone: hourglass for waiting, the
- *  loading spokes for working, a moon for idle and a struck circle for offline (mock section A). */
+/** Each status uses an icon as well as a colour. */
 export const STATUS_ICON: Record<Status, IconSvgElement> = {
   waiting: HourglassIcon,
   working: Loading03Icon,
   idle: Moon02Icon,
+  asleep: Moon01Icon,
   offline: UnavailableIcon,
 };
 
@@ -32,11 +32,12 @@ const STATUS_VARIANT: Record<Status, "default" | "secondary" | "outline"> = {
   waiting: "default",
   working: "secondary",
   idle: "outline",
+  asleep: "outline",
   offline: "outline",
 };
 
 /** A status as icon and word in a Badge. The word is `statusLabel`'s, so a working agent reads
- *  "Working", and its spokes turn while presence says so. A status outside the four has no icon to
+ *  "Working", and its spokes turn while presence says so. An unknown status has no icon to
  *  draw and shows its word alone, outlined. */
 export function StatusWord({ row }: { row: RosterRow }) {
   const icon = Object.hasOwn(STATUS_ICON, row.status) ? STATUS_ICON[row.status] : undefined;

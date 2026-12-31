@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { basename, dirname, join } from "node:path";
 
@@ -68,9 +68,28 @@ if (process.argv[2] === "respawned-server") {
 if (process.argv.includes("--resume")) {
   // The foreground client is an observer of the Harness API socket. It must be created while the
   // mandatory readiness request is running, rather than leaving an operator at a blank terminal.
-  log({ ev: "tui", argv: process.argv.slice(2), companionAutostart: process.env.JCODE_COMPANION_AUTOSTART ?? null });
-  process.on("SIGTERM", () => process.exit(0));
+  log({
+    ev: "tui",
+    pid: process.pid,
+    argv: process.argv.slice(2),
+    companionAutostart: process.env.JCODE_COMPANION_AUTOSTART ?? null,
+    jcodeHome: process.env.JCODE_HOME ?? null,
+    runtimeDir: process.env.JCODE_RUNTIME_DIR ?? null,
+  });
+  // With FAKE_JCODE_TUI_LAST_PROMPT_FILE a person sends a prompt just before the first close.
+  const lastPrompt = process.env.FAKE_JCODE_TUI_LAST_PROMPT_FILE;
+  // A bridge named in FAKE_JCODE_TUI_ENDS_BRIDGE_FILE dies while this terminal closes.
+  const endsBridge = process.env.FAKE_JCODE_TUI_ENDS_BRIDGE_FILE;
+  process.on("SIGTERM", () => {
+    if (lastPrompt && !existsSync(lastPrompt)) writeFileSync(lastPrompt, "running");
+    if (!endsBridge || !existsSync(endsBridge)) process.exit(0);
+    process.kill(Number(readFileSync(endsBridge, "utf8")), "SIGKILL");
+    rmSync(endsBridge);
+    setTimeout(() => process.exit(0), 200);
+  });
   setInterval(() => {}, 1_000);
+  const quitFile = process.env.FAKE_JCODE_TUI_QUIT_FILE;
+  if (quitFile) setInterval(() => { if (existsSync(quitFile)) process.exit(0); }, 50).unref();
   if (process.env.FAKE_JCODE_TUI_RESPAWN === "1") {
     // From Jcode 0.99.1 a TUI that loses its server starts a detached new one on the seat's socket.
     // Watch the API socket; when an established connection closes, start the stand-in server.
@@ -132,19 +151,33 @@ let attachedExisting;
 let createdFresh = false;
 let sessionWorkingDir;
 let orientationTurns = 0;
+let failOnceOn = process.env.FAKE_JCODE_FAIL_ONCE_ON_CONTENT;
+let failNext = 0; // after that failure, the next FAKE_JCODE_FAIL_FOLLOWING turns fail too, without the turn delay
 let heldSteer = false;
 // Busy model, opt-in via FAKE_JCODE_BUSY_MODEL=1 so every existing suite keeps its exact
-// behaviour. What it encodes was MEASURED against real jcode 0.81.5 (R1, 2026-09-09), not invented:
-// a plain send against a busy agent is accepted and QUEUED and still gets `message_accepted`
-// immediately (~1ms, request_kind=message), while a no_reply send is REJECTED with an error frame
-// whose code is `internal`. Without this the fake answers every no_reply frame `ok`, so a
-// regression test written against it is green in both directions over a server that still rejects.
+// behaviour. What it encodes was measured with real Jcode, not invented: a plain send against a busy
+// agent is accepted and QUEUED and still gets `message_accepted` immediately, while a no_reply send
+// gets no answer within 30 seconds (Jcode 0.81.5 refused it at once). Without this the fake answers
+// every no_reply frame `ok`, so a host that sends one to a busy session would look healthy here.
 const busyModel = process.env.FAKE_JCODE_BUSY_MODEL === "1";
 let turnBusy = false;
-let busyOwner;
+let firstTurnHeld = false;
 const queuedTurns = [];
+/** What the session holds. Jcode keeps the user message of a turn that then fails. */
+const history = [];
 const initialSessionModel = process.env.FAKE_JCODE_DEFAULT_MODEL ?? "deepseek-v4-pro";
 let sessionModel = initialSessionModel;
+// The reasoning effort `set_reasoning_effort` last took, which a model switch leaves in place here.
+let sessionEffort;
+let serviceTier = null;
+const extraCapabilities = (process.env.FAKE_JCODE_CAPABILITIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const bridgeCapabilities = [...new Set(["sessions", "streaming", ...extraCapabilities])];
+const emitMcpReady = (event, sessionId) => {
+  if (!bridgeCapabilities.includes("mcp_ready") || process.env.FAKE_JCODE_WITHHOLD_MCP_READY === "1") return;
+  const failed = (process.env.FAKE_JCODE_MCP_FAILED ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const tools = Number(process.env.FAKE_JCODE_MCP_TOOLS ?? "18");
+  event({ ev: "mcp_ready", session_id: sessionId, tool_count: tools, failed_servers: failed });
+};
 const sessionStatePath = process.env.FAKE_JCODE_SESSION_STATE;
 const journalPath = process.env.FAKE_JCODE_JOURNAL;
 const sessionJournalPaths = (sessionId) => [...new Set([
@@ -199,7 +232,7 @@ const saveSession = (session) => {
   if (sessionStatePath) writeFileSync(sessionStatePath, JSON.stringify(session));
 };
 
-// Real jcode writes the new session to JCODE_HOME/sessions/session_<id>.json. It ACCEPTS
+// Real jcode writes the new session to JCODE_HOME/sessions/<session-id>.json. It ACCEPTS
 // create_session even when that directory is unwritable and fails afterwards, during the first
 // turn, with `SESSION_PERSISTENCE ... error=Permission denied` and then a closed session. The
 // failure is recorded here and raised at that later point, because a fixture that fails at the
@@ -212,7 +245,7 @@ const persistSession = (sessionId, workingDir) => {
   try {
     mkdirSync(dir, { recursive: true });
     writeFileSync(
-      join(dir, `session_${sessionId}.json`),
+      join(dir, `${sessionId}.json`),
       JSON.stringify({ session_id: sessionId, working_dir: workingDir }),
     );
     return true;
@@ -229,12 +262,14 @@ const persistSession = (sessionId, workingDir) => {
 // does. Writes its events to the socket that submitted it rather than to whichever connection
 // happens to be current.
 function runTurn(frame, socket) {
+  history.push({ role: "user", content: frame.content });
   const event = (body) => socket.write(JSON.stringify({ v: 1, ...body }) + "\n");
   // A turn that is actually EXECUTED, as distinct from a frame that merely arrived. Every frame is
   // logged on arrival, so the request log alone cannot tell "the session ran this" from "the session
   // was handed this and dropped it" — which is exactly the distinction between a late delivery and a
-  // lost one. Carries the content so a fixture can ask whether ITS message ever ran.
-  log({ ev: "turn_run", session_id: frame.session_id, content: String(frame.content ?? "") });
+  // lost one. Carries the content so a fixture can ask whether ITS message ever ran, and the model
+  // and effort the session ran it on.
+  log({ ev: "turn_run", session_id: frame.session_id, content: String(frame.content ?? ""), model: sessionModel, effort: sessionEffort ?? null });
   appendTurnRecord?.(frame);
   // Where the deferred persistence failure lands. Real jcode logs SESSION_PERSISTENCE at this
   // point, fails to persist the session close state, and the session dies under the turn. Ordered
@@ -272,7 +307,6 @@ function runTurn(frame, socket) {
     return;
   }
   turnBusy = true;
-  busyOwner = socket;
   // A turn that STAYS OPEN, scoped by content. A real seat can take a message and then think for
   // minutes, and any host bookkeeping keyed to the turn's completion is held for exactly that long.
   // The turn is accepted normally and is genuinely running; only its completion is deferred until
@@ -299,7 +333,6 @@ function runTurn(frame, socket) {
       log({ ev: "turn_done_emitted", content: frame.content });
       event({ ev: "turn_done", session_id: frame.session_id });
       turnBusy = false;
-      busyOwner = undefined;
       const queued = queuedTurns.shift();
       if (queued) queued();
     };
@@ -309,6 +342,14 @@ function runTurn(frame, socket) {
   // The delay knob keeps a failure-path test observable: a host that tears down on the
   // refusal is faster than a 100ms poll, so the turn must outlast the observer's window.
   setTimeout(() => {
+    if (failNext > 0 || (failOnceOn && String(frame.content).includes(failOnceOn))) {
+      failNext = failOnceOn ? Number(process.env.FAKE_JCODE_FAIL_FOLLOWING ?? "0") : failNext - 1;
+      failOnceOn = undefined;
+      log({ ev: "turn_refused", at: Date.now() });
+      turnBusy = false;
+      event({ ev: "error", session_id: frame.session_id, code: "internal", message: "synthetic turn failure" });
+      return;
+    }
     if (String(frame.content).includes("cotal_orientation") && process.env.FAKE_JCODE_FAIL_READINESS !== "1") {
       const readyAfter = Number(process.env.FAKE_JCODE_ORIENTATION_DELAY_TURNS ?? "0");
       orientationTurns++;
@@ -329,6 +370,38 @@ function runTurn(frame, socket) {
           event({ ev: "tool_exec", session_id: frame.session_id, call_id, name });
           event({ ev: "tool_done", session_id: frame.session_id, call_id, name, output: "ok" });
         } else event({ ev: "tool_done", session_id: frame.session_id, call_id: "orientation", name: "mcp__cotal__cotal_orientation", output: "ok" });
+        // The first turn stays open after its orientation call, as a real one does while the model takes
+        // its time to end it. The host joins on that call, so the session is then busy without a turn
+        // the host drives. It ends on a file, or after a time. Another file ends the bridge instead.
+        if (process.env.FAKE_JCODE_BUSY_AFTER_READINESS === "1" && !firstTurnHeld) {
+          firstTurnHeld = true;
+          log({ ev: "busy_after_readiness_status", status: "working", session_id: frame.session_id });
+          const releaseFile = process.env.FAKE_JCODE_BUSY_RELEASE_FILE;
+          const closeFile = process.env.FAKE_JCODE_BUSY_CLOSE_FILE;
+          const until = Date.now() + Number(process.env.FAKE_JCODE_BUSY_HOLD_MS ?? "5000");
+          const held = setInterval(() => {
+            if (closeFile && existsSync(closeFile)) {
+              clearInterval(held);
+              socket.destroy();
+              server.close();
+              return;
+            }
+            if (releaseFile ? !existsSync(releaseFile) : Date.now() < until) return;
+            clearInterval(held);
+            turnBusy = false;
+            log({ ev: "busy_after_readiness_status", status: "idle", session_id: frame.session_id });
+            if (process.env.FAKE_JCODE_REATTACH_BUSY === "1") {
+              // The native session outlives the original API socket. Its boundary is visible
+              // to a reattached observer as well, as in the real preserved-session replay.
+              for (const observer of liveSockets)
+                observer.write(JSON.stringify({ v: 1, ev: "session_status", session_id: frame.session_id, status: "idle" }) + "\n");
+            } else event({ ev: "turn_done", session_id: frame.session_id });
+            const next = queuedTurns.shift();
+            if (next) next();
+          }, 10);
+          held.unref();
+          return;
+        }
         if (process.env.FAKE_JCODE_WITHHOLD_TURN_DONE === "1") {
           // #1440: the required orientation call has arrived; keep the turn open so a host
           // that still waits for turn_done times out and kills a functional seat.
@@ -362,20 +435,8 @@ function runTurn(frame, socket) {
       log({ ev: "turn_done_emitted", content: frame.content });
       event({ ev: "turn_done", session_id: frame.session_id });
       turnBusy = false;
-      busyOwner = undefined;
       const next = queuedTurns.shift();
       if (next) next();
-      // v8's measured boot, opt-in so no existing suite changes: its TUI submitted a recovered
-      // continuation that begins after the readiness turn finishes, so the host sees a real working
-      // transition before it sends the post-join notice. Emit this after readiness turn_done: putting
-      // working before that event lets the host immediately clear turnActive again and makes the
-      // supposedly deterministic busy fixture race its own completion frame.
-      if (process.env.FAKE_JCODE_BUSY_AFTER_READINESS === "1" && String(frame.content).includes("cotal_orientation")) {
-        turnBusy = true;
-        busyOwner = undefined;
-        if (process.env.FAKE_JCODE_BUSY_AFTER_READINESS_STATUS !== "1")
-          setTimeout(() => { turnBusy = false; }, Number(process.env.FAKE_JCODE_BUSY_HOLD_MS ?? "5000"));
-      }
     };
     if (!foldAfterRecord) return completeTurn();
     const foldDelay = Number(process.env.FAKE_JCODE_FOLD_DELAY_MS ?? "0");
@@ -387,7 +448,7 @@ function runTurn(frame, socket) {
       }, foldDelay);
     foldJournal();
     completeTurn();
-  }, Number(process.env.FAKE_JCODE_TURN_DELAY_MS ?? "10"));
+  }, failNext > 0 ? 10 : Number(process.env.FAKE_JCODE_TURN_DELAY_MS ?? "10"));
 }
 
 let helloCount = 0;
@@ -425,7 +486,7 @@ const server = createServer((socket) => {
               reply({ ev: "error", code: "unsupported_version", message: "synthetic permanent reconnect refusal" });
             break;
           }
-          reply({ ev: "hello_ok", version: 1, server: "fake-jcode/1", capabilities: ["sessions", "streaming"] });
+          reply({ ev: "hello_ok", version: 1, server: "fake-jcode/1", capabilities: bridgeCapabilities });
           break;
         // A prior session is offered only when the harness is told to have one, so the same fake
         // covers both a first launch (nothing to resume) and a restart (exactly one candidate).
@@ -458,6 +519,10 @@ const server = createServer((socket) => {
           break;
         }
         case "attach_session":
+          if (process.env.FAKE_JCODE_ATTACH_RELEASE_FILE && !existsSync(process.env.FAKE_JCODE_ATTACH_RELEASE_FILE)) {
+            reply({ ev: "error", code: "unavailable", message: "synthetic recovery attach gate" });
+            break;
+          }
           if (
             process.env.FAKE_JCODE_REFUSE_ATTACH_CODE &&
             (!process.env.FAKE_JCODE_REFUSE_ATTACH_AFTER_FILE || existsSync(process.env.FAKE_JCODE_REFUSE_ATTACH_AFTER_FILE))
@@ -478,9 +543,11 @@ const server = createServer((socket) => {
           }
           attachedExisting = frame.session_id;
           sessionWorkingDir = frame.working_dir ?? storedSession()?.working_dir;
+          if (process.env.FAKE_JCODE_SESSION_FILES === "1") persistSession(frame.session_id, sessionWorkingDir);
           saveSession({ session_id: frame.session_id, working_dir: sessionWorkingDir, transcript_bytes: 1 });
           writeJournal(frame.session_id);
-          reply({ ev: "attached", session: { session_id: frame.session_id, working_dir: sessionWorkingDir, status: process.env.FAKE_JCODE_REATTACH_BUSY === "1" && turnBusy ? "working" : "idle" } });
+          reply({ ev: "attached", session: { session_id: process.env.FAKE_JCODE_ATTACH_AS ?? frame.session_id, working_dir: sessionWorkingDir, status: process.env.FAKE_JCODE_REATTACH_BUSY === "1" && turnBusy ? "working" : "idle" } });
+          emitMcpReady(event, frame.session_id);
           break;
         case "create_session":
           createdFresh = true;
@@ -494,6 +561,7 @@ const server = createServer((socket) => {
           saveSession({ session_id: "fake-session", working_dir: sessionWorkingDir, transcript_bytes: 1 });
           writeJournal("fake-session");
           reply({ ev: "attached", session: { session_id: "fake-session", working_dir: sessionWorkingDir, status: "idle" } });
+          emitMcpReady(event, "fake-session");
           break;
         case "set_model":
           if (process.env.FAKE_JCODE_REFUSE_MODEL === frame.model) {
@@ -520,6 +588,7 @@ const server = createServer((socket) => {
               message: process.env.FAKE_JCODE_EFFORT_ERROR ?? `Reasoning effort '${frame.effort}' is not supported (available: low, medium, high)`,
             });
           } else {
+            sessionEffort = frame.effort;
             reply({ ev: "ok" });
           }
           break;
@@ -586,6 +655,38 @@ const server = createServer((socket) => {
           }
           break;
         }
+        case "runtime_command": {
+          if (!bridgeCapabilities.includes("runtime_commands")) {
+            reply({ ev: "error", code: "unknown_request", message: "daemon does not support runtime commands" });
+            break;
+          }
+          if (frame.command === "fast") {
+            const arg = Array.isArray(frame.args) && frame.args.length ? frame.args[0] : undefined;
+            if (arg && process.env.FAKE_JCODE_REFUSE_FAST === arg) {
+              reply({ ev: "error", code: "internal", message: `service tier '${arg}' is not supported by fake-provider` });
+              break;
+            }
+            if (arg === undefined) serviceTier = serviceTier === "priority" ? null : "priority";
+            else if (arg === "on" || arg === "fast" || arg === "priority") serviceTier = "priority";
+            else if (arg === "ultra" || arg === "ultrafast" || arg === "ultra-fast") serviceTier = "ultrafast";
+            else if (arg === "off") serviceTier = null;
+            else if (arg === "flex" || arg === "auto") serviceTier = arg;
+            else if (arg !== "status" && arg !== "show") {
+              reply({ ev: "error", code: "internal", message: "Usage: /fast [on|ultra|off|priority|flex|auto|status]" });
+              break;
+            }
+            reply({
+              ev: "runtime_command_result",
+              session_id: frame.session_id,
+              command: "fast",
+              data: { service_tier: serviceTier, provider: "fake-provider" },
+              message: JSON.stringify({ service_tier: serviceTier }),
+            });
+            break;
+          }
+          reply({ ev: "error", code: "unknown_request", message: `unsupported fake runtime command ${String(frame.command)}` });
+          break;
+        }
         case "get_runtime_info": {
           // Measured Jcode can persist setModel to the session journal while RuntimeInfo.model still
           // reports the old session default. The active provider and route list do identify the
@@ -602,6 +703,7 @@ const server = createServer((socket) => {
             session_id: frame.session_id,
             provider,
             model,
+            ...(sessionEffort ? { reasoning_effort: sessionEffort } : {}),
             routes,
           });
           break;
@@ -620,61 +722,7 @@ const server = createServer((socket) => {
           }
           if (busyModel && turnBusy) {
             if (frame.no_reply) {
-              // client_processing distinguishes the two topologies R1 measured: true when the busy
-              // turn belongs to this same connection, false when it belongs to another (v8's shape
-              // across all 81 of its events, where the TUI owns the turn and the connector sends).
-              log({
-                ev: "busy_agent_rejected",
-                client_processing: busyOwner === socket,
-                reason: "agent_busy",
-                request_kind: "context_message",
-                session_id: frame.session_id,
-              });
-              if (process.env.FAKE_JCODE_BUSY_AFTER_READINESS_STATUS === "1") {
-                // The host arms its client watcher after the readiness run returns and before it
-                // sends this notice. Publishing working from the refused notice therefore orders
-                // the status after the watcher, rather than racing a status written behind the
-                // readiness turn_done that completed the run.
-                log({ ev: "busy_after_readiness_status", status: "working", session_id: frame.session_id });
-                event({ ev: "session_status", session_id: frame.session_id, status: "working" });
-                const finishBusy = () => {
-                  turnBusy = false;
-                  log({ ev: "busy_after_readiness_status", status: "idle", session_id: frame.session_id });
-                  if (process.env.FAKE_JCODE_REATTACH_BUSY === "1") {
-                    // The native session outlives the original API socket. Its boundary is visible
-                    // to a reattached observer as well, as in the real preserved-session replay.
-                    for (const observer of liveSockets)
-                      observer.write(JSON.stringify({ v: 1, ev: "session_status", session_id: frame.session_id, status: "idle" }) + "\n");
-                  } else event({ ev: "session_status", session_id: frame.session_id, status: "idle" });
-                  const afterBusy = queuedTurns.shift();
-                  if (afterBusy) afterBusy();
-                };
-                const releaseFile = process.env.FAKE_JCODE_BUSY_RELEASE_FILE;
-                if (releaseFile) {
-                  const release = setInterval(() => {
-                    if (!existsSync(releaseFile)) return;
-                    clearInterval(release);
-                    finishBusy();
-                  }, 10);
-                  release.unref();
-                } else {
-                  setTimeout(finishBusy, Number(process.env.FAKE_JCODE_BUSY_HOLD_MS ?? "5000"));
-                }
-              }
-              reply({
-                ev: "error",
-                code: "internal",
-                message:
-                  "internal: Cannot handle context_message while the session is busy. Try again after the current turn finishes.",
-              });
-              const closeAfterNoticeFile = process.env.FAKE_JCODE_CLOSE_AFTER_BUSY_NOTICE_FILE;
-              if (closeAfterNoticeFile && !existsSync(closeAfterNoticeFile)) {
-                writeFileSync(closeAfterNoticeFile, "closed");
-                setImmediate(() => {
-                  socket.destroy();
-                  server.close();
-                });
-              }
+              log({ ev: "busy_no_reply_unanswered", session_id: frame.session_id });
               break;
             }
             // Accepted and queued. The acknowledgement is immediate even though the turn is not:
@@ -807,6 +855,22 @@ const server = createServer((socket) => {
           }
           event({ ev: "message_accepted", session_id: frame.session_id });
           runTurn(frame, socket);
+          break;
+        }
+        case "get_history": {
+          // The turn of the terminal's last prompt: Jcode reports its phase, never a session_status. It ends when the
+          // smoke writes "finished".
+          const lastPrompt = process.env.FAKE_JCODE_TUI_LAST_PROMPT_FILE;
+          const prompt = () => existsSync(lastPrompt) ? readFileSync(lastPrompt, "utf8") : "";
+          if (lastPrompt && prompt() === "running") {
+            event({ ev: "connection_phase", session_id: frame.session_id, phase: "sending request" });
+            const ended = setInterval(() => {
+              if (prompt() !== "finished") return;
+              clearInterval(ended);
+              event({ ev: "turn_done", session_id: frame.session_id });
+            }, 50);
+          }
+          reply({ ev: "history", session_id: frame.session_id, messages: history });
           break;
         }
         default:

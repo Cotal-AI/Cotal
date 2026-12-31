@@ -23,9 +23,10 @@ const { packageManager } = JSON.parse(readFileSync(new URL("../../package.json",
 if (typeof packageManager !== "string") throw new Error("repository package-manager pin is missing");
 
 /** Drive the shipped shard runner over a four-suite fixture. Never the repo registry. */
-function runShippedShard(scripts: Record<string, string>) {
+function runShippedShard(scripts: Record<string, string>, args: string[] = ["0", "1"], files: Record<string, string> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cotal-shard-never-ran-"));
   try {
+    for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, name), body);
     const names = Object.keys(scripts);
     const entries: Record<string, string> = {
       "smoke:attach-stdin": "implementations/manager/smoke/attach-stdin.smoke.ts",
@@ -47,7 +48,7 @@ function runShippedShard(scripts: Record<string, string>) {
     // connection material this fixture has no use for.
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
-    const r = spawnSync(process.execPath, [SHARD, "0", "1"], {
+    const r = spawnSync(process.execPath, [SHARD, ...args], {
       cwd: dir,
       env: { ...env, COTAL_CI_SUITES: listPath, SMOKE_CI_JOBS: process.platform === "linux" ? "2" : "1" },
       encoding: "utf8",
@@ -146,7 +147,128 @@ check(
   broken.out.slice(-500),
 );
 
-const EXPECTED = 17;
+// ---- --keep-going: every suite starts, one closing block names each red one ----------------------
+const OK = "node -e \"console.log('COTAL_SMOKE_SENTINEL cells=1 passed=1 failed=0')\"";
+const exitWith = (code: number) => `node -e "process.exit(${code})"`;
+const KEEP = ["--keep-going", "0", "1"];
+const countBanners = (out: string) => (out.match(/^===== pnpm smoke:/gm) ?? []).length;
+/** The failures the closing block lists, as [suite, reason] pairs in the order printed. */
+function listedFailures(out: string): string[][] {
+  const block = out.match(/KEEP-GOING shard 0\/1: \d+ suite\(s\) FAILED[^\n]*\n([\s\S]*?)\n {2}totals: [^\n]*/);
+  return [...(block?.[1] ?? "").matchAll(/^ {2}(pnpm \S+) \((.*)\)$/gm)].map((m) => [m[1]!, m[2]!]);
+}
+
+const keepMid = runShippedShard({ "smoke:a": OK, "smoke:b": exitWith(7), "smoke:c": OK, "smoke:d": OK }, KEEP);
+check(
+  "keep-going over a list with a red suite in the middle starts every suite and exits 20",
+  !keepMid.timedOut && keepMid.status === 20 && countBanners(keepMid.out) === 4 && /KEEP-GOING shard 0\/1 — 4 of 4 smokes/.test(keepMid.out),
+  { status: keepMid.status, out: keepMid.out.slice(-500) },
+);
+check(
+  "the keep-going end block names exactly the red suite, with its exit code, and the totals",
+  JSON.stringify(listedFailures(keepMid.out)) === JSON.stringify([["pnpm smoke:b", "exit 7"]])
+    && /totals: 4 planned, 4 started, 3 passed, 1 failed, 0 skipped, 3 cells/.test(keepMid.out),
+  keepMid.out.slice(-500),
+);
+check(
+  "a keep-going run prints no NEVER RAN block and no stop-at-first-red line",
+  !/NEVER RAN/.test(keepMid.out) && !/FAILED at:/.test(keepMid.out),
+  keepMid.out.slice(-500),
+);
+
+const keepTwo = runShippedShard({ "smoke:a": exitWith(3), "smoke:b": OK, "smoke:c": exitWith(7), "smoke:d": OK }, KEEP);
+check(
+  "two red suites are both listed with their own exit codes, and the green ones are not",
+  !keepTwo.timedOut && keepTwo.status === 20 && countBanners(keepTwo.out) === 4
+    && JSON.stringify(listedFailures(keepTwo.out)) === JSON.stringify([["pnpm smoke:a", "exit 3"], ["pnpm smoke:c", "exit 7"]]),
+  keepTwo.out.slice(-500),
+);
+
+const keepGreen = runShippedShard({ "smoke:a": OK, "smoke:b": OK, "smoke:c": OK, "smoke:d": OK }, KEEP);
+check(
+  "an all-green keep-going list exits 0 and the pass banner names KEEP-GOING",
+  !keepGreen.timedOut && keepGreen.status === 0
+    && /✓ smoke:ci KEEP-GOING shard 0\/1 passed \(4 planned, 4 started, 4 passed, 0 failed, 0 skipped, 4 cells\)/.test(keepGreen.out)
+    && !/FAILED/.test(keepGreen.out),
+  keepGreen.out.slice(-500),
+);
+
+const keepSentinel = runShippedShard(
+  { "smoke:a": exitWith(0), "smoke:b": "node -e \"console.log('COTAL_SMOKE_SENTINEL cells=0 passed=0 failed=0')\"", "smoke:c": OK },
+  KEEP,
+);
+check(
+  "a missing sentinel and a zero-cell run are listed with their reasons and do not stop the run",
+  !keepSentinel.timedOut && keepSentinel.status === 20 && countBanners(keepSentinel.out) === 3
+    && JSON.stringify(listedFailures(keepSentinel.out)) === JSON.stringify([["pnpm smoke:a", "no sentinel"], ["pnpm smoke:b", "zero cells"]]),
+  keepSentinel.out.slice(-500),
+);
+
+const stopMid = runShippedShard({ "smoke:a": OK, "smoke:b": exitWith(7), "smoke:c": OK, "smoke:d": OK });
+check(
+  "the default mode on the same list still breaks at the first red with exit 7 and the NEVER RAN block",
+  !stopMid.timedOut && stopMid.status === 7 && countBanners(stopMid.out) === 2 && /NEVER RAN — 2 of 4/.test(stopMid.out)
+    && /✗ shard 0\/1 FAILED at: pnpm smoke:b \(exit 7\)/.test(stopMid.out),
+  stopMid.out.slice(-500),
+);
+check("the default mode names no keep-going mode anywhere in its output", !/KEEP-GOING/i.test(stopMid.out), stopMid.out.slice(0, 300));
+const defaultTail =
+  "\n✗ shard 0/1 FAILED at: pnpm smoke:b (exit 7)\n" +
+  "\nNEVER RAN — 2 of 4 planned smoke(s) in this shard's partition did not start, because the shard stopped at the failure above:\n" +
+  "  pnpm smoke:c\n  pnpm smoke:d\n" +
+  "  shard 0/1 started 2 of 4 planned smoke(s)\n";
+check(
+  "the default break path prints exactly the stop-at-first-red block and nothing after it",
+  !stopMid.timedOut && stopMid.out.endsWith(defaultTail) && !stopMid.out.includes("===== pnpm smoke:c ====="),
+  stopMid.out.slice(-500),
+);
+
+const keepPooled = runShippedShard({
+  "smoke:attach-stdin": OK,
+  "smoke:opencode": exitWith(7),
+  "smoke:c": exitWith(0),
+  "smoke:d": exitWith(0),
+}, KEEP);
+check(
+  "keep-going over the concurrent cohort and the serial part starts all four and lists all three reds",
+  !keepPooled.timedOut && keepPooled.status === 20 && countBanners(keepPooled.out) === 4
+    && JSON.stringify(listedFailures(keepPooled.out)) === JSON.stringify([
+      ["pnpm smoke:opencode", "exit 7"], ["pnpm smoke:c", "no sentinel"], ["pnpm smoke:d", "no sentinel"],
+    ]),
+  keepPooled.out.slice(-600),
+);
+
+// The offline classifier reads suite SOURCE files, so these fixtures launch real files: a `node -e`
+// body names no source and would itself be excluded as one that does not resolve to a suite source.
+const GREEN_FILE = { "green.mjs": "console.log('COTAL_SMOKE_SENTINEL cells=1 passed=1 failed=0');\n" };
+const keepOffline = runShippedShard(
+  { "smoke:a": "node green.mjs", "smoke:fixture:live": "node green.mjs" },
+  ["--keep-going", "--offline", "0", "1"],
+  GREEN_FILE,
+);
+check(
+  "the flag combines with --offline, in any position, and every banner names both",
+  !keepOffline.timedOut && keepOffline.status === 0
+    && /smoke:ci OFFLINE KEEP-GOING shard 0\/1 — excluding 1 live-shaped suite\(s\):/.test(keepOffline.out)
+    && /pnpm smoke:fixture:live \(smoke:fixture:live is live-named\)/.test(keepOffline.out)
+    && /smoke:ci OFFLINE KEEP-GOING shard 0\/1 — 1 of 2 smokes/.test(keepOffline.out)
+    && /✓ smoke:ci OFFLINE KEEP-GOING shard 0\/1 passed \(1 planned, 1 started, 1 passed, 0 failed, 0 skipped, 1 cells; 1 live-shaped suite\(s\) excluded\)/.test(keepOffline.out),
+  keepOffline.out.slice(-600),
+);
+const keepOfflineEmpty = runShippedShard({ "smoke:a": "node green.mjs" }, ["0", "1", "--offline", "--keep-going"], GREEN_FILE);
+check(
+  "an offline keep-going run that excludes nothing is still refused with exit 2",
+  !keepOfflineEmpty.timedOut && keepOfflineEmpty.status === 2 && keepOfflineEmpty.out.includes("--offline refused"),
+  keepOfflineEmpty.out.slice(-300),
+);
+const keepBadArgs = runShippedShard({ "smoke:a": OK }, ["--keep-going", "0"]);
+check(
+  "bad positionals with the flag are refused with the usage line and exit 2",
+  !keepBadArgs.timedOut && keepBadArgs.status === 2 && /usage: node bin\/smoke\/shard\.mjs/.test(keepBadArgs.out),
+  keepBadArgs.out.slice(-300),
+);
+
+const EXPECTED = 30;
 check(
   `every cell ran - ${EXPECTED} expected, so a cell that stops existing is not mistaken for one that passed`,
   passed() + failed() === EXPECTED,

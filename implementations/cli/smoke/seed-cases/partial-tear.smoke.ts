@@ -6,8 +6,8 @@ try {
     const cfg = track(freshCfg());
     listNames(cfg);
     // PARTIAL tear: keep the manifest entry AND package.json, delete only the built entry (dist/index.js),
-    // and leave an unactionable `{}` cursor. --repair must conservatively reinstall+verify every seeded
-    // built-in (a surviving package.json is NOT proof of integrity) — never clear the cursor + succeed.
+    // and leave an unactionable `{}` cursor. Repair must restore the missing artifact without
+    // replacing healthy copies. A surviving package.json is not proof of integrity.
     const pkgDir = join(cfg, "cotal", "extensions", "node_modules", "@cotal-ai", "connector-hermes");
     const mainEntry = join(pkgDir, "dist", "index.js");
     if (existsSync(mainEntry)) {
@@ -16,6 +16,8 @@ try {
       const rep = cotal(cfg, ["ext", "seed", "--repair"]);
       check("partial tear: --repair exits 0", rep.status === 0, rep.stderr);
       check("partial tear: the torn connector's entry file is actually restored", existsSync(mainEntry));
+      check("partial tear: the healthy connectors are kept, not reinstalled",
+        /refreshed hermes; verified claude, opencode, codex, jcode, pi, web$/m.test(rep.stdout) && !rep.stderr.includes("Reconciling built-in claude"), rep);
     } else {
       check("partial tear: hermes main entry present to tear", false, mainEntry);
     }

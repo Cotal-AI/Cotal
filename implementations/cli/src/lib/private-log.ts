@@ -2,6 +2,9 @@ import { closeSync, constants, fstatSync, openSync, readSync, type Stats } from 
 import { stripVTControlCharacters } from "node:util";
 import { localRecordAccess, oneLine } from "@cotal-ai/workspace";
 
+/** Introduces private child output, including when another command restates the service failure. */
+export const SERVICE_LOG_QUOTE = "the last line it logged is: ";
+
 export type LogStart = { offset: number; dev: number; ino: number };
 
 /** A log this account may read and append to. Windows protects it with the access list Cotal sets

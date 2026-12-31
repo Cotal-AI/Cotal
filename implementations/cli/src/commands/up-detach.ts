@@ -1,8 +1,10 @@
 import { noManagerCredentialWarning } from "../lib/daemon-credential-warning.js";
+import { noteUpProjectCreated, trustFreshUpProject } from "./up-project-trust.js";
 import { type ChildProcess } from "node:child_process";
 import { openBrokerLog } from "../lib/broker-log.js";
 import { spawnBroker } from "../lib/broker-spawn.js";
-import { mkdirSync, readFileSync, existsSync, statSync, closeSync, realpathSync, type Stats } from "node:fs";
+import { freezeSmokeRestoreListener, recordRestoreListenerSpawn, spawnMarkedListener } from "../lib/restore-listener-spawn.js";
+import { mkdirSync, readFileSync, statSync, closeSync, realpathSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   isReachable,
@@ -20,6 +22,7 @@ import {
 import {
   type SeatCap,
   CommandFailure,
+  readNatsInfoGreeting,
   assertUserAuthInfo,
   authDir,
   soleSpaceOf,
@@ -30,7 +33,10 @@ import {
   findPreparedSpace,
   homeCotalDir,
   getCurrent,
+  preparedRootRemedy,
   preparedSpaceAt,
+  projectRootProblem,
+  projectRootProblemText,
   removePreparedSpace,
   localMeshesForRoot,
   recordMesh,
@@ -40,7 +46,10 @@ import {
   type MeshEntry,
   type UserAuthInfo,
   readMaintenanceJournal,
+  type MaintenanceLock,
   readBrokerPolicy,
+  readServeChoice,
+  recordServeChoice,
   removePidPair,
   writePidPair,
   verifyIdentityPin,
@@ -57,6 +66,7 @@ import {
   terminalWidth,
   codeSpan,
 } from "@cotal-ai/workspace";
+import { localDiagnostic } from "../telemetry.js";
 import { ensureAuthService } from "../lib/auth-proc.js";
 import { c, hang, stderrLine } from "../ui.js";
 import { natsServerLabel, resolveNatsServer, unreadVersion, type NatsServer } from "../lib/nats-bin.js";
@@ -75,7 +85,7 @@ import { brokerAddressConflict } from "../lib/broker-service.js";
 import { pendingOrdinaryResumes } from "./up-pending.js";
 import { authTimeoutArgs, commitTransportPolicy, assertServesDialHost } from "./up-transport.js";
 import { postStart, recreateMemoryBuckets } from "./up-stores.js";
-import { type BrokerFacts, brokerVersion, writeOpenBrokerConf, authSetup } from "./up-broker-auth.js";
+import { type BrokerFacts, brokerVersion, dnsListenerMismatch, writeOpenBrokerConf, authSetup } from "./up-broker-auth.js";
 import { folderSpace } from "./up-args.js";
 
 function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
@@ -102,7 +112,7 @@ export const failedListeners = new WeakSet<ChildProcess>();
  * outlives both keeps its record and fails loud with its pid. A listener whose pid publish threw
  * passes `published` false and leaves `nats.pid` as found.
  */
-async function stopFailedListener(child: ChildProcess, published = true): Promise<void> {
+async function stopFailedListener(child: ChildProcess, published = true, heldLock?: MaintenanceLock): Promise<void> {
   failedListeners.add(child);
   child.kill("SIGTERM");
   if (!await waitForChildExit(child, 5_000)) {
@@ -111,6 +121,7 @@ async function stopFailedListener(child: ChildProcess, published = true): Promis
       throw new Error(`nats-server process ${child.pid ?? "unknown"} did not exit after SIGKILL`);
   }
   if (published) removePidPair(cotalPath(NATS_PIDFILE), String(child.pid));
+  recordRestoreListenerSpawn(cotalRoot(), "not-started", heldLock);
 }
 
 /** Bring the space's USER-AUTH service up with the broker (user mode only — `setup.prepared` is the
@@ -187,8 +198,15 @@ export async function startDeliveryWithBroker(
     /** P2 item 6: broker ws listener port for the console session client. */
     wsPort?: number;
     maxSessions?: number;
+    /** Endpoints the delivery daemon also serves, registered once it answers. */
+    serve?: readonly string[];
+    /** Nobody chose `serve`, so the control plane comes up without it when it fails. */
+    servesByDefault?: true;
+    /** The broker ran before this start, so a daemon that also did keeps what it already serves. */
+    brokerRan?: true;
     managerName?: string;
     managerSeatCap?: SeatCap;
+    managerMaxAgents?: number;
     /** #1417 broker-only mode: ensure the delivery daemon and not the manager. */
     noManager?: boolean;
     /** The mesh is open, so no delivery daemon starts, whatever accounts the root holds. */
@@ -235,15 +253,17 @@ export function reportDegradedControlPlane(why: string): void {
  * and a journal naming the exact process for recovery to adopt or retire. A publish or bind that
  * throws stops the listener. Both launch modes call it right after the spawn.
  */
-export async function recordSpawnedListener(child: ChildProcess, startedAt: string, bound?: DetachOpts["boundListener"]): Promise<void> {
+export async function recordSpawnedListener(child: ChildProcess, startedAt: string, bound?: DetachOpts["boundListener"], heldLock?: MaintenanceLock): Promise<void> {
   if (!child.pid) throw new Error("nats-server spawned with no pid");
   try {
     writeSecretFile(cotalPath("stack-home.json"), JSON.stringify({ home: canonicalRoot(homeCotalDir()) }));
+    // The listener is running and its spawn mark is durable, but its pid is not published.
+    if (bound && process.env.COTAL_SMOKE_EXIT_BEFORE_RESTORE_LISTENER_PID === "1") process.exit(87);
     writePidPair(cotalPath(NATS_PIDFILE), child.pid); // #969/#1238: publish the pair by rename, never torn
   } catch (error) {
     // The entry at `nats.pid` may be the one that refused the publish (a directory there fails the
     // rename), so it is left as found: unrecording would read it and throw over this error.
-    await stopFailedListener(child, false);
+    await stopFailedListener(child, false, heldLock);
     throw error;
   }
   if (!bound) return;
@@ -251,7 +271,7 @@ export async function recordSpawnedListener(child: ChildProcess, startedAt: stri
   try {
     bound.onSpawn(child.pid, startedAt);
   } catch (error) {
-    await stopFailedListener(child);
+    await stopFailedListener(child, true, heldLock);
     throw error;
   }
 }
@@ -275,17 +295,33 @@ export async function awaitSpawnedListener(l: {
   creds?: string;
   /** The listener serves TLS, so a certificate this client refuses ends the wait. */
   tls: boolean;
+  /** A fresh DNS-addressed start checks that the TLS connection reached this launch. */
+  dnsProof?: { endpoint: string; name: string };
   /** Where the listener's output goes, named when it never answers. */
   log: string;
   boundListener?: DetachOpts["boundListener"];
+  /** The startup lock, when this launch already holds it. */
+  heldLock?: MaintenanceLock;
 }): Promise<void> {
   const { child, server, space } = l;
   let facts: BrokerFacts;
   try {
-    if (!(await waitReady(server, l.creds, l.tls, l.log))) throw exitedBeforeReady(l) ?? new Error(`nats-server did not become reachable at ${server} - see ${l.log}`);
-    facts = await brokerVersion(server, space, l.creds);
+    let proof = l.dnsProof;
+    const ready = await waitReady(child, l.log, async () => {
+      if (proof) {
+        const info = await readNatsInfoGreeting(proof.endpoint);
+        if (!info) return false;
+        if (info.server_name !== proof.name || info.tls_required !== true) throw exitedBeforeReady(l) ?? dnsListenerMismatch(server);
+        proof = undefined;
+      }
+      const reachable = await isReachable(server, l.creds ? { creds: l.creds } : undefined);
+      if (l.tls) await refuseUntrustedListener(server, l.creds);
+      return reachable;
+    });
+    if (!ready) throw exitedBeforeReady(l) ?? new Error(`nats-server did not become reachable at ${server} - see ${l.log}`);
+    facts = await brokerVersion(server, space, l.creds, l.dnsProof?.name);
   } catch (e) {
-    await stopFailedListener(child);
+    await stopFailedListener(child, true, l.heldLock);
     throw e;
   }
   if (belowPresenceSafeBroker(facts.version) && facts.presenceFileBacked)
@@ -313,7 +349,8 @@ function exitedBeforeReady(l: { child: ChildProcess; executable: NatsServer; ser
 /** The next step for a listener that exited before it answered: read its output, then fix a
  *  nats-server found on PATH or take it off PATH, and start again. */
 export function listenerExitRemedy(executable: NatsServer, log: string): string {
-  return executable.source === "path" ? `read ${log}, then fix ${executable.path} or take it off PATH so cotal uses its bundled nats-server, and run \`cotal up\` again` : `read ${log}, then run \`cotal up\` again`;
+  const fix = executable.source === "path" ? `, then fix ${executable.path} or take it off PATH so cotal uses its bundled nats-server` : "";
+  return `read ${log}${fix}, then repeat the original \`cotal up\` command with all its options`;
 }
 
 /**
@@ -344,6 +381,7 @@ export async function serveReadyListener(l: {
   maxSessions?: number;
   managerName?: string;
   managerSeatCap?: SeatCap;
+  managerMaxAgents?: number;
   maxFileStore?: number;
   publicExchange?: string[];
   resumeAttempt?: string;
@@ -355,6 +393,8 @@ export async function serveReadyListener(l: {
   onDeliveryExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
   /** Suppress startup failure diagnostics while a foreground guarded stop is in progress. */
   isStopping?: () => boolean;
+  /** The startup lock, when this launch already holds it. */
+  heldLock?: MaintenanceLock;
 }): Promise<{ authService: boolean; controlPlane: Awaited<ReturnType<typeof ensureControlPlane>> | undefined }> {
   const { child, server, space, setup, transport } = l;
   try {
@@ -366,7 +406,7 @@ export async function serveReadyListener(l: {
       await postStart(server, space, setup, l.seedFile, l.recreateIssuedStores, l.recreateMembershipStore, true);
     }
   } catch (e) {
-    await stopFailedListener(child);
+    await stopFailedListener(child, true, l.heldLock);
     throw e;
   }
   // Register the prepared trust before delivery starts. Auth follows delivery's liveness oracle,
@@ -382,6 +422,7 @@ export async function serveReadyListener(l: {
   // Read the prior host and session limit before replacing the registry entry on resume.
   const attachHost = attachHostFor(space, l.host);
   const maxSessions = maxSessionsFor(space, l.maxSessions);
+  const serve = setup?.serve;
   try {
     recordOurMesh({
       space, server, root: cotalRoot(),
@@ -391,12 +432,13 @@ export async function serveReadyListener(l: {
       ...(svc.userAuth ? { userAuth: svc.userAuth } : {}),
       ...(attachHost ? { attachHost } : {}),
       ...(maxSessions !== undefined ? { maxSessions } : {}),
+      ...(serve ? { serve } : {}),
       ...(l.maxFileStore !== undefined ? { maxFileStore: l.maxFileStore } : {}),
       storeDir: l.storeDir,
       ts: new Date().toISOString(),
     }, "started", l.quietBoot);
   } catch (e) {
-    await stopFailedListener(child);
+    await stopFailedListener(child, true, l.heldLock);
     throw e;
   }
   // Commit the policy only for a listener that is up and recorded (S5), and before the control
@@ -416,8 +458,11 @@ export async function serveReadyListener(l: {
     // is never a side effect of anything but the operator binding the mesh somewhere reachable.
     attachHost,
     maxSessions,
+    ...(serve ? { serve } : {}),
+    ...(setup?.servesByDefault ? { servesByDefault: true as const } : {}),
     managerName: l.managerName,
     managerSeatCap: l.managerSeatCap,
+    managerMaxAgents: l.managerMaxAgents,
     noManager: l.noManager,
     resumeAttempt: l.resumeAttempt,
     resumeCommit: l.resumeCommit,
@@ -433,6 +478,7 @@ export async function serveReadyListener(l: {
 }
 
 export interface DetachOpts {
+  dnsProof?: { endpoint: string; name: string };
   /**
    * The listener's transport, resolved and validated by the CALLER.
    *
@@ -488,8 +534,11 @@ export interface DetachOpts {
   resumeAttempt?: string;
   resumeCommit?: { path: string; sha256: string };
   maxSessions?: number;
+  /** `cotal up --serve`: endpoints the delivery daemon also serves; recorded on the mesh entry. */
+  serve?: readonly string[];
   managerName?: string;
   managerSeatCap?: SeatCap;
+  managerMaxAgents?: number;
   /** #1417 broker-only boot (`--no-manager`): no manager starts with this broker. An `up -f` under
    *  the flag boots the broker + channels and launches NO agents from this host — a manifest's
    *  agents are booted by its manager, so a launch spec under `--no-manager` would promise a boot
@@ -505,6 +554,8 @@ export interface DetachOpts {
     onSpawn(pid: number, startedAt: string): void;
     verify(): Promise<void>;
   };
+  /** The startup lock, when this launch already holds it. The spawn mark journals under that lock. */
+  heldLock?: MaintenanceLock;
 }
 
 /** Prepare the existing broker's local trust, configuration and launch inputs without starting a
@@ -543,7 +594,7 @@ export async function prepareBrokerStart(opts: DetachOpts) {
     let fd: number | undefined;
     try { fd = openBrokerLog(logFile); } finally { if (fd !== undefined) closeSync(fd); }
   }
-  const setup = useAuth ? await authSetup(storeDir, server, space, host, opts.userAuth, transport, opts.rotateSys, opts.maxFileStore, opts.quietBoot, { authTimeout: opts.authTimeout, maxPayload: opts.maxPayload, accountResolver: opts.accountResolver, manager: opts.noManager !== true, logFile, logfileSizeLimit: opts.logfileSizeLimit, logfileMaxNum: opts.logfileMaxNum, wsPort: opts.wsPort }) : undefined;
+  const setup = useAuth ? await authSetup(storeDir, server, space, host, opts.userAuth, transport, opts.rotateSys, opts.maxFileStore, opts.quietBoot, { authTimeout: opts.authTimeout, maxPayload: opts.maxPayload, accountResolver: opts.accountResolver, manager: opts.noManager !== true, logFile, logfileSizeLimit: opts.logfileSizeLimit, logfileMaxNum: opts.logfileMaxNum, wsPort: opts.wsPort, serve: serveAtStart(space, opts.serve, opts.resumeAttempt !== undefined) }) : undefined;
   const maxPayload = setup?.maxPayload ?? opts.maxPayload ?? readBrokerPolicy(root)?.maxPayload;
   const port = Number(new URL(server).port) || 4222;
   // Same rule as the foreground path: every route to a listener names its transport (see
@@ -553,9 +604,10 @@ export async function prepareBrokerStart(opts: DetachOpts) {
   const confPath = setup ? setup.confPath : writeOpenBrokerConf(storeDir, space, { brokerVersion: renderingBinary.version, port, host, transport, maxFileStore: opts.maxFileStore, maxPayload, logFile, logfileSizeLimit: opts.logfileSizeLimit, logfileMaxNum: opts.logfileMaxNum });
   // Trust preparation awaits; the pinned store is checked again before its config is handed back.
   if (opts.existingStore) recheckExistingStore(opts.existingStore, { space, storeDir });
+  const serverName = opts.boundListener?.serverName ?? opts.dnsProof?.name;
   const args = [
     "-c", confPath,
-    ...(opts.boundListener ? ["--name", opts.boundListener.serverName] : []),
+    ...(serverName ? ["--name", serverName] : []),
   ];
   const { path: bin, source, version } = renderingBinary;
   return { root, server, space, useAuth, storeDir, host, transport, setup, maxPayload, confPath, args, bin, source, version };
@@ -578,12 +630,15 @@ export async function startMeshDetached(
   const fd = openBrokerLog(logPath);
   const listenerStartedAt = new Date().toISOString();
   let child: ChildProcess;
-  try { child = spawnBroker(bin, args, { cwd: cotalRoot(), detached: true, stdio: ["ignore", fd, fd] }); }
-  finally { closeSync(fd); }
-  await recordSpawnedListener(child, listenerStartedAt, opts.boundListener);
+  try {
+    child = spawnMarkedListener(cotalRoot(), opts.boundListener, () =>
+      spawnBroker(bin, args, { cwd: cotalRoot(), detached: true, stdio: ["ignore", fd, fd], windowsHide: true }), opts.heldLock);
+    freezeSmokeRestoreListener(child);
+  } finally { closeSync(fd); }
+  await recordSpawnedListener(child, listenerStartedAt, opts.boundListener, opts.heldLock);
   child.unref();
 
-  await awaitSpawnedListener({ child, executable: { path: bin, source, version }, server, space, creds: setup?.creds, tls: transport.kind === "tls-required", log: logPath, boundListener: opts.boundListener });
+  await awaitSpawnedListener({ child, executable: { path: bin, source, version }, server, space, creds: setup?.creds, tls: transport.kind === "tls-required", log: logPath, boundListener: opts.boundListener, heldLock: opts.heldLock, dnsProof: opts.dnsProof });
   const { authService, controlPlane } = await serveReadyListener({
     child, server, space, storeDir, setup, seedFile: opts.seed, transport, maxPayload,
     ...(opts.recreateIssuedStores !== undefined ? { recreateIssuedStores: opts.recreateIssuedStores } : {}),
@@ -592,6 +647,7 @@ export async function startMeshDetached(
     maxSessions: opts.maxSessions,
     managerName: opts.managerName,
     managerSeatCap: opts.managerSeatCap,
+    managerMaxAgents: opts.managerMaxAgents,
     maxFileStore: opts.maxFileStore,
     publicExchange: opts.publicExchange,
     resumeAttempt: opts.resumeAttempt,
@@ -600,6 +656,7 @@ export async function startMeshDetached(
     launch: opts.launch,
     noManager: opts.noManager,
     quietBoot: opts.quietBoot,
+    heldLock: opts.heldLock,
   });
   if (opts.noManager && useAuth && controlPlane) recordOperationWarning(await noManagerCredentialWarning(cotalRoot(), space));
   const delivery = useAuth && deliveryUp(space);
@@ -622,8 +679,10 @@ export async function startMeshDetached(
 /** Refuse a broker address another program holds without answering NATS, such as a web server, as
  *  the controller stack refuses it. nats-server would exit on its bind with only a log line, and the
  *  readiness probe would wait on that program instead. `command` is the start the remedy reruns. */
-export async function assertBrokerAddressFree(server: string, command: string, bindHost?: string): Promise<void> {
-  const conflict = await brokerAddressConflict(server, command, bindHost);
+export async function assertBrokerAddressFree(server: string, command: Parameters<typeof brokerAddressConflict>[1], bindHost?: string, waitForTimeWait = false, bindEndpoint?: string): Promise<void> {
+  const conflict = await brokerAddressConflict(server, command, bindHost, waitForTimeWait ? (address, seconds) => {
+    process.stderr.write(`Waiting up to ${seconds} seconds for TIME-WAIT to clear on the broker address ${address}\n`);
+  } : undefined, bindEndpoint);
   if (!conflict) return;
   throw new CommandFailure("refused", "CONFLICT", `${conflict.message} (bind failed: address already in use); no broker was launched`, {
     target: { root: cotalRoot(), server, bindError: "EADDRINUSE" }, remedy: conflict.remedy,
@@ -639,10 +698,10 @@ export async function assertBrokerAddressFree(server: string, command: string, b
 export function refuseStartOverUserState(open: boolean, userAuth: boolean, space: string): void {
   if (userAuth || !hasUserAuthState(cotalRoot(), space)) return;
   const stateDir = userAuthStateDir(cotalRoot(), space);
-  throw new CommandFailure("refused", "CONFLICT", `space "${space}" has user auth enabled (state under ${stateDir})${open ? ", and --open would serve its streams without auth" : ""}; nothing was started`, {
+  throw localDiagnostic(new CommandFailure("refused", "CONFLICT", `space "${space}" has user auth enabled (state under ${stateDir})${open ? ", and --open would serve its streams without auth" : ""}; nothing was started`, {
     target: { root: cotalRoot(), space },
     remedy: `${open ? "replace --open with --user-auth" : "add --user-auth"} to start it with user auth, or remove ${shellWord(stateDir)} deliberately to disable user auth (existing logins and grants die with it)`,
-  });
+  }));
 }
 
 /** Pin cwd as its own mesh root when the nearest ancestor root already belongs to a DIFFERENT
@@ -670,10 +729,11 @@ export function ensureRootForSpace(space: string, separateRootNeedsPreparation =
   // below, so a refused start leaves nothing behind.
   const prepared = findPreparedSpace(space);
   if (prepared && canonicalRoot(prepared.root) !== canonicalRoot(root)) {
-    const gone = !existsSync(prepared.root);
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `space "${space}" is prepared in ${prepared.root}${gone ? ", which no longer exists" : ""}`, {
+    const problem = projectRootProblem(prepared.root);
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `space "${space}" is prepared in ${prepared.root}${problem ? `, which ${projectRootProblemText(problem)}` : ""}`, {
       target: { space, root: prepared.root },
-      remedy: gone ? `forget it with \`cotal space forget ${space}\`, then start it here` : `start it in its folder with \`cotal up --root ${shellWord(prepared.root)} --space ${space}\`, or \`cotal space forget ${space}\` to start it here`,
+      remedy: problem ? preparedRootRemedy(space, problem, "start it here")
+        : `start it in its folder with \`cotal up --root ${shellWord(prepared.root)} --space ${space}\`, or \`cotal space forget ${space}\` to start it here`,
     });
   }
   // Auth material, a locally started registration, or a preparation names what this root hosts.
@@ -686,7 +746,7 @@ export function ensureRootForSpace(space: string, separateRootNeedsPreparation =
   if (existing.length === 0 || existing.includes(space)) return;
   const names = existing.map((s) => `"${s}"`).join(", ");
   if (root !== cwd) {
-    mkdirSync(join(cwd, ".cotal"), { recursive: true, mode: 0o700 });
+    if (mkdirSync(join(cwd, ".cotal"), { recursive: true, mode: 0o700 }) !== undefined) noteUpProjectCreated(cwd);
     console.log(c.dim(`nearest mesh root ${root} hosts ${names} - making this folder its own root for "${space}"`));
     return;
   }
@@ -776,7 +836,7 @@ export async function claimSpace(space: string, server: string, root: string): P
   if (existing.origin === "manual" || existing.origin === "catalog")
     throw new CommandFailure("refused", "CONFLICT", `space "${space}" is registered to a mesh at ${existing.server} (${existing.root}) - it is ${existing.origin === "catalog" ? "owned by a signed-in space catalog" : "registered by hand"}, so \`cotal up\` neither takes it over nor reclaims the name`, { target, remedy: existing.origin === "catalog" ? "use a different `--space`, or remove access at the IdP and run `cotal sync`" : manualClaimRemedy(space, existing.server) });
   if (relative)
-    throw new CommandFailure("refused", "CONFLICT", `space "${space}" is registered to ${existing.root}, which is not an absolute path - \`cotal up\` did not take the name`, { target, remedy: `drop that record with \`cotal meshes rm ${space}\`, or start this stack under a different \`--space\`` });
+    throw localDiagnostic(new CommandFailure("refused", "CONFLICT", `space "${space}" is registered to ${existing.root}, which is not an absolute path - \`cotal up\` did not take the name`, { target, remedy: `drop that record with \`cotal meshes rm ${space}\`, or start this stack under a different \`--space\`` }));
   if (await isReachable(existing.server)) {
     // A space name is this machine's, so a separate space here needs a name of its own.
     let controller = false;
@@ -845,6 +905,22 @@ export function maxSessionsFor(space: string, explicit?: number): number | undef
   return explicit ?? findMesh(space)?.maxSessions;
 }
 
+/** The endpoints the delivery daemon serves for this mesh: the ones this invocation asked for, else the
+ *  recorded ones, which can be none. `undefined` when nobody chose and no start served any. Every relaunch
+ *  of the daemon reads it, so a restart never quietly stops serving what an earlier start served. */
+export function serveFor(space: string, explicit?: readonly string[]): string[] | undefined {
+  const recorded = explicit ?? findMesh(space)?.serve ?? readServeChoice({ root: cotalRoot(), space });
+  return recorded && [...recorded];
+}
+
+/** The endpoints somebody chose for a start that brings the broker up, or `undefined`. A choice made now is kept for later
+ *  starts. What an earlier start served is no choice, since nobody may have made one. A resumed space keeps what it had,
+ *  so one that served nothing goes on without. */
+export function serveAtStart(space: string, explicit: readonly string[] | undefined, resumed: boolean): string[] | undefined {
+  if (explicit) recordServeChoice({ root: cotalRoot(), space }, explicit);
+  return resumed ? serveFor(space, explicit) ?? [] : readServeChoice({ root: cotalRoot(), space });
+}
+
 /**
  * Did THIS launch bring the broker up, or is it re-recording one that was already there?
  *
@@ -887,6 +963,7 @@ export function recordOurMesh(m: MeshEntry, provenance: Provenance, quietBoot = 
   }
   const nativeHost = nativeMembers.length ? knownStackRecoveryHost() : undefined;
   const recorded: MeshEntry = { ...m, origin, ...(nativeHost !== undefined ? { nativeMembers, nativeHost } : {}) };
+  if (provenance === "started") trustFreshUpProject(m.root);
   recordMesh(provenance === "refresh" ? { ...prior, ...recorded, stoppedByDown: undefined, stoppedWithAgents: undefined } : recorded);
   removePreparedSpace(m.space); // started: the registration is its record now
   if (!usableCurrent) {
@@ -911,16 +988,15 @@ export function seedPersonaAfterUp(root: string, quiet = false): void {
   if (written && !quiet) for (const line of hang("  ", `wrote ${written.what}: ${written.path}`, terminalWidth(process.stdout))) console.log(c.dim(line));
 }
 
-async function waitReady(server: string, creds?: string, tls = false, log?: string): Promise<boolean> {
+async function waitReady(child: ChildProcess, log: string, probe: () => Promise<boolean>): Promise<boolean> {
   // Fifty silent probes is the bound for a broker that is not advancing. A listener that is up, or a
   // broker log that keeps growing or recording a JetStream restore, is evidence the process is still
   // recovering, so the wait continues instead of stopping it at a fixed count.
   let evidence = 0;
   let silent = 0;
   for (let i = 0; silent < 50; i++) {
-    const reachable = await isReachable(server, creds ? { creds } : undefined);
-    if (tls) await refuseUntrustedListener(server, creds);
-    if (reachable) return true;
+    if (child.exitCode !== null || child.signalCode !== null) return false;
+    if (await probe()) return true;
     const { evidence: next, restoring } = brokerRecoveryEvidence(log);
     // Any restore evidence seen during the wait is progress, including evidence already present on
     // the first probe. A restore that has started and not finished is progress on every probe, since

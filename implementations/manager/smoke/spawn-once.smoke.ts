@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { connect } from "@nats-io/transport-node";
 import {
   createSpaceAuth, mintCreds, newIdentity, standaloneConnectOpts, setupSpaceStreams,
-  DEV_OWNER, digestIdToken, epCall, invokeCommand, resolveService, readAcceptedRow, readGoalResult, readGoalIndex, registry,
+  DEV_OWNER, digestIdToken, epCall, invokeCommand, principalKey, resolveService, readAcceptedRow, readGoalResult, readGoalIndex, registry,
   type AgentHandle, type Connector, type EpCaller, type IssuedCaller, type LaunchOpts, type LaunchSpec, type OnceSeat, type Runtime,
 } from "@cotal-ai/core";
 import { authDir, saveSpaceAuth, agentLifecycleSecretFilePaths, mintControlInstrument, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -63,6 +63,14 @@ const relayStub: Connector = {
   kind: "connector", name: "once-stub", requires: ["node"], supportsPrompt: true, supportsTurnRelay: true,
   buildLaunch: (o): LaunchSpec => { kickoffs.set(o.name, o.prompt); return { command: "node", args: [STUB], env: envFor(o) }; },
 };
+const providerFailureSeat = (line: "1x" | "2x"): Connector => ({
+  ...relayStub, name: `once-provider-${line}`,
+  buildLaunch: (o) => ({
+    command: process.execPath,
+    args: ["--import", import.meta.resolve("tsx"), join(repoRoot, "extensions/connector-opencode/smoke/_once-provider-failure-seat.ts"), line],
+    env: { ...envFor(o), COTAL_WORKSPACE_ROOT: workspaceRoot, ...(o.acceptedToken ? { COTAL_ACCEPTED_TOKEN: o.acceptedToken } : {}) },
+  }),
+});
 // Joins presence only after a delay, so a deadline can elapse before the readiness verdict.
 const lateStub: Connector = {
   kind: "connector", name: "once-late-stub", requires: ["node"], supportsPrompt: true, supportsTurnRelay: true,
@@ -134,7 +142,7 @@ const confirmStub: Connector = {
     confirm: "LOAD THE CHANNEL", confirmNotice: "THE CHANNEL IS LIVE", confirmReady: ["input ready"],
   }),
 };
-for (const c of [relayStub, lateStub, silentStub, noRelayStub, retireStub, slowRetireStub, confirmStub]) registry.register(c);
+for (const c of [relayStub, lateStub, silentStub, noRelayStub, retireStub, slowRetireStub, confirmStub, providerFailureSeat("1x"), providerFailureSeat("2x")]) registry.register(c);
 
 let manager: Manager | undefined;
 let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
@@ -235,21 +243,21 @@ try {
     noRelay.ok === false && /once-norelay-stub connector cannot take a once task: it cannot be woken while idle/.test(errorText(noRelay)), noRelay);
   // The admission check the spawn door runs, on the real Claude registration and on stubs.
   const refusal = (c: Connector, runtime: Partial<Runtime> & { kind: string }, once: { deadlineMs?: number }, prompt = "x") =>
-    (manager as unknown as { onceRefusal(c: Connector, r: object, l: Record<string, unknown>, s: undefined, h: object): string | undefined })
+    (manager as unknown as { onceRefusal(c: Connector, r: object, l: Record<string, unknown>, s: undefined, h: object): Promise<string | undefined> })
       .onceRefusal(c, runtime, { prompt, once }, undefined, { onOnce: () => undefined });
   const claude = registry.resolve<Connector>("connector", "claude");
-  const claudeOnCustody = refusal(claude, { kind: "custody" }, {});
+  const claudeOnCustody = await refusal(claude, { kind: "custody" }, {});
   check("a Claude seat on a runtime that does not report how its startup ended is refused, naming the runtime",
     claudeOnCustody === `once: runtime "custody" does not report how a seat's startup ended, which a once seat on the claude connector needs`, claudeOnCustody);
-  const claudeOnPty = refusal(claude, { kind: "pty", reportsStartupOutcome: true }, {});
+  const claudeOnPty = await refusal(claude, { kind: "pty", reportsStartupOutcome: true }, {});
   check("...and admitted on one that does", claudeOnPty === undefined, claudeOnPty);
   // The connector's turn frame: the refusal names what the task renders to, so the limit can be set
   // to that size and one under it, with and without a deadline.
   const framed = (limit: number): Connector => ({ ...relayStub, name: "once-frame-stub", turnFrameLimit: limit });
-  const fits = [{}, { deadlineMs: 60_000 }].map((once) => {
-    const size = Number(/renders to (\d+) characters, over 1\)$/.exec(refusal(framed(1), { kind: "pty" }, once, "y".repeat(500)) ?? "")?.[1]);
-    return { once, size, exact: refusal(framed(size), { kind: "pty" }, once, "y".repeat(500)), over: refusal(framed(size - 1), { kind: "pty" }, once, "y".repeat(500)) };
-  });
+  const fits = await Promise.all([{}, { deadlineMs: 60_000 }].map(async (once) => {
+    const size = Number(/renders to (\d+) characters, over 1\)$/.exec(await refusal(framed(1), { kind: "pty" }, once, "y".repeat(500)) ?? "")?.[1]);
+    return { once, size, exact: await refusal(framed(size), { kind: "pty" }, once, "y".repeat(500)), over: await refusal(framed(size - 1), { kind: "pty" }, once, "y".repeat(500)) };
+  }));
   check("a task that renders to the connector's turn frame exactly is admitted, with and without a deadline",
     fits.every((f) => f.size > 500 && f.exact === undefined) && fits[1]!.size > fits[0]!.size, fits);
   check("...and one character over it is refused, naming both sizes",
@@ -296,6 +304,17 @@ try {
   const read1 = await call("goal-result", { goalId: s1.once!.goalId });
   check("the spawner reads the task's outcome with goal-result", read1.ok === true && (read1.data as { result?: { state?: string } } | undefined)?.result?.state === "succeeded", read1);
 
+  for (const line of ["1x", "2x"]) {
+    const spawn = await spawnOnce({ agent: `once-provider-${line}`, prompt: "hit the provider concurrency limit", once: {} });
+    const task = spawn.once && await resultOf(spawn.once.goalId, 20_000);
+    const answer = task?.data as { status?: string; note?: string } | undefined;
+    check(`OpenCode ${line}: a provider failure after confirmed handoff records a blocked once task`,
+      spawn.terminal?.state === "succeeded" && task?.state === "succeeded" && answer?.status === "blocked" && typeof answer.note === "string" && answer.note.length > 0,
+      { spawn: spawn.terminal?.state, task: task?.state, answer });
+    check(`OpenCode ${line}: the Manager stops that once seat and clears its debt`,
+      spawn.name !== undefined && spawn.seat !== undefined && spawn.once !== undefined && await gone(spawn.name, spawn.seat.handle) && await debtCleared(spawn.once.goalId));
+  }
+
   console.log("\n5. the deadline: a task nobody yields fails `turn-deadline` and its seat is stopped");
   const s2 = await spawnOnce({ prompt: "never answered", once: { deadlineMs: 4_000 } });
   check("the short-deadline once spawn succeeds", s2.terminal?.state === "succeeded" && s2.once?.deadlineAt !== undefined, s2.terminal);
@@ -313,9 +332,28 @@ try {
   check("the task is still served after a sweep, with no deadline on its row", turns3.length === 1 && turns3[0]!.deadlineAt === undefined, turns3);
   const d3 = await call("despawn", {}, { target: { actor: s3.seat!.id, lifecycleUid: s3.seat!.lifecycleUid, mode: "any" } });
   const cancelled3 = await resultOf(s3.once!.goalId, 20_000);
-  check("a despawn ends it: the task is cancelled `despawned` at the proved exit",
-    d3.ok === true && cancelled3?.state === "cancelled" && (cancelled3.data as { reason?: string }).reason === "despawned", { d3, cancelled3 });
+  const requester = principalKey(runner.owner, runner.actor).key;
+  check("a despawn ends it: the task is cancelled `despawned` at the proved exit, naming who asked",
+    d3.ok === true && cancelled3?.state === "cancelled" && (cancelled3.data as { reason?: string }).reason === "despawned"
+      && (cancelled3.data as { requester?: string }).requester === requester, { d3, cancelled3 });
   check("...and the seat is gone and its debt cleared", await gone(s3.name!, s3.seat!.handle) && await debtCleared(s3.once!.goalId));
+
+  console.log("\n6b. a task with a deadline is despawned before it yields: it ends at the exit, not at its deadline");
+  const s3b = await spawnOnce({ prompt: "stopped early", once: { deadlineMs: 120_000 } });
+  const logged: string[] = [];
+  const logError = console.error;
+  console.error = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); logError(...args); };
+  let cancelled3b: Awaited<ReturnType<typeof resultOf>>;
+  try {
+    await call("despawn", {}, { target: { actor: s3b.seat!.id, lifecycleUid: s3b.seat!.lifecycleUid, mode: "any" } });
+    cancelled3b = await resultOf(s3b.once!.goalId, 20_000);
+  } finally { console.error = logError; }
+  check("the task is cancelled `despawned` at the proved exit, long before its deadline, naming who asked",
+    cancelled3b?.state === "cancelled" && (cancelled3b.data as { reason?: string }).reason === "despawned"
+      && (cancelled3b.data as { requester?: string }).requester === requester, cancelled3b);
+  check("...and the manager never says the task waits for its deadline terminal",
+    !logged.some((l) => l.includes(s3b.once!.goalId) && l.includes("deadline terminal")), logged);
+  await gone(s3b.name!, s3b.seat!.handle);
 
   console.log("\n7. the seat dies before it yields: the task is cancelled at the exit, with and without a deadline");
   for (const deadlineMs of [600_000, -1]) {
@@ -382,9 +420,8 @@ try {
   await until(() => retireCalls.length >= 1, 10_000);
   check("its exit asks the connector, naming the seat it launched",
     retireCalls[0]?.seat.name === s7.name && retireCalls[0]?.seat.lifecycleUid === s7.seat!.lifecycleUid && retireCalls[0]?.seat.space === space && retireCalls[0]?.seat.workspaceRoot === workspaceRoot, retireCalls);
-  await wait(1_000);
-  check("a refused proof keeps the debt", retireCalls.length === 1 && (await readGoalIndex(actx, refOf(s7.once!.goalId))) !== undefined);
-  check("...and the turn sweep asks again, and the debt clears on the proof", await debtCleared(s7.once!.goalId) && retireCalls.length === 2 && retireCalls[1]!.indexed, retireCalls.length);
+  check("a refused proof keeps the debt", retireCalls[0]?.indexed === true);
+  check("...and the turn sweep sees the debt still held and clears it on the proof", await debtCleared(s7.once!.goalId) && retireCalls.length === 2 && retireCalls[1]!.indexed, retireCalls.length);
   check("...after which the proof's receipt is discarded", await until(() => discarded.includes(s7.seat!.lifecycleUid), 5_000));
   const s8 = await spawnOnce({ agent: "once-retire-stub", prompt: "dies first", once: {} });
   probe = probeOf(s8.once!.goalId);
@@ -450,6 +487,7 @@ try {
   console.log("\n14. a connector that needs a confirmed startup: its task is served only after the prompt and its notice");
   const errorOf = (t: { data?: unknown } | undefined) => String((t?.data as { error?: string } | undefined)?.error);
   const reasonOf = (t: { data?: unknown } | undefined) => (t?.data as { reason?: string } | undefined)?.reason;
+  const causesOf = (t: { data?: unknown } | undefined) => (((t?.data as { details?: { kind: string; cause?: string }[] } | undefined)?.details) ?? []).filter((d) => d.kind === "ai.cotal.manager.start-failed").map((d) => d.cause).join();
   const opened: string[] = [];
   const O = manager as unknown as { openOnceDelivery(ref: { goalId: string }): void };
   const realOpen = O.openOnceDelivery.bind(manager);
@@ -466,13 +504,33 @@ try {
   check("...and its yield stops the seat", c1.seat !== undefined && await gone(c1.name!, c1.seat.handle));
 
   startupMode = "ready";
-  const c2 = await spawnOnce({ agent: "once-confirm-stub", prompt: "no prompt", once: {} });
+  // The failed spawn and its seat's exit each cancel the task. Each call waits here for the other,
+  // so the two overlap, as they can on a loaded manager.
+  const c2Id = goalId("spawn");
+  const R = (manager as unknown as { turnRelay: { commitOnceCancel(ref: { goalId: string }, reason: string): Promise<void> } }).turnRelay;
+  const realCancel = R.commitOnceCancel.bind(R);
+  let cancelsDue = 2;
+  let bothIn!: () => void;
+  const bothArrived = new Promise<void>((r) => { bothIn = r; });
+  R.commitOnceCancel = async (ref, reason) => {
+    if (ref.goalId === taskOf(c2Id)) { if (--cancelsDue === 0) bothIn(); await Promise.race([bothArrived, wait(15_000)]); }
+    return realCancel(ref, reason);
+  };
+  const cancelErrors: string[] = [];
+  const realError = console.error;
+  console.error = (...a: unknown[]) => { if (String(a[0]).startsWith(`! once task ${taskOf(c2Id)}`)) cancelErrors.push(String(a[0])); realError(...a); };
+  const c2 = await spawnOnce({ agent: "once-confirm-stub", prompt: "no prompt", once: {} }, c2Id);
   const r2 = await resultOf(taskOf(c2.id), 20_000);
   check("a startup that opened its input screen without the prompt fails, saying why",
-    c2.terminal?.state === "failed" && errorOf(c2.terminal) === `${c2.name} joined, but its startup did not show the channel: its startup watch opened its input screen without the prompt, so it cannot take a once task`, c2.terminal);
+    c2.terminal?.state === "failed" && errorOf(c2.terminal) === `${c2.name} joined, but its startup did not show the channel: its startup watch opened its input screen without the prompt, so it cannot take a once task and does not keep running`, c2.terminal);
+  check("...and names one cause, that the startup was not confirmed", causesOf(c2.terminal) === "startup-not-confirmed", c2.terminal?.data);
   check("...its task, never served, is cancelled `launch-failed`, and its seat is gone with its debt cleared",
     r2?.state === "cancelled" && reasonOf(r2) === "launch-failed" && !opened.includes(taskOf(c2.id))
       && c2.seat !== undefined && await gone(c2.name!, c2.seat.handle) && await debtCleared(taskOf(c2.id)), r2);
+  check("...and both cancels, the failed spawn's and the seat exit's, overlap and log no error",
+    cancelsDue <= 0 && cancelErrors.length === 0, { cancelsDue, cancelErrors });
+  R.commitOnceCancel = realCancel;
+  console.error = realError;
 
   // The runtime's gate stops the seat when its watch fails. The launch here reads that outcome only
   // after the seat's exit, the order a loaded manager can see between its polls.
@@ -494,7 +552,8 @@ try {
   const silentTerm = await resultOf(silentId, 45_000);
   const rSilent = await resultOf(taskOf(silentId), 10_000);
   check("a prompt answered with no notice after it fails the spawn at the notice's bound, saying why",
-    silentTerm?.state === "failed" && errorOf(silentTerm) === `${silentName} joined, but its startup did not show the channel: its startup watch failed, so it cannot take a once task`, silentTerm);
+    silentTerm?.state === "failed" && errorOf(silentTerm) === `${silentName} joined, but its startup did not show the channel: its startup watch failed, so it cannot take a once task and does not keep running`, silentTerm);
+  check("...and names one cause, that the startup was not confirmed", causesOf(silentTerm) === "startup-not-confirmed", silentTerm?.data);
   check("...its task, never served, is cancelled `launch-failed` though its seat's exit landed first, and its seat is gone",
     rSilent?.state === "cancelled" && reasonOf(rSilent) === "launch-failed" && !opened.includes(taskOf(silentId))
       && silentSeat !== undefined && await gone(silentName!, silentSeat.handle), rSilent);
@@ -543,10 +602,11 @@ try {
   await despawnPlain(plainConfirmed.name);
   startupMode = "unmatched";
   const plainUnmatched = await plainSpawn(goalId("plain-unmatched"));
-  check("a plain launch fails with the runtime diagnostic when a joined seat never shows the startup prompt",
-    plainUnmatched.terminal?.state === "failed" && errorOf(plainUnmatched.terminal) ===
-      `${plainUnmatched.name}: Cotal startup confirmation failed: prompt "LOAD THE CHANNEL" did not appear within 15000ms.`,
+  check("a plain launch fails with the runtime diagnostic and visible banner when a joined seat never shows the startup prompt",
+    plainUnmatched.terminal?.state === "failed" && errorOf(plainUnmatched.terminal)?.startsWith(
+      `${plainUnmatched.name}: Cotal startup confirmation failed: prompt "LOAD THE CHANNEL" did not appear within 15000ms. Last visible lines: app banner | STUB_JOINED ${plainUnmatched.name} `) === true,
     plainUnmatched.terminal);
+  check("...and names one cause, that the startup was not confirmed", causesOf(plainUnmatched.terminal) === "startup-not-confirmed", plainUnmatched.terminal?.data);
   check("the failed startup is absent from ps", plainUnmatched.name !== undefined && plainUnmatched.ps.ok === true && plainUnmatched.row === undefined, plainUnmatched.ps);
 } finally {
   for (const nc of seatConns) await nc.drain().catch(() => nc.close());
@@ -558,7 +618,7 @@ try {
   await broker.stop().catch(() => {});
 }
 
-const EXPECTED_CELLS = 72;
+const EXPECTED_CELLS = 82;
 console.log(`\n${fail === 0 && pass === EXPECTED_CELLS ? "SPAWN ONCE SMOKE OK ✅" : "SPAWN ONCE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

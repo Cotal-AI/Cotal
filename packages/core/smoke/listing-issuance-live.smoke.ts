@@ -11,7 +11,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
   acceptedBucket, acceptedKey, createSpaceAuth, credsClaims, EpEnvelopeError, ensureIssuedStores, importNativeSubjectPermissions, issuedBucket,
-  listingAcceptedToken, mintCreds, mintGeneration, mintLifecycleUid, newIdentity, openIssuedStore, isReachable,
+  listingAcceptedToken, mintCreds, mintGeneration, mintLifecycleUid, mintPermissionsFor, newIdentity, openIssuedStore, isReachable, permissionsFor, prepareListing,
   type Identity, type IssuedAuthorityRef, type ListingSeam, type MintOpts,
 } from "../src/index.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -51,9 +51,11 @@ try {
 
   const identity = newIdentity();
   const uid = mintLifecycleUid();
+  let firstCreds = "";
   let first = "";
   await check("a static mint with an expiry binds a fresh listing generation and records its whole ceiling", async () => {
     const creds = await mint(identity, uid);
+    firstCreds = creds;
     first = generationOf(creds) ?? "";
     assert.equal(v1Row(creds).length, 1);
     assert.equal(await acceptedGeneration(identity.id, exp), first);
@@ -64,7 +66,45 @@ try {
   });
 
   await check("a same-key re-mint with the identical ceiling reuses the generation", async () => {
-    assert.equal(generationOf(await mint(identity, uid)), first);
+    const creds = await mint(identity, uid);
+    assert.equal(generationOf(creds), first);
+    const pr = { owner: "local", actor: identity.id, connId: identity.id, lifecycleUid: uid };
+    const expected = permissionsFor("agent", space, pr, { listing: { generation: first, acceptedToken: listingAcceptedToken(identity.id, exp) } });
+    const { pub, sub } = credsClaims(creds).nats!;
+    const original = credsClaims(firstCreds).nats!;
+    assert.equal(JSON.stringify({ pub, sub }), JSON.stringify({ pub: original.pub, sub: original.sub }));
+    assert.deepEqual(importNativeSubjectPermissions({ pub, sub }), importNativeSubjectPermissions(expected));
+  });
+
+  await check("an activated listing requires a live generation and cannot reuse a changed ceiling", async () => {
+    const id = newIdentity().id;
+    const pr = { owner: "local", actor: id, connId: id, lifecycleUid: mintLifecycleUid() };
+    const args = { ...pr, uid: pr.lifecycleUid, space, horizon: exp, sources: [], expiresAt: exp };
+    const prepare = (seeActivation: "activated" | "not-activated", opts: MintOpts = {}, connId = id) =>
+      prepareListing(seam, { ...args, connId, seeActivation }, listing => {
+        if (seeActivation === "activated") assert.ok(listing, "an activated issuer must not attempt an unbound mint");
+        return mintPermissionsFor("agent", space, { ...pr, connId }, { ...opts, ...(listing && { listing }), seeActivation });
+      });
+    const fresh = await prepare("activated");
+    await fresh.commit();
+    const generation = await acceptedGeneration(id, exp);
+    assert.ok(generation);
+    const again = await prepare("activated");
+    await again.commit();
+    assert.equal(JSON.stringify(again.permissions), JSON.stringify(fresh.permissions));
+    const changed = { allowPublish: ["different"] };
+    await assert.rejects(prepare("activated", changed), (e: unknown) =>
+      e instanceof EpEnvelopeError && e.code === "permission-denied" && /different ceiling/.test(e.message));
+    assert.equal(await acceptedGeneration(id, exp), generation);
+    const freshId = newIdentity().id;
+    await (await prepare("activated", changed, freshId)).commit();
+    assert.ok(await acceptedGeneration(freshId, exp));
+    await store.retire({ space, owner: pr.owner, actor: pr.actor, uid: pr.lifecycleUid, generation });
+    await assert.rejects(prepare("activated"), (e: unknown) =>
+      e instanceof EpEnvelopeError && e.code === "permission-denied" && /revoked/.test(e.message));
+    const unbound = await prepare("not-activated");
+    assert.deepEqual(unbound.permissions, permissionsFor("agent", space, pr, {}));
+    assert.equal(await acceptedGeneration(id, exp), generation);
   });
 
   await check("a same-key re-mint with a different ceiling carries no listing rows and replaces nothing", async () => {
@@ -72,6 +112,31 @@ try {
     assert.equal(v1Row(creds).length, 0);
     assert.ok(!(credsClaims(creds).nats?.pub?.allow ?? []).some((r) => r.includes(`KV_${acceptedBucket(space)}`)));
     assert.equal(await acceptedGeneration(identity.id, exp), first);
+  });
+
+  await check("a listing extension is fixed at first issuance and keeps both compatible ceilings", async () => {
+    const actor = newIdentity().id, uid = mintLifecycleUid();
+    const pr = { owner: "local", actor, lifecycleUid: uid };
+    const prepare = (connId: string, enabled: boolean) => {
+      const mint = (listing?: import("../src/issued-authority.js").ListingBinding, listingEndpointCalls?: true) =>
+        mintPermissionsFor("agent", space, { ...pr, connId, readerId: connId }, { seeActivation: "activated", ledgerKind: "managed-agent",
+          ...(listing && { listing }), ...(listingEndpointCalls && { listingEndpointCalls }), endpointCapabilities: [{ endpoint: "fixture", command: "ping" }] });
+      return prepareListing(seam, { owner: pr.owner, actor, uid, connId, space, horizon: exp, sources: [], expiresAt: exp,
+        seeActivation: "activated" }, mint, enabled ? { mint: listing => mint(listing, true), sources: [] } : undefined);
+    };
+    const old = await prepare(actor, false);
+    await old.commit();
+    const held = await prepare(actor, true);
+    await held.commit();
+    assert.deepEqual(held.permissions, old.permissions);
+    const freshId = newIdentity().id, fresh = await prepare(freshId, true);
+    await fresh.commit();
+    const again = await prepare(freshId, true);
+    await again.commit();
+    assert.deepEqual(again.permissions, fresh.permissions);
+    const generation = await acceptedGeneration(freshId, exp);
+    assert.ok((fresh.permissions.pub as { allow: string[] }).allow.some(row => row.includes(`.ep.v1.one.fixture.ping.`) && row.includes(`.${generation}.`)));
+    assert.ok((fresh.permissions.pub as { allow: string[] }).allow.some(row => row.includes(`.ep.one.fixture.ping.`)));
   });
 
   await check("a same-key mint for another triple carries no listing rows", async () => {

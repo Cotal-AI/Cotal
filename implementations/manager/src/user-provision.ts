@@ -1,24 +1,26 @@
 import { createHash, randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import {
-  MANAGED_HANDOFF_KIND, assertLifecycleToken, canonicalJson, parsePrincipalKey, principalKey,
-  provisionAgentDurables, resolveAuthProvider, runAgentBearer, rejectionText, attemptCleanup, describeCleanupFailures,
+  DEFAULT_SERVER, MANAGED_HANDOFF_KIND, assertLifecycleToken, canonicalJson, parsePrincipalKey, principalKey,
+  provisionAgentDurables, resolveAuthProvider, runAgentBearer, rejectionText, attemptCleanup, describeCleanupFailures, lifecycleBlockedFrom,
   type CleanupFailure, type CotalEndpoint, type EpCaller, type EpErrorCode, type EpErrorDetail,
   type ManagedLifecycleHandoff, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult,
   type UserAuthLaunch,
 } from "@cotal-ai/core";
 import {
-  agentLifecycleSecretFilePaths, agentSecretKeyForFile, loadMeshes, materializeSecretToFile, userAuthStateDir,
+  agentLifecycleSecretFilePaths, agentSecretKeyForFile, bearerEntryArgv, loadMeshes, materializeSecretToFile, userAuthStateDir,
   type MeshEntry, type UserAuthInfo,
 } from "@cotal-ai/workspace";
 import { caughtEnvelope } from "./turn-relay.js";
-import { pendingEnrollment } from "./pending-enrollment.js";
+import { pendingEnrollment, unlabelled } from "./pending-enrollment.js";
+import { enrolledStarter } from "./recorded-starter.js";
 import type { RunHosting } from "./run-hosting.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { Manager } from "./manager.js";
-import { bearerEntryArgv, localUserAgentScope } from "./preserved-resume.js";
+import { localUserAgentScope } from "./preserved-resume.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+import type { ChannelMode } from "./plugin-channel-mode.js";
 
 type EnrollManagedAgent = (args: {
   requestId?: string;
@@ -34,6 +36,8 @@ export type ManagedEnrollment = Awaited<ReturnType<EnrollManagedAgent>>;
  *  hosted arm. */
 export interface ProvisionUserAgentOpts {
   eventPayloads?: boolean;
+  /** The snapshot this spawn's checks used; the local arm's durables take it too. */
+  channelMode: ChannelMode;
   spawner?: string;
   specOwner?: string;
   subscribe?: string[];
@@ -51,20 +55,22 @@ export interface ProvisionUserAgentOpts {
   delegatedIntent?: { intentId: string; owner: string; parent: string };
   /** The served spawn this enrollment answers, which the hosted arm forwards. */
   spawnRequest?: { served: string; runId?: string };
-  /** Authenticated caller identity, so another caller cannot adopt an unanswered enrollment. */
-  enrollmentCaller?: { owner: string; actor: string };
+  /** The caller as the message server checked it. The hosted arm keeps its identity, so another caller cannot adopt an
+   *  unanswered enrollment. The local arm hands it on with the grant. */
+  caller?: EpCaller;
   /** Called once the host's enrollment answer passed the owner, actor and uid checks, before any
    *  later step, so a caller that must hold the enrolled uid holds it whatever fails after. */
   onEnrolled?: (enrolled: Pick<ProvisionedUserAgent, "owner" | "lifecycleUid" | "files">) => void;
 }
 
-/** A provisioned user-mode agent, from either arm. Only the hosted arm sets `enrolled`. */
+/** A provisioned user-mode agent, from either arm. Only the hosted arm sets `enrolled`, whose `starter` is the one the
+ *  sign-in service stores. */
 export interface ProvisionedUserAgent {
   owner: string;
   lifecycleUid: string;
   files: { actorToken: string; sentinelCreds: string; health: string };
   launch: UserAuthLaunch;
-  enrolled?: { material: ManagedEnrollment; actorToken: string };
+  enrolled?: { material: ManagedEnrollment; actorToken: string; starter?: string };
 }
 
 /** A user-mode provisioning refusal. `refused` is the host's code when the host refused the
@@ -81,7 +87,7 @@ export interface UserProvisionDeps {
   runHosting(): Pick<RunHosting, "runAdmission"> | undefined;
   deprovision(target: TeardownTarget): Promise<void>;
   withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>): Promise<T>;
-  shredUserSecrets(failures: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; health?: string }): Promise<void>;
+  shredUserSecrets(failures: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; control?: string; health?: string }): Promise<void>;
   bearerEntryArgv(): string[];
 }
 
@@ -169,6 +175,7 @@ export class UserProvision {
         store: secrets,
         dir,
         space: this.config.space,
+        broker: { server: this.config.servers ?? DEFAULT_SERVER },
         owner,
         actor: name,
         scope,
@@ -182,6 +189,8 @@ export class UserProvision {
         // This manager attests its own persisted logical instance id: the same id a static slot
         // records as its owner. Recovery binds a managed row to a manager only through this.
         custody: { kind: "local-manager", instanceId: this.managerInstanceId },
+        // A workflow's spawn names its run and is left out: its caller is not the one who started the agent.
+        ...(opts.caller && opts.spawnRequest && opts.spawnRequest.runId === undefined ? { start: { caller: opts.caller, subject: opts.spawnRequest.served } } : {}),
       });
       // Durables + ACL row, LIFECYCLE-keyed (SPEC 13.1) — the same onboarding as static agents minus
       // the mint (a user agent's credential is its bearer, minted by the callout per connect from the
@@ -191,6 +200,7 @@ export class UserProvision {
           subscribe: opts.subscribe,
           allowSubscribe: opts.allowSubscribe,
           role: opts.role,
+          pluginChannelsEnabled: opts.channelMode.enabled,
         }),
       );
       // The store holds the source of truth; the bearer re-exec (`--token-file`) and the launch's
@@ -227,11 +237,14 @@ export class UserProvision {
       // and revokes the grant, but only logs a failed revoke, so the revoke is attempted here first.
       // Each failure joins the refusal, so the caller learns what this spawn left behind.
       const failed: CleanupFailure[] = [];
-      await attemptCleanup(failed, "revoke agent grant", () => provider.revokeAgent({ dir, owner, actor: name }));
+      await attemptCleanup(failed, "revoke agent grant", () => provider.revokeAgent({ dir, owner, actor: name, lifecycleUid: opts.lifecycleUid,
+        heldBy: { kind: "local-manager", instanceId: this.managerInstanceId } }));
       await attemptCleanup(failed, "deprovision", () =>
         this.deps.deprovision({ id: principalKey(owner, name).key, name, lifecycleUid: opts.lifecycleUid, userOwner: owner, secretPaths: files }));
       const leftover = failed.length ? `; cleanup failed: ${describeCleanupFailures(failed)}` : "";
-      return { error: `agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}` };
+      const refusal = caughtEnvelope(e);
+      return { error: `agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}`,
+        ...(failed.length === 0 && refusal?.code === "permission-denied" && refusal.outcome === "not-executed" ? { refused: refusal.code } : {}) };
     }
   }
 
@@ -264,6 +277,9 @@ export class UserProvision {
       return { error: rejectionText(e) };
     }
     const secrets = this.config.secrets;
+    // The spawn request names its run, and the run is admitted for as long as it asks.
+    const starter = opts.delegatedIntent?.parent ?? enrolledStarter(this.remoteAuthority!, opts.spawnRequest && {
+      caller: opts.caller, runStarter: opts.spawnRequest.runId && opts.caller ? this.runHosting?.runAdmission(opts.caller)?.caller : undefined });
     const input = {
       target: {
         actor: name,
@@ -286,7 +302,7 @@ export class UserProvision {
           instanceId: this.managerInstanceId, actor: name, input,
           authority: { target: input.target, owner: this.remoteAuthority!.owner,
             managerLifecycleUid: this.remoteAuthority!.lifecycleUid, specOwner: opts.specOwner, spawner: opts.spawner,
-            caller: opts.enrollmentCaller, runId: opts.spawnRequest?.runId } });
+            caller: opts.caller && { owner: opts.caller.owner, actor: opts.caller.actor }, runId: opts.spawnRequest?.runId } });
       } catch (e) {
         return { error: `agent auth preflight failed for "${name}": ${rejectionText(e)}` };
       }
@@ -305,7 +321,7 @@ export class UserProvision {
       await secrets.put(agentSecretKeyForFile(staged.actorToken, this.config.space), actorToken);
       await materializeSecretToFile(secrets, agentSecretKeyForFile(staged.actorToken, this.config.space), staged.actorToken);
       const saved = pending?.record.input ?? input;
-      if (canonicalJson(saved.target) !== canonicalJson(input.target))
+      if (canonicalJson(unlabelled(saved.target)) !== canonicalJson(unlabelled(input.target)))
         throw new Error(`pending enrollment for "${name}" names different target authority`);
       sent = true;
       // The original observation may have expired, or vanished on a host restart before commit.
@@ -342,6 +358,7 @@ export class UserProvision {
         "--actor", name,
         "--token-file", files.actorToken,
         "--health-file", files.health,
+        ...(material.channelProfile === "service-checked" ? ["--service-checked-channels"] : []),
       ];
       await runAgentBearer(bearerCmd);
       if (pending) await secrets.delete(pending.key);
@@ -349,8 +366,9 @@ export class UserProvision {
         owner: material.owner,
         lifecycleUid: material.lifecycleUid,
         files,
-        launch: { owner: material.owner, actor: name, sentinelCredsPath: files.sentinelCreds, bearerCmd },
-        enrolled: { material, actorToken },
+        launch: { owner: material.owner, actor: name, sentinelCredsPath: files.sentinelCreds, bearerCmd,
+          ...(material.channelProfile === undefined ? {} : { channelProfile: material.channelProfile }) },
+        enrolled: { material, actorToken, starter },
       };
     } catch (e) {
       // Remove launch-file materializations, but retain the pending token and request when the
@@ -370,7 +388,9 @@ export class UserProvision {
       }
       const retained = pending && !discard;
       const leftover = unshredded.length ? `; cleanup failed: ${describeCleanupFailures(unshredded)}` : "";
-      const remedy = retained ? `; the name "${name}" is held by this manager's earlier enrollment. Retry this persona with the same caller to replay it. Once it launches, stop it before changing its authority` : "";
+      const replay = lifecycleBlockedFrom(rejected)?.blockedOp === "retirement"
+        ? ". Once that agent has ended, start it exactly as the first time, or use another name" : ". Retry this persona with the same caller to replay it. Once it launches, stop it before changing its authority";
+      const remedy = retained ? `; the name "${name}" is held by this manager's earlier enrollment${replay}` : "";
       const refusal = !retained && material === undefined && !unshredded.length ? rejected : undefined;
       return {
         error: `agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}${remedy}`,
@@ -394,6 +414,8 @@ export class UserProvision {
   /** The one handoff a delegated seat receives, built from values this manager holds: the
    *  enrollment result, the token it generated, and its own registry record. No path crosses. */
   composeManagedHandoff(enrolled: ManagedEnrollment, actorToken: string): ManagedLifecycleHandoff {
+    if (enrolled.channelProfile === "service-checked")
+      throw new Error("This execution host cannot carry the enrolled service-checked profile. Update the execution host before starting this agent.");
     const record = this.delegatedMeshRecord();
     if (enrolled.agentBearerExchangeUrl !== record.userAuth.endpoints?.url)
       throw new Error(`the host enrolled "${enrolled.actor}" against a different exchange than this manager's registry record pins`);

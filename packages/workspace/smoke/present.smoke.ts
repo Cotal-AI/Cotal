@@ -26,9 +26,10 @@ const {
   workspaceErrorParts,
   wrapWords,
   writeResult,
+  runOperation,
   stderrLines,
 } = await import("@cotal-ai/workspace");
-import type { Report } from "@cotal-ai/workspace";
+import type { OperationScope, Report } from "@cotal-ai/workspace";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -190,6 +191,13 @@ check("a command names itself between backticks, or between a longer run when it
 const tickedPath = wrapWords(`add them to the running stack with ${codeSpan(`cotal team deploy '/srv/tick\`q "dq" $(x)/team.yaml'`)}, or stop it`, 56);
 check("a command between double backticks wraps whole past a backtick in its quoted path",
   JSON.stringify(tickedPath) === JSON.stringify(["add them to the running stack with", "``cotal team deploy '/srv/tick`q \"dq\" $(x)/team.yaml'``,", "or stop it"]), tickedPath);
+const outWord = codeSpan("'/srv/physical`` folder with  spaces/linked.creds'");
+const outReport = renderReport(commandFailureReport(new CommandFailure("refused", "PERMISSION_DENIED", "no credential was written", {
+  remedy: `name the \`--out\` file by a path with no symbolic link in it, such as ${outWord} if that folder is yours`,
+})), "plain", 32);
+check("a narrow Next keeps a quoted path whole when its first word contains backticks", outReport.split("\n").some(line => line.trim() === outWord), outReport);
+const adjacent = wrapWords("try `--out` with a different file, then use `--plain` to inspect the result", 32);
+check("a span closed in its opening word does not absorb prose before the next span", adjacent.every(line => displayWidth(line) <= 32), adjacent);
 const bare = wrapWords("run cotal down --yes then cotal up", 24);
 check("a command outside backticks wraps at its spaces", JSON.stringify(bare) === JSON.stringify(["run cotal down --yes", "then cotal up"]), bare);
 const ticked = wrapWords("the restore left it stopped; start it with `cotal up --space restored-space` in its folder", 30);
@@ -339,6 +347,13 @@ function capture(fn: () => void): { out: string; err: string } {
 const result = { seats: ["a"] };
 const view = (r: typeof result): Report => ({ sections: [{ blocks: [{ kind: "lines", lines: r.seats }] }] });
 const warnings = [{ code: "SCOPE_DENIED", target: { space: "beta" }, message: "beta could not be read" }];
+for (const format of ["json", "plain", "rich"] as const) {
+  const scope: OperationScope = {};
+  const failure = new CommandFailure("failed", "OPERATION_FAILED", "private fixture finding", { target: { space: "alpha" } });
+  const local = capture(() => runOperation(scope, () => writeResult(format, { command: "ps", target: failure.target, result, failure }, view)));
+  check(`${format} keeps the finding local and records only its failure classification`, (local.out + local.err).includes(failure.message) &&
+    scope.reportedFailure?.outcome === failure.outcome && scope.reportedFailure.code === failure.code && Object.keys(scope.reportedFailure).length === 2);
+}
 const asJson = capture(() => writeResult("json", { command: "ps", target: { space: "alpha" }, result, completeness: "partial", warnings }, view));
 const env = JSON.parse(asJson.out);
 check("json writes one envelope with the result", asJson.out.split("\n").filter(Boolean).length === 1 && JSON.stringify(env.result) === JSON.stringify(result) && env.completeness === "partial" && env.warnings[0].code === "SCOPE_DENIED", asJson.out);

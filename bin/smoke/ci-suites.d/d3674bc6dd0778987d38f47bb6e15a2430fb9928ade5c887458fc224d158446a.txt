@@ -1,0 +1,4 @@
+# A steer whose words wait in the connector's own list: the first answer is pending, a repeat reads the
+# state the steer is in, appended reads delivered, dropped reads refused, and a key whose words are
+# pending is held. Against a fake dispatcher with fake timers. No broker.
+smoke:steer-pending

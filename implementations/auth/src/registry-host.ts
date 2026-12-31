@@ -1,20 +1,80 @@
 import { Kvm } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
+import { ClosedConnectionError, RequestError } from "@nats-io/transport-node";
 import {
   CotalEndpoint, DEV_OWNER, EpEnvelopeError, REGISTRY_ENDPOINT, SERVICE_EXITED, SERVICE_READY,
   authorizeServeGrant, epAuthBucket, mintCreds, newIdentity, principalKey, recordsBucket,
   registerServiceInstance, registryClusterArtifacts, registryContractArtifactValues, serveIssuanceGateKv,
-  writeServiceStatus, type RegistryService, type RegistryServiceHandle, type SecretStore,
+  writeServiceStatus, type RegistryService, type RegistryServiceHandle, type RegistryServiceInputs, type SecretStore,
 } from "@cotal-ai/core";
 import { openAuthorityClient, registrationExecutorGrants, type AuthorityClient, type AuthorityClientOpts } from "./authority-client.js";
 import { makeDeliveryAdminHolderEvictor } from "./barrier-evict.js";
+import type { DiscoveryState } from "./discovery-decision.js";
 import { makeDeliveryAdminPrincipalOracle } from "./plane-claim.js";
 import { claimRegistryIdentity } from "./registry-state.js";
 import { contractArtifactReader, registerSelfAuthorizedInstance, selfNameAuthority } from "./service-registration.js";
 import { dataAccountAuth, type ServiceKeys } from "./store.js";
 
-/** This is opened only under the auth lane's held plane claim. The factory gets no signing key. */
-export async function openAuthRegistry(opts: {
+/** How long the close waits for an executor whose request was just rejected to finish closing. */
+const EXECUTOR_CLOSE_SETTLE_MS = 1_000;
+
+/** Write EXITED for a stopping registry. A write lost with its own executor may or may not have reached
+ *  the broker, so it is logged as unconfirmed and not rethrown. Any other failure is rethrown unchanged,
+ *  whatever happens to the connection afterwards. */
+async function publishExited(write: (state: string) => Promise<void>, executor: AuthorityClient | undefined, ended: () => boolean, log: (line: string) => void): Promise<void> {
+  try { await write(SERVICE_EXITED); }
+  catch (error) {
+    // Two loss shapes only, in nats-core 3.5.0: the connection was already closed when the write was
+    // sent, or the request was rejected by that connection's own close, whose RequestError becomes the
+    // cause (muxsubscription.js:76-80, request.js:263-276). A permission denial, no-responders or any
+    // cause type this client does not produce today is not a loss and is rethrown.
+    const loss = error instanceof ClosedConnectionError || (error instanceof RequestError && error.cause instanceof RequestError);
+    if (!loss || !executor) throw error;
+    // nats-core rejects the requests a connection held just before its terminal close resolves.
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    try { await Promise.race([executor.closeClass, new Promise((r) => { settle = setTimeout(r, EXECUTOR_CLOSE_SETTLE_MS); })]); }
+    finally { clearTimeout(settle); }
+    if (!ended()) throw error;
+    log("registry: the exited status is unconfirmed because the registration connection closed during the stop");
+  }
+}
+
+/** Register the registry's serving instance over its executor, reconciling a held gate through the
+ *  delivery oracle and evictor. `available` is checked around every oracle call, so a fence or close
+ *  stops a reconciliation in flight. */
+async function registerRegistryInstance(executor: AuthorityClient, o: {
+  server: string; space: string; dataAccount: ServiceKeys["dataAccount"]; log: (line: string) => void;
+  onConnection?: AuthorityClientOpts["onConnection"]; instanceId: string; serveIdentityId: string;
+  cluster: ReturnType<typeof registryClusterArtifacts>; artifacts: unknown[]; available: () => void;
+}) {
+  const { server, space, dataAccount, log, onConnection, available } = o;
+  const principalOracle = makeDeliveryAdminPrincipalOracle({ server, space, dataAccount, log, onConnection });
+  const evict = makeDeliveryAdminHolderEvictor({ server, space, dataAccount, log, onConnection });
+  return await registerSelfAuthorizedInstance(executor.nc, {
+    space, endpoint: REGISTRY_ENDPOINT, instanceId: o.instanceId,
+    principal: principalKey(DEV_OWNER, o.serveIdentityId).key,
+    clusterDigest: o.cluster.closureDigest, artifacts: o.artifacts,
+    recovery: {
+      probeHolder: async (principal) => {
+        available();
+        const result = await principalOracle(principal);
+        available();
+        return { state: result.state, detail: result.note ?? `delivery principal sweep complete=${String(result.sweepComplete)}` };
+      },
+      evictHolders: async (holders) => {
+        available();
+        const result = await evict(holders);
+        available();
+        return result.map((r) => r.verifiedGone);
+      },
+      log,
+    },
+  }, registerServiceInstance);
+}
+
+type RegistryCustody = { refuse(): void; close(): Promise<void> };
+
+interface RegistryHostOptions {
   server: string;
   space: string;
   store: SecretStore;
@@ -25,10 +85,94 @@ export async function openAuthRegistry(opts: {
   onConnection?: AuthorityClientOpts["onConnection"];
   onFailure: (reason: string) => void;
   /** Retain cleanup before startup has effects, including a failed start whose close must retry. */
-  onCustody: (handle: { refuse(): void; close(): Promise<void> }) => void;
+  onCustody: (handle: RegistryCustody) => void;
   /** Trusted-host fixture option; ordinary endpoint renewal still owns the timer and fenced mint. */
   ttlSeconds?: number;
-}): Promise<{ refuse(): void; close(): Promise<void> }> {
+  /** Trusted source for the non-policy setting. Deployments without a source keep their existing host configuration. */
+  readDiscoveryDecision?: () => Promise<DiscoveryState>;
+  releaseSupported?: RegistryServiceInputs["releaseSupported"];
+  nameBindings?: RegistryServiceInputs["nameBindings"];
+}
+
+/** This is opened only under the auth lane's held plane claim. The factory gets no signing key. */
+export async function openAuthRegistry(opts: RegistryHostOptions): Promise<RegistryCustody & {
+  refreshDiscovery(): Promise<{ state: "on" } | { state: "off"; closed: true }>;
+}> {
+  const controller = new AbortController();
+  const signal = AbortSignal.any([opts.signal, controller.signal]);
+  let running: RegistryCustody | undefined;
+  let serving = false;
+  let tail = Promise.resolve();
+  const source = opts.readDiscoveryDecision;
+  const readDiscovery = source && (async () => {
+    try {
+      const state = await source();
+      if (state === "on" || state === "off") return state;
+    } catch { /* An unreadable source has no decision to apply. */ }
+    return "unknown" as const;
+  });
+  const available = () => {
+    if (signal.aborted) throw new EpEnvelopeError("unavailable", "the registry's auth lane is unavailable");
+  };
+  const stop = async () => {
+    serving = false;
+    await running?.close();
+    running = undefined;
+  };
+  const confirmOff = async () => {
+    const hadLane = running !== undefined;
+    await stop();
+    if (hadLane && await readDiscovery?.() !== "off")
+      throw new EpEnvelopeError("unavailable", "the discovery setting changed during registry close");
+    available();
+    return { state: "off", closed: true } as const;
+  };
+  const refreshDiscovery = () => {
+    const refresh = tail.then(async () => {
+      available();
+      const state = readDiscovery ? await readDiscovery() : "on";
+      available();
+      if (state === "unknown") throw new EpEnvelopeError("unavailable", "the discovery setting is unavailable");
+      if (state === "off") return confirmOff();
+      if (!serving) {
+        await stop();
+        available();
+        await startRegistryLane({ ...opts, ...(readDiscovery ? { readDiscoveryDecision: readDiscovery } : {}),
+          onCustody: (handle) => { running = handle; },
+          onFailure: (reason) => { controller.abort(); opts.onFailure(reason); },
+        });
+        if (readDiscovery) {
+          const current = await readDiscovery();
+          if (current === "off") return confirmOff();
+          if (current === "unknown") {
+            await stop();
+            throw new EpEnvelopeError("unavailable", "the discovery setting changed during registry start");
+          }
+        }
+        serving = true;
+      }
+      available();
+      return { state } as const;
+    });
+    tail = refresh.then(() => {}, () => {});
+    return refresh;
+  };
+  const refuse = () => {
+    controller.abort();
+    running?.refuse();
+  };
+  const close = () => {
+    refuse();
+    const closed = tail.then(stop);
+    tail = closed.then(() => {}, () => {});
+    return closed;
+  };
+  opts.onCustody({ refuse, close });
+  await refreshDiscovery();
+  return { refuse, close, refreshDiscovery };
+}
+
+async function startRegistryLane(opts: RegistryHostOptions): Promise<void> {
   const { server, space, store, dataAccount, implementation, signal, log, onConnection } = opts;
   const ttl = opts.ttlSeconds;
   if (ttl !== undefined && (!Number.isSafeInteger(ttl) || ttl < 5 || ttl > 900))
@@ -42,7 +186,8 @@ export async function openAuthRegistry(opts: {
   let executor: AuthorityClient | undefined;
   let reader: CotalEndpoint | undefined, serverEndpoint: CotalEndpoint | undefined;
   let readerNc: NatsConnection | undefined, servingNc: NatsConnection | undefined;
-  let closing = false, ready = false;
+  let closing = false, ready = false, executorEnded = false, executorClosing = false;
+  let publicationFailure: { error: unknown } | undefined; // kept, so a retried close fails the same way and the claim stays held
   let writeStatus: ((state: string) => Promise<void>) | undefined;
   const refuse = (): void => {
     controller.abort();
@@ -58,7 +203,9 @@ export async function openAuthRegistry(opts: {
   };
   const onAbort = (): void => {
     refuse();
-    // A plane fence must also stop registration/issuance already in progress during startup.
+    // A plane fence must also stop registration/issuance already in progress during startup. That close
+    // is the fence's own, not a second loss.
+    executorClosing = true;
     void executor?.close().catch(failure);
   };
   signal.addEventListener("abort", onAbort, { once: true });
@@ -76,9 +223,14 @@ export async function openAuthRegistry(opts: {
       await Promise.all([...handles].map((h) => h.stop()));
       const failed = stopped.find((r): r is PromiseRejectedResult => r.status === "rejected");
       if (failed) throw failed.reason;
-      if (ready && !signal.aborted) { await writeStatus!(SERVICE_EXITED); ready = false; }
+      if (publicationFailure) throw publicationFailure.error;
+      // Kept before teardown, which runs whatever the publication did, so a teardown that throws cannot drop it.
+      if (ready && !signal.aborted) publicationFailure = await publishExited(writeStatus!, executor, () => executorEnded, log).then(() => undefined, (error: unknown) => ({ error }));
+      ready = false;
+      executorClosing = true;
       await executor?.close();
       signal.removeEventListener("abort", onAbort);
+      if (publicationFailure) throw publicationFailure.error;
     })().catch((error) => { closingPromise = undefined; throw error; });
   };
   opts.onCustody({ refuse, close });
@@ -94,29 +246,10 @@ export async function openAuthRegistry(opts: {
       grants: (id) => registrationExecutorGrants(space, id, REGISTRY_ENDPOINT, instanceId),
       onRenewalFailure: () => failure(new Error("registry registration credential renewal failed")),
     });
+    // A terminal close not caused by this close is a loss: while serving it fences through the registry's path.
+    void executor.closeClass.then(() => { executorEnded = !executorClosing; if (!closing && !executorClosing) failure(new Error("registry registration connection closed")); });
     available();
-    const principalOracle = makeDeliveryAdminPrincipalOracle({ server, space, dataAccount, log, onConnection });
-    const evict = makeDeliveryAdminHolderEvictor({ server, space, dataAccount, log, onConnection });
-    const registration = await registerSelfAuthorizedInstance(executor.nc, {
-      space, endpoint: REGISTRY_ENDPOINT, instanceId,
-      principal: principalKey(DEV_OWNER, serveIdentity.id).key,
-      clusterDigest: cluster.closureDigest, artifacts,
-      recovery: {
-        probeHolder: async (principal) => {
-          available();
-          const result = await principalOracle(principal);
-          available();
-          return { state: result.state, detail: result.note ?? `delivery principal sweep complete=${String(result.sweepComplete)}` };
-        },
-        evictHolders: async (holders) => {
-          available();
-          const result = await evict(holders);
-          available();
-          return result.map((r) => r.verifiedGone);
-        },
-        log,
-      },
-    }, registerServiceInstance);
+    const registration = await registerRegistryInstance(executor, { server, space, dataAccount, log, onConnection, instanceId, serveIdentityId: serveIdentity.id, cluster, artifacts, available });
     available();
     const kvm = new Kvm(executor.nc);
     const records = await kvm.open(recordsBucket(space));
@@ -138,6 +271,11 @@ export async function openAuthRegistry(opts: {
       });
     };
     const auth = dataAccountAuth(space, dataAccount);
+    const readDiscovery = opts.readDiscoveryDecision;
+    const checkListingDiscovery = readDiscovery && (async () => {
+      const state = await readDiscovery();
+      if (state !== "on") throw new EpEnvelopeError("unavailable", "the discovery setting is unavailable");
+    });
     const readerIdentity = newIdentity();
     reader = new CotalEndpoint({
       space, servers: server, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
@@ -182,7 +320,10 @@ export async function openAuthRegistry(opts: {
         onConnection?.(nc, `cotal:registry-serve:${space}`);
         const bind = (async () => {
           available();
-          const handle = await implementation.start({ space, connection: nc, reader: readerNc!, grant, signal: controller.signal, log, onFailure: failure });
+          const handle = await implementation.start({ space, connection: nc, reader: readerNc!, grant, signal: controller.signal, log,
+            onFailure: failure, ...(checkListingDiscovery ? { checkListingDiscovery } : {}),
+            releaseSupported: opts.releaseSupported, nameBindings: opts.nameBindings,
+          });
           handles.add(handle);
           if (controller.signal.aborted) { handle.refuse(); await handle.stop(); }
           void nc.closed().then(() => {
@@ -204,7 +345,6 @@ export async function openAuthRegistry(opts: {
     ready = true;
     await writeStatus(SERVICE_READY);
     available();
-    return { refuse, close };
   } catch (error) {
     await close();
     throw error;

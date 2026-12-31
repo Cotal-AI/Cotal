@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { jetstreamManager } from "@nats-io/jetstream";
 import {
   acquireLock,
   acquireLockAsync,
@@ -9,7 +10,9 @@ import {
   checkConversationSelection,
   DEV_OWNER,
   deprovisionAgent,
+  dialerFor,
   eventChannel,
+  isConversationBaseline,
   isReachable,
   loadAgentFile,
   mintCreds,
@@ -19,7 +22,9 @@ import {
   patternInAllow,
   processStartToken,
   provisionAgent,
+  readPluginChannelSpaceState,
   resolveReadAcl,
+  standaloneConnectOpts,
   type AgentDef,
   type ConversationGrant,
   type ConversationPending,
@@ -28,13 +33,15 @@ import {
   type FlagValues,
   type ParsedArgs,
 } from "@cotal-ai/core";
-import { activateTerminalSeat, defaultPersonaRef, homeCotalDir, issueTerminalSeat, resolveTargetOrThrow, retireTerminalSeat, type MeshTarget } from "@cotal-ai/workspace";
+import { activateTerminalSeat, defaultPersonaRef, homeCotalDir, isWorkspaceTargetError, issueTerminalSeat, resolveTargetOrThrow, retireTerminalSeat, type MeshTarget } from "@cotal-ai/workspace";
 import { withProvisioner } from "../lib/provisioner.js";
+import { CatalogLockRefusal, prepareCatalogCommand } from "./sync.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { displayCmd } from "../lib/self-exec.js";
+import { cliVersion } from "../seed/paths.js";
 import { defaultPersonaFix } from "../lib/default-persona.js";
 import { liveMeshNames } from "../lib/live-names.js";
-import { ConversationRefusal, ConversationRequestError, isUserAppDir, provisionUserApp, retireDeadUserApps, retireUserApp } from "../lib/app-user-identity.js";
+import { ConversationRefusal, ConversationRequestError, isUserAppDir, provisionUserApp, releaseUserApp, retireDeadUserApps, retireUserApp, retireUserAppSession, savedUserAppApproval } from "../lib/app-user-identity.js";
 
 /** Every conversation identity on an open or static mesh has a fresh `mkdtemp` directory with this
  *  prefix, which retire removes. It is made under {@link recordRoot}, which a reboot keeps, so the
@@ -60,14 +67,26 @@ export const appIdentityFlags = [
   { name: "name", type: "string", value: "<name>", description: "provision: the agent name to open, exactly" },
   { name: "space", type: "string", value: "<space>", description: "the mesh to use; defaults as `cotal spawn` does" },
   { name: "dir", type: "string", value: "<dir>", description: "retire: the credential directory provision returned" },
-  { name: "session", type: "string", value: "<id>", description: "provision: the native conversation identity, required" },
+  { name: "session", type: "string", value: "<id>", description: "provision, retire-session or saved-approval: the native conversation identity, required" },
   { name: "events", type: "boolean", description: "provision: a real native transcript source is bound" },
+  { name: "watch-approval", type: "boolean", description: "provision: check an approval without claiming issued material" },
   { name: "selection", type: "string", value: "<json>", description: "provision: channels, role and capabilities to request within your own grant" },
+  { name: "suggest", type: "boolean", description: "provision: on a signed-in mesh whose authority offers suggestions, a new request suggests spawn and run" },
   // Every provision on a signed-in mesh needs a person's approval, with or without this flag. A caller
   // passes it so that an earlier CLI, which opened signed-in identities without approval, refuses
   // the unknown flag first.
   { name: "require-approval", type: "boolean", description: "provision: on a signed-in mesh, the caller accepts only an identity a person approved" },
+  { name: "plugin-release", type: "string", value: "<version>", description: "the release of the plugin calling, which must be this CLI's own" },
 ] as const satisfies readonly FlagSpec[];
+
+/** A plugin a harness keeps loaded across a Cotal update runs the CLI it was set up with, which an
+ *  update may have replaced. A plugin that names its release is refused unless it is this CLI's own,
+ *  so the two never run as a mismatched pair. */
+export function pluginSkew(pluginRelease: string | undefined, cli: string): string | undefined {
+  if (pluginRelease === undefined || pluginRelease === cli) return undefined;
+  return `This chat's Cotal plugin is ${pluginRelease} and the Cotal CLI is now ${cli}. ` +
+    "Finish or pause your chats before restarting the app or gateway to load the updated plugin. If the versions still differ, run Cotal setup again. Nothing was changed.";
+}
 
 /** What the record in a credential directory says. `owner` is the process that ran provision and
  *  `session` the native conversation it serves. `alias` reserves its name before presence starts;
@@ -89,12 +108,12 @@ interface IdentityRecord {
  *  other error leaves the request saved for the next replay. `retryable: false` stops automatic
  *  polling without asserting that the identity was never issued. */
 export type AppIdentityReply =
-  | { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant }
-  | ({ ok: false; pending: true } & ConversationPending)
+  | { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; accessChanged?: true }
+  | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; taken: true }
   | { ok: false; error: string; refused?: ConversationRefusal["decision"]; retryable?: boolean };
 
-function reply(r: AppIdentityReply | { ok: true }): void {
+function reply(r: AppIdentityReply | { ok: true; savedApproval?: string }): void {
   process.stdout.write(`${JSON.stringify(r)}\n`);
   process.exitCode = r.ok ? 0 : 1;
 }
@@ -106,11 +125,22 @@ function errorText(e: unknown): string {
 export async function appIdentity(args: ParsedArgs): Promise<void> {
   const values = args.values as FlagValues<typeof appIdentityFlags>;
   const verb = args.positionals[0];
+  const skew = pluginSkew(values["plugin-release"], cliVersion());
+  if (skew) return reply({ ok: false, error: skew, retryable: false });
   try {
     if (verb === "provision" && args.positionals.length === 1) return reply(await provision(values));
     if (verb === "retire" && args.positionals.length === 1) return reply(await retire(values));
+    if (verb === "release" && args.positionals.length === 1 && values.dir) {
+      releaseUserApp(values.dir);
+      return reply({ ok: true, env: {} });
+    }
+    if (verb === "retire-session" && args.positionals.length === 1 && values.session) {
+      await retireUserAppSession(values.session);
+      return reply({ ok: true, env: {} });
+    }
     if (verb === "reap" && args.positionals.length === 1) return reply(await reap(values));
-    reply({ ok: false, error: "usage: cotal app-identity provision --name <name> [--space <space>] | retire --dir <dir> | reap [--space <space>]" });
+    if (verb === "saved-approval" && args.positionals.length === 1) return reply({ ok: true, savedApproval: await savedUserAppApproval(values.session) });
+    reply({ ok: false, error: "usage: cotal app-identity provision --name <name> [--space <space>] | retire --dir <dir> | release --dir <dir> | retire-session --session <id> | reap [--space <space>] | saved-approval --session <id>" });
   } catch (e) {
     reply({ ok: false, error: errorText(e), ...(e instanceof ConversationRefusal ? { refused: e.decision } : {}),
       ...(e instanceof ConversationRequestError ? { retryable: e.retryable } : {}) });
@@ -129,12 +159,34 @@ function target(space: string | undefined): Promise<MeshTarget> {
 async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<AppIdentityReply> {
   const name = values.name?.trim();
   if (!name) return { ok: false, error: "provision needs --name <name>" };
-  const selection = values.selection === undefined ? undefined : checkConversationSelection(JSON.parse(values.selection));
-  const t = await target(values.space);
-  if (t.mode === "user") {
-    const connection = await provisionUserApp(t, name, values.session, values.events === true, selection);
-    return "pending" in connection ? { ok: false, pending: true, ...connection.pending } : { ok: true, ...connection };
+  const requested: unknown = values.selection === undefined ? undefined : JSON.parse(values.selection);
+  const baseline = isConversationBaseline(requested);
+  const selection = requested === undefined || baseline ? undefined : checkConversationSelection(requested);
+  if (selection && selection.v !== 1) return { ok: false, error: "--selection must be version 1; version 2 is used only where the mesh takes it, and nothing was requested" };
+  let t: MeshTarget;
+  try { t = await target(values.space); }
+  catch (error) {
+    const cause = error instanceof Error ? error.cause : undefined;
+    if (!isWorkspaceTargetError(cause)) throw error;
+    if (values.space !== undefined && cause.code === "unknown-space") {
+      // A conversation can name a space created since the computer last synced. Refresh on a
+      // registry miss only; do not retry an identity or approval operation.
+      // A held catalog lock keeps the lock's own text here, which names the file a person may remove.
+      await prepareCatalogCommand({ positionals: [], raw: [], values: { space: values.space } }, false, "app-identity")
+        .catch((e: unknown) => { throw e instanceof CatalogLockRefusal ? e.cause : e; });
+      t = await target(values.space);
+    } else {
+      if (values.space !== undefined || cause.code !== "ambiguous-target" || !cause.details.spaces?.length) throw error;
+      const choices = cause.details.spaces.map(space => JSON.stringify(space)).join(", ");
+      return { ok: false, error: `Choose a mesh for this conversation: ${choices}. If the person named one, use it; otherwise ask which mesh they want. Call cotal_connect with that name in the space argument. No approval was requested.` };
+    }
   }
+  if (t.mode === "user") {
+    const connection = await provisionUserApp(t, name, values.session, values.events === true, selection, values["watch-approval"] === true, values.suggest === true && !baseline, baseline);
+    return "pending" in connection ? { ok: false, pending: true, watchOnly: true, ...connection.pending, ...(connection.reason ? { error: connection.reason } : {}) } : { ok: true, ...connection };
+  }
+  // An empty request opens only where a person approves it; here it would become the default persona's grant.
+  if (baseline) return { ok: false, error: `an empty capabilities list asks for neither only on a signed-in mesh; on "${t.space}" leave capabilities out or name what you need. Nothing was opened` };
   // What a host that died without retiring left behind is retired first.
   const retired = await retireOrphans();
   return provisionLocal(t, name, values.session, values.events === true, selection, retired);
@@ -151,10 +203,11 @@ function missingPersonaNext(persona: string, t: MeshTarget): string {
 /** The grant a conversation gets on an open or static mesh: the channels, role and capabilities of
  *  the persona a bare `cotal spawn` loads there, or the part of them a selection names. A selection
  *  only narrows, and an item the persona does not hold refuses the whole request. */
-function localGrant(def: AgentDef, selection?: ConversationSelection): { subscribe: string[]; grant: ConversationGrant } {
+function localGrant(def: AgentDef, selection?: ConversationSelection, pluginChannelsEnabled = false): { subscribe: string[]; grant: ConversationGrant } {
   const subscribe = def.subscribe ?? [];
-  const allowSubscribe = resolveReadAcl(subscribe, def.allowSubscribe);
-  const allowPublish = def.allowPublish ?? [];
+  const operatorDefault = def.channelAccess === "starter" ? [">"] : undefined;
+  const allowSubscribe = resolveReadAcl(subscribe, def.allowSubscribe ?? operatorDefault, pluginChannelsEnabled);
+  const allowPublish = def.allowPublish ?? operatorDefault ?? [];
   const role = def.role ?? null;
   const scope = def.capabilities ?? [];
   if (!selection) return { subscribe, grant: { scope, role, allowSubscribe, allowPublish, subscribe: [] } };
@@ -163,13 +216,25 @@ function localGrant(def: AgentDef, selection?: ConversationSelection): { subscri
   if (selection.role !== null && selection.role !== role)
     throw new Error(`the role "${selection.role}" is not within what this mesh's default persona grants; nothing was opened`);
   for (const { channel, access } of selection.channels)
-    if (!patternInAllow(allowSubscribe, channel) || (access === "read-post" && !patternInAllow(allowPublish, channel)))
+    if (!patternInAllow(allowSubscribe, channel, pluginChannelsEnabled) || (access === "read-post" && !patternInAllow(allowPublish, channel, pluginChannelsEnabled)))
       throw new Error(`channel "${channel}" (${access}) is not within what this mesh's default persona grants; nothing was opened`);
   return { subscribe: [], grant: {
     scope: [...selection.capabilities], role: selection.role, subscribe: [], endpoints: [],
     allowSubscribe: selection.channels.map((c) => c.channel),
     allowPublish: selection.channels.filter((c) => c.access === "read-post").map((c) => c.channel),
   } };
+}
+
+async function pluginChannelsEnabledForLocalApp(target: MeshTarget): Promise<boolean> {
+  if (!target.auth) return false;
+  const identity = newIdentity();
+  const creds = await mintCreds(target.auth, identity, "provisioner");
+  const nc = await dialerFor(target.server)({ servers: target.server, ...standaloneConnectOpts({ creds, tls: target.tlsRequired }), inboxPrefix: `_INBOX_${identity.id}`, reconnect: false });
+  try {
+    return (await readPluginChannelSpaceState(await jetstreamManager(nc), target.space)).state.enabled;
+  } finally {
+    await nc.close().catch(() => {});
+  }
 }
 
 /** Open one native conversation's identity on an open or static mesh this computer runs. A static
@@ -200,7 +265,7 @@ async function provisionLocalLocked(t: MeshTarget, name: string, session: string
   const records = localRecords();
   const held = records.find(({ record }) => record.session === session && ownerAlive(record));
   if (held) return { ok: false, error: `this native conversation already has a live identity on "${held.record.space}"; disconnect it before connecting again` };
-  const taken = await liveMeshNames(t, retired);
+  const taken = await liveMeshNames({ ...t, tls: t.tlsRequired }, retired);
   // A bare `cotal up` starts this mesh only in its own folder; anywhere else it starts a new space.
   if (!taken) return { ok: false, error: `the mesh "${t.space}" at ${t.server} is not answering. Start it with \`${displayCmd()} up --root ${shellWord(t.root)}\`.` };
   if (taken.has(name) || records.some(({ record }) => record.space === t.space && record.alias === name))
@@ -214,7 +279,9 @@ async function provisionLocalLocked(t: MeshTarget, name: string, session: string
       return { ok: false, error: `no "${persona}" persona in ${t.personaRoot} for the mesh "${t.space}". ${missingPersonaNext(persona, t)}` };
     throw e;
   }
-  const { subscribe, grant } = localGrant(def, selection);
+  const legacyGrant = localGrant(def, selection);
+  const pluginChannelsEnabled = await pluginChannelsEnabledForLocalApp(t);
+  const { subscribe, grant } = pluginChannelsEnabled ? localGrant(def, selection, true) : legacyGrant;
   const identity = newIdentity();
   const lifecycleUid = mintLifecycleUid();
   // The conversation publishes its own activity on its own event channel, as a spawned seat does.
@@ -244,7 +311,7 @@ async function provisionLocalLocked(t: MeshTarget, name: string, session: string
         acceptedToken = issue.issued.acceptedToken;
         return provisionAgent(prov, auth, identity, {
           subscribe, allowSubscribe: grant.allowSubscribe, allowPublish, ...(grant.role ? { role: grant.role } : {}), capabilities: grant.scope,
-          lifecycleUid, expiresAt: issue.expiresAt, issued: issue.issued, issuance: issue.issuance,
+          lifecycleUid, expiresAt: issue.expiresAt, issued: issue.issued, issuance: issue.issuance, pluginChannelsEnabled,
         });
       });
     });
@@ -288,7 +355,7 @@ export async function retireLocalAppIdentity(dirArg: string): Promise<void> {
       await retireTerminalSeat({ server: t.server, space: t.space, tlsRequired: t.tlsRequired, auth: t.auth },
         { actor: record.id, alias: record.alias, lifecycleUid: record.lifecycleUid });
     const creds = await mintCreds(t.auth, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: record.id, lifecycleUid: record.lifecycleUid } });
-    await deprovisionAgent({ servers: t.server, space: t.space, targetId: record.id, lifecycleUid: record.lifecycleUid, creds });
+    await deprovisionAgent({ servers: t.server, space: t.space, tls: t.tlsRequired, targetId: record.id, lifecycleUid: record.lifecycleUid, creds });
   }
   rmSync(join(dir, "agent.creds"), { force: true });
   rmSync(join(dir, RECORD), { force: true });

@@ -11,8 +11,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { namedSeatHomeDir } from "@cotal-ai/core";
+import { isJcodeSessionId } from "./managed-session.js";
 
-const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/;
 const MARKER = "cotal-resume.json";
 /** Reads of a session that keeps changing under the fork before it is refused as unstable. */
 const STABLE_READ_ATTEMPTS = 5;
@@ -23,9 +24,7 @@ const TITLE_MAX = 1024;
 /** The seat's private Jcode home under `root` (the launch's COTAL_JCODE_HOME), keyed by space and
  *  name. host.ts claims it; buildLaunch reads it to see whether the seat already owns its fork. */
 export function jcodeSeatHome(root: string, space: string, name: string): string {
-  const slug = `${space}-${name}`.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-  const key = createHash("sha256").update(`${space}\0${name}`).digest("hex").slice(0, 12);
-  return join(root, ".cotal", "jcode", `${slug || "agent"}-${key}`);
+  return namedSeatHomeDir(root, "jcode", space, name);
 }
 
 /** The seat's record of its fork (source, fork, title, transcript hash), which the manager reads
@@ -34,15 +33,22 @@ export function jcodeForkRecordPath(seatHome: string): string {
   return join(seatHome, MARKER);
 }
 
-interface JcodeForkSource {
+export interface JcodeForkSource {
   sessionId: string;
   title?: string;
   /** sha256 over the source snapshot bytes followed by its journal bytes, as read. */
   transcriptSha256: string;
+  /** The `updated_at` of the last save folded in, as Jcode wrote it. */
+  updatedAt: string;
   messages: unknown[];
   compaction?: unknown;
   systemPrompt?: unknown;
   model?: unknown;
+  /** The session's metadata as of the last save folded in, for the saved-session listing. */
+  workingDir?: string;
+  isDebug: boolean;
+  status?: unknown;
+  lastPid?: number;
 }
 
 function code(error: unknown): string {
@@ -150,7 +156,7 @@ function readOptional(path: string, refuse: (why: string) => never): Buffer | un
  * snapshot and adds no message it already holds, and refused as unstable when that does not happen.
  */
 export function readJcodeForkSource(sourceHome: string, sessionId: string): JcodeForkSource {
-  if (!SESSION_ID.test(sessionId) || sessionId.includes(".."))
+  if (!isJcodeSessionId(sessionId))
     throw new Error(`jcode connector: cannot resume ${JSON.stringify(sessionId)}: not a Jcode session id`);
   const snapshotPath = join(sourceHome, "sessions", `${sessionId}.json`);
   const journalPath = join(sourceHome, "sessions", `${sessionId}.journal.jsonl`);
@@ -211,6 +217,8 @@ function parseJcodeSource(
     }
   };
   const snapshotAt = checkFields(snapshotPath, session);
+  let updatedAt = session.updated_at as string;
+  let meta: Record<string, unknown> = session;
   const messages = [...(session.messages as unknown[])];
   checkMessages(snapshotPath, messages);
   const seen = new Set(messages.map((message) => (message as { id: string }).id));
@@ -237,6 +245,8 @@ function parseJcodeSource(
     }
     for (const key of ["title", "system_prompt", "compaction", "model"]) session[key] = entry.meta[key] ?? null;
     messages.push(...(appended as unknown[]));
+    updatedAt = entry.meta.updated_at as string;
+    meta = entry.meta;
   }
   // The manager records the title with the fork's provenance, so a title it cannot keep is refused
   // here, before launch, rather than dropping the provenance after the seat has forked.
@@ -248,11 +258,60 @@ function parseJcodeSource(
     sessionId,
     ...(typeof session.title === "string" ? { title: session.title } : {}),
     transcriptSha256: hash.digest("hex"),
+    updatedAt,
     messages,
     compaction: session.compaction ?? undefined,
     systemPrompt: session.system_prompt ?? undefined,
     model: session.model ?? undefined,
+    ...(typeof meta.working_dir === "string" ? { workingDir: meta.working_dir } : {}),
+    isDebug: meta.is_debug === true,
+    status: meta.status,
+    ...(typeof meta.last_pid === "number" && Number.isSafeInteger(meta.last_pid) ? { lastPid: meta.last_pid } : {}),
   };
+}
+
+/** The format a live export names in `cotal_export`, which no Jcode save writes. */
+const LIVE_FORMAT = "cotal-jcode-live-session/1";
+
+/**
+ * The running seat's session as one Jcode snapshot with its journal folded in, for a live fork: what
+ * {@link readJcodeForkSource} reads from `home`, written back as a single save with the seat's
+ * directory. The same session read twice gives the same bytes, so their digest is the fork's revision.
+ */
+export function jcodeLiveSnapshot(home: string, sessionId: string, cwd: string): string {
+  return jcodeExport(readJcodeForkSource(home, sessionId), cwd);
+}
+
+/** One read session as a single save with `cwd` as its directory: the bytes a fork carries. */
+export function jcodeExport(source: JcodeForkSource, cwd: string): string {
+  const sessionId = source.sessionId;
+  return JSON.stringify({
+    cotal_export: LIVE_FORMAT,
+    id: sessionId,
+    title: source.title ?? null,
+    updated_at: source.updatedAt,
+    messages: source.messages,
+    ...(source.systemPrompt !== undefined ? { system_prompt: source.systemPrompt } : {}),
+    ...(source.compaction !== undefined ? { compaction: source.compaction } : {}),
+    ...(source.model !== undefined ? { model: source.model } : {}),
+    working_dir: cwd,
+  });
+}
+
+/** A live export the Manager approved, checked the way a saved session is read, and against the
+ *  launch's session and directory. Its digest is the fork's transcript hash. */
+export function readJcodeLiveSnapshot(bytes: Buffer, sessionId: string, cwd: string): JcodeForkSource {
+  const refuse = (why: string): never => {
+    throw new Error(`jcode connector: the approved live session does not match this launch: ${why}`);
+  };
+  if (!isJcodeSessionId(sessionId)) refuse("not a Jcode session id");
+  let text = "";
+  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { refuse("it is not UTF-8"); }
+  let header: Record<string, unknown> | undefined;
+  try { header = JSON.parse(text) as Record<string, unknown>; } catch { header = undefined; }
+  if (!isRecord(header) || header.cotal_export !== LIVE_FORMAT || header.working_dir !== cwd)
+    refuse("it is not a live export of a session in this directory");
+  return parseJcodeSource(sessionId, "the approved live session", "", bytes, undefined, refuse) ?? refuse("it cannot be read");
 }
 
 export interface JcodeFork {
@@ -300,7 +359,7 @@ export function ownedJcodeFork(seatHome: string, sessionId: string): ForkMarker 
     throw new Error(`jcode connector: ${markerPath} is not valid JSON (${(error as Error).message}); remove it to fork session ${sessionId} again`);
   }
   if (!isRecord(marker)) throw new Error(`jcode connector: ${markerPath} is not a fork record; remove it to fork session ${sessionId} again`);
-  if (marker.source !== sessionId || typeof marker.fork !== "string" || !SESSION_ID.test(marker.fork) ||
+  if (marker.source !== sessionId || !isJcodeSessionId(marker.fork) ||
       !existsSync(join(seatHome, "sessions", `${marker.fork}.json`)))
     return undefined;
   return { source: marker.source, fork: marker.fork, ...(typeof marker.title === "string" ? { title: marker.title } : {}),
@@ -318,18 +377,29 @@ export function markJcodeForkBriefed(seatHome: string, sessionId: string): void 
  * Give the seat its fork of `sessionId`. A seat home that already forked the same source keeps that
  * fork, the same way a restarted seat continues its own session rather than starting over (#789).
  */
-export function forkJcodeSession(opts: { sourceHome: string; sessionId: string; seatHome: string; cwd: string }): JcodeFork {
+export function forkJcodeSession(opts: {
+  sourceHome?: string;
+  /** A live export and the source session it holds; `sessionId` is then the opaque reference the
+   *  seat records instead of the source session's id. */
+  snapshot?: { bytes: Buffer; sessionId: string };
+  sessionId: string;
+  seatHome: string;
+  cwd: string;
+}): JcodeFork {
   const sessions = join(opts.seatHome, "sessions");
   const owned = ownedJcodeFork(opts.seatHome, opts.sessionId);
   if (owned)
     return { forkId: owned.fork, ...(owned.title !== undefined ? { title: owned.title } : {}), transcriptSha256: owned.transcriptSha256, created: false, briefed: owned.briefed };
-  const source = readJcodeForkSource(opts.sourceHome, opts.sessionId);
+  if ((opts.snapshot === undefined) === (opts.sourceHome === undefined))
+    throw new Error("jcode connector: a fork needs either a source home or an approved live session");
+  const source = opts.snapshot ? readJcodeLiveSnapshot(opts.snapshot.bytes, opts.snapshot.sessionId, opts.cwd) : readJcodeForkSource(opts.sourceHome!, opts.sessionId);
+  const parent = opts.snapshot?.sessionId ?? opts.sessionId;
   const now = new Date().toISOString();
-  const word = /^session_([^_]+)_/.exec(opts.sessionId)?.[1] ?? "fork";
+  const word = /^session_([^_]+)_/.exec(parent)?.[1] ?? "fork";
   const forkId = `session_${word}_${Date.now()}_${randomBytes(8).toString("hex")}`;
   const fork = {
     id: forkId,
-    parent_id: opts.sessionId,
+    parent_id: parent,
     title: null,
     created_at: now,
     updated_at: now,

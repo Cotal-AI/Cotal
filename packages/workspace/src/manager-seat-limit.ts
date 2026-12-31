@@ -1,0 +1,1 @@
+export const MAX_MANAGER_MAX_AGENTS = 120;

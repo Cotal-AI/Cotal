@@ -1,2 +1,3 @@
 test/render/artifacts/
 src-tauri/installers/installer.nsi
+src-tauri/msi-version.json

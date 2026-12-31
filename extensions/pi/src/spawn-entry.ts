@@ -1,8 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { requireSpawnDiscovery } from "./spawn-discovery.js";
-import cotalMesh from "./standalone.js";
+import { bindSpawnSkillHost, requireSpawnDiscovery } from "./spawn-discovery.js";
+import { cotalProgram } from "./entry.js";
 
-export default function spawnedCotalMesh(pi: ExtensionAPI): Promise<void> {
+export default async function spawnedCotalMesh(pi: ExtensionAPI): Promise<void> {
   requireSpawnDiscovery();
-  return cotalMesh(pi);
+  await bindSpawnSkillHost();
+  return cotalProgram(import.meta.url, "./standalone.js").default(pi);
 }

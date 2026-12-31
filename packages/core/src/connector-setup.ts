@@ -18,10 +18,18 @@ export interface ConnectorSetupInput {
   /** The argv that runs this Cotal CLI, `[node, ...loaderFlags, entry]` by absolute path, so an asset
    *  the action installs can run the CLI without `cotal` on its PATH. */
   readonly cotal: readonly string[];
+  /** Finds the Node, by absolute path, that runs the integration's own server and helpers for as long as a chat is open, when
+   *  it must not be the one in `cotal`. Only an integration that keeps such a process calls it, before it writes anything. It
+   *  throws when that Node can't be made or trusted: setup then fails, and a refresh is deferred. */
+  readonly chatNode?: () => string | undefined;
   /** Report a setup write for the command's receipt after it succeeds. */
   readonly wrote?: (what: string, path: string) => void;
   /** Prepare an unattended machine host without changing its Desktop or project integration. */
   readonly machineHost?: boolean;
+  /** Absolute harness paths that the machine Manager already resolved and pinned. */
+  readonly resolvedBinaries?: Readonly<Record<string, string>>;
+  /** The host's application PATH for looking up the harness and running its commands. Absent when the host uses its own PATH. */
+  readonly resolvedPath?: string;
   /** Current authored skills for refreshing an already installed skills integration. */
   readonly skills?: ConnectorSkillsSetupInput;
   /** The space setup is for, when its members sign in. */
@@ -71,6 +79,10 @@ export interface ConnectorAssist {
 
 /** Generic Cotal inputs a provider's status check compares against. */
 export interface ConnectorStatusInput {
+  /** Application search path used by the host to discover this harness. */
+  readonly resolvedPath?: string;
+  /** Executables the host already resolved for this connector, keyed by harness; report on supplied executables instead of looking them up on PATH. */
+  readonly resolvedBinaries?: Readonly<Record<string, string>>;
   /** The running CLI's release, the version connector-installed assets are expected at. */
   readonly version: string;
   /** The command that repairs connector skills on this machine. */
@@ -82,6 +94,8 @@ export interface ConnectorStatusInput {
 /** One machine-status row a provider reports for its harness. `ok` renders green, `warn` yellow,
  * `error` red and `off` dim. */
 export interface ConnectorStatusRow {
+  /** Rows required for personal chat setup. Unmarked diagnostics do not establish readiness. */
+  readonly action?: "connector";
   readonly label: string;
   readonly state: "ok" | "warn" | "error" | "off";
   readonly text: string;
@@ -99,7 +113,7 @@ export interface ConnectorSetupProvider extends Extension {
   /** Optional bounded native readiness check, including an app-bundled executable outside PATH.
    * Overrides the setup executable check, not the connector's managed-launch requirements. Evaluated
    * at setup discovery/action boundaries, never during registration. Refresh obligations bypass it. */
-  readonly available?: () => boolean;
+  readonly available?: (resolvedPath?: string) => boolean;
   readonly connector?: ConnectorSetupAction<ConnectorSetupInput>;
   /** Brings what {@link connector} installed earlier up to this release and installs nothing new. A
    * repeat `cotal setup` and `cotal update` run it, so an upgrade reaches the harness's own copy. */
@@ -112,6 +126,12 @@ export interface ConnectorSetupProvider extends Extension {
   /** Read-only health of what this provider installs, for `cotal status` and the setup card. A
    * property so a narrowed `input` fails to compile, as {@link ConnectorSetupAction.run} explains. */
   readonly status?: (input: ConnectorStatusInput) => readonly ConnectorStatusRow[];
+  /** Whether {@link refresh} has work to do: `true` when an installed integration is stale or its installed files are
+   * missing, `false` when every one is current or none is installed, `undefined` when it cannot tell. An automatic
+   * update or service start runs the refresh only on `true`; `undefined` starts nothing and writes nothing. Read-only and
+   * synchronous: it starts no process, writes nothing, takes no lock, never throws and never waits. A property for the
+   * reason {@link status} is one. */
+  readonly refreshOwed?: (input: ConnectorStatusInput) => boolean | undefined;
 }
 
 /** The setup surface of an application people drive Cotal agents from, such as an ACP client, rather

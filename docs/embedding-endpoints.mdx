@@ -12,7 +12,40 @@ The wire requirements are in [SPEC §6](../SPEC.md#6-presence-and-discovery) and
 Each endpoint keeps its roster, watch freshness and write diagnosis in one internal presence component.
 Applications use the `CotalEndpoint` methods and events described here.
 
+`dmHistory({ throwOnDenied: true })` rejects if the broker refuses access to the space's DM backlog. An empty successful read
+does not represent a refusal. `dmHistoryOf()` reports a broker refusal as `denied` instead.
+
 ## Channel history [#channel-history]
+
+`channelRoutingMode()` returns `"legacy"` when all channels use CHAT and `"isolated"` when
+plugin channels use EXT. It returns `undefined` until the current connection has a known route.
+Authenticated clients with an `endpoint` card can set `readChannelRoutingProjection: true` to
+read the route on each connection. Without permission to read it, the mode stays unknown.
+
+Use `await endpoint.channelFrontier(channel)` to mark where to start reading new posts. It returns
+the CHAT stream position for ordinary chat or the last matching EXT sequence for a plugin channel
+(zero if empty). It rejects reserved names while the route is unknown. Keep positions separate
+across streams and take a new reading after the route changes.
+
+For one concrete plugin channel in isolated mode, save the result of
+`await endpoint.channelFrontier(channel, { bindEpoch: true })`. Pass the whole
+`{ space, channel, epoch, seq }` to `await endpoint.recallChannel(channel, position)`.
+Both calls check the routing projection before and after the read. They reject if the
+route is unknown or the epoch changes. A number alone has no epoch check.
+
+Recall starts after `seq` and omits the reader's own posts. Match `messages[i]` to
+`seqs[i]`. Treat `unanswered` as no answer and `dropped` as possible loss. On rejection,
+keep the saved position for reconciliation. Taking a new frontier skips retained posts.
+
+For a plugin channel, `dropped: false` means no gap was observed from `seq` through the last
+position the read fetched. It gives no assurance beyond that position, because a removed post
+with nothing retained above it cannot be detected. An answered read that fetches nothing above
+`seq` also answers `false`.
+
+Posts that the read fetches but does not return, such as the reader's own, still count at
+their positions. An empty `messages` can therefore come with either answer. It is `false`
+when the fetched positions run from `seq + 1` without a hole, and `true` when one is missing,
+for example when the reader's own post is the only one fetched and it sits above `seq + 1`.
 
 `multiChannelHistory(channels, { limit, signal })` returns the newest matching chat messages,
 oldest first by stream sequence. Each row contains `{ channel, seq, msg }`. The channel comes
@@ -37,7 +70,7 @@ Optional metadata has the following meaning:
 | Field | Meaning |
 |---|---|
 | `activity` | The peer's description of its current work. |
-| `condition` | A structured cause reported by the agent application, such as `rate_limit`, `approval`, or `input`. Missing means no cause was reported. The shared connector clears it when the agent next enters `working`. |
+| `condition` | A structured cause reported by the agent application, such as `rate_limit`, `approval`, or `input`. Missing means no cause was reported. Everyone in the space reads its `message`, so keep a provider's or program's own text out of it: `reportedCondition` builds a condition with a fixed sentence for the code. The shared connector clears it when the agent next enters `working`. Offline records omit `approval` and `input`, since an offline process waits on no one, and keep any other code. |
 | `activeAt` | Epoch milliseconds of the last reported work event, such as a token or tool call. Missing means no work event was reported. `noteActivity` records the event locally. The next heartbeat publishes it. |
 | `statusSince` | Epoch milliseconds when either status or activity last changed. A heartbeat or repeated report leaves it unchanged. Offline records omit it because a stale heartbeat does not establish a departure time. |
 | `activitySince` | Epoch milliseconds when the current activity was set. A status change or heartbeat leaves it unchanged. |
@@ -70,13 +103,13 @@ A missing observation means unknown. A change to runtime metadata notifies prese
 The endpoint rejects a presence row when any of these checks fails:
 
 - The row and `card` are objects, and `card.id` equals the KV key.
-- `card.name` is a non-blank string, and `status` is one of `idle`, `waiting`, `working`, or `offline`.
+- `card.name` is a non-blank string, and `status` is one of `idle`, `waiting`, `working`, `asleep`, or `offline`.
 - `ts` is a finite number.
 - Each present `card.role`, `activity`, and `attention` is a string.
 - A present `condition` is an object with a string `code`.
 - A present `prompts` is an object with non-negative integer `open` and `seq`.
 
-A rejection uses the recoverable warning path.
+A rejection uses the recoverable warning path. An unknown status is reported once per key and status instead of on each heartbeat.
 A `condition` of `null`, a bare string, or an object without `code` is rejected.
 These checks prevent a malformed timestamp from leaving a row live indefinitely and a nonstring display value from breaking roster rendering.
 They are separate from the timestamp checks used to render optional ages.
@@ -88,7 +121,11 @@ Agent seats call `CotalEndpoint.readPresence()` when a tool needs a roster. Batc
 
 A failed read leaves a last-known roster. A DM or mention with a name that the failed read cannot verify refuses with that same reason. A name verified by an earlier read remains accepted. Watching managers, delivery, chat, and dashboard endpoints retain their transition watches.
 
-A consuming endpoint that reads presence on demand reads the channel registry on demand too. It reads once at connect, and `listChannels()`, `joinChannel()` and `leaveChannel()` read again first. Call `CotalEndpoint.readChannels()` before `getChannelConfig()` or `channelReplay()` when the answer must be current. It needs `$JS.API.DIRECT.GET.KV_cotal_channels_<space>`, which issuers mint from 0.116.0; an older credential is refused with the grant named.
+A consuming endpoint that reads presence on demand reads the channel registry on demand too. It reads once at connect, and `listChannels()` and `joinChannel()` read again first. Call `CotalEndpoint.readChannels()` before `getChannelConfig()`, `channelConfigs()` or `channelReplay()` when the answer must be current. `readChannels()` needs `$JS.API.DIRECT.GET.KV_cotal_channels_<space>`, which issuers mint from 0.116.0; an older credential is refused with the grant named.
+
+`channelConfigs()` returns the settings of every channel at once, by channel name. It answers from the endpoint's memory, sends no request to the broker and needs no grant of its own.
+
+An authenticated agent endpoint also reads the channel registry's routing key once each time it connects, and a credential built from your own permission table needs publish on `$JS.API.STREAM.MSG.GET.KV_cotal_channels_<space>` for it. The stock auth callout grants this row. Without it the connect fails with `channel-registry-read-refused`, which names the subject to allow. A timeout or a missing bucket is not reported this way.
 
 ## Presence diagnosis [#presence-view-and-write-diagnosis]
 
@@ -164,14 +201,17 @@ The complete reply, responder-state, grant, reply-target validation, and rebindi
 
 `servePrincipal({ handlers })` serves this process's `agent` endpoint on the principal route: the
 core-defined command set about this process, whose cluster and compiled contracts are
-`AGENT_CLUSTER` and `AGENT_CONTRACTS`. The cluster is at revision 4: `prompts`, `prompt` and
+`AGENT_CLUSTER` and `AGENT_CONTRACTS`. The cluster is at revision 7: `prompts`, `prompt` and
 `prompt-answer` admit the `owner` and `grant` words, and `commands`, `command`, `command-cancel`,
-`command-state`, `interrupt` and `set-name` admit `owner` only.
-It takes no endpoint or cluster, and refuses either. It throws on an open mesh, under a static
-credential, without a lifecycle UID, for handlers that are not the cluster's commands with those
-contracts, and when another endpoint in the process already serves `agent` for the lifecycle.
+`command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model` and `set-label` admit
+`owner` only.
+It takes no endpoint or cluster, and refuses either. It serves under a user-auth or static
+credential and on an open mesh. It throws without a lifecycle UID, for handlers that are not the
+cluster's commands with those contracts, and when another endpoint in the process already serves
+`agent` for the lifecycle.
 The returned `ready` resolves only after the broker accepted the subscription. It rejects when the
-credential holds no serve row, which a credential minted before this release does not. The serve
+credential holds no serve row, as one minted before the rows existed does not. On a static space a
+renewal keeps that, so the agent serves once it is respawned. The serve
 subscribes again after every reconnect, and a refusal there resolves `failed` and is reported on
 `warning`. `stop()` unsubscribes and waits for the handlers in flight, and the endpoint's own
 `stop()` does the same for every serve before it closes the connection. Each handler gets a `signal`
@@ -192,13 +232,19 @@ Each serve of `agent` takes a fresh `seq` when it starts and shows `{ open: 0, s
 `callPrincipal({ endpoint, principal, command, authority, args, deadlineMs })` calls one command as
 this endpoint's caller. `principal` is the addressed process: owner, actor, lifecycle UID and the
 `runtime.id` its presence publishes. `authority` is `owner` or `grant`, the word this credential's
-row covers. The `agent` contracts and `describe` are built in; another endpoint needs `contract`.
+row covers. A signed-in person's interactive credential holds the `owner` rows. On a static space,
+`openAgentCaller({ space, server, auth, name })` from `@cotal-ai/workspace/view` returns an unstarted
+endpoint that holds them and nothing else, minted from the space's signing key. An open mesh checks
+no row. The `agent` contracts and `describe` are built in; another endpoint needs `contract`.
 The agent's own refusal comes back as a reply with `ok: false`. A message from another head, a
 stored message on the reply read, and any message on the no-responders sentinel other than the
 broker's no-responders status are not the reply, and the call keeps waiting. It throws `unavailable` when
 no process serves that address, `permission-denied` when this credential holds no row, and
 `deadline-exceeded` when no reply came. A `deadlineMs` over 30000 throws `bad-request` before
-anything is published. The subjects, rows and refusals are in
+anything is published. A request larger than this connection's `max_payload` throws
+`resource-exhausted`, `not-executed`, before anything is published, and its
+`ai.cotal.ep.request-size` detail (`requestSizeFrom(error)`) gives the request's `bytes` and the
+connection's `limit`. The subjects, rows and refusals are in
 [SPEC §13.21](../SPEC.md#1321-principal-route), and the commands in
 [SPEC §13.22](../SPEC.md#1322-the-agent-endpoint).
 
@@ -252,6 +298,25 @@ Readiness updates, renewal and release use the broker's revision as their compar
 `watchDeliveryLease` reports puts and deletions for one shard and returns a stop handle.
 Its intent survives a connection replacement. Stop and reconnect settle in-flight watch binds and retire owned consumers before closing their connection.
 The watch reports state changes. The caller decides whether it still owns the shard.
+
+## Membership watch
+
+`watchMembership()` replays the latest entries when it starts or rearms, then follows live updates.
+When the transport reconnects, the endpoint checks each watch. If the stream is the one the watch was armed on and the broker still has its consumer, the watch keeps it and replays nothing. The check sends two requests per watch, the stream status and the consumer info. If the stream changed or the consumer is gone, because the broker restarted, the consumer expired during a long disconnect, or the store was recreated, the endpoint rearms the watch at once. In the restart test the first delivery after the broker is back comes within 15 seconds of the restart, and the runs measured 2 seconds.
+One case is not checked on the broker. The client library recreates an ordered consumer by itself after a gap, under a new name, and reports the new name only when the broker has answered. While the name it holds differs from the one the endpoint recorded, the check sends only the stream status request and leaves the watch to the library, for up to 30 seconds. After that the watch is replaced, because a consumer that still exists under the recorded name delivers to nobody once the library has moved its subscription, and the loop is paced by its failure pause while a replacement cannot be armed. The library retries a failed create after 0, 250, 250, 500, 500, 3000 and then 5000 milliseconds, each jittered by 0.5 to 1.5 times, and each create waits at most the 5 second API timeout. One create takes at most 5 seconds, a recreate that needs four timed-out creates first is done within 27 seconds, and ten creates that the broker refuses at once take about 30 seconds. When the library gives up, which it does after 30 failed creates only if the watch never received a message, it ends its status stream, and the endpoint treats the watch as lost and rearms it.
+One thing a replacement does not delete. The client library records the name of the consumer it is creating only when the broker has answered. A create that it had already sent when the watch is replaced can land on the broker under a new name after the replacement, and the replacement deletes the name that was recorded, not that one. The consumer that is left has no subscriber, and the broker removes it after its inactive threshold, which is 300 seconds for these consumers. Each replacement can leave one such consumer for each create that the library had in flight at that moment. The library starts a create after a failed one, after two missed idle heartbeats and after a gap in delivery sequence, and the last two do not wait for a create in flight, so this code does not bound the number. Replacements of one watch are paced by the loop.
+A replacement is not silent: it replays every current key with `update: false` and ends with a `replayed` change, as a new watch does, so a caller that keeps a local copy rebuilds it from the replay. A change that arrives while the replacement is being armed reaches the caller once, as an update or in the replay.
+A watch keeps its current consumer until its replacement is armed. One loop per watch does the rearming: a reconnect, or a rebuild whose rearm failed, marks the watch for another pass and wakes the loop, and a failed pass sleeps on the connection's membership pause until the loop is woken again, so a reconnect during a pause starts the next attempt at once. The loop ends when there is nothing left to do, when the watch is stopped or the endpoint stops, when the endpoint has no usable connection, and when the connection is the one a rebuild is tearing down. It starts again at the next reconnect or rebuild. A rebuild whose rearm fails emits an `error` event, or none when the endpoint has no `error` listener, and the loop then retries. A failed delete of a consumer that was retired never stops an arm: the consumer stays in a list that the loop tries again.
+A failed rearm is reported through the `warning` event once for a run of failures, and again when the kind of failure changes. The warning says so when the watch is armed and only a retired consumer is waiting to be deleted. The kind is the name, code and operation of the innermost error with the first six words of its message, with any word that contains a digit replaced by a placeholder, so two plain errors with different messages are different kinds. Only the last kind is remembered, so two kinds that alternate warn on every pass. A pass that succeeds ends the run, so the next failure is reported again.
+Known limits:
+- A rearm that keeps being refused, because the watcher's grant was revoked or the membership store is gone for good, is retried for the life of the endpoint, and the loop warns only when the kind of failure changes. The caller is not told that the watch ended, so a view built from the watch keeps showing the membership from before the disconnect.
+- When the broker creates the consumer but the endpoint cannot read its info, which the client answers from memory, the consumer is not recorded and is left to the broker's inactive threshold. This is the same on main.
+- The list of retired consumers has no cap and no duplicate check, and its deletes run one at a time on the watch's queue, so N deletes that time out delay a stop or a rebuild by about N timeouts.
+A consumer that could not be deleted when it was retired is deleted by a later pass when the credential holds the delete grant. A profile without it, such as an observer or admin credential, leaves the consumer to the broker's inactive threshold.
+If the membership store is replaced under the same name, the watch rearms on the replacement when the broker consumer recovers.
+The replacement replay carries `update: false` and ends with a `replayed` change. Revisions belong to one store and can go back when it is replaced.
+A replay is the complete current set. If you apply updates to a local copy, rebuild it from the replay instead of merging the replay into it.
+During endpoint shutdown, `CotalEndpoint.stop()` closes the connection before reporting an unexpected membership consumer cleanup error.
 
 ## Watch cleanup [#watch-cleanup]
 

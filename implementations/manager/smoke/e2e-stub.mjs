@@ -47,6 +47,7 @@ const ep = new CotalEndpoint({
     meta: {
       ...(e.COTAL_MANAGER_INSTANCE ? { "ai.cotal.manager.instance": e.COTAL_MANAGER_INSTANCE } : {}),
       ...(e.COTAL_E2E_META_PROVIDER ? { provider: e.COTAL_E2E_META_PROVIDER } : {}),
+      ...(e.COTAL_E2E_META_MODEL ? { model: e.COTAL_E2E_META_MODEL, variant: "high" } : {}),
     },
   },
   lifecycleUid: e.COTAL_LIFECYCLE_UID,
@@ -57,6 +58,8 @@ const ep = new CotalEndpoint({
 ep.on("error", (err) => console.error("STUB_ERR", err?.message ?? err));
 await ep.start();
 if (e.COTAL_E2E_STATUS) await ep.setStatus(e.COTAL_E2E_STATUS);
+// The change `set-name` makes: the card shows another name, and the principal stays.
+if (e.COTAL_E2E_RENAME_TO) await ep.setCardName(e.COTAL_E2E_RENAME_TO);
 console.log("STUB_JOINED", e.COTAL_NAME, e.COTAL_ID);
 const keep = setInterval(() => {}, 1 << 30);
 const bye = () => { clearInterval(keep); ep.stop().finally(() => process.exit(0)); };

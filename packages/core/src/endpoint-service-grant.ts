@@ -17,7 +17,7 @@ import { createPublicKey, verify as verifySignature } from "node:crypto";
 import { canonicalJson, contractDigest } from "./canonical.js";
 import { isCanonicalEd25519PublicCoordinate, type ServiceAuthorityInfo, type ServiceIssuerKey, type ServiceRegistration, type ServiceRegistrationWitness } from "./remote-service-authority.js";
 import type { EVICT_PRINCIPALS_MAX } from "./evict.js"; // type-only: only a {@link} names it, so no runtime edge into the cycle
-import type { EndpointRepairCursor, GateStateOp } from "./lifecycle-state.js";
+import { assertSourceChain, type EndpointRepairCursor, type GateStateOp } from "./lifecycle-state.js";
 import type { ServiceEndpointCredential } from "./auth-provider.js";
 import { type ServiceSpec, parseServiceSpec, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
 
@@ -656,6 +656,9 @@ export interface EpServeLedgerRow {
   sourceChain: readonly string[];
   state: "active" | "revoked";
   exp?: number;
+  /** The credential's issue time (JWT `iat`). With it, the durable row records `credentialKey` so a
+   *  barrier can revoke that key at the broker; without it the row keeps neither (SPEC 13.1). */
+  iat?: number;
   generation: number;
   processEpoch: number;
   registrationRevision: number;
@@ -692,6 +695,9 @@ export interface EpIssuanceGate {
   verifyServiceIssuance?: (row: EpServeLedgerRow, observed: EpGateState) => Promise<void> | void;
 }
 
+/** A pre-upgrade row's recovered key: the key alone, or with its credential's issue time (then it is recorded on the row). */
+export type RecoveredLegacyKey = string | { key: string; iat: number };
+
 /** The BARRIER half of the SAME single-key gate (§13.1): the typed protocol a takeover, a
  *  re-registration, or a name transfer runs to serialize itself against in-flight serve mints —
  *  NOT ad-hoc mutation. A barrier freezes the gate FIRST (so a fresh mint observes `frozen` and
@@ -712,8 +718,12 @@ export interface EpIssuanceBarrier {
    *  barrier resuming after a reconciler cannot clobber the newer gate (§13.1). */
   freeze: (expectedRevision: number) => Promise<number | null> | number | null;
   /** Enumerate the credential-ledger rows under the frozen gate (§13.1 "enumerate the family"):
-   *  every credential the incarnation the barrier supersedes authorized. */
-  enumerate: () => Promise<EpServeLedgerRow[]> | EpServeLedgerRow[];
+   *  every credential the incarnation the barrier supersedes authorized. A caller that needs to see a
+   *  long read move passes `onProgress`; an implementation may leave it uncalled. */
+  enumerate: (onProgress?: (progress: { received: number; expected: number }) => void) => Promise<EpServeLedgerRow[]> | EpServeLedgerRow[];
+  /** Report the rows received so far while a registration reads the family it supersedes. Like
+   *  {@link onRevocationProgress} it is an observation only: a partial read still refuses. */
+  onFamilyRead?: (progress: { received: number; expected: number }) => void;
   /** Flip one enumerated row `active`→`revoked` (§13.1: enforce revocation on the ledger). */
   revoke: (row: EpServeLedgerRow) => Promise<void> | void;
   /** Report retained rows already revoked and each fully settled successful revocation batch.
@@ -727,7 +737,21 @@ export interface EpIssuanceBarrier {
    *  a set because a family keeps a row for every credential it ever staged, so evicting one holder
    *  at a time makes every restart slower than the last; registration passes at most
    *  {@link EVICT_PRINCIPALS_MAX} holders per call and records the verdicts before the next call. */
-  evict: (holderPrincipals: readonly string[]) => Promise<boolean[]> | boolean[];
+  evict: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]> | boolean[];
+  /** Broker-enforced revocation of the family's user keys (§13.1): the composition revokes each key in
+   *  the space account and returns only once the broker applied it, refusing otherwise. Optional: a
+   *  barrier without it keeps ledger revocation plus verified eviction only. With it, every row must
+   *  carry its `credentialKey` (or the step refuses), and it runs after the ledger revoke and before the
+   *  eviction, so an evicted connection cannot come back on the same credential. */
+  revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>;
+  /** The key of a row written before keys were recorded, from evidence bound to that exact row (the
+   *  retained credential whose digest is the row's `credentialId`), or `undefined`. Never derived from
+   *  `holderPrincipal`. Used only with {@link revokeAtBroker}. With the credential's issue time, the key is
+   *  recorded on the row once the broker confirms it revoked ({@link recordRecoveredKey}). */
+  recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<RecoveredLegacyKey | undefined> | RecoveredLegacyKey | undefined;
+  /** Record a recovered key and its credential's issue time on that pre-upgrade row, after the broker confirmed the key
+   *  revoked, so a later takeover sees a keyed, already-revoked row (SPEC 13.1). */
+  recordRecoveredKey?: (credentialId: string, credentialKey: string, iat: number) => Promise<void>;
   /** Token-pinned CAS `frozen` → `open` at the successor coordinate (§13.1). TRUE iff the gate is
    *  still frozen at THIS barrier's `token`; FALSE if a reconciler/newer barrier superseded it (a
    *  stale reopen loses and never clobbers the newer gate). Advances the currency the barrier
@@ -763,6 +787,8 @@ export interface EpServeCredential {
   sourceChain: readonly string[];
   /** The credential's expiry (unix seconds), or `undefined` for a non-expiring credential. */
   exp?: number;
+  /** The credential's issue time (JWT `iat`, unix seconds), recorded on the ledger row with the key. */
+  iat?: number;
 }
 
 /** A §13.1 source-chain element, EXACT grammar: the `root` anchor, a handle-redemption step
@@ -804,6 +830,7 @@ export async function finalizeServeIssuance(gate: EpIssuanceGate, serve: EpServe
   if (!Array.isArray(credential.sourceChain) || credential.sourceChain.length === 0
     || !credential.sourceChain.every((p) => typeof p === "string" && SOURCE_CHAIN_ELEMENT.test(p)))
     throw new EpEnvelopeError("internal", "the serve credential sourceChain must be a non-empty §13.1 issuance lineage (root | handle.<issuer>.<id> | session.<id>), never principal components");
+  assertSourceChain(credential.sourceChain, "the serve credential sourceChain");
   if (credential.exp !== undefined && (!Number.isSafeInteger(credential.exp) || credential.exp < 0))
     throw new EpEnvelopeError("internal", `the serve credential exp ${JSON.stringify(credential.exp)} is not an unsigned unix timestamp`);
   credential = { ...credential, sourceChain: [...credential.sourceChain],
@@ -865,6 +892,7 @@ export async function finalizeServeIssuance(gate: EpIssuanceGate, serve: EpServe
     sourceChain: Object.freeze([...credential.sourceChain]),
     state: "active",
     ...(credential.exp !== undefined ? { exp: credential.exp } : {}),
+    ...(credential.iat !== undefined ? { iat: credential.iat } : {}),
     generation: obs.generation,
     processEpoch: obs.processEpoch,
     registrationRevision: obs.registrationRevision,
@@ -893,7 +921,9 @@ export async function finalizeServeIssuance(gate: EpIssuanceGate, serve: EpServe
       current = await gate.observe();
     } catch (err) {
       const revokeFailed = await revokeStaged();
-      throw new EpEnvelopeError("unavailable", `the issuance-gate CAS failed; refusing to release a serve credential (SPEC 13.1): ${(err as Error)?.message ?? String(err)}${revokeFailed ? `; ALSO the staged-row revoke failed and the row needs barrier reconciliation: ${revokeFailed}` : ""}`);
+      // The commit's own refusal says why. A row that is still active is the bigger news, so that stays `unavailable`.
+      const own = err instanceof EpEnvelopeError && revokeFailed === undefined ? err : undefined;
+      throw new EpEnvelopeError(own?.code ?? "unavailable", `the serve-issuance commit failed; refusing to release a serve credential (SPEC 13.1): ${(err as Error)?.message ?? String(err)}${revokeFailed ? `; ALSO the staged-row revoke failed and the row needs barrier reconciliation: ${revokeFailed}` : ""}`, own?.details, own?.outcome);
     }
     if (current === null || withoutRevision(current) !== pinnedTo) {
       const revokeFailed = await revokeStaged();

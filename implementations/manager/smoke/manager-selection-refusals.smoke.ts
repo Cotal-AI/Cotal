@@ -49,7 +49,8 @@ import { managerClusterArtifacts } from "../src/manager-service-contract.js";
 import { registerRemoteManagerAuthority } from "../src/remote-register.js";
 import * as remote from "../src/remote-authority.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
-import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 const here = import.meta.dirname;
 const self = resolve(here, "manager-selection-refusals.smoke.ts");

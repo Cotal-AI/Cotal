@@ -17,8 +17,12 @@ import {
   epCallerReplyFilter, epResponderReplyPattern, epResponderIssuedReplyPattern, epClassQueueGroup,
   epPlaneTokens, callerRailTokens, callerTokens, epGoalProgressGrantRow, EP_RAIL_V1,
   EP_PRINCIPAL_ROUTE, EP_PRINCIPAL_REPLY_ROUTE, epPrincipalCallerReplyFilter,
+  parseEpSubject,
 } from "./endpoint-subjects.js";
 import { AGENT_CLUSTER, AGENT_ENDPOINT } from "./agent-endpoint.js";
+import { MANAGER_AGENT_APP_ACCOUNT_COMMAND, MANAGER_AGENT_APP_MANAGE_COMMAND, MANAGER_SKILL_COMMANDS } from "./manager-skill-commands.js";
+import { ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_LIST_COMMAND } from "./artifacts-contract.js";
+import { REGISTRY_RESERVED_ENDPOINTS, REGISTRY_RESOLVE_GRANT } from "./registry-contract.js";
 
 /** A minted request capability: one endpoint command a caller may invoke, on the named rails.
  *  `routes` defaults to `["one"]`; `instanceId` additionally pins the instance form to exactly
@@ -204,7 +208,7 @@ export const BASELINE_SELF_LIFECYCLE_COMMANDS = Object.freeze(["stop", "turn-par
  *  caller's `spawn` would launch, which a `spawn` holder already learns by spawning, and a
  *  detached resume needs the answer before it carries the session. */
 export const SPAWN_CREATE_COMMANDS = Object.freeze(["spawn", "resolve-agent"] as const);
-export const SPAWN_OWNER_LIFECYCLE_COMMANDS = Object.freeze(["despawn", "attach"] as const);
+export const SPAWN_OWNER_LIFECYCLE_COMMANDS = Object.freeze(["despawn", "sleep", "wake", "attach"] as const);
 /** The commands that WRITE INTO a seat, granted into operator-authorized credentials and never to an
  *  agent; a person's own manager view holds `input` and `interrupt` in owner mode through
  *  {@link PERSON_SEAT_COMMANDS} (see the note above for why `input` is not in the spawn set; `interrupt` writes one key into the
@@ -220,12 +224,12 @@ export const SPAWN_OWNER_LIFECYCLE_COMMANDS = Object.freeze(["despawn", "attach"
  *  so a run on an auth mesh had its every turn submit dropped at the broker. */
 export const OPERATOR_SEAT_COMMANDS = Object.freeze(["input", "interrupt", "turn"] as const);
 /** The commands a PERSON's own sign-in holds over every agent under their owner (SPEC 13.21): stop or
- *  attach to one, type into it and interrupt it. A person controls their own agents whatever else
+ *  attach to one, type into it, interrupt it and read which conversation it holds. A person controls their own agents whatever else
  *  their grant says, so no scope token gates these. The rows ride owner mode pinned to the person's
  *  own owner, and the auth callout mints them from the ledger row's kind, never from a scope token,
  *  so a person cannot hand them to the agents they spawn. `turn` stays with the run driver's
  *  operator instrument. */
-export const PERSON_SEAT_COMMANDS = Object.freeze(["despawn", "attach", "input", "interrupt"] as const);
+export const PERSON_SEAT_COMMANDS = Object.freeze(["despawn", "stop-keep-chat", "agent-session", "sleep", "wake", "attach", "input", "interrupt"] as const);
 /** Untargeted manager endpoint additions for the `spawn` capability: persona writes, persona-catalog
  *  reads, per-agent inspection, and goal outcome reads. Each command's responder enforces its
  *  caller scope. */
@@ -250,6 +254,33 @@ export const CHAT_SESSION_COMMANDS = Object.freeze(["chat-session-open", "chat-s
 /** The actor capability that grants one pinned Manager's machine-vitals read. */
 export const MANAGER_VITALS_SCOPE = "machine-vitals" as const;
 export const MANAGER_VITALS_COMMAND = "vitals" as const;
+/** Dedicated scope and command for a single computer's application inventory. */
+export const MANAGER_AGENT_APPS_SCOPE = "agent-apps" as const;
+export const MANAGER_AGENT_SKILLS_SCOPE = "agent-skills" as const;
+/** Installing, updating and removing agent apps on a person's own computer. Reading their versions is {@link MANAGER_AGENT_APPS_SCOPE}. */
+export const MANAGER_AGENT_APPS_MANAGE_SCOPE = "agent-apps-manage" as const;
+/** Signing an agent app in and out on a person's own computer, and giving it an API key. {@link MANAGER_AGENT_APPS_MANAGE_SCOPE} doesn't confer it. */
+export const MANAGER_AGENT_APPS_ACCOUNT_SCOPE = "agent-apps-account" as const;
+export { MANAGER_SKILL_COMMANDS, MANAGER_AGENT_APP_MANAGE_COMMAND, MANAGER_AGENT_APP_ACCOUNT_COMMAND };
+/** Scopes for a person's own signed-in view of one Manager (SPEC 13.22). */
+const PERSON_MANAGER_SCOPES = [MANAGER_AGENT_SKILLS_SCOPE, MANAGER_AGENT_APPS_MANAGE_SCOPE, MANAGER_AGENT_APPS_ACCOUNT_SCOPE] as const;
+/** The scope of a person's own view that a Manager command needs, or undefined for any other command. */
+export function personManagerScope(command: string): typeof PERSON_MANAGER_SCOPES[number] | undefined {
+  if ((MANAGER_SKILL_COMMANDS as readonly string[]).includes(command)) return MANAGER_AGENT_SKILLS_SCOPE;
+  if (command === MANAGER_AGENT_APP_ACCOUNT_COMMAND) return MANAGER_AGENT_APPS_ACCOUNT_SCOPE;
+  return command === MANAGER_AGENT_APP_MANAGE_COMMAND ? MANAGER_AGENT_APPS_MANAGE_SCOPE : undefined;
+}
+/** No managed agent holds one of the scopes that a person's own view of a Manager needs. */
+export function refusePersonManagerScopes(scope: readonly string[]): void {
+  const held = PERSON_MANAGER_SCOPES.find((name) => scope.includes(name));
+  if (held) throw new Error(`The ${held} scope is only for a signed-in person.`);
+}
+/** A row whose whole scope is {@link MANAGER_AGENT_SKILLS_SCOPE} serves the skill commands of one Manager and
+ *  nothing else: its only view is `manager-caller`, with `describe` and {@link MANAGER_SKILL_COMMANDS} (SPEC 13.22). */
+export function isSkillsOnlyScope(scope: readonly string[] | undefined): boolean {
+  return scope !== undefined && scope.length > 0 && scope.every((token) => token === MANAGER_AGENT_SKILLS_SCOPE);
+}
+export const MANAGER_SET_LIMITS_COMMAND = "set-limits" as const;
 
 /** The manager endpoint's read commands (`manager.read` class). */
 export const MANAGER_READ_COMMANDS = Object.freeze(["status", "ps", "slots", "inspect", "models", "list-personas", "show-persona", "goal-result"] as const);
@@ -301,6 +332,7 @@ const GOAL_BEARING_SET: ReadonlySet<string> = new Set(GOAL_BEARING_COMMANDS);
 export const REPEAT_SAFE_COMMANDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   [BASELINE_LIFECYCLE_ENDPOINT]: Object.freeze(["status", "ps", "slots", "inspect", "list-personas", "show-persona", "run-status", "run-ps", "goal-result"]),
   [BASELINE_DELIVERY_ENDPOINT]: Object.freeze(["list"]),
+  [ARTIFACTS_ENDPOINT]: Object.freeze([ARTIFACTS_LIST_COMMAND, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND]),
 });
 /** `describe` is a read on every endpoint by construction, so it is repeat-safe without one: no
  *  handler can be attached to it (`serveEndpoint` throws on any def naming it, and a cluster
@@ -349,13 +381,101 @@ export function epDescribeAllGrantRow(space: string, caller: EpCaller): string {
   return `${spacePrefix(space)}.${plane(caller)}.one.*.describe.${callerBlock(caller)}.*`;
 }
 
+/** The reserved class `describe` forms on the caller's own rail (SPEC 13.7). */
+export function epReservedDescribeGrantRows(space: string, caller: EpCaller): string[] {
+  return REGISTRY_RESERVED_ENDPOINTS.filter(endpoint => endpoint !== "tool-results")
+    .flatMap(endpoint => epRequestGrantRows(space, { endpoint, command: "describe" }, caller));
+}
+
 /** The baseline {@link EpCapability} set every agent holds (Appendix B) beyond the wildcard
- *  describe row: delivery join/leave/list (untargeted) + self-mode lifecycle. */
-export function baselineCallerCapabilities(): EpCapability[] {
+ *  describe row: delivery join/leave/list (untargeted) + self-mode lifecycle. When the trusted
+ *  static launcher supplies its instance, only those six self rows move from class to that exact
+ *  instance. */
+export function baselineCallerCapabilities(managerInstanceId?: string): EpCapability[] {
+  const self = SELF_LIFECYCLE_SNAP.map((command) => ({
+    endpoint: BASELINE_LIFECYCLE_ENDPOINT,
+    command,
+    target: { mode: "self" } as const,
+    ...(managerInstanceId === undefined ? {} : { instanceId: managerInstanceId, instanceOnly: true as const }),
+  }));
   return [
     ...DELIVERY_COMMANDS_SNAP.map((command) => ({ endpoint: BASELINE_DELIVERY_ENDPOINT, command })),
-    ...SELF_LIFECYCLE_SNAP.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command, target: { mode: "self" } as const })),
+    ...self,
   ];
+}
+
+/** Whether `command` is one of the baseline self lifecycle commands. The private snapshot keeps
+ *  routing decisions on the same immutable vocabulary the grant builder mints. */
+export function isBaselineSelfLifecycleCommand(command: string): command is typeof BASELINE_SELF_LIFECYCLE_COMMANDS[number] {
+  return (SELF_LIFECYCLE_SNAP as readonly string[]).includes(command);
+}
+
+/** Replace every baseline self lifecycle capability in `caps` with the exact launcher instance
+ *  form, leaving every unrelated explicit capability byte-for-byte equivalent. */
+export function pinBaselineSelfLifecycleCapabilities(caps: EpCapability[], managerInstanceId: string): EpCapability[] {
+  const instanceId = assertLifecycleToken(managerInstanceId, "managerInstanceId");
+  return caps.map((cap) => cap.endpoint === BASELINE_LIFECYCLE_ENDPOINT && cap.target?.mode === "self" && isBaselineSelfLifecycleCommand(cap.command)
+    ? { ...cap, instanceId, instanceOnly: true }
+    : cap);
+}
+
+/** True when request grants route the caller's own turn-pending call only to this Manager
+ *  instance. Parsing through the endpoint subject grammar keeps both request rails aligned with
+ *  the builders that emit them. */
+export function hasPinnedBaselineTurnPendingRoute(rows: readonly string[], managerInstanceId: string): boolean {
+  const instanceId = assertLifecycleToken(managerInstanceId, "managerInstanceId");
+  let hasInstance = false;
+  let hasClass = false;
+  for (const row of rows) {
+    const request = parseEpSubject(row);
+    if (request?.plane !== "request" || request.endpoint !== BASELINE_LIFECYCLE_ENDPOINT ||
+      request.command !== "turn-pending" || request.target?.mode !== "self") continue;
+    if (request.route === "one") hasClass = true;
+    if (request.route === "inst" && request.instanceId === instanceId) hasInstance = true;
+  }
+  return hasInstance && !hasClass;
+}
+
+/** The `artifacts` capability token (A1, draft name): the caller rows for the `artifacts` endpoint,
+ *  granted only to an agent minted with this token, the way `spawn` and `run` widen an agent. No
+ *  baseline credential carries them, so every existing agent's credential is unchanged. Who holds it
+ *  by default is not decided here. */
+export const ARTIFACTS_CAPABILITY = "artifacts";
+
+/** The part of {@link ARTIFACTS_CAPABILITY} that opens a file: the caller rows for `fetch-begin` and `fetch-chunk`,
+ *  and no row that stores, lists, attaches or shares one. The endpoint checks each fetch against the caller's live
+ *  read rule, so the token opens no file outside what its holder can read. */
+export const ARTIFACTS_READ_CAPABILITY = "artifacts-read";
+
+/** Whether a credential minted with `capabilities` can open a file. */
+export function mayFetchArtifacts(capabilities: readonly string[] | undefined): boolean {
+  return capabilities?.some((c) => c === ARTIFACTS_CAPABILITY || c === ARTIFACTS_READ_CAPABILITY) ?? false;
+}
+
+/** The file permission that a grant with `scope` names: sending and opening, only opening, or none. It is what the
+ *  holder can use, so it is what a start hands on when nobody names one. `admin` alone names none. */
+export function heldFileCapability(scope: readonly string[]): typeof ARTIFACTS_CAPABILITY | typeof ARTIFACTS_READ_CAPABILITY | undefined {
+  return scope.includes(ARTIFACTS_CAPABILITY) ? ARTIFACTS_CAPABILITY : scope.includes(ARTIFACTS_READ_CAPABILITY) ? ARTIFACTS_READ_CAPABILITY : undefined;
+}
+
+export { TAGS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE } from "./display-label-commands.js";
+
+/** The `artifacts` capability's rows: one untargeted class-rail request row per served command. The
+ *  commands authorize each call against the caller's live read rule and possession; the row only
+ *  lets the request be sent. */
+export function artifactsCallerCapabilities(): EpCapability[] {
+  return ARTIFACTS_COMMANDS.map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
+}
+
+/** The {@link ARTIFACTS_READ_CAPABILITY} rows. */
+export function artifactsReadCallerCapabilities(): EpCapability[] {
+  return ["fetch-begin", "fetch-chunk"].map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
+}
+
+/** The rows of a `file-sharer` credential: store a file, share it with one agent, end that share, and the
+ *  endpoint's own `describe`, whose contract every call is checked against. No capability token gives this set. */
+export function artifactsSharerCallerCapabilities(): EpCapability[] {
+  return ["describe", "put-begin", "put-chunk", "put-commit", "share", "unshare"].map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
 }
 
 /** The `spawn` capability's addition (Appendix B): the manager endpoint's lifecycle commands.
@@ -434,6 +554,7 @@ export function operatorInstrumentCapabilities(tier: "privileged" | "admin", cal
     // through the class rail, and this instrument is pinned and one-shot.
     { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "resolve-cwd" },
     { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "list-dir" },
+    { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "harness-commands" },
     { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "define-persona" },
     { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "remove-persona" },
     ...CHAT_SESSION_SNAP.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command })),
@@ -446,6 +567,8 @@ export function operatorInstrumentCapabilities(tier: "privileged" | "admin", cal
   ];
   if (tier === "admin") {
     caps.push(
+      { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "stop-keep-chat", target: { mode: "any", tOwner: "*" } },
+      { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "agent-session", target: { mode: "any", tOwner: "*" } },
       ...SPAWN_OWNER_SNAP.map((command) => ({
         endpoint: BASELINE_LIFECYCLE_ENDPOINT, command,
         target: { mode: "any", tOwner: "*" } as EpTarget,
@@ -507,6 +630,7 @@ export function instancePinnedInstrumentCapabilities(tier: "privileged" | "admin
     assertLifecycleToken(id, "instanceId"); // fail loud at mint on a malformed id, never widen a subject
     return [
       { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "describe", instanceId: id },
+      ...(tier === "admin" ? instanceOnlyManagerCapabilities([{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_SET_LIMITS_COMMAND }], id) : []),
       ...tierCaps.map((cap) => ({ ...cap, instanceId: id })),
     ];
   });
@@ -518,18 +642,32 @@ export function instanceOnlyManagerCapabilities(caps: EpCapability[], instanceId
   return caps.map((cap) => ({ ...cap, endpoint: BASELINE_LIFECYCLE_ENDPOINT, routes: [], instanceId: id, instanceOnly: true }));
 }
 
-/** All BASELINE caller rows (Appendix B): the wildcard describe form + the baseline capability
+/** All BASELINE caller rows (Appendix B): the wildcard describe form (or the swap for an activated
+ *  caller whose listing generation is supplied) + the baseline capability
  *  rollup into `pub.allow`, and the caller's reply rail into `sub.allow` — ALWAYS present (the
  *  baseline implies the reply read even when no per-capability rows are minted). The §13.7
  *  contract-store FETCH (the Direct Get API on the EPC stream) rides the baseline too: describe
  *  answers digests, and a caller that may describe may fetch-verify-compile the schemas those
  *  digests name (content-addressed public artifacts — a digest is the read capability; the
- *  per-caller authorization surface is the describe VIEW, never the schema bytes). */
-export function epBaselineGrantRows(space: string, caller: EpCaller): { pub: string[]; sub: string[] } {
-  const base = epCallerGrantRows(space, baselineCallerCapabilities(), caller);
+ *  per-caller authorization surface is the describe VIEW, never the schema bytes). A supplied
+ *  manager instance adds its exact describe and replaces only the six self lifecycle class rows. */
+export function epBaselineGrantRows(space: string, caller: EpCaller, listingGeneration?: string, managerInstanceId?: string): { pub: string[]; sub: string[] } {
+  const base = epCallerGrantRows(space, baselineCallerCapabilities(managerInstanceId), caller);
+  const listingCaller = { ...caller, generation: listingGeneration };
+  const describe = listingGeneration === undefined ? [epDescribeAllGrantRow(space, caller)] : [
+    ...epReservedDescribeGrantRows(space, caller),
+    ...epRequestGrantRows(space, REGISTRY_RESOLVE_GRANT, listingCaller),
+  ];
+  const managerDescribe = managerInstanceId === undefined ? [] : epRequestGrantRows(space, {
+    endpoint: BASELINE_LIFECYCLE_ENDPOINT,
+    command: "describe",
+    instanceId: managerInstanceId,
+    instanceOnly: true,
+  }, caller);
   return {
     pub: [
-      epDescribeAllGrantRow(space, caller),
+      ...describe,
+      ...managerDescribe,
       // ONE subject-scoped Direct Get row (the `DIRECT.GET.<stream>.<subject>` form the client's
       // last_by_subj read rides), pinned to the epc subject space — never the bare/stream-wide
       // form. The D32 matrix audit exempts exactly this row shape from the untrusted-profile

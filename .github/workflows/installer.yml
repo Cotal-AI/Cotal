@@ -25,7 +25,8 @@ on:
       - 'install/**'
       - '.github/workflows/installer.yml'
 
-# Same rule as ci.yml. The short form used here before selected `cancel-in-progress: false` for
+# A new push to a PR supersedes the run already going, and a merge to main queues behind the
+# previous main run (`queue: max`). The short form used here before selected `cancel-in-progress: false` for
 # BOTH events, so a PR revision did not supersede its predecessor and the container matrix ran
 # twice, and it selected `queue: single`, which evicted queued main runs. Both halves are now
 # event-specific, which is a deliberate behaviour change on the PR side and not only a queue fix.

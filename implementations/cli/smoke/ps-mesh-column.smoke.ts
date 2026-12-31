@@ -11,7 +11,7 @@
  * Run: pnpm smoke:ps-mesh-column
  */
 import assert from "node:assert/strict";
-import { attachChoiceLabel, joinedAgentRows, meshCell, psSeatLabel, psView } from "../src/commands/agents.js";
+import { attachChoiceLabel, joinedAgentRows, meshCell, processCell, psSeatLabel, psView } from "../src/commands/agents.js";
 import { MANAGER_CONTRACTS } from "../../manager/src/manager-service-contract.js";
 let pass = 0, fail = 0;
 const check = (name: string, actual: { text: string }, expected: string): void => {
@@ -22,6 +22,7 @@ const check = (name: string, actual: { text: string }, expected: string): void =
 check("current view, seat in roster and working", meshCell({ mesh: "working", meshView: "current" }), "working · progress unknown");
 check("current view, seat in roster and idle", meshCell({ mesh: "idle", meshView: "current" }), "idle");
 check("current view, seat in roster and waiting", meshCell({ mesh: "waiting", meshView: "current" }), "waiting");
+check("current view, a sleeping seat is neither idle nor offline", meshCell({ mesh: "asleep", meshView: "current" }), "asleep");
 check("current view, seat offline is a verdict", meshCell({ mesh: "offline", meshView: "current" }), "mesh offline");
 check("current view, seat absent is a verdict", meshCell({ mesh: "absent", meshView: "current" }), "not in roster");
 check("a readiness timeout is degraded join health, separate from the process",
@@ -36,10 +37,10 @@ check("stale view hides a last-known 'working' too (it is last-known, not curren
 check("unpopulated view hides 'absent' behind mesh unknown", meshCell({ mesh: "absent", meshView: "unpopulated" }), "mesh unknown (manager's presence view not yet populated)");
 check("unpopulated view hides 'offline' behind mesh unknown", meshCell({ mesh: "offline", meshView: "unpopulated" }), "mesh unknown (manager's presence view not yet populated)");
 // The rest of the matrix: every non-current view hides every mesh word, including the live ones.
-for (const mesh of ["working", "idle", "waiting"] as const) {
+for (const mesh of ["working", "idle", "waiting", "asleep"] as const) {
   check(`unpopulated view hides '${mesh}' behind mesh unknown`, meshCell({ mesh, meshView: "unpopulated" }), "mesh unknown (manager's presence view not yet populated)");
 }
-for (const mesh of ["idle", "waiting"] as const) {
+for (const mesh of ["idle", "waiting", "asleep"] as const) {
   check(`stale view hides '${mesh}' behind mesh unknown`, meshCell({ mesh, meshView: "stale" }), "mesh unknown (manager's presence view is stale)");
 }
 // A row from a manager that predates the field renders as before (no invented state).
@@ -55,6 +56,7 @@ const judge = (name: string, cond: boolean, detail?: unknown): void => {
   if (cond) { pass++; console.log(`  ✓ ${name}`); return; }
   fail++; console.error(`  ✗ ${name}${detail === undefined ? "" : `: ${JSON.stringify(detail)}`}`);
 };
+judge("--json: a sleeping seat passes the compiled ps output contract", validates({ ...baseRow, mesh: "asleep" }), psOut.validate.errors);
 for (const meshView of ["current", "stale", "unpopulated"]) {
   judge(`--json: a row with meshView=${meshView} passes the compiled ps output contract`, validates({ ...baseRow, meshView }), psOut.validate.errors);
 }
@@ -87,8 +89,7 @@ judge("a joined receipt keeps a name", joinedAgentRows({ name: "ada", id: "local
 // where a terminal can answer its questions, `setup --help` anywhere else, so a scripted run
 // never follows the Next into a usage error.
 const nextOf = (report: ReturnType<typeof psView>): readonly { command: string; description: string }[] => {
-  for (const section of report.sections) for (const block of section.blocks) if (block.kind === "commands") return block.items;
-  return [];
+  return report.sections.flatMap((section) => section.blocks.flatMap((block) => block.kind === "commands" ? block.items : []));
 };
 const emptyPs = { kind: "seats", items: [], managers: [{ instanceId: "mgr", state: "answered" }] } as const;
 const interactiveNext = nextOf(psView(emptyPs, false, new Map(), true));
@@ -100,5 +101,36 @@ judge("an empty ps without a terminal offers setup --help instead of bare setup"
 const appNext = nextOf(psView(emptyPs, false, new Map(), false, undefined, false, "cotal spawn --space roster-check"));
 judge("an empty ps with an application set up still offers spawn without a terminal",
   appNext.length === 1 && appNext[0]!.command === "cotal spawn --space roster-check" && appNext[0]!.description === "Launch your default agent", appNext);
+
+// A kept agent says when and why it stopped. The word `asleep` alone hid a crash.
+const stoppedAt = 1_000_000, fiveMinutesOn = stoppedAt + 5 * 60_000;
+const asleep = { ...baseRow, status: "asleep", mesh: "asleep" };
+const processText = (stopped: Parameters<typeof processCell>[0]["stopped"]) => processCell({ ...asleep, stopped }, fiveMinutesOn);
+check("a killed agent names the signal", processText({ at: stoppedAt, reason: "killed", signal: "SIGKILL" }), "stopped 5m ago · its program was killed (SIGKILL)");
+check("an agent whose program ended names the exit code", processText({ at: stoppedAt, reason: "exited", exitCode: 0 }), "stopped 5m ago · its program ended (exit code 0)");
+check("an agent stopped by a full memory says so", processText({ at: stoppedAt, reason: "out-of-memory" }), "stopped 5m ago · the computer ran out of memory");
+check("an agent stopped by a restart says so", processText({ at: stoppedAt, reason: "host-restarted" }), "stopped 5m ago · the computer restarted");
+check("a forced sleep is told from a failure", processText({ at: stoppedAt, reason: "requested" }), "stopped 5m ago · on request");
+judge("only a stop nobody asked for is marked as failed",
+  processText({ at: stoppedAt, reason: "requested" }).tone === "waiting" && processText({ at: stoppedAt, reason: "killed" }).tone === "failed");
+check("a stop time ahead of this computer's clock is not negative", processCell({ ...asleep, stopped: { at: fiveMinutesOn, reason: "exited" } }, stoppedAt), "stopped 0s ago · its program ended");
+check("an agent put to sleep in the ordinary way stays asleep", processCell({ ...asleep, uptimeMs: 60_000 }, fiveMinutesOn), "asleep 1m");
+judge("ps prints the reason in its process column",
+  JSON.stringify(psView({ kind: "seats", items: [{ ...asleep, stopped: { at: stoppedAt, reason: "killed", signal: "SIGKILL" } }], managers: [{ instanceId: "mgr", state: "answered" }] }, false)).includes("its program was killed (SIGKILL)"));
+
+const holder = "a".repeat(26), other = "b".repeat(26);
+const orphan = { ...baseRow, id: "local.probe", instanceId: other, authHealth: "auth-renewal-failed",
+  authReason: 'agent-bearer: exchange refused: agent "probe": spawner "local.parent" (an ancestor) is no longer granted. Renewal requires that spawner\'s grant in space "s".' };
+const scopes = { space: "s", resolvedSpace: "s", server: "nats://127.0.0.1:4222" };
+const reports = (row: typeof orphan, resolvedSpace = "s") => psView({
+  kind: "seats", items: [row], managers: [{ instanceId: other, state: "answered" }, { instanceId: holder, state: "answered" }],
+}, true, new Map([[holder, [row]]]), false, undefined, false, undefined, undefined, undefined, { ...scopes, resolvedSpace });
+const recovery = nextOf(reports(orphan));
+const route = `--on ${holder} --space s --server ${scopes.server}`;
+judge("ps recovery commands use the answering manager and distinguish the actor from the seat name",
+  recovery.length === 2 && recovery[0]?.command.endsWith(` spawn probe --name NEW_NAME --detach ${route}`) &&
+  recovery[1]?.command.endsWith(` stop seat ${route}`), recovery);
+judge("ps does not render recovery actions for a different space or principal",
+  nextOf(reports(orphan, "other")).length === 0 && nextOf(reports({ ...orphan, id: "local.other" })).length === 0);
 console.log(`\nps mesh column smoke: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -14,12 +14,12 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, closeSync, constants, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EpEnvelopeError, EP_UNANSWERED, LANG_PROBLEM_DETAIL_KIND, registry, type Command, type RunStatusView } from "@cotal-ai/core";
+import { EpEnvelopeError, EP_UNANSWERED, LANG_PROBLEM_DETAIL_KIND, parseCommandArgs, registry, type Command, type RunStatusView } from "@cotal-ai/core";
 import { CommandFailure, exitCode, isCommandFailure, runOperation, shellPath } from "@cotal-ai/workspace";
 import { runWorkflow } from "../src/index.js";
 import { managerRefusal, renderLangProblem, unansweredHostFailure, unansweredManagerRefusal, withMatchingKeys, workflowArguments } from "../src/run-command.js";
-import { printRunDetail } from "../src/workflow-views.js";
-import { sourceOf } from "../src/offline-command.js";
+import { printRunDetail, runReceipt } from "../src/workflow-views.js";
+import { channelTagRequests, sourceOf } from "../src/offline-command.js";
 
 let ok = 0, fail = 0;
 const c = (n: string, v: boolean, extra?: unknown) => {
@@ -61,13 +61,30 @@ const gate = (positionals: string[], values: Record<string, string | boolean> = 
     ["revoke --local --json", ["revoke", "run-1"], { local: true, by: "a", reason: "b", json: true }, "run revoke prints no --json output", "remove --json from the original command and rerun it"],
     ["revoke --local --plain", ["revoke", "run-1"], { local: true, by: "a", reason: "b", plain: true }, "run revoke prints no --plain output", "remove --plain from the original command and rerun it"],
     ["check --plain", ["check", "run-1", "p.cotal.js"], { plain: true }, "run check prints no --plain output", "run it without --plain: `cotal run check run-1 --file p.cotal.js`"],
-    ["start --local --json", ["start", "p.cotal.js"], { local: true, "admit-read": "none", "admit-publish": "none", json: true }, "run start --local prints no --json output", "remove --json from the original command to keep driving it locally, or start it on the manager with `cotal run start --file p.cotal.js --json`"],
-    ["resume --local --json", ["resume", "run-1"], { local: true, json: true }, "run resume --local prints no --json output", "remove --json from the original command to keep driving it locally, or resume it on the manager with `cotal run resume run-1 --json`"],
   ];
+  for (const flag of ["json", "plain"] as const) {
+    const local = { local: true, endpoint: "alternate", [flag]: true };
+    const remedy = `remove --${flag} from the original command to keep driving it locally`;
+    cases.push(
+      [`start --local --${flag}`, ["start", "p.cotal.js"], { ...local, "admit-read": "none", "admit-publish": "team" }, `run start --local prints no --${flag} output`, remedy],
+      [`resume --local --${flag}`, ["resume", "run-1"], { ...local, file: "edited.js" }, `run resume --local prints no --${flag} output`, remedy],
+    );
+  }
   for (const [what, positionals, values, message, remedy] of cases) {
     const got = gate(positionals, values);
     c(`${what} names the supported form and prints no help`,
       usageRefusal(got, message) && isCommandFailure(got) && got.message === message && got.remedy === remedy && got.selfContained === true, got);
+  }
+}
+
+// A run ID can itself look like a flag. Parse the printed retry without injecting any options.
+{
+  const run = registry.all<Command>("command").find(cmd => cmd.name === "run")!;
+  for (const flag of ["json", "plain"] as const) {
+    const got = gate(["check", "--help"], { file: "edited.js", space: "demo", [flag]: true });
+    const words = isCommandFailure(got) && got.remedy?.match(/`cotal run ([^`]+)`/)?.[1];
+    const retry = words && workflowArguments(parseCommandArgs(run, words.split(" ")));
+    c(`the --${flag} correction still checks the run named --help`, !!retry && retry.verb === "migrate" && retry.a === "--help" && retry.values.file === "edited.js" && retry.values.space === "demo" && !retry.values[flag]);
   }
 }
 
@@ -145,6 +162,19 @@ const gate = (positionals: string[], values: Record<string, string | boolean> = 
   const schemaRefusal = (got: unknown, says: string) =>
     isCommandFailure(got) && got.outcome === "refused" && got.code === "SCHEMA_INVALID" && got.message.includes(says) && got.message.includes("nothing was sent");
   const answerWith = (value: string) => gate(["answer", "run-0", "/checkpoint:probe#0"], { value });
+  for (const verb of ["answer", "amend"]) {
+    const positionals = [verb, "run-0", "/checkpoint:probe#0"];
+    const options = { space: "usage", json: true };
+    const value = "private-answer";
+    const got = gate(positionals, { ...options, value });
+    c(`${verb} gives a correction for malformed JSON without echoing the value`,
+      usageRefusal(got, "--value must be valid JSON") && isCommandFailure(got) && got.selfContained === true &&
+      (got.remedy ?? "").includes('replace only the value of --value') && (got.remedy ?? "").includes('`"yes"`') &&
+      !`${got.message} ${got.remedy}`.includes(value), got);
+    const retry = gate(positionals, { ...options, value: JSON.stringify(value) });
+    c(`${verb} accepts the corrected JSON string with the same target and output options`,
+      !(retry instanceof Error) && retry.verb === verb && retry.values.space === options.space && retry.values.json === true, retry);
+  }
   const duplicate = answerWith('{"a":1,"a":2}');
   c("an answer value that names a key twice is refused SCHEMA_INVALID", schemaRefusal(duplicate, '--value names "a" twice in one object'), duplicate);
   const huge = answerWith('{"n":[1e999]}');
@@ -201,8 +231,43 @@ const gate = (positionals: string[], values: Record<string, string | boolean> = 
     const target = ` --space beta --server '${server}' --on ${on} --json`;
     c("the suggested list and show read the requested manager", isCommandFailure(got) && got.remedy === `\`cotal run${target}\` lists the runs; run \`cotal run show <run-id>${target}\``, got);
   }
+  for (const [verb, ids, output] of [["show", [], "json"], ["journal", ["bad/id"], "plain"]] as const) {
+    const got = gate([verb, ...ids], { space: "beta", server, on: "short", [output]: true });
+    c(`${verb} corrects an invalid pin before suggesting a run ID lookup`, usageRefusal(got, "--on requires a full Manager instance ID") &&
+      isCommandFailure(got) && got.remedy === `find the full Manager instance ID with \`cotal ps --space beta --server '${server}' --${output}\`, then repeat the original command with --on <instance> and all other options unchanged`, got);
+  }
+  const conflicting = gate(["show"], { local: true, on, json: true });
+  c("a missing journal ID does not suggest keeping a Manager pin on a local read", usageRefusal(conflicting, "local and offline commands take no manager instance") &&
+    isCommandFailure(conflicting) && conflicting.remedy === undefined, conflicting);
+  for (const [kind, ids, correction] of [
+    ["missing", [], "Then add a run ID after `run resume` in the original command"],
+    ["malformed", ["bad/id"], "Then replace only the run ID in the original command"],
+  ] as const) {
+    const hostedResume = gate(["resume", ...ids], { space: "beta", server, on, json: true, timeout: "5m" });
+    c(`a ${kind} hosted resume ID lists runs on the requested manager`, isCommandFailure(hostedResume) && hostedResume.remedy === `list the recorded runs with \`cotal run list --space beta --server '${server}' --on ${on} --json\`. ${correction}`, hostedResume);
+    const privateResume = gate(["resume", ...ids], { space: "beta", server: "wss://broker.example/ws?token=private", plain: true });
+    c(`a ${kind} hosted resume ID keeps private broker options out of its inventory hint`, isCommandFailure(privateResume) && privateResume.remedy === `run \`cotal run list --plain\` with the original target options. ${correction}`, privateResume);
+  }
   const local = gate(["journal"], { local: true, space: "beta", endpoint: "worker", limit: "5", plain: true });
   c("the local lookup retains its endpoint and leaves the journal limit for the read", isCommandFailure(local) && local.remedy === "`cotal run --local --space beta --endpoint worker --plain` lists the runs; run `cotal run journal <run-id> --local --space beta --endpoint worker --limit 5 --plain`", local);
+  for (const [ids, message, correction] of [
+    [[], "run resume takes one identifier", "Then add a run ID after `run resume` in the original command"],
+    [["bad/id"], idFormat, "Then replace only the run ID in the original command"],
+  ] as const) {
+    const resume = gate(["resume", ...ids], { local: true, space: "beta", server: "wss://broker.example/ws?token=private", file: "workflow.cotal.js", timeout: "5m" });
+    c("the local resume remedy names the local list without repeating a private broker URL",
+      usageRefusal(resume, message) && isCommandFailure(resume)
+        && resume.remedy === `run \`cotal run list --local\` with the original target options. ${correction}`, resume);
+  }
+  for (const verb of ["answer", "amend"]) {
+    const hosted = gate([verb, "bad/id", "/checkpoint:a#0"], { space: "beta", server, on, json: true, value: "true" });
+    c(`a malformed hosted ${verb} ID lists runs on the requested manager`, usageRefusal(hosted, idFormat) && isCommandFailure(hosted)
+      && hosted.remedy === `list the recorded runs with \`cotal run list --space beta --server '${server}' --on ${on} --json\`. Then replace only the run ID in the original command`, hosted);
+    const got = gate([verb, "bad/id", "/checkpoint:a#0"], { local: true, space: "beta", server: "wss://broker.example/ws?token=private", by: "operator", value: "true" });
+    c(`the local ${verb} remedy keeps the original target without repeating a private broker URL`,
+      usageRefusal(got, idFormat) && isCommandFailure(got) && got.selfContained === true
+        && got.remedy === "run `cotal run list --local` with the original target options. Then replace only the run ID in the original command", got);
+  }
   const hidden = gate(["show"], { space: "beta", server: "wss://example.invalid/socket?test=private" });
   c("a broker address that cannot be displayed is not copied or replaced by an unscoped lookup", isCommandFailure(hidden) && hidden.remedy?.includes("same broker") === true && !hidden.remedy.includes("private") && !hidden.remedy.includes("`cotal run`"), hidden);
   const unknown = gate(["show", "RUN-0123"]);
@@ -305,16 +370,80 @@ const VERBS = ["start", "resume", "ps", "journal", "answer", "amend", "revoke", 
       && String(f.remedy).startsWith("read the run with `cotal run show`, or list the runs with `cotal run`, before trying again"), { outcome: f.outcome, code: f.code, message: f.message });
   }
   // The describe before a read was answered on the same rail, so the rail and skew wording does not
-  // apply: the read failed, and running it again is safe.
-  for (const command of ["run-status", "run-ps"]) {
-    const read = unansweredHostFailure(command, "s", sent(command));
-    c(`${command} published and unanswered failed, exit 5, and names neither the rail nor a restart`,
+  // apply: one run failed, and reading it again is safe. A list that misses its budget may miss it
+  // again, so the remedy names one page of the same list, with the flags the caller already passed.
+  {
+    const read = unansweredHostFailure("run-status", "s", sent("run-status"));
+    c("run-status published and unanswered failed, exit 5, and names neither the rail nor a restart",
       read.outcome === "failed" && read.code === "OPERATION_FAILED" && exitCode(read.outcome, read.code) === 5
       && read.message.endsWith("The manager answered on this rail just before, so it runs and did not reply in time")
       && !read.message.includes("disjoint at the broker") && read.remedy === "a read changes nothing, so it is safe to run again", { outcome: read.outcome, code: read.code, message: read.message });
   }
-  const readDescribed = unansweredHostFailure("run-ps", "s", new EpEnvelopeError("deadline-exceeded", "no describe reply from manager within 10000ms on the ep.v1 rail",
-    [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", rail: "ep.v1" }]));
+  {
+    const read = unansweredHostFailure("run-ps", "s", sent("run-ps"), { space: "s", server: "nats://127.0.0.1:4222", creds: "op.creds", endpoint: "manager", json: true });
+    const page = "a list that misses its budget may miss it again; `cotal run --page --on <instance> --space s --server 'nats://127.0.0.1:4222' --creds '<file>' --endpoint manager --json` reads one page. <instance> is one `cotal ps` names, and a page needs a manager at contract revision 29 or later";
+    c("run-ps published and unanswered failed, exit 5, and names a page of the same list",
+      read.outcome === "failed" && read.code === "OPERATION_FAILED" && exitCode(read.outcome, read.code) === 5
+      && read.message.endsWith("The manager answered on this rail just before, so it runs and did not reply in time")
+      && !read.message.includes("disjoint at the broker") && read.remedy === page && !String(read.remedy).includes("op.creds"), { outcome: read.outcome, code: read.code, message: read.message, remedy: read.remedy });
+  }
+  {
+    const hidden = unansweredHostFailure("run-ps", "s", sent("run-ps"), { server: "nats://sample:private-token@localhost:4222", creds: "private-caller.creds" });
+    c("a list remedy keeps the caller's flags and prints neither a credentials path nor a server that carries credentials",
+      !String(hidden.remedy).includes("private-token") && !String(hidden.remedy).includes("private-caller.creds")
+      && String(hidden.remedy).includes("--creds '<file>'") && !String(hidden.remedy).includes("--server"), hidden.remedy);
+  }
+  // The printed page is parsed as the command line parses it, then accepted by the page grammar.
+  // `--plain` is not kept: a page refuses it.
+  {
+    const run = registry.resolve("command", "run") as Command;
+    const instance = "m".repeat(26);
+    const commandOf = (remedy: string | undefined) => remedy?.match(/`([^`]+)`/)?.[1]?.replace("<instance>", instance);
+    const accepted = (values: Record<string, string | boolean>) => {
+      const remedy = unansweredHostFailure("run-ps", "s", sent("run-ps"), values).remedy;
+      const command = commandOf(remedy);
+      if (command === undefined) return { remedy, accepted: false };
+      let parsed: ReturnType<typeof parseCommandArgs>;
+      try { parsed = parseCommandArgs(run, command.split(/\s+/).slice(2)); } catch (e) { return { remedy, command, accepted: false, error: String(e) }; }
+      let grammar: unknown;
+      try { grammar = workflowArguments(parsed); } catch (e) { grammar = e; }
+      return { remedy, command, parsed, grammar, accepted: !(grammar instanceof Error) };
+    };
+    for (const [name, values, kept] of [
+      ["neither", {}, ""],
+      ["--json", { json: true }, " --json"],
+      ["--plain", { plain: true }, ""],
+    ] as const) {
+      const got = accepted({ space: "s", server: "nats://127.0.0.1:4222", endpoint: "manager", ...values });
+      const expected = `cotal run --page --on ${instance} --space s --server 'nats://127.0.0.1:4222' --endpoint manager${kept}`;
+      c(`the page named for a ${name} list parses and the page form accepts it`,
+        got.accepted === true && got.command === expected && !(got.command ?? "").includes("--plain"), got);
+    }
+  }
+  {
+    const paged = unansweredHostFailure("run-ps", "s", sent("run-ps"), { page: true });
+    c("a page that itself drew no reply keeps the retry a read of one run gets",
+      paged.outcome === "failed" && paged.code === "OPERATION_FAILED" && paged.remedy === "a read changes nothing, so it is safe to run again", paged.remedy);
+  }
+  {
+    const tooLong = { code: "resource-exhausted", message: "the broker's payload limit is too small: the serialized reply is 1310720 bytes and the broker's max_payload is 1048576" };
+    const list = managerRefusal("run-ps", "s", {}, tooLong, { space: "s", json: true });
+    c("a list too long for one reply is refused, exit 2, and names a page of the same list",
+      list.outcome === "refused" && list.code === "UNSUPPORTED" && exitCode(list.outcome, list.code) === 2 && list.message === tooLong.message
+      && String(list.remedy).startsWith("the whole list does not fit in one reply, and it only grows; `cotal run --page --on <instance> --space s --json` reads one page."), list);
+    const page = managerRefusal("run-ps", "s", { page: {} }, tooLong, { page: true });
+    c("a page that does not fit does not name a page", page.outcome === "failed" && page.remedy === undefined, page);
+  }
+  const noDescribeReply = new EpEnvelopeError("deadline-exceeded", "no describe reply from manager within 10000ms on the ep.v1 rail",
+    [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", rail: "ep.v1" }]);
+  const readDescribed = unansweredHostFailure("run-ps", "s", noDescribeReply);
+  const on = "a".repeat(26), server = "nats://127.0.0.1:39200";
+  const pinned = unansweredHostFailure("run-status", "s", noDescribeReply, { on, server, json: true });
+  c("an unanswered pinned journal read names the JSON roster on the same broker and Manager", pinned.remedy?.includes(`\`cotal ps --space s --server '${server}' --on ${on} --json\``) === true, pinned.remedy);
+  const unpinned = unansweredHostFailure("run-ps", "s", noDescribeReply, { server, plain: true });
+  c("an unanswered unpinned inventory names infrastructure status in plain output", unpinned.remedy?.includes(`\`cotal status --space s --server '${server}' --plain\``) === true, unpinned.remedy);
+  const privateRoute = unansweredHostFailure("run-status", "s", noDescribeReply, { on, creds: "private-caller.creds" });
+  c("the diagnostic never substitutes the default caller for an explicit one", privateRoute.remedy?.includes("same space, broker and caller") === true && !privateRoute.remedy.includes("private-caller.creds"), privateRoute.remedy);
   c("a read whose describe drew no answer stays TARGET_UNAVAILABLE", readDescribed.outcome === "refused" && readDescribed.code === "TARGET_UNAVAILABLE", { outcome: readDescribed.outcome, code: readDescribed.code });
   const described = unansweredHostFailure("run-start", "s", new EpEnvelopeError("deadline-exceeded", "no describe reply from manager within 10000ms on the ep.v1 rail",
     [{ kind: EP_UNANSWERED, endpoint: "manager", command: "describe", rail: "ep.v1" }]));
@@ -338,7 +467,7 @@ const VERBS = ["start", "resume", "ps", "journal", "answer", "amend", "revoke", 
   const write = process.stdout.write;
   try {
     writeFileSync(program, example("workflows", "## An example program", "js"));
-    writeFileSync(handler, example("cli-runs", "### Offline commands", "json"));
+    writeFileSync(handler, example("cli-runs-reference", "### Offline commands", "json"));
     process.stdout.write = ((chunk: string | Uint8Array) => { chunks.push(String(chunk)); return true; }) as typeof process.stdout.write;
     await runWorkflow({ values: { handler, json: true }, positionals: ["simulate", program], raw: [] });
   } finally {
@@ -348,6 +477,27 @@ const VERBS = ["start", "resume", "ps", "journal", "answer", "amend", "revoke", 
   const output = JSON.parse(chunks.join(""));
   c("the published results file completes the guide workflow without unused results",
     output.result.outcome === "completed" && output.result.unusedScript.length === 0, output);
+}
+
+// A fault keyed by a step's old name is never injected. The run still completes, since the fault
+// could target a branch this run did not take, and the report names the fault as unused.
+{
+  const dir = mkdtempSync(join(tmpdir(), "run-simulate-fault-"));
+  const program = join(dir, "timer.cotal.js"), handler = join(dir, "unknown-fault.json");
+  const chunks: string[] = [];
+  const write = process.stdout.write;
+  try {
+    writeFileSync(program, 'await sleep("1s", { name: "timer" })\n');
+    writeFileSync(handler, JSON.stringify({ faults: [{ at: "/sleep:typo#0", kind: "error", code: "L4002", message: "intended timer failure" }] }));
+    process.stdout.write = ((chunk: string | Uint8Array) => { chunks.push(String(chunk)); return true; }) as typeof process.stdout.write;
+    await runWorkflow({ values: { handler, json: true }, positionals: ["simulate", program], raw: [] });
+  } finally {
+    process.stdout.write = write;
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const output = JSON.parse(chunks.join(""));
+  c("a fault whose step was never reached leaves the run completed and is listed as unused",
+    output.result.outcome === "completed" && JSON.stringify(output.result.unusedScript) === JSON.stringify(["faults./sleep:typo#0"]), output);
 }
 
 // A scripted checkpoint result is read by the simulator only for an `expired` status, so a
@@ -408,7 +558,8 @@ const VERBS = ["start", "resume", "ps", "journal", "answer", "amend", "revoke", 
   }
   for (const text of ['{"clock":{"start":"1000"}}', '{"clock":{"start":null}}', '{"clock":{"start":1e999}}']) {
     const invalid = await simulateText(text);
-    c(`an invalid clock start is refused (${text})`, scriptRefusal(invalid, "clock.start must be a finite number in milliseconds"), invalid);
+    c(`an invalid clock start is refused (${text})`,
+      scriptRefusal(invalid, `clock.start in the simulation results script ${handler} must be a finite number in milliseconds`), invalid);
   }
   // A start past the safe-integer range cannot step by whole milliseconds: 9007199254740992
   // plus a 1ms sleep rounds back to the start, so the simulation would report elapsedMs 0.
@@ -616,6 +767,21 @@ if (process.platform !== "win32") {
     Object.assign(env, { HOME: dir, COTAL_HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), COTAL_TELEMETRY: "off", NO_COLOR: "1" });
     const options = { cwd: dir, env, encoding: "utf8", timeout: 30_000 } as const;
     const run = (...args: string[]) => spawnSync(cli[0]!, [...cli.slice(1), "run", ...args], options);
+    const dashProgram = "--wibble";
+    writeFileSync(join(dir, dashProgram), 'await sleep("1ms", { name: "pause" });\n');
+    for (const verb of ["plan", "validate", "simulate"]) {
+      const filled = run(verb, `./${dashProgram}`, dashProgram, "--json");
+      const empty = run(verb, dashProgram, "--json");
+      const retry = run(verb, `./${dashProgram}`, "--json");
+      const separated = run(verb, "--json", "--", dashProgram);
+      const refusal = JSON.parse(filled.stdout || "{}");
+      c(`run ${verb} suggests a separator only when its source slot is open`,
+        filled.status === 1 && filled.stderr === "" && refusal.outcome === "refused" && refusal.error?.code === "USAGE_INVALID"
+        && refusal.error.message === "Unknown option '--wibble'" && refusal.error.remedy === "drop the unknown option"
+        && empty.status === 1 && JSON.parse(empty.stdout || "{}").error?.remedy?.includes("put -- before it")
+        && [retry, separated].every((r) => r.status === 0 && r.stderr === "" && JSON.parse(r.stdout).outcome === "ok"),
+        { filled, empty, retry, separated });
+    }
     const turnProgram = "turn.cotal.js", turnHandler = "malformed.json";
     writeFileSync(join(dir, turnProgram), 'const r = await spawn("reviewer");\nawait turn(r, { name: "review" });\nawait turn(r, { name: "review" });\n');
     writeFileSync(join(dir, turnHandler), '{"turns":{"review":[{"status":"handoff","to":"reviewer"}]}}');
@@ -647,6 +813,71 @@ if (process.platform !== "win32") {
     c("a corrected checkpoint table lets the same simulation reach the approved step", validTable.status === 0
       && accepted.result?.outcome === "completed" && accepted.result.effects[1]?.step === "/sleep:approved#0", validTable);
 
+    const timerProgram = "timer.cotal.js", listHandler = "list.json";
+    writeFileSync(join(dir, timerProgram), 'await sleep("1s", { name: "timer" });\n');
+    writeFileSync(join(dir, listHandler), "[]");
+    const arrayJson = run("simulate", timerProgram, "--handler", listHandler, "--json");
+    const arrayPlain = run("simulate", timerProgram, "--handler", listHandler, "--plain");
+    const arrayError = JSON.parse(arrayJson.stdout);
+    const arrayMessage = `the simulation results script ${listHandler} must be a top-level JSON object, not an array`;
+    const arrayRemedy = `save a JSON results object in ${listHandler} and rerun the simulation. Use {} if no scripted results are needed`;
+    c("a top-level array names the results file, actual shape and fix in JSON and plain output",
+      arrayJson.status === 1 && arrayJson.stderr === "" && arrayError.outcome === "refused" && arrayError.target?.file === listHandler
+      && arrayError.error?.code === "SCHEMA_INVALID" && arrayError.error?.message === arrayMessage && arrayError.error?.remedy === arrayRemedy
+      && arrayPlain.status === 1 && arrayPlain.stdout === "" && arrayPlain.stderr.includes(arrayMessage)
+      && arrayPlain.stderr.includes(`\nNext\n  ${arrayRemedy}`), { arrayJson, arrayPlain });
+    writeFileSync(join(dir, listHandler), "{}");
+    const validObject = run("simulate", timerProgram, "--handler", listHandler, "--json");
+    c("an empty object lets the same timer simulation complete", validObject.status === 0
+      && validObject.stderr === "" && JSON.parse(validObject.stdout).result?.outcome === "completed", validObject);
+
+    for (const [field, file, invalid, valid, requirement, remedy] of [
+      ["start", "bad start.json", "0", 0, "a finite number in milliseconds",
+        "set clock.start in ./bad start.json to a JSON integer such as 0 (without quotes), then rerun the simulation"],
+      ["wait", "bad clock.json", "one minute", "5m", 'a duration string such as "5m"',
+        'replace clock.wait in ./bad clock.json with a quoted duration such as "5m", then rerun the simulation'],
+    ] as const) {
+      const handler = `./${file}`;
+      writeFileSync(join(dir, file), JSON.stringify({ clock: { [field]: invalid } }));
+      const plain = run("simulate", timerProgram, "--handler", handler, "--plain");
+      const json = run("simulate", timerProgram, "--handler", handler, "--json");
+      const refusal = JSON.parse(json.stdout);
+      const message = `clock.${field} in the simulation results script ${handler} must be ${requirement}`;
+      c(`invalid clock.${field} names the results file and correction in plain output and JSON`,
+        plain.status === 1 && plain.stdout === "" && plain.stderr.includes(message) && plain.stderr.includes(`\nNext\n  ${remedy}`)
+        && json.status === 1 && json.stderr === "" && refusal.outcome === "refused" && refusal.target?.file === handler
+        && refusal.error?.code === "SCHEMA_INVALID" && refusal.error?.message === message && refusal.error?.remedy === remedy, { plain, json });
+      writeFileSync(join(dir, file), JSON.stringify({ clock: { [field]: valid } }));
+      const corrected = run("simulate", timerProgram, "--handler", handler, "--json");
+      const report = JSON.parse(corrected.stdout);
+      c(`correcting clock.${field} lets the same simulation complete`, corrected.status === 0
+        && corrected.stderr === "" && report.result?.outcome === "completed" && report.result.elapsedMs === 1000, corrected);
+    }
+
+    const typoHandler = "typo.json";
+    writeFileSync(join(dir, timerProgram), 'await sleep("1ms", { name: "timer" });\n');
+    writeFileSync(join(dir, typoHandler), '{"turn":{}}');
+    const typoJson = run("simulate", timerProgram, "--handler", typoHandler, "--json");
+    const typoPlain = run("simulate", timerProgram, "--handler", typoHandler, "--plain");
+    const typoError = JSON.parse(typoJson.stdout);
+    const typoMessage = `unknown simulation script field "turn" in the simulation results script ${typoHandler}`;
+    const typoRemedy = `replace "turn" in ${typoHandler} with "turns", then rerun the simulation`;
+    c("an unknown top-level key names the handler file and its supported replacement",
+      typoJson.status === 1 && typoJson.stderr === "" && typoError.outcome === "refused" && typoError.target?.file === typoHandler
+      && typoError.error?.code === "SCHEMA_INVALID" && typoError.error?.message === typoMessage && typoError.error?.remedy === typoRemedy
+      && typoPlain.status === 1 && typoPlain.stdout === "" && typoPlain.stderr.includes(typoMessage)
+      && typoPlain.stderr.includes(`\nNext\n  ${typoRemedy}`), { typoJson, typoPlain });
+    writeFileSync(join(dir, typoHandler), '{"turns":{}}');
+    const fixedTypo = run("simulate", timerProgram, "--handler", typoHandler, "--json");
+    const fixedResult = JSON.parse(fixedTypo.stdout).result;
+    c("replacing turn with turns lets the timer simulation complete in 1 ms",
+      fixedTypo.status === 0 && fixedTypo.stderr === "" && fixedResult?.outcome === "completed" && fixedResult.elapsedMs === 1, fixedTypo);
+    writeFileSync(join(dir, typoHandler), '{"other":{}}');
+    const unknownKey = run("simulate", timerProgram, "--handler", typoHandler, "--json");
+    c("an unknown key with no suggested replacement lists the supported keys",
+      unknownKey.status === 1 && JSON.parse(unknownKey.stdout).error?.remedy ===
+        `remove "other" from ${typoHandler} or use a supported top-level key: turns, asks, checkpoints, events, clock, faults`, unknownKey);
+
     const parallelProgram = "parallel.cotal.js", parallelHandler = "parallel-fault.json";
     writeFileSync(join(dir, parallelProgram), 'await parallel({ first: () => sleep("1s"), second: () => sleep("2s") }, { name: "batch" });\n');
     const step = "/parallel:batch#0";
@@ -658,17 +889,29 @@ if (process.platform !== "win32") {
       && report.result.failure?.step === step && report.result.failure.code === "L4002" && report.result.failure.title === "simulated batch failure"
       && report.result.elapsedMs === 0 && report.result.effects.length === 1 && report.result.effects[0]?.status === "failed", parallel);
 
-    for (const handler of [undefined, "timer's $results file.json"]) {
+    const colorEnv = Object.assign({}, env, { FORCE_COLOR: "1" });
+    delete colorEnv.NO_COLOR;
+    for (const handler of [undefined, "timer's $results file.json"]) for (const mode of ["rich", "plain", "json"]) {
       if (handler !== undefined) writeFileSync(join(dir, handler), "{}");
-      const missing = run("simulate", program, ...(handler === undefined ? [] : ["--handler", handler]));
-      const retry = /rerun with `([^`]+)`/.exec(missing.stderr ?? "")?.[1];
+      const retryOptions = mode === "plain" ? { ...options, env: colorEnv } : options;
+      const args = ["run", "simulate", program, ...(handler === undefined ? [] : ["--handler", handler]), ...(mode === "rich" ? [] : [`--${mode}`])];
+      const missing = spawnSync(cli[0]!, [...cli.slice(1), ...args], retryOptions);
+      const jsonMode = mode === "json";
+      const failure = jsonMode ? JSON.parse(missing.stdout) : undefined;
+      const retry = /rerun with `([^`]+)`/.exec(jsonMode ? failure.error?.remedy ?? "" : missing.stderr ?? "")?.[1];
       writeFileSync(join(dir, handler ?? "results.json"), '{"checkpoints":{"expiry":{"status":"expired"}}}');
-      const replayed = retry?.startsWith("cotal run simulate ")
-        ? spawnSync("sh", ["-c", `cotal() { ${cli.map(shellPath).join(" ")} "$@"; }\n${retry}`], options)
+      const replayed = retry && /^(?:pnpm )?cotal run simulate /.test(retry)
+        ? spawnSync("sh", ["-c", `cotal() { ${cli.map(shellPath).join(" ")} "$@"; }\npnpm() { "$@"; }\n${retry}`], retryOptions)
         : undefined;
-      c(`the printed simulation retry runs verbatim with ${handler === undefined ? "a new handler" : "the existing handler path"}`,
-        missing.status === 5 && replayed?.status === 0 && /Program outcome:\s+completed/.test(replayed.stdout)
-        && /Virtual time:\s+23000 ms/.test(replayed.stdout), { missing, replayed });
+      const envelope = jsonMode && retry?.endsWith(" --json") && replayed?.status === 0 ? JSON.parse(replayed.stdout) : undefined;
+      c(`the printed simulation retry runs verbatim in ${mode} mode with ${handler === undefined ? "a new handler" : "the existing handler path"}`,
+        missing.status === 5 && replayed?.status === 0 && (jsonMode
+          ? missing.stderr === "" && failure.error?.code === "OPERATION_FAILED" && failure.error?.cause?.code === "L6001"
+            && replayed.stderr === "" && envelope?.outcome === "ok" && envelope.completeness === "complete"
+            && envelope.result?.outcome === "completed" && envelope.result.elapsedMs === 23000
+          : /Program outcome:\s+completed/.test(replayed.stdout) && /Virtual time:\s+23000 ms/.test(replayed.stdout)
+            && (mode !== "plain" || (retry?.endsWith(" --plain") === true && missing.stdout === "" && !missing.stderr.includes("\x1b")
+              && replayed.stderr === "" && !replayed.stdout.includes("\x1b")))), { missing, replayed });
     }
     for (const [empty, named] of [["--admit-read", "--admit-publish"], ["--admit-publish", "--admit-read"]]) {
       const refused = run("start", program, "--local", "--server", "nats://127.0.0.1:1", empty!, " , , ", named!, "none");
@@ -890,6 +1133,50 @@ if (process.platform !== "win32") {
       { call: "derived call", line: 9 }, { call: "numbers.join", line: 9 }]), envelope);
 }
 
+// A program that asks for channel tag edits says so in its plan and in the start receipt.
+{
+  const dir = mkdtempSync(join(tmpdir(), "run-plan-tags-"));
+  const asking = join(dir, "asking.cotal.js"), quiet = join(dir, "quiet.cotal.js");
+  const asks = [
+    'const sorter = { name: "sorter", prompt: "Sort the channels.", capabilities: ["tags"] };',
+    'const reader = { name: "reader", prompt: "Read.", capabilities: ["spawn"] };',
+    'await spawn({ name: "tagger", prompt: "Tag.", capabilities: ["spawn", "tags"] });',
+    'await spawn(reader);',
+    'await spawn(sorter, { name: "sorter-2" });',
+    'await spawn("sorter");',
+  ].join("\n");
+  // The same words outside the permission list of an agent that is started.
+  const says = [
+    'const unused = { name: "unused", prompt: "tags", capabilities: ["tags"] };',
+    'await spawn({ name: "plain", prompt: "tags", tags: ["tags"], capabilities: ["spawn"] });',
+    'log("capabilities", ["tags"], unused.name);',
+  ].join("\n");
+  writeFileSync(asking, asks);
+  writeFileSync(quiet, says);
+  const text: string[] = [], json: string[] = [];
+  const log = console.log, write = process.stdout.write;
+  const both = async (run: (values: { json?: boolean; plain?: boolean }) => unknown) => {
+    text.length = 0; json.length = 0;
+    console.log = (...args: unknown[]) => { text.push(args.map(String).join(" ")); };
+    process.stdout.write = ((chunk: string | Uint8Array) => { json.push(String(chunk)); return true; }) as typeof process.stdout.write;
+    try { await run({ plain: true }); await run({ json: true }); }
+    finally { console.log = log; process.stdout.write = write; }
+    return { text: text.join("\n").replace(/\s+/g, " "), result: (JSON.parse(json.join("")) as { result: { channelTagEdits?: number[] } }).result };
+  };
+  const sentence = "Asks for channel tag edits for an agent, on lines 3, 5. The agent gets them only if you can edit channel tags yourself.";
+  const planned = await both((values) => runWorkflow({ values, positionals: ["plan", asking], raw: [] }));
+  c("the plan names the lines that ask for channel tag edits", planned.text.includes(sentence) && planned.result.channelTagEdits?.join() === "3,5", planned);
+  const without = await both((values) => runWorkflow({ values, positionals: ["plan", quiet], raw: [] }));
+  c("a plan that asks for none says nothing about them", !without.text.includes("channel tag") && without.result.channelTagEdits?.length === 0, without);
+  const run = { runId: `run-${"0".repeat(32)}` };
+  const started = await both((values) => runReceipt("start", "s", run, values, run.runId, undefined, channelTagRequests(asks)));
+  c("the start receipt says the same", started.text.includes(sentence) && started.result.channelTagEdits?.join() === "3,5", started);
+  const plain = await both((values) => runReceipt("start", "s", run, values, run.runId, undefined, channelTagRequests(says)));
+  c("the start receipt of the other program says nothing about them", plain.text.includes("Workflow started") && !plain.text.includes("channel tag") && plain.result.channelTagEdits === undefined, plain);
+  c("a program this version cannot parse has no lines", channelTagRequests("await spawn({").length === 0);
+  rmSync(dir, { recursive: true, force: true });
+}
+
 // A workflow source that cannot be read is refused naming its path and the cause, before any plane.
 {
   const dir = mkdtempSync(join(tmpdir(), "run-source-"));
@@ -964,6 +1251,18 @@ if (process.platform !== "win32") {
   const cursor = gate(["show", "run-0"], { cursor: "AAAAAAAA", limit: "1" });
   c("run show refuses an inventory cursor even with a journal limit", isCommandFailure(cursor) && cursor.code === "USAGE_INVALID" && cursor.remedy?.includes("remove --cursor") === true, cursor);
   c("run ps --limit without --page is still refused", usageRefusal(gate(["ps"], { limit: "5" }), "diagnostic paging requires run --page"));
+  const pagePins: Record<string, string>[] = [{}, { on: "short" }];
+  for (const pin of pagePins) {
+    const page = gate(["list"], { page: true, limit: "3", json: true, space: "other", server: "nats://127.0.0.1:4223", ...pin });
+    c("a missing or malformed page pin offers the roster for its target and output mode", isCommandFailure(page) && page.code === "USAGE_INVALID" &&
+      page.remedy?.includes("`cotal ps --space other --server 'nats://127.0.0.1:4223' --json`") === true && page.remedy.includes("all other options unchanged"), page);
+  }
+  const privateTargets: Record<string, string>[] = [{ creds: "private-caller.creds" }, { server: "nats://sample:private-token@localhost:4222" }];
+  for (const privateTarget of privateTargets) {
+    const page = gate(["list"], { page: true, ...privateTarget });
+    c("page pin advice does not expose private target values or substitute an unscoped roster", isCommandFailure(page) &&
+      !!page.remedy && page.remedy.includes("same space, broker and caller") && !/private-|cotal ps/.test(page.remedy), page);
+  }
   const view = { runId: "run-0", endpoint: "manager", spec: {} as RunStatusView["spec"],
     journal: Array.from({ length: 30 }, (_, n) => ({ n, kind: "activation" as const, holder: "h", epoch: n, replayedTo: 0 })) } satisfies RunStatusView;
   const printed = (limit?: string): string => {
@@ -1089,14 +1388,26 @@ if (process.platform !== "win32") {
   const finished = { code: "failed-precondition", message: "run run-1 is already completed, so there is nothing to resume; a resume continues a run that is running or released" };
   const blocked = managerRefusal("run-resume", "s", { runId: "run-1" }, finished);
   for (const amend of [false, true]) {
-    const missing = managerRefusal("run-answer", "beta", { runId: "run-missing", amend }, { code: "not-found", message: "run run-missing: no run is recorded under that id" }, "mgr-1");
+    const missing = managerRefusal("run-answer", "beta", { runId: "run-missing", amend }, { code: "not-found", message: "run run-missing: no run is recorded under that id" }, { on: "mgr-1" });
     c(`a missing run on ${amend ? "amend" : "answer"} lists the same space and manager`, missing.remedy === "list the recorded runs with `cotal run --space beta --on mgr-1`", missing);
-    const step = managerRefusal("run-answer", "beta", { runId: "run-1", endpoint: "other", amend }, { code: "not-found", message: "no step is recorded under that key" }, "mgr-1");
-    c(`a missing step on ${amend ? "amend" : "answer"} reads the run on the same target`, step.remedy === `read the run's ${amend ? "answers" : "open requests"} with \`cotal run show run-1 --space beta --on mgr-1 --endpoint other\``, step);
+    const step = managerRefusal("run-answer", "beta", { runId: "run-1", endpoint: "other", amend }, { code: "not-found", message: "no step is recorded under that key" }, { on: "mgr-1", server: "nats://127.0.0.1:4321", creds: "fixture caller.creds", ...(amend ? { plain: true } : { json: true }) });
+    c(`a missing step on ${amend ? "amend" : "answer"} reads the run on the same target in the requested format`, step.remedy === `read the run's ${amend ? "answers" : "open requests"} with \`cotal run show run-1 --space beta --on mgr-1 --endpoint other --server 'nats://127.0.0.1:4321' --creds 'fixture caller.creds' --${amend ? "plain" : "json"}\``, step);
   }
+  const privateStep = managerRefusal("run-answer", "beta", { runId: "run-1" }, { code: "not-found", message: "no open request" }, { server: "wss://broker.example/ws?token=private", json: true });
+  c("a missing step with a private broker asks for the original target options", privateStep.remedy === "read the run's open requests with `cotal run show run-1 --json`, keeping the original target options", privateStep);
   c("a resume of a completed run is LIFECYCLE_BLOCKED with the manager's sentence, and Next reads the run", blocked.code === "LIFECYCLE_BLOCKED" && blocked.message === finished.message && blocked.remedy === "read the run's recorded state with `cotal run show run-1 --space s`", blocked);
-  c("the Next keeps an explicit --on", managerRefusal("run-resume", "s", { runId: "run-1" }, finished, "mgr-1").remedy === "read the run's recorded state with `cotal run show run-1 --space s --on mgr-1`");
+  const notFound = { code: "not-found", message: "run run-1: no record on endpoint manager" };
+  const missing = managerRefusal("run-status", "beta", { runId: "run-1" }, notFound, { on: "mgr-1", endpoint: "manager", server: "nats://127.0.0.1:4321", json: true });
+  const selection = "--space beta --server 'nats://127.0.0.1:4321' --endpoint manager --on mgr-1 --json";
+  c("a hosted missing journal lists and reads on the selected broker and manager in JSON", missing.code === "TARGET_NOT_FOUND" && missing.remedy === `\`cotal run ${selection}\` lists the runs; run \`cotal run show <run-id> ${selection}\``, missing);
+  c("the Next keeps an explicit --on", managerRefusal("run-resume", "s", { runId: "run-1" }, finished, { on: "mgr-1" }).remedy === "read the run's recorded state with `cotal run show run-1 --space s --on mgr-1`");
   c("a start refused as a precondition gets no run show Next", managerRefusal("run-start", "s", { source: "log(1)" }, { code: "failed-precondition", message: "no" }).remedy === undefined);
+  const unknown = { code: "not-found", message: "run unknown-workflow-id: no record on endpoint manager; a run that was never started cannot be resumed" };
+  const hostedList = managerRefusal("run-resume", "project", { runId: "unknown-workflow-id" }, unknown, { server: "nats://127.0.0.1:37200", json: true });
+  c("an unknown hosted run lists the same broker in the caller's output format",
+    hostedList.remedy === "list the recorded runs with `cotal run --space project --server 'nats://127.0.0.1:37200' --json`", hostedList);
+  const bare = managerRefusal("run-resume", "s", { runId: "run-1" }, { code: "not-found", message: "run run-1: no record on endpoint manager" });
+  c("with no broker or format given the list Next names the space alone", bare.remedy === "list the recorded runs with `cotal run --space s`", bare);
 }
 
 // A validation problem a hosted start prints quotes the program, so a step name's control characters

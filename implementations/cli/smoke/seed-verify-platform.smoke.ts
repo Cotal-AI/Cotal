@@ -5,8 +5,8 @@
  * `libc`. The first cut read `["!darwin"]` as excluding Linux and excused a package npm had actually
  * installed and that had since gone missing.
  *
- * The lock entries here are written by the real `npm install --install-links` over file: packages in
- * a private prefix, never by hand, so the suite proves the reader against what npm records.
+ * Real `npm install --install-links` writes the file: entries in a private prefix. The final
+ * Linux cases model npm 10's missing libc field using the release's pinned archive integrity.
  * Broker-free; needs `npm` on PATH and no network. Run: pnpm smoke:seed-verify-platform
  */
 import { spawnSync } from "node:child_process";
@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { admits, platformExcludesHost, prefixLockDiffers } from "../src/seed/verify.js";
+import { lockedPlatforms } from "../src/seed/libc.generated.js";
 
 let pass = 0;
 let fail = 0;
@@ -115,6 +116,26 @@ try {
 
   rmSync(join(prefix, "package-lock.json"));
   check("no lock at all is a difference", prefixLockDiffers()?.startsWith("the prefix lock is unreadable") === true, prefixLockDiffers());
+
+  if (here === "linux" && process.arch === "x64") {
+    const sdk = "@anthropic-ai/claude-agent-sdk-linux-x64";
+    const other = platformExcludesHost({ libc: ["musl"] }) ? `${sdk}-musl` : sdk;
+    const pin = [...lockedPlatforms].find(([id]) => id.startsWith(`${other}@`));
+    if (!pin) throw new Error(`expected a release lock entry for ${other}`);
+    const key = `node_modules/${other}`;
+    const entry = { optional: true, version: pin[0].slice(other.length + 1), integrity: pin[1].integrity, os: [here], cpu: [process.arch] };
+    const differs = (path: string, overrides = {}) => {
+      writeFileSync(join(prefix, "package-lock.json"), JSON.stringify({ packages: { [path]: { ...entry, ...overrides } } }));
+      return prefixLockDiffers() !== undefined;
+    };
+    check("npm 10: a pinned archive for the other libc is absent by design", !differs(key));
+    check("npm 10: a nested copy has the same platform rule", !differs(`node_modules/parent/${key}`));
+    check("npm 10: a different archive is not excused", differs(key, { integrity: "sha512-other" }));
+    check("npm 10: a different version is not excused", differs(key, { version: "0.0.0" }));
+    check("npm 10: a different package is not excused", differs(`${key}-other`));
+    check("a required dependency is never excused", differs(key, { optional: false }));
+    check("the prefix lock's explicit libc list takes precedence", differs(key, { libc: ["any"] }));
+  }
 } finally {
   if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
   else process.env.XDG_CONFIG_HOME = savedXdg;

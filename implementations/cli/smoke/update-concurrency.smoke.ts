@@ -1,8 +1,9 @@
 /** Crash/concurrency smoke for update-owned extension mutations (no NATS). */
+import "@cotal-ai/smoke-kit";
 import "./update-isolation.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import {
@@ -317,8 +318,13 @@ if (process.platform !== "win32") {
     assert.equal(processExitIsAmbiguous(0, null, true), false);
     const mutation = beginExtensionNpmMutation();
     mutation.markLive(process.pid);
-    mutation.markAmbiguous("Windows npm intermediary exited 1; descendant completion is unproved");
+    mutation.markAmbiguous("npm intermediary terminated by SIGTERM");
     assert.throws(() => claimExtensionMutationLock(), /ended ambiguously/);
+    // Versions that kept a record of every failed npm run on Windows wrote it after npm's output had ended, so npm was over. Only there does it end.
+    mutation.markAmbiguous("Windows npm intermediary exited 1; descendant completion is unproved");
+    if (process.platform === "win32") claimExtensionMutationLock()();
+    else assert.throws(() => claimExtensionMutationLock(), /ended ambiguously/);
+    assert.equal(existsSync(path), process.platform !== "win32");
     mutation.clear();
 
     const failedTransition = beginExtensionNpmMutation(true);
@@ -339,11 +345,9 @@ if (process.platform !== "win32") {
   }
 }
 
-// Windows npm runs through a cmd.exe intermediary, so a killed wrapper can leave the real npm
-// mutator alive; the claim must stay fail-closed on that live `intermediary` record until an
-// operator repairs. A live cmd.exe / detached-descendant fixture depends on non-deterministic
-// Windows process-tree kill timing (too flaky for CI), so the invariant is asserted directly
-// against written records here -- platform-agnostic and deterministic.
+// Windows npm runs through a cmd.exe intermediary, so a killed wrapper can leave the real npm mutator alive. There the claim asks Windows
+// whether that npm still runs, so a computer that was switched off during an install isn't blocked for good. Elsewhere no such record is
+// written, and one that is there keeps its folder closed until an operator repairs it.
 {
   const priorXdg = process.env.XDG_CONFIG_HOME;
   const xdg = mkdtempSync(join(tmpdir(), "cotal-update-intermediary-"));
@@ -352,15 +356,70 @@ if (process.platform !== "win32") {
     const path = extensionNpmMutationPath();
     mkdirSync(dirname(path), { recursive: true });
     const deadPid = spawnSync(process.execPath, ["-e", ""]).pid ?? 2 ** 30;
-    // Intermediary and wrapper (owner) both gone: the wrapper died before classifying the descendant,
-    // so completion is unproved -- the next claim fails closed and keeps the evidence for repair.
-    writeFileSync(path, JSON.stringify({ phase: "live", owner: deadPid, pid: deadPid, intermediary: true, nonce: "0".repeat(24) }));
-    assert.throws(() => claimExtensionMutationLock(), /intermediary exited after its wrapper died/);
-    assert.equal(existsSync(path), true, "wrapper-first death keeps the intermediary evidence for operator repair");
+    const nonce = "0".repeat(24);
+    const write = (record: Record<string, unknown>, written?: number) => {
+      writeFileSync(path, JSON.stringify({ ...record, intermediary: true, nonce }));
+      if (written !== undefined) utimesSync(path, written / 1000, written / 1000);
+    };
+    const record = (owner: number, pid: number, written?: number) => write({ phase: "live", owner, pid }, written);
     // Wrapper still alive: it is trusted to finish classifying, so the claim retries rather than fails.
-    writeFileSync(path, JSON.stringify({ phase: "live", owner: process.pid, pid: deadPid, intermediary: true, nonce: "0".repeat(24) }));
-    assert.throws(() => claimExtensionMutationLock(), /still classifying descendant state/);
-    rmSync(path);
+    record(process.pid, deadPid);
+    assert.throws(() => claimExtensionMutationLock(), process.platform === "win32" ? /extension npm mutation is still running/ : /still classifying descendant state/);
+    assert.equal(existsSync(path), true);
+    record(deadPid, deadPid);
+    if (process.platform !== "win32") {
+      assert.throws(() => claimExtensionMutationLock(), /intermediary exited after its wrapper died/);
+      assert.equal(existsSync(path), true, "wrapper-first death keeps the intermediary evidence for operator repair");
+    } else {
+      const runs = (why: string) => { assert.throws(() => claimExtensionMutationLock(), /extension npm mutation is still running/, why); assert.equal(existsSync(path), true, why); };
+      const over = (why: string) => { claimExtensionMutationLock()(); assert.equal(existsSync(path), false, why); };
+      over("where neither the wrapper nor npm runs any more, its record goes");
+      const minute = 60_000, before = Date.now();
+      /** A process that has ended, and one that it started and that goes on. */
+      const orphan = (file: string, args: string[]) => {
+        const started = spawnSync(process.execPath, ["-e", `const child = require("node:child_process").spawn(${JSON.stringify(file)}, ${JSON.stringify(args)}, { detached: true, stdio: "ignore", windowsHide: true });
+          child.unref(); console.log(child.pid);`], { encoding: "utf8", windowsHide: true });
+        const child = Number(started.stdout);
+        assert.ok(started.pid && pidAlive(child) && !pidAlive(started.pid), "the child runs and the one that started it has ended");
+        return { parent: started.pid, child };
+      };
+      const npm = orphan(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+      try {
+        record(deadPid, npm.parent, before);
+        runs("npm goes on after its cmd.exe has ended");
+        write({ phase: "pending", owner: npm.parent }, before);
+        runs("npm goes on although its number was never written down");
+        record(deadPid, npm.parent, Date.now() + minute);
+        over("a child that is older than the record belongs to an earlier process with that number");
+        record(npm.child, npm.child, Date.now());
+        runs("npm goes on with the recorded number");
+        record(npm.child, npm.child, before - minute);
+        over("a node.exe that is younger than the record only got the number");
+        record(deadPid, npm.parent, before);
+      } finally { process.kill(npm.child); }
+      await waitFor(() => !pidAlive(npm.child), "npm to end");
+      over("its record goes with it");
+      write({ phase: "pending", owner: deadPid });
+      over("a run that was cut off before npm had a number leaves nothing closed");
+      const nested = orphan(process.env.ComSpec ?? "cmd.exe", ["/d", "/c", "ping -n 60 127.0.0.1 >nul"]);
+      try { record(deadPid, nested.parent, before); runs("a second cmd.exe below the first one goes on"); }
+      finally { spawnSync("taskkill.exe", ["/pid", String(nested.child), "/t", "/f"], { stdio: "ignore", windowsHide: true }); }
+      rmSync(path);
+      // npm can be a program of its own, whatever its name is.
+      const other = spawn("ping.exe", ["-n", "60", "127.0.0.1"], { stdio: "ignore", windowsHide: true });
+      try {
+        assert.ok(other.pid && pidAlive(other.pid));
+        record(deadPid, other.pid);
+        runs("the program that npm was started as goes on");
+        record(other.pid, other.pid, before - minute);
+        over("a number that belongs to another program now keeps nothing closed");
+        // This process got the number of an npm run that is over. `other` is a child of this one, and so is a node.exe.
+        const own = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+        try { assert.ok(own.pid && pidAlive(own.pid)); record(deadPid, process.pid, performance.timeOrigin - minute); over("the children of a program that only got the number are its own"); }
+        finally { own.kill(); }
+      } finally { other.kill(); }
+    }
+    rmSync(path, { force: true });
   } finally {
     rmSync(xdg, { recursive: true, force: true });
     if (priorXdg === undefined) delete process.env.XDG_CONFIG_HOME;
@@ -374,6 +433,8 @@ if (process.platform !== "win32") {
   const fixture = join(root, "fixture");
   const fakeBin = join(root, "bin");
   const counter = join(root, "npm-count");
+  const probes = join(root, "npm-probes");
+  const unexpected = join(root, "npm-unexpected");
   const ready = join(root, "npm-ready");
   const releaseNpm = join(root, "npm-release");
   const secondStarted = join(root, "npm-second-started");
@@ -394,9 +455,26 @@ if (process.platform !== "win32") {
     const fakeNpm = join(fakeBin, "npm");
     writeFileSync(fakeNpm, `#!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-const count = existsSync(process.env.FAKE_NPM_COUNT) ? Number(readFileSync(process.env.FAKE_NPM_COUNT, "utf8")) + 1 : 1;
-writeFileSync(process.env.FAKE_NPM_COUNT, String(count));
-if (count > 1) {
+const bump = (file) => {
+  const next = existsSync(file) ? Number(readFileSync(file, "utf8")) + 1 : 1;
+  writeFileSync(file, String(next));
+  return next;
+};
+const args = process.argv.slice(2);
+const [verb] = args;
+const probe = ["config", "get", "globalconfig", "--cache"];
+if (args.length === 9 && probe.every((word, i) => args[i] === word) &&
+    args.slice(5).join(" ") === "--json=false --logs-max=0 --timing=false --update-notifier=false") {
+  bump(process.env.FAKE_NPM_PROBES);
+  console.log(process.env.FAKE_NPM_GLOBALCONFIG);
+  process.exit(0);
+}
+if (verb !== "install" && verb !== "remove") {
+  writeFileSync(process.env.FAKE_NPM_UNEXPECTED, JSON.stringify(args));
+  console.error("fake npm: unexpected call " + args.join(" "));
+  process.exit(2);
+}
+if (bump(process.env.FAKE_NPM_COUNT) > 1) {
   writeFileSync(process.env.FAKE_NPM_SECOND, String(process.pid));
   process.exit(1);
 }
@@ -409,16 +487,21 @@ const timer = setInterval(() => {
 }, 20);
 `);
     chmodSync(fakeNpm, 0o755);
+    mkdirSync(join(root, "npm-global"));
+    writeFileSync(join(root, "npm-global", "npmrc"), "");
 
     process.env.XDG_CONFIG_HOME = xdg;
     releasePass = claimExtensionUpdatePass();
     const cli = join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts");
     const env = {
-      ...process.env,
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "npm_config_globalconfig")),
       COTAL_SKIP_CONNECTOR_SEED: "1",
       [EXT_UPDATE_PARENT_ENV]: String(process.pid),
       PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ""}`,
       FAKE_NPM_COUNT: counter,
+      FAKE_NPM_PROBES: probes,
+      FAKE_NPM_UNEXPECTED: unexpected,
+      FAKE_NPM_GLOBALCONFIG: join(root, "npm-global", "npmrc"),
       FAKE_NPM_READY: ready,
       FAKE_NPM_RELEASE: releaseNpm,
       FAKE_NPM_SECOND: secondStarted,
@@ -428,9 +511,14 @@ const timer = setInterval(() => {
       [...process.execArgv, cli, "ext", "__update-add", pkg, fixture],
       { env, stdio: "ignore" },
     );
-    await waitFor(() => existsSync(ready), "the first npm child");
+    await waitFor(() => existsSync(ready), "the first npm child", 60_000);
     npmPid = Number(readFileSync(ready, "utf8"));
     assert.ok(pidAlive(npmPid), "the fake npm mutator is live");
+    assert.equal(readFileSync(counter, "utf8"), "1", "the parked npm is the first mutating call");
+    assert.equal(readFileSync(probes, "utf8"), "1", "one read-only globalconfig probe precedes the install");
+    const journal = (): { phase: string; pid?: number } => JSON.parse(readFileSync(extensionNpmMutationPath(), "utf8"));
+    await waitFor(() => journal().phase !== "pending", "the wrapper to publish its npm child");
+    assert.deepEqual([journal().phase, journal().pid], ["live", npmPid], "the install is journaled live before the wrapper dies");
 
     wrapper.kill("SIGKILL");
     await waitForExit(wrapper);
@@ -442,7 +530,11 @@ const timer = setInterval(() => {
       { env, encoding: "utf8", timeout: 60_000 },
     );
     assert.equal(second.status, 1, second.stderr);
+    assert.ok(second.stderr.includes(`extension npm mutation is still running (pid ${npmPid})`), `the replay refuses on the orphan's live journal: ${second.stderr}`);
     assert.equal(existsSync(secondStarted), false, "the next replay must stop before spawning npm");
+    assert.equal(readFileSync(counter, "utf8"), "1", "the replay starts no mutating npm");
+    assert.equal(readFileSync(probes, "utf8"), "1", "the replay refuses before probing npm");
+    assert.equal(existsSync(unexpected), false, "no unexpected npm call ran");
 
     releasePass();
     releasePass = undefined;

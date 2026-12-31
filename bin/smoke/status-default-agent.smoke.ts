@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
+import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 import { isReachable } from "@cotal-ai/core";
 import { recordMesh } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -21,9 +23,13 @@ const env = {
 };
 const bin = join(import.meta.dirname, "..", "dist", "cotal.js");
 const { check, finish } = createSuite();
-function cli(args: string[], extra: NodeJS.ProcessEnv = {}, warnings: string[] = [], timeout = 30_000) {
+function invoke(args: string[], extra: NodeJS.ProcessEnv = {}, timeout = 30_000) {
   const result = spawnSync(process.execPath, [bin, ...args], { cwd: project, env: { ...env, ...extra }, encoding: "utf8", timeout });
   assert.equal(result.error, undefined);
+  return result;
+}
+function cli(args: string[], extra: NodeJS.ProcessEnv = {}, warnings: string[] = [], timeout = 30_000) {
+  const result = invoke(args, extra, timeout);
   assert.equal(result.status, warnings.length ? 4 : 0, `${args.join(" ")}: ${result.stderr}\n${result.stdout}`);
   if (args[0] === "status" && args.includes("--json")) {
     assert.deepEqual(JSON.parse(result.stdout).warnings.map((warning: { code: string }) => warning.code).sort(), [...warnings].sort());
@@ -34,6 +40,18 @@ function selection(extra: NodeJS.ProcessEnv = {}) {
   const status = JSON.parse(cli(["status", "--json"], extra));
   const preview = JSON.parse(cli(["spawn", "--dry-run", "--json"], extra));
   return { defaults: status.result.machine.defaults, harness: preview.result.harness };
+}
+
+function checkPersonaReference(label: string, ref: string, path: string, harness: string) {
+  cli(["config", "set", "persona", ref, "--space", "defaults", "--plain"]);
+  const preview = JSON.parse(cli(["spawn", "--dry-run", "--space", "defaults", "--json"])).result;
+  const result = invoke(["status", "--space", "defaults", "--json"]);
+  const status = JSON.parse(result.stdout);
+  const defaults = status.result.machine.defaults;
+  check(`${label}: status and spawn agree on the saved persona and its harness`,
+    preview.persona.path === path && preview.harness === harness && result.status === 0 && status.completeness === "complete" &&
+    status.warnings.length === 0 && defaults.persona === ref && defaults.harness === harness,
+    { statusExit: result.status, completeness: status.completeness, warnings: status.warnings, defaults, previewPath: preview.persona.path, previewHarness: preview.harness });
 }
 
 const port = await freePort();
@@ -71,6 +89,13 @@ try {
   cli(["config", "set", "persona", "pinned", "--space", "defaults"]);
   const scoped = selection();
   check("the space's persona preference supplies its pin", scoped.defaults.harness === "opencode" && scoped.harness === "opencode", scoped);
+  const catalogSuffix = join(project, ".cotal", "agents", "suffix.md.md");
+  const projectSuffix = join(project, "suffix.md");
+  writeFileSync(catalogSuffix, "---\nname: catalog-suffix\nagent: opencode\n---\nCatalog persona.\n");
+  checkPersonaReference("catalog name ending in .md", "suffix.md", catalogSuffix, "opencode");
+  writeFileSync(projectSuffix, "---\nname: root-suffix\nagent: jcode\n---\nProject persona.\n");
+  checkPersonaReference("same-named project file", "suffix.md", catalogSuffix, "opencode");
+  checkPersonaReference("explicit relative path", "./suffix.md", projectSuffix, "jcode");
   cli(["config", "unset", "persona", "--space", "defaults"]);
   cli(["config", "set", "persona", join(project, ".cotal", "agents", "pinned.md")]);
   const path = selection();
@@ -87,9 +112,27 @@ try {
   const missing = JSON.parse(cli(["status", "--json"], {}, ["DEFAULT_PERSONA_UNREADABLE"]));
   check("a broker without JetStream skips the channel snapshot", missing.result.selected.connection === "jetstream-unsupported" && missing.result.selected.snapshot.state === "skipped", missing.result.selected);
   check("a missing explicit default persona reports an unknown harness instead of the preference", missing.result.machine.defaults.harness === null && missing.completeness === "partial", missing.result.machine.defaults);
-  writeFileSync(join(project, ".cotal", "agents", "missing.md"), "---\nagent: opencode\n---\ninvalid: no name\n");
-  const invalid = JSON.parse(cli(["status", "--json"], {}, ["DEFAULT_PERSONA_UNREADABLE"]));
-  check("an invalid persona never supplies an apparent harness pin", invalid.result.machine.defaults.harness === null, invalid.result.machine.defaults);
+  const invalidPath = join(project, ".cotal", "agents", "missing.md");
+  writeFileSync(invalidPath, "---\nagent: opencode\n---\ninvalid: no name\n");
+  const intake = await openTelemetryIntake();
+  try {
+    const r = await promisify(execFile)(process.execPath, [bin, "status", "--json"], {
+      cwd: project, timeout: 30_000,
+      env: { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+    }).then(({ stdout }) => ({ code: 0, stdout }), (error: { code: number; stdout: string }) => error);
+    const invalid = JSON.parse(r.stdout);
+    const warning = invalid.warnings.find((w: { code: string }) => w.code === "DEFAULT_PERSONA_UNREADABLE");
+    check("an invalid persona stays partial and does not supply an apparent harness pin",
+      r.code === 4 && invalid.outcome === "partial" && invalid.result.machine.defaults.harness === null, invalid.result.machine.defaults);
+    check("status names the default persona validation failure and the way to recover",
+      invalid.warnings.length === 1 && warning?.target.path === invalidPath && warning.message.includes('"name" is required') &&
+      invalid.result.hints.includes("repair the selected default persona file or change the default setting that selected it"), warning);
+    await intake.waitForCommand();
+    const event = intake.received.find((row) => row.event === "command" && row.command === "status");
+    check("status reports a default persona read failure without sharing the details",
+      event?.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === "the default launch persona could not be read" &&
+      event.errorStack === null && !JSON.stringify(event).includes(invalidPath) && !JSON.stringify(event).includes('"name" is required'), event);
+  } finally { await new Promise<void>((resolve) => intake.server.close(() => resolve())); }
 
   if (process.platform !== "win32") {
     const pipe = join(project, ".cotal", "agents", "pipe.md");

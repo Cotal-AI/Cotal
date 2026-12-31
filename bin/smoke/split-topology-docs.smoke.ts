@@ -43,9 +43,9 @@ const remoteGuide = await guide("remote-supervision");
 const supervisionGuide = await guide("supervise-processes");
 const recoveryGuide = await guide("recover-a-mesh");
 const cli = (await Promise.all([
-  "cli-startup", "cli-shutdown", "cli-processes", "cli-services", "cli-selection", "cli-agent-control",
+  "cli-startup", "cli-startup-reference", "cli-shutdown", "cli-processes", "cli-services", "cli-selection", "cli-agent-control",
 ].map(async slug => (await readDocument(join(REPO, "docs", `${slug}.mdx`))).markdown))).join("\n\n");
-const config = (await readDocument(join(REPO, "docs/config.mdx"))).markdown;
+const config = (await Promise.all(["config", "config-reference"].map(async slug => (await readDocument(join(REPO, "docs", `${slug}.mdx`))).markdown))).join("\n\n");
 const control = (await Promise.all(["control-surface", "control-discovery", "control-lifecycle"].map(guide))).join(" ");
 const deliveryGuide = await guide("delivery-service-reference");
 const pid = read("packages/workspace/src/pid.ts");
@@ -200,8 +200,8 @@ check(
     !/(service\s+install`?|\binstalls?\b|\binstaller\b)[^.]{0,80}\bonly\s+the\s+manager\b|\bonly\s+the\s+manager\b[^.]{0,80}\b(install|unit)/i.test(operationGuideText) &&
     supervisionGuide.includes("examples of process ownership to adapt for your deployment, not a shipped stack installer") &&
     operationGuideText.includes("Type=simple") &&
-    supervisionGuide.includes("The broker and foreground launcher share the unit's systemd cgroup") &&
-    supervisionGuide.includes("Using a detached launcher does not move the broker out of that cgroup") &&
+    supervisionGuide.includes("newly started stack members stay in its cgroup") &&
+    supervisionGuide.includes("Taking over a running controller stack does not move its existing members into the unit") &&
     supervisionGuide.includes("A new process group is not a new systemd cgroup") &&
     supervisionGuide.includes("`Type=simple` alone does not determine the whole recovery policy") &&
     operationGuideText.includes("`Type=simple` alone") &&
@@ -212,6 +212,15 @@ check(
     !operationGuideText.includes("nats is orphaned outside the cgroup") &&
     !operationGuideText.includes("oneshot + `--detach` launcher") &&
     !operationGuideText.includes("There is no supported `cotal service install`"),
+);
+
+check(
+  "claim 6: foreground unit examples show guarded stop and disclose the limits of login supervision",
+  supervisionGuide.includes("Restart=on-failure RestartSec=5s KillMode=mixed TimeoutStopSec=120s OOMPolicy=continue") &&
+    supervisionGuide.includes('`loginctl show-user "$USER" --property=Linger`') &&
+    supervisionGuide.includes("it does not start at boot before login") &&
+    supervisionGuide.includes("`KeepAlive` dictionary with `SuccessfulExit` set to false") &&
+    supervisionGuide.includes("A LaunchAgent starts when its user logs in, not at boot before login"),
 );
 
 console.log(`SPLIT TOPOLOGY DOCS: ${pass}/${pass + fail}`);

@@ -12,7 +12,7 @@ import {
   issuedUserCaller, recompileContractClosure, resolveService, standaloneConnectOpts,
 } from "@cotal-ai/core";
 import {
-  CommandFailure, MAINTENANCE_RESUME_DOCUMENT_VERSION, MANAGER_PIDFILE, acquireMaintenanceLock, appendPreservedStopAttempt,
+  CommandFailure, maintenanceResumeVersion, MANAGER_PIDFILE, acquireMaintenanceLock, appendPreservedStopAttempt,
   beginMaintenanceCut, canonicalLocalProcessPath, clearPreservationCommitIntent, clearPreservationPrepareIntent,
   completeMaintenanceCut, cutController, identityRecord, markPreservedStopPublished, readLocalRecordSource,
   readMaintenanceJournal, readMaintenanceResumeDocument, readPreservationPrepareIntent, readServedContract, readServiceIdentity,
@@ -27,7 +27,7 @@ import { serviceDefinitionStore } from "./service-definitions.js";
 import { observeServiceProcess, serviceInstanceStore, type ServiceInstanceSnapshot } from "./service-instances.js";
 import { prepareKernelServiceStop, prepareNativeServiceStop, startProcessService, stopProcessService } from "./service-process.js";
 import { readStackJournal, stackScopeRefusals, writeStackJournal, STACK_DEFINITION, type StackJournal, type StackJournalSnapshot, type StackRole } from "./stack-journal.js";
-import { assertControlPlaneQuiesced, assertSeatsCheckpointable, captureSeatCheckpoints, readPresenceWithoutConsumer, retainedPrincipalKeys } from "../commands/down.js";
+import { assertControlPlaneQuiesced, assertSeatsCheckpointable, captureSeatCheckpoints, heldAsleep, readPresenceWithoutConsumer, retainedPrincipalKeys } from "../commands/down.js";
 import { askManager } from "@cotal-ai/workspace/control";
 import { cliControl } from "./control.js";
 
@@ -246,13 +246,13 @@ export async function preserveControllerStack(rootInput: string, storeOverride: 
       // Recheck (a): the responder is the proved incarnation.
       if (prepared.managerInstanceId !== capability.instanceId || prepared.managerEpoch !== capability.epoch)
         throw new CommandFailure("refused", "CONFLICT", "the manager that prepared is not the incarnation the capability proof bound", { target: { root, space } });
-      const plan = prepared.data as { inventory?: unknown; failures?: unknown[]; state?: string } | undefined;
+      const plan = prepared.data as { inventory?: unknown; asleep?: unknown; failures?: unknown[]; state?: string } | undefined;
       if (!plan?.inventory || (plan.failures?.length ?? 0) !== 0 || (plan.state !== "prepared" && plan.state !== "preserved"))
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the manager returned an incomplete preservation plan", { target: { root, space } });
       const retained = retainedPrincipalKeys(plan.inventory);
       const observed = await readPresenceWithoutConsumer(space, journal0.server);
       retained.add(observed.managerId);
-      const unmanaged = observed.roster.filter((presence) => !retained.has(presence.card.id));
+      const unmanaged = observed.roster.filter((presence) => !retained.has(presence.card.id) && !heldAsleep(presence, plan));
       if (unmanaged.length) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "unmanaged endpoints are live; preservation refused before its cut", { target: { root, space, endpoints: unmanaged.map((presence) => presence.card.id) } });
       assertSeatsCheckpointable(plan.inventory);
       inventory = plan.inventory;
@@ -267,7 +267,7 @@ export async function preserveControllerStack(rootInput: string, storeOverride: 
       } else if (delivery) hold("preservation refused, but the manager abort was not confirmed; delivery stays stopped", { root, space }, `cotal service start ${STACK_DEFINITION.delivery} --instance ${delivery.instance.name} --space ${space} after inspection`);
       throw cause;
     }
-    const resume = writeMaintenanceResumeDocument(lock, { version: MAINTENANCE_RESUME_DOCUMENT_VERSION, inventory: inventory as JsonValue, launch: { attemptId, space, server: journal0.server, storeDir, mode: journal0.mode, custody: "controller" } });
+    const resume = writeMaintenanceResumeDocument(lock, { version: maintenanceResumeVersion(inventory), inventory: inventory as JsonValue, launch: { attemptId, space, server: journal0.server, storeDir, mode: journal0.mode, custody: "controller" } });
     // Recheck (b): the cut's manager binding is the proved one, not a fresh read.
     const broker = members.find((row) => row.role === "broker")!;
     const controller = { stackOperationId: stack.journal.operation.id, brokerDefinitionRevision: broker.instance.record.value.definitionRevision, members: members.map((row) => memberBinding(space, row)), manager: { instanceId: capability.instanceId, epoch: capability.epoch, lifecycleUid: capability.uid } };
@@ -346,7 +346,7 @@ async function finishCommittedCut(lock: MaintenanceLock, root: string, space: st
     }
   }
   await waitForEndpointUnreachable(stackJournal.server);
-  const captured = await captureSeatCheckpoints(root, space, record.resume, seatCheckpointDir(root, record.cut.attemptId), sessionStores);
+  const captured = await captureSeatCheckpoints(root, space, record.cut.attemptId, record.resume, seatCheckpointDir(root, record.cut.attemptId), sessionStores);
   completeMaintenanceCut(lock, {
     attemptId: record.cut.attemptId, observedAt: new Date().toISOString(),
     managerCommit: { operation: "commitPreservation", attemptId: record.cut.attemptId, state: "preserved" },

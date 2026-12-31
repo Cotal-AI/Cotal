@@ -47,7 +47,7 @@ const methods = node => {
 };
 const auth = trees.get('implementations/auth/src/service.ts');
 const functions = new Map();
-for (const file of ['implementations/auth/src/service.ts', 'implementations/auth/src/service-routes.ts', 'implementations/auth/src/service-manager-routes.ts', 'implementations/auth/src/service-exchange-routes.ts']) {
+for (const file of ['implementations/auth/src/service.ts', 'implementations/auth/src/service-routes.ts', 'implementations/auth/src/service-manager-routes.ts', 'implementations/auth/src/service-exchange-routes.ts', 'implementations/auth/src/service-channel-access.ts', 'implementations/auth/src/service-management.ts', 'implementations/auth/src/service-live-rights-review.ts']) {
   visit(trees.get(file), node => { if (ts.isFunctionDeclaration(node) && node.name) functions.set(node.name.text, node); });
 }
 const tables = {};
@@ -62,7 +62,14 @@ visit(auth, node => {
     let accepted = methods(entry.elements[1]);
     if (ts.isIdentifier(entry.elements[1]) && functions.has(entry.elements[1].text)) accepted.push(...methods(functions.get(entry.elements[1].text)));
     visit(entry.elements[1], item => {
-      if (ts.isCallExpression(item) && ts.isIdentifier(item.expression) && functions.has(item.expression.text)) accepted.push(...methods(functions.get(item.expression.text)));
+      if (!ts.isCallExpression(item) || !ts.isIdentifier(item.expression)) return;
+      const handler = functions.get(item.expression.text);
+      if (!handler) return;
+      accepted.push(...methods(handler));
+      // Both channel access handlers share one request validator.
+      visit(handler, child => {
+        if (ts.isCallExpression(child) && child.expression.getText() === 'acceptsRequest') accepted.push(...methods(functions.get('acceptsRequest')));
+      });
     });
     return { path, methods: [...new Set(accepted.length ? accepted : ['get'])] };
   });
@@ -123,6 +130,8 @@ const exclusions = new Map([
   ['extensions/connector-codex/src/mcp.ts', 'Ephemeral loopback /mcp is standard MCP Streamable HTTP, owned by the MCP SDK.'],
   ['implementations/linear/src/oauth.ts', 'Ephemeral /callback is the one-use OAuth PKCE login callback.'],
   ['implementations/auth/dev-idp.ts', 'Development-only Better Auth provider, outside shipped HTTP references.'],
+  ['packages/smoke-kit/src/telemetry-intake.ts', 'Test-only loopback telemetry intake in the private smoke kit, which is never published.'],
+  ['packages/reference-direct-store/src/server.ts', 'Test-only loopback object server of the private reference store, which is never published.'],
 ]);
 let listenerFiles = 0;
 for (const [file, tree] of trees) {

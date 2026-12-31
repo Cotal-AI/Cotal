@@ -19,8 +19,8 @@
     {
       "name": "the hold is minted over the goal-writer connection again",
       "file": "implementations/manager/src/turn-relay.ts",
-      "find": "      await mintCheckpoint(gw.ctx.kv, jetstream(serve.nc), this.deps.space, {",
-      "replace": "      await mintCheckpoint(gw.ctx.kv, gw.ctx.js, this.deps.space, {",
+      "find": "mintCheckpoint(gw.ctx.kv, jetstream(serveNc), this.deps.space, hold)",
+      "replace": "mintCheckpoint(gw.ctx.kv, gw.ctx.js, this.deps.space, hold)",
       "expectRed": "the run instrument's turn is ACCEPTED (the request row is granted; the hold's schedule published)",
       "cell": "the run instrument's turn is ACCEPTED (the request row is granted; the hold's schedule published)",
       "note": "The goal-writer profile holds no `ept` row; the `.schedule` publish is broker-denied and the accept unwinds with a failed terminal."
@@ -58,8 +58,8 @@
     {
       "name": "the sweep never expires the hold it owns",
       "file": "implementations/manager/src/turn-relay.ts",
-      "find": "        const settle = await this.expireTurnHold(p);\n        if (settle?.settle === \"expired\") await this.commitTurnDeadline(p);",
-      "replace": "        void p;",
+      "find": "          const settle = await this.expireTurnHold(p);\n          if (settle?.settle === \"expired\") await this.commitTurnDeadline(p);\n          if (settle?.settle !== \"resumed\") continue;",
+      "replace": "          continue;",
       "expectRed": "the goal's terminal is the deadline deny, reason `turn-deadline`",
       "cell": "the goal's terminal is the deadline deny, reason `turn-deadline`",
       "note": "The manager is the hold's owner and the only party that drives the deny; with the expiry gone the goal never terminalizes."

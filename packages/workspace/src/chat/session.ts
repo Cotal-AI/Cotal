@@ -191,7 +191,7 @@ export interface AdmittedChatSession {
   resolveDm(to: DmTarget): Promise<Result<{ readonly id: string; readonly name: string }>>;
   anycast(role: string, text: string): Promise<PublishResult>;
 
-  setStatus(status: Exclude<PresenceStatus, "offline">, activity?: string): Promise<Result<void>>;
+  setStatus(status: Exclude<PresenceStatus, "offline" | "asleep">, activity?: string): Promise<Result<void>>;
   setAttention(mode: AttentionMode): Promise<Result<void>>;
   setChannelMode(channel: string, mode: ChannelMode | "normal"): Promise<Result<void>>;
   join(channel: string): Promise<Result<{ readonly joined: boolean; readonly backfilled: number; readonly durable: boolean; readonly reason?: string }>>;

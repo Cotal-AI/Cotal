@@ -1,7 +1,11 @@
 /** @module index */
+export { checkRecordedReads, readChatRights, type CheckRecordedReadsOptions, type RecordedReadResult, type RecordedReadsPage,
+  type ReadChatRightsOptions, type ChatRightsObservation } from "./recorded-reads.js";
 export { observeSpaceQuiescence, type SpaceQuiescenceOptions, type SpaceQuiescenceObservation } from "./space-quiescence.js";
-export { retainManagerAuthorityRoute } from "./provider.js";
-export { signOutIdpSession, type SignOutIdpSessionResult } from "./logout.js";
+export { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
+export { foldManagerAuthorityRoute, ManagerAuthorityTransportError, preflightManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
+export { retireConversations, retryConversationCleanup, signOutIdpSession, type ConversationCleanupResult, type SignOutIdpSessionResult } from "./logout.js";
+export { clearSharedServiceSessions } from "./service-sessions.js";
 export { mintServiceCallerPayloadObserverCreds, type ServiceCallerPayloadBootstrap } from "./service-caller-payload-bootstrap.js";
 export { deriveOwnerToken, deriveOwnerForIdpSubject, platformControlOwner } from "./derive.js";
 export { parsePlatformControlAuthorityRequest, type ManagerAuthorityHolder } from "./platform-control.js";
@@ -9,7 +13,9 @@ export { parsePlatformSupervisorAuthorityRequest, type PlatformSupervisorAssignm
 export type { PlatformControlAssignment } from "@cotal-ai/core";
 export {
   AUTH_CALLOUT_SUBJECT,
+  CALLOUT_RESPONSE_MAX_BYTES,
   CALLOUT_TIMEOUT_REASON,
+  calloutLimits,
   createCalloutAuth,
   startAuthCallout,
   type AuthCalloutLimits,
@@ -84,6 +90,9 @@ export {
   signedInMachineAccounts,
   knownMachineAccounts,
   requestAccountMachine,
+  askAccountMachineWatch,
+  sendAccountMachineVitals,
+  AccountMachineLiveRefused,
   requireIdpSession,
   normalizeIdpUrl,
   probeIdpJwks,
@@ -92,8 +101,11 @@ export {
   IdpLoginCancelled,
   IdpUnreachableError,
   IdpDeviceAuthorizationRefusedError,
+  isNotCotal,
   IdpSessionRejectedError,
+  SavedAccountsUnreadableError,
   IdpRateLimitedError,
+  IdpTokenServerError,
   type IdpSession,
   type IdpLoginPins,
   type StagedIdpSession,
@@ -101,6 +113,7 @@ export {
   type DeviceLoginPrompt,
 } from "./login.js";
 export { calloutPermissions, type AclResolver, type UserCallerIssuer } from "./permissions.js";
+export { NO_AGENT_LINKS } from "./agent-link-reader.js";
 export {
   USER_AUTH_TRUST_SCHEME,
   userAuthTrustFingerprint,
@@ -140,7 +153,15 @@ export {
   findManagedActor,
   findActorUnified,
   grantActor,
+  widenInteractiveGrant,
+  InteractiveGrantNotWidened,
+  grantOccurrenceConfirmed,
+  confirmGrantOccurrence,
   grantManagedActor,
+  narrowManagedActor,
+  narrowAttestedManagedChild,
+  restoreAttestedManagedChannels,
+  StoredGrantChanged,
   ledgerAclResolver,
   ledgerActorSourceIsLive,
   ledgerAuthorizeConnect,
@@ -156,7 +177,26 @@ export {
   type ActorKind,
   type ActorRow,
 } from "./ledger.js";
+export type { AttestedGrantRestriction } from "./managed-attested-restriction.js";
+export { unsupportedEventReads } from "./managed-event-reads.js";
+export { askLiveRights, decideLiveRights, editLiveRights, grantLiveRights, narrowLiveRights, revokeLiveRights, readLiveCapability, readLiveChannel, readLiveRights, readLiveRightsAsk, readLiveRightsRestrictions, reviewLiveRights,
+  type LiveRightsEdit, type LiveRightsEditResult, type LiveRightsAskStatus, type LiveChannelDecision, type LiveRightsView } from "./live-rights.js";
+export type { LiveRightsAuthority, LiveRightsPerson, LiveRightsPolicy } from "./live-rights-policy.js";
+export type { LiveRight, LiveCapability, LiveChannelRight, LiveRightsTarget } from "./live-rights-records.js";
+export { liveChannelAuthority, type LiveRightsChannelPolicy, type ServiceLiveRights } from "./service-live-rights.js";
+export type { LiveChannelAdmissionPolicy } from "./live-channel-admission.js";
+export { LIVE_MANAGER_INGRESS_COMMANDS, observeLiveManagerIngress, type LiveManagerAdmissionSource } from "./live-manager-admission.js";
+export { liveArtifactAuthority } from "./service-live-rights.js";
+export {
+  snapshotManagedGrantSubtree,
+  commitManagedGrantSubtreeRevoke,
+  ManagedGrantSubtreeRevokeError,
+  type ManagedGrantCoordinate,
+  type ManagedGrantSubtreeSnapshot,
+} from "./managed-grant-subtree.js";
+export { eraseRemovedAgents } from "./removed-agents.js";
 export { runAuthService, startAuthService, type AuthServiceHandle, type PlatformControlInput } from "./service-host.js";
+export { authBrowserContractSource } from "./auth-service-contract.js";
 export { parseAuthHostManifest, type AuthHostEntry, type AuthServiceRuntimeOptions, type OpenAuthAuthorityPlaneOptions, type AuthAuthorityPlaneHandle, type PublicFaceInput, openAuthAuthorityPlane, dispatchManagerAuthorityRequest, handleManagerServiceAuthority, type ManagerServiceAuthorityCtx, handleToolResultHumanProof, type ToolResultHumanProofCtx, TOOL_RESULT_HUMAN_PROOF_PATH, handleToolResultConsent, TOOL_RESULT_CONSENT_PATH, JWKS_MAX_AGE_SEC, INTERACTIVE_RETIRE_PATH, CHAT_SESSION_PATHS, MANAGED_ACTIVATE_PATH, MANAGED_RETIRE_PATH, VERIFY_ENROLLMENT_PATH, composeUserBundle, finalizeUserBundleEndpoint, checkAdvertisedServer, checkAgentProvisioningUrl, type ManagedLifecycleActivationRequest, type ManagedLifecycleActivationResult, type AuthAuthorityPlane } from "./service.js";
 export { remoteManagerIssuerGrants } from "./authority-client.js";
 export { PLANE_CLAIM_REFUSED, PLANE_CLAIM_KEY, readPlaneClaim, planeClaimRefusal, type PlaneClaimRefusal, type PlaneClaimRow } from "./plane-claim.js";
@@ -170,14 +210,22 @@ export {
 } from "./connect-reader.js";
 export { revokeRemoteRun, parseRemoteRunRevokeRequest, admitRemoteRun, authorizeRemoteRunAttempt, parseRemoteRunAttemptRequest, type RemoteRunAttemptGrant, parseRemoteRunAdmissionRequest, authorizeRemoteManagerRenewal, issueRemoteManagerAuthority, parseRemoteManagerAuthorityRequest, type IssueRemoteManagerAuthorityArgs, type ObserveManagerRun } from "./manager-authority.js";
 export { parseRemoteManagerMaintenanceRequest, authorizeRemoteManagerMaintenance, completeRemoteManagerMaintenance } from "./manager-maintenance.js";
+export { endOwnManagers, ownManagerInstances, type EndOwnManagersArgs, type EndedManagers, type OwnManagersArgs } from "./manager-end.js";
+export { forgetManagerKeysSince } from "./manager-keys.js";
 export {
   parseRemoteRetainedAgentValidationRequest,
   authorizeRemoteRetainedAgentValidation,
+  classifyRemoteRetainedAgentRefusal,
+  completeRemoteRetainedAgentRefusal,
   completeRemoteRetainedAgentValidation,
+  retainedAgentRefusalAuditLine,
   remoteManagerCurrentRegistrationProof,
   type AuthorizeRemoteRetainedAgentValidationArgs,
+  type ReadRetainedLifecycleHead,
 } from "./retained-manager-validation.js";
 export { parseRemoteManagerAdminAuthorizationRequest, authorizeRemoteManagerAdmin } from "./manager-admin-authorization.js";
+export { verifyManagerCapabilityRequest, type HostedManagerCapabilityAuthority, type HostedManagerGrantReader } from "./manager-capability-authorization.js";
+export { decideCurrentCapabilityGrant, projectCurrentManagerGrant } from "./current-capability-grant.js";
 export { parseRemoteManagerParticipationAuthorizationRequest, authorizeRemoteManagerParticipation } from "./manager-participation-authorization.js";
 export {
   authorizeRemoteManagedAgentEnrollment,
@@ -205,14 +253,16 @@ export {
   type ObservePlatformControlAssignment,
 } from "./delegated-user-intent.js";
 export type { EndpointDeregisterGranter } from "./endpoint-deregister.js";
-export { cotalAuthProvider } from "./provider.js"; // self-registers the "auth-provider" extension
+export { cotalAuthProvider, closeRemoteServiceRegistration } from "./provider.js"; // self-registers the "auth-provider" extension
+export { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "./service-registration-repair.js";
 import "./service-adapter.js"; // self-registers the native auth service preset and child
-export { chooseAccount, chooseAccountChoice } from "./commands.js";
+export { chooseAccount, chooseAccountChoice, type DaemonLogoutCoordinator } from "./commands.js";
+export { mcpAfterSignIn } from "./kept-sign-ins.js";
 import "./commands.js"; // self-registers `login` / `logout` / `actor` / `auth-service` into the core Registry
 // NB: writeEndpointGate (the D14 endpoint-registration stand-in) is deliberately NOT
 // re-exported here (import it directly from the module in smokes/provisioning). The public
 // surface is the store + hooks + close/sweep seams.
-export { openSessionAuthStore, kvSessionLedger, sessionRedemptionHooks, closeSession, sweepSessions, kvServeIssuanceGate, type SessionAuthStore, type EndpointGateRow, type SessionSigner, type SessionHookDeps, type SessionCloser } from "./session-ledger.js";
+export { openSessionAuthStore, kvSessionLedger, closeSession, kvServeIssuanceGate, type SessionAuthStore, type SessionRowStore, type EndpointGateRow, type SessionCloser } from "./session-ledger.js";
 // NB: the package surface is the sealed contexts + the READ seams only. The activation saga,
 // the UID reservation, the gate primitives (create/observe/freeze/reopen/retire), the
 // normative credential ledger (credential-ledger.ts: rows, source gates, the mint protocol),

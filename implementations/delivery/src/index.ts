@@ -4,10 +4,12 @@
  * (composition root) pulls it in alongside `@cotal-ai/manager`. Structurally parallel to the manager:
  * a distinct long-lived infra role with its own scoped cred profile and lifecycle. It NEVER imports
  * `@cotal-ai/manager` or `@cotal-ai/cli` (one-way tiering).
+ *
+ * @module index
  */
 import { deprecatedDaemonEntry, deprecatedDaemonEntrySummary, jsonFlag, warnDeprecatedDaemonEntry } from "@cotal-ai/workspace";
 import { feedbackIntakePreset, feedbackIntakeProcess, runNativeFeedbackIntake, validateNativeIntakeArguments } from "./feedback-intake-service.js";
-import { registry, type Command } from "@cotal-ai/core";
+import { registry, type Command, type Extension } from "@cotal-ai/core";
 import { DELIVERY_CREDS_KIND, deliveryCredsKey, openDeliveryLane, runDelivery, startDeliveryService, type DeliveryLane, type DeliveryLaneOptions, type DeliveryLog, type DeliveryNativeConnection, type DeliveryServiceHandle } from "./delivery.js";
 import { assertUninjectedCredsSharesCwdRoot, reloadStoreIdentityFromCredsPath, reloadStoreIdentityOf } from "./delivery-creds.js";
 import { runFeedbackIntake } from "./feedback-intake.js";
@@ -47,6 +49,7 @@ const deliveryCommands: Command[] = [
       { name: "shard", type: "string", value: "<n>", description: "shard index (N=1 only; non-zero is rejected)" },
       { name: "shards", type: "string", value: "<n>", description: "shard count (N=1 only; >1 is rejected)" },
       { name: "dev-mint", type: "boolean", description: "standalone dev: mint a scoped delivery cred from the local signer" },
+      { name: "serve", type: "string", value: "<endpoints>", description: "also serve these endpoints (comma-separated), each bound once the signer holder registers it and asks the daemon to adopt its credential; not given means none" },
       { name: "limit", type: "string", value: "<n>", description: "pending: max recent candidate ids to print (default 20)" },
       { name: "durable", type: "string", value: "<name>", description: "pending: read this exact DM durable (a live read's printed name) instead of resolving <name>" },
       { ...jsonFlag, description: "pending: use the `cotal pending` JSON receipt, including candidates and refusals" },
@@ -103,10 +106,16 @@ const nativeIntake: Command = {
 const commands = deliveryCommands.map((command): Command => command === intake ? { ...command, hidden: true, summary: deprecatedDaemonEntrySummary("feedback-intake", command.summary) } : command);
 const daemonDeliver = deliveryCommands.find((command) => command.name === "__daemon-deliver")!;
 const deliver = deprecatedDaemonEntry("deliver", daemonDeliver, (args) => args.positionals[0] === "pending" ? "deliver pending" : "deliver");
-registry.register(...commands, deliver, nativeIntake, feedbackIntakePreset, feedbackIntakeProcess, nativeDeliveryCommand, deliveryPreset, deliveryService);
+// The binary can load `service-adapter.ts` first and this module later. The entries registered then are these same
+// objects and stay as they are. One batch holds the others named here, so a name that is taken leaves none of
+// those behind. The artifact store registers itself when its module loads, before this batch.
+const registered = new Set<Extension>(registry.all());
+registry.register(...[...commands, deliver, nativeIntake, feedbackIntakePreset, feedbackIntakeProcess, nativeDeliveryCommand, deliveryPreset, deliveryService].filter((entry) => !registered.has(entry)));
 
 export { assertUninjectedCredsSharesCwdRoot, DELIVERY_CREDS_KIND, deliveryCredsKey, openDeliveryLane, reloadStoreIdentityFromCredsPath, reloadStoreIdentityOf, runDelivery, startDeliveryService, type DeliveryLane, type DeliveryLaneOptions, type DeliveryLog, type DeliveryNativeConnection, type DeliveryServiceHandle };
-export { runDeliveryHost } from "./delivery-host.js";
+export type { ArtifactGrantReader } from "./served-endpoints.js";
+export { deliveryLaneSettings, parseDeliveryHostManifest, runDeliveryHost, type DeliveryLaneSettings } from "./delivery-host.js";
 export { hostKickAuthority, type KickAuthority, type KickRequest } from "./kick-authority.js";
 export { retainedBrokerSeed, type RetainedBrokerSeed } from "./sys-creds.js";
 export { runFeedbackIntake };
+export type { LiveArtifactIngress } from "./live-artifact-ingress.js";

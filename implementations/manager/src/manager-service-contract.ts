@@ -24,10 +24,13 @@
  * today.
  *
  * Capability labels (describe/grant vocabulary, one per tier class):
+ *   manager.agent-apps list installed versions on this exact Manager's computer
  *   manager.vitals read host CPU, memory and filesystem capacity on this exact Manager
  *   manager.read     status / ps / inspect / models / list-personas / show-persona
- *   manager.spawn    spawn / resolve-cwd / resolve-agent   (privileged-grade creation)
- *   manager.lifecycle despawn / attach / input             (owner-mode terminal/interactive)
+ *   manager.spawn    spawn / resolve-cwd / resolve-agent / list-dir / harness-commands   (privileged-grade creation)
+ *   manager.sessions.read harness-sessions                  (owner-only: a person's interactive view)
+ *   manager.sessions.transfer chat-receive / chat-send       (as above)
+ *   manager.lifecycle despawn / attach / input / agent-session (owner-mode terminal/interactive)
  *   manager.self     stop                                  (self-mode halt; baseline)
  *   manager.persona  definePersona / removePersona         (privileged-grade; ownership-checked)
  *   manager.chat     chat-session-open / chat-session-retire (operator instruments only; static managers)
@@ -36,8 +39,33 @@
  *                    run-status / run-ps ride manager.read
  */
 import type { BrowserContractSource } from "@cotal-ai/core/browser-validators-build";
+import { MANAGER_SET_LIMITS_COMMAND } from "@cotal-ai/core";
+import { MAX_MANAGER_MAX_AGENTS } from "@cotal-ai/workspace/manager-seat-limit";
 import type { ManagerVitals } from "./vitals.js";
+import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
+import { CHAT_RECEIVE_INPUT_SCHEMA, CHAT_RECEIVE_OUTPUT_SCHEMA, CHAT_SEND_INPUT_SCHEMA, CHAT_SEND_OUTPUT_SCHEMA } from "./session-transfer-contract.js";
+import { ADD_SKILL_PACKAGE_INPUT, ADD_SKILL_PACKAGE_OUTPUT, AGENT_SKILLS_INPUT, AGENT_SKILLS_OUTPUT, CHANGE_AGENT_SKILLS_INPUT, CHANGE_AGENT_SKILLS_OUTPUT, SKILL_PACKAGES_INPUT, SKILL_PACKAGES_OUTPUT } from "./manager-skills-contract.js";
+import { AGENT_APP_ACCOUNT_INPUT_SCHEMA, AGENT_APP_ACCOUNT_OUTPUT_SCHEMA, AGENT_APP_MANAGE_INPUT_SCHEMA, AGENT_APP_MANAGE_OUTPUT_SCHEMA } from "./manager-agent-app-contract.js";
+import { AGENT_SESSION_OUTPUT_SCHEMA, SLEEP_INPUT_SCHEMA, SLEEP_OUTPUT_SCHEMA, STOP_KEEP_CHAT_OUTPUT_SCHEMA, WAKE_INPUT_SCHEMA, WAKE_OUTPUT_SCHEMA } from "./sleep-contract.js";
 import {
+  RUN_START_INPUT_SCHEMA,
+  RUN_RESUME_INPUT_SCHEMA,
+  RUN_SUBMISSION_INPUT_SCHEMA,
+  RUN_SUBMISSION_OUTPUT_SCHEMA,
+  RUN_CANCEL_INPUT_SCHEMA,
+  RUN_CANCEL_OUTPUT_SCHEMA,
+  RUN_STATUS_INPUT_SCHEMA,
+  RUN_ID_OUTPUT_SCHEMA,
+  RUN_PS_INPUT_SCHEMA,
+  RUN_PS_OUTPUT_SCHEMA,
+  RUN_STATUS_OUTPUT_SCHEMA,
+  RUN_ANSWER_INPUT_SCHEMA,
+  RUN_ANSWER_OUTPUT_SCHEMA,
+} from "./manager-run-contract.js";
+import { ATTEMPT_INPUT_SCHEMA, FINALIZE_INPUT_SCHEMA, PRESERVATION_PREPARE_INPUT_SCHEMA, RESUME_INPUT_SCHEMA } from "./maintenance-contract.js";
+import {
+  AGENT_COMMAND_ENTRY_SCHEMA,
+  AGENT_COMMAND_LIST_MAX,
   buildClusterArtifacts,
   buildClusterDocument,
   serviceContractTable,
@@ -47,6 +75,7 @@ import {
   INSPECT_INPUT_SCHEMA,
   SPAWN_INPUT_SCHEMA,
   PERSONA_ENDPOINTS_SCHEMA,
+  PERSONA_TAGS_SCHEMA,
   SPAWN_OUTPUT_SCHEMA,
   GRACEFUL_INPUT_SCHEMA,
   STOP_OUTPUT_SCHEMA,
@@ -58,7 +87,7 @@ import {
   type CompiledContract,
   type ContractClosureManifest,
   type EpAuthzMode,
-  type EpCommandDef,
+  MANAGER_GRANT_POLICIES, type EpCommandDef, type ManagerGrantPolicy,
   type EpServeContext,
 } from "@cotal-ai/core";
 
@@ -114,20 +143,56 @@ const STOP_IMPACT_SCHEMA = {
   },
 } as const;
 
+const AGENT_APPS_INPUT_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["op"], properties: { op: { const: "list" } },
+} as const;
+const AGENT_APPS_OUTPUT_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["apps"],
+  properties: { apps: { type: "array", maxItems: 64, items: {
+    type: "object", additionalProperties: false, required: ["name", "state"],
+    properties: {
+      name: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,63}$" },
+      state: { enum: ["installed", "missing", "unreported"] },
+      version: { type: "string", maxLength: 80, pattern: "^[0-9][0-9A-Za-z.+-]{0,79}$" },
+    },
+    oneOf: [
+      { properties: { state: { const: "installed" } }, required: ["version"] },
+      { properties: { state: { enum: ["missing", "unreported"] } }, not: { required: ["version"] } },
+    ],
+  } } },
+} as const;
+
+// Every reading is either present or named unavailable. The CPU schema also requires complete tuples.
+const VITALS_READING_LOCATIONS = {
+  cpuCount: { properties: { cpu: { required: ["logicalCount"] } } },
+  cpuUtilisation: { properties: { cpu: { required: ["utilisationPercent"] } } },
+  loadAverage: { properties: { cpu: { required: ["load1"] } } },
+  memory: { required: ["memory"] },
+  filesystems: { required: ["filesystems"] },
+} as const;
+
 const VITALS_OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["sampledAt", "cpu", "memory", "filesystems"],
+  required: ["sampledAt", "cpu"],
+  allOf: Object.entries(VITALS_READING_LOCATIONS).map(([field, reading]) => ({
+    oneOf: [reading, { required: ["unavailable"], properties: { unavailable: { required: [field] } } }],
+  })),
   properties: {
     sampledAt: { type: "string", format: "date-time" },
     cpu: {
       type: "object", additionalProperties: false,
-      required: ["logicalCount", "load1", "load5", "load15"],
       properties: {
         logicalCount: { type: "integer", minimum: 1 },
+        utilisationPercent: { type: "number", minimum: 0, maximum: 100 },
+        intervalMs: { type: "integer", minimum: 1 },
         load1: { type: "number", minimum: 0 },
         load5: { type: "number", minimum: 0 },
         load15: { type: "number", minimum: 0 },
+      },
+      dependentRequired: {
+        utilisationPercent: ["intervalMs", "logicalCount"], intervalMs: ["utilisationPercent"],
+        load1: ["load5", "load15"], load5: ["load1", "load15"], load15: ["load1", "load5"],
       },
     },
     memory: {
@@ -150,6 +215,16 @@ const VITALS_OUTPUT_SCHEMA = {
         },
       },
     },
+    unavailable: {
+      type: "object", additionalProperties: false, minProperties: 1,
+      properties: {
+        cpuCount: { enum: ["unmeasurable"] },
+        cpuUtilisation: { enum: ["unmeasurable"] },
+        loadAverage: { enum: ["unsupported"] },
+        memory: { enum: ["unmeasurable"] },
+        filesystems: { enum: ["unmeasurable"] },
+      },
+    },
   },
 } as const;
 
@@ -163,6 +238,9 @@ const STATUS_OUTPUT_SCHEMA = {
     instanceId: { type: "string" },
     /** Answering Manager's host name. Advisory display metadata, never routing authority. */
     host: { type: "string" },
+    /** This machine's id (`managerMachineId`): an HMAC of the OS machine id, never the id. Absent
+     *  when the host has none this reads. Advisory, never routing authority. */
+    machine: { type: "string", pattern: "^[0-9a-f]{64}$" },
     /** Running @cotal-ai/manager package version. Optional for older status payloads. */
     version: { type: "string" },
     /** Native per-process incarnation, not inferred from a PID or a logical instance name. */
@@ -178,6 +256,10 @@ const STATUS_OUTPUT_SCHEMA = {
     terminalSessions: { type: "boolean" },
     /** How many agents this manager currently supervises. */
     agentCount: { type: "integer", minimum: 0 },
+    slotLimit: {
+      type: "object", additionalProperties: false, required: ["maxAgents", "aboveLimit"],
+      properties: { maxAgents: { type: "integer", minimum: 1 }, aboveLimit: { type: "boolean" }, warning: { type: "string" } },
+    },
     /** Milliseconds since this manager process started serving. */
     uptimeMs: { type: "integer", minimum: 0 },
     /** Whether this instance takes unpinned `spawn`/`launch` on the class `one` rail.
@@ -190,7 +272,7 @@ const STATUS_OUTPUT_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["agent", "state", "binaries", "eventPlane", "prompts"],
+        required: ["agent", "state", "binaries", "eventPlane", "prompts", "askPermissions", "reasoningEvents"],
         properties: {
           agent: { type: "string" },
           state: { enum: ["available", "unavailable"] },
@@ -202,6 +284,10 @@ const STATUS_OUTPUT_SCHEMA = {
            *  the agent endpoint: the connector declares it and the mesh is user-auth. A launch
            *  capability, not a promise that a given session's endpoint opens. */
           prompts: { type: "boolean" },
+          /** Whether this connector takes `askPermissions` and `reasoningEvents` on `spawn`. A
+           *  launch that asks for one the row reports false is refused before provisioning. */
+          askPermissions: { type: "boolean" },
+          reasoningEvents: { type: "boolean" },
           reason: { type: "string" },
         },
       },
@@ -261,6 +347,9 @@ export interface ManagerStatus {
   instanceId: string;
   /** Answering Manager's host name. Advisory only; older payloads may omit it. */
   host?: string;
+  /** The answering Manager's machine, as `managerMachineId` derives it. Advisory only; absent when
+   *  the host has no OS machine id it reads, and on older payloads. */
+  machine?: string;
   /** Running @cotal-ai/manager package version. Older payloads may omit it. */
   version?: string;
   /** Older managers can omit this process-incarnation coordinate. */
@@ -271,6 +360,7 @@ export interface ManagerStatus {
   runHosting: boolean;
   terminalSessions: boolean;
   agentCount: number;
+  slotLimit?: { maxAgents: number; aboveLimit: boolean; warning?: string };
   uptimeMs: number;
   connectors: ManagerConnectorStatus[];
   classSpawn: boolean;
@@ -339,9 +429,15 @@ export interface ManagerConnectorStatus {
   binaries: Record<string, string>;
   eventPlane: boolean;
   prompts: boolean;
+  askPermissions: boolean;
+  reasoningEvents: boolean;
   reason?: string;
 }
 
+/** Preserve the null input used by earlier clients. */
+const PS_INPUT_SCHEMA = { anyOf: [VOID_SCHEMA, {
+  type: "object", additionalProperties: false, required: ["recovery"], properties: { recovery: { const: true } },
+}] } as const;
 const PS_OUTPUT_SCHEMA = { type: "array", items: AGENT_ROW_SCHEMA } as const;
 
 // One durable static-slot observation row (the `StaticSlotObservationDetail` fields minus
@@ -437,6 +533,28 @@ const RESOLVE_AGENT_INPUT_SCHEMA = {
 const RESOLVE_AGENT_OUTPUT_SCHEMA = {
   type: "object", additionalProperties: false, required: ["agent"],
   properties: { agent: { type: "string" } },
+} as const;
+
+/** `harness-commands`: the commands and skills a harness would offer a seat started in `cwd` on this
+ *  manager's host, read before any seat exists. `supported: false` says why it offers none. */
+const HARNESS_COMMANDS_INPUT_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["agent", "cwd"],
+  properties: { agent: { type: "string", minLength: 1 }, cwd: { type: "string", minLength: 1 } },
+} as const;
+const HARNESS_COMMANDS_OUTPUT_SCHEMA = {
+  oneOf: [
+    {
+      type: "object", additionalProperties: false, required: ["agent", "cwd", "supported", "commands"],
+      properties: {
+        agent: { type: "string" }, cwd: { type: "string" }, supported: { const: true },
+        commands: { type: "array", maxItems: AGENT_COMMAND_LIST_MAX, items: AGENT_COMMAND_ENTRY_SCHEMA },
+      },
+    },
+    {
+      type: "object", additionalProperties: false, required: ["agent", "cwd", "supported", "reason"],
+      properties: { agent: { type: "string" }, cwd: { type: "string" }, supported: { const: false }, reason: { type: "string", minLength: 1 } },
+    },
+  ],
 } as const;
 
 // Attach returns the holder-bound §13.6 session GRANT, never a 127.0.0.1 ws:// URL. The
@@ -606,6 +724,7 @@ const PERSONA_INPUT_SCHEMA = {
     allowPublish: CHANNEL_LIST,
     capabilities: { type: "array", items: { type: "string" } },
     endpoints: PERSONA_ENDPOINTS_SCHEMA,
+    tags: PERSONA_TAGS_SCHEMA,
   },
 } as const;
 const PERSONA_OUTPUT_SCHEMA = {
@@ -677,7 +796,7 @@ const CHAT_SESSION_RETIRE_OUTPUT_SCHEMA = {
 } as const;
 
 /** Catalog row for the mesh-side persona read (#402). Content only: name / role / model /
- *  description / owner. Capabilities have no slot — the write path still cannot self-grant spawn. */
+ *  description / tags / owner. Capabilities have no slot — the write path still cannot self-grant spawn. */
 const PERSONA_CATALOG_ROW_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -687,6 +806,7 @@ const PERSONA_CATALOG_ROW_SCHEMA = {
     role: { type: "string" },
     model: { type: "string" },
     description: { type: "string" },
+    tags: CHANNEL_LIST,
     owner: { type: "string" },
     error: { type: "string" },
   },
@@ -707,7 +827,9 @@ const SHOW_PERSONA_OUTPUT_SCHEMA = {
     name: { type: "string" },
     role: { type: "string" },
     model: { type: "string" },
+    variant: { type: "string" },
     description: { type: "string" },
+    tags: CHANNEL_LIST,
     owner: { type: "string" },
     persona: { type: "string" },
     error: { type: "string" },
@@ -736,22 +858,6 @@ const LAUNCH_INPUT_SCHEMA = {
  *  are not part of the goal acceptance; the spawned outcome rides the goal terminal. */
 const LAUNCH_OUTPUT_SCHEMA = SPAWN_OUTPUT_SCHEMA;
 
-// The resume/preservation family (admin maintenance coordination). Inputs pin the coordination
-// keys; the INVENTORY payload and the plan/result outputs stay OPEN objects — their deep schema
-// is the SHARED `parseResumeControlArgs`/plan validation in the handlers (the ctl parser is the
-// single deep gate both doors run), and the action model reshapes these surfaces anyway.
-const ATTEMPT_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["attemptId"],
-  properties: { attemptId: { type: "string", minLength: 1 } },
-} as const;
-const RESUME_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["attemptId", "inventory"],
-  properties: { attemptId: { type: "string", minLength: 1 }, inventory: { type: "object" } },
-} as const;
-const FINALIZE_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["attemptId", "durableCommitToken"],
-  properties: { attemptId: { type: "string", minLength: 1 }, durableCommitToken: { type: "string", minLength: 1 } },
-} as const;
 // `transcript-receive` (#1499, docs/design/resume-transfer.md 5.1): the operator announces carried
 // bytes by digest; the answer is a claim on a staged copy, or a request to upload.
 const TRANSCRIPT_RECEIVE_INPUT_SCHEMA = {
@@ -795,251 +901,6 @@ const ATTEMPT_STATE_OUTPUT_SCHEMA = {
   properties: { attemptId: { type: "string" }, state: { type: "string" } },
 } as const;
 
-// The workflow-run family (SPEC 14.3): the manager hosts a run's driver. Inputs are closed; the
-// program SOURCE travels inline (a run's program is recorded beside it, so no host ever needs a
-// path), and `answer`'s value is an open payload because the checkpoint's own schema is the
-// program's, not this door's. A started run is recorded under THIS endpoint (the record's endpoint
-// is the one hosting the driver), so `run-start` takes no endpoint; the reads and `answer` take an
-// optional one because a run driven elsewhere (`cotal run --local`) may sit under another name.
-const RUN_START_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["source"],
-  properties: {
-    source: { type: "string", minLength: 1 },
-    file: { type: "string", minLength: 1 },
-    timeout: { type: "string", minLength: 1 },
-  },
-} as const;
-const RUN_RESUME_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId"],
-  properties: { runId: { type: "string", minLength: 1 }, timeout: { type: "string", minLength: 1 } },
-} as const;
-const RUN_SUBMISSION_INPUT_SCHEMA = { type: "object", additionalProperties: false, required: ["submissionId"],
-  properties: { submissionId: { type: "string", minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9_-]+$" } } } as const;
-const RUN_SUBMISSION_OUTPUT_SCHEMA = { type: "object", additionalProperties: false,
-  required: ["submissionId", "state", "instanceId", "processEpoch"], properties: {
-    submissionId: { type: "string" }, state: { type: "string", enum: ["unbound", "binding-only", "admitted", "activated", "indeterminate"] },
-    instanceId: { type: "string" }, processEpoch: { type: "integer", minimum: 0 }, runId: { type: "string" },
-    fingerprint: { type: "string" }, callbackDeadline: { type: "integer", minimum: 1 }, reason: { type: "string" },
-  } } as const;
-const RUN_CANCEL_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId", "reason"],
-  properties: { runId: { type: "string", minLength: 1 }, reason: { type: "string", minLength: 1, maxLength: 512 } },
-} as const;
-const RUN_CANCEL_OUTPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId", "duplicate", "authority", "observed"],
-  properties: {
-    runId: { type: "string" }, duplicate: { type: ["boolean", "null"] },
-    authority: { enum: ["original", "owner-interactive", "admin"] },
-    revocation: { type: "object", additionalProperties: false, required: ["by", "reason", "revokedAt"],
-      properties: { by: { type: "string" }, reason: { type: "string" }, revokedAt: { type: "integer" } } },
-    observed: { type: "object", additionalProperties: false, required: ["processEpoch", "phase"], properties: {
-      processEpoch: { type: "integer", minimum: 0 },
-      phase: { enum: ["terminal", "launch-abandoned", "stop-requested", "stopped", "not-driven-here"] },
-      recordedState: { enum: ["running", "released", "completed", "failed"] },
-      runEpoch: { type: "integer", minimum: 0 }, fencingToken: { type: "integer", minimum: 0 }, holder: { type: "string" },
-      driveOutcome: { anyOf: [
-        { type: "object", additionalProperties: false, required: ["status", "steps"], properties: {
-          status: { const: "completed" }, steps: { type: "integer", minimum: 0 }, value: {},
-        } },
-        { type: "object", additionalProperties: false, required: ["status", "reason"], properties: {
-          status: { const: "released" }, reason: { type: "object", additionalProperties: false, required: ["name", "message"],
-            properties: { name: { type: "string" }, message: { type: "string" } } },
-        } },
-        { type: "object", additionalProperties: false, required: ["status", "error"], properties: {
-          status: { const: "failed" }, error: { type: "object", additionalProperties: false, required: ["name", "message"],
-            properties: { name: { type: "string" }, message: { type: "string" }, code: { type: "string" } } },
-        } },
-      ] },
-    } },
-  },
-} as const;
-const RUN_ID_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId"],
-  properties: { runId: { type: "string", minLength: 1 }, endpoint: { type: "string", minLength: 1 } },
-} as const;
-/** With `journal`, the reply holds the journal rows from `offset` that fit in one reply. */
-const RUN_STATUS_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId"],
-  properties: {
-    ...RUN_ID_INPUT_SCHEMA.properties,
-    journal: { type: "object", additionalProperties: false, required: ["offset"], properties: { offset: { type: "integer", minimum: 0 } } },
-  },
-} as const;
-const RUN_ID_OUTPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId"],
-  properties: { runId: { type: "string" } },
-} as const;
-const RUN_PS_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false,
-  properties: {
-    endpoint: { type: "string", minLength: 1 },
-    page: {
-      type: "object", additionalProperties: false,
-      properties: {
-        limit: { type: "integer", minimum: 1, maximum: 16 },
-        cursor: { type: "string", minLength: 1, maxLength: 3072, pattern: "^[A-Za-z0-9_-]+$" },
-      },
-    },
-  },
-} as const;
-const RUN_ROW_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId", "endpoint"],
-  properties: {
-    runId: { type: "string" },
-    endpoint: { type: "string" },
-    state: { type: "string", enum: ["running", "released", "completed", "failed"] },
-    holder: { type: "string" },
-    epoch: { type: "integer", minimum: 0 },
-    journalHigh: { type: "integer", minimum: -1 },
-    failure: {
-      type: "object", additionalProperties: false, required: ["message"],
-      properties: { code: { type: "string", pattern: "^L[0-9]{4}$" }, message: { type: "string" } },
-    },
-    startedAt: { type: "number" },
-    programHash: { type: "string" },
-    forkedFrom: {
-      type: "object", additionalProperties: false, required: ["run", "step"],
-      properties: { run: { type: "string" }, step: { type: "string" } },
-    },
-    revoked: {
-      type: "object", additionalProperties: false, required: ["by", "reason"],
-      properties: { by: { type: "string" }, reason: { type: "string" } },
-    },
-    revocationUnreadable: { type: "string" },
-  },
-} as const;
-const RUN_PAGE_STATUS_SCHEMA = {
-  type: "object", additionalProperties: false,
-  required: ["v", "observedSpecRevision", "state", "holder", "epoch", "fencingToken", "journalHigh", "at", "statusRevision", "staleProjection"],
-  properties: {
-    v: { const: 1 }, observedSpecRevision: { type: "integer", minimum: 0 },
-    state: { type: "string", enum: ["running", "released", "completed", "failed"] },
-    holder: { type: "string" }, epoch: { type: "integer", minimum: 0 }, fencingToken: { type: "integer", minimum: 0 },
-    journalHigh: { type: "integer", minimum: -1 }, at: { type: "number", minimum: 0 },
-    statusRevision: { type: "integer", minimum: 1 }, staleProjection: { type: "boolean" },
-  },
-} as const;
-const RUN_PAGE_SCHEMA = {
-  type: "object", additionalProperties: false,
-  required: ["v", "semantics", "space", "endpointFilter", "responder", "cutSeq", "nextSeq", "items", "endObserved", "stopReason", "storageReads"],
-  properties: {
-    v: { const: 1 }, semantics: { const: "diagnostic" }, space: { type: "string" },
-    endpointFilter: { anyOf: [{ type: "null" }, { type: "string", minLength: 1, maxLength: 64 }] },
-    responder: {
-      type: "object", additionalProperties: false, required: ["instanceId", "epoch"],
-      properties: { instanceId: { type: "string", pattern: "^[a-z0-9]{26,32}$" }, epoch: { type: "integer", minimum: 0 } },
-    },
-    cutSeq: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER - 1 },
-    nextSeq: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
-    items: {
-      type: "array", maxItems: 16,
-      items: {
-        type: "object", additionalProperties: false,
-        required: ["endpoint", "runId", "specRevision", "startedAt", "observedAt", "status", "revocation"],
-        properties: {
-          endpoint: { type: "string", minLength: 1, maxLength: 64 },
-          runId: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" },
-          specRevision: { type: "integer", minimum: 1 }, startedAt: { type: "number", minimum: 0 }, observedAt: { type: "number", minimum: 0 },
-          status: { anyOf: [{ type: "null" }, RUN_PAGE_STATUS_SCHEMA] }, revocation: { enum: ["present", "not-observed"] },
-        },
-      },
-    },
-    nextCursor: { type: "string", minLength: 1, maxLength: 3072, pattern: "^[A-Za-z0-9_-]+$" },
-    endObserved: { type: "boolean" }, stopReason: { enum: ["end", "rows", "bytes", "read-budget"] },
-    storageReads: { type: "integer", minimum: 0, maximum: 64 },
-  },
-} as const;
-const RUN_PS_OUTPUT_SCHEMA = { anyOf: [{ type: "array", items: RUN_ROW_SCHEMA }, RUN_PAGE_SCHEMA] } as const;
-const RUN_STATUS_OUTPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId", "endpoint", "spec", "journal"],
-  properties: {
-    runId: { type: "string" },
-    endpoint: { type: "string" },
-    revoked: RUN_ROW_SCHEMA.properties.revoked,
-    revocationUnreadable: RUN_ROW_SCHEMA.properties.revocationUnreadable,
-    programHash: RUN_ROW_SCHEMA.properties.programHash,
-    programUnreadable: { type: "string" },
-    // The record halves are core's own closed shapes; they ride here as the values the store holds.
-    spec: { type: "object" },
-    status: { type: "object" },
-    journal: {
-      type: "array",
-      items: {
-        type: "object", additionalProperties: false, required: ["n", "kind"],
-        properties: {
-          n: { type: "integer", minimum: 0 },
-          kind: { type: "string", enum: ["activation", "step"] },
-          holder: { type: "string" },
-          epoch: { type: "integer", minimum: 0 },
-          replayedTo: { type: "integer", minimum: 0 },
-          step: { type: "string" },
-          effect: { type: "string" },
-          name: { type: "string" },
-          state: { type: "string", enum: ["pending", "settled"] },
-          outcome: { type: "string" },
-          status: { type: "string" },
-          errorCode: { type: "string" },
-          errorMessage: { type: "string" },
-          startedAt: { type: "number" },
-          endedAt: { type: "number" },
-          winner: { type: "string" },
-          lostRace: { type: "string" },
-          asks: { type: "string" },
-          schema: {},
-          addressee: { type: "string" },
-          deadlineAt: { type: "number" },
-          onExpiry: { type: "string" },
-          answer: {
-            type: "object", additionalProperties: false, required: ["answerId"],
-            properties: {
-              answerId: { type: "string" },
-              value: {},
-              by: { type: "string" },
-              artifact: { type: "string" },
-              at: { type: "number" },
-            },
-          },
-          amendments: {
-            type: "array",
-            items: {
-              type: "object", additionalProperties: false, required: ["answerId", "supersedes", "by", "at"],
-              properties: {
-                answerId: { type: "string" },
-                supersedes: { type: "string" },
-                value: {},
-                by: { type: "string" },
-                artifact: { type: "string" },
-                at: { type: "number" },
-              },
-            },
-          },
-        },
-      },
-    },
-    journalTotal: { type: "integer", minimum: 0 },
-  },
-} as const;
-/** No `by`: the answerer is the caller as the manager knows them, decided from the authenticated
- *  principal at the serve layer (SPEC 14.5), so a request cannot name someone else. `amend` files a
- *  later answer beside a SETTLED pause's accepted one instead of answering an open pause. */
-const RUN_ANSWER_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId", "stepKey"],
-  properties: {
-    runId: { type: "string", minLength: 1 },
-    endpoint: { type: "string", minLength: 1 },
-    stepKey: { type: "string", minLength: 1 },
-    value: {},
-    artifact: { type: "string", minLength: 1 },
-    amend: { type: "boolean" },
-  },
-} as const;
-/** An answer names its `settle`; an amendment names the accepted answer it `supersedes` and
- *  presents nothing. */
-const RUN_ANSWER_OUTPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["token", "answerId"],
-  properties: { token: { type: "string" }, answerId: { type: "string" }, settle: { type: "object" }, supersedes: { type: "string" } },
-} as const;
-
 // ---- the command table (ONE source for the document, the defs, the caller contracts, AND the
 // ---- published store artifacts) ----------------------------------------------------------------
 
@@ -1049,6 +910,7 @@ const RUN_ANSWER_OUTPUT_SCHEMA = {
 interface CommandRow {
   name: string;
   capability: string;
+  grantPolicy: ManagerGrantPolicy;
   input: unknown;
   output: unknown;
   targeted: boolean;
@@ -1056,69 +918,100 @@ interface CommandRow {
   handler: keyof ManagerServiceHandlers;
 }
 
+const MAX_AGENTS_SCHEMA = { type: "integer", minimum: 1, maximum: MAX_MANAGER_MAX_AGENTS } as const;
+const SET_LIMITS_INPUT = {
+  type: "object", additionalProperties: false, required: ["maxAgents"], properties: { maxAgents: MAX_AGENTS_SCHEMA },
+} as const;
+const SET_LIMITS_OUTPUT = {
+  type: "object", additionalProperties: false, required: ["maxAgents", "occupied"],
+  properties: { maxAgents: MAX_AGENTS_SCHEMA, occupied: { type: "integer", minimum: 0 } },
+} as const;
+
 const ROWS: CommandRow[] = [
-  { name: "vitals", capability: "manager.vitals", input: VOID_SCHEMA, output: VITALS_OUTPUT_SCHEMA, targeted: false, handler: "vitals" },
-  { name: "status", capability: "manager.read", input: VOID_SCHEMA, output: STATUS_OUTPUT_SCHEMA, targeted: false, handler: "status" },
-  { name: "ps", capability: "manager.read", input: VOID_SCHEMA, output: PS_OUTPUT_SCHEMA, targeted: false, handler: "ps" },
-  { name: "inspect", capability: "manager.read", input: INSPECT_INPUT_SCHEMA, output: AGENT_ROW_SCHEMA, targeted: false, handler: "inspect" },
-  { name: "slots", capability: "manager.read", input: SLOTS_INPUT_SCHEMA, output: SLOTS_OUTPUT_SCHEMA, targeted: false, handler: "slots" },
-  { name: "models", capability: "manager.read", input: MODELS_INPUT_SCHEMA, output: MODELS_OUTPUT_SCHEMA, targeted: false, handler: "models" },
-  { name: "list-dir", capability: "manager.spawn", input: LIST_DIR_INPUT_SCHEMA, output: LIST_DIR_OUTPUT_SCHEMA, targeted: false, handler: "listDir" },
-  { name: "resolve-cwd", capability: "manager.spawn", input: RESOLVE_CWD_INPUT_SCHEMA, output: RESOLVE_CWD_OUTPUT_SCHEMA, targeted: false, handler: "resolveCwd" },
-  { name: "resolve-agent", capability: "manager.spawn", input: RESOLVE_AGENT_INPUT_SCHEMA, output: RESOLVE_AGENT_OUTPUT_SCHEMA, targeted: false, handler: "resolveAgent" },
-  { name: "spawn", capability: "manager.spawn", input: SPAWN_INPUT_SCHEMA, output: SPAWN_OUTPUT_SCHEMA, targeted: false, handler: "spawn" },
+  { name: "agent-apps", grantPolicy: "current-grant", capability: "manager.agent-apps", input: AGENT_APPS_INPUT_SCHEMA, output: AGENT_APPS_OUTPUT_SCHEMA, targeted: false, handler: "agentApps" },
+  { name: "agent-app-manage", grantPolicy: "existing", capability: "manager.agent-apps.manage", input: AGENT_APP_MANAGE_INPUT_SCHEMA, output: AGENT_APP_MANAGE_OUTPUT_SCHEMA, targeted: false, handler: "agentAppManage" },
+  { name: "agent-app-account", grantPolicy: "existing", capability: "manager.agent-apps.account", input: AGENT_APP_ACCOUNT_INPUT_SCHEMA, output: AGENT_APP_ACCOUNT_OUTPUT_SCHEMA, targeted: false, handler: "agentAppAccount" },
+  { name: "skill-packages", grantPolicy: "existing", capability: "manager.skills.read", input: SKILL_PACKAGES_INPUT, output: SKILL_PACKAGES_OUTPUT, targeted: false, handler: "skillPackages" },
+  { name: "add-skill-package", grantPolicy: "existing", capability: "manager.skills.write", input: ADD_SKILL_PACKAGE_INPUT, output: ADD_SKILL_PACKAGE_OUTPUT, targeted: false, handler: "addSkillPackage" },
+  { name: "agent-skills", grantPolicy: "existing", capability: "manager.skills.read", input: AGENT_SKILLS_INPUT, output: AGENT_SKILLS_OUTPUT, targeted: true, modes: ["owner"], handler: "agentSkills" },
+  { name: "change-agent-skills", grantPolicy: "existing", capability: "manager.skills.write", input: CHANGE_AGENT_SKILLS_INPUT, output: CHANGE_AGENT_SKILLS_OUTPUT, targeted: true, modes: ["owner"], handler: "changeAgentSkills" },
+  { name: "vitals", grantPolicy: "current-grant", capability: "manager.vitals", input: VOID_SCHEMA, output: VITALS_OUTPUT_SCHEMA, targeted: false, handler: "vitals" },
+  { name: "status", grantPolicy: "current-grant", capability: "manager.read", input: VOID_SCHEMA, output: STATUS_OUTPUT_SCHEMA, targeted: false, handler: "status" },
+  { name: "ps", grantPolicy: "current-grant", capability: "manager.read", input: PS_INPUT_SCHEMA, output: PS_OUTPUT_SCHEMA, targeted: false, handler: "ps" },
+  { name: "inspect", grantPolicy: "current-grant", capability: "manager.read", input: INSPECT_INPUT_SCHEMA, output: AGENT_ROW_SCHEMA, targeted: false, handler: "inspect" },
+  { name: "slots", grantPolicy: "existing", capability: "manager.read", input: SLOTS_INPUT_SCHEMA, output: SLOTS_OUTPUT_SCHEMA, targeted: false, handler: "slots" },
+  { name: "models", grantPolicy: "current-grant", capability: "manager.read", input: MODELS_INPUT_SCHEMA, output: MODELS_OUTPUT_SCHEMA, targeted: false, handler: "models" },
+  { name: "list-dir", grantPolicy: "current-grant", capability: "manager.spawn", input: LIST_DIR_INPUT_SCHEMA, output: LIST_DIR_OUTPUT_SCHEMA, targeted: false, handler: "listDir" },
+  { name: "resolve-cwd", grantPolicy: "current-grant", capability: "manager.spawn", input: RESOLVE_CWD_INPUT_SCHEMA, output: RESOLVE_CWD_OUTPUT_SCHEMA, targeted: false, handler: "resolveCwd" },
+  { name: "resolve-agent", grantPolicy: "current-grant", capability: "manager.spawn", input: RESOLVE_AGENT_INPUT_SCHEMA, output: RESOLVE_AGENT_OUTPUT_SCHEMA, targeted: false, handler: "resolveAgent" },
+  { name: "harness-commands", grantPolicy: "current-grant", capability: "manager.spawn", input: HARNESS_COMMANDS_INPUT_SCHEMA, output: HARNESS_COMMANDS_OUTPUT_SCHEMA, targeted: false, handler: "harnessCommands" },
+  { name: "harness-sessions", grantPolicy: "current-grant", capability: "manager.sessions.read", input: HARNESS_SESSIONS_INPUT_SCHEMA, output: HARNESS_SESSIONS_OUTPUT_SCHEMA, targeted: false, handler: "harnessSessions" },
+  { name: "chat-receive", grantPolicy: "existing", capability: "manager.sessions.transfer", input: CHAT_RECEIVE_INPUT_SCHEMA, output: CHAT_RECEIVE_OUTPUT_SCHEMA, targeted: false, handler: "chatReceive" },
+  { name: "chat-send", grantPolicy: "existing", capability: "manager.sessions.transfer", input: CHAT_SEND_INPUT_SCHEMA, output: CHAT_SEND_OUTPUT_SCHEMA, targeted: false, handler: "chatSend" },
+  { name: "spawn", grantPolicy: "current-grant", capability: "manager.spawn", input: SPAWN_INPUT_SCHEMA, output: SPAWN_OUTPUT_SCHEMA, targeted: false, handler: "spawn" },
   // `owner` = the caller's own domain (the spawn capability's standing mint); `any` = the operator
   // instrument's cross-agent reach (rev 3): the any-mode subject row
   // is mintable only under operator policy (§13.2), so the broker grant is the tier boundary and
   // the handler maps mode `any` to its admin authorization path — no wire synonym command.
-  { name: "despawn", capability: "manager.lifecycle", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "despawn" },
-  { name: "attach", capability: "manager.lifecycle", input: VOID_SCHEMA, output: ATTACH_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "attach" },
+  { name: "despawn", grantPolicy: "current-grant", capability: "manager.lifecycle", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "despawn" },
+  { name: "stop-keep-chat", grantPolicy: "current-grant", capability: "manager.lifecycle", input: WAKE_INPUT_SCHEMA, output: STOP_KEEP_CHAT_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "stopKeepChat" },
+  { name: "agent-session", grantPolicy: "current-grant", capability: "manager.lifecycle", input: WAKE_INPUT_SCHEMA, output: AGENT_SESSION_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "agentSession" },
+  { name: "sleep", grantPolicy: "current-grant", capability: "manager.lifecycle", input: SLEEP_INPUT_SCHEMA, output: SLEEP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "sleep" },
+  { name: "wake", grantPolicy: "current-grant", capability: "manager.lifecycle", input: WAKE_INPUT_SCHEMA, output: WAKE_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "wake" },
+  { name: "attach", grantPolicy: "current-grant", capability: "manager.lifecycle", input: VOID_SCHEMA, output: ATTACH_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "attach" },
   // `input` rides the SAME row shape as `attach` (capability, targeted, both modes) because it
   // rides the same authorization: writing into a seat's terminal is what an attach session already
   // lets its holder do. One row, one policy, no second tier to keep in step.
-  { name: "input", capability: "manager.lifecycle", input: INPUT_INPUT_SCHEMA, output: INPUT_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "input" },
-  { name: "interrupt", capability: "manager.lifecycle", input: VOID_SCHEMA, output: INTERRUPT_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "interrupt" },
+  { name: "input", grantPolicy: "current-grant", capability: "manager.lifecycle", input: INPUT_INPUT_SCHEMA, output: INPUT_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "input" },
+  { name: "interrupt", grantPolicy: "current-grant", capability: "manager.lifecycle", input: VOID_SCHEMA, output: INTERRUPT_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "interrupt" },
   // The turn relay family rides the SAME authorization tiers already minted: driving a seat for a
   // turn is `manager.lifecycle` at owner/any exactly as `input` is (writing into a seat is what an
   // attach holder can already do), and a seat pulling or yielding ITS OWN turns is `manager.self`
   // at mode self exactly as `stop` is — so no cred anywhere gains a capability it did not have.
-  { name: "turn", capability: "manager.lifecycle", input: TURN_INPUT_SCHEMA, output: TURN_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "turn" },
-  { name: "turn-participate", capability: "manager.self", input: VOID_SCHEMA, output: TURN_PARTICIPATE_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnParticipate" },
-  { name: "turn-pending", capability: "manager.self", input: VOID_SCHEMA, output: TURN_PENDING_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnPending" },
-  { name: "turn-yield", capability: "manager.self", input: TURN_YIELD_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnYield" },
-  { name: "turn-unconfirmed", capability: "manager.self", input: TURN_UNCONFIRMED_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnUnconfirmed" },
-  { name: "cancel", capability: "manager.lifecycle", input: CANCEL_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: false, handler: "cancel" },
-  { name: "stop", capability: "manager.self", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "stopSelf" },
+  { name: "turn", grantPolicy: "current-grant", capability: "manager.lifecycle", input: TURN_INPUT_SCHEMA, output: TURN_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "turn" },
+  { name: "turn-participate", grantPolicy: "existing", capability: "manager.self", input: VOID_SCHEMA, output: TURN_PARTICIPATE_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnParticipate" },
+  { name: "turn-pending", grantPolicy: "existing", capability: "manager.self", input: VOID_SCHEMA, output: TURN_PENDING_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnPending" },
+  { name: "turn-yield", grantPolicy: "existing", capability: "manager.self", input: TURN_YIELD_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnYield" },
+  { name: "turn-unconfirmed", grantPolicy: "existing", capability: "manager.self", input: TURN_UNCONFIRMED_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnUnconfirmed" },
+  { name: "cancel", grantPolicy: "existing", capability: "manager.lifecycle", input: CANCEL_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: false, handler: "cancel" },
+  { name: "stop", grantPolicy: "existing", capability: "manager.self", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "stopSelf" },
   // The workflow-run family (SPEC 14.3): untargeted, a run is not an agent. The writes ride the
   // `manager.run` class (minted by the `run` capability and the privileged instrument); the reads
   // ride `manager.read` beside every other read.
-  { name: "run-start", capability: "manager.run", input: RUN_START_INPUT_SCHEMA, output: RUN_ID_OUTPUT_SCHEMA, targeted: false, handler: "runStart" },
-  { name: "run-start-keyed", capability: "manager.run", input: RUN_START_INPUT_SCHEMA, output: RUN_SUBMISSION_OUTPUT_SCHEMA, targeted: false, handler: "runStartKeyed" },
-  { name: "run-submission-status", capability: "manager.run", input: RUN_SUBMISSION_INPUT_SCHEMA, output: RUN_SUBMISSION_OUTPUT_SCHEMA, targeted: false, handler: "runSubmissionStatus" },
-  { name: "run-resume", capability: "manager.run", input: RUN_RESUME_INPUT_SCHEMA, output: RUN_ID_OUTPUT_SCHEMA, targeted: false, handler: "runResume" },
-  { name: "run-cancel", capability: "manager.run", input: RUN_CANCEL_INPUT_SCHEMA, output: RUN_CANCEL_OUTPUT_SCHEMA, targeted: false, handler: "runCancel" },
-  { name: "run-answer", capability: "manager.run", input: RUN_ANSWER_INPUT_SCHEMA, output: RUN_ANSWER_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "runAnswer" },
-  { name: "run-status", capability: "manager.read", input: RUN_STATUS_INPUT_SCHEMA, output: RUN_STATUS_OUTPUT_SCHEMA, targeted: false, handler: "runStatus" },
-  { name: "run-ps", capability: "manager.read", input: RUN_PS_INPUT_SCHEMA, output: RUN_PS_OUTPUT_SCHEMA, targeted: false, handler: "runPs" },
-  { name: "goal-result", capability: "manager.read", input: GOAL_RESULT_INPUT_SCHEMA, output: GOAL_RESULT_OUTPUT_SCHEMA, targeted: false, handler: "goalResult" },
-  { name: "define-persona", capability: "manager.persona", input: PERSONA_INPUT_SCHEMA, output: PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "definePersona" },
-  { name: "remove-persona", capability: "manager.persona", input: REMOVE_PERSONA_INPUT_SCHEMA, output: REMOVE_PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "removePersona" },
+  { name: "run-start", grantPolicy: "run-start", capability: "manager.run", input: RUN_START_INPUT_SCHEMA, output: RUN_ID_OUTPUT_SCHEMA, targeted: false, handler: "runStart" },
+  { name: "run-start-keyed", grantPolicy: "run-start", capability: "manager.run", input: RUN_START_INPUT_SCHEMA, output: RUN_SUBMISSION_OUTPUT_SCHEMA, targeted: false, handler: "runStartKeyed" },
+  { name: "run-submission-status", grantPolicy: "current-grant", capability: "manager.run", input: RUN_SUBMISSION_INPUT_SCHEMA, output: RUN_SUBMISSION_OUTPUT_SCHEMA, targeted: false, handler: "runSubmissionStatus" },
+  { name: "run-resume", grantPolicy: "current-grant", capability: "manager.run", input: RUN_RESUME_INPUT_SCHEMA, output: RUN_ID_OUTPUT_SCHEMA, targeted: false, handler: "runResume" },
+  { name: "run-cancel", grantPolicy: "current-grant", capability: "manager.run", input: RUN_CANCEL_INPUT_SCHEMA, output: RUN_CANCEL_OUTPUT_SCHEMA, targeted: false, handler: "runCancel" },
+  { name: "run-answer", grantPolicy: "run-answer", capability: "manager.run", input: RUN_ANSWER_INPUT_SCHEMA, output: RUN_ANSWER_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "runAnswer" },
+  { name: "run-status", grantPolicy: "run-read", capability: "manager.read", input: RUN_STATUS_INPUT_SCHEMA, output: RUN_STATUS_OUTPUT_SCHEMA, targeted: false, handler: "runStatus" },
+  { name: "run-ps", grantPolicy: "run-read", capability: "manager.read", input: RUN_PS_INPUT_SCHEMA, output: RUN_PS_OUTPUT_SCHEMA, targeted: false, handler: "runPs" },
+  { name: "goal-result", grantPolicy: "existing", capability: "manager.read", input: GOAL_RESULT_INPUT_SCHEMA, output: GOAL_RESULT_OUTPUT_SCHEMA, targeted: false, handler: "goalResult" },
+  { name: "define-persona", grantPolicy: "current-grant", capability: "manager.persona", input: PERSONA_INPUT_SCHEMA, output: PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "definePersona" },
+  { name: "remove-persona", grantPolicy: "current-grant", capability: "manager.persona", input: REMOVE_PERSONA_INPUT_SCHEMA, output: REMOVE_PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "removePersona" },
   // A static chat session's open and retire: untargeted, because the session does not exist before
   // open and retire names it by its own slot. Minted into operator instruments only.
-  { name: "chat-session-open", capability: "manager.chat", input: CHAT_SESSION_OPEN_INPUT_SCHEMA, output: CHAT_SESSION_OPEN_OUTPUT_SCHEMA, targeted: false, handler: "chatSessionOpen" },
-  { name: "chat-session-retire", capability: "manager.chat", input: CHAT_SESSION_RETIRE_INPUT_SCHEMA, output: CHAT_SESSION_RETIRE_OUTPUT_SCHEMA, targeted: false, handler: "chatSessionRetire" },
-  { name: "list-personas", capability: "manager.read", input: VOID_SCHEMA, output: LIST_PERSONAS_OUTPUT_SCHEMA, targeted: false, handler: "listPersonas" },
-  { name: "show-persona", capability: "manager.read", input: SHOW_PERSONA_INPUT_SCHEMA, output: SHOW_PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "showPersona" },
-  { name: "purge", capability: "manager.admin", input: PURGE_INPUT_SCHEMA, output: PURGE_OUTPUT_SCHEMA, targeted: false, handler: "purge" },
-  { name: "launch", capability: "manager.admin", input: LAUNCH_INPUT_SCHEMA, output: LAUNCH_OUTPUT_SCHEMA, targeted: false, handler: "launch" },
-  { name: "resume-preserved", capability: "manager.admin", input: RESUME_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "resumePreserved" },
-  { name: "commit-resume", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: COMMIT_RESUME_OUTPUT_SCHEMA, targeted: false, handler: "commitResume" },
-  { name: "finalize-resume", capability: "manager.admin", input: FINALIZE_INPUT_SCHEMA, output: ATTEMPT_STATE_OUTPUT_SCHEMA, targeted: false, handler: "finalizeResume" },
-  { name: "prepare-preservation", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "preparePreservation" },
-  { name: "commit-preservation", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "commitPreservation" },
-  { name: "abort-preservation", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: ATTEMPT_STATE_OUTPUT_SCHEMA, targeted: false, handler: "abortPreservation" },
-  { name: "transcript-receive", capability: "manager.admin", input: TRANSCRIPT_RECEIVE_INPUT_SCHEMA, output: TRANSCRIPT_RECEIVE_OUTPUT_SCHEMA, targeted: false, handler: "transcriptReceive" },
+  { name: "chat-session-open", grantPolicy: "existing", capability: "manager.chat", input: CHAT_SESSION_OPEN_INPUT_SCHEMA, output: CHAT_SESSION_OPEN_OUTPUT_SCHEMA, targeted: false, handler: "chatSessionOpen" },
+  { name: "chat-session-retire", grantPolicy: "existing", capability: "manager.chat", input: CHAT_SESSION_RETIRE_INPUT_SCHEMA, output: CHAT_SESSION_RETIRE_OUTPUT_SCHEMA, targeted: false, handler: "chatSessionRetire" },
+  { name: "list-personas", grantPolicy: "current-grant", capability: "manager.read", input: VOID_SCHEMA, output: LIST_PERSONAS_OUTPUT_SCHEMA, targeted: false, handler: "listPersonas" },
+  { name: "show-persona", grantPolicy: "current-grant", capability: "manager.read", input: SHOW_PERSONA_INPUT_SCHEMA, output: SHOW_PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "showPersona" },
+  { name: "purge", grantPolicy: "existing", capability: "manager.admin", input: PURGE_INPUT_SCHEMA, output: PURGE_OUTPUT_SCHEMA, targeted: false, handler: "purge" },
+  { name: MANAGER_SET_LIMITS_COMMAND, grantPolicy: "existing", capability: "manager.admin", input: SET_LIMITS_INPUT, output: SET_LIMITS_OUTPUT, targeted: false, handler: "setLimits" },
+  { name: "launch", grantPolicy: "current-grant", capability: "manager.admin", input: LAUNCH_INPUT_SCHEMA, output: LAUNCH_OUTPUT_SCHEMA, targeted: false, handler: "launch" },
+  { name: "resume-preserved", grantPolicy: "existing", capability: "manager.admin", input: RESUME_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "resumePreserved" },
+  { name: "commit-resume", grantPolicy: "existing", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: COMMIT_RESUME_OUTPUT_SCHEMA, targeted: false, handler: "commitResume" },
+  { name: "finalize-resume", grantPolicy: "existing", capability: "manager.admin", input: FINALIZE_INPUT_SCHEMA, output: ATTEMPT_STATE_OUTPUT_SCHEMA, targeted: false, handler: "finalizeResume" },
+  { name: "prepare-preservation", grantPolicy: "existing", capability: "manager.admin", input: PRESERVATION_PREPARE_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "preparePreservation" },
+  { name: "commit-preservation", grantPolicy: "existing", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "commitPreservation" },
+  { name: "abort-preservation", grantPolicy: "existing", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: ATTEMPT_STATE_OUTPUT_SCHEMA, targeted: false, handler: "abortPreservation" },
+  { name: "transcript-receive", grantPolicy: "existing", capability: "manager.admin", input: TRANSCRIPT_RECEIVE_INPUT_SCHEMA, output: TRANSCRIPT_RECEIVE_OUTPUT_SCHEMA, targeted: false, handler: "transcriptReceive" },
 ];
+
+/** Local policy for the command the authority verified in the registered surface. */
+export function managerGrantPolicyFor(command: string): Exclude<ManagerGrantPolicy, "existing"> | undefined {
+  const policy = ROWS.find(row => row.name === command)?.grantPolicy;
+  return policy === "existing" ? undefined : policy;
+}
 
 // WHEN THE COMPILE HAPPENS (#1323): every CLI invocation loads this module before its verb is
 // read (`bin/run.ts` self-registers the manager), and compiling the 41 distinct schema roots cost
@@ -1314,9 +1207,89 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  is closed, so a revision-51 contract rejects it.
  *
  *  53 = the targeted `interrupt` command, which writes the seat's connector-declared interrupt key
- *  into its terminal. A new served command is what a revision is for. */
+ *  into its terminal. A new served command is what a revision is for.
+ *
+ *  54 = `harness-commands` lists what a harness would offer a seat in a directory before launch,
+ *  `spawn` input takes `firstCommand`, and its acceptance names `firstCommand.id`. A new served
+ *  command cannot fold into 53.
+ *
+ *  55 = `spawn` takes `autoName`, so the seat labels itself from its first message. The input schema
+ *  is closed, so a revision-54 contract rejects this field.
+ *
+ *  56 = `spawn` takes the opt-in `askPermissions` and `reasoningEvents`, and every `status.connectors`
+ *  row requires both as booleans, the connector's declarations. The spawn input and status output
+ *  schemas are closed, so a revision-55 contract rejects either.
+ *
+ *  57 = `status` adds the optional `machine`, the answering Manager's machine id. The status output
+ *  schema is closed, so a revision-56 contract rejects it.
+ *
+ *  58 = `spawn` takes `modes`, the launch's mode choices, which the Manager checks with its variant
+ *  against the connector's model catalog. The input schema is closed, so a revision-57 contract
+ *  rejects the field.
+ *
+ *  59 = `harness-sessions` lists a harness's saved sessions for a directory under opaque `ncs1_`
+ *  handles, and the seat modes its launch catalog offers, for the person this Manager runs for. A
+ *  new served command cannot fold into 58. Every earlier command keeps its schemas and digests.
+ *
+ *  60 = `status` reports the Manager slot limit to operators and `prepare-preservation` accepts
+ *  an optional resume inventory version for wide cuts.
+ *
+ *  61 = `set-limits` records and applies the running Manager's new-spawn ceiling.
+ *
+ *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat.
+ *
+ *  63 = `run-status` accepts `outline` and answers with the recorded program's `outline`, or
+ *  `outlineUnreadable` when this host refuses to parse it. Both schemas are closed, so a
+ *  revision-62 contract rejects the request and the reply.
+ *
+ *  64 = `show-persona` reports the template's pinned variant when it has one.
+ *
+ *  65 = a `run-status` step row names the agents the step produced or addressed (`agents`). The
+ *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it.
+ *
+ *  66 = `agent-apps` reads installed application versions from the owning service.
+ *
+ *  67 = `ps` and `inspect` agent rows add optional non-secret `startupDiagnostics`. The row schema
+ *  is closed, so a revision-66 contract rejects a row that carries the field.
+ *
+ *  68 = `sleep` and `wake` use the same target and authority as `despawn`. `sleep` accepts
+ *  optional `now: true`. `ps` and `inspect` accept an optional `stopped` field on asleep rows.
+ *
+ *  69 = the owner can read and change the skills of their own agents on their computer.
+ *
+ *  70 = `define-persona` and the inline `spawn` persona accept `tags`, and `list-personas` and
+ *  `show-persona` return them to authorized readers. All four schemas are closed.
+ *  71 = `spawn` takes `callerCapabilities`, what the calling agent says it holds, for the file permission of
+ *  a helper whose persona names no capabilities. The input schema is closed, so an earlier contract rejects
+ *  the field.
+ *
+ *  72 = `spawn` takes `files`, and `false` starts the agent without a file permission. An earlier contract
+ *  rejects the field.
+ *
+ *  73 = `vitals` reports host CPU utilisation over a measured interval and supports partial Windows samples.
+ *
+ *  74 = `chat-receive` and `chat-send` move a saved session of the person this Manager runs for to another of their
+ *  computers. New served commands cannot fold into 73.
+ *
+ *  75 = selected Manager commands check the caller's current grant; dedicated live requests use
+ *  the same command contracts.
+ *
+ *  76 = `stop-keep-chat` confirms a terminal stop and can offer a saved conversation to its owner.
+ *
+ *  78 = `sleep` takes `check: true` and answers whether the agent could sleep now, without changing it. The
+ *  input schema is closed, so an earlier contract rejects this field.
+ *
+ *  79 = `agent-session` names the conversation one agent holds, for a caller who may stop that agent.
+ *
+ *  80 = `agent-app-manage` installs, updates or removes an agent app, for the signed-in owner of the computer.
+ *
+ *  81 = `agent-app-account` signs an agent app in with a device approval, or out, for the same person.
+ *
+ *  82 = `agent-app-account` also takes an API key for an app, sealed by that person's own client.
+ *
+ *  83 = `ps` and `inspect` accept `recovery: true` for this boot's decision on visible agents. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 53, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 83, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1368,17 +1341,32 @@ export function managerBrowserContractSource(): BrowserContractSource {
  *  the command's output value (the compiled output contract validates it at the serve boundary).
  *  Kept as a narrow interface so the contract module stays broker-free. */
 interface ManagerServiceHandlers {
+  agentApps(ctx: EpServeContext): Promise<unknown>;
+  agentAppManage(ctx: EpServeContext): Promise<unknown>;
+  agentAppAccount(ctx: EpServeContext): Promise<unknown>;
+  skillPackages(ctx: EpServeContext): Promise<unknown>;
+  addSkillPackage(ctx: EpServeContext): Promise<unknown>;
+  agentSkills(ctx: EpServeContext): Promise<unknown>;
+  changeAgentSkills(ctx: EpServeContext): Promise<unknown>;
   vitals(ctx: EpServeContext): ManagerVitals | Promise<ManagerVitals>;
   status(ctx: EpServeContext): ManagerStatus | Promise<ManagerStatus>;
   ps(ctx: EpServeContext): unknown | Promise<unknown>;
   inspect(ctx: EpServeContext): unknown | Promise<unknown>;
   slots(ctx: EpServeContext): unknown | Promise<unknown>;
   models(ctx: EpServeContext): unknown | Promise<unknown>;
+  harnessCommands(ctx: EpServeContext): unknown | Promise<unknown>;
+  harnessSessions(ctx: EpServeContext): unknown | Promise<unknown>;
+  chatReceive(ctx: EpServeContext): unknown | Promise<unknown>;
+  chatSend(ctx: EpServeContext): unknown | Promise<unknown>;
   listDir(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveCwd(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveAgent(ctx: EpServeContext): unknown | Promise<unknown>;
   spawn(ctx: EpServeContext): unknown | Promise<unknown>;
   despawn(ctx: EpServeContext): unknown | Promise<unknown>;
+  stopKeepChat(ctx: EpServeContext): unknown | Promise<unknown>;
+  agentSession(ctx: EpServeContext): unknown | Promise<unknown>;
+  sleep(ctx: EpServeContext): unknown | Promise<unknown>;
+  wake(ctx: EpServeContext): unknown | Promise<unknown>;
   attach(ctx: EpServeContext): unknown | Promise<unknown>;
   input(ctx: EpServeContext): unknown | Promise<unknown>;
   interrupt(ctx: EpServeContext): unknown | Promise<unknown>;
@@ -1405,6 +1393,7 @@ interface ManagerServiceHandlers {
   listPersonas(ctx: EpServeContext): unknown | Promise<unknown>;
   showPersona(ctx: EpServeContext): unknown | Promise<unknown>;
   purge(ctx: EpServeContext): unknown | Promise<unknown>;
+  setLimits(ctx: EpServeContext): unknown | Promise<unknown>;
   launch(ctx: EpServeContext): unknown | Promise<unknown>;
   resumePreserved(ctx: EpServeContext): unknown | Promise<unknown>;
   commitResume(ctx: EpServeContext): unknown | Promise<unknown>;
@@ -1417,12 +1406,16 @@ interface ManagerServiceHandlers {
 
 /** Build the `EpCommandDef[]` `serveEndpoint` consumes: each command's provenance-branded compiled
  *  contracts (matching the document's pinned digests exactly) plus its handler. */
-export function managerCommandDefs(handlers: ManagerServiceHandlers): EpCommandDef[] {
+export function managerCommandDefs(handlers: ManagerServiceHandlers): (EpCommandDef & { grantPolicy: ManagerGrantPolicy })[] {
   // Reading a pair compiles it (the table is lazy), so a compile failure surfaces here, at
   // registration, where serve needs the validators.
-  return ROWS.map((r) => ({
-    command: r.name,
-    contract: MANAGER_CONTRACTS[r.name],
-    handler: (ctx: EpServeContext) => handlers[r.handler](ctx),
-  }));
+  return ROWS.map((r) => {
+    if (!MANAGER_GRANT_POLICIES.includes(r.grantPolicy)) throw new Error(`manager: no grant policy for ${r.name}`);
+    return {
+      command: r.name,
+      contract: MANAGER_CONTRACTS[r.name],
+      handler: (ctx: EpServeContext) => handlers[r.handler](ctx),
+      grantPolicy: r.grantPolicy,
+    };
+  });
 }

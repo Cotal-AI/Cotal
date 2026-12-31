@@ -311,11 +311,21 @@ try {
 
   process.chdir(neutral);
 
+  for (const [flag, selector] of [["file", "manifest with --file <cotal.yaml>"], ["run", "deployment with --run <id>"]] as const) {
+    for (const preview of [true, false]) {
+      const refusal = await rejection(run([], { [flag]: "  ", ...(preview ? { "dry-run": true } : {}) }));
+      check(`a blank --${flag} keeps the deployment selector in ${preview ? "preview" : "teardown"} advice`,
+        refusal?.code === "USAGE_INVALID" && refusal.remedy === `name a ${selector}${preview ? "; keep --dry-run to preview it" : ""}`, refusal);
+    }
+  }
   const ledgerSelectors: Record<string, string>[] = [{ file: "plan with spaces.yaml" }, { run: "run01" }, { file: "plan with spaces.yaml", run: "run01" }];
   for (const selectors of ledgerSelectors) for (const format of ["json", "plain"]) {
     const refusal = await rejection(run([], { ...selectors, "dry-run": true, [format]: true }));
     check(`a ${format} ledger preview by ${Object.keys(selectors).join(" and ")} keeps the original preview`,
       refusal?.code === "UNSUPPORTED" && refusal.remedy === `omit --${format} from the original command; keep --dry-run and the same deployment selection`, refusal);
+    const apply = await rejection(run([], { ...selectors, [format]: true }));
+    check(`a ${format} ledger teardown by ${Object.keys(selectors).join(" and ")} keeps the deployment selection`,
+      apply?.code === "UNSUPPORTED" && apply.remedy === `omit --${format} from the original command; keep the same deployment selection`, apply);
   }
 
   // No meshes recorded anywhere → `down web` has no space to look in. The target resolves before
@@ -356,16 +366,26 @@ try {
     bareSpace?.code === "TARGET_NOT_FOUND" && (bareSpace.message ?? "").includes(`recorded at ${meshA.root}, not at this folder's root`) &&
       (bareSpace.remedy ?? "").includes(`run \`cotal down\` in ${meshA.root}`) && /`cotal service stop <service-name> --space teamA`/.test(bareSpace.remedy ?? ""),
     bareSpace && { code: bareSpace.code, message: bareSpace.message, remedy: bareSpace.remedy });
-  const previewSpace = await rejection(run([], { space: "teamA", "dry-run": true }));
-  check("...and its preview refuses the same way, naming the preview to run there",
-    previewSpace?.code === "TARGET_NOT_FOUND" && previewSpace.message === bareSpace?.message && (previewSpace.remedy ?? "").includes(`run \`cotal down --dry-run\` in ${meshA.root}`),
+  const previewSpace = await rejection(run([], { space: "teamA", "dry-run": true, json: true }));
+  const previewRoot = meshA.root;
+  check("...and its JSON preview names only a JSON preview to run there",
+    previewSpace?.code === "TARGET_NOT_FOUND" && previewSpace.message === bareSpace?.message && ["cotal", "pnpm cotal"].some(cli => previewSpace.remedy === `run \`${cli} down --dry-run --json\` from ${previewRoot}`),
     previewSpace && { code: previewSpace.code, message: previewSpace.message, remedy: previewSpace.remedy });
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    chmodSync(meshA.root, 0o000);
+    try {
+      const inaccessible = await rejection(run([], { space: "teamA", yes: true }));
+      check("an inaccessible retained root advises restoring access instead of changing folders",
+        inaccessible?.code === "PERMISSION_DENIED" && inaccessible.message?.includes(`${meshA.root} could not be accessed`) === true &&
+        inaccessible.remedy === "restore access to the original project folder, then try again", inaccessible);
+    } finally { chmodSync(meshA.root, 0o700); }
+  }
   recordMesh({ ...entry("remote", meshB.root), origin: "manual" });
   for (const preview of [false, true]) {
-    const remote = await rejection(run([], { space: "remote", ...(preview ? { "dry-run": true } : { yes: true }) }));
+    const remote = await rejection(run([], { space: "remote", ...(preview ? { "dry-run": true, plain: true } : { yes: true }) }));
     check(`a connection in another folder does not supply the hosting project for a ${preview ? "preview" : "stop"}`,
       remote?.code === "TARGET_NOT_FOUND" && remote.message?.includes(`connection to space "remote" is registered at ${meshB.root}`) === true &&
-        ["cotal", "pnpm cotal"].some(cli => remote.remedy === `run \`${cli} down ${preview ? "--dry-run" : "--yes"}\` in the project that started the stack`), remote);
+        ["cotal", "pnpm cotal"].some(cli => remote.remedy === `run \`${cli} down ${preview ? "--dry-run --plain" : "--yes"}\` in the project that started the stack`), remote);
   }
   removeMesh("remote");
   const unknown = await rejection(run(["web"], { space: "nosuch" }));
@@ -382,6 +402,9 @@ try {
     namedAgents?.code === "USAGE_INVALID" && /named down does not accept --with-agents/.test(namedAgents.message ?? "") &&
       /cotal service stop <manager-name> --instance <full-id> --with-agents/.test(namedAgents.remedy ?? ""),
     namedAgents?.message);
+  const previewAgents = await rejection(run(["manager"], { "with-agents": true, "dry-run": true, space: "teamA", json: true }));
+  check("a named agent-stop preview keeps the dry run and its scope in the service retry",
+    previewAgents?.code === "USAGE_INVALID" && previewAgents.remedy?.includes("replace `down` with `service stop` in the original command, keeping --dry-run, --with-agents and the same selection and output options") === true, previewAgents);
   await assert.rejects(run([], { "with-agents": true, file: "cotal.yaml" }), /--with-agents is bare-whole-stack only/);
   check("--with-agents with --file is refused", true);
   await assert.rejects(run([], { "with-agents": true, run: "abc" }), /--with-agents is bare-whole-stack only/);
@@ -921,6 +944,9 @@ try {
       check(`down --${flag} --space sb in another stack's folder refuses CONFLICT, naming sb's root, this folder's stack, and \`${again}\` from sb's root`,
         r.error?.code === "CONFLICT" && Boolean(r.error.message?.includes(elsewhere)) && Boolean(r.error.message?.includes("this folder's stack is sa")) && [again, `pnpm ${again}`].some((command) => r.error?.remedy === `run \`${command}\` from ${sb}`), r);
     }
+    const previewUnknown = await bareDownIn(sa, { space: "nosuch", "dry-run": true, json: true });
+    check("a preview for an unknown project keeps the requested space and output options",
+      previewUnknown.error?.code === "CONFLICT" && previewUnknown.error.remedy === 'locate the project folder for space "nosuch", then repeat the original preview there with the same options', previewUnknown);
     const unknown = await bareDownIn(sa, { space: "nosuch", yes: true });
     check("a --space no local stack holds names this folder's stack and the step to stop it",
       unknown.error?.code === "CONFLICT" && Boolean(unknown.error.message?.includes("--space nosuch is not this folder's stack")) && Boolean(unknown.error.remedy?.includes("drop --space to stop sa here")), unknown);
@@ -953,12 +979,38 @@ try {
       { label: "a bare down", again: "cotal down --yes", values: { yes: true } },
       { label: "a bare down --json", again: "cotal down --yes", values: { yes: true, json: true } },
       { label: "a bare down --dry-run", again: "cotal down --dry-run", values: { "dry-run": true } },
+      { label: "a JSON preview", again: "cotal down --dry-run --json", values: { "dry-run": true, json: true } },
+      { label: "a plain preview", again: "cotal down --dry-run --plain", values: { "dry-run": true, plain: true } },
     ];
     for (const { label, again, values } of bareCases) {
       const r = await bareDownIn(empty, values);
       check(`${label} in an empty folder names the selected legacy stack's space, its root and \`${again}\` there`,
         r.error?.code === "TARGET_NOT_FOUND" && Boolean(r.error.message?.includes(`the selected space "lgs" is a stack rooted at ${lg}`)) && [again, `pnpm ${again}`].some((command) => r.error?.remedy === `run \`${command}\` from ${lg}`), r);
     }
+    // The parser supplies an array for a repeatable flag even though ParsedArgs types values as scalars.
+    const preserve = await bareDownIn(empty, { space: "lgs", "preserve-state": true, "store-dir": "broker", "session-store": ["first store", "second"] } as unknown as Record<string, string | boolean>);
+    const quote = process.platform === "win32" ? '"' : "'";
+    check("a preserved stop from another folder keeps the broker and both transcript stores at their original paths",
+      preserve.error?.code === "TARGET_NOT_FOUND" && ["broker", "first store", "second"].every((name, i) => {
+        const path = join(empty, name), flag = i ? "session-store" : "store-dir";
+        return preserve.error?.remedy?.includes(`--${flag}=${path}`) || preserve.error?.remedy?.includes(`--${flag}=${quote}${path}${quote}`);
+      }), preserve);
+    const unsafe = await bareDownIn(empty, { space: "lgs", "preserve-state": true, "store-dir": "line\nbreak" });
+    check("a path that cannot be shown on one line never yields a reduced stop command", unsafe.error?.code === "TARGET_NOT_FOUND" && unsafe.error.remedy?.includes("same store selections") === true && !unsafe.error.remedy.includes(" down"), unsafe);
+    // A regular file now at the recorded root cannot be the folder to run `down` from: the remedy
+    // names it and the step to restore the original folder, from a folder with no stack and from one
+    // with its own.
+    const fileRoot = join(realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-file-root-"))), "rootproject");
+    writeFileSync(fileRoot, "replacement file\n");
+    recordMesh({ space: "frs", server: "nats://127.0.0.1:3", root: fileRoot, mode: "open", origin: "up", ts });
+    const restore = (command: string) => `${fileRoot} is not a directory; move what is there aside and restore the original project folder at that path, then run \`${command}\` from it`;
+    for (const [from, code] of [[empty, "TARGET_NOT_FOUND"], [sa, "CONFLICT"]] as const) {
+      const r = await bareDownIn(from, { space: "frs", yes: true });
+      check(`down --yes --space frs from ${from === empty ? "an empty folder" : "another stack's folder"} names the file at its root and the restore step, not a down run inside it`,
+        r.error?.code === code && Boolean(r.error.message?.includes(`--space frs names a stack rooted at ${fileRoot}`)) && ["cotal", "pnpm cotal"].some((prefix) => r.error?.remedy === restore(`${prefix} down --yes`)) && !r.error?.remedy?.startsWith("run "), r);
+    }
+    removeMesh("frs");
+    rmSync(dirname(fileRoot), { recursive: true, force: true });
     setCurrent("sa");
     removeMesh("lgs");
     removeMesh("sa"); removeMesh("sb");

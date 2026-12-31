@@ -45,10 +45,17 @@ pnpm cotal <cmd>   # run the CLI via tsx bin/cotal.ts (base + manager commands)
 pnpm smoke         # core smoke test
 pnpm smoke:ci      # security/protocol smoke suite (the CI gate); needs nats-server on PATH
 pnpm smoke:ci:offline # the gate minus the suites that start a stack or drive real processes; prints what it excluded, and is not the gate
+# to read every red suite of a shard in one pass: node bin/smoke/shard.mjs 0 1 --keep-going (exit 20 if any failed; not the gate)
 pnpm typecheck     # tsc --noEmit across all packages
 pnpm build         # tsc build across all packages
 pnpm check         # every local check, :live suites included; runs every step and lists each failure at the end
 ```
+
+The gate also needs the native helpers for every platform assembled into `@cotal-ai/seat` and
+`@cotal-ai/workspace`. A one-machine build has only its own, so `smoke:post-publish-install-probe` and
+`smoke:seat-installed-dist` fail there, and `smoke:ci:offline` does not skip them. CI assembles the
+helpers before the shards with `scripts/seat-assemble-natives.mjs` and
+`scripts/workspace-assemble-natives.mjs`.
 
 ESM only (`"type": "module"`); `tsx` runs TS directly, but packages import each other from their
 built `dist/`, so run `pnpm build` after `pnpm install` and after editing a package
@@ -74,8 +81,11 @@ built `dist/`, so run `pnpm build` after `pnpm install` and after editing a pack
 
 ### The packages (one-way dependency tiers)
 
-Dependencies flow one way: `examples → implementations → workspace → core ← (peer) extensions`
-(`packages/*` is core + workspace; extensions peer-depend core only). `@cotal-ai/smoke-kit` sits
+Dependencies flow one way: `examples → implementations → workspace → owner-session → core ← (peer) extensions`
+(`packages/*` is core, owner-session and workspace; extensions peer-depend core only).
+`@cotal-ai/owner-session` depends on `@cotal-ai/core/agent-contract` and nothing else, so it bundles
+for a browser. No published package may import a private one, type-only included
+(enforced by `pnpm smoke:core-boundary`). `@cotal-ai/smoke-kit` sits
 outside that flow entirely: it is a test-only devDependency of the packages whose smokes use it, and
 no shipped file may import it.
 Extensions, connectors, runtimes, and commands **self-register into the core `Registry` on
@@ -83,7 +93,7 @@ import**; a composition root just imports the surfaces it wants. An unknown agen
 with no silent fallback.
 
 - `**@cotal-ai/core**` (`packages/core`): endpoint, subjects, message types; the NATS client
-layer plus the extension contracts (`Connector`, `Command`, `Runtime`) and the `Registry`
+layer plus the extension contracts (`Connector`, `Command`, `Runtime`, `ArtifactStore`) and the `Registry`
 they self-register into. The wire standard — depends on nothing else in the repo.
 - `**@cotal-ai/workspace**` (`packages/workspace`): the machine-local operator and client-surface
 layer over `~/.cotal` — the mesh registry, target resolution, preflight, the `.cotal/` auth-path
@@ -92,6 +102,15 @@ helpers, the command-copy renderer, and what terminal surfaces share: the live s
 managed-launch request (`requestManagedLaunch`), the chat session (`@cotal-ai/workspace/chat`), and
 the terminal attach (`@cotal-ai/workspace/attach`).
 Depends on core; not part of the wire standard.
+- `**@cotal-ai/owner-session**` (`packages/owner-session`): one reader of an agent's session, pure
+and browser-safe: it decodes and pairs the frames of a seat's event channel and payload rail,
+applies the prompt reader rules of SPEC 13.22, follows what the owner sent, and composes them into
+one session over a transport the host implements. Depends on `@cotal-ai/core/agent-contract` only.
+The ACP bridge, the CLI console and `@cotal-ai/workspace/owner-session` use only some of its helpers:
+the frame decoder `decodeFrame` (workspace history and live frames, the console's tool-call view),
+the history pairing rule `companionOf` (workspace history) and
+the prompt checks `promptRefusal`, `plainOptions` and `neutralise` (the ACP bridge). None of them runs
+`openSession`: each keeps its own follower and state, so the session's state rules do not apply there.
 - `**@cotal-ai/smoke-kit**` (`packages/smoke-kit`): private test-only helpers shared by the smoke
 suites — the broker ownership that kills a spawned `nats-server` when a suite is
 *signalled* rather than only when it returns, and the spawn-site census behind
@@ -205,6 +224,12 @@ they stay unedited.
 sections, split it at those sections. Do not grow a long function whose sections share mutable
 locals: it cannot be split later without rewriting it. `pnpm check:function-length` fails on a new
 function over 150 lines and on a listed one that grows more than 10 lines past its recorded length.
+The remedy is a split. `pnpm check:function-length:update` re-records a length instead, and it may
+stand in for a split only when a reviewer has read the function and found no section boundary worth
+cutting at; the commit then states that reason for each function it re-records. A function over 150
+lines with no recorded row never gets a re-record without a split attempt first. Do not run the
+update across the tree: it clears a real failure and a stale record alike, which is how a ratchet
+stops being one.
 - **Keep module interfaces narrow.** Export only what another file imports, and keep the rest
 private to the module. Do not add a wrapper that only forwards a call, except to keep a public
 API in place after a split. A module must not import a value from a module that imports it back;
@@ -260,6 +285,74 @@ supersede a plan, update its row there in the same change; add a `planned` row f
 **Commit the plan file and its STATUS row together as their own `.internal` commit** (a
 `plans: …` message) as you make the change — never leave plan/STATUS edits uncommitted in the
 shared submodule working tree, where another agent's commit could sweep in your half-done work.
+- **Keep Linear current, always.** Linear is the task tracker for every agent that works on this
+project. GitHub holds the code, the pull requests and the evidence, and it is not a second task
+list. Update the Linear issue in the same step as the event, never as a sweep later:
+  - when you start work, set the issue to In progress. Create the issue first if there is none;
+  - when a pull request opens or its head changes, link it on the issue;
+  - at a review verdict, a landing, a blocker or an owner decision, add a short dated checkpoint.
+  Read the clock before you write the time;
+  - a question for the owner is its own issue in the state Needs you, assigned to them;
+  - a fix that landed and is not released yet stays In progress and says so. Done means the
+  result is verified.
+
+  An agent without Linear access reports each of these moments to its coordinator, who records
+  it. Live work never sits at New or Ready.
+
+## Carrying an order through
+
+The first time the owner asks for something, that is the order. Steps inside work they have
+already asked for do not need their own approval, including tests, merges, pushes, pull requests
+and releases. Asking again costs them a round trip and stops the work.
+
+1. **Carry it to a verified result.** A queued job, a delegated order, a running process and
+another agent's promise are none of them the result. Read the thing you were asked to produce and
+check it.
+2. **Clear your own blockers.** When another agent holds something you need, ask that agent to
+release it now. A hold another agent placed is still a blocker you can work.
+3. **Record each step where the work is tracked**, as it happens rather than at the end, so a
+reader can see the state without asking you.
+4. **Send back only what needs them.** A new trust root, money, and access to their own machines
+are theirs to decide. Bring one concrete recommendation with everything else already done.
+
+None of this moves a safety boundary. Authentication, tenant isolation, credential safety, package
+integrity and tool-permission boundaries stay where they are, and a concrete platform or permission
+refusal is reported as soon as you hit it. Never report a check, an approval or a publication that
+did not happen.
+
+A silent pause reads the same as a stall from outside, so if you genuinely cannot proceed, say
+where you stopped and what would release it.
+
+## Plugins run on service endpoints
+
+An outside plugin hosts a service endpoint in a space so the space's agents can call its commands.
+The embedder owns installation in each space. These plugins are separate from Cotal's command
+extensions (`cotal ext`). Cotal provides endpoint names (`name-bind`), owner approval (`decide`),
+host operations and revocation ([host](docs/embedding-service-host.mdx)), registration and callout
+credentials ([access](docs/embedding-service-access.mdx)), and caller grants
+([callers](docs/embedding-service-callers.mdx)).
+Restore quarantine (`quarantine-restored`, `admission-open`) is declared but has no handler yet:
+`handle` in `implementations/auth/src/service-host-ops.ts` answers `unsupported`.
+
+Embedders build their plugin install on the published packages and never patch them. So a gap is
+closed here, as a released change, and these surfaces are a contract (in
+`implementations/auth/src/` unless the path is given):
+
+- Host operations and typed answers: `ServiceHostInputs`, `ServiceHostResult`, `SERVICE_HOST_REASONS`
+  and `SERVICE_OPERATION_REFUSALS` in `service-host-contract.ts`.
+- Safe repeats: `serviceHostOperationId` in `service-host-kernel.ts` keys an operation by space and
+  request id; the same body gets the stored answer, another body `conflict`.
+- Only the owner grants a caller: `parseServiceHostRequest` in `service-host-contract.ts` and
+  `callerGrant` in `service-host-caller.ts` refuse an operator granter.
+- Operator-only operations: `OPERATOR_HOST_OPERATIONS` and `serviceHostGranterFor` in
+  `service-endpoint-authority.ts`, served on the loopback face only by `service-routes.ts`.
+- Limits and lifetimes: `packages/core/src/service-authority-limits.ts`, the `S2A_MAX_*`, `S3_MAX_*`
+  caps in `service-host-records.ts` and the `S2A_*` lifetimes in `service-host-kernel.ts`.
+
+Changing the wire behaviour or refusal codes of these surfaces breaks embedders: ship its changeset
+and doc page in the same change. An ordered feature includes the stock changes it needs. Do not
+ask for that order again. Keep new operations and permissions within the requested scope. The
+order to build a feature never substitutes for a service owner's authorization at runtime.
 
 ## Closing out a lane
 
@@ -302,6 +395,13 @@ The summary's first sentence is the change's headline: the GitHub Release lists 
 `## What changed` and the Discord announcement carries only those sentences, so write it as one
 plain sentence a user understands on its own, and put the mechanism after it.
 Verify the plan with `pnpm changeset status` before committing.
+- **A changeset that names packages must name only released ones.** `changeset version` leaves
+behind a changeset whose packages it all skips, which is any private package (`@cotal-ai/desktop`,
+the examples, `@cotal-ai/smoke-kit`) and anything in the config's `ignore` list, and the release
+then fails in the pack job. `changeset status` exits 0 on such a file, so run
+`pnpm check:changeset-consumed`, which refuses it and names the file. For a desktop change, name
+`cotal-ai`. A changeset with empty front matter names no package: the version step consumes it and
+the check accepts it.
 - **PR title** is a plain Conventional Commit subject (`!` marks a breaking change). **PR body**
 states the full scope of the work, not just the headline.
 - **Never cite an internal references from the plan or campaign** in a PR or commit.

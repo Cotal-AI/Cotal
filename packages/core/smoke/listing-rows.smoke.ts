@@ -1,10 +1,11 @@
 /** Run after building core: pnpm smoke:listing-rows (no broker). What a listing generation adds to a
  *  legacy-rail credential, counted by direction and subject family, and what it does not reach. */
+import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import {
   acceptedReadGrant, epRequestSubject, issuedPermitsSubject, listingGrantRows, mintGeneration, mintLifecycleUid, permissionsFor,
-  importNativeSubjectPermissions, BASELINE_LIFECYCLE_ENDPOINT, REGISTRY_ENDPOINT, REGISTRY_ENDPOINTS_COMMAND,
-  type EpCaller, type IssuedCaller,
+  importNativeSubjectPermissions, BASELINE_LIFECYCLE_ENDPOINT, REGISTRY_ENDPOINT, REGISTRY_ENDPOINTS_COMMAND, mintPermissionsFor,
+  type EpCaller, type IssuedCaller, type MintOpts,
 } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
@@ -67,5 +68,63 @@ suite.check("a listing generation beside an issuance is refused",
 suite.check("a listing generation on another profile is refused",
   refused(() => permissionsFor("control-caller-privileged", space, principal, { listing })));
 suite.check("listingGrantRows refuses an issued caller", refused(() => listingGrantRows(space, listingCaller, listing)));
+
+const reserved = ["registry", "auth", "delivery", "manager", "artifacts"];
+const prefix = `cotal.${space}`;
+const triple = `${caller.owner}.${caller.actor}.${caller.uid}`;
+const resolveRow = `${v1}one.registry.resolve.${triple}.${listing.generation}.*`;
+const pinned = { endpoint: "com.example.tools", command: "describe", instanceId: mintLifecycleUid(), instanceOnly: true };
+
+for (const [label, opts, rail, tail] of [
+  ["legacy with listing", { listing }, "ep", triple],
+  ["issued with listing", { issued: { ...listing, listing: true } }, "ep.v1", `${triple}.${listing.generation}`],
+] as const) {
+  const inputs = { ...opts, endpointCapabilities: [pinned] };
+  const incumbent = permissionsFor("agent", space, principal, inputs) as Native;
+  const dormant = mintPermissionsFor("agent", space, principal, { ...inputs, seeActivation: "not-activated" });
+  const swapped = mintPermissionsFor("agent", space, principal, { ...inputs, seeActivation: "activated" }) as Native;
+  const wildcard = `${prefix}.${rail}.one.*.describe.${tail}.*`;
+  const reservedRows = reserved.map(endpoint => `${prefix}.${rail}.one.${endpoint}.describe.${tail}.*`);
+  suite.check(`${label}: incumbent permission bytes are identical`, JSON.stringify(dormant) === JSON.stringify(incumbent));
+  assert.ok(incumbent.pub.allow.includes(wildcard));
+  assert.deepEqual(swapped, { ...incumbent, pub: { ...incumbent.pub, allow: incumbent.pub.allow.flatMap(row =>
+    row === wildcard ? [...reservedRows, resolveRow] : [row]) } });
+  const publish = importNativeSubjectPermissions(swapped).publish;
+  const may = (subject: string) => issuedPermitsSubject(publish, subject.replace(/\*$/, nonce()));
+  const foreignGeneration = mintGeneration(Math.floor(Date.now() / 1000) + 3601);
+  suite.check(`${label}: swapped class scope and generation reach only the intended subjects`,
+    reservedRows.every(may) && may(resolveRow) && may(`${prefix}.${rail}.inst.com_example_tools.${pinned.instanceId}.describe.${tail}.*`)
+    && !may(`${prefix}.${rail}.one.tool-results.describe.${tail}.*`) && !may(`${prefix}.${rail}.one.com_example_tools.describe.${tail}.*`)
+    && !may(`${prefix}.${rail}.all.manager.describe.${tail}.*`) && !may(`${v1}one.registry.resolve.${triple}.${foreignGeneration}.*`)
+    && !may(`${prefix}.ep.one.registry.resolve.${triple}.*`) && !may(`${v1}one.registry.resolve.${caller.owner}.a2.${caller.uid}.${listing.generation}.*`));
+}
+
+const privileged = { controlTier: "privileged" } as const;
+const deployer = permissionsFor("deployer", space, principal, privileged) as Native;
+const reservedOnly = mintPermissionsFor("deployer", space, principal, { ...privileged, seeActivation: "activated" }) as Native;
+const legacyWildcard = `${prefix}.ep.one.*.describe.${triple}.*`;
+assert.ok(deployer.pub.allow.includes(legacyWildcard));
+assert.deepEqual(reservedOnly, { ...deployer, pub: { ...deployer.pub, allow: deployer.pub.allow.flatMap(row =>
+  row === legacyWildcard ? reserved.map(endpoint => `${prefix}.ep.one.${endpoint}.describe.${triple}.*`) : [row]) } });
+suite.check("the user-mode deployer has no registry resolve and only the five reserved class describes",
+  reservedOnly.pub.allow.filter(row => row.includes(".one.") && row.includes(".describe.")).length === 5
+    && !reservedOnly.pub.allow.some(row => row.includes(".registry.resolve.")));
+
+for (const [profile, opts] of [
+  ["deployer", {}], ["control-caller-admin", {}], ["control-caller-privileged", {}],
+  ["teardown", {}], ["manager-caller", { listing, managerInstanceId: mintLifecycleUid() }], ["channel-purger", { listing }],
+] satisfies Array<[Parameters<typeof permissionsFor>[0], MintOpts]>) {
+  suite.check(`${profile}: unaffected by the agent/deployer swap`,
+    JSON.stringify(mintPermissionsFor(profile, space, principal, { ...opts, seeActivation: "activated" })) ===
+      JSON.stringify(permissionsFor(profile, space, principal, opts)));
+}
+
+const activate = (opts: MintOpts) => mintPermissionsFor("agent", space, principal, { ...opts, seeActivation: "activated" });
+assert.throws(() => mintPermissionsFor("agent", space, principal, {} as Parameters<typeof mintPermissionsFor>[3]), /explicit seeActivation/);
+assert.throws(() => activate({}), /requires a listing generation/);
+assert.throws(() => activate({ issued: listing }), /requires a listing generation/);
+assert.throws(() => activate({ listing: { ...listing, generation: mintGeneration(1) } }), /requires a live listing generation/);
+assert.throws(() => activate({ listing, endpointCapabilities: [{ endpoint: "registry", command: "resolve" }] }), /cannot add explicit/);
+assert.throws(() => activate({ listing, endpointCapabilities: [{ ...pinned, instanceOnly: false, routes: ["all"] }] }), /cannot add explicit/);
 
 suite.finish();

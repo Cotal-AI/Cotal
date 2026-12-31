@@ -42,6 +42,8 @@
  *  R12 damaged local identity and registration records refuse CONFLICT / LOCAL_STATE_ERROR,
  *      stay byte-identical, disclose no stored text and send 0 POST; restoring the original records
  *      recovers the same identities. A real authority outage remains a dependency refusal;
+ *  R15 a registration that an uninstall removes, registered and not connected: the advice names it, and its
+ *      commands in their order bring it back after a new approval. `service-connect` alone doesn't;
  *  R13 (B2) schema: an answer carrying an unknown denial reason, an unknown pending phase or a
  *      proposal id of the wrong shape yields only fixed text in the frame. The CLI's only input is
  *      that frame, so its output cannot carry the remote text either.
@@ -51,7 +53,7 @@
 import assert from "node:assert/strict";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
-import { mkdtempSync, chmodSync, mkdirSync, rmSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, chmodSync, mkdirSync, rmSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -67,15 +69,19 @@ import {
   saveServiceKeys, startAuthService, type AuthServiceHandle,
 } from "@cotal-ai/auth";
 import { recordMesh, userAuthStateDir, type MeshEntry } from "@cotal-ai/workspace";
-import { freePort, killAndAwaitExit, skipSuite, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
+import { assertSmokeTelemetryOff, freePort, killAndAwaitExit, skipSuite, smokeTelemetryOff, teardownOnSignal, SMOKE_BROKER_TOKEN, privateUserHome } from "@cotal-ai/smoke-kit";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { registerAnswer } from "../daemon/register.js";
+import { removedRegistrations } from "../daemon/install-service-node.js";
+import { removeAllServiceRecords } from "../daemon/service-records.js";
+privateUserHome();
 
 if (process.platform !== "linux") skipSuite(`daemon-register smoke: Linux only; skipped on ${process.platform}`);
 const scratchParent = process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir();
 // The CLI children get no mesh identity or connection material from whatever runs this suite.
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+Object.assign(process.env, smokeTelemetryOff);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = join(here, "..", "..");
@@ -247,8 +253,10 @@ try {
 
   let d = await serveDaemon({ paths, version: "0.0.0-smoke", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
   const cli = async (space: string, mode = "register", daemonHome?: string): Promise<{ status: number | null; doc: Record<string, any>; out: string; err: string }> => {
+    const env = { ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+    assertSmokeTelemetryOff(env);
     const child = spawn(join(repo, "node_modules", ".bin", "tsx"), [join(repo, "bin", "cotal.ts"), "daemon", mode, "--space", space, "--json", ...(daemonHome === undefined ? [] : ["--daemon-home", daemonHome])], {
-      cwd: root, env: { ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"],
+      cwd: root, env, stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "", err = "";
     child.stdout.on("data", (b) => { out += String(b); }); child.stderr.on("data", (b) => { err += String(b); });
@@ -366,8 +374,10 @@ try {
     });
 
     await cell("R10 the CLI through the composition root", async () => {
+      const env = { ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+      assertSmokeTelemetryOff(env);
       const child = spawn(join(repo, "node_modules", ".bin", "tsx"), [join(repo, "bin", "cotal.ts"), "daemon", "register", "--space", ON, "--json"], {
-        cwd: root, env: { ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"],
+        cwd: root, env, stdio: ["ignore", "pipe", "pipe"],
       });
       let out = "", err = "";
       child.stdout.on("data", (b) => { out += String(b); }); child.stderr.on("data", (b) => { err += String(b); });
@@ -478,6 +488,35 @@ try {
         check("R14 the owned connection disconnects", disconnected.status === 0 && disconnected.doc.result?.state === "disconnected", disconnected.doc);
         check("R14 no session handle reaches CLI output", ![first, connected, disconnected].some((r) => [SESSION, MANAGED_SESSION, ...jwtsIssued].some((token) => (r.out + r.err).includes(token))));
       } finally { await separate.close(); }
+    });
+
+    await cell("R15 the commands named for after an uninstall bring a removed registration back", async () => {
+      const registered = await cli(ON), directory = dirname(join(home, "daemon", regFile(ON)!));
+      check("R15 control: registered and not connected", registered.doc.result?.outcome === "registered" && !existsSync(join(directory, "service-connect.json")), registered.doc);
+      const said = removedRegistrations(home) ?? "";
+      const commands = [...said.matchAll(/`cotal daemon ([a-z-]+) --space ([^`]+)`/g)].map(([, mode, space]) => ({ mode: mode!, space: space! }));
+      check("R15 the advice names each space with a registration, and register before service-connect",
+        [ON, DENY].every((space) => commands.filter((c) => c.space === space).map((c) => c.mode).join() === "register,service-connect") && commands.length === 4, said);
+      await d.close();
+      const removed = removeAllServiceRecords(home);
+      d = await serveDaemon({ paths, version: "0.0.0-smoke", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
+      check("R15 an uninstall's cleanup removes the registration", removed.some((name) => name.endsWith("register-request.json")) && regFile(ON) === undefined && removedRegistrations(home) === undefined, removed);
+      const alone = await cli(ON, "service-connect");
+      check("R15 service-connect alone doesn't bring it back", alone.status === 2 && alone.doc.error?.cause?.code === "NOT_REQUESTED", alone.doc.error);
+      for (const { mode, space } of commands.filter((c) => c.space === ON)) {
+        let ran = await cli(space, mode);
+        if (mode === "register") {
+          check("R15 register asks for a new approval", ran.status === 0 && ran.doc.result?.outcome === "approval-required" && ran.doc.result?.requestId !== registered.doc.result?.requestId, ran.doc);
+          const proposalId = ran.doc.result?.proposalId as string;
+          const p = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "proposal-read", input: { proposalId }, granter: operator } as never) as { record?: { revision: number; value: { nameBinding: { revision: number } | null } } };
+          const decided = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "decide", granter: { kind: "owner", owner: fixture.owner },
+            input: { proposalId, expectedProposalRevision: p.record?.revision ?? 0, expectedNameRevision: p.record?.value.nameBinding?.revision ?? 0, decision: "approve", callerCeiling: [] } } as never) as { state: string };
+          check("R15 fixture owner approves it", decided.state === "approved", decided);
+        } else {
+          for (let i = 0; i < 10 && ran.doc.error?.cause?.code === "REGISTERING"; i++) { await sleep(500); ran = await cli(space, mode); }
+          check("R15 service-connect then connects", ran.status === 0 && ran.doc.result?.state === "connected", ran.doc);
+        }
+      }
     });
   } finally { await d.close(); }
 } catch (e) {

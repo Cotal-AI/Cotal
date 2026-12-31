@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
@@ -156,6 +156,8 @@ try {
   ];
   for (const { path, content } of copies) writeFileSync(path, content);
   await checkSpawn("pi-copy", true);
+  const translated = readdirSync(join(scratch, "jiti")).map((name) => statSync(join(scratch, "jiti", name)).size);
+  check("Pi's loader translates small files only, never Cotal's whole program", translated.length > 0 && translated.every((size) => size < 64 * 1024), translated);
   check("discovered standalone copies are not modified", copies.every(({ path, content }) => readFileSync(path).equals(content)));
 } finally {
   cotal("down", "--yes");

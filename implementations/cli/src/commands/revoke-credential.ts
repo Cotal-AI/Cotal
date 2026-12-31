@@ -2,7 +2,8 @@ import { resolve } from "node:path";
 import { accountRevocations, credsClaims, isReachable, isUserNkey, revokeAccountUser, type ParsedArgs } from "@cotal-ai/core";
 import {
   boundedValue, codeSpan, CommandFailure, ConfirmationRequired, folderSpaceHeld, getCurrent, getSpaceAuth, hasUserAuthState, isCommandFailure, isWorkspaceTargetError, oneLine,
-  presentationOf, protectedCredentialReference, putSpaceAuth, readLocalRecordSource, readMaintenanceJournal, releaseMaintenanceLock,
+  presentationOf, protectedCredentialReference, putSpaceAuth, readLocalRecordSource, readMaintenanceJournal, recordSupersededAccount, releaseMaintenanceLock,
+  replaceSpaceAccountAuth, spaceAccountKey, withAccountClaimLock,
   resolveMeshTarget, retainedLegacyBroker, shellPath, SHOWN_VALUE_MAX, targetErrorCode, workspaceSecretStore, writeResult, type Report,
 } from "@cotal-ai/workspace";
 import * as prompts from "../lib/prompts.js";
@@ -102,21 +103,30 @@ export async function revokeCredential(args: ParsedArgs): Promise<void> {
     }
   }
   let revokedAt = already;
+  let historyRecorded = true;
   if (revokedAt === undefined) {
     const lock = acquireStackOperationLock(root);
     try {
       await assertStopped(target, path ?? key);
-      const current = await getSpaceAuth(store, space);
-      if (!current || current.account.pub !== auth.account.pub)
-        throw new CommandFailure("refused", "CONFLICT", "the space's trust record changed while it was read; nothing was revoked", { target: where });
-      revokedAt = accountRevocations(current.account.jwt)[key] ?? Math.floor(Date.now() / 1000);
-      const revoked = await revokeAccountUser(current, key, revokedAt);
-      try { await putSpaceAuth(store, revoked); }
-      catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the space's trust record could not be confirmed written; run the command again, which reports a key already revoked", { target: named }); }
+      // The claim lock every writer of this space's account claim takes, inside the stack lock (SPEC 13.1).
+      revokedAt = await withAccountClaimLock(store, space, async () => {
+        const current = await getSpaceAuth(store, space);
+        if (!current || current.account.pub !== auth.account.pub)
+          throw new CommandFailure("refused", "CONFLICT", "the space's trust record changed while it was read; nothing was revoked", { target: where });
+        const at = accountRevocations(current.account.jwt)[key] ?? Math.floor(Date.now() / 1000);
+        const revoked = await revokeAccountUser(current, key, at);
+        // Only this space's account record is written; a root that predates split records keeps its one record.
+        const split = (await store.get(spaceAccountKey(space))) !== undefined;
+        historyRecorded = recordSupersededAccount(root, current, revoked);
+        try { await (split ? replaceSpaceAccountAuth(store, { space, account: revoked.account }) : putSpaceAuth(store, revoked)); }
+        catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the space's trust record could not be confirmed written; run the command again, which reports a key already revoked", { target: named }); }
+        return at;
+      });
     } finally { releaseMaintenanceLock(lock); }
   }
   const result = { kind: "credential-revoked" as const, space, root, publicKey: key, source: path ? "creds-file" as const : "public-key" as const, path: path ?? null, revokedAt, alreadyRevoked: already !== undefined, takesEffect: "next-up" as const };
-  writeResult(presentation, { command: "auth revoke-credential", target: named, result, noOp: result.alreadyRevoked }, (data): Report => ({ sections: [
+  const warnings = historyRecorded ? [] : [{ code: "ACCOUNT_HISTORY_NOT_RECORDED", target: where, message: "Could not record account history; full backups taken before this revocation will not restore." }];
+  writeResult(presentation, { command: "auth revoke-credential", target: named, result, noOp: result.alreadyRevoked, warnings }, (data): Report => ({ sections: [
     { title: data.alreadyRevoked ? "Credential already revoked" : "Credential revoked", blocks: [
       { kind: "fields", rows: [["Space", data.space], ["Public key", data.publicKey], ["Revoked at", new Date(data.revokedAt * 1000).toISOString()], ["Takes effect", "when the broker next starts"]] },
       { kind: "lines", lines: ["The broker refuses this key from the next `cotal up`. The store and every other credential stay, and auth mint --identity refuses this key."] },

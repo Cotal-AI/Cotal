@@ -218,12 +218,16 @@ const livePeerCopy = (space: string, row: PlaneClaimRow, r: PlaneLivenessResult)
  *  did — pointing them at a ghost is the manager-lease-loss ghost-chase class). */
 const unknownCopy = (space: string, row: PlaneClaimRow, cause: string, railDown: boolean): string =>
   `cannot confirm the previous auth plane for space "${space}" has fully disconnected (${cause}; claim held since ${row.openedAt}). This refusal is FAIL-SAFE, not a failure: taking over while the prior plane might still be scanning would risk a partial enumeration. NEXT: ${railDown
-    ? "the delivery daemon (the connection-liveness oracle) is not answering. Start it, then restart this auth service: after a whole-stack crash, run `cotal up` once more after it finishes (it brings the delivery daemon up after this service, so the first run cannot adjudicate a stale claim)."
+    ? "the delivery daemon (the connection-liveness oracle) is not answering. Start it, then restart this auth service (`cotal up` starts the delivery daemon before this service)."
     : "retry once the prior plane's connections time out on the broker (seconds, not minutes); if it persists, check this host's link to the broker."} Do NOT delete the plane claim by hand.`;
 
 /** UX STATE 3 — mid-life scanner death: this plane fenced itself DELIBERATELY. */
-export const scannerDeathCopy = (space: string, role: "auth-ledger" | "records"): string =>
-  `this auth plane lost its sealed ${role} scanner connection for space "${space}" and STOPPED scanning to avoid a partial enumeration (deliberate, fail-safe: the connection is non-reconnecting because the plane claim pins its exact identity). Nothing is lost: barriers refuse instead of running over a half-scan. NEXT: restart the auth service; the successor may briefly refuse while the broker confirms the dropped connections cleared, then takes over.`;
+export const scannerDeathCopy = (space: string, role: "auth-ledger" | "records", closeClass: string): string =>
+  `this auth plane lost its sealed ${role} scanner connection for space "${space}" and STOPPED scanning to avoid a partial enumeration (deliberate, fail-safe: the connection is non-reconnecting because the plane claim pins its exact identity). Nothing is lost: barriers refuse instead of running over a half-scan. NEXT: restart the auth service; the successor may briefly refuse while the broker confirms the dropped connections cleared, then takes over. Last connection error class: ${closeClass}.`;
+
+/** A standing authority connection the broker client closed: the plane fenced itself rather than serve without it. */
+export const standingLossCopy = (space: string, label: string, closeClass: string): string =>
+  `this auth plane's standing ${label} connection for space "${space}" closed and will not reconnect, so the plane stopped serving. NEXT: restart the auth service; the successor may briefly refuse while the broker confirms the dropped connections cleared, then takes over. Last connection error class: ${closeClass}.`;
 
 /** A CAS loss during open: a sibling open won the row between our read and our write. */
 const concurrentCopy = (space: string): string =>

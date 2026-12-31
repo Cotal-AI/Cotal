@@ -1,0 +1,2 @@
+# A space folded onto the current Cotal Cloud address moves its kept Manager authority route with it, every kept copy, and a computer already in that state recovers on the next poll; any other route change still refuses.
+smoke:daemon-fold-authority-route

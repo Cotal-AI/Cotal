@@ -135,7 +135,7 @@ import {
 
 import { persistRemoteUserEntry } from "../../cli/src/commands/meshes-add.js";
 import { approveDevice } from "../../auth/smoke/_device-approval.js";
-import { SMOKE_BROKER_TOKEN, emitSentinel, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, emitSentinel, smokeTelemetryOff, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { loadOrCreateRemoteManagerIdentity } from "../src/remote-authority.js";
 
 const repoRoot = resolve(import.meta.dirname, "..", "..", "..");
@@ -534,6 +534,7 @@ try {
     COTAL_SKIP_CONNECTOR_SEED: "1",
     XDG_CONFIG_HOME: xdg,
     NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,
+    ...smokeTelemetryOff,
   };
 
   const supervisorEnvB = {
@@ -544,6 +545,7 @@ try {
     COTAL_SKIP_CONNECTOR_SEED: "1",
     XDG_CONFIG_HOME: xdg,
     NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,
+    ...smokeTelemetryOff,
   };
 
   // ==========================================

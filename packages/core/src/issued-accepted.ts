@@ -52,6 +52,13 @@ export function acceptedKey(acceptedToken: string): string {
   return `accepted.v1.${assertGeneration(acceptedToken, "accepted token")}`;
 }
 
+/** Hash material for the listing accepted-row key, shared by Node and Web Crypto callers. */
+export function listingAcceptedMaterial(connId: string, horizon: number): string {
+  if (typeof connId !== "string" || connId.length === 0) throw new Error("listingAcceptedToken: a connection id is required");
+  if (!Number.isSafeInteger(horizon) || horizon <= 0) throw new Error("listingAcceptedToken: the horizon must be a positive unix-seconds integer");
+  return `cotal.listing.v1\0${connId}\0${horizon}`;
+}
+
 /** Read by the CLIENT over its own connection: the reference the ISSUER wrote, so a client that
  *  proposed or was told a different generation learns the accepted one here. The broker admits
  *  the read only under the ceiling's per-key grant, which is what binds the answer to the
@@ -59,8 +66,10 @@ export function acceptedKey(acceptedToken: string): string {
 export async function readAcceptedRow(nc: NatsConnection, space: string, acceptedToken: string, timeoutMs = 3000): Promise<IssuedAuthorityRef> {
   const bucket = acceptedBucket(space);
   const response = await nc.request(`$JS.API.DIRECT.GET.KV_${bucket}.$KV.${bucket}.${acceptedKey(acceptedToken)}`, new Uint8Array(0), { timeout: timeoutMs });
-  const status = response.headers?.get("Status");
-  if (status) throw new EpEnvelopeError("permission-denied", `no accepted row for this token (${status}); the connection holds no issued authority (SPEC 13.15)`);
+  const code = response.headers?.code ?? 0;
+  if (code === 404) throw new EpEnvelopeError("permission-denied", `no accepted row for this token (${code}); the connection holds no issued authority (SPEC 13.15)`);
+  if (code !== 0) throw new Error(`the accepted-row read failed (${code})`);
+  if (response.data.length === 0) throw new Error("the accepted-row read returned an empty body");
   const row = closed(JSON.parse(dec.decode(response.data)), ["version", "ref"], "accepted row");
   if (row.version !== 1) throw new Error("unsupported accepted-row version");
   const ref = refSnapshot(row.ref as IssuedAuthorityRef);
@@ -68,8 +77,8 @@ export async function readAcceptedRow(nc: NatsConnection, space: string, accepte
   return ref;
 }
 
-export async function issuedCallerOfToken(nc: NatsConnection, space: string, acceptedToken: string, expected: EpCaller): Promise<IssuedCaller> {
-  const ref = await readAcceptedRow(nc, space, acceptedToken);
+export async function issuedCallerOfToken(nc: NatsConnection, space: string, acceptedToken: string, expected: EpCaller, timeoutMs?: number): Promise<IssuedCaller> {
+  const ref = await readAcceptedRow(nc, space, acceptedToken, timeoutMs);
   if (ref.owner !== expected.owner || ref.actor !== expected.actor || ref.uid !== expected.uid)
     throw new EpEnvelopeError("permission-denied", `this connection's accepted row names ${ref.owner}.${ref.actor}/${ref.uid}, not the caller ${expected.owner}.${expected.actor}/${expected.uid}; refused (SPEC 13.15)`);
   return { owner: ref.owner, actor: ref.actor, uid: ref.uid, generation: ref.generation } as IssuedCaller;

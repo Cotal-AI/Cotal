@@ -1,4 +1,5 @@
-/** A reconnect keeps the initially selected seat, even with an explicit manager constraint. */
+/** A reconnect keeps the initially selected seat, even with an explicit manager constraint, and also where the first session came from the
+ *  agent's own computer without the mesh. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -31,7 +32,7 @@ const connector: Connector = { kind: "connector", name: "identity-stub", require
   },
 }) };
 registry.register(connector);
-const cases = ["pinned-cli", "located-cli", "pinned-workspace", "healthy-cli"] as const;
+const cases = ["pinned-cli", "located-cli", "pinned-workspace", "direct-workspace", "healthy-cli"] as const;
 for (const name of cases) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nagent: identity-stub\n---\n`);
 const port = await freePort(), proxyPort = await freePort();
 const server = `nats://127.0.0.1:${port}`, proxyUrl = `nats://127.0.0.1:${proxyPort}`;
@@ -98,10 +99,24 @@ try {
     const before = await observer.invokeEndpoint("manager", "inspect", { name });
     assert.ok(before.reply.ok);
     const original = before.reply.data as { id: string; lifecycleUid: string };
-    const workspace = name === "pinned-workspace";
-    const script = `const { attachSeat } = await import(${JSON.stringify(new URL("../../../packages/workspace/dist/attach/index.js", import.meta.url).href)});
+    const direct = name === "direct-workspace", workspace = direct || name === "pinned-workspace";
+    // The first session of the direct case lives as long as its own connection through the proxy, and every later one has to ask the mesh.
+    const near = `const { connect } = await import("node:net");
+      const asked = [];
+      const direct = async (run) => {
+        asked.push(run ?? null);
+        console.log("ASKED", JSON.stringify(asked));
+        if (asked.length > 1) return undefined;
+        let ready, data, end;
+        const link = connect(${proxyPort}, "127.0.0.1").on("error", () => {}).resume();
+        link.once("close", () => end?.(undefined, "peer-closed"));
+        setImmediate(() => { ready?.(); data?.(Buffer.from(${JSON.stringify(original.id)})); });
+        return { run: ${JSON.stringify({ id: original.id, lifecycleUid: original.lifecycleUid })}, transport: { onReady: (cb) => { ready = cb; }, onData: (cb) => { data = cb; }, onEnd: (cb) => { end = cb; }, send() {}, resize() {}, close() { link.destroy(); } } };
+      };`;
+    const script = `${direct ? near : ""}
+      const { attachSeat } = await import(${JSON.stringify(new URL("../../../packages/workspace/dist/attach/index.js", import.meta.url).href)});
       const { cliControl } = await import(${JSON.stringify(new URL("../../cli/dist/lib/control.js", import.meta.url).href)});
-      const verdict = await attachSeat(${JSON.stringify({ space, server: proxyUrl, name })}, { control: cliControl, onRefusal: "throw", verb: "cotal attach", reconnect: true, on: ${JSON.stringify(iid)} });
+      const verdict = await attachSeat(${JSON.stringify({ space, server: proxyUrl, name })}, { control: cliControl, onRefusal: "throw", verb: "cotal attach", reconnect: true, on: ${JSON.stringify(iid)}${direct ? ", direct" : ""} });
       console.log("WORKSPACE_VERDICT", JSON.stringify(verdict));`;
     const args = workspace ? ["--input-type=module", "-e", script]
       : [join(repo, "bin/dist/cotal.js"), "attach", "--name", name, "--space", space, "--server", proxyUrl, ...(name === "located-cli" ? [] : ["--on", iid])];
@@ -148,6 +163,7 @@ try {
     await until(() => exited || text.includes("[cotal: reconnected]"), 18_000);
     check(`${name}: replacement never reconnects or streams`, !text.includes("[cotal: reconnected]") && !text.includes(replacement.id), text);
     check(`${name}: permanent selection mismatch ends without detach`, exited && exitCode === 0 && (workspace ? text.includes('"kind":"gone"') : text.includes("Attach target no longer available")), { text, exited, exitCode });
+    if (direct) check(`${name}: every later attempt names the run of the first session`, text.includes(`ASKED ${JSON.stringify([null, original.lifecycleUid])}`), text);
     if (!exited) child.stdin!.write("\x1d");
     if (!await until(() => exited, 6_000)) child.kill("SIGTERM");
     await done;

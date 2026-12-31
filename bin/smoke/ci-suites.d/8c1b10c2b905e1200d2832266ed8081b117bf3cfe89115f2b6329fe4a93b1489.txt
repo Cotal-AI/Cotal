@@ -1,0 +1,2 @@
+# Stopping an agent stops the agents it started, driven through the manager over real pty seats.
+smoke:stop-reaps-helpers

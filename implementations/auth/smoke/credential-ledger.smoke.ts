@@ -13,7 +13,10 @@
  *    intent, freeze, point-in-time family enumeration, revoke-all, real KICK with re-scan
  *    verification, epoch head CAS LAST, reopen at G+1 — plus resume idempotence, the
  *    fail-closed eviction path (gate STAYS frozen, epoch does NOT advance), stranger-opId
- *    refusal, and enumeration corruption probes (garbled row / DEL marker fail LOUD).
+ *    refusal, and enumeration corruption probes (garbled row / DEL marker fail LOUD);
+ *  - a revoke whose PUBLISH the connection's grant forbids answers `permission-denied` /
+ *    `not-executed` rather than an ambiguous retry, driven by a broker user granted everything
+ *    except the `epcred` family, with the granted connection's own revoke as the control.
  *
  * The victims are static conf users named in principal NAME-form (`local-victim` →
  * `local.victim` via CONNZ `authorized_user`, the same attribution lane as callout users —
@@ -24,33 +27,40 @@
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { connect as connectTcp, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { connect, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { generateKeyPair, exportJWK, calculateJwkThumbprint, type CryptoKey } from "jose";
 import {
-  isReachable, EpEnvelopeError, createEndpointStreams, mintLifecycleUid, epAuthBucket,
-  evictDeniedPrincipal, MEMBERSHIP_INBOX_PREFIX, epsSubject, sessionLedgerKey,
-  redeemSession, retrieveServingCredential, type SessionGrant,
+  isReachable, EpEnvelopeError, createEndpointStreams, mintLifecycleUid, epAuthBucket, epcredRowKey,
+  evictDeniedPrincipal, MEMBERSHIP_INBOX_PREFIX,
 } from "@cotal-ai/core";
-import { openLifecycleRegistry, openLifecycleMappingReader, openSessionAuthStore, sessionRedemptionHooks } from "../src/index.js";
+import { openLifecycleRegistry, openSessionAuthStore } from "../src/index.js";
 import { activateLifecycle, observeGate, freezeGate, readLifecycleHeadForOperation } from "../src/lifecycle-registry.js";
 import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
-import { writeEndpointGate, reconcileSessionForTakeover } from "../src/session-ledger.js";
+import { makeRecordsScannerOverConnection } from "../src/records-scanner.js";
 import {
   stageAgentMint, finalizeAgentMint, enumerateAgentFamily,
   createSourceGateOpen, observeSourceGate, freezeSourceGate, revokeHandleSource,
   runAgentTakeoverBarrier, resumeAgentTakeover, markLedgerRowRevoked,
   credRowKey, srcgateKey, stageIntentKey,
-  type EvictPrincipal, type ReconcileSessionPair,
+  type EvictPrincipal,
 } from "../src/credential-ledger.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, emitSentinel, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { checkAgentLinkAdmission } from "./agent-link-admission.cells.js";
+import { checkAgentLinkAuthority } from "./agent-link-authority.cells.js";
+import { checkClosedLedgerScans } from "./closed-ledger-scans.cells.js";
+import { checkManagedParentEdge } from "./managed-parent-edge.cells.js";
+import { checkWidenInteractiveGrant } from "./widen-interactive-grant.cells.js";
 
-let ok = 0, fail = 0;
+// A cell whose subject is not built yet is NOT REACHED: counted apart from passed and failed, and the
+// suite still exits 1 while any remain.
+let ok = 0, fail = 0, unreached = 0;
 const c = (n: string, v: boolean, extra?: unknown) => { if (v) { ok++; } else { fail++; console.log("  ✗ FAIL:", n, extra ?? ""); } };
+const notReached = (n: string, why: string) => { unreached++; console.log(`  - NOT REACHED: ${n} (${why})`); };
 const rejects = async (n: string, fn: () => Promise<unknown> | unknown, code?: string) => {
   try { await fn(); c(n, false, "no throw"); } catch (e) {
     c(n, code === undefined || (e instanceof EpEnvelopeError && e.code === code), `code ${(e as EpEnvelopeError).code ?? (e as Error).message}`);
@@ -72,6 +82,8 @@ const dec = new TextDecoder();
 
 const PORT = await pickFreePort();
 const sd = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+// Plus one user granted everything except writing the `epcred` family, so a refused publish can be
+// driven against a real broker rather than simulated.
 // A conf broker with a REAL system account (CONNZ + KICK live) and an APP account holding the
 // trusted-auth user plus two victim users whose usernames are principal NAME-forms — CONNZ
 // surfaces a static user's name as `authorized_user`, which `principalFromConnz` resolves to
@@ -91,6 +103,9 @@ accounts {
       { user: "local-victim2", password: "pw", permissions: { publish: { allow: ["victim.>"] }, subscribe: { allow: ["victim.>", "_INBOX.>"] } } }
       { user: "local-victim3", password: "pw", permissions: { publish: { allow: ["victim.>"] }, subscribe: { allow: ["victim.>", "_INBOX.>"] } } }
       { user: "local-wedge", password: "pw", permissions: { publish: { allow: ["victim.>"] }, subscribe: { allow: ["victim.>", "_INBOX.>"] } } }
+      // Everything the ledger needs EXCEPT writing an epcred row. This is the shape a real
+      // mint-writer connection has: it reads the row fine and the broker refuses the write.
+      { user: "no-epcred", password: "pw", permissions: { publish: { allow: [">"], deny: ["$KV.${epAuthBucket(SPACE)}.epcred.>"] }, subscribe: { allow: [">"] } } }
     ]
   }
 }
@@ -114,6 +129,48 @@ try {
   await createEndpointStreams(await jetstreamManager(nc), new Kvm(nc), SPACE);
   const reg = await openLifecycleRegistry(nc, SPACE, makeLedgerScannerOverConnection(nc, SPACE));
   const authKv = await new Kvm(nc).open(epAuthBucket(SPACE));
+  await checkAgentLinkAuthority(nc, reg, c, rejects);
+  await checkAgentLinkAdmission(nc, c, notReached);
+  await checkClosedLedgerScans(nc, c, rejects);
+  await checkManagedParentEdge(nc, SPACE, sd, c, rejects);
+  await checkWidenInteractiveGrant(SPACE, sd, c);
+
+  // A PUBLISH THE GRANT DOES NOT CARRY IS NOT AN AMBIGUOUS WRITE. Measured on a real broker before
+  // this was fixed: the session expiry sweep's serving-half revoke was refused with `Permissions
+  // Violation for Publish` and answered `unavailable` reading "is ambiguous; the barrier retries",
+  // so a caller that believes its own error text retries a permanent wall forever. The row is
+  // written by the granted connection and the revoke is driven by one whose grant denies exactly
+  // that subject, which is the shape a real mint-writer connection has.
+  {
+    const deniedIid = mintLifecycleUid();
+    const deniedKey = epcredRowKey("manager", deniedIid, "epc00001");
+    await authKv.put(deniedKey, enc.encode(JSON.stringify({
+      credentialId: "epc00001", holderPrincipal: "local.victim", endpoint: "manager",
+      lifecycleUid: deniedIid, sourceChain: ["root"], state: "active", exp: NOW + 60_000,
+    })));
+    const deniedConn = await connect({ servers: `nats://127.0.0.1:${PORT}`, user: "no-epcred", pass: "pw", maxReconnectAttempts: 0 });
+    try {
+      const deniedKv = await new Kvm(deniedConn).open(epAuthBucket(SPACE));
+      // The read is granted, so a failure here would be the fixture rather than the subject under test.
+      c("the denied connection can still READ the row it may not write (the fixture is pointed at the write)",
+        (await deniedKv.get(deniedKey))?.operation === "PUT");
+      let thrown: unknown;
+      try { await markLedgerRowRevoked(deniedKv, deniedKey); } catch (e) { thrown = e; }
+      const env = thrown instanceof EpEnvelopeError ? thrown : undefined;
+      c("a revoke the grant forbids is permission-denied and not-executed, never an ambiguous retry",
+        env?.code === "permission-denied" && env.outcome === "not-executed" && !/is ambiguous/.test(env.message),
+        { code: env?.code, outcome: env?.outcome, message: (thrown as Error)?.message });
+      // The row must be untouched: a refused publish is a write that did not happen, and the
+      // envelope above says so, so the store has to agree with it.
+      const after = JSON.parse(dec.decode((await authKv.get(deniedKey))!.value)) as { state: string };
+      c("the row the denied revoke named is still active, which is what not-executed claims", after.state === "active", after);
+      // The control: the SAME call on the granted connection revokes. Without it, an envelope
+      // built by a broken fixture would read exactly like a correctly refused write.
+      c("the same revoke on the granted connection succeeds", (await markLedgerRowRevoked(authKv, deniedKey)) === "revoked");
+    } finally {
+      await deniedConn.close();
+    }
+  }
 
   console.log("A. activation + the mint protocol (observe → rows → pinned touch → release)");
   const act1 = await activateLifecycle(reg, { owner: "local", actor: "victim", managerInstance: MGR });
@@ -141,6 +198,9 @@ try {
     () => stageAgentMint(reg, { lifecycleUid: uid1, credentialId: "bad00001", holderPrincipal: "not-a-principal", sourceChain: ["root"], exp: NOW + 60_000 }), "failed-precondition");
   await rejects("an empty sourceChain refuses (the FULL lineage is required)",
     () => stageAgentMint(reg, { lifecycleUid: uid1, credentialId: "bad00002", holderPrincipal: "local.victim", sourceChain: [], exp: NOW + 60_000 }), "failed-precondition");
+  for (const sourceChain of [["root", "root"], ["root", "handle.k1.h1"], ["root", "session.s1"], ["handle.k1.h1", "session.s1"], ["session.s1", "session.s2"], ["handle.k1.h1", "handle.k1.h1"]])
+    await rejects(`a mint with the sourceChain ${JSON.stringify(sourceChain)} refuses (none of the three SPEC 13.1 lineages)`,
+      () => stageAgentMint(reg, { lifecycleUid: uid1, credentialId: "bad00004", holderPrincipal: "local.victim", sourceChain, exp: NOW + 60_000 }), "failed-precondition");
   // holderPrincipal is BOUND to the uid's reserved identity (the barrier evicts it, so a trusted
   // caller cannot ledger a row naming a FOREIGN principal to KICK).
   await rejects("a mint whose holderPrincipal is a valid-but-FOREIGN principal (not the uid's reserved identity) refuses",
@@ -160,6 +220,14 @@ try {
     const idx = await authKv.get(`bysrc.k1.h1.${uid1}.hcred001`);
     c("a handle mint writes its per-ancestor lineage index row (bysrc.<kid>.<id>.<uid>.<credId>)",
       idx !== null && idx.operation === "PUT" && (JSON.parse(dec.decode(idx.value)) as { ref: string }).ref === credRowKey(uid1, "hcred001"));
+  }
+  {
+    // The control for the refused mixes above: a full chain of two handles mints, and each handle gets its index row.
+    await createSourceGateOpen(reg, { issuerKeyId: "k1", id: "h3" });
+    const both = await stageAgentMint(reg, { lifecycleUid: uid1, credentialId: "hcred004", holderPrincipal: "local.victim", sourceChain: ["handle.k1.h1", "handle.k1.h3"], exp: NOW + 60_000 });
+    await finalizeAgentMint(reg, both);
+    const indexed = await Promise.all(["h1", "h3"].map(async (id) => (await authKv.get(`bysrc.k1.${id}.${uid1}.hcred004`))?.operation));
+    c("a mint with a chain of two different handles succeeds and writes an index row for each", indexed.every((op) => op === "PUT"), indexed);
   }
   {
     // THE RACE: stage observes the gates, then the source gate freezes (a revocation's fence),
@@ -325,71 +393,49 @@ try {
     c("…the head's lastTakeoverOpId is the WINNER's opId, not the loser's", headAfter?.mapping.lastTakeoverOpId === opA);
   }
 
-  console.log("I. session-pair teardown + the epcred serving principal (SPEC 13.1: a lifecycle barrier tears down BOTH halves)");
+  console.log("I. a barrier REFUSES a session-derived credential, and nothing in this build writes one");
   {
-    // A holder lifecycle with a LIVE session: the barrier must revoke the caller cred row AND
-    // terminalize session.<sid> AND revoke the paired serving epcred row, else the serving half
-    // outlives the takeover. The serving epcred row's holderPrincipal is the CONNZ-evictable
-    // serving principal (from the endpoint gate), NOT the endpoint name.
-    const reader = await openLifecycleMappingReader(nc!, SPACE);
+    // THE REFUSAL. A `cred.` row whose source chain names a session is a row this barrier cannot
+    // collect: the paired serving half lives under `epcred.` and is collected by the SS13.6 session
+    // paths that hold the session row. Before AGTEC-9299 the barrier took an injected reconciler
+    // and did the teardown itself, which made "a barrier that silently did half the work" the
+    // configurable case whenever the dependency was omitted. It now refuses, unconditionally.
     const store = await openSessionAuthStore(nc!, SPACE);
-    const { privateKey, publicKey } = await generateKeyPair("EdDSA", { extractable: true });
-    const thumb = await calculateJwkThumbprint(await exportJWK(publicKey));
-    const signer = { current: { kid: "k1", key: privateKey as CryptoKey }, resolve: (_k: string) => privateKey as CryptoKey, thumbprint: (_k: string) => thumb };
-    const hooks = sessionRedemptionHooks({ store, registry: reg, reader, signer, now: () => NOW + 10 });
-    // A fresh holder lifecycle (owner=local, actor=sessholder) + a serving endpoint instance.
     const actS = await activateLifecycle(reg, { owner: "local", actor: "sessholder", managerInstance: MGR });
     const uidH = actS.mapping.lifecycleUid;
-    // The serving principal is a REAL static conf user (`local-victim3` → CONNZ `local.victim3`)
-    // with a LIVE connection: the barrier must VERIFIED-evict it, not just revoke its row.
-    const IID = "t".repeat(26), EP = "term", SPRIN = "local.victim3";
-    await writeEndpointGate(store.kv, EP, IID, { state: "open", generation: 1, processEpoch: 5, registrationRevision: 1, nameAuthorityRevision: 1, principal: SPRIN });
-    servingConn = await connect({ servers: `nats://127.0.0.1:${PORT}`, user: "local-victim3", pass: "pw", reconnect: false });
     const SID = `${"z".repeat(20)}0001`;
-    const grant: SessionGrant = {
-      v: 1, sessionId: SID, space: SPACE, endpoint: EP,
-      subjects: { in: epsSubject(SPACE, EP, SID, 5, "in"), out: epsSubject(SPACE, EP, SID, 5, "out") },
-      holder: { id: "local.sessholder", lifecycleUid: uidH, processEpoch: actS.mapping.processEpoch },
-      serving: { instanceId: IID, epoch: 5 }, window: 64, iat: NOW, exp: NOW + 60_000, nonce: "n".repeat(16),
-      issuer: { keyId: "k1" }, sig: "unused",
-    } as SessionGrant;
-    await redeemSession(grant, { id: "local.sessholder", lifecycleUid: uidH }, hooks);
-    {
-      const servingRow = JSON.parse(dec.decode((await store.kv.get(`epcred.term.${IID}.${SID}.s`))!.value)) as { holderPrincipal: string; endpoint: string };
-      c("the serving epcred row's holderPrincipal is the CONNZ-evictable serving principal (not the endpoint name)",
-        servingRow.holderPrincipal === SPRIN && servingRow.endpoint === EP, servingRow);
-    }
-    // A barrier over the holder with sessions but NO reconciler fails loud (and, fail-closed,
-    // leaves the gate frozen under its op — nothing mints while the session pair is unresolved).
+    // Staged through the SHIPPED mint, so the refusal fires on a row the ledger itself can hold,
+    // not on one hand-written past its own schema.
+    const stagedSess = await stageAgentMint(reg, { lifecycleUid: uidH, credentialId: `${SID}.c`, holderPrincipal: "local.sessholder", sourceChain: [`session.${SID}`], exp: NOW + 600_000 });
+    await finalizeAgentMint(reg, stagedSess);
+    const family = await enumerateAgentFamily(reg, uidH);
+    c("the staged session-derived row IS in the lifecycle family the barrier walks (the refusal is reachable from here)",
+      family.some((f) => f.row.sourceChain.includes(`session.${SID}`)), family.map((f) => f.key));
     const opTake = mintLifecycleUid();
-    await rejects("a takeover of a lifecycle WITH session-derived credentials but no reconciler fails loud",
+    await rejects("a takeover of a lifecycle carrying a session-derived credential REFUSES",
       () => runAgentTakeoverBarrier(reg, { owner: "local", actor: "sessholder", lifecycleUid: uidH, opId: opTake }, { evictPrincipal: liveEvict }), "failed-precondition");
-    c("…and the gate STAYS FROZEN under the failed op (nothing mints while the pair is unresolved)",
+    c("…and the gate STAYS FROZEN under the failed op (nothing mints while it is unresolved)",
       (await observeGate(reg, uidH))?.row.state === "frozen");
-    // RESUMING the SAME op with the reconciler wired completes the barrier and tears down BOTH halves.
-    const reconcile: ReconcileSessionPair = (sessionId) => reconcileSessionForTakeover(store, hooks, sessionId);
-    const resH = await resumeAgentTakeover(reg, opTake, { evictPrincipal: liveEvict, reconcileSessionPair: reconcile });
-    c("resuming the SAME op with the reconciler wired completes the barrier (epoch 2)", resH.toEpoch === 2);
-    const sessRow = JSON.parse(dec.decode((await store.kv.get(sessionLedgerKey(SID)))!.value)) as { state: string; revoked: { caller: boolean; serving: boolean } };
-    c("…the session row is TERMINAL (superseded) with both halves revoked+marked", sessRow.state === "superseded" && sessRow.revoked.caller && sessRow.revoked.serving, sessRow);
-    const servingLedger = JSON.parse(dec.decode((await store.kv.get(`epcred.term.${IID}.${SID}.s`))!.value)) as { state: string };
-    c("…the paired SERVING epcred row is revoked (the serving half cannot outlive the takeover)", servingLedger.state === "revoked", servingLedger);
-    // The LIVE serving connection is VERIFIED-evicted by the barrier (SPEC 13.6: both
-    // credentials revoked WITH eviction), not merely row-revoked.
-    c("…the barrier's eviction set INCLUDES the serving principal (from the reconciler)", resH.evictedPrincipals.includes(SPRIN), resH.evictedPrincipals);
-    let servingClosed = false;
-    try { servingClosed = await until(() => servingConn!.isClosed(), 3000); } catch { servingClosed = servingConn!.isClosed(); }
-    c("…and the LIVE serving connection is GONE after the holder takeover (verified eviction, not row-only)", servingClosed);
-    // The reconciler is idempotent AND still reports the principal on a re-run (a resumed
-    // barrier must still evict).
-    const again = await reconcile(SID);
-    c("…a re-run of the reconciler still returns the serving principal (resume must re-evict)", again.servingPrincipals.length === 1 && again.servingPrincipals[0] === SPRIN, again);
-    await rejects("…and retrieveServingCredential now releases NOTHING (the session is terminal)",
-      () => retrieveServingCredential(SID, { endpoint: EP, instanceId: IID, epoch: 5 }, hooks), "failed-precondition");
-    // TRUE ABSENCE of a named session row is CORRUPTION, never "nothing to reconcile" (rows are
-    // never deleted; treating absence as settled would silently spare a live serving half).
-    await rejects("a reconciler invoked for a session with NO ledger row refuses as corruption (absence is never settled)",
-      () => reconcileSessionForTakeover(store, hooks, `${"z".repeat(20)}0002`), "failed-precondition");
+    // THE CONTROL, in the same suite run: the identical barrier over a lifecycle whose family
+    // carries no session member completes. Without it, "refuses" could be a barrier that refuses
+    // everything.
+    const actP = await activateLifecycle(reg, { owner: "local", actor: "plainholder", managerInstance: MGR });
+    const stagedPlain = await stageAgentMint(reg, { lifecycleUid: actP.mapping.lifecycleUid, credentialId: "plain0001", holderPrincipal: "local.plainholder", sourceChain: ["root"], exp: NOW + 600_000 });
+    await finalizeAgentMint(reg, stagedPlain);
+    const plain = await runAgentTakeoverBarrier(reg, { owner: "local", actor: "plainholder", lifecycleUid: actP.mapping.lifecycleUid, opId: mintLifecycleUid() }, { evictPrincipal: liveEvict });
+    c("…while the SAME barrier over a lifecycle with no session member completes (epoch 2)", plain.toEpoch === 2, plain);
+
+    // WHY THE REFUSAL IS UNREACHABLE IN THIS BUILD, as an observable fact rather than a comment.
+    // A session-only chain is indexed NOWHERE, so the handle-revocation walk cannot arrive at one
+    // either: stageAgentMint writes a `bysrc.` row per HANDLE member only. Where the serving half
+    // actually lands (`epcred.<endpoint>.<instanceId>.>`, written by the serve issuance gate and
+    // not by this mint) is a source fact, stated in the PR body rather than asserted here.
+    const bysrc: string[] = [];
+    for await (const k of await store.kv.keys("bysrc.>")) if (k.includes(SID)) bysrc.push(k);
+    const anyBysrc: string[] = [];
+    for await (const k of await store.kv.keys("bysrc.>")) anyBysrc.push(k);
+    c("a session-only source chain writes no bysrc index row, so revokeHandleSource cannot reach it",
+      bysrc.length === 0 && anyBysrc.length > 0, { forThisSession: bysrc, indexRowsInTheStore: anyBysrc.length });
   }
 
   console.log("J. the torn-coordinate takeover wedge (a stale intent must never freeze the winner's gate)");
@@ -510,10 +556,13 @@ try {
     const handAssembled: Parameters<typeof openLifecycleRegistry>[2] = {
       scanManagerGates: async () => [],
       scanCredentialFamily: async () => [],
+      scanCredentialRoots: async () => [],
+      scanAgentLinkJournals: async () => [],
       scanEndpointCredentialFamily: async () => [],
       scanBysrc: async () => [],
       scanStageFamily: async () => [],
       scanSessions: async () => [],
+      scanConnectionRecords: async () => [],
       close: async () => {},
     };
     await rejects("a HAND-ASSEMBLED structural scanner is rejected at registry open (an empty-family enumeration would let a barrier advance over live holders)",
@@ -536,6 +585,83 @@ try {
       JSON.stringify(stA.map((r) => `${r.key}@${r.seq}`)) === JSON.stringify(stB.map((r) => `${r.key}@${r.seq}`)), { a: stA.length, b: stB.length });
   }
 
+  console.log("N. a scanner whose first request gets no answer scans again once the broker answers");
+  {
+    // A relay that stops reading keeps the connection open while no request reaches the broker, so the
+    // request times out. Pausing the broker process instead would need SIGSTOP, which Windows lacks.
+    const clients: Socket[] = [];
+    const relay = createServer((client) => {
+      const upstream = connectTcp(PORT, "127.0.0.1");
+      clients.push(client);
+      for (const [from, to] of [[client, upstream], [upstream, client]] as const)
+        from.on("data", (chunk) => to.write(chunk)).on("error", () => to.destroy()).on("close", () => to.destroy());
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const relayed = await connect({ servers: `nats://127.0.0.1:${(relay.address() as AddressInfo).port}`, user: "auth", pass: "pw", maxReconnectAttempts: 0 });
+    try {
+      const ledger = makeLedgerScannerOverConnection(relayed, SPACE), records = makeRecordsScannerOverConnection(relayed, SPACE);
+      const scans = () => Promise.allSettled([ledger.scanStageFamily(), records.scanObligations("oblig.>")]);
+      for (const client of clients) client.pause();
+      const unanswered = await scans();
+      for (const client of clients) client.resume();
+      c("both scans fail while no request reaches the broker", unanswered.every((r) => r.status === "rejected" && r.reason instanceof TimeoutError), unanswered);
+      const answered = await scans();
+      c("the next ledger scan succeeds on the same scanner", answered[0].status === "fulfilled", answered[0]);
+      c("the next records scan succeeds on the same scanner", answered[1].status === "fulfilled", answered[1]);
+    } finally {
+      await relayed.close();
+      relay.close();
+    }
+  }
+
+  console.log("O. a scan whose connection breaks after the broker sent the rows is refused, and the next one is whole");
+  {
+    // The relay lets one row of a scan through, loses the others and breaks the connection a moment later.
+    let armed = false, fired = 0, connections = 0;
+    const relay = createServer((client) => {
+      connections++;
+      const upstream = connectTcp(PORT, "127.0.0.1");
+      let held: Buffer = Buffer.alloc(0), rows = 0, losing = false;
+      client.on("data", (chunk) => upstream.write(chunk)).on("error", () => upstream.destroy()).on("close", () => upstream.destroy());
+      upstream.on("error", () => client.destroy()).on("close", () => client.destroy()).on("data", (chunk: Buffer) => {
+        held = Buffer.concat([held, chunk]);
+        for (let eol = held.indexOf("\r\n"); eol >= 0; eol = held.indexOf("\r\n")) {
+          const line = held.subarray(0, eol).toString("latin1"), message = /^H?MSG /.test(line);
+          const whole = eol + 2 + (message ? Number(line.split(" ").at(-1)) + 2 : 0);
+          if (held.length < whole) return;
+          const row = message && line.includes("$JS.ACK.");
+          if (armed && row && ++rows === 2) {
+            armed = false; fired++; losing = true;
+            setTimeout(() => { client.destroy(); upstream.destroy(); }, 400);
+          }
+          if (!(losing && row)) client.write(held.subarray(0, whole));
+          held = held.subarray(whole);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const relayed = await connect({ servers: `nats://127.0.0.1:${(relay.address() as AddressInfo).port}`, user: "auth", pass: "pw", reconnectTimeWait: 100, maxReconnectAttempts: -1 });
+    try {
+      const scanner = makeLedgerScannerOverConnection(relayed, SPACE);
+      // The broker's own list of the family's subjects, each with its last revision, is what a whole scan has to return.
+      const prefix = `$KV.${epAuthBucket(SPACE)}.`, jsm = await jetstreamManager(nc), stream = `KV_${epAuthBucket(SPACE)}`;
+      const { state } = await jsm.streams.info(stream, { subjects_filter: `${prefix}cred.>` });
+      const kept = await Promise.all(Object.keys(state.subjects ?? {}).map(async (subject) => `${subject} ${(await jsm.streams.getMessage(stream, { last_by_subj: subject }))?.seq}`));
+      const scan = async () => (await scanner.scanCredentialRoots()).map(({ key, seq }) => `${prefix}${key} ${seq}`).sort().join("\n");
+      const rows = kept.sort().join("\n");
+      c("control: over a whole link a scan returns the broker's rows, of which there are several", kept.length >= 3 && await scan() === rows, kept.length);
+      armed = true;
+      const refusal = await scan().then(() => "no throw", (e: unknown) => e instanceof EpEnvelopeError ? `${e.code}: ${e.message}` : String(e));
+      c("the scan that lost rows is refused because of them", /^unavailable: .*lost rows the broker had sent/.test(refusal), refusal);
+      c("control: the connection broke once, after the first row", fired === 1 && connections === 2, { fired, connections });
+      const again = await scan();
+      c("the next scan over the same connection returns the broker's rows", again === rows, { again, rows });
+    } finally {
+      await relayed.close();
+      relay.close();
+    }
+  }
+
   await nc.drain().catch(() => {});
 } catch (e) {
   fail++;
@@ -548,5 +674,13 @@ try {
   releaseBroker(); // last: ownership is held until this teardown has actually finished
 }
 
-console.log(fail === 0 ? `\nCREDENTIAL LEDGER SMOKE OK ✅  (${ok} passed, ${fail} failed)` : `\nCREDENTIAL LEDGER SMOKE FAILED ❌  (${ok} passed, ${fail} failed)`);
-process.exit(fail > 0 ? 1 : 0);
+const counts = `${ok} passed, ${fail} failed, ${unreached} not reached`;
+console.log(fail === 0 && unreached === 0 ? `\nCREDENTIAL LEDGER SMOKE OK ✅  (${counts})` : `\nCREDENTIAL LEDGER SMOKE FAILED ❌  (${counts})`);
+// The banner above is the only tally this suite prints, and the grader cannot read it: the
+// `, N not reached` clause ends no legacy pattern in `bin/smoke/sentinel.mjs`, and the fallback
+// that counts `✓` lines finds none, because the cells here report by section and not one line
+// each. So a green run reached the shard as `FAILED (no sentinel)`. A not-reached cell is neither
+// a pass nor a cell this suite is willing to call green, and the sentinel has no third bucket, so
+// it joins `failed` — which is the verdict the exit status below already gives it.
+emitSentinel({ cells: ok + fail + unreached, passed: ok, failed: fail + unreached });
+process.exit(fail > 0 || unreached > 0 ? 1 : 0);

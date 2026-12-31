@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { saveIdpSession } from "@cotal-ai/auth";
+import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { exchangeDesktopRequest } from "../daemon/desktop.js";
@@ -32,7 +33,7 @@ let daemon = await serveDaemon({ paths, version: "test", sessionDir: machineHome
 let checks = 0;
 function check(value: unknown, label: string) { assert.ok(value, label); checks++; console.log(`ok ${label}`); }
 async function cli(args: string[], op = "name") {
-  const child = spawn(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", op, "--daemon-home", machineHome, ...args], { env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, ["--import", "tsx", "bin/cotal.ts", "daemon", op, "--daemon-home", machineHome, ...args], { env: smokeTelemetryEnv(), stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = ""; child.stdout.on("data", chunk => out += chunk); child.stderr.on("data", chunk => err += chunk);
   const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
   assert.equal(code, 0, err + out); return out;
@@ -78,8 +79,9 @@ try {
   writeFileSync(join(machineHome, "daemon", "computer-name.json"), "{broken", { mode: 0o600 });
   daemon = await serveDaemon({ paths, version: "test", sessionDir: machineHome });
   check(Boolean(daemon.status().computer), "damaged cosmetic record does not prevent daemon startup");
-  check((await cli([], "status")).includes('cotal daemon name "<name>"'), "human status reports one-line name repair remedy");
-  check(JSON.parse(await cli(["--json"], "status")).result.computerNameWarning.includes("unreadable"), "JSON status reports damaged name record");
+  const warning = JSON.parse(await cli(["--json"], "status")).result.computerNameWarning as string;
+  check(warning.includes("unreadable") && warning.includes("--daemon-home") && warning.includes(machineHome), "JSON name repair targets the daemon with the damaged record");
+  check((await cli([], "status")).includes(warning), "human status gives the same targeted name repair");
   check(JSON.parse(await cli(["Repaired computer", "--json"])).result.computer === "Repaired computer", "name command replaces damaged record");
   check(!daemon.status().computerNameWarning, "successful repair clears warning");
   await daemon.close();

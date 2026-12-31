@@ -41,7 +41,7 @@ import { createUser } from "@nats-io/nkeys";
 import {
   isReachable, EpEnvelopeError, signArtifact,
   mintSessionGrant, verifySessionGrant, mintSessionId, redeemSession, retrieveServingCredential, sweepSessionRow,
-  sessionLedgerKey, assertSessionStateTransition, openSessionRail, encodeSessionFrame, parseSessionFrame,
+  sessionLedgerKey, sessionLedgerKeyAt, assertSessionStateTransition, openSessionRail, encodeSessionFrame, parseSessionFrame,
   epsSubject, epCallerGrantRows, epServeGrantRows,
   SESSION_GRANT_MAX_TTL_MS, SESSION_WINDOW_MAX,
   type SessionLedger, type SessionLedgerRow, type SessionRedemptionHooks,
@@ -261,6 +261,12 @@ function fakeHooks(over: Partial<SessionRedemptionHooks> = {}): { hooks: Session
   c("happy path: row active, ENDPOINT + both ids recorded from creation, ONLY the holder credential released",
     row.state === "active" && row.endpoint === ENDPOINT && row.credCaller === "cc1" && row.credServing === "cs1" && holderCred.id === "cc1" && holderCred.exp <= g.exp && st.released.join() === "cc1" && st.revoked.length === 0, { row, holderCred, released: st.released });
   c("ledger key grammar", sessionLedgerKey(g.sessionId) === `session.${g.sessionId}`);
+  c("instance-scoped ledger key grammar: the serving instance sits between the family and the session",
+    sessionLedgerKeyAt(SERVING.instanceId, g.sessionId) === `session.${SERVING.instanceId}.${g.sessionId}`);
+  c("an instance-scoped key refuses an instance that is not a lifecycle token, and a session id that is not one",
+    [`${SERVING.instanceId}.x`, "", "AB"].every((bad) => {
+      try { sessionLedgerKeyAt(bad, g.sessionId); return false; } catch { return true; }
+    }) && (() => { try { sessionLedgerKeyAt(SERVING.instanceId, "short"); return false; } catch { return true; } })());
   // The ONE authenticated exception to the one-use: the holder whose response was lost retries
   // and gets the SAME credential back — no re-mint, no new stage, no second session.
   const again = await redeemSession(g, PRESENTER, hooks);

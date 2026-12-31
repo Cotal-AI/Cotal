@@ -38,7 +38,7 @@
     {
       "name": "J2 a pattern's read ACL is checked by matching, so perm.> passes under perm.*",
       "file": "extensions/connector-core/src/tool-specs.ts",
-      "find": "(isConcreteChannel(channel) ? channelInAllow : patternInAllow)(config.allowSubscribe, channel)",
+      "find": "(isConcreteChannel(channel) ? channelInAllow : patternInAllow)(config.allowSubscribe, channel, isolated)",
       "replace": "channelInAllow(config.allowSubscribe, channel)",
       "expectRed": "perm.> is refused as outside the read ACL (perm.* covers one segment under perm)",
       "cell": "perm.> is refused as outside the read ACL (perm.* covers one segment under perm)",

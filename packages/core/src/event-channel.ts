@@ -21,10 +21,12 @@
  * needs presence records core has no business reading. Core learns the name and the predicate,
  * because those are what a reader needs, and nothing beyond them.
  *
- * CORE GAINS NO DEPENDENCY FOR THIS. Both halves are built out of `subjects.ts`, which is already
- * here: {@link principalKey} forms the name and {@link parsePrincipalKey} takes it apart.
+ * CORE GAINS NO DEPENDENCY FOR THIS. Both halves are built out of the pure principal grammar in
+ * `subject-grammar.ts`, which imports nothing: {@link principalKey} forms the name and
+ * {@link parsePrincipalKey} takes it apart. `subjects.ts` re-exports the same two functions but
+ * imports NKeys, and a browser loads this module through `@cotal-ai/core/agent-contract`.
  */
-import { principalKey, parsePrincipalKey } from "./subjects.js";
+import { principalKey, parsePrincipalKey } from "./subject-grammar.js";
 
 /**
  * The one place the `events.` convention is spelled.

@@ -14,12 +14,14 @@
  *  C3  a user-auth space with no stock sign-in for its IdP: not-signed-in, 0 fixture requests;
  *  C4  the auth service answers the authority route with 404 (serviceEndpoints off):
  *      unsupported-by-space, exactly 1 GET, 0 POST, no identity written;
+ *  C4b the same check for an agent host only: ready-to-host, carrying that account, 1 GET, 0 POST, and
+ *      no identity written;
  *  C5  the auth service answers with its DATA account: ready-to-register, carrying that account,
  *      the daemon's endpoint and a lifecycle-shaped instance id, the identity record is 0600 in a
  *      0700 dir, and 0 POST reached the fixture;
  *  C6  a second check reuses the same instance id and account (no re-mint), 1 more GET, 0 POST;
  *  C7  the service later answers a different account: account-mismatch, the pinned account is
- *      unchanged on disk (no repin), 0 POST;
+ *      unchanged on disk (no repin), 0 POST. The check for an agent host answers the same;
  *  C8  the authority answers a redirect, or garbage: refused, 0 POST, nothing pinned;
  *  C9  the authority is unreachable: unreachable, nothing pinned;
  *  C10 the daemon writes nothing under the Manager's identity path or the mesh root;
@@ -41,12 +43,13 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv, privateUserHome } from "@cotal-ai/smoke-kit";
 import { peerCredentials } from "@cotal-ai/seat";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { recordMesh, userAuthStateDir, type MeshEntry } from "@cotal-ai/workspace";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
+privateUserHome();
 
 if (process.platform !== "linux") skipSuite(`daemon-connect smoke: Linux only; skipped on ${process.platform}`);
 const scratchParent = process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir();
@@ -205,7 +208,8 @@ try {
         check(`C3b rejected session with expiry ${expiresAt} needs sign-in`, resultOf(r).outcome === "not-signed-in", r);
         check("C3b one token exchange, no authority request or identity", tokenRequests === before + 1 && hits.length === 0 && identityFiles().length === 0);
       }
-      for (const [a, outcome] of [["hang", "unreachable"], [{ status: 503 }, "refused"], [{ status: 200, body: {} }, "refused"]] as const) {
+      // A busy or failing provider is unreachable, as the account poll treats it.
+      for (const [a, outcome] of [["hang", "unreachable"], [{ status: 503 }, "unreachable"], [{ status: 429 }, "unreachable"], [{ status: 200, body: {} }, "refused"]] as const) {
         idpAnswer = a;
         const r = await ask(paths.socket, { op: "connect-check", space: "ready" });
         check(`C3b provider failure is ${outcome}, not a rejected sign-in`, resultOf(r).outcome === outcome, r);
@@ -252,6 +256,14 @@ try {
       check("C4 no identity written", identityFiles().length === 0, identityFiles());
     });
 
+    await cell("C4b ready to host", async () => {
+      resetHits();
+      answer = { status: 200, body: { v: 1, kind: "service-endpoint-authority-info", space: "ready", accountPublicKey: ACCOUNT_A } };
+      const r = await ask(paths.socket, { op: "connect-check", space: "ready", hosting: true });
+      check("C4b ready-to-host with the space's account and no instance", resultOf(r).outcome === "ready-to-host" && resultOf(r).accountPublicKey === ACCOUNT_A && resultOf(r).instanceId === undefined, r);
+      check("C4b no identity written; 1 GET, 0 POST", identityFiles().length === 0 && gets() === 1 && posts() === 0, { ids: identityFiles(), hits });
+    });
+
     firstInstance = undefined;
     await cell("C5 ready to register", async () => {
       resetHits();
@@ -282,6 +294,8 @@ try {
       const r = await ask(paths.socket, { op: "connect-check", space: "ready" });
       check("C7 account-mismatch naming both accounts", resultOf(r).outcome === "account-mismatch" && resultOf(r).pinnedAccountPublicKey === ACCOUNT_A && resultOf(r).observedAccountPublicKey === ACCOUNT_B, r);
       const rec = JSON.parse(readFileSync(join(daemonStateDir, identityFiles()[0]!), "utf8")) as Record<string, unknown>;
+      const host = await ask(paths.socket, { op: "connect-check", space: "ready", hosting: true });
+      check("C7 the check for an agent host names the same mismatch", JSON.stringify(resultOf(host)) === JSON.stringify(resultOf(r)), host);
       check("C7 the pinned account is unchanged on disk; 0 POST", rec.accountPublicKey === ACCOUNT_A && posts() === 0, { rec, hits });
     });
 
@@ -317,6 +331,7 @@ try {
       const cases: Array<[string, Frame, string]> = [
         ["without space", { op: "connect-check" }, "BAD_FIELD"],
         ["with an unknown field", { op: "connect-check", space: "ready", register: true }, "UNKNOWN_FIELD"],
+        ["with a hosting that is not true", { op: "connect-check", space: "ready", hosting: false }, "BAD_FIELD"],
         ["with a malformed space", { op: "connect-check", space: "bad space/../x" }, "BAD_FIELD"],
       ];
       let ok = 0;
@@ -332,7 +347,7 @@ try {
     await cell("C12 the CLI through the composition root", async () => {
       answer = { status: 200, body: { v: 1, kind: "service-endpoint-authority-info", space: "ready", accountPublicKey: ACCOUNT_A } };
       const child = spawn(join(repo, "node_modules", ".bin", "tsx"), [join(repo, "bin", "cotal.ts"), "daemon", "connect-check", "--space", "ready", "--json"], {
-        cwd: root, env: { ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"],
+        cwd: root, env: smokeTelemetryEnv({ ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }), stdio: ["ignore", "pipe", "pipe"],
       });
       let out = "", err = "";
       child.stdout.on("data", (b) => { out += String(b); });

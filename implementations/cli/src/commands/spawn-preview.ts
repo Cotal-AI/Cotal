@@ -1,18 +1,29 @@
-import { realpathSync, statSync } from "node:fs";
+import { localDiagnostic } from "../telemetry.js";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
-import { connectorServers, loadCotalConfig, parseAgentFileSource, parseShareSelection, spawnEnvAllow, token, type AgentDef, type Connector, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
-import { CommandFailure, findMesh, isCommandFailure, recordOperationSpace, brokerAddressForDisplay, cachedPreferences, isWorkspaceTargetError, loadLaunchPersonaFile, personaDir, PersonaSourceError, presentationOf, pruneStaleMeshes, resolveAgentType, resolveMeshTarget, resolvePreference, resolveReadsLiveness, targetErrorCode, workspaceErrorParts, writeResult, type MeshTarget, type OutputWarning, type Report } from "@cotal-ai/workspace";
-import { mergeLaunchOptions, parseLaunchOptions } from "@cotal-ai/workspace";
+import { connectorServers, loadCotalConfig, modelPolicyRefusal, parseAgentFileSource, parseShareSelection, ProjectConfigTrustError, spawnEnvAllow, token, type AgentDef, type Connector, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
+import { CommandFailure, findMesh, isCommandFailure, recordOperationSpace, brokerAddressForDisplay, cachedPreferences, isWorkspaceTargetError, previewPersonaReader, projectTrustForPreview, personaDir, PersonaSourceError, presentationOf, pruneStaleMeshes, resolveAgentType, resolveMeshTarget, resolvePreference, resolveReadsLiveness, personaSkillChoice, previewSeatSkills, targetErrorCode, workspaceErrorParts, writeResult, type MeshTarget, type OutputWarning, type Report } from "@cotal-ai/workspace";
+import { DEFAULT_AGENT, mergeLaunchOptions, parseLaunchOptions } from "@cotal-ai/workspace";
+import { checkLaunchOptions, launchModes } from "../lib/launch-modes.js";
 import { extensionNames, materializeExtension, preflightRuntime } from "../ext-loader.js";
-import { brokenPersonaLink, callerHarness, checkSpawnExpiryTarget, directPersonaPath, missingConnector, missingPersonaFailure, spawnPersona, spawnUsesManager, type PersonaSite } from "../lib/spawn-defaults.js";
+import { brokenPersonaLink, callerHarness, checkSpawnExpiryTarget, directPersonaPath, directSpawnCwd, missingConnector, missingPersonaFailure, nonDirectoryPersonaPath, spawnPersona, spawnUsesManager, type PersonaSite } from "../lib/spawn-defaults.js";
+import { checkStarterReadOverride, spawnReadAcl } from "../lib/channel-flags.js";
 import { managerPin } from "../lib/manager-choice.js";
 import { unreadablePersona } from "../lib/persona-files.js";
-import { refuseDirectSpawnName, spawnRerun } from "./spawn-flags.js";
+import { checkPromptSupport, refuseDirectSpawnName, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
 import { checkHarness, invalidEnvironmentValues } from "./config.js";
-import { DEFAULT_AGENT } from "../lib/default-persona.js";
 import { refuseUnmintableName } from "./spawn-managed-launch.js";
-import type { spawnFlags } from "./spawn.js";
+import type { spawnFlags, validateSpawnArguments } from "./spawn.js";
+
+type Channels = ReturnType<typeof validateSpawnArguments>;
+
+function readPreviewConfig(root: string, target: { space: string; path: string }, trusted: ReturnType<typeof projectTrustForPreview>) {
+  try { return loadCotalConfig(root, trusted); }
+  catch (error) {
+    if (!(error instanceof ProjectConfigTrustError)) throw error;
+    throw new CommandFailure("refused", "PERMISSION_DENIED", error.message, { target });
+  }
+}
 
 type Values = FlagValues<typeof spawnFlags>;
 
@@ -35,7 +46,7 @@ function unknownHarness(harness: string | undefined, explicit: boolean, space: s
 /** An offline preview never signs in to a broker or allocates an agent. It
  *  reads whether the recorded brokers answer only where the launch reads it to pick its space, so the
  *  two name the same one. */
-export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> & { values: Values }): Promise<void> {
+export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> & { values: Values }, channels: Channels): Promise<void> {
   const values = args.values;
   let root: string;
   let space: string;
@@ -55,7 +66,7 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
     if (!isWorkspaceTargetError(error)) throw error;
     const { root: localRoot, space: preparedSpace, stackSpace, lastRun, recordedRoot } = error.details;
     const offlineSpace = preparedSpace ?? (lastRun && recordedRoot === undefined ? stackSpace : undefined);
-    if (error.code === "not-started" && localRoot && offlineSpace) { root = localRoot; space = offlineSpace; site = { root, space, personaRoot: personaDir(root), origin: "up" }; }
+    if (error.code === "not-started" && !error.details.rootMissing && localRoot && offlineSpace) { root = localRoot; space = offlineSpace; site = { root, space, personaRoot: personaDir(root), origin: "up" }; }
     else if (error.code === "unknown-space" && values["enrollment-file"] && values.file && values.space && token(values.space) === values.space) { root = process.cwd(); space = values.space; site = { root, space, personaRoot: personaDir(root) }; }
     // Every other resolution failure keeps the sentence and next step the reads print for it, so a
     // preview in a copied, moved or taken-over folder names that folder rather than reporting only
@@ -93,18 +104,20 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
       if (error !== null) warnings.push({ code: "RUNTIME_UNAVAILABLE", target: { runtime: requested.runtime, host: runtimeCheck.host }, message: `${error}; a launch through this root's own manager is refused, and a manager on another host checks its own` });
     }
     writeResult(presentationOf(values), { command: "spawn", target, result: { kind: "managed-launch-preview", dryRun: true, requested, executionHost: "manager-selected-at-launch", personaValidation: "not-checked-on-execution-host", effectiveHarness: null, effectiveCwd: null, runtimeCheck, enrollment: "not-read-or-redeemed", allocated: false, launched: false }, completeness: "not-checked", warnings }, (result): Report => ({ sections: [
-      { title: "Managed launch preview", blocks: [{ kind: "fields", rows: [["Space", space], ["Broker", broker ?? "not checked"], ["Persona request", result.requested.persona], ["Persona source", sourceText(result.requested.source)], ["Manager pin", result.requested.instanceId ?? "not selected"], ["Harness request", result.requested.harness ?? "manager/persona precedence; not checked"], ["Working-directory request", result.requested.cwd ?? "manager default; not read"], ["Runtime", runtimeText], ["View", values.detach ? "return after readiness" : "attach after readiness"], ["Execution-host validation", { text: "not performed", tone: "waiting" }]] }, { kind: "lines", lines: ["The selected manager reads its own persona, harness and working directory at launch and validates them there; your local files are not used.", "No broker request, connector import, file upload, enrollment redemption, provisioning, identity allocation or launch occurred."] }] },
+      { title: "Managed launch preview", blocks: [{ kind: "fields", rows: [["Space", space], ["Broker", broker ?? "not checked"], ["Persona request", result.requested.persona], ["Persona source", sourceText(result.requested.source)], ["Manager pin", result.requested.instanceId ?? "not selected"], ["Harness request", result.requested.harness ?? "manager/persona precedence; not checked"], ["Model request", result.requested.model ?? "no override"], ["Working-directory request", result.requested.cwd ?? "manager default; not read"], ["Runtime", runtimeText], ["View", values.detach ? "return after readiness" : "attach after readiness"], ["Execution-host validation", { text: "not performed", tone: "waiting" }]] }, { kind: "lines", lines: ["The selected manager reads its own persona, harness and working directory at launch and validates them there; your local files are not used.", "No broker request, connector import, file upload, enrollment redemption, provisioning, identity allocation or launch occurred."] }] },
     ] }));
     return;
   }
   const path = values.file !== undefined || (values["enrollment-file"] && values.config) ? resolve(ref) : directPersonaPath(root, ref, values.config === undefined);
   let definition: AgentDef;
+  let personaRefusal: string | undefined;
   // A missing product default is what the launch writes from the shipped template, so the preview
   // reads that template and writes nothing.
   let personaWrite: "none" | "shipped-default" = "none";
   let blockedDefault: CommandFailure | undefined;
   const useShippedDefault = ref === "default" && from === undefined && values.config === undefined && values["enrollment-file"] === undefined;
-  try { definition = loadLaunchPersonaFile(path); }
+  const trusted = projectTrustForPreview();
+  try { ({ def: definition, refusal: personaRefusal } = previewPersonaReader("launch", trusted)(path)); }
   catch (error) {
     // A missing persona is refused as the launch refuses it, naming where it was looked for.
     const code = (error as NodeJS.ErrnoException).code;
@@ -113,9 +126,9 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
       definition = parseAgentFileSource(DEFAULT_AGENT, path);
       if (!blockedDefault) personaWrite = "shipped-default";
     } else if (code === "ENOENT") {
-      throw missingPersonaFailure(site, ref, from, path, { ...target, path });
+      throw missingPersonaFailure(site, ref, from, path, { ...target, path }, presentationOf(values));
     } else if (error instanceof PersonaSourceError) {
-      throw new CommandFailure("refused", "SCHEMA_INVALID", error.message, { target: { ...target, path }, ...(error.remedy ? { remedy: error.remedy } : {}) });
+      throw localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID", error.message, { target: { ...target, path }, ...(error.remedy ? { remedy: error.remedy } : {}) }));
     } else if (code === "ELOOP") {
       throw new CommandFailure("refused", "SCHEMA_INVALID", `the persona path contains a symbolic-link loop: ${path}`, {
         target: { ...target, path }, remedy: "correct the link's target, or move the link aside and put a regular persona file in its place",
@@ -124,18 +137,15 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
       throw unreadablePersona(path, code, { ...target, path }) ?? previewPersonaReadFailure(path, code, { ...target, path });
     }
   }
-  let cwd: string;
-  let requestedCwd = values.cwd || ".";
-  try {
-    requestedCwd = resolve(requestedCwd);
-    cwd = realpathSync(requestedCwd);
-    if (!statSync(cwd).isDirectory()) throw new Error();
-  }
-  catch {
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the direct launch's local working directory ${JSON.stringify(requestedCwd)} is unavailable. No directory was created.`, {
-      target: { space, path: requestedCwd }, remedy: "pass an existing directory to --cwd, or omit --cwd to use the current directory",
-    });
-  }
+  if (personaRefusal) throw new CommandFailure("refused", "PERMISSION_DENIED", personaRefusal, { target: { ...target, path } });
+  previewReadAcl(definition, channels, targetMode === "user" || (targetMode === null && values["enrollment-file"] !== undefined));
+  const config = readPreviewConfig(root, { ...target, path }, trusted);
+  const role = values.role ?? definition.role, model = values.model ?? definition.model, variant = values.variant ?? definition.variant;
+  const launchOptions = mergeLaunchOptions(definition.launchOptions, parseLaunchOptions(values.opt));
+  const refusal = modelPolicyRefusal(config, { persona: `persona "${ref}" (${path})`, role, model, variant, launchOptions,
+    modelFlag: values.model !== undefined, variantFlag: values.variant !== undefined });
+  if (refusal) throw localDiagnostic(new CommandFailure("refused", "USAGE_INVALID", refusal, { target: { ...target, path } }));
+  const cwd = directSpawnCwd(values.cwd ?? ".", space);
   const harness = resolveAgentType({ flag: values.agent, pin: definition.agent, callerDefault: callerHarness(space) });
   try { checkHarness(harness); }
   catch (error) {
@@ -144,38 +154,61 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
   }
   const requestedName = values.name ?? definition.name;
   refuseDirectSpawnName(requestedName, targetMode === "user", path, values, args.positionals, { ...target, path });
+  const choice = personaSkillChoice(definition);
+  let skills: ReturnType<typeof previewSeatSkills>;
+  try { skills = previewSeatSkills(requestedName, choice); }
+  catch (error) {
+    throw new CommandFailure("refused", "USAGE_INVALID", error instanceof Error ? error.message : String(error), { target: { ...target, path } });
+  }
   let connectorArgumentsChecked = false;
   if (extensionNames("connector").includes(harness)) {
     let connector: Connector;
     try { connector = await materializeExtension<Connector>({ kind: "connector", name: harness }); }
     catch (error) { throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error instanceof Error ? error.message : String(error), { target: { ...target, path } }); }
+    checkLaunchOptions(connector, { name: ref, configPath: path, launchOptions }, { space, path });
+    const unavailable = connector.launchUnavailable?.({ resume: values.resume });
+    if (unavailable) throw new CommandFailure("refused", "UNSUPPORTED", unavailable, { target: { ...target, path } });
     if (connector.supportsLaunchValidation) {
-      const config = loadCotalConfig(root);
+      checkPromptSupport(connector, values.prompt, { ...target, path });
+      const modes = launchModes(connector, values.mode, { ...target, path });
       try {
         const shareTools = parseShareSelection(values["share-tools"]);
         connector.buildLaunch({
-          validateOnly: true, space, name: requestedName, role: values.role ?? definition.role,
-          configPath: personaWrite === "none" && !blockedDefault ? path : undefined,
-          model: values.model ?? definition.model, variant: values.variant ?? definition.variant,
-          launchOptions: mergeLaunchOptions(definition.launchOptions, parseLaunchOptions(values.opt)),
+          validateOnly: true, space, name: requestedName, role, model, variant, skills, launchOptions,
+          configPath: personaWrite === "none" && !blockedDefault ? path : undefined, modes,
           prompt: values.prompt, resume: values.resume, events: values.events || (!values["no-events"] && !!connector.eventChannel),
           mcpServers: connectorServers(config, harness, shareTools), mcpServersExclusive: shareTools !== undefined,
           envAllow: spawnEnvAllow(config), workspaceRoot: root,
         });
         connectorArgumentsChecked = true;
       } catch (error) {
-        throw new CommandFailure("refused", "USAGE_INVALID", error instanceof Error ? error.message : String(error), { target: { ...target, path } });
+        const message = error instanceof Error ? error.message : String(error);
+        const remedy = variant && !connector.supportsModelVariant && /(?:does not support model variants \(variant\)|model variants are not supported|model variants \(variant\) are not implemented)$/.test(message)
+          ? unsupportedVariantRemedy(values.variant, definition.variant, path) : undefined;
+        throw new CommandFailure("refused", "USAGE_INVALID", message, { target: { ...target, path }, remedy });
       }
     }
   }
-  const result = { kind: "direct-launch-preview", dryRun: true, space, executionHost: hostname(), persona: { path, source: requested.source, write: personaWrite as "none" | "shipped-default" }, requestedName, harness, cwd, role: values.role ?? definition.role ?? null, model: values.model ?? definition.model ?? null, variant: values.variant ?? definition.variant ?? null, promptProvided: values.prompt !== undefined, enrollment: "not-read-or-redeemed", connectorAvailability: "not-checked", connectorArgumentValidation: connectorArgumentsChecked ? "checked" : "not-checked", authorization: "not-checked", allocated: false, launched: false };
+  const result = { kind: "direct-launch-preview", dryRun: true, space, executionHost: hostname(), persona: { path, source: requested.source, write: personaWrite as "none" | "shipped-default" }, requestedName, harness, cwd, role: role ?? null, model: model ?? null, variant: variant ?? null, operatingModel: choice.operatingModel ? { use: choice.operatingModel.use, role: choice.operatingModel.role } : null, skills: skills.view.skills.map(({ name, package: pkg, version }) => ({ name, package: pkg, version })), promptProvided: values.prompt !== undefined, enrollment: "not-read-or-redeemed", connectorAvailability: "not-checked", connectorArgumentValidation: connectorArgumentsChecked ? "checked" : "not-checked", authorization: "not-checked", allocated: false, launched: false };
   const warnings = blockedDefault ? [{ code: blockedDefault.code, target: blockedDefault.target, message: `${blockedDefault.message}. To launch, ${blockedDefault.remedy}.` }] : [];
   writeResult(presentationOf(values), { command: "spawn", target, result, warnings }, (data): Report => ({ sections: [
     { title: "Direct launch preview", blocks: [{ kind: "fields", rows: [["Space", data.space], ["Execution host", data.executionHost], ["Persona file", data.persona.write === "shipped-default" ? `${data.persona.path} (the launch writes the shipped default persona here; the preview wrote nothing)` : data.persona.path], ["Source", sourceText(data.persona.source)], ["Requested name", data.requestedName], ["Harness", data.harness], ["Working directory", data.cwd], ["Role", data.role ?? "not declared"], ["Model", data.model ?? "application default; not checked"], ["Variant", data.variant ?? "not declared"], ["Connector arguments", connectorArgumentsChecked ? "checked" : "not checked"], ["Enrollment", "not read or redeemed"], ["Binary/login/authority checks", "not performed"]] }, { kind: "lines", lines: ["No broker connection, provisioning, identity allocation or launch occurred. Native foreground execution is not a detachable Cotal view."] }] },
+    { title: "Skill selection", blocks: [{ kind: "fields", rows: [["Operating Model", data.operatingModel ? `${data.operatingModel.use} (${data.operatingModel.role})` : "None"], ["Skills", data.skills.map(({ name }) => name).join(", ") || "None"]] }] },
   ] }));
 }
 
+function previewReadAcl(definition: AgentDef, channels: Channels, userMode: boolean): void {
+  const subscribe = channels.subscribe ?? definition.subscribe ?? [];
+  const override = channels["allow-subscribe"];
+  if (definition.channelAccess === "starter" && userMode) {
+    if (override !== undefined) checkStarterReadOverride(subscribe, override);
+    return;
+  }
+  const operatorDefault = definition.channelAccess === "starter" ? [">"] : undefined;
+  spawnReadAcl(subscribe, override ?? definition.allowSubscribe ?? operatorDefault);
+}
+
 function previewPersonaReadFailure(path: string, code: string | undefined, target: object): CommandFailure {
-  const broken = code === "ENOTDIR" ? brokenPersonaLink(path, target) : undefined;
-  return broken ?? new CommandFailure("refused", "PERMISSION_DENIED", `cannot read persona: ${path}`, { target });
+  if (code === "ENOTDIR") return localDiagnostic(nonDirectoryPersonaPath(path, target));
+  return new CommandFailure("refused", "PERMISSION_DENIED", `cannot read persona: ${path}`, { target });
 }

@@ -1,4 +1,5 @@
 import { createConnection } from "node:net";
+import { slowConnectWithin } from "@cotal-ai/core";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -13,7 +14,7 @@ export async function assertEndpointUnreachable(server: string): Promise<void> {
   if (!endpoint.hostname || !["nats:", "tls:"].includes(endpoint.protocol))
     throw new Error(`maintenance cannot prove invalid recorded NATS endpoint ${server} unreachable`);
   await new Promise<void>((resolve, reject) => {
-    const socket = createConnection({ host: endpoint.hostname, port: Number(endpoint.port) || 4222 });
+    const socket = createConnection({ host: endpoint.hostname.replace(/^\[(.*)\]$/, "$1"), port: Number(endpoint.port) || 4222, ...slowConnectWithin(500) });
     let settled = false;
     const finish = (error?: Error) => {
       if (settled) return;

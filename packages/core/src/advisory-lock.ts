@@ -1,8 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { linkSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { createPrivateRecord } from "./secret-fs.js";
+import { WaitBudget } from "./wait-budget.js";
+import { processStatFields } from "./proc-stat.js";
 
 /**
  * A machine-local, crash-safe advisory file lock, shared by every serialized workstation mutation
@@ -64,19 +66,36 @@ export interface AcquireOptions {
   readonly onWait?: () => void;
   /** The loud error thrown when the wait bound elapses with the lock still live-held. */
   readonly onTimeout?: (owner: LockOwner) => Error;
+  /** A budget the caller shares across several waits. Each pause of this wait is charged to it too, and
+   *  the wait stops when either it or `waitMs` is spent, so waits in sequence never exceed it together. */
+  readonly budget?: WaitBudget;
 }
 
-/** Read one Linux process snapshot. The remainder starts at field 3 (state). */
-function processStatFields(pid: number): string[] | undefined {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    // comm can contain spaces and parentheses, so only its final terminator is structural.
-    const after = stat.lastIndexOf(") ");
-    if (after < 0 || stat.slice(0, stat.indexOf(" ")) !== String(pid)) return undefined;
-    return stat.slice(after + 2).trim().split(/\s+/);
-  } catch {
-    // An absent or unreadable identity is not evidence of death.
-    return undefined;
+/** The default error when the wait bound elapses with the lock still live-held. It carries what a
+ *  caller needs to explain the wait: the lock, the live record in the way, and whether that record is a
+ *  holder of the lock itself or a reclaimer holding its `.reclaim` sentinel over a stale record. Its
+ *  name stays `Error` and its fields are not enumerable, so printing or serializing it shows what the
+ *  plain error it replaces showed. */
+export class LockTimeoutError extends Error {
+  declare readonly path: string;
+  declare readonly owner: LockOwner;
+  declare readonly reclaiming: boolean;
+  declare readonly waitMs: number;
+  constructor(message: string, path: string, owner: LockOwner, reclaiming: boolean, waitMs: number) {
+    super(message);
+    Object.defineProperties(this, { path: { value: path }, owner: { value: owner }, reclaiming: { value: reclaiming }, waitMs: { value: waitMs } });
+  }
+}
+
+/** Thrown when a lock's `.reclaim` sentinel is held by no running process: a reclaim was interrupted,
+ *  and taking the sentinel over could race another reclaimer, so a person removes it. `path` is the
+ *  lock the sentinel guards. Like {@link LockTimeoutError}, its name stays `Error` and its field is not
+ *  enumerable, so it prints and serializes as the plain error it replaces. */
+export class LockReclaimError extends Error {
+  declare readonly path: string;
+  constructor(message: string, path: string) {
+    super(message);
+    Object.defineProperties(this, { path: { value: path } });
   }
 }
 
@@ -213,10 +232,14 @@ function reclaimStale(path: string, inspectedIno: number | undefined): LockOwner
     // loop retry", never "proceed to unlink" (an EEXIST loser must not fall through to remove G1).
     const reclaimer = inspectLock(sentinel);
     if (reclaimer.state === "stale")
-      throw new Error(
+      throw new LockReclaimError(
         `a lock reclaim was interrupted and its sentinel remains (${sentinel}) - if no cotal process is running, remove it and retry`,
+        path,
       );
-    return reclaimer.state === "active" ? reclaimer.owner : undefined; // active: wait; absent: retry now
+    if (reclaimer.state === "active") return reclaimer.owner;
+    refuseDanglingLink(sentinel);
+    // Without a link, absent is a transient race: the winning reclaimer just released the sentinel.
+    return; // absent: the sentinel was released, retry now
   }
   try {
     // Under the sentinel the canonical file is immutable (publish is blocked while it exists), so a
@@ -290,12 +313,20 @@ function tryAcquireOnce({ path, nonce, content }: Attempt): AttemptResult {
   }
   // Held — inspect and either wait (live) or reclaim (dead).
   const inspection = inspectLockSnapshot(path);
-  if (inspection.state === "absent") return { kind: "retry" }; // raced with a release
+  if (inspection.state === "absent") {
+    refuseDanglingLink(path);
+    return { kind: "retry" }; // raced with a release
+  }
   if (inspection.state === "stale") {
     const reclaimer = reclaimStale(path, inspection.ino);
     return reclaimer ? { kind: "reclaiming", owner: reclaimer } : { kind: "retry" };
   }
   return { kind: "held", owner: inspection.owner };
+}
+
+function refuseDanglingLink(path: string): void {
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink())
+    throw new Error(`advisory lock path ${path} is a symbolic link with an unreadable target - remove the stray link there and retry`);
 }
 
 /** Poll interval while a stale record is being reclaimed: short, because it ends as soon as the reclaimer is done. */
@@ -306,31 +337,38 @@ function reclaimPollMs(pollMs: number): number {
 /**
  * Acquire the lock at `path`. Returns a handle whose {@link HeldLock.release} removes it (idempotent,
  * nonce-guarded). Reclaims a dead owner (serialized); waits up to `waitMs` on a live holder or a live
- * reclaimer, then throws. One deadline bounds both waits, as in {@link acquireLockAsync}: a reclaimer
+ * reclaimer, then throws. One budget bounds both waits, as in {@link acquireLockAsync}: a reclaimer
  * that never finishes used to hold a zero-wait acquisition, and this event loop, until it did (#3249).
+ * The budget counts only the time spent pausing between tries ({@link WaitBudget}), so a computer that
+ * sleeps during the wait does not spend it, and the last thing before a refusal is always a fresh try.
  */
 export function acquireLock(path: string, opts: AcquireOptions = {}): HeldLock {
   const waitMs = opts.waitMs ?? 300000;
   const pollMs = opts.pollMs ?? 200;
   const attempt = newAttempt(path, opts);
-  const deadline = Date.now() + waitMs;
+  const budgets = opts.budget ? [new WaitBudget(waitMs, pollMs), opts.budget] : [new WaitBudget(waitMs, pollMs)];
   let waiting = false;
 
   for (;;) {
     const result = tryAcquireOnce(attempt);
     if (result.kind === "acquired") return result.held;
     if (result.kind === "retry") continue;
-    const left = deadline - Date.now();
-    if (left <= 0) throw lockTimeoutError(path, opts, result.owner, waitMs);
+    const left = Math.min(...budgets.map((b) => b.remaining()));
+    if (left <= 0) throw lockTimeoutError(path, opts, result, waitMs);
     if (!waiting) { waiting = true; opts.onWait?.(); }
-    sleepSync(Math.min(result.kind === "reclaiming" ? reclaimPollMs(pollMs) : pollMs, left));
+    const pause = Math.min(result.kind === "reclaiming" ? reclaimPollMs(pollMs) : pollMs, left);
+    const started = Date.now();
+    sleepSync(pause);
+    const ended = Date.now();
+    for (const b of budgets) b.charge(pause, started, ended);
   }
 }
 
-function lockTimeoutError(path: string, opts: AcquireOptions, owner: LockOwner, waitMs: number): Error {
+function lockTimeoutError(path: string, opts: AcquireOptions, { kind, owner }: { kind: "held" | "reclaiming"; owner: LockOwner }, waitMs: number): Error {
   return opts.onTimeout?.(owner) ??
-    new Error(
+    new LockTimeoutError(
       `${opts.label ?? "a lock"} is held by a live process (pid ${owner.pid}) and did not release within ${Math.round(waitMs / 1000)}s - retry, or if it is wedged, remove ${path}`,
+      path, owner, kind === "reclaiming", waitMs,
     );
 }
 
@@ -338,24 +376,40 @@ function lockTimeoutError(path: string, opts: AcquireOptions, owner: LockOwner, 
  * {@link acquireLock} for callers on a live event loop: every attempt is the same non-blocking
  * try-acquire/reclaim step, and the wait between attempts is an awaited timer, so timers, RPCs and
  * cancellation keep running while a live holder or a live reclaimer is outstanding. `opts.waitMs` is one
- * deadline for the whole wait, whichever of the two is in the way.
+ * budget of paused time for the whole wait, whichever of the two is in the way.
  */
 export async function acquireLockAsync(path: string, opts: AcquireOptions = {}): Promise<HeldLock> {
+  return acquireAndUseLockAsync(path, opts, held => held);
+}
+
+/** Wait asynchronously, then run and release in the acquisition turn so synchronous users of
+ * the same lock in this process cannot block the callback from running. */
+export function withSynchronousLockAsync<T>(path: string, opts: AcquireOptions, body: () => T): Promise<T> {
+  return acquireAndUseLockAsync(path, opts, held => {
+    try { return body(); }
+    finally { held.release(); }
+  });
+}
+
+async function acquireAndUseLockAsync<T>(path: string, opts: AcquireOptions, use: (held: HeldLock) => T): Promise<T> {
   const waitMs = opts.waitMs ?? 300000;
   const pollMs = opts.pollMs ?? 200;
   const attempt = newAttempt(path, opts);
-  const deadline = Date.now() + waitMs;
+  const budgets = opts.budget ? [new WaitBudget(waitMs, pollMs), opts.budget] : [new WaitBudget(waitMs, pollMs)];
   let waiting = false;
 
   for (;;) {
     const result = tryAcquireOnce(attempt);
-    if (result.kind === "acquired") return result.held;
+    if (result.kind === "acquired") return use(result.held);
     if (result.kind === "retry") continue;
-    const left = deadline - Date.now();
-    if (left <= 0) throw lockTimeoutError(path, opts, result.owner, waitMs);
+    const left = Math.min(...budgets.map((b) => b.remaining()));
+    if (left <= 0) throw lockTimeoutError(path, opts, result, waitMs);
     if (!waiting) { waiting = true; opts.onWait?.(); }
-    const interval = result.kind === "reclaiming" ? reclaimPollMs(pollMs) : pollMs;
-    await new Promise<void>((resolve) => setTimeout(resolve, Math.min(interval, left)));
+    const pause = Math.min(result.kind === "reclaiming" ? reclaimPollMs(pollMs) : pollMs, left);
+    const started = Date.now();
+    await new Promise<void>((resolve) => setTimeout(resolve, pause));
+    const ended = Date.now();
+    for (const b of budgets) b.charge(pause, started, ended);
   }
 }
 

@@ -1,5 +1,6 @@
 import type { LifecycleState } from "./endpoint-lifecycle-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
+import { watchCleanupScope } from "./endpoint-reply-waits.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import { randomUUID } from "node:crypto";
 import type { KV } from "@nats-io/kv";
@@ -209,8 +210,9 @@ export class EndpointDeliveryLease {
    *  reject. */
   private retireDeliveryLeaseWatch(iter: Awaited<ReturnType<KV["watch"]>>): void {
     try { iter.stop(); } catch { /* already closed with its connection */ }
-    if (!this.conn.nc || this.conn.nc.isClosed()) return;
-    const deleting = this.deps.deleteWatchConsumer(iter).catch((e: Error) => this.emitRecoverable(
+    const nc = this.conn.nc ?? this.conn.retiringConnection?.nc;
+    if (!nc || nc.isClosed()) return;
+    const deleting = watchCleanupScope.run(nc, () => this.deps.deleteWatchConsumer(iter)).catch((e: Error) => this.emitRecoverable(
       new Error(`a retired delivery lease watch consumer was not deleted (${e.message}); the broker reaps it at its inactive threshold`),
     ));
     this.leaseWatchDeletes.add(deleting);

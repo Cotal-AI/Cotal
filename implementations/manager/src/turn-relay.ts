@@ -1,16 +1,17 @@
 import { jetstream } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
-  EpEnvelopeError, rejectionText, digestIdToken, submissionFingerprint, goalRefOf,
+  AGENT_ASLEEP_CODE, AGENT_ASLEEP_DETAIL, EpEnvelopeError, rejectionText, digestIdToken, submissionFingerprint, goalRefOf, assertIdToken,
   bindGoal, createGoal, recordGoalIndex, clearGoalIndex, readGoalResult, readGoalStatus,
   readGoalSpec, commitGoalResult, requestGoalCancel, goalAlreadyTerminal, transitionGoal,
   settleGoalUncertain, GOAL_TERMINAL_STATES, MAX_SCHEDULE_MS, mintCheckpoint,
-  resumeCheckpoint, readCheckpointSettle, readCheckpointSpec, expireCheckpoint,
+  resumeCheckpoint, readCheckpointSettle, readCheckpointSpec, readCheckpointStatus, expireCheckpoint, throughOutages,
   type ActionContext, type GoalRef, type GoalIndexEntry, type GoalResultFact,
   type CheckpointSettleFact, type EpServeContext, type Connector,
 } from "@cotal-ai/core";
-import type { ManagedAgent } from "./manager.js";
+import type { ManagedAgent } from "./seat-types.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
+import { AcceptsUnderWay } from "./accepts-under-way.js";
 
 /** Cadence of the turn-deadline sweep while turns are pending: the poll that turns an elapsed
  *  hold's fire into its expired settle and commits the deadline terminal. Deadlines are
@@ -22,6 +23,9 @@ const TURN_SWEEP_MS = 5_000;
 export const TURN_ANSWER_RETENTION_MS = 5 * 60_000;
 /** The cancel reason of an inherited once task whose spawn has no succeeded terminal. */
 const NEVER_SERVED = "never served: the manager restarted before the spawn's readiness verdict";
+/** Why a turn ended `uncertain`: its seat reported an outcome in time, an answer or a once task's
+ *  failure, and no save of that outcome succeeded. */
+const ANSWER_NOT_SAVED = "the seat reported the turn's outcome before the deadline, but it was not saved; the work may have been done in part or in full";
 /** Said by every settle of an inherited once task whose seat this manager does not hold. */
 const UNHELD_SEAT = "the manager does not hold the seat; it may still be running";
 
@@ -53,10 +57,12 @@ export interface PendingTurn {
   deadlineAt?: number;
   holdToken?: string;
   holdEpoch: number;
+  managedRun?: string;
   /** Set on the task of a `once` seat. It is not served before the spawn's readiness verdict, and
    *  its terminal stops the seat. */
   once?: { deliverable: boolean };
-  /** The goal-chain link the caller declared (lang §5.3), mirrored into every terminal's data. */
+  /** The goal-chain link the caller declared (lang §5.3), mirrored into every terminal's data except
+   *  an `uncertain` one, which core reduces to its reason and details. */
   handoffFrom?: string;
   /** When the seat's `turn-pending` first served this turn. Until then the turn sweep repeats the
    *  seat's notice, because a seat that was offline when it went out never heard it. */
@@ -66,12 +72,16 @@ export interface PendingTurn {
    *  hold is only owner-expirable once due - SPEC 13.6 item 7), so the entry rides to its
    *  deadline; this stamp makes the deadline terminal say what actually happened. */
   seatDiedAt?: number;
+  /** Set once the turn sweep has read, past the deadline, that an answer claimed the hold. The hold
+   *  settles once, so it is not read again. */
+  holdClaimed?: true;
 }
 
 /** The turn relay's durable half of a pending entry, riding the goal-index `note` (opaque to
  *  core): what a successor incarnation needs beyond the acceptance floor to rebuild the relay. */
 interface TurnNote {
   payload: string;
+  managedRun?: string;
   /** Absent only when `once` is set and the task has no deadline. */
   deadlineAt?: number;
   holdEpoch: number;
@@ -91,20 +101,35 @@ interface TurnNote {
   spawn?: string;
 }
 
+function encodeTurnNote({ payload, managedRun, deadlineAt, holdEpoch, holdToken, handoffFrom }: {
+  payload: string; managedRun: string | undefined; deadlineAt: number; holdEpoch: number; holdToken: string; handoffFrom: string | undefined;
+}): string {
+  return JSON.stringify({
+    // Old Managers require a top-level payload. They must not rebuild this relay independently of V3.
+    ...(managedRun === undefined ? { payload } : { managedParticipant: { version: 1, runId: managedRun, payload } }),
+    deadlineAt, holdEpoch, holdToken, ...(handoffFrom !== undefined ? { handoffFrom } : {}),
+  });
+}
+
 function parseTurnNote(raw: string): TurnNote | undefined {
   let o: unknown;
   try { o = JSON.parse(raw); } catch { return undefined; }
   if (o === null || typeof o !== "object") return undefined;
   const n = o as Record<string, unknown>;
+  const managed = n.managedParticipant as { version?: unknown; runId?: unknown; payload?: unknown } | undefined;
+  const payload = managed === undefined ? n.payload : managed?.payload;
+  if (managed !== undefined && (managed?.version !== 1 || n.payload !== undefined || typeof managed.runId !== "string" ||
+      !/^run-[a-f0-9]{32}$/.test(managed.runId) || n.once !== undefined)) return undefined;
   if (n.once !== undefined && n.once !== true) return undefined;
-  if (typeof n.payload !== "string" || typeof n.holdEpoch !== "number") return undefined;
+  if (typeof payload !== "string" || typeof n.holdEpoch !== "number") return undefined;
   if (typeof n.deadlineAt !== "number" && !(n.once === true && n.deadlineAt === undefined)) return undefined;
   if (n.holdToken !== undefined && typeof n.holdToken !== "string") return undefined;
   if (n.handoffFrom !== undefined && typeof n.handoffFrom !== "string") return undefined;
   if (n.retire !== undefined && (n.once !== true || typeof n.retire !== "string")) return undefined;
   if (n.spawn !== undefined && (n.once !== true || typeof n.spawn !== "string")) return undefined;
   return {
-    payload: n.payload, holdEpoch: n.holdEpoch,
+    payload, holdEpoch: n.holdEpoch,
+    ...(typeof managed?.runId === "string" ? { managedRun: managed.runId } : {}),
     ...(typeof n.deadlineAt === "number" ? { deadlineAt: n.deadlineAt } : {}),
     ...(typeof n.holdToken === "string" ? { holdToken: n.holdToken } : {}),
     ...(typeof n.handoffFrom === "string" ? { handoffFrom: n.handoffFrom } : {}),
@@ -120,6 +145,10 @@ export interface OnceRetire {
   name: string;
   uid: string;
 }
+
+/** Who is behind a deliberate stop of a once seat: the principal that asked for its despawn, or the
+ *  parent whose exit reaped it. The task's cancel names it. */
+export type OnceStopper = { requester: string } | { parent: string };
 
 function retireOf(d: { seat: { name: string; uid: string }; retire?: string }): OnceRetire | undefined {
   return d.retire === undefined ? undefined : { connector: d.retire, name: d.seat.name, uid: d.seat.uid };
@@ -168,8 +197,12 @@ export interface TurnRelayDeps {
   goalWriter(): { ctx: ActionContext } | undefined;
   /** Returns the current serving connection and its active issuance epoch. */
   serviceServe(): { nc: NatsConnection; grant: { epoch: number } } | undefined;
+  /** Reads one checkpoint settle; injectable so focused cells drive the real reconciliation. */
+  readCheckpointSettle?(ref: { endpoint: string; token: string }): Promise<CheckpointSettleFact | undefined>;
   /** The configured space is fixed before the relay is constructed. */
   readonly space: string;
+  /** Whether the manager is stopping. No request waits for the broker any more then. */
+  stopping(): boolean;
   /** Reads the current persisted instance id, which startup resolves after manager construction. */
   managerInstanceId(): string;
   /** The admitted execution mode is fixed for this manager. */
@@ -184,6 +217,11 @@ export interface TurnRelayDeps {
   adoptsSeats(): boolean;
   /** Reports whether static reconciliation still owes a verdict for this exact lifecycle. */
   onceSeatReconciling(uid: string): boolean;
+  lastStoppedAt?(seat: PendingTurn["seat"]): number | undefined;
+  /** Says why a seat that is asleep, or whose stop for a sleep has begun, takes no new turn. */
+  sleepRefusal?(seat: { name: string; uid: string }): string | undefined;
+  /** Whether a restarted manager may still take this seat back from the one before it. */
+  takingOver?(seat: PendingTurn["seat"]): boolean;
   /** Refuses terminal writes whose accepted epoch is no longer current. */
   assertGoalWriterEpochCurrent(epoch: number): Promise<void>;
   /** Publishes advisory progress without changing the durable terminal outcome. */
@@ -196,6 +234,7 @@ export interface TurnRelayDeps {
   endOnceSeat(pending: PendingTurn, reason: string): void;
   /** Resolves only an exact owner, actor and lifecycle match in managed custody. */
   findManagedByTarget(target: { owner: string; actor: string; lifecycleUid: string }): ManagedAgent | undefined;
+  authorizeManagedRelay?(runId: string, driver: GoalRef["caller"], seat: PendingTurn["seat"]): Promise<void>;
   /** Stops the owned once seat and reaps its own helpers through normal lifecycle hooks. */
   stopOnceSeat(agent: ManagedAgent, reason: string): void;
   /** Records an exit watch that settles this seat task only after proved process exit. */
@@ -205,6 +244,9 @@ export interface TurnRelayDeps {
   /** Removes only the completed task key from the manager exit-watch index. */
   forgetOnceWatch(key: string): void;
 }
+
+/** Whom a turn is for: a managed seat, or a personal participant, which has no custody here. */
+type TurnTarget = { kind: "managed"; agent: Pick<ManagedAgent, "once">; name: string } | { kind: "personal"; name: string };
 
 /** Pending relays, retry answers, deadline sweeps and once-task debts for this manager. */
 export class TurnRelay {
@@ -232,18 +274,26 @@ export class TurnRelay {
    * window would hear `not-found` again.
    */
   private turnAcceptances = new Map<string, { acceptance: TurnAcceptance; ref?: GoalRef; leftoverSince?: number; settled?: { state: string; at: number } }>();
+  /** The goals whose acceptance is under way. A spawn's are held here too: one goal ID names one goal, whichever command it came with. */
+  readonly accepts = new AcceptsUnderWay();
   /** Every relayed turn awaiting its seat's yield, by {@link goalKey}. The seat's `turn-pending` pull
    *  scans it; the deadline sweep drives expiry; a seat reap stamps its entries `seatDiedAt`, which
    *  the deadline terminal carries as `agentDownAt` so the run reads that death as L4002.
    *  Rebuilt at boot from goal-index entries carrying a turn note. */
   private pendingTurns = new Map<string, PendingTurn>();
+  /** Turns whose accept has begun and is not over, so a sleep that starts meanwhile sees them. */
+  private readonly accepting = new Set<{ goalId: string; seat: { owner: string; actor: string; uid: string } }>();
   /** The deadline sweep behind {@link pendingTurns}: takes the hold's fire into an expired
    *  settle and commits the deadline terminal. Unref'd; idle when no turn is pending. */
   private turnSweepTimer?: ReturnType<typeof setInterval>;
+  private turnSettling?: Promise<void>;
+  /** One successful completion attempt per relay key. An answer reconciliation and the served
+   *  run-answer return can observe the same accepted answer together; both join this flight. */
+  private readonly turnCompletions = new Map<string, Promise<{ goalId: string; state: string }>>();
   /** Once tasks whose ending is owed, by {@link goalKey}: the task can no longer run (its seat's
    *  exit is proved, or it was never served), so it is cancelled if it has no terminal and its index
    *  entry is dropped. A settle that fails stays here and the turn sweep retries it. */
-  private readonly onceSettles = new Map<string, { ref: GoalRef; reason: string; retire?: OnceRetire; flight?: Promise<void> }>();
+  private readonly onceSettles = new Map<string, { ref: GoalRef; reason: string; retire?: OnceRetire; stoppedBy?: OnceStopper; flight?: Promise<void> }>();
   /** Once tasks a predecessor accepted, by seat uid, until this incarnation binds the seat or
    *  proves it gone. `readinessMs` bounds how long a seat no reconcile here can account for is
    *  waited for. */
@@ -259,13 +309,26 @@ export class TurnRelay {
   private get goalWriter(): ReturnType<TurnRelayDeps["goalWriter"]> { return this.deps.goalWriter(); }
   private get serviceServe(): ReturnType<TurnRelayDeps["serviceServe"]> { return this.deps.serviceServe(); }
   private get goalReconcileDone(): boolean { return this.deps.goalReconcileDone(); }
+  private checkpointSettle(ref: { endpoint: string; token: string }): Promise<CheckpointSettleFact | undefined> {
+    const read = this.deps.readCheckpointSettle;
+    if (read !== undefined) return read(ref);
+    const gw = this.goalWriter;
+    if (!gw) return Promise.resolve(undefined);
+    return readCheckpointSettle(gw.ctx.jsm, this.deps.space, ref);
+  }
 
   markReconciled(at: number): void { this.goalReconcileDoneAt = at; }
 
   hasAcceptance(key: string): boolean { return this.turnAcceptances.has(key); }
 
   pendingForSeat(c: { owner: string; actor: string; uid: string }): PendingTurn | undefined {
-    return [...this.pendingTurns.values()].find((p) => p.seat.owner === c.owner && p.seat.actor === c.actor && p.seat.uid === c.uid);
+    return [...this.pendingTurns.values()].find((p) => p.seatDiedAt === undefined && p.seat.owner === c.owner && p.seat.actor === c.actor && p.seat.uid === c.uid);
+  }
+
+  /** The goal of a turn that this seat holds, or that is just being accepted for it. */
+  turnForSeat(c: { owner: string; actor: string; uid: string }): string | undefined {
+    return this.pendingForSeat(c)?.goalId
+      ?? [...this.accepting].find(({ seat }) => seat.owner === c.owner && seat.actor === c.actor && seat.uid === c.uid)?.goalId;
   }
 
   pendingSeats(): PendingTurn["seat"][] {
@@ -288,16 +351,31 @@ export class TurnRelay {
    *  path (idempotent retry map, index-CAS-before-bind, create-only bindGoal) but runs it INLINE:
    *  there is no launch to hand off, so the accept either completes durably or unwinds its own
    *  bound goal with a `failed` terminal before refusing. */
-  async serveTurnGoal(
-    ctx: EpServeContext,
-    target: { kind: "managed"; agent: Pick<ManagedAgent, "once">; name: string } | { kind: "personal"; name: string },
-  ): Promise<TurnAcceptance> {
+  async serveTurnGoal(ctx: EpServeContext, target: TurnTarget, managedRun?: string): Promise<TurnAcceptance> {
     const gw = this.goalWriter;
     if (!gw) throw new EpEnvelopeError("unavailable", "the manager goal-writer connection is not standing; turn-as-action cannot accept (SPEC 13.6)");
     const serve = this.serviceServe;
     if (!serve) throw new EpEnvelopeError("unavailable", "the manager service endpoint is not serving; a turn's deadline hold is armed over its connection (SPEC 13.9)");
     if (!this.goalReconcileDone)
       throw new EpEnvelopeError("unavailable", "the manager is still reconciling accepted goals at boot; retry shortly (SPEC 13.6)");
+    const t = ctx.request.target!;
+    const accept = { goalId: ctx.request.id, seat: { owner: t.owner, actor: t.actor, uid: t.lifecycleUid } };
+    this.accepting.add(accept);
+    try {
+      return await this.accepts.join(goalKey(goalRefOf(ctx.subject, ctx.request.id)), ctx, () => this.acceptTurnGoal(ctx, target, gw, serve, managedRun));
+    } finally {
+      this.accepting.delete(accept);
+    }
+  }
+
+  /** The acceptance {@link serveTurnGoal} serves. */
+  private async acceptTurnGoal(
+    ctx: EpServeContext,
+    target: TurnTarget,
+    gw: { ctx: ActionContext },
+    serve: { nc: NatsConnection },
+    managedRun?: string,
+  ): Promise<TurnAcceptance> {
     const t = ctx.request.target!; // targeted command: the serve boundary enforced presence + currency
     const name = target.name;
     const goalId = ctx.request.id;
@@ -309,6 +387,8 @@ export class TurnRelay {
 
     const prior = this.turnAcceptances.get(key)?.acceptance;
     if (prior !== undefined) {
+      if (this.pendingTurns.get(key)?.seatDiedAt !== undefined)
+        throw new EpEnvelopeError("failed-precondition", `turn "${goalId}" cannot be accepted again after its process stopped`);
       if (prior.fingerprint !== fingerprint)
         throw new EpEnvelopeError("failed-precondition", `goal "${goalId}" was accepted under a different submission; one goalId never carries two specs (SPEC 13.6)`);
       return prior;
@@ -319,14 +399,16 @@ export class TurnRelay {
       throw new EpEnvelopeError("failed-precondition", `seat "${name}" is a once seat; it takes only the task it was spawned with`, undefined, "not-executed");
 
     const raw = (ctx.request.args ?? {}) as Record<string, unknown>;
-    const payload = String(raw.payload);
+    const rawPayload = String(raw.payload);
+    const payload = managedRun === undefined ? rawPayload : JSON.stringify({ ...JSON.parse(rawPayload), managedParticipant: true });
+    const seat = { name, owner: t.owner, actor: t.actor, uid: t.lifecycleUid };
     const deadlineAt = raw.deadlineAt === undefined ? acceptedAt + Number(raw.deadlineMs) : Number(raw.deadlineAt);
     if (deadlineAt <= acceptedAt)
       throw new EpEnvelopeError("deadline-exceeded", `goal "${goalId}" names a deadline already past (${new Date(deadlineAt).toISOString()}); a turn with no time left to serve it is never accepted (SPEC 13.6)`);
     const deadlineMs = deadlineAt - acceptedAt;
     const handoffFrom = raw.handoffFrom === undefined ? undefined : String(raw.handoffFrom);
     const holdToken = turnHoldToken(key);
-    const note = JSON.stringify({ payload, deadlineAt, holdEpoch: executor.epoch, holdToken, ...(handoffFrom !== undefined ? { handoffFrom } : {}) } satisfies TurnNote);
+    const note = encodeTurnNote({ payload, managedRun, deadlineAt, holdEpoch: executor.epoch, holdToken, handoffFrom });
 
     // A goal that already ENDED is never accepted again, whatever the retry carries: the bind is
     // create-only and outlives an unwind (the failed terminal, the cleared index), so a retry of an
@@ -337,6 +419,15 @@ export class TurnRelay {
     const ended = await readGoalResult(gw.ctx, ref);
     if (ended !== undefined)
       throw new EpEnvelopeError("failed-precondition", `goal "${goalId}" already ended ${ended.state}; a bound goal is never accepted again (SPEC 13.6)`);
+    if (managedRun !== undefined) {
+      await this.checkManagedRelay(managedRun, ref, seat);
+      if (Date.now() >= deadlineAt)
+        throw new EpEnvelopeError("deadline-exceeded", "the managed participant's delivery deadline elapsed during authorization", undefined, "not-executed");
+    }
+    // After the read above: this refusal says that nothing was submitted, and the agent may have ended the turn before it fell asleep.
+    const asleep = target.kind === "managed" ? this.deps.sleepRefusal?.({ name, uid: t.lifecycleUid }) : undefined;
+    if (asleep !== undefined)
+      throw new EpEnvelopeError("failed-precondition", asleep, [{ kind: AGENT_ASLEEP_DETAIL, code: AGENT_ASLEEP_CODE }], "not-executed");
     // Index-CAS-before-bind, exactly as spawn: the entry (floor + note) is the durable relay
     // record a successor rebuilds from, so it must exist before the acceptance is servable.
     const idx = await recordGoalIndex(gw.ctx, ref, executor.lifecycleUid, { name, owner: t.owner, actor: t.actor, uid: t.lifecycleUid, readinessDeadlineMs: deadlineMs }, note);
@@ -375,7 +466,7 @@ export class TurnRelay {
       // instance's own (`ept.<e>.<iid>.<epoch>.*.schedule`, SPEC 13.9) and the goal-writer holds
       // none. Measured on an auth mesh: minted over the goal-writer, the schedule publish was
       // broker-denied and every accept unwound.
-      await mintCheckpoint(gw.ctx.kv, jetstream(serve.nc), this.deps.space, {
+      await this.mintHold(gw, serve.nc, {
         ref: { endpoint: ref.endpoint, token: holdToken },
         instanceId: this.deps.managerInstanceId(),
         epoch: executor.epoch,
@@ -410,17 +501,21 @@ export class TurnRelay {
     }
     const pending: PendingTurn = {
       ref, goalId,
-      seat: { name, owner: t.owner, actor: t.actor, uid: t.lifecycleUid },
+      seat,
       payload, acceptedAt, deadlineAt,
       holdToken, holdEpoch: executor.epoch,
+      ...(managedRun !== undefined ? { managedRun } : {}),
       ...(handoffFrom !== undefined ? { handoffFrom } : {}),
     };
+    this.notePriorProcessStop(pending);
     this.pendingTurns.set(key, pending);
     this.ensureTurnSweep();
-    this.deps.noticeSeatTurns(pending.seat);
+    if (pending.seatDiedAt === undefined) this.deps.noticeSeatTurns(pending.seat);
     const acceptance: TurnAcceptance = { name, owner: t.owner, actor: t.actor, uid: t.lifecycleUid, goalId, fingerprint, deadlineAt, executor };
     this.turnAcceptances.set(key, { acceptance, ref });
     this.deps.emitGoalProgress(ref, executor.epoch, { phase: "relayed" });
+    if (pending.seatDiedAt !== undefined)
+      throw new EpEnvelopeError("failed-precondition", `turn "${goalId}" cannot be accepted after its process stopped`);
     return acceptance;
   }
   /** The seat's pull: every pending turn addressed to the CALLER's incarnation, oldest first.
@@ -451,12 +546,36 @@ export class TurnRelay {
     const now = Date.now();
     const head = [...this.pendingTurns.values()]
       .filter((p) => p.seat.owner === c.owner && p.seat.actor === c.actor && p.seat.uid === c.uid)
-      .filter((p) => (p.deadlineAt === undefined || now < p.deadlineAt) && p.once?.deliverable !== false)
+      .filter((p) => p.seatDiedAt === undefined && (p.deadlineAt === undefined || now < p.deadlineAt) && p.once?.deliverable !== false)
       .sort((x, y) => x.acceptedAt - y.acceptedAt)
       .slice(0, 1);
-    for (const p of head) p.pulledAt ??= now;
+    for (const p of head) if (p.managedRun === undefined) p.pulledAt ??= now;
     const turns = head.map((p) => ({ goalId: p.goalId, payload: p.payload, acceptedAt: p.acceptedAt, ...(p.deadlineAt !== undefined ? { deadlineAt: p.deadlineAt } : {}), ...(p.once ? { once: true as const } : {}) }));
     return { turns, notices: true };
+  }
+  /** Retire accepted ask attempts from the durable checkpoint settle before serving this seat's
+   *  head. The settle is shared by every answer route, including the runtime resolver. A resumed
+   *  checkpoint with no accepted answer and every non-ask relay remain pending. */
+  async reconcileAnsweredAsks(c: { owner: string; actor: string; uid: string }): Promise<void> {
+    if (!this.goalWriter && this.deps.readCheckpointSettle === undefined) return;
+    const candidates = [...this.pendingTurns.values()].filter((pending) =>
+      pending.seat.owner === c.owner && pending.seat.actor === c.actor && pending.seat.uid === c.uid);
+    for (const pending of candidates) {
+      let token: string | undefined;
+      try {
+        const payload = JSON.parse(pending.payload) as { ask?: { token?: unknown } };
+        if (typeof payload.ask?.token === "string" && payload.ask.token === pending.goalId) token = assertIdToken(payload.ask.token, "ask token");
+      } catch { /* An opaque turn is not an ask relay. */ }
+      if (token === undefined) continue;
+      try {
+        const settle = await this.checkpointSettle({ endpoint: pending.ref.endpoint, token });
+        if (settle?.settle !== "resumed" || settle.answerId === undefined) continue;
+        const key = goalKey(pending.ref);
+        if (this.pendingTurns.get(key) === pending) await this.completeTurnOnce(key, pending, "done");
+      } catch (error) {
+        console.error(`! answered ask relay ${pending.goalId} reconciliation: ${rejectionText(error)}`);
+      }
+    }
   }
   /** A seat names a turn by goal id alone when it yields, so one incarnation holding two callers'
    *  turns under one id could not say which of the two it answered. */
@@ -494,6 +613,77 @@ export class TurnRelay {
     if (key === undefined) throw new EpEnvelopeError("not-found", `no pending turn "${goalId}" on this manager`);
     const p = this.pendingTurns.get(key);
     if (!p) return this.settledTurnAnswer(key, goalId);
+    return await this.completeTurnOnce(key, p, status, to, yieldNote);
+  }
+  /** Retire the ask relay whose pause was just answered. The pause answer is the ask's result; this
+   *  terminal only releases the seat's serialized relay queue. Checkpoints keep waiting for their
+   *  explicit yield or deadline, and coordinates that do not identify one exact ask change nothing. */
+  async settleAnsweredAsk(args: { runId: string; stepKey: string; token: string }): Promise<boolean> {
+    const matches = [...this.pendingTurns.entries()].filter(([, pending]) => {
+      try {
+        const payload = JSON.parse(pending.payload) as { run?: unknown; step?: unknown; ask?: { token?: unknown } };
+        return pending.goalId === args.token && payload.run === args.runId && payload.step === args.stepKey && payload.ask?.token === args.token;
+      } catch { return false; }
+    });
+    if (matches.length === 0) return false;
+    if (matches.length > 1)
+      throw new EpEnvelopeError("internal", `more than one pending ask relay matches ${args.runId} ${args.stepKey}; none was settled`);
+    const [key, pending] = matches[0]!;
+    await this.completeTurnOnce(key, pending, "done");
+    return true;
+  }
+  /** Preserve an accepted run-answer result when retiring its relay fails. A later pull reconciles
+   *  the durable pause, and the relay deadline remains the final backstop. */
+  async afterRunAnswer(input: { runId: string; stepKey: string }, result: unknown): Promise<unknown> {
+    const token = (result as { token?: unknown } | null)?.token;
+    if (typeof token !== "string") return result;
+    try { await this.settleAnsweredAsk({ runId: input.runId, stepKey: input.stepKey, token }); }
+    catch (error) { console.error(`! answered ask relay settlement: ${rejectionText(error)}`); }
+    return result;
+  }
+  /** Reconcile durable answers before serving the current pending snapshot. */
+  async servePending(
+    c: { owner: string; actor: string; uid: string },
+    pending: () => ReturnType<TurnRelay["turnPendingFor"]>,
+  ): Promise<ReturnType<TurnRelay["turnPendingFor"]>> {
+    try { await this.reconcileAnsweredAsks(c); }
+    catch (error) { console.error(`! answered ask relay reconciliation: ${rejectionText(error)}`); }
+    const snapshot = pending();
+    const head = snapshot.turns[0];
+    if (head === undefined) return snapshot;
+    const key = this.seatTurnKey(c, head.goalId);
+    const entry = key === undefined ? undefined : this.pendingTurns.get(key);
+    if (entry?.managedRun === undefined) return snapshot;
+    try { await this.checkManagedRelay(entry.managedRun, entry.ref, entry.seat); }
+    catch (error) {
+      if (error instanceof EpEnvelopeError && ["expired", "permission-denied", "unimplemented"].includes(error.code))
+        return { turns: [], notices: true };
+      throw error;
+    }
+    if (this.pendingTurns.get(key!) !== entry || (head.deadlineAt !== undefined && Date.now() >= head.deadlineAt))
+      return { turns: [], notices: true };
+    entry.pulledAt ??= Date.now();
+    return snapshot;
+  }
+  private async checkManagedRelay(runId: string, ref: GoalRef, seat: PendingTurn["seat"]): Promise<void> {
+    if (!this.deps.authorizeManagedRelay)
+      throw new EpEnvelopeError("unavailable", "managed participation authority is unavailable", undefined, "not-executed");
+    await this.deps.authorizeManagedRelay(runId, ref.caller, seat);
+  }
+  private completeTurnOnce(key: string, pending: PendingTurn, status: string, to?: string, note?: string): Promise<{ goalId: string; state: string }> {
+    const current = this.turnCompletions.get(key);
+    if (current !== undefined) return current;
+    const flight = this.completeTurn(key, pending, status, to, note);
+    this.turnCompletions.set(key, flight);
+    void flight.finally(() => { if (this.turnCompletions.get(key) === flight) this.turnCompletions.delete(key); }).catch(() => {});
+    return flight;
+  }
+  /** Commit the successful terminal shared by an explicit seat yield and an accepted ask answer. */
+  private async completeTurn(key: string, p: PendingTurn, status: string, to?: string, yieldNote?: string): Promise<{ goalId: string; state: string }> {
+    const gw = this.goalWriter;
+    if (!gw) throw new EpEnvelopeError("unavailable", "the manager goal-writer connection is not standing (SPEC 13.6)");
+    if (p.seatDiedAt !== undefined) throw new EpEnvelopeError("expired", `turn "${p.goalId}" cannot yield after its process stopped`);
+    this.assertSeatTaken(p.seat);
     await this.claimTurnHold(p);
     const epoch = this.serviceServe?.grant.epoch ?? 0;
     await this.deps.assertGoalWriterEpochCurrent(epoch);
@@ -507,7 +697,8 @@ export class TurnRelay {
       ref: p.ref, now: at, cause: "complete", state: "succeeded", data,
       committer: { instanceId: this.deps.managerInstanceId(), epoch },
       executor: { lifecycleUid: p.seat.uid, epoch: 0 },
-      resolveCurrentEpoch: (target) => this.deps.turnExecutorEpoch(p.seat.name, p.seat.owner, p.seat.actor, target.lifecycleUid),
+      resolveCurrentEpoch: (target) => p.seatDiedAt === undefined
+        ? this.deps.turnExecutorEpoch(p.seat.name, p.seat.owner, p.seat.actor, target.lifecycleUid) : null,
     });
     this.deps.emitGoalProgress(p.ref, epoch, { phase: "terminal", state: fact.state, ...(fact.data !== undefined ? { data: fact.data } : {}) });
     // A once task's index entry is its seat's debt, dropped at the seat's proved exit.
@@ -518,7 +709,7 @@ export class TurnRelay {
     this.rememberSettledTurn(key, fact.state, at);
     if (p.once) this.deps.endOnceSeat(p, `yielded ${status}`);
     this.maybeStopTurnSweep();
-    return { goalId, state: fact.state };
+    return { goalId: p.goalId, state: fact.state };
   }
   /** A seat's answer for a turn no longer pending. A REPLY THAT WAS LOST IS NOT AN ANSWER THAT
    *  FAILED: the commit deleted the pending turn, so a retry found nothing and heard `not-found`,
@@ -541,6 +732,12 @@ export class TurnRelay {
       }
     }
     throw new EpEnvelopeError("not-found", `no pending turn "${goalId}" on this manager`);
+  }
+  /** The commit of a seat's answer proves that this manager holds the seat. While it may still take the seat back, the
+   *  answer is refused before its hold is claimed, as one that can pass, and the seat sends it again. */
+  private assertSeatTaken(seat: PendingTurn["seat"]): void {
+    if (this.deps.takingOver?.(seat) && this.deps.turnExecutorEpoch(seat.name, seat.owner, seat.actor, seat.uid) === null)
+      throw new EpEnvelopeError("unavailable", `the manager is still taking over ${seat.name}`, undefined, "not-executed");
   }
   /** Claim a pending turn's deadline hold before the seat's answer commits: one use, and a hold
    *  that already expired drives the deadline terminal instead and refuses the answer. A once task
@@ -581,6 +778,7 @@ export class TurnRelay {
     if (!p) return this.settledTurnAnswer(key, goalId);
     if (!p.once)
       throw new EpEnvelopeError("failed-precondition", `turn "${goalId}" is a run's turn; turn-unconfirmed reports only a once task, and a run's turn is offered again`);
+    this.assertSeatTaken(p.seat);
     await this.claimTurnHold(p);
     const epoch = this.serviceServe?.grant.epoch ?? 0;
     await this.deps.assertGoalWriterEpochCurrent(epoch);
@@ -650,11 +848,13 @@ export class TurnRelay {
     this.maybeStopTurnSweep();
     return { goalId, state: fact.state };
   }
-  /** Commit the deadline terminal for one pending turn whose hold settled EXPIRED: the deny's
-   *  predicate is that recorded settle, verified by core against the spec's goal binding. The map
-   *  delete is the idempotency latch (yield-loss and sweep race here); a commit failure after it
-   *  converges through the goal index at the next boot, the same narrow leg spawn leaves open. */
-  private async commitTurnDeadline(p: PendingTurn): Promise<void> {
+  /** Commit the deadline terminal for one pending turn. A hold that settled EXPIRED ends it `failed`:
+   *  the deny's predicate is that recorded settle, verified by core against the spec's goal binding.
+   *  With `unsaved`, the hold was claimed by an answer that never became a terminal, so the turn ends
+   *  `uncertain` (SPEC 13.6 item 6). The map delete is the idempotency latch (yield-loss and sweep
+   *  race here); a commit failure after it converges through the goal index at the next boot, the
+   *  same narrow leg spawn leaves open. */
+  private async commitTurnDeadline(p: PendingTurn, unsaved = false): Promise<void> {
     const gw = this.goalWriter;
     if (!gw) return;
     const key = goalKey(p.ref);
@@ -664,7 +864,10 @@ export class TurnRelay {
     const epoch = this.serviceServe?.grant.epoch ?? 0;
     try {
       await this.deps.assertGoalWriterEpochCurrent(epoch);
-      const { fact } = await commitGoalResult(gw.ctx, { ref: p.ref, now: Date.now(), cause: "deny", denial: { kind: "hold-expired", token: p.holdToken! }, data: { reason: "turn-deadline", ...(p.seatDiedAt !== undefined ? { agentDownAt: p.seatDiedAt } : {}), ...(p.handoffFrom !== undefined ? { handoffFrom: p.handoffFrom } : {}), ...(this.onceSeatUnheld(p) ? { seat: UNHELD_SEAT } : {}) }, committer: { instanceId: this.deps.managerInstanceId(), epoch } });
+      const committer = { instanceId: this.deps.managerInstanceId(), epoch };
+      const data = { reason: unsaved ? ANSWER_NOT_SAVED : "turn-deadline", ...(p.seatDiedAt !== undefined ? { agentDownAt: p.seatDiedAt } : {}), ...(p.handoffFrom !== undefined ? { handoffFrom: p.handoffFrom } : {}), ...(this.onceSeatUnheld(p) ? { seat: UNHELD_SEAT } : {}) };
+      const commit = { ref: p.ref, now: Date.now(), data, committer };
+      const { fact } = await commitGoalResult(gw.ctx, unsaved ? { ...commit, cause: "readiness" } : { ...commit, cause: "deny", denial: { kind: "hold-expired", token: p.holdToken! } });
       this.deps.emitGoalProgress(p.ref, epoch, { phase: "terminal", state: fact.state, ...(fact.data !== undefined ? { data: fact.data } : {}) });
       // Remember BEFORE the index clear: a late yield that arrives after the pending latch
       // (the delete at the top of this function) and after this CAS has to name this terminal.
@@ -685,17 +888,23 @@ export class TurnRelay {
     }
     this.maybeStopTurnSweep();
   }
-  /** The reap hook: a pending turn addressed to the reaped INCARNATION is MARKED dead, never
+  /** The reap hook: a pending run turn addressed to the reaped INCARNATION is MARKED dead, never
    *  settled early - no honest terminal exists for it (a completion must prove the executor's
    *  live currency, and the hold is only expirable once due), so the entry rides to its deadline
    *  and the deny then records both facts. The addressee's own client observes the death from
-   *  presence long before that, which is the run's L4002. */
-  failSeatTurns(name: string, uid: string): void {
+   *  presence long before that, which is the run's L4002. A once task is left out: its seat's
+   *  proved exit cancels it, and this hook runs before that exit is proved. */
+  failSeatTurns(name: string, uid: string, at = Date.now()): void {
     for (const p of this.pendingTurns.values()) {
-      if (p.seat.name !== name || p.seat.uid !== uid || p.seatDiedAt !== undefined) continue;
-      p.seatDiedAt = Date.now();
+      if (p.once !== undefined || p.seat.name !== name || p.seat.uid !== uid || p.seatDiedAt !== undefined) continue;
+      p.seatDiedAt = at;
       console.error(`turn ${p.goalId}: addressed seat ${name}/${uid} died before yielding; the deadline terminal will record it`);
     }
+  }
+
+  private notePriorProcessStop(p: PendingTurn): void {
+    const stoppedAt = p.once ? undefined : this.deps.lastStoppedAt?.(p.seat);
+    if (stoppedAt !== undefined && p.acceptedAt <= stoppedAt) p.seatDiedAt = stoppedAt;
   }
   /** Settle one DUE hold as its owner: the manager minted it, so once the deadline has passed it
    *  expires the pause itself ({@link expireCheckpoint}, the guard-hold precedent) rather than
@@ -747,7 +956,8 @@ export class TurnRelay {
     this.turnSweepTimer = undefined;
   }
   /** Drive every elapsed pending turn to its deadline terminal. Only entries at/past their own
-   *  `deadlineAt` are read at all; a `resumed` settle is a yield mid-commit and is left alone. */
+   *  `deadlineAt` are read at all. A `resumed` settle is a yield that claimed the hold: its save, or
+   *  the seat's retry of it, has until {@link TURN_ANSWER_RETENTION_MS} past the deadline to land. */
   private async sweepTurnDeadlines(): Promise<void> {
     const now = Date.now();
     // A settled answer is kept only as long as a lost reply could still be retried under it.
@@ -767,7 +977,7 @@ export class TurnRelay {
     // Repeat the notice until it does; a seat that pulled is not told again for that turn.
     const heads = new Map<string, PendingTurn>();
     for (const p of this.pendingTurns.values()) {
-      if ((p.deadlineAt !== undefined && now >= p.deadlineAt) || p.once?.deliverable === false) continue;
+      if (p.seatDiedAt !== undefined || (p.deadlineAt !== undefined && now >= p.deadlineAt) || p.once?.deliverable === false) continue;
       const k = `${p.seat.owner}.${p.seat.actor}.${p.seat.uid}`;
       const h = heads.get(k);
       if (h === undefined || p.acceptedAt < h.acceptedAt) heads.set(k, p);
@@ -775,12 +985,23 @@ export class TurnRelay {
     for (const p of heads.values()) if (p.pulledAt === undefined) this.deps.noticeSeatTurns(p.seat);
     for (const stop of this.onceStops.values()) if (!stop.told) this.deps.noticeSeatTurns(stop);
     for (const owed of [...this.onceSettles.values()]) if (!owed.flight) void this.settleOnceTurn(owed.ref, owed.reason);
+    this.turnSettling ??= this.settleElapsedTurns(now).finally(() => { this.turnSettling = undefined; });
+    await this.turnSettling;
+  }
+  /** One pass at a time: it reads each turn over the goal-writer connection in turn, so over a slow
+   *  link it can outlast the sweep interval, and overlapping passes would only repeat its reads. */
+  private async settleElapsedTurns(now: number): Promise<void> {
     if (this.onceInherited.size > 0) await this.settleInheritedOnce().catch((e) => console.error(`! inherited once tasks: ${rejectionText(e)}`));
     for (const p of [...this.pendingTurns.values()]) {
       if (p.deadlineAt === undefined || now < p.deadlineAt) continue;
       try {
-        const settle = await this.expireTurnHold(p);
-        if (settle?.settle === "expired") await this.commitTurnDeadline(p);
+        if (!p.holdClaimed) {
+          const settle = await this.expireTurnHold(p);
+          if (settle?.settle === "expired") await this.commitTurnDeadline(p);
+          if (settle?.settle !== "resumed") continue;
+          p.holdClaimed = true;
+        }
+        if (now - p.deadlineAt >= TURN_ANSWER_RETENTION_MS) await this.commitTurnDeadline(p, true);
       } catch (e) { console.error(`! turn deadline sweep for ${p.goalId}: ${rejectionText(e)}`); }
     }
   }
@@ -826,6 +1047,7 @@ export class TurnRelay {
       ref: entry.ref, goalId: entry.ref.goalId,
       seat: { name: entry.allocated.name, owner: entry.allocated.owner, actor: entry.allocated.actor, uid: entry.allocated.uid },
       payload: parsed.payload,
+      ...(parsed.managedRun !== undefined ? { managedRun: parsed.managedRun } : {}),
       acceptedAt: spec.value.acceptedAt,
       holdEpoch: parsed.holdEpoch,
       ...(parsed.deadlineAt !== undefined ? { deadlineAt: parsed.deadlineAt, holdToken: parsed.holdToken ?? turnHoldToken(entry.ref.goalId) } : {}),
@@ -833,15 +1055,19 @@ export class TurnRelay {
       // An inherited once task is served again only once its seat is bound to this incarnation.
       ...(parsed.once ? { once: { deliverable: false } } : {}),
     };
-    // The hold is the relay's bounded ending, minted AFTER the index entry and the goal record,
-    // so a crash between them leaves a goal with no hold: nothing could ever settle it, and the
-    // sweep would report the same missing pause every tick. Left unsettled, said once.
-    if (p.holdToken !== undefined && (await readCheckpointSpec(gw.ctx.kv, { endpoint: p.ref.endpoint, token: p.holdToken })) === undefined) {
-      // A once task's hold is minted before its seat launches, so without one no seat ever ran it:
-      // the task is cancelled and its entry dropped, with nothing launched to prove gone.
-      if (parsed.once) { await this.settleOnceTurn(p.ref, "launch-failed"); return; }
-      console.error(`turn reconcile ${p.goalId}: its deadline hold was never minted (the accept crashed before it); left unsettled`);
-      return;
+    // Mint writes the spec before the status. Owner expiry needs the status to settle the hold.
+    if (p.holdToken !== undefined) {
+      const hold = { endpoint: p.ref.endpoint, token: p.holdToken };
+      if ((await readCheckpointSpec(gw.ctx.kv, hold)) === undefined) {
+        // A once task's hold is minted before its seat launches, so without one no seat ever ran it.
+        if (parsed.once) { await this.settleOnceTurn(p.ref, "launch-failed"); return; }
+        console.error(`turn reconcile ${p.goalId}: its deadline hold has no checkpoint spec; left unsettled`);
+        return;
+      }
+      if (!parsed.once && (await readCheckpointStatus(gw.ctx.kv, hold)) === undefined) {
+        console.error(`turn reconcile ${p.goalId}: its deadline hold has no checkpoint status; left unsettled`);
+        return;
+      }
     }
     // A once task whose spawn has no succeeded terminal was never served, whatever seat exists:
     // it is cancelled, its row is not rebuilt so a later pull finds nothing, and its seat is
@@ -852,6 +1078,7 @@ export class TurnRelay {
       return;
     }
     const key = goalKey(p.ref);
+    this.notePriorProcessStop(p);
     this.pendingTurns.set(key, p);
     // THE ACCEPTANCE TOO, or the adopted turn's answer is never remembered: `rememberSettledTurn`
     // writes only against an acceptance this incarnation holds, and adoption rebuilt the pending
@@ -885,6 +1112,12 @@ export class TurnRelay {
   // seat's proved exit cancels a task that has none. Until that exit, the task's index entry is the
   // seat's debt: a successor finds it there.
 
+  /** Mint a turn's deadline hold. Its records ride the goal-writer's connection and its `.schedule` request `serveNc`,
+   *  which waits for the broker here. Minting the same hold twice arms it once. */
+  private async mintHold(gw: { ctx: ActionContext }, serveNc: NatsConnection, hold: Parameters<typeof mintCheckpoint>[3]): Promise<void> {
+    await throughOutages(serveNc, () => mintCheckpoint(gw.ctx.kv, jetstream(serveNc), this.deps.space, hold), () => this.deps.stopping());
+  }
+
   /** Accept a once spawn's task, inline in the spawn's accept seam: nothing has launched yet, so a
    *  refusal here fails the spawn and leaves no seat. Mirrors {@link serveTurnGoal}'s accept, with
    *  the goal ref and the seat given rather than read off a request. A task with no deadline mints
@@ -908,7 +1141,8 @@ export class TurnRelay {
     const { payload, note } = onceTurnNote({ prompt: o.prompt, spawner: o.spawner, holdEpoch: o.executor.epoch, ...(deadlineAt !== undefined ? { deadlineAt, holdToken } : {}), ...(o.retire !== undefined ? { retire: o.retire } : {}), spawn: o.spawnRef.goalId });
     const { seat } = o;
     const idx = await recordGoalIndex(gw.ctx, ref, o.executor.lifecycleUid, { name: seat.name, owner: seat.owner, actor: seat.actor, uid: seat.uid, readinessDeadlineMs: o.readinessDeadlineMs }, note);
-    if (!idx.recorded)
+    // An entry of its own that landed while its answer was lost is refused the second time. It names this start's agent.
+    if (!idx.recorded && idx.existing.allocated?.uid !== seat.uid)
       throw new EpEnvelopeError("failed-precondition", `once: the task goal "${ref.goalId}" is already recorded; a spawn accepts its task once (SPEC 13.6)`);
     const b = await bindGoal(gw.ctx, ref, o.fingerprint);
     if (!b.bound) {
@@ -928,7 +1162,7 @@ export class TurnRelay {
         target: { owner: seat.owner, actor: seat.actor, lifecycleUid: seat.uid, mappingRevision: 0 },
       });
       if (deadlineAt !== undefined)
-        await mintCheckpoint(gw.ctx.kv, jetstream(serve!.nc), this.deps.space, {
+        await this.mintHold(gw, serve!.nc, {
           ref: { endpoint: ref.endpoint, token: holdToken! },
           instanceId: this.deps.managerInstanceId(),
           epoch: o.executor.epoch,
@@ -967,19 +1201,19 @@ export class TurnRelay {
     this.deps.noticeSeatTurns(p.seat);
   }
   /** End a once task that can no longer run: once its connector, when it has a `retire` hook, proves
-   *  the seat's launched processes gone, cancel the task with `reason` if it has no terminal yet,
-   *  then drop its index entry. One flight per task; a failure keeps it in {@link onceSettles} and
-   *  the turn sweep retries it. */
-  settleOnceTurn(ref: GoalRef, reason: string, retire?: OnceRetire): Promise<void> {
+   *  the seat's launched processes gone, cancel the task with `reason` and `stoppedBy` if it has no
+   *  terminal yet, then drop its index entry. One flight per task; a failure keeps it in
+   *  {@link onceSettles} and the turn sweep retries it. */
+  settleOnceTurn(ref: GoalRef, reason: string, retire?: OnceRetire, stoppedBy?: OnceStopper): Promise<void> {
     const key = goalKey(ref);
-    const owed = this.onceSettles.get(key) ?? { ref, reason, ...(retire !== undefined ? { retire } : {}) };
+    const owed = this.onceSettles.get(key) ?? { ref, reason, ...(retire !== undefined ? { retire } : {}), ...(stoppedBy !== undefined ? { stoppedBy } : {}) };
     if (owed.flight) return owed.flight;
     this.onceSettles.set(key, owed);
     const flight = this.runOnceSettle(key, owed).finally(() => { owed.flight = undefined; });
     owed.flight = flight;
     return flight;
   }
-  private async runOnceSettle(key: string, owed: { ref: GoalRef; reason: string; retire?: OnceRetire }): Promise<void> {
+  private async runOnceSettle(key: string, owed: { ref: GoalRef; reason: string; retire?: OnceRetire; stoppedBy?: OnceStopper }): Promise<void> {
     const gw = this.goalWriter;
     if (!gw) return;
     // The pending entry is the latch the yield and the deadline race on; a task settled here is
@@ -998,7 +1232,7 @@ export class TurnRelay {
       // A seat whose exit is proved may have left processes of its own running the task: the task
       // is not recorded as ended, nor its debt cleared, before they are proved gone.
       const retired = owed.retire === undefined ? undefined : await this.deps.retireOnceSeat(owed.retire);
-      await this.commitOnceCancel(owed.ref, owed.reason);
+      await this.commitOnceCancel(owed.ref, owed.reason, owed.stoppedBy);
       await clearGoalIndex(gw.ctx, owed.ref);
       this.onceSettles.delete(key);
       this.deps.forgetOnceWatch(key);
@@ -1009,15 +1243,29 @@ export class TurnRelay {
     }
     this.maybeStopTurnSweep();
   }
-  /** Cancel a once task with `reason` unless it already has a terminal. */
-  async commitOnceCancel(ref: GoalRef, reason: string): Promise<void> {
+  /** The latest {@link commitOnceCancel} call per task, by {@link goalKey}. */
+  private readonly onceCancels = new Map<string, Promise<void>>();
+  /** Cancel a once task with `reason`, naming who is behind a deliberate stop of its seat, unless it
+   *  already has a terminal. Calls for one task run one after another: a failed spawn and its seat's
+   *  exit both cancel the task, and two overlapping calls would both read a status short of
+   *  `cancelling` and both try to move it there. */
+  commitOnceCancel(ref: GoalRef, reason: string, stoppedBy?: OnceStopper): Promise<void> {
+    const key = goalKey(ref);
+    const prior = this.onceCancels.get(key);
+    const call = (prior ?? Promise.resolve()).catch(() => {}).then(() => this.cancelOnce(ref, reason, stoppedBy));
+    this.onceCancels.set(key, call);
+    const forget = () => { if (this.onceCancels.get(key) === call) this.onceCancels.delete(key); };
+    call.then(forget, forget);
+    return call;
+  }
+  private async cancelOnce(ref: GoalRef, reason: string, stoppedBy?: OnceStopper): Promise<void> {
     const gw = this.goalWriter!;
     if ((await readGoalResult(gw.ctx, ref)) !== undefined) return;
     const epoch = this.serviceServe?.grant.epoch ?? 0;
     await this.deps.assertGoalWriterEpochCurrent(epoch);
     if ((await readGoalStatus(gw.ctx, ref))?.value.state !== "cancelling")
       await transitionGoal(gw.ctx, ref, "cancelling", { fields: { cancelMode: "terminate" } });
-    const { fact } = await commitGoalResult(gw.ctx, { ref, now: Date.now(), cause: "cancel", data: { cancelledBy: "manager", reason }, committer: { instanceId: this.deps.managerInstanceId(), epoch } });
+    const { fact } = await commitGoalResult(gw.ctx, { ref, now: Date.now(), cause: "cancel", data: { cancelledBy: "manager", reason, ...stoppedBy }, committer: { instanceId: this.deps.managerInstanceId(), epoch } });
     this.deps.emitGoalProgress(ref, epoch, { phase: "terminal", state: fact.state, ...(fact.data !== undefined ? { data: fact.data } : {}) });
     this.rememberSettledTurn(goalKey(ref), fact.state, Date.now());
   }

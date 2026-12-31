@@ -85,6 +85,12 @@ try {
   check("J17 the system ID comes from a TPM, UEFI or the registry, and another process reads the same one",
     [1, 2, 3].includes(system.source) && /^(?:[0-9a-f]{2})+$/.test(system.id) && JSON.stringify(win32ProcessBinding().systemId()) === JSON.stringify(system) &&
     JSON.stringify(other) === JSON.stringify(system), { source: system.source, otherSource: other?.source });
+  const stored = win32ProcessBinding().accountPath();
+  const asked = JSON.parse(execFileSync(join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); ConvertTo-Json -Compress @([string][Environment]::GetEnvironmentVariable('Path','Machine'), [string][Environment]::GetEnvironmentVariable('Path','User'))"],
+    { encoding: "utf8", env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:COTAL_|PSModulePath$)/i.test(key))) })) as [string, string];
+  check("J18 the stored PATH is what Windows' own reader answers, the computer's and this account's",
+    (stored.machine?.length ?? 0) > 0 && (stored.machine ?? "") === asked[0] && (stored.user ?? "") === asked[1], { computer: [stored.machine?.length, asked[0].length], account: [stored.user?.length, asked[1].length] });
   check("J2 a job reader before any launch refuses", (await one.call("jobProcesses")).error === "this process holds no launched job");
   const missing = await one.call("launch", { ...launchOptions(join(root, "absent", "one.log")) });
   check("J3 a launch whose log cannot be opened fails and holds no job", missing.error?.startsWith("CreateFileW(log) failed") === true && (await one.call("rootExit")).error === "this process holds no launched job", missing);

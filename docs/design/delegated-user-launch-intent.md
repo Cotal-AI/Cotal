@@ -279,6 +279,8 @@ export function joinOrStartDelegatedUserIntent(
 export type ObservePlatformControlAssignment = (space: string, accountPublicKey: string) => Promise<PlatformControlAssignment | null>;
 
 export interface AuthorizeDelegatedUserIntentAdmissionArgs {
+  /** Leader state from the auth service that owns this host's space. */
+  resolvePluginChannelState: (space: string) => Promise<{ enabled: boolean }>;
   request: DelegatedUserIntentRequest;
   space: string;
   accountPublicKey: string;
@@ -414,8 +416,10 @@ own route. One admission runs in this order, and every refusal writes nothing:
    and revision and the gate's process epoch. A missing, revoked or foreign assignment, or a gate
    that names another principal, is `permission-denied`. A gate that is not open is
    `failed-precondition`. An observer error is `unavailable`.
-5. Launch: the target's read list is resolved with `resolveReadAcl` (`@cotal-ai/core`), the
-   function `provisionAgentDurables` resolves it with, so an empty `allowSubscribe` reads exactly
+5. Launch: `resolvePluginChannelState(space)` reads the plugin channel state from the owning auth
+   service's leader. A failed read is `unavailable`. With that state, the target's read list is
+   resolved with `resolveReadAcl` (`@cotal-ai/core`), the same function `provisionAgentDurables`
+   uses, so an empty `allowSubscribe` reads exactly
    `subscribe`, and a subscription outside the resolved list is `permission-denied`. The target's
    scope, resolved read list, post list and role must pass `assertWithinSpawnerGrant` as a dry check
    against the parent `<owner>.<actor>`, refused with the walk's own sentence. The authoritative

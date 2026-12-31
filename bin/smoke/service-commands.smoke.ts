@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 
 const WT = join(import.meta.dirname, "..", "..");
@@ -108,7 +108,8 @@ const adapter: LocalProcess = {
     optionsSchema: { type: "object", additionalProperties: false, required: ["root", "token"], properties: {
       root: { type: "string", description: "the root" },
       token: { type: "string", description: "a required option with no default" },
-      count: { type: "integer", description: "a number with a default" },
+      count: { type: "integer", minimum: 1, maximum: 9, description: "a number with a default" },
+      ratio: { type: "number", exclusiveMinimum: 0, maximum: 1, description: "a number above zero" },
       server: { type: "string", description: "the broker" },
       creds: { type: "string", description: "a file the space keeps" },
       logFile: { type: "string", description: "a camelCase option, taken as --log-file" },
@@ -120,6 +121,7 @@ registry.register(adapter, preset);
 const flags = servicePresetFlags(preset);
 const flag = (name: string) => flags.find((row) => row.name === name)?.description ?? "";
 check("help shows each defaulted option's default", flag("root").includes("(default: this space's root)") && flag("count").includes("(default: 3)") && flag("creds").includes("(default: this space's fixture.creds)"), flags);
+check("help shows the range a numeric option takes, before its default", flag("count") === "a number with a default (1 to 9) (default: 3)" && flag("ratio") === "a number above zero (more than 0, at most 1)", flags);
 check("  and no default for an option that has none", !flag("token").includes("(default:"), flag("token"));
 check("a camelCase option takes its dashed flag, as `cotal up --log-file` spells it", flags.some((row) => row.name === "log-file") && !flags.some((row) => row.name === "logFile"), flags.map((row) => row.name));
 
@@ -131,13 +133,15 @@ check("a start missing an option with no default refuses naming its flag, and ea
 const added = refusal(() => servicePresetDefinition(preset, SPACE, {}, root));
 check("  and the add form repeats its own command line", added?.remedy?.startsWith("cotal service add <name> --preset fixture --token ") === true, added);
 const unregistered = refusal(() => presetDefaultOptions(preset, SPACE, root, { token: "t" }, false));
-check("a broker default with no registered space refuses and names the flag", unregistered?.code === "DEPENDENCY_UNAVAILABLE" && unregistered.message.includes("--server") && unregistered.remedy?.includes("pass --server <url>") === true, unregistered);
+check("a broker default with no registered space refuses and names the flag", unregistered?.code === "DEPENDENCY_UNAVAILABLE" && unregistered.message.includes("--server") && unregistered.remedy?.includes("pass --server <url>") === true && unregistered.remedy.includes("original command") && !unregistered.remedy.includes("cotal up"), unregistered);
 const SERVER = `nats://127.0.0.1:${await freePort()}`;
 recordMesh({ space: SPACE, server: SERVER, root, mode: "open", ts: new Date().toISOString() });
 const absent = refusal(() => presetDefaultOptions(preset, SPACE, root, { token: "t" }, false));
 const creds = presetMaterialPath("fixture.creds", SPACE, root, false);
 check("a file default the space does not keep refuses, naming the file and the flag, and invents none",
-  absent?.code === "DEPENDENCY_UNAVAILABLE" && absent.message.includes(creds) && absent.message.includes("does not exist yet") && absent.remedy?.includes("pass --creds <file>") === true, absent);
+  absent?.code === "DEPENDENCY_UNAVAILABLE" && absent.message.includes(creds) && absent.message.includes("does not exist yet") && absent.remedy?.includes("pass --creds <file>") === true && absent.remedy.includes(`space show ${SPACE}`) && !absent.remedy.includes("cotal up"), absent);
+const extra = refusal(() => presetDefaultOptions(preset, SPACE, root, { token: "t", "new-instance": true }, false));
+check("an additional instance cannot take file flags, so the remedy identifies the first-start alternative", extra?.remedy?.includes("to configure a first start instead, remove `--new-instance` and pass --creds <file>") === true, extra);
 mkdirSync(dirname(creds), { recursive: true, mode: 0o700 });
 writeFileSync(creds, "fixture\n", { mode: 0o600 });
 const filledMissing = refusal(() => servicePresetDefinition(preset, SPACE, {}, root, "start"));
@@ -196,7 +200,9 @@ check("supervise is hidden", command("supervise")?.hidden === true);
 const env: NodeJS.ProcessEnv = { ...process.env };
 for (const key of Object.keys(env)) if (key.startsWith("COTAL_") || key === "INVOCATION_ID") delete env[key];
 Object.assign(env, { HOME: home, USERPROFILE: home, COTAL_HOME: join(home, ".cotal"), XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1", COLUMNS: "200" });
-const cotal = (args: string[]) => spawnSync(process.execPath, ["--import", TSX_LOADER, BIN, ...args], { cwd: root, env, encoding: "utf8", timeout: 120_000 });
+// `cotal service add` refuses a bare program name behind a relative PATH entry, and `pnpm exec` puts one first.
+env.PATH = (process.env.PATH ?? "").split(delimiter).filter((entry) => isAbsolute(entry)).join(delimiter);
+const cotal = (args: string[], commandEnv = env) => spawnSync(process.execPath, ["--import", TSX_LOADER, BIN, ...args], { cwd: root, env: commandEnv, encoding: "utf8", timeout: 120_000 });
 const out = (run: ReturnType<typeof cotal>) => `${run.stdout ?? ""}${run.stderr ?? ""}`;
 const definitions = () => {
   const run = cotal(["service", "--space", SPACE, "--json"]);
@@ -215,6 +221,10 @@ try {
   check("cotal manager start --help shows its own usage and the manager preset's options with their defaults",
     startHelp.status === 0 && out(startHelp).includes("cotal manager start [--runtime <name>]") && out(startHelp).includes('(default: "pty")') && out(startHelp).includes("--roster"), out(startHelp));
   check("  and none of service add's definition flags", !/--preset\b|--file\b|--new-instance\b|--exec\b/.test(out(startHelp)), out(startHelp));
+  const managerHelpWithOptions = cotal(["help", "--", "mgr", "--space", "help-audit", "start"]);
+  check("explicit manager start help resolves the alias and skips the leading space option",
+    managerHelpWithOptions.status === 0 && managerHelpWithOptions.stderr === "" && managerHelpWithOptions.stdout === startHelp.stdout,
+    out(managerHelpWithOptions));
 
   const managerStartPath = ["service", "start", "manager"];
   const managerPresetHelp = cotal([...managerStartPath, "--help"]);
@@ -224,6 +234,9 @@ try {
   check("both manager preset help forms keep --runtime and omit the web-only option",
     managerPresetHelp.status === 0 && managerHelpCommand.status === 0 && managerPresetHelp.stdout === managerHelpCommand.stdout
     && /^  --runtime <string>/m.test(managerPresetHelp.stdout) && !noOpenOption.test(managerPresetHelp.stdout), out(managerPresetHelp));
+  check("  and say which numbers each numeric option takes",
+    /^  --console-port <integer> .*\(0 to 65535\)$/m.test(managerPresetHelp.stdout) && /^  --ws-port <integer> .*\(1 to 65535\)$/m.test(managerPresetHelp.stdout)
+    && /^  --max-sessions <integer> .*\(at least 1\)$/m.test(managerPresetHelp.stdout), out(managerPresetHelp));
   check("the manager preset refuses --no-open without listing it in the usage help",
     managerStartRefusal.status === 1 && managerStartRefusal.stdout === "" && managerStartRefusal.stderr.includes("--no-open belongs to service start web")
     && managerStartRefusal.stderr.endsWith(managerPresetHelp.stdout) && !noOpenOption.test(managerStartRefusal.stderr), out(managerStartRefusal));
@@ -232,6 +245,13 @@ try {
     const result = cotal(args);
     check(`cotal ${args.join(" ")} ${showsNoOpen ? "lists" : "omits"} --no-open`,
       result.status === 0 && noOpenOption.test(result.stdout) === showsNoOpen, out(result));
+  }
+  const idleExitOption = /^  --idle-exit <seconds>(?: |$)/m;
+  for (const [name, showsIdleExit] of [[undefined, true], ["manager", true], ["web", false], ["broker", false], ["hello", false]] as const) {
+    const args = ["service", "start", ...(name === undefined ? [] : [name]), "--help"];
+    const result = cotal(args);
+    check(`cotal ${args.join(" ")} ${showsIdleExit ? "lists" : "omits"} --idle-exit`,
+      result.status === 0 && idleExitOption.test(result.stdout) === showsIdleExit, out(result));
   }
 
   for (const args of [["manager", "install", "--help"], ["help", "manager", "install"]]) {
@@ -242,16 +262,22 @@ try {
         && !out(installHelp).includes("start it at login"), out(installHelp));
   }
 
-  for (const verb of ["status", "stop"]) {
+  for (const verb of ["status", "stop", "restart"]) {
     const absent = cotal(["manager", verb, "--space", SPACE, "--json"]);
     const error = JSON.parse(absent.stdout).error;
     check(`cotal manager ${verb} with no manager started names a start in the same space`,
       absent.status === 2 && error?.code === "TARGET_NOT_FOUND" && error.message.includes(`no manager has been started in space ${SPACE}`) && error.remedy === `start it with \`cotal manager start --space ${SPACE}\``, out(absent));
   }
 
-  const install = cotal(["manager", "install", "--space", SPACE, "--dry-run"]);
-  check("cotal manager install refuses before any effect and names a unit of your own running manager start --foreground",
-    install.status === 2 && out(install).includes("UNSUPPORTED") && out(install).includes("cotal manager install is not supported yet") && out(install).includes("manager start --foreground --space servicecommands") && out(install).includes("KillMode=mixed"), out(install));
+  for (const flags of [[], ["--dry-run"]]) {
+    const install = cotal(["manager", "install", "--space", SPACE, ...flags]);
+    const text = out(install);
+    const next = flags.length ? text.includes(`\`cotal service --space ${SPACE}\``) && !/ExecStart=|KillMode=mixed/.test(text) : process.platform === "win32"
+      ? ["cotal", "pnpm cotal"].some(cli => text.includes(`\`${cli} up --space ${SPACE}\``)) && !/ExecStart=|KillMode=mixed/.test(text)
+      : text.includes(`manager start --foreground --space ${SPACE}`) && text.includes("KillMode=mixed");
+    check(`cotal manager install ${flags.join(" ")} refuses before any effect and names a platform-appropriate next step`,
+      install.status === 2 && text.includes("UNSUPPORTED") && text.includes("cotal manager install is not supported yet") && next, text);
+  }
 
   const intake = cotal(["service", "start", "feedback-intake", "--space", SPACE]);
   check("a built-in preset that needs files refuses naming each flag", intake.status === 1 && out(intake).includes("the feedback-intake preset needs --keys, --creds, which have no default; nothing was saved or started"), out(intake));
@@ -259,10 +285,61 @@ try {
 
   const piped = cotal(["service", "add", "hello", "--exec", "echo hi | tee out", "--space", SPACE]);
   check("service add --exec with a pipe refuses and saves nothing", piped.status === 1 && out(piped).includes("an unquoted | would not work") && JSON.stringify(definitions()) === "[]", out(piped));
+  for (const char of ["$", "`"]) {
+    const quoted = cotal(["service", "add", "quoted-expansion", "--space", SPACE, "--exec", `node "review process.mjs" "space argument" "literal ${char}HOME"`, "--json"]);
+    const { outcome, error } = JSON.parse(quoted.stdout);
+    check(`service add --exec explains how to pass ${char} literally when double quotes alone do not work`,
+      quoted.status === 1 && outcome === "refused" && error?.code === "USAGE_INVALID"
+        && error.message.includes(`${char} inside double quotes`)
+        && error.remedy.includes("within the value passed to `--exec`, put the literal argument in single quotes")
+        && error.remedy.includes("put a backslash before the character inside double quotes")
+        && error.remedy.includes("run a shell yourself") && JSON.stringify(definitions()) === "[]", out(quoted));
+  }
   const conflicting = cotal(["service", "add", "hello", "--exec", "echo hi", "--preset", "manager", "--space", SPACE]);
   check("service add --exec with --preset refuses and saves nothing", conflicting.status === 1 && JSON.stringify(definitions()) === "[]", out(conflicting));
-  const added = cotal(["service", "add", "hello", "--exec", "echo 'big world'", "--space", SPACE]);
+  const addExec = ["service", "add", "hello", "--exec", "echo 'big world'", "--space", SPACE];
+  for (const args of [addExec, ["service", "list"], ["svc", "rm", "hello"], ["manager", "status"]]) {
+    const unknown = cotal([...args, "--wibble"]);
+    check(`cotal ${args.slice(0, 2).join(" ")} tells you to drop an unknown option when no operand fits`,
+      unknown.status === 1 && unknown.stdout === "" && /Unknown option '--wibble'\n  drop the unknown option\n/.test(unknown.stderr), out(unknown));
+  }
+  const unknownJson = cotal([...addExec, "--json", "--wibble"]);
+  const { error: unknownError } = JSON.parse(unknownJson.stdout);
+  check("service add gives the same remedy in JSON and saves nothing",
+    unknownJson.status === 1 && unknownJson.stderr === "" && unknownError?.code === "USAGE_INVALID"
+      && unknownError.message === "Unknown option '--wibble'" && unknownError.remedy === "drop the unknown option"
+      && JSON.stringify(definitions()) === "[]", out(unknownJson));
+  const managerUnknown = cotal(["--json", "mgr", "--space", SPACE, "logs", "--tail", "1", "--wibble=3"]);
+  const { error: managerUnknownError } = JSON.parse(managerUnknown.stdout);
+  check("mgr logs gives the same remedy in JSON with its implicit service name",
+    managerUnknown.status === 1 && managerUnknown.stderr === "" && managerUnknownError?.code === "USAGE_INVALID"
+      && managerUnknownError.message === "Unknown option '--wibble'" && managerUnknownError.remedy === "drop the unknown option", out(managerUnknown));
+  const added = cotal(addExec);
   check("service add <name> --exec saves a program of your own in one command", added.status === 0 && JSON.stringify(definitions()) === '["hello"]', out(added));
+  const helloStartHelp = cotal(["service", "start", "hello", "--space", SPACE, "--help"]);
+  const helloIdleRefusal = cotal(["service", "start", "hello", "--space", SPACE, "--idle-exit", "5"]);
+  check("a saved non-manager service omits --idle-exit in start help and in its manager-only refusal help",
+    helloStartHelp.status === 0 && !idleExitOption.test(helloStartHelp.stdout)
+    && helloIdleRefusal.status === 1 && helloIdleRefusal.stdout === ""
+    && helloIdleRefusal.stderr.includes("--idle-exit belongs to the manager; no launch was allocated")
+    && helloIdleRefusal.stderr.endsWith(helloStartHelp.stdout) && !idleExitOption.test(helloIdleRefusal.stderr),
+    { help: out(helloStartHelp), refusal: out(helloIdleRefusal) });
+  for (const flags of [["--exec", "--json"], ["--json", "--exec"]]) {
+    const refusedStatus = cotal(["service", "status", "hello", "--space", SPACE, ...flags]);
+    const { outcome, error } = JSON.parse(refusedStatus.stdout);
+    check(`service status ${flags.join(" ")} tells you to omit --exec rather than give it a value`,
+      refusedStatus.status === 1 && refusedStatus.stderr === "" && outcome === "refused" && error?.code === "USAGE_INVALID"
+        && error.message === "`service status` does not take --exec" && error.remedy === "omit --exec", out(refusedStatus));
+  }
+  const retriedStatus = cotal(["service", "status", "hello", "--space", SPACE, "--json"]);
+  const { result: savedStatus } = JSON.parse(retriedStatus.stdout);
+  check("omitting --exec reads the saved service without starting it",
+    retriedStatus.status === 0 && savedStatus?.recordedState === "not started" && savedStatus.instanceId === null, out(retriedStatus));
+  const missingExec = cotal(["service", "add", "hello", "--space", SPACE, "--exec", "--json"]);
+  const { error: missingExecError } = JSON.parse(missingExec.stdout);
+  check("service add still asks for the value of --exec",
+    missingExec.status === 1 && missingExec.stderr === "" && missingExecError?.code === "USAGE_INVALID"
+      && missingExecError.remedy === "write --exec <command>", out(missingExec));
   const show = cotal(["service", "show", "hello", "--space", SPACE, "--json"]);
   let launch: { type?: string; executable?: string; argumentCount?: number; cwd?: string } = {};
   try { launch = (JSON.parse(show.stdout) as { result: { launch: typeof launch } }).result.launch; } catch { /* the cell reports the output */ }
@@ -273,6 +350,24 @@ try {
   const PREPARED = "servicecommandsprep";
   const created = cotal(["space", "create", PREPARED, "--root", prepared]);
   check("space create prepares a second space, with no registered broker", created.status === 0, out(created));
+  const restartPreview = cotal(["manager", "restart", "--space", PREPARED, "--dry-run", "--json"]);
+  const { error: restartError, target: restartTarget } = JSON.parse(restartPreview.stdout);
+  const firstStart = `manager start --space ${PREPARED} --dry-run`;
+  const suggestedPreview = /^preview the first start with `cotal ([^`]+)`$/.exec(restartError?.remedy)?.[1];
+  check("a Manager restart preview with no saved definition refuses and suggests a first-start preview in the same space",
+    restartPreview.status === 2 && restartError?.code === "TARGET_NOT_FOUND" && restartTarget?.space === PREPARED
+      && suggestedPreview === `${firstStart} --json`, out(restartPreview));
+  const firstStartPreview = suggestedPreview === `${firstStart} --json` ? cotal(suggestedPreview.split(" ")) : undefined;
+  const { result: firstStartResult } = firstStartPreview ? JSON.parse(firstStartPreview.stdout) : {};
+  check("the suggested preview loads no provider code and saves or allocates nothing",
+    firstStartPreview?.status === 0 && firstStartResult?.dryRun === true && firstStartResult.saved === false
+      && firstStartResult.allocated === false && firstStartResult.providerCodeLoaded === false, firstStartPreview && out(firstStartPreview));
+  for (const format of [[], ["--plain"]]) {
+    const text = cotal(["manager", "restart", "--space", PREPARED, "--dry-run", ...format]);
+    check(`a Manager restart preview preserves ${format.length ? "plain" : "default"} output in the suggested command`,
+      text.status === 2 && ["cotal", "pnpm cotal"].some((launcher) =>
+        out(text).includes(`preview the first start with \`${launcher} ${[firstStart, ...format].join(" ")}\``)), out(text));
+  }
   const config = join(prepared, ".cotal", "nats.conf"), binary = join(home, "nats-server");
   writeFileSync(config, "port: 4222\n", { mode: 0o600 });
   writeFileSync(binary, "#!/bin/sh\n", { mode: 0o700 });
@@ -286,13 +381,16 @@ try {
   const selected = cotal(["use", SPACE, "--json"]);
   check("the calling project has selected the other space", selected.status === 0, out(selected));
   for (const verb of ["logs", "status"]) {
-    const missing = cotal(["service", verb, "absent-worker", "--space", PREPARED, "--json"]);
-    const { error, target } = JSON.parse(missing.stdout);
-    const inventory = /`cotal (service --space [^`]+)`/.exec(error?.remedy)?.[1];
-    const listed = inventory ? cotal([...inventory.split(" "), "--json"]) : undefined;
-    check(`a missing custom service ${verb} offers a read of the requested space's definitions`,
-      missing.status === 2 && error?.code === "TARGET_NOT_FOUND" && target.space === PREPARED && error.message.endsWith("nothing was read")
-        && listed?.status === 0 && JSON.parse(listed.stdout).target.space === PREPARED, { missing: out(missing), listed: listed && out(listed) });
+    for (const operand of [[], ["absent-worker"]]) {
+      const missing = cotal(["service", verb, ...operand, "--space", PREPARED, "--json"]);
+      const { error, target } = JSON.parse(missing.stdout);
+      const inventory = /`cotal (service --space [^`]+)`/.exec(error?.remedy)?.[1];
+      const listed = inventory === `service --space ${PREPARED} --json` ? cotal(inventory.split(" ")) : undefined;
+      check(`service ${verb} with ${operand.length ? "an unknown" : "no"} name offers a JSON listing of the requested space`,
+        (operand.length ? missing.status === 2 && error?.code === "TARGET_NOT_FOUND" && target.space === PREPARED && error.message.endsWith("nothing was read")
+          : missing.status === 1 && error?.code === "USAGE_INVALID" && error.message === `service ${verb} needs a definition name`)
+          && listed?.status === 0 && JSON.parse(listed.stdout).target.space === PREPARED, { missing: out(missing), listed: listed && out(listed) });
+    }
   }
   const missingLog = cotal(["service", "logs", "stack-manager", "--space", PREPARED, "--tail", "30", "--json"]);
   const logError = JSON.parse(missingLog.stdout).error;
@@ -325,24 +423,60 @@ try {
   const brokerHelpCommand = cotal(["help", "service", "start", "broker"]);
   const example = brokerStartHelp.stdout.split("\n").find((line) => line.includes("start the broker in the background"))?.trim().split(/ {2,}/)[0];
   const examplePreview = example ? previewBrokerCommand(`${example} --space ${PREPARED}`) : undefined;
-  check("broker start help omits unsupported modes, keeps the preset's options, and gives a start that previews successfully",
+  check("broker start help omits unsupported modes, names the absolute config path requirement, and gives a start that previews successfully",
     brokerStartHelp.status === 0 && brokerHelpCommand.status === 0 && brokerStartHelp.stdout === brokerHelpCommand.stdout
-    && !/--foreground\b|--new-instance\b/.test(brokerStartHelp.stdout) && /^  --config <file>/m.test(brokerStartHelp.stdout)
+    && !/--foreground\b|--new-instance\b/.test(brokerStartHelp.stdout) && /^  --config <file> +absolute path\b/m.test(brokerStartHelp.stdout)
     && examplePreview?.status === 0, { help: out(brokerStartHelp), preview: examplePreview && out(examplePreview) });
+  const badGlobalLeading = cotal(["--no-color=false", "service", "start", "broker"]);
+  const badGlobalTrailing = cotal(["service", "start", "broker", "--no-color=false"]);
+  check("a malformed global before or after broker start refuses with the full preset help",
+    [badGlobalLeading, badGlobalTrailing].every((run) => run.status === 1 && run.stdout === ""
+      && run.stderr.includes("--no-color takes no value") && run.stderr.endsWith(brokerStartHelp.stdout)),
+    { leading: out(badGlobalLeading), trailing: out(badGlobalTrailing) });
+  for (const words of [
+    ["start", "broker", "--config", "./nats.conf"],
+    ["--space", "help-audit", "start", "broker", "--config", "./nats.conf"],
+    ["start", "--space", "help-audit", "broker", "--config", "./nats.conf"],
+    ["start", "--config", "./nats.conf", "broker"],
+  ]) {
+    const brokerHelpWithOptions = cotal(["help", "--", "service", ...words]);
+    check(`explicit service ${words.join(" ")} help keeps the broker preset options`,
+      brokerHelpWithOptions.status === 0 && brokerHelpWithOptions.stderr === "" && brokerHelpWithOptions.stdout === brokerStartHelp.stdout,
+      out(brokerHelpWithOptions));
+  }
   const genericStartHelp = cotal(["service", "start", "--help"]);
   check("generic service start help still lists --foreground",
     genericStartHelp.status === 0 && /^  --foreground\b/m.test(genericStartHelp.stdout), out(genericStartHelp));
-  const foregroundPreview = cotal(["service", "start", "broker", "--space", PREPARED, "--config", config, "--binary", binary, "--server", fills["--server"]!, "--foreground", "--dry-run", "--json"]);
-  check("a broker foreground preview still refuses as unsupported",
-    foregroundPreview.status === 2 && JSON.parse(foregroundPreview.stdout).error?.code === "UNSUPPORTED", out(foregroundPreview));
-
   const brokerPreviewArgs = ["service", "start", "broker", "--space", PREPARED, "--dry-run", "--server", fills["--server"]!];
+  const brokerPreviewWithFiles = [...brokerPreviewArgs, "--config", config, "--binary", binary];
+  const foregroundPreview = cotal([...brokerPreviewWithFiles, "--foreground", "--json"]);
+  const foregroundError = JSON.parse(foregroundPreview.stdout).error;
+  const foregroundPlain = cotal([...brokerPreviewWithFiles, "--foreground", "--plain"]);
+  const retry = "Retry without --foreground, keeping --dry-run and the rest of the command unchanged.";
+  check("a first broker foreground preview names only the unsupported flag and keeps dry-run in its retry",
+    foregroundPreview.status === 2 && foregroundError?.code === "UNSUPPORTED" && foregroundError.message.includes(retry)
+      && !foregroundError.message.includes("--new-instance") && foregroundPlain.status === 2 && out(foregroundPlain).includes(retry)
+      && serviceDefinitionStore(PREPARED).read("broker") === undefined,
+    { json: out(foregroundPreview), plain: out(foregroundPlain) });
+
   const brokerPartial = cotal(brokerPreviewArgs);
-  const brokerCorrected = cotal([...brokerPreviewArgs, "--config", config, "--binary", binary]);
-  check("a broker preview asks to add the missing files to the original preview, which then saves and launches nothing",
+  const brokerCorrected = cotal([...brokerPreviewWithFiles, "--plain"]);
+  check("adding missing files or dropping only --foreground gives a valid broker preview that saves and launches nothing",
     brokerPartial.status === 1 && out(brokerPartial).includes(retryWith("--config <file> --binary <file>"))
       && brokerCorrected.status === 0 && out(brokerCorrected).includes("Nothing was saved, launched or loaded.")
       && serviceDefinitionStore(PREPARED).read("broker") === undefined, { refused: out(brokerPartial), corrected: out(brokerCorrected) });
+
+  const brokerNewArgs = ["service", "start", "broker", "--space", PREPARED, "--dry-run", "--new-instance", "--json"];
+  const brokerNew = cotal(brokerNewArgs);
+  const { error: brokerNewError } = JSON.parse(brokerNew.stdout);
+  const edits = /^remove `(--new-instance)` and add `(--config <file> --binary <file> --server <url>)`, keeping the rest of the command unchanged$/.exec(brokerNewError?.remedy);
+  const brokerRetry = edits && cotal([...brokerNewArgs.filter((word) => word !== edits[1]), ...edits[2]!.split(" ").map((word, index, words) => fills[words[index - 1]!] ?? word)]);
+  const retried = brokerRetry?.status === 0 ? JSON.parse(brokerRetry.stdout) : undefined;
+  check("the broker preview retry drops --new-instance, fills the missing options and changes no service state",
+    brokerNew.status === 1 && brokerNew.stderr === "" && brokerNewError?.code === "USAGE_INVALID"
+      && retried?.target.space === PREPARED && retried.result?.dryRun === true && retried.result.saved === false
+      && retried.result.allocated === false && serviceDefinitionStore(PREPARED).read("broker") === undefined,
+    { refused: out(brokerNew), retry: brokerRetry && out(brokerRetry) });
 
   const unready = cotal(["service", "add", "b0", "--preset", "broker", "--space", PREPARED]);
   const printed = out(unready).split("\n").map((line) => line.trim()).find((line) => line.startsWith("cotal service add b0 --preset broker")) ?? "";
@@ -390,6 +524,11 @@ try {
   const next = (name: string) => `see what each option takes with \`cotal service add ${name} --preset broker --help\``;
   // The binary runs in `root`, so a relative --log-file is made absolute there, as `cotal up --log-file` makes it.
   const relativeLog = brokerAdd("b1", ["--log-file", "logs/broker.log"]);
+  const installPreview = cotal(["service", "install", "b1", "--space", PREPARED, "--dry-run", "--json"]);
+  const installError = JSON.parse(installPreview.stdout).error;
+  const read = /`cotal (service [^`]+)`/.exec(installError?.remedy ?? "")?.[1];
+  const inventory = read === `service --space ${PREPARED} --json` ? cotal(read.split(" ")) : undefined;
+  check("a broker install preview offers a read that lists the saved broker in its own space", installPreview.status === 2 && installError?.code === "UNSUPPORTED" && inventory?.status === 0 && JSON.parse(inventory.stdout).result.services.some((row: { name: string }) => row.name === "b1"), out(installPreview));
   const savedLog = (() => { const launch = serviceDefinitionStore(PREPARED).read("b1")?.record.value.launch; return launch?.type === "adapter" ? launch.options.logFile : undefined; })();
   const absolute = join(realpathSync(root), "logs", "broker.log");
   check("a relative --log-file is saved absolute against the folder add runs in, and its file need not exist yet",
@@ -402,8 +541,27 @@ try {
     typeof emptyConfig === "object" && emptyConfig.message === "the service options do not match the installed adapter's closed schema at --config; option values were not printed" && emptyConfig.remedy === next("b2"), emptyConfig);
 
   // ---- A preset name reaches the space's one service built on it, for show and remove too -------
-  const manager = cotal(["service", "add", "m1", "--preset", "manager", "--space", SPACE]);
+  const addManager = ["service", "add", "m1", "--preset", "manager", "--space", SPACE, "--json", "--max-sessions"];
+  for (const [input, rule] of [["0", ">= 1"], ["9007199254740992", "<= 9007199254740991"], ['"private-input-marker"', "integer"]] as const) {
+    const refused = cotal([...addManager, input]);
+    const { error } = JSON.parse(refused.stdout);
+    check(`Manager preset add reports the declared ${rule} constraint without saving a definition`,
+      refused.status === 1 && error?.code === "SCHEMA_INVALID" && error.message.includes(`at --max-sessions (must be ${rule})`)
+        && !out(refused).includes("private-input-marker") && !serviceDefinitionStore(SPACE).read("m1"), out(refused));
+  }
+  const manager = cotal([...addManager, "1"]);
   check("service add m1 --preset manager saves m1", manager.status === 0, out(manager));
+  for (const args of [["service", "start", "m1", "--space", SPACE, "--help"], ["help", "--", "service", "start", "m1", "--space", SPACE]]) {
+    const m1Help = cotal(args);
+    check(`cotal ${args.join(" ")} lists --idle-exit for a saved manager definition`,
+      m1Help.status === 0 && idleExitOption.test(m1Help.stdout), out(m1Help));
+  }
+  const m1OtherSpace = cotal(["help", "--", "service", "start", "m1", "--space=missing-manager-help-space"]);
+  const m1BadIdle = cotal(["service", "start", "m1", "--space", SPACE, "--idle-exit", "0"]);
+  check("saved manager start help is scoped to its space and stays on usage refusals",
+    m1OtherSpace.status === 0 && !idleExitOption.test(m1OtherSpace.stdout)
+    && m1BadIdle.status === 1 && idleExitOption.test(m1BadIdle.stderr),
+    { otherSpace: out(m1OtherSpace), refusal: out(m1BadIdle) });
   const shown = cotal(["service", "show", "manager", "--space", SPACE]);
   check("service show manager reads m1 and says so on stderr", shown.status === 0 && shown.stderr.includes("manager in space servicecommands is the saved service m1") && /Name: +m1\n/.test(shown.stdout), out(shown));
   // #7072: a dry run with another option used to save m1 again, so the next real start used the
@@ -434,6 +592,19 @@ try {
   check("the printed confirmation returns a JSON receipt, forgets that space's service and keeps this folder's",
     confirmed?.status === 0 && JSON.parse(confirmed.stdout).result?.kind === "service-definition-removed"
       && serviceDefinitionStore(PREPARED).read("hello") === undefined && serviceDefinitionStore(SPACE).read("hello") !== undefined, confirmed && out(confirmed));
+
+  const colorEnv: NodeJS.ProcessEnv = { ...env, FORCE_COLOR: "1" };
+  delete colorEnv.NO_COLOR;
+  const addedPlain = cotal(["service", "add", "plain-retry", "--exec", "/bin/true", "--space", PREPARED, "--json"]);
+  const refusedPlain = cotal(["service", "remove", "plain-retry", "--space", PREPARED, "--plain", "--no-input"], colorEnv);
+  const confirmPlain = /confirm with `(?:pnpm )?cotal ([^`]+)`/.exec(refusedPlain.stderr)?.[1];
+  check("service remove with --plain keeps the definition until confirmed and prints a plain confirmation",
+    addedPlain.status === 0 && refusedPlain.status === 1 && serviceDefinitionStore(PREPARED).read("plain-retry") !== undefined
+      && confirmPlain === `svc remove plain-retry --space ${PREPARED} --yes --plain`, out(refusedPlain));
+  const removedPlain = confirmPlain ? cotal(confirmPlain.split(" "), colorEnv) : undefined;
+  check("the copied plain confirmation removes the definition and writes no ANSI even with color forced",
+    removedPlain?.status === 0 && removedPlain.stdout.includes("Service definition forgotten") && !removedPlain.stdout.includes("\x1b")
+      && serviceDefinitionStore(PREPARED).read("plain-retry") === undefined, removedPlain && out(removedPlain));
 
   const definitionFile = join(prepared, "service definition.json");
   writeFileSync(definitionFile, JSON.stringify({ schemaVersion: 1, space: PREPARED, launch: { type: "process", executable: "echo", args: ["hello"], cwd: prepared }, readiness: { type: "process", timeoutMs: 1000 } }));

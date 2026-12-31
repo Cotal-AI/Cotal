@@ -17,7 +17,8 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, credsAuthenticator } from "@nats-io/transport-node";
+import { mock } from "node:test";
+import { connect, credsAuthenticator, type Msg, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
@@ -40,12 +41,16 @@ import {
   chatSubject,
   chatWildcard,
   spacePrefix,
+  spaceWildcard,
   channelFromChatSubscription,
   membershipBucket,
   membershipKey,
   principalKey,
+  principalTags,
   DEV_OWNER,
   MEMBERSHIP_FEED_KEY,
+  MEMBERSHIP_INBOX_PREFIX,
+  idFromCreds,
 } from "../src/index.js";
 import type { ChannelMembership, MembershipRecord } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
@@ -65,6 +70,80 @@ const noop = { commitAcl: async () => {}, reissueAcl: async () => {}, provisionD
 // arms by this dot-form — the live arm from the CONNZ `principal:` tag, the durable arm from the members
 // registry — so seeds + lookups here use it (mirrors plane3-auth). A raw nkey would fork one agent in two.
 const pkey = (id: string) => principalKey(DEV_OWNER, id).key;
+
+interface Distribution {
+  people: readonly number[];
+  platform: number;
+  unattributable: number;
+}
+const observations: Array<Distribution | undefined> = [];
+const observe = { onConnectionSweep: (distribution: Distribution | undefined) => observations.push(distribution) };
+const personOwner = `u_${"a".repeat(26)}`;
+const platformOwner = `p_${"b".repeat(26)}`;
+
+/** Replace CONNZ responses at the feed's reply callback, keeping the real feed, broker and KV writes. */
+async function withConnzReplies(nc: NatsConnection, replies: (msg: Msg) => Array<() => unknown>, run: () => Promise<void>): Promise<void> {
+  const prototype = Object.getPrototypeOf(nc) as NatsConnection;
+  const subscribe = prototype.subscribe;
+  const hook = mock.method(prototype, "subscribe", function (this: NatsConnection, subject: string, opts?: Parameters<typeof subscribe>[1]) {
+    const callback = opts?.callback;
+    if (!subject.startsWith(`${MEMBERSHIP_INBOX_PREFIX}.`) || !callback) return subscribe.call(this, subject, opts);
+    return subscribe.call(this, subject, { ...opts, callback: (err, msg) => {
+      if (err) return callback(err, msg);
+      for (const json of replies(msg)) callback(null, { json } as Msg);
+    } });
+  });
+  try { await run(); } finally { hook.mock.restore(); }
+}
+
+interface ConnectionReport {
+  observe(distribution: Distribution | undefined): void;
+  stop(): void;
+}
+
+async function checkHourlyLine(complete: Distribution | undefined, incomplete: Distribution | undefined, privateFields: string[]): Promise<void> {
+  // This module does not exist on the red baseline. Leave the line array empty there so both
+  // assertions diagnose the missing report and the other smoke cases still run.
+  const modulePath = "../../../implementations/delivery/src/connection-report.js";
+  const start = await import(modulePath).then(
+    (module: { startConnectionReport: (write: (line: string) => void) => ConnectionReport }) => module.startConnectionReport,
+    (err: NodeJS.ErrnoException) => {
+      if (err.code !== "ERR_MODULE_NOT_FOUND" || !err.message.includes("connection-report")) throw err;
+      return undefined;
+    },
+  );
+  const lines: string[] = [];
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const report = start?.((line) => lines.push(line));
+    const hour = 60 * 60 * 1_000;
+    mock.timers.tick(hour - 1);
+    const early = lines.length;
+    report?.observe(incomplete);
+    mock.timers.tick(1);
+    check("connection report: fresh start is incomplete without zero totals",
+      early === 0 && lines.length === 1 && lines[0] === "connection distribution: last=incomplete; highest=none; incomplete sweeps=1", lines);
+    if (complete) {
+      const higher = [...complete.people];
+      higher[14] = 1;
+      report?.observe({ ...complete, people: higher });
+      report?.observe(complete);
+    }
+    report?.observe(incomplete);
+    mock.timers.tick(hour);
+    const line = lines[1];
+    check("connection report: hourly line contains only aggregate fields",
+      lines.length === 2 && !!line && line.includes("last=1:0,2:1,3:0") && line.includes(">200:0") &&
+      line.includes("platform:1,unattributable:") && line.endsWith("highest=>200; incomplete sweeps=1") &&
+      privateFields.every((field) => !line.includes(field)), lines);
+    mock.timers.tick(hour);
+    check("connection report: latest complete distribution survives into a quiet hour",
+      !!line && lines[2] === line.replace("highest=>200; incomplete sweeps=1", "highest=none; incomplete sweeps=0"), lines);
+    report?.stop();
+    mock.timers.tick(hour);
+    check("connection report: stopping cancels hourly output", lines.length === 3, lines);
+  } finally { mock.timers.reset(); }
+}
 
 const space = `membership-${randomUUID().slice(0, 8)}`;
 const auth = await createSpaceAuth(space); // sys.signingSeed lives in-memory here — mint the observer below
@@ -97,6 +176,10 @@ try {
   conns.push(a1b);
   a1b.subscribe(chatSubject(space, "*", "*", "logs")); // a second conn for the SAME nkey
   await a1b.flush();
+  const tap = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(aliceCreds)), name: "cotal:observer/history" });
+  conns.push(tap);
+  tap.subscribe(chatSubject(space, "*", "*", "review.history"));
+  await tap.flush();
 
   // --- bob: a durable member of #deploys (no live conn), written straight to the members registry ---
   // The members registry is the DELIVERY daemon's to write (closure (i): the manager cred no longer holds
@@ -139,13 +222,30 @@ try {
   // were a god-tap (review-general/socrates: shape-based exclusion wrongly erased exactly these). ---
   const dave = newIdentity();
   const daveCreds = await provisionAgent(noop, auth, dave, { subscribe: ["general"], allowSubscribe: [">"], lifecycleUid: mintLifecycleUid() });
-  const dnc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(daveCreds)), name: "cotal:dave" });
+  const dnc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(daveCreds)), name: "cotal:observer:history" });
   conns.push(dnc);
   dnc.subscribe(chatSubject(space, "*", "*", ">")); // chat.*.> — reads everything
   await dnc.flush();
 
-  // --- run the feed and force a reconcile ---
-  feed = await startMembershipFeed({ servers: SERVERS, space, accountId: auth.account.pub, observerCreds, rwCreds, intervalMs: 60_000 });
+  const fixtureConnection = async (label: string, userName: string, tags?: string[], allow?: string[]) => {
+    const identity = newIdentity();
+    const seed = fromSeed(enc(identity.seed));
+    const jwt = await encodeUser(userName, fromPublic(identity.id), fromPublic(auth.account.pub),
+      { tags, ...(allow && { sub: { allow } }) }, { signer: fromSeed(enc(auth.account.signingSeed)) });
+    const nc = await connect({ servers: SERVERS, name: label, authenticator: credsAuthenticator(fmtCreds(jwt, seed)) });
+    conns.push(nc);
+    return nc;
+  };
+  const wholeSpace = spaceWildcard(space);
+  const wide = await fixtureConnection("private-whole-space-reader", "whole-space-reader", principalTags(personOwner, "wide"), [wholeSpace]);
+  wide.subscribe(wholeSpace);
+  await wide.flush();
+  await fixtureConnection("private-second-reader", "second-reader", principalTags(personOwner, "second"));
+  await fixtureConnection("private-platform-reader", "platform-reader", principalTags(platformOwner, "manager"));
+
+  // Run the same membership inputs before and after enabling the report observer.
+  const feedOptions = { servers: SERVERS, tls: false, space, accountId: auth.account.pub, observerCreds, rwCreds, intervalMs: 60_000 };
+  feed = await startMembershipFeed(feedOptions);
   await feed.poll();
   await wait(400);
 
@@ -163,12 +263,40 @@ try {
     return { out, asOf };
   };
 
+  const membershipKv = await new Kvm(readNc).open(membershipBucket(space));
+  const revisions = async () => {
+    const entries: Array<[string, number]> = [];
+    for await (const key of await membershipKv.keys()) {
+      if (key !== MEMBERSHIP_FEED_KEY) entries.push([key, (await membershipKv.get(key))!.revision]);
+    }
+    return JSON.stringify(entries.sort());
+  };
+  const originalRevisions = await revisions();
+  const originalHeartbeat = (await membershipKv.get(MEMBERSHIP_FEED_KEY))!.revision;
+  await feed.stop();
+  feed = await startMembershipFeed({ ...feedOptions, ...observe });
+  const beforeTagless = observations.at(-1);
+  const sameWrites = observations.length > 0 && await revisions() === originalRevisions &&
+    (await membershipKv.get(MEMBERSHIP_FEED_KEY))!.revision > originalHeartbeat;
+
+  await feed.stop();
+  await fixtureConnection("private-unattributed-reader", "no-principal");
+  feed = await startMembershipFeed({ ...feedOptions, ...observe });
+  const complete = observations.at(-1);
+  check("connection report: a whole-space reader counts toward its owner's two connections",
+    complete?.people[1] === 1 && complete.people.reduce((sum, count) => sum + count, 0) === 1, complete);
+  check("connection report: platform and unattributable connections get separate buckets",
+    beforeTagless?.platform === 1 && complete?.platform === 1 &&
+    complete.unattributable === beforeTagless.unattributable + 1, { beforeTagless, complete });
+  check("connection report: reporting preserves membership records and heartbeat writes", sameWrites);
+
   let { out, asOf } = await readFeed();
   const aliceRec = out.get(membershipKey(pkey(alice.id)));
   const bobRec = out.get(membershipKey(pkey(bob.id)));
 
   check("silent live subscriber appears (zero traffic)", !!aliceRec);
-  check("live patterns unioned across an agent's connections (wildcards kept)", !!aliceRec && eq(aliceRec.live, ["general", "review.>", "logs"]), aliceRec?.live);
+  check("live patterns unioned across an agent's participant connections, excluding the observer tap",
+    !!aliceRec && eq(aliceRec.live, ["general", "review.>", "logs"]), aliceRec?.live);
   check("alice's durable arm merged in (live ∪ durable)", !!aliceRec && eq(aliceRec.durable, ["general"]), aliceRec?.durable);
   check("durable-only member (no live conn) appears", !!bobRec && eq(bobRec.durable, ["deploys"]) && eq(bobRec.live, []), bobRec);
   const daveRec = out.get(membershipKey(pkey(dave.id)));
@@ -268,12 +396,39 @@ try {
   await feed.stop();
   const before = await readFeed();
   const beforeKeys = [...before.out.keys()].sort().join(",");
-  feed = await startMembershipFeed({ servers: SERVERS, space, accountId: auth.sys.pub /* wrong acct → CONNZ pub denied */, observerCreds, rwCreds, intervalMs: 60_000, maxWaitMs: 500 });
+  feed = await startMembershipFeed({ servers: SERVERS, tls: false, space, accountId: auth.sys.pub /* wrong acct → CONNZ pub denied */, observerCreds, rwCreds, intervalMs: 60_000, maxWaitMs: 500 });
   await feed.poll();
   await wait(300);
   const afterBad = await readFeed();
   check("an incomplete CONNZ sweep does NOT prune existing membership", [...afterBad.out.keys()].sort().join(",") === beforeKeys, [...afterBad.out.keys()]);
   check("an incomplete CONNZ sweep does NOT advance the freshness heartbeat", afterBad.asOf === before.asOf, { before: before.asOf, after: afterBad.asOf });
+
+  await feed.stop();
+  const badStart = observations.length;
+  await withConnzReplies(readNc, (msg) => [() => msg.json(), () => JSON.parse("{")], async () => {
+    feed = await startMembershipFeed({ ...feedOptions, ...observe });
+    await feed.stop();
+  });
+  const incomplete = observations[badStart];
+  check("connection report: a valid reply plus an undecodable reply is incomplete",
+    observations.length > badStart && incomplete === undefined, observations.slice(badStart));
+  const pagingStart = observations.length;
+  const pageOffsets: number[] = [];
+  await withConnzReplies(readNc, (msg) => {
+    const { server, data } = msg.json<{ server: { id: string }; data: { offset?: number } }>();
+    const offset = data.offset ?? 0;
+    pageOffsets.push(offset);
+    // A row on the first page closes before the next, so the offset skips the surviving third row.
+    const rows = offset === 0 ? [{ cid: 1, authorized_user: idFromCreds(rwCreds) }, { cid: 2, tags: principalTags(personOwner, "wide") }] : [];
+    return [() => ({ server, data: { server_id: server.id, offset, total: offset === 0 ? 3 : 2, connections: rows } })];
+  }, async () => {
+    feed = await startMembershipFeed({ ...feedOptions, ...observe, pageLimit: 2 });
+    await feed.stop();
+  });
+  check("connection report: a changed total between pages is incomplete",
+    pageOffsets.includes(0) && pageOffsets.includes(2) && observations.length > pagingStart &&
+    observations[pagingStart] === undefined, { pageOffsets, sweeps: observations.slice(pagingStart) });
+  await checkHourlyLine(complete, incomplete, ["private-whole-space-reader", personOwner, platformOwner, space, auth.account.pub, "127.0.0.1"]);
 
   // --- teardown must not INVENT an error. `stop()` used to clear the timers and drain both connections
   // without waiting for a poll already running, so that poll died on a connection pulled out from under
@@ -288,7 +443,7 @@ try {
   await feed.stop();
   const logged: string[] = [];
   const td = await startMembershipFeed({
-    servers: SERVERS, space, accountId: auth.account.pub, observerCreds, rwCreds,
+    servers: SERVERS, tls: false, space, accountId: auth.account.pub, observerCreds, rwCreds,
     intervalMs: 60_000, log: (m) => logged.push(m),
   });
   void td.poll();

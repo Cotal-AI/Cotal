@@ -26,10 +26,11 @@
  * only when the old credential eventually expires. A downed reader never comes back without a
  * service restart; there is no file-only fallback.
  */
-import { jwtAuthenticator, type NatsConnection } from "@nats-io/transport-node";
-import { decode, encodeUser } from "@nats-io/jwt";
-import { fromPublic } from "@nats-io/nkeys";
-import { armRenewal, jitteredBackoffMs, nativeNkeySigner, epRequestObservationFilter, EpEnvelopeError, admissionBucket, dialerFor, sessionsBucket, assertInboxConnId, endpointToken, epAuthBucket, epcStreamName, epfStreamName, newIdentity, recordsBucket, retirementFrontierStreams, spacePrefix, assertPoolToken, principalTags, principalKey, remoteManagerRegistrationProof, assertLifecycleToken, epcredFamilyPrefix, epgateKey, eprepairKey, GOVERN_HEAD, RECORD_KINDS, recordAtomicKey, recordSpecKey, recordStatusKey, BASELINE_LIFECYCLE_ENDPOINT, epCallerGrantRows, instanceOnlyManagerCapabilities, type EpCaller, type PlaneConnTuple } from "@cotal-ai/core";
+import { AuthorizationError, ProtocolError, UserAuthenticationExpiredError, type NatsConnection } from "@nats-io/transport-node";
+import { encodeUser, type ClaimsData, type User } from "@nats-io/jwt";
+import { encode, fromPublic } from "@nats-io/nkeys";
+import { decodeNatsJwt, MAX_MINTED_JWT_BYTES, ReconnectBusyError, requestSafeReconnect } from "@cotal-ai/core";
+import { SESSION_TRANSFER_SIDES, armRenewal, jitteredBackoffMs, nativeNkeySigner, epRequestObservationFilter, EpEnvelopeError, admissionBucket, dialerFor, sessionsBucket, assertInboxConnId, endpointToken, epAuthBucket, epcStreamName, epfStreamName, newIdentity, recordsBucket, retirementFrontierStreams, spacePrefix, assertPoolToken, principalTags, principalKey, remoteManagerRegistrationProof, assertLifecycleToken, epcredFamilyPrefix, epgateKey, eprepairKey, GOVERN_HEAD, RECORD_KINDS, recordAtomicKey, recordSpecKey, recordStatusKey, BASELINE_LIFECYCLE_ENDPOINT, epCallerGrantRows, instanceOnlyManagerCapabilities, type EpCaller, type PlaneConnTuple } from "@cotal-ai/core";
 import { chatAuthorityWriteSubjects } from "./chat-session-store.js";
 import { authConnectReaderGrants, openConnectReader, type ConnectReader } from "./connect-reader.js";
 import { environmentManagerAdmissionIndexBucket } from "./environment-manager-admission-index.js";
@@ -62,7 +63,9 @@ export const serviceHostEffectLabel = (space: string) => `cotal:service-host-eff
  *    reads here only feed revision-pinned CASes, which a stale read LOSES — fail-closed).
  *  - `$KV` writes on EXACTLY the issuance keys: auth `gate.` / `cred.` / `bysrc.` (the gate CAS
  *    fence and the mint's rows), auth `natkey.` (the callout's create-only native-key issuance
- *    evidence), auth `consent.*` (create-only consent issuance evidence) and records `lifecycle.` / `uid.` (the alias head and the space-global uid
+ *    evidence), auth `consent.*` (create-only consent issuance evidence), auth `agentid.` / `agentchain.` and the
+ *    five `agentlink…` families (a managed agent's permanent ID, drawn at its sign-in), auth `conn.` (the connection
+ *    record the full service's user-mode callout writes, callout-authority.ts recordIssuance) and records `lifecycle.` / `uid.` (the alias head and the space-global uid
  *    reservation). No `srcgate.`/`stage.`/`session.` writes: root issuance
  *    presents no handles and runs no takeover; barriers are NOT this credential's job.
  *
@@ -102,11 +105,31 @@ function baseAuthorityWriterGrants(space: string, connId: string): { publish: st
 }
 
 /** Only the auth mint writer records consents. Derived host writers use the shared base without it. */
-export function authorityWriterGrants(space: string, connId: string): { publish: string[]; subscribe: string[] } {
+export function authorityWriterGrants(space: string, connId: string, checkedEndpointIngress = false): { publish: string[]; subscribe: string[] } {
   const base = baseAuthorityWriterGrants(space, connId);
   // Chat admission and the chat sweep run on this writer: the holder index, the owner quota and
   // the sweep cursor, each an exact-arity family (SPEC 13.9). Derived host writers do not get them.
-  return { publish: [...base.publish, `$KV.${epAuthBucket(space)}.consent.*`, ...chatAuthorityWriteSubjects(space)], subscribe: base.subscribe };
+  //
+  // The §13.6 SESSION EXPIRY SWEEP also runs here, and only here: it revokes a per-session
+  // credential by name, which needs the `cred.>` and `epcred.>` writes of the base, and a callout
+  // replica holds neither, so a replica reads these rows and never sweeps them. The sweep adds the
+  // sessions store's leader-served reads and ONE write family, `session.>`, which is every key of
+  // that store: the rows it transitions and marks. It creates no consumer on that stream in any
+  // form, and holds no delete.
+  return { publish: [...base.publish, `$KV.${epAuthBucket(space)}.sessionconn.*`, `$KV.${epAuthBucket(space)}.consent.*`, `$KV.${epAuthBucket(space)}.conn.>`,
+    ...(checkedEndpointIngress ? [`$KV.${epAuthBucket(space)}.checked-ingress.>`] : []),
+    `$JS.API.STREAM.INFO.KV_${sessionsBucket(space)}`,
+    `$JS.API.STREAM.MSG.GET.KV_${sessionsBucket(space)}`,
+    `$KV.${sessionsBucket(space)}.session.>`,
+    ...agentLinkWriteSubjects(space),
+    ...chatAuthorityWriteSubjects(space)], subscribe: base.subscribe };
+}
+
+/** The link of a permanent agent ID, written at a managed agent's sign-in (SPEC 13.1). The switch `agentlink.enable` is not
+ *  among them: this writer only reads it. */
+function agentLinkWriteSubjects(space: string): string[] {
+  return ["agentid.*", "agentchain.*", "agentlinkproof.*", "agentlinkreserve.*", "agentlinkjournal.*.*", "agentlinkbinding.*", "agentlinkwinner.*"]
+    .map(key => `$KV.${epAuthBucket(space)}.${key}`);
 }
 
 /** Host-private environment reservation writer. It adds manager gates and multi-segment operation
@@ -149,6 +172,15 @@ export function remoteManagerIssuerGrants(space: string, connId: string): { publ
       // issuance family is reachable through this server-side connection.
       `$KV.${epAuthBucket(space)}.epgate.manager.>`,
       `$KV.${epAuthBucket(space)}.epcred.manager.>`,
+      // The key of every credential signed for a Manager instance, and since when they are recorded.
+      `$KV.${epAuthBucket(space)}.epkey.manager.*.*`,
+      `$KV.${epAuthBucket(space)}.epkey.since`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildprepared.*`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildadmitted.*`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildreleased.*`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildconsumed.*`,
+      `$KV.${epAuthBucket(space)}.liveclaim.*.*`,
+      `$KV.${epAuthBucket(space)}.liverecv.*.*`,
       // Standing renewal re-derives the serve surface from the registered spec's content-addressed
       // cluster artifacts: read-only Direct Get on the space's contract store, nothing else.
       `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`,
@@ -168,11 +200,13 @@ export function remoteManagerIssuerGrants(space: string, connId: string): { publ
 }
 
 /** The CALLOUT REPLICA's store credential: what a callout-only replica reads to answer
- * a connect, and the one row each answer writes. Leader reads of the auth, records and sessions
- * stores (`STREAM.INFO`, `STREAM.MSG.GET`), records `DIRECT.GET`, and `$KV` writes on auth `natkey.`
- * alone (the create-only native-key issuance evidence). It holds no `STREAM.CREATE` or `UPDATE` and
- * no gate, credential, source, lifecycle or uid write: a replica ensures no store, mints no
- * credential and runs no barrier. */
+ * a connect, and the evidence each answer writes. Leader reads of the auth, records and sessions
+ * stores (`STREAM.INFO`, `STREAM.MSG.GET`), records `DIRECT.GET`, and `$KV` writes for native-key
+ * issuance, exact session connection receipts (create and revision-pinned purge) and the `conn.`
+ * connection record, which the lane's user-mode callout writes through this connection
+ * (callout-lane.ts, via callout-authority.ts recordIssuance). It holds no
+ * `STREAM.CREATE` or `UPDATE` and no gate, credential, source, lifecycle or uid write. A replica
+ * runs no barrier. Its targeted sweep calls delivery on a separate, short-lived `supervisor` credential. */
 export function calloutReplicaGrants(space: string, connId: string): { publish: string[]; subscribe: string[] } {
   const auth = `KV_${epAuthBucket(space)}`;
   const records = `KV_${recordsBucket(space)}`;
@@ -189,6 +223,8 @@ export function calloutReplicaGrants(space: string, connId: string): { publish: 
       `$JS.API.DIRECT.GET.${records}`,
       `$JS.API.DIRECT.GET.${records}.>`,
       `$KV.${epAuthBucket(space)}.natkey.>`,
+      `$KV.${epAuthBucket(space)}.sessionconn.*`,
+      `$KV.${epAuthBucket(space)}.conn.>`,
     ],
     subscribe: [`_INBOX_${assertInboxConnId(connId)}.>`],
   };
@@ -222,12 +258,13 @@ export function servedRunRequestSubjects(space: string): string[] {
   ];
 }
 
-/** The manager spawn request subjects a participant manager forwards with a hosted enrollment
- *  (SPEC 13.6), on both rails and both routes. The issuing host reads them and never replies:
+/** The manager request subjects a participant manager forwards with a hosted enrollment (SPEC 13.6), on both
+ *  rails and both routes: `spawn`, and the two commands of a saved session's transfer (SPEC 13.22). The issuing host reads them and never replies:
  *  observing one is its own evidence of which caller asked for the helper. */
 export function servedSpawnRequestSubjects(space: string): string[] {
-  return [true, false].flatMap((issued) => (["inst", "one"] as const)
-    .map((route) => epRequestObservationFilter(space, { route, endpoint: "manager", command: "spawn", issued })));
+  return ["spawn", ...Object.values(SESSION_TRANSFER_SIDES).map((side) => side.command)].flatMap((command) =>
+    [true, false].flatMap((issued) => (["inst", "one"] as const)
+      .map((route) => epRequestObservationFilter(space, { route, endpoint: "manager", command, issued }))));
 }
 
 /** Cancellation observes only the issued untargeted exact-instance rail. */
@@ -483,16 +520,21 @@ const NO_EFFECT_READS: ServiceHostEffectReads = Object.freeze({ records: Object.
  *  Named residual: a broker ACL cannot confine one endpoint-token key family to service
  *  assignments, so these families also cover native control endpoints' rows. The native service
  *  mint writes only the bearer's own assignment rows, and every service gate parse refuses another
- *  authority family. */
+ *  authority family. The `conn.` grant is the service-endpoint arm's connection record
+ *  (native-service-callout.ts), written on this connection and on no other. Its credential id is the
+ *  service root's lifecycle token, one segment, so the key has exactly four tokens after `conn.`. */
 export function serviceCalloutWriterGrants(space: string, connId: string): { publish: string[]; subscribe: string[] } {
   const base = baseAuthorityWriterGrants(space, connId), auth = epAuthBucket(space);
-  return { publish: [...base.publish, `$KV.${auth}.epgate.*.*`, `$KV.${auth}.epcred.*.*.*`], subscribe: base.subscribe };
+  return { publish: [...base.publish, `$KV.${auth}.epgate.*.*`, `$KV.${auth}.epcred.*.*.*`, `$KV.${auth}.conn.*.*.*.*`], subscribe: base.subscribe };
 }
 
 export interface AuthorityClientOpts {
   /** Package-internal connection custody for an embedded auth context. */
   onConnection?: (nc: NatsConnection, label: string) => void;
   server: string;
+  tlsRequired?: boolean;
+  /** Bounds a one-shot broker handshake. A host invocation uses its own earlier deadline. */
+  connectTimeoutMs?: number;
   space: string;
   dataAccount: ServiceKeys["dataAccount"];
   /** The CONNZ-visible connection name (`cotal:auth-reader:<space>` / `cotal:auth-mint:<space>`). */
@@ -507,18 +549,16 @@ export interface AuthorityClientOpts {
    *  kill it. Omit for connections that are only ever torn down by close/TTL (writer/barrier/reader). */
   principal?: { owner: string; actor: string };
   log: (line: string) => void;
-  /** Fired the moment a renewal mint REJECTS (after the loud log). The supervised reader wires
-   *  this to down itself immediately — renewal failure is a fail-closed boundary NOW, never
-   *  "at the old credential's eventual expiry". */
-  onRenewalFailure?: () => void;
+  /** Fired when a renewal fails. Callout custody supplies its own terminal diagnostic. */
+  onRenewalFailure?: (error: unknown) => void;
+  /** Package-internal callout custody for a request-safe renewal and its store-loss boundary. */
+  calloutRenewal?: { lost: () => void; unbound?: () => void; prove?: (nc: NatsConnection, signal: AbortSignal) => Promise<void> };
   /** Renew by REPLACEMENT: at the renewal point the client calls this instead of re-minting and
    *  reconnecting, and its owner opens and proves a successor before it retires this one. The
    *  supervised reader uses it, because an in-place reconnect leaves the reader unproved, and every
    *  connect is denied, until the rebind shape proof passes again. */
   onRenewalDue?: () => void;
-  /** SMOKE-ONLY renewal probe: renew at this fixed interval and/or force every renewal mint
-   *  to reject deterministically (the mint is a local signing operation with no natural failure
-   *  to inject). Production compositions never set this. */
+  /** SMOKE-ONLY renewal interval and mint failure controls. */
   probeRenewal?: { intervalMs: number; fail?: boolean };
   /** NO auto-reconnect (`reconnect:false`, `maxReconnectAttempts:0`) for a PER-CALL connection that
    *  mints, does ONE write, and closes (the drain-repair applier/reconciler/canceller, #4). The
@@ -585,6 +625,9 @@ export interface AuthorityClient {
    *  resolves it; the composition's `closing` flag tells a deliberate teardown from a mid-life
    *  death). */
   gone?: Promise<void>;
+  /** Resolves once this connection has ended closed, never while it reconnects, with the fixed class of
+   *  the error that closed it: authorization, authentication-expired, protocol, socket[:<code>] or none. */
+  closeClass: Promise<string>;
   /** {@link AuthorityClientOpts.onRenewalDue} clients only: the expiry, in epoch seconds, of the
    *  JWT this connection authenticates with for its whole life. */
   exp?: number;
@@ -617,7 +660,35 @@ function serviceHostInvocationExpiry(opts: AuthorityClientOpts): { exp: number; 
  * header). The authenticator presents the FRESHEST mint on every (re)connect; see the module header
  * for why a failed renewal fail-closes instead of retrying on a lapsed credential.
  */
-export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<AuthorityClient> {
+export function openAuthorityClient(opts: AuthorityClientOpts): Promise<AuthorityClient> {
+  return openAuthorityClientInternal(opts);
+}
+
+/** Package-internal controls for a live renewal smoke. */
+export interface AuthorityRenewalProbe {
+  expireRenewedJwt?: boolean;
+  ttlSeconds?: number;
+  onAttempt?: (expiresAt: number) => void;
+}
+
+/** Use the CONNECT credential encoding for both the live mint and registration preflight. */
+export function encodeAuthorityUserJwt(
+  { label, dataAccount, principal }: Pick<AuthorityClientOpts, "label" | "dataAccount" | "principal">,
+  id: string, grants: { publish: string[]; subscribe: string[] }, signer: ReturnType<typeof nativeNkeySigner>, exp?: number,
+): Promise<string> {
+  return encodeUser(label, fromPublic(id), fromPublic(dataAccount.pub),
+    { pub: { allow: grants.publish }, sub: { allow: grants.subscribe },
+      ...(principal ? { tags: principalTags(principal.owner, principal.actor) } : {}) },
+    exp === undefined ? { signer } : { signer, exp });
+}
+
+/** Return the encoded JWT's byte size only if it cannot be used for a service host effect. */
+export function oversizedServiceHostEffectJwtBytes(jwt: string): number | undefined {
+  const bytes = Buffer.byteLength(jwt, "utf8");
+  return bytes > MAX_MINTED_JWT_BYTES ? bytes : undefined;
+}
+
+export async function openAuthorityClientInternal(opts: AuthorityClientOpts, probe?: AuthorityRenewalProbe): Promise<AuthorityClient> {
   if (opts.toolResultCustody && (opts.planeCandidate || !["cotal:tool-result-snapshot", "cotal:tool-result-revocation"].includes(opts.label)))
     throw new Error("tool-result custody requires its dedicated internal reader or writer profile");
   // Checked before any identity, grant or connection exists.
@@ -626,27 +697,24 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
   const identity = newIdentity();
   const grants = opts.grants(identity.id);
   const signer = nativeNkeySigner(new TextEncoder().encode(opts.dataAccount.signingSeed));
-  const mint = async (): Promise<string> =>
-    encodeUser(
-      opts.label,
-      fromPublic(identity.id),
-      fromPublic(opts.dataAccount.pub),
-      { pub: { allow: grants.publish }, sub: { allow: grants.subscribe },
-        ...(opts.principal ? { tags: principalTags(opts.principal.owner, opts.principal.actor) } : {}) },
-      // Plane scanners and the separate custody profile require uninterrupted identities. A
-      // service host effect expires at its invocation's original deadline. Every other authority
-      // connection keeps short expiry and renews before it.
-      uninterrupted ? { signer } : { signer, exp: invocation ? invocation.exp : Math.floor(Date.now() / 1000) + AUTHORITY_CLIENT_TTL_SEC },
-    );
+  // Plane scanners and the separate custody profile require uninterrupted identities. A service
+  // host effect expires at its invocation's original deadline. Other connections renew.
+  const mint = async (expiry = Math.floor(Date.now() / 1000) + (probe?.ttlSeconds ?? AUTHORITY_CLIENT_TTL_SEC)): Promise<string> =>
+    encodeAuthorityUserJwt(opts, identity.id, grants, signer, uninterrupted ? undefined : invocation?.exp ?? expiry);
   let currentJwt = await mint().catch((e: unknown) => { throw new AuthorityMintFailure(e instanceof Error ? e.message : String(e), { cause: e }); });
+  if (invocation) {
+    const oversized = oversizedServiceHostEffectJwtBytes(currentJwt);
+    if (oversized !== undefined) refuseServiceHostEffect(`is ${oversized} bytes, above the ${MAX_MINTED_JWT_BYTES}-byte JWT limit`);
+  }
   const renew = async (): Promise<string> => {
     if (opts.probeRenewal?.fail) throw new Error("probe-forced renewal failure");
-    return mint();
+    return probe?.expireRenewedJwt ? mint(Math.floor(Date.now() / 1000) - 1) : mint();
   };
   // No uninterrupted profile can present renewal without its forbidden reconnect, and a service
   // host effect never outlives its one fixed expiry.
   const remaining = invocation ? invocation.deadlineMs - Date.now() : undefined;
   if (remaining !== undefined && remaining <= 0) refuseServiceHostEffect("its original deadline passed before the connect");
+  const connectTimeout = remaining ?? opts.connectTimeoutMs;
   // The renewal point is drawn from the middle of the JWT's lifetime and spaced from this process's
   // other renewals in the space, and a new JWT moves the live connection onto itself at once. A
   // fixed half-life left every connection opened at boot for the broker to expire at one second,
@@ -654,19 +722,34 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
   let nc: NatsConnection;
   let cancelRenewal: (() => void) | undefined;
   let renewing = !(uninterrupted || invocation);
+  const refreshCallout = opts.calloutRenewal && calloutCredentialRefresh(opts.calloutRenewal);
+  const renewalFailed = (e: unknown): void => {
+    if (!renewing) return;
+    if (refreshCallout) {
+      opts.onRenewalFailure?.(e);
+      return;
+    }
+    opts.log(`${opts.label}: credential renewal FAILED (${(e as Error)?.message ?? String(e)}) - failing closed NOW (fail-closed renewal boundary)`);
+    opts.onRenewalFailure?.(e);
+  };
   const armRenewalFor = (jwt: string): void => {
     if (!renewing) return;
     const fire = opts.onRenewalDue ?? ((): void => void renew().then(
       (fresh) => {
         if (!renewing) return;
+        if (refreshCallout) {
+          const expiresAt = decodeNatsJwt<ClaimsData<User>>(currentJwt).exp! * 1000;
+          probe?.onAttempt?.(expiresAt);
+          void refreshCallout.refresh(nc, expiresAt, () => { currentJwt = fresh; }).then(() => armRenewalFor(fresh), renewalFailed);
+          return;
+        }
         currentJwt = fresh;
-        if (!opts.noReconnect && nc) void swapWhenQuiet(nc);
+        if (!opts.noReconnect && nc) void swapWhenQuiet(nc).catch(renewalFailed);
         armRenewalFor(fresh);
       },
       (e) => {
-        opts.log(`${opts.label}: credential renewal FAILED (${(e as Error)?.message ?? String(e)}) - failing closed NOW (fail-closed renewal boundary)`);
-        opts.onRenewalFailure?.();
-        armRenewalFor(currentJwt);
+        renewalFailed(e);
+        if (!refreshCallout) armRenewalFor(currentJwt);
       },
     ));
     if (opts.probeRenewal) {
@@ -674,25 +757,32 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
       cancelRenewal = () => clearTimeout(timer);
       return;
     }
-    const { iat, exp } = decode(jwt);
+    const { iat, exp } = decodeNatsJwt<ClaimsData<User>>(jwt);
     cancelRenewal = armRenewal(opts.space, iat * 1000, (exp ?? iat + AUTHORITY_CLIENT_TTL_SEC) * 1000, fire, AUTHORITY_RENEWAL_FLOOR_MS);
   };
   const stopRenewal = (): void => {
     renewing = false;
     cancelRenewal?.();
   };
-  armRenewalFor(currentJwt);
   try {
     nc = await dialerFor(opts.server)({
       servers: opts.server,
+      ...(opts.tlsRequired === true ? { tls: {} } : {}),
       name: opts.label,
-      authenticator: jwtAuthenticator(() => currentJwt, new TextEncoder().encode(identity.seed)),
+      authenticator: (nonce) => {
+        const seed = new TextEncoder().encode(identity.seed);
+        let userSigner: ReturnType<typeof nativeNkeySigner> | undefined;
+        try {
+          userSigner = nativeNkeySigner(seed);
+          return { jwt: currentJwt, nkey: identity.id, sig: nonce ? encode(userSigner.sign(new TextEncoder().encode(nonce))) : "" };
+        } finally { seed.fill(0); userSigner?.clear(); }
+      },
       inboxPrefix: `_INBOX_${identity.id}`,
       // Custody, plane candidates and per-call repairs never reconnect. Other standing
       // authority connections use stock renewal/reconnect semantics.
       ...(uninterrupted || opts.noReconnect ? { reconnect: false, maxReconnectAttempts: 0 } : { maxReconnectAttempts: -1 }),
       // A service host effect's handshake never outlasts its invocation.
-      ...(remaining !== undefined ? { timeout: remaining } : {}),
+      ...(connectTimeout !== undefined ? { timeout: connectTimeout } : {}),
     });
   } catch (e) {
     stopRenewal();
@@ -701,6 +791,8 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
   // Read once here, so a nats-core whose request multiplexer moved fails this open rather than
   // a renewal minutes later.
   requestsInFlight(nc);
+  refreshCallout?.watch(nc);
+  armRenewalFor(currentJwt);
   opts.onConnection?.(nc, opts.label);
   let tuple: PlaneConnTuple | undefined;
   let gone: Promise<void> | undefined;
@@ -715,14 +807,17 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
     }
     tuple = { serverId: info.server_id, cid: info.client_id, userNkey: identity.id };
   }
-  if (opts.planeCandidate || invocation) gone = nc.closed().then(() => undefined, () => undefined);
+  const closed = nc.closed().then((e) => e instanceof Error ? e : undefined, (e: unknown) => e instanceof Error ? e : undefined);
+  if (opts.planeCandidate || invocation) gone = closed.then(() => undefined);
+  const closeClass = closed.then(connectionCloseClass);
   return {
     nc,
     connId: identity.id,
     ...(opts.principal ? { principal: principalKey(opts.principal.owner, opts.principal.actor).key } : {}),
     ...(tuple ? { tuple } : {}),
     ...(gone ? { gone } : {}),
-    ...(opts.onRenewalDue ? { exp: decode(currentJwt).exp } : {}),
+    closeClass,
+    ...(opts.onRenewalDue ? { exp: decodeNatsJwt<ClaimsData<User>>(currentJwt).exp } : {}),
     close: async () => {
       stopRenewal();
       try { await nc.close(); }
@@ -731,6 +826,21 @@ export async function openAuthorityClient(opts: AuthorityClientOpts): Promise<Au
     },
   };
 }
+
+/** A closing error's fixed class, read from its type or code alone, never its message. nats-core reports
+ *  the transport's socket error or else the last broker error it kept, and an earlier `-ERR` that left
+ *  the link up stays kept, so the class names the last error seen, not proof of what closed it. */
+function connectionCloseClass(error: Error | undefined): string {
+  if (error === undefined) return "none";
+  if (error instanceof AuthorizationError) return "authorization";
+  if (error instanceof UserAuthenticationExpiredError) return "authentication-expired";
+  if (error instanceof ProtocolError) return "protocol";
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && SOCKET_CODES.has(code) ? `socket:${code}` : "socket";
+}
+
+/** The socket error codes an operator line may name; any other code is reported as plain socket. */
+const SOCKET_CODES: ReadonlySet<string> = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "ECONNABORTED", "EAI_AGAIN"]);
 
 /** nats-core keeps a connection's outstanding requests on its protocol handler, the same pinned
  *  internal surface CotalEndpoint uses for its reconnect switch; there is no public count. */
@@ -744,15 +854,64 @@ function requestsInFlight(nc: NatsConnection): number {
 /** How long a live credential swap waits for a moment with no request in flight. */
 const QUIET_SWAP_WAIT_MS = 30_000;
 
-/** Move a reconnecting connection onto its freshest JWT once no request is in flight. A reply that is
- *  still on the wire when the transport closes is lost, and its caller (a connect's issuance record,
- *  a cleanup read) waits out its whole timeout; requests made during the reconnect are queued and
- *  sent on the new connection. A connection that is never idle inside the wait is swapped anyway:
- *  the broker would otherwise close it at expiry with every request in flight. */
+/** For clients without callout custody, wait for a lull before asking NATS to reconnect.
+ * At the wait limit an in-flight reply or a publish buffered before NATS resets its outbound
+ * queue can be lost. Callout clients drain and gate requests instead. */
 async function swapWhenQuiet(nc: NatsConnection): Promise<void> {
   const until = Date.now() + QUIET_SWAP_WAIT_MS;
   while (requestsInFlight(nc) > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
   await nc.reconnect().catch(() => {});
+}
+
+function calloutCredentialRefresh(hooks: NonNullable<AuthorityClientOpts["calloutRenewal"]>) {
+  let own: { forced: boolean; disconnected: boolean; refused: boolean } | undefined;
+  const watch = (nc: NatsConnection) => {
+    void (async () => {
+      for await (const s of nc.status()) {
+        if (s.type === "forceReconnect" && own && !own.forced) {
+          own.forced = true;
+        }
+        if (own?.forced && s.type === "error" && (s.error instanceof AuthorizationError || s.error instanceof UserAuthenticationExpiredError))
+          own.refused = true;
+        if (s.type === "reconnect" && own) own.forced = false;
+        if (s.type !== "disconnect") continue;
+        if (own?.refused) continue;
+        if (own?.forced && !own.disconnected) own.disconnected = true;
+        else {
+          hooks.unbound?.();
+          hooks.lost();
+          break;
+        }
+      }
+    })();
+    void nc.closed().then(() => { if (!own?.forced && !own?.refused) hooks.lost(); });
+  };
+  const refresh = async (nc: NatsConnection, expiresAt: number, useFresh: () => void) => {
+    const deadline = expiresAt - 5_000;
+    for (;;) {
+      // A loss while waiting for outstanding replies is not a planned disconnect. Only the
+      // native forceReconnect emitted after this callback can own the first disconnect.
+      const beforeReconnect = () => {
+        own = { forced: false, disconnected: false, refused: false };
+        hooks.unbound?.();
+        useFresh();
+      };
+      try {
+        await requestSafeReconnect(nc, undefined, {
+          drain: Date.now() + 10_000 >= deadline, deadline, failOnAuthError: true, beforeReconnect,
+          ...(hooks.prove ? { afterReconnect: (signal: AbortSignal) => hooks.prove!(nc, signal) } : {}),
+        });
+        return;
+      } catch (e) {
+        if (!(e instanceof ReconnectBusyError)) throw e;
+        if (Date.now() >= deadline) throw new Error("credential reconnect: credential refresh deadline elapsed", { cause: e });
+      } finally {
+        own = undefined;
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(250, deadline - Date.now()))));
+    }
+  };
+  return { watch, refresh };
 }
 
 export interface SupervisedConnectReader {

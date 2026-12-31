@@ -1,11 +1,15 @@
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import {
   CommandFailure,
   isCommandFailure,
   isMeshRegistryError,
+  preparedRecordSkipped,
   preparedRecordSpace,
   preparedSpacesDir,
+  readPreparedSpaces,
+  recordOperationWarning,
+  recordUpdateDeferral,
   logicalExecutionEntry,
   resolveControlTarget,
   ConnectRefusal,
@@ -13,6 +17,7 @@ import {
   isWorkspaceTargetError,
   localMeshesForRoot,
   preparedNeverStarted,
+  projectRootProblemText,
   pruneStaleMeshes,
   renderWorkspaceError,
   resolveMeshTarget, withInstallCustodyRead,
@@ -31,9 +36,14 @@ import { recordedStackRemedy, type RecordedStackRemedy } from "../lib/recorded-s
 import { askManager } from "@cotal-ai/workspace/control";
 import { cliControl } from "../lib/control.js";
 import { managerPin } from "../lib/manager-choice.js";
-import { localUpdateManagers, recordedUpdateManagers, type UpdateManager } from "../lib/update-managers.js";
+import { isMappedInstallManager, localUpdateManagers, recordedUpdateManagers, skipUpdateStack, type UpdateManager } from "../lib/update-managers.js";
 import { assertRecordIdentity, brokerAddressKey, brokerUrlKey } from "@cotal-ai/workspace";
+import { registryFailure } from "../lib/registry-errors.js";
+import { recordTelemetryFailure } from "../telemetry.js";
+import { failUpdate } from "./update-failure-note.js";
+import { recordUpdateStop, updateStopReason } from "./update-refusal-record.js";
 import { message } from "./update-process.js";
+import type { UpdateRuntime } from "./update.js";
 
 /** The "no mesh running" target refusal: no recorded mesh on this machine, or every recorded mesh
  *  down with none selected. Either way no manager is running. A mesh selected with `--space` or
@@ -54,6 +64,12 @@ function isNoMeshRefusal(e: unknown): boolean {
 export async function isStoppedLocalMesh(target: MeshTarget): Promise<boolean> {
   const registered = localMeshesForRoot(target.root).some((m) => m.space === target.space && m.server === target.server);
   if (!registered && target.source !== "local-space") return false;
+  if (process.platform === "win32") {
+    // A broker not proven stopped cannot use this shortcut. Read Manager custody normally;
+    // ordinary Windows users cannot inspect every other account's process command lines.
+    const brokerStopped = await assertEndpointUnreachable(target.server).then(() => true, () => false);
+    return brokerStopped && !supervisorMayServe(target.space);
+  }
   if (supervisorMayServe(target.space)) return false;
   return assertEndpointUnreachable(target.server).then(() => true, () => false);
 }
@@ -93,6 +109,64 @@ export function refusal(e: unknown): string {
     : message(e);
   const remedy = e instanceof CommandFailure ? e.remedy : undefined;
   return remedy === undefined ? text : `${text}\n\nNext\n  ${remedy}`;
+}
+
+export function reportUncheckedPreparedRecords(rt: UpdateRuntime, target: Record<string, unknown>): void {
+  if (["server", "creds", "on"].some(key => typeof target[key] === "string")) return;
+  // The installed child may carry a daemon admission receipt and never resolve the project.
+  // Report read failures separately from the Manager custody verdict and package reconciliation.
+  try {
+    for (const error of readPreparedSpaces().unusable) {
+      if (error.refusal !== "PERMISSION_DENIED") continue;
+      if (typeof target.space === "string" && target.space !== preparedRecordSpace(error.file)) continue;
+      recordOperationWarning(preparedRecordSkipped(error));
+      rt.out(c.dim(`  ${error.file}: leaving its records and processes untouched, continuity not checked`));
+    }
+  } catch (error) {
+    rt.err(`Could not check prepared space records: ${message(error)}; continuity not checked`);
+  }
+}
+
+/** Establish Manager continuity and installation ownership before writing the extension prefix. */
+export async function admitReconciliation(current: string, rt: UpdateRuntime, target: Record<string, unknown>): Promise<boolean> {
+  try { await rt.prepareReconciliation?.(target); }
+  catch (error) {
+    failUpdate(rt, "installed connector reconciliation admission", c.red(`✗ installed connector reconciliation admission: ${refusal(error)}`));
+    return false;
+  }
+  try {
+    if (await rt.reportRunningManager(target) === "legacy") {
+      const eligible = rt.cutoverLegacyManagers
+        ? (rt.hasEligibleLegacyCutover ? await rt.hasEligibleLegacyCutover(target) : true)
+        : false;
+      if (!eligible) {
+        if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for agents to stop");
+        return false;
+      }
+    }
+  } catch (e) {
+    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, updateStopReason("the running Manager check", e), e, "the running Manager check");
+    failUpdate(rt, "running manager continuity check", c.red(`✗ running manager continuity check: ${refusal(e)}`));
+    if (isMeshRegistryError(e)) {
+      const { outcome, code } = registryFailure(e);
+      recordTelemetryFailure(outcome, code, "the mesh registry could not be read during the Manager continuity check");
+    } else if (isConnectRefusal(e)) {
+      recordTelemetryFailure("refused", e.code, "the Manager continuity check could not access its target");
+    } else if (isCommandFailure(e)) {
+      recordTelemetryFailure(e.outcome, e.code, "the Manager continuity check stopped the update");
+    }
+    return false;
+  }
+
+  reportUncheckedPreparedRecords(rt, target);
+
+  try { await rt.preflightReplacement?.(); }
+  catch (error) {
+    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, "installed daemon preflight refused", error, "installed daemon preflight");
+    failUpdate(rt, "installed daemon preflight", c.red(`✗ installed daemon preflight: ${refusal(error)}`));
+    return false;
+  }
+  return true;
 }
 
 /** The running meshes an `ambiguous-target` named, or undefined when this refusal names none to act
@@ -159,6 +233,16 @@ export async function reportRunningManagers(
   }
 }
 
+// The update's original flags object is shared by admission and reporting, not by other invocations.
+const unreadMapped = new WeakMap<Record<string, unknown>, Map<number, string>>();
+
+/** Internal update handoff: don't suggest a restart or prune connectors after an incomplete read. */
+export function hasUnreadMappedUpdateManager(flags: Record<string, unknown>, manager?: UpdateManager): boolean {
+  const unread = unreadMapped.get(flags);
+  if (!unread) return false;
+  return manager ? manager.process !== undefined && unread.get(manager.pid) === manager.process.token : unread.size > 0;
+}
+
 /** Read one known local Manager without requiring another home's credentials. */
 export async function readUpdateManagerContinuity(
   manager: UpdateManager,
@@ -176,14 +260,26 @@ export async function readUpdateManagerContinuity(
     pin();
     return "none";
   }
+  const token = manager.process?.token;
+  const optionalMappedRead = isMappedInstallManager(manager) && token !== undefined && flags.on === undefined;
+  if (optionalMappedRead && hasUnreadMappedUpdateManager(flags, manager)) return "none";
+  const selected = { ...flags, space: manager.space, server: manager.server, on: manager.instanceId };
   try {
-    const verdict = await readOne({ ...flags, space: manager.space, server: manager.server, on: manager.instanceId });
+    const verdict = optionalMappedRead && readOne === readManagerContinuity
+      ? await readManagerContinuity(selected, { readOnly: true, retainGraph: true }) : await readOne(selected);
     pin();
-    return verdict;
+    return optionalMappedRead ? "none" : verdict;
   } catch (error) {
     pin();
+    if (optionalMappedRead) {
+      let unread = unreadMapped.get(flags);
+      if (!unread) unreadMapped.set(flags, unread = new Map());
+      unread.set(manager.pid, token);
+      console.log(`Check the connection to Manager ${manager.instanceId} because update could not read its custody and is keeping its loaded connectors.`);
+      return "none";
+    }
     const cause = isConnectRefusal(error) ? error.cause as { code?: unknown } | undefined : undefined;
-    if (!options.retainGraph || !manager.process || typeof flags.creds === "string" || !isConnectRefusal(error) || error.code !== "AUTH_REQUIRED" ||
+    if (!options.retainGraph || !manager.process || !isConnectRefusal(error) || error.code !== "AUTH_REQUIRED" ||
         (error.native?.code !== "CREDENTIALS_MISSING" && cause?.code !== "signed-out")) throw error;
     console.log(`Manager ${manager.instanceId} in space ${JSON.stringify(manager.space)} at ${JSON.stringify(manager.root)} keeps running the version it loaded until it is restarted from its own home; this home has no credentials for its space.`);
     return "none";
@@ -224,8 +320,7 @@ export async function readManagerContinuity(flags: Record<string, unknown>, opti
   const local = registry.entries.filter(entry => entry.mode !== "user" &&
     (typeof flags.space !== "string" || flags.space === entry.space) &&
     (typeof flags.server !== "string" || brokerAddressKey(flags.server) === brokerAddressKey(entry.server)));
-  const { goneStackRoot } = await import("../lib/stack-journal.js");
-  const gone = typeof flags.creds === "string" ? [] : local.filter(entry => !existsSync(entry.root) || goneStackRoot(entry.space) !== undefined);
+  const gone = typeof flags.creds === "string" ? [] : local.filter(entry => skipUpdateStack(entry.root, entry.space));
   for (const entry of gone) console.log(`  ${entry.space}: folder is gone; leaving its processes untouched, continuity not checked`);
   if (gone.length && gone.length === local.length) return "none";
   if (gone.length) {
@@ -279,9 +374,10 @@ export async function readManagerContinuity(flags: Record<string, unknown>, opti
         return "none";
       }
       // Prepared-only spaces have no registry entry for the gone-root check above.
-      // As with a registered gone root, leave its records and processes untouched.
       if (e.code === "not-started" && e.details.rootMissing === true) {
-        console.log(`  ${e.details.space}: folder is gone; leaving its processes untouched, continuity not checked`);
+        const problem = e.details.rootProblem;
+        const why = problem === undefined || problem === "missing" ? "folder is gone" : `recorded path ${projectRootProblemText(problem)}`;
+        console.log(`  ${e.details.space}: ${why}; leaving its processes untouched, continuity not checked`);
         return "none";
       }
       if (e.code === "not-started" && e.details.recordedRoot !== undefined) {
@@ -328,7 +424,7 @@ export async function readManagerContinuity(flags: Record<string, unknown>, opti
         return verdict;
       }
       if (recorded.length === 1) on = recorded[0]!.instanceId;
-      if (on === undefined && process.platform !== "win32" && !supervisorMayServe(peek.space, options.installedEntry)) {
+      if (on === undefined && !supervisorMayServe(peek.space, options.installedEntry)) {
         console.log(c.dim(`  ${peek.space}: this mesh's manager runs elsewhere; no custody on this machine`));
         return "none";
       }
@@ -382,11 +478,7 @@ export async function readManagerContinuity(flags: Record<string, unknown>, opti
   if (typeof flags.creds !== "string" && isForeignStackManager(target, status.data as { instanceId?: unknown; lifecycleUid?: unknown } | undefined, options.installedEntry)) return "none";
   const seats = await askManager(cliControl, target.space, target.server, "ps", undefined, target.auth, "owner", undefined, pin);
   if (!seats.ok) throw new Error(seats.error ?? "manager seat inventory request failed");
-  if (options.retainGraph) {
-    const custody = (status.data as { custody?: unknown } | undefined)?.custody;
-    if (custody === undefined || custody === "legacy") console.log(`Standalone Manager ${on ?? "(instance unavailable)"} in ${JSON.stringify(target.space)} keeps its loaded execution generation; no restart or seat stop is requested. New launches remain subject to the extension generation check.`);
-    return "none";
-  }
+  if (options.retainGraph) return "none";
   const report = await legacyManagerReport(
     (status.data ?? {}) as { custody?: unknown },
     Array.isArray(seats.data)
@@ -403,6 +495,8 @@ export async function readManagerContinuity(flags: Record<string, unknown>, opti
   return "legacy";
 }
 
+export const LEGACY_REPORT_HEADLINE = "legacy manager custody: PTY continuity is impossible; this update is not a hot update";
+
 /** Name legacy custody and the cold update sequence without guessing its hosting lifecycle.
  *  An endpoint identity is not a saved service instance or proof of its original starter.
  *  The third argument is retained for callers, but an unverified stop command is not a remedy. */
@@ -414,7 +508,7 @@ export function printLegacyReport(
   manager?: string,
   recorded?: RecordedStackRemedy,
 ): void {
-  out(c.yellow("! legacy manager custody: PTY continuity is impossible; this update is not a hot update"));
+  out(c.yellow(`! ${LEGACY_REPORT_HEADLINE}`));
   out(`  Manager ${manager ?? "(instance unavailable)"} in space ${JSON.stringify(space)}: ${report.seats.length} seats`);
   for (const seat of report.seats)
     out(c.dim(`  ${legacySeatLabel(seat)}: ${seat.continuity}`));

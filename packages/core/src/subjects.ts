@@ -30,7 +30,8 @@
  * Presence lives in a JetStream KV bucket, not a subject (see presenceBucket()).
  */
 import { fromPublic } from "@nats-io/nkeys";
-import type { Presence, PresenceStatus } from "./types.js";
+import type { Presence, PresenceAgentEndpoint, PresenceStatus } from "./types.js";
+import { classifyChannel, PLUGIN_CHANNEL_ROOT } from "./plugin-channel-route.js";
 import {
   token,
   ROOT,
@@ -42,6 +43,7 @@ import {
   isChannelFamily,
   subjectMatches,
   assertValidChannel,
+  chatSubjectPrefix,
   principalKey,
   LIFECYCLE_TOKEN,
   assertLifecycleToken,
@@ -58,6 +60,8 @@ export {
   mentionsIn,
   assertValidRole,
   chatSubject,
+  chatSubjectPrefix,
+  chatStream,
   isConcreteChannel,
   isChannelFamily,
   familiesCovering,
@@ -76,6 +80,8 @@ export {
   deprovisionTargetPrincipal,
   parsePrincipalKey,
   assertInboxConnId,
+  assertUserInboxConnId,
+  userInboxConnId,
   PRINCIPAL_TAG_PREFIX,
   principalTags,
   principalFromTags,
@@ -92,13 +98,24 @@ export {
 } from "./subject-grammar.js";
 export type { DeprovisionTarget } from "./subject-grammar.js";
 
+function sameChannelRail(cap: string, pattern: string): boolean {
+  try {
+    const held = classifyChannel(cap), requested = classifyChannel(pattern);
+    return held.kind === PLUGIN_CHANNEL_ROOT
+      ? requested.kind === PLUGIN_CHANNEL_ROOT && held.plugin === requested.plugin
+      : requested.kind === held.kind;
+  } catch {
+    return false;
+  }
+}
+
 /** Is `channel` within a read/post ACL `allow` (a list of channel patterns)? True when some
  *  entry covers it — exact, or a wildcard subtree (`team.>` covers `team.backend`). Channels are
  *  dotted token strings, so this rides {@link subjectMatches}. The single covering rule shared by
  *  the load-time invariant (`subscribe ⊆ allowSubscribe`), the connector subset check, and the
  *  manager's mediated-join validation (`channel ∈ allowSubscribe`) so they can't drift. */
-export function channelInAllow(allow: string[], channel: string): boolean {
-  return allow.some((a) => subjectMatches(a, channel));
+export function channelInAllow(allow: readonly string[], channel: string, pluginChannelsEnabled = false): boolean {
+  return allow.some((a) => (!pluginChannelsEnabled || sameChannelRail(a, channel)) && subjectMatches(a, channel));
 }
 
 /** The read ACL an agent's lists resolve to: an omitted or empty `allowSubscribe` reads exactly
@@ -106,12 +123,17 @@ export function channelInAllow(allow: string[], channel: string): boolean {
  *  and a pattern must lie inside one entry ({@link patternInAllow}), as `cotal_join` checks it, so
  *  `perm.>` is outside `perm.*`. Every site that resolves an agent's read list calls this, so a
  *  launcher, the session it starts and the provisioner cannot disagree on the default. */
-export function resolveReadAcl(subscribe: string[], allowSubscribe: string[] | undefined): string[] {
+export function resolveReadAcl(subscribe: string[], allowSubscribe: string[] | undefined, pluginChannelsEnabled = false): string[] {
   const allow = allowSubscribe?.length ? allowSubscribe : subscribe;
-  for (const ch of subscribe)
-    if (!(isConcreteChannel(ch) ? channelInAllow : patternInAllow)(allow, ch))
-      throw new Error(`subscribe "${ch}" is not within allowSubscribe [${allow.join(", ")}]`);
+  assertSubscribeWithin(subscribe, allow, pluginChannelsEnabled);
   return allow;
+}
+
+/** Throws when a subscription lies outside `allow`, as {@link resolveReadAcl} says. An empty `allow` holds none. */
+export function assertSubscribeWithin(subscribe: readonly string[], allow: readonly string[], pluginChannelsEnabled = false): void {
+  for (const ch of subscribe)
+    if (!(isConcreteChannel(ch) ? channelInAllow : patternInAllow)(allow, ch, pluginChannelsEnabled))
+      throw new Error(`subscribe "${ch}" is not within allowSubscribe [${allow.join(", ")}]`);
 }
 
 /** Does policy pattern `cap` COVER policy pattern `pattern` — i.e. is every channel matched by
@@ -120,7 +142,12 @@ export function resolveReadAcl(subscribe: string[], allowSubscribe: string[] | u
  *  ({@link patternInAllow}): where {@link channelInAllow} asks "is this concrete channel readable
  *  under this ACL", this asks "is this ACL *entry* grantable under this ACL" — pattern vs pattern,
  *  so `review.>` is within `review.>` but exceeds `review.pua`. */
-export function patternCovers(cap: string, pattern: string): boolean {
+export function patternCovers(cap: string, pattern: string, pluginChannelsEnabled = false): boolean {
+  return (!pluginChannelsEnabled || sameChannelRail(cap, pattern)) && subjectPatternCovers(cap, pattern);
+}
+
+/** Check containment of two NATS subject filters without interpreting them as channel names. */
+export function subjectPatternCovers(cap: string, pattern: string): boolean {
   const c = cap.split(".");
   const p = pattern.split(".");
   // A non-terminal '>' is outside the policy grammar (assertValidChannel) — fail closed on BOTH
@@ -138,19 +165,62 @@ export function patternCovers(cap: string, pattern: string): boolean {
   return c.length === p.length;
 }
 
+/** Do two NATS subject filters match at least one subject in common? */
+export function subjectsOverlap(a: string, b: string): boolean {
+  const x = a.split("."), y = b.split(".");
+  for (let i = 0; ; i++) {
+    if (x[i] === undefined || y[i] === undefined) return x[i] === y[i];
+    if (x[i] === ">" || y[i] === ">") return true;
+    if (x[i] !== "*" && y[i] !== "*" && x[i] !== y[i]) return false;
+  }
+}
+
+/** Do two policy channel names or patterns share a channel? With the plugin route on, a chat pattern and a plugin pattern never do. */
+export function patternsOverlap(a: string, b: string, pluginChannelsEnabled = false): boolean {
+  return (!pluginChannelsEnabled || sameChannelRail(a, b)) && subjectsOverlap(a, b);
+}
+
+/** The one pattern that matches what the overlapping patterns `a` and `b` both match. */
+function sharedPattern(a: string, b: string): string {
+  const x = a.split("."), y = b.split("."), shared: string[] = [];
+  for (let i = 0; i < x.length || i < y.length; i++) {
+    if (x[i] === ">") return [...shared, ...y.slice(i)].join(".");
+    if (y[i] === ">") return [...shared, ...x.slice(i)].join(".");
+    shared.push(x[i] === "*" ? y[i]! : x[i]!);
+  }
+  return shared.join(".");
+}
+
+/** The channels that both read lists admit. No entry of the result reaches past an entry of either
+ *  list: `a.*` and `a.b.>` share nothing, `a.>` and `a.b` share `a.b`. A malformed entry admits nothing.
+ *  `pluginChannelsEnabled` is the space's plugin route, as for {@link channelInAllow}, but it is on unless
+ *  the caller says `false`: a chat wildcard then holds no plugin channel, so a caller that doesn't know the
+ *  space gets the shorter list. */
+export function intersectReadLists(a: readonly string[], b: readonly string[], pluginChannelsEnabled = true): string[] {
+  const wellFormed = (name: string) => { try { assertValidChannel(name); return true; } catch { return false; } };
+  const shared = new Set<string>();
+  for (const x of a.filter(wellFormed))
+    for (const y of b.filter(wellFormed)) {
+      if (x === y) shared.add(x);
+      else if (patternsOverlap(x, y, pluginChannelsEnabled)) shared.add(sharedPattern(x, y));
+    }
+  const entries = [...shared];
+  return entries.filter((entry) => !entries.some((other) => other !== entry && patternCovers(other, entry, pluginChannelsEnabled)));
+}
+
 /** Is ACL entry `pattern` within capability list `allow` — covered by SOME single entry? A union of
  *  entries is deliberately NOT considered (`[a.b, a.c]` does not admit `a.*`): per-entry containment
  *  is conservative — it can refuse a technically-covered pattern, never admit an uncovered one —
  *  and keeps the refusal explainable ("name the entry that covers it, or widen the grant"). */
-export function patternInAllow(allow: string[], pattern: string): boolean {
-  return allow.some((a) => patternCovers(a, pattern));
+export function patternInAllow(allow: readonly string[], pattern: string, pluginChannelsEnabled = false): boolean {
+  return allow.some((a) => patternCovers(a, pattern, pluginChannelsEnabled));
 }
 
 /** Does read ACL `allow` admit a durable membership on `channel`? A family must lie inside one entry
  *  ({@link patternInAllow}), so every channel under it is readable; a concrete channel must be covered
  *  ({@link channelInAllow}). */
-export function membershipInAllow(allow: string[], channel: string): boolean {
-  return isChannelFamily(channel) ? patternInAllow(allow, channel) : channelInAllow(allow, channel);
+export function membershipInAllow(allow: readonly string[], channel: string, pluginChannelsEnabled = false): boolean {
+  return isChannelFamily(channel) ? patternInAllow(allow, channel, pluginChannelsEnabled) : channelInAllow(allow, channel, pluginChannelsEnabled);
 }
 
 // ---- Principal-keyed channel grants ----
@@ -306,6 +376,12 @@ export function unicastSubject(
   return `${spacePrefix(space)}.inst.${ownerToken(recipOwner)}.${ownerToken(recipActor)}.${ownerToken(sndOwner)}.${ownerToken(sndActor)}`;
 }
 
+/** Authority marker in the DM stream. Its two post-inst tokens cannot be a DM's four,
+ * and its first token cannot be a principal owner. No recipient's inbox filter matches it. */
+export function dmAddressFenceSubject(space: string, owner: string, actor: string, lifecycleUid: string): string {
+  return `${spacePrefix(space)}.inst.dm-fence.${lifecycleNameKey(owner, actor, lifecycleUid)}`;
+}
+
 /** The receive-side DM filter/grant for a recipient principal: `inst.<owner>.<actor>.>` — every DM
  *  addressed to me, from any sender. (The send side is the 4-token {@link unicastSubject}.) */
 export function unicastRecvFilter(space: string, owner: string, actor: string): string {
@@ -453,7 +529,18 @@ export function spaceWildcard(space: string): string {
 /** Wildcard matching every chat (multicast) subject in a space — the read surface an
  *  observer is allowed (DM/anycast stay confidential). */
 export function chatWildcard(space: string): string {
-  return `${spacePrefix(space)}.chat.>`;
+  return `${chatSubjectPrefix(space)}>`;
+}
+
+const MEDIATED_CHAT_SENDER = "via-post";
+
+export function mediatedChatPublishGrant(space: string): string {
+  return `${chatSubjectPrefix(space)}${MEDIATED_CHAT_SENDER}.>`;
+}
+
+export function mediatedChatSubject(space: string, owner: string, actor: string, channel: string): string {
+  if (!isConcreteChannel(channel)) throw new Error("a mediated post requires a concrete channel");
+  return `${chatSubjectPrefix(space)}${MEDIATED_CHAT_SENDER}.${principalKey(owner, actor).name}.${assertValidChannel(channel)}`;
 }
 
 /** The three peer-message delivery modes (control/trace/presence are not deliveries). */
@@ -462,28 +549,31 @@ export type DeliveryMode = "chat" | "anycast" | "unicast";
 /** A subject parsed into its routing parts (owner+actor grammar, Shape A). `owner`/`actor` are the
  *  publishing principal's two tokens; `sender` is their canonical dot-form `<owner>.<actor>` (=
  *  {@link principalKey}`.key`), so guards that compare `msg.from.id === parsed.sender` keep working
- *  verbatim once `from.id` carries the principal dot-form. `rest` is the channel (chat) or the routed
+ *  verbatim once `from.id` carries the principal dot-form. `rest` is the logical channel (CHAT or plugin) or the routed
  *  target/role/service (inst → recipient principal dot-form; svc → role; ctl → service). */
 export interface ParsedSubject {
-  kind: "chat" | "evp" | "inst" | "svc" | "ctl";
+  kind: "chat" | typeof PLUGIN_CHANNEL_ROOT | "evp" | "inst" | "svc" | "ctl";
   owner: string;
   actor: string;
   /** The sender principal in canonical dot-form `<owner>.<actor>`. */
   sender: string;
-  /** chat → channel (possibly hierarchical); inst → recipient principal `<owner>.<actor>`; svc → role; ctl → service. */
+  /** chat/ext → logical channel (possibly hierarchical); inst → recipient principal `<owner>.<actor>`; svc → role; ctl → service. */
   rest: string;
+  /** The broker reserved the publishing subject for the channel delivery service. */
+  mediated?: true;
 }
 
 /**
  * The single authority on the subject layout — every reader of a wire subject goes through this, so the
  * owner+actor sender positions live in exactly one place (`kind` stays at [2]):
  *   chat.<owner>.<actor>.<channel…>              sender owner[3] actor[4], channel is everything after
+ *   ext.<owner>.<actor>.<plugin>.<resource…>    same sender slots, restore `ext.` to the logical channel
  *   inst.<recipOwner>.<recipActor>.<sndOwner>.<sndActor>   sender owner[5] actor[6], recipient = [3].[4]
  *   svc.<role>.<owner>.<actor>                   sender owner[4] actor[5], role = [3]
  *   ctl.<service>.<owner>.<actor>                sender owner[4] actor[5], service = [3]
- * Validates the prefix and per-kind arity first and returns `null` on anything else, so a malformed
- * subject can never be read as if it carried a principal. This SPLITS ONLY (no owner-token validation)
- * — the broker already forge-locked the identity slots via the minted grant; a reader recovers them.
+ * Legacy subjects retain their structural parse. The plugin rail also checks token syntax and
+ * requires a literal plugin ID and a resource path. Parsing a subject does not authenticate its sender,
+ * authorize the route, or say whether the space uses it.
  */
 export function parseSubject(subject: string): ParsedSubject | null {
   const parts = subject.split(".");
@@ -497,7 +587,30 @@ export function parseSubject(subject: string): ParsedSubject | null {
   }
   if (kind === "chat") {
     if (parts.length < 6) return null; // cotal.<space>.chat.<owner>.<actor>.<channel…>
+    if (parts[3] === MEDIATED_CHAT_SENDER) {
+      const sender = parts[4]!.split("-");
+      const channel = parts.slice(5).join(".");
+      if (sender.length !== 2 || !isConcreteChannel(channel)) return null;
+      try {
+        principalKey(sender[0]!, sender[1]!);
+        assertValidChannel(channel);
+        return { ...mk(kind, sender[0]!, sender[1]!, channel), mediated: true };
+      } catch { return null; }
+    }
     return mk(kind, parts[3], parts[4], parts.slice(5).join("."));
+  }
+  if (kind === PLUGIN_CHANNEL_ROOT) {
+    const space = parts[1];
+    if (parts.length < 7 || !space || space !== token(space)) return null;
+    const rest = `${PLUGIN_CHANNEL_ROOT}.${parts.slice(5).join(".")}`;
+    try {
+      ownerToken(parts[3]);
+      ownerToken(parts[4]);
+      classifyChannel(rest);
+    } catch {
+      return null;
+    }
+    return mk(kind, parts[3], parts[4], rest);
   }
   if (kind === "inst") {
     if (parts.length !== 7) return null; // cotal.<space>.inst.<recipOwner>.<recipActor>.<sndOwner>.<sndActor>
@@ -511,8 +624,8 @@ export function parseSubject(subject: string): ParsedSubject | null {
 }
 
 /**
- * Classify a subject's delivery mode, or `null` for control/trace/etc. A thin map over
- * {@link parseSubject}. Observers (e.g. a feed) use this instead of re-parsing the layout.
+ * Classify a subject's legacy delivery mode, or `null` for other rails. A thin map over
+ * {@link parseSubject}. Plugin channels need a scoped route, not the legacy observer mode.
  */
 export function deliveryOf(subject: string): DeliveryMode | null {
   const p = parseSubject(subject);
@@ -531,7 +644,25 @@ export function presenceKeySubject(space: string, owner: string, actor: string):
   return `$KV.${presenceBucket(space)}.${principalKey(owner, actor).key}`;
 }
 
-const PRESENCE_STATUSES: Record<PresenceStatus, true> = { idle: true, waiting: true, working: true, offline: true };
+/** The publish subject of one sleeping agent's presence key (`$KV.cotal_presence_<space>.<owner>.<actor>`),
+ *  using `presenceKeySubject`'s strict `owner` and `actor` token checks (`.`/`*`/`>`/`-` refused,
+ *  never widened). Because NATS KV writes on a key (puts and key-level delete/purge markers) ride
+ *  this `<owner>.<actor>` subject without carrying `lifecycleUid`, broker permissions on it confine
+ *  the writer to this one actor key without inspecting KV headers/payloads or binding `lifecycleUid`;
+ *  verifying the `asleep` table or current lifecycle head before minting, writing `status: "asleep"`,
+ *  and closing/revoking the keeper before wake or handoff belong to the holding Manager and authority. */
+export function presenceAsleepKeySubject(space: string, owner: string, actor: string): string {
+  return presenceKeySubject(space, owner, actor);
+}
+
+const PRESENCE_STATUSES: Record<PresenceStatus, true> = { idle: true, waiting: true, working: true, asleep: true, offline: true };
+const AGENT_ENDPOINT_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["interrupt", "turn", "images", "usage"];
+/** A flag a newer process adds: absent from an older one's record, and a boolean where present. */
+const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel", "sent", "steer", "sessionSteer", "options", "setOption", "nativeControls", "nativeActions",
+  "turnNow"];
+/** A member a newer process adds that is one word. A reader keeps a word it does not know, as it does
+ *  for `attention`, so a newer process never hides its row from an older reader. */
+const AGENT_ENDPOINT_LATER_WORDS: readonly (keyof PresenceAgentEndpoint)[] = ["steerReach", "steerAs"];
 
 function presenceRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -544,13 +675,22 @@ function presenceOptionalString(value: unknown): boolean {
 /** The presence row shape every reader relies on (SPEC §6). A record whose `card.id` differs from
  *  its KV key, whose `card.name` is blank or has the wrong type, whose `status` has the wrong type,
  *  whose `ts` is not finite, whose printed display fields are present and not strings, whose
- *  `condition` is present and is not an object with a string `code`, or whose `prompts` is present
- *  and is not an object with non-negative integer `open` and `seq`, is not a row. `card.id` must be
+ *  `condition` is present and is not an object with a string `code`, whose `prompts` is present
+ *  and is not an object with non-negative integer `open` and `seq`, whose `sent` is present and is not
+ *  an object with non-negative integer `waiting` and `seq`, or whose `agentEndpoint` is
+ *  present and is not an object with boolean `interrupt`, `turn`, `images` and `usage` and, where
+ *  present, a boolean `setModel` and `sent`, is not a row. `card.id` must be
  *  a non-empty string and equal the key it was read under: the key is the identity the write grant
  *  proves, and an empty id matches no key. `card.name` must be a non-blank string: a blank name
  *  cannot identify the participant a refusal prints. */
 export function isPresenceRow(value: unknown, key: string): value is Presence {
   return presenceRowProblem(value, key) === undefined;
+}
+
+/** The status token of an invalid row, when the status is the field the reader rejects. */
+export function unknownPresenceStatus(value: unknown, key: string): string | undefined {
+  if (presenceRowProblem(value, key) !== "status" || !presenceRecord(value)) return undefined;
+  return typeof value.status === "string" ? value.status : undefined;
 }
 
 function presenceRowProblem(value: unknown, key: string): string | undefined {
@@ -573,6 +713,27 @@ function presenceRowProblem(value: unknown, key: string): string | undefined {
     for (const k of ["open", "seq"] as const)
       if (!Number.isSafeInteger(value.prompts[k]) || (value.prompts[k] as number) < 0) return `prompts.${k}`;
   }
+  if (value.options !== undefined) {
+    if (!presenceRecord(value.options)) return "options";
+    if (!Number.isSafeInteger(value.options.seq) || (value.options.seq as number) < 0) return "options.seq";
+  }
+  if (value.nativeControls !== undefined) {
+    if (!presenceRecord(value.nativeControls)) return "nativeControls";
+    if (!Number.isSafeInteger(value.nativeControls.seq) || (value.nativeControls.seq as number) < 0) return "nativeControls.seq";
+  }
+  if (value.sent !== undefined) {
+    if (!presenceRecord(value.sent)) return "sent";
+    for (const k of ["waiting", "seq"] as const)
+      if (!Number.isSafeInteger(value.sent[k]) || (value.sent[k] as number) < 0) return `sent.${k}`;
+  }
+  if (value.agentEndpoint !== undefined) {
+    if (!presenceRecord(value.agentEndpoint)) return "agentEndpoint";
+    for (const k of AGENT_ENDPOINT_FLAGS) if (typeof value.agentEndpoint[k] !== "boolean") return `agentEndpoint.${k}`;
+    for (const k of AGENT_ENDPOINT_LATER_FLAGS)
+      if (value.agentEndpoint[k] !== undefined && typeof value.agentEndpoint[k] !== "boolean") return `agentEndpoint.${k}`;
+    for (const k of AGENT_ENDPOINT_LATER_WORDS)
+      if (value.agentEndpoint[k] !== undefined && typeof value.agentEndpoint[k] !== "string") return `agentEndpoint.${k}`;
+  }
   return undefined;
 }
 
@@ -588,6 +749,11 @@ export function assertPresenceRow(value: unknown, key: string): asserts value is
 export function channelBucket(space: string): string {
   return `cotal_channels_${token(space)}`;
 }
+
+/** Display label history is held separately from channel settings. */
+export const displayLabelBucket = (space: string): string => `cotal_display_labels_${space}`;
+export const displayLabelStream = (space: string): string => `KV_${displayLabelBucket(space)}`;
+export const DISPLAY_LABEL_KEY_PREFIX = "channel.";
 
 /** Reserved registry key for the space-wide channel defaults. `=` is a valid KV-key
  *  character (`/^[-/=.\w]+$/`) but one `token()` can never produce (it maps every char
@@ -758,7 +924,7 @@ export function serverKickSubject(serverId: string): string {
  *  where the channel portion begins and silently break both — revisit this + the daemon's exclusion
  *  (and their tests) together. */
 export function channelFromChatSubscription(space: string, subject: string): string | null {
-  if (!subject.startsWith(`${spacePrefix(space)}.chat.`)) return null;
+  if (!subject.startsWith(chatSubjectPrefix(space))) return null;
   const p = parseSubject(subject);
   return p && p.kind === "chat" ? p.rest : null;
 }
@@ -803,6 +969,22 @@ export function managerBucket(space: string): string {
  *  space's resources are listed, never swept by prefix. {@link objectStoreStream} is that name. */
 export function artifactBucket(space: string): string {
   return `cotal_artifacts_${token(space)}`;
+}
+
+/** The artifact attachment index: `<channel>.<digestToken>` rows, plus `=d.<digestToken>.<channel>`
+ *  digest-index rows. Written only by the delivery daemon's artifacts service. */
+export function artifactAttachBucket(space: string): string {
+  return `cotal_artattach_${token(space)}`;
+}
+
+/** The artifact possession rows: `<digestToken>.<owner>.<actor>.<lifecycleUid>`. */
+export function artifactPossessBucket(space: string): string {
+  return `cotal_artpossess_${token(space)}`;
+}
+
+/** The artifact commit reservations: `<digestToken>.<owner>.<actor>.<lifecycleUid>`. */
+export function artifactReserveBucket(space: string): string {
+  return `cotal_artreserve_${token(space)}`;
 }
 
 /** Name of one manager instance's **transfer bucket**: the Object Store a carried resume transcript
@@ -863,11 +1045,6 @@ export function partition(n: number, key: string): number {
 }
 
 // ---- JetStream streams (the durable backing for the three delivery modes) ----
-
-/** Stream capturing `chat.>` — multicast backlog + history. */
-export function chatStream(space: string): string {
-  return `CHAT_${token(space)}`;
-}
 
 /** Stream capturing `inst.>` — per-instance direct-message inboxes. */
 export function dmStream(space: string): string {

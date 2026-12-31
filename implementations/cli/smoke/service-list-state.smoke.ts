@@ -1,5 +1,6 @@
 /** Service inventory preserves recorded failure states independently of process observations.
  * Run: pnpm smoke:service-list-state. Isolated state is retained and owned processes are stopped. */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -26,7 +27,7 @@ interface Envelope {
   result?: { instanceId?: string; recordedState?: string; observedProcess?: string; services?: Row[] };
 }
 function run(args: string[], json = true) {
-  const result = spawnSync(process.execPath, [bin, ...args, ...(args[0] === "service" ? ["--space", "list-state"] : []), json ? "--json" : "--plain"], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
+  const result = spawnSync(process.execPath, [bin, ...args, ...(args[0] === "service" && args.length > 1 ? ["--space", "list-state"] : []), json ? "--json" : "--plain"], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
   assert.ifError(result.error);
   assert.notEqual(result.status, null, result.stderr);
   console.log(JSON.stringify({ args, exit: result.status, stdout: result.stdout, stderr: result.stderr }));
@@ -78,6 +79,13 @@ try {
   }
   assert.deepEqual(failures, []);
   console.log("PASS: failed-readiness, exited-before-ready and healthy list/status agree");
+  for (const verb of ["stop", "restart"]) {
+    const id = instances.get("healthy")!;
+    const refusal = run(["service", verb, "healthy", "--instance", id], false);
+    assert.equal(refusal.status, 1);
+    assert.ok(refusal.stderr.includes(`svc ${verb} healthy --space list-state --instance ${id} --yes --plain`));
+    cells++;
+  }
   assert.equal(run(["service", "stop", "healthy", "--instance", instances.get("healthy")!, "--yes"]).status, 0);
   const stopped = run(["service"]);
   assert.equal(stopped.envelope?.result?.services?.find((row) => row.name === "healthy")?.state, "stopped");

@@ -152,8 +152,8 @@ try {
       zeroError.includes("no arguments") && agent.reached.length === 0,
     { zeroResult, reached: agent.reached });
 
-  // cotal_inbox is the bridge's one override: it discards the caller's object and supplies `scope`
-  // itself. Discarding is correct, ignoring is not — the extras vanished on that tool alone.
+  // cotal_inbox is the bridge's one override: it passes the caller's `peek` on and supplies `scope`
+  // itself. The caller's other keys must be refused, not dropped.
   const inboxResult = await callTool("inbox", "cotal_inbox", { ...IDENTITY_EXTRA });
   const inboxError = String(inboxResult?.error ?? "");
   check("cotal_inbox, whose args the bridge SUBSTITUTES, refuses the caller's extras rather than discarding them",

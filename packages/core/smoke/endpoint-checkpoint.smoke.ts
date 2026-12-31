@@ -562,16 +562,19 @@ try {
       && id !== checkpointAnswerId({ token, by: "david", value: { ship: false } })
       && id !== checkpointAnswerId({ token, by: "ann", value: { ship: true } }));
 
-    const value = { v: 1 as const, token, answerId: id, value: { ship: true }, by: "david", at: NOW };
+    const value = { v: 1 as const, token, answerId: id, value: { ship: true }, by: "david", at: 1000 };
     const first = await recordCheckpointAnswer(kv, "manager", value);
     c("filing an answer creates its record", first.created === true);
     c("and it reads back with the payload and the ANSWERER, not the presenter",
       JSON.stringify((await readCheckpointAnswer(kv, "manager", token, id))?.value) === JSON.stringify({ ship: true })
       && (await readCheckpointAnswer(kv, "manager", token, id))?.by === "david");
-    const again = await recordCheckpointAnswer(kv, "manager", value);
-    c("filing the SAME answer again is this resolver's own retry, not a conflict", again.created === false);
+    const again = await recordCheckpointAnswer(kv, "manager", { ...value, at: 2000 });
+    c("filing the same answer at a later time returns the original key without creating a record",
+      again.created === false && again.key === first.key);
+    c("the record keeps the first attempt's timestamp",
+      (await readCheckpointAnswer(kv, "manager", token, id))?.at === 1000);
     await rejects("different content under the same id is refused rather than overwritten (an answer is not editable)",
-      () => recordCheckpointAnswer(kv, "manager", { ...value, value: { ship: false } }), "conflict");
+      () => recordCheckpointAnswer(kv, "manager", { ...value, value: { ship: false }, at: 2000 }), "conflict");
     c("an id nobody filed reads as absent, never as an empty answer",
       (await readCheckpointAnswer(kv, "manager", token, "nobody-filed-this")) === undefined);
     await kv.delete(`answer.manager.${token}.${id}`);

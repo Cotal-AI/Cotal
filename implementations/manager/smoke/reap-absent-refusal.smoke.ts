@@ -19,6 +19,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { EndingNote } from "@cotal-ai/seat";
 import { requireRuntimeReap } from "../src/runtime/index.js";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
@@ -34,7 +35,7 @@ const runtimeWith = (reap: () => Promise<unknown>) =>
 let threw: unknown;
 let returned: unknown;
 try {
-  returned = await requireRuntimeReap(runtimeWith(async () => ({ outcome: "absent" })), reference as never);
+  returned = await requireRuntimeReap(runtimeWith(async () => ({ outcome: "absent" })), reference as never, EndingNote.unrecordedRequest());
 } catch (e) { threw = e; }
 check(
   "#1554: an ABSENT reap outcome REFUSES instead of returning an outcome a caller can render",
@@ -58,6 +59,7 @@ try {
   reaped = await requireRuntimeReap(
     runtimeWith(async () => ({ outcome: "reaped", detail: "custodian signalled, child gone" })),
     reference as never,
+    EndingNote.unrecordedRequest(),
   );
 } catch (e) { reapedThrew = e; }
 check(
@@ -69,7 +71,7 @@ check(
 // (c) negative control: the pre-existing non-custodial refusal is untouched
 let nonCustodialThrew: unknown;
 try {
-  await requireRuntimeReap({ kind: "tmux" } as never, reference as never);
+  await requireRuntimeReap({ kind: "tmux" } as never, reference as never, EndingNote.unrecordedRequest());
 } catch (e) { nonCustodialThrew = e; }
 check(
   "CONTROL: a non-custodial runtime still refuses by name (the older contract is unchanged)",
@@ -81,7 +83,7 @@ check(
 // absent outcome, because absent cannot reach one. A sample would not have caught the second site.
 const here = dirname(fileURLToPath(import.meta.url));
 const managerFile = resolve(here, "..", "src", "manager.ts");
-const managerFiles = ["manager.ts", "seat-custody.ts", "preservation.ts", "preserved-resume.ts"].map((name) => resolve(here, "..", "src", name));
+const managerFiles = ["manager.ts", "seat-custody.ts", "preservation.ts", "preserved-resume.ts", "stopped-agents.ts"].map((name) => resolve(here, "..", "src", name));
 const managerSrc = managerFiles.map((file) => readFileSync(file, "utf8")).join("\n");
 const renderings = managerSrc.split('outcome === "absent"').length - 1;
 check(
@@ -363,13 +365,14 @@ instrument.forEach(([name, , holds], i) => {
 });
 
 // The real file. What each reviewed site does with a refusal:
-//   adoptReleasedSeat: catches it and leaves the released seat record for a later start.
+//   adoptLiveReleasedSeat: catches it and leaves the released seat record for a later start.
 //   reapOrphanedResumeSeat: returns it, and the resume does not relaunch over that seat.
 //   reapOrphanSeat: lets it propagate into driveStaticRetirement, which holds the name.
 //   spawnCustodied: carries it into the throw, saying the seat was not proved gone.
+//   settleStoppedAgent: lets it propagate; the retirement stays pending, holds the name and is tried again.
 // restartSupervisedSeat no longer calls requireRuntimeReap. It proves the previous seat's local work
 // ended through runtime.reapWork before the resume launches, and a refusal there stays with that proof.
-const REVIEWED_SITES = ["Preservation.adoptReleasedSeat", "PreservedResume.reapOrphanedResumeSeat", "SeatCustody.reapOrphanSeat", "SeatCustody.spawnCustodied"];
+const REVIEWED_SITES = ["Preservation.adoptLiveReleasedSeat", "PreservedResume.reapOrphanedResumeSeat", "SeatCustody.reapOrphanSeat", "SeatCustody.spawnCustodied", "settleStoppedAgent"];
 const managerConfig = ts.getParsedCommandLineOfConfigFile(resolve(here, "..", "tsconfig.json"), {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: (d) => { throw new Error(ts.flattenDiagnosticMessageText(d.messageText, " ")); } })!;
 const managerProgram = ts.createProgram({ rootNames: managerFiles, options: { ...managerConfig.options, noEmit: true } });
 const managerSources = managerFiles.map((file) => managerProgram.getSourceFile(file)!);

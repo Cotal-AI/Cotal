@@ -1,0 +1,2 @@
+# The account row for a space reports its agent host, never the machine service's unapproved state.
+smoke:daemon-space-start-exits

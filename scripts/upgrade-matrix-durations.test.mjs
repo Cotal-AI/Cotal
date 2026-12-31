@@ -5,13 +5,13 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import * as baseline from './automatic-update-platform-baseline.mjs';
 
-test('only the Windows upgrade command gets the temporary five-minute bound', () => {
+test('the upgrade command gets a longer bound than other calls, longest on Windows', () => {
   // Published run 43578630881: win32-npm-configured timed out after 181751 ms.
   const recorded = { elapsedMs: 181751, exit: null, timeout: true };
   assert(recorded.timeout && recorded.elapsedMs > 180000);
   for (const platform of ['win32', 'linux', 'darwin']) {
-    assert.equal(baseline.callTimeout('upgrade under test', platform), platform === 'win32' ? 300000 : 180000);
-    assert.equal(baseline.callTimeout('candidate second hop under test', platform), platform === 'win32' ? 300000 : 180000);
+    assert.equal(baseline.callTimeout('upgrade under test', platform), platform === 'win32' ? 480000 : 300000);
+    assert.equal(baseline.callTimeout('candidate second hop under test', platform), platform === 'win32' ? 480000 : 300000);
     for (const label of ['install published source', 'seed published connectors', 'public installer', 'native status after upgrade']) {
       assert.equal(baseline.callTimeout(label, platform), 180000);
     }

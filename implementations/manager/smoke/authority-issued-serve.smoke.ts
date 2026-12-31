@@ -2,8 +2,9 @@
  * Run with the repository's approved nats-server on PATH. No fixture signing of serve JWTs.
  * This proves broker subscription permission, not manager handler continuity or delivery.
  */
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import {
   credsFromJwt, credsClaims, mintCreds, mintLifecycleUid, newIdentity, remoteManagerActors,
   remoteManagerRegistrationProof, REMOTE_MANAGER_IDENTITY_NAMES, setupSpaceStreams,
@@ -13,6 +14,9 @@ import { openAuthAuthorityPlane } from "../../auth/src/service.js";
 import { startHostedAuthFixture } from "../../auth/smoke/_hosted-auth-fixture.js";
 import { registerRemoteManagerAuthority } from "../src/remote-register.js";
 import { managerClusterArtifacts } from "../src/manager-service-contract.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 const fx = await startHostedAuthFixture("issued-serve", 1);
 const account = fx.accounts[0]!;
@@ -85,6 +89,7 @@ try {
   await Promise.all(watchers);
   assert.deepEqual(errors, [], "broker accepts every issued-credential subscription");
   console.log(JSON.stringify({ result: "PASS", productionPath: "openAuthAuthorityPlane.issueManagerServiceAuthority", phases: ["prepare", "activate", "renewStandingBundle"], subscriptions, grantsUnchanged: true }));
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
   await Promise.all(clients.map(nc => nc.close()));
   await plane?.close();

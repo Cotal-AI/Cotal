@@ -1,10 +1,10 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertSmokeSandboxDown, awaitBrokerReady, brokerHeap, emitSentinel, highwayHash64, recordSmokeSandbox, withDeadline } from "../src/index.js";
+import { assertSmokeSandboxDown, assertSmokeTelemetryOff, awaitBrokerReady, brokerHeap, emitSentinel, highwayHash64, recordSmokeSandbox, runBounded, smokeTelemetryEnv, withDeadline, writeStandInConnector } from "../src/index.js";
 
 let checks = 0;
 const check = (name: string, run: () => void): void => {
@@ -12,6 +12,18 @@ const check = (name: string, run: () => void): void => {
   checks++;
   console.log(`  ✓ ${name}`);
 };
+
+check("smoke CLI environment overrides caller telemetry and preserves other values", () => {
+  const caller = { DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", HOME: "/fixture" };
+  const env = smokeTelemetryEnv(caller);
+  assert.deepEqual(env, { DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", HOME: "/fixture" });
+  assert.equal(caller.COTAL_TELEMETRY, "regular");
+  assertSmokeTelemetryOff(env);
+});
+check("smoke CLI boundary refuses either missing opt-out", () => {
+  assert.throws(() => assertSmokeTelemetryOff({ DO_NOT_TRACK: "1" }), /COTAL_TELEMETRY=off/);
+  assert.throws(() => assertSmokeTelemetryOff({ COTAL_TELEMETRY: "off" }), /DO_NOT_TRACK=1/);
+});
 
 const base = mkdtempSync(join(tmpdir(), "cotal-smoke-kit-package-"));
 try {
@@ -176,6 +188,60 @@ await (async () => {
       assert.equal(child.status, 0, child.stderr);
       assert.equal(child.stdout, "finished");
     });
+  }
+}
+
+{
+  const node = process.execPath;
+  const done = await runBounded(node, ["-e", "process.stdout.write('out'); process.stderr.write('err'); process.exit(3)"]);
+  check("runBounded returns exit, stdout and stderr of a finished child", () => {
+    assert.deepEqual([done.exit, done.stdout, done.stderr, done.timeout, done.truncated], [3, "out", "err", false, false]);
+  });
+  const slow = await runBounded(node, ["-e", "setInterval(() => {}, 1000)"], { timeoutMs: 300 });
+  check("runBounded kills a child that outlasts its time bound and says so", () => {
+    assert.equal(slow.timeout, true);
+    assert.equal(slow.exit, null);
+    assert.equal(slow.signal, "SIGKILL");
+  });
+  const loud = await runBounded(node, ["-e", "setInterval(() => process.stdout.write('x'.repeat(1000)), 5)"], { maxBytes: 4000, timeoutMs: 5000 });
+  check("runBounded kills a child that outgrows its output bound and keeps no more than the bound", () => {
+    assert.equal(loud.truncated, true);
+    assert.ok(Buffer.byteLength(loud.stdout) <= 4000);
+  });
+  const missing = await runBounded(join(tmpdir(), "no-such-program-for-the-kit"), []);
+  check("runBounded reports a program that cannot start by error name and code, never its message", () => {
+    assert.equal(missing.error?.code, "ENOENT");
+    assert.equal(missing.exit, null);
+    assert.ok(!JSON.stringify(missing.error).includes("no-such-program"));
+  });
+
+  const standIn = mkdtempSync(join(tmpdir(), "cotal-smoke-kit-stand-in-"));
+  try {
+    const written = writeStandInConnector(join(standIn, "connector"), {
+      harness: "kit-stand-in", packageName: "cotal-kit-stand-in", version: "1.2.3", coreEntry: "/fixture/core/index.js",
+      env: { PATH: "/usr/bin", HOME: "/fixture-home" }, marker: "kit-ready", afterStart: "globalThis.afterStartRan = true;",
+    });
+    const read = (name: string): string => readFileSync(join(written, name), "utf8");
+    check("the stand-in connector is one package that names its harness and peers on core", () => {
+      const pkg = JSON.parse(read("package.json")) as { name: string; version: string; peerDependencies: Record<string, string> };
+      assert.deepEqual([pkg.name, pkg.version, pkg.peerDependencies["@cotal-ai/core"]], ["cotal-kit-stand-in", "1.2.3", "*"]);
+      assert.match(read("index.js"), /name: "kit-stand-in"/);
+    });
+    check("the stand-in seat is model-free: it joins through the local bearer, prints its marker and holds no credential of its own", () => {
+      const seat = read("seat.mjs");
+      assert.match(seat, /file:\/\/\/fixture\/core\/index\.js/);
+      assert.match(seat, /kit-ready/);
+      assert.match(seat, /globalThis\.afterStartRan = true;/);
+      assert.ok(!/api[_-]?key|token\s*[:=]\s*['"][^'"]+['"]/i.test(seat));
+    });
+    check("the stand-in connector's generated files parse as modules", () => {
+      for (const name of ["index.js", "seat.mjs"]) {
+        const parsed = spawnSync(process.execPath, ["--check", join(written, name)], { encoding: "utf8", timeout: 10_000 });
+        assert.equal(parsed.status, 0, `${name} does not parse`);
+      }
+    });
+  } finally {
+    rmSync(standIn, { recursive: true, force: true });
   }
 }
 

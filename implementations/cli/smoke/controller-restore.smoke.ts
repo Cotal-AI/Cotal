@@ -11,7 +11,7 @@
 // started.
 import { strict as assert } from "node:assert";
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { brokerJetStreamBlock, type ParsedArgs } from "@cotal-ai/core";
@@ -20,19 +20,20 @@ import {
   acquireMaintenanceLock, beginMaintenanceCut, bindRestoreListener, bindRestoreTarget, completeMaintenanceCut, cutController, isCommandFailure,
   markRestoreActive, moveSamePathRestoreSource, prepareAlternateRestore, prepareSamePathRestore, readMaintenanceJournal, readPreservationPrepareIntent, recordMesh, recordPreservationManagerCommit,
   recordRestoreManagerCommit, recordRestoreReconfiguration, releaseMaintenanceLock, requestControllerMemberStart, serviceMetadataDigest,
-  settleControllerMemberStart, writeMaintenanceResumeDocument, writeRestoreCommitIntent,
+  operationWarnings, runOperation, settleControllerMemberStart, writeMaintenanceResumeDocument, writeRestoreCommitIntent,
   type ControllerReconfiguration, type ControllerStop, type MaintenanceLock, type ListenerProof,
 } from "@cotal-ai/workspace";
 import { serviceAction } from "../src/commands/service-actions.js";
 import "../src/lib/broker-service.js";
 import { preserveControllerStack } from "../src/lib/controller-preserve.js";
-import { rollbackRestoreWithBroker } from "../src/lib/controller-restore.js";
+import { assertControllerRestorable, reconfigureControllerBroker, rollbackRestoreWithBroker } from "../src/lib/controller-restore.js";
 import { resolveServiceAdapter } from "../src/lib/service-adapters.js";
 import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../src/lib/service-definitions.js";
 import { processServiceHost, requireProcessIdentity, serviceInstanceStore } from "../src/lib/service-instances.js";
 import { assertRestartAdmitted } from "../src/lib/service-process.js";
 import { admittedStackRestore, maintenanceStackView, readStackJournal, stackMaintenanceFence, writeStackJournal, type StackJournal } from "../src/lib/stack-journal.js";
 import { stackResumeEligibility } from "../src/lib/stack-resume.js";
+import { reportHeldResumeEntries } from "../src/lib/held-seat-records.js";
 
 let passed = 0;
 async function check(name: string, condition: unknown): Promise<void> {
@@ -42,6 +43,10 @@ async function check(name: string, condition: unknown): Promise<void> {
 }
 
 const sandbox = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-controller-restore-")));
+// A service refuses a program that other accounts can write, which is what a hosted runner's own Node is.
+const node = join(sandbox, "node");
+copyFileSync(process.execPath, node);
+chmodSync(node, 0o700);
 const previousHome = process.env.COTAL_HOME;
 process.env.COTAL_HOME = join(sandbox, "home");
 const server = "nats://127.0.0.1:4222";
@@ -51,31 +56,69 @@ const coordinator = { pid: process.pid, host: hostname(), startedAt: new Date(0)
 type Fixture = { root: string; store: string; space: string; lock: MaintenanceLock; fromConfig: string; toConfig: string; reconfiguration: ControllerReconfiguration };
 
 /** A ready controller cut over a saved nats-broker definition. */
-function readyCut(name: string) {
+function readyCut(name: string, brokerVersion?: string) {
   const root = join(sandbox, name), store = join(root, "store"), control = join(root, ".cotal");
   mkdirSync(store, { recursive: true });
   mkdirSync(control, { recursive: true });
   const space = `space-${name}`;
   const fromConfig = join(control, "server.conf");
-  const fromText = `listen: 127.0.0.1:4222\n${brokerJetStreamBlock(store)}\n`;
+  const fromText = `listen: 127.0.0.1:4222\n${brokerJetStreamBlock(store, undefined, brokerVersion)}\n`;
   writeFileSync(fromConfig, fromText, { mode: 0o600 });
-  const options = { root, config: fromConfig, binary: process.execPath, server };
+  const options = { root, config: fromConfig, binary: node, server };
   const saved = serviceDefinitionStore(space).commit("stack-broker", undefined, { schemaVersion: 1, space, launch: { type: "adapter", adapter: "nats-broker", options }, readiness: { type: "adapter", timeoutMs: 30000 } })!;
-  const member = (role: "broker" | "manager", revision: string) => ({ role, definition: `stack-${role}`, definitionRevision: revision, instanceId: randomUUID(), launchRequestId: randomUUID(), process: { pid: 7, token: `token-${role}` } });
-  const binding = { stackOperationId: randomUUID(), brokerDefinitionRevision: saved.revision, members: [member("broker", saved.revision), member("manager", "rev-manager")], manager: { instanceId: "manager-instance", epoch: 1, lifecycleUid: "manager-uid" } };
+  const manager = serviceDefinitionStore(space).commit("stack-manager", undefined, { schemaVersion: 1, space, launch: { type: "process", executable: node, args: [], cwd: root }, readiness: { type: "process", timeoutMs: 30000 } })!;
+  const member = (role: "broker" | "manager", revision: string) => ({ role, definition: `stack-${role}`, definitionRevision: revision, instanceId: randomUUID(), launchRequestId: randomUUID(), process: { pid: 2_147_483_647, token: "1" } });
+  const binding = { stackOperationId: randomUUID(), brokerDefinitionRevision: saved.revision, members: [member("broker", saved.revision), member("manager", manager.revision)], manager: { instanceId: "manager-instance", epoch: 1, lifecycleUid: "manager-uid" } };
   const lock = acquireMaintenanceLock(root);
   const resume = writeMaintenanceResumeDocument(lock, { version: 1, inventory: { agents: [] }, launch: { runtime: "pty" } });
   const cutId = `cut-${name}`;
   beginMaintenanceCut(lock, { attemptId: cutId, space, mode: "auth", sourcePath: store, resume, launch: { server, custody: "controller", controller: binding as never } });
   recordPreservationManagerCommit(lock, { operation: "commitPreservation", attemptId: cutId, state: "preserved" });
   const observedAt = new Date().toISOString();
-  completeMaintenanceCut(lock, {
+  const journal = completeMaintenanceCut(lock, {
     attemptId: cutId, observedAt, managerCommit: { operation: "commitPreservation", attemptId: cutId, state: "preserved" },
     stopped: { manager: true, broker: true, localProcesses: true }, listener: { endpoint: server, unreachable: true },
     controllerStops: binding.members.map((row) => ({ role: row.role, instanceId: row.instanceId, launchRequestId: row.launchRequestId,
       receipt: row.role === "manager" ? { kind: "preserved-exit", requestId: randomUUID(), scopeSha256: "a".repeat(64), observedAt } : { kind: "kernel-exit", requestId: randomUUID(), scopeSha256: "b".repeat(64), observedAt } }) as ControllerStop),
   });
-  return { root, store, control, space, lock, binding, fromConfig, fromText, options, saved };
+  return { root, store, control, space, lock, binding, fromConfig, fromText, options, saved, journal };
+}
+
+/** Record the stopped stack and the receipts consumed by controller restore preflight. */
+function restorableCut(version: string) {
+  const fixture = readyCut(`broker-${version.replaceAll(".", "-")}`, version);
+  const { root, store, space, binding, fromText, journal } = fixture;
+  const cut = cutController(journal.cut)!;
+  const now = new Date().toISOString();
+  const instances = serviceInstanceStore(space);
+  for (const member of binding.members) {
+    const stop = journal.cutCompletion.controllerStops!.find((row) => row.role === member.role)!.receipt;
+    assert.ok(stop.kind === "kernel-exit" || stop.kind === "preserved-exit");
+    const { requestId, scopeSha256, observedAt } = stop;
+    const receipt = { requestId, scopeSha256, observedAt, process: member.process, cleanup: "not-checked" } as const;
+    instances.commit(member.instanceId, undefined, {
+      schemaVersion: 1, instanceId: member.instanceId, definition: member.definition, definitionRevision: member.definitionRevision, space, host: processServiceHost(),
+      requestId, launchRequestId: member.launchRequestId, state: "stopped", launcher: requireProcessIdentity(process.pid), process: member.process, readiness: "not-checked",
+      ...(member.role === "broker" ? { kernelStopRequired: true, kernelStop: { ...receipt, kind: "kernel-exit", observation: "exact-process-exit", brokerShutdownTrace: "ports-file-removed" } }
+        : { nativeStopRequired: true, nativeStop: { ...receipt, nativeStop: "preserved-exit-returned" } }),
+      supervisor: "none", foreground: false, createdAt: now, updatedAt: now,
+    });
+  }
+  const broker = binding.members[0]!;
+  writeFileSync(join(instances.directory()!, `.broker-launch-${broker.launchRequestId}.json`), JSON.stringify({
+    instanceId: broker.instanceId, launchRequestId: broker.launchRequestId, root, server, configSha256: sha(fromText),
+  }), { mode: 0o600 });
+  writeStackJournal(root, undefined, {
+    schemaVersion: 1, kind: "cotal-stack-controller", root, space, server, mode: "auth", broker: { storeDir: store },
+    members: [
+      { role: "broker", definition: "stack-broker", instanceId: broker.instanceId, state: "stopped" },
+      { role: "auth", definition: "stack-auth", instanceId: null, state: "not-attempted" },
+      { role: "delivery", definition: "stack-delivery", instanceId: null, state: "not-attempted" },
+      { role: "manager", definition: "stack-manager", instanceId: binding.members[1]!.instanceId, state: "stopped" },
+    ],
+    operation: { id: cut.stackOperationId, kind: "preserve", phase: "completed", recordedAt: now, withAgents: false, maintenanceAttemptId: journal.cut.attemptId }, updatedAt: now,
+  });
+  return { ...fixture, cut };
 }
 
 /** A controller alternate restore at `rendered`, over a saved nats-broker definition. */
@@ -239,6 +282,26 @@ function untouched(f: Preservable, before: readonly string[], maintenance: strin
     readMaintenanceJournal(f.root)?.state === maintenance && JSON.stringify(f.revisions()) === JSON.stringify(before);
 }
 
+console.log("alternate-target preflight for versioned broker configurations");
+for (const version of ["2.14.2", "2.15.1"]) {
+  const { root, store, space, lock, journal, cut, fromText } = restorableCut(version);
+  const target = join(root, "target");
+  try {
+    assertControllerRestorable(root, journal, cut, target);
+    await check(`a nats-server ${version} configuration admits a different store`, true);
+    prepareAlternateRestore(lock, { attemptId: `restore-${randomUUID()}`, targetPath: target, claim: { deadline: new Date(Date.now() + 60_000).toISOString(), coordinator } });
+    mkdirSync(target);
+    bindRestoreTarget(lock);
+    reconfigureControllerBroker(lock);
+    const launch = serviceDefinitionStore(space).read("stack-broker")!.record.value.launch;
+    assert.ok(launch.type === "adapter" && typeof launch.options.config === "string");
+    assert.equal(readFileSync(launch.options.config, "utf8"), fromText.replace(brokerJetStreamBlock(store, undefined, version), brokerJetStreamBlock(target, undefined, version)));
+    await check(`a nats-server ${version} configuration changes only the store path`, true);
+  } finally {
+    releaseMaintenanceLock(lock);
+  }
+}
+
 console.log("rollback before the definition write");
 {
   const f = rendered("untouched");
@@ -304,7 +367,7 @@ console.log("a settled active restore: manager launch facts, team boot and prese
   await check("a manager restart under the settled restore of its own stack is admitted", admitted(() => assertRestartAdmitted(managerDefinition(a.space, a.root))));
   await check("so is a broker restart", admitted(() => assertRestartAdmitted(serviceDefinitionStore(a.space).read("stack-broker")!)));
   let boot: unknown;
-  try { stackResumeEligibility(a.root, a.space, { server, mode: "auth" }); } catch (error) { boot = error; }
+  try { stackResumeEligibility(a.root, a.space, { server, mode: "auth", manifestPath: join(a.root, "team.yaml") }); } catch (error) { boot = error; }
   await check("team boot refuses the restored stack and names the restore", isCommandFailure(boot) && boot.code === "LIFECYCLE_BLOCKED" && (boot.target as { admittedRestore?: string }).admittedRestore === a.attemptId);
   let preserve: unknown;
   try { await preserveControllerStack(a.root, undefined, []); } catch (error) { preserve = error; }
@@ -362,6 +425,18 @@ console.log("a preserve refuses what the broker's stop would cut off, before any
   await check("a retry of a committed cut checks the scope before any further stop", isCommandFailure(held) && held.code === "LIFECYCLE_BLOCKED" && (held.target as { server?: string }).server === retry.stack.server);
   await check("the committed cut keeps no new stop attempt and its members are unchanged", untouched(retry, retryBefore, "cut-committed") && (readMaintenanceJournal(retry.root) as { preservedStop?: unknown }).preservedStop === undefined);
 }
+
+const heldResumeWarnings = runOperation({ quiet: true }, () => {
+  reportHeldResumeEntries({ root: sandbox, space: "restore-smoke" }, { ok: true, agents: [
+    { name: "left", reply: { ok: true } },
+    { name: "held", reply: { ok: false, error: "seat record /project/held.json is held: unsupported version" } },
+    { name: "right", reply: { ok: true } },
+  ] });
+  return operationWarnings();
+});
+await check("up names only the held agent, confirms it was not started, and gives both remedies",
+  heldResumeWarnings.length === 1 && heldResumeWarnings[0]?.message ===
+    "The seat record for held was kept and the agent was not started. Upgrade this Manager to a release that can continue that agent, or start a new agent under another name.");
 
 rmSync(sandbox, { recursive: true, force: true });
 if (previousHome === undefined) delete process.env.COTAL_HOME;

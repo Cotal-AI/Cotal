@@ -1,4 +1,5 @@
 /** Real portable fixture self-check through the stock foreground daemon, Manager and PTY. */
+import '../../packages/smoke-kit/src/telemetry-env.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';

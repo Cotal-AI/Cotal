@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -12,6 +12,7 @@ import { CotalEndpoint, eventChannel, isAguiFramePart, isReachable, parsePrincip
 import { RUN_ERROR_EGRESS_MESSAGE } from "@cotal-ai/connector-core";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { readLaunchRecord } from "../src/private-lifecycle.js";
+import { hostSession } from "./_host-session.js";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitFor<T>(name: string, read: () => T | undefined | Promise<T | undefined>, timeoutMs = 20_000): Promise<T> {
@@ -281,10 +282,10 @@ async function callJcodeMcpRaw(
 
 try {
   mkdirSync(shimDir, { recursive: true });
-  writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`);
+  writeFileSync(shim, `#!/bin/sh\nif [ "$1" = model ]; then\n  printf '%s\\n' '{"provider":"fake-provider","models":["fake-model"],"routes":[{"model":"fake-model","provider":"fake-provider","available":true}]}'\n  exit 0\nfi\nexec "${process.execPath}" "${fake}" "$@"\n`);
   chmodSync(shim, 0o755);
   for (let i = 0; i < 100 && !(await isReachable(servers)); i++) await sleep(50);
-  await seedChannelRegistry({ servers, space: "jcodehost", file: { defaults: { replay: false }, channels: { team: { replay: false } } } });
+  await seedChannelRegistry({ servers, space: "jcodehost", file: { defaults: { replay: false }, channels: { team: { replay: false }, fold: { replay: false } } } });
   operator = new CotalEndpoint({ space: "jcodehost", servers, card: { name: "operator", kind: "agent", id: "operator" }, channels: ["team"] });
   operator.on("error", () => {});
   operator.on("message", (message: { parts: unknown[] }) => {
@@ -400,13 +401,27 @@ try {
       argv.env?.COTAL_HOME === join(root, "cotal-home"),
     argv.env,
   );
-  check("private JCODE_HOME is passed to the harness", Boolean(argv.env?.JCODE_HOME?.includes("/tmp/jc-") && argv.env?.JCODE_HOME?.endsWith("/home")), argv.env);
+  // From Jcode 1.1 a shell command loads the project's saved environment through JCODE_HOME and
+  // fails when any part of that path is a symlink, so the harness gets the seat's real home.
+  const peerHome = managedHome("jcodehost", "jcodepeer");
+  check(
+    "the harness gets the seat's own home as JCODE_HOME, with no symlink on the path",
+    argv.env?.JCODE_HOME === peerHome && realpathSync(peerHome) === peerHome,
+    { env: argv.env, peerHome },
+  );
+  const runtimeDir = argv.env?.JCODE_RUNTIME_DIR ?? "";
+  check(
+    "the harness's runtime directory and API socket stay under the short private alias",
+    /^\/tmp\/jc-[0-9a-f]{12}\/home\/run$/.test(runtimeDir) &&
+      argv.argv?.[2] === join(runtimeDir, "jcode-api.sock") &&
+      argv.env?.JCODE_SOCKET === join(runtimeDir, "jcode.sock"),
+    { argv: argv.argv, env: argv.env },
+  );
   check("host disables SDK symlinked credential inheritance", argv.env?.JCODE_HOME !== undefined && !Object.keys(argv.env ?? {}).some((key) => key === "COTAL_JCODE_HOME"), argv.env);
   // A seat that updates its own binary restarts its process tree, which drops the only connection
   // the Jcode server counts as a client; nothing re-attaches, and the server's idle reaper kills
   // the seat mid-turn five minutes later. The seat's version is fixed at spawn time.
   check("host pins the seat binary against background self-update", argv.env?.JCODE_NO_AUTO_UPDATE === "1", argv.env);
-  const peerHome = managedHome("jcodehost", "jcodepeer");
   const peerLog = connectorLog(peerHome);
   check(
     "a successful join with no spawn --prompt names that outcome",
@@ -439,9 +454,9 @@ try {
       COTAL_NAME: "foldpeer",
       COTAL_ID: "foldpeer",
       COTAL_SERVERS: servers,
-      COTAL_SUBSCRIBE: "team",
-      COTAL_ALLOW_SUBSCRIBE: "team",
-      COTAL_ALLOW_PUBLISH: "team",
+      COTAL_SUBSCRIBE: "fold",
+      COTAL_ALLOW_SUBSCRIBE: "fold",
+      COTAL_ALLOW_PUBLISH: "fold",
       COTAL_JCODE_HOME: root,
       COTAL_WORKSPACE_ROOT: root,
       COTAL_JCODE_TUI: "0",
@@ -488,7 +503,9 @@ try {
     "Jcode journal fold priming idle",
     () => foldStatuses.slice(foldStatusStart).includes("idle") ? true : undefined,
   );
-  await operator.unicast(foldPeerId!, foldMarker);
+  // Presence can show idle before the host releases dispatch. Ambient work waits for its own turn
+  // instead of being steered into the priming turn while that boundary settles.
+  await operator.multicast(foldMarker, { channel: "fold" });
   await waitFor(
     "Jcode journal fold request",
     () =>
@@ -1059,10 +1076,9 @@ try {
   await stopHostTree(race, "SIGTERM");
   check("the recovered readiness launch exits cleanly", race.exitCode === 0, { code: race.exitCode, stderr: raceErr });
 
-  // A seat resumed from a transcript that ends mid-turn is legitimately busy the moment it joins,
-  // and the server refuses the post-join notice's context_message while it is. That refusal used to
-  // reach the startup catch and kill an already-joined seat, taking its accumulated session with
-  // it. The notice is cosmetic; the seat is not.
+  // The host joins on the orientation call, and the model can take seconds to end that first turn. The
+  // start has to be finished all the same: the Manager waits only 15 seconds for the session, and Jcode
+  // doesn't answer a no-reply message while a turn is open.
   const idleLog = join(root, "kickoff-without-inbox.jsonl");
   const idleRelease = join(root, "release-kickoff-without-inbox");
   const idleOnly = spawnHost({
@@ -1073,7 +1089,6 @@ try {
       FAKE_JCODE_LOG: idleLog,
       FAKE_JCODE_BUSY_MODEL: "1",
       FAKE_JCODE_BUSY_AFTER_READINESS: "1",
-      FAKE_JCODE_BUSY_AFTER_READINESS_STATUS: "1",
       FAKE_JCODE_BUSY_RELEASE_FILE: idleRelease,
       JCODE_HOME: inheritedJcodeHome,
       COTAL_SPACE: "jcodehost",
@@ -1092,8 +1107,16 @@ try {
     stdio: ["ignore", "ignore", "pipe"],
   });
   const idleEntries = () => readJsonLines<{ ev: string; status?: string; content?: string; frame?: { req?: string; content?: string; no_reply?: boolean } }>(idleLog);
-  await waitFor("the no-inbox startup observes native busy", () =>
-    idleEntries().find((entry) => entry.ev === "busy_after_readiness_status" && entry.status === "working"));
+  await waitFor("the no-inbox startup joins", () => announced.has("idleonlypeer") ? true : undefined);
+  const heldSession = await waitFor("the no-inbox startup is finished", () => hostSession(controlSock("idle-only-control.sock"), "idle-only-token"), 5_000).catch(() => undefined);
+  const firstTurn = () => idleEntries().filter((entry) => entry.ev === "busy_after_readiness_status").map((entry) => entry.status);
+  check("a start with a prompt is finished while its first turn is still open", heldSession === "fake-session" && firstTurn().join() === "working", { heldSession, firstTurn: firstTurn() });
+  const sent = idleEntries().filter((entry) => entry.ev === "request" && entry.frame?.req === "send_message");
+  check(
+    "the first turn's prompt says to look again after the join, and nothing follows it while that turn is open",
+    sent.length === 2 && sent[0].frame?.no_reply === true && !sent[1].frame?.no_reply && String(sent[1].frame?.content).includes("You join the Cotal mesh after this call"),
+    sent,
+  );
   writeFileSync(idleRelease, "idle");
   const idleKickoff = await waitFor("startup kickoff after idle without inbox work", () =>
     idleEntries().find((entry) => entry.ev === "request" && entry.frame?.req === "send_message" &&
@@ -1101,7 +1124,7 @@ try {
   check("idle completion delivers the startup kickoff without any inbox wake", Boolean(idleKickoff), idleEntries());
   await stopHostTree(idleOnly, "SIGTERM");
 
-  const busyLog = join(root, "join-notice-busy.jsonl");
+  const busyLog = join(root, "startup-busy.jsonl");
   const busyRelease = join(root, "release-startup-busy");
   const busy = spawnHost({
     cwd: root,
@@ -1111,7 +1134,6 @@ try {
       FAKE_JCODE_LOG: busyLog,
       FAKE_JCODE_BUSY_MODEL: "1",
       FAKE_JCODE_BUSY_AFTER_READINESS: "1",
-      FAKE_JCODE_BUSY_AFTER_READINESS_STATUS: "1",
       FAKE_JCODE_BUSY_RELEASE_FILE: busyRelease,
       JCODE_HOME: inheritedJcodeHome,
       COTAL_SPACE: "jcodehost",
@@ -1123,7 +1145,7 @@ try {
       COTAL_ALLOW_PUBLISH: "team",
       COTAL_JCODE_HOME: root,
       COTAL_JCODE_TUI: "0",
-      COTAL_JCODE_PROMPT: "KICKOFF-MUST-SURVIVE-REFUSED-NOTICE",
+      COTAL_JCODE_PROMPT: "KICKOFF-MUST-WAIT-FOR-THE-FIRST-TURN",
       COTAL_CONTROL_SOCKET: controlSock("busy-control.sock"),
       COTAL_CONTROL_KEY: "busy-control-token", COTAL_CONTROL_VERSION: "1",
     },
@@ -1131,19 +1153,11 @@ try {
   });
   let busyErr = "";
   busy.stderr?.on("data", (chunk: Buffer) => (busyErr += chunk.toString()));
-  await Promise.race([once(busy, "exit"), sleep(20_000)]);
-  const busyEntries = readJsonLines<{ ev: string; client_processing?: boolean; reason?: string; request_kind?: string; frame?: { req?: string; content?: string; no_reply?: boolean } }>(busyLog);
-  // Without this the cell is vacuous: a fake that never refuses would pass every assertion below
-  // while the real server still rejects.
-  const busyRefusal = busyEntries.find((entry) => entry.ev === "busy_agent_rejected");
-  check("the post-join notice is actually refused as agent_busy, so this cell is not vacuous", busyRefusal?.reason === "agent_busy" && busyRefusal.request_kind === "context_message" && busyRefusal.client_processing === false, busyRefusal);
-  const busyNotice = busyEntries.find((entry) => entry.ev === "request" && entry.frame?.req === "send_message" && entry.frame?.no_reply === true && String(entry.frame?.content).includes("earlier cotal_orientation result was captured before this join"));
   const busyRead = () => readJsonLines<{ ev: string; status?: string; session_id?: string; frame?: { req?: string; content?: string; no_reply?: boolean } }>(busyLog);
   const busyTurns = () => busyRead().filter((entry) => entry.ev === "request" && entry.frame?.req === "send_message" && !entry.frame?.no_reply);
-  const kickoff = "KICKOFF-MUST-SURVIVE-REFUSED-NOTICE";
+  const kickoff = "KICKOFF-MUST-WAIT-FOR-THE-FIRST-TURN";
   const markerCount = (text: string, marker: string): number => text.split(marker).length - 1;
-  await waitFor("the post-readiness continuation to make the watched session busy", () =>
-    busyRead().find((entry) => entry.ev === "busy_after_readiness_status" && entry.status === "working"));
+  await waitFor("busypeer joins while its first turn is open", () => announced.has("busypeer") ? true : undefined);
   const busyHome = managedHome("jcodehost", "busypeer");
   const busyMcp = jcodeMcpEntry(busyHome);
   const busySocket = busyMcp.env.COTAL_JCODE_MCP_SOCKET!;
@@ -1166,7 +1180,7 @@ try {
     deferredPeek,
   );
   writeFileSync(busyRelease, "release");
-  await waitFor("the external busy turn to become idle", () =>
+  await waitFor("the first turn to end", () =>
     busyRead().find((entry) => entry.ev === "busy_after_readiness_status" && entry.status === "idle"));
   const kickoffTurn = await waitFor("the deferred kickoff turn", () =>
     busyTurns().find((entry) => String(entry.frame?.content).includes(kickoff))).catch(() => undefined);
@@ -1178,7 +1192,7 @@ try {
   const kickoffTurns = busyTurns().filter((entry) => String(entry.frame?.content).includes(kickoff));
   const kickoffOccurrences = kickoffTurns.reduce((count, entry) => count + markerCount(String(entry.frame?.content), kickoff), 0);
   check(
-    "the spawn kickoff prompt survives a refused post-join notice while the model is visibly busy exactly once",
+    "the spawn kickoff prompt waits for the open first turn and is sent exactly once",
     kickoffTurns.length === 1 && kickoffOccurrences === 1,
     { kickoffTurn, kickoffTurns, kickoffOccurrences },
   );
@@ -1196,35 +1210,28 @@ try {
     const peek = await callJcodeMcp(busyHome, busySocket, busyToken, { peek: true });
     return !peek.isError && peek.text.includes(quiet) ? peek : undefined;
   });
-  check("a seat whose post-join notice is refused still joins the mesh", announced.has("busypeer"), { announced: [...announced], stderr: busyErr });
-  check("the refused notice is still sent as a no-reply context message, not promoted to a turn", Boolean(busyNotice), busyNotice);
   const settledTurnCount = busyTurns().length;
   await sleep(500);
   check("the deferred kickoff leaves no idle drive loop", busyTurns().length === settledTurnCount, busyTurns());
-  // Surviving the refusal is not the same as still working. A seat that stayed up but lost its
-  // mesh or tool channel would pass every assertion above, so drive real work through it: the
-  // refused notice must cost the notice and nothing else.
-  // These waits report a failed cell rather than throwing. A seat killed by the refusal never
-  // reaches this work at all, and an unhandled timeout would crash the suite as an unrelated early
-  // failure instead of naming which guarantee broke.
+  // These waits report a failed cell rather than throwing, so a seat that ended names which guarantee broke.
   await waitFor("busypeer presence", () => busyPeerId).catch(() => undefined);
-  if (busyPeerId) await operator.unicast(busyPeerId, "post-refusal-work cotal_orientation");
-  const busyTurn = await waitFor("a Harness API turn after the refused notice", () =>
-    busyRead().find((entry) => entry.ev === "request" && entry.frame?.req === "send_message" && !entry.frame?.no_reply && String(entry.frame?.content).includes("post-refusal-work"))).catch(() => undefined);
-  check("a seat whose notice was refused still receives later mesh work as a real turn", Boolean(busyTurn), busyTurn);
+  if (busyPeerId) await operator.unicast(busyPeerId, "later-work cotal_orientation");
+  const busyTurn = await waitFor("a Harness API turn after the busy start", () =>
+    busyRead().find((entry) => entry.ev === "request" && entry.frame?.req === "send_message" && !entry.frame?.no_reply && String(entry.frame?.content).includes("later-work"))).catch(() => undefined);
+  check("a seat that was busy at its start receives later mesh work as a real turn", Boolean(busyTurn), busyTurn);
   // The fake records `orientation_done` only when a turn actually reaches the cotal_orientation
   // tool, so this is the tool path running end to end rather than a message merely being accepted.
-  // The readiness turn logs one before the join; a second proves the post-refusal turn ran too.
-  const busyToolRuns = await waitFor("the post-refusal turn reaches its tool", () => {
+  // The readiness turn logs one before the join; a second proves the later turn ran too.
+  const busyToolRuns = await waitFor("the later turn reaches its tool", () => {
     const runs = busyRead().filter((entry) => entry.ev === "orientation_done");
     return runs.length >= 2 ? runs : undefined;
   }).catch(() => undefined);
-  check("the post-refusal turn reaches the cotal tool, so the refusal cost the notice and not the session", (busyToolRuns?.length ?? 0) >= 2, busyToolRuns);
+  check("that later turn reaches the cotal tool", (busyToolRuns?.length ?? 0) >= 2, busyToolRuns);
   check("quiet traffic never rides the kickoff or later directed turn", !busyTurns().some((entry) => String(entry.frame?.content).includes(quiet)), busyTurns());
   const quietPull = await callJcodeMcp(busyHome, busySocket, busyToken, { peek: false });
   check("quiet traffic remains available to explicit pull after later work", !quietPull.isError && quietPull.text.includes(quiet), quietPull);
   await stopHostTree(busy, "SIGTERM");
-  check("the launch whose post-join notice was refused exits cleanly", busy.exitCode === 0, { code: busy.exitCode, stderr: busyErr });
+  check("the launch that was busy at its start exits cleanly", busy.exitCode === 0, { code: busy.exitCode, stderr: busyErr });
 
   // A bridge that never publishes the tool must still fail loud after the bounded retry and must
   // never advertise presence. This distinguishes the recovery from a false-online fallback.
@@ -1437,7 +1444,7 @@ try {
       model: "cliproxy/fake-model",
       code: "model_prefix_rejected",
       env: {},
-      request: "create_session",
+      request: undefined,
     },
     {
       name: "refusedmodel",
@@ -1478,13 +1485,17 @@ try {
     const failedCode = failed.exitCode;
     await stopHostTree(failed, "SIGKILL");
     const logPath = connectorLogPath(managedHome("jcodehost", modelCase.name));
-    const expected = `[cotal-jcode] fatal: Jcode startup failed (${modelCase.code}); workspace log: ${logPath}\n`;
+    const expected = modelCase.request === undefined
+      ? `[cotal-jcode] fatal: Jcode launch failed (${modelCase.code}): Workspace log: ${logPath}. Select the provider in Jcode's configuration and use the model ID from the catalog. Retry with \`--model fake-model\`.\n`
+      : `[cotal-jcode] fatal: Jcode startup failed (${modelCase.code}); workspace log: ${logPath}\n`;
     const persisted = readFileSync(logPath, "utf8");
     check(`${modelCase.code} names the connector-owned refusal and its private log`, failedCode === 1 && failedErr.includes(expected), { failedCode, failedErr });
     check(`${modelCase.code} fatal is persisted in the seat connector log`, persisted.includes(expected), persisted);
     check(`${modelCase.code} keeps downstream model text scrubbed`, !failedErr.includes(modelCanary) && !persisted.includes(modelCanary), { failedErr, persisted });
-    const caseEntries = readFileSync(caseLog, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) as Array<{ ev?: string; frame?: { req?: string } }>;
-    check(`${modelCase.code} reaches its real startup boundary`, caseEntries.some((entry) => entry.ev === "request" && entry.frame?.req === modelCase.request), caseEntries);
+    const caseEntries = readJsonLines<{ ev?: string; frame?: { req?: string } }>(caseLog);
+    check(`${modelCase.code} reaches its real startup boundary`, modelCase.request === undefined
+      ? !existsSync(caseLog)
+      : caseEntries.some((entry) => entry.ev === "request" && entry.frame?.req === modelCase.request), caseEntries);
   }
 
   // #845 reproduction: `MeshAgent.start()` retries in the background. A post-join notice sent
@@ -1574,13 +1585,31 @@ try {
   let foregroundErr = "";
   foreground.stderr?.on("data", (chunk: Buffer) => (foregroundErr += chunk.toString()));
   await waitFor("foreground readiness proof", () => existsSync(tuiLog) && readFileSync(tuiLog, "utf8").includes('"ev":"orientation_done"') ? true : undefined);
-  const tuiEntries = readJsonLines<{ ev: string; companionAutostart?: string | null; frame?: { req?: string; content?: string; no_reply?: boolean } }>(tuiLog);
+  const tuiEntries = readJsonLines<{
+    ev: string;
+    argv?: string[];
+    companionAutostart?: string | null;
+    jcodeHome?: string | null;
+    runtimeDir?: string | null;
+    frame?: { req?: string; content?: string; no_reply?: boolean };
+  }>(tuiLog);
   const tuiAt = tuiEntries.findIndex((entry) => entry.ev === "tui");
   const readinessDoneAt = tuiEntries.findIndex((entry) => entry.ev === "orientation_done");
   check("foreground TUI starts before its readiness turn finishes", tuiAt >= 0 && tuiAt < readinessDoneAt, { tuiAt, readinessDoneAt, entries: tuiEntries });
   await stopHostTree(foreground, "SIGTERM");
   check("the early foreground TUI launch exits cleanly", foreground.exitCode === 0, { code: foreground.exitCode, stderr: foregroundErr });
   check("the foreground TUI starts with Jcode's companion autostart off", tuiEntries.find((entry) => entry.ev === "tui")?.companionAutostart === "0", tuiEntries.filter((entry) => entry.ev === "tui"));
+  const tui = tuiEntries.find((entry) => entry.ev === "tui");
+  const tuiHome = managedHome("jcodehost", "tuipeer");
+  check(
+    "the TUI gets the seat's own home as JCODE_HOME and its socket under the short private alias",
+    tui?.jcodeHome === tuiHome &&
+      realpathSync(tuiHome) === tuiHome &&
+      /^\/tmp\/jc-[0-9a-f]{12}\/home\/run$/.test(tui?.runtimeDir ?? "") &&
+      tui?.argv?.[0] === "--socket" &&
+      tui?.argv?.[1] === join(tui?.runtimeDir ?? "", "jcode.sock"),
+    { tui, tuiHome },
+  );
 
   // #7950: from Jcode 0.99.1 a TUI that outlives its server starts a new one on the seat's socket,
   // which blocks the next launch of the same name. A stop, and a failed launch, must end the TUI

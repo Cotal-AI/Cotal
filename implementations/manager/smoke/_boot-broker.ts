@@ -39,12 +39,12 @@ export async function bootBroker(auth: SpaceAuth, opts?: { monitor?: boolean }):
 }
 
 /** Boot one owned broker with all of its independently signed space accounts. */
-export async function bootBrokerAccounts(auth: BrokerAuth, accounts: readonly SpaceAccountAuth[], opts?: { monitor?: boolean }): Promise<Broker> {
+export async function bootBrokerAccounts(auth: BrokerAuth, accounts: readonly SpaceAccountAuth[], opts?: { monitor?: boolean; extraAccounts?: { pub: string; jwt: string }[] }): Promise<Broker> {
   const port = await pickFreePort();
   const servers = `nats://127.0.0.1:${port}`;
   const monitorPort = opts?.monitor ? await pickFreePort() : undefined;
   const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
-  const conf = serverConfig(auth, accounts, { transport: { kind: "plaintext" }, port, storeDir: join(dir, "js") })
+  const conf = serverConfig(auth, accounts, { transport: { kind: "plaintext" }, port, storeDir: join(dir, "js"), extraAccounts: opts?.extraAccounts })
     + (monitorPort !== undefined ? `http: 127.0.0.1:${monitorPort}\n` : "");
   writeFileSync(join(dir, "server.conf"), conf);
   async function boot() {

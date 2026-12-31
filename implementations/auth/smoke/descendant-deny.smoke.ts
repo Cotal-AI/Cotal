@@ -107,7 +107,7 @@ try {
     token: { key: issuer.localKeySet(), issuer: ISS },
     recordIssuance: plane.recordIssuance,
     authorizeActor: plane.authorizeConnect,
-    permissionsFor: calloutPermissions(ledgerAclResolver(dir)),
+    permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links)),
     log: quiet,
   });
   await calloutNc.flush();

@@ -2,6 +2,23 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } fr
 import { dirname, isAbsolute, join } from "node:path";
 import { assertLifecycleToken, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { spaceSegment, workspaceSecretStore } from "@cotal-ai/workspace";
+import { loadRemoteManagerInstanceId } from "@cotal-ai/manager/remote-authority";
+import { daemonManagerRoot } from "./manager-root.js";
+import type { StaleCleanup } from "./manager-stale-cleanup.js";
+
+export const STALE_MANAGER_CLEANUP = "Manager cleanup identity differs from its recorded instance";
+export class StaleManagerAuthorityRefusal extends Error {
+  constructor(cause: unknown) { super("Could not verify the old registration's authority.", { cause }); }
+}
+
+export function readStaleManagerCleanup(home: string, space: string): (StaleCleanup & { current: string }) | undefined {
+  const recorded = readManagerCleanup(home, space)?.instanceId;
+  if (!recorded) return undefined;
+  let current: string | undefined;
+  try { current = loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space); }
+  catch { return undefined; }
+  return current && current !== recorded ? { space, recorded, current } : undefined;
+}
 
 interface ManagerCleanupRecord {
   version: 1;
@@ -94,6 +111,14 @@ export function bindManagerCleanup(home: string, space: string, instanceId: stri
   const bound = { ...record, instanceId };
   writeManagerCleanup(home, bound);
   return bound;
+}
+
+/** Point a cleanup record at the current instance after its older one was confirmed removed in the
+ *  space. One atomic write, so a crash leaves either the old record or the new one, never none. */
+export function rebindRemovedManagerCleanup(home: string, record: ManagerCleanupRecord, current: string): void {
+  assertLifecycleToken(current, "Manager cleanup instanceId");
+  const saved = validate({ ...record, instanceId: current, phase: "hosted" }, record.space);
+  writeSecretFileAtomic(managerCleanupFile(home, saved.space), `${JSON.stringify(saved)}\n`);
 }
 
 /** Check retained authority explicitly, without creating a missing store identity. */

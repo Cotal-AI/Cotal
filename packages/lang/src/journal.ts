@@ -16,7 +16,7 @@ import { canonicalize } from "json-canonicalize";
 import { NotCrossable, assertCrossable, assertScopeValueCrossable, deepFreeze } from "./values.js";
 import { RuntimeFault } from "./errors.js";
 import { type JournalKind, type StepKey, scopeTraits, stepKeyString } from "./keys.js";
-import { EFFECT_KINDS } from "./primitives.js";
+import { EFFECT_KINDS, type EffectKind } from "./primitives.js";
 
 export type EntryState = "pending" | "settled";
 export type EntryStatus = "ok" | "failed" | "cancelled" | "refused";
@@ -245,6 +245,8 @@ export class JournalAppendRejected extends Error {
     readonly stepKey: string,
     readonly state: EntryState,
     readonly reason: Error,
+    /** What a `settled` row said, where the journal that refused it knows. */
+    readonly status?: JournalEntry["status"],
   ) {
     const indeterminate = (reason as Partial<IndeterminateAppend> | null | undefined)?.indeterminate === true;
     super(
@@ -556,7 +558,7 @@ export class Journal {
     try {
       await this.store.append(entry);
     } catch (e) {
-      throw new JournalAppendRejected(k, entry.state, e as Error);
+      throw new JournalAppendRejected(k, entry.state, e as Error, entry.status);
     }
   }
 
@@ -809,10 +811,10 @@ export class Journal {
    * A `conclave` counts, because its open is a dispatch and the interpreter counts it as one; the
    * other scope kinds dispatch nothing of their own, so their entries do not.
    */
-  dispatchedEffects(): number {
+  dispatchedEffects(kind?: EffectKind): number {
     let n = 0;
     for (const e of this.byKey.values()) {
-      if ((EFFECT_KINDS as readonly string[]).includes(e.kind)) n += 1;
+      if ((EFFECT_KINDS as readonly string[]).includes(e.kind) && (kind === undefined || e.kind === kind)) n += 1;
     }
     return n;
   }

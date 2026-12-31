@@ -146,6 +146,12 @@ console.log("injection framing");
   const restarted = fmtItem(dm("restarted", { deliveryCount: 3, firstDeliveryCount: 2 }));
   check("a first copy here that was already a redelivery keeps the handoff unknown",
     restarted.includes("broker redelivery, delivery 3: prior model handoff unknown"), restarted);
+  const role = { kind: "anycast", service: "reviewer" } as const, had = "This request was handed out before, and part of it may already be done";
+  const passed = fmtItem(dm("passed on", { ...role, deliveryCount: 2, firstDeliveryCount: 2 })), mine = fmtItem(dm("mine again", { ...role, deliveryCount: 2, firstDeliveryCount: 1, handedOverAt: 1 }));
+  check("a role request that somebody had before says so, whoever had it",
+    passed.includes(`prior model handoff unknown. ${had}) `) && mine.includes(`was not confirmed. ${had}) `), { passed, mine });
+  check("a first copy of a role request, one that only waited here, and a direct message do not",
+    ![fmtItem(dm("new", { ...role, deliveryCount: 1, firstDeliveryCount: 1 })), fmtItem(dm("waited", { ...role, deliveryCount: 4, firstDeliveryCount: 1 })), restarted].some((text) => text.includes(had)));
   const queued = fmtItem(dm("queued", { deliveryCount: 60, firstDeliveryCount: 1 }));
   check("a message queued here and never handed over carries no redelivery label",
     !queued.includes("redelivery") && !queued.includes("handoff"), queued);
@@ -156,6 +162,13 @@ console.log("injection framing");
     check(`an earlier handoff at delivery ${handedOverAt} says it was not confirmed`,
       earlier.includes("broker redelivery, delivery 4: an earlier handoff in this session was not confirmed"), earlier);
   }
+  const peeked = formatInjection([dm("peeked", { deliveryCount: 4, firstDeliveryCount: 1, peeked: true }), dm("fresh")]) ?? "";
+  check("a handover says of a message that a peek has shown it",
+    peeked.includes("] (cotal_inbox has shown you this one already) peeked") && !peeked.includes("already) fresh") && !peeked.includes("redelivery"), peeked);
+  const both = formatInjection([dm("after a restart", { deliveryCount: 3, firstDeliveryCount: 2, peeked: true }), dm("after a failed turn", { deliveryCount: 4, firstDeliveryCount: 1, handedOverAt: 3, peeked: true })]) ?? "";
+  check("and it still says what is known of an earlier delivery",
+    both.includes("(broker redelivery, delivery 3: prior model handoff unknown) (cotal_inbox has shown you this one already) after a restart")
+      && both.includes("(broker redelivery, delivery 4: an earlier handoff in this session was not confirmed) (cotal_inbox has shown you this one already) after a failed turn"), both);
 }
 
 // 4. History is context, even when a caller explicitly includes it in a mixed batch.
@@ -326,12 +339,18 @@ const columnZeroLines = (block: string): string[] =>
 // what section 6 is for. The two together are the claim; neither is it alone.
 {
   const hintSites: ReadonlyArray<readonly [string, string]> = [
-    ["codex", "../../connector-codex/src/host.ts"],
-    ["opencode", "../../connector-opencode/src/plugin.ts"],
+    ["codex", "../../connector-codex/src/host-turn-loop.ts"],
+    ["opencode", "../../connector-opencode/src/plugin-body.ts"],
     ["claude-code", "../../connector-claude-code/src/hooks.ts"],
   ];
   for (const [name, rel] of hintSites) {
     const src = readFileSync(new URL(rel, import.meta.url), "utf8");
+    // THE FILE STILL HOLDS THE HINT. A path in this list is a guess about where a connector writes
+    // its wake hint, and a carve moves the hint without moving the path: codex's went to
+    // `host-turn-loop.ts` and this list went on reading `host.ts`, where the raw-label cell below
+    // then passed because a file with no hint in it interpolates nothing. Only the renderer cell
+    // reddened, and a reader could as easily have read that as the renderer's problem.
+    check(`the ${name} wake hint is in the file this cell reads`, src.includes("You were mentioned by"), rel);
     // Every `#${...}` interpolation in the file must name the shared renderer. A raw `item.channel`
     // there is the pre-fix spelling, and `?? "?"` beside it is the per-call-site fallback the
     // renderer now owns.
@@ -355,8 +374,11 @@ const columnZeroLines = (block: string): string[] =>
 {
   const frames: ReadonlyArray<readonly [string, string]> = [
     ["connector-core", "../src/control.ts"],
-    ["codex", "../../connector-codex/src/host.ts"],
-    ["opencode", "../../connector-opencode/src/plugin.ts"],
+    // Same carve as the hint list above: codex's injected frames live beside its turn loop now.
+    ["codex", "../../connector-codex/src/host-turn-loop.ts"],
+    ["opencode", "../../connector-opencode/src/plugin-body.ts"],
+    ["opencode 2", "../../connector-opencode/src/plugin2.ts"],
+    ["opencode reply check", "../../connector-opencode/src/reply-check.ts"],
     ["claude-code", "../../connector-claude-code/src/hooks.ts"],
   ];
   // Every field a peer writes or can influence, as it would be spelled at an interpolation site.

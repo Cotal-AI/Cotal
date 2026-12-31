@@ -3,10 +3,11 @@
  * then tells only the bound native session what they decided. These cells drive the shipped host
  * with a scripted CLI; the authority transport itself is proven in the CLI's own suites. */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { ApprovalRequired } from "@cotal-ai/connector-core";
+import { dirname, join } from "node:path";
+import { CONVERSATION_BASELINE, conversationSelection } from "@cotal-ai/core";
+import { ApprovalRequired, MeshAgent } from "@cotal-ai/connector-core";
 import { createAppHost, type ApprovalNotice } from "../src/app-host.js";
 
 type Reply = Record<string, unknown>;
@@ -57,11 +58,12 @@ if (!reply.ok) process.exitCode = 1;
   const calls = (): string[][] => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]) : [];
   const provisions = () => calls().filter((c) => c[1] === "provision");
   const retirements = () => calls().filter((c) => c[1] === "retire");
-  const bind = () => host.nativeEvent({ session_id: SESSION, hook_event_name: "SessionStart", transcript_path: join(root, `${SESSION}.jsonl`) });
+  const transcript = join(root, `${SESSION}.jsonl`);
+  const bind = () => host.nativeEvent({ session_id: SESSION, hook_event_name: "SessionStart", transcript_path: transcript });
   const end = () => host.nativeEvent({ session_id: SESSION, hook_event_name: "SessionEnd" });
   const expectPending = () => assert.rejects(host.open("local", "approval_probe", SESSION), (error: unknown) => error instanceof ApprovalRequired);
   const close = async () => { await host.closeAll().catch(() => {}); rmSync(root, { recursive: true, force: true }); };
-  return { host, notices, calls, provisions, retirements, bind, end, expectPending, close };
+  return { host, notices, calls, provisions, retirements, transcript, bind, end, expectPending, close };
 }
 
 const failures: string[] = [];
@@ -266,5 +268,90 @@ await cell("an approved but unclaimed request is retired before asking for a dif
   } finally { await s.close(); }
 });
 
-assert.deepEqual(failures, [], `AGENT-305 approval resume cells red=${failures.length}/15:\n${failures.join("\n")}`);
-console.log("APP APPROVAL RESUME TESTS PASSED (15/15)");
+const TEAM = conversationSelection({ channels: [{ channel: "team", access: "read" }] });
+await cell("approval_id resumes only the request whose suggestion is unchanged; without it the pending request is replaced", async () => {
+  const s = scenario([pending()]);
+  try {
+    await s.bind();
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, undefined, undefined, true), (error: unknown) => error instanceof ApprovalRequired);
+    const asked = s.provisions().at(-1)!;
+    assert.ok(asked.includes("--suggest") && asked.includes("--selection"), "the pending request carries the suggestion");
+    const before = s.provisions().length;
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, ID, undefined, false), /approval_id resumes only the unchanged request/);
+    assert.equal(s.provisions().length, before, "a call whose suggestion differs is refused before any CLI call");
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, ID, undefined, true), (error: unknown) => error instanceof ApprovalRequired);
+    assert.deepEqual(s.provisions().at(-1), asked, "the unchanged request resumes as it was made");
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, undefined, undefined, false), (error: unknown) => error instanceof ApprovalRequired);
+    assert.ok(!s.provisions().at(-1)!.includes("--suggest"), "without approval_id the changed request replaces the pending one");
+  } finally { await s.close(); }
+});
+
+await cell("a resume that names no selection keeps the suggestion the watched request was made with", async () => {
+  const s = scenario([pending()]);
+  try {
+    await s.bind();
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, undefined, undefined, true), (error: unknown) => error instanceof ApprovalRequired);
+    const asked = s.provisions().at(-1)!;
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, undefined, ID, undefined, false), (error: unknown) => error instanceof ApprovalRequired);
+    assert.deepEqual(s.provisions().at(-1), asked);
+  } finally { await s.close(); }
+});
+
+await cell("an empty capabilities request on a conversation among several bound sessions reaches the CLI, whose refusal is reported with no watcher", async () => {
+  const refusal = "an explicit empty selection selects no permissions, and this conversation has a saved approval that it would not resume. Nothing was requested";
+  const s = scenario([{ ok: false, error: refusal }]);
+  try {
+    await s.bind();
+    await s.host.nativeEvent({ session_id: "native-other-session", hook_event_name: "SessionStart", transcript_path: join(tmpdir(), "native-other-session.jsonl") });
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, CONVERSATION_BASELINE), (error: unknown) => error instanceof Error && error.message === refusal);
+    const asked = s.provisions();
+    assert.equal(asked.length, 1, "the request went to the CLI once, which owns the refusal");
+    assert.equal(asked[0]![asked[0]!.indexOf("--session") + 1], SESSION);
+    assert.equal(asked[0]![asked[0]!.indexOf("--selection") + 1], JSON.stringify(CONVERSATION_BASELINE));
+    assert.ok(!asked[0]!.includes("--suggest"));
+    await new Promise((resolve) => setTimeout(resolve, WATCH.pollMs * 4));
+    assert.equal(s.provisions().length, 1, "a refusal starts no replay");
+    assert.equal(s.retirements().length, 0);
+  } finally { await s.close(); }
+});
+
+// The connection has joined when a later step of its set-up fails: the conversation's permission socket finds no
+// room under a long temp folder. Joining itself needs a broker, so the agent's own calls are stood in for.
+await cell("a connection whose set-up fails after it joined leaves the conversation free to connect again", async () => {
+  const s = scenario([issued]);
+  const agent = MeshAgent.prototype, { start, stop, waitUntilConnected } = agent;
+  const temp = process.env.TMPDIR, long = join(mkdtempSync(join(tmpdir(), "cotal-long-")), "t".repeat(90));
+  mkdirSync(long);
+  let stops = 0, joined = (): void => {}, release = (): void => {}, closing: Promise<void> | undefined, closed = false;
+  const slow = new Promise<void>((resolve) => { release = resolve; });
+  Object.assign(agent, { start: async () => {}, waitUntilConnected: async () => { joined(); }, stop: async () => { if (++stops === 3) await slow; } });
+  try {
+    writeFileSync(s.transcript, "");
+    await s.bind();
+    process.env.TMPDIR = long;
+    for (let n = 1; n <= 2; n++) {
+      await assert.rejects(s.host.open("local", "approval_probe", SESSION), /sun_path limit/);
+      assert.equal(s.retirements().length, n, "the refused connection's identity is retired");
+      assert.equal(stops, n, "...and its agent is stopped");
+    }
+    // A close of that connection may be under way when the set-up fails. Two turns after the join it is held, and
+    // its set-up has not failed yet.
+    joined = () => queueMicrotask(() => queueMicrotask(() => { closing = s.host.closeAll().then(() => { closed = true; }); }));
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION), /sun_path limit/);
+    joined = () => {};
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION), /sun_path limit/);
+    assert.ok(closing && !closed && stops === 5, "the next call was not refused, although the close is still waiting for the agent");
+    release();
+    await closing;
+  } finally {
+    release();
+    await closing?.catch(() => {});
+    if (temp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = temp;
+    Object.assign(agent, { start, stop, waitUntilConnected });
+    rmSync(dirname(long), { recursive: true, force: true });
+    await s.close();
+  }
+});
+
+assert.deepEqual(failures, [], `AGENT-305 approval resume cells red=${failures.length}/19:\n${failures.join("\n")}`);
+console.log("APP APPROVAL RESUME TESTS PASSED (19/19)");

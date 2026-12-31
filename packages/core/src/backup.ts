@@ -2,6 +2,7 @@ import {
   AckPolicy,
   DeliverPolicy,
   ReplayPolicy,
+  jetstreamManager,
   type ConsumerConfig,
   type ConsumerInfo,
 } from "@nats-io/jetstream";
@@ -15,19 +16,28 @@ import {
   type SpaceBackupSelection,
 } from "./backup-config.js";
 import { withDeadline } from "./deadline.js";
-import { wfjStreamName } from "./endpoint-binding.js";
+import { epAuthBucket, recordsKvStreamName, wfjStreamName } from "./endpoint-binding.js";
+import { DEFAULT_OPEN_DM_INACTIVE_MS } from "./endpoint-options.js";
+import { isStreamNotFound } from "./jetstream-missing.js";
+import { EpEnvelopeError } from "./endpoint-error.js";
+import { boundedValue, oneLine } from "./one-line.js";
 import {
   dlvDurableConfig,
   dmDurableConfig,
   fanoutDurableConfig,
   inboxReaderConfig,
+  pluginFanoutDurableConfig,
   taskDurableConfig,
 } from "./streams.js";
+import { projectionReadSubject } from "./plugin-channel-projection.js";
+import { PLUGIN_FANOUT_DURABLE, pluginChannelStream } from "./plugin-channel-route.js";
+import { readPluginChannelSpaceState, type PluginChannelSpaceSnapshot } from "./plugin-channel-space-state.js";
 import {
   FANOUT_DURABLE,
   INBOX_READER_DURABLE,
   assertInboxConnId,
   chatStream,
+  displayLabelStream,
   dlvStream,
   dmStream,
   inboxStream,
@@ -46,6 +56,13 @@ export class JetStreamBackupError extends Error {
   constructor(message: string, readonly code?: number, readonly errCode?: number) {
     super(message);
     this.name = "JetStreamBackupError";
+  }
+}
+
+export class PluginChannelMaintenanceUnsupportedError extends Error {
+  constructor() {
+    super("this release does not support enabled plugin channels");
+    this.name = "PluginChannelMaintenanceUnsupportedError";
   }
 }
 
@@ -101,6 +118,23 @@ function assertExactSubject(subject: string, label: string): string {
 function assertBackupStream(space: string, stream: string): string {
   canonicalBackupStreamConfig(space, stream);
   return stream;
+}
+
+/** Read the protected plugin routing state on a maintenance connection without a broad API probe.
+ *  An enabled record is refused unless the caller passes `acceptEnabled`, which says it decides for
+ *  itself what an enabled space means. */
+export async function readPluginMaintenanceState(nc: NatsConnection, space: string, options: { acceptEnabled?: boolean } = {}): Promise<PluginChannelSpaceSnapshot> {
+  try {
+    const snapshot = await readPluginChannelSpaceState(await jetstreamManager(nc, { checkAPI: false }), space);
+    if (snapshot.state.enabled && !options.acceptEnabled) throw new PluginChannelMaintenanceUnsupportedError();
+    return snapshot;
+  } catch (error) {
+    if (isStreamNotFound(error)) return { state: { version: 1, epoch: 0, enabled: false }, revision: 0 };
+    if (error instanceof PluginChannelMaintenanceUnsupportedError) throw error;
+    const reason = error instanceof EpEnvelopeError ? "the protected record could not be decoded or was deleted"
+      : error instanceof Error ? oneLine(boundedValue(error.message, 200)) : "unknown read failure";
+    throw new Error(`could not read plugin channel state in records store ${recordsKvStreamName(space)}: ${reason}`, { cause: error });
+  }
 }
 
 /** Download a no-consumer native snapshot through one ordered, deadline-bounded sink. Each ackable
@@ -310,17 +344,20 @@ function principalFromDurable(name: string, prefix: string): { owner: string; ac
   return match ? { owner: match[1], actor: match[2], lifecycleUid: match[3] } : undefined;
 }
 
-function expectedConsumerConfig(space: string, stream: string, name: string): Partial<ConsumerConfig> {
+function expectedConsumerConfig(space: string, stream: string, name: string, openBackup = false): Partial<ConsumerConfig> {
   if (stream === chatStream(space) && name === FANOUT_DURABLE) return fanoutDurableConfig(space);
   if (stream === inboxStream(space) && name === INBOX_READER_DURABLE) return inboxReaderConfig(space);
   if (stream === dmStream(space)) {
     const principal = principalFromDurable(name, "dm_");
-    if (principal) return dmDurableConfig(space, principal.owner, principal.actor, principal.lifecycleUid);
+    if (principal) return dmDurableConfig(space, principal.owner, principal.actor, principal.lifecycleUid,
+      openBackup ? { inactiveThresholdMs: DEFAULT_OPEN_DM_INACTIVE_MS } : undefined);
   }
   if (stream === dlvStream(space)) {
     const principal = principalFromDurable(name, "dlv_");
     if (principal) return dlvDurableConfig(space, principal.owner, principal.actor, principal.lifecycleUid);
   }
+  if (!openBackup && stream === pluginChannelStream(space) && name === PLUGIN_FANOUT_DURABLE)
+    return pluginFanoutDurableConfig(space);
   if (stream === taskStream(space) && /^svc_[A-Za-z0-9_-]+$/.test(name))
     return { ...taskDurableConfig(space, name.slice("svc_".length)), deliver_policy: DeliverPolicy.All };
   throw new Error(`unsupported persistent consumer ${stream}/${name}`);
@@ -337,8 +374,8 @@ const CONSUMER_KEYS = new Set([
 
 /** Validate one recognized Cotal pull durable. Limits-retention consumers accept the checkpoint
  * migration shape; TASK remains canonical WorkQueue DeliverAll. */
-export function validatePersistentConsumer(space: string, stream: string, info: ConsumerInfo): void {
-  validatePullConsumerReadConfig(stream, info, expectedConsumerConfig(space, stream, info.name), {
+export function validatePersistentConsumer(space: string, stream: string, info: ConsumerInfo, openBackup = false): void {
+  validatePullConsumerReadConfig(stream, info, expectedConsumerConfig(space, stream, info.name, openBackup), {
     allowStartSequence: stream !== taskStream(space), allowImplicitAll: stream === taskStream(space),
   });
 }
@@ -386,6 +423,7 @@ export function validatePullConsumerReadConfig(
     "priority_policy", "priority_timeout", "rate_limit_bps", "sample_freq",
   ]) {
     const value = config[key];
+    if (key === "inactive_threshold" && value === expected.inactive_threshold) continue;
     if (
       key === "metadata" && value && typeof value === "object" && !Array.isArray(value) &&
       Object.entries(value as Record<string, unknown>)
@@ -415,6 +453,7 @@ export function validatePersistentConsumerInventory(
   consumersByStream: Readonly<Record<string, readonly ConsumerInfo[]>>,
   statesByStream: Readonly<Record<string, BackupStreamState>>,
   expectedStreams: readonly string[] = spaceBackupInventory(space).full,
+  openBackup = false,
 ): PersistentConsumerCheckpoint[] {
   const supplied = Object.keys(consumersByStream).sort();
   if (JSON.stringify(supplied) !== JSON.stringify([...expectedStreams].sort()))
@@ -430,7 +469,7 @@ export function validatePersistentConsumerInventory(
     for (const info of consumersByStream[stream] ?? []) {
       if (seen.has(info.name)) throw new Error(`duplicate consumer ${stream}/${info.name}`);
       seen.add(info.name);
-      validatePersistentConsumer(space, stream, info);
+      validatePersistentConsumer(space, stream, info, openBackup);
       const ackFloor = info.ack_floor.stream_seq;
       if (!Number.isSafeInteger(ackFloor) || ackFloor < 0)
         throw new Error(`${stream}/${info.name} has an invalid contiguous ACK floor`);
@@ -462,6 +501,7 @@ export function validatePersistentConsumerInventory(
 export function consumerConfigFromCheckpoint(
   space: string,
   checkpoint: PersistentConsumerCheckpoint,
+  openArtifact = false,
 ): Partial<ConsumerConfig> {
   if (!Number.isSafeInteger(checkpoint.ackFloorStreamSequence) || checkpoint.ackFloorStreamSequence < 0 ||
       !Number.isSafeInteger(checkpoint.creationLowerBound) || checkpoint.creationLowerBound < 1)
@@ -487,7 +527,7 @@ export function consumerConfigFromCheckpoint(
     : (lastSequence as number) + 1;
   if (checkpoint.creationLowerBound > lastSuccessor)
     throw new Error(`${checkpoint.stream}/${checkpoint.name} creation lower bound exceeds snapshot sequence window`);
-  const expected = expectedConsumerConfig(space, checkpoint.stream, checkpoint.name);
+  const expected = expectedConsumerConfig(space, checkpoint.stream, checkpoint.name, openArtifact);
   if (checkpoint.stream === taskStream(space)) {
     if (checkpoint.creationLowerBound !== 1)
       throw new Error(`${checkpoint.stream}/${checkpoint.name} has a noncanonical TASK creation lower bound`);
@@ -510,8 +550,9 @@ export function consumerConfigFromCheckpoint(
 function checkpointCreateSubject(
   space: string,
   checkpoint: PersistentConsumerCheckpoint,
+  openArtifact = false,
 ): { subject: string; config: Partial<ConsumerConfig> } {
-  const config = consumerConfigFromCheckpoint(space, checkpoint);
+  const config = consumerConfigFromCheckpoint(space, checkpoint, openArtifact);
   if (!config.filter_subject) throw new Error(`${checkpoint.stream}/${checkpoint.name} has no canonical single filter`);
   return {
     subject: `$JS.API.CONSUMER.CREATE.${checkpoint.stream}.${checkpoint.name}.${config.filter_subject}`,
@@ -526,8 +567,9 @@ export async function recreateConsumerCheckpoint(
   space: string,
   checkpoint: PersistentConsumerCheckpoint,
   timeoutMs = DEFAULT_TRANSFER_TIMEOUT_MS,
+  openArtifact = false,
 ): Promise<ConsumerInfo> {
-  const { subject, config } = checkpointCreateSubject(space, checkpoint);
+  const { subject, config } = checkpointCreateSubject(space, checkpoint, openArtifact);
   const responseMsg = await nc.request(
     subject,
     JSON.stringify({ stream_name: checkpoint.stream, config }),
@@ -543,7 +585,7 @@ export async function recreateConsumerCheckpoint(
   const info = response as ConsumerInfo;
   if (info.name !== checkpoint.name || info.stream_name !== checkpoint.stream)
     throw new JetStreamBackupError(`checkpoint ${checkpoint.stream}/${checkpoint.name}: response identity mismatch`);
-  validatePersistentConsumer(space, checkpoint.stream, info);
+  validatePersistentConsumer(space, checkpoint.stream, info, openArtifact);
   if (info.config.deliver_policy !== config.deliver_policy || info.config.opt_start_seq !== config.opt_start_seq)
     throw new JetStreamBackupError(`checkpoint ${checkpoint.stream}/${checkpoint.name}: response start policy mismatch`);
   return info;
@@ -551,14 +593,17 @@ export async function recreateConsumerCheckpoint(
 
 export type BackupPermissionScope =
   | { operation: "snapshot"; stream: string; deliverSubject: string }
-  | { operation: "inspect"; selection: SpaceBackupSelection };
+  | { operation: "plugin-state" }
+  | { operation: "inspect"; selection: SpaceBackupSelection; pluginChannels?: boolean };
 
 export type RestorePermissionScope =
+  | { operation: "inventory" }
   | { operation: "initiate"; stream: string }
   | { operation: "upload"; stream: string; deliverSubject: string }
   | { operation: "validate"; stream: string }
   | { operation: "checkpoint"; checkpoint: PersistentConsumerCheckpoint }
-  | { operation: "journal" };
+  | { operation: "journal" }
+  | { operation: "authority-evidence" };
 
 /** The publish grant that ACKs one stream's snapshot chunks and nothing else. The broker sends each
  * ACKable chunk with a reply under `$JS.SNAPSHOT.ACK.<stream>.<nuid>`, to which current servers
@@ -578,14 +623,20 @@ export function backupProfilePermissions(
 ): Record<string, unknown> {
   assertInboxConnId(connId);
   const inbox = `_INBOX_${connId}.>`;
+  // The two switch records: the server's in the records store, the client's in the channel registry.
+  if (scope.operation === "plugin-state") return {
+    pub: { allow: [`$JS.API.STREAM.MSG.GET.${recordsKvStreamName(space)}`, projectionReadSubject(space)] },
+    sub: { allow: [inbox] },
+  };
   if (scope.operation === "inspect") {
     if (scope.selection !== "full" && scope.selection !== "registry")
       throw new Error(`unsupported backup selection ${JSON.stringify(scope.selection)}`);
-    const streams = spaceBackupInventory(space)[scope.selection];
+    const streams = spaceBackupInventory(space, scope.pluginChannels, true)[scope.selection];
     return {
       pub: {
         allow: [
           "$JS.API.STREAM.NAMES",
+          ...(scope.selection === "registry" ? [`$JS.API.STREAM.INFO.${displayLabelStream(space)}`, `$JS.API.CONSUMER.LIST.${displayLabelStream(space)}`] : []),
           ...streams.flatMap((stream) => [
             `$JS.API.STREAM.INFO.${stream}`,
             `$JS.API.CONSUMER.LIST.${stream}`,
@@ -607,8 +658,8 @@ export function backupProfilePermissions(
   };
 }
 
-/** Restore initiation, exact-ID upload, stream validation, and one-checkpoint recreation are disjoint
- * credentials. No phase inherits a body-read verb or another phase's mutation authority. */
+/** Restore phases use disjoint credentials. The recovery evidence reader gains no mutation authority,
+ * and no mutation phase inherits its auth-store read. */
 export function restoreProfilePermissions(
   space: string,
   connId: string,
@@ -616,6 +667,11 @@ export function restoreProfilePermissions(
 ): Record<string, unknown> {
   assertInboxConnId(connId);
   const inbox = `_INBOX_${connId}.>`;
+  if (scope.operation === "inventory") return { pub: { allow: ["$JS.API.STREAM.NAMES"] }, sub: { allow: [inbox] } };
+  if (scope.operation === "authority-evidence") {
+    // Leader MSG.GET selects the key in its body. The trusted reader has one stream and no writes.
+    return { pub: { allow: [`$JS.API.STREAM.MSG.GET.KV_${epAuthBucket(space)}`] }, sub: { allow: [inbox] } };
+  }
   if (scope.operation === "checkpoint") {
     const { subject } = checkpointCreateSubject(space, scope.checkpoint);
     return {

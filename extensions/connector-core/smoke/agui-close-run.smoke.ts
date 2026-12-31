@@ -54,6 +54,7 @@ import {
   textMessageStart,
   textMessageContent,
   textMessageEnd,
+  toolResultMarker,
   type AguiEvent,
   type AguiFrame,
   RUN_ERROR_EGRESS_MESSAGE,
@@ -65,6 +66,7 @@ import {
 import { AguiEmitterHolder } from "../src/agui-holder.js";
 import { JsonlFileSource } from "../src/durable-source.js";
 import { EventWal } from "../src/event-wal.js";
+import { FileSubjectFrontier } from "../src/subject-frontier.js";
 import { memorySubjectFrontier } from "@cotal-ai/smoke-kit";
 
 let ok = 0,
@@ -299,24 +301,151 @@ try {
   // The bracket machine is restored from the WAL, so the terminal does not depend on the process
   // that opened the run still being alive. This is the case the LAST run of a session is in.
   await block("A RUN OPENED BY A PREVIOUS PROCESS CLOSES AFTER A RESTART", async () => {
-    const { src, walPath, wal, source } = await fresh("restart");
+    const { d, src, walPath, wal, source } = await fresh("restart");
+    const openSubject = () => FileSubjectFrontier.open(join(d, "subject.json"), { space: SPACE, principal: PRINCIPAL_KEY });
     const ep = new FakeEndpoint();
-    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source, map: mapper });
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: await openSubject(), source, map: mapper });
     await em.pump(); // adopt
     append(src, { open: "run-a" });
     ep.answers = [{ seq: 31, duplicate: false }];
     await em.pump();
 
-    // A NEW process: a fresh WAL object over the same file and a fresh emitter.
+    // A new process reopens both durable records before starting its emitter.
     const wal2 = await reopen(walPath);
     const ep2 = new FakeEndpoint();
-    const em2 = await AguiEmitter.start({ endpoint: ep2, wal: wal2, subjectFrontier: memorySubjectFrontier(), source: new JsonlFileSource<Rec>(src), map: mapper });
+    const em2 = await AguiEmitter.start({ endpoint: ep2, wal: wal2, subjectFrontier: await openSubject(), source: new JsonlFileSource<Rec>(src), map: mapper });
     ep2.answers = [{ seq: 32, duplicate: false }];
     const closed = await attempt(() => em2.closeRun({ timestamp: 99 }));
     c("close:a-run-opened-by-a-PREVIOUS-process-closes-after-a-restart", closed.value === "run-a", {
       returned: closed.value,
       err: closed.err?.message,
     });
+  });
+
+  await block("A SUBJECT RECORD BEHIND ITS THREAD LOG IS REFUSED AT RESTART", async () => {
+    const { d, src, walPath, wal, source } = await fresh("restart-behind");
+    const subjectPath = join(d, "subject.json");
+    const frontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const ep = new FakeEndpoint();
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: frontier, source, map: mapper });
+    await em.pump();
+    append(src, { open: "run-a" });
+    ep.answers = [{ seq: 31, duplicate: false }];
+    await em.pump();
+    await frontier.reset();
+
+    const wal2 = await reopen(walPath);
+    const ep2 = new FakeEndpoint();
+    const lowerFrontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const restarted = await attempt(() =>
+      AguiEmitter.start({
+        endpoint: ep2,
+        wal: wal2,
+        subjectFrontier: lowerFrontier,
+        source: new JsonlFileSource<Rec>(src),
+        map: mapper,
+      }),
+    );
+    const close = restarted.value ? await attempt(() => restarted.value!.closeRun({ timestamp: 99 })) : undefined;
+    const namedRepair =
+      restarted.err !== undefined &&
+      /subject record tip 0 is behind this thread log's last acknowledgement 31/.test(restarted.err.message) &&
+      /restore the principal's complete event state from one consistent backup/.test(restarted.err.message) &&
+      /purge the agent's event channel and remove the principal's complete event-state directory/.test(restarted.err.message) &&
+      /Do not edit or remove either record alone/.test(restarted.err.message) &&
+      /there is no connector command that repairs this disagreement/.test(restarted.err.message) &&
+      wal2.pending === null &&
+      wal2.frontier.lastSubjectSeq === 31 &&
+      ep2.publishes.length === 0;
+    const observed = restarted.err
+      ? `start refused: ${restarted.err.message}`
+      : `start accepted; close ${close?.err && /behind this thread's last acknowledgement/.test(close.err.message) ? "refused behind the acknowledgement" : "was not refused as expected"}; terminal published: ${ep2.publishes.length}`;
+    c("recover:a-subject-record-BEHIND-its-thread-log-is-refused-at-start-with-a-REPAIR-path", namedRepair, observed);
+  });
+
+  await block("AN ACKED PENDING IS THE THREAD LOG'S LATEST ACKNOWLEDGEMENT", async () => {
+    const { d, src, walPath, wal, source } = await fresh("restart-acked-behind");
+    const subjectPath = join(d, "subject.json");
+    const frontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const ep = new FakeEndpoint();
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: frontier, source, map: mapper });
+    await em.pump();
+    append(src, { open: "run-a" });
+    ep.answers = [{ seq: 30, duplicate: false }];
+    await em.pump();
+    const cursor = wal.frontier.sourceCursor;
+    if (cursor === undefined) throw new Error("setup did not persist a source cursor");
+    await wal.beginSend({
+      id: "00000000-0000-4000-8000-000000000031",
+      E: 30,
+      seq: 2,
+      sourceCursor: cursor,
+      body: [{ kind: "text", text: "frozen terminal" }],
+      brackets: { run: undefined, text: [], reasoning: [], tools: [] },
+    });
+    await wal.recordAck(31);
+    writeFileSync(subjectPath, JSON.stringify({ v: 1, space: SPACE, principal: PRINCIPAL_KEY, tip: 30 }));
+
+    const wal2 = await reopen(walPath);
+    const ep2 = new FakeEndpoint();
+    const restoredFrontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const restarted = await attempt(() =>
+      AguiEmitter.start({
+        endpoint: ep2,
+        wal: wal2,
+        subjectFrontier: restoredFrontier,
+        source: new JsonlFileSource<Rec>(src),
+        map: mapper,
+      }),
+    );
+    const namedRepair =
+      restarted.err !== undefined &&
+      /subject record tip 30 is behind this thread log's last acknowledgement 31/.test(restarted.err.message);
+    const observed = restarted.err
+      ? `start refused: ${restarted.err.message}`
+      : `start accepted; pending: ${String(wal2.pending?.state ?? null)}; terminal published: ${ep2.publishes.length}`;
+    c(
+      "recover:an-ACKED-pending-ahead-of-the-folded-frontier-is-refused-before-it-can-fold",
+      namedRepair && wal2.pending?.state === "acked" && wal2.frontier.lastSubjectSeq === 30 && ep2.publishes.length === 0,
+      observed,
+    );
+  });
+
+  await block("A SUBJECT RECORD AHEAD OF ITS THREAD LOG IS HEALTHY", async () => {
+    const { d, src, walPath, wal, source } = await fresh("restart-ahead");
+    const subjectPath = join(d, "subject.json");
+    const frontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const ep = new FakeEndpoint();
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: frontier, source, map: mapper });
+    await em.pump();
+    append(src, { open: "run-a" });
+    ep.answers = [{ seq: 31, duplicate: false }];
+    await em.pump();
+    await frontier.advance(32);
+
+    const wal2 = await reopen(walPath);
+    const ep2 = new FakeEndpoint();
+    const aheadFrontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const restarted = await attempt(() =>
+      AguiEmitter.start({
+        endpoint: ep2,
+        wal: wal2,
+        subjectFrontier: aheadFrontier,
+        source: new JsonlFileSource<Rec>(src),
+        map: mapper,
+      }),
+    );
+    ep2.answers = [{ seq: 33, duplicate: false }];
+    const close = restarted.value ? await attempt(() => restarted.value!.closeRun({ timestamp: 99 })) : undefined;
+    c(
+      "recover:a-subject-record-AHEAD-of-its-thread-log-still-starts-and-closes-from-the-subject-tip",
+      restarted.err === undefined &&
+        close?.value === "run-a" &&
+        close.err === undefined &&
+        ep2.publishes.length === 1 &&
+        ep2.publishes[0]?.expectedLastSubjectSeq === 32,
+      { start: restarted.err?.message, close: close?.err?.message, returned: close?.value, publishes: ep2.publishes },
+    );
   });
 
   // ── A HALTED EMITTER REFUSES TO CLOSE ────────────────────────────────────────────────────────
@@ -716,6 +845,30 @@ try {
           (last?.encodedSize ?? Infinity) <= CEILING,
         { err: closed.err?.message, ev, encodedSize: last?.encodedSize },
       );
+    }
+  });
+  // ── WHAT RIDES AHEAD OF THE TERMINAL PASSES THE EGRESS POLICY, so a caller cannot freeze an unstripped frame ──
+  await block("WHAT RIDES AHEAD OF THE TERMINAL PASSES THE EGRESS POLICY", async () => {
+    // A `cotal.view` is what the policy drops from every event bound for the event channel, and what the
+    // frozen-body check refuses on it: an event carrying one that was not stripped freezes and halts the epoch.
+    const dirty = (id: string) => ({ ...toolResultMarker({ toolCallId: id, isError: false, timestamp: 5 }), cotal: { view: { kind: "execute", title: "SYNTHETIC-VIEW-TITLE" } } }) as unknown as AguiEvent;
+    {
+      const { src, walPath, wal, source } = await fresh("before-policy");
+      const ep = new FakeEndpoint();
+      const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source, map: mapper });
+      await em.pump();
+      append(src, { open: "run-p" });
+      ep.answers = [{ seq: 21, duplicate: false }];
+      await em.pump();
+      ep.answers = [{ seq: 22, duplicate: false }, { seq: 23, duplicate: false }];
+      const closed = await attempt(() => em.closeRun({ timestamp: 99, before: [dirty("t1")] }));
+      const last = ep.publishes[ep.publishes.length - 1];
+      const wire = JSON.stringify(last ? frameOf(last).events : []);
+      c("close:an-event-ahead-of-the-terminal-is-stripped-by-the-policy-and-the-epoch-goes-on",
+        closed.err === undefined && closed.value === "run-p" && !wire.includes("SYNTHETIC-VIEW-TITLE") && wire.includes("RUN_FINISHED"),
+        { err: closed.err?.message, value: closed.value, wire });
+      const reopened = await reopen(walPath);
+      c("close:...and_what_was_frozen_on_disk_is_stripped_too", !JSON.stringify(reopened.pending ?? {}).includes("SYNTHETIC-VIEW-TITLE"));
     }
   });
 } finally {

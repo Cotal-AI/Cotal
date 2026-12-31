@@ -1,0 +1,2 @@
+# Every Manager issuer mints in the shape the space plugin channel record asks for.
+smoke:manager-plugin-mode

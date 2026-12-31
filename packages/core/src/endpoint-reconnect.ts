@@ -1,82 +1,104 @@
 // The rebuild and retry pacing of CotalEndpoint, as an internal component: the single serialized rebuild,
 // its transition onto a fresh connection, the capped retry delay, and the backoff and membership pauses.
 // Moved verbatim from endpoint.ts. It owns the retry attempt count and the backoff, and clears the endpoint's
-// ConnectionState around a rebuild; the endpoint keeps the
-// supervisor and the retry loop and forwards to these. Not re-exported by the index.
+// ConnectionState around a rebuild; the connection part runs the
+// supervisor and the retry loop and calls these. Not re-exported by the index.
 import type { LifecycleState } from "./endpoint-lifecycle-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
-import type { NatsConnection } from "@nats-io/transport-node";
 import type { TransportState } from "./endpoint-options.js";
-import type { EndpointDeliveryLease } from "./endpoint-delivery-lease.js";
+import type { EndpointParts } from "./endpoint-parts.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { fenceReplyTransport, pendingEndpointReplies } from "./endpoint-reply-waits.js";
 
 /** What the reconnect component reads from its endpoint. State is read when it is used, never copied, a
  *  field it reassigns is written back through its setter, and every method is looked up on the endpoint
- *  at call time, so a member a caller replaced on the endpoint is the one that runs. */
+ *  at call time, so a member a caller replaced on the endpoint is the one that runs. A peer part is read
+ *  from the parts record at call time. */
 export interface EndpointReconnectDeps {
-  deliveryLease: () => EndpointDeliveryLease;
-  disableLibraryReconnect: (nc: NatsConnection) => void;
-  clearConnectionScoped: () => void;
-  settleDeliveryLeaseWatches: () => Promise<void>;
-  settleKvWatches: () => Promise<void>;
-  closeWithoutLibraryReconnect: (nc: NatsConnection | undefined) => Promise<void>;
-  connectAndBind: () => Promise<void>;
-  tearDownIfStopped: () => Promise<boolean>;
-  superviseConnection: () => void;
+  rotateUserInbox: () => void;
   emit: (event: string, ...args: unknown[]) => boolean;
 }
 
 /** One endpoint's rebuild and retry pacing. Internal: it owns the retry count and the backoff, and
- *  `CotalEndpoint` keeps the other shared fields, the supervisor and the retry loop, and forwards to it. */
+ *  `CotalEndpoint` keeps the other shared fields, {@link EndpointConnection} runs the supervisor and the retry loop, and both call it. */
 export class EndpointReconnect {
   private readonly retryMs = 3000;
   /** Consecutive failed rebuilds, driving {@link nextRetryDelayMs}. Reset on every success. */
   private retryAttempt = 0;
+  private hinted = false;
+  private hintBlocked = false;
   /** Interruptible backoff for reestablishLoop — reconnect()/stop() resolves this to retry
    *  now instead of awaiting the full retryMs. */
   private backoffResolve?: () => void;
   private backoffTimer?: ReturnType<typeof setTimeout>;
 
-  constructor(private readonly conn: ConnectionState, private readonly lifecycle: LifecycleState, private readonly deps: EndpointReconnectDeps) {}
+  constructor(private readonly conn: ConnectionState, private readonly lifecycle: LifecycleState, private readonly deps: EndpointReconnectDeps, private readonly parts: Pick<EndpointParts, "connection" | "credentials" | "deliveryLease">) {}
 
-  private get deliveryLease() { return this.deps.deliveryLease(); }
-  private disableLibraryReconnect(nc: NatsConnection) { void this.deps.disableLibraryReconnect(nc); }
-  private clearConnectionScoped() { void this.deps.clearConnectionScoped(); }
-  private settleDeliveryLeaseWatches() { return this.deps.settleDeliveryLeaseWatches(); }
-  private settleKvWatches() { return this.deps.settleKvWatches(); }
-  private closeWithoutLibraryReconnect(nc: NatsConnection | undefined) { return this.deps.closeWithoutLibraryReconnect(nc); }
-  private connectAndBind() { return this.deps.connectAndBind(); }
-  private tearDownIfStopped() { return this.deps.tearDownIfStopped(); }
-  private superviseConnection() { void this.deps.superviseConnection(); }
   private emit(event: string, ...args: unknown[]) { return this.deps.emit(event, ...args); }
 
-  /** Single serialized rebuild: drain the old connection and rebind via {@link connectAndBind},
+  rotateUserInbox(): void {
+    // A new broker connection has its own history reader grants. Reusing the inbox can ask
+    // the issuer to reuse an accepted generation under a different ceiling (SPEC §13.15).
+    this.deps.rotateUserInbox();
+  }
+
+  async reconnect(): Promise<void> {
+    if (this.lifecycle.stopped) throw new Error("endpoint stopped - cannot reconnect");
+    this.kickBackoff();
+    try {
+      await this.rebuild(true);
+    } catch (e) {
+      void this.parts.connection.reestablishLoop(); // background retry until success or stop
+      throw e;
+    }
+  }
+
+  /** Single serialized rebuild: drain the old connection and rebind via {@link EndpointConnection.connectAndBind},
    *  guarded so concurrent triggers (manual {@link reconnect}, the supervisor's closed(), the
    *  retry loop) coalesce onto ONE in-flight rebuild instead of racing two connectAndBinds and
    *  leaking a connection. Returns the shared promise; a second caller gets the in-flight one. */
-  rebuild(): Promise<void> {
+  rebuild(drainRequests = false): Promise<void> {
     if (this.lifecycle.rebuildPromise) return this.lifecycle.rebuildPromise;
-    const p = this.doRebuild().finally(() => {
+    let resolve!: () => void, reject!: (error: unknown) => void;
+    const p = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; }).finally(() => {
       if (this.lifecycle.rebuildPromise === p) this.lifecycle.rebuildPromise = undefined;
     });
     this.lifecycle.rebuildPromise = p;
+    void this.doRebuild(drainRequests).then(resolve, reject);
     return p;
   }
 
-  /** The transition: stop the connection-scoped timers FIRST (so nothing live touches
-   *  this.nc during the null window), drop the connection refs, close the old nc, then
-   *  rebind + re-arm the supervisor on the fresh connection. clearConnectionScoped is
-   *  idempotent, so connectAndBind's own call here is a noop. */
-  private async doRebuild(): Promise<void> {
+  /** Wait only for replies from the retiring socket; stop or socket loss ends the wait. */
+  private async drainReplies({ nc, stop }: NonNullable<ConnectionState["retiringConnection"]>, finished: Promise<unknown>): Promise<void> {
+    try {
+      await Promise.race([finished, nc.closed(), delay(5_000, undefined, { signal: stop.signal })]);
+    } catch (error) {
+      if (!stop.signal.aborted) throw error;
+    } finally {
+      stop.abort();
+    }
+  }
+
+  /** Disarm the old binding, then keep only its dispatched replies until close. */
+  private async doRebuild(drainRequests: boolean): Promise<void> {
     const oldNc = this.conn.nc;
-    if (oldNc) this.disableLibraryReconnect(oldNc);
     this.lifecycle.reconnecting = true;
     try {
-      this.clearConnectionScoped();
+      if (this.lifecycle.stopped) return;
+      if (oldNc) this.parts.credentials.disableLibraryReconnect(oldNc);
+      const replies = drainRequests && oldNc && this.conn.nativeBound && !oldNc.isClosed()
+        ? fenceReplyTransport(oldNc, pendingEndpointReplies(this.conn, oldNc)) : undefined;
+      const retiring = oldNc && replies ? { nc: oldNc, stop: new AbortController() } : undefined;
+      this.conn.retiringConnection = retiring;
+      this.parts.connection.clearConnectionScoped();
       // Manual reconnect still has a live old epoch: complete broker-consumer cleanup before close.
       // Terminal self-heal has an already-closed epoch: disarm retains stream/name for fresh cleanup,
       // and the KV watch consumers that closed with it are left to the broker's inactive threshold.
-      if (oldNc && !oldNc.isClosed())
-        await Promise.all([...[...this.conn.membershipFeedWatches].map((watch) => watch.arm), this.settleDeliveryLeaseWatches(), this.settleKvWatches()]);
+      const cleanup = oldNc && !oldNc.isClosed() ? Promise.all([
+        ...[...this.conn.membershipFeedWatches].map((watch) => watch.arm),
+        this.parts.deliveryLease.settleDeliveryLeaseWatches(), this.parts.connection.settleKvWatches(),
+      ]) : undefined;
+      if (!retiring && cleanup) await cleanup;
       this.conn.nc = undefined;
       this.conn.js = undefined;
       this.conn.jsm = undefined;
@@ -88,7 +110,7 @@ export class EndpointReconnect {
       this.conn.membersKv = undefined;
       this.conn.aclKv = undefined;
       this.conn.membershipFeedKv = undefined;
-      this.deliveryLease.resetConnection();
+      this.parts.deliveryLease.resetConnection();
       // The manager's liveness-lease handle too: left bound to the old connection, every renew and
       // re-read after a reconnect times out, and the manager reports its lease unknown for good.
       this.conn.managerLeaseKv = undefined;
@@ -98,13 +120,25 @@ export class EndpointReconnect {
       // the authoritative raw-liveness edge for the no-nc window until the new watcher seeds true.
       this.emit("transport", { connected: false } satisfies TransportState);
       this.emit("connection", { connected: false });
-      await this.closeWithoutLibraryReconnect(oldNc);
+      try {
+        if (retiring && replies) {
+          const cleaned = Promise.resolve(cleanup).then(() => {
+            if (!retiring.nc.isClosed() && !retiring.stop.signal.aborted) replies.prune();
+          });
+          if (replies.settled.length) await this.drainReplies(retiring, Promise.all([cleaned, ...replies.settled]));
+          else await cleaned;
+        }
+      } finally {
+        await this.parts.credentials.closeWithoutLibraryReconnect(oldNc);
+        this.conn.retiringConnection = undefined;
+      }
       // stop() can arrive while the old epoch closes. Do not start another authentication
       // handshake after it: a terminal credential may already have expired in that window.
       // Keep old-epoch and late-epoch close failures outside this dial-only catch.
       if (this.lifecycle.stopped) return;
+      this.rotateUserInbox();
       try {
-        await this.connectAndBind();
+        await this.parts.connection.connectAndBind(drainRequests);
       } catch (error) {
         if (!this.lifecycle.stopped) throw error;
       }
@@ -112,9 +146,10 @@ export class EndpointReconnect {
       // supervisor on a stopped endpoint. (Reads this.nc in its own scope — a bare `this.nc`
       // here in doRebuild narrows to `never` via TS inlining connectAndBind's assignment.)
       // Re-arm on the fresh nc only after this stopped fence accepts it.
-      if (await this.tearDownIfStopped()) return;
-      this.superviseConnection();
+      if (await this.parts.connection.tearDownIfStopped()) return;
+      this.parts.connection.superviseConnection();
     } finally {
+      this.conn.retiringConnection = undefined;
       this.lifecycle.reconnecting = false;
     }
   }
@@ -138,37 +173,52 @@ export class EndpointReconnect {
   /** Wait out one rebuild backoff of `delay` ms; {@link kickBackoff} ends it early. */
   backoff(delay: number): Promise<void> {
     return new Promise<void>((resolve) => {
-      this.backoffResolve = resolve;
-      this.backoffTimer = setTimeout(resolve, delay);
+      const finish = (): void => {
+        clearTimeout(this.backoffTimer);
+        this.backoffTimer = undefined;
+        this.backoffResolve = undefined;
+        resolve();
+      };
+      this.backoffResolve = finish;
+      this.backoffTimer = setTimeout(finish, delay);
     });
   }
 
   /** A rebuild succeeded: the next drop starts from {@link retryMs} again. */
   resetRetryDelay(): void {
     this.retryAttempt = 0;
+    this.hinted = false;
+    this.hintBlocked = false;
+  }
+
+  blockRetryHint(): void { this.hintBlocked = true; }
+
+  /** A local hint may advance one attempt in a failure streak. Repeated hints cannot flatten the backoff. */
+  claimRetryHint(renewal = false): boolean {
+    if (this.hinted || this.hintBlocked || (!renewal && !this.backoffTimer) || this.lifecycle.stopped || this.lifecycle.rebuildPromise) return false;
+    this.hinted = true;
+    return true;
   }
 
   /** Cut an in-flight reestablish backoff short so the next attempt runs immediately, and
    *  clear its timer so it can't fire later on a stopped/restarted loop. */
   kickBackoff(): void {
     this.backoffResolve?.();
-    if (this.backoffTimer) {
-      clearTimeout(this.backoffTimer);
-      this.backoffTimer = undefined;
-    }
   }
 
-  /** Capped exponential pause between membership retries. stop() ends it early, so a loop waiting
+  /** Capped exponential pause between membership retries, or `ms` when given. stop() ends it early, as does `signal`, so a loop waiting
    *  on an absent delivery daemon never holds a stopped endpoint's process open for the delay. */
-  membershipPause(attempt: number): Promise<void> {
-    if (this.lifecycle.stopped) return Promise.resolve();
+  membershipPause(attempt: number, signal?: AbortSignal, ms?: number): Promise<void> {
+    if (this.lifecycle.stopped || signal?.aborted) return Promise.resolve();
     return new Promise<void>((resolve) => {
       const wake = (): void => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", wake);
         this.lifecycle.membershipPauses.delete(wake);
         resolve();
       };
-      const timer = setTimeout(wake, Math.min(30_000, 1000 * 2 ** attempt));
+      const timer = setTimeout(wake, ms ?? Math.min(30_000, 1000 * 2 ** attempt));
+      signal?.addEventListener("abort", wake, { once: true });
       this.lifecycle.membershipPauses.add(wake);
     });
   }

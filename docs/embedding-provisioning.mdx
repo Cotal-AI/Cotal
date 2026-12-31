@@ -45,6 +45,11 @@ const deliveryCreds = await mintCreds(auth, newIdentity(), "delivery");
 await store.put(deliveryCredsKey(space, { injected: true }), deliveryCreds);
 ```
 
+When it runs on a space that already exists, `setupSpaceStreams` checks every stream and bucket against
+its definition and changes nothing that is already right. For such a space it sends 34 JetStream
+requests: one account check and one read of each stream. A host that sets up many spaces before it
+listens pays that once per space.
+
 `setupSpaceStreams` creates the derived `cotal_membership_<space>` bucket in Memory. It refuses an
 existing File-backed membership bucket because changing storage requires deletion. Stop every
 membership writer and reader, mint the exact one-shot recreation credential, and opt in:
@@ -90,6 +95,66 @@ DLV bind. A denied bind without that evidence refuses startup. Re-granting chann
 DLV with its existing `DeliverPolicy.All` policy; the new endpoint uses the updated resolved ACL.
 The auth service applies the same conditional DLV readback when admitting chat sessions.
 
+#### Editing the grant of a living agent
+
+A host that edits the grant of a living agent calls its provisioner endpoint right after the edit.
+`narrowGrantedReads` cuts the existing read record down to the grant and can only take reads away.
+`restoreGrantedReads` sets the record to what the committed grant and the mint-time ceiling share.
+It can give back channels within that ceiling. One call of `restoreGrantedReads` covers an edit that
+takes some channels away and gives others back. A channel above the ceiling still needs provisioning.
+Provisioning the same lifecycle again with `currentReads` keeps the ceiling and adds to it, so a channel
+taken away before that call can still be given back.
+Neither call creates a record or provisions a consumer.
+
+Both calls name the agent's lifecycle and take a `readGrant` function that reads the committed row
+for that owner, actor and lifecycle on each attempt, directly from the authority.
+
+The host owns the edit until the call has answered:
+
+- `narrowed` or `restored` confirms every edit committed before the call. A later edit needs a call of its own.
+- `absent` means that the agent had no record when the call read it.
+- `retiring` means the lifecycle is fenced and `restoreGrantedReads` will never open it again. Do not retry.
+- A throw means the result is unconfirmed, for example because the record can't be read. Keep the edit
+  pending where a restart finds it, and call again.
+
+Call `restoreGrantedReads` only for an agent that is still in use by your host's own records: no
+retirement of that lifecycle has begun. Versions without the `retiring` answer closed the record of a
+retiring agent without a mark, and the call can't tell such a record from an agent whose reads were all
+taken away. As an extra check, treat the agent as retiring when the record is empty and the grant before
+your edit named channels within the ceiling. That check doesn't replace the first rule. If it refuses an
+agent that is in use, provision its reads again.
+
+Until the call has written, the old list applies. Files, durable joins, mediated history and durable
+copies use the new list on checks that start after the write. The agent's broker connection follows
+the grant at its next connect. A file link already handed out works until it expires, and a durable
+copy already queued for the agent still arrives. These calls do not enforce [SPEC §15](../SPEC.md).
+
+A host that provisions an agent while its grant can be edited passes `currentReads`, which returns the
+committed read list and throws when the grant is gone or belongs to another lifecycle.
+`provisionAgentDurables` then records only what the request and that list share, and returns that list. A
+delayed call can't write back a channel that a completed `narrowed` took away. A call without
+`currentReads` can. A channel in `subscribe` that the grant lacks is refused. Where the agent has no record
+yet, a closed one is written first, so a call that stops halfway leaves the agent without channels until
+it is provisioned again. A live-only agent has no record, and `provisionAgent` takes no `currentReads`.
+
+A removed channel stays out only while your host keeps two conditions. Cotal checks neither of them:
+
+- **Every writer of the agent's read record follows the committed grant.** Each process that provisions the
+  same lifecycle passes `currentReads`, or can't run while the edit is made. One that doesn't, such as an
+  older version of your host during a rolling update, writes its own list over a narrowed record. So does a
+  call that began before the edit and finishes after it.
+- **A restore is reconciled before anything serves.** The restored record and the restored grant can come
+  from different moments, with no edit marked as pending. Call `narrowGrantedReads` for each living agent
+  before a delivery daemon or your host serves the space again.
+
+Cotal's auth service passes `currentReads` when it enrolls an agent for a Manager. Cotal's own commands
+and a Manager that holds the space's signing key pass none. Stock grant editors call neither
+`narrowGrantedReads` nor `restoreGrantedReads`.
+
+`narrowGrantedReads`, `restoreGrantedReads` and provisioning with `currentReads` keep plugin channels apart from chat wildcards.
+In a space whose plugin route is off, pass them `pluginChannelsEnabled: false`.
+Provisioning without `currentReads` keeps them apart only with `pluginChannelsEnabled: true`.
+
 ### Multiple spaces on a broker
 
 Broker trust and space accounts are separate authorities: `createBrokerAuth` mints the one
@@ -101,7 +166,7 @@ the broker trusting its siblings, and it refuses to render at all while any acco
 unreadable. The rest of the CLI lifecycle is still broker-wide: `down`, `clean` and `backup` refuse
 on a multi-space root rather than scoping to one tenant, and the per-space lifecycle is the
 remaining multi-space operator layer. See
-[Known gaps](embedding.mdx#hosted-composition-gaps).
+[Known gaps](embedding-reference.mdx#hosted-composition-gaps).
 
 #### Space accounts without a reload
 
@@ -130,6 +195,11 @@ await pushAccountClaim(system, { accountJwt: space.account.jwt, expectedServerId
 const retired = await retireAccountClaim(broker, space.account.jwt, Math.floor(Date.now() / 1000));
 await pushAccountClaim(system, { accountJwt: retired, expectedServerIds: [system.info!.server_id], maxWaitMs: 5000 });
 ```
+
+Before unloading an account, stop new work and check for pending work again. The ordinary
+`observeSpaceQuiescence` reader cannot inspect plugin delivery. If plugin channels are enabled
+or the routing record cannot be verified, it returns `unknown`. Treat that result as a reason
+to keep the account loaded. After switch-off, retained plugin history is dormant.
 
 A host can temporarily unload an inactive full-resolver account without classifying it as retired.
 Keep the active template in durable host state, choose an `iat` newer than that template, and push
@@ -268,7 +338,7 @@ issuer and scope at 75% of its lifetime.
    self-registers on import (colliding with a host-owned provider under `resolveAuthProvider`), and
    the login flow speaks Better Auth's device-code endpoints. A different IdP is a host-built auth
    composition on the low-level primitives, not a configuration change (see
-   [the IdP callout contract](identity-and-auth.mdx#the-idp-callout-contract)).
+   [the IdP callout contract](identity-authority.mdx)).
 
 ## Hosted durability [#hosted-durability]
 

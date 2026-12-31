@@ -4,11 +4,12 @@ import { writeFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 import {
   createSpaceAuth, serverConfig, mintCreds, newIdentity, isReachable,
-  setupSpaceStreams, seedChannelRegistry, provisionAgent, deprovisionAgent, CotalEndpoint,
+  setupSpaceStreams, seedChannelRegistry, deleteChannels, provisionAgent, deprovisionAgent, CotalEndpoint,
   principalKey, DEV_OWNER, mintLifecycleUid,
   type CotalMessage, type Delivery, type MessageMeta,
 } from "../src/index.js";
@@ -144,6 +145,20 @@ const list = await agent.listChannels();
 assert.ok(list.some((c) => c.channel === "log" && c.config?.replay === true), "listChannels reads stream + registry under scoped creds");
 assert.deepEqual(errors, [], `still no permission errors after join/leave/list: ${errors.join("; ")}`);
 
+// every channel's settings at once, from the memory of an endpoint that watches the registry
+const until = async (ok: () => boolean) => { for (const end = Date.now() + 10_000; !ok() && Date.now() < end;) await sleep(50); return ok(); };
+const seeded = new Map<string, unknown>([["incident", { replay: true }], ["log", { replay: true }]]);
+const setUp = new Map<string, unknown>([...seeded, ["set-up", { description: "no post yet" }]]);
+const holds = (ep: CotalEndpoint, want: ReadonlyMap<string, unknown>) => isDeepStrictEqual(new Map(ep.channelConfigs()), want);
+assert.ok(await until(() => holds(dlv, seeded)), `a watching endpoint answers the settings of every channel at once: ${JSON.stringify([...dlv.channelConfigs()])}`);
+const copy = dlv.channelConfigs();
+await seedChannelRegistry({ servers: server, space, creds: mgrCreds, file: { channels: { "set-up": { description: "no post yet" } } } });
+assert.ok(await until(() => holds(dlv, setUp)), `a channel that is only set up is in the next answer: ${JSON.stringify([...dlv.channelConfigs()])}`);
+assert.deepEqual(copy, seeded, `an earlier answer doesn't change: ${JSON.stringify([...copy])}`);
+assert.ok(await until(() => holds(agent, setUp)), `an agent with its own credential answers the same: ${JSON.stringify([...agent.channelConfigs()])}`);
+await deleteChannels({ servers: server, space, creds: mgrCreds, channels: ["set-up"] });
+assert.ok(await until(() => holds(dlv, seeded)), `a removed channel is gone from the next answer: ${JSON.stringify([...dlv.channelConfigs()])}`);
+
 await agent.joinChannel("incident");
 await agent.stop();
 const successor = new CotalEndpoint({ space, servers: server, creds: agentCreds, card: { name: "ag1", kind: "agent", id: ident.id }, channels: [], lifecycleUid: UID });
@@ -188,14 +203,15 @@ try {
   // A daemon before 0.166.0 answers discovery with this lifecycle's rows and no lifecycleUid.
   await dlv.durableJoinFor(agentPrincipal, "incident", UID);
   assert.equal((await next.joinChannel("incident")).durable, true, "the new lifecycle joins durably again");
-  const discover = next.fetchMemberships.bind(next);
-  next.fetchMemberships = async () => [{ channel: "incident", generation: 1, activated: true }];
+  const nextBoot = (next as unknown as { bootMemberships: Pick<CotalEndpoint, "fetchMemberships"> }).bootMemberships;
+  const discover = nextBoot.fetchMemberships.bind(nextBoot);
+  nextBoot.fetchMemberships = async () => [{ channel: "incident", generation: 1, activated: true }];
   try {
     await assert.rejects(next.leaveChannel("incident"), /predates lifecycle-aware membership discovery.*restart the daemon at this version/, "an older daemon's answer refuses the leave and names the remedy");
     const hostedMessage = "this space's host runs an older delivery service, so this durable leave was not applied and the channel stays joined; the host must update the delivery service";
     await assert.rejects(next.leaveChannel("incident", hostedMessage), { message: hostedMessage }, "the caller selects the remedy without changing the refusal");
   } finally {
-    next.fetchMemberships = discover;
+    nextBoot.fetchMemberships = discover;
   }
   assert.ok(next.joinedChannels().includes("incident"), "a refused leave keeps the channel joined");
   for (const uid of [UID, nextUid]) {

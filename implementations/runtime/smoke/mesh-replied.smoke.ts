@@ -692,7 +692,7 @@ const adoptedPending = (runId: string, d: { agent: string; persona: string }, sp
     external: { goalId: T, name, owner: "local", actor: "seatY", uid, deadlineAt: Date.now() + 600_000, noticeIds: [] },
   };
   await fresh.adopted([spawnEntry, turnEntry] as unknown as JournalEntry[]);
-  await fresh.discharge([turnEntry] as unknown as JournalEntry[]);
+  await fresh.discharge([turnEntry] as unknown as JournalEntry[], "discharge");
   const W = token("y");
   const w = safe(fresh.wait({ event: { event: "replied", agent: d!.agent }, timeout: "2s" } as never, stepCtx(W).ctx));
   await armPending(12);
@@ -701,10 +701,23 @@ const adoptedPending = (runId: string, d: { agent: string; persona: string }, sp
   c("the discharged turn is not a reply: the wait rides its timeout to null", r === null, JSON.stringify(r));
 }
 
+// ── 11) a timeout that passes before its pause exists ────────────────────────────────────────
+{
+  console.log("• 11 — a replied wait that is due before its pause exists answers null");
+  const h = mk("rp-11");
+  const d = await withDeadline(safe(h.spawn({ persona: "builder" }, stepCtx(token("z")).ctx)), 20_000, "the spawn") as { agent: string } | undefined;
+  // The timeout passes while its pause is being minted, as in a long broker outage.
+  const { pauseTimers } = h as unknown as { pauseTimers: { arm(ref: unknown, deadline: number): Promise<void> } };
+  const arm = pauseTimers.arm.bind(pauseTimers);
+  pauseTimers.arm = async (ref, deadline) => { await wait(600); await arm(ref, deadline); };
+  const got = await withDeadline(safe(h.wait({ event: { event: "replied", agent: d!.agent }, timeout: "300ms" } as never, stepCtx(token("Z")).ctx)), 20_000, "the due wait");
+  c("a replied wait whose timeout passed before it was minted resolves null", got === null, JSON.stringify(got));
+}
+
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = 37;
+const EXPECTED_CELLS = 38;
 const ran = ok + fail;
 console.log(`mesh-replied.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

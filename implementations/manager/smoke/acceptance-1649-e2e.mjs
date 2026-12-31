@@ -40,6 +40,7 @@
  * Run: node_modules/.bin/tsx implementations/manager/smoke/acceptance-1649-e2e.mjs
  * Exit 0 = R1 and R3 both established. 1 = a requirement is unmet. 2 = not measurable here.
  */
+import "../../../packages/smoke-kit/src/telemetry-env.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";

@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+import { emitSentinel, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 
 if (process.platform !== "linux") skipSuite("daemon-idp-timeout smoke: Linux only");
 const cli = resolve(dirname(fileURLToPath(import.meta.url)), "../dist/cotal.js");
@@ -43,7 +43,7 @@ origin = `http://127.0.0.1:${address.port}`;
 
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 function launch(args: string[], env: NodeJS.ProcessEnv, log: string) {
-  const child = spawn(process.execPath, [cli, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [cli, ...args], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = "";
   child.stdout.on("data", (data) => { out += String(data); });
   child.stderr.on("data", (data) => { err += String(data); });

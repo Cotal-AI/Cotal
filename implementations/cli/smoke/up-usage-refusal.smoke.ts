@@ -66,7 +66,7 @@ if (!existsSync(BIN)) {
   process.exit(1);
 }
 
-interface Envelope { outcome?: string; target?: { root?: string; space?: string; heldBy?: string }; error?: { code?: string; message?: string; remedy?: string }; result?: { lifetimeRequest?: string } }
+interface Envelope { outcome?: string; target?: { root?: string; space?: string; heldBy?: string; preparedRoot?: string }; error?: { code?: string; message?: string; remedy?: string }; result?: { kind?: string; lifetimeRequest?: string; brokerCandidate?: string; effectAttempted?: boolean; persisted?: boolean } }
 const { readStackJournal, writeStackJournal } = await import("../src/lib/stack-journal.js");
 
 const { check, finish } = createSuite();
@@ -81,18 +81,38 @@ const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(
 const anchors = new Map<string, SmokeSandboxAnchor>();
 /** Record `at`, which already holds its `.cotal`, as a root a down may run in. */
 const sandbox = (at: string) => anchors.set(at, recordSmokeSandbox({ root: at, cotalHome: env.COTAL_HOME, xdgConfigHome: env.XDG_CONFIG_HOME }));
-const run = (args: string[], cwd = folder) => {
-  assertSmokeSandboxDown(anchors.get(cwd), args, { cwd, env });
-  const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env, encoding: "utf8", timeout: 120_000 });
+const run = (args: string[], cwd = folder, childEnv: NodeJS.ProcessEnv = env) => {
+  assertSmokeSandboxDown(anchors.get(cwd), args, { cwd, env: childEnv });
+  const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env: childEnv, encoding: "utf8", timeout: 120_000 });
   let envelope: Envelope | undefined;
   try { envelope = JSON.parse(r.stdout ?? "") as Envelope; } catch { envelope = undefined; }
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", envelope };
 };
 const shown = (r: ReturnType<typeof run>) => ({ status: r.status, stdout: r.stdout.slice(0, 900), stderr: r.stderr.slice(0, 900) });
 
+{
+  const project = mkdtempSync(join(tmpdir(), "cotal-up-remedy-"));
+  process.on("exit", () => rmSync(project, { recursive: true, force: true }));
+  const manifest = "plan's notes.yaml";
+  writeFileSync(join(project, manifest), "apiVersion: cotal/v1\nkind: Mesh\nspace: remedy-check\nbroker: { auth: false }\nchannels: {}\n");
+  const refusal = run(["up", `-f=${manifest}`, "--dry-run", "--json"], project);
+  const remedy = refusal.envelope?.error?.remedy ?? "";
+  const value = process.platform === "win32" ? `"${manifest}"` : "'plan'\\''s notes.yaml'";
+  check("a short option with an attached value names both copyable corrections", refusal.status === 1
+    && refusal.envelope?.error?.code === "USAGE_INVALID" && remedy === `write -f ${value} or --file=${value}`, shown(refusal));
+  for (const flags of remedy.slice(6).split(" or ")) {
+    const command = `"${process.execPath}" "${BIN}" up ${flags} --dry-run`;
+    const pasted = spawnSync(command, { shell: true, cwd: project, env, encoding: "utf8", timeout: 60_000 });
+    check(`pasting ${flags} displays the manifest plan`, pasted.status === 0 && pasted.stdout.includes("remedy-check"), pasted.stderr);
+  }
+}
+
 const cases: { args: string[]; message: RegExp }[] = [
   { args: ["--file", ""], message: /--file is empty, so it names no manifest/ },
   { args: ["-f", "  "], message: /--file is empty, so it names no manifest/ },
+  { args: ["--tls-cert", ""], message: /--tls-cert is empty; name a PEM certificate file/ },
+  { args: ["--tls-key", ""], message: /--tls-key is empty; name a PEM private key file/ },
+  { args: ["--tls-key", "  "], message: /--tls-key is empty; name a PEM private key file/ },
   { args: ["-d", "--foreground"], message: /choose --foreground or --detach, not both/ },
   { args: ["--max-sessions", "0"], message: /--max-sessions must be a positive integer/ },
   { args: ["--max-sessions", "abc"], message: /--max-sessions must be a positive integer/ },
@@ -149,13 +169,47 @@ for (const { args, message } of cases) {
         && !existsSync(join(manifests, ".cotal")), shown(foregroundPreview));
   }
   writeFileSync(join(manifests, "-mesh.yaml"), readFileSync(openManifest));
-  const dashPreviewRefusal = run(["up", "--file=-mesh.yaml", "--dry-run", "--foreground"], manifests);
-  const dashPreviewCommand = /preview with `(?:pnpm )?cotal ([^`]+)`/.exec(dashPreviewRefusal.stderr)?.[1];
-  const dashPreview = dashPreviewCommand && run(dashPreviewCommand.split(" "), manifests);
-  check("the printed foreground retry previews a dash-leading manifest without writes",
-    dashPreviewRefusal.status === 2 && !!dashPreview && dashPreview.status === 0
-      && /Lifetime request:\s+terminal-bound/.test(dashPreview.stdout) && !existsSync(join(manifests, ".cotal")),
-    { refusal: shown(dashPreviewRefusal), retry: dashPreview && shown(dashPreview) });
+  for (const flags of [[], ["--json"], ["--plain"]]) {
+    const refusal = run(["up", "--file=-mesh.yaml", "--dry-run", "--foreground", ...flags], manifests);
+    const advice = refusal.envelope?.error?.remedy ?? refusal.stderr;
+    const command = /preview with `((?:pnpm )?cotal) ([^`]+)`/.exec(advice);
+    const expected = ["team", "boot", "./-mesh.yaml", "--foreground", "--dry-run", ...flags].join(" ");
+    const retry = command?.[2] === expected ? run(command[2].split(" "), manifests) : undefined;
+    const result = retry?.envelope?.result;
+    const json = flags[0] === "--json";
+    check(`the printed foreground retry with ${flags[0] ?? "default output"} previews a dash-leading manifest without writes`,
+      refusal.status === 2 && retry?.status === 0 && retry.stderr === "" && !existsSync(join(manifests, ".cotal"))
+        && (json ? command?.[1] === "cotal" && refusal.stderr === "" && refusal.envelope?.error?.code === "UNSUPPORTED"
+          && retry.envelope?.outcome === "ok" && result?.kind === "fresh-team-boot-preview"
+          && result.lifetimeRequest === "terminal-bound" && result.effectAttempted === false && result.persisted === false
+          : /Lifetime request:\s+terminal-bound/.test(retry.stdout)),
+      { refusal: shown(refusal), retry: retry && shown(retry) });
+  }
+  const originalServer = "nats://127.0.0.1:1";
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  const manifest = readFileSync(openManifest, "utf8").replace("  auth: false\n", `  auth: false\n  servers: ${originalServer}\n`);
+  const original = "team.yaml", copy = "team-copy.yaml";
+  writeFileSync(join(manifests, original), manifest);
+  writeFileSync(join(manifests, copy), manifest.replace(originalServer, server));
+  for (const flags of [[], ["--json"], ["--plain"]]) {
+    const refusal = run(["up", "-f", original, "--server", server, "--foreground", "--dry-run", ...flags], manifests);
+    const advice = refusal.envelope?.error?.remedy ?? refusal.stderr;
+    const preview = ["team", "boot", "<manifest-copy>", "--foreground", "--dry-run", ...flags];
+    const json = flags[0] === "--json";
+    const command = /`((?:pnpm )?cotal) (team boot [^`]+)`/.exec(advice);
+    const retry = command?.[2] === preview.join(" ") && (!json || command[1] === "cotal")
+      ? run(preview.map((word) => word === "<manifest-copy>" ? copy : word), manifests) : undefined;
+    const result = retry?.envelope?.result;
+    const correctPreview = json ? result?.brokerCandidate === server && result.lifetimeRequest === "terminal-bound"
+      : retry !== undefined && /Lifetime request:\s+terminal-bound/.test(retry.stdout)
+        && retry.stdout.split("\n").some((line) => line.trim().startsWith("Broker candidate:") && line.trimEnd().endsWith(` ${server}`));
+    check(`foreground preview with --server and ${flags[0] ?? "default output"} inspects the broker from the manifest copy`,
+      refusal.status === 2 && (json ? refusal.envelope?.error?.code === "UNSUPPORTED" : /Code:\s+UNSUPPORTED/.test(refusal.stderr))
+        && advice.includes("copy the manifest") && advice.includes("`broker.servers`") && advice.includes("`--server`")
+        && !advice.includes(`team boot ${original}`) && !advice.includes(server) && retry?.status === 0 && retry.stderr === "" && correctPreview
+        && readFileSync(join(manifests, original), "utf8") === manifest && !existsSync(join(manifests, ".cotal")),
+      { refusal: shown(refusal), retry: retry && shown(retry) });
+  }
   for (const { label, args, json, help, message, remedy } of [
     { label: "-f --dry-run --max-file-store", args: ["-f", authManifest, "--dry-run", "--max-file-store", "1073741824"], json: true, help: false,
       message: "--max-file-store cannot be combined with --file/-f: a manifest launch does not render a store cap, so nothing was started", remedy: "drop --max-file-store, or start the mesh without -f" },
@@ -225,7 +279,10 @@ for (const route of ["foreground", "detach", "prepared", "manifest"] as const) {
   }
 }
 
-const servers: { server: string; message: RegExp; example: string }[] = [
+const servers: { server: string; host?: string; message: RegExp; example: string }[] = [
+  { server: "127.0.0.2:43131", host: "127.0.0.2", message: /--server is not a URL/, example: "--server nats://127.0.0.2:43131" },
+  { server: "tls://broker.example:4443", host: "127.0.0.2", message: /--server names the host/, example: "--server tls://127.0.0.2:4443" },
+  { server: "nats://localhost:43131", host: "0.0.0.0", message: /--server names the host/, example: "--server nats://127.0.0.1:43131" },
   { server: "http://127.0.0.1:43131", message: /--server must be a nats:\/\/ or tls:\/\/ URL/, example: "--server nats://127.0.0.1:43131" },
   { server: "nats://localhost:43131", message: /--server names the host localhost/, example: "--server nats://127.0.0.1:43131" },
   { server: "tls://broker.example:4443", message: /--server names the host broker\.example/, example: "--server tls://127.0.0.1:4443" },
@@ -234,8 +291,8 @@ const servers: { server: string; message: RegExp; example: string }[] = [
   { server: "nats://127.0.0.1:43131?a=1", message: /--server must be one broker URL without a path, query or fragment/, example: "--server nats://127.0.0.1:43131" },
   { server: "nats://127.0.0.1:43131#a", message: /--server must be one broker URL without a path, query or fragment/, example: "--server nats://127.0.0.1:43131" },
 ];
-for (const { server, message, example } of servers) {
-  const text = run(["up", "--server", server]);
+for (const { server, host, message, example } of servers) {
+  const text = run(["up", "--server", server, ...(host ? ["--host", host] : [])]);
   check(`up --server ${server} is the classified USAGE_INVALID report with no help, exit 1, giving ${example}`, text.status === 1 && text.stdout === "" && message.test(text.stderr) && /Code:\s+USAGE_INVALID/.test(text.stderr) && text.stderr.includes(example) && !/Usage|Options/.test(text.stderr), shown(text));
 }
 
@@ -271,10 +328,29 @@ for (const flag of ["--file", "-f", "--run"]) {
   }
 }
 
+{
+  const project = realpathSync(mkdtempSync(join(tmpdir(), "cotal-down-store-options-")));
+  roots.push(project);
+  sandbox(project);
+  for (const flag of ["--store-dir", "--session-store"]) {
+    for (const mode of ["--json", "--plain"]) {
+      const r = run(["down", flag, "fixture-store", mode], project);
+      const message = mode === "--json" ? r.envelope?.error?.message : r.stderr;
+      check(`down ${flag} without preservation reports its usage error in ${mode}`, r.status === 1 && message?.includes(`${flag} is only valid with down --preserve-state`) === true && (mode !== "--json" || r.envelope?.error?.code === "USAGE_INVALID"), shown(r));
+    }
+  }
+  check("invalid store selection writes no cut or store", readdirSync(join(project, ".cotal")).length === 0 && !existsSync(join(project, "fixture-store")));
+}
+
 const prepared = mkdtempSync(join(tmpdir(), "cotal-up-usage-prepared-"));
 process.on("exit", () => rmSync(prepared, { recursive: true, force: true }));
 const created = run(["space", "create", "upusage", "--root", prepared, "--json"]);
 check("space create prepares a folder", created.status === 0, shown(created));
+const issuerArgs = ["up", "--root", prepared, "--space", "upusage", "--server", "nats://127.0.0.1:1", "--user-auth", "--no-manager", "--json"];
+const missingIssuer = run(issuerArgs);
+check("missing issuer keeps the original start or manifest in its remedy", missingIssuer.status === 1 && missingIssuer.envelope?.error?.code === "USAGE_INVALID" && missingIssuer.envelope.error.remedy === "add `--idp <auth base URL>` to the original user-auth start. For a manifest, set `broker.idp` in the same file and retry the original command.", shown(missingIssuer));
+const retryIssuer = run([...issuerArgs, "--idp", "http://127.0.0.1:1/auth"]);
+check("adding only the issuer checks it for the selected project before writing a stack", retryIssuer.status === 2 && retryIssuer.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" && retryIssuer.envelope.target?.root === realpathSync(prepared) && retryIssuer.envelope.target.space === "upusage" && !existsSync(join(prepared, ".cotal", "stack-controller.json")), shown(retryIssuer));
 const upHelp = run(["up", "--help"]);
 check("up help marks every public exchange flag as legacy user-auth only",
   ["exchange-public-port", "exchange-public-url", "exchange-trusted-proxy", "advertised-server", "agent-provisioning-url"].every((flag) =>
@@ -367,7 +443,14 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
 // Port 1 cannot be bound, so a regression here starts no usable broker.
 const homeUp = run(["up", "--server", "nats://127.0.0.1:1", "--json"], home);
 check("up in the home folder is one CONFLICT refusal, exit 2, naming a project folder", homeUp.status === 2 && homeUp.envelope?.error?.code === "CONFLICT" && /is your home folder/.test(homeUp.envelope.error.message ?? "") && /space create <space> --root <dir>/.test(homeUp.stdout), shown(homeUp));
+check("the home refusal keeps the startup options and the invoking folder", homeUp.envelope?.error?.remedy?.includes("repeat your original startup command from here with `--root <dir>`") === true && !homeUp.envelope.error.remedy.includes("run `cotal up` there"), shown(homeUp));
 check("it wrote no persona, pidfile or store in the home's .cotal", !existsSync(join(home, ".cotal", "agents")) && !existsSync(join(home, ".cotal", "nats.pid")) && !existsSync(join(home, ".cotal", "nats")), existsSync(join(home, ".cotal")) ? readdirSync(join(home, ".cotal")) : []);
+for (const flag of ["--json", "--plain"]) {
+  const refused = run(["up", "-f", "relative.yaml", flag], home);
+  const advice = refused.envelope?.error?.remedy ?? refused.stderr;
+  check(`home-folder manifest recovery keeps the invoking folder and drops ${flag}`,
+    refused.status === 2 && advice.includes("from here with `--root <dir>`") && advice.includes(`omit ${flag}`), shown(refused));
+}
 // With no stack there and none started or registered on this machine, down and its preview say
 // there is nothing to stop or preview, and name `cotal up` in a project as status does.
 sandbox(home);
@@ -375,6 +458,13 @@ const homeDown = run(["down", "--yes"], home);
 check("down --yes in a home with no stack is TARGET_NOT_FOUND, nothing to stop, and names `cotal up` in a project", homeDown.status === 2 && /there is no stack at this folder's root, and this machine has no stack started or registered, so there is nothing to stop/.test(homeDown.stderr) && /run `(?:pnpm )?cotal up` in a project/.test(homeDown.stderr), shown(homeDown));
 const homePreview = run(["down", "--dry-run", "--json"], home);
 check("down --dry-run in a home with no stack is TARGET_NOT_FOUND, nothing to preview, and names `cotal up` in a project", homePreview.status === 2 && homePreview.envelope?.error?.code === "TARGET_NOT_FOUND" && /no stack started or registered, so there is nothing to preview/.test(homePreview.envelope.error.message ?? "") && /^run `(?:pnpm )?cotal up` in a project$/.test(homePreview.envelope.error.remedy ?? ""), shown(homePreview));
+
+const namedPreview = run(["down", "--dry-run", "--space", "missing-preview", "--json"], home);
+const lookup = /`cotal (space show [^`]+)`/.exec(namedPreview.envelope?.error?.remedy ?? "")?.[1];
+const missing = lookup ? run(lookup.split(" "), folder) : undefined;
+check("the empty-machine preview suggests inspecting the requested space from any folder without starting a stack",
+  namedPreview.status === 2 && namedPreview.envelope?.target?.space === "missing-preview" && lookup === "space show missing-preview --json" &&
+  missing?.status === 2 && missing.envelope?.error?.code === "TARGET_NOT_FOUND" && missing.envelope.error.message?.includes('"missing-preview"') === true, shown(namedPreview));
 
 // A fresh folder under the home, whose only .cotal above it is the home's, becomes its own project
 // root on a bare up, also under a home that holds a stack. A run refused before it writes there leaves
@@ -389,6 +479,8 @@ if (process.platform !== "win32") {
   check("a bare up in a fresh folder under the home makes the folder's own .cotal and reaches its own checks", runtimeUp.status === 2 && /Code:\s+DEPENDENCY_UNAVAILABLE/.test(runtimeUp.stderr) && runtimeUp.stderr.includes(`made ${nestedRecords} for this folder's records; the machine's home .cotal was not used`), shown(runtimeUp));
   check("that refused up removed the .cotal it made and wrote nothing in the home's", !existsSync(nestedRecords) && homeWrites().length === 0, homeWrites());
   const inherited = "this folder inherits the machine's home .cotal; up did not start a stack in that home root";
+  const restoreUp = run(["up", "--restore", "fixture-cut", "--json"], nested);
+  check("up --restore under the home keeps the restore after preparation", restoreUp.status === 2 && restoreUp.envelope?.error?.message === inherited && restoreUp.envelope.error.remedy === "prepare this folder with `cotal space create <space> --root .`, then repeat your restore command from this folder" && !existsSync(nestedRecords), shown(restoreUp));
   const prepare = "prepare this folder with `cotal space create <space> --root .`, then repeat your manifest command from this folder";
   for (const flag of ["", "--plain", "--json"]) {
     const manifestUp = run(["up", "-f", "cotal.yaml", ...(flag ? [flag] : [])], nested);
@@ -428,6 +520,13 @@ if (process.platform !== "win32") {
   process.env.COTAL_HOME = join(home, ".cotal");
   recordMesh({ space: "homestack", server: "nats://127.0.0.1:1", root: home, mode: "auth", ts: new Date().toISOString() });
   const homeEntry = JSON.stringify(findMesh("homestack"));
+  const wrongFolder = join(folder, "not-the-stack");
+  mkdirSync(join(wrongFolder, ".cotal"), { recursive: true });
+  sandbox(wrongFolder);
+  for (const option of ["--yes", "--dry-run"]) {
+    const misplaced = run(["down", option, "--with-agents", "--json"], wrongFolder);
+    check(`a wrong-folder down with ${option} asks to repeat the original options in the owning folder`, misplaced.status === 2 && misplaced.envelope?.error?.code === "TARGET_NOT_FOUND" && misplaced.envelope.error.remedy?.includes("repeat your original command from the folder") === true && !existsSync(join(wrongFolder, ".cotal", "stack-controller.json")), shown(misplaced));
+  }
   const holdsUp = run(["up", "--runtime", "nosuch", "--server", "nats://127.0.0.1:1", "--json"], nested);
   const holdsManifest = run(["up", "-f", "cotal.yaml", "--json"], nested);
   const homeAfter = JSON.stringify(findMesh("homestack"));
@@ -502,6 +601,25 @@ if (process.platform !== "win32") {
   check("while the selected space's folder no longer exists, a bare up refuses TARGET_UNAVAILABLE and does not start the folder's name",
     preparedMoved.status === 0 && selected.status === 0 && afterMove.status === 2 && afterMove.envelope?.error?.code === "TARGET_UNAVAILABLE"
       && afterMove.envelope.error.message === `the selected space "moved" is prepared in ${source}, which no longer exists, and this folder names no space, so up did not start "epsilon" here` && !records(join(desktop, "epsilon")), shown(afterMove));
+  check("recovering a moved selection keeps the requested startup options for either space",
+    afterMove.envelope?.error?.remedy === 'restore the original project folder at its recorded path, then repeat your startup command in that folder; to start "epsilon" here instead, add `--space epsilon` to your original command', shown(afterMove));
+  const blockedStart = () => run(["up", "--server", "nats://127.0.0.1:1", "--json"], join(desktop, "epsilon"));
+  writeFileSync(source, "obstruction");
+  const blocked = blockedStart();
+  check("a file at the selection's project path refuses startup before preparing another space",
+    blocked.status === 2 && blocked.envelope?.error?.code === "TARGET_UNAVAILABLE" && blocked.envelope.target?.preparedRoot === source
+      && blocked.envelope.error.message?.includes("is not a directory") === true && blocked.envelope.error.remedy?.includes("restore the original project folder") === true
+      && readFileSync(source, "utf8") === "obstruction" && !records(join(desktop, "epsilon")), shown(blocked));
+  rmSync(source);
+  if (process.getuid?.() !== 0) {
+    mkdirSync(source, { mode: 0o600 });
+    try {
+      const denied = blockedStart();
+      check("a selection whose project cannot be entered calls for restoring access, not forgetting it",
+        denied.status === 2 && denied.envelope?.error?.code === "TARGET_UNAVAILABLE" && denied.envelope.target?.preparedRoot === source
+          && denied.envelope.error.remedy?.includes("restore access") === true && !denied.envelope.error.remedy.includes("forget") && !records(join(desktop, "epsilon")), shown(denied));
+    } finally { chmodSync(source, 0o700); }
+  }
   for (const space of ["delta", "projspace", "moved"]) run(["space", "forget", space]);
 }
 
@@ -510,6 +628,33 @@ const holder = createServer((socket) => socket.on("error", () => {}));
 const held = await new Promise<number>((resolve) => holder.listen(0, "127.0.0.1", () => resolve((holder.address() as AddressInfo).port)));
 const started = (root: string) => existsSync(join(root, ".cotal", "nats.pid"));
 try {
+  const seedRoot = mkdtempSync(join(tmpdir(), "cotal-up-seed-refusal-"));
+  roots.push(seedRoot);
+  const seedConfig = join(home, "seed-refusal-config");
+  const seedDir = join(seedConfig, "cotal", "seed");
+  const stamp = join(seedDir, "stamp.json");
+  const generation = '{"generation":"999.0.0"}\n';
+  mkdirSync(seedDir, { recursive: true });
+  writeFileSync(stamp, generation);
+  const seedEnv = { ...env, XDG_CONFIG_HOME: seedConfig, COTAL_SKIP_CONNECTOR_SEED: "0", COTAL_NO_UPDATE_CHECK: "1" };
+  const seedArgs = ["up", "--server", `nats://127.0.0.1:${held}`];
+  const help = run([...seedArgs, "--help"], seedRoot, seedEnv);
+  check("up help takes precedence over connector seed refusal", help.status === 0 && /Usage/.test(help.stdout) && help.stderr === "", shown(help));
+  const invalid = run([...seedArgs, "--max-sessions", "0", "--json"], seedRoot, seedEnv);
+  check("up validates arguments before checking connector seed state", invalid.status === 1
+    && invalid.envelope?.error?.code === "USAGE_INVALID" && invalid.stderr === "", shown(invalid));
+  for (const [flags, message] of [
+    [["--no-manager"], /does not move it back to an older one/],
+    [[], /this would migrate the machine-wide store/],
+  ] as const) {
+    const refusal = run([...seedArgs, ...flags, "--json"], seedRoot, seedEnv);
+    check(`up ${flags.length ? "without" : "with"} a manager reports its connector seed refusal as JSON`,
+      refusal.status === 2 && refusal.stderr === "" && refusal.envelope?.outcome === "refused"
+      && refusal.envelope.error?.code === "DEPENDENCY_UNAVAILABLE" && message.test(refusal.envelope.error.message ?? ""), shown(refusal));
+  }
+  check("help, invalid input and seed refusals leave seed and project state intact",
+    readFileSync(stamp, "utf8") === generation && readdirSync(seedDir).join() === "stamp.json" && readdirSync(seedRoot).length === 0);
+
   if (process.platform !== "win32" && process.getuid?.() !== 0) {
     const path = join(realpathSync(prepared), ".cotal");
     const args = ["up", "--foreground", "--server", `nats://127.0.0.1:${held}`];
@@ -662,9 +807,13 @@ try {
       plainUp.status === 2 && plainUp.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" && launcher.test(plainUp.envelope.error.message ?? "") && !started(legacy) && !existsSync(join(legacy, ".cotal", "stack-controller.json")), shown(plainUp));
   }
 
-  const bind = run(["up", "--server", `nats://127.0.0.1:${held}`], unprepared);
+  const bind = run(["up", "--foreground", "--open", "--no-manager", `--server=nats://127.0.0.1:${held}`], unprepared);
   check("the legacy route refuses a held address CONFLICT, exit 2, naming the address, and launches nothing",
     bind.status === 2 && /CONFLICT/.test(bind.stderr) && new RegExp(`another process holds the broker address 127\\.0\\.0\\.1:${held}`).test(bind.stderr) && !started(unprepared), shown(bind));
+  const retry = /another address with `([^`]+)`, or .* and run `([^`]+)` again/.exec(bind.stderr);
+  const alternate = / up --foreground --open --no-manager --server nats:\/\/127\.0\.0\.1:(\d+)$/.exec(retry?.[1] ?? "");
+  check("both busy-port retries preserve the foreground open broker-only start, with only the alternate changing the port",
+    alternate !== null && Number(alternate[1]) !== held && retry?.[2]?.endsWith(` up --foreground --open --no-manager --server nats://127.0.0.1:${held}`) === true, shown(bind));
 
   // A port nothing listens on can still refuse the bind: an open client connection's local end holds
   // it, and after that client closes first, its TIME-WAIT holds it for up to a minute. The refusal
@@ -672,6 +821,18 @@ try {
   // another local address that shares the port number holds nothing here. Only Linux's kernel table
   // shows it.
   if (process.platform === "linux") {
+    // bind() alone reserves a port without a LISTEN row. EOF releases only this fixture's socket.
+    const reserved = spawn("python3", ["-I", "-c", "import socket, sys; s = socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1], flush=True); sys.stdin.read()"], { stdio: ["pipe", "pipe", "inherit"] });
+    const closed = once(reserved, "close");
+    try {
+      let line = "";
+      for await (const chunk of reserved.stdout) { line += chunk; if (line.includes("\n")) break; }
+      const port = Number(line.trim());
+      if (!Number.isInteger(port) || port <= 0) throw new Error("the bound socket did not report its port");
+      const at = `127.0.0.1:${port}`, refusal = run(["up", "--server", `nats://${at}`, "--json"], prepared);
+      check("a reserved port with no observed holder gives an inspection step instead of naming a listener",
+        refusal.status === 2 && refusal.envelope?.error?.code === "CONFLICT" && refusal.envelope.error.message?.includes("holder could not be identified") === true && refusal.envelope.error.remedy?.includes(`inspect what holds ${at}`) === true && !refusal.envelope.error.remedy.includes("stop the process listening"), shown(refusal));
+    } finally { reserved.stdin.end(); await closed; }
     // The kernel's table prints 127.0.0.1 little-endian, plain in tcp and IPv4-mapped in tcp6.
     const states = (port: number, local = ["0100007F", "0000000000000000FFFF00000100007F"]) => ["/proc/net/tcp", "/proc/net/tcp6"].flatMap((table) => readFileSync(table, "utf8").split("\n").slice(1))
       .map((row) => row.trim().split(/\s+/)).filter(([, at]) => at && local.includes(at.slice(0, at.lastIndexOf(":"))) && Number.parseInt(at.slice(at.lastIndexOf(":") + 1), 16) === port).map(([, , , state]) => state);
@@ -741,7 +902,8 @@ try {
   for (const mode of ["--open", "--user-auth"]) {
     for (const members of [[], ["--no-manager"]]) {
       const mismatch = run(["up", mode, ...members, "--json"], journalRoot);
-      const keep = ["cotal up", ...members].join(" "), separate = ["cotal up", mode, ...members].join(" ");
+      const keep = ["cotal up", ...members].join(" ");
+      const separate = ["cotal up", mode, ...(mode === "--user-auth" ? ["--idp <auth base URL>"] : []), ...members].join(" ");
       const remedy = mismatch.envelope?.error?.remedy ?? "";
       check(`a pinned-mode refusal with ${[mode, ...members].join(" ")} keeps the requested members in both retries`,
         mismatch.status === 2 && mismatch.envelope?.error?.code === "CONFLICT" && remedy.includes(`\`${keep}\` to keep static auth`)

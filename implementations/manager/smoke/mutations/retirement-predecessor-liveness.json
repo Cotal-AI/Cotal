@@ -21,7 +21,7 @@
     {
       "name": "an unresolved retirement hold refuses without re-driving its teardown",
       "file": "implementations/manager/src/preserved-resume.ts",
-      "find": "          void this.deprovision(held.target).catch(() => {});",
+      "find": "          this.retirement.redrive(held.target);",
       "replace": "          void held;",
       "expectRed": "resume re-drives the exact held lifecycle teardown",
       "cell": "resume re-drives the exact held lifecycle teardown"
@@ -29,8 +29,8 @@
     {
       "name": "terminal confirmation does not record the predecessor coordinate",
       "file": "implementations/manager/src/retirement.ts",
-      "find": "        this.confirmedRetiredPredecessors.set(a.name, { principal: a.id, lifecycleUid: a.lifecycleUid });",
-      "replace": "        this.confirmedRetiredPredecessors.delete(a.name);",
+      "find": "      this.confirmedRetiredPredecessors.set(a.name, { principal: a.id, lifecycleUid: a.lifecycleUid });",
+      "replace": "      this.confirmedRetiredPredecessors.delete(a.name);",
       "expectRed": "resume ignores only a terminal-confirmed exact predecessor row for a fresh lifecycle",
       "cell": "resume ignores only a terminal-confirmed exact predecessor row for a fresh lifecycle"
     },

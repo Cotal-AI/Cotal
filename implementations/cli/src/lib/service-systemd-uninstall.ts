@@ -19,9 +19,16 @@ export function uninstallSystemdService(definition: ServiceDefinitionSnapshot, s
   const definitionHold = definitions.pin(definition);
   let instanceHold: ReturnType<typeof instances.pin> | undefined;
   try {
-    instanceHold = instances.pin(selected);
     const candidate = inspectSystemdUninstall(definition, selected);
+    if (candidate.exit && (selected.record.value.state !== candidate.exit.state || !selected.record.value.exit)) {
+      const saved = instances.commit(id, selected, { ...selected.record.value, ...candidate.exit, updatedAt: candidate.native.observedAt });
+      const current = instances.read(id);
+      if (!current || saved?.revision !== current.record.revision) throw new CommandFailure("refused", "CONFLICT", "the selected local record changed; no new native request was submitted");
+      selected = current;
+    }
+    instanceHold = instances.pin(selected);
     const receipt = candidate.receipt.record.value;
+    const failedInvocation = candidate.native.activeState === "failed" ? candidate.native.invocationId ?? undefined : undefined;
     if (systemdUserUnitDirectory() !== dirname(receipt.unitPath)) throw new CommandFailure("refused", "CONFLICT", "the user manager changed its physical unit directory; no removal was attempted");
     const now = new Date().toISOString();
     const initial: ServiceUninstallIntent = { schemaVersion: 1, attemptId: randomUUID(), space, definition: definition.name,
@@ -50,14 +57,14 @@ export function uninstallSystemdService(definition: ServiceDefinitionSnapshot, s
     try {
       effect("disable", () => {
         assertSystemdSource(receipt.unitPath, receipt.unitSha256);
-        assertSystemdInstallState(selected.record.value, receipt.unit, receipt.unitPath, "enabled");
+        assertSystemdInstallState(selected.record.value, receipt.unit, receipt.unitPath, "enabled", failedInvocation);
       }, () => {
         submitSystemdUnitRegistration("disable", receipt.unit);
-        assertSystemdInstallState(selected.record.value, receipt.unit, receipt.unitPath, "disabled");
+        assertSystemdInstallState(selected.record.value, receipt.unit, receipt.unitPath, "disabled", failedInvocation);
       });
       effect("unit", () => {
         assertSystemdSource(receipt.unitPath, receipt.unitSha256);
-        assertSystemdInstallState(selected.record.value, receipt.unit, receipt.unitPath, "disabled");
+        assertSystemdInstallState(selected.record.value, receipt.unit, receipt.unitPath, "disabled", failedInvocation);
       }, () => {
         if (!unlinkFileNoFollow(receipt.unitPath)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the disabled exact unit disappeared before its owned file removal confirmed");
       });

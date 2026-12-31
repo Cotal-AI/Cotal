@@ -43,7 +43,7 @@ import "@cotal-ai/manager";
 import "@cotal-ai/delivery";
 import "@cotal-ai/runtime";
 import "@cotal-ai/auth";
-import { assertSmokeSandboxDown, createSuite, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { DEFAULT_AGENT } from "../../implementations/cli/src/lib/default-persona.js";
 import { readDocument } from "@cotal-ai/docs-content";
 
@@ -55,6 +55,7 @@ if (!existsSync(BIN)) {
 }
 
 const { check, finish } = createSuite();
+process.env.DO_NOT_TRACK = "1";
 
 // A supervising seat's COTAL_* (COTAL_SKIP_CONNECTOR_SEED above all) would suppress the seed under
 // test, so the host's are scrubbed and checkout seeding is opted in deliberately.
@@ -448,8 +449,10 @@ const envelopes = (r: Run) => {
   const damagedText = versionRun(["version"]);
   check("version formats agree on repairing the corrupt manifest", damagedReport?.result?.reconciliation?.source === "manifest"
     && damagedReport.result.reconciliation.instruction === damagedReport.error?.remedy
-    && damagedReport.error?.remedy === "Repair the manifest with `cotal ext seed --repair`."
-    && damagedText.status === 1 && damagedText.stderr.includes("cotal ext seed --repair")
+    && damagedReport.error?.remedy === "run `cotal ext seed --repair` to preserve the damaged file and rebuild the built-in inventory"
+    && damagedText.status === 4 && damagedText.stdout.split("\n")[0] === `cotal-ai ${env?.result?.version}`
+    && damagedText.stdout.includes("run `cotal ext seed --repair` to preserve the damaged file and rebuild the built-in inventory")
+    && damagedText.stderr.includes(`corrupt extensions manifest ${manifest}: no "extensions" array`)
     && !damagedText.stderr.includes("cotal update --self"), { json: damagedReport, text: shown(damagedText) });
   check("version --json leaves the corrupt manifest unchanged", readFileSync(manifest, "utf8") === "{}\n");
   const strict = versionRun(["ext", "list"]);
@@ -508,6 +511,22 @@ const envelopes = (r: Run) => {
     refusedJson(`cotal ${argv.join(" ")} --json is refused`, r, /^Unknown option '--(yes|bogus)'$/);
     check(`  as one USAGE_INVALID envelope`, envelopes(r).length === 1 && envelopes(r)[0]?.error?.code === "USAGE_INVALID", shown(r));
   }
+  // A refusal carries the command that was typed.
+  for (const [command, ...argv] of [["doctor", "doctor", "--fix"], ["doctor", "doctor", "\u2013fix"], ["doctor", "doctor", "\u2013fix=false"], ["doctor auth", "doctor", "\u2013fix", "auth"], ["doctor", "doctor", "bogus"], ["doctor", "doctor", "bogus", "--bogus"], ["doctor", "--no-color", "doctor", "bogus"],
+    ["doctor auth", "doctor", "auth", "extra"], ["doctor auth", "doctor", "auth", "--bogus"], ["doctor auth", "doctor", "auth", "\u2013fix"]]) {
+    const r = cotal([...argv, "--json"], undefined, noSeed);
+    check(`cotal ${argv.join(" ")} --json is one USAGE_INVALID envelope of ${command}`, r.status === 1 && envelopes(r).length === 1 && envelopes(r)[0]?.error?.code === "USAGE_INVALID" && envelopes(r)[0]?.command === command, shown(r));
+  }
+  // Both forms run the same check, so they give the same report, under one name.
+  const checks = [["doctor"], ["doctor", "auth"]].map((argv) => cotal([...argv, "--json"], undefined, noSeed));
+  check("`cotal doctor` and `cotal doctor auth` without a local space give the same report",
+    checks.every((r) => {
+      const [report] = envelopes(r);
+      return r.status === 4 && r.stderr === "" && envelopes(r).length === 1 && report?.command === "doctor auth" && report.outcome === "partial" && report.completeness === "not-checked" && report.error?.code === "OPERATION_PARTIAL"
+        && report.result?.credentialScope === "not-established" && report.result.space === null && report.result.repair?.requested === false && / in a space's root folder; /.test(report.error.remedy ?? "");
+    }) && new Set(checks.map((r) => r.stdout.replaceAll(String(envelopes(r)[0]?.result?.root), "<root>"))).size === 1, checks.map(shown));
+  const unknown = cotal(["doctor", "--space", "no-such-space", "--json"], undefined, noSeed);
+  check("a check that refuses carries the command that was typed too", unknown.status === 2 && envelopes(unknown).length === 1 && envelopes(unknown)[0]?.error?.code === "AUTH_REQUIRED" && envelopes(unknown)[0]?.command === "doctor", shown(unknown));
   const extra = cotal(["version", "-j", "extra"]);
   refusedJson("an unexpected argument under -j is refused", extra, /Unexpected argument 'extra'/);
   check("an unexpected argument under -j is a USAGE_INVALID envelope", envelopes(extra)[0]?.error?.code === "USAGE_INVALID", shown(extra));
@@ -656,6 +675,8 @@ const envelopes = (r: Run) => {
     [["ps", "--on", "local.UABCDEFG"], /^✗ "local\.UABCDEFG" is a principal id/],
     [["spawn", "dev", "--on", "a".repeat(30)], /^✗ attaching to a manager's launch needs usable input and output terminals.*\n {2}add -d to wait for readiness/],
     [["spawn", "dev", "--foreground", "--on", "a".repeat(30)], /^✗ a spawn in this terminal takes no structured receipt, manager credential or manager pin\n {2}omit --on to launch in this terminal, or replace --foreground with -d/],
+    [["stop", "first", "second", "--space", "explicit"], /^✗ choose one agent to stop\n {2}in the original command, keep one positional name or one --name <name>, leaving the other options unchanged/],
+    [["attach", "first", "--name", "second", "--no-reconnect"], /^✗ choose one agent to attach\n {2}in the original command, keep one positional name or one --name <name>, leaving the other options unchanged/],
     [["attach"], /^✗ name the agent to attach without an interactive terminal\n {2}run `cotal ps`, then `cotal attach <name>`/],
     [["run", "show"], /^✗ run show takes one identifier\n {2}`cotal run` lists the runs; run `cotal run show <run-id>`/],
     [["run", "revoke", "--local", "--by", "operator", "--reason", "audit"], /^✗ run revoke takes one identifier\n {2}add a run ID after `run revoke` in the original command\. A revoke requires `--local --by <actor> --reason <text>`/],
@@ -663,11 +684,25 @@ const envelopes = (r: Run) => {
     const r = cotal([...argv], undefined, noSeed);
     check(`${argv.join(" ")} refuses with its fix and no help`, r.status === 1 && said.test(r.stderr) && !r.stderr.includes("Usage"), shown(r));
   }
+  for (const flags of [[], ["--foreground"], ["--runtime", "pty"]]) {
+    const raw = cotal(["spawn", ...flags, "--creds", "unused.creds", "--json"], undefined, noSeed);
+    const remedy = JSON.parse(raw.stdout).error?.remedy;
+    check("the managed alternative to a raw credential requires the registered caller as well as managed mode",
+      raw.status === 1 && remedy?.includes(`or omit --creds, use a registered --space you can access, and ${flags.includes("--foreground") ? "replace --foreground with -d" : "add -d"}`) && !remedy.includes("unused.creds"), shown(raw));
+  }
+  const pipedRuntime = cotal(["spawn", "--runtime", "pty"], undefined, noSeed);
+  check("a runtime request without a terminal offers detach, not a pin that would attach",
+    pipedRuntime.status === 1 && pipedRuntime.stderr.includes("add -d (with --on <instance> to select a manager)") && !pipedRuntime.stderr.includes("-d or --on"), shown(pipedRuntime));
   const foregroundJson = cotal(["spawn", "--foreground", "--json"], undefined, noSeed);
   const foregroundReceipt = JSON.parse(foregroundJson.stdout);
   check("foreground spawn keeps its mode and offers two compatible ways past --json",
     foregroundJson.status === 1 && foregroundReceipt.error?.code === "USAGE_INVALID" &&
     foregroundReceipt.error.remedy.includes("omit --json to launch in this terminal, or replace --foreground with -d"), shown(foregroundJson));
+  for (const [flags, omit] of [[["--live-only"], "--json"], [["--expires-in", "1h", "--runtime", "pty"], "--runtime, --json"]] as const) {
+    const refusal = cotal(["spawn", "--foreground", "--json", ...flags], undefined, noSeed);
+    const error = JSON.parse(refusal.stdout).error;
+    check(`foreground spawn keeps ${flags[0]} in its remedy`, refusal.status === 1 && error?.code === "USAGE_INVALID" && error.remedy === `omit ${omit} to launch in this terminal`, shown(refusal));
+  }
   const pinnedSpawn = ["spawn", "dev", "--on", "a".repeat(30)];
   const pinnedJson = cotal([...pinnedSpawn, "--json"], undefined, noSeed);
   const pinnedReceipt = JSON.parse(pinnedJson.stdout);
@@ -1152,12 +1187,14 @@ require('node:module').syncBuiltinESMExports();`);
     JSON.parse(mismatch.stdout).error?.code === "CONFLICT", shown(mismatch));
   const cases: [string, string, string[]][] = [
     ["a tab indent", `${head}channels:\n\tops: {}\n`, ["m.yaml:6:1: Tabs are not allowed as indentation at line 6, column 1"]],
-    ["a misspelt key", `${head}chanels: {}\n`, ["m.yaml:5:", 'unknown key "chanels": did you mean "channels", which is required?', "has a problem,"]],
+    ["a misspelt key", `${head}chanels:\n  ops: {}\n`, ['m.yaml:5:1: unknown key "chanels": did you mean "channels", which is required?', "has a problem,"]],
     ["an alias bomb", `${head}channels: {}\na: &a [x,x,x,x,x,x,x,x,x]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\ne: [*d,*d,*d,*d,*d,*d,*d,*d,*d]\n`, ["m.yaml: Excessive alias count indicates a resource exhaustion attack"]],
-    ["an undeclared subscriber", `${head}channels:\n  ops:\n    subscribe: [ghost]\n`, ['m.yaml:7:16: "ghost" is not declared in agents: (at channels.ops.subscribe)']],
+    ["an undeclared subscriber", `${head}channels:\n  ops:\n    subscribe: [ghost]\n`, ["has a problem,", 'm.yaml:7:17: "ghost" is not declared in agents: (at channels.ops.subscribe.0)']],
     ["a persona with invalid frontmatter", `${head}agents:\n  sec: agents/sec.md\nchannels:\n  ops:\n    subscribe: [sec]\n`, ["m.yaml: agent file ", "sec.md: invalid YAML frontmatter; Flow sequence in block collection must be sufficiently indented and end with a ] at line 2, column 24 (at agents.sec)"]],
     ["a missing channels map and the missing persona behind it", `${head}agents:\n  ghost: ./agents/ghost.md\n`, ["2 problems", "m.yaml:1:1: `channels:` is required (at channels)", "m.yaml:6:10: persona file not found: ", "ghost.md (at agents.ghost)"]],
     ["a missing persona alone", `${head}agents:\n  ghost: ./agents/ghost.md\nchannels:\n  ops:\n    subscribe: [ghost]\n`, ["m.yaml:6:10: persona file not found: ", "ghost.md (at agents.ghost)"]],
+    ["a subscriber after repeated names", `${head}agents: { worker: { instructions: Review. } }\nchannels:\n  ops:\n    subscribe:\n      - worker\n      - worker\n      - ghost\n      - ghost\n`, ["has a problem,", 'm.yaml:11:9: "ghost" is not declared in agents: (at channels.ops.subscribe.2)']],
+    ["two references to the same missing persona", `${head}agents:\n  first: ./shared.md\n  second:\n    role: helper\n    persona: ./shared.md\nchannels: {}\n`, ["2 problems", "m.yaml:6:10: persona file not found: ", "shared.md (at agents.first)", "m.yaml:9:14: persona file not found: ", "shared.md (at agents.second.persona)"]],
     ["an empty file", "", ["m.yaml:1:1: the manifest is empty; it needs apiVersion, kind, space and channels"]],
     ["a list where a mapping goes", `${head}channels: [ops]\n`, ["m.yaml:5:11: expected a mapping, not a list (at channels)"]],
     ["a kind other than Mesh", `${head.replace("kind: Mesh", "kind: Team")}channels: {}\n`, ['m.yaml:2:7: must be "Mesh" (at kind)']],
@@ -1241,6 +1278,12 @@ require('node:module').syncBuiltinESMExports();`);
   refused("an en-dash flag is refused naming the dash and the flag", cotal(["down", "\u2013yes"]), /\u2013yes starts with a typographic dash, so it is not an option\n\s+type the option with hyphens: --yes/);
   refused("an em-dash flag after an argument is refused the same way", cotal(["history", "general", "\u2014limit", "1"]), /\u2014limit starts with a typographic dash[^]*hyphens: --limit/);
   refused("a minus-sign short flag names the short flag", cotal(["history", "general", "\u2212j"]), /\u2212j starts with a typographic dash[^]*hyphens: -j$/m);
+  // `doctor --fix` is refused, so the correction has to name the command that repairs.
+  refused("`doctor` with a typographic --fix names the command that takes it", cotal(["doctor", "\u2013fix"]), /\u2013fix starts with a typographic dash[^]*run `cotal doctor auth --fix` with any other option you gave/);
+  const valued = cotal(["doctor", "\u2013fix=false"]);
+  refused("`doctor` with a typographic --fix=false says that it takes no value", valued, /--fix takes no value; leave it out to run the check/);
+  check("its next step is not the repair", !/run `cotal doctor auth/.test(valued.stderr), shown(valued));
+  refused("`doctor auth` with a typographic --fix is corrected in place", cotal(["doctor", "auth", "\u2013fix"]), /\u2013fix starts with a typographic dash[^]*hyphens: --fix/);
   refused("a command's own flags are what it names, wherever the word stands", cotal(["send", "-c", "general", "hallo", "\u2013json"]), /\u2013json starts with a typographic dash[^]*hyphens: --json/);
   const noFlag = cotal(["history", "\u2013nichts"], undefined, noSeed);
   check("a dash word that names no flag is still the argument it reads as", !/typographic dash/.test(noFlag.stderr) && /"\u2013nichts"/.test(noFlag.stderr), shown(noFlag));
@@ -1313,46 +1356,77 @@ require('node:module').syncBuiltinESMExports();`);
 
 // A retained teardown ledger uses the manifest source hash, without reading launch-time personas.
 {
+  const manifest = "old team.yaml";
+  const server = `nats://127.0.0.1:${await freePort()}`;
   let ledgerPath = "", ledgerBefore = "";
-  const prepare = (home: string, ledger: boolean): void => {
-    const root = dirname(home), file = join(root, "old.yaml");
+  const prepare = (home: string, ledger: boolean, runId = "oldrun"): void => {
+    const root = dirname(home), file = join(root, manifest);
     mkdirSync(join(root, ".cotal", "manifests"), { recursive: true });
     mkdirSync(join(home, "meshes"), { recursive: true });
     writeFileSync(join(home, "meshes", `${spaceSegment("retiredledger")}.json`), JSON.stringify({
-      space: "retiredledger", server: "nats://127.0.0.1:1", root, mode: "open", origin: "up", ts: "2026-11-09T00:00:00.000Z",
+      space: "retiredledger", server, root, mode: "open", origin: "up", ts: "2026-11-09T00:00:00.000Z",
     }));
     const source = "apiVersion: cotal/v1\nkind: Mesh\nspace: retiredledger\nagent: claude\nagents:\n  worker: ./removed-persona.md\nchannels: {}\n";
     writeFileSync(file, source);
     if (ledger) {
-      ledgerPath = join(root, ".cotal", "manifests", "oldrun.json");
-      ledgerBefore = JSON.stringify({ apiVersion: "cotal-ledger/v1", kind: "MeshLedger", runId: "oldrun",
-        space: "retiredledger", server: "nats://127.0.0.1:1", manifestPath: file,
+      ledgerPath = join(root, ".cotal", "manifests", `${runId}.json`);
+      ledgerBefore = JSON.stringify({ apiVersion: "cotal-ledger/v1", kind: "MeshLedger", runId,
+        space: "retiredledger", server, manifestPath: file,
         manifestHash: createHash("sha256").update(source).digest("hex").slice(0, 16), teardownMode: "ledger-scoped",
         created: { channels: ["oldchannel"], agents: [] } });
       writeFileSync(ledgerPath, ledgerBefore);
     }
   };
-  for (const run of [[], ["--run", "oldrun"]]) {
-    const r = cotal(["down", "-f", "old.yaml", "--dry-run", ...run], (home) => prepare(home, true), noSeed);
-    check(`ledger dry-run ${run.length ? "by explicit run" : "by source hash"} needs no launch persona`,
+  for (const [runId, args] of [["oldrun", ["--run", "oldrun"]], ["-legacy", ["--run=-legacy"]]] as const) {
+    const partial = cotal(["down", ...args], (home) => prepare(home, true, runId), noSeed);
+    const retry = /finish later \(broker up \/ members gone\): `(\b(?:pnpm )?cotal (down --run=[A-Za-z0-9_-]+))`/.exec(partial.stdout);
+    check(`partial ledger teardown offers a file-free retry for ${runId} even when the manifest path has spaces`,
+      partial.status === 1 && retry?.[2] === `down --run=${runId}`
+        && partial.stdout.includes(`the ledger is RETAINED for a later \`${retry[1]}\``)
+        && isDeepStrictEqual(JSON.parse(readFileSync(ledgerPath, "utf8")), JSON.parse(ledgerBefore)), partial);
+    if (!retry) continue;
+    const preview = cotal([...retry[2].split(" "), "--dry-run"], (home) => {
+      prepare(home, true, runId);
+      rmSync(join(dirname(home), manifest));
+    }, noSeed);
+    check(`the printed retry for ${runId} previews the run without its manifest`,
+      preview.status === 0 && preview.stdout.includes("Would remove (dry run):") && preview.stdout.includes("#oldchannel")
+        && readFileSync(ledgerPath, "utf8") === ledgerBefore, shown(preview));
+  }
+  for (const [lookup, args] of [
+    ["by source hash", ["-f", manifest]],
+    ["by explicit run with file", ["-f", manifest, "--run", "oldrun"]],
+    ["by run ID alone", ["--run", "oldrun"]],
+  ] as const) {
+    const r = cotal(["down", "--dry-run", ...args], (home) => prepare(home, true), noSeed);
+    check(`ledger dry-run ${lookup} needs no launch persona`,
       r.status === 0 && r.stdout.includes("Would remove (dry run)") && r.stdout.includes("#oldchannel")
         && readFileSync(ledgerPath, "utf8") === ledgerBefore, shown(r));
   }
   for (const format of ["--json", "--plain"]) {
-    const r = cotal(["down", "-f", "old.yaml", "--dry-run", format], (home) => prepare(home, true), noSeed);
+    const r = cotal(["down", "-f", manifest, "--dry-run", format], (home) => prepare(home, true), noSeed);
     check(`ledger preview retains its ${format} refusal without loading personas`,
       r.status === 2 && (r.stdout + r.stderr).includes("UNSUPPORTED") && !(r.stdout + r.stderr).includes("SCHEMA_INVALID")
         && readFileSync(ledgerPath, "utf8") === ledgerBefore, shown(r));
   }
   for (const format of [[], ["--json"], ["--plain"]]) {
-    const r = cotal(["down", "-f", "old.yaml", ...format], (home) => prepare(home, false), noSeed);
+    const r = cotal(["down", "-f", manifest, ...format], (home) => prepare(home, false), noSeed);
     check(`file-form apply ${format[0] ?? "text"} names the recorded stack's stop without inventing a run ID`,
       r.status === 2 && (r.stdout + r.stderr).includes("UNSUPPORTED") && (r.stdout + r.stderr).includes("no run ID is needed")
         && !(r.stdout + r.stderr).includes("--run <id>"), shown(r));
   }
-  const noLedger = cotal(["down", "-f", "old.yaml", "--dry-run", "--json"], (home) => prepare(home, false), noSeed);
+  const noLedger = cotal(["down", "-f", manifest, "--dry-run", "--json"], (home) => prepare(home, false), noSeed);
   check("no-ledger recorded-stack preview still validates the manifest's persona",
     noLedger.status === 1 && noLedger.stdout.includes("SCHEMA_INVALID") && noLedger.stdout.includes("removed-persona.md"), shown(noLedger));
+  for (const [file, code, remedy] of [["absent.yaml", "TARGET_NOT_FOUND", "check the file path"], [`${manifest}/child`, "TARGET_NOT_FOUND", "check the file path"], [".", "USAGE_INVALID", "name the manifest file in it"]] as const) {
+    const r = cotal(["down", "-f", file, "--dry-run", "--json"], (home) => prepare(home, false), noSeed);
+    const error = envelopes(r)[0]?.error;
+    check(`no-ledger preview classifies the manifest path ${file} before reading its contents`, error?.code === code && error.remedy?.includes(remedy) === true && r.status !== 0, shown(r));
+  }
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const r = cotal(["down", "-f", manifest, "--dry-run", "--json"], (home) => { prepare(home, false); chmodSync(join(dirname(home), manifest), 0o000); }, noSeed);
+    check("no-ledger preview reports an unreadable manifest before persona validation", r.status === 2 && envelopes(r)[0]?.error?.code === "PERMISSION_DENIED", shown(r));
+  }
   // A new project records no stack and no ledger, so there is no run ID to offer.
   const fresh = cotal(["down", "-f", "old.yaml", "--dry-run"], (home) => writeFileSync(join(dirname(home), "old.yaml"), "apiVersion: cotal/v1\nkind: Mesh\nspace: fresh\nchannels: {}\n"), noSeed);
   check("down -f in a root with no ledger and no stack says it holds none and names team remove and the stack preview, with no run ID",

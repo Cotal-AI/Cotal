@@ -3,6 +3,7 @@ import { brokerAddressForDisplay } from "../broker-display.js";
 import { isConnectRefusal, type ConnectFlags } from "../connect.js";
 import { resolveControlTarget } from "../control-target.js";
 import { shellPath } from "../local-record-source.js";
+import { MANAGER_MACHINE_ID } from "../machine-identity.js";
 import { DEFAULT_MANAGER_NAME } from "../manager-name.js";
 import { CommandFailure, isCommandFailure } from "../output.js";
 import { codeSpan } from "../text-wrap.js";
@@ -44,6 +45,13 @@ export function managerLabel(p: Presence): string {
 }
 
 const presenceHost = (p: Presence): string | null => typeof p.card.meta?.host === "string" && p.card.meta.host ? p.card.meta.host : null;
+
+/** The machine a manager's presence names (`card.meta.machine`, its `managerMachineId`), or
+ *  undefined when it names none or one that is not well formed. */
+export const presenceMachine = (p: Presence): string | undefined => {
+  const machine = p.card.meta?.machine;
+  return typeof machine === "string" && MANAGER_MACHINE_ID.test(machine) ? machine : undefined;
+};
 
 /** The runtime a manager reports, read from its `supervisor (<runtime>)` activity. */
 const presenceRuntime = (p: Presence): string | null => /^supervisor \((.+)\)$/.exec(p.activity ?? "")?.[1] ?? null;
@@ -122,7 +130,7 @@ export async function locateSeat(
   client: ControlClient,
   v: ConnectFlags,
   name: string,
-  opts: { onRefusal?: "exit" | "throw" } = {},
+  opts: { onRefusal?: "exit" | "throw"; freshRelay?: boolean; includeAsleep?: boolean } = {},
 ): Promise<SeatLocation> {
   // User control authority selects one manager; it does not grant the registry reads needed
   // to scatter. Carry that selection into the targeted command's fresh credential.
@@ -146,16 +154,21 @@ export async function locateSeat(
       }
     }
     const loc = locateSeatIn(instances, name);
+    if (loc.kind === "pin" && opts.includeAsleep) {
+      const rows = instances.find((instance) => instance.instanceId === loc.instanceId)!.data as { name: string; id: string; lifecycleUid: string }[];
+      const row = rows.find((agent) => agent.name === name)!;
+      return { ...loc, expectedSeat: { name: row.name, id: row.id, lifecycleUid: row.lifecycleUid } };
+    }
     return loc.kind === "several" || loc.kind === "absent" || loc.kind === "unknown" ? { ...loc, ...(space !== undefined ? { space } : {}), managers } : loc;
   }
   if (probe.auth.managerInstanceId !== undefined) return { kind: "pin", instanceId: probe.auth.managerInstanceId };
   if (probe.auth.bearer) return { kind: "unpinned" };
   const roster = await client.roster({ space: probe.space, server: probe.server });
-  try { return { kind: "pin", ...presenceSeat(roster, name) }; }
+  try { return { kind: "pin", ...presenceSeat(roster, name, { freshRelay: opts.freshRelay, includeAsleep: opts.includeAsleep, space: probe.space }) }; }
   catch (error) {
     if (!isCommandFailure(error)) throw error;
     if (error.code === "TARGET_UNAVAILABLE") {
-      const live = roster.filter((peer) => peer.status !== "offline");
+      const live = roster.filter((peer) => peer.status !== "offline" && peer.status !== "asleep");
       const address = live.some((peer) => peer.card.id === `${DEV_OWNER}.${name}`) ? `${DEV_OWNER}.${name}` : name;
       const peer = resolvePeer(live, address);
       if (peer?.card.kind === "agent" && peer.lifecycleUid && peer.card.meta?.["ai.cotal.manager.instance"] === undefined) {

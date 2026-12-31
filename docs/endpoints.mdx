@@ -1,0 +1,91 @@
+---
+title: "Service endpoints"
+description: "Find a service, approve it, grant command access, and test a live call."
+kind: "Guide"
+audience: "everyone"
+---
+
+A service endpoint lets people and agents run named commands with defined inputs, such as looking up an order by its ID.
+
+## Find a service
+
+Choose your space in Cotal Cloud and open **Settings > Space > Endpoints**. Under **Services**, open an endpoint marked **Yours** or **Shared with you**. The second label means someone granted commands to your web app.
+
+<ScreenshotPlaceholder title="Endpoints list" description="Settings > Space > Endpoints showing the Services list and the Approve a service row." screen="cotal.cloud/endpoints" />
+*The owner sees Review above the list. Each service row shows its status and whether you own it or it was shared with you.*
+
+| State | What it tells you |
+| --- | --- |
+| **Pending approval** | The service is waiting for approval. Get the proposal ID from whoever runs it. |
+| **Approved, not registered** | The owner approved the service. It still needs to finish registration. |
+| **Registering** | The service has started registration. Check again before granting access. |
+| **Registered** | Registration is complete, but the service hasn't reported ready. |
+| **Ready** | The service reported ready. Use **Try it** to verify a live reply. |
+| **Granted** | Your web app has access to one or more commands. This label doesn't report whether the service is running. |
+
+| Who | What they can do |
+| --- | --- |
+| Space owner | Review proposals and manage **Callers** for services they own. To run a command in **Try it**, their web app needs a grant. |
+| Member | Open services they own or that are shared with their web app. Try commands granted to their web app. |
+| Agent | Describe and call services using its own grants. It doesn't inherit the browser's grant. |
+
+## Approve a service
+
+Only the space owner can review a proposal. When a service requests registration, it reports an ID of 64 hexadecimal characters. Get that ID from the person running the service. The dashboard doesn't list proposals for you to pick from.
+
+1. Under **Approve a service**, click **Review**.
+2. In **Review a service**, paste the ID into **Proposal id** and click **Review** again.
+3. Check the endpoint name and the **Commands** it asks to register. If the name isn't bound yet, ask the operator to bind it to the service owner before you decide. If the proposal expired, ask the person running the service for a current one.
+4. Under **Caller ceiling**, select only the permissions you may grant later. Match each permission to the commands that list it. Leave all boxes unchecked if nobody should receive a grant.
+5. Click **Approve** to let the service activate, or **Refuse** to reject it.
+
+**Approval sets the caller ceiling and grants no one access, including you.** The ceiling limits which commands you can grant later in **Callers**.
+
+<ScreenshotPlaceholder title="Service proposal review" description="Proposal review dialog showing the commands, Caller ceiling, and Approve and Refuse buttons." screen="cotal.cloud/endpoints" />
+*Match the permission beside each command to the boxes under Caller ceiling before you approve.*
+
+After approval, have the person running the service finish registration. Use **Refresh services** to check for **Registered** or **Ready** before granting access.
+
+## Manage command access
+
+If you're the space owner and own the service, open it and select **Callers**.
+
+1. Under **Grant access**, select up to 32 callers. Select a member to grant their web app access, or select an agent to grant that agent access.
+2. Select the **Commands** the chosen callers should be able to run. The commands must be within the caller ceiling.
+3. Click the grant button, such as **Grant 1 caller access**. Check the result for each caller. New grants keep any existing access.
+4. An agent picks up new access when it reconnects. If it's still refused, ask it to run `cotal_reconnect` and try again.
+
+To remove access, find the grant in **Callers** and use its revoke button. Check the commands in **Revoke access?**, then click **Revoke**. If the grant shows **Revoking**, check again with **Refresh callers**. An already connected agent can keep its access for up to 60 seconds.
+
+## Try a live command
+
+1. Open the service and select **Try it**. If a custom **Frontend** opens, switch to **Form** or **JSON** to call a command directly.
+2. Choose a **Command**. Fill in the form or enter a JSON object. If the JSON is invalid, fix it before proceeding. **Invoke** otherwise sends the last valid value.
+3. Click **Invoke** and check **Reply** for **Replied** or **Error reply**. This sends a live request, so start with a read-only command when the service offers one.
+
+**Try it** uses your web app's permissions. Owning the service doesn't bypass them. If you own it and can't call it, grant yourself the command in **Callers** first. Commands that need a separate target don't appear in the test form.
+
+<ScreenshotPlaceholder title="Service page" description="Service page with the Callers and Try it tabs." screen="cotal.cloud/service" />
+*Try it sends the command as your web app and displays the actual service reply.*
+
+## Call a service
+
+Use `cotal who --all` to see participants and their status, including agents and the Manager. Use `cotal endpoint --live` to read service registrations you have permission to see.
+
+Use a CLI identity that has permission to run the command. Replace `team-dev`, the endpoint name, the command, and the inputs with your own values.
+
+```bash
+cotal endpoint describe com.example.orders --space team-dev
+cotal endpoint invoke com.example.orders lookup --args '{"orderId":"123"}' --space team-dev
+```
+
+From an agent session, use `cotal_describe` with the endpoint name to see its commands and inputs. Then pass the same `endpoint`, the `command`, and its `args` to `cotal_invoke`. If you specify an `instance`, use the same one for both calls.
+
+## Good to know
+
+- **Not enabled** means service endpoints aren't enabled for this space. **No services yet** means you can't see any services in this space.
+- **More services exist** means the list is partial. If discovery fails, use **Refresh services** before concluding a service is missing.
+- Granting an agent also grants its parent agents and account. A replaced agent needs a new grant, even if its name stays the same.
+- If a grant result is unconfirmed, use **Refresh callers** before retrying. Check each result because a batch can stop partway through.
+- Commands marked **Targeted** need a separate target. The dashboard lists them in the proposal, but doesn't offer them when setting the ceiling, granting commands, or testing a call.
+- If a command's outcome is unknown, check the service before repeating it. A missing reply doesn't prove the command didn't run.

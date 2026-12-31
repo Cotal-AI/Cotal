@@ -1,27 +1,28 @@
 /** @module index */
-import "./exec-endpoint/service-adapter.js";
-import "./lib/broker-service.js";
+import { baseProcesses } from "./process-rows.js";
 import "./service-unit.js";
-import { registry, type Command } from "@cotal-ai/core";
+import { registry, type Command, type Extension } from "@cotal-ai/core";
 import {
-  CommandFailure, credentialMintFlags, jsonFlag, NATS_PIDFILE, plainFlag, presentationOf, spaceFlag, targetFlags, validateCredentialMintArguments, validateCredentialRevokeArguments,
-  type CredentialAction, type LocalProcess,
+  CommandFailure, credentialMintFlags, jsonFlag, plainFlag, presentationOf, spaceFlag, targetFlags, validateCredentialMintArguments, validateCredentialRevokeArguments,
+  type CredentialAction,
 } from "@cotal-ai/workspace";
-import { MANAGER_PROCESS } from "./lib/manager-proc.js";
 import { upCommand, upComplete, upFlags, validateUpArguments } from "./commands/up.js";
 import { runtimes, runtimesFlags } from "./commands/runtimes.js";
+import { host, hostFlags } from "./commands/host.js";
 import { down, downComplete, validateDownArguments } from "./commands/down.js";
 import { use, useComplete, useFlags, validateUseArguments } from "./commands/use.js";
 import { meshes, meshesComplete, meshesFlags } from "./commands/meshes.js";
 import { space, spaceComplete, spaceFlags, validateSpaceArguments } from "./commands/space.js";
 import { setup, setupFlags, validateSetupArguments } from "./commands/setup.js";
 import { setupStartEntry } from "./commands/setup-start.js";
-import { join } from "./commands/join.js";
+import { join, validateJoinArguments } from "./commands/join.js";
 import { console_ } from "./commands/console.js";
 import { spawn, spawnComplete, spawnFlags, spawnRequiredExtensions, validateSpawnArguments } from "./commands/spawn.js";
 import { refuseRemovedStart } from "./commands/removed-start.js";
 import { appIdentity, appIdentityFlags } from "./commands/app-identity.js";
-import { attach, attachFlags, input, inputFlags, inputArguments, managedAgentComplete, managedTarget, ps, psFlags, stop, stopFlags, validateStopArguments } from "./commands/agents.js";
+import { registerConversationSignOut } from "./lib/conversation-sign-out.js";
+import { attach, attachFlags, managedAgentComplete, managedTarget } from "./commands/agents.js";
+import { sleepWakeCommands } from "./commands/sleep-wake.js";
 import { models, modelsComplete, modelsFlags, validateModelsArguments } from "./commands/models.js";
 import { watch, watchComplete, watchFlags, validateWatchArguments } from "./commands/watch.js";
 import { persona, personaComplete, personaFlags, validatePersonaArguments } from "./commands/persona.js";
@@ -29,22 +30,20 @@ import { personas, personasComplete } from "./commands/personas.js";
 import { completion, completionComplete, completionFlags, complete, validateCompletionArguments } from "./commands/completion.js";
 import { config, configComplete, configFlags, configSubcommands, validateConfigArguments } from "./commands/config.js";
 import { telemetry, telemetryFlags, validateTelemetryArguments } from "./commands/telemetry.js";
+import { trust, trustFlags, validateTrustArguments } from "./commands/trust.js";
 import { mint } from "./commands/mint.js";
 import { revokeCredential } from "./commands/revoke-credential.js";
 import { channels, channelArguments, channelComplete, channelFlags } from "./commands/channels.js";
-import { history, historyComplete, historyFlags, historySubcommands, validateHistoryArguments } from "./commands/history.js";
+import { tagsCommand } from "./commands/tags.js";
+import { artifacts, artifactsFlags, artifactsSubcommands, validateArtifactsArguments } from "./commands/artifacts-store.js";
 import { clean, cleanComplete, validateCleanArguments } from "./commands/clean.js";
 import { reset, resetComplete, resetFlags, validateResetArguments } from "./commands/reset.js";
 import { feedback, feedbackFlags, validateFeedbackArguments } from "./commands/feedback.js";
-import { send, sendComplete, sendFlags, sendArguments } from "./commands/send.js";
 import { chat, chatArguments, chatComplete, chatFlags } from "./commands/chat.js";
 import { ext, extFlags, validateExtArguments } from "./commands/ext.js";
 import { help, helpFlags, version, versionFlags } from "./commands/help.js";
 import { topology } from "./commands/topology.js";
 import { team, teamComplete, teamFlags, validateTeamArguments } from "./commands/team.js";
-import { status, statusFlags, validateStatusArguments } from "./commands/status.js";
-import { who, whoFlags } from "./commands/who.js";
-import { whoami, whoamiFlags } from "./commands/whoami.js";
 import { doctor, doctorFlags, validateDoctorArguments } from "./commands/doctor.js";
 import { endpoints, endpointsFlags } from "./commands/endpoints.js";
 import { endpoint, endpointFlags, validateEndpointReferenceArguments } from "./commands/endpoint.js";
@@ -53,7 +52,9 @@ import { backup, backupComplete, backupFlags, validateBackupArguments } from "./
 import { update, updateFlags, validateUpdateArguments } from "./commands/update.js";
 import { service, serviceComplete, serviceFlags, validateServiceArguments } from "./commands/service-registry.js";
 import { sync, syncFlags, validateSyncArguments } from "./commands/sync.js";
-import { AUTH_PROCESS } from "./lib/auth-proc.js";
+import { historyCommand, inputCommand, psCommand, sendCommand, statusCommand, stopCommand, whoamiCommand, whoCommand } from "./repeated-commands.js";
+import { agentSelectionCommand } from "./commands/agent-selection.js";
+import { libraryCommand } from "./commands/library.js";
 
 /** The minimal mesh CLI: thin NATS clients (up/join/console), plus `spawn` — an agent launch
  *  (foreground or --detach) that reuses the connector's launch recipe. Self-registers on import;
@@ -114,6 +115,7 @@ const baseCommands: Command[] = [
       { name: "seed", flagNames: ["repair", "reset", "force"], summary: "reconcile the built-in connectors", examples: [{ command: "cotal ext seed", note: "install or update the built-in connectors" }, { command: "cotal ext seed --repair", note: "recover the seed record from its backup" }], usage: "cotal ext seed [--repair|--reset|--force]" },
       { name: "__update-add", summary: "re-add one extension for a running update", hidden: true },
       { name: "__stage-verify", summary: "verify one extension in its parent's staged prefix", hidden: true },
+      { name: "__refresh-owed", summary: "refresh the agent apps whose copy of Cotal is behind", hidden: true },
     ],
     flags: extFlags,
     flagNames: ["json", "plain"],
@@ -161,9 +163,27 @@ const baseCommands: Command[] = [
   },
   {
     kind: "command",
+    name: "trust",
+    group: "Setup",
+    summary: "trust a project folder, so its .cotal may declare MCP servers, spawn.env names and persona launch options",
+    usage: "cotal trust <path> [--hex] [--json|--plain]",
+    positionals: "<path>",
+    flags: trustFlags,
+    outputs: ["json", "plain"],
+    prepareMeshTarget: false,
+    examples: [{ command: "cotal trust .", note: "trust the project in this folder" }, { command: "cotal trust <path>", note: "trust the project at a path" }],
+    validate: validateTrustArguments,
+    run: trust,
+  },
+  {
+    kind: "command",
     name: "update",
     group: "Setup",
     summary: "reconcile first-party extensions and check for a coherent cotal-ai upgrade",
+    usage: "cotal update [--self [--stop-agents]] [--plain] [-s|--space <s>] [--server <url>] [--creds <path>] [--on <instance>]\n" +
+      "cotal update --check [-j|--json|--plain]\n" +
+      "cotal update --auto [off|on] [-j|--json|--plain]\n" +
+      "cotal update --notify [off|on] [-j|--json|--plain]",
     flags: updateFlags,
     positionals: "[off|on]",
     prepareMeshTarget: false,
@@ -220,6 +240,18 @@ const baseCommands: Command[] = [
   },
   {
     kind: "command",
+    name: "host",
+    group: "Manager",
+    summary: "what this computer allows for remote skills, MCP servers, agent apps, and Full access",
+    usage: "cotal host skills [allow | deny] [--json|--plain]\ncotal host mcp [allow | deny | reset] [--json|--plain]\ncotal host apps [allow | deny] [--json|--plain]\ncotal host full-access [allow | never | reset] [--json|--plain]",
+    positionals: "<skills | mcp | apps | full-access> [<choice>]",
+    flags: hostFlags,
+    outputs: ["json", "plain"],
+    examples: [{ command: "cotal host skills deny", note: "block adding and changing skills from Cloud" }, { command: "cotal host mcp", note: "read the setting" }, { command: "cotal host mcp allow", note: "let Cloud add MCP servers to all agents started from now on" }, { command: "cotal host mcp deny", note: "switch it off, for your own agents too" }, { command: "cotal host mcp reset", note: "back to your own agents only" }, { command: "cotal host apps deny", note: "block changing agent apps from Cloud" }, { command: "cotal host full-access allow", note: "read the warning and let Claude Code run without asking" }],
+    run: host,
+  },
+  {
+    kind: "command",
     name: "runtimes",
     group: "Manager",
     summary: "list the agent runtimes the manager can spawn through (pty built in; others via `cotal ext add`) and whether each is reachable",
@@ -247,8 +279,8 @@ const baseCommands: Command[] = [
       { name: "show", flagNames: ["space", "json", "plain"], summary: "read a saved definition without exposing argument or credential contents", examples: [{ command: "cotal service show <name>", note: "read a saved service definition" }], usage: "cotal service show <name>", reads: true, prepareMeshTarget: false },
       { name: "add", flagNames: ["space", "exec", "cwd", "file", "preset", "json", "plain"], summary: "save your own program (--exec), a preset or a definition file; starts nothing", examples: [{ command: "cotal service add <name> --exec \"<command>\"", note: "save a program as a service" }, { command: "cotal service add <name> --file <definition.json>", note: "save one from a definition file" }], usage: "cotal service add <name> (--exec \"<command>\" [--cwd <dir>] | --preset <preset> [<options>] | --file <definition.json>)", prepareMeshTarget: false },
       { name: "remove", flagNames: ["space", "instance", "yes", "json", "plain"], aliases: ["rm"], summary: "forget a stopped, unsupervised owned definition", examples: [{ command: "cotal service remove <name>", note: "forget a stopped service" }], usage: "cotal service remove <name> [--instance <full-id>] [--yes]", prepareMeshTarget: false },
-      { name: "start", flagNames: ["space", "instance", "new-instance", "foreground", "no-open", "dry-run", "json", "plain"], summary: "start a service; a built-in one is saved from its defaults first, and nothing else is started for it", examples: [{ command: "cotal service start <name>", note: "start a service in the background" }, { command: "cotal service start <name> --foreground", note: "run it in this terminal" }], usage: "cotal service start <name> [<preset options>] [--instance <id>|--new-instance] [--foreground] [--dry-run]", prepareMeshTarget: false },
-      { name: "stop", flagNames: ["space", "instance", "yes", "with-agents", "dry-run", "json", "plain"], summary: "stop the exact owned process through its declared native policy", examples: [{ command: "cotal service stop <name>", note: "stop a service" }, { command: "cotal service stop <name> --dry-run", note: "show what stopping it affects" }], usage: "cotal service stop <name> [--instance <id>] [--with-agents] [--yes|--dry-run]", prepareMeshTarget: false },
+      { name: "start", flagNames: ["space", "instance", "new-instance", "foreground", "no-open", "idle-exit", "dry-run", "json", "plain"], summary: "start a service; a built-in one is saved from its defaults first, and nothing else is started for it", examples: [{ command: "cotal service start <name>", note: "start a service in the background" }, { command: "cotal service start <name> --foreground", note: "run it in this terminal" }], usage: "cotal service start <name> [<preset options>] [--instance <id>|--new-instance] [--foreground] [--dry-run]", prepareMeshTarget: false },
+      { name: "stop", flagNames: ["space", "instance", "yes", "with-agents", "abandon-stop", "dry-run", "json", "plain"], summary: "stop the exact owned process through its declared native policy", examples: [{ command: "cotal service stop <name>", note: "stop a service" }, { command: "cotal service stop <name> --dry-run", note: "show what stopping it affects" }], usage: "cotal service stop <name> [--instance <id>] [--with-agents] [--yes|--dry-run] | service stop <name> [--instance <id>] --abandon-stop <request-id> --yes", prepareMeshTarget: false },
       { name: "restart", flagNames: ["space", "instance", "yes", "with-agents", "dry-run", "json", "plain"], summary: "confirm an exact owned stop before one replacement launch", examples: [{ command: "cotal service restart <name>", note: "stop a service, then start it again" }], usage: "cotal service restart <name> [--instance <id>] [--with-agents] [--yes|--dry-run]", prepareMeshTarget: false },
       { name: "status", flagNames: ["space", "instance", "json", "plain"], summary: "read instance identity and process observations without repair", examples: [{ command: "cotal service status <name>", note: "check whether a service runs" }], usage: "cotal service status <name> [--instance <id>]", reads: true, prepareMeshTarget: false },
       { name: "logs", flagNames: ["space", "instance", "tail", "follow", "json", "plain"], summary: "read the selected instance's private file or original-invocation journal", examples: [{ command: "cotal service logs <name>", note: "read a service's log" }, { command: "cotal service logs <name> --follow", note: "keep following it" }], usage: "cotal service logs <name> [--instance <id>] [--tail <n>] [--follow]", reads: true, prepareMeshTarget: false },
@@ -412,34 +444,21 @@ const baseCommands: Command[] = [
     outputs: ["json", "plain"],
     run: sync,
   },
-  {
-    kind: "command",
-    name: "status",
-    aliases: ["s"],
-    group: "Mesh",
-    summary: "read-only status of this machine, its processes, the recorded meshes and the selected mesh",
-    usage: "cotal status [<agent>] [--json|--plain] [--space <s>] | status [--all] [--verbose] | status <agent> [--on <manager-instance>] | status --components",
-    positionals: "[<agent>]",
-    flags: statusFlags,
-    validate: validateStatusArguments,
-    outputs: ["json", "plain"],
-    examples: [{ command: "cotal status", note: "see this machine and the selected space" }, { command: "cotal status <agent>", note: "check one agent" }, { command: "cotal status --all", note: "check every recorded space" }],
-    reads: true,
-    run: status,
-  },
+  statusCommand,
   {
     kind: "command",
     name: "doctor",
     group: "Mesh",
     summary: "credential-health diagnosis + repair - `doctor auth [--fix]` lists every local cred's state (healthy, near-expiry, expired or unbounded) and the native guidance for each finding",
-    examples: [{ command: "cotal doctor auth", note: "check the health of every local credential" }, { command: "cotal doctor auth --fix", note: "also ask the daemon to repair what it can" }],
-    positionals: "auth",
+    examples: [{ command: "cotal doctor", note: "check the health of every local credential" }, { command: "cotal doctor auth --fix", note: "also ask the daemon to repair what it can" }, { command: "cotal doctor broker", note: "see the broker's connections and storage" }],
+    positionals: "[auth|broker]",
     flagNames: ["space", "json", "plain"],
     flags: doctorFlags,
     outputs: ["json", "plain"],
     reads: true,
     prepareMeshTarget: false,
-    subcommands: [{ name: "auth", flagNames: ["space", "fix", "json", "plain"], summary: "inspect local credential claims; --fix requests guarded native daemon repair", examples: [{ command: "cotal doctor auth", note: "check the health of every local credential" }, { command: "cotal doctor auth --fix", note: "also ask the daemon to repair what it can" }], usage: "cotal doctor auth [--fix] [--space <s>] [--json|--plain]", reads: true, outputs: ["json", "plain"], prepareMeshTarget: false }],
+    subcommands: [{ name: "auth", flagNames: ["space", "fix", "json", "plain"], summary: "inspect local credential claims; --fix requests guarded native daemon repair", examples: [{ command: "cotal doctor auth", note: "check the health of every local credential" }, { command: "cotal doctor auth --fix", note: "also ask the daemon to repair what it can" }], usage: "cotal doctor auth [--fix] [--space <s>] [--json|--plain]", reads: true, outputs: ["json", "plain"], prepareMeshTarget: false },
+      { name: "broker", flagNames: ["space", "json", "plain"], summary: "show the broker's open and closed connections, with its reason for each end, and its storage", examples: [{ command: "cotal doctor broker", note: "see which connections hang behind or were cut, and why" }], usage: "cotal doctor broker [--space <s>] [--json|--plain]", reads: true, outputs: ["json", "plain"], prepareMeshTarget: false }],
     validate: validateDoctorArguments,
     run: doctor,
   },
@@ -476,6 +495,7 @@ const baseCommands: Command[] = [
       { name: "expires-in", type: "string", value: "<seconds>", description: "static mesh, bare join: end this session's credential after this many seconds; omitted, it has no expiry and ends when you leave" },
       { name: "expires-at", type: "string", value: "<unix-seconds>", description: "static mesh, bare join: end this session's credential at this time; never with --expires-in" },
     ],
+    validate: validateJoinArguments,
     run: join,
   },
   {
@@ -520,20 +540,7 @@ const baseCommands: Command[] = [
     run: topology,
   },
   // ---- Messaging ----------------------------------------------------------------------------
-  {
-    kind: "command",
-    name: "send",
-    group: "Messaging",
-    summary: "send one message to an agent, channel or role, then exit",
-    usage: 'cotal send (--to/-t <agent> | --channel/-c <channel> | --role/-r <role>) ["<message>" | --file/-f <path> | --stdin] [--json|--plain]',
-    positionals: '"<message>"',
-    flags: sendFlags,
-    outputs: ["json", "plain"],
-    validate: (args) => { sendArguments(args); },
-    examples: [{ command: "cotal send -t <agent> \"Please review the patch\"", note: "message one agent" }, { command: "cotal send -c <channel> \"The build is green\"", note: "post to a channel" }, { command: "cotal send -r <role> \"Who can take this?\"", note: "ask whichever agent holds a role" }],
-    run: send,
-    complete: sendComplete,
-  },
+  sendCommand,
   {
     kind: "command",
     name: "chat",
@@ -571,24 +578,8 @@ const baseCommands: Command[] = [
     run: channels,
     complete: channelComplete,
   },
-  {
-    kind: "command",
-    name: "history",
-    aliases: ["h"],
-    group: "Messaging",
-    summary: "read the newest retained messages within this identity's read grant, clear history (`history clear`), or set how long it is kept (`history limit`)",
-    usage:
-      "cotal history [<channel> | --dms] [--since <time|seq>] [--limit <n>] [--from <name>] [--grep <text>] [--follow] [--json|--plain] | cotal history clear --yes [--dms] | cotal history limit [--max-age <age>] [--per-sender <n>] [--yes]",
-    positionals: "[<channel> | clear | limit]",
-    flags: historyFlags,
-    outputs: ["json", "ndjson", "plain"],
-    examples: [{ command: "cotal history <channel>", note: "read a channel's newest messages" }, { command: "cotal history <channel> --follow", note: "keep printing new ones as they arrive" }, { command: "cotal history --since 2h --grep <text>", note: "search the last two hours" }],
-    reads: true,
-    subcommands: historySubcommands,
-    validate: validateHistoryArguments,
-    run: history,
-    complete: historyComplete,
-  },
+  tagsCommand,
+  historyCommand,
   {
     kind: "command",
     name: "feedback",
@@ -604,6 +595,8 @@ const baseCommands: Command[] = [
     run: feedback,
   },
   // ---- Agents -------------------------------------------------------------------------------
+  libraryCommand,
+  agentSelectionCommand,
   {
     kind: "command",
     name: "spawn",
@@ -643,10 +636,10 @@ const baseCommands: Command[] = [
     kind: "command",
     name: "app-identity",
     group: "Agents",
-    // Machine-facing: the Claude connector's local server runs it; nobody types it.
+    // Machine-facing: the native connectors' local servers run it.
     hidden: true,
-    summary: "open or retire one Claude app conversation's identity on a local mesh (plumbing)",
-    positionals: "<provision|retire>",
+    summary: "Manage or inspect a native conversation identity (plumbing).",
+    positionals: "<provision|retire|release|retire-session|reap|saved-approval>",
     flags: appIdentityFlags,
     run: appIdentity,
   },
@@ -661,34 +654,9 @@ const baseCommands: Command[] = [
     validate: refuseRemovedStart,
     run: async (args) => refuseRemovedStart(args),
   },
-  {
-    kind: "command",
-    name: "stop",
-    group: "Agents",
-    summary: "stop one managed agent",
-    examples: [{ command: "cotal stop <name>", note: "stop one managed agent" }, { command: "cotal stop <name> --force", note: "stop it without a graceful shutdown" }],
-    usage: "cotal stop <name> [--force] | cotal stop --self [--force] [--json|--plain]",
-    positionals: "[<name>] | --self",
-    flags: stopFlags,
-    outputs: ["json", "plain"],
-    prepareMeshTarget: false,
-    validate: validateStopArguments,
-    run: stop,
-    complete: managedAgentComplete,
-  },
-  {
-    kind: "command",
-    name: "ps",
-    group: "Agents",
-    summary: "list managed agents + their mesh status",
-    usage: "cotal ps [--json|--plain] [--wide | --slots] [--on <instance>]",
-    flags: psFlags,
-    flagNames: psFlags.filter((flag) => flag.name !== "creds").map((flag) => flag.name),
-    outputs: ["json", "plain"],
-    examples: [{ command: "cotal ps", note: "list your managed agents" }, { command: "cotal ps --wide", note: "add each agent's folder, process and host" }, { command: "cotal ps --json", note: "the same as one JSON document" }],
-    reads: true,
-    run: ps,
-  },
+  stopCommand,
+  ...sleepWakeCommands,
+  psCommand,
   {
     kind: "command",
     name: "attach",
@@ -703,33 +671,20 @@ const baseCommands: Command[] = [
     run: attach,
     complete: managedAgentComplete,
   },
-  {
-    kind: "command",
-    name: "input",
-    group: "Agents",
-    summary: "write native terminal input without attaching; this is not a chat message",
-    examples: [{ command: "cotal input <agent> \"/compact\"", note: "type a slash command into it" }, { command: "cotal input <agent> \"<text>\" --no-enter", note: "type text without pressing Enter" }],
-    usage: "cotal input <agent> <text> [--no-enter] [--on <instance>] [--json|--plain]",
-    positionals: "<agent> <text>",
-    flags: inputFlags,
-    outputs: ["json", "plain"],
-    validate: (args) => { inputArguments(args); },
-    run: input,
-    complete: managedAgentComplete,
-  },
+  inputCommand,
   {
     kind: "command",
     name: "persona",
     aliases: ["p"],
     group: "Agents",
     summary: "manage local definitions or an exact manager's caller-owned persona catalog",
-    examples: [{ command: "cotal persona", note: "list your personas" }, { command: "cotal persona create <name> --prompt \"<text>\" --subscribe \"\"", note: "save a persona from a prompt, reading no channels" }, { command: "cotal persona show <name>", note: "read one persona" }],
-    usage: "cotal persona [--json|--plain] | persona show <name> | persona create <name> (--file <persona.md>|(--prompt <text>|--from <path>) --subscribe <a,b|\"\">) | persona edit <name> | persona remove <name> [--yes]; list/show/create support --on <manager-instance>",
+    examples: [{ command: "cotal persona", note: "list your personas" }, { command: 'cotal persona create <name> --prompt "<text>" --subscribe=', note: "save a persona from a prompt, reading no channels" }, { command: "cotal persona show <name>", note: "read one persona" }],
+    usage: "cotal persona [--json|--plain] | persona show <name> | persona create <name> (--file <persona.md>|(--prompt <text>|--from <path>) (--subscribe <a,b>|--subscribe=)) | persona edit <name> | persona remove <name> [--yes]; list/show/create support --on <manager-instance>",
     positionals: "[show <name> | create <name> | edit <name> | remove <name>]",
     flagNames: ["space", "server", "on", "json", "plain"],
     subcommands: [
       { name: "show", flagNames: ["space", "server", "on", "json", "plain"], summary: "read a local definition or an authorized exact-manager card", examples: [{ command: "cotal persona show <name>", note: "read a persona's definition" }], usage: "cotal persona show <name> [--on <manager-instance>] [--json|--plain]", reads: true, outputs: ["json", "plain"] },
-      { name: "create", flagNames: ["space", "server", "on", "file", "prompt", "from", "role", "model", "harness", "subscribe", "allow-subscribe", "allow-publish", "announce", "json", "plain"], summary: "save a local definition or define a caller-owned remote persona", examples: [{ command: "cotal persona create <name> --prompt \"<text>\" --subscribe \"\"", note: "save a persona from a prompt, reading no channels" }, { command: "cotal persona create <name> --file <persona.md>", note: "save one from a file" }], usage: "cotal persona create <name> (--file <persona.md> | (--prompt <text> | --from <path>) --subscribe <a,b|\"\">) [--role <role>] [--model <model>] [--harness <application>] [--on <manager-instance>] [--json|--plain]", outputs: ["json", "plain"] },
+      { name: "create", flagNames: ["space", "server", "on", "file", "prompt", "from", "role", "model", "harness", "subscribe", "allow-subscribe", "allow-publish", "announce", "json", "plain"], summary: "save a local definition or define a caller-owned remote persona", examples: [{ command: 'cotal persona create <name> --prompt "<text>" --subscribe=', note: "save a persona from a prompt, reading no channels" }, { command: "cotal persona create <name> --file <persona.md>", note: "save one from a file" }], usage: "cotal persona create <name> (--file <persona.md> | (--prompt <text> | --from <path>) (--subscribe <a,b> | --subscribe=)) [--role <role>] [--model <model>] [--harness <application>] [--on <manager-instance>] [--json|--plain]", outputs: ["json", "plain"] },
       { name: "edit", flagNames: ["space", "server", "json", "plain"], summary: "validate a private editor draft before saving", examples: [{ command: "cotal persona edit <name>", note: "edit a persona in your editor" }], usage: "cotal persona edit <name> [--json|--plain]", outputs: ["json", "plain"] },
       { name: "remove", flagNames: ["space", "server", "yes", "json", "plain"], aliases: ["rm"], summary: "remove a named local definition after confirmation", examples: [{ command: "cotal persona remove <name>", note: "remove a persona after you confirm" }], usage: "cotal persona remove <name> [-y|--yes] [--json|--plain]", outputs: ["json", "plain"] },
     ],
@@ -801,6 +756,21 @@ const baseCommands: Command[] = [
   },
   {
     kind: "command",
+    name: "artifacts",
+    group: "Endpoints",
+    summary: "show where a space's artifacts are stored, or move it back to the default store: `artifacts store`, run from the space's root on the broker host",
+    usage: "cotal artifacts store [show] [--json|--plain] | artifacts store unbind [-y]",
+    positionals: "store [show | unbind]",
+    subcommands: artifactsSubcommands,
+    flags: artifactsFlags,
+    outputs: ["json", "plain"],
+    prepareMeshTarget: false,
+    examples: [{ command: "cotal artifacts store", note: "show the binding and its last bind proof" }, { command: "cotal artifacts store unbind", note: "go back to the default store" }],
+    validate: validateArtifactsArguments,
+    run: artifacts,
+  },
+  {
+    kind: "command",
     name: "endpoints",
     hidden: true,
     group: "Observe",
@@ -811,31 +781,8 @@ const baseCommands: Command[] = [
     validate: (args) => { presentationOf(args.values); },
     run: endpoints,
   },
-  {
-    kind: "command",
-    name: "who",
-    group: "Observe",
-    summary: "the live roster of the selected space: status, attention, harness, model, host and whether a manager runs each seat",
-    usage: "cotal who [--waiting] [--all] [--json|--plain] [--space <s>] [--server <url>] [--creds <path>]",
-    flags: whoFlags,
-    outputs: ["json", "plain"],
-    examples: [{ command: "cotal who", note: "see who is in the space and what each is doing" }, { command: "cotal who --waiting", note: "only those waiting or reporting a problem" }, { command: "cotal who --all", note: "also list the manager and other services" }],
-    reads: true,
-    run: who,
-  },
-  {
-    kind: "command",
-    name: "whoami",
-    group: "Observe",
-    summary: "the identity this CLI acts under in the selected space, and what it may read, post and do",
-    usage: "cotal whoami [--json|--plain] [--space <s>] [--server <url>] | --creds <file> [--json|--plain]",
-    flags: whoamiFlags,
-    prepareMeshTarget: false,
-    outputs: ["json", "plain"],
-    examples: [{ command: "cotal whoami", note: "see who this CLI acts as and what it may do" }, { command: "cotal whoami --creds <file>", note: "read what a credential file allows" }],
-    reads: true,
-    run: whoami,
-  },
+  whoCommand,
+  whoamiCommand,
   {
     kind: "command",
     name: "describe",
@@ -893,26 +840,15 @@ const baseCommands: Command[] = [
   // `cotal ext add`, it self-registers here and appears in this same surface.
 ];
 
-// The runtime rows name their pidfile through the workspace constants, which are `{space}`
-// TEMPLATES like `auth-service.{space}.pid` already was. A copied literal here is the defect this
-// closes: the manager and the daemon write one name and status/down looked up another.
-const baseProcesses: LocalProcess[] = [
-  MANAGER_PROCESS,
-  AUTH_PROCESS,
-  {
-    kind: "local-process",
-    name: "nats",
-    label: "nats-server",
-    order: 100,
-    pidFile: NATS_PIDFILE,
-    stopLast: true,
-    clearsMesh: true,
-  },
-];
-
 const credentialMintAction: CredentialAction = { kind: "credential-action", name: "mint", validate: validateCredentialMintArguments, run: mint };
 const credentialRevokeAction: CredentialAction = { kind: "credential-action", name: "revoke-credential", validate: validateCredentialRevokeArguments, run: revokeCredential };
-registry.register(...baseCommands, ...baseProcesses, credentialMintAction, credentialRevokeAction);
+// The binary can load `repeated.ts` first and this module later. The entries registered then are these same
+// objects and stay as they are. One batch holds the others named here, so a name that is taken leaves none of
+// those behind. Some imported modules (the exec endpoint, the broker, the service unit, the space catalog)
+// register an entry of their own when they load, before this batch.
+const registered = new Set<Extension>(registry.all());
+registry.register(...[...baseCommands, ...baseProcesses, credentialMintAction, credentialRevokeAction].filter((entry) => !registered.has(entry)));
+registerConversationSignOut();
 
 export { runCli } from "./command.js";
 export { stdoutError } from "./lib/stdout-owner.js";

@@ -10,12 +10,12 @@
  *     second answer to "what does this source compile to" with no way to notice the disagreement.
  *
  *   - THE EVALUATOR CHOICE, made by naming the worker entry and refusing every alternative. The
- *     entry is the compiled `worker-entry.js` of the installed `@cotal-ai/lang` — the file whose
- *     `lockdown()` and zero-endowment Compartment the engine suite grades — resolved through the
- *     package's own exports map. There is no in-process route here on purpose: evaluating the
- *     module in this process would either lock down the daemon's own realm or skip confinement,
- *     and both are decisions nobody made. A missing artifact is a loud refusal naming the build
- *     step, never a quiet fall back to the walker.
+ *     entry comes from the compiled `@cotal-ai/lang` package, whose `lockdown()` and
+ *     zero-endowment Compartment the engine suite grades. The host retains the bundled entry
+ *     at initialization so a fresh worker does not need the old files. Evaluating the module in
+ *     this process would either lock down the daemon's own realm or skip confinement,
+ *     and both are decisions nobody made. A missing, unreadable or mismatched retained entry
+ *     stops initialization and names the file and build step.
  *
  *   - WHERE THE EFFECTS LIVE. The driver's handler is a live object (sockets, a mesh client, a
  *     lease-bound appender), so the run uses the BRIDGED route: handler and durable store stay in
@@ -31,7 +31,8 @@
  * into an error carrying the same name, code and message it failed with inside the thread.
  */
 
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   EffectError,
@@ -50,7 +51,10 @@ import {
   type JournalEntry,
   type JournalStore,
   type RunPins,
+  type EffectCeilings,
   type RunResult,
+  type RunOptions,
+  type WorkerRun,
   type WorkerRunFailed,
 } from "@cotal-ai/lang";
 
@@ -73,6 +77,7 @@ import {
 const STOP_POLL_MS = 100;
 
 interface EngineHostRequest {
+  readonly compiledVersion?: import("@cotal-ai/lang").CompiledLanguageVersion;
   readonly source: string;
   readonly runId: string;
   readonly pins: RunPins;
@@ -83,76 +88,63 @@ interface EngineHostRequest {
   /** The journal's result bound (L5006). The journal it bounds is built in the thread, so it crosses as data. */
   readonly resultBytes?: number;
   readonly shouldStop: () => string | undefined;
+  readonly beforeEffect?: RunOptions["beforeEffect"];
   readonly cancellation?: RootCancellationSource;
   readonly file?: string;
   readonly seed?: string;
   readonly effectCeiling?: number;
+  readonly ceilings?: EffectCeilings;
   readonly stepBudget?: number;
   readonly onLog?: (line: { readonly scope: string; readonly values: readonly unknown[] }) => void;
 }
 
-/**
- * The compiled worker entry of the installed `@cotal-ai/lang`, and the refusal when it is absent.
- *
- * `import.meta.resolve` answers from the exports map without touching the disk, so existence is
- * checked here: in this repo the artifact exists only after `pnpm --filter @cotal-ai/lang
- * build:emit`, and a driver that cannot name a confined evaluator does not get to invent one.
- */
+function captureWorkerEntry(): URL {
+  let file = "@cotal-ai/lang/dist/engine/worker-entry.retained.js";
+  try {
+    const entry = import.meta.resolve("@cotal-ai/lang/engine/worker-entry");
+    file = fileURLToPath(new URL("worker-entry.retained.js", entry));
+    const bytes = readFileSync(file);
+    const newline = bytes.indexOf(0x0a);
+    const { version } = JSON.parse(readFileSync(new URL("../../package.json", entry), "utf8"));
+    const code = bytes.subarray(newline + 1);
+    const digest = createHash("sha256").update(code).digest("hex");
+    if (newline < 0 || !code.length || typeof version !== "string" || !version.trim()
+      || bytes.subarray(0, newline).toString("utf8") !== `// retained worker ${JSON.stringify(version)} ${digest}`)
+      throw new Error("the artifact does not match the installed language package or its build checksum");
+    return new URL(`data:text/javascript;base64,${code.toString("base64")}`);
+  } catch (cause) {
+    throw new Error(`Could not load the retained workflow worker at ${file}. Rebuild it with \`pnpm --filter @cotal-ai/lang build\` or reinstall the release.`, { cause });
+  }
+}
+
+const capturedWorkerEntry = captureWorkerEntry();
+
+/** Use the stock entry captured and checked at host initialization. */
 export function resolveWorkerEntry(): URL {
-  const url = new URL(import.meta.resolve("@cotal-ai/lang/engine/worker-entry"));
-  if (!existsSync(fileURLToPath(url))) {
-    throw new Error(
-      `the compiled engine's worker entry is not built: ${fileURLToPath(url)} does not exist. ` +
-        `The version-2 engine runs only the compiled artifact (its thread cannot load TypeScript sources); ` +
-        `build it with \`pnpm --filter @cotal-ai/lang build:emit\`.`,
-    );
-  }
-  return url;
+  return capturedWorkerEntry;
 }
 
-/**
- * A store wrapper that remembers the failure it threw, so the class the thread reports back as
- * L5010 can be rebuilt from the facts THIS process witnessed rather than parsed out of a message.
- */
-class WitnessedStore implements JournalStore {
-  failure?: { entry: JournalEntry; reason: Error };
-
-  /** `beforeAppend` is the stop check riding the append: every effect begins with a pending append
-   *  and ends with a settled one, so asking here is the walker's own between-effects granularity. */
-  constructor(
-    private readonly inner: JournalStore,
-    private readonly beforeAppend: () => void,
-  ) {}
-
-  async append(entry: JournalEntry): Promise<void> {
-    this.beforeAppend();
-    try {
-      await this.inner.append(entry);
-    } catch (e) {
-      this.failure = { entry, reason: e as Error };
-      throw e;
-    }
-  }
-}
-
-function rehydrate(failed: WorkerRunFailed, store: WitnessedStore): Error {
+function rehydrate(failed: WorkerRunFailed, worker: WorkerRun): Error {
   switch (failed.class) {
-    case "rejected":
-      // The append that failed happened in this process; the thread's L5010 is its reflection. A
-      // reflection with no witnessed failure behind it means the two sides disagree about what
-      // happened, and that is said rather than papered over with a parsed message.
-      if (store.failure === undefined) {
+    case "rejected": {
+      // The append that failed happened in this process; the thread's L5010 is its reflection. A run can
+      // lose several, and the thread says which one ended it. A reflection with no refused append
+      // behind it means the two sides disagree about what happened, and that is said rather than
+      // papered over with a parsed message.
+      const refused = failed.append === undefined ? undefined : worker.refused(failed.append);
+      if (refused === undefined) {
         return new Error(
-          `the engine thread reported L5010 (journal append rejected) but this host's store recorded no failed append; the run cannot be graded: ${failed.message}`,
+          `the engine thread reported L5010 (journal append rejected) but this host's store recorded no such failed append; the run cannot be graded: ${failed.message}`,
         );
       }
-      return new JournalAppendRejected(journalEntryKeyString(store.failure.entry), store.failure.entry.state, store.failure.reason);
+      return new JournalAppendRejected(journalEntryKeyString(refused.entry), refused.entry.state, refused.reason, refused.entry.status);
+    }
     case "too-large":
       return new EffectResultTooLarge(failed.stepKey, failed.bytes, failed.bound);
     case "cancelled":
       return new Cancelled(failed.reason);
     case "released":
-      return new RunReleased(failed.reason);
+      return new RunReleased(failed.reason, failed.pending === true, failed.handover === true);
     case "held":
       return new RunHeld(failed.step, failed.reason, failed.pending);
     // An effect failure carries its domain across whole, because callers branch on `kind` exactly as
@@ -179,10 +171,15 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
   // fire before the assignment. Publishing is idempotent and the reason is read where the run has
   // always read it.
   let publish: (reason: string) => void = () => {};
-  const store = new WitnessedStore(req.store, () => {
-    const reason = req.shouldStop();
-    if (reason !== undefined) publish(reason);
-  });
+  // The stop check rides the append: every effect begins with a pending append and ends with a
+  // settled one, so asking here is the walker's own between-effects granularity.
+  const store: JournalStore = {
+    append: async (entry) => {
+      const reason = req.shouldStop();
+      if (reason !== undefined) publish(reason);
+      await req.store.append(entry);
+    },
+  };
 
   const worker = runInWorker(
     {
@@ -190,15 +187,17 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
       module,
       runId: req.runId,
       handler: "bridged",
+      ...(req.compiledVersion !== undefined ? { compiledVersion: req.compiledVersion } : {}),
       pins: req.pins,
       entries: req.entries,
       ...(req.resultBytes !== undefined ? { resultBytes: req.resultBytes } : {}),
       ...(req.file !== undefined ? { file: req.file } : {}),
       ...(req.seed !== undefined ? { seed: req.seed } : {}),
       ...(req.effectCeiling !== undefined ? { effectCeiling: req.effectCeiling } : {}),
+      ...(req.ceilings !== undefined ? { ceilings: req.ceilings } : {}),
       ...(req.stepBudget !== undefined ? { stepBudget: req.stepBudget } : {}),
     },
-    { entry, bridge: { handler: req.handler, store }, ...(req.onLog !== undefined ? { onLog: req.onLog } : {}) },
+    { entry, bridge: { handler: req.handler, store, ...(req.beforeEffect !== undefined ? { beforeEffect: req.beforeEffect } : {}) }, ...(req.onLog !== undefined ? { onLog: req.onLog } : {}) },
   );
   publish = (reason) => worker.stop(reason);
   const unsubscribe = req.cancellation?.subscribe((reason) => worker.cancel(reason));
@@ -230,7 +229,7 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
   try {
     const result = await worker.done;
     if (pollFault !== undefined) throw pollFault;
-    if (!result.ok) throw rehydrate(result, store);
+    if (!result.ok) throw rehydrate(result, worker);
     return {
       value: result.value,
       journal: new Journal({ run: req.runId, entries: result.entries }),

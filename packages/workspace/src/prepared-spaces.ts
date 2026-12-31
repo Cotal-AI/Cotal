@@ -1,5 +1,5 @@
 import { basename, isAbsolute, join } from "node:path";
-import { readFileSync, readdirSync, rmSync, statSync, type Stats } from "node:fs";
+import { accessSync, constants, readFileSync, readdirSync, rmSync, statSync, type Stats } from "node:fs";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { spaceFromSegment, spaceSegment } from "./auth-paths.js";
 import { MeshRegistryError, canonicalRoot, homeCotalDir, isMeshRegistryError, registryRecordDirectory } from "./mesh-registry.js";
@@ -7,6 +7,7 @@ import { recordOperationWarning, type OutputWarning } from "./output.js";
 import { prepareCotalHomeForWrite } from "./protected-records.js";
 import { localWriteFailure } from "./local-write.js";
 import { shellPath } from "./local-record-source.js";
+import { migrateProjectTrust } from "./trusted-projects.js";
 
 /**
  * A local space `cotal space create` prepared and no `cotal up` has started: its name and root.
@@ -22,6 +23,31 @@ export interface PreparedSpace {
   readonly root: string;
   /** ISO timestamp of when it was prepared. */
   readonly ts: string;
+}
+
+export type ProjectRootProblem = "missing" | "not-directory" | "inaccessible";
+
+/** Whether this account can reach and enter the recorded project directory. */
+export function projectRootProblem(path: string): ProjectRootProblem | undefined {
+  try {
+    if (!statSync(path).isDirectory()) return "not-directory";
+    accessSync(path, constants.X_OK);
+    return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" ? "missing" : code === "ENOTDIR" ? "not-directory" : "inaccessible";
+  }
+}
+
+/** An unavailable path that cannot contain the original project's journal. */
+export function projectRootDisplaced(problem: ProjectRootProblem | undefined): boolean {
+  return problem === "missing" || problem === "not-directory";
+}
+
+export function projectRootProblemText(problem: ProjectRootProblem): string {
+  if (problem === "missing") return "no longer exists";
+  if (problem === "not-directory") return "is not a directory";
+  return "could not be accessed";
 }
 
 export function preparedSpacesDir(): string {
@@ -46,6 +72,11 @@ export function readPreparedSpaces(): { spaces: PreparedSpace[]; unusable: MeshR
   } catch (e) {
     const dir = preparedSpacesDir(), code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return { spaces: [], unusable: [] };
+    if (code === "EACCES" || code === "EPERM") {
+      const summary = `this account cannot list the prepared spaces folder ${dir} (${code})`;
+      const remedy = `restore this account's access to list and enter ${shellPath(dir)}, then retry. The prepared spaces are kept.`;
+      throw new MeshRegistryError(dir, `${summary}. ${remedy}`, { cause: e, summary, remedy, refusal: "PERMISSION_DENIED" });
+    }
     // Something other than a folder at its path holds no records: moving it aside loses none. A
     // folder above it that is not one fails the stat too, and is the read failure below.
     let stat: Stats | undefined;
@@ -150,6 +181,7 @@ export function recordPreparedSpace(p: PreparedSpace): string {
   const file = preparedFile(p.space);
   try {
     prepareCotalHomeForWrite();
+    migrateProjectTrust(true);
     mkSecretDir(preparedSpacesDir());
     writeSecretFileAtomic(file, JSON.stringify(p, null, 2));
   } catch (error) { throw localWriteFailure(error, file, { requested: p.space }); }

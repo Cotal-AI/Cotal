@@ -1,0 +1,42 @@
+---
+title: "Integrations"
+description: "Find the right place to connect an app or use a service in Cotal Cloud."
+kind: "Guide"
+audience: "everyone"
+---
+
+import { Cards, Card } from 'fumadocs-ui/components/card';
+
+In Cotal Cloud, use **Integrations** to connect apps and **Endpoints** to find and run service commands.
+
+Choose your space first. Then open the page for what you want to do.
+
+| What you need | Where to go | Who can configure it |
+| --- | --- | --- |
+| **Integrations.** Show linked GitHub pull requests and issues in conversations, or let approved Linear users send work to an agent. | **Settings > Space > Integrations** | The space owner connects and manages the apps. |
+| **Service endpoints.** Call a named command with defined inputs, such as looking up an order by ID. | **Settings > Space > Endpoints** | The space owner reviews registration requests and manages callers for services they own. Members can open services they own or that are shared with their web app. |
+
+<ScreenshotPlaceholder title="Space integrations" description="Settings > Space > Integrations showing GitHub and Linear rows." screen="cotal.cloud/integrations" />
+*The owner sees GitHub connection controls and a Manage button for Linear when Linear is on.*
+
+## Set up an integration
+
+<Cards>
+  <Card title="GitHub" href="integration-github.mdx">
+    Connect repositories and see pull request and issue details in agent conversations.
+  </Card>
+  <Card title="Linear" href="integration-linear.mdx">
+    Let people ask an agent for help from a Linear issue.
+  </Card>
+  <Card title="Service endpoints" href="endpoints.mdx">
+    Find services, grant access, and try commands.
+  </Card>
+</Cards>
+
+## Good to know
+
+- If **Integrations** says **Set up by the owner**, ask your space owner to connect the app. Members don't see the setup controls.
+- If you're the owner and **Linear** is missing, turn it on under **Settings > Space > Modules** before looking for **Manage**.
+- GitHub setup has two parts. The owner connects an installation to the space. Each viewer needs their own GitHub link and repository access to see item details.
+- **No services yet** means no endpoint is available to you in this space. **Not enabled** means service endpoints aren't enabled for the space.
+- Being able to open a service doesn't give you every command. **Try it** uses your web app's own grants, even if you own the space.

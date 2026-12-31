@@ -1,3 +1,4 @@
 # The manager's instance liveness lease: acquire for every row a failed create finds, release at
-# the broker's revision, and the stop fence, against a stub endpoint.
+# the broker's revision, and the stop fence, against a stub endpoint; and the acquire against a real
+# broker for a predecessor row that is gone when it is read back.
 smoke:instance-lease

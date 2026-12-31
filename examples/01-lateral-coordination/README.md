@@ -23,7 +23,7 @@ configuration you choose.
 
 - **Join in one command:** an endpoint joins a space and appears in presence.
 - **Presence and discovery:** see who's present, their role, and live state
-  (`idle` / `waiting` / `working` / `offline`).
+  (`idle` / `waiting` / `working` / `asleep` / `offline`).
 - **Addressability:** all three delivery modes: **multicast** (broadcast to a channel),
   **unicast** (DM one peer), and **anycast** (reach *any one* of a role).
 - **Live state:** watch a peer flip to `working` / `waiting` and back.

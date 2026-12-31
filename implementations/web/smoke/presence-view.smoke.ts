@@ -113,7 +113,7 @@ const entry = (id: string, name: string, status: RosterEntry["status"], extra: P
     rows.length === 5 && rows.every((r) => r.status !== "offline"), rows.map((r) => r.name));
   ok("2.7 rows sort waiting first, then working, then idle, each by name (the old working-first order is replaced on purpose)",
     JSON.stringify(rows.map((r) => r.name)) === JSON.stringify(["cat", "dan", "amy", "bob", "zed"])
-      && JSON.stringify(STATUS_ORDER) === JSON.stringify(["waiting", "working", "idle", "offline"]),
+      && JSON.stringify(STATUS_ORDER) === JSON.stringify(["waiting", "working", "idle", "asleep", "offline"]),
     rows.map((r) => `${r.status}:${r.name}`));
   const all = rosterRows(roster, { includeOffline: true });
   ok("2.8 includeOffline keeps offline rows, last", all.length === 6 && all[5]?.name === "ann", all.map((r) => r.name));
@@ -124,14 +124,17 @@ const entry = (id: string, name: string, status: RosterEntry["status"], extra: P
   const amy = rows.find((r) => r.id === "local.amy");
   ok("2.10 a row carries activity, attention and statusSince", amy?.activity === "reviewing" && amy?.attention === "focus" && amy?.statusSince === 5, amy);
   ok("2.11 statusCounts counts every status over the rows it is given",
-    JSON.stringify(statusCounts(all)) === JSON.stringify({ working: 2, waiting: 2, idle: 1, offline: 1 }), statusCounts(all));
-  // The wire can carry a status outside the four. It is counted toward none of them and sorts last.
+    JSON.stringify(statusCounts(all)) === JSON.stringify({ working: 2, waiting: 2, idle: 1, asleep: 0, offline: 1 }), statusCounts(all));
+  const sleepers = rosterRows([...roster, entry("local.sleeper", "sleeper", "asleep", { ts: 0 })], { includeOffline: true });
+  ok("an asleep row keeps its own status, sorts before offline and is not a running heartbeat",
+    sleepers.at(-2)?.status === "asleep" && statusCounts(sleepers).asleep === 1 && oldestLiveBeat(sleepers) === 1);
+  // An unknown status received by the dashboard counts toward none and sorts last.
   const odd = [...roster, entry("local.eve", "eve", "paused" as RosterEntry["status"])];
   const oddCounts = statusCounts(rosterRows(odd, { includeOffline: true }));
-  ok("2.11b statusCounts ignores a status outside the four, so no count is NaN and the four are unchanged",
-    JSON.stringify(oddCounts) === JSON.stringify({ working: 2, waiting: 2, idle: 1, offline: 1 }), oddCounts);
+  ok("2.11b statusCounts ignores an unknown status without changing other counts",
+    JSON.stringify(oddCounts) === JSON.stringify({ working: 2, waiting: 2, idle: 1, asleep: 0, offline: 1 }), oddCounts);
   const oddRows = rosterRows(odd);
-  ok("2.11c rosterRows sorts a status outside the four after every known one, not first",
+  ok("2.11c rosterRows sorts an unknown status after every known one, not first",
     oddRows.at(-1)?.name === "eve" && oddRows[0]?.name === "cat", oddRows.map((r) => `${r.status}:${r.name}`));
   ok("2.12 waiting() returns the waiting rows", waiting(rows).map((r) => r.name).join() === "cat,dan", waiting(rows));
   ok("2.13 oldestLiveBeat is the stalest heartbeat among live rows, never an offline one",

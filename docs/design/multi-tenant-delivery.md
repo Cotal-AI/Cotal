@@ -4,7 +4,7 @@ Status: implemented. `openDeliveryLane` is in `implementations/delivery/src/deli
 `runDeliveryHost` is in `implementations/delivery/src/delivery-host.ts`, and the manifest grammar
 and reconcile loop are `runSpaceHost` in `packages/workspace/src/space-host.ts`, which the auth
 callout host now runs on too. `cotal deliver --spaces <manifest>` is documented under
-[server daemons](../cli.mdx#server-daemons). SPEC Appendix B was amended in the same change.
+[server daemons](../cli-services.mdx#server-daemons). SPEC Appendix B was amended in the same change.
 `pnpm smoke:delivery-multi-space` drives three spaces through one process on a live broker. The
 shipped code settles or extends the text below in six places:
 
@@ -203,9 +203,10 @@ which name one space's credential, and the `pending` read. The N=1 shard rule ap
 today. `--root` names the root holding every space's credentials; without it the nearest `.cotal/`
 above the working directory is chosen once at start.
 
-Each lane prints the lines a single-space daemon prints, prefixed with `[<space>] `, so sixteen
-lanes on one stderr stay readable. The host prints one line per lane opened, closed or lost, and
-one ready line naming the spaces it serves.
+Each lane prints the same lines as a single-space daemon. The host adds a `[<space>]` prefix to each
+line except the hourly connection report. It writes one unprefixed report line per space per hour.
+The host prints one line per lane opened, closed or lost, and one ready line naming the spaces it
+serves.
 
 `deliver` is a deprecated entry. Its warning today names `cotal service start delivery`, which has
 no multi-space form, so a run with `--spaces` is told to keep `cotal deliver` for that flag, the way

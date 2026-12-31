@@ -28,11 +28,13 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
-  mintLifecycleUid, standaloneConnectOpts, principalKey, DEV_OWNER, credentialIdOf,
-  epAuthBucket, epcredFamilyPrefix, sessionsBucket,
+  mintLifecycleUid, standaloneConnectOpts, principalKey, DEV_OWNER, credentialIdOf, EpEnvelopeError,
+  epAuthBucket, epcredFamilyPrefix, sessionsBucket, recordsBucket, recordStatusKey, RECORD_KINDS,
+  parseServiceStatus, signArtifact, verifyArtifactSignature, type ServiceStatus, type SignerAnchor,
 } from "@cotal-ai/core";
 import { authDir, saveSpaceAuth } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
+import { kvManagerSessionLedger } from "../src/session/plane.js";
 import { MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -70,6 +72,16 @@ try {
   await setupSpaceStreams({ servers: SERVERS, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
 
   mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot });
+  // Count the status writes the session signer makes after registration. None at boot means the
+  // registration's own first status carried the anchor.
+  const S = (mgr as unknown as { servePlane: {
+    sessionSigner: { keyId: string; sign(input: Uint8Array): Uint8Array; anchors(now?: number): SignerAnchor[]; renew(publish: (anchors: SignerAnchor[]) => Promise<void>, now?: number): Promise<string | undefined> };
+    publishSessionAnchors(anchors: readonly SignerAnchor[]): Promise<void>;
+    serviceServe: { grant: { epoch: number } };
+  } }).servePlane;
+  let anchorPublishes = 0;
+  const publishSessionAnchors = S.publishSessionAnchors.bind(S);
+  S.publishSessionAnchors = (anchors) => { anchorPublishes++; return publishSessionAnchors(anchors); };
   await mgr.start();
   const M = mgr as unknown as {
     managerInstanceId: string;
@@ -136,6 +148,105 @@ try {
     };
     check("CONFINEMENT the session-ledger cred CAN leader-read its OWN sessions bucket", await msgGet(sessionsBucket(space), "session.probe"));
     check("CONFINEMENT the session-ledger cred is broker-DENIED a read of the AUTH bucket (creds/gates unreachable — the §13.9 subject-blindness fix)", !(await msgGet(epAuthBucket(space), "cred.probe.probe")));
+
+    // REFUSED CREATE. The grant writes `session.<iid>.*` and nothing else, so a ledger pointed at
+    // ANOTHER instance's subtree is refused by the broker at publish. The answer a refused create
+    // gives is the whole point: `exists` means the one-use was burned by a racing writer, and the
+    // caller renders that into "a fresh sessionId never repeats". A write that never reached the
+    // stream must not produce that sentence, because nothing was recorded and the id is untouched.
+    //
+    // This drives the REAL adapter against a REAL broker refusal rather than a thrown stub, so it
+    // measures the classification on the path a manager actually takes.
+    {
+      const foreignIid = mintLifecycleUid();
+      const sessKv = await new Kvm(swNc).open(sessionsBucket(space));
+      const foreign = kvManagerSessionLedger(sessKv, foreignIid);
+      const row = { sessionId: mintLifecycleUid(), state: "issuing" } as unknown as Parameters<typeof foreign.createIssuing>[0];
+      let answer: unknown, thrown: unknown;
+      try { answer = await foreign.createIssuing(row); } catch (e) { thrown = e; }
+      check("REFUSED CREATE a create the grant does not carry is not reported as `exists`", answer !== "exists", { answer });
+      check("REFUSED CREATE it throws, and says the write did not execute rather than that the id was taken",
+        thrown instanceof EpEnvelopeError && thrown.code === "permission-denied" && thrown.outcome === "not-executed",
+        { code: (thrown as { code?: unknown })?.code, outcome: (thrown as { outcome?: unknown })?.outcome });
+      // The control: the SAME adapter against its OWN subtree still creates, so the cell above is
+      // measuring the refusal and not an adapter that cannot write at all.
+      const own = kvManagerSessionLedger(sessKv, iid);
+      const ownRow = { sessionId: mintLifecycleUid(), state: "issuing" } as unknown as Parameters<typeof own.createIssuing>[0];
+      check("REFUSED CREATE (control) the same adapter still creates inside its own subtree", await own.createIssuing(ownRow) === "created");
+      // The OTHER control, and the one the narrowing could break. `exists` is now reached only
+      // through `isCasLoss`, so if that predicate did not match what the KV client raises for a
+      // create on a key that is already there, a genuine duplicate would THROW instead. That
+      // breaks core's one authenticated exception: a holder whose redemption response was lost
+      // retries the same call and must re-release the same credential. Create the SAME row twice.
+      check("REFUSED CREATE (control) a real duplicate still answers `exists`, so the lost-response replay survives",
+        await own.createIssuing(ownRow) === "exists");
+    }
+  }
+
+  // ── ANCHORS: the session signing key's anchors ride in the manager's own service status ─────
+  {
+    const recordsKv = await new Kvm(execNc).open(recordsBucket(space));
+    const statusKey = recordStatusKey(RECORD_KINDS.svc, [MANAGER_ENDPOINT, iid]);
+    const readStatus = async (): Promise<{ status: ServiceStatus; revision: number }> => {
+      const entry = await recordsKv.get(statusKey);
+      return { status: parseServiceStatus(JSON.parse(dec.decode(entry!.value))), revision: entry!.revision };
+    };
+    const keyIds = (status: ServiceStatus) => ((status.sessionAnchors ?? []) as SignerAnchor[]).map((anchor) => anchor.keyId);
+    const anchorOf = (status: ServiceStatus, keyId: string) => ((status.sessionAnchors ?? []) as SignerAnchor[]).find((anchor) => anchor.keyId === keyId);
+    // A signature made now by the signing key, checked against an anchor read from the status.
+    const verifies = (anchor: SignerAnchor | undefined): boolean => {
+      if (!anchor) return false;
+      const signed = signArtifact({ probe: "session-anchor" }, { sign: (input) => S.sessionSigner.sign(input) });
+      try { verifyArtifactSignature(signed, anchor); return true; } catch { return false; }
+    };
+    const g0 = `mgr-sessions-${M.servePlane.sessionLedgerIdentity!.id.slice(0, 12)}`;
+    const boot = await readStatus();
+    check("ANCHORS the registration's own status names the signing key's anchor, with no later write",
+      anchorPublishes === 0 && keyIds(boot.status).join() === g0 && S.sessionSigner.keyId === g0, { anchorPublishes, keyIds: keyIds(boot.status) });
+    check("ANCHORS that status is this incarnation's, keeps its connector rows, and the anchor holds the sessions role",
+      boot.status.epoch === S.serviceServe.grant.epoch && Array.isArray(boot.status.connectors) && anchorOf(boot.status, g0)?.roles.join() === "sessions", boot.status);
+    check("ANCHORS a signature of the signing key verifies against the published anchor", verifies(anchorOf(boot.status, g0)));
+
+    const HOUR = 60 * 60 * 1000;
+    const later = Date.now() + 9 * HOUR; // past a third of the key's 24h window
+    const rotated = await S.sessionSigner.renew((anchors) => S.publishSessionAnchors(anchors), later);
+    const renewed = await readStatus();
+    check("ANCHORS a renewal publishes the next anchor beside the one still inside its overlap",
+      rotated === `${g0}-g1` && anchorPublishes === 1 && keyIds(renewed.status).join() === `${g0},${g0}-g1`, { rotated, keyIds: keyIds(renewed.status) });
+    check("ANCHORS the renewed key signs once its anchor is in the status",
+      S.sessionSigner.keyId === `${g0}-g1` && verifies(anchorOf(renewed.status, `${g0}-g1`)) && !verifies(anchorOf(renewed.status, g0)));
+    check("ANCHORS the renewal keeps every other status field",
+      renewed.revision > boot.revision && renewed.status.state === boot.status.state && renewed.status.epoch === boot.status.epoch &&
+        renewed.status.observedSpecRevision === boot.status.observedSpecRevision && JSON.stringify(renewed.status.connectors) === JSON.stringify(boot.status.connectors), renewed.status);
+
+    let refused = false;
+    await S.sessionSigner.renew(async () => { throw new Error("status write refused"); }, later + 9 * HOUR).catch(() => { refused = true; });
+    const afterFailure = await readStatus();
+    check("ANCHORS a renewal whose publish fails keeps the current key signing and leaves the status as it was",
+      refused && S.sessionSigner.keyId === `${g0}-g1` && afterFailure.revision === renewed.revision && verifies(anchorOf(afterFailure.status, `${g0}-g1`)));
+    let attempts = 0;
+    const held = await S.sessionSigner.renew(async () => { attempts++; }, later + 9 * HOUR + 1_000);
+    check("ANCHORS a failed publish holds off the next attempt", held === undefined && attempts === 0);
+    const retried = await S.sessionSigner.renew((anchors) => S.publishSessionAnchors(anchors), later + 9 * HOUR + 61_000);
+    const last = await readStatus();
+    check("ANCHORS the attempt after the hold-off publishes and then signs, under a key id never used before",
+      retried === `${g0}-g3` && S.sessionSigner.keyId === retried && keyIds(last.status).join() === `${g0},${g0}-g1,${g0}-g3` && verifies(anchorOf(last.status, `${g0}-g3`)),
+      { retried, keyIds: keyIds(last.status) });
+
+    // A status write that leaves out the key in use. Nothing in the product makes one today.
+    const throwsOnSign = (): string | undefined => {
+      try { S.sessionSigner.sign(new Uint8Array([1])); return undefined; } catch (e) { return e instanceof Error ? e.message : String(e); }
+    };
+    const full = last.status.sessionAnchors as SignerAnchor[];
+    await S.publishSessionAnchors(full.filter((anchor) => anchor.keyId !== retried));
+    const dropped = await readStatus();
+    const refusal = throwsOnSign();
+    await S.publishSessionAnchors(full);
+    const restored = await readStatus();
+    check("ANCHORS the key in use does not sign while the status carries no anchor for it, and signs again once the status names it",
+      !keyIds(dropped.status).includes(retried!) && /has no anchor in this manager's service status/.test(refusal ?? "") &&
+        keyIds(restored.status).includes(retried!) && throwsOnSign() === undefined && verifies(anchorOf(restored.status, retried!)),
+      { dropped: keyIds(dropped.status), refusal, restored: keyIds(restored.status) });
   }
 
   console.log(`\nsession-ledger-family smoke: ${pass} passed, ${fail} failed`);

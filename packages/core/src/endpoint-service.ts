@@ -26,8 +26,8 @@ import { isSupervisorWrite, type SupervisorWriteGrant } from "./endpoint-supervi
 import { EVICT_PRINCIPALS_MAX } from "./evict.js";
 import type { EpRegistrationState } from "./endpoint-verbs.js"; // type-only: the runtime graph stays verbs → service
 import { ISSUANCE_GATE_OP_KINDS, type EndpointRepairCursor } from "./lifecycle-state.js";
-import { type ServiceSpec, type ServiceStatus, SERVICE_READY, SERVICE_EXITED, SERVICE_ESCALATED, SERVICE_RESTART_HISTORY_FIELD, SERVICE_RETIRED_MARK_FIELD, parseServiceSpec, parseServiceStatus, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
-import { type EpServeGrant, authorizeServeGrant, type EpGateSuccessor, type EpIssuanceBarrier } from "./endpoint-service-grant.js";
+import { type ServiceSpec, type ServiceStatus, SERVICE_READY, SERVICE_EXITED, SERVICE_ESCALATED, SERVICE_RESTART_HISTORY_FIELD, SERVICE_RETIRED_MARK_FIELD, SERVICE_SESSION_ANCHORS_FIELD, parseServiceSpec, parseServiceStatus, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
+import { type EpServeGrant, authorizeServeGrant, type EpGateSuccessor, type EpIssuanceBarrier, type EpServeLedgerRow, type RecoveredLegacyKey } from "./endpoint-service-grant.js";
 export * from "./endpoint-service-grant.js";
 export * from "./endpoint-service-spec.js";
 
@@ -380,13 +380,15 @@ export async function registerServiceInstance(
     const gov = await readEndpointGovernance(kv, spec.endpoint);
     let holdsSlot = false;
     if (gov.provisional) {
-      if (resuming) {
-        if (gov.provisional.instanceId !== args.instanceId || gov.provisional.generation !== obs.generation)
+      // A resumed registration that finds another one here never took the slot under this freeze: while its gate stays frozen,
+      // nobody can take the slot from it. So it waits or reclaims like a first attempt, and its gate stays frozen meanwhile.
+      if (gov.provisional.instanceId !== args.instanceId)
+        await assertForeignSlotIsOrphaned(gov.provisional, spec.endpoint, args.observeHolderGeneration);
+      else if (resuming) {
+        if (gov.provisional.generation !== obs.generation)
           throw new EpEnvelopeError("unavailable", `the resumed registration no longer holds endpoint "${spec.endpoint}" governance at generation ${obs.generation}; the gate stays frozen for reconciliation (SPEC 13.7/13.1)`);
         holdsSlot = true;
-      } else if (gov.provisional.instanceId !== args.instanceId)
-        await assertForeignSlotIsOrphaned(gov.provisional, spec.endpoint, args.observeHolderGeneration);
-      else if (gov.provisional.generation >= obs.generation)
+      } else if (gov.provisional.generation >= obs.generation)
         throw new EpEnvelopeError("internal", `the governance slot for endpoint "${spec.endpoint}" is held by this very instance at generation ${gov.provisional.generation} while its gate is frozen at ${obs.generation}; a live slot under a re-frozen gate cannot exist (every retry freezes at an advanced generation); reconcile the head before registering (SPEC 13.7)`);
       // else: this instance's OWN orphan from an aborted earlier attempt (the gate has reopened
       // past its stamp since) — the slot-take below replaces it.
@@ -415,7 +417,7 @@ export async function registerServiceInstance(
       // createRecordEntry/updateRecordEntry translate the broker CAS loss (err_code 10071/10164)
       // into EpEnvelopeError("conflict") — classify on THAT, the numeric code never reaches here.
       if (e instanceof EpEnvelopeError && e.code === "conflict")
-        throw new EpEnvelopeError("conflict", `a concurrent registration for endpoint "${spec.endpoint}" took the governance slot first (a definite no-write CAS loss); re-read and re-decide (SPEC 13.7/13.8)`);
+        throw new GovernanceSlotCasLost(spec.endpoint);
       throw new EpEnvelopeError("unavailable", `the governance slot-take for endpoint "${spec.endpoint}" is ambiguous; the registration aborts before any spec write and the gate reopens; a committed-but-unacked slot self-orphans at the reopened generation and this instance's retry replaces it (SPEC 13.7): ${(e as Error)?.message ?? String(e)}`);
     }
   } catch (err) {
@@ -436,57 +438,7 @@ export async function registerServiceInstance(
   //    that was never verified gone, so eviction must not skip it (§13.1).
   let progressRevision: number | null = null;
   try {
-    const family = await args.barrier.enumerate();
-    // Independent row CASes overlap so historical renewals do not cost two serial round trips
-    // apiece. Drain the whole bounded batch, including synchronous throws, before any refusal
-    // or eviction. A failed batch leaves completed revocations durable and the gate frozen.
-    const active = family.filter((row) => row.state === "active");
-    let revoked = family.length - active.length;
-    args.barrier.onRevocationProgress?.({ revoked, total: family.length });
-    const revokeConcurrency = 16;
-    for (let i = 0; i < active.length; i += revokeConcurrency) {
-      const results = await Promise.allSettled(active.slice(i, i + revokeConcurrency).map(async (row) => args.barrier.revoke(row)));
-      for (const result of results) if (result.status === "rejected") throw result.reason;
-      revoked += results.length;
-      args.barrier.onRevocationProgress?.({ revoked, total: family.length });
-    }
-    const holders = [...new Set(family.map((row) => row.holderPrincipal))].sort();
-    const opId = args.barrier.operationId ?? obs.op?.opId;
-    let progress: EndpointRepairCursor | undefined;
-    if (args.barrier.progress && opId) {
-      progress = { v: 1, opId, freezeToken: token, holders, verified: [] };
-      const stored = await args.barrier.progress.load();
-      if (
-        stored
-        && stored.cursor.opId === progress.opId
-        && stored.cursor.freezeToken === progress.freezeToken
-        && stored.cursor.holders.length === holders.length
-        && stored.cursor.holders.every((h, i) => h === holders[i])
-      ) {
-        progress = stored.cursor;
-        progressRevision = stored.revision;
-      } else {
-        progressRevision = await args.barrier.progress.save(progress, stored?.revision ?? null);
-      }
-    }
-    const verified = new Set(progress?.verified ?? []);
-    const pending = holders.filter((h) => !verified.has(h));
-    // Each bounded sweep is recorded before the next starts, so a family whose sweeps outlast one
-    // registration executor still advances, and a refused later sweep keeps the earlier verdicts.
-    for (let i = 0; i < pending.length; i += EVICT_PRINCIPALS_MAX) {
-      const sweep = pending.slice(i, i + EVICT_PRINCIPALS_MAX);
-      const gone = await args.barrier.evict(sweep);
-      if (gone.length !== sweep.length)
-        throw new Error(`the evictor answered ${gone.length} verdict(s) for ${sweep.length} holder(s)`);
-      const evicted = sweep.filter((_, j) => gone[j] === true);
-      if (args.barrier.progress && progress && evicted.length > 0) {
-        progress = { ...progress, verified: [...progress.verified, ...evicted].sort() };
-        progressRevision = await args.barrier.progress.save(progress, progressRevision);
-      }
-      const unverified = sweep.filter((_, j) => gone[j] !== true);
-      if (unverified.length > 0)
-        throw new Error(`principal(s) ${unverified.map((h) => `"${h}"`).join(", ")} not verified evicted`);
-    }
+    progressRevision = await revokeAndEvictSupersededFamily(args.barrier, token, args.barrier.operationId ?? obs.op?.opId);
   } catch (err) {
     throw new EpEnvelopeError("unavailable", `re-registration could not revoke + verify-evict the superseded serve family; the gate is left frozen for reconciliation, no new spec published (SPEC 13.1): ${(err as Error)?.message ?? String(err)}`);
   }
@@ -560,6 +512,203 @@ export async function registerServiceInstance(
     catch { /* gate is already open; a stale freeze-bound cursor is safe to retain */ }
   }
   return { registrationRevision: newRev, processEpoch };
+}
+
+/** A row written before keys were recorded is past revocation once its credential has expired by this
+ *  margin: the broker then refuses it on its own (SPEC 13.1). */
+const LEGACY_EXPIRY_MARGIN_SEC = 60;
+
+/** The keys the broker must refuse for a superseded family, each with its revocation time. A keyed row
+ *  contributes its key. A row without a recorded key contributes the key bound to it by `recover`, is
+ *  skipped once its credential has expired, and otherwise refuses the barrier, naming when the last such
+ *  row expires; a key is never derived from the holder principal. `at` is the later of now and the row's
+ *  own expiry, so it covers every JWT on that key whatever its signer's clock; no JWT is minted on a
+ *  superseded key again, so a future `at` cannot refuse a successor. */
+export async function brokerRevocationKeys(
+  family: readonly EpServeLedgerRow[],
+  recover?: (row: EpServeLedgerRow) => Promise<RecoveredLegacyKey | undefined> | RecoveredLegacyKey | undefined,
+): Promise<{ key: string; at: number; raise?: true }[]> {
+  return (await brokerRevocationPlan(family, recover)).keys;
+}
+
+/** True when `cursor` is this freeze op's and recorded broker-revoked keys: an earlier attempt of the same op
+ *  committed to the broker step, so an attempt that composes no step may neither resume nor replace it. */
+export function keyedCursorOfOp(cursor: EndpointRepairCursor, op: { opId: string; freezeToken: number }): boolean {
+  return cursor.opId === op.opId && cursor.freezeToken === op.freezeToken && cursor.userKeys !== undefined;
+}
+
+/** Why an attempt with no broker step refuses a {@link keyedCursorOfOp} cursor. */
+export const KEYED_CURSOR_WITHOUT_STEP = "an earlier attempt of this op recorded superseded keys for broker revocation, and this attempt composes no broker revocation step, so it cannot finish that op without it; nothing was evicted";
+
+/** `cursor` with `keys` added to its verified keys, and each holder whose every key is now verified added to
+ *  its verified holders, so a repair resuming the cursor skips exactly those holders. */
+export function withVerifiedKeys(cursor: EndpointRepairCursor, keys: readonly string[], holderOf: ReadonlyMap<string, string>): EndpointRepairCursor {
+  const verifiedKeys = [...new Set([...(cursor.verifiedKeys ?? []), ...keys])].sort();
+  const done = new Set(verifiedKeys);
+  const complete = cursor.holders.filter((h) => (cursor.userKeys ?? []).every((k) => holderOf.get(k) !== h || done.has(k)));
+  return { ...cursor, verifiedKeys, verified: [...new Set([...cursor.verified, ...complete])].sort() };
+}
+
+/** The keyed verify-evict, shared by the registration barrier and the repair: the superseded keys not yet
+ *  verified, in sweeps of at most {@link EVICT_PRINCIPALS_MAX} keys, each sweep naming only the holders of its
+ *  own keys. `onVerified` is told each sweep's verified keys before the next sweep starts, so durable
+ *  progress is per key. A holder counts as evicted only once every one of its keys is verified. Throws
+ *  naming the holders whose keys were not verified gone. */
+export async function evictSupersededKeys(
+  keys: readonly string[],
+  holderOf: ReadonlyMap<string, string>,
+  alreadyVerified: ReadonlySet<string>,
+  evict: (holderPrincipals: readonly string[], userKeys: readonly string[]) => Promise<boolean[]> | boolean[],
+  onVerified: (keys: string[]) => Promise<void>,
+): Promise<void> {
+  const pending = keys.filter((k) => !alreadyVerified.has(k));
+  for (let i = 0; i < pending.length; i += EVICT_PRINCIPALS_MAX) {
+    const batch = pending.slice(i, i + EVICT_PRINCIPALS_MAX);
+    const holders = [...new Set(batch.map((k) => holderOf.get(k)!))].sort();
+    const gone = await evict(holders, batch);
+    if (gone.length !== holders.length)
+      throw new Error(`the evictor answered ${gone.length} verdict(s) for ${holders.length} holder(s)`);
+    const goneHolders = new Set(holders.filter((_, j) => gone[j] === true));
+    const verifiedNow = batch.filter((k) => goneHolders.has(holderOf.get(k)!));
+    if (verifiedNow.length > 0) await onVerified(verifiedNow);
+    const unverified = holders.filter((_, j) => gone[j] !== true);
+    if (unverified.length > 0)
+      throw new Error(`the superseded keys of ${unverified.map((h) => `"${h}"`).join(", ")} were not verified gone`);
+  }
+}
+
+/** {@link brokerRevocationKeys}, also naming each superseded key's holder and the pre-upgrade row whose key
+ *  was recovered, for the repair cursor. */
+export async function brokerRevocationPlan(
+  family: readonly EpServeLedgerRow[],
+  recover?: (row: EpServeLedgerRow) => Promise<RecoveredLegacyKey | undefined> | RecoveredLegacyKey | undefined,
+): Promise<{ keys: { key: string; at: number; raise?: true }[]; holderOf: Map<string, string>; recoveredCredentialId?: string; recovered?: { credentialId: string; key: string; iat: number } }> {
+  const now = Math.floor(Date.now() / 1000);
+  const atByKey = new Map<string, number>();
+  const holderOf = new Map<string, string>();
+  const unbound: EpServeLedgerRow[] = [];
+  let recoveredCredentialId: string | undefined;
+  let recovered: { credentialId: string; key: string; iat: number } | undefined;
+  const raised = new Set<string>();
+  const add = (key: string, row: EpServeLedgerRow) => {
+    atByKey.set(key, Math.max(atByKey.get(key) ?? now, now, row.iat ?? now, row.exp ?? now));
+    holderOf.set(key, row.holderPrincipal);
+  };
+  for (const row of family) {
+    if (row.credentialKey) { add(row.credentialKey, row); continue; }
+    if (row.exp !== undefined && row.exp + LEGACY_EXPIRY_MARGIN_SEC < now) continue;
+    const found = await recover?.(row);
+    const key = typeof found === "string" ? found : found?.key;
+    // The recovered key was signed on before the upgrade at every start and renewal, so an operator's earlier
+    // revocation of it can predate its last JWT: that one entry is raised, never lowered (SPEC 13.1).
+    if (key) {
+      add(key, row); raised.add(key); recoveredCredentialId = row.credentialId;
+      if (typeof found === "object") recovered = { credentialId: row.credentialId, key, iat: found.iat };
+    } else unbound.push(row);
+  }
+  if (unbound.length > 0) {
+    const clears = Math.max(...unbound.map((row) => (row.exp ?? Number.POSITIVE_INFINITY) + LEGACY_EXPIRY_MARGIN_SEC));
+    const when = Number.isFinite(clears) ? `after ${new Date(clears * 1000).toISOString()}, when the broker refuses them by expiry` : "never by expiry, as they carry no expiry";
+    throw new Error(`${unbound.length} credential(s) in the superseded family were written before keys were recorded and no retained credential binds them (${unbound.map((row) => row.credentialId).join(", ")}); the broker cannot be told to refuse them, so the takeover waits: it can proceed ${when}`);
+  }
+  return { keys: [...atByKey].map(([key, at]) => (raised.has(key) ? { key, at, raise: true as const } : { key, at })), holderOf,
+    ...(recoveredCredentialId ? { recoveredCredentialId } : {}), ...(recovered ? { recovered } : {}) };
+}
+
+/** PHASE 2's work under the freeze `token`: revoke every active row of the superseded family in the ledger,
+ *  revoke its keys at the broker when the barrier carries that step, then verify-evict it (by key with the
+ *  step, by holder without), recording progress in the repair cursor under `opId`. Returns the cursor's
+ *  revision, or `null` when none is kept. Throws on any step it cannot complete. */
+async function revokeAndEvictSupersededFamily(barrier: EpIssuanceBarrier, token: number, opId: string | undefined): Promise<number | null> {
+  let progressRevision: number | null = null;
+  const family = await barrier.enumerate(barrier.onFamilyRead);
+  // Independent row CASes overlap so historical renewals do not cost two serial round trips
+  // apiece. Drain the whole bounded batch, including synchronous throws, before any refusal
+  // or eviction. A failed batch leaves completed revocations durable and the gate frozen.
+  const active = family.filter((row) => row.state === "active");
+  let revoked = family.length - active.length;
+  barrier.onRevocationProgress?.({ revoked, total: family.length });
+  const revokeConcurrency = 16;
+  for (let i = 0; i < active.length; i += revokeConcurrency) {
+    const results = await Promise.allSettled(active.slice(i, i + revokeConcurrency).map(async (row) => barrier.revoke(row)));
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    revoked += results.length;
+    barrier.onRevocationProgress?.({ revoked, total: family.length });
+  }
+  // Broker revocation of every key in the family, before any eviction (§13.1): once it is applied, an
+  // evicted connection cannot reconnect on a superseded credential. `at` is the later of now and the
+  // row's own expiry, so it covers every JWT on that key whatever its signer's clock.
+  const plan = barrier.revokeAtBroker ? await brokerRevocationPlan(family, barrier.recoverLegacyKey) : undefined;
+  const userKeys = plan ? plan.keys.map((k) => k.key).sort() : undefined;
+  const holders = [...new Set(family.map((row) => row.holderPrincipal))].sort();
+  let progress: EndpointRepairCursor | undefined;
+  if (barrier.progress && opId) {
+    progress = {
+      v: 1, opId, freezeToken: token, holders, verified: [],
+      ...(userKeys ? { userKeys, revokedKeys: [], verifiedKeys: [] } : {}),
+      ...(plan?.recoveredCredentialId ? { recoveredCredentialId: plan.recoveredCredentialId } : {}),
+    };
+    const stored = await barrier.progress.load();
+    if (!plan && stored && keyedCursorOfOp(stored.cursor, progress)) throw new Error(KEYED_CURSOR_WITHOUT_STEP);
+    const sameList = (a: readonly string[] | undefined, b: readonly string[] | undefined) =>
+      a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((x, i) => x === b[i]));
+    if (
+      stored
+      && stored.cursor.opId === progress.opId
+      && stored.cursor.freezeToken === progress.freezeToken
+      && sameList(stored.cursor.holders, holders)
+      && sameList(stored.cursor.userKeys, userKeys)
+    ) {
+      progress = stored.cursor;
+      progressRevision = stored.revision;
+    } else {
+      progressRevision = await barrier.progress.save(progress, stored?.revision ?? null);
+    }
+  }
+  // The broker step runs on every attempt for the whole key set, a resumed one included: a cursor cannot prove
+  // that the broker serving NOW applied an earlier attempt's publication (it may be a later run, or an
+  // unanswered push may have frozen publication since), and only the step's own answer can. Re-publishing
+  // a claim that already carries every key is idempotent. The cursor records the keys applied.
+  let revokedKeys: string[] | undefined;
+  if (plan && barrier.revokeAtBroker) {
+    if (plan.keys.length > 0) await barrier.revokeAtBroker(plan.keys);
+    // The broker confirmed the recovered pre-upgrade key revoked: record it on its row, so a later takeover finds a
+    // keyed row whose key is already revoked instead of an unkeyed row nothing binds any more (SPEC 13.1).
+    if (plan.recovered) await barrier.recordRecoveredKey?.(plan.recovered.credentialId, plan.recovered.key, plan.recovered.iat);
+    if (barrier.progress && progress && (progress.revokedKeys ?? []).length !== userKeys!.length) {
+      progress = { ...progress, revokedKeys: [...userKeys!] };
+      progressRevision = await barrier.progress.save(progress, progressRevision);
+    }
+    revokedKeys = userKeys!;
+  }
+  if (plan) {
+    // With broker revocation, eviction is by key: a successor shares the principal, never the key.
+    await evictSupersededKeys(revokedKeys!, plan.holderOf, new Set(progress?.verifiedKeys ?? []), (h, k) => barrier.evict(h, k), async (keys) => {
+      if (!barrier.progress || !progress) return;
+      progress = withVerifiedKeys(progress, keys, plan.holderOf);
+      progressRevision = await barrier.progress.save(progress, progressRevision);
+    });
+    return progressRevision;
+  }
+  const verified = new Set(progress?.verified ?? []);
+  const pending = holders.filter((h) => !verified.has(h));
+  // Each bounded sweep is recorded before the next starts, so a family whose sweeps outlast one
+  // registration executor still advances, and a refused later sweep keeps the earlier verdicts.
+  for (let i = 0; i < pending.length; i += EVICT_PRINCIPALS_MAX) {
+    const sweep = pending.slice(i, i + EVICT_PRINCIPALS_MAX);
+    const gone = await barrier.evict(sweep);
+    if (gone.length !== sweep.length)
+      throw new Error(`the evictor answered ${gone.length} verdict(s) for ${sweep.length} holder(s)`);
+    const evicted = sweep.filter((_, j) => gone[j] === true);
+    if (barrier.progress && progress && evicted.length > 0) {
+      progress = { ...progress, verified: [...progress.verified, ...evicted].sort() };
+      progressRevision = await barrier.progress.save(progress, progressRevision);
+    }
+    const unverified = sweep.filter((_, j) => gone[j] !== true);
+    if (unverified.length > 0)
+      throw new Error(`principal(s) ${unverified.map((h) => `"${h}"`).join(", ")} not verified evicted`);
+  }
+  return progressRevision;
 }
 
 /** Register an instance that serves: {@link registerServiceInstance}, then its serve grant
@@ -689,6 +838,14 @@ export async function completeFrozenRegistrationFromSpec(
   if (!reopened) return { completed: false, raced: true };
   await releaseHeldGovernance(recordsKv, args.endpoint, args.instanceId, args.gate.generation);
   return { completed: true, registrationRevision: specEntry.revision, processEpoch };
+}
+
+/** Another registration took the endpoint's governance slot first. This one wrote no spec and revoked nothing, so its caller may
+ *  read the head again and decide again (SPEC 13.8). */
+export class GovernanceSlotCasLost extends EpEnvelopeError {
+  constructor(endpoint: string) {
+    super("conflict", `a concurrent registration for endpoint "${endpoint}" took the governance slot first (a definite no-write CAS loss); re-read and re-decide (SPEC 13.7/13.8)`);
+  }
 }
 
 /** `details[].kind` on every refusal of {@link assertForeignSlotIsOrphaned}. A caller that repairs the
@@ -877,7 +1034,9 @@ async function reopenGateAfterAbort(barrier: EpIssuanceBarrier, token: number, s
  *  {@link SupervisorWriteGrant} (`supervisor`), never revision presence. Without the grant this
  *  is an instance-side write: it may not carry the restart history, the retirement mark, or the
  *  `escalated` state (they are stripped on both create and update, and `escalated` refuses),
- *  and the stored supervisor fields ride forward untouched. */
+ *  and the stored supervisor fields ride forward untouched. The session anchors are the mirror
+ *  case: they are the instance's own, a supervisor write cannot set them, and the stored ones ride
+ *  forward within their epoch through every write that names none. */
 export async function writeServiceStatus(
   kv: KV,
   args: {
@@ -904,6 +1063,10 @@ export async function writeServiceStatus(
       throw new EpEnvelopeError("failed-precondition", `an instance-side status write cannot ORIGINATE "${SERVICE_ESCALATED}" for "${args.endpoint}/${args.instanceId}"; escalation is the supervisor's branded authority (SPEC 13.6)`);
     delete raw[SERVICE_RESTART_HISTORY_FIELD];
     delete raw[SERVICE_RETIRED_MARK_FIELD];
+  } else {
+    // The session anchors are the instance's own (§13.6). A supervisor write neither originates
+    // nor changes them: whatever it supplied is dropped here and the stored value is copied below.
+    delete raw[SERVICE_SESSION_ANCHORS_FIELD];
   }
   const status: ServiceStatus = parseServiceStatus(raw);
   if (status.epoch !== args.epoch)
@@ -920,7 +1083,7 @@ export async function writeServiceStatus(
   if (!Number.isSafeInteger(current) || current < 0)
     throw new EpEnvelopeError("internal", `the authoritative mapping read returned ${JSON.stringify(current)}, not an unsigned processEpoch`);
   if (args.epoch !== current)
-    throw new EpEnvelopeError("expired", `status write from epoch ${args.epoch} is not the authoritative mapping's current processEpoch ${current}; stored-status monotonicity alone is insufficient during takeover (SPEC 13.9)`);
+    throw new EpEnvelopeError("expired", `${args.endpoint}/${args.instanceId}: status write from epoch ${args.epoch} is not the authoritative mapping's current processEpoch ${current}; stored-status monotonicity alone is insufficient during takeover (SPEC 13.9)`);
   const key = recordStatusKey(RECORD_KINDS.svc, [args.endpoint, iId]);
   const stored = await kv.get(key);
   if (args.expectedStatusRevision !== undefined) {
@@ -938,7 +1101,7 @@ export async function writeServiceStatus(
     if (recorded.state === SERVICE_ESCALATED)
       throw new EpEnvelopeError("failed-precondition", `"${args.endpoint}/${args.instanceId}" is escalated; the state is terminal and a status write cannot clear it (SPEC 13.6)`);
     if (args.epoch < recorded.epoch)
-      throw new EpEnvelopeError("conflict", `status write from epoch ${args.epoch} is below the stored status epoch ${recorded.epoch} (SPEC 13.9)`);
+      throw new EpEnvelopeError("conflict", `${args.endpoint}/${args.instanceId}: status write from epoch ${args.epoch} is below the stored status epoch ${recorded.epoch} (SPEC 13.9)`);
     if (!bySupervisor) {
       // The supervisor-owned fields ride FORWARD through this instance-side write: they were
       // stripped above, so copy the stored values back (a successor's `ready` convergence
@@ -948,6 +1111,14 @@ export async function writeServiceStatus(
       if (r[SERVICE_RESTART_HISTORY_FIELD] !== undefined) s[SERVICE_RESTART_HISTORY_FIELD] = r[SERVICE_RESTART_HISTORY_FIELD];
       if (r[SERVICE_RETIRED_MARK_FIELD] !== undefined) s[SERVICE_RETIRED_MARK_FIELD] = r[SERVICE_RETIRED_MARK_FIELD];
     }
+    // The stored session anchors ride forward within their epoch: through a supervisor write
+    // always, and through an instance write that names none, so an instance that published
+    // anchors at an epoch never returns to none within it. They do not cross into a later epoch,
+    // where a predecessor's keys must not count.
+    const next = status as Record<string, unknown>;
+    const anchors = (recorded as Record<string, unknown>)[SERVICE_SESSION_ANCHORS_FIELD];
+    if (anchors !== undefined && recorded.epoch === args.epoch && (bySupervisor || next[SERVICE_SESSION_ANCHORS_FIELD] === undefined))
+      next[SERVICE_SESSION_ANCHORS_FIELD] = anchors;
     return updateRecordEntry(kv, key, status, stored.revision);
   }
   // A DEREGISTRATION TOMBSTONE on the STATUS key is written over too, and for the same reason the
@@ -1172,12 +1343,12 @@ export async function freezeExpectedSet(jsm: JetStreamManager, space: string, en
  *  handle was opened, so the public reader seams do not depend on a caller passing a bind-only KV).
  *  `svc` records, unlike the never-deleted lifecycle families, MAY be deleted on deregistration
  *  (§13.5: a deleted spec is an explicit deregistration), so a DELETE/PURGE marker is reported as
- *  `{ deleted: true }`, never a corruption throw. Absent → `undefined`; malformed → loud. */
+ *  `{ deleted: true, revision }`. Absent → `undefined`; malformed → loud. */
 export async function readSvcRecordLeader(
   jsm: JetStreamManager,
   space: string,
   key: string,
-): Promise<{ value: unknown; revision: number } | { deleted: true } | undefined> {
+): Promise<{ value: unknown; revision: number } | { deleted: true; revision: number } | undefined> {
   const bucket = recordsBucket(space);
   let m;
   try {
@@ -1189,7 +1360,9 @@ export async function readSvcRecordLeader(
     throw wrapped;
   }
   if (!m) return undefined;
-  if (m.header?.get("KV-Operation")) return { deleted: true }; // a deregistration, not corruption (§13.5)
+  const operation = m.header?.get("KV-Operation");
+  if (operation === "DEL" || operation === "PURGE") return { deleted: true, revision: m.seq };
+  if (operation) throw new EpEnvelopeError("internal", `the service registry key ${key} has invalid KV operation ${operation}`);
   return { value: decodeRecordJson(m.data, key), revision: m.seq };
 }
 
@@ -1241,4 +1414,3 @@ export function serviceEpochReader(jsm: JetStreamManager, space: string, endpoin
     return parseServiceStatus(rec.value).epoch;
   };
 }
-

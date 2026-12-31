@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,10 +49,14 @@ console.log("✓ 2 — the index names the version and offers real page slugs");
   const arch = await runDocs({ page: "architecture" });
   assert.equal(arch.isError, undefined);
   assert.match(arch.text, new RegExp(`bundled v${DOCS_VERSION.replace(/\./g, "\\.")}`), "page notes the bundled source");
-  assert.match(arch.text, /# Architecture/, "page carries its real body");
+  assert.match(arch.text, /# How Cotal works/, "page carries its real body");
 
   const spec = await runDocs({ page: "spec" });
   assert.match(spec.text, /Cotal Wire Specification/, "spec alias returns SPEC.md");
+  for (const reference of ["docs/cli.mdx", "docs/mcp-tools.mdx"]) {
+    assert.ok(spec.text.includes(`](${reference})`), `the spec links to ${reference}`);
+    assert.equal((await runDocs({ page: reference })).isError, undefined, `${reference} opens offline`);
+  }
 
   const lang = await runDocs({ page: "lang" });
   assert.match(lang.text, /# Cotal Lang: the workflow language/, "lang alias returns spec/cotal-lang.md");
@@ -65,12 +69,8 @@ console.log("✓ 2 — the index names the version and offers real page slugs");
   const quickstart = await runDocs({ page: "getting-started.md" });
   assert.equal(quickstart.isError, undefined);
   assert.match(quickstart.text, /# Quickstart/);
-  assert.match(quickstart.text, /cotal setup --configure-only/);
-  assert.match(quickstart.text, /cotal down --with-agents/);
-  assert.match(quickstart.text, /deprovisions its managed agents/);
-  assert.match(quickstart.text, /Read https:\/\/docs\.cotal\.ai\/prompt\.md, then set up Cotal/);
-  assert.match(quickstart.text, /\[Define a team\]\(define-a-team\.mdx\)/, "Card title and URL reach the installed tool");
-  assert.match(quickstart.text, /Choose several agents and their channels in one file/, "Card children reach the installed tool");
+  assert.match(quickstart.text, /\[Invite your team\]\(spaces-and-teams\.mdx\)/, "Card title and URL reach the installed tool");
+  assert.match(quickstart.text, /Create a shared space and invite teammates/, "Card children reach the installed tool");
   assert.doesNotMatch(quickstart.text, /<(?:Card|Cards|Step|Steps|Callout)\b|^import /m);
 
   const interfaces = await runDocs({ page: "api-reference" });
@@ -87,7 +87,7 @@ console.log("✓ 2 — the index names the version and offers real page slugs");
 
   // Case-insensitive and tolerant of a trailing .md.
   const alt = await runDocs({ page: "Architecture.md" });
-  assert.match(alt.text, /# Architecture/);
+  assert.match(alt.text, /# How Cotal works/);
 }
 console.log("✓ 3 — page reads carry real markdown; spec/lang/schema aliases resolve");
 
@@ -119,11 +119,11 @@ console.log("✓ 4 — an unknown page fails loud and lists what is available");
     "exact identifier ‘allowSubscribe’ retrieves the channels page",
   );
 
-  for (const wildcard of ["team.>", "team.*"]) {
+  for (const wildcard of ["eng.>", "eng.*"]) {
     const literal = searchDocs(wildcard, Number.MAX_SAFE_INTEGER);
     assert.ok(literal[0]?.text.includes(wildcard), `leading result documents literal wildcard ${wildcard}`);
-    const reference = literal.find((hit) => hit.slug === "channels-and-permissions" && hit.heading.endsWith(" › Wildcards"));
-    const base = searchDocs("team", Number.MAX_SAFE_INTEGER).find((hit) => hit.slug === reference?.slug && hit.heading === reference.heading);
+    const reference = literal.find((hit) => hit.slug === "channels-and-permissions" && hit.heading.endsWith(" › Channel naming"));
+    const base = searchDocs("eng", Number.MAX_SAFE_INTEGER).find((hit) => hit.slug === reference?.slug && hit.heading === reference.heading);
     assert.ok(reference && base, `wildcard reference remains reachable for ${wildcard} and its base subject`);
     assert.ok(reference.score > base.score, `literal wildcard ${wildcard} increases its reference section score`);
   }
@@ -247,7 +247,7 @@ console.log("✓ 6 — the built docs module serves every page in docs/ at the s
       followed.add(href);
     }
   }
-  assert.ok(followed.has("identity-and-auth.mdx"), "the link census follows an authored MDX reference");
+  assert.ok(followed.has("identity-authority.mdx"), "the link census follows an authored MDX reference");
   assert.ok(followed.has("../SPEC.md#7-channels"), "the link census follows a relative spec heading");
   assert.ok(outsideBundle.size > 0, "repository source links remain outside the documentation bundle");
   for (const page of ["https://elsewhere.test/architecture.mdx", "../examples/architecture.mdx", "../packages/architecture.md"]) {
@@ -294,6 +294,37 @@ console.log("✓ 6 — the built docs module serves every page in docs/ at the s
     // a working tree the generator succeeds on; otherwise they would pass on a broken fixture.
     execFileSync("node", [copied, "--out", join(dir, "copy.ts")], { stdio: ["ignore", "pipe", "pipe"] });
 
+    // AN UNCHANGED TREE KEEPS ITS FILES. The generator runs at the start of every `build` and
+    // `typecheck`; a rewrite with identical bytes would make a built package look older than its
+    // sources to every mtime comparison. The four files are pushed far into the past, so a rewrite
+    // cannot hide behind a clock tick and nothing has to sleep.
+    const stable = join(dir, "stable");
+    mkdirSync(stable);
+    const generated = ["out.ts", "version.generated.ts", "docs-bundle.bin", "docs-index.bin"].map((name) => join(stable, name));
+    const generate = (): void => { execFileSync("node", [copied, "--out", generated[0]!], { stdio: ["ignore", "pipe", "pipe"] }); };
+    const past = new Date("2001-01-01T00:00:00Z");
+    const aged = (): void => { for (const file of generated) utimesSync(file, past, past); };
+    const untouched = (): boolean[] => generated.map((file) => statSync(file).mtimeMs === past.getTime());
+    generate();
+    aged();
+    generate();
+    assert.deepEqual(untouched(), [true, true, true, true], "a second run over an unchanged tree leaves all four generated files as they were");
+
+    // A CHANGED PAGE REWRITES WHAT DEPENDS ON IT, and only that: the version stamp has not moved.
+    const page = join(tree, "docs", "architecture.mdx");
+    writeFileSync(page, `${readFileSync(page, "utf8")}\nGenerated-file freshness probe paragraph.\n`);
+    generate();
+    assert.deepEqual(untouched(), [false, true, false, false], "a changed page rewrites the module, the corpus and the index, not the version stamp");
+    cpSync(join(repoRoot, "docs", "architecture.mdx"), page);
+
+    // A MISSING FILE IS WRITTEN AGAIN.
+    generate();
+    aged();
+    rmSync(generated[3]!);
+    generate();
+    assert.deepEqual(untouched(), [true, true, true, false], "a missing generated file is written back and the others are left alone");
+    assert.equal(readFileSync(generated[3]!).equals(readFileSync(join(dir, "docs-index.bin"))), true, "the file written back holds the index of the unchanged sources");
+
     // WHICH GUARD REFUSED, not merely that something threw. Measured while proving these cells:
     // with the emptiness guard removed, an empty page STILL throws — one line later, from the H1
     // title check — so a bare `assert.throws` is green either way and grades nothing. Both
@@ -329,7 +360,7 @@ console.log("✓ 6 — the built docs module serves every page in docs/ at the s
     rmSync(dir, { recursive: true, force: true });
   }
 }
-console.log("✓ 7 — the generator refuses a hollow source, naming which one");
+console.log("✓ 7 — the generator keeps unchanged files as they were and refuses a hollow source, naming which one");
 
 assert.equal(networkCalls, 0, "page, index and search calls use no network");
 globalThis.fetch = originalFetch;

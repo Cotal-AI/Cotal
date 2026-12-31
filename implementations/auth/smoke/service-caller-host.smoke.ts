@@ -5,16 +5,20 @@
  * record here is a simulation, labelled as such, like every other record a test writes directly.
  * Nothing here is native, Cloud or production acceptance, and nothing proves a human decision. */
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import fs, { mkdtempSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { mock } from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { headers } from "@nats-io/transport-node";
 import { SERVICE_AUTHORITY_MAX_BYTES, contractDigest, epAuthBucket } from "@cotal-ai/core";
-import { findInteractiveActor, grantActor } from "../src/ledger.js";
+import { findInteractiveActor, grantActor, revokeActor, withManagedGrantTransaction } from "../src/ledger.js";
 import { SERVICE_CALLER_PAYLOAD_FLOOR, SERVICE_CALLER_PAYLOAD_OVERHEAD } from "../src/service-caller-payload.js";
 import { parseServiceHostResult } from "../src/service-host-contract.js";
-import { openServiceHostOperations, serviceMarkerCeilSeconds, type ServiceHostOperations } from "../src/service-host-ops.js";
+import { openServiceHostOperations, serviceMarkerCeilSeconds, type ServiceHostOperations, type ServiceHostOperationsOptions } from "../src/service-host-ops.js";
+import { serviceNameKey } from "../src/native-service-name.js";
+import { currentServiceAppointment, recordServiceAppointment } from "../src/service-appointment.js";
 import { serviceHostOperationId } from "../src/service-host-kernel.js";
 import { bytesOf, checks, openFixture, type Fixture } from "./_service-custody-fixture.js";
 
@@ -46,10 +50,10 @@ const fixtures: Fixture[] = [];
 const fixture = async (space: string, maxPayload?: number) => {
   const f = await openFixture(space, { limited: true, ...(maxPayload === undefined ? {} : { maxPayload }) }); fixtures.push(f); return f;
 };
-async function engine(f: Fixture, dir: string): Promise<ServiceHostOperations> {
+async function engine(f: Fixture, dir: string, nameRelease?: ServiceHostOperationsOptions["nameRelease"]): Promise<ServiceHostOperations> {
   const d = await f.discovery();
   return openServiceHostOperations({ discovery: d.registry, openEffect: (scope) => f.effect(scope.keys, scope.deadlineMs), hold: f.hold,
-    accountPublicKey: f.accountPublicKey, ledgerDir: dir, startup: { kind: "normal" } });
+    accountPublicKey: f.accountPublicKey, ledgerDir: dir, startup: { kind: "normal" }, nameRelease });
 }
 const handle = async (e: ServiceHostOperations, req: object) => (await e.handle(req)) as unknown as R;
 const parsesClosed = (label: string, r: unknown) => {
@@ -137,6 +141,75 @@ const revisionOf = async (f: Fixture, key: string) => (await f.auth.get(key))?.r
     const rd = await handle(e, readReq(g, null, ownerOf(other)));
     c.check("P1-1 policy reads stay available while the precondition fails", rd.state === "absent", rd);
     for (const [label, r] of [["P1-1", a1], ["P1-3", a2], ["P1-1 read", rd]] as const) parsesClosed(label, r);
+  } finally { await f.close(); }
+}
+
+// Delegation never changes the service owner, even when the recipient is the delegate.
+{
+  const f = await fixture("s3a-appointment", 4 * 1024 * 1024);
+  try {
+    const dir = ledger(f.owner, other, third), e = await engine(f, dir), svc = await approved(f, e);
+    await assertPrecondition(f);
+    const ctx = { dir, space: f.space, accountPublicKey: f.accountPublicKey };
+    const a = { owner: f.owner, delegate: third, appointment: "a".repeat(32) };
+    const asAdmin = { kind: "owner", ...a };
+    const recipient = principal(dir, other), self = principal(dir, third);
+    const grant = grantReq(svc.service, recipient, [pin(svc.selector, "lookup")], 0, asAdmin);
+    const denied = async (req: object) => (await handle(e, req)).reason === "permission-denied";
+    c.check("appointment: a claimed delegate alone is not authority", await denied(grant));
+    recordServiceAppointment(ctx, a, { allowSelf: false });
+    c.check("appointment: grant to delegate needs explicit scope", await denied(grantReq(svc.service, self, [pin(svc.selector, "lookup")], 0, asAdmin)));
+    const result = await handle(e, grant);
+    c.check("appointment: third-party grant retains the actual service owner", result.state === "granted" && result.grant?.source.owner === f.owner, result);
+    const op = await opRecord(f, grant.requestId);
+    c.check("appointment: terminal operation attributes the delegate", (op?.granter as typeof asAdmin)?.delegate === third);
+    const revoke = revokeReq(recipient, result.grant?.grantId ?? "", result.revision ?? 0, asAdmin);
+    recordServiceAppointment(ctx, a, "revoke");
+    c.check("appointment: revoke fences terminal replay and new writes", await denied(grant) && await denied(revoke));
+    let refused = false;
+    try { recordServiceAppointment(ctx, a, { allowSelf: false }); } catch { refused = true; }
+    c.check("appointment: late creation cannot restore a revoked appointment", refused && await denied(grant));
+    const next = { ...a, appointment: "b".repeat(32) };
+    recordServiceAppointment(ctx, next, { allowSelf: true });
+    const own = await handle(e, grantReq(svc.service, self, [pin(svc.selector, "lookup")], 0, { kind: "owner", ...next }));
+    c.check("appointment: explicit self scope permits an ordinary caller grant", own.state === "granted", own);
+    c.check("appointment: reappointment does not revive an old request", await denied(grant));
+    for (const [role, person] of [["delegate", third], ["owner", f.owner]] as const) {
+      const binding = { ...a, appointment: rid() };
+      const request = grantReq(svc.service, principal(dir, other, role), [pin(svc.selector, "lookup")], 0, { kind: "owner", ...binding });
+      const row = { ...principal(dir, person), scope: [], allowSubscribe: [], allowPublish: [] };
+      recordServiceAppointment(ctx, binding, { allowSelf: false });
+      // Observe both sides of the actual atomic publish, before any follow-up write.
+      const rename = fs.renameSync, observed: boolean[] = [];
+      const watch = mock.method(fs, "renameSync", (src: string, dst: string) => {
+        if (dst !== join(dir, "actors", `${person}.cli.json`)) return rename(src, dst);
+        observed.push(currentServiceAppointment(ctx, binding));
+        rename(src, dst);
+        observed.push(currentServiceAppointment(ctx, binding));
+      });
+      syncBuiltinESMExports();
+      try {
+        grantActor(dir, row);
+        withManagedGrantTransaction(dir, tx => tx.relabelInteractive(person, "cli", role));
+      } finally { watch.mock.restore(); syncBuiltinESMExports(); }
+      c.check(`appointment: ${role} refresh and relabel never interrupt authority`, observed.length === 4 && observed.every(Boolean), observed);
+      const before = await handle(e, request);
+      c.check(`appointment: ${role} refresh keeps authority`, before.state === "granted", before);
+      c.check(`appointment: ${role} revoke ends authority`, revokeActor(dir, person, "cli") && await denied(request));
+      grantActor(dir, row);
+      c.check(`appointment: ${role} rejoin with the same uid cannot replay`, await denied(request));
+      let conflict = false;
+      try { recordServiceAppointment(ctx, binding, { allowSelf: false }); }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== "appointment changed") throw error;
+        conflict = true;
+      }
+      c.check(`appointment: ${role} rejoin needs a new id`, conflict);
+      const fresh = { ...a, appointment: rid() };
+      recordServiceAppointment(ctx, fresh, { allowSelf: false });
+      const granted = await handle(e, grantReq(svc.service, principal(dir, other, `fresh_${role}`), [pin(svc.selector, "lookup")], 0, { kind: "owner", ...fresh }));
+      c.check(`appointment: ${role} rejoin permits a fresh appointment`, granted.state === "granted" && await denied(request), granted);
+    }
   } finally { await f.close(); }
 }
 
@@ -364,6 +437,44 @@ const revisionOf = async (f: Fixture, key: string) => (await f.auth.get(key))?.r
     const ag = await handle(e, grantReq(svc.service, g, [pin(svc.selector, "lookup")], rev, ownerOf(f.owner)));
     c.check("L-10 with a finite auth-stream limit the precondition fails its live check, so a new grant is denied unsupported", ag.state === "denied" && ag.reason === "unsupported", ag);
     parsesClosed("P1-2", ka);
+  } finally { await f.close(); }
+}
+
+{
+  const f = await fixture("s3a-operation-binding", 4 * 1024 * 1024);
+  try {
+    const dir = ledger(f.owner, other), grantee = principal(dir, other), legacy = await engine(f, dir);
+    const svc = await approved(f, legacy);
+    await assertPrecondition(f);
+    const grant = await handle(legacy, grantReq(svc.service, grantee, [pin(svc.selector, "lookup")], 0, ownerOf(f.owner)));
+    if (grant.state !== "granted" || !grant.grant || grant.revision === undefined) throw new Error("fixture grant did not land");
+    const revoke = revokeReq(grantee, grant.grant.grantId, grant.revision, ownerOf(f.owner));
+    const started = await handle(legacy, revoke);
+    if (started.state !== "pending") throw new Error(`fixture revoke did not bind: ${JSON.stringify(started)}`);
+    const operationId = serviceHostOperationId(f.space, revoke.requestId);
+    const record = await opRecord(f, revoke.requestId);
+    c.check("fixture caller revoke has no proposal ID", (record?.projection as { proposalId: string | null } | undefined)?.proposalId === null, record);
+    await legacy.close();
+    const enabled = await engine(f, dir, { releaseSupported: true, authority: {
+      compatibleHosts: async () => true, verifyNameClaim: async () => false, membership: async () => undefined,
+      appendAudit: async () => { throw new Error("fixture does not release names"); },
+      retireAndClose: async () => { throw new Error("fixture does not release names"); },
+    } });
+    try {
+      const readOperation = (granter: object) => handle(enabled, { v: 1, kind: "service-endpoint-host", operation: "operation-read",
+        requestId: rid(), granter, input: { operationId } });
+      const current = await readOperation(ownerOf(f.owner));
+      c.check("owner can read a caller operation pinned to the current binding", current.state === "present" &&
+        JSON.stringify(current.record?.value.target) === JSON.stringify({ kind: "caller", grantee }), current);
+      parsesClosed("current caller operation with no proposal", current);
+      // Simulation: install a new revision and request ID on the owned broker, keeping the same owner.
+      const key = serviceNameKey(f.endpoint), binding = await f.auth.get(key), row = await f.value(f.auth, key);
+      if (!binding || !row) throw new Error("fixture name binding missing");
+      await f.auth.update(key, bytesOf({ ...row, requestId: rid(), requestDigest: D("new binding") }), binding.revision);
+      const earlier = await readOperation(ownerOf(f.owner)), operatorRead = await readOperation(operator);
+      c.check("same owner cannot read an earlier caller operation through the new binding; operator can still inspect it",
+        earlier.state === "absent" && operatorRead.state === "present", { earlier, operatorRead });
+    } finally { await enabled.close(); }
   } finally { await f.close(); }
 }
 

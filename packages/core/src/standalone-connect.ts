@@ -1,7 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { tokenAuthenticator } from "@nats-io/transport-node";
+import { ConnectionError, tokenAuthenticator } from "@nats-io/transport-node";
 import { idFromCreds } from "./identity.js";
 import { nativeCredsAuthenticator } from "./creds-authenticator.js";
+import { decodeBearerPrincipal, dialerFor } from "./endpoint-dial.js";
+import { assertUserInboxConnId, userInboxConnId } from "./subject-grammar.js";
+import { oneLine } from "./one-line.js";
 
 /** Auth material for a STANDALONE helper connection: a static/raw creds file, OR the user-mode
  *  pair (a view bearer + the deny-all sentinel creds) — exactly what the endpoint's user mode
@@ -11,6 +13,8 @@ export interface StandaloneAuth {
    *  long-lived connection presents its owner's current credential instead of the one it dialed with. */
   creds?: string | (() => string);
   bearer?: string;
+  /** Preselected principal-bound name when the caller needs its accepted issuance row. */
+  userConnId?: string;
   sentinelCreds?: string;
   /** Whether this connection must REQUIRE TLS rather than merely tolerate it.
    *
@@ -32,6 +36,25 @@ export interface StandaloneAuth {
   tls: boolean;
 }
 
+/** Dial a scoped operation with the caller's TLS policy. */
+export async function connectOperation(
+  servers: string,
+  target: Omit<StandaloneAuth, "tls"> & { tls?: boolean; space?: string },
+  options?: Parameters<ReturnType<typeof dialerFor>>[0],
+) {
+  const tls = target.tls === true;
+  const addresses = tls ? servers.split(",").map((address) => address.trim()) : [servers];
+  try {
+    return await dialerFor(servers)({ ...options, servers: addresses.length > 1 ? addresses : servers, ...standaloneConnectOpts({ ...target, tls }) });
+  } catch (error) {
+    if (tls && error instanceof ConnectionError && error.message === "server does not support 'tls'") {
+      const mesh = target.space === undefined ? "The selected mesh" : `Mesh ${JSON.stringify(oneLine(target.space))}`;
+      throw new Error(`${mesh} requires TLS, but the broker does not offer it. Check the broker address and configure TLS on the broker.`, { cause: error });
+    }
+    throw error;
+  }
+}
+
 /** Connection options for a privileged STANDALONE helper (`setupSpaceStreams`, `clearSpaceHistory`,
  *  `clearChannel`, the channel-registry helpers): pin the reply inbox to the connection's own
  *  identity. A scoped cred (provisioner/purger/operator) subscribes only `_INBOX_<id>.>`, so without
@@ -39,9 +62,8 @@ export interface StandaloneAuth {
  *  (Permissions Violation), hanging every `jetstreamManager`/`streams.*` request.
  *
  *  USER MODE (`bearer` + `sentinelCreds`) mirrors the endpoint's callout-shaped connect: the
- *  sentinel creds land the connection in the callout account, the bearer rides `auth_token`, and a
- *  client-chosen inbox NONCE goes out as the connect `name` — the callout scopes `_INBOX_<nonce>.>`
- *  from it (the client cannot know its nkey pre-connect). Open mode (no auth) connects bare. */
+ *  sentinel creds land the connection in the callout account, the bearer rides `auth_token`, and
+ *  the principal-bound inbox name goes out as the connect `name`. Open mode connects bare. */
 export function standaloneConnectOpts(auth: StandaloneAuth): Record<string, unknown> {
   // The `= {}` default is deliberately GONE. It was the omission hole: it let a caller build
   // connect options without ever naming a transport, and the result silently connected non-strict.
@@ -63,10 +85,11 @@ export function standaloneConnectOpts(auth: StandaloneAuth): Record<string, unkn
     if (!auth.sentinelCreds)
       throw new Error("user-mode standalone connect requires sentinelCreds alongside the bearer");
     if (auth.creds) throw new Error("standalone connect takes creds OR bearer+sentinelCreds, never both");
-    const nonce = `ibx${randomUUID().replace(/-/g, "")}`;
+    const { owner, actor } = decodeBearerPrincipal(auth.bearer);
+    const connId = auth.userConnId === undefined ? userInboxConnId(owner, actor) : assertUserInboxConnId(auth.userConnId, owner, actor);
     return {
-      name: nonce,
-      inboxPrefix: `_INBOX_${nonce}`,
+      name: connId,
+      inboxPrefix: `_INBOX_${connId}`,
       authenticator: [nativeCredsAuthenticator(auth.sentinelCreds), tokenAuthenticator(auth.bearer)],
       ...tlsOpt,
     };

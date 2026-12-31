@@ -8,6 +8,27 @@ type Binding = { proof: SmokeProof; sites: { path: string; anchors: string[] }[]
 // unrelated outputs, so neither an import nor another assertion about that module is coverage.
 const smokeProofs: Binding[] = [
   {
+    proof: { path: "extensions/connector-core/smoke/gateway.smoke.ts", anchor: 'check("overview names a working agent with unknown progress and its reported activity"' },
+    sites: [{ path: "extensions/connector-core/src/tool-overview.ts", anchors: ['`${name}: ${status}${activity ? `. ${activity}` : ""}`'] }],
+  },
+  {
+    proof: { path: "extensions/connector-core/smoke/gateway.smoke.ts", anchor: 'check("the agent filter reports only the matching agent\'s presence and activity"' },
+    sites: [{ path: "extensions/connector-core/src/tool-overview.ts", anchors: ['`${lastKnown}${peerLine(candidates[0], true)}`'] }],
+  },
+  {
+    proof: { path: "implementations/cli/smoke/send-refusal-mesh.smoke.ts", anchor: 'check(`${args[0]} prints a first-seen sleeper without claiming it joined`,' },
+    sites: [
+      { path: "implementations/cli/src/commands/join.ts", anchors: [
+        '`${c.dim("•")} ${who(ev.presence.card)} is asleep (${statusBadge(ev.presence.status)})`',
+        'nce.card)} is asleep (${statusBadge(ev.presence.status)})`);\n    else\n      pri',
+      ] },
+      { path: "implementations/cli/src/render.ts", anchors: [
+        '`${ts(Date.now())} ${c.dim("status ")} ${who(ev.presence.card)} is asleep (${statusBadge(ev.presence.status, !ascii)})`',
+        'nce.card)} is asleep (${statusBadge(ev.presence.status, !ascii)})`;\n  const label =\n   ',
+      ] },
+    ],
+  },
+  {
     proof: { path: "extensions/connector-core/smoke/orientation.smoke.ts", anchor: "assert.match(o.peers.summary, /bob\\/worker \\(working · progress unknown\\)/," },
     sites: [{ path: "extensions/connector-core/src/orientation.ts", anchors: ['`${peerLabel({ name, ...(p.card.role ? { role: p.card.role } : {}) })} (${honestStatus(p.status)})`', "honestStatus(p.status)"] }],
   },
@@ -17,19 +38,19 @@ const smokeProofs: Binding[] = [
   },
   {
     proof: { path: "extensions/connector-core/smoke/orientation.smoke.ts", anchor: "assert.match(result.text, /bob\\b[^\\n]* — working[^\\n]* · progress unknown/," },
-    sites: [{ path: "extensions/connector-core/src/tool-specs.ts", anchors: ['`${preface}Present in "${config.space}" (${roster.length}):\\n${lines.join("\\n")}`'] }],
+    sites: [{ path: "extensions/connector-core/src/tool-specs.ts", anchors: ['`${preface}Present in "${config.space}" (${roster.length}):\\n${lines.join("\\n")}${placement}`'] }],
   },
   {
     proof: { path: "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts", anchor: 'check("9a a waiting request\'s status names the role\'s holder online now, by name and id"' },
-    sites: [{ path: "extensions/connector-core/src/tool-specs.ts", anchors: ['`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, "now")}). ` +\n      `A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder. Cancel it with seq ${seq} and cancel: true.`'] }],
+    sites: [{ path: "extensions/connector-core/src/tool-specs-status.ts", anchors: ['`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, "now")}). ` +\n      `A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder.${legacy ? ` Cancel it with seq ${seq} and cancel: true.` : ""}`'] }],
   },
   {
     proof: { path: "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts", anchor: 'check("9b with no holder online it says none is"' },
-    sites: [{ path: "extensions/connector-core/src/tool-specs.ts", anchors: ['`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, "now")}). `'] }],
+    sites: [{ path: "extensions/connector-core/src/tool-specs-status.ts", anchors: ['`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, "now")}). `'] }],
   },
   {
     proof: { path: "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts", anchor: 'check("9c a failed roster read reads unknown, not empty"' },
-    sites: [{ path: "extensions/connector-core/src/tool-specs.ts", anchors: ["renderAnycastStatus(status, holders)"] }],
+    sites: [{ path: "extensions/connector-core/src/tool-specs-status.ts", anchors: ["renderAnycastStatus(status, holders, legacy)"] }],
   },
   {
     proof: { path: "implementations/cli/smoke/chat-pure.smoke.ts", anchor: 'check("/who names a working peer\'s progress as unknown"' },
@@ -57,7 +78,10 @@ const smokeProofs: Binding[] = [
   },
   {
     proof: { path: "implementations/cli/smoke/watch-output.tsx", anchor: 'assert.match(output, /\\balice\\b[^\\n]*working - progress unknown/, "the real watch stream prints working with unknown progress")' },
-    sites: [{ path: "implementations/cli/src/watch-json.ts", anchors: ['emit("snapshot", data)'] }],
+    sites: [
+      { path: "implementations/cli/src/watch-json.ts", anchors: ['emit("snapshot", data)'] },
+      { path: "implementations/cli/src/watch-data.ts", anchors: ['`${row.status === "working" ? "working · progress unknown" : row.status}${row.condition ? ` (${presenceText(row.condition.code)})` : ""}`'] },
+    ],
   },
   {
     proof: { path: "implementations/cli/smoke/watch-output.tsx", anchor: 'assert.match(frame, /\\balice\\b[^\\n]*working - progress unknown/, "the mounted watch view paints working with unknown progress")' },

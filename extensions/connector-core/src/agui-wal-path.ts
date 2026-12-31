@@ -99,6 +99,8 @@ export interface EventWalLocation {
   threadDir: string;
   /** The WAL document itself. */
   walPath: string;
+  /** `<threadDir>/deltas.jsonl` — the thread's streamed deltas, see {@link DeltaJournal}. */
+  deltaJournalPath: string;
 }
 
 /** What {@link ensureEventWalDir} returns: the location, plus the lock it actually took for it. */
@@ -121,7 +123,7 @@ export function eventWalLocation(opts: {
 }): EventWalLocation {
   const principal = eventPrincipalLocation(opts);
   const threadDir = join(principal.principalDir, h(opts.threadId));
-  return { ...principal, threadDir, walPath: join(threadDir, "wal.json") };
+  return { ...principal, threadDir, walPath: join(threadDir, "wal.json"), deltaJournalPath: join(threadDir, "deltas.jsonl") };
 }
 
 /** Every refusal on the lock path is one of these, so a caller never mistakes it for an I/O blip. */
@@ -153,6 +155,14 @@ export interface PrincipalLock {
  * handle that already holds it.
  */
 const held = new Map<string, PrincipalLock>();
+
+/**
+ * Acquires in progress, keyed by path. A lock enters {@link held} only after its file is created,
+ * written and synced, so a second caller that starts in that window would read this process's own
+ * live pid in the file and be refused as if another process held it. It joins the acquire already
+ * running instead, and an entry leaves here when its acquire settles, whichever way it settles.
+ */
+const acquiring = new Map<string, Promise<PrincipalLock>>();
 
 /** Alive means "this pid resolves to a process", INCLUDING one this user may not signal. `EPERM` is
  *  a live process owned by somebody else, and reading it as dead would reclaim a held lock. */
@@ -232,13 +242,25 @@ async function reclaimIfOwnerIsGone(path: string): Promise<void> {
 /**
  * Take this principal's lock and hold it until the returned lock's `release()`.
  *
+ * A call for a path this process already holds, or is already acquiring, gets that same lock, and
+ * a refusal of the acquire in progress reaches every caller that joined it.
+ *
  * The handle stays open deliberately: a lock released at the end of the acquiring function would
  * exclude nobody.
  */
-export async function acquirePrincipalLock(lockPath: string): Promise<PrincipalLock> {
+export function acquirePrincipalLock(lockPath: string): Promise<PrincipalLock> {
   const already = held.get(lockPath);
-  if (already) return already;
+  if (already) return Promise.resolve(already);
+  const running = acquiring.get(lockPath);
+  if (running) return running;
+  const attempt: Promise<PrincipalLock> = takePrincipalLock(lockPath).finally(() => {
+    if (acquiring.get(lockPath) === attempt) acquiring.delete(lockPath);
+  });
+  acquiring.set(lockPath, attempt);
+  return attempt;
+}
 
+async function takePrincipalLock(lockPath: string): Promise<PrincipalLock> {
   let fh = await createLockFile(lockPath);
   if (fh === undefined) {
     await reclaimIfOwnerIsGone(lockPath);

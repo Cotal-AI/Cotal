@@ -28,15 +28,17 @@ export interface JoinLink {
 export function parseJoinLink(link: string): JoinLink {
   const tls = link.startsWith("cotals://");
   if (!tls && !link.startsWith("cotal://"))
-    throw new Error(`not a Cotal link (expected cotal:// or cotals://): ${link}`);
+    throw new Error("not a Cotal link (expected cotal:// or cotals://)");
 
-  // Reparse under a "special" scheme so the WHATWG URL parser populates the
-  // authority (credentials/host/port) reliably — non-special schemes don't.
-  const u = new URL(link.replace(/^cotals?:\/\//, tls ? "https://" : "http://"));
-  if (!u.hostname) throw new Error(`Cotal link has no host: ${link}`);
+  // Use HTTP(S) host normalization without attaching the raw link to a parse error.
+  const u = URL.parse(link.replace(/^cotals?:\/\//, tls ? "https://" : "http://"));
+  if (!u) throw new Error("Invalid URL");
+  if (!u.hostname) throw new Error("Cotal link has no host");
+  // Read the port under the original scheme when HTTP(S) elides its default.
+  const port = u.port || URL.parse(link)?.port || "4222";
 
   const space = decodeURIComponent(u.pathname.replace(/^\/+/, "").split("/")[0] ?? "");
-  if (!space) throw new Error(`Cotal link has no space (cotal://host/<space>): ${link}`);
+  if (!space) throw new Error("Cotal link has no space (cotal://host/<space>)");
 
   const chParam = u.searchParams.get("channels") ?? u.searchParams.get("channel");
   const channels = chParam
@@ -47,7 +49,7 @@ export function parseJoinLink(link: string): JoinLink {
   const pass = u.password ? decodeURIComponent(u.password) : undefined;
 
   return {
-    servers: `nats://${u.hostname}:${u.port || "4222"}`,
+    servers: `nats://${u.hostname}:${port}`,
     space,
     channels,
     tls,

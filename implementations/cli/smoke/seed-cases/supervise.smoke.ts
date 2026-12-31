@@ -1,4 +1,4 @@
-import { spawn, existsSync, join, BIN, check, HOST_ENV, freshCfg, seedDir, manifestPath, readJson, track, finishScenario } from "./harness.js";
+import { spawn, spawnSync, existsSync, join, BIN, check, HOST_ENV, freshCfg, seedDir, manifestPath, readJson, track, finishScenario } from "./harness.js";
 
 try {
   // ── direct `supervise` (the agent supervisor) SEEDS on a fresh config — it is NOT a skipped daemon ─
@@ -20,20 +20,28 @@ try {
       env: { ...HOST_ENV, XDG_CONFIG_HOME: cfg, COTAL_ALLOW_CHECKOUT_SEED: "1" },
       stdio: "ignore",
     });
-    const deadline = Date.now() + 90000;
-    // Wait for the COMPLETE seed commit (the stamp lands after all seven extensions + authority),
-    // not the connector subtotal — killing mid-commit would tear the web seed / cursor state.
+    const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    let spawnError: Error | undefined;
+    child.once("error", (error) => { spawnError = error; });
+    const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+    // A cold seed runs npm for seven packages and may share the runner with another cold seed.
+    const deadline = Date.now() + 300_000;
+    // The stamp lands after all seven extensions and the authority record are committed.
+    const seeded = () => seededOnDisk() === 6 && existsSync(join(seedDir(cfg), "stamp.json"));
     try {
-      while (Date.now() < deadline && !(seededOnDisk() >= 6 && existsSync(join(seedDir(cfg), "stamp.json"))))
+      while (running() && Date.now() < deadline && !seeded())
         await new Promise((r) => setTimeout(r, 1000));
     } finally {
-      if (child.exitCode === null && child.signalCode === null) {
-        const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
-        child.kill("SIGKILL");
-        await closed;
+      if (running()) {
+        if (process.platform === "win32") {
+          // npm can still hold the fixture open if only the supervise process is stopped.
+          const stop = spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", timeout: 15_000 });
+          if (stop.status !== 0) child.kill("SIGKILL");
+        } else child.kill("SIGKILL");
       }
+      await closed;
     }
-    check("direct `supervise` seeds all six connectors on a fresh config (public command, not exempted)", seededOnDisk() === 6);
+    check("direct `supervise` seeds all six connectors on a fresh config (public command, not exempted)", seeded(), spawnError);
   }
 } finally {
   finishScenario();

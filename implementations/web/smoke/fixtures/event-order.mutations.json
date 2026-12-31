@@ -196,7 +196,7 @@
     {
       "name": "O-B2 the feed's open handler stops calling refresh(), so a reconnect never re-reads what the feed missed while it was down",
       "file": "implementations/web/client/src/state/boot.ts",
-      "find": "      store.set({ connection: \"connected\" });\n      refresh();\n",
+      "find": "      store.set({ connection: \"connected\" });\n      refresh(reconnect ? \"reconnect\" : undefined);\n",
       "replace": "      store.set({ connection: \"connected\" });\n",
       "expectRed": "13.2 and the feed's open handler calls refresh() again",
       "cell": "13.2 and the feed's open handler calls refresh() again"

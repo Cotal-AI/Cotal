@@ -45,6 +45,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { hardenPrivate, writeSecretFile } from "./secret-fs.js";
 import type { UserAuthLaunch } from "./connector.js";
+import { parseFixedOptions, type FixedOptions } from "./fixed-options.js";
 import { assertControlVersion } from "./control-exchange.js";
 
 /** The prefix {@link writeLaunchMaterial} gives its private directory, and the single filename it
@@ -80,6 +81,15 @@ export type LaunchMaterial = {
   eventsRequired?: boolean;
   /** Trusted decision to withhold tool payloads while retaining status events. */
   eventPayloadsWithheld?: boolean;
+  /** The launch asked the harness to ask before it uses a tool (`LaunchOpts.askPermissions`). */
+  askPermissions?: boolean;
+  /** The launch asked for the model's reasoning on the event plane (`LaunchOpts.reasoningEvents`). */
+  reasoningEvents?: boolean;
+  /** What the launcher allows the owner to choose for each setting that widens what the harness may
+   *  do (`LaunchOpts.fixedOptions`, see `fixed-options.ts`). A setting it does not name, and every
+   *  setting when it is absent or `{}`, stays as launched. Only this file carries it, so nothing the
+   *  agent runs and no caller of its commands can set it. */
+  fixedOptions?: FixedOptions;
   /** User-mode launch identity: principal, sentinel creds path, and the exec-able bearer command. */
   userAuth?: UserAuthLaunch;
 };
@@ -204,23 +214,51 @@ function validate(raw: Record<string, unknown>, path: string): LaunchMaterial {
     if (raw.eventPayloadsWithheld !== true) throw new Error(`launch material: ${path} has eventPayloadsWithheld that is not true`);
     material.eventPayloadsWithheld = true;
   }
+  for (const key of ["askPermissions", "reasoningEvents"] as const) {
+    if (raw[key] === undefined) continue;
+    if (raw[key] !== true) throw new Error(`launch material: ${path} has ${key} that is not true`);
+    material[key] = true;
+  }
+  if (raw.fixedOptions !== undefined) {
+    try {
+      material.fixedOptions = parseFixedOptions(raw.fixedOptions);
+    } catch (e) {
+      throw new Error(`launch material: ${path} carries an invalid fixedOptions: ${(e as Error).message}`);
+    }
+  }
   if (raw.userAuth !== undefined) {
     const u = raw.userAuth;
     if (typeof u !== "object" || u === null || Array.isArray(u))
       throw new Error(`launch material: ${path} has a userAuth that is not an object`);
-    const { owner, actor, sentinelCredsPath, bearerCmd } = u as Record<string, unknown>;
+    const { owner, actor, sentinelCredsPath, bearerCmd, managerOwnerMatch, mediatedManagerIngress, mediatedArtifacts,
+      channelProfile, checkedEndpointIngress } = u as Record<string, unknown>;
     const named = { owner, actor, sentinelCredsPath };
     for (const [k, v] of Object.entries(named))
       if (typeof v !== "string" || !v.trim())
         throw new Error(`launch material: ${path} has a userAuth.${k} that is not a non-empty string`);
     if (!Array.isArray(bearerCmd) || bearerCmd.length === 0 || !bearerCmd.every((a) => typeof a === "string" && a))
       throw new Error(`launch material: ${path} has a userAuth.bearerCmd that is not a non-empty array of strings`);
+    if (managerOwnerMatch !== undefined && typeof managerOwnerMatch !== "boolean")
+      throw new Error(`launch material: ${path} has a userAuth.managerOwnerMatch that is not a boolean`);
+    if (mediatedManagerIngress !== undefined && mediatedManagerIngress !== true)
+      throw new Error(`launch material: ${path} has a userAuth.mediatedManagerIngress that is not true`);
+    if (mediatedArtifacts !== undefined && mediatedArtifacts !== true)
+      throw new Error(`launch material: ${path} has a userAuth.mediatedArtifacts that is not true`);
+    if (channelProfile !== undefined && channelProfile !== "service-checked")
+      throw new Error(`launch material: ${path} has an unsupported channel profile. Update the connector before launching this agent.`);
+    if (checkedEndpointIngress !== undefined && (checkedEndpointIngress !== true || channelProfile !== "service-checked"))
+      throw new Error(`launch material: ${path} requires a service-checked profile for checked endpoint ingress`);
     material.userAuth = {
       owner: owner as string,
       actor: actor as string,
       sentinelCredsPath: sentinelCredsPath as string,
       bearerCmd: bearerCmd as string[],
-    } satisfies Required<UserAuthLaunch>;
+      ...(managerOwnerMatch === undefined ? {} : { managerOwnerMatch }),
+      ...(mediatedManagerIngress === true ? { mediatedManagerIngress } : {}),
+      ...(mediatedArtifacts === true ? { mediatedArtifacts } : {}),
+      ...(checkedEndpointIngress === true ? { checkedEndpointIngress } : {}),
+      ...(channelProfile === "service-checked" ? { channelProfile } : {}),
+    } satisfies UserAuthLaunch;
   }
   if (Object.keys(material).length === 0)
     throw new Error(

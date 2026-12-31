@@ -2,10 +2,14 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  adoptTabAgent,
   hardenPrivate,
   launcherSource,
+  launchPidFile,
+  reapTabAgent,
   registry,
   SpawnRefused,
+  TabAgent,
   confirmWatch,
   writeSecretFile,
   type AgentHandle,
@@ -13,6 +17,7 @@ import {
   type LaunchSpec,
   type Runtime,
   type RuntimeProvider,
+  type RuntimeReference,
   type StartupOutcome,
 } from "@cotal-ai/core";
 import * as herdr from "./driver.js";
@@ -32,14 +37,14 @@ export interface PrivateLauncher {
  *  command line or in the server's pane records, so it rides an owner-only (0o600) launcher
  *  script in a private temp dir; herdr only ever sees `node <script>`. The script removes its
  *  own directory as soon as it has loaded. */
-export function privateLauncher(spec: LaunchSpec, cwd: string): PrivateLauncher {
+export function privateLauncher(spec: LaunchSpec, cwd: string, pidFile?: string): PrivateLauncher {
   // Prefix is specifically `cotal-herdr-launch-`, not `cotal-herdr-`: the smoke counts launcher
   // dirs to prove failed spawns clean up after themselves, and a shorter prefix would also match
   // the driver's own `cotal-herdr-srv-` scratch, making that count wider than the claim it tests.
   const dir = mkdtempSync(join(tmpdir(), "cotal-herdr-launch-"));
   hardenPrivate(dir, "dir");
   const script = join(dir, "launch.mjs");
-  writeSecretFile(script, launcherSource("[cotal-herdr-launch]", { cwd, command: spec.command, args: spec.args, env: spec.env ?? {} }));
+  writeSecretFile(script, launcherSource("[cotal-herdr-launch]", { cwd, command: spec.command, args: spec.args, env: spec.env ?? {}, pidFile }));
   return { argv: [process.execPath, script], dir, script };
 }
 
@@ -87,8 +92,8 @@ export class HerdrRuntime implements Runtime {
   constructor(private readonly session: string) {}
 
   spawn(name: string, spec: LaunchSpec, cwd: string): AgentHandle {
-    if (!/^[A-Za-z0-9_.-]+$/.test(name))
-      throw new SpawnRefused(`herdr runtime: unsafe agent name ${JSON.stringify(name)} (allowed: letters, digits, _ . -)`);
+    if (!/^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/.test(name))
+      throw new SpawnRefused(`herdr runtime: unsafe agent name ${JSON.stringify(name)} (use letters, digits, _ . - and choose a name not starting with -)`);
     if (!herdr.available()) {
       const found = herdr.versionText();
       throw new SpawnRefused(
@@ -107,14 +112,16 @@ export class HerdrRuntime implements Runtime {
     let watch: ((pane: ConfirmPane) => void) | undefined;
     let tabsBefore: string[];
     let launcher: PrivateLauncher;
+    const pidFile = launchPidFile();
     try {
       if ((spec.confirmBefore?.length || spec.confirmReady?.length || spec.confirmBlockers?.length) && spec.confirm === undefined) throw new Error("startup choices require a final confirmation prompt");
       watch = spec.confirm === undefined ? undefined : confirmWatch(spec.confirm, spec.confirmBefore, spec.confirmReady, spec.confirmBlockers, spec.confirmNotice);
       herdr.ensureServer(this.session);
       // `split` shares a tab, so the tab set has to be sampled BEFORE this agent adds its own.
       tabsBefore = layout === "split" ? herdr.tabIds(this.session) : [];
-      launcher = privateLauncher(spec, cwd);
+      launcher = privateLauncher(spec, cwd, pidFile?.path);
     } catch (err) {
+      pidFile?.discard();
       throw new SpawnRefused((err as Error).message);
     }
     let agent: herdr.HerdrAgent | undefined;
@@ -143,18 +150,12 @@ export class HerdrRuntime implements Runtime {
         }
       }
       cleanupLauncher(launcher);
+      pidFile?.discard();
       throw err;
     }
     const { terminalId } = agent;
     const session = this.session;
-
-    /** The CURRENT pane id for this terminal — resolved fresh for every pane-scoped op, never
-     *  the (possibly stale) id from spawn time. Gone terminal → HerdrCliError(pane_not_found). */
-    const currentPane = (opts: { timeoutMs?: number } = {}): string => {
-      const info = herdr.agentInfo(session, terminalId, opts);
-      if (!info) throw new herdr.HerdrCliError("pane_not_found", `terminal ${terminalId} is gone`);
-      return info.paneId;
-    };
+    const currentPane = (opts: { timeoutMs?: number } = {}): string => this.currentPane(terminalId, opts);
 
     let startup: StartupOutcome = "pending";
     watch?.({
@@ -178,27 +179,65 @@ export class HerdrRuntime implements Runtime {
       },
     });
 
+    return this.handle(name, terminalId, new TabAgent("herdr", terminalId, pidFile), {
+      startupOutcome: () => startup,
+      closed: () => {
+        cleanupLauncher(launcher);
+        pidFile?.discard();
+      },
+    });
+  }
+
+  /** The CURRENT pane id for a terminal — resolved fresh for every pane-scoped op, never the (possibly
+   *  stale) id from spawn time. Gone terminal → HerdrCliError(pane_not_found). */
+  private currentPane(terminalId: string, opts: { timeoutMs?: number } = {}): string {
+    const info = herdr.agentInfo(this.session, terminalId, opts);
+    if (!info) throw new herdr.HerdrCliError("pane_not_found", `terminal ${terminalId} is gone`);
+    return info.paneId;
+  }
+
+  /** Close the terminal's pane; one that is already gone is closed. */
+  private closeTerminal(terminalId: string): void {
+    try {
+      herdr.closePane(this.session, this.currentPane(terminalId));
+    } catch (err) {
+      if (!(err instanceof herdr.HerdrCliError && err.code === "pane_not_found")) throw err;
+    }
+  }
+
+  /** The handle follows its seat's terminal and its agent's process, for both spawn and adoption. */
+  private handle(name: string, terminalId: string, agent: TabAgent, launch?: { startupOutcome: () => StartupOutcome; closed: () => void }): AgentHandle {
+    const session = this.session;
+    const close = (): void => {
+      try {
+        this.closeTerminal(terminalId);
+      } finally {
+        launch?.closed();
+      }
+    };
+    const end = (): void => void agent.end().catch((err: unknown) => console.error(`herdr runtime: "${name}": ${(err as Error).message}`));
     return {
       name,
       kind: "herdr",
-      startupOutcome: () => startup,
+      get reference() { return agent.reference; },
+      get program() { return agent.program; },
+      referenceReady: () => agent.ready(() => herdr.terminalState(session, terminalId) === "running", close),
+      ...(launch ? { startupOutcome: launch.startupOutcome } : {}),
       // terminalState throws on any failed inventory (fail closed); for the status probe that
       // uncertainty must read as "running" — preserving, like tmux — never as a false exit.
-      status: () => {
+      status: () => agent.status(() => {
         try {
           return herdr.terminalState(session, terminalId);
         } catch {
           return "running";
         }
-      },
+      }),
       stop: (opts) => {
         if (opts?.graceful === false) {
           try {
-            herdr.closePane(session, currentPane());
-          } catch (err) {
-            if (!(err instanceof herdr.HerdrCliError && err.code === "pane_not_found")) throw err;
+            close();
           } finally {
-            cleanupLauncher(launcher);
+            end();
           }
           return;
         }
@@ -206,7 +245,7 @@ export class HerdrRuntime implements Runtime {
         // leaves the mesh), then close the now-idle pane regardless. Both calls are pane-scoped,
         // so resolve the pane ONCE — re-resolving between them would let the id move underneath.
         try {
-          const pane = currentPane();
+          const pane = this.currentPane(terminalId);
           herdr.sendText(session, pane, "/exit");
           herdr.sendKeys(session, pane, "enter");
         } catch {
@@ -215,19 +254,17 @@ export class HerdrRuntime implements Runtime {
         // Deferred: a throw here would be uncaught in a timer and crash the manager — guard it.
         setTimeout(() => {
           try {
-            herdr.closePane(session, currentPane());
+            close();
           } catch (err) {
-            if (err instanceof herdr.HerdrCliError && err.code === "pane_not_found") return;
             console.error(`herdr runtime: failed to close pane for "${name}":`, err);
-          } finally {
-            cleanupLauncher(launcher);
           }
+          end();
         }, GRACE_MS);
       },
-      waitForExit: () => herdr.waitForTerminalExit(session, terminalId),
+      waitForExit: () => agent.waitForExit(() => herdr.waitForTerminalExit(session, terminalId)),
       interrupt: () => {
         try {
-          herdr.sendKeys(session, currentPane(), "ctrl+c");
+          herdr.sendKeys(session, this.currentPane(terminalId), "ctrl+c");
         } catch (err) {
           if (err instanceof herdr.HerdrCliError && err.code === "pane_not_found") return;
           throw err;
@@ -242,6 +279,19 @@ export class HerdrRuntime implements Runtime {
         );
       },
     };
+  }
+
+  /** Take back an agent an earlier manager started, by the reference its handle carried. The name is the
+   *  reference's terminal; the caller knows the seat's name. */
+  adopt(reference: RuntimeReference): AgentHandle {
+    const { tab: terminalId, agent } = adoptTabAgent("herdr", reference);
+    return this.handle(terminalId, terminalId, agent);
+  }
+
+  /** End an agent an earlier manager started and prove it gone. Herdr never reuses a terminal id, so a tab it
+   *  reopened after a restart is not touched. */
+  reap(reference: RuntimeReference): Promise<{ outcome: "reaped"; detail: string }> {
+    return reapTabAgent("herdr", reference, (terminalId) => this.closeTerminal(terminalId));
   }
 }
 

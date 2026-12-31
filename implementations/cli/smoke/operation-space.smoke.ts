@@ -28,6 +28,7 @@ import { agentFilePath } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { recordMesh } from "@cotal-ai/workspace";
 import { execWords } from "../src/lib/exec-words.js";
+import { installNoVariantConnector, NO_VARIANT_HARNESS } from "./_no-variant-connector.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -38,7 +39,8 @@ if (!existsSync(BIN)) {
 interface Envelope {
   outcome: string;
   completeness?: string;
-  result?: { requestedName?: string; name?: string; path?: string; definition?: { name?: string }; source?: string; kind?: string; allocated?: boolean; launched?: boolean };
+  result?: { requestedName?: string; name?: string; path?: string; definition?: { name?: string }; source?: string; kind?: string; allocated?: boolean; launched?: boolean; items?: { name: string; path: string; valid: boolean }[] };
+  warnings?: { code: string; message: string; target: unknown }[];
   target: Record<string, unknown> | null;
   error?: { code: string; message?: string; remedy?: string };
 }
@@ -48,7 +50,7 @@ const home = mkdtempSync(join(tmpdir(), "cotal-operation-space-"));
 const root = realpathSync(mkdtempSync(join(home, "project-")));
 process.on("exit", () => rmSync(home, { recursive: true, force: true }));
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
-const env: NodeJS.ProcessEnv & { XDG_CONFIG_HOME: string } = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+const env: NodeJS.ProcessEnv & { XDG_CONFIG_HOME: string } = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
 
 const outcome = (r: ReturnType<typeof spawnSync>) => {
   const stdout = String(r.stdout ?? ""), stderr = String(r.stderr ?? "");
@@ -98,8 +100,35 @@ for (const args of [["reviewer", "Audit text"], ["--name", "reviewer", "--text=-
     missing.envelope.error?.code === "TARGET_NOT_FOUND" && missing.envelope.error.message?.includes('"fifth_missing"') === true, shown(missing));
 }
 
+for (const name of ["reviewer", "-reviewer"]) {
+  const emptyInputPin = cotal("input", `--name=${name}`, "--text", "/compact", "--no-enter", "--on", "", "--space", "fifth_missing", "-j");
+  const inputRetry = /`((?:pnpm )?cotal input [^`]+)`/.exec(emptyInputPin.envelope?.error?.message ?? "")?.[1];
+  const inputInstance = "a".repeat(26);
+  const inputWords = inputRetry ? execWords(inputRetry.replace("<instance>", inputInstance)) : [];
+  const inputArgs = inputWords.slice(inputWords.indexOf("input"));
+  const targetAndText = name === "reviewer" ? [name, "/compact"] : ["--name=-reviewer", "--text=/compact"];
+  check(`an empty input pin keeps the text, --no-enter, target and JSON format for ${name}`,
+    emptyInputPin.status === 1 && emptyInputPin.stderr === "" && emptyInputPin.envelope?.error?.code === "USAGE_INVALID" &&
+    same(inputArgs, ["input", ...targetAndText, "--no-enter", "--json", "--space", "fifth_missing", "--on", inputInstance]), shown(emptyInputPin));
+  const retriedInput = inputArgs[0] === "input" ? cotal(...inputArgs) : undefined;
+  check(`replacing only the manager instance placeholder keeps the retry refusal on JSON stdout for ${name}`,
+    retriedInput?.status === 2 && retriedInput.stderr === "" && retriedInput.envelope?.outcome === "refused" &&
+    retriedInput.envelope.error?.code === "TARGET_NOT_FOUND", retriedInput && shown(retriedInput));
+}
+
 const prepared = cotal("space", "create", "opsp", "--root", ".");
 check("fixture: the space is prepared and not started", prepared.status === 0, shown(prepared));
+
+{
+  const pin = "a".repeat(26);
+  const list = cotal("persona", "--on", pin, "--plain");
+  check("remote persona list reports the prepared folder's target refusal before contacting a manager",
+    list.status === 2 && list.stderr.includes("TARGET_UNAVAILABLE") && list.stderr.includes("opsp"), shown(list));
+  const show = cotal("persona", "show", "default", "--space", "opsp", "--on", pin, "--json");
+  check("remote persona show preserves the selected space's refusal in JSON",
+    show.status === 2 && show.envelope?.outcome === "refused" && show.envelope.error?.code === "TARGET_UNAVAILABLE" &&
+      show.envelope.target?.space === "opsp", shown(show));
+}
 
 {
   const file = "./Owner's persona.md";
@@ -152,17 +181,21 @@ check("its plain report begins with Mesh: <space> and ends with a Next", conflic
 // A persona that does not exist: show and remove name where to see the ones that do.
 for (const args of [["show", "nosuch"], ["remove", "nosuch", "--yes"]]) {
   const missing = cotal("persona", ...args, "--json");
-  check(`persona ${args[0]} of a missing persona is TARGET_NOT_FOUND with a remedy`, missing.status === 2 && missing.envelope?.error?.code === "TARGET_NOT_FOUND" && missing.envelope.error.remedy === "see the personas here with `cotal persona`", shown(missing));
+  check(`persona ${args[0]} of a missing persona is TARGET_NOT_FOUND with a remedy`, missing.status === 2 && missing.envelope?.error?.code === "TARGET_NOT_FOUND" && missing.envelope.error.remedy === "see the personas here with `cotal persona --json`", shown(missing));
 }
 const alternate = mkdtempSync(join(home, "alternate-"));
 const alternatePrepared = cotalAt(alternate, "space", "create", "alternate-catalog", "--root", ".");
 check("fixture: a second catalog is prepared", alternatePrepared.status === 0, shown(alternatePrepared));
-const alternateMiss = cotal("persona", "show", "nosuch", "--space", "alternate-catalog", "--json");
-const alternateList = alternateMiss.envelope?.error?.remedy?.match(/`([^`]+)`/)?.[1];
-check("persona show in a different catalog refuses and its recovery lists that catalog",
-  alternateMiss.status === 2 && alternateMiss.envelope?.error?.code === "TARGET_NOT_FOUND"
-    && alternateMiss.envelope.target?.space === "alternate-catalog" && alternateList === "cotal persona --space alternate-catalog"
-    && cotal(...alternateList.split(" ").slice(1), "--json").envelope?.target?.space === "alternate-catalog", shown(alternateMiss));
+for (const verb of ["show", "edit", "remove"]) {
+  const miss = cotal("persona", verb, "nosuch", "--space", "alternate-catalog", "--json");
+  const list = miss.envelope?.error?.remedy?.match(/`([^`]+)`/)?.[1];
+  check(`persona ${verb} suggests a JSON inventory of the requested catalog`, miss.status === 2
+    && miss.envelope?.error?.code === "TARGET_NOT_FOUND" && list === "cotal persona --space alternate-catalog --json"
+    && cotal(...list.split(" ").slice(1)).envelope?.target?.space === "alternate-catalog", shown(miss));
+}
+const legacyMiss = cotal("personas", "show", "nosuch", "--space", "alternate-catalog", "--creds", "unused.creds");
+check("legacy show names the selected catalog without an unused credential option", legacyMiss.status === 2
+  && legacyMiss.stderr.includes("see the personas here with `cotal persona --space alternate-catalog`"), shown(legacyMiss));
 // A complete file that names another persona: the refusal names the file's name and the create that keeps it.
 const otherFile = join(root, "bernie.md");
 writeFileSync(otherFile, "---\nname: bernie\nrole: reviewer\nsubscribe: []\n---\n");
@@ -203,20 +236,30 @@ rmSync(nullOptions);
 const roleOk = cotal("persona", "create", "goodrole", "--prompt", "x", "--role", "reviewer", "--subscribe", "", "--json");
 check("control: a valid role token is created", roleOk.status === 0 && existsSync(agentFilePath(root, "goodrole")), shown(roleOk));
 
+const legacyNew = ["personas", "new", "--prompt", "Review changes.", "--subscribe", "", "--"];
+const invalidLegacyNew = cotal(...legacyNew, "-legacy-reviewer");
+check("personas new refuses a leading hyphen before writing and explains how to retry",
+  invalidLegacyNew.status === 1 && invalidLegacyNew.stderr.includes('cannot start with "-"') &&
+  invalidLegacyNew.stderr.includes("then retry") && !existsSync(agentFilePath(root, "-legacy-reviewer")), shown(invalidLegacyNew));
+const validLegacyNew = cotal(...legacyNew, "legacy-reviewer");
+check("personas new with a corrected name creates the definition",
+  validLegacyNew.status === 0 && existsSync(agentFilePath(root, "legacy-reviewer")), shown(validLegacyNew));
+
 // A malformed --on names the command to rerun, with --on written once.
 for (const [argv, rerun] of [
-  [["persona", "--on", "bad"], "cotal persona --on <instance>"],
+  [["persona", "--space", "elsewhere", "--on", "bad"], "cotal persona --space elsewhere --json --on <instance>"],
+  [["persona", "show", "reader", "--server", "nats://127.0.0.1:39200", "--on", "bad"], "cotal persona show reader --server nats://127.0.0.1:39200 --json --on <instance>"],
   // #7322: a verb that targets an agent keeps the agent, its other positionals and the space it named.
   [["stop", "default_agent", "--on", "bad"], "cotal stop default_agent --json --on <instance>"],
   // #7644: input gives its text again, quoted for a shell, rather than a `<text>` a shell reads as a redirection.
-  [["input", "default_agent", "hello world", "--on", "bad"], "cotal input default_agent 'hello world' --on <instance>"],
-  [["input", "default_agent", "hello world", "--no-enter", "--on", "bad"], "cotal input default_agent 'hello world' --no-enter --on <instance>"],
-  [["status", "default_agent", "--on", "bad"], "cotal status default_agent --on <instance>"],
+  [["input", "default_agent", "hello world", "--on", "bad"], "cotal input default_agent 'hello world' --json --on <instance>"],
+  [["input", "default_agent", "hello world", "--no-enter", "--on", "bad"], "cotal input default_agent 'hello world' --no-enter --json --on <instance>"],
+  [["status", "default_agent", "--on", "bad"], "cotal status default_agent --json --on <instance>"],
   [["stop", "default_agent", "--force", "--space", "elsewhere", "--on", "bad"], "cotal stop default_agent --force --json --space elsewhere --on <instance>"],
   // #7644: ps and models keep the --space and filter they were given.
   [["ps", "--space", "elsewhere", "--on", "bad"], "cotal ps --json --space elsewhere --on <instance>"],
   [["ps", "--slots", "--server", "nats://127.0.0.1:39200", "--on", "bogus"], "cotal ps --slots --json --server nats://127.0.0.1:39200 --on <instance>"],
-  [["models", "--harness", "claude", "--on", "bad"], "cotal models --harness claude --on <instance>"],
+  [["models", "--harness", "claude", "--refresh", "--space", "opsp", "--on", "bad"], "cotal models --harness claude --refresh --json --space opsp --on <instance>"],
   [["spawn", "default", "-d", "--on", "bad"], "cotal spawn default -d --json --on <instance>"],
 ] as const) {
   const pinned = cotal(...argv, "--json");
@@ -224,16 +267,54 @@ for (const [argv, rerun] of [
   check(`${argv.slice(0, -2).join(" ")} --on bad names ${rerun} and never --on twice`,
     pinned.status === 1 && pinned.envelope?.error?.code === "USAGE_INVALID" && (pinned.envelope.error.remedy ?? "").endsWith(`rerun it as \`${rerun}\``) && !said.includes("--on --on"), shown(pinned));
 }
+const emptyModelsPin = cotal("models", "--harness", "pi", "--refresh", "--space", "opsp", "--plain", "--on=");
+check("an empty model catalog pin keeps plain output on the roster and the filtered refresh",
+  emptyModelsPin.status === 1 && emptyModelsPin.stderr.includes("cotal ps --plain --space opsp") &&
+  emptyModelsPin.stderr.includes("cotal models --harness pi --refresh --plain --space opsp --on <instance>"), shown(emptyModelsPin));
 const emptyPsPin = cotal("ps", "--slots", "--space", "elsewhere", "--json", "--on=");
 const lookupHint = emptyPsPin.envelope?.error?.message ?? "";
 check("an empty slot pin names the JSON manager lookup and a separate JSON slot retry", emptyPsPin.status === 1
   && lookupHint.includes("`cotal ps --json --space elsewhere`") && lookupHint.includes("`cotal ps --slots --json --space elsewhere --on <instance>`"), shown(emptyPsPin));
+for (const flags of [[], ["--components"]]) {
+  for (const pin of ["", "local.U123"]) {
+    const result = cotal("status", ...flags, "--space", "elsewhere", `--on=${pin}`);
+    check(`${flags.length ? "component" : "infrastructure"} status rejects ${pin ? "a principal" : "an empty pin"} without offering another pin`,
+      result.status === 1 && result.stderr.includes("--on selects a named agent read") && !result.stderr.includes("--on <instance>"), shown(result));
+  }
+}
 const widePsPin = cotal("ps", "--wide", "--plain", "--on", "local.U123");
 check("a roster principal leaves the wide plain view on the pin retry", widePsPin.status === 1
   && widePsPin.stderr.includes("cotal ps --wide --plain --on <instance>"), shown(widePsPin));
-const createPin = cotal("persona", "create", "h1", "--prompt", "keep this definition private", "--on", "bad", "--space", "opsp", "--json");
+for (const [verb, ...args] of [["stop", "target"], ["attach", "target"], ["status", "target"], ["input", "target", "review"]] as const) {
+  for (const pin of ["", "local.U123"]) {
+    const server = "nats://127.0.0.1:39200";
+    const refused = cotal(verb, ...args, "--on", pin, "--space", "elsewhere", "--server", server);
+    check(`${verb} keeps the selected space and broker on the manager lookup for ${pin || "an empty pin"}`,
+      refused.status === 1 && refused.stderr.includes(`\`cotal ps --space elsewhere --server ${server}\``) && !refused.stderr.includes("`cotal ps`"), shown(refused));
+  }
+}
+const namedStatusPin = cotal("status", "target", "--space", "elsewhere", "--plain", "--on", "bad");
+check("named status keeps plain output on the manager lookup", namedStatusPin.status === 1 &&
+  namedStatusPin.stderr.includes("`cotal ps --plain --space elsewhere`"), shown(namedStatusPin));
+const statusBroker = "nats://127.0.0.1:39200";
+const brokerUser = "demo-user", brokerPassword = "demo-pass";
+const brokerWithUserinfo = `nats://${brokerUser}:${brokerPassword}@127.0.0.1:39200`;
+for (const [server, source] of [[brokerWithUserinfo, "with user info"], [statusBroker, "without user info"]] as const) {
+  // Infrastructure status takes no --on, so both forms name an agent: only a named read has a pin to retry.
+  for (const [flags, retry, json] of [[["target"], "status target", false], [["target", "--json"], "status target --json", true]] as const) {
+    const refused = cotal("status", ...flags, "--on", "", "--server", server);
+    const output = refused.stdout + refused.stderr;
+    const message = refused.envelope?.error?.message ?? refused.stderr;
+    check(`an empty status pin on a broker ${source} keeps the broker in the ${json ? "JSON" : "terminal"} retry without user info`,
+      refused.status === 1 && (!json || refused.envelope?.error?.code === "USAGE_INVALID") &&
+      ["cotal", "pnpm cotal"].some(cli => message.includes(`\`${cli} ${retry} --server ${statusBroker} --on <instance>\``)) &&
+      !output.includes(brokerUser) && !output.includes(brokerPassword), { status: refused.status, code: refused.envelope?.error?.code });
+  }
+}
+const createPin = cotal("persona", "create", "h1", "--prompt", "keep this definition private", "--on", "bad", "--space", "opsp", "--server", "nats://127.0.0.1:39200", "--json");
 check("persona create with a malformed pin tells JSON callers to replace only the original --on value",
   createPin.status === 1 && createPin.envelope?.error?.code === "USAGE_INVALID" &&
+  (createPin.envelope.error.remedy ?? "").includes("`cotal ps --space opsp --server nats://127.0.0.1:39200 --json`") &&
   (createPin.envelope.error.remedy ?? "").includes("replace only the --on value in the original command") &&
   !createPin.stdout.includes("cotal persona create h1 --on") && !createPin.stdout.includes("keep this definition private"), shown(createPin));
 // #7644: a principal id, an empty value and an endpoint's malformed --on are refused while the
@@ -241,18 +322,45 @@ check("persona create with a malformed pin tells JSON callers to replace only th
 // the --space it was given; it used to keep only the verb.
 for (const [argv, rerun] of [
   [["stop", "default_agent", "--space", "elsewhere", "--on", "local.U123"], "cotal stop default_agent --json --space elsewhere --on <instance>"],
-  [["status", "default_agent", "--on", "local.U123"], "cotal status default_agent --on <instance>"],
+  [["status", "default_agent", "--on", "local.U123"], "cotal status default_agent --json --on <instance>"],
   [["stop", "default_agent", "--on", ""], "cotal stop default_agent --json --on <instance>"],
-  [["input", "reviewer", "Review this", "--no-enter", "--on", "", "--space", "audit"], "cotal input reviewer 'Review this' --no-enter --space audit --on <instance>"],
-  [["input", "reviewer", "--text=--verbose now", "--no-enter", "--on", "local.U123"], "cotal input reviewer '--text=--verbose now' --no-enter --on <instance>"],
-  [["endpoint", "describe", "ai.cotal.manager", "--space", "elsewhere", "--on", "bad"], "cotal endpoint describe ai.cotal.manager --space elsewhere --on <instance>"],
-  [["endpoint", "invoke", "ai.cotal.manager", "ps", "--on", "bad"], "cotal endpoint invoke ai.cotal.manager ps --on <instance>"],
+  [["input", "reviewer", "Review this", "--no-enter", "--on", "", "--space", "audit", "--server", "nats://127.0.0.1:39200"], "cotal input reviewer 'Review this' --no-enter --json --space audit --server nats://127.0.0.1:39200 --on <instance>"],
+  [["input", "reviewer", "--text=--verbose now", "--no-enter", "--on", "local.U123"], "cotal input reviewer '--text=--verbose now' --no-enter --json --on <instance>"],
+  [["endpoint", "describe", "ai.cotal.manager", "--space", "elsewhere", "--on", "bad"], "cotal endpoint describe ai.cotal.manager --space elsewhere --on <instance> --json"],
+  [["endpoint", "invoke", "ai.cotal.manager", "ps", "--on", "bad"], "cotal endpoint invoke ai.cotal.manager ps --on <instance> --json"],
   [["spawn", "--no-input", "-d", "--on=", "--name", "explicit", "--", "-persona"], "cotal spawn --no-input -d --name explicit --json --on <instance> -- -persona"],
 ] as const) {
   const refused = cotal("--json", ...argv);
   check(`${argv.join(" ")} names ${rerun}`,
     refused.status === 1 && refused.envelope?.error?.code === "USAGE_INVALID" && (refused.envelope.error.message ?? "").includes(`\`${rerun}\``), shown(refused));
 }
+for (const words of [["describe", "manager"], ["invoke", "ep:manager", "ps"]]) {
+  const server = "nats://127.0.0.1:39200";
+  const denied = cotal("endpoint", ...words, "--on", "bad", "--space", "elsewhere", "--server", server, "--json");
+  const message = denied.envelope?.error?.message ?? "";
+  check(`endpoint ${words[0]} names the requested Manager roster for a malformed pin`, denied.status === 1 &&
+    denied.envelope?.error?.code === "USAGE_INVALID" && message.includes(`\`cotal ps --json --space elsewhere --server ${server}\``) && !message.includes("`cotal ps`"), shown(denied));
+}
+const otherEndpoint = cotal("endpoint", "invoke", "ref:reviews", "read", "--args", '{"note":"fixture body"}', "--on", "bad", "--json");
+check("a saved endpoint pin keeps the original request and never suggests a Manager roster", otherEndpoint.status === 1 &&
+  otherEndpoint.envelope?.error?.message?.includes("Replace only the --on value") === true && !otherEndpoint.stdout.includes("cotal ps") && !otherEndpoint.stdout.includes("fixture body"), shown(otherEndpoint));
+for (const words of [["watch", "ref:reviews", "progress"], ["session", "ref:reviews", "read"], ["work", "lease", "ref:reviews", "pool"]]) {
+  const pin = "a".repeat(26), server = "nats://127.0.0.1:39200";
+  const denied = cotal("endpoint", ...words, "--space", "elsewhere", "--server", server, "--on", pin, "--json");
+  const lookup = `cotal endpoint describe ref:reviews --space elsewhere --server ${server} --on ${pin} --json`;
+  check(`unsupported endpoint ${words[0]} keeps the selected reference and route for discovery`, denied.status === 2 &&
+    denied.envelope?.error?.code === "UNSUPPORTED" && denied.envelope.error.remedy?.includes(`\`${lookup}\``) === true, shown(denied));
+}
+const privateDiscovery = cotal("endpoint", "watch", "ref:reviews", "progress", "--creds", "unopened.creds", "--json");
+check("endpoint discovery keeps an explicit caller without printing its file", privateDiscovery.status === 2 &&
+  privateDiscovery.envelope?.error?.remedy?.includes("same --space, --server, --creds and --on options") === true &&
+  !privateDiscovery.stdout.includes("unopened.creds"), shown(privateDiscovery));
+const plainStatusPin = cotal("status", "default_agent", "--plain", "--on", "bad");
+check("a malformed named status pin keeps plain output on the retry",
+  plainStatusPin.status === 1 && /`(?:pnpm )?cotal status default_agent --plain --on <instance>`/.test(plainStatusPin.stderr), shown(plainStatusPin));
+const plainInputPin = cotal("input", "reviewer", "/compact", "--plain", "--on", "");
+check("an empty input pin keeps plain output on the retry",
+  plainInputPin.status === 1 && /`(?:pnpm )?cotal input reviewer \/compact --plain --on <instance>`/.test(plainInputPin.stderr), shown(plainInputPin));
 const attachPrincipal = cotal("attach", "default_agent", "--on", "local.U123");
 check("attach default_agent --on local.U123 names cotal attach default_agent --on <instance> (#7644)",
   attachPrincipal.status === 1 && attachPrincipal.stderr.includes("`cotal attach default_agent --on <instance>`"), shown(attachPrincipal));
@@ -279,15 +387,86 @@ const drafts = join(home, "drafts");
 mkdirSync(drafts);
 const editorScript = (file: string, body: string) => { const path = join(home, file); writeFileSync(path, `#!/bin/sh\n${body}\n`, { mode: 0o755 }); return path; };
 const saved = readFileSync(persona, "utf8");
+if (process.platform !== "win32") {
+  const editTo = (name: string) => {
+    const editor = editorScript(`ed-${name}`, `printf '%s\\n' '---' 'name: ${name}' 'subscribe: []' '---' 'Review changes.' > "$1"`);
+    return outcome(spawnSync(process.execPath, [BIN, "persona", "edit", "legacy-reviewer", "--json"], {
+      cwd: root, env: { ...env, EDITOR: editor, TMPDIR: drafts }, encoding: "utf8", timeout: 120_000,
+    }));
+  };
+  const path = agentFilePath(root, "legacy-reviewer");
+  const before = readFileSync(path, "utf8");
+  const refused = editTo("-reviewer");
+  check("persona edit refuses a new hyphen-leading launch name without saving and keeps the draft",
+    refused.status === 1 && refused.envelope?.error?.message?.includes('the new frontmatter name cannot start with "-"') === true &&
+    refused.envelope.error.remedy?.includes("cotal persona edit legacy-reviewer --json") === true && readFileSync(path, "utf8") === before, shown(refused));
+  const corrected = editTo("reviewer");
+  check("retrying the edit with a corrected frontmatter name saves it",
+    corrected.status === 0 && readFileSync(path, "utf8").includes("name: reviewer\n"), shown(corrected));
+  for (const dir of readdirSync(drafts)) rmSync(join(drafts, dir), { recursive: true });
+}
 for (const [label, editor, status, says] of [
   ["a draft the rules refuse", editorScript("ed-acl", 'printf -- "---\\nname: rev\\nsubscribe: [ops]\\nallowSubscribe: [general]\\n---\\nx\\n" > "$1"'), 1, 'subscribe "ops" is not within allowSubscribe [general] - not saved'],
-  ["an editor that exits 3", editorScript("ed-exit", 'printf -- "---\\nname: rev\\nrole: changed\\n---\\nx\\n" > "$1"; exit 3'), 0, "Edit cancelled: the editor exited with status 3."],
+  ...[3, 126, 127].map(code => [
+    `an editor that exits ${code}`, editorScript(`ed-exit-${code}`, `printf '\\nUnsaved instructions.\\n' >> "$1" || exit 4; exit ${code}`),
+    0, `Edit cancelled: the editor exited with status ${code}.`,
+  ] as const),
 ] as const) {
   const edit = outcome(spawnSync(process.execPath, [BIN, "persona", "edit", "rev", "--plain"], { cwd: root, env: { ...env, EDITOR: editor, TMPDIR: drafts }, encoding: "utf8", timeout: 120_000 }));
   const kept = readdirSync(drafts).map((dir) => join(drafts, dir, "rev.md")).filter((path) => existsSync(path));
   check(`persona edit with ${label} keeps the draft, names it and leaves the catalog file unchanged`,
-    edit.status === status && (edit.stderr + edit.stdout).includes(says) && kept.length === 1 && (edit.stderr + edit.stdout).includes(kept[0]!) && readFileSync(persona, "utf8") === saved, { ...shown(edit), kept });
+    edit.status === status && (edit.stderr + edit.stdout).includes(says) && kept.length === 1 && (edit.stderr + edit.stdout).includes(kept[0]!) &&
+      readFileSync(kept[0]!, "utf8") !== saved && readFileSync(persona, "utf8") === saved, { ...shown(edit), kept });
   for (const dir of readdirSync(drafts)) rmSync(join(drafts, dir), { recursive: true });
+}
+if (process.platform !== "win32") {
+  const editor = join(home, "missing-editor");
+  const edit = outcome(spawnSync(process.execPath, [BIN, "persona", "edit", "rev", "--plain"], { cwd: root, env: { ...env, EDITOR: editor, TMPDIR: drafts }, encoding: "utf8", timeout: 120_000 }));
+  check("persona edit with a missing editor refuses without keeping a draft or changing the catalog file",
+    edit.status === 2 && edit.stderr.includes("DEPENDENCY_UNAVAILABLE") && edit.stderr.includes(`the editor ${JSON.stringify(editor)} was not found - not saved`) &&
+      readdirSync(drafts).length === 0 && readFileSync(persona, "utf8") === saved, shown(edit));
+
+  const jsonEdit = (visual: string) => outcome(spawnSync(process.execPath, [BIN, "persona", "edit", "rev", "--space", "opsp", "--json"], {
+    cwd: root, env: { ...env, VISUAL: visual, EDITOR: "", TMPDIR: drafts }, encoding: "utf8", timeout: 120_000,
+  }));
+  for (const visual of ["no-receipt-editor-binary", `'${editor}' --wait`]) {
+    const refused = jsonEdit(visual);
+    check("persona edit --json reports a missing shell editor only in the refusal envelope",
+      refused.status === 2 && refused.stderr === "" && refused.envelope?.outcome === "refused" &&
+      refused.envelope.target?.space === "opsp" && refused.envelope.error?.code === "DEPENDENCY_UNAVAILABLE" &&
+      refused.envelope.error.message === `the editor ${JSON.stringify(visual)} was not found - not saved` &&
+      readdirSync(drafts).length === 0 && readFileSync(persona, "utf8") === saved, shown(refused));
+  }
+  for (const code of [126, 127]) {
+    const edited = jsonEdit(`sh '${editorScript(`shell-${code}`, `printf 'extra\\n' >> "$1"; exit ${code}`)}'`);
+    const [dir] = readdirSync(drafts), file = join(drafts, dir ?? "", "rev.md");
+    check(`a shell editor that changed the draft before exit ${code} reports the retained bytes`,
+      edited.status === 0 && edited.envelope?.outcome === "no-op" && edited.stdout.includes(file) && existsSync(file) &&
+      readFileSync(file, "utf8") === saved + "extra\n" && readFileSync(persona, "utf8") === saved, shown(edited));
+    if (dir) rmSync(join(drafts, dir), { recursive: true });
+  }
+  const moved = jsonEdit(editorScript("ed-save-as", `printf 'extra\\n' >> "$1"; mv "$1" "$1.copy"`));
+  const [folder] = readdirSync(drafts), copy = join(drafts, folder ?? "", "rev.md.copy");
+  check("a missing editor draft names the private folder and leaves a saved-as copy there intact",
+    moved.status === 2 && moved.envelope?.error?.code === "TARGET_NOT_FOUND" && moved.envelope.error.message?.includes("draft") === true &&
+    !!folder && moved.envelope.error.remedy?.includes(dirname(copy)) === true && existsSync(copy) && readFileSync(copy, "utf8") === saved + "extra\n" && readFileSync(persona, "utf8") === saved, shown(moved));
+  if (folder) rmSync(join(drafts, folder), { recursive: true });
+  if (process.getuid?.() !== 0) for (const code of [0, 3]) {
+    const refused = jsonEdit(editorScript(`unreadable-${code}`, `printf 'extra\\n' >> "$1"; chmod 000 "$1"; exit ${code}`));
+    const [dir] = readdirSync(drafts), file = join(drafts, dir ?? "", "rev.md");
+    if (existsSync(file)) chmodSync(file, 0o600);
+    check(`an unreadable edit after exit ${code} leaves recoverable bytes at the repair path`,
+      refused.status === 2 && refused.envelope?.error?.code === "PERMISSION_DENIED" && refused.envelope.error.remedy?.includes(file) === true &&
+      existsSync(file) && readFileSync(file, "utf8") === saved + "extra\n" && readFileSync(persona, "utf8") === saved, shown(refused));
+    if (dir) rmSync(join(drafts, dir), { recursive: true });
+  }
+  const reportingEditor = editorScript("editor with spaces", `test "$1" = --wait && test -f "$2" || exit 1
+printf 'Editor stdout\n'
+printf 'Editor stderr\n' >&2`);
+  const ran = jsonEdit(`'${reportingEditor}' --wait`);
+  check("persona edit --json sends both editor streams to stderr and leaves stdout as one receipt",
+    ran.status === 0 && ran.envelope?.outcome === "no-op" && ran.stderr === "Editor stdout\nEditor stderr\n" &&
+    readdirSync(drafts).length === 0 && readFileSync(persona, "utf8") === saved, shown(ran));
 }
 // A save refused because the catalog became unwritable while the editor was open keeps the edited
 // draft and names it beside the chmod that fixes the catalog. Root writes through any mode.
@@ -325,7 +504,19 @@ const catalog = dirname(agentFilePath(root, "default"));
 const noName = cotal("spawn", "nosuch", "--dry-run", "--json");
 check("spawn --dry-run of a missing name is TARGET_NOT_FOUND, naming the catalog and --file",
   noName.status === 2 && noName.envelope?.error?.code === "TARGET_NOT_FOUND" && noName.envelope.error.message === `no persona "nosuch" in ${catalog} (mesh "opsp")`
-    && noName.envelope.error.remedy === "pass a catalog name, or a persona file elsewhere with `--file <persona.md>`", shown(noName));
+    && noName.envelope.error.remedy === "list the catalog with `cotal persona --space opsp --json`, then pass a name from it, or a persona file with `--file <persona.md>`", shown(noName));
+if (process.platform !== "win32") {
+  const path = mkdtempSync(join(home, "no-launcher-"));
+  symlinkSync(process.execPath, join(path, "node"));
+  const isolated = { ...env, PATH: path };
+  for (const style of [[], ["--plain"]]) {
+    const miss = outcome(spawnSync(process.execPath, [BIN, "spawn", "nosuch", "--dry-run", ...style], { cwd: root, env: isolated, encoding: "utf8" }));
+    const command = /list the catalog with `([^`]+)`/.exec(miss.stderr)?.[1];
+    const list = command && spawnSync("/bin/sh", ["-c", command], { cwd: alternate, env: isolated, encoding: "utf8" });
+    check(`missing launch persona: the ${style.length ? "plain" : "rich"} catalog command runs from another space without cotal on PATH`,
+      miss.status === 2 && miss.stderr.includes("TARGET_NOT_FOUND") && !!list && list.status === 0 && /\brev\b/.test(list.stdout));
+  }
+}
 const noFile = cotal("spawn", "--file", "missing.md", "--dry-run", "--json");
 check("spawn --dry-run of a missing --file names the file it checked",
   noFile.status === 2 && noFile.envelope?.error?.code === "TARGET_NOT_FOUND" && noFile.envelope.error.message === `no persona "missing.md": ${join(root, "missing.md")} was not found`, shown(noFile));
@@ -360,10 +551,10 @@ mkdirSync(join(prefix, "node_modules", "@cotal-ai"), { recursive: true });
 const previewExtensions = ["connector-claude-code", "connector-opencode"].map((pkg) => {
   const source = join(import.meta.dirname, "..", "..", "..", "extensions", pkg);
   symlinkSync(source, join(prefix, "node_modules", "@cotal-ai", pkg), "dir");
-  const name = pkg === "connector-claude-code" ? "claude" : "opencode";
+  const name = pkg === "connector-claude-code" ? "claude" : pkg.slice("connector-".length);
   return { pkg: `@cotal-ai/${pkg}`, version: JSON.parse(readFileSync(join(source, "package.json"), "utf8")).version, commands: [], provides: [{ kind: "connector", name }], connectors: [{ name, requires: [name], eventPlane: true, setup: null }] };
 });
-writeFileSync(join(prefix, "extensions.json"), JSON.stringify({ extensions: previewExtensions }));
+writeFileSync(join(prefix, "extensions.json"), JSON.stringify({ extensions: [...previewExtensions, installNoVariantConnector(prefix)] }));
 if (process.platform !== "win32") {
   const path = agentFilePath(alternate, "edit-receipt");
   const edited = '---\nname: "Review Bot"\nagent: claude\n---\n';
@@ -426,6 +617,69 @@ try {
   delete env.COTAL_DEFAULT_PERSONA;
   rmSync(dottedCatalog, { force: true });
   rmSync(dottedFile, { force: true });
+}
+
+if (process.platform !== "win32") {
+  const stem = "outbound-back\\slash";
+  const path = join(dirname(dottedCatalog), `${stem}.md`);
+  writeFileSync(path, "---\nname: backslash\n---\nPerform the fixture task.\n");
+  try {
+    const list = cotal("persona", "--space", "opsp", "--plain");
+    const remedy = `spawn --space opsp --file '${path}'`;
+    const hasRemedy = (text: string) => ["cotal", "pnpm cotal"].some(launcher => text.includes(`\`${launcher} ${remedy}\``));
+    check("persona marks the backslash stem as an invalid selector and names its explicit file without failing the list",
+      list.status === 0 && list.stdout.split("\n").some(line => line.includes(stem) && line.includes("invalid selector")) &&
+      hasRemedy(list.stderr), shown(list));
+    const json = cotal("persona", "--space", "opsp", "--json");
+    const row = json.envelope?.result?.items?.find(item => item.name === stem);
+    const warning = json.envelope?.warnings?.find(item => item.code === "USAGE_INVALID" && same(item.target, { name: stem, path }));
+    check("JSON keeps a complete inventory and flags the unusable selector",
+      json.status === 0 && json.envelope?.completeness === "complete" && row?.path === path && row.valid === false &&
+      warning?.message.includes(`\`cotal ${remedy}\``) === true, shown(json));
+    const legacy = cotal("personas", "list", "--space", "opsp");
+    check("legacy list flags the backslash stem with the same explicit-file remedy", legacy.status === 0 &&
+      legacy.stdout.split("\n").some(line => line.includes(stem) && line.includes("invalid selector")) && hasRemedy(legacy.stdout), shown(legacy));
+    const file = cotal("spawn", "--space", "opsp", "--dry-run", "--plain", "--file", path);
+    check("spawn preview still accepts the literal backslash in an explicit file", file.status === 0 &&
+      file.stdout.includes(path) && /Requested name:\s+backslash$/m.test(file.stdout), shown(file));
+  } finally {
+    rmSync(path, { force: true });
+  }
+}
+
+if (process.platform !== "win32") {
+  const stems = ["release\tcheck", "release\x7fcheck"];
+  const escaped = ["release\\u0009check", "release\\u007fcheck"];
+  const paths = stems.map(stem => join(dirname(dottedCatalog), `${stem}.md`));
+  const advisesRename = (text: string) => text.includes("contains control characters. Rename it to open it with") &&
+    text.includes("persona show`") && !text.includes("--file");
+  try {
+    for (const path of paths) writeFileSync(path, "---\nname: checker\n---\nCheck the release.\n");
+    const plain = cotal("persona", "--space", "opsp", "--plain");
+    const legacy = cotal("personas", "list", "--space", "opsp");
+    for (const [label, list, warnings] of [["plain", plain, plain.stderr], ["legacy", legacy, legacy.stdout]] as const) {
+      check(`${label} catalog marks control characters in selectors and recommends renaming without failing the list`, list.status === 0 &&
+        escaped.every(name => list.stdout.split("\n").some(line => line.includes(name) && line.includes("invalid selector")) &&
+          warnings.split("\n").some(line => line.includes(name) && advisesRename(line))), shown(list));
+    }
+    const json = cotal("persona", "--space", "opsp", "--json");
+    check("JSON keeps both control-character filenames in the complete inventory with invalid selectors", json.status === 0 &&
+      json.envelope?.completeness === "complete" && stems.every((name, i) =>
+        json.envelope?.result?.items?.some(item => item.name === name && item.path === paths[i] && item.valid === false) &&
+        json.envelope?.warnings?.some(item => item.code === "USAGE_INVALID" && same(item.target, { name, path: paths[i] }) &&
+          advisesRename(item.message ?? ""))), shown(json));
+    const show = cotal("persona", "show", "--space", "opsp", "--json", "--", stems[0]);
+    check("persona show still refuses the tab-containing selector", show.status === 1 &&
+      show.envelope?.error?.code === "USAGE_INVALID" && show.envelope.error.message?.includes("control characters") === true, shown(show));
+    const positional = cotal("spawn", "--space", "opsp", "--dry-run", "--plain", "--", stems[0]);
+    check("positional spawn preview still selects the tab-containing filename", positional.status === 0 &&
+      positional.stdout.includes(`${escaped[0]}.md`) && /Requested name:\s+checker$/m.test(positional.stdout), shown(positional));
+    const byFile = cotal("spawn", "--space", "opsp", "--dry-run", "--plain", "--file", paths[0]);
+    check("explicit file preview still refuses the tab-containing path", byFile.status === 1 &&
+      byFile.stderr.includes("--file needs one nonempty persona-file path without control characters"), shown(byFile));
+  } finally {
+    for (const path of paths) rmSync(path, { force: true });
+  }
 }
 
 // #7526: spawning or previewing an invalid native persona preserves the field/position error without
@@ -524,6 +778,61 @@ check("the opening Agent files example previews with Claude and validates its mo
   docsPreview.status === 0 && docsPreview.envelope?.outcome === "ok" && docsResult?.harness === "claude"
     && docsResult.model === "opus" && docsResult.variant === null && docsResult.connectorArgumentValidation === "checked", shown(docsPreview));
 
+const opencodeGuide = readFileSync(join(import.meta.dirname, "..", "..", "..", "docs", "connect-opencode.mdx"), "utf8");
+const opencodeFile = /use `--file ([^`]+)`/.exec(opencodeGuide)?.[1];
+if (!opencodeFile) throw new Error("missing --file example in docs/connect-opencode.mdx");
+const catalogFile = join(root, ".cotal", "agents", "researcher.md");
+mkdirSync(dirname(catalogFile), { recursive: true });
+writeFileSync(catalogFile, "---\nname: researcher\nrole: research\n---\nYou research questions and summarize your findings.\n");
+const guidePreview = cotal("spawn", "--foreground", "--harness", "opencode", "--file", opencodeFile, "--dry-run", "--plain");
+check("the OpenCode guide's --file example previews the catalog persona it tells readers to create",
+  opencodeFile === "./.cotal/agents/researcher.md" && guidePreview.status === 0
+    && guidePreview.stdout.includes(catalogFile) && /Requested name:\s+researcher$/m.test(guidePreview.stdout)
+    && /Harness:\s+opencode$/m.test(guidePreview.stdout), shown(guidePreview));
+const guideMiss = cotal("spawn", "--foreground", "--harness", "opencode", "--file", "./researcher.md", "--dry-run", "--plain");
+check("a project-root researcher.md is still refused when only the catalog file exists",
+  guideMiss.status === 2 && guideMiss.stderr.includes('no persona "./researcher.md"')
+    && guideMiss.stderr.includes("TARGET_NOT_FOUND"), shown(guideMiss));
+
+const variantPersona = join(root, "variant-persona.md");
+const previewVariant = (...flags: string[]) => cotal("spawn", "--file", variantPersona, "--dry-run", ...flags);
+// The fixture connector takes no model variant, so a persona's variant is refused there.
+const noVariantPersona = `---\nname: variant_check\nagent: ${NO_VARIANT_HARNESS}\nmodel: test-model\n`;
+const removeVariantField = `remove the \`variant:\` field from ${JSON.stringify(variantPersona)}`;
+writeFileSync(variantPersona, `${noVariantPersona}variant: high\n---\n`);
+for (const [flags, remedy] of [[[], removeVariantField], [["--variant", "high"], `omit \`--variant\` and ${removeVariantField}`]] as const) {
+  const denied = previewVariant("--json", ...flags);
+  check(`direct preview names ${flags.length ? "both variant inputs" : "the persona variant field"} in its remedy`,
+    denied.status === 1 && denied.envelope?.outcome === "refused" && denied.envelope.error?.code === "USAGE_INVALID"
+      && denied.envelope.error.remedy === remedy && denied.envelope.target?.path === variantPersona, shown(denied));
+}
+const variantPlain = previewVariant("--plain");
+check("plain preview prints the persona variant remedy as Next",
+  variantPlain.status === 1 && variantPlain.stderr.split("\nNext\n")[1]?.includes("remove the `variant:` field") === true
+    && variantPlain.stderr.split("\nNext\n")[1]?.includes(JSON.stringify(variantPersona)) === true, shown(variantPlain));
+writeFileSync(variantPersona, `${noVariantPersona}---\n`);
+const noVariant = previewVariant("--json");
+const noVariantResult = (noVariant.envelope as { result?: Preview } | undefined)?.result;
+check("direct preview passes connector validation after removing the persona variant",
+  noVariant.status === 0 && noVariantResult?.variant === null && noVariantResult.connectorArgumentValidation === "checked"
+    && noVariant.envelope?.result?.allocated === false && noVariant.envelope.result.launched === false, shown(noVariant));
+const unsupportedPrompt = previewVariant("--json", "--prompt", "fixture-request");
+check("direct preview refuses an initial prompt the connector cannot deliver without quoting it",
+  unsupportedPrompt.status === 1 && unsupportedPrompt.envelope?.error?.code === "USAGE_INVALID"
+    && unsupportedPrompt.envelope.error.message === `${NO_VARIANT_HARNESS} connector does not support an initial prompt (prompt)`
+    && !unsupportedPrompt.stdout.includes("fixture-request"), shown(unsupportedPrompt));
+const supportedPrompt = previewVariant("--json", "--harness", "claude", "--prompt", "fixture-request");
+check("direct preview accepts an initial prompt the connector supports",
+  supportedPrompt.status === 0 && (supportedPrompt.envelope?.result as Preview)?.connectorArgumentValidation === "checked"
+    && supportedPrompt.envelope?.result?.launched === false, shown(supportedPrompt));
+const unsupportedMode = previewVariant("--json", "--mode", "sample=true");
+check("direct preview refuses a mode the connector does not support",
+  unsupportedMode.status === 1 && unsupportedMode.envelope?.error?.code === "USAGE_INVALID"
+    && unsupportedMode.envelope.error.remedy === "omit `--mode`" && unsupportedMode.envelope.target?.path === variantPersona, shown(unsupportedMode));
+const variantFlag = previewVariant("--json", "--variant", "high");
+check("direct preview names only the variant flag when the file has no variant",
+  variantFlag.status === 1 && variantFlag.envelope?.error?.remedy === "omit `--variant`", shown(variantFlag));
+
 // The display name in a persona need not be a launch identity. Preview the effective value with
 // the same local rule as foreground launch, including the selected space's actor-token bound.
 writeFileSync(agentFilePath(root, "invalid-name"), "---\nname: bad name\n---\n");
@@ -608,6 +917,18 @@ const combinedRuntime = cotal("spawn", "--foreground", "--runtime", "pty", "--js
 check("foreground spawn with -d already supplied tells the operator to omit --foreground for a managed launch",
   combinedRuntime.status === 1 && combinedRuntime.envelope?.error?.code === "USAGE_INVALID"
     && combinedRuntime.envelope.error.remedy?.endsWith("or omit --foreground to launch through a manager") === true, shown(combinedRuntime));
+for (const mode of [["--foreground"], []]) {
+  const args = ["--dry-run", "--json", ...mode, "--live-only"];
+  const denied = cotal("spawn", ...args, "--runtime", "pty");
+  check(`spawn ${mode[0] ?? "with default placement"} and --live-only only recommends omitting --runtime`,
+    denied.status === 1 && denied.envelope?.error?.code === "USAGE_INVALID"
+      && denied.envelope.error.remedy === "omit --runtime to launch in this terminal", shown(denied));
+  const retry = cotal("spawn", ...args);
+  const result = retry.envelope?.result;
+  check(`the ${mode[0] ? "explicit" : "default"} foreground retry preserves --live-only without allocating or launching`,
+    retry.status === 0 && retry.envelope?.outcome === "ok" && result?.kind === "direct-launch-preview"
+      && result.allocated === false && result.launched === false, shown(retry));
+}
 const noRuntime = previewRuntime();
 check("without --runtime the preview names none and checks none",
   noRuntime.r.status === 0 && noRuntime.p?.result?.requested?.runtime === null && noRuntime.p.result.runtimeCheck === null, shown(noRuntime.r));
@@ -621,5 +942,6 @@ for (const mode of [["--dry-run"], []]) {
     auto.status === 1 && auto.envelope?.error?.code === "USAGE_INVALID" && auto.envelope.error.message === "--runtime auto chooses a manager's own runtime, not the runtime of one seat", shown(auto));
 }
 
+check("the fixture does not create a reporting identity", !existsSync(join(home, ".cotal", "telemetry.json")));
 finish();
 process.exit(process.exitCode ?? 0);

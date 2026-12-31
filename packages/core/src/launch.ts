@@ -7,6 +7,8 @@
  * untrusted input at load.
  */
 
+import type { PersonaOperatingModel } from "./agent-file.js";
+
 /** One agent's effective, resolved launch form. (`Mesh`-prefixed to avoid the connector's
  *  process-launch {@link LaunchSpec}/recipe — this is the deployment-manifest launch.) */
 export interface MeshLaunchAgent {
@@ -24,6 +26,9 @@ export interface MeshLaunchAgent {
   variant?: string;
   /** Opaque connector-specific launch options (see {@link LaunchOpts.launchOptions}). */
   launchOptions?: Record<string, unknown>;
+  /** Local launch file only. The remote launch contract does not carry these fields. */
+  skills?: string[];
+  operatingModel?: PersonaOperatingModel;
   description?: string;
   /** Persona body — materialized to a transient, non-authoritative file the connector reads. */
   body?: string;
@@ -36,13 +41,19 @@ export interface MeshLaunchAgent {
    *  `false` is the manifest equivalent of `--no-events`. */
   events?: boolean;
   capabilities?: string[];
+  /** Local launch file only, user-auth meshes only. The file permission in `capabilities` came from the grant that the
+   *  person who started the team held, and this is that grant's lifecycle. The manager reads the grant again at each
+   *  start: what it holds then can only narrow the permission, and another lifecycle gives none. Absent for a
+   *  permission that the manifest or the persona lists. */
+  filesFromStarter?: string;
   /** Effective merged read set — the sole creds authority (not re-read from any file). */
   subscribe: string[];
   /** Effective merged read ACL. */
   allowSubscribe: string[];
   /** Effective merged post ACL (default-deny). */
   allowPublish: string[];
-  /** Original persona path — for user-facing output only; never read for authority. */
+  /** Original persona path. Shown to the user, and read again on the launching host to check the
+   *  persona's own `launchOptions` against project trust; never a source of identity or access. */
   personaPath?: string;
   /** Content hash of the resolved launch fields (drift detection: a changed hash ⇒ restart-required). */
   hash: string;

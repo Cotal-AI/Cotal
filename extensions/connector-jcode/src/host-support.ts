@@ -1,18 +1,26 @@
 // Host support moved verbatim from host.ts: timing bounds, the bridge-recovery classifier, the seat home,
 // MCP config, relay server and env scrub. host.ts re-exports the public names so importers keep their paths.
+import { execFile } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, openSync, closeSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, closeSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
-import { join, resolve, sep } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HarnessError } from "@1jehuang/jcode-sdk";
-import { hardenPrivate, type PresenceCondition, type PresenceConditionCode } from "@cotal-ai/core";
+import { hardenPrivate, reportedCondition, type PresenceCondition, type PresenceConditionCode } from "@cotal-ai/core";
 import { jcodeSeatHome } from "./session-fork.js";
 import { JcodeProjectMcpConfig, PROJECT_MCP_FILES, writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
-import { MeshAgent, briefing, parseToolArgs, cotalToolSpecs, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
+import { GATEWAY_FILE_TOOLS, MeshAgent, briefing, parseToolArgs, cotalToolSpecs, fixedToolCatalogConfig, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
 
 const MAX_RELAY_BYTES = 4 * 1024 * 1024;
+
+/** A tool result as the relay sends it. Images ride only while the reply stays under the MCP side's
+ *  reply limit (the same 4 MiB as this relay's request limit); the text says where the file is either
+ *  way. */
+export function relayedResult(result: ToolResult): ToolResult {
+  return Buffer.byteLength(JSON.stringify({ result })) >= MAX_RELAY_BYTES ? { ...result, images: undefined } : result;
+}
 /** How often the relay checks that its socket path still exists. See the re-bind in `startRelay`. */
 const RELAY_REBIND_POLL_MS = 1_000;
 /** How long a stop waits for the TUI to exit after SIGTERM, and again after SIGKILL. A TUI exits in
@@ -32,6 +40,22 @@ export const RUN_ACCEPT_WINDOW_MS = 10_000;
  *  down the broken tree spends it too. Exported so a test waiting on a recovery step allows the
  *  host the same window instead of a shorter guess. */
 export const BRIDGE_RECOVERY_WINDOW_MS = 60_000;
+
+/** The SDK names the bridge crate. Read the selected Jcode release from the launched binary. */
+export function probeJcodeRelease(binary: string, remaining?: number): Promise<string | undefined> {
+  return new Promise((resolve) => execFile(binary, ["--version"], {
+    env: { ...noCotalEnv(), JCODE_NO_AUTO_UPDATE: "1" }, timeout: Math.min(2_000, remaining ?? 2_000), maxBuffer: 4096, windowsHide: true,
+  }, (error, stdout) => resolve(error ? undefined : /^jcode v(\d+\.\d+\.\d+)(?: \([0-9a-f]+\))?$/.exec(stdout.trim())?.[1])));
+}
+
+/** What a person should know about a Jcode release from before 0.85.0. It does not tell other clients that a turn typed
+ *  in its terminal has ended. */
+export function typedTurnEndNotice(release: string | undefined): string | undefined {
+  const [major, minor] = (release ?? "").split(".").map(Number);
+  return major === 0 && minor! < 85
+    ? `[cotal-jcode] Jcode ${release} does not tell Cotal when a turn typed in its terminal has ended. The agent then stays "working", and messages can wait until the next typed turn. Update Jcode to 0.85.0 or later and start the agent again.\n`
+    : undefined;
+}
 
 export function readinessTurnTimeoutMs(): number {
   const raw = process.env.COTAL_JCODE_READINESS_TIMEOUT_MS?.trim();
@@ -92,14 +116,26 @@ const PRESENCE_CONDITION_CODES: ReadonlySet<string> = new Set<PresenceConditionC
 ]);
 
 /** A failed turn's condition, relayed from the Harness's own error code. Only a `HarnessError` is
- *  relayed: it is what the Harness reported. A code outside the closed set reads `failed`, with
- *  the native code kept as `source`. Without this the seat read `waiting` with the error only in
+ *  relayed: it is what the Harness reported. Its message holds the provider's whole answer and stays
+ *  in this computer's log. A code outside the closed set reads `failed`, with the native code kept as
+ *  `source`. Without this the seat read `waiting` with the error only in
  *  its private log (#618). */
 export function jcodeTurnCondition(error: unknown, since = Date.now()): PresenceCondition | undefined {
   if (!(error instanceof HarnessError)) return undefined;
   const source = String(error.code);
   const code = (PRESENCE_CONDITION_CODES.has(source) ? source : "failed") as PresenceConditionCode;
-  return { code, source, message: error.message, since };
+  return reportedCondition(code, { source, since });
+}
+
+/** Why a turn failed that Jcode gave no code for, such as one that ended with its connection. */
+export const TURN_FAILED = reportedCondition("failed").message;
+
+/** The activity line for a non-empty automatic queue. It names when the oldest item arrived, a fixed
+ *  instant, so the line does not age on screen while nothing changes. An unknown arrival time is left
+ *  out rather than shown as zero. */
+export function inboundQueueActivity(queued: number, oldestReceivedAt: number | undefined, previousTurnFailed = false): string {
+  const since = oldestReceivedAt === undefined ? "" : `, oldest since ${new Date(oldestReceivedAt).toISOString()}`;
+  return `inbound: ${queued} automatic queued${since}${previousTurnFailed ? ", previous Cotal turn failed" : ""}`;
 }
 
 /** Jcode acknowledges a plain send with `message_accepted` before it checks whether this connection
@@ -112,16 +148,7 @@ export function isJcodeBusyRefusal(error: unknown): boolean {
 export function privateAgentHome(space: string, name: string): string {
   const root = process.env.COTAL_JCODE_HOME?.trim();
   if (!root) throw new Error("COTAL_JCODE_HOME is not set — the connector must pin the agent's Jcode home");
-  const managedRoot = join(root, ".cotal", "jcode");
   const home = jcodeSeatHome(root, space, name);
-  if (!resolve(home).startsWith(resolve(managedRoot) + sep)) throw new Error(`jcode home ${home} escapes ${managedRoot} — refusing`);
-  for (const path of [join(root, ".cotal"), managedRoot, home]) {
-    try {
-      if (lstatSync(path).isSymbolicLink()) throw new Error(`refusing symlinked managed path: ${path}`);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
   mkdirSync(home, { recursive: true, mode: 0o700 });
   hardenPrivate(home, "dir");
   return home;
@@ -133,9 +160,8 @@ function publicConfig(config: AgentConfig): AgentConfig {
   // bearer material, join tokens, broker coordinates, feedback keys, or the launch-material
   // pointer on the child rail.
   return {
-    ...config,
-    // Keep the catalog's authenticated-mode gate without exposing either credential shape.
-    // Clearing both markers makes a user-mode child advertise tools its host refuses.
+    ...fixedToolCatalogConfig(config),
+    // Keep the catalog's authenticated-mode marker without exposing either credential shape.
     creds: config.creds || config.userAuth ? "managed" : undefined,
     userAuth: undefined,
     token: undefined,
@@ -243,8 +269,13 @@ function constantTokenMatches(presented: unknown, expected: string): boolean {
   return actual.length === wanted.length && timingSafeEqual(actual, wanted);
 }
 
-export async function startRelay(agent: MeshAgent, config: AgentConfig, endpoint: RelayEndpoint): Promise<Server> {
-  const specs = new Map(cotalToolSpecs(config, "jcode").map((spec) => [spec.name, spec]));
+/** Serve the seat's Cotal tools to its MCP bridge. `folders` are the seat's workspace root and start folder. The
+ *  file tools alone get them, because this process's environment has lost them by the time a tool runs. */
+export async function startRelay(
+  agent: MeshAgent, config: AgentConfig, endpoint: RelayEndpoint, folders: Pick<NodeJS.ProcessEnv, "COTAL_WORKSPACE_ROOT" | "COTAL_SEAT_CWD">,
+): Promise<Server> {
+  const specs = new Map(cotalToolSpecs(config, "jcode", undefined, undefined, undefined, undefined, true).map((spec) => [spec.name, spec]));
+  for (const spec of cotalToolSpecs(config, "jcode", folders, undefined, undefined, undefined, true)) if (GATEWAY_FILE_TOOLS.has(spec.name)) specs.set(spec.name, spec);
   ensureRelayDirectory(endpoint);
   if (process.platform !== "win32" && existsSync(endpoint.path)) rmSync(endpoint.path, { force: true });
   const server = createServer((socket) => {
@@ -270,14 +301,13 @@ export async function startRelay(agent: MeshAgent, config: AgentConfig, endpoint
           const spec = specs.get(frame.name)!;
           const args = parseToolArgs(spec, frame.args);
           // The Jcode host owns automatic inbox delivery, so this bridge pulls only its buffered
-          // ambient queue. Unlike the other host-owned variants, Jcode still exposes the shared
-          // `peek` control and must carry it through to the spec rather than replacing it.
+          // ambient queue. The caller's `peek` goes through to the spec.
           const result: ToolResult = await spec.run(
             agent,
             config,
             spec.name === "cotal_inbox" ? { ...args, scope: "pull-only" } : args,
           );
-          socket.end(JSON.stringify({ result }) + "\n");
+          socket.end(JSON.stringify({ result: relayedResult(result) }) + "\n");
         } catch (error) {
           socket.end(JSON.stringify({ error: (error as Error).message }) + "\n");
         }

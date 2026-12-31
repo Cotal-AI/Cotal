@@ -37,7 +37,8 @@ See the [route and verb reference](control-discovery.mdx#request-routes).
 
 The principal route, `prin`, carries the commands an agent serves about itself, addressed by its own principal, lifecycle, and process.
 It needs no registration. The agent's own credential serves it, and the caller's credential says whether it may call with the `owner` or the `grant` word.
-The `agent` endpoint on it lets an authorized session read and answer the prompts an agent's harness raises, and lets the agent owner's interactive session list and run the agent's own harness commands and skills, interrupt its running turn, and rename the agent.
+The `agent` endpoint on it lets an authorized session read and answer the prompts an agent's harness raises, and lets the agent's owner list and run the agent's own harness commands and skills, give it a turn, interrupt its running turn, read its usage, and rename the agent.
+An agent serves it on every mesh mode. The owner calls from an interactive session on a user-auth space and from an `agent-caller` connection on a static space; on an open mesh any client calls.
 See [SPEC §13.21](../SPEC.md#1321-principal-route) and [§13.22](../SPEC.md#1322-the-agent-endpoint).
 
 ## Lifecycle identity [#lifecycle-identity]
@@ -49,7 +50,7 @@ A process epoch identifies the process currently serving that lifetime. At most 
 Restart or takeover advances the epoch. A superseded process must stop serving.
 
 Credentials and durables use the lifecycle UID, so a supervised restart can retain the same lifecycle.
-See [identity and auth](identity-and-auth.mdx) and [SPEC §13.1](../SPEC.md#131-lifecycle-identity).
+See [credential authority](identity-authority.mdx) and [SPEC §13.1](../SPEC.md#131-lifecycle-identity).
 
 ## Service discovery [#service-discovery]
 
@@ -58,6 +59,7 @@ See [identity and auth](identity-and-auth.mdx) and [SPEC §13.1](../SPEC.md#131-
 A local validation refusal means that the command did not run.
 
 Built-in manager commands use this same discovery path. The `auth` endpoint is also describable, including its exact-target `retire-lifecycle` command.
+On a user-auth mesh, a signed-in person can use its display label commands through [`cotal tags`](cli-messaging-reference.mdx#tags).
 The [discovery reference](control-discovery.mdx#service-discovery) explains outcome attribution and the manager's `vitals`, `resolve-cwd`, and `resolve-agent` commands.
 
 ### Inspecting a managed name [#inspecting-a-managed-name]
@@ -119,6 +121,7 @@ The [deregistration reference](control-discovery.mdx#deregistration) covers leas
 
 `cotal attach` opens a holder-bound terminal session over the mesh.
 The caller redeems a one-use offer, then exchanges terminal bytes on subjects scoped to the two parties.
+An agent on the caller's own computer can open [without the mesh](cli-agent-control.mdx#terminal-attachment).
 The session has bounded backpressure and reports dropped bytes. A late attach repaints the terminal from a snapshot.
 
 Expiry, target despawn, link loss, and manager restart have distinct outcomes.

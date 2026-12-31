@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { assertSmokeSandboxDown, countedAssert, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { resolveOnPath } from "@cotal-ai/workspace";
+import { loadManagerInstanceIdentity, resolveOnPath, seatRecordPath } from "@cotal-ai/workspace";
 import { shellWord } from "../src/lib/endpoint-errors.js";
 
 const counted = countedAssert(strictAssert);
@@ -43,7 +43,7 @@ writeFileSync(join(fixture, "package.json"), JSON.stringify({ name: "cotal-stack
 writeFileSync(seat, `import{CotalEndpoint}from${JSON.stringify(core)};const e=process.env;const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,card:{id:e.COTAL_ID,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:false,registerPresence:true});await ep.start();setInterval(()=>{},1000);for(const s of['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`);
 writeFileSync(join(fixture, "index.js"), `import{registry}from${JSON.stringify(core)};registry.register({kind:'connector',name:'stack-remedy-seat',requires:['node'],buildLaunch:o=>({command:process.execPath,args:[${JSON.stringify(seat)}],env:{...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('COTAL_'))),COTAL_SPACE:o.space,COTAL_SERVERS:String(o.servers),COTAL_ID:String(o.id),COTAL_NAME:o.name,COTAL_LIFECYCLE_UID:String(o.lifecycleUid)}})});`);
 let started = false;
-async function cli(args: string[], mode: "default" | "registry" | "replay" = "default"): Promise<{ code: number | null; output: string }> {
+async function cli(args: string[], mode: "default" | "registry" | "replay" = "default"): Promise<{ code: number | null; output: string; stdout: string; stderr: string }> {
   const commandEnv: NodeJS.ProcessEnv = { ...env, ...(mode === "default" ? {} : { npm_config_registry: registry }) };
   const options = { cwd: project, env: commandEnv, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
   let executable = process.execPath;
@@ -59,10 +59,11 @@ async function cli(args: string[], mode: "default" | "registry" | "replay" = "de
   const argv = mode === "replay" ? args : [...(packed ? [] : ["--import", import.meta.resolve("tsx")]), entry, ...args];
   assertSmokeSandboxDown(sandbox, args, options);
   const child = spawn(executable, argv, options);
-  let output = "";
-  child.stdout.on("data", bytes => output += bytes); child.stderr.on("data", bytes => output += bytes);
+  let output = "", stdout = "", stderr = "";
+  child.stdout.on("data", bytes => { stdout += bytes; output += bytes; });
+  child.stderr.on("data", bytes => { stderr += bytes; output += bytes; });
   const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
-  return { code, output };
+  return { code, output, stdout, stderr };
 }
 async function ok(args: string[], mode?: "replay"): Promise<string> { const r = await cli(args, mode); assert.equal(r.code, 0, r.output); return r.output; }
 const journal = join(project, ".cotal/stack-controller.json");
@@ -92,6 +93,42 @@ async function report(proven: boolean, seats: number): Promise<string> {
     assert.doesNotMatch(r.output, /Recorded stack root:/);
   }
   return r.output;
+}
+
+async function checkDestructiveSeatRecords(): Promise<void> {
+  const space = "remedy-proof";
+  const instanceId = loadManagerInstanceIdentity(project, space)?.instanceId;
+  assert.ok(instanceId);
+  const names = ["remedy-worker", "kept-linked", "kept-asleep"];
+  for (const name of names.slice(1)) await ok(["spawn", "--agent", "stack-remedy-seat", "--name", name, "--detach", "--no-events", "--space", space]);
+  const ps = JSON.parse(await ok(["ps", "--space", space, "--json"]));
+  const seats = ps.result.items as Array<{ name: string; id: string; lifecycleUid: string }>;
+  const fixtures = names.map((name, i) => {
+    const row = seats.find((seat) => seat.name === name);
+    assert.ok(row?.id && row.lifecycleUid, `missing exact managed seat ${name}`);
+    const path = seatRecordPath(project, space, name);
+    const bytes = JSON.stringify({ version: "cotal-seat-record/v2", instanceId, crashes: [], state: i === 2 ? "asleep" : "live",
+      ...(i === 1 ? { agentUid: `ag_${"a".repeat(26)}` } : {}),
+      ...(i === 2 ? { sleep: { at: 10, sessionId: "saved", reopen: true } } : {}),
+      agent: { space, name, identity: { mode: "open", id: row.id, lifecycleUid: row.lifecycleUid }, launch: {
+        runtime: "pty", connector: "stack-remedy-seat", cwd: project, source: { kind: "persona", ref: name, configPath: "/unused", configSha256: "a".repeat(64) }, allowSubscribe: [] },
+      dependencies: [], spawner: "operator", startedAt: "2026-01-01T00:00:00Z" } });
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeFileSync(path, bytes, { mode: 0o600 });
+    return { name, path, bytes };
+  });
+  const stopped = await cli(["down", ...downFlags, "--json"]);
+  assert.equal(stopped.code, 0, stopped.output);
+  const out = JSON.parse(stopped.stdout);
+  assert.equal(out.outcome, "ok", JSON.stringify(out));
+  assert.ok(!existsSync(fixtures[0]!.path), "down removed the exact plain live v2 record");
+  assert.deepEqual(out.warnings.filter((warning: { code: string }) => warning.code === "SEAT_RECORD_KEPT").map((warning: { message: string }) => warning.message).sort(),
+    fixtures.slice(1).map(({ name, path }) => `The seat record for ${name} was kept at ${path}. Upgrade this Manager to a release that can continue that agent, or start a new agent under another name.`).sort());
+  for (const { name, path, bytes } of fixtures.slice(1)) {
+    assert.equal(readFileSync(path, "utf8"), bytes);
+    assert.ok(stopped.stderr.includes(`The seat record for ${name} was kept at`));
+  }
+  console.log("destructive down removed the plain live v2 record and reported both byte-identical held records");
 }
 try {
   await ok(["ext", "add", fixture]);
@@ -165,7 +202,7 @@ try {
     assert.ok(manifest.extensions.filter((entry: { pkg: string }) => entry.pkg.startsWith("@cotal-ai/")).every((entry: { version: string }) => entry.version === latest));
     const finalJournal = JSON.parse(readFileSync(journal, "utf8"));
     assert.notDeepEqual(finalJournal.members.find((row: { role: string }) => row.role === "manager").process, manager.process);
-  }
+  } else await checkDestructiveSeatRecords();
 } finally {
   try {
     if (started) await ok(["down", ...downFlags]);

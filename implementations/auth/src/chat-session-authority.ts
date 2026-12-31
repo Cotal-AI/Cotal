@@ -24,10 +24,12 @@
  * with the session's lists and no role, capability, endpoint capability, issued pair or serve grant.
  */
 import { createHash, timingSafeEqual } from "node:crypto";
-import { EpEnvelopeError, assertDerivedOwnerToken, assertLifecycleToken, isConcreteChannel, type EpEffectOutcome } from "@cotal-ai/core";
+import { EpEnvelopeError, assertDerivedOwnerToken, assertLifecycleToken, isConcreteChannel, readPluginChannelSpaceState, type EpEffectOutcome } from "@cotal-ai/core";
 import {
   CHAT_LABEL_MAX,
   CHAT_SESSION_MAX_TTL_MS,
+  ChatSessionRowError,
+  ChatSessionRowSpaceError,
   advanceChatSessionRow,
   assertChatActor,
   assertChatList,
@@ -57,12 +59,14 @@ import {
   assertChatListsContained,
   assertChatParentPinCurrent,
   buildChatParentPin,
+  chatParentPinProblem,
   chatParentPinDigest,
   readChatParentHeadLeader,
   readChatParentRow,
 } from "./chat-parent-pin.js";
-import { credRowKey, parseLedgerRow, stageIntentKey } from "./credential-ledger.js";
+import { credRowKey, parseLedgerRow, stageIntentKey, type CredentialLedgerRow } from "./credential-ledger.js";
 import { findActorUnified, findInteractiveActor } from "./ledger.js";
+import { eventReadAcl } from "./managed-event-reads.js";
 import {
   createGateFrozen,
   observeGate,
@@ -74,8 +78,9 @@ import {
   type LifecycleRegistry,
 } from "./lifecycle-registry.js";
 import type { UserTokenIssuer } from "./issuer.js";
-import type { AclResolver } from "./permissions.js";
+import type { AclResolver, ResolvedAcl } from "./permissions.js";
 import { ensureRootCredential } from "./root-credential.js";
+import { IssuanceFenced, NotAMember, type ReleasePolicy } from "./release-policy.js";
 import { serializedFor } from "./serialized.js";
 import { MAX_TOKEN_TTL_SEC, type ValidatedUserToken } from "./token.js";
 
@@ -147,6 +152,7 @@ export interface ChatRetireResult {
 
 interface ChatSessionAuthorityDeps {
   space: string;
+  releasePolicy?: ReleasePolicy;
   /** The provider state dir holding the three ledger row spaces. */
   dir: string;
   /** The mint writer's registry: UID reservation, the activation saga, the root credential, and the
@@ -182,8 +188,20 @@ const CHAT_HOLDER_CHAINS = new Map<string, Promise<unknown>>();
 const isCode = (e: unknown, code: string): boolean => e instanceof EpEnvelopeError && e.code === code;
 /** The same refusal with the effect outcome it lacked; an outcome already stated is kept. */
 const withOutcome = (e: unknown, outcome: EpEffectOutcome): unknown =>
-  e instanceof EpEnvelopeError && e.outcome === undefined ? new EpEnvelopeError(e.code, e.message, e.details, outcome) : e;
+  e instanceof IssuanceFenced && e.outcome === undefined ? new IssuanceFenced(outcome)
+    : e instanceof EpEnvelopeError && e.outcome === undefined ? new EpEnvelopeError(e.code, e.message, e.details, outcome) : e;
 const reason = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+async function undoRefusedChat(error: unknown, settle: () => Promise<ChatRetireResult>, log: ChatSessionAuthorityDeps["log"]): Promise<never> {
+  if (!(error instanceof NotAMember)) throw error;
+  try {
+    const result = await settle();
+    if (result.outcome === "failed") throw new Error(result.pending);
+  } catch (cleanup) {
+    log(`auth-service: could not roll back the chat reservation: ${reason(cleanup)}`);
+    throw new Error("Could not roll back the chat reservation.", { cause: error });
+  }
+  throw withOutcome(error, "executed");
+}
 const sameLists = (a: { read: string[]; post: string[] }, b: { read: string[]; post: string[] }): boolean =>
   JSON.stringify(a.read) === JSON.stringify(b.read) && JSON.stringify(a.post) === JSON.stringify(b.post);
 
@@ -199,26 +217,55 @@ function holderMatches(holderProof: string, holderHash: string): boolean {
   return presented.length === stored.length && timingSafeEqual(presented, stored);
 }
 
+function parentRootOutcome(error: unknown): never {
+  if (error instanceof NotAMember) throw withOutcome(error, "executed");
+  if (error instanceof IssuanceFenced) throw withOutcome(error, "unknown");
+  throw error;
+}
+
 /** What the chat connect checks read: the ledger dir, the auth and records stores, and the clock. */
 type ChatConnectDeps = Pick<ChatSessionAuthorityDeps, "space" | "dir" | "registry" | "now">;
 
 /** The chat checks a connect runs, over reads only, with the helpers the session authority shares. */
-function chatConnectChecks(deps: ChatConnectDeps) {
+export function chatConnectChecks(deps: ChatConnectDeps) {
   const { space, dir, registry } = deps;
   const { authKv, jsm } = registryStores(registry);
   const store: ChatAuthorityStore = openChatAuthorityStore(authKv, jsm, space);
   const parentHead = (owner: string) => readChatParentHeadLeader(jsm, space, owner);
 
-  /** The pin CHECK on fresh reads (a5 re-check, exchange pre and post, connect). */
+  /** The pinned parent root's row, read leader-served. Undefined when the pin names none or the row is not a
+   *  root row of the parent: nothing then vouches for a moved head. */
+  const pinnedRoot = async (owner: string, pin: ChatParentPin): Promise<Pick<CredentialLedgerRow, "state"> | undefined> => {
+    if (pin.rootCredentialId === undefined) return undefined;
+    const key = credRowKey(pin.lifecycleUid, pin.rootCredentialId);
+    const entry = await authKv.get(key);
+    if (!entry || entry.operation !== "PUT") return undefined;
+    const cred = parseLedgerRow(entry.value, key);
+    const isRoot = cred.sourceChain.length === 1 && cred.sourceChain[0] === "root";
+    return isRoot && cred.holderPrincipal === `${owner}.${CHAT_PARENT_ACTOR}` && cred.lifecycleUid === pin.lifecycleUid ? { state: cred.state } : undefined;
+  };
+
+  /** The space's plugin-channel state, read leader-served as the connect path reads it; a state this release
+   *  cannot serve refuses. */
+  const pluginChannelsEnabled = async (): Promise<boolean> => (await readPluginChannelSpaceState(jsm, space)).state.enabled;
+
+  /** The pin CHECK on fresh reads (a5 re-check, exchange pre and post, connect). Containment runs under the
+   *  space's plugin-channel state. */
+  const readParent = async (owner: string, pin: ChatParentPin) => {
+    const enabled = await pluginChannelsEnabled();
+    return { enabled, parent: findInteractiveActor(dir, owner, CHAT_PARENT_ACTOR), head: await parentHead(owner), root: await pinnedRoot(owner, pin) };
+  };
   const assertPinCurrent = async (owner: string, pin: ChatParentPin, lists: { read: string[]; post: string[] }): Promise<void> => {
-    assertChatParentPinCurrent(pin, findInteractiveActor(dir, owner, CHAT_PARENT_ACTOR), await parentHead(owner), lists);
+    const { enabled, parent, head, root } = await readParent(owner, pin);
+    assertChatParentPinCurrent(pin, parent, head, lists, enabled, root);
   };
 
   /** A leader read of the holder index that must be `active` at the UID. */
-  const assertIndexActive = async (owner: string, holderHash: string, lifecycleUid: string): Promise<void> => {
+  const assertIndexActive = async (owner: string, holderHash: string, lifecycleUid: string) => {
     const idx = await store.readHolder(owner, holderHash);
     if (idx === undefined || idx.value.state !== "active" || idx.value.lifecycleUid !== lifecycleUid)
       throw new EpEnvelopeError("permission-denied", `the chat session at ${lifecycleUid} is not active in its holder index (${idx === undefined ? "absent" : `${idx.value.state} at ${String(idx.value.lifecycleUid)}`}); open a new session`);
+    return idx;
   };
 
   /** A full (not tombstoned) active, unexpired row at the principal. */
@@ -235,24 +282,42 @@ function chatConnectChecks(deps: ChatConnectDeps) {
 
   const isChatPrincipal = (owner: string, actor: string): boolean => chatSessionAliasPresent(dir, owner, actor);
 
+  const currentChat = (owner: string, actor: string, lifecycleUid: string | undefined) => {
+    findActorUnified(dir, owner, actor);
+    const row = activeRow(owner, actor);
+    if (lifecycleUid !== row.lifecycleUid)
+      throw new EpEnvelopeError("permission-denied", `bearer lifecycle ${String(lifecycleUid)} is not this chat session's ${row.lifecycleUid}`);
+    return row;
+  };
+
+  const observeReads = async (owner: string, actor: string, lifecycleUid: string | undefined, observePinChange = false) => {
+    const row = currentChat(owner, actor, lifecycleUid);
+    const { enabled, parent, head, root } = await readParent(owner, row.parentPin);
+    const pinProblem = chatParentPinProblem(row.parentPin, parent, head, root);
+    if (pinProblem && !observePinChange)
+      throw new EpEnvelopeError("permission-denied", `the chat session's parent moved (${pinProblem.message}); this session has ended - open a new one`);
+    const lists = { read: row.allowSubscribe, post: row.allowPublish };
+    if (!pinProblem) assertChatListsContained(parent!, lists, enabled);
+    const index = await assertIndexActive(owner, row.holderHash, row.lifecycleUid);
+    if (observePinChange && (index.value.actor !== actor || index.value.expiresAt !== row.expiresAt ||
+        index.value.parentPinDigest !== chatParentPinDigest(row.parentPin) ||
+        !sameLists(index.value.ceiling, lists))) {
+      throw new EpEnvelopeError("permission-denied", "the chat holder index does not match the session row");
+    }
+    return { row, parent, head, root, index, enabled, pinProblem };
+  };
+
   const authorizeConnect = async (t: ValidatedUserToken): Promise<void> => {
     const owner = assertDerivedOwnerToken(t.owner);
     const actor = t.act.actor;
-    // The three-space read: a chat alias also present as a grant is a broken ledger and denies.
-    findActorUnified(dir, owner, actor);
     if (t.act.view !== undefined)
       throw new EpEnvelopeError("permission-denied", "a chat session connects only as its own agent leaf, never with a view");
     if (t.scope.length !== 0 || (t.act.scope ?? []).length !== 0)
       throw new EpEnvelopeError("permission-denied", "a chat session bearer carries no capability scope");
-    const row = activeRow(owner, actor);
-    if (t.act.lifecycleUid !== row.lifecycleUid)
-      throw new EpEnvelopeError("permission-denied", `bearer lifecycle ${String(t.act.lifecycleUid)} is not this chat session's ${row.lifecycleUid}`);
-    // The connect pin check: the parent head at the pinned UID and revision, the digest, containment.
-    await assertPinCurrent(owner, row.parentPin, { read: row.allowSubscribe, post: row.allowPublish });
-    await assertIndexActive(owner, row.holderHash, row.lifecycleUid);
+    await observeReads(owner, actor, t.act.lifecycleUid);
   };
 
-  return { authKv, store, parentHead, assertPinCurrent, assertIndexActive, activeRow, isChatPrincipal, authorizeConnect };
+  return { authKv, store, parentHead, pluginChannelsEnabled, assertPinCurrent, assertIndexActive, activeRow, isChatPrincipal, authorizeConnect, observeReads };
 }
 
 /** The callout's chat checks alone, for a callout that admits, exchanges and retires nothing. */
@@ -261,13 +326,39 @@ export function chatConnectAuthority(deps: ChatConnectDeps): Pick<ChatSessionAut
   return { isChatPrincipal, authorizeConnect };
 }
 
+/** Keep the row position before any unclassified entry so a later pass can resume after repair. */
+async function sweepChatRowPage(
+  dir: string, after: string, limit: number,
+  sweepRow: (name: string) => Promise<"done" | "blocked">, log: (line: string) => void,
+): Promise<string> {
+  let rowName = after;
+  try {
+    const names = listChatSessionRowNames(dir, after, limit);
+    for (const name of names) {
+      try {
+        if (await sweepRow(name) === "blocked") return rowName;
+      } catch (e) {
+        if (!(e instanceof ChatSessionRowError)) throw e;
+        log(`auth-service: chat sweep skipped a refused file: ${JSON.stringify(e.message)}`);
+      }
+      rowName = name;
+    }
+    return names.length < limit ? "" : rowName;
+  } catch (e) {
+    if (!(e instanceof ChatSessionRowSpaceError)) throw e;
+    log(`auth-service: chat sweep could not scan chat-session files: ${JSON.stringify(e.message)}`);
+    return rowName;
+  }
+}
+
 /**
  * Build the session authority over the plane's mint-writer registry. The chat KV records are read
  * and written on that registry's auth store, which is leader-served by shape.
  */
 export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSessionAuthority {
-  const { space, dir, registry } = deps;
-  const { authKv, store, parentHead, assertPinCurrent, assertIndexActive, activeRow, isChatPrincipal, authorizeConnect } = chatConnectChecks(deps);
+  const { space, dir, registry, releasePolicy } = deps;
+  const policyFor = (owner: string, kind: "person" | "chat-session") => releasePolicy && { policy: releasePolicy, subject: { kind, owner } };
+  const { authKv, store, parentHead, pluginChannelsEnabled, assertPinCurrent, assertIndexActive, activeRow, isChatPrincipal, authorizeConnect } = chatConnectChecks(deps);
   /** The sweep's owner-quota scan position, in memory only: the durable cursor is the closed
    *  `{rowName, holderSeq}`. After a restart the owner scan starts again from the first owner. Owners
    *  get at least a third of each pass's reads, so a cycle completes unless restarts come faster than
@@ -281,15 +372,16 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
 
   /** Preconditions 2 to 4: the parent row, its head leader-read and ensured, the pin, containment.
    *  An absent or unstamped parent head is ensured first, so the pin is never taken over a head the
-   *  human's next ordinary exchange would move. */
-  const currentParentPin = async (owner: string, lists: { read: string[]; post: string[] }): Promise<{ pin: ChatParentPin; digest: string }> => {
+   *  human's next ordinary exchange would move. Containment runs under `pluginEnabled`, read once by the caller. */
+  const currentParentPin = async (owner: string, lists: { read: string[]; post: string[] }, pluginEnabled: boolean): Promise<{ pin: ChatParentPin; digest: string }> => {
     const row = readChatParentRow(dir, owner);
     if (typeof row.lifecycleUid !== "string" || row.lifecycleUid === "")
       throw new EpEnvelopeError("permission-denied", `the "${CHAT_PARENT_ACTOR}" grant for owner ${owner} carries no lifecycleUid; re-grant it before opening a chat session`);
-    assertChatListsContained(row, lists);
+    assertChatListsContained(row, lists, pluginEnabled);
     let head = await parentHead(owner);
     if (head === undefined || head.mapping.currentCredentialId === undefined) {
-      await ensureRootCredential(registry, { owner, actor: CHAT_PARENT_ACTOR, lifecycleUid: row.lifecycleUid, managerInstance: deps.managerInstance });
+      await ensureRootCredential(registry, { owner, actor: CHAT_PARENT_ACTOR, lifecycleUid: row.lifecycleUid, managerInstance: deps.managerInstance },
+        undefined, policyFor(owner, "person")).catch(parentRootOutcome);
       head = await parentHead(owner);
     }
     const pin = buildChatParentPin(row, head);
@@ -561,6 +653,7 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
       parentPin: pin.pin, state: "pending",
     };
     const made = createPendingChatSessionRow(dir, row);
+    let checked = pin.pin;
     if (!made.created) {
       const ex = made.existing;
       if (ex.form !== "row" || ex.row.state === "retired")
@@ -568,9 +661,10 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
       if (ex.row.lifecycleUid !== uid || ex.row.holderHash !== holderHash || !sameLists({ read: ex.row.allowSubscribe, post: ex.row.allowPublish }, { read, post }) ||
         ex.row.label !== req.label || chatParentPinDigest(ex.row.parentPin) !== pin.digest)
         throw new EpEnvelopeError("conflict", "the chat row at this session does not match the retried request; retry must repeat the original request");
+      checked = ex.row.parentPin;
     }
     try {
-      await assertPinCurrent(owner, pin.pin, { read, post });
+      await assertPinCurrent(owner, checked, { read, post });
     } catch (e) {
       await rollback(owner, holderHash, idx);
       throw withOutcome(e, "executed");
@@ -579,11 +673,12 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     // a6
     if (idx.value.state === "reserved") idx = await casIndex(owner, holderHash, idx, { ...idx.value, state: "provisioning" });
     // a7: the activation saga at the UID and the root credential, then the footprint.
-    await ensureRootCredential(registry, { owner, actor, lifecycleUid: uid, managerInstance: deps.managerInstance });
+    await ensureRootCredential(registry, { owner, actor, lifecycleUid: uid, managerInstance: deps.managerInstance }, undefined, policyFor(owner, "chat-session"))
+      .catch(error => undoRefusedChat(error, () => settleHolder(owner, holderHash, "rollback"), deps.log));
     await deps.provisionFootprint({ owner, actor, lifecycleUid: uid, read });
-    // a8
-    await readBackActivation(owner, actor, uid, pin.digest);
-    // a9, read back
+    await readBackActivation(owner, actor, uid, pin.digest); // a8
+    if (releasePolicy) await releasePolicy.release({ kind: "chat-session", owner })
+      .catch(error => undoRefusedChat(error, () => settleHolder(owner, holderHash, "rollback"), deps.log));
     idx = await casIndex(owner, holderHash, idx, { ...idx.value, state: "active" });
     const back = await store.readHolder(owner, holderHash);
     if (back === undefined || back.value.state !== "active" || back.value.lifecycleUid !== uid)
@@ -597,7 +692,8 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     const { owner, holderHash, read, post } = req;
     let pin: { pin: ChatParentPin; digest: string };
     try {
-      pin = await currentParentPin(owner, { read, post });
+      if (releasePolicy) await releasePolicy.admit({ kind: "person", owner });
+      pin = await currentParentPin(owner, { read, post }, await pluginChannelsEnabled());
     } catch (e) {
       throw withOutcome(e, "not-executed");
     }
@@ -846,14 +942,7 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     let rowName = cursor.rowName;
     if (take(b)) {
       const asked = Math.max(1, b.cap - b.reads);
-      const names = listChatSessionRowNames(dir, cursor.rowName, asked);
-      let blocked = false;
-      for (const name of names) {
-        if ((await sweepRow(name, b)) === "blocked") { blocked = true; break; }
-        rowName = name;
-      }
-      // Fewer names than asked, all done: the end of the row space was reached.
-      if (!blocked && names.length < asked) rowName = "";
+      rowName = await sweepChatRowPage(dir, rowName, asked, (name) => sweepRow(name, b), deps.log);
     }
 
     b.cap = b.reads + Math.floor((CHAT_SWEEP_READS - b.reads) / 2);
@@ -900,6 +989,8 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     // 1. Holder proof and owner: the row is read at the IdP proof's own owner.
     const rec = readChatSessionRow(dir, owner, actor);
     if (rec === undefined || !holderMatches(holderProof, rec.row.holderHash)) throw holderDenied();
+    const policy = policyFor(owner, "chat-session");
+    if (policy) await policy.policy.admit(policy.subject).catch(e => { throw withOutcome(e, "not-executed"); });
     // 2. State checks.
     const row = activeRow(owner, actor);
     await assertIndexActive(owner, row.holderHash, row.lifecycleUid);
@@ -907,7 +998,8 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     const lists = { read: row.allowSubscribe, post: row.allowPublish };
     await assertPinCurrent(owner, row.parentPin, lists);
     // 4. The session's own root credential.
-    const credentialId = await ensureRootCredential(registry, { owner, actor, lifecycleUid: row.lifecycleUid, managerInstance: deps.managerInstance });
+    const credentialId = await ensureRootCredential(registry, { owner, actor, lifecycleUid: row.lifecycleUid, managerInstance: deps.managerInstance },
+      undefined, policy).catch(e => { throw e instanceof IssuanceFenced ? withOutcome(e, "unknown") : e; });
     // 5. Sign in memory.
     const window = chatBearerWindow(Math.floor(deps.now() / 1000), idpExp, row.expiresAt);
     if (window === undefined)
@@ -996,6 +1088,10 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
   };
 }
 
+export function projectChatAcl(row: ChatSessionRow): ResolvedAcl {
+  return { allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish], lifecycleUid: row.lifecycleUid, scope: [] };
+}
+
 /**
  * The callout's ACL resolver, chat-aware. A chat principal resolves from its closed row only: the
  * session's read and post lists, its UID, and an empty capability set, so core mints exactly the
@@ -1011,6 +1107,9 @@ export function chatAwareAclResolver(dir: string, base: AclResolver): AclResolve
       throw new Error(`callout permissions: chat session "${t.owner}.${t.act.actor}" is not active`);
     if (t.act.lifecycleUid !== rec.row.lifecycleUid)
       throw new Error("callout permissions: the bearer's lifecycle is not the chat session's");
-    return { allowSubscribe: [...rec.row.allowSubscribe], allowPublish: [...rec.row.allowPublish], lifecycleUid: rec.row.lifecycleUid, scope: [] };
+    const parent = `${t.owner}.${CHAT_PARENT_ACTOR}`;
+    const reads = eventReadAcl((owner, actor) => owner === t.owner && actor === CHAT_PARENT_ACTOR
+      ? findInteractiveActor(dir, owner, actor) : findActorUnified(dir, owner, actor), { ...rec.row, parent, allowSubscribe: [...rec.row.allowSubscribe] });
+    return { ...projectChatAcl(rec.row), ...reads };
   };
 }

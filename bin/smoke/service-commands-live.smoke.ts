@@ -4,14 +4,19 @@
  * `cotal manager start` with no flags saves the manager from its preset's defaults and starts it; a
  * second start starts nothing; `status` and `logs` read it; a start naming another runtime while it
  * runs refuses; `stop` stops it. A program of your own is added with one `service add --exec`, then
- * started, read and stopped by its name. In a sandbox of its own, the manager a plain `cotal up`
+ * started, read and stopped by its name. Started from a shell that stays, as an app's agent does, it
+ * outlives that shell: with no systemd user manager it leads a session and process group of its own,
+ * so the group signal an app sends its agent misses it, and with one it runs in a user scope of its
+ * own, so stopping the scope it was started from leaves it running. A retry under the IDs of an
+ * attempt whose leftover descendant still holds that attempt's scope gets a scope of its own. In a
+ * sandbox of its own, the manager a plain `cotal up`
  * starts has no saved service: `manager logs` and `service logs stack-manager` read its log, a
  * `--follow --json` writes one record per line and ends when `cotal down` stops it, a plain `--follow`
  * ends with a sentence instead of a JSON line, and `manager stop` and `install --dry-run` still refuse
  * it with the stack advice. After that `down`, `manager logs` reads the log it left, marked stopped
- * with `cotal up` next, and `install --dry-run` names the `ExecStart=` line. A plain follow of your
- * own service ends with a sentence too. A broker saved with the broker preset and a --log-file, in a
- * space `space create` prepared, stops when its log file was moved away while it ran.
+ * with `cotal up` next, and `install --dry-run` points to the read-only service inventory. A plain
+ * follow of your own service ends with a sentence too. A broker saved with the broker preset and a
+ * --log-file, in a space `space create` prepared, stops when its log file was moved away while it ran.
  * A controller stack refuses manager overrides with a broker-only alternative. When both the stack
  * manager and a stopped standalone manager are saved, an unpinned stop follows the live manager.
  *
@@ -20,12 +25,14 @@
  *
  * Run: pnpm smoke:service-commands:live
  */
-import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { readManagerSeatCap } from "@cotal-ai/workspace";
+import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { readManagerMaxAgents, readManagerSeatCap, spaceKey } from "@cotal-ai/workspace";
+import { inOwnScope } from "../../implementations/cli/src/lib/service-scope.js";
 
 const WT = join(import.meta.dirname, "..", "..");
 const TSX_LOADER = import.meta.resolve("tsx");
@@ -65,6 +72,64 @@ const presetRoot = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}service-comm
 const PRESET_SPACE = "servicecommandspreset";
 const upCotal = (args: string[]) => cotal(args, 180_000, upAt);
 const out = (run: ReturnType<typeof cotal>) => `${run.stdout ?? ""}${run.stderr ?? ""}`;
+async function checkForegroundManagerLog(): Promise<void> {
+  const args = ["supervise", "--space", SPACE, "--server", SERVER, "--console-port", String(await freePort()), "--console-host", "127.0.0.1"];
+  const manager = spawn(process.execPath, ["--import", TSX_LOADER, BIN, ...args], { cwd: root, env, stdio: "ignore" });
+  try {
+    const status = () => cotal(["manager", "status", "--space", SPACE, "--json"]);
+    let running = status();
+    for (let i = 0; i < 30 && manager.exitCode === null && manager.signalCode === null
+      && (running.status !== 0 || JSON.parse(running.stdout).result?.observedProcess !== "running"); i++) {
+      await sleep(250);
+      running = status();
+    }
+    const observed = JSON.parse(running.stdout).result;
+    check("a standalone foreground manager is running without a saved service",
+      running.status === 0 && observed?.observedProcess === "running" && observed.recordedProcess?.savedService === false
+        && observed.recordedProcess.pid === manager.pid, out(running));
+    const tail = ["manager", "logs", "--space", SPACE, "--tail", "2"];
+    const remedy = (cli: string) => `If you started the manager with \`${cli} supervise\`, read its output in the terminal where you started it.`;
+    const json = cotal([...tail, "--json"]), report = JSON.parse(json.stdout);
+    const path = join(realpathSync(root), ".cotal", `manager.${spaceKey(SPACE)}.log`);
+    check("a missing foreground manager log keeps the JSON refusal and directs the user to its terminal",
+      json.status === 2 && json.stderr === "" && report.outcome === "refused" && report.completeness === "not-checked"
+        && report.result === null && report.target?.path === path && report.error?.code === "TARGET_NOT_FOUND"
+        && report.error.remedy === remedy("cotal") && !existsSync(path), out(json));
+    for (const flags of [[], ["--plain"]]) {
+      const human = cotal([...tail, ...flags]);
+      check(`the ${flags.length ? "plain" : "default"} refusal directs the user to the foreground manager terminal under Next`,
+        human.status === 2 && human.stderr.includes("TARGET_NOT_FOUND") && human.stderr.includes("Next")
+          && ["cotal", "pnpm cotal"].some((cli) => human.stderr.includes(remedy(cli))), out(human));
+    }
+    const after = status(), remaining = JSON.parse(after.stdout).result;
+    check("reading a missing log leaves the same foreground manager running",
+      after.status === 0 && remaining?.observedProcess === "running" && remaining.recordedProcess?.pid === manager.pid, out(after));
+  } finally { await killAndAwaitExit(manager, "SIGTERM"); }
+}
+
+function checkRecordedManagerTail(path: string): void {
+  const saved = `${path}.saved`;
+  renameSync(path, saved);
+  try {
+    const commands = [["manager", "logs"], ["service", "logs", "stack-manager"]];
+    const tail = (args: string[]) => upCotal([...args, "--space", UP_SPACE, "--tail", "2", "--json"]);
+    for (const args of commands) {
+      const run = tail(args), report = JSON.parse(run.stdout);
+      check(`cotal ${args.join(" ")} refuses a missing log while the manager runs`,
+        run.status === 2 && run.stderr === "" && report.outcome === "refused" && report.error?.code === "TARGET_NOT_FOUND"
+          && report.completeness === "not-checked" && report.result === null && report.target?.path === path
+          && report.error.message.includes(path) && !existsSync(path), out(run));
+    }
+    writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+    for (const args of commands) {
+      const run = tail(args), report = JSON.parse(run.stdout);
+      check(`cotal ${args.join(" ")} reads an existing empty log successfully`,
+        run.status === 0 && run.stderr === "" && report.outcome === "ok" && report.completeness === "complete"
+          && report.result?.path === path && Array.isArray(report.result.lines) && report.result.lines.length === 0, out(run));
+    }
+  } finally { renameSync(saved, path); }
+}
+
 function checkBlankServiceCwd(): void {
   const add = ["service", "add", "cwd-check", "--space", PRESET_SPACE, "--exec", "/bin/sleep 600"];
   const show = ["service", "show", "cwd-check", "--space", PRESET_SPACE, "--json"];
@@ -103,6 +168,34 @@ function checkBrokerForegroundPreview(): void {
     && status.status === 0 && /Recorded state:\s+not started/.test(out(status)), { preview: out(preview), status: out(status) });
 }
 
+function checkControllerBrokerRestart(controller: (args: string[]) => ReturnType<typeof cotal>, root: string, space: string): void {
+  const restart = ["service", "restart", "stack-broker", "--space", space];
+  const status = () => JSON.parse(controller(["service", "status", "stack-broker", "--space", space, "--json"]).stdout).result;
+  const before = status();
+  const preview = controller([...restart, "--dry-run", "--json"]);
+  const receipt = JSON.parse(preview.stdout);
+  const down = `down --dry-run --json --space ${space}`;
+  check("a running controller broker restart preview suggests only the read-only stop preview",
+    preview.status === 2 && preview.stderr === "" && receipt.outcome === "refused" && receipt.error?.code === "LIFECYCLE_BLOCKED"
+    && receipt.error.remedy === `change to the project folder with \`cd '${root}'\`, then run \`cotal ${down}\`. This previews only the stop part of a restart.`, out(preview));
+  const plain = controller([...restart, "--dry-run", "--plain"]);
+  check("the controller broker restart preview preserves plain output",
+    plain.status === 2 && ["cotal", "pnpm cotal"].some((cli) => out(plain).includes(`\`${cli} down --dry-run --plain --space ${space}\``)), out(plain));
+  const inspected = controller(down.split(" "));
+  const inspection = JSON.parse(inspected.stdout);
+  check("the suggested whole-stack preview only inspects the same running broker",
+    inspected.status === 0 && inspection.target?.space === space && inspection.result?.kind === "controller-stack-stop-preview"
+    && inspection.result.signalled === false && inspection.result.members.some((member: { instanceId: string; process: string }) =>
+      member.instanceId === before?.instanceId && member.process === "running"), out(inspected));
+  const apply = controller([...restart, "--yes", "--json"]);
+  const refusal = JSON.parse(apply.stdout);
+  const after = status();
+  check("an applied controller broker restart still names the stop and start and leaves the broker running",
+    apply.status === 2 && refusal.error?.code === "LIFECYCLE_BLOCKED" && refusal.error.remedy?.includes("`cotal down`")
+    && refusal.error.remedy.includes(`\`cotal up --root '${root}' --space ${space}\``)
+    && after?.observedProcess === "running" && after.instanceId === before?.instanceId && after.pid === before?.pid, out(apply));
+}
+
 /** A plain `logs --follow` in `at`, read until it exits. */
 function followText(args: string[], at = { root, env }) {
   const child = spawn(process.execPath, ["--import", TSX_LOADER, BIN, ...args, "--follow"], { cwd: at.root, env: at.env, stdio: ["ignore", "pipe", "pipe"] });
@@ -122,6 +215,95 @@ function inventory(): { services: Row[]; definitions: string[]; running: string[
   } catch { return { services: [], definitions: [out(run)], running: [] }; }
 }
 const row = (rows: readonly Row[], name: string) => rows.find((entry) => entry.name === name);
+
+/** The process group, session and cgroup of `pid`. */
+function processPlace(pid: number): { pgid: number; sid: number; cgroup: string } {
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  return { pgid: Number(fields[2]), sid: Number(fields[3]), cgroup: readFileSync(`/proc/${pid}/cgroup`, "utf8").trim().split(":").at(-1) ?? "" };
+}
+type Started = { pid: number; instanceId: string; launchRequestId: string };
+/** Whether `outlive`'s recorded process still runs. */
+function outliveRuns(service: Started | undefined): boolean {
+  const status = cotal(["service", "status", "outlive", "--json"]);
+  try { return service !== undefined && JSON.parse(status.stdout).result?.observedProcess === "running" && process.kill(service.pid, 0); }
+  catch { return false; }
+}
+/** Run `service start outlive` from a shell that leads its own process group and stays after the
+ *  start, as an app's agent does, inside the user scope `scope` when given. Resolves once it runs. */
+async function startFromStarter(startEnv: NodeJS.ProcessEnv, scope?: string): Promise<{ starter: ChildProcess; service?: Started }> {
+  const shell = ["/bin/sh", "-c", '"$@"; exec sleep 120', "starter", process.execPath, "--import", TSX_LOADER, BIN, "service", "start", "outlive"];
+  const argv = scope ? ["systemd-run", "--user", "--scope", "--quiet", "--collect", `--unit=${scope}`, "--", ...shell] : shell;
+  const starter = spawn(argv[0]!, argv.slice(1), { cwd: root, env: startEnv, detached: true, stdio: "ignore" });
+  starters.push(starter);
+  for (let i = 0; i < 120; i++) {
+    await sleep(500);
+    try {
+      const result = JSON.parse(cotal(["service", "status", "outlive", "--json"]).stdout).result;
+      if (result?.recordedState === "running" && result.observedProcess === "running") return { starter, service: { pid: result.pid, instanceId: result.instanceId, launchRequestId: result.launchRequestId } };
+    } catch { /* not recorded yet */ }
+  }
+  return { starter };
+}
+const starters: ChildProcess[] = [];
+const STARTER_SCOPE = `cotal-smoke-starter-${process.pid}.scope`;
+let outliveUp = false;
+/** A background service outlives the app that started it. With no systemd user manager, as on macOS,
+ *  it leads a session and process group of its own, which the group signal T3 Code sends an agent
+ *  there does not reach. With one, it runs in a user scope of its own, which stopping the agent's
+ *  scope, as T3 Code does on Linux, leaves running. */
+async function checkServiceOutlivesStarter(): Promise<void> {
+  const added = cotal(["service", "add", "outlive", "--exec", "/bin/sleep 600"]);
+  check("service add outlive saves a program to start from an app's agent", added.status === 0, out(added));
+  const unmanaged: NodeJS.ProcessEnv = { ...env };
+  delete unmanaged.XDG_RUNTIME_DIR;
+  const plain = await startFromStarter(unmanaged);
+  outliveUp = plain.service !== undefined;
+  const pid = plain.service?.pid, placed = pid === undefined ? undefined : processPlace(pid), starter = processPlace(plain.starter.pid!);
+  check("with no user manager a background service leads a session and process group apart from its starter's, in no scope of its own",
+    placed?.pgid === pid && placed?.sid === pid && placed?.pgid !== starter.pgid && placed?.sid !== starter.sid && placed?.cgroup.includes("/cotal-") === false, { placed, starter });
+  try { process.kill(-plain.starter.pid!, "SIGTERM"); } catch { /* the starter already ended */ }
+  await sleep(1500);
+  check("  and the signal to the starter's process group does not reach it", outliveRuns(plain.service), plain.service);
+  check("  and it stops", cotal(["service", "stop", "outlive", "--yes"]).status === 0 && !outliveRuns(plain.service));
+  const answers = spawnSync("systemctl", ["--user", "show", "--property=Version", "--value"], { env, encoding: "utf8" });
+  if (!env.XDG_RUNTIME_DIR || answers.status !== 0 || !answers.stdout.trim()) console.log("  - SKIP the scope cells: no systemd user manager answers here");
+  else {
+    const scoped = await startFromStarter(env, STARTER_SCOPE);
+    outliveUp = scoped.service !== undefined;
+    const own = scoped.service && { ...scoped.service, ...processPlace(scoped.service.pid) };
+    check("with a user manager it runs in a user scope of its own, named for its space, instance and launch",
+      own !== undefined && /\/cotal-[0-9a-f]{12}-/.test(own.cgroup) && new RegExp(`-${own.instanceId}-${own.launchRequestId}-[0-9a-f]{8}\\.scope$`).test(own.cgroup), { own, starter: STARTER_SCOPE });
+    spawnSync("systemctl", ["--user", "stop", STARTER_SCOPE]);
+    await sleep(1500);
+    check("  and stopping the scope it was started from leaves it running", outliveRuns(scoped.service), scoped.service);
+    check("  and it stops", cotal(["service", "stop", "outlive", "--yes"]).status === 0 && !outliveRuns(scoped.service));
+  }
+  outliveUp = false;
+  check("  and its definition is removed", cotal(["service", "remove", "outlive", "--yes"]).status === 0);
+  if (env.XDG_RUNTIME_DIR && answers.status === 0 && answers.stdout.trim()) checkRetryScope();
+}
+
+/** The scope unit named in a launch `inOwnScope` wrapped. */
+const unitOf = (launch: { args: readonly string[] }) => launch.args.find((arg) => arg.startsWith("--unit="))?.slice("--unit=".length) ?? "";
+const retryScopes: string[] = [];
+/** A retry under the IDs a journal already names, after an attempt that failed but left a
+ *  descendant of its own running, as one that called setsid does: that descendant keeps the earlier
+ *  scope loaded, and the retry still gets a scope of its own. */
+function checkRetryScope(): void {
+  const ids = { space: "scope-retry", instanceId: randomUUID(), launchRequestId: randomUUID() };
+  const first = inOwnScope({ program: "/bin/sh", args: ["-c", "setsid sleep 60 </dev/null >/dev/null 2>&1 & exit 1"], cwd: root }, env, ids, "0::/");
+  retryScopes.push(unitOf(first));
+  const failed = spawnSync(first.program, [...first.args], { cwd: first.cwd, env, encoding: "utf8" });
+  const held = spawnSync("systemctl", ["--user", "show", "--property=ActiveState", "--value", unitOf(first)], { env, encoding: "utf8" }).stdout.trim();
+  check("an attempt that exits and leaves a descendant keeps its scope loaded", failed.status === 1 && held === "active", { status: failed.status, held, unit: unitOf(first) });
+  const retry = inOwnScope({ program: "/bin/true", args: [], cwd: root }, env, ids, "0::/");
+  retryScopes.push(unitOf(retry));
+  const again = spawnSync(retry.program, [...retry.args], { cwd: retry.cwd, env, encoding: "utf8" });
+  check("  and a retry under its instance and launch IDs starts in a scope of its own, named for the same IDs",
+    again.status === 0 && unitOf(retry) !== unitOf(first) && [first, retry].every((launch) => unitOf(launch).includes(`-${ids.instanceId}-${ids.launchRequestId}-`)), { status: again.status, stderr: again.stderr.trim(), first: unitOf(first), retry: unitOf(retry) });
+  spawnSync("systemctl", ["--user", "stop", ...retryScopes], { env, stdio: "ignore" });
+}
 
 let stackUp = false;
 let managerUp = false;
@@ -162,9 +344,9 @@ try {
     const before = inventory();
     const manager = row(before.services, "manager"), intake = row(before.services, "feedback-intake"), endpoint = row(before.services, "exec-endpoint");
     check("cotal service lists the manager before it is added, with cotal manager start as its next step",
-      manager?.preset === "manager" && manager.definition === null && manager.state === "not started" && manager.next === "cotal manager start", before.services);
+      manager?.preset === "manager" && manager.definition === null && manager.state === "not started" && manager.next === `cotal manager start --space ${SPACE}`, before.services);
     check("  and a preset that needs files with the flags that start it",
-      intake?.state === "not started" && intake.next === "cotal service start feedback-intake --keys <file> --creds <file>", intake);
+      intake?.state === "not started" && intake.next === `cotal service start feedback-intake --keys <file> --creds <file> --space ${SPACE}`, intake);
     check("  and a preset that runs many instances with the add that names one", endpoint?.next.startsWith("cotal service add <name> --preset exec-endpoint") === true, endpoint);
     check("  and nothing is saved by listing", before.definitions.length === 0, before.definitions);
 
@@ -172,6 +354,7 @@ try {
     const freshPreview = cotal(preview);
     check("a fresh manager preview refuses a new instance without saving a definition",
       freshPreview.status === 2 && out(freshPreview).includes("UNSUPPORTED") && !inventory().definitions.includes("manager"), out(freshPreview));
+    await checkForegroundManagerLog();
 
     // ---- The manager: start, start again, status, logs, a conflicting start, stop ---------------
     const dry = cotal(["manager", "start", "--dry-run"]);
@@ -194,7 +377,7 @@ try {
       managerUp && out(start).includes(`saved manager in space ${SPACE} from the manager preset with its defaults`) && /Readiness observation:\s+endpoint-serving/.test(out(start)), out(start));
     const started = inventory();
     check("  and the listing shows it running, with cotal manager status next",
-      row(started.services, "manager")?.state === "running" && row(started.services, "manager")?.next === "cotal manager status" && started.definitions.includes("manager"), started.services);
+      row(started.services, "manager")?.state === "running" && row(started.services, "manager")?.next === `cotal manager status --space ${SPACE}` && started.definitions.includes("manager"), started.services);
     const again = cotal(["manager", "start"]);
     check("a second cotal manager start starts nothing", again.status === 0 && out(again).includes("Already running; nothing was started") && inventory().running.filter((name) => name === "manager").length === 1, out(again));
     // #7642: a start that named its space suggests the logs and stop in that space.
@@ -210,10 +393,14 @@ try {
       check(`a running manager preview diagnoses invalid ${flag} without advising a stop`,
         invalid.status === 2 && JSON.parse(invalid.stdout).error?.code === code && !out(invalid).includes("manager stop"), out(invalid));
     }
-    const other = cotal(["manager", "start", "--max-sessions", "5", "--dry-run"]);
-    check("a valid replacement for a running manager refuses and names the stop",
-      other.status === 2 && out(other).includes("LIFECYCLE_BLOCKED") && out(other).includes("manager is running with another --max-sessions") && out(other).includes(`cotal manager stop --space ${SPACE}`)
-      && inventory().running.filter((name) => name === "manager").length === 1, out(other));
+    for (const preview of [true, false]) {
+      const other = cotal(["manager", "start", "--max-sessions", "5", ...(preview ? ["--dry-run"] : []), "--json"]);
+      const { error } = JSON.parse(other.stdout);
+      check(`a running manager refuses changed settings and suggests a scoped ${preview ? "stop preview" : "stop"} in JSON`,
+        other.status === 2 && error?.code === "LIFECYCLE_BLOCKED" && error.message.includes("manager is running with another --max-sessions")
+        && error.remedy.includes(`\`cotal manager stop --space ${SPACE}${preview ? " --dry-run" : ""} --json\``)
+        && inventory().running.filter((name) => name === "manager").length === 1, out(other));
+    }
 
     // ---- A program of your own: add with --exec, start, status, logs, stop -----------------------
     const script = join(root, "hello.sh");
@@ -256,9 +443,12 @@ try {
 
     const helloLog = JSON.parse(cotal(["service", "logs", "hello", "--json"]).stdout) as { result: { path: string } };
     const helloPath = helloLog.result.path;
-    const foregroundScript = join(root, "foreground.mjs");
+    // A service refuses a program that other accounts can write, which is what a hosted runner's own Node is.
+    const foregroundNode = join(root, "node"), foregroundScript = join(root, "foreground.mjs");
+    copyFileSync(process.execPath, foregroundNode);
+    chmodSync(foregroundNode, 0o700);
     writeFileSync(foregroundScript, "process.on('SIGTERM', () => process.exit(0));\nsetInterval(() => {}, 1_000);\n");
-    const foregroundAdd = cotal(["service", "add", "foreground", "--exec", `${process.execPath} ${foregroundScript}`]);
+    const foregroundAdd = cotal(["service", "add", "foreground", "--exec", `${foregroundNode} ${foregroundScript}`]);
     check("the graceful foreground service is saved", foregroundAdd.status === 0, out(foregroundAdd));
     const foreground = spawn(process.execPath, ["--import", TSX_LOADER, BIN, "service", "start", "foreground", "--foreground"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
     let foregroundOutput = "";
@@ -289,6 +479,7 @@ try {
     check("removing the definition deletes its stopped instance's log and rotation",
       removedHello.status === 0 && !existsSync(helloPath) && !existsSync(`${helloPath}.1`) &&
         out(removedHello).includes("Deleted logs:") && out(removedHello).includes(helloPath), out(removedHello));
+    await checkServiceOutlivesStarter();
 
     const refused = cotal(["manager", "stop", "--space", SPACE, "--with-agents", "--json"]);
     const refusal = JSON.parse(refused.stdout);
@@ -304,7 +495,7 @@ try {
       stopReceipt.outcome === "ok" && stopReceipt.result?.kind === "service-stop" && stopReceipt.result.instanceId === refusal.target?.instanceId &&
       stopReceipt.result.recordedState === "stopped" && !inventory().running.includes("manager"), out(stop));
     const after = row(inventory().services, "manager");
-    check("  and the listing shows it stopped, with cotal manager start next", after?.state === "stopped" && after.next === "cotal manager start", after);
+    check("  and the listing shows it stopped, with cotal manager start next", after?.state === "stopped" && after.next === `cotal manager start --space ${SPACE}`, after);
     const savedPreview = cotal(preview);
     check("a saved manager preview refuses the same unsupported new instance", savedPreview.status === 2 && out(savedPreview).includes("UNSUPPORTED"), out(savedPreview));
 
@@ -354,7 +545,7 @@ try {
     }
 
     // ---- The manager a plain cotal up starts: logs reads it, stop and install still refuse -------
-    const plainUp = upCotal(["up", "--detach", "--open", "--space", UP_SPACE, "--server", UP_SERVER, "--seat-cap", "3"]);
+    const plainUp = upCotal(["up", "--detach", "--open", "--space", UP_SPACE, "--server", UP_SERVER, "--seat-cap", "3", "--max-agents", "80"]);
     upStackUp = plainUp.status === 0;
     check("a plain cotal up starts a stack with its manager", upStackUp, out(plainUp));
     const unpinned = upCotal(["manager", "status", "--plain"]);
@@ -372,13 +563,14 @@ try {
         run.status === 2 && report.outcome === "refused" && report.error?.code === "TARGET_NOT_FOUND"
         && report.error.message === missingInstanceMessage && report.target?.instanceId === missingId, out(run));
     }
-    const isManagerLog = (path = "") => dirname(path) === join(realpathSync(upProject), ".cotal") && /^manager\.[0-9a-f]+\.log$/.test(basename(path));
+    const isManagerLog = (path?: string): path is string => path !== undefined && dirname(path) === join(realpathSync(upProject), ".cotal") && /^manager\.[0-9a-f]+\.log$/.test(basename(path));
     let upLogs = upCotal(["manager", "logs"]);
     for (let i = 0; i < 30 && !out(upLogs).includes("manager up"); i++) { await sleep(500); upLogs = upCotal(["manager", "logs"]); }
     check("cotal manager logs reads the log of the manager up started, exit 0",
       upLogs.status === 0 && out(upLogs).includes("Manager log tail") && out(upLogs).includes("manager up") && !out(upLogs).includes("UNSUPPORTED"), out(upLogs));
     const cap = readManagerSeatCap({ root: upProject, space: UP_SPACE });
     check("the retained launcher records the cap after its manager starts", cap === 3, cap);
+    check("the retained launcher records the host limit after its Manager starts", readManagerMaxAgents({ root: upProject, space: UP_SPACE }) === 80);
     type LogsEnvelope = { outcome?: string; result?: { kind?: string; lines?: string[]; path?: string; recordedProcess?: { savedService?: boolean; state?: string } } };
     const envelope = (run: ReturnType<typeof cotal>): LogsEnvelope => { try { return JSON.parse(run.stdout) as LogsEnvelope; } catch { return {}; } };
     const json = envelope(upCotal(["manager", "logs", "--json", "--tail", "5"]));
@@ -386,9 +578,10 @@ try {
       json.outcome === "ok" && json.result?.kind === "service-logs" && json.result.lines?.length === 5 && isManagerLog(json.result.path) && json.result.recordedProcess?.savedService === false, json);
     const stackManager = envelope(upCotal(["service", "logs", "stack-manager", "--json", "--tail", "5"]));
     check("  and cotal service logs stack-manager reads the same file", stackManager.outcome === "ok" && stackManager.result?.path === json.result?.path && stackManager.result?.lines?.length === 5, stackManager);
-    const refusedStop = envelope(upCotal(["manager", "stop", "--yes", "--json"])) as LogsEnvelope & { error?: { code?: string; remedy?: string } };
+    if (isManagerLog(json.result?.path)) checkRecordedManagerTail(json.result.path);
+    const refusedStop = envelope(upCotal(["manager", "stop", "--dry-run", "--json"])) as LogsEnvelope & { error?: { code?: string; remedy?: string } };
     check("cotal manager stop still refuses it UNSUPPORTED with the stack advice",
-      refusedStop.outcome === "refused" && refusedStop.error?.code === "UNSUPPORTED" && refusedStop.error.remedy === "it stops with its stack through `cotal down`, or where `cotal supervise` runs it; stopping that manager stops every hosted workflow run it drives, and `cotal down` also stops the broker and agents", refusedStop);
+      refusedStop.outcome === "refused" && refusedStop.error?.code === "UNSUPPORTED" && refusedStop.error.remedy?.includes(`run \`cotal down --dry-run --space=${UP_SPACE} --json\` in ${realpathSync(upProject)}`) === true && !refusedStop.error.remedy.includes("`cotal down`"), refusedStop);
     const refusedInstall = envelope(upCotal(["manager", "install", "--dry-run", "--json"])) as LogsEnvelope & { error?: { code?: string; remedy?: string } };
     check("  and so does cotal manager install --dry-run while it runs, with the same advice",
       refusedInstall.outcome === "refused" && refusedInstall.error?.code === "UNSUPPORTED" && refusedInstall.error.remedy === refusedStop.error?.remedy, refusedInstall);
@@ -420,7 +613,7 @@ try {
     check("a plain cotal manager logs --follow ends with a sentence, not a raw end record",
       textCode === 0 && lastLine(textFollow.text) === "manager is no longer running, so the follow ended." && !/^end: /m.test(textFollow.text), { textCode, text: textFollow.text });
 
-    // ---- After down: the log it left, and install names the unit line ---------------------------
+    // ---- After down: the log it left, and the install preview points to the inventory -----------
     const stoppedStatus = upCotal(["manager", "status", "--space", UP_SPACE, "--json"]);
     const report = JSON.parse(stoppedStatus.stdout);
     const stackStart = `cotal up --root ${realpathSync(upProject)} --space ${UP_SPACE}`;
@@ -436,14 +629,24 @@ try {
     const stoppedJson = envelope(upCotal(["manager", "logs", "--json", "--tail", "3"]));
     check("  and --json carries recordedProcess in the stopped state, from the same file",
       stoppedJson.outcome === "ok" && stoppedJson.result?.recordedProcess?.state === "stopped" && stoppedJson.result.recordedProcess.savedService === false && stoppedJson.result.path === json.result?.path && stoppedJson.result.lines?.length === 3, stoppedJson);
-    const stoppedInstall = envelope(upCotal(["manager", "install", "--dry-run", "--json"])) as LogsEnvelope & { error?: { code?: string; message?: string; remedy?: string } };
-    check("cotal manager install --dry-run after down names the ExecStart= line of a unit of your own",
-      stoppedInstall.outcome === "refused" && stoppedInstall.error?.code === "UNSUPPORTED" && Boolean(stoppedInstall.error.remedy?.includes(`manager start --foreground --space ${UP_SPACE} and KillMode=mixed`)) && Boolean(stoppedInstall.error.remedy?.includes("ExecStart=")), stoppedInstall);
+    const previewInstall = upCotal(["manager", "install", "--dry-run", "--json"]);
+    const stoppedInstall = envelope(previewInstall) as LogsEnvelope & { error?: { code?: string; message?: string; remedy?: string } };
+    const listArgs = /^list this space's saved definitions with `cotal (service [^`]+)`$/.exec(stoppedInstall.error?.remedy ?? "")?.[1];
+    const expectedListArgs = `service --space ${UP_SPACE} --json`;
+    check("cotal manager install --dry-run after down refuses with read-only advice for the same space and format",
+      previewInstall.status === 2 && stoppedInstall.outcome === "refused" && stoppedInstall.error?.code === "UNSUPPORTED"
+      && listArgs === expectedListArgs, stoppedInstall);
+    const inventoryRead = listArgs === expectedListArgs ? upCotal(listArgs.split(" ")) : undefined;
+    const stoppedInventory = inventoryRead ? JSON.parse(inventoryRead.stdout) : null;
+    check("  and following that advice reads the stopped space without a saved manager or instance",
+      inventoryRead?.status === 0 && stoppedInventory?.target?.space === UP_SPACE && stoppedInventory.result?.kind === "service-inventory"
+      && stoppedInventory.result.definitions.length === 0 && stoppedInventory.result.instances.length === 0
+      && stoppedInventory.result.services.some((row: { name: string; state: string }) => row.name === "manager" && row.state === "not started"), inventoryRead ? out(inventoryRead) : stoppedInstall);
     check("  and says the manager runs through the manager-service adapter, with no doubled service",
       Boolean(stoppedInstall.error?.message?.includes("manager runs through the manager-service adapter, whose stop is a native request")) && !stoppedInstall.error?.message?.includes("service service"), stoppedInstall.error?.message);
 
     // ---- With the log it left removed, the read says the log is gone ----------------------------
-    const goneLog = stoppedJson.result?.path ?? "";
+    const goneLog = stoppedJson.result?.path;
     if (isManagerLog(goneLog)) rmSync(goneLog);
     const gone = upCotal(["manager", "logs"]);
     const goneJson = envelope(upCotal(["manager", "logs", "--json"])) as LogsEnvelope & { target?: { path?: string }; error?: { code?: string; message?: string; remedy?: string } };
@@ -510,17 +713,24 @@ try {
     controllerAt = { root: controllerRoot, env, anchor: recordSmokeSandbox({ root: controllerRoot, cotalHome: join(home, ".cotal"), xdgConfigHome: xdg }) };
     const controller = (args: string[]) => cotal(args, 180_000, controllerAt);
     const controllerServer = `nats://127.0.0.1:${await freePort()}`;
-    const controllerUp = controller(["up", "--open", "--space", controllerSpace, "--server", controllerServer, "--seat-cap", "2", "--max-sessions", "3"]);
+    const controllerUp = controller(["up", "--open", "--space", controllerSpace, "--server", controllerServer, "--seat-cap", "2", "--max-sessions", "3", "--max-agents", "75"]);
     check("the controller control starts its broker and manager", controllerUp.status === 0, out(controllerUp));
+    const hostLimit = () => readManagerMaxAgents({ root: controllerRoot, space: controllerSpace });
+    check("the controller launcher records its explicit host limit", hostLimit() === 75);
+    const liveLimit = controller(["up", "--space", controllerSpace, "--max-agents", "80", "--json"]);
+    check("changing the live controller's host limit refuses without a record change", liveLimit.status === 2
+      && JSON.parse(liveLimit.stdout).error?.code === "LIFECYCLE_BLOCKED" && hostLimit() === 75, out(liveLimit));
+    checkControllerBrokerRestart(controller, controllerRoot, controllerSpace);
     const controllerDown = controller(["down", "--yes"]);
     check("the controller control stops its whole stack", controllerDown.status === 0, out(controllerDown));
     const brokerLog = controller(["service", "logs", "stack-broker", "--space", controllerSpace, "--tail", "5"]);
     check("the prepared stack's broker shutdown log is available through service logs",
       brokerLog.status === 0 && brokerLog.stdout.includes("Initiating JetStream Shutdown") &&
       brokerLog.stdout.includes("Server Exiting") && !existsSync(join(controllerRoot, ".cotal", "nats.log")), out(brokerLog));
-    const controllerList = controller(["service", "--space", controllerSpace, "--json"]);
+    const controllerList = cotal(["service", "--space", controllerSpace, "--json"]);
     const controllerRows = (JSON.parse(controllerList.stdout) as { result: { services: Row[] } }).result.services;
-    check("a stopped controller member's Next remains cotal up", row(controllerRows, "stack-broker")?.next === "cotal up", controllerRows);
+    const upCommand = `cotal up --root '${controllerRoot}' --space ${controllerSpace}`;
+    check("a stopped controller member listed from another project names its own stack root and space", row(controllerRows, "stack-broker")?.next === upCommand, controllerRows);
     for (const action of ["start", "restart"]) {
       const refused = controller(["service", action, "stack-broker", "--space", controllerSpace, "--json", ...(action === "restart" ? ["--yes"] : [])]);
       const refusal = JSON.parse(refused.stdout) as { error?: { code?: string } };
@@ -538,7 +748,6 @@ try {
     const beforeOverride = stackManagerStatus();
     const overridePreview = controller(["manager", "start", "--space", controllerSpace, "--dry-run", "--console-port", consolePort, "--json"]);
     const override = JSON.parse(overridePreview.stdout);
-    const upCommand = `cotal up --root '${controllerRoot}' --space ${controllerSpace}`;
     check("a stack manager override names working stack commands and the separate manager preset",
       overridePreview.status === 2 && override.error?.code === "CONFLICT" && override.target?.name === "stack-manager"
       && override.error.remedy?.includes(`\`${upCommand}\``) && override.error.remedy?.includes(`\`${upCommand} --no-manager\``)
@@ -639,6 +848,9 @@ try {
       const stop = cotal(["service", "stop", "hello", "--yes"]);
       check("teardown stops hello", stop.status === 0, out(stop));
     }
+    if (outliveUp) check("teardown stops outlive", cotal(["service", "stop", "outlive", "--yes"]).status === 0);
+    spawnSync("systemctl", ["--user", "stop", STARTER_SCOPE, ...retryScopes], { stdio: "ignore" });
+    for (const starter of starters) try { process.kill(-starter.pid!, "SIGKILL"); } catch { /* already gone */ }
     if (managerUp) {
       const stop = cotal(["service", "stop", "manager", "--yes"]);
       check("teardown stops the manager", stop.status === 0, out(stop));

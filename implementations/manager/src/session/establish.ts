@@ -128,7 +128,7 @@ export interface SessionServing {
    *  shared connection to fall back to, and serving a session without its own credential is exactly
    *  the standing-writer shape this design removes. */
   open(cred: SessionCredential): Promise<NatsConnection>;
-  /** Revoke the credential by id, idempotently (§13.6 makes the sweep retry until the mark sticks).
+  /** Revoke the credential by id, idempotently (the auth service's §13.6 sweep retries until the mark sticks).
    *
    *  RESIDUAL, NAMED: this marks the §13.1 ledger row revoked; it does NOT evict a live connection.
    *  The session's own teardown closes its connection first, so in the ordinary path the credential

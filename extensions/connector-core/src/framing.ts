@@ -23,6 +23,13 @@ export interface RenderedInboxPreview {
   rows: string[];
 }
 
+/** A participant name safe for one line. A missing or whitespace-only name is the id. */
+export function shownParticipant(name: string, id: string): string {
+  if (name.trim()) return attributionSafe(name);
+  const ident = attributionSafe(id);
+  return ident.trim() ? ident : "(unnamed)";
+}
+
 /**
  * Control characters and lone surrogates a peer can put in a preview row, apart from the newline that
  * `fmtBody` writes before each indented continuation.
@@ -132,7 +139,13 @@ export function fmtBody(text: string): string {
  * validated what.
  */
 export function fmtItem(i: InboxItem): string {
-  return formatItem(i);
+  const excerpt = fmtReplyExcerpt(i);
+  return formatItem(i, excerpt ? `${excerpt} ` : "");
+}
+
+/** A message as the agent's own turn carries it. A peek clears nothing, so a message it showed comes again by design. */
+export function injectedItem(item: InboxItem): InboxItem {
+  return item.peeked ? { ...item, text: `(cotal_inbox has shown you this one already) ${item.text}` } : item;
 }
 
 /** Full delivery metadata lets an inline recipient select the same reply as an inbox reader.
@@ -143,7 +156,15 @@ export function fmtDeliveryItem(i: InboxItem): string {
       ? `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}` : char).join("");
   const metadata = [`sender_id=${field(i.fromId)}`, ...(i.id ? [`message_id=${field(i.id)}`] : []),
     ...(i.contextId ? [`context_id=${field(i.contextId)}`] : []), ...(i.replyTo ? [`reply_to=${field(i.replyTo)}`] : [])];
-  return formatItem(i, `[${metadata.join(" ")}] `);
+  const excerpt = fmtReplyExcerpt(i);
+  return formatItem(i, `[${metadata.join(" ")}] ${excerpt ? `${excerpt} ` : ""}`);
+}
+
+/** Render the original send's time and quote on one line, outside the delivery metadata. */
+export function fmtReplyExcerpt(i: InboxItem): string | undefined {
+  const quote = i.replyExcerpt;
+  if (!quote || !i.replyTo) return undefined;
+  return `(your message at ${new Date(quote.ts).toISOString()}: ${JSON.stringify(attributionSafe(quote.text))})`;
 }
 
 function formatItem(i: InboxItem, metadata = "", attributionMax?: number): string {
@@ -175,14 +196,19 @@ function formatItem(i: InboxItem, metadata = "", attributionMax?: number): strin
  * received and the first copy it handed to its host, so it says nothing for a message it never handed
  * over and says when an earlier handoff was not confirmed. A first copy that was already a
  * redelivery, as after a restart, has no local record behind it, so the handoff stays unknown.
+ *
+ * The queue hands a role request out again only when the agent that had it did not finish it, or could not
+ * say so. Whoever gets the later copy, another agent of the role or the same one, is told to expect that.
  */
 function redeliveryNote(i: InboxItem): string {
   const n = i.deliveryCount;
+  if (i.possibleRepeat) return "(possible repeat after restart: check what was done before acting) ";
   if (n === undefined || n <= 1) return "";
+  const done = i.kind === "anycast" ? ". This request was handed out before, and part of it may already be done" : "";
   if (i.firstDeliveryCount === undefined || i.firstDeliveryCount > 1)
-    return `(broker redelivery, delivery ${n}: prior model handoff unknown) `;
+    return `(broker redelivery, delivery ${n}: prior model handoff unknown${done}) `;
   if (i.handedOverAt !== undefined && i.handedOverAt < n)
-    return `(broker redelivery, delivery ${n}: an earlier handoff in this session was not confirmed) `;
+    return `(broker redelivery, delivery ${n}: an earlier handoff in this session was not confirmed${done}) `;
   return "";
 }
 

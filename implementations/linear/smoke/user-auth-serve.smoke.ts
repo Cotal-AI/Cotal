@@ -1,6 +1,6 @@
 /** Real owned authority and broker; the upstream tool reply is an inert fixture, not Linear data. */
 import nodeAssert from "node:assert/strict";
-import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+import { countedAssert, emitSentinel, privateUserHome } from "@cotal-ai/smoke-kit";
 import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { createServer } from "node:http";
 import { EventEmitter, once } from "node:events";
@@ -8,7 +8,8 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { connect, credsAuthenticator, tokenAuthenticator, PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
 import {
-  CotalEndpoint, EpEnvelopeError, contractDigest, invokeCommand, mintCreds, newIdentity, parseServiceAuthorityRequest, resolveService,
+  CotalEndpoint, EpEnvelopeError, ServiceAuthorityTransportError, contractDigest, evictDeniedPrincipalWithCreds, invokeCommand,
+  mintConnectionEvictorCreds, mintCreds, mintMembershipObserverCreds, newIdentity, parseServiceAuthorityRequest, resolveService,
   setupSpaceStreams, type AuthProvider, type ServiceAuthorityRequest,
 } from "@cotal-ai/core";
 import { startHostedAuthFixture, MemoryStore } from "../../auth/smoke/_hosted-auth-fixture.js";
@@ -20,11 +21,13 @@ import { startAuthService, type AuthServiceHandle } from "../../auth/src/service
 import { authClientSentinelKey, ensurePinnedIdp, loadOwnerSecret, saveAuthServiceInfo } from "../../auth/src/store.js";
 import { mintServiceCallerPayloadObserverCreds } from "../../auth/src/service-caller-payload-bootstrap.js";
 import { serviceEndpointHostCall } from "../../auth/src/service-host-client.js";
+import { SERVICE_EVICTION_HOLD_MARGIN_S } from "../../auth/src/service-host-decisions.js";
 import { isCommandFailure } from "@cotal-ai/workspace";
 import { SERVICE_CALLER_PAYLOAD_FLOOR } from "../../auth/src/service-caller-payload.js";
 import { LINEAR_CAPABILITY, LINEAR_COMMANDS } from "../src/contract.js";
 import { linearUserAuthRequest, serveLinearUserAuth } from "../src/user-auth-serve.js";
-import type { LinearUpstream } from "../src/upstream.js";
+import { LinearUpstream } from "../src/upstream.js";
+privateUserHome();
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
@@ -66,11 +69,14 @@ const endpoints: CotalEndpoint[] = [];
 let running: Promise<void> | undefined;
 let ctl = new AbortController();
 let closedUpstreams = 0, toolCalls = 0;
+let policyCalls = 0;
 const heldTools = new Map<string, { started(): void; released: Promise<void> }>();
+const policyUpstream = new LinearUpstream({ name: "hosted-policy", auth: "oauth", mode: "readonly", allowedTools: [] });
 const upstream = () => ({
   inventory: async () => ({ endpoint: "ai.cotal.linear", digest: "fixture-inventory", fetchedAt: new Date().toISOString(),
     mode: "readonly", server: {}, capabilities: {}, unsupported: [], pages: 1, bytes: 0, tools: [] }),
   callTool: async (input: { name: string }) => {
+    if (input.name === "unlisted-hosted-tool") { policyCalls++; return policyUpstream.callTool(input); }
     toolCalls++;
     const held = heldTools.get(input.name);
     if (held) { held.started(); await held.released; }
@@ -85,6 +91,10 @@ const seen: ServiceAuthorityRequest[] = [];
 const renewalEvents = new EventEmitter();
 const expiries: number[] = [];
 let proposalId = "";
+/** What the next ready confirmations meet, one entry each: an unreachable authority, a provider
+ *  error that repeats the access token, or a denial. With none left the real authority answers. */
+const readyFaults: Array<"unreachable" | "echoes-token" | "denied"> = [];
+const readyTokens: string[] = [];
 const provider: AuthProvider = { ...cotalAuthProvider,
   serviceEndpointRenewal(opts) {
     const source = cotalAuthProvider.serviceEndpointRenewal!(opts);
@@ -102,6 +112,17 @@ const provider: AuthProvider = { ...cotalAuthProvider,
     // Runtime-parse every request, including ready, to catch extra registration fields.
     parseServiceAuthorityRequest(opts.request);
     seen.push(opts.request);
+    if (opts.request.operation === "ready") {
+      const token = opts.proof?.kind === "service-access" ? opts.proof.token : "";
+      readyTokens.push(token);
+      const fault = readyFaults.shift();
+      if (fault === "unreachable") throw new ServiceAuthorityTransportError("the fixture authority is unreachable", "unknown", 503);
+      if (fault === "echoes-token") throw new Error(`the fixture provider refused ${token}`);
+      if (fault === "denied") {
+        const { witness: _witness, ...common } = opts.request;
+        return { result: { ...common, state: "denied", reason: "approval-revoked" }, sentinelCreds: a.sentinelCreds };
+      }
+    }
     const result = await cotalAuthProvider.serviceEndpointAuthority!(opts);
     if (result.result.state === "approval-required") proposalId = result.result.proposalId;
     if (opts.request.operation === "ready" && result.result.state === "ready") renewalEvents.emit("ready");
@@ -188,6 +209,12 @@ try {
   ]);
   assert.ok(recovered.every(r => r.reply.ok), "concurrent late-granted mutations recover without a manual reconnect");
   assert.equal(toolCalls, 2, "each recovered mutation executes once");
+  const deniedTool = await connected.invokeService(endpoint, "call-tool", toolArgs("unlisted-hosted-tool"), { deadlineMs: 3000 });
+  assert.equal(deniedTool.reply.ok, false, "the hosted account can refuse a tool invocation");
+  assert.equal(deniedTool.reply.error?.code, "permission-denied", "the hosted policy refusal retains its code");
+  assert.equal(deniedTool.reply.error?.outcome, "not-executed", "the hosted policy refusal retains its outcome");
+  assert.match(deniedTool.reply.error?.message ?? "", /add its name to `allowedTools`.*restart the Linear service/, "the caller sees how the operator can allow the tool");
+  assert.equal(policyCalls, 1, "the caller does not replay a hosted policy refusal");
   assert.equal(reconnects, 1, "concurrent refusals share one connection rebuild");
   assert.equal((await pinnedCaller.invokeService(endpoint, "inventory", {}, { instanceId: request.instanceId, deadlineMs: 3000 })).reply.ok,
     true, "a pinned pre-grant describe recovers on a fresh connection too");
@@ -330,6 +357,39 @@ try {
   const resumedReply = await invokeCommand(nc, a.space, resumed, "call-tool", { name: "echo", arguments: {}, inventoryDigest: "fixture-inventory" }, { deadlineMs: 3000 });
   assert.equal(resumedReply.reply.ok, true, "the same instance-scoped caller grant serves after restart");
   assert.equal(toolCalls, recoveryCalls + 2);
+  // The broker closes the serving connection, as it does when the sign-in expires. The endpoint
+  // reconnects on its own, and a renewal can hold the connection for a moment, so the kick repeats.
+  const dropConnection = async () => {
+    const observerCreds = await mintMembershipObserverCreds(a.auth, newIdentity()), evictorCreds = await mintConnectionEvictorCreds(a.auth, newIdentity());
+    for (let i = 0; i < 10; i++) {
+      const { kicked } = await evictDeniedPrincipalWithCreds({ servers: fx.servers, tls: false, observerCreds, evictorCreds, accountId: a.auth.account.pub,
+        principal: `${registered.witness.principal.owner}.${registered.witness.principal.actor}`, options: { maxVerifyRounds: 0 } });
+      if (kicked > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+    throw new Error("the broker never closed the serving connection");
+  };
+  const logged: string[] = [], consoleError = console.error;
+  console.error = (...args: unknown[]) => { logged.push(args.join(" ")); };
+  try {
+    readyTokens.length = 0;
+    readyFaults.push("unreachable", "unreachable", "echoes-token");
+    const confirmed = once(renewalEvents, "ready", { signal: AbortSignal.timeout(30_000) });
+    await dropConnection();
+    await Promise.race([confirmed, running.then(() => { throw new Error("service stopped"); })])
+      .catch((error: unknown) => { throw new Error(`the service must outlive a ready confirmation that fails after a reconnect: ${String(error)}`); });
+  } finally { console.error = consoleError; }
+  assert.equal(readyFaults.length, 0, "the confirmation was tried again after each failure");
+  assert.equal(logged.filter((line) => line.includes("the fixture authority is unreachable")).length, 1, "the reason is logged once, not at every try");
+  assert.ok(logged.some((line) => line.includes("the fixture provider refused <access-token>")), logged.join("\n"));
+  assert.ok(readyTokens.length >= 4 && readyTokens.every((token) => token && !logged.join("\n").includes(token)), "no log line carries an access token");
+  const reached = await resolveService(nc, a.space, endpoint, { owner, actor: "caller", uid: caller.lifecycleUid! }, { instanceId: request.instanceId, deadlineMs: 3000 });
+  const reachedReply = await invokeCommand(nc, a.space, reached, "call-tool", { name: "echo", arguments: {}, inventoryDigest: "fixture-inventory" }, { deadlineMs: 3000 });
+  assert.equal(reachedReply.reply.ok, true, "the same instance still serves");
+  assert.equal(toolCalls, recoveryCalls + 3);
+  if (approved.state !== "approved") throw new Error("approval missing");
+  const revokeReq = { v: 1 as const, kind: "service-endpoint-host" as const, requestId: rid(), operation: "revoke" as const, granter: { kind: "owner" as const, owner }, input: {
+    endpoint, instanceId: request.instanceId, expectedAssignmentDigest: approved.approval.assignment.assignmentDigest, cause: "owner-request" as const } };
   if (process.argv.includes("--renewal")) {
     const firstExpiry = expiries.at(-1)!;
     const reconnected = once(renewalEvents, "ready", { signal: AbortSignal.timeout(90_000) });
@@ -343,26 +403,58 @@ try {
     const refreshed = await resolveService(nc, a.space, endpoint, { owner, actor: "caller", uid: caller.lifecycleUid! }, { instanceId: request.instanceId, deadlineMs: 3000 });
     const refreshedReply = await invokeCommand(nc, a.space, refreshed, "call-tool", { name: "echo", arguments: {}, inventoryDigest: "fixture-inventory" }, { deadlineMs: 3000 });
     assert.equal(refreshedReply.reply.ok, true, "the same native instance serves after expiry reconnect");
-    assert.equal(toolCalls, recoveryCalls + 3);
-    if (approved.state !== "approved") throw new Error("approval missing");
-    const revoked = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "revoke", granter: { kind: "owner", owner }, input: {
-      endpoint, instanceId: request.instanceId, expectedAssignmentDigest: approved.approval.assignment.assignmentDigest, cause: "owner-request" } });
-    assert.equal(revoked.state, "pending", "the host confirms deny-new, not completed eviction");
+    assert.equal(toolCalls, recoveryCalls + 4);
+    const revoked = await host(revokeReq);
+    const revokeReturnedAtMs = Date.now();
+    assert.equal(revoked.state, "held", "without a delivery daemon, the host lands deny-new and holds live eviction");
+    assert.equal(revoked.denyNew, "landed");
     const shutdownDeadline = setTimeout(() => ctl.abort(), 55_000);
-    try { await assert.rejects(running, /stopped after its remote authority/); }
+    try { await assert.rejects(running, /stopped after its remote authority ended the service renewal \(approval-revoked\)/); }
     finally { clearTimeout(shutdownDeadline); }
     running = undefined;
     assert.equal(closedUpstreams, 3, "a terminal renewal denial closes the serving upstream");
+    const remainingBoundMs = revokeReturnedAtMs + (SERVICE_EVICTION_HOLD_MARGIN_S + 2) * 1000 - Date.now();
+    if (remainingBoundMs > 0) await new Promise((r) => setTimeout(r, remainingBoundMs));
+    const replayedRevoke = await host(revokeReq);
+    assert.equal(replayedRevoke.state, "pending", "after the serving credential bound, replay confirms nonterminal cancellation without a delivery daemon");
     await assert.rejects(start(), /did not authorize|renewal ended/);
     assert.equal(closedUpstreams, 4, "a revoked restart closes its upstream without a replacement registration");
     assert.equal(contractDigest(seen.filter(r => r.operation === "register").at(-1)!), contractDigest(request));
-    assert.equal(toolCalls, recoveryCalls + 3);
+    assert.equal(toolCalls, recoveryCalls + 4);
     console.log("LINEAR HOSTED RENEWAL: native timer, real bearer-expiry reconnect, same-instance invocation, deny-new shutdown and revoked restart refusal passed; remote eviction is not claimed");
   } else {
+    readyFaults.push("denied");
+    const stopped = running.then(() => undefined, (error: unknown) => error);
+    await dropConnection();
+    const denial = await Promise.race([stopped, new Promise((resolve) => { setTimeout(() => resolve("still running"), 20_000).unref(); })]);
+    assert.ok(isCommandFailure(denial) && denial.message.includes("the space denied the Linear service's ready confirmation (approval-revoked)"),
+      `a denied confirmation stops the service and names the reason: ${String(denial)}`);
+    running = undefined;
+    assert.equal(closedUpstreams, 3, "a denied confirmation closes the serving upstream");
+    ctl = new AbortController();
+    const again = new Promise<void>(resolve => { initialized = resolve; });
+    running = start(initialized);
+    await Promise.race([again, running.then(() => { throw new Error("service ended before its last ready"); })]);
     ctl.abort(); await running; running = undefined;
-    assert.equal(closedUpstreams, 3, "restart stop closes its upstream");
+    assert.equal(closedUpstreams, 4, "restart stop closes its upstream");
+    // The space ends the renewal while a confirmation is being tried again. The next try finds out,
+    // so the service stops then and does not wait for its next renewal.
+    ctl = new AbortController();
+    const last = new Promise<void>(resolve => { initialized = resolve; });
+    running = start(initialized);
+    await Promise.race([last, running.then(() => { throw new Error("service ended before its last ready"); })]);
+    const faults: number = 60;
+    for (let i = 0; i < faults; i++) readyFaults.push("unreachable");
+    await dropConnection();
+    while (readyFaults.length === faults) await new Promise((resolve) => setTimeout(resolve, 50));
+    await host(revokeReq);
+    const late = setTimeout(() => ctl.abort(), 10_000);
+    try { await assert.rejects(running, /stopped after its remote authority ended the service renewal \(approval-revoked\)/); }
+    finally { clearTimeout(late); readyFaults.length = 0; }
+    running = undefined;
+    assert.equal(closedUpstreams, 5, "an ended renewal closes the serving upstream");
   }
-  console.log("LINEAR HOSTED SERVE: approval, native ready, late-grant recovery, concurrent request draining, bounded cancellation, no mutation replay, ungranted refusal, account pin and same-instance restart passed");
+  console.log("LINEAR HOSTED SERVE: approval, native ready, late-grant recovery, concurrent request draining, bounded cancellation, no mutation replay, ungranted refusal, account pin, same-instance restart and ready confirmation after a reconnect passed");
   emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
   await Promise.all(endpoints.map(ep => ep.stop().catch(() => {})));

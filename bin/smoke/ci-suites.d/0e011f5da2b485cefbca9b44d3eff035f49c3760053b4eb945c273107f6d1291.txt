@@ -1,0 +1,1 @@
+smoke:manager-session-transfer

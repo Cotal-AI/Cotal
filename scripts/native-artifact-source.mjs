@@ -120,12 +120,27 @@ export function completeNativeArtifacts(artifacts) {
   return nativeArtifacts.every((name) => artifacts.filter((artifact) => artifact.name === name && artifact.expired === false).length === 1);
 }
 
+const ARTIFACT_PAGE = 100;
+/** How many pages of artifacts the search reads. Every CI run of a pull request uploads an artifact with the same name
+ *  as a release build's, so on a busy day the newest page alone can hold no release build at all. */
+const ARTIFACT_PAGES = 5;
+/** The artifacts of `fetchPage`, newest first. A page is requested only when the caller reads that far, and the walk
+ *  ends at the first page that is not full or at the bound. */
+export function* artifactPages(fetchPage, pages = ARTIFACT_PAGES) {
+  for (let page = 1; page <= pages; page++) {
+    const artifacts = fetchPage(page);
+    yield* artifacts;
+    if (artifacts.length < ARTIFACT_PAGE) return;
+  }
+}
+
 /** Find eligible artifacts through GitHub's authenticated, repository-scoped artifact API. */
 export function selectNativeSource(target, repository) {
   assert(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository), "GH_REPO must name owner/repository");
   target = commit(target);
   const wanted = nativeInputs(target);
-  const candidates = api(`repos/${repository}/actions/artifacts?name=workspace-native-darwin-x64&per_page=100`).artifacts;
+  const candidates = artifactPages((page) =>
+    api(`repos/${repository}/actions/artifacts?name=workspace-native-darwin-x64&per_page=${ARTIFACT_PAGE}&page=${page}`).artifacts);
   const seen = new Set();
   for (const artifact of candidates) {
     const origin = artifact.workflow_run;

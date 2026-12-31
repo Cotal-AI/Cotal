@@ -84,10 +84,14 @@ for (const connectorName of ["claude", "opencode", "codex", "jcode"]) {
   for (const [mode, block] of [["DEFAULT (no spawn block)", undefined],
                                ["CONFINED (spawn.env allow-list)", { env: [ALLOWED] }]] as const) {
     const root = realConfigRoot(block);
-    const cfg = loadCotalConfig(root);                 // real loader, real file
+    const cfg = loadCotalConfig(root, () => true);     // real loader, real file, a trusted project
     const envAllow = spawnEnvAllow(cfg);               // real caller-side resolution
     const opts = { space: "e2e", name: "seat", role: "worker", id: "AGENTIDPLACEHOLDER",
-      lifecycleUid: "lc-1", creds, servers: "nats://127.0.0.1:14999",
+      // A REAL LIFECYCLE TOKEN, because a real connector is on the other side of this. The opencode
+      // arm reaches `seatStoreDir`, which asserts the grammar in `subject-grammar.ts`,
+      // `[a-z0-9]{26,32}`, and the old `lc-1` took the suite down with a throw before it could judge
+      // anything about the environment it is here to judge.
+      lifecycleUid: "lifecycleuidforthespawnenv0", creds, servers: "nats://127.0.0.1:14999",
       subscribe: ["general"], allowSubscribe: ["general"], allowPublish: ["general"],
       workspaceRoot: root, envAllow } as LaunchOpts;
     const spec = connector.buildLaunch(opts);          // real connector

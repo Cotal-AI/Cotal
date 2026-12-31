@@ -1,5 +1,1197 @@
 # @cotal-ai/registry
 
+## 0.255.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.255.1
+
+## 0.255.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.255.0
+
+## 0.254.0
+
+### Patch Changes
+
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+- 37032d6: Service hosts can stage a departed owner's name release when the deployment supplies the required authority and closure evidence. Stock auth leaves release disabled.
+- Updated dependencies [664d6fe]
+- Updated dependencies [922f300]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [08b02f1]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [e944238]
+- Updated dependencies [a69a82a]
+- Updated dependencies [37cd17c]
+- Updated dependencies [15e48a8]
+- Updated dependencies [df9ade1]
+- Updated dependencies [d4fcc32]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [9615fe2]
+- Updated dependencies [56c04e5]
+- Updated dependencies [842b49b]
+- Updated dependencies [54fe6f9]
+- Updated dependencies [6b2099b]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [37032d6]
+- Updated dependencies [ea18c59]
+- Updated dependencies [0a1bffd]
+  - @cotal-ai/core@0.254.0
+
+## 0.253.0
+
+### Patch Changes
+
+- Updated dependencies [98b2e8d]
+- Updated dependencies [60bd920]
+- Updated dependencies [df06973]
+  - @cotal-ai/core@0.253.0
+
+## 0.252.0
+
+### Patch Changes
+
+- Updated dependencies [b210139]
+- Updated dependencies [70a4e79]
+- Updated dependencies [2e48fdf]
+- Updated dependencies [83ca5d8]
+- Updated dependencies [5d489e4]
+- Updated dependencies [5ca667a]
+  - @cotal-ai/core@0.252.0
+
+## 0.251.0
+
+### Patch Changes
+
+- Updated dependencies [5c7462d]
+- Updated dependencies [ef47e3b]
+- Updated dependencies [00f18b8]
+  - @cotal-ai/core@0.251.0
+
+## 0.250.2
+
+### Patch Changes
+
+- Updated dependencies [1078a6e]
+- Updated dependencies [2edca8a]
+- Updated dependencies [0a5b394]
+- Updated dependencies [b29a6f1]
+  - @cotal-ai/core@0.250.2
+
+## 0.250.1
+
+### Patch Changes
+
+- Updated dependencies [70dd847]
+- Updated dependencies [5d99189]
+- Updated dependencies [58a3c03]
+- Updated dependencies [b2acbbb]
+  - @cotal-ai/core@0.250.1
+
+## 0.250.0
+
+### Patch Changes
+
+- Updated dependencies [ff33b5c]
+- Updated dependencies [7034937]
+- Updated dependencies [7ade347]
+- Updated dependencies [1cae58b]
+- Updated dependencies [8d6ff61]
+- Updated dependencies [7bee8f6]
+  - @cotal-ai/core@0.250.0
+
+## 0.249.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.2
+
+## 0.249.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.1
+
+## 0.249.0
+
+### Patch Changes
+
+- Updated dependencies [f7bb81d]
+- Updated dependencies [681bd75]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+  - @cotal-ai/core@0.249.0
+
+## 0.248.0
+
+### Patch Changes
+
+- Updated dependencies [328af49]
+- Updated dependencies [889677b]
+- Updated dependencies [7eab1b4]
+- Updated dependencies [5f056ae]
+- Updated dependencies [0ef4fe4]
+- Updated dependencies [6e09eac]
+  - @cotal-ai/core@0.248.0
+
+## 0.247.0
+
+### Patch Changes
+
+- Updated dependencies [272a3ec]
+- Updated dependencies [69a2e01]
+- Updated dependencies [b4b70f2]
+- Updated dependencies [c5faf10]
+- Updated dependencies [cd5f068]
+  - @cotal-ai/core@0.247.0
+
+## 0.246.0
+
+### Patch Changes
+
+- Updated dependencies [1a3fa14]
+- Updated dependencies [26e111f]
+- Updated dependencies [da0babf]
+- Updated dependencies [ec7fff4]
+  - @cotal-ai/core@0.246.0
+
+## 0.245.0
+
+### Patch Changes
+
+- Updated dependencies [5863da6]
+- Updated dependencies [74f55da]
+- Updated dependencies [96789c5]
+- Updated dependencies [c392055]
+- Updated dependencies [a3a386a]
+- Updated dependencies [17fedaa]
+- Updated dependencies [9b32152]
+- Updated dependencies [1f36ccc]
+- Updated dependencies [1299f7e]
+- Updated dependencies [f93b202]
+  - @cotal-ai/core@0.245.0
+
+## 0.244.0
+
+### Patch Changes
+
+- Updated dependencies [a497b36]
+- Updated dependencies [7e9e256]
+  - @cotal-ai/core@0.244.0
+
+## 0.243.1
+
+### Patch Changes
+
+- Updated dependencies [f317653]
+  - @cotal-ai/core@0.243.1
+
+## 0.243.0
+
+### Patch Changes
+
+- Updated dependencies [19a1a48]
+- Updated dependencies [ffbe916]
+  - @cotal-ai/core@0.243.0
+
+## 0.242.0
+
+### Patch Changes
+
+- Updated dependencies [342f474]
+- Updated dependencies [071654a]
+  - @cotal-ai/core@0.242.0
+
+## 0.241.0
+
+### Patch Changes
+
+- Updated dependencies [76447f6]
+- Updated dependencies [88c7a18]
+- Updated dependencies [9b9aaaf]
+- Updated dependencies [a2e67da]
+- Updated dependencies [8013f29]
+- Updated dependencies [638843b]
+- Updated dependencies [8013f29]
+  - @cotal-ai/core@0.241.0
+
+## 0.240.0
+
+### Patch Changes
+
+- Updated dependencies [9dd6a51]
+- Updated dependencies [1e19bc4]
+- Updated dependencies [4b3c546]
+- Updated dependencies [cd77ad0]
+  - @cotal-ai/core@0.240.0
+
+## 0.239.1
+
+### Patch Changes
+
+- Updated dependencies [5fc407d]
+- Updated dependencies [93c79cb]
+- Updated dependencies [d6cb005]
+  - @cotal-ai/core@0.239.1
+
+## 0.239.0
+
+### Patch Changes
+
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [b5d5e5d]
+  - @cotal-ai/core@0.239.0
+
+## 0.238.0
+
+### Patch Changes
+
+- Updated dependencies [a8130b6]
+  - @cotal-ai/core@0.238.0
+
+## 0.237.0
+
+### Patch Changes
+
+- Updated dependencies [e7b2833]
+- Updated dependencies [fbc869c]
+- Updated dependencies [760c568]
+- Updated dependencies [e910333]
+- Updated dependencies [039c4e5]
+  - @cotal-ai/core@0.237.0
+
+## 0.236.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.236.1
+
+## 0.236.0
+
+### Patch Changes
+
+- Updated dependencies [a5cdbd9]
+- Updated dependencies [90ed26d]
+- Updated dependencies [3978317]
+  - @cotal-ai/core@0.236.0
+
+## 0.235.0
+
+### Patch Changes
+
+- Updated dependencies [db33f59]
+- Updated dependencies [ea3c496]
+- Updated dependencies [120f035]
+- Updated dependencies [49349e7]
+- Updated dependencies [6b64741]
+- Updated dependencies [f4006bb]
+  - @cotal-ai/core@0.235.0
+
+## 0.234.0
+
+### Patch Changes
+
+- Updated dependencies [026ce86]
+- Updated dependencies [0dfd0fd]
+- Updated dependencies [d5f1bfd]
+  - @cotal-ai/core@0.234.0
+
+## 0.233.0
+
+### Patch Changes
+
+- Updated dependencies [cafb738]
+- Updated dependencies [5ad5d54]
+  - @cotal-ai/core@0.233.0
+
+## 0.232.1
+
+### Patch Changes
+
+- Updated dependencies [882eac8]
+  - @cotal-ai/core@0.232.1
+
+## 0.232.0
+
+### Patch Changes
+
+- Updated dependencies [737ed99]
+- Updated dependencies [e9fdbc0]
+  - @cotal-ai/core@0.232.0
+
+## 0.231.0
+
+### Patch Changes
+
+- Updated dependencies [2be9634]
+  - @cotal-ai/core@0.231.0
+
+## 0.230.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.230.0
+
+## 0.229.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.229.1
+
+## 0.229.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.229.0
+
+## 0.228.1
+
+### Patch Changes
+
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+- Updated dependencies [be910f8]
+- Updated dependencies [9aac466]
+  - @cotal-ai/core@0.228.1
+
+## 0.228.0
+
+### Patch Changes
+
+- Updated dependencies [f974793]
+  - @cotal-ai/core@0.228.0
+
+## 0.227.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.227.1
+
+## 0.227.0
+
+### Patch Changes
+
+- Updated dependencies [0ceaf10]
+- Updated dependencies [7c58647]
+  - @cotal-ai/core@0.227.0
+
+## 0.226.0
+
+### Patch Changes
+
+- Updated dependencies [9f4407f]
+- Updated dependencies [b559c93]
+  - @cotal-ai/core@0.226.0
+
+## 0.225.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.225.0
+
+## 0.224.7
+
+### Patch Changes
+
+- Updated dependencies [ccfecbc]
+  - @cotal-ai/core@0.224.7
+
+## 0.224.6
+
+### Patch Changes
+
+- Updated dependencies [6d074e1]
+  - @cotal-ai/core@0.224.6
+
+## 0.224.5
+
+### Patch Changes
+
+- Updated dependencies [98ec88b]
+- Updated dependencies [e44289b]
+  - @cotal-ai/core@0.224.5
+
+## 0.224.4
+
+### Patch Changes
+
+- @cotal-ai/core@0.224.4
+
+## 0.224.3
+
+### Patch Changes
+
+- Updated dependencies [464d1f0]
+- Updated dependencies [d1556c8]
+  - @cotal-ai/core@0.224.3
+
+## 0.224.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.224.2
+
+## 0.224.1
+
+### Patch Changes
+
+- Updated dependencies [5717720]
+  - @cotal-ai/core@0.224.1
+
+## 0.224.0
+
+### Patch Changes
+
+- Updated dependencies [7e0bb8b]
+  - @cotal-ai/core@0.224.0
+
+## 0.223.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.223.1
+
+## 0.223.0
+
+### Patch Changes
+
+- Updated dependencies [ce8cd2e]
+- Updated dependencies [1e6ed18]
+- Updated dependencies [81f374e]
+- Updated dependencies [5875ecb]
+  - @cotal-ai/core@0.223.0
+
+## 0.222.0
+
+### Patch Changes
+
+- Updated dependencies [07c140d]
+- Updated dependencies [34a1a54]
+- Updated dependencies [0695e12]
+- Updated dependencies [ebaec0a]
+  - @cotal-ai/core@0.222.0
+
+## 0.221.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.221.0
+
+## 0.220.0
+
+### Patch Changes
+
+- Updated dependencies [57572ef]
+  - @cotal-ai/core@0.220.0
+
+## 0.219.1
+
+### Patch Changes
+
+- Updated dependencies [d794ac6]
+- Updated dependencies [d794ac6]
+  - @cotal-ai/core@0.219.1
+
+## 0.219.0
+
+### Patch Changes
+
+- Updated dependencies [36573cf]
+- Updated dependencies [1f58e59]
+  - @cotal-ai/core@0.219.0
+
+## 0.218.0
+
+### Patch Changes
+
+- Updated dependencies [d71a2aa]
+- Updated dependencies [8097574]
+  - @cotal-ai/core@0.218.0
+
+## 0.217.0
+
+### Patch Changes
+
+- Updated dependencies [22d0396]
+  - @cotal-ai/core@0.217.0
+
+## 0.216.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.216.0
+
+## 0.215.0
+
+### Patch Changes
+
+- Updated dependencies [d751603]
+- Updated dependencies [9c0b435]
+- Updated dependencies [5b65223]
+- Updated dependencies [90bf2de]
+- Updated dependencies [2aa2b3f]
+- Updated dependencies [0455e35]
+- Updated dependencies [b03dc27]
+- Updated dependencies [41c1410]
+  - @cotal-ai/core@0.215.0
+
+## 0.214.0
+
+### Patch Changes
+
+- Updated dependencies [987541f]
+  - @cotal-ai/core@0.214.0
+
+## 0.213.2
+
+### Patch Changes
+
+- Updated dependencies [f1b7f41]
+- Updated dependencies [d72df61]
+  - @cotal-ai/core@0.213.2
+
+## 0.213.1
+
+### Patch Changes
+
+- Updated dependencies [39bc23e]
+- Updated dependencies [8f5e1a6]
+  - @cotal-ai/core@0.213.1
+
+## 0.213.0
+
+### Patch Changes
+
+- Updated dependencies [dac9ca7]
+- Updated dependencies [04b545b]
+- Updated dependencies [45a5a0b]
+- Updated dependencies [f8873a2]
+  - @cotal-ai/core@0.213.0
+
+## 0.212.0
+
+### Patch Changes
+
+- 1a9cc3c: Complete the registry's internal `resolve` answers with instance status, reserved endpoint coverage, and reply limits. The registry continues serving revision 1 until endpoint visibility is activated.
+- Updated dependencies [beeea77]
+- Updated dependencies [05252ef]
+  - @cotal-ai/core@0.212.0
+
+## 0.211.3
+
+### Patch Changes
+
+- 933fd47: Prepare the registry to resolve endpoints according to the caller's visibility and current call rights. The answer engine checks the recorded ceiling first and keeps hidden replies free of cluster digests and command-to-instance mappings. Registry hosts continue to serve revision 1.
+- Updated dependencies [933fd47]
+  - @cotal-ai/core@0.211.3
+
+## 0.211.2
+
+### Patch Changes
+
+- 41a52a1: Prepare registry hosts to honor a recorded discovery Stop in spaces without policy. The read side uses only receipts for the current space birth and refuses listings when the decision cannot be read. The shipped deployment does not yet read or write discovery receipts.
+- Updated dependencies [c6bea2f]
+- Updated dependencies [98a28ff]
+- Updated dependencies [41a52a1]
+- Updated dependencies [0eff7a2]
+- Updated dependencies [3eb96a9]
+- Updated dependencies [d62340c]
+- Updated dependencies [3fc07ff]
+  - @cotal-ai/core@0.211.2
+
+## 0.211.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.211.1
+
+## 0.211.0
+
+### Patch Changes
+
+- Updated dependencies [0a87edb]
+- Updated dependencies [e7f2c9f]
+  - @cotal-ai/core@0.211.0
+
+## 0.210.0
+
+### Patch Changes
+
+- Updated dependencies [7b4ee24]
+- Updated dependencies [8251589]
+- Updated dependencies [773f5f9]
+- Updated dependencies [b7d4322]
+- Updated dependencies [5c12727]
+- Updated dependencies [3c38fe9]
+  - @cotal-ai/core@0.210.0
+
+## 0.209.0
+
+### Patch Changes
+
+- Updated dependencies [10cf0e7]
+  - @cotal-ai/core@0.209.0
+
+## 0.208.0
+
+### Patch Changes
+
+- Updated dependencies [a9168b0]
+- Updated dependencies [ba56fe0]
+- Updated dependencies [9d53c6a]
+- Updated dependencies [3321862]
+- Updated dependencies [2dfb6eb]
+  - @cotal-ai/core@0.208.0
+
+## 0.207.0
+
+### Patch Changes
+
+- Updated dependencies [f13a693]
+- Updated dependencies [468a21c]
+- Updated dependencies [bcab779]
+- Updated dependencies [8f40ec2]
+- Updated dependencies [4d562ac]
+- Updated dependencies [7203267]
+- Updated dependencies [2eb83f3]
+- Updated dependencies [2e29a61]
+- Updated dependencies [d3239b7]
+- Updated dependencies [4545803]
+- Updated dependencies [0fd8187]
+- Updated dependencies [c41bdc4]
+- Updated dependencies [2f0ad18]
+  - @cotal-ai/core@0.207.0
+
+## 0.206.0
+
+### Patch Changes
+
+- 9d94c99: Registry endpoint listings show only the endpoint instances and parameter literals covered by the caller's grants.
+- Updated dependencies [7c4515f]
+- Updated dependencies [29b892a]
+- Updated dependencies [719af3c]
+  - @cotal-ai/core@0.206.0
+
+## 0.205.2
+
+### Patch Changes
+
+- Updated dependencies [10f5d38]
+  - @cotal-ai/core@0.205.2
+
+## 0.205.1
+
+### Patch Changes
+
+- Updated dependencies [e167d8e]
+  - @cotal-ai/core@0.205.1
+
+## 0.205.0
+
+### Patch Changes
+
+- Updated dependencies [ac4e910]
+  - @cotal-ai/core@0.205.0
+
+## 0.204.0
+
+### Patch Changes
+
+- Updated dependencies [98e6b79]
+  - @cotal-ai/core@0.204.0
+
+## 0.203.6
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.6
+
+## 0.203.5
+
+### Patch Changes
+
+- Updated dependencies [e2b2354]
+  - @cotal-ai/core@0.203.5
+
+## 0.203.4
+
+### Patch Changes
+
+- Updated dependencies [e4f71bc]
+  - @cotal-ai/core@0.203.4
+
+## 0.203.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.3
+
+## 0.203.2
+
+### Patch Changes
+
+- Updated dependencies [7758150]
+  - @cotal-ai/core@0.203.2
+
+## 0.203.1
+
+### Patch Changes
+
+- Updated dependencies [0a5a392]
+- Updated dependencies [397cb36]
+  - @cotal-ai/core@0.203.1
+
+## 0.203.0
+
+### Patch Changes
+
+- Updated dependencies [0c14c06]
+  - @cotal-ai/core@0.203.0
+
+## 0.202.8
+
+### Patch Changes
+
+- Updated dependencies [3132fa1]
+  - @cotal-ai/core@0.202.8
+
+## 0.202.7
+
+### Patch Changes
+
+- Updated dependencies [4644446]
+  - @cotal-ai/core@0.202.7
+
+## 0.202.6
+
+### Patch Changes
+
+- Updated dependencies [1d05ce5]
+  - @cotal-ai/core@0.202.6
+
+## 0.202.5
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.5
+
+## 0.202.4
+
+### Patch Changes
+
+- Updated dependencies [892f704]
+- Updated dependencies [bb14cb5]
+- Updated dependencies [76998d2]
+  - @cotal-ai/core@0.202.4
+
+## 0.202.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.3
+
+## 0.202.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.202.2
+
+## 0.202.1
+
+### Patch Changes
+
+- Updated dependencies [ebe7144]
+  - @cotal-ai/core@0.202.1
+
+## 0.202.0
+
+### Patch Changes
+
+- Updated dependencies [13a4a64]
+- Updated dependencies [5699a4b]
+- Updated dependencies [454dbb0]
+- Updated dependencies [6ca5463]
+  - @cotal-ai/core@0.202.0
+
+## 0.201.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.201.1
+
+## 0.201.0
+
+### Patch Changes
+
+- Updated dependencies [19f1411]
+  - @cotal-ai/core@0.201.0
+
+## 0.200.0
+
+### Patch Changes
+
+- Updated dependencies [4116e42]
+- Updated dependencies [4116e42]
+  - @cotal-ai/core@0.200.0
+
+## 0.199.7
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.7
+
+## 0.199.6
+
+### Patch Changes
+
+- Updated dependencies [b6152ec]
+  - @cotal-ai/core@0.199.6
+
+## 0.199.5
+
+### Patch Changes
+
+- Updated dependencies [dd49032]
+- Updated dependencies [c6c41ed]
+  - @cotal-ai/core@0.199.5
+
+## 0.199.4
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.4
+
+## 0.199.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.3
+
+## 0.199.2
+
+### Patch Changes
+
+- Updated dependencies [72caf00]
+  - @cotal-ai/core@0.199.2
+
+## 0.199.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.1
+
+## 0.199.0
+
+### Patch Changes
+
+- Updated dependencies [285794c]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [f103cb0]
+  - @cotal-ai/core@0.199.0
+
+## 0.198.0
+
+### Patch Changes
+
+- Updated dependencies [b8f0fef]
+- Updated dependencies [012a127]
+  - @cotal-ai/core@0.198.0
+
+## 0.197.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.197.1
+
+## 0.197.0
+
+### Patch Changes
+
+- Updated dependencies [1b4c40a]
+- Updated dependencies [9240325]
+  - @cotal-ai/core@0.197.0
+
+## 0.196.0
+
+### Patch Changes
+
+- Updated dependencies [e416666]
+- Updated dependencies [2f42199]
+  - @cotal-ai/core@0.196.0
+
+## 0.195.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.195.0
+
+## 0.194.0
+
+### Patch Changes
+
+- Updated dependencies [d60d6d3]
+- Updated dependencies [4bafe54]
+- Updated dependencies [210c1b4]
+- Updated dependencies [ae8b47f]
+- Updated dependencies [e7587ef]
+- Updated dependencies [672f458]
+- Updated dependencies [c6a5438]
+  - @cotal-ai/core@0.194.0
+
+## 0.193.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.193.1
+
+## 0.193.0
+
+### Patch Changes
+
+- Updated dependencies [93b87ad]
+- Updated dependencies [8e93317]
+- Updated dependencies [253ee13]
+- Updated dependencies [0a93307]
+- Updated dependencies [75d84a4]
+- Updated dependencies [dc71cca]
+- Updated dependencies [266fb23]
+- Updated dependencies [0649c1b]
+- Updated dependencies [7cfb917]
+- Updated dependencies [418acaa]
+- Updated dependencies [77b1120]
+- Updated dependencies [329441e]
+- Updated dependencies [5f78961]
+- Updated dependencies [6ba071c]
+- Updated dependencies [9b67c97]
+  - @cotal-ai/core@0.193.0
+
+## 0.192.0
+
+### Patch Changes
+
+- Updated dependencies [514ac83]
+- Updated dependencies [3190afb]
+- Updated dependencies [80e3722]
+- Updated dependencies [440df45]
+- Updated dependencies [e71774a]
+- Updated dependencies [37a1e8f]
+- Updated dependencies [cfecdb5]
+- Updated dependencies [1686957]
+- Updated dependencies [9affd39]
+  - @cotal-ai/core@0.192.0
+
+## 0.191.0
+
+### Patch Changes
+
+- Updated dependencies [d147eb7]
+- Updated dependencies [937fcd5]
+- Updated dependencies [72ef791]
+- Updated dependencies [4f09783]
+- Updated dependencies [8e2ac82]
+  - @cotal-ai/core@0.191.0
+
+## 0.190.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.190.0
+
+## 0.189.0
+
+### Patch Changes
+
+- Updated dependencies [3f89b81]
+- Updated dependencies [7eefa52]
+- Updated dependencies [1c4ef90]
+- Updated dependencies [511b903]
+- Updated dependencies [a6d8358]
+  - @cotal-ai/core@0.189.0
+
+## 0.188.0
+
+### Patch Changes
+
+- Updated dependencies [d03e33d]
+  - @cotal-ai/core@0.188.0
+
+## 0.187.0
+
+### Patch Changes
+
+- e11880c: Agents can share bytes too large for a message. `cotal up --serve artifacts` has the delivery daemon serve a new endpoint, `artifacts` (a draft name), which stores the bytes an `artifact` part references and serves them to readers of the channel they were posted on. An agent uploads the bytes, posts a message referencing their digest, and confirms the attachment by that post's sequence, which the new `multicastWithAck` returns. Readers list a channel's artifacts and fetch them, and the client checks every fetched byte against the digest. Only agents minted with the new capability token `artifacts` can call it; no existing credential changes. An attachment lasts 14 days unless pinned, and the daemon removes bytes nothing attaches.
+  
+  The choice to serve is recorded, so a restart, repair or resume keeps serving. The store is left out of a backup and comes back empty after a restore, and a space delete removes it. `@cotal-ai/core` adds `putArtifact`, `fetchArtifact`, `listArtifacts`, `confirmAttach`, `pinArtifact` and `multicastWithAck`. See the [artifacts page](docs/artifacts.mdx) and SPEC §13.23.
+- Updated dependencies [fe5fd90]
+- Updated dependencies [e11880c]
+- Updated dependencies [fabffb4]
+  - @cotal-ai/core@0.187.0
+
+## 0.186.0
+
+### Patch Changes
+
+- Updated dependencies [04c782f]
+- Updated dependencies [89b5e7b]
+- Updated dependencies [2e32f1c]
+- Updated dependencies [28c648d]
+  - @cotal-ai/core@0.186.0
+
+## 0.185.4
+
+### Patch Changes
+
+- Updated dependencies [276a45c]
+- Updated dependencies [ebec939]
+- Updated dependencies [6fd843a]
+  - @cotal-ai/core@0.185.4
+
+## 0.185.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.185.3
+
+## 0.185.2
+
+### Patch Changes
+
+- Updated dependencies [003db70]
+  - @cotal-ai/core@0.185.2
+
+## 0.185.1
+
+### Patch Changes
+
+- Updated dependencies [8ffcff5]
+- Updated dependencies [8ffcff5]
+  - @cotal-ai/core@0.185.1
+
+## 0.185.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.185.0
+
+## 0.184.1
+
+### Patch Changes
+
+- Updated dependencies [7c5c7ff]
+  - @cotal-ai/core@0.184.1
+
+## 0.184.0
+
+### Patch Changes
+
+- Updated dependencies [68fc37d]
+- Updated dependencies [e693bb2]
+- Updated dependencies [56ff3d1]
+- Updated dependencies [6e28100]
+- Updated dependencies [aa7d8a2]
+  - @cotal-ai/core@0.184.0
+
+## 0.183.1
+
+### Patch Changes
+
+- Updated dependencies [99e5057]
+  - @cotal-ai/core@0.183.1
+
+## 0.183.0
+
+### Patch Changes
+
+- Updated dependencies [a0e9aae]
+- Updated dependencies [335d8e9]
+  - @cotal-ai/core@0.183.0
+
+## 0.182.1
+
+### Patch Changes
+
+- Updated dependencies [8eead0e]
+- Updated dependencies [287b874]
+  - @cotal-ai/core@0.182.1
+
+## 0.182.0
+
+### Patch Changes
+
+- Updated dependencies [896100c]
+- Updated dependencies [77a02cd]
+- Updated dependencies [423aa24]
+- Updated dependencies [30b474d]
+- Updated dependencies [c9a8881]
+- Updated dependencies [0adb7ba]
+- Updated dependencies [b4d8ea1]
+- Updated dependencies [9f63fee]
+- Updated dependencies [0c9e27a]
+- Updated dependencies [d387f8b]
+  - @cotal-ai/core@0.182.0
+
+## 0.181.0
+
+### Patch Changes
+
+- Updated dependencies [b05f907]
+- Updated dependencies [49d14ac]
+- Updated dependencies [e22d95e]
+- Updated dependencies [b1590ac]
+  - @cotal-ai/core@0.181.0
+
+## 0.180.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.180.0
+
+## 0.179.0
+
+### Patch Changes
+
+- Updated dependencies [3b5bde1]
+- Updated dependencies [0413abe]
+- Updated dependencies [c7f487b]
+  - @cotal-ai/core@0.179.0
+
+## 0.178.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.178.0
+
+## 0.177.0
+
+### Patch Changes
+
+- Updated dependencies [d03e96f]
+- Updated dependencies [0bb3186]
+  - @cotal-ai/core@0.177.0
+
+## 0.176.6
+
+### Patch Changes
+
+- @cotal-ai/core@0.176.6
+
+## 0.176.5
+
+### Patch Changes
+
+- @cotal-ai/core@0.176.5
+
 ## 0.176.4
 
 ### Patch Changes

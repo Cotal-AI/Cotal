@@ -17,7 +17,10 @@ const repo = resolve(here, "../../..");
 const stub = join(here, "e2e-stub.mjs");
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const envFor = (o: LaunchOpts): Record<string, string> => ({ PATH: process.env.PATH ?? "", COTAL_SPACE: o.space, COTAL_SERVERS: String(o.servers ?? servers), COTAL_CREDS: String(o.creds), COTAL_ID: String(o.id), COTAL_NAME: o.name, COTAL_LIFECYCLE_UID: String(o.lifecycleUid) });
-registry.register({ kind: "connector", name: "orphan-reap-repro", requires: ["node"], buildLaunch: (o): LaunchSpec => ({ command: process.execPath, args: [stub], env: envFor(o) }) } as Connector);
+// A helper in the seat's process group that survives the hangup of its terminal, and writes the file REPRO_HELPER once it does.
+const helper = `import { spawn } from "node:child_process"; spawn(process.execPath, ["-e", "process.on('SIGHUP', () => {}); require('fs').writeFileSync(process.argv[1], ''); setInterval(() => {}, 1000)", ${JSON.stringify(process.env.REPRO_HELPER)}], { stdio: "ignore" });`;
+const launchArgs = process.env.REPRO_HELPER ? ["--import", `data:text/javascript,${encodeURIComponent(helper)}`, stub] : [stub];
+registry.register({ kind: "connector", name: "orphan-reap-repro", requires: ["node"], buildLaunch: (o): LaunchSpec => ({ command: process.execPath, args: launchArgs, env: envFor(o) }) } as Connector);
 const alias = process.env.REPRO_ALIAS ?? "worker";
 const manager = new Manager({ space, servers, runtime: "pty", workspaceRoot: root, consolePort: 0 });
 // The built-in pty runtime starts no custodian since #1391, so a seat that outlives its manager comes
@@ -26,7 +29,7 @@ const manager = new Manager({ space, servers, runtime: "pty", workspaceRoot: roo
 if (process.env.REPRO_SPAWN === "1") (manager as unknown as { runtime: Runtime }).runtime = new CustodialPtyRuntime();
 (manager as unknown as { staticLifecycleEvict?: (principal: string) => Promise<EvictionResult> }).staticLifecycleEvict =
   (principal) => evictDeniedPrincipalWithCreds({
-    servers,
+    servers, tls: false,
     observerCreds: process.env.REPRO_OBSERVER_CREDS!,
     evictorCreds: process.env.REPRO_EVICTOR_CREDS!,
     accountId: process.env.REPRO_ACCOUNT_ID!,

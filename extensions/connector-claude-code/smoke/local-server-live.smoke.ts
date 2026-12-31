@@ -59,18 +59,20 @@ const identities = (space?: string) => [join(home, "app-identities"), tmp].flatM
   } catch { return []; }
 }));
 const secretShaped = /BEGIN NATS|NKEY SEED|-----BEGIN|\bSU[A-Z2-7]{50,}|agent\.creds/;
-const plugin = (name: string, recorded: boolean) => {
+const plugin = (name: string, recorded: boolean, cli = CLI) => {
   const dist = join(dir, name, "dist");
   mkdirSync(dist, { recursive: true });
   copyFileSync(MCP, join(dist, "mcp.cjs"));
-  if (recorded) writeFileSync(join(dist, "cli.json"), JSON.stringify({ argv: [process.execPath, CLI] }));
+  // An installed plugin carries its monitor beside the server: the native reader and the hold.
+  copyFileSync(MONITOR, join(dist, "monitor.cjs"));
+  if (recorded) writeFileSync(join(dist, "cli.json"), JSON.stringify({ argv: [process.execPath, cli] }));
   return join(dist, "mcp.cjs");
 };
 interface Served { p: ChildProcess; exited: Promise<number | null>; instructions: string; tools: string[]; call(name: string, args: object): Promise<string> }
 const children: ChildProcess[] = [];
 const servers: Served[] = [];
-async function serve(script: string, flags: string[] = [], cwd = dir): Promise<Served> {
-  const p = spawn(process.execPath, [script, ...flags], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+async function serve(script: string, flags: string[] = [], cwd = dir, extra: NodeJS.ProcessEnv = {}): Promise<Served> {
+  const p = spawn(process.execPath, [script, ...flags], { cwd, env: { ...env, ...extra }, stdio: ["pipe", "pipe", "pipe"] });
   children.push(p);
   const exited = new Promise<number | null>((r) => p.once("exit", r));
   let buf = "", id = 0;
@@ -132,6 +134,22 @@ const receive = (session: string, frame: { id: string; route: string; inline: { 
   return receipt("claim").ok && receipt("commit", { uuid: randomUUID() }).ok;
 };
 const wakeFor = (id: string) => `Cotal: a new message for connection_id ${id}. Read it with cotal_inbox.`;
+async function checkHeldAttention(
+  sender: Served, recipient: Served, senderId: string, recipientId: string, session: string, lines: string[],
+): Promise<void> {
+  await recipient.call("cotal_status", { connection_id: recipientId, attention: "open" });
+  await sender.call("cotal_send", { connection_id: senderId, channel: "general", text: "HELD_ATTENTION" });
+  const line = () => lines.find((row) => row.startsWith("Cotal inline delivery:") && row.includes("HELD_ATTENTION"));
+  check("an open conversation has an inline channel offer awaiting claim", await until(() => line() !== undefined));
+  const frame = JSON.parse(line()!.slice("Cotal inline delivery: ".length));
+  const attention = await recipient.call("cotal_status", { connection_id: recipientId, attention: "dnd" });
+  check("the conversation switches to do-not-disturb during the handoff", attention.includes("Attention: dnd"), attention);
+  const quiet = await recipient.call("cotal_channel_mode", { connection_id: recipientId, channel: "general", mode: "quiet" });
+  check("the conversation quiets the offered message's channel", quiet.includes("#general is now quiet"), quiet);
+  check("an active offer keeps its handoff through attention changes", receive(session, frame));
+  const inbox = await recipient.call("cotal_inbox", { connection_id: recipientId });
+  check("the confirmed handoff is not returned on a later inbox read", !inbox.includes("HELD_ATTENTION"), inbox);
+}
 const within = <T>(p: Promise<T>) => Promise.race([p, sleep(20_000).then(() => "running")]);
 const sandboxes: Array<{ root: string; sandbox: SmokeSandboxAnchor; up: boolean; port: number }> = [];
 const cotal = (s: { root: string; sandbox: SmokeSandboxAnchor }, ...args: string[]) => {
@@ -144,8 +162,11 @@ const portOpen = (port: number) => new Promise<boolean>((resolve) => {
   socket.on("error", () => resolve(false));
   socket.setTimeout(400, () => { socket.destroy(); resolve(false); });
 });
+const hasToolLead = (instructions: string) =>
+  /never the `cotal` command line\..*`cotal_connect` first.*show the approval link.*Never approve for them.*`cotal_overview`.*`cotal_roster`.*`cotal_wait` only when asked to listen\./.test(instructions.slice(0, 512));
 let forged: ReturnType<typeof createServer> | undefined;
 let complete = false;
+const recoveryCounts: number[] = [];
 try {
   const installed = plugin("plugin", true);
   for (const kind of ["open", "static"] as const) {
@@ -165,7 +186,9 @@ try {
     // Two Claude Code conversations, each with its own plugin server, as two sessions would have.
     const codeA = await serve(installed, [], root);
     const codeB = await serve(installed, [], root);
-    check("a personal session receives gateway tools and local-server instructions", ["cotal_connect", "cotal_disconnect", "cotal_dm"].every((name) => codeA.tools.includes(name)) && codeA.instructions.startsWith("This is the Cotal server on this computer"));
+    const serviceTools = ["cotal_endpoints", "cotal_describe", "cotal_invoke"];
+    check("the installed Code server registers all three service tools", serviceTools.every(name => codeA.tools.includes(name)));
+    check("a personal session receives gateway tools and the instruction lead", ["cotal_connect", "cotal_disconnect", "cotal_dm"].every((name) => codeA.tools.includes(name)) && hasToolLead(codeA.instructions), codeA.instructions);
     check("the plugin prefers its own signed-in connection unless the person chooses hosted access",
       /including signed-in remote spaces/.test(codeA.instructions) && /use this one unless the person asks for the hosted one/.test(codeA.instructions), codeA.instructions);
     const sessionA = bindSession(root), sessionB = bindSession(root);
@@ -188,6 +211,9 @@ try {
     const idB = /connection_id: ([0-9a-f-]{36})/.exec(connectedB)![1]!;
     check("connect reports the native reader", connectedB.includes("incoming-message reader is connected with complete short-message delivery"), connectedB);
     check("the model never sees a credential", [connectedA, connectedB].every((o) => !secretShaped.test(o)));
+    check(`the ${kind} connection has no signed-in service tools`,
+      !serviceTools.some(name => connectedA.includes(name)) &&
+      (await codeA.call("cotal_endpoints", { connection_id: idA })).includes("cotal_endpoints is not available on this connection."));
     const held = identities(space);
     const [recA, recB] = [held.find((r) => r.session === sessionA), held.find((r) => r.session === sessionB)];
     check("each conversation holds its own identity, recorded with its native session and server",
@@ -213,6 +239,50 @@ try {
     check("  and the native receipt claims and commits it", frame.id === idB && receive(sessionB, frame));
     check("A's reader is not woken by its own message", !readA.lines.some((l) => l.includes(marker)));
 
+    const large = `PREVIEW_${kind}_${"x".repeat(7_000)}`;
+    const secondLarge = `SECOND_PREVIEW_${kind}_${"x".repeat(7_000)}`;
+    const later = `SHORT_AFTER_PREVIEW_${kind}`;
+    await codeA.call("cotal_dm", { connection_id: idA, to: "claude_b", text: large });
+    check("a long message gives one inbox notice", await until(() => readB.lines.includes(wakeFor(idB))), readB.lines.join("\n"));
+    await codeA.call("cotal_dm", { connection_id: idA, to: "claude_b", text: secondLarge });
+    await codeA.call("cotal_dm", { connection_id: idA, to: "claude_b", text: later });
+    check("an unread preview leaves later short deliveries eligible for inline handoff",
+      await until(() => readB.lines.some((line) => line.startsWith("Cotal inline delivery:") && line.includes(later))), readB.lines.join("\n"));
+    const laterFrame = JSON.parse(readB.lines.find((line) => line.startsWith("Cotal inline delivery:") && line.includes(later))!.slice("Cotal inline delivery: ".length));
+    check("committing the short message keeps the long one for an inbox read", receive(sessionB, laterFrame));
+    const unread = await codeB.call("cotal_inbox", { connection_id: idB });
+    check("the inbox returns both long messages, which got one notice", unread.includes(large) && unread.includes(secondLarge) && !unread.includes(later) &&
+      readB.lines.filter((line) => line === wakeFor(idB)).length === 1, unread);
+
+    // A native reader heard the pull notice, but its turn finished without reading the inbox.
+    const notices = () => readB.lines.filter(line => line === wakeFor(idB)).length;
+    const baseline = notices();
+    const pending = `RECEIPT_ONLY_${kind}_${"y".repeat(7_000)}`;
+    await codeA.call("cotal_dm", { connection_id: idA, to: "claude_b", text: pending });
+    check("a new head gets its initial notice", await until(() => notices() === baseline + 1));
+    const receiptTurn = () => {
+      for (const hook_event_name of ["UserPromptSubmit", "Stop"])
+        run([HOOK], JSON.stringify({ hook_event_name, session_id: sessionB, transcript_path: join(dir, `${sessionB}.jsonl`), cwd: root }));
+    };
+    receiptTurn();
+    await until(() => notices() > baseline + 1, 2_500);
+    receiptTurn();
+    await sleep(350);
+    recoveryCounts.push(notices() - baseline - 1);
+    console.log(`receipt-only ${kind}: recovery notices=${recoveryCounts.at(-1)}`);
+    const recovered = await codeB.call("cotal_inbox", { connection_id: idB });
+    check("only the normal inbox read consumes the held item", recovered.split(pending).length === 2);
+    const empty = await codeB.call("cotal_inbox", { connection_id: idB });
+    check("the next inbox read does not repeat the held item", !empty.includes(pending));
+    const next = `NEXT_${pending}`;
+    const afterRead = notices();
+    await codeA.call("cotal_dm", { connection_id: idA, to: "claude_b", text: next });
+    check("the next head gets its own notice", await until(() => notices() === afterRead + 1));
+    receiptTurn();
+    check("the reminder follows the new head", await until(() => notices() === afterRead + 2, 2_500));
+    const resumed = await codeB.call("cotal_inbox", { connection_id: idB });
+    check("the new head is still delivered once", resumed.split(next).length === 2);
+
     // Channel selection: A joins and posts on its selected channel and cannot post beyond it.
     check("A joins its selected channel", /general/.test(await codeA.call("cotal_join", { connection_id: idA, channel: "general" })));
     check("B joins a channel its default grant allows", /general/.test(await codeB.call("cotal_join", { connection_id: idB, channel: "general" })));
@@ -222,6 +292,9 @@ try {
     const heard = await until(() => readB.lines.some((l) => l.includes(posted)), 5_000) ||
       (await codeB.call("cotal_inbox", { connection_id: idB })).includes(posted);
     check("B receives that post", heard, readB.lines.join("\n"));
+    const channelOffer = readB.lines.find((line) => line.startsWith("Cotal inline delivery:") && line.includes(posted));
+    if (channelOffer) receive(sessionB, JSON.parse(channelOffer.slice("Cotal inline delivery: ".length)));
+    await checkHeldAttention(codeA, codeB, idA, idB, sessionB, readB.lines);
     // An open mesh enforces no post ACL, so only the static mesh's broker refuses this.
     if (kind === "static") {
       const beyond = await codeA.call("cotal_send", { connection_id: idA, channel: "team.alpha", text: "BEYOND_SELECTION" });
@@ -252,8 +325,61 @@ try {
     check("a server that ends retires the identity it still held", identities(space).length === 0);
     for (const r of [readA, readB]) r.p.kill("SIGTERM");
 
+    // A host that runs Claude Code for the person, such as T3 Code or Orca, stops an idle session's
+    // process. The plugin's hooks module keeps a hold running there (held-chat.smoke.ts); nothing asks
+    // the conversation to run anything, and no Stop hook holds a turn open for it.
+    const keepAlive = /--hold|hold ended|run it again|run_in_background|stay reachable|keep(?:s)? (?:the session|it) running/i;
+    check("a Code session's connect asks for no hold", !keepAlive.test(connectedB), connectedB);
+    const codeC = await serve(installed, [], root, { CLAUDE_CODE_ENTRYPOINT: "sdk-ts" });
+    const sessionC = bindSession(root), readC = reader(sessionC);
+    const connectedC = await codeC.call("cotal_connect", { name: "claude_sdk", space, context: sessionC });
+    check("an Agent SDK host's connect asks the model to run nothing", connectedC.includes("Connected as claude_sdk") && !keepAlive.test(connectedC), connectedC);
+    const idC = /connection_id: ([0-9a-f-]{36})/.exec(connectedC)![1]!;
+    // The plugin's Stop hook, as Claude Code runs it when this conversation's turn would end.
+    const stop = (fields: object = {}, entrypoint = "sdk-ts") => {
+      const r = spawnSync(process.execPath, [HOOK], { cwd: dir, env: { ...hostEnv, CLAUDE_CODE_ENTRYPOINT: entrypoint },
+        input: JSON.stringify({ hook_event_name: "Stop", session_id: sessionC, ...fields }), encoding: "utf8", timeout: 10_000 });
+      return r.stdout.trim();
+    };
+    check("a turn ends freely with a connection open", stop() === "", stop());
+    check("  under a host that reports a name of its own too", stop({}, "orca") === "", stop({}, "orca"));
+    // The hold the hooks module would start for this conversation runs silently while it is connected.
+    const holding = spawn(process.execPath, [MONITOR, "--hold", sessionC], { env, stdio: ["ignore", "pipe", "pipe"] });
+    children.push(holding);
+    let holdOut = "";
+    holding.stdout!.on("data", (d: Buffer) => { holdOut += d.toString(); });
+    await sleep(2_000);
+    check("  and a hold of a connected conversation runs silently", holding.exitCode === null && holdOut === "", holdOut);
+    const neededNow = () => spawnSync(process.execPath, [MONITOR, "--hold-needed", sessionC], { cwd: dir, env, encoding: "utf8", timeout: 10_000 }).status;
+    check("  and the hold check answers that the connected conversation needs it", neededNow() === 0);
+    check("a conversation disconnects", (await codeC.call("cotal_disconnect", { connection_id: idC })).includes("Disconnected"));
+    check("  and the hold check then answers that it does not", neededNow() === 1);
+    check("  while its hold, which the hooks module stops, has printed nothing", holdOut === "", holdOut);
+    holding.kill("SIGTERM");
+    codeC.p.stdin!.end();
+    check("  and the server closes cleanly", await within(codeC.exited) === 0 && identities(space).length === 0);
+
+    // The person may take hours to decide on a signed-in request, and only this server hears the
+    // decision. A pending result under such a host asks for no hold either. The CLI is a stand-in that
+    // answers every call as an authority whose person has not decided.
+    const undecided = join(dir, "undecided-cli.cjs");
+    const approval = "b".repeat(26);
+    writeFileSync(undecided, `console.log(JSON.stringify({ok:false,pending:true,requestId:"request-undecided-0123456789012345",` +
+      `approval:{id:"${approval}",url:"https://authority.example/approve/${approval}",expiresAt:"2099-01-01T00:00:00.000Z"},proposed:null}));process.exitCode=1;`);
+    const codeD = await serve(plugin("undecided", true, undecided), [], root, { CLAUDE_CODE_ENTRYPOINT: "orca", CLAUDE_AGENT_SDK_VERSION: "0.3.319" });
+    const sessionD = bindSession(root);
+    const waitingD = await codeD.call("cotal_connect", { name: "claude_waiting", space, context: sessionD });
+    check("a pending request under such a host shows the approval link and asks for no hold",
+      waitingD.includes("Permission approval required") && waitingD.includes(`https://authority.example/approve/${approval}`) && !keepAlive.test(waitingD), waitingD);
+    check("  and a turn that would end while the person decides ends freely", stop({ session_id: sessionD }, "orca") === "", stop({ session_id: sessionD }, "orca"));
+    codeD.p.kill("SIGTERM");
+    await codeD.exited;
+    readC.p.kill("SIGTERM");
+
     // Desktop chat supplies no native session, so even with this one mesh running it opens nothing.
     const desktop = await serve(installed, ["--desktop"]);
+    check("Desktop does not register service tools", !serviceTools.some(name => desktop.tools.includes(name)));
+    check("the Desktop instruction lead explains which tools to use and when", hasToolLead(desktop.instructions), desktop.instructions);
     check("the Desktop server still names its own signed-in connection limit", /cannot join a signed-in Cotal space/.test(desktop.instructions), desktop.instructions);
     check("the Desktop server prefers the plugin for a signed-in space when both servers are present",
       /For a signed-in space, if the cotal plugin server is present in this session, use that server\./.test(desktop.instructions), desktop.instructions);
@@ -298,6 +424,7 @@ try {
   unrecorded.p.stdin!.end();
   check("an uninstalled plugin's server closes cleanly", await within(unrecorded.exited) === 0);
   complete = true;
+  check("one ordinary wake per unread head after a read-free turn", recoveryCounts.length === 2 && recoveryCounts.every(n => n === 1), JSON.stringify(recoveryCounts));
   console.log(`CLAUDE LOCAL SERVER SMOKE PASSED (${pass} checks; signed-in acceptance is separate)`);
 } finally {
   forged?.close();

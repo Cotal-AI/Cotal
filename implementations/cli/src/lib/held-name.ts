@@ -4,7 +4,7 @@ import { CommandFailure, codeSpan } from "@cotal-ai/workspace";
 import { c } from "../ui.js";
 import { shellWord } from "./endpoint-errors.js";
 import { displayCmd } from "./self-exec.js";
-import { nameOnline, whereAgentRuns, type RunningOn } from "./manager-choice.js";
+import { namePresence, whereAgentRuns, type RunningOn } from "./manager-choice.js";
 
 /** The words a mesh answers with while a released name's retirement finishes. It has no typed
  *  answer for that yet, so this is the one place they are matched. */
@@ -14,10 +14,10 @@ const STILL_RETIRING = "that agent name is still retiring";
 const RETIREMENT_WAIT_MS = 120_000;
 const RETIREMENT_POLL_MS = 5_000;
 
-/** The agent a spawn asked for already runs: on `manager` when it is a live manager of yours. */
+/** A spawn collision that must not release the holder or launch under its name. */
 export class AgentAlreadyRunning extends Error {
-  constructor(readonly agent: string, readonly manager: RunningOn | null) {
-    super(`agent "${agent}" is already running`);
+  constructor(readonly agent: string, readonly manager: RunningOn | null, readonly asleep = false) {
+    super(`agent "${agent}" ${asleep ? "is asleep and still holds its name" : "is already running"}`);
     this.name = "AgentAlreadyRunning";
   }
 }
@@ -71,8 +71,9 @@ export async function settleHeldName<T>(
     if (answer.kind === "held" && (answer.held === undefined || answer.held.lifecycleUid !== released)) {
       const held = answer.held;
       const { runsOn, custodian } = await whereAgentRuns(flags, agent, held?.custody.managerInstanceId).catch(() => ({ runsOn: null, custodian: null }));
-      const online = runsOn === null && (held?.presence === "online" || (answer.live && await nameOnline(flags, agent).catch(() => false)));
-      if (runsOn !== null || online) throw new AgentAlreadyRunning(agent, runsOn);
+      const presence = await namePresence(flags, agent, held?.lifecycleUid).catch(() => undefined);
+      if (presence === "asleep") throw new AgentAlreadyRunning(agent, runsOn, true);
+      if (runsOn !== null || held?.presence === "online" || (answer.live && presence === "online")) throw new AgentAlreadyRunning(agent, runsOn);
       // A live manager of yours holds it but does not report it: it may still be starting there.
       if (held !== undefined && custodian !== null)
         throw new CommandFailure("refused", "CONFLICT", `"${agent}" is held by lifecycle ${held.lifecycleUid} on ${custodian.selector}, which does not report it running; it may still be starting`, {

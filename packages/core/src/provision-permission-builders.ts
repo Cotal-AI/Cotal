@@ -1,32 +1,114 @@
 // The per-profile permission builders `permissionsFor` composes, moved verbatim from
 // provision-permissions.ts. Each returns one profile's NATS permission object. provision-permissions.ts
 // re-exports the ones other modules import, so their import paths are unchanged.
-import { spaceDeletionStreams } from "./space-deletion-targets.js";
+import { isOptionalSpaceDeletionStream, spaceDeletionStreams } from "./space-deletion-targets.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
-import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant, isTransferStream } from "./subjects.js";
-import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, type EpCapability } from "./endpoint-grants.js";
+import { DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream, isTransferStream } from "./subjects.js";
+import { DEV_OWNER, spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant } from "./subjects.js";
+import { epCallerGrantRows, epServeGrantRows, artifactsSharerCallerCapabilities, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epReservedDescribeGrantRows, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, MANAGER_AGENT_APPS_SCOPE, MANAGER_AGENT_SKILLS_SCOPE, MANAGER_AGENT_APPS_MANAGE_SCOPE, MANAGER_AGENT_APP_MANAGE_COMMAND, MANAGER_AGENT_APPS_ACCOUNT_SCOPE, MANAGER_AGENT_APP_ACCOUNT_COMMAND, isSkillsOnlyScope, MANAGER_SKILL_COMMANDS, type EpCapability } from "./endpoint-grants.js";
+import { sessionTransferCallerCapabilities, sessionTransferOf } from "./session-transfer.js";
 import { assertServeGrantMintable } from "./endpoint-service.js";
 import { effectsBindGrants, poolOwnerBindGrants, epAuthBucket, epcStreamName } from "./endpoint-binding.js";
-import { epCallerReplyFilter, assertGeneration, isIssuedCaller, type EpCaller, type IssuedCaller } from "./endpoint-subjects.js";
+import { MANAGER_SET_LIMITS_COMMAND } from "./endpoint-grants.js";
+import { AUTH_ENDPOINT, epCallerReplyFilter, assertGeneration, isIssuedCaller, type EpCaller, type IssuedCaller } from "./endpoint-subjects.js";
+import { DISPLAY_LABEL_PURGE } from "./display-label-commands.js";
 import { acceptedReadGrant, issuedStoreStreamNames, type ListingBinding } from "./issued-authority.js";
 import { REGISTRY_ENDPOINTS_GRANT } from "./registry-contract.js";
 import { recordsBucket, recordSpecKey, recordStatusKey, recordAtomicKey, RECORD_KINDS, GOVERN_HEAD } from "./endpoint-records.js";
 import { epgateKey, epcredFamilyPrefix, eprepairKey } from "./lifecycle-state.js";
 import { snapshotAckGrant } from "./backup.js";
+import { legacyPluginChannelFilters, PLUGIN_CHANNEL_ROOT, type ChannelRoute } from "./plugin-channel-route.js";
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
+import { pluginChannelProjectionSubject } from "./provision-service-permissions.js";
+
+/** Fence the legacy reserved subjects and exact legacy history reads in routed spaces. With `enabled`
+ *  true it returns `permissions` with those deny rows added, and throws unless both `pub.allow` and
+ *  `sub.allow` are explicit and nonempty. With `enabled` false or undefined it returns `permissions`
+ *  unchanged. */
+export function withLegacyPluginChannelDeny(space: string, permissions: Record<string, unknown>, enabled?: boolean): Record<string, unknown> {
+  if (!enabled) return permissions;
+  const reserved = legacyPluginChannelFilters(space);
+  const denyLegacy = (direction: "pub" | "sub", denied: readonly string[]) => {
+    const rows = permissions[direction] as { allow?: string[]; deny?: string[] } | undefined;
+    if (!Array.isArray(rows?.allow) || rows.allow.length === 0)
+      throw new Error(`routed channel permissions require an explicit nonempty ${direction}.allow`);
+    return { ...rows, deny: [...new Set([...(rows.deny ?? []), ...denied])] };
+  };
+  return {
+    ...permissions,
+    pub: denyLegacy("pub", [...reserved, ...reserved.map(filter => `$JS.API.CONSUMER.CREATE.${chatStream(space)}.*.${filter}`)]),
+    sub: denyLegacy("sub", reserved),
+  };
+}
+
+/** History on the plugin rail is filter-scoped and pinned to the agent's own reader name. */
+export function channelHistoryRows(reader: string, routes: readonly ChannelRoute[]): string[] {
+  const plugin = routes.find(route => route.rail.kind === PLUGIN_CHANNEL_ROOT);
+  const bind = plugin === undefined ? [] : [
+    `$JS.API.CONSUMER.INFO.${plugin.stream}.${reader}`,
+    `$JS.API.CONSUMER.MSG.NEXT.${plugin.stream}.${reader}`,
+    `$JS.API.CONSUMER.DELETE.${plugin.stream}.${reader}`,
+  ];
+  return [
+    ...routes.map(({ stream, subject }) => `$JS.API.CONSUMER.CREATE.${stream}.${reader}.${subject}`),
+    ...bind,
+  ];
+}
 
 /** The reads a spawn-scoped manager-caller view carries on its one pinned instance. A launch uses
  * `status` (execution mode and connectors), `models` (their catalogs), `resolve-cwd` (canonical
- * directory) and `list-dir` (directory navigation). The remaining read, `ps`,
+ * directory), `list-dir` (directory navigation) and `harness-commands` (what a harness offers in
+ * that directory). The remaining read, `ps`,
  * lists the caller's own agents: the Manager bounds it to the caller's owner unless the caller
  * holds admin. The standing spawn set carries none of them, because it reaches every manager in
  * the space through the class rail. */
-const SPAWN_VIEW_READS = Object.freeze(["status", "models", "resolve-cwd", "list-dir", "ps"] as const);
+export const SPAWN_VIEW_READS = Object.freeze(["status", "models", "resolve-cwd", "list-dir", "harness-commands", "ps"] as const);
 
 /** The reads a person's own manager view carries whatever their scope (SPEC 13.21): `inspect`
  * resolves a seat's name before every seat command, and `ps` lists their agents. The Manager bounds
  * both to the caller's owner unless the caller holds admin. */
 const PERSON_VIEW_READS = Object.freeze(["inspect", "ps"] as const);
+
+/** The saved-session read a person's own manager view carries when it also holds `spawn` (Manager
+ * revision 59), and the two commands that move such a session to another of their computers. Only an interactive ledger row mints it: a managed seat, a static mint and the
+ * operator instruments never hold one, and the Manager answers them only for the owner it runs for. */
+const PERSON_SESSION_COMMANDS = Object.freeze(["harness-sessions", "chat-receive", "chat-send"] as const);
+
+/** The person's caller of their agents' `agent` endpoints on a static space (SPEC 13.21): its inbox,
+ *  the `owner` row for each command the agent cluster admits with that word, and the reply read. It
+ *  holds no presence, channel or serve row. No agent mint carries these rows, and the auth callout
+ *  never mints this profile: a signed-in person holds them from an interactive ledger row. */
+export function agentCallerPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+  if (pr.readerId !== undefined)
+    throw new Error("permissionsFor(agent-caller): only a static mint makes it; a signed-in person calls their agents from an interactive ledger row (SPEC 13.21)");
+  if (!pr.lifecycleUid)
+    throw new Error("permissionsFor(agent-caller): a lifecycleUid is required: the caller rows name it (SPEC 13.21)");
+  const own = epPrincipalOwnerGrantRows(space, { owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid) });
+  return { pub: { allow: own.pub }, sub: { allow: [`_INBOX_${pr.connId}.>`, ...own.sub] } };
+}
+
+/** A service that stores files and gives each to one agent (SPEC 13.23 "Service callers"): its inbox, a request
+ *  row for each command of {@link artifactsSharerCallerCapabilities}, the reply read, and the contract read by
+ *  digest that every caller holds. It opens and lists no file, holds no presence, message, channel or serve row,
+ *  and the auth callout never mints it. */
+export function fileSharerPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+  if (pr.readerId !== undefined) throw new Error("permissionsFor(file-sharer): only a static mint makes it (SPEC 13.23)");
+  if (pr.owner !== DEV_OWNER) throw new Error(`permissionsFor(file-sharer): it is made only under the owner "${DEV_OWNER}", which no sign-in gives (SPEC 13.23)`);
+  if (!pr.lifecycleUid) throw new Error("permissionsFor(file-sharer): a lifecycleUid is required: the caller rows name it (SPEC 13.23)");
+  const own = epCallerGrantRows(space, artifactsSharerCallerCapabilities(), { owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid) });
+  return { pub: { allow: [...own.pub, `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`] }, sub: { allow: [`_INBOX_${pr.connId}.>`, ...own.sub] } };
+}
+
+/** One name of a saved session's transfer (SPEC 13.22): its inbox, a request row for each command of its side, the
+ *  reply read, and the contract read by digest that every caller holds. It holds no presence, message, channel or
+ *  serve row, so it is no agent on the mesh. */
+export function sessionTransferPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+  const transfer = sessionTransferOf(pr.actor);
+  if (!transfer) throw new Error("permissionsFor(session-transfer): the name is not one of a session transfer (SPEC 13.22)");
+  if (!pr.lifecycleUid) throw new Error("permissionsFor(session-transfer): a lifecycleUid is required: the caller rows name it (SPEC 13.22)");
+  const own = epCallerGrantRows(space, sessionTransferCallerCapabilities(transfer.side), { owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid) });
+  return { pub: { allow: [...own.pub, `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`] }, sub: { allow: [`_INBOX_${pr.connId}.>`, ...own.sub] } };
+}
 
 /** One seat's manager control view. It carries no agent messaging or delivery surface, and every
  * manager request, including describe, is pinned to one exact registered instance. */
@@ -37,37 +119,100 @@ export function managerCallerPermissions(space: string, pr: MintPrincipal, opts:
     ? (() => { throw new Error("permissionsFor(manager-caller): managerInstanceId is required"); })()
     : assertLifecycleToken(opts.managerInstanceId, "managerInstanceId");
   const caps = opts.capabilities ?? [];
-  const ordinary = [
-    { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "describe" },
+  const skillsOnly = isSkillsOnlyScope(caps);
+  const describe: EpCapability = { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "describe" };
+  const person = opts.ledgerKind === "interactive" && opts.issued !== undefined;
+  const skills = person && caps.includes(MANAGER_AGENT_SKILLS_SCOPE)
+    ? MANAGER_SKILL_COMMANDS.map((command): EpCapability => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command,
+      ...(command === "agent-skills" || command === "change-agent-skills" ? { target: { mode: "owner", tOwner: pr.owner } } : {}) }))
+    : [];
+  const ordinary: EpCapability[] = skillsOnly ? [describe, ...skills] : [
+    describe,
     ...baselineCallerCapabilities().filter((cap) => cap.endpoint === BASELINE_LIFECYCLE_ENDPOINT),
     ...(caps.includes("spawn") ? spawnCallerCapabilities(pr.owner) : []),
     ...(caps.includes("spawn") ? SPAWN_VIEW_READS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command })) : []),
+    ...(caps.includes(MANAGER_AGENT_APPS_SCOPE) ? [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_AGENT_APPS_SCOPE }] : []),
+    ...(person && caps.includes(MANAGER_AGENT_APPS_MANAGE_SCOPE) ? [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_AGENT_APP_MANAGE_COMMAND }] : []),
+    ...(person && caps.includes(MANAGER_AGENT_APPS_ACCOUNT_SCOPE) ? [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_AGENT_APP_ACCOUNT_COMMAND }] : []),
+    ...skills,
     ...(caps.includes(MANAGER_VITALS_SCOPE) ? [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_VITALS_COMMAND }] : []),
     ...(caps.includes("run") ? runCallerCapabilities(pr.owner) : []),
     ...(caps.includes("admin") ? operatorInstrumentCapabilities("admin", pr.owner) : []),
+    ...(opts.ledgerKind === "interactive" && caps.includes("admin")
+      ? [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_SET_LIMITS_COMMAND }]
+      : []),
     // A person controls the agents under their own owner (SPEC 13.21), keyed on the ledger row's
     // kind.
     ...(opts.ledgerKind === "interactive"
       ? [...personSeatCapabilities(pr.owner), ...PERSON_VIEW_READS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command }))]
       : []),
+    ...(opts.ledgerKind === "interactive" && caps.includes("spawn")
+      ? PERSON_SESSION_COMMANDS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command }))
+      : []),
   ];
   const caller = issuedCallerFor({ owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid) }, opts);
   // The sets overlap on one instance (a person's rows and the spawn set, admin and spawn), and a
   // subject is minted once.
-  const rows = epCallerGrantRows(space, instanceOnlyManagerCapabilities(ordinary, instanceId), caller);
+  const pinned = opts.omitManagerSleepWake ? ordinary.filter((cap) => cap.command !== "sleep" && cap.command !== "wake") : ordinary;
+  const rows = epCallerGrantRows(space, instanceOnlyManagerCapabilities(pinned, instanceId), caller);
   rows.pub = [...new Set(rows.pub)];
-  const listing = opts.listing ? listingGrantRows(space, caller, opts.listing) : { pub: [], sub: [] };
+  const listing = opts.listing && !skillsOnly ? listingGrantRows(space, caller, opts.listing) : { pub: [], sub: [] };
   return {
     pub: {
       allow: [
         `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`,
         ...(opts.issued ? [acceptedReadGrant(space, opts.issued.acceptedToken)] : []),
         ...rows.pub,
-        ...(opts.issued?.listing ? epRequestGrantRows(space, REGISTRY_ENDPOINTS_GRANT, caller) : []),
+        ...(opts.issued?.listing && !skillsOnly ? epRequestGrantRows(space, REGISTRY_ENDPOINTS_GRANT, caller) : []),
         ...listing.pub,
       ],
     },
     sub: { allow: [`_INBOX_${pr.connId}.>`, ...rows.sub, ...listing.sub] },
+  };
+}
+
+/** PRESENCE-KEEPER: the one-shot credential for one sleeping agent's presence key, minted and
+ *  re-minted before expiry by the holding Manager while the seat sleeps.
+ *
+ *  Broker boundary: publish allow carries only `$JS.API.INFO` and `$KV.cotal_presence_<space>.<owner>.<actor>`,
+ *  and subscribe allow carries only `_INBOX_${pr.connId}.>` (on NATS 2.14 an empty `sub.allow`
+ *  leaves subscriptions unrestricted when `sub.deny` is absent, whereas scoping `sub.allow` to the
+ *  keeper's own reply inbox denies every other subscription). The broker denies every other
+ *  presence key, the bucket wildcard, every chat/DM/anycast plane, native subscriptions, consumer
+ *  create/info/next/ack verbs, and JetStream stream-admin API verbs (`$JS.API.STREAM.*`).
+ *
+ *  Manager and authority boundary: NATS KV operations on that one `<owner>.<actor>` key (including
+ *  `kv.put` and native key-level `KV-Operation` delete/purge markers) all publish to the same
+ *  `$KV.cotal_presence_<space>.<owner>.<actor>` subject, and the broker JWT neither inspects KV
+ *  headers/payloads (`status: "asleep"` vs other KV writes on that key) nor binds to `lifecycleUid`
+ *  (`lifecycleUid` is syntax-validated on the mint pin). Verifying the `asleep` table or current
+ *  lifecycle head before minting, writing `status: "asleep"`, and closing and revoking the keeper
+ *  before wake, retirement, or alias handoff are enforced by the holding Manager and authority. */
+export function presenceKeeperPermissions(
+  space: string,
+  pr: MintPrincipal,
+  target: { owner?: unknown; actor?: unknown; lifecycleUid?: unknown } | undefined,
+): Record<string, unknown> {
+  if (!target)
+    throw new Error("permissionsFor: presence-keeper requires opts.presenceKeeper ({owner, actor, lifecycleUid} of the sleeping agent)");
+  // Validate all three fields on the mint pin so missing or malformed tokens fail loud with the
+  // field name; `owner` and `actor` derive the single `$KV` publish subject via
+  // `presenceAsleepKeySubject`, while `lifecycleUid` is syntax-checked here and enforced against
+  // the `asleep` table / lifecycle head by the Manager and issuing authority.
+  const owner = target.owner, actor = target.actor, lifecycleUid = target.lifecycleUid;
+  for (const [k, v] of [["owner", owner], ["actor", actor], ["lifecycleUid", lifecycleUid]] as const)
+    if (typeof v !== "string" || v.length === 0)
+      throw new Error(`presence-keeper requires the sleeping agent's ${k} (the target pin is {owner, actor, lifecycleUid})`);
+  const ownerTok = owner as string, actorTok = actor as string;
+  assertLifecycleToken(lifecycleUid as string, "presenceKeeper.lifecycleUid");
+  return {
+    pub: {
+      allow: [
+        "$JS.API.INFO",
+        presenceAsleepKeySubject(space, ownerTok, actorTok),
+      ],
+    },
+    sub: { allow: [`_INBOX_${pr.connId}.>`] },
   };
 }
 
@@ -316,8 +461,8 @@ export function operatorPermissions(space: string, pr: MintPrincipal): Record<st
  *  and the creds are accepted, then closes it — it performs NO pub/sub. So the tightest possible grant:
  *  deny ALL publish, subscribe only to the own reply inbox. A leaked probe cred can open a socket and do
  *  nothing else. (Was the broad `manager` cred — minted on nearly every command, the worst over-grant.) */
-export function probePermissions(pr: MintPrincipal): Record<string, unknown> {
-  return { pub: { deny: [">"] }, sub: { allow: [`_INBOX_${pr.connId}.>`] } };
+export function probePermissions(pr: MintPrincipal, pluginChannelsEnabled?: boolean): Record<string, unknown> {
+  return { pub: { ...(pluginChannelsEnabled ? { allow: [">"] } : {}), deny: [">"] }, sub: { allow: [`_INBOX_${pr.connId}.>`] } };
 }
 
 /** CHANNEL-WRITER — edits the channel registry ONLY: `cotal channels set/default` and the
@@ -337,33 +482,50 @@ export function channelWriterPermissions(space: string, pr: MintPrincipal): Reco
         `$JS.API.STREAM.MSG.GET.${CHKV}`,
         `$JS.API.DIRECT.GET.${CHKV}.>`,
       ],
+      deny: [pluginChannelProjectionSubject(space)],
     },
     sub: { allow: [`_INBOX_${pr.connId}.>`] },
   };
 }
 
-/** CHANNEL-PURGER — the `cotal web` dashboard's ONLY write path: delete a channel
- *  (`clearChannel` = filtered `STREAM.PURGE.CHAT` to drop the channel's messages + a `$KV.<channelBucket>`
- *  key delete). Pre-minted once by `web` so the account signing seed falls out of scope; the dashboard's
- *  READ side runs on the separate read-only `admin` cred. = channel-writer + the scoped CHAT purge. */
-export function channelPurgerPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+/** CHANNEL-PURGER: filtered history purge, registry deletion and one Auth command on a user view. */
+export function channelPurgerPermissions(space: string, pr: MintPrincipal, listing?: ListingBinding): Record<string, unknown> {
   const CHKV = `KV_${channelBucket(space)}`;
-  // `clearChannel` only kvm.OPENs the (already-created) bucket, key-deletes, and purges — it never
-  // kvm.creates, so — unlike channel-writer's set/default back-compat path — this cred gets NO
-  // `STREAM.CREATE`. Compose the shared channel-KV read + delete verbs + the scoped CHAT purge explicitly.
+  const caller = listing && { owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid ?? ""), generation: listing.generation };
   return {
     pub: {
       allow: [
         "$JS.API.INFO",
         `$KV.${channelBucket(space)}.>`, // delete the channel's registry key
         `$JS.API.STREAM.INFO.${CHKV}`, // kvm.open existence check
+        // The auth callout sets readerId and a static mint does not, the same fork as in agentCallerPermissions and principalRouteRows, so only a purger minted from signing material holds this row (whether a label store exists; no label content).
+        ...(pr.readerId === undefined && !listing ? [`$JS.API.STREAM.INFO.${displayLabelStream(space)}`] : []),
         `$JS.API.STREAM.MSG.GET.${CHKV}`, // read-before-delete
         `$JS.API.DIRECT.GET.${CHKV}.>`,
         `$JS.API.STREAM.PURGE.${chatStream(space)}`, // drop the channel's chat messages
+        ...(caller && listing ? [acceptedReadGrant(space, listing.acceptedToken),
+          ...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command: DISPLAY_LABEL_PURGE }, caller)] : []),
       ],
+      deny: [pluginChannelProjectionSubject(space)],
     },
-    sub: { allow: [`_INBOX_${pr.connId}.>`] },
+    sub: { allow: [`_INBOX_${pr.connId}.>`, ...(caller ? [epCallerReplyFilter(space, caller)] : [])] },
   };
+}
+
+/** Static-space operator material for the direct purge path, separate from the history purger. */
+export function staticLabelPurgePermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+  const stream = displayLabelStream(space);
+  return { pub: { allow: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${stream}`, `$JS.API.STREAM.MSG.GET.${stream}`,
+    `$KV.${displayLabelBucket(space)}.${DISPLAY_LABEL_KEY_PREFIX}>`] }, sub: { allow: [`_INBOX_${pr.connId}.>`] } };
+}
+
+/** Host-only login for one space's label store. The request body chooses the entry, so these rows
+ *  allow reading the whole store. Keep the credential on the backend, out of browsers, agent
+ *  environments, and logs. */
+export function displayLabelHistoryReaderPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+  const stream = displayLabelStream(space);
+  return { pub: { allow: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${stream}`, `$JS.API.STREAM.MSG.GET.${stream}`] },
+    sub: { allow: [`_INBOX_${pr.connId}.>`] } };
 }
 
 /** TEARDOWN — `cotal down -f` space teardown. The space-wide cred that keeps `STREAM.DELETE` (the
@@ -386,9 +548,9 @@ export function teardownPermissions(space: string, pr: MintPrincipal, transferSt
   const MSHIP = `KV_${membershipBucket(space)}`;
   const RECORDS = `KV_${recordsBucket(space)}`;
   // The deletion path and the exact per-stream grants use one target list. Reject any caller-
-  // supplied transfer name that is not this space's transfer bucket before minting the grant.
+  // supplied name outside this space’s optional owned streams.
   for (const name of transferStreams)
-    if (!isTransferStream(space, name)) throw new Error(`permissionsFor: teardown transferStreams names ${JSON.stringify(name)}, not one of ${space}'s transfer streams`);
+    if (!isOptionalSpaceDeletionStream(space, name)) throw new Error(`permissionsFor: teardown transferStreams names ${JSON.stringify(name)}, not one of ${space}'s transfer streams`);
   const del = spaceDeletionStreams(space, transferStreams)
     .flatMap((s) => [`$JS.API.STREAM.INFO.${s}`, `$JS.API.STREAM.DELETE.${s}`]);
   return {
@@ -399,6 +561,7 @@ export function teardownPermissions(space: string, pr: MintPrincipal, transferSt
         // deleteSpace() enumerates the transfer streams (one per manager instance that received a
         // carried resume) by name shape; their names are not derivable from the space alone.
         "$JS.API.STREAM.NAMES",
+        ...transferStreams.filter(name => isTransferStream(space, name)).map(name => `$JS.API.STREAM.PURGE.${name}`),
         // connectProbe read: presence watch (name→id + roster) + channel registry read.
         `$JS.API.CONSUMER.CREATE.${PKV}.>`,
         `$JS.API.CONSUMER.INFO.${PKV}.>`,
@@ -424,6 +587,7 @@ export function teardownPermissions(space: string, pr: MintPrincipal, transferSt
         `$JS.API.STREAM.PURGE.${CHAT}`,
         `$KV.${channelBucket(space)}.>`,
       ],
+      deny: [pluginChannelProjectionSubject(space)],
     },
     // Own inbox (connectProbe presence-watch delivery + JS API responses) + the ep reply rail (the
     // ps + any-mode despawn calls reply there). The `ctl.admin.<id>.reply.>` subtree is gone.
@@ -547,6 +711,7 @@ function instrumentEpRows(
   tier: "privileged" | "admin",
   extra: EpCapability[] = [],
   opts: MintOpts = {},
+  reservedDescribe = false,
 ): { pub: string[]; sub: string[] } {
   if (!pr.lifecycleUid)
     throw new Error(`permissionsFor: an operator instrument's ep caller rows are lifecycle-keyed (SPEC 13.1/13.2) - mint with opts.lifecycleUid (mintLifecycleUid()) so the reply rail pins the instrument's own incarnation`);
@@ -554,7 +719,7 @@ function instrumentEpRows(
   const rows = epCallerGrantRows(space, [...operatorInstrumentCapabilities(tier, pr.owner), ...extra], epCaller);
   return {
     pub: [
-      epDescribeAllGrantRow(space, epCaller),
+      ...(reservedDescribe ? epReservedDescribeGrantRows(space, epCaller) : [epDescribeAllGrantRow(space, epCaller)]),
       `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`,
       ...(opts.issued ? [acceptedReadGrant(space, opts.issued.acceptedToken)] : []),
       ...rows.pub,
@@ -575,7 +740,8 @@ export function issuedCallerFor(triple: EpCaller, opts: MintOpts): EpCaller {
 /** The rows a listing generation adds to a legacy-rail credential (SPEC 13.15, "Listing
  *  issuance"): the registry's `endpoints` request publish and its reply subscribe on `ep.v1`, and
  *  the per-key read of the generation's accepted row. Exactly these: one caller value emits one
- *  rail, so these are the only `ep.v1` rows such a credential holds. */
+ *  rail, so these are the baseline `ep.v1` rows such a credential holds; a user-auth credential
+ *  with `tags` also holds the display label request rows (SPEC 13.15). */
 export function listingGrantRows(space: string, caller: EpCaller, listing: ListingBinding): { pub: string[]; sub: string[] } {
   if (isIssuedCaller(caller)) throw new Error("listingGrantRows: an issued caller lists under its own generation");
   assertGeneration(listing.acceptedToken, "acceptedToken");
@@ -650,7 +816,7 @@ export function endpointServePermissions(space: string, pr: MintPrincipal, opts:
  *  the LIFETIME, not a manager re-check: minted from LOCAL same-checkout auth for one `spawn -f`,
  *  memory-only, dropped after deploy. If it is ever persisted, handed to user-supplied `--creds`, or
  *  reused as a general "read + admin" cred, revisit. */
-export function deployerPermissions(space: string, pr: MintPrincipal, epTier: "privileged" | "admin" = "admin", opts: MintOpts = {}): Record<string, unknown> {
+export function deployerPermissions(space: string, pr: MintPrincipal, epTier: "privileged" | "admin", opts: MintOpts, reservedDescribe: boolean): Record<string, unknown> {
   // The v0.4 ep rows of the deploy authority: static (admin) deploys carry the admin instrument
   // set; the user-mode deployer VIEW (privileged) carries the privileged set PLUS an untargeted
   // `launch` row — its launch stays owner-equality-authorized (the manager's ledger-derived admin
@@ -661,7 +827,7 @@ export function deployerPermissions(space: string, pr: MintPrincipal, epTier: "p
   const pinned = opts.endpointCapabilities ?? [];
   const ep = epTier === "admin"
     ? instrumentEpRows(space, pr, "admin", pinned, opts)
-    : instrumentEpRows(space, pr, "privileged", [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "launch" }, ...pinned], opts);
+    : instrumentEpRows(space, pr, "privileged", [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "launch" }, ...pinned], opts, reservedDescribe);
   const PKV = `KV_${presenceBucket(space)}`, CHKV = `KV_${channelBucket(space)}`;
   const MSHIP = `KV_${membershipBucket(space)}`, MGRKV = `KV_${managerBucket(space)}`;
   const DLVKV = `KV_${deliveryBucket(space)}`;
@@ -718,6 +884,7 @@ export {
   sessionLedgerPermissions,
   endpointServeExecutorPermissions,
   deprovisionerPermissions,
+  boundaryPauserPermissions,
   deliveryPermissions,
   membershipRwPermissions,
   membershipObserverPermissions,

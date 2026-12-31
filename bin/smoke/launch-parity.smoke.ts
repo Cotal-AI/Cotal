@@ -54,11 +54,13 @@ const toolParamToOpKey: Record<string, string> = { deadline: "once" };
 const flagToOpKey: Record<string, string> = {
   name: "identity",
   opt: "launchOptions",
+  mode: "modes",
   "share-tools": "shareTools",
   "allow-subscribe": "allowSubscribe",
   "allow-publish": "allowPublish",
   "no-events": "events",
   "no-event-payloads": "eventPayloads",
+  "no-files": "files",
 };
 
 // 1 — spawn parses the whole shared grammar.

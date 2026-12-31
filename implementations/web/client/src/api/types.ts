@@ -48,6 +48,7 @@ export interface Meta {
   space: string;
   pid: number;
   post: PostCapability;
+  channelDeleteSupported?: boolean;
   operatorId?: string;
 }
 
@@ -57,6 +58,7 @@ export interface SendAnswer {
   id: string;
   operatorId: string;
   seq?: number;
+  warning?: string;
 }
 
 /** A frame on the live `/feed` stream. `arrivedAt` is not on the wire: the controller stamps it, from

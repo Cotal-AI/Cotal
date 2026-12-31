@@ -58,8 +58,9 @@ broker, manager and delivery daemon that `cotal up --detach` starts detached. A 
 already stopped leaves nothing to kill. A hook inside the suite cannot do this: tsx turns a signal
 the suite does not acknowledge within a few tens of milliseconds into SIGKILL, and a suite waiting
 in `spawnSync` cannot acknowledge one. The watchdog finds processes through Linux procfs, so
-nothing is watched on other platforms. It reads one root per line, so on Linux a root whose path
-contains a newline is refused.
+nothing is watched on other platforms. It first waits up to ten seconds for the suite itself to end,
+which may still be shutting down inside its own root. It reads one root per line, so on Linux a root
+whose path contains a newline is refused.
 
 `assertSmokeSandboxDown` checks a `cotal down` call before the suite spawns it. It parses the call
 with every flag the CLI's `down` declares, such as `--yes`, `--json`, `--plain` and `-s`, after
@@ -93,3 +94,15 @@ timestamps in a stopped broker's file store and writes each changed record's che
 (HighwayHash-64, checked against minio's vectors in the package test). Start the broker afterwards
 and read the messages back: a record with a wrong checksum is dropped with every record after it.
 It does not handle an encrypted or compressed store.
+
+Call `privateUserHome()` in a suite that signs in. `COTAL_HOME` moves the Cotal home but not the OS
+user's own Cotal folder, which follows `HOME`, `USERPROFILE` and `LOCALAPPDATA`. The helper points
+all three at a temp folder for this process, or for an environment object you pass, and removes the
+folder at `restore()` or exit. A child that inherits the private home keeps it.
+
+`pnpm smoke:user-home-census` requires that import in every smoke or test file that names a session
+writer or runs `login --idp`. A file that overrides `HOME` itself passes, and so does a helper
+marked `USER_HOME_CALLER_SELECTED: <reason>` because its caller selects the home. The shard runner
+fails a suite that changes `telemetry.json` or `conversation-device` in the real folder, which it
+finds from `os.userInfo().homedir`. The census is the early warning and the runner's check is the
+acceptance.

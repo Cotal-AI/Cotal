@@ -12,8 +12,7 @@
  *      oversize line are each refused with their typed code, and the server answers zero statuses;
  *  E4  loose / foreign / symlinked directory: serve refuses and changes nothing (mode unchanged,
  *      zero entries created), and the client sends zero bytes;
- *  E5  squat: a pre-existing non-socket file, a live foreign listener, and even a dead socket this
- *      uid owns at the socket path are all refused with zero unlinks (no automatic reclamation);
+ *  E5  refuse non-socket files and answering listeners; reclaim an owned, unrecorded dead socket;
  *  E6  second instance: a second serve for the same daemon refuses LOCK_HELD at its lifetime lock,
  *      before it reaches the socket;
  *  E7  shutdown removes only its own socket (dev+ino-checked), not a replacement at the same path;
@@ -26,16 +25,16 @@
  *  E9  cross-uid (client side): the client refuses a listener whose kernel uid differs, writing
  *      zero bytes. Same namespace requirement.
  *
- * Run: tsx bin/smoke/daemon-endpoint.smoke.ts   (Linux only; daemon-transport.smoke.ts covers the
+ * Run: pnpm smoke:daemon-endpoint   (Linux only; daemon-transport.smoke.ts covers the
  * platform defaults every OS uses)
  */
-import { mkdtempSync, mkdirSync, chmodSync, writeFileSync, symlinkSync, lstatSync, readdirSync, rmSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, mkdirSync, chmodSync, writeFileSync, symlinkSync, lstatSync, readdirSync, rmSync, existsSync, linkSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { createServer, type Socket } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { spawnSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
+import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { EndpointRefusal, MAX_LINE_BYTES, daemonPaths } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { queryDaemon, type ClientCounters } from "../daemon/client.js";
@@ -58,13 +57,19 @@ const refusalCode = async (p: Promise<unknown>): Promise<string> => {
 };
 const mode = (p: string) => (lstatSync(p).mode & 0o777).toString(8).padStart(4, "0");
 
-// COTAL_DAEMON_SMOKE_TMP chooses the scratch parent; the cross-uid cells need every ancestor
-// directory to be searchable by the subordinate uid, which a private home directory is not.
-const root = mkdtempSync(join(process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir(), "cotal-daemon-smoke-"));
+// Cross-uid cells need searchable ancestors. Linux's /tmp also keeps socket paths short.
+const root = mkdtempSync(join(process.env.COTAL_DAEMON_SMOKE_TMP ?? "/tmp", "cotal-daemon-smoke-"));
 // The CLI children get no mesh identity or connection material from whatever runs this suite.
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 chmodSync(root, 0o700);
 const runtime = (name: string) => { const r = join(root, name); mkdirSync(r, { mode: 0o700 }); return r; };
+// The lifetime lock follows the Cotal home, not XDG_RUNTIME_DIR. CLI telemetry follows HOME.
+const home = runtime("home");
+process.env.HOME = home;
+process.env.COTAL_HOME = join(home, ".cotal");
+process.env.XDG_CONFIG_HOME = join(home, ".config");
+process.env.DO_NOT_TRACK = "1";
+process.env.COTAL_TELEMETRY = "off";
 // Linux paths always carry the socket directory; only a Windows pipe has none.
 const paths = (rt: string) => { const p = daemonPaths({ XDG_RUNTIME_DIR: rt }); return { ...p, dir: p.dir! }; };
 
@@ -73,18 +78,20 @@ try {
   {
     const rt = runtime("e1");
     const cli = spawnSync(process.execPath, ["--import", "tsx", join(repo, "bin", "cotal.ts"), "daemon", "status", "--json"], {
-      env: { ...process.env, XDG_RUNTIME_DIR: rt, COTAL_NO_UPDATE_CHECK: "1" }, encoding: "utf8", timeout: 60_000,
+      env: smokeTelemetryEnv({ ...process.env, XDG_RUNTIME_DIR: rt, COTAL_NO_UPDATE_CHECK: "1" }), encoding: "utf8", timeout: 60_000,
     });
     let doc: { outcome?: string; error?: { code?: string; cause?: { code?: string } } } = {};
     try { doc = JSON.parse(cli.stdout); } catch { /* reported below */ }
     check("E1 `cotal daemon status` is a registered verb (not an unknown-command refusal)", !/unknown command/i.test(cli.stdout + cli.stderr), (cli.stdout + cli.stderr).slice(0, 300));
     check("E1 with no daemon it refuses TARGET_UNAVAILABLE / NOT_RUNNING", doc.outcome === "refused" && doc.error?.code === "TARGET_UNAVAILABLE" && doc.error?.cause?.code === "NOT_RUNNING", { status: cli.status, doc });
     check("E1 refusal exits 2 (boundary refusal)", cli.status === 2, cli.status);
+    check("E1 the CLI created no telemetry identity", !existsSync(join(home, ".cotal", "telemetry.json")));
   }
 
   // ---- E2: positive lifecycle ----
   {
     const p = paths(runtime("e2"));
+    if (p.lock !== join(home, ".cotal", "daemon", "daemon.lock")) throw new Error("E2 lifetime lock is outside the fixture home");
     const d = await serveDaemon({ paths: p, version: "0.0.0-smoke", peerUid });
     check("E2 dir created 0700 and socket bound 0600, both owned by this uid", d.dirOutcome === "created" && mode(p.dir) === "0700" && mode(p.socket) === "0600" && lstatSync(p.socket).uid === uid && lstatSync(p.socket).isSocket());
     const counters: ClientCounters = { bytesWritten: 0 };
@@ -141,37 +148,35 @@ try {
   // ---- E5: squats ----
   {
     const p = paths(runtime("e5a")); mkdirSync(p.dir, { mode: 0o700 }); writeFileSync(p.socket, "squat");
-    check("E5 a regular file at the socket path is refused (SOCKET_NOT_SOCKET) and not removed", (await refusalCode(serveDaemon({ paths: p, version: "x", peerUid }))) === "SOCKET_NOT_SOCKET" && lstatSync(p.socket).isFile());
+    const regularPin = join(p.dir, "file-pin");
+    linkSync(p.socket, regularPin);
+    check("E5 a regular file is refused (SOCKET_NOT_SOCKET), with 0 unlinks", (await refusalCode(serveDaemon({ paths: p, version: "x", peerUid }))) === "SOCKET_NOT_SOCKET" && lstatSync(p.socket).isFile() && lstatSync(p.socket).ino === lstatSync(regularPin).ino && lstatSync(regularPin).nlink === 2);
 
     const q = paths(runtime("e5b")); mkdirSync(q.dir, { mode: 0o700 });
     const squatter = createServer(() => {}); await new Promise<void>((r) => squatter.listen(q.socket, () => r()));
-    check("E5 a live listener at the path is refused (ALREADY_RUNNING) and not removed", (await refusalCode(serveDaemon({ paths: q, version: "x", peerUid }))) === "ALREADY_RUNNING" && lstatSync(q.socket).isSocket());
-    await new Promise<void>((r) => squatter.close(() => r()));
+    const livePin = join(q.dir, "live-pin");
+    linkSync(q.socket, livePin);
+    try {
+      const refused = await refusalCode(serveDaemon({ paths: q, version: "x", peerUid }).then(async daemon => { await daemon.close(); }));
+      check("E5 a live listener is refused (ALREADY_RUNNING), with 0 unlinks", refused === "ALREADY_RUNNING" && lstatSync(q.socket).ino === lstatSync(livePin).ino && lstatSync(livePin).nlink === 2);
+    } finally { await new Promise<void>((r) => squatter.close(() => r())); }
 
     const s = paths(runtime("e5c")); mkdirSync(s.dir, { mode: 0o700 });
     const child = spawn(process.execPath, ["-e", `require("net").createServer().listen(${JSON.stringify(s.socket)}, () => process.kill(process.pid, "SIGKILL"))`], { stdio: "ignore" });
-    await new Promise<void>((r) => child.once("exit", () => r()));
-    check("E5 instrument: a dead socket owned by this uid exists", existsSync(s.socket) && lstatSync(s.socket).isSocket());
-    const deadIno = lstatSync(s.socket).ino;
-    check("E5 a dead socket owned by this uid is NOT reclaimed: refused ALREADY_RUNNING", (await refusalCode(serveDaemon({ paths: s, version: "x", peerUid }))) === "ALREADY_RUNNING");
-    check("E5 the dead socket is still there, same inode (0 unlinks)", existsSync(s.socket) && lstatSync(s.socket).ino === deadIno);
-    rmSync(s.socket);
+    const signal = await new Promise<NodeJS.Signals | null>((resolve) => child.once("exit", (_, signal) => resolve(signal)));
+    const dead = lstatSync(s.socket);
+    const outcome = await new Promise<string | undefined>((resolve) => {
+      const probe = createConnection(s.socket);
+      probe.once("error", (error: NodeJS.ErrnoException) => resolve(error.code));
+      probe.once("connect", () => { probe.destroy(); resolve("answered"); });
+    });
+    check("E5 instrument: the unrecorded same-uid socket refuses connections after SIGKILL", signal === "SIGKILL" && dead.isSocket() && dead.uid === uid && outcome === "ECONNREFUSED");
+    const pin = join(s.dir, "old-socket");
+    linkSync(s.socket, pin);
     const d = await serveDaemon({ paths: s, version: "x", peerUid });
-    check("E5 after the operator removes it by hand, serve binds", lstatSync(s.socket).isSocket() && (await queryDaemon({ paths: s, peerUid })).ok);
-    await d.close();
-
-    // Through the real CLI: a dead socket without recorded daemon ownership is a typed CONFLICT
-    // refusal whose remedy names portable endpoint inspection; the CLI removes nothing.
-    const st = runtime("e5d"); const sp = paths(st); mkdirSync(sp.dir, { mode: 0o700 });
-    const killed = spawn(process.execPath, ["-e", `require("net").createServer().listen(${JSON.stringify(sp.socket)}, () => process.kill(process.pid, "SIGKILL"))`], { stdio: "ignore" });
-    await new Promise<void>((r) => killed.once("exit", () => r()));
-    const staleIno = lstatSync(sp.socket).ino;
-    const cliServe = spawnSync(process.execPath, ["--import", "tsx", join(repo, "bin", "cotal.ts"), "daemon", "serve", "--json"], { env: { ...process.env, XDG_RUNTIME_DIR: st, COTAL_NO_UPDATE_CHECK: "1" }, encoding: "utf8", timeout: 60_000 });
-    let sdoc: { outcome?: string; error?: { code?: string; remedy?: string; cause?: { code?: string } } } = {};
-    try { sdoc = JSON.parse(cliServe.stdout); } catch { /* reported below */ }
-    check("E5 CLI serve over a stale socket refuses CONFLICT/ALREADY_RUNNING with rc 2", cliServe.status === 2 && sdoc.outcome === "refused" && sdoc.error?.code === "CONFLICT" && sdoc.error?.cause?.code === "ALREADY_RUNNING", { status: cliServe.status, sdoc, err: cliServe.stderr.slice(0, 200) });
-    check("E5 its remedy names portable endpoint inspection and confirms no removal", sdoc.error?.remedy === "run `cotal daemon status` for the same daemon home; inspect the conflicting endpoint with your operating system before changing it. No foreign endpoint was removed", sdoc.error?.remedy);
-    check("E5 the stale socket is untouched by the CLI (same inode)", lstatSync(sp.socket).ino === staleIno);
+    try {
+      check("E5 serve reclaims a dead same-uid socket with 1 unlink and publishes a new inode that answers", d.counters.socketsRecovered === 1 && lstatSync(pin).nlink === 1 && lstatSync(s.socket).ino !== dead.ino && (await queryDaemon({ paths: s, peerUid })).ok);
+    } finally { await d.close(); }
   }
 
   // ---- E6: second instance ----
@@ -188,7 +193,7 @@ try {
   {
     const p = paths(runtime("e7"));
     const d = await serveDaemon({ paths: p, version: "x", peerUid });
-    check("E7 no private bind name is left in the directory after start", readdirSync(p.dir).length === 1 && readdirSync(p.dir)[0] === "daemon.sock", readdirSync(p.dir));
+    check("E7 no private bind name is left in the directory after start", readdirSync(p.dir).sort().join(",") === "daemon.sock,daemon.sock.lock", readdirSync(p.dir));
     // A replacement appears at the public path while the daemon runs: a file, then a live socket.
     rmSync(p.socket); writeFileSync(p.socket, "replacement");
     await d.close();
@@ -231,7 +236,7 @@ try {
     for (let t = 0; t < 200 && outs.filter((o) => /^(READY|REFUSED .+)$/m.test(o)).length < N; t++) await new Promise((r) => setTimeout(r, 100));
     const ready = outs.filter((o) => /^READY$/m.test(o)).length;
     const refused = outs.filter((o) => /^REFUSED LOCK_HELD$/m.test(o)).length;
-    const leftover = existsSync(p.dir) ? readdirSync(p.dir).filter((n) => n !== "daemon.sock") : ["<dir missing>"];
+    const leftover = existsSync(p.dir) ? readdirSync(p.dir).filter((n) => n !== "daemon.sock" && n !== "daemon.sock.lock") : ["<dir missing>"];
     check(`E10 ${N} concurrent starters: exactly 1 ready, ${N - 1} refused LOCK_HELD`, ready === 1 && refused === N - 1, outs);
     check("E10 the one public socket answers status, and no private bind names are left behind", (await queryDaemon({ paths: p, peerUid })).ok && leftover.length === 0, leftover);
     for (const k of kids) k.kill("SIGTERM");
@@ -334,10 +339,11 @@ try {
       const python = ["/usr/bin/python3", "/usr/local/bin/python3"].find((p) => existsSync(p));
       const helper = join(root, "ns-helper.py");
       writeFileSync(helper, [
-        "import socket, sys, time",
+        "import os, socket, sys, time",
         "mode, path = sys.argv[1], sys.argv[2]",
         "if mode == 'listen':",
         "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(path); s.listen(4)",
+        "    os.link(path, path + '.pin')",
         "    print('LISTENING', flush=True); s.settimeout(10)",
         "    try:",
         "        c, _ = s.accept(); c.settimeout(2)",
@@ -387,6 +393,9 @@ try {
         console.log(`  ○ UNTESTED E9 cross-uid client: namespaced listener did not bind (${out.trim()})`);
       } else {
         const sockUid = lstatSync(p9.socket).uid;
+        const pin = `${p9.socket}.pin`;
+        const serving = await refusalCode(serveDaemon({ paths: p9, version: "x", peerUid }).then(async daemon => { await daemon.close(); }));
+        check("E9 serve refuses another user's socket (SOCKET_WRONG_OWNER), with 0 unlinks", serving === "SOCKET_WRONG_OWNER" && lstatSync(p9.socket).ino === lstatSync(pin).ino && lstatSync(pin).nlink === 2);
         const c9: ClientCounters = { bytesWritten: 0 };
         const code = await refusalCode(queryDaemon({ paths: p9, peerUid, counters: c9 }));
         await new Promise((r) => setTimeout(r, 200));

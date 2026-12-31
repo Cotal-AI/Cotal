@@ -140,17 +140,20 @@ try {
   check("health refuses a damaged resolved native module even with a current manifest", () => assert.equal(health()?.state, "warn"));
   writeFileSync(module, bytes);
   check("restored fixture reports the actual current installation", () => assert.equal(health()?.state, "ok"));
-  check("a missing Claude executable cannot hide installed plugins during refresh", () => {
+  check("a missing Claude executable defers refresh without changing installed plugins", () => {
     const source = new URL("../src/setup.ts", import.meta.url).href;
-    const script = `const { claudeSetupProvider: p } = await import(${JSON.stringify(source)}); await p.refresh.run({ cotal: ${JSON.stringify(cli)}, skills: ${JSON.stringify(skills)} });`;
+    const script = `const { claudeSetupProvider: p } = await import(${JSON.stringify(source)}); console.log(await p.refresh.run({ cotal: ${JSON.stringify(cli)}, skills: ${JSON.stringify(skills)} }));`;
     const path = process.platform === "win32" ? join(process.env.SystemRoot || "C:\\Windows", "System32") : "/usr/bin:/bin";
     const env = { ...process.env, PATH: path };
     assert.notEqual(spawnSync("claude", ["--version"], { env }).status, 0, "fixture must lack a standalone Claude executable");
+    const before = readFileSync(recordsPath, "utf8");
     const child = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", script], {
       env, cwd: root, encoding: "utf8", timeout: 30_000,
     });
-    assert.notEqual(child.status, 0);
-    assert.match(`${child.stdout}${child.stderr}`, /is installed, but Claude Code is unavailable/);
+    assert.notEqual(child.status, 0, "the refresh defers with the typed refusal");
+    assert.match(child.stderr, /ConnectorRefreshDeferredError/);
+    assert.ok(child.stderr.includes("Claude plugin refresh deferred: Cotal couldn’t find Claude Code. The installed Cotal plugins are unchanged."), child.stderr);
+    assert.equal(readFileSync(recordsPath, "utf8"), before);
   });
   console.log(`plugin-upgrade-live.smoke: ${result.checks.length} checks passed (${result.host})`);
 } catch (error) {

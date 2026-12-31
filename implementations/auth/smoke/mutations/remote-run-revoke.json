@@ -4,9 +4,9 @@
   ],
   "guard": "issuing-host revoke binds recorded owner or admin, preserves one marker, stops fetch and resume, and routes remote hosting",
   "command": "pnpm --dir packages/core build && pnpm smoke:remote-run-revoke",
-  "completionMarker": "remote-run-revoke: 12 cells,",
+  "completionMarker": "remote-run-revoke: 14 cells,",
   "progressPattern": "[\u2713\u2717]",
-  "minTicks": 12,
+  "minTicks": 14,
   "mutations": [
     {
       "name": "owner denied",

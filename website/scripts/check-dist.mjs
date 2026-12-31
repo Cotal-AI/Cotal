@@ -4,9 +4,9 @@
 //     that only resolves on GitHub (they render 404 on the site).
 //  3. The agent-readiness surface (robots.txt, the agent-skills index) must keep
 //     its directives, and every skill digest must match the artifact it points at.
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join, dirname } from 'node:path';
+import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'parse5';
 import { AGENT_PROMPT } from '@cotal-ai/docs-content/agent-prompt';
@@ -21,45 +21,26 @@ const fail = (msg) => {
 const llms = readFileSync(join(dist, 'llms.txt'), 'utf8');
 if (!llms.includes('## Route by task') || llms.indexOf('## Route by task') > llms.indexOf('## All pages'))
   fail('llms.txt lost task routing above its complete page list');
-for (const needle of ['/prompt.md', '/getting-started.md', '/mcp-tools.md', '/spec.md', '/cotal.schema.json']) {
+for (const needle of ['/prompt.md', '/docs/getting-started.md', '/api-reference/mcp-tools.md', '/cotal.schema.json']) {
   if (!llms.includes(needle)) fail(`llms.txt lost its task link to ${needle}`);
 }
 
-// The agent setup runbook must ship, keep its commands, and stay in step with
-// the Quickstart (same commands, so neither can drift alone).
+// The agent setup runbook must ship and keep its self-hosted commands.
 const runbook = readFileSync(join(dist, 'prompt.md'), 'utf8');
 for (const cmd of ['npx cotal-ai setup --destination local --harness claude --project . --space main --no-input', 'npx cotal-ai up --root . --space main --detach']) {
   if (!runbook.includes(cmd)) fail(`prompt.md lost its command: ${cmd}`);
 }
 
-const quickstartHtml = readFileSync(join(dist, 'docs', 'getting-started', 'index.html'), 'utf8');
-const landingHtml = readFileSync(join(dist, 'docs', 'what-is-cotal', 'index.html'), 'utf8');
-const textOf = node => node.nodeName === '#text' ? node.value : (node.childNodes ?? []).map(textOf).join('');
-function find(node, predicate) {
-  if (predicate(node)) return node;
-  for (const child of node.childNodes ?? []) {
-    const result = find(child, predicate);
-    if (result) return result;
-  }
-}
-const promptFigure = find(parse(quickstartHtml), node => node.nodeName === 'figure' &&
-  find(node, child => child.nodeName === 'pre' && textOf(child).trim() === AGENT_PROMPT));
-if (!promptFigure || !find(promptFigure, node => node.nodeName === 'button' && textOf(node) === 'Copy Text'))
-  fail('quickstart lost its native copyable setup prompt');
-if (!landingHtml.includes('Set up with your agent. Copy setup prompt') || !landingHtml.includes(AGENT_PROMPT))
-  fail('landing page lost its complete copyable setup card');
 const landingTwin = readFileSync(join(dist, 'docs/what-is-cotal.md'), 'utf8');
-if (!landingTwin.includes('```text wrap\n' + AGENT_PROMPT + '\n```'))
-  fail('landing Markdown lost its complete setup prompt');
+if (!landingTwin.includes('/docs/getting-started/'))
+  fail('landing Markdown lost its quickstart entry link');
 const quickstartTwin = readFileSync(join(dist, 'docs/getting-started.md'), 'utf8');
-if (!quickstartTwin.includes('```text wrap\n' + AGENT_PROMPT + '\n```'))
-  fail('quickstart Markdown does not contain the complete setup prompt fence');
-if (!quickstartTwin.includes('/docs/setup/')) fail('quickstart lost its link to setup instructions');
-const setupTwin = readFileSync(join(dist, 'docs/setup.md'), 'utf8');
-for (const cmd of ['npx cotal-ai setup --destination local --harness claude --project . --space main --no-input', 'npx cotal-ai up --root . --space main --detach']) {
-  if (!setupTwin.includes(cmd)) fail(`setup lost the runbook command: ${cmd}`);
-}
-for (const f of ['docs/getting-started.md', 'llms-full.txt', 'llms-small.txt']) {
+if (!quickstartTwin.includes('https://cotal.cloud') || !quickstartTwin.includes('/docs/computers/'))
+  fail('quickstart Markdown lost its Cotal Cloud or Desktop app links');
+const selfHostedTwin = readFileSync(join(dist, 'docs/self-hosted-mesh.md'), 'utf8');
+if (!selfHostedTwin.includes('cotal up'))
+  fail('self-hosted-mesh Markdown lost its mesh startup command');
+for (const f of ['docs/getting-started.md', 'docs/what-is-cotal.md', 'llms-full.txt', 'llms-small.txt']) {
   if (/<\/?AgentPrompt(?:\s|>|\/)|import \{ AgentPrompt \}/.test(readFileSync(join(dist, f), 'utf8')))
     fail(`AgentPrompt component leaked into ${f}`);
 }
@@ -135,6 +116,17 @@ if (/^\s*main\s*("\$@")?\s*$/m.test(installer))
 if (!/^set -eu$/m.test(installer)) fail('install.sh lost `set -eu`');
 if (!/SHASUMS256\.txt/.test(installer)) fail('install.sh lost its Node checksum verification');
 
+// Cloudflare Pages refuses a deploy that holds a file over 25 MiB, and the deploy runs only
+// after a merge. Failing here lets a pull request's build see it first.
+const PAGES_FILE_LIMIT = 25 * 1024 * 1024;
+for (const entry of readdirSync(dist, { recursive: true, withFileTypes: true })) {
+  if (!entry.isFile()) continue;
+  const file = join(entry.parentPath, entry.name);
+  const { size } = statSync(file);
+  if (size > PAGES_FILE_LIMIT)
+    fail(`${relative(dist, file)} is ${size} bytes; Cloudflare Pages deploys no file over ${PAGES_FILE_LIMIT} bytes`);
+}
+
 console.log(
-  'check-dist: llms.txt task links present, robots.txt + agent-skills intact, install.sh truncation-safe, no repo-relative link leaks',
+  'check-dist: llms.txt task links present, robots.txt + agent-skills intact, install.sh truncation-safe, no repo-relative link leaks, no file over the Pages size limit',
 );

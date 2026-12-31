@@ -1,15 +1,10 @@
 import { EndpointHistory, type ChannelHistoryPageOptions } from "./endpoint-history.js";
 export { MULTI_FILTER_BATCH, MULTI_FILTER_READ_CONCURRENCY } from "./endpoint-history.js";
-import { nativeBindingAfter, type NativeConnectionBinding } from "./native-connection.js";
+import { type NativeConnectionBinding } from "./native-connection.js";
 import { EventEmitter } from "node:events";
-import { randomUUID } from "node:crypto";
-import {
-  PermissionViolationError,
-  RequestError,
-  TimeoutError,
-  type NatsConnection,
-  type Msg,
-} from "@nats-io/transport-node";
+import type { NatsConnection } from "@nats-io/transport-node";
+import { publishMediatedChannelPost } from "./mediated-channel-post.js";
+import { eventChannel } from "./event-channel.js";
 import {
   responderFromLease,
   responderFromProbe,
@@ -17,39 +12,20 @@ import {
   type LivenessPlane,
   type ResponderState,
 } from "./liveness.js";
-import { EndpointPresence, type PresenceView } from "./endpoint-presence.js";
-export { PresenceWriteStuckError, type PresenceView } from "./endpoint-presence.js";
-import { idFromCreds } from "./identity.js";
-import {
-  type SecretStoreIdentity,
-} from "./secret-store.js";
+import { EndpointPresence, type CardMetaChanges, type PresenceView } from "./endpoint-presence.js";
+export { PresenceWriteStuckError, type CardMetaChanges, type PresenceView } from "./endpoint-presence.js";
 import { BIND_SPLIT_REISSUES, resolveService, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
 import { EpEnvelopeError, respondedButUnbound, replyRefusedBeforeEffect, replyTargetUnmapped } from "./endpoint-envelope.js";
 import { isRepeatSafeCommand } from "./endpoint-grants.js";
 import type { EpCaller, EpPrincipal, IssuedCaller, PrincipalAuthority } from "./endpoint-subjects.js";
-import { assertGeneration, assertRuntimeToken, endpointToken } from "./endpoint-subjects.js";
-import { type EpPrincipalCommandDef, type EpPrincipalServeHandle } from "./endpoint-serve.js";
-import { epPrincipalCall } from "./endpoint-call.js";
+import { type EpPrincipalCommandDef } from "./endpoint-serve.js";
+import { epPrincipalCall, type EpArgsFit } from "./endpoint-call.js";
 import type { EndpointReply } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
-import { AGENT_CLUSTER, AGENT_ENDPOINT } from "./agent-endpoint.js";
-import { processRuntime } from "./process-runtime.js";
-import { issuedPermitsSubject } from "./issued-authority.js";
 import type { RegistryEndpointsInput, RegistryEndpointsOutput } from "./registry-contract.js";
 import { listRegistryEndpoints } from "./registry-client.js";
 import type { EpVerbTarget, EpAttributedReply } from "./endpoint-verbs.js";
-import { isJetStreamMissing } from "./jetstream-missing.js";
-import { assertValidKind } from "./agent-file.js";
 import { assertValidName } from "./resolve.js";
-import {
-  JetStreamApiCodes,
-  type JetStreamManager,
-  type Consumer,
-  type ConsumerInfo,
-  type JsMsg,
-} from "@nats-io/jetstream";
-import { type PushConsumer } from "@nats-io/jetstream";
-import { type KV } from "@nats-io/kv";
 
 import type {
   AgentCard,
@@ -57,49 +33,55 @@ import type {
   ControlReply,
   ControlRequest,
   ControlRequestInit,
-  AnycastTakeOutcome,
   EndpointRef,
   Part,
   Presence,
   PresencePrompts,
+  PresenceAgentEndpoint,
+  PresenceSent,
+  PresenceOptions, PresenceNativeControls,
   PresenceStatus,
   PresenceCondition,
   AttentionMode,
   ChannelMode,
   CotalMessage,
+  PluginMentionPointer,
   DmHistoryRead,
   HistoryMessage,
   DeliveryClass,
   MembershipChange,
   MembershipSnapshot,
 } from "./types.js";
+import type { ReadGrant } from "./acls.js";
 import type { DeliveryLeaseInfo, ManagerLeaseInfo } from "./lease.js";
+import { protectedConnection } from "./broker-protected.js";
 import { EndpointDeliveryLease } from "./endpoint-delivery-lease.js";
 import { EndpointDeliveryPlane, type MaybePromise } from "./endpoint-delivery-plane.js";
+import { LiveChannelReader, readLiveChannelHistory, readLiveChannelPosts } from "./live-channel-client.js";
+import type { ChannelPostsOptions, ChannelPostsPage } from "./channel-posts.js";
 import { EndpointControlPlane } from "./endpoint-control-plane.js";
-import { EndpointMessaging, assertPartsSerializable } from "./endpoint-messaging.js";
+import { EndpointMessaging, type MulticastOptions } from "./endpoint-messaging.js";
 import { EndpointDurableBackstop } from "./endpoint-durable-backstop.js";
 import { EndpointDurable } from "./endpoint-durable.js";
 import { EndpointAnycast } from "./endpoint-anycast.js";
 import { EndpointConsumers } from "./endpoint-consumers.js";
 import { EndpointPrincipalServe } from "./endpoint-principal-serve.js";
-import { EndpointSubscriptions, membershipConsumerReleased, type MembershipFeedWatch } from "./endpoint-subscriptions.js";
+import { EndpointSubscriptions, deleteMembershipConsumer } from "./endpoint-subscriptions.js";
 import { EndpointChannelDiscovery } from "./endpoint-channel-discovery.js";
+import { EndpointChannelPositions, type PluginChannelPosition } from "./endpoint-channel-positions.js";
 import { EndpointLiveness } from "./endpoint-liveness.js";
 import { EndpointCredentials } from "./endpoint-credentials.js";
 import { EndpointReconnect } from "./endpoint-reconnect.js";
 import { EndpointConnection } from "./endpoint-connection.js";
+import type { ChannelAccess } from "./endpoint-channel-access.js";
+export { declaredChannelAccess, type ChannelAccess } from "./endpoint-channel-access.js";
 import { EndpointProvisioning } from "./endpoint-provisioning.js";
 import { EndpointBootMemberships } from "./endpoint-boot-memberships.js";
+import type { EndpointParts } from "./endpoint-parts.js";
 import { isRecord } from "./endpoint-inbound.js";
-import {
-  effectiveReplay,
-  effectiveReplayWindowMs,
-  readChannelConfig,
-  readChannelDefaults,
-} from "./channels.js";
 import { isCasLoss } from "./endpoint-records.js";
-import type { EndpointIdentity } from "./endpoint-identity.js";
+import { endpointUserInboxId, type EndpointIdentity } from "./endpoint-identity.js";
+import { processRuntime } from "./process-runtime.js";
 import { newConnectionState, type ConnectionState } from "./endpoint-connection-state.js";
 import { newLifecycleState, type LifecycleState } from "./endpoint-lifecycle-state.js";
 import { newCredentialState, type CredentialState } from "./endpoint-credential-state.js";
@@ -107,49 +89,29 @@ import { newChannelRegistryState, type ChannelRegistryState } from "./endpoint-c
 import { newDeliveryState, type DeliveryState } from "./endpoint-delivery-state.js";
 import type { AnycastStatus } from "./anycast-requests.js";
 import {
-  assertValidRole,
-  chatStream,
-  controlServiceSubject,
-  CONTROL_DELIVERY,
-  CONTROL_DELIVERY_ADMIN,
-  dmStream,
-  isConcreteChannel,
-  assertInboxConnId,
   MEMBERSHIP_FEED_KEY,
-  principalKey,
-  parsePrincipalKey,
-  assertLifecycleToken,
-  mintLifecycleUid,
-  DEV_OWNER,
   spaceWildcard,
-  unicastSubject,
-  unicastRecvFilter,
 } from "./subjects.js";
-
 import { isPermissionDenied } from "./permission-denied.js";
 export { isPermissionDenied };
 import {
-  DEFAULT_SERVER,
   isPublishPermissionDenied,
-  isAuthRejection,
   kvWatchConsumer,
-  decodeBearerPrincipal,
-  RepeatedRefusal,
-  describeStatusError, expiryAwareErrorEvent,
 } from "./endpoint-dial.js";
 export {
   DEFAULT_SERVER,
   isPublishPermissionDenied,
   wsServers,
   defaultProbeTimeoutMs,
-  dialerFor,
-  isAuthRejection,
+  dialerFor, withBrokerStartupDial,
+  isAuthRejection, retryAfterMs, unansweredDial,
   isReachable,
   type ProbeResult,
   probeConnect,
 } from "./endpoint-dial.js";
 import {
-  type PrincipalServeIntent,
+  resolveEndpointPrincipal,
+  resolveEndpointSettings,
   type EndpointOptions,
   type TransportState,
   type ChannelMember,
@@ -164,6 +126,7 @@ export {
   type DmOnlyOptions,
   DmDurableMissingError,
   DmBindRefusedError,
+  EarlierPostsUnreadError,
   type TransportState,
   type HistoryPage,
   fitHistoryPage,
@@ -178,26 +141,16 @@ import {
 export {
   isFromSubjectSender,
 } from "./endpoint-messages.js";
-
-/** The principal endpoint each `{space, runtime id, endpoint}` is served by in this process. Two
- *  would subscribe the same subject and both answer one request (SPEC 13.21). */
-const principalServers = new Map<string, PrincipalServeIntent>();
+export { OfflineAddressChanged, type MulticastOptions } from "./endpoint-messaging.js";
+export type { PluginChannelPosition } from "./endpoint-channel-positions.js";
 
 export class CotalEndpoint extends EventEmitter {
   readonly card: AgentCard;
+  readonly mediatedChannels: boolean;
+  readonly mediatedArtifacts: boolean;
   readonly space: string;
   readonly channels: string[];
 
-
-  /** Consumer deletes of retired presence and channel-registry watches still in flight. A stop
-   *  alone leaves each watch's ordered consumer on the broker for its five-minute inactive
-   *  threshold (#3914), so {@link stop} and a live-epoch rebuild await these before they close the
-   *  connection that carries them, as they do for the lease watch. */
-  private readonly kvWatchDeletes = new Set<Promise<void>>();
-  /** Presence and channel-registry watch binds still awaiting the broker. One that lands after
-   *  {@link stop} or a rebuild moved the epoch retires its watch and starts that delete itself, so
-   *  the same two paths wait for these first. */
-  private readonly kvWatchBinds = new Set<Promise<unknown>>();
   /** Identity and configuration fixed at construction. The constructor fills it; the parts hold it
    *  by reference and read it when they use it. */
   private readonly identity = { userMode: false } as EndpointIdentity;
@@ -212,65 +165,41 @@ export class CotalEndpoint extends EventEmitter {
   private readonly channelRegistry: ChannelRegistryState = newChannelRegistryState();
   /** Subscriptions, consumers and responders on the connection. The parts hold it by reference and read a field when they use it. */
   private readonly delivery: DeliveryState = newDeliveryState();
+  private readonly liveChannels?: LiveChannelReader;
+  private readonly liveBootChannels: readonly string[];
+  /** The parts, filled at the end of the constructor once every part exists. Parts read a peer from it at use. */
+  private readonly parts = {} as EndpointParts;
   /** The plane-3 delivery daemon side of this endpoint (fan-out writer, trusted reader, control
    *  responders) and the agent's DELIVER pump. Every dependency is read when it is used. */
   private readonly deliveryPlane: EndpointDeliveryPlane = new EndpointDeliveryPlane(this.identity, this.conn, this.lifecycle, this.cred, this.delivery, {
     maxPayload: () => this.maxPayload,
-    aclForAlias: (...args) => this.aclForAlias(...args),
-    channelHistory: (...args) => this.channelHistory(...args),
-    deliveryClassFresh: (...args) => this.deliveryClassFresh(...args),
-    durableJoinFor: (...args) => this.durableJoinFor(...args),
-    durableLeaveFor: (...args) => this.durableLeaveFor(...args),
-    ownerMemberships: (...args) => this.ownerMemberships(...args),
-    ownsDeliveryLease: (...args) => this.ownsDeliveryLease(...args),
-    readDeliveryLease: (...args) => this.readDeliveryLease(...args),
-    readDeliveryLeaseEntry: (...args) => this.readDeliveryLeaseEntry(...args),
-    reloadCreds: (...args) => this.reloadCreds(...args),
-    serveControl: (...args) => this.serveControl(...args),
-    aclRegistry: (...args) => this.aclRegistry(...args),
-    membersRegistry: (...args) => this.membersRegistry(...args),
-    armAnycastRequests: (...args) => this.anycastRail.armAnycastRequests(...args),
-    deliveryAnycast: (...args) => this.anycastRail.deliveryAnycast(...args),
-    dropAnycastRequests: (...args) => this.anycastRail.dropAnycastRequests(...args),
-    manager: (...args) => this.manager(...args),
     notLiveMsg: (...args) => this.notLiveMsg(...args),
-    plane3MsgId: (...args) => this.durableBackstop.plane3MsgId(...args),
-    publishDinbox: (...args) => this.durableBackstop.publishDinbox(...args),
-    resolveOwnerByName: (...args) => this.durableBackstop.resolveOwnerByName(...args),
-    scheduleResidentSwap: (...args) => this.credentials.scheduleResidentSwap(...args),
-    sendMentionNotice: (...args) => this.anycastRail.sendMentionNotice(...args),
     emit: (event, ...args) => this.emit(event, ...args),
-  });
-  private readonly history = new EndpointHistory(this.identity, this.conn, {
+  }, this.parts);
+  private readonly history = new EndpointHistory(this.identity, this.conn, this.lifecycle, {
     notLiveMsg: () => this.notLiveMsg(),
     requireLifecycleUid: (operation) => this.requireLifecycleUid(operation),
-    requestDelivery: (op, args) => this.requestDelivery(op, args),
-    deleteConsumerIfPresent: (stream, name) => this.consumers.deleteConsumerIfPresent(stream, name),
-    joinPolicyFresh: (channel) => this.joinPolicyFresh(channel),
-    chatMayHaveLost: (subject, sinceSeq) => this.chatMayHaveLost(subject, sinceSeq),
     emit: (event, ...args) => this.emit(event, ...args),
+    emitReplayError: (error) => { if (this.listenerCount("error")) this.emit("error", error); },
     decodeHistory: historyMessageFromDelivery,
     isRecord,
     isUsableMessageId,
     isFromSubjectSender,
     authenticatedMessage,
     isPublishPermissionDenied,
-  });
+  }, this.parts);
   private readonly deliveryLease = new EndpointDeliveryLease(this.identity, this.conn, this.lifecycle, {
     notLiveMsg: () => this.notLiveMsg(),
-    deleteWatchConsumer: (iter) => this.deleteOwnConsumer(kvWatchConsumer(iter)),
+    deleteWatchConsumer: (iter) => this.connection.deleteOwnConsumer(kvWatchConsumer(iter)),
     recoverable: (error) => this.emitRecoverable(error),
     emit: (event, error) => this.emit(event, error),
   });
   private readonly presence = new EndpointPresence(this.identity, this.conn, this.lifecycle, {
-    prompts: () => this.servedPrompts(),
     notLiveMsg: () => this.notLiveMsg(),
-    bindWatch: (kv) => this.bindKvWatch(kv),
-    retireWatch: (iter) => this.retireKvWatch(iter),
     emit: (event, value) => this.emit(event, value),
     recoverable: (error) => this.emitRecoverable(error),
     isPublishPermissionDenied,
-  });
+  }, this.parts);
   private stopPromise?: Promise<void>;
 
   /** True when {@link actor} was SELF-MINTED at construction — a fresh random token, because the
@@ -297,6 +226,20 @@ export class CotalEndpoint extends EventEmitter {
     return this.presence.bindingDropCount;
   }
 
+  /** This endpoint's runtime id (SPEC §6 `runtime.id`): one per OS process and lifecycle UID, the one
+   *  its presence carries and its principal-route subject names. State that must live exactly as long
+   *  as one runtime keys on it. */
+  get runtimeId(): string {
+    return processRuntime(this.identity.ownLifecycleUid).id;
+  }
+
+  /** Whether the live connection protects what it carries now (SPEC 13.22): its transport reports an
+   *  encrypted socket, or the server it uses is a loopback address. Read again on each call, so a
+   *  reconnect to another server is seen. False with no connection. */
+  connectionProtected(): boolean {
+    return protectedConnection(this.conn.nc);
+  }
+
   /** The endpoint's own lifecycle UID, REQUIRED for every lifecycle-keyed messaging resource; absent
    *  ⇒ loud refusal naming the operation (the hard cut of SPEC §13.1 — no alias-keyed fallback). */
   private requireLifecycleUid(what: string): string {
@@ -310,165 +253,51 @@ export class CotalEndpoint extends EventEmitter {
   constructor(opts: EndpointOptions) {
     super();
     this.on("transport", (state: TransportState) => { this.conn.nativeBound = state.connected; });
-    /** Did the dev/static branch fall through to a random connId? Set on every path that assigns
-     *  `connId` so the ephemeral verdict below can never read an unassigned value. */
-    let selfMintedConnId = false;
-    this.identity.space = opts.space;
-    // A display name is the client-side handle a peer is addressed by; reject the reserved `/`
-    // (the future owner/name separator) and surrounding whitespace at the one identity choke
-    // point every join/spawn path flows through. A role is an address too, refused here before
-    // presence can advertise it.
-    assertValidName(opts.card.name);
-    assertValidKind(opts.card.kind);
-    if (opts.card.role !== undefined) assertValidRole(opts.card.role);
-    // Auth mode is EITHER static creds (dev/no-login) OR a user bearer (login → callout) — never both.
-    if (opts.bearer) {
-      if (opts.creds || opts.token || opts.user || opts.pass)
-        throw new Error("bearer (user-mode auth) is mutually exclusive with creds/token/user/pass");
-      if (!opts.sentinelCreds)
-        throw new Error("user-mode bearer requires sentinelCreds (the shared auth-account creds presented alongside it)");
-    }
-    if (opts.bearer) {
-      // USER MODE. The owner+actor PRINCIPAL comes from the bearer (server-authored: owner is callout-
-      // derived, actor is the spawn-ledger actor) — never from the card. The connection nkey is minted
-      // per-connect by NATS and is unknown to the client pre-connect, so the client cannot key its inbox
-      // on it; instead it picks its OWN random inbox NONCE (the connId), passes it as the connect `name`,
-      // and the callout scopes `_INBOX_<connId>.>` on that. `card.id`, if given, must match the bearer.
-      this.identity.userMode = true;
-      if (typeof opts.bearer === "function") {
-        // Bearer SOURCE: no token exists yet, so the principal must be declared up front; every
-        // fetched bearer is checked against it (refreshBearer), keeping the card honest for life.
-        if (!opts.card.owner || !opts.card.actor)
-          throw new Error("a bearer source requires explicit card.owner + card.actor (no bearer to derive them from at construction)");
-        this.identity.owner = opts.card.owner;
-        this.identity.actor = opts.card.actor;
-        this.identity.bearerSource = opts.bearer;
-      } else {
-        const claims = decodeBearerPrincipal(opts.bearer);
-        if (opts.card.owner && opts.card.owner !== claims.owner)
-          throw new Error(`card.owner ${opts.card.owner} != bearer owner ${claims.owner}`);
-        if (opts.card.actor && opts.card.actor !== claims.actor)
-          throw new Error(`card.actor ${opts.card.actor} != bearer actor ${claims.actor}`);
-        this.identity.owner = claims.owner;
-        this.identity.actor = claims.actor;
-        this.cred.currentBearer = opts.bearer;
-      }
-      this.identity.connId = assertInboxConnId(`ibx${randomUUID().replace(/-/g, "")}`);
-      this.identity.sentinelCreds = opts.sentinelCreds;
-      // User mode's actor is SERVER-AUTHORED (bearer claims or a declared card checked against
-      // them), never self-minted — the ephemeral value here is the inbox nonce, which is the
-      // connection id and not the principal.
-      this.identity.actorIsEphemeral = false;
-    } else {
-      // DEV / STATIC. Connection identity precedence: an explicit card.id, else the creds' identity, else
-      // a random (dash-free, valid-actor-token) id. When both an id and creds are given they MUST name the
-      // same nkey — else the connection would authenticate as one user while its grants name another. The
-      // owner+actor PRINCIPAL defaults to owner = DEV_OWNER ("local"), actor = the connection id.
-      if (typeof opts.creds === "function") {
-        // Creds SOURCE (standing renewal): no cred exists yet, so the identity must be declared up
-        // front; every fetched cred is checked against it (refreshCreds), so a renewal can never
-        // silently swap the connection's nkey.
-        if (!opts.card.id)
-          throw new Error("a creds source requires an explicit card.id (no cred to derive the identity from at construction)");
-        this.identity.credsSource = opts.creds;
-        this.identity.connId = opts.card.id;
-        selfMintedConnId = false;
-      } else {
-        const credId = opts.creds ? idFromCreds(opts.creds) : undefined;
-        if (opts.card.id && credId && opts.card.id !== credId)
-          throw new Error(`card.id ${opts.card.id} != creds identity ${credId} - they must be the same nkey`);
-        this.cred.currentCreds = opts.creds;
-        selfMintedConnId = opts.card.id === undefined && credId === undefined;
-        this.identity.connId = opts.card.id ?? credId ?? randomUUID().replace(/-/g, "");
-      }
-      this.identity.owner = opts.card.owner ?? DEV_OWNER;
-      this.identity.actor = opts.card.actor ?? this.identity.connId;
-      // The actor is EPHEMERAL only when it inherited a self-minted connId — a declared `card.actor`
-      // is stable even on an otherwise identity-less connection. Recorded here, at the one site the
-      // fallback fires, so no caller has to re-derive the precedence rule from the outside.
-      this.identity.actorIsEphemeral = opts.card.actor === undefined && selfMintedConnId;
-    }
-    // The incarnation's lifecycle UID (SPEC §13.1). AUTH mode (JWT creds/bearer) REQUIRES the
-    // launcher to supply it — the dm/dlv/chathist durable names must match the exact names the
-    // provisioner minted into the credential, so a self-minted uid would name a durable the cred
-    // cannot bind; absent, `requireLifecycleUid` fails loud at the first consuming path. OPEN/token
-    // mode is self-identifying (one process is one lifecycle, no provisioner, no ledger, no
-    // same-alias respawn), so it mints its OWN uid here exactly as it self-assigns `connId`/`actor`
-    // — NOT an alias fallback (a fresh CSPRNG uid), just the open-mode identity source.
-    this.identity.ownLifecycleUid =
-      opts.lifecycleUid !== undefined
-        ? assertLifecycleToken(opts.lifecycleUid)
-        : this.authed
-          ? undefined
-          : mintLifecycleUid();
-    if (opts.backfillFloor !== undefined) {
-      if (!Number.isInteger(opts.backfillFloor) || opts.backfillFloor < 0)
-        throw new Error(`EndpointOptions.backfillFloor must be a non-negative integer stream sequence, got ${opts.backfillFloor}`);
-      this.identity.backfillFloor = opts.backfillFloor;
-    }
-    if (opts.acceptedToken !== undefined) {
-      if (!opts.creds) throw new Error("EndpointOptions.acceptedToken names a static issuance and needs creds beside it (SPEC 13.15)");
-      this.identity.acceptedToken = assertGeneration(opts.acceptedToken, "acceptedToken");
-    }
-    // `card.id` is the principal DOT-FORM `<owner>.<actor>` — the wire identity every `from.id` carries;
-    // principalKey validates both tokens.
-    const principal = principalKey(this.identity.owner, this.identity.actor);
-    this.identity.card = { ...opts.card, id: principal.key, owner: this.identity.owner, actor: this.identity.actor };
+    resolveEndpointPrincipal(opts, this.identity, this.cred);
     this.presence.configureEnvironment(
       (opts.environment === undefined ? process.env.COTAL_ENVIRONMENT : opts.environment)?.trim() || undefined);
-    this.identity.servers = opts.servers ?? DEFAULT_SERVER;
-    this.identity.token = opts.token;
-    this.identity.user = opts.user;
-    this.identity.pass = opts.pass;
-    this.identity.tls = opts.tls ?? false;
-    for (const [label, value] of [["transportPingIntervalMs", opts.transportPingIntervalMs], ["transportMaxPingOut", opts.transportMaxPingOut], ["transportConnectTimeoutMs", opts.transportConnectTimeoutMs]] as const) {
-      if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0))
-        throw new Error(`EndpointOptions.${label} must be a positive safe integer`);
-    }
-    if ((opts.transportPingIntervalMs === undefined) !== (opts.transportMaxPingOut === undefined))
-      throw new Error("EndpointOptions transportPingIntervalMs and transportMaxPingOut must be configured together");
-    this.identity.onConnection = opts.onConnection;
-    this.identity.overlapOnConnectionRenewal = opts.overlapOnConnectionRenewal === true;
-    this.identity.beforeBind = opts.beforeBind;
-    this.identity.transportPingIntervalMs = opts.transportPingIntervalMs ?? 10_000;
-    this.identity.transportMaxPingOut = opts.transportMaxPingOut ?? 2;
-    this.identity.transportConnectTimeoutMs = opts.transportConnectTimeoutMs;
-    // No implicit channel: an endpoint reads exactly what its caller lists. Omitted means none.
-    this.identity.channels = opts.channels ?? [];
-    this.identity.allowSubscribe = opts.allowSubscribe;
-    this.identity.heartbeatMs = opts.heartbeatMs ?? 2000;
-    this.identity.ttlMs = opts.ttlMs ?? 6000;
-    this.identity.doRegister = opts.registerPresence ?? true;
-    this.identity.doWatch = opts.watchPresence ?? true;
-    this.identity.doWatchChannels = opts.watchChannels ?? true;
-    this.identity.doConsume = opts.consume ?? true;
-    this.identity.readOnce = opts.readOnce ?? false;
-    if (this.identity.readOnce && (this.identity.doConsume || this.identity.doRegister))
-      throw new Error("EndpointOptions.readOnce requires consume and registerPresence false: a one-time read cannot keep a consumer's channel cache or its own presence current");
-    if (opts.dmOnly !== undefined) {
-      if (typeof opts.dmOnly.handler !== "function")
-        throw new Error("EndpointOptions.dmOnly.handler must be a function");
-      const settle = opts.dmOnly.settleTimeoutMs;
-      if (settle !== undefined && (!Number.isSafeInteger(settle) || settle <= 0))
-        throw new Error("EndpointOptions.dmOnly.settleTimeoutMs must be a positive safe integer");
-      if (!this.authed)
-        throw new Error("EndpointOptions.dmOnly requires creds or a bearer: it binds a provisioned durable and never creates one");
-      if (!this.identity.doConsume || this.identity.doRegister || this.identity.doWatch || this.identity.doWatchChannels || this.identity.readOnce)
-        throw new Error("EndpointOptions.dmOnly requires consume true and registerPresence, watchPresence, watchChannels and readOnce false");
-      if (this.identity.channels.length || opts.card.role || opts.acceptedToken !== undefined)
-        throw new Error("EndpointOptions.dmOnly takes no channels, role or acceptedToken: the endpoint reads only its own DM durable");
-      this.requireLifecycleUid("EndpointOptions.dmOnly");
-      this.identity.dmOnly = opts.dmOnly;
-    }
+    this.liveBootChannels = opts.mediatedChannels ? [...(opts.channels ?? [])] : [];
+    this.mediatedChannels = opts.mediatedChannels === true;
+    this.mediatedArtifacts = opts.mediatedArtifacts === true;
+    if (this.mediatedArtifacts && (!this.mediatedChannels || opts.issuedUserAuthority !== true))
+      throw new Error("mediated artifacts require a mediated channel profile and issued user authority");
+    resolveEndpointSettings(opts.mediatedChannels ? { ...opts, channels: [], allowSubscribe: [], allowPublish: [] } : opts, this.identity, this.cred);
     // Seed the presence mirror so file-default channel modes are visible from the first publish
     // (not only after the first runtime toggle). Mirror only — delivery reads the connector's state.
     this.presence.seedChannelModes(opts.channelModes);
-    this.identity.ackWaitMs = opts.ackWaitMs ?? 60_000;
-    this.identity.inactiveThresholdMs = opts.inactiveThresholdMs ?? 600_000;
     this.card = this.identity.card;
+    if (opts.mediatedChannels) this.liveChannels = new LiveChannelReader(this, this.card.id,
+      (msg, delivery, meta) => this.emit("message", msg, delivery, meta),
+      (error) => this.emitRecoverable(error instanceof Error ? error : new Error(String(error))));
     this.space = this.identity.space;
     this.channels = this.identity.channels;
     this.actorIsEphemeral = this.identity.actorIsEphemeral;
+    this.fillParts();
+  }
+
+  /** Fill the parts record once every part exists. Each part reads a peer from it at use, never in
+   *  its own constructor. */
+  private fillParts(): void {
+    Object.assign(this.parts, {
+      anycastRail: this.anycastRail,
+      bootMemberships: this.bootMemberships,
+      channelDiscovery: this.channelDiscovery,
+      connection: this.connection,
+      consumers: this.consumers,
+      controlPlane: this.controlPlane,
+      credentials: this.credentials,
+      deliveryLease: this.deliveryLease,
+      deliveryPlane: this.deliveryPlane,
+      durable: this.durable,
+      durableBackstop: this.durableBackstop,
+      history: this.history,
+      liveness: this.liveness,
+      presence: this.presence,
+      principalServe: this.principalServe,
+      provisioning: this.provisioning,
+      reconnection: this.reconnection,
+      subscriptions: this.subscriptions,
+    } satisfies EndpointParts);
   }
 
   ref(): EndpointRef {
@@ -482,31 +311,9 @@ export class CotalEndpoint extends EventEmitter {
     return Boolean(this.cred.currentCreds || this.identity.credsSource) || this.identity.userMode;
   }
 
-  start(): Promise<void> {
-    if (this.lifecycle.startPromise) return this.lifecycle.startPromise;
-    const flight = this.startOnce().finally(() => {
-      if (this.lifecycle.startPromise === flight) this.lifecycle.startPromise = undefined;
-    });
-    this.lifecycle.startPromise = flight;
-    return flight;
-  }
-
-  private async startOnce(): Promise<void> {
-    // A stopped dial is not a teardown failure. The stopped fence still closes any late epoch.
-    try {
-      await this.connectAndBind();
-    } catch (error) {
-      if (!this.lifecycle.stopped) throw error;
-    }
-    // stop() can finish while the INITIAL connectAndBind is still awaiting its broker work. The
-    // rebuild path already closes that race; initial start needs the same fence or the late bind
-    // leaves a fresh nc, heartbeat, consumers, and presence live on an endpoint already stopped.
-    // superviseConnection below: nats.js auto-reconnects transient drops, and when it exhausts its
-    // attempts and the connection closes for good we rebuild from scratch, so an in-process agent
-    // (e.g. the OpenCode plugin) recovers without a host respawn. Armed only after a successful
-    // first connect; a first-connect failure throws to the caller's connect-retry loop instead.
-    if (await this.tearDownIfStopped()) return;
-    this.superviseConnection();
+  async start(): Promise<void> {
+    await this.connection.start();
+    for (const channel of this.liveBootChannels) await this.joinChannel(channel);
   }
 
   /**
@@ -524,42 +331,22 @@ export class CotalEndpoint extends EventEmitter {
    *  a field assigned after construction is seen. */
   private readonly credentials = new EndpointCredentials(this.identity, this.conn, this.lifecycle, this.cred, {
     emitRecoverable: (err) => this.emitRecoverable(err),
-    kickBackoff: () => this.kickBackoff(),
     reconnect: () => this.reconnect(),
     emit: (event, ...args) => this.emit(event, ...args),
     on: (event, listener) => { this.on(event, listener); },
     off: (event, listener) => { this.off(event, listener); },
-  });
+  }, this.parts);
 
-  /** Forwards to the credentials component's {@link EndpointCredentials.refreshBearer}. */
-  private refreshBearer(initial = false): Promise<void> {
-    return this.credentials.refreshBearer(initial);
-  }
-
-  /** The credential this endpoint presents on its next connect, checked as {@link credsForWire}
-   *  checks it. A second connection under the same identity reads it on every attempt, so it
-   *  presents each credential this endpoint adopts and never an expired one. */
+  /** The credential for the next connection, checked by {@link credsForWire} on every attempt. */
   wireCreds(): string {
     return this.credentials.wireCreds();
   }
 
-  /** Forwards to the credentials component's {@link EndpointCredentials.disableLibraryReconnect}. */
-  private disableLibraryReconnect(nc: NatsConnection): void {
-    return this.credentials.disableLibraryReconnect(nc);
-  }
-
-  /** Forwards to the credentials component's {@link EndpointCredentials.armAuthExpiryReconnectFence}. */
-  private armAuthExpiryReconnectFence(nc: NatsConnection): void {
-    return this.credentials.armAuthExpiryReconnectFence(nc);
-  }
-
-  /** Fetch, broker-prove and adopt the source credential, then refresh the same connection
-   * once outgoing mux and named-reply requests are quiet. A busy timeout retains the connection
-   * and adopted credential. Call again to retry. This does not tear down endpoint bindings.
-   * A dropped connection that is being re-established carries no request, so it redials now
-   * instead of after its backoff; the rebuild re-fetches a stale credential from the source. */
-  refreshCredsRequestSafe(): Promise<void> {
-    return this.credentials.refreshCredsRequestSafe();
+  /** Adopt credentials, then refresh once outgoing mux and named-reply requests are quiet.
+   * A busy timeout keeps the connection, bindings and adopted credential for a retry.
+   * A dropped connection redials immediately, fetching fresh credentials if needed. */
+  refreshCredsRequestSafe(adoptChannelAccess?: Parameters<EndpointCredentials["refreshCredsRequestSafe"]>[0]): Promise<void> {
+    return this.credentials.refreshCredsRequestSafe(adoptChannelAccess);
   }
 
   /** EXPLICIT credential reload — the auditable adoption step of D5 class-2 standing renewal (served
@@ -581,193 +368,46 @@ export class CotalEndpoint extends EventEmitter {
     return this.credentials.reloadCreds(expected);
   }
 
-  /** Open the connection and bind everything that hangs off it: status watch, presence
-   *  watch + heartbeat, channel registry, and the durable consumers. Re-runnable — a
-   *  reconnect calls it again after {@link EndpointConnection.clearConnectionScoped}; every binding is
-   *  idempotent (durables bind by name, JetStream dedups by msgID, KV opens are idempotent). */
-  private async connectAndBind(): Promise<void> {
-    try {
-      await this.bindConnection();
-    } catch (error) {
-      await this.closeFailedBind();
-      throw error;
-    }
-  }
-
   /** The connection bind and teardown of this endpoint. Every dependency is read when it is used, so a
    *  field assigned after construction is seen. */
   private readonly connection: EndpointConnection = new EndpointConnection(this.identity, this.conn, this.lifecycle, this.cred, this.channelRegistry, this.delivery, {
     authed: () => this.authed,
-    readsChannelsOnDemand: () => this.readsChannelsOnDemand,
-    deliveryLease: () => this.deliveryLease,
-    presence: () => this.presence,
-    deliveryPlane: () => this.deliveryPlane,
-    refreshBearer: (initial) => this.refreshBearer(initial),
-    refreshCreds: (initial) => this.credentials.refreshCreds(initial),
-    cancelCredsRefresh: () => this.credentials.cancelCredsRefresh(),
-    bearerForWire: () => this.credentials.bearerForWire(),
-    presentCreds: () => this.credentials.presentCreds(),
-    presentBearer: () => this.credentials.presentBearer(),
-    armAuthExpiryReconnectFence: (nc) => this.armAuthExpiryReconnectFence(nc),
-    watchStatus: () => this.watchStatus(),
-    bindDmOnly: (mode) => this.consumers.bindDmOnly(mode),
     requireLifecycleUid: (what) => this.requireLifecycleUid(what),
-    readPresenceOnce: () => this.readPresenceOnce(),
-    startPresenceWatch: () => this.startPresenceWatch(),
-    sweep: () => this.sweep(),
-    readChannelsOnce: () => this.channelDiscovery.readChannelsOnce(),
-    startChannelWatch: () => this.channelDiscovery.startChannelWatch(),
-    readChannels: () => this.readChannels(),
-    bindDeliveryLeaseWatch: () => this.deliveryLease.bindDeliveryLeaseWatch(),
-    ensureStreams: () => this.provisioning.ensureStreams(),
-    startConsumers: () => this.consumers.startConsumers(),
-    publishPresence: () => this.publishPresence(),
     emitRecoverable: (err) => this.emitRecoverable(err),
-    rearmMembershipWatches: (): Promise<void> => this.subscriptions.rearmMembershipWatches(),
-    armPlane3: () => this.armPlane3(),
-    bindLiveness: (plane) => this.liveness.bindLiveness(plane),
-    rebindPrincipalServes: (reconnected) => this.rebindPrincipalServes(reconnected),
-    retireKvWatch: (iter) => this.retireKvWatch(iter),
-    stopDeliveryLeaseWatch: () => this.deliveryLease.stopDeliveryLeaseWatch(),
-    disarmMembershipWatch: (watch) => this.disarmMembershipWatch(watch),
-    disableLibraryReconnect: (nc) => this.disableLibraryReconnect(nc),
-    dropAnycastRequests: () => this.anycastRail.dropAnycastRequests(),
-    closeWithoutLibraryReconnect: (nc) => this.credentials.closeWithoutLibraryReconnect(nc),
-    stopPrincipalServe: (intent, republish) => this.stopPrincipalServe(intent, republish),
-    kickBackoff: () => this.kickBackoff(),
-    deleteRetainedMembershipConsumer: (watch) => this.subscriptions.deleteRetainedMembershipConsumer(watch),
-    settleDeliveryLeaseWatches: () => this.settleDeliveryLeaseWatches(),
-    settleKvWatches: () => this.settleKvWatches(),
-    clearPresenceWriteFailure: () => this.presence.clearPresenceWriteFailure(),
     emit: (event, ...args) => this.emit(event, ...args),
-  });
-
-  /** Forwards to the connection component's {@link EndpointConnection.bindConnection}. */
-  private bindConnection(): Promise<void> {
-    return this.connection.bindConnection();
-  }
-
-  /** Forwards to the connection component's {@link EndpointConnection.closeFailedBind}. */
-  private closeFailedBind(): Promise<void> {
-    return this.connection.closeFailedBind();
-  }
-
-  /** Forwards to the connection component's {@link EndpointConnection.tearDownIfStopped}. */
-  private tearDownIfStopped(): Promise<boolean> {
-    return this.connection.tearDownIfStopped();
-  }
-
-  /** Watch for a terminal close (nats.js has exhausted its own reconnect) and rebuild.
-   *  Our own stop()/drain also resolves closed(), so the `stopped` guard keeps a clean
-   *  shutdown from re-establishing. The identity guard (`this.nc !== nc`) no-ops a STALE
-   *  supervisor — one whose connection reconnect()/rebuild already replaced — so only a
-   *  close of the CURRENT connection triggers a rebuild. The rebuild itself is serialized
-   *  with the manual path via {@link rebuild}. */
-  private superviseConnection(): void {
-    const nc = this.conn.nc;
-    if (!nc) return;
-    void nc.closed().then((err) => {
-      if (this.lifecycle.stopped) return;
-      if (this.conn.nc !== nc) return; // epoch-stale — a rebuild already swapped this connection
-      // ORDER IS PART OF THE DIAGNOSTIC CONTRACT. MeshAgent retains endpoint errors only while it is
-      // not bound, so readiness must turn false before the matching terminal-close error is emitted.
-      // Reversing these two lines silently loses the only post-drop reason an agent can report.
-      this.emit("connection", { connected: false });
-      this.emit(
-        expiryAwareErrorEvent(err, this.listenerCount("error") > 0),
-        new Error(`mesh connection closed${err ? `: ${err.message || err.name}` : ""} - re-establishing`),
-      );
-      void this.reestablishLoop();
-    });
-  }
+    listenerCount: (event) => this.listenerCount(event),
+  }, this.parts);
 
   /** The rebuild and retry pacing of this endpoint. Every dependency is read when it is used, so a field
    *  assigned after construction is seen. */
   private readonly reconnection = new EndpointReconnect(this.conn, this.lifecycle, {
-    deliveryLease: () => this.deliveryLease,
-    disableLibraryReconnect: (nc) => this.disableLibraryReconnect(nc),
-    clearConnectionScoped: () => this.connection.clearConnectionScoped(),
-    settleDeliveryLeaseWatches: () => this.settleDeliveryLeaseWatches(),
-    settleKvWatches: () => this.settleKvWatches(),
-    closeWithoutLibraryReconnect: (nc) => this.credentials.closeWithoutLibraryReconnect(nc),
-    connectAndBind: () => this.connectAndBind(),
-    tearDownIfStopped: () => this.tearDownIfStopped(),
-    superviseConnection: () => this.superviseConnection(),
+    rotateUserInbox: () => {
+      const id = this.identity;
+      if (id.userMode) id.connId = endpointUserInboxId(id.owner, id.actor, id.omitFromLiveMembership);
+    },
     emit: (event, ...args) => this.emit(event, ...args),
-  });
+  }, this.parts);
 
-  /** Forwards to the reconnect component's {@link EndpointReconnect.rebuild}. */
-  private rebuild(): Promise<void> {
-    return this.reconnection.rebuild();
-  }
-
-  /** Forwards to the reconnect component's {@link EndpointReconnect.nextRetryDelayMs}. */
-  private nextRetryDelayMs(): number {
-    return this.reconnection.nextRetryDelayMs();
-  }
-
-  /** Forwards to the reconnect component's {@link EndpointReconnect.kickBackoff}. */
-  private kickBackoff(): void {
-    return this.reconnection.kickBackoff();
-  }
-
-  /** Rebuild with backoff until it sticks or we're stopped. Interruptible: a manual
-   *  {@link reconnect} kicks the backoff so the next attempt runs immediately instead of
-   *  awaiting the full delay. One loop at a time ({@link reestablishing}); concurrent
-   *  triggers coalesce via {@link rebuild}. */
-  private async reestablishLoop(): Promise<void> {
-    if (this.lifecycle.reestablishing) return;
-    this.lifecycle.reestablishing = true;
-    try {
-      while (!this.lifecycle.stopped) {
-        try {
-          await this.rebuild();
-          this.reconnection.resetRetryDelay(); // reconnected — the next drop starts from retryMs again
-          return; // success — re-armed; the supervisor re-triggers on the next terminal close
-        } catch (e) {
-          const delay = this.nextRetryDelayMs();
-          // The broker never says why the auth callout refused a bearer, so a user-mode refusal is
-          // named as one, with where the reason is, and paced like any other failure.
-          if (!this.lifecycle.stopped && !(e instanceof RepeatedRefusal))
-            this.emitRecoverable(this.identity.userMode && isAuthRejection(e)
-              ? new Error(`the broker refused this endpoint's bearer for ${this.identity.owner}.${this.identity.actor} - retrying in ${Math.ceil(delay / 1000)}s; the space's auth service logs why`, { cause: e })
-              : e as Error);
-          // A warning listener may stop the endpoint. A backoff armed after that holds the process
-          // open for the whole delay, because the stop has already kicked the backoff it saw.
-          if (this.lifecycle.stopped) return;
-          await this.reconnection.backoff(delay);
-        }
-      }
-    } finally {
-      this.lifecycle.reestablishing = false;
-    }
-  }
-
-  /** Run the next rebuild attempt now if the endpoint is waiting out a {@link reestablishLoop}
+  /** Run the next rebuild attempt now if the endpoint is waiting out a {@link EndpointConnection.reestablishLoop}
    *  backoff, for a caller with work waiting on the link. After a long outage that backoff can run
    *  for up to a minute past the broker's return, and a send made in it waited for an attempt
    *  nobody had scheduled (#7408). Idle endpoints keep their spread-out retries. A no-op otherwise:
    *  a rebuild in flight is already the attempt, and a link nats.js is still reconnecting keeps
    *  its buffered publishes. */
   retryNow(): void {
-    if (!this.lifecycle.stopped && this.lifecycle.reestablishing && !this.lifecycle.rebuildPromise) this.kickBackoff();
+    if (!this.lifecycle.stopped && this.lifecycle.reestablishing && !this.lifecycle.rebuildPromise) this.reconnection.kickBackoff();
   }
 
-  /** Manual reconnect: tear down the current connection and rebuild, WITHOUT the permanent
-   *  stop (stopped/stopping stay false). Serialized with the self-heal supervisor via
-   *  {@link rebuild}, and interruptible — if a backoff is in flight, kick it so the attempt
-   *  is now, not in retryMs. Throws if stopped. On failure, leaves {@link reestablishLoop}
+  retryAfterManagerRecovery(): boolean { return this.credentials.retryAfterManagerRecovery(() => this.retryNow()); }
+
+  /** Manual reconnect: retire the current connection and rebuild without stopping. Only
+   *  already-sent endpoint requests can keep their reply waits for up to five seconds. Serialized via
+   *  {@link EndpointReconnect.rebuild}, and interruptible — if a backoff is in flight, kick it so the attempt
+   *  is now, not in retryMs. Throws if stopped. On failure, leaves {@link EndpointConnection.reestablishLoop}
    *  running in the background so the endpoint never stays dead, and rethrows so the caller
    *  can report it. */
-  async reconnect(): Promise<void> {
-    if (this.lifecycle.stopped) throw new Error("endpoint stopped - cannot reconnect");
-    this.kickBackoff();
-    try {
-      await this.rebuild();
-    } catch (e) {
-      void this.reestablishLoop(); // background retry until success or stop
-      throw e;
-    }
+  reconnect(): Promise<void> {
+    return this.reconnection.reconnect();
   }
 
   /** Stop the endpoint and close its connection.
@@ -779,14 +419,10 @@ export class CotalEndpoint extends EventEmitter {
    *
    *  The presence epoch moves first: a bind still awaiting the broker must find it moved
    *  before any await below gives it a window to install a watch on a stopped endpoint
-   *  (see {@link startPresenceWatch}). */
-  stop(): Promise<void> {
-    return this.stopPromise ??= this.stopOnce();
-  }
-
-  /** Forwards to the connection component's {@link EndpointConnection.stopOnce}. */
-  private stopOnce(): Promise<void> {
-    return this.connection.stopOnce();
+   *  (see {@link EndpointPresence.startPresenceWatch}). */
+  stop(opts?: { publishOffline?: boolean }): Promise<void> {
+    this.liveChannels?.stop();
+    return this.stopPromise ??= this.connection.stopOnce(opts?.publishOffline ?? true);
   }
 
   /** The native binding of every connection this endpoint holds. A host compares the list with a
@@ -806,17 +442,24 @@ export class CotalEndpoint extends EventEmitter {
   private readonly messaging = new EndpointMessaging(this.identity, this.conn, {
     notLiveMsg: () => this.notLiveMsg(),
     ref: () => this.ref(),
-    publishMsg: (subject, msg) => this.publishMsg(subject, msg),
-    streamHistory: (...args) => this.streamHistory(...args),
     emitRecoverable: (err) => this.emitRecoverable(err),
-  });
+  }, this.parts);
 
   /** Multicast: broadcast to everyone on a channel. */
-  async multicast(
-    text: string,
-    opts?: { channel?: string; parts?: Part[]; replyTo?: string; contextId?: string; mentions?: string[] },
-  ): Promise<CotalMessage> {
-    return this.messaging.multicast(text, opts);
+  async multicast(text: string, opts?: MulticastOptions): Promise<CotalMessage> {
+    return (await this.multicastWithAck(text, opts)).msg;
+  }
+
+  /** {@link multicast}, plus the chat stream sequence the broker acknowledged for the entry it wrote,
+   *  the handle `confirm-attach` names a post by. */
+  async multicastWithAck(text: string, opts?: MulticastOptions): Promise<{ msg: CotalMessage; seq: number; duplicate: boolean }> {
+    if (this.liveChannels) return this.liveChannels.post(text, opts);
+    return this.messaging.multicastWithAck(text, opts);
+  }
+
+  /** Delivery-only append; the broker confines the service credential to the reserved post rail. */
+  publishMediatedPost(message: CotalMessage & { mediatedPost: true }, lifecycleUid: string): Promise<{ sequence: number; duplicate: boolean }> {
+    return publishMediatedChannelPost(this.conn.js, this.space, message, lifecycleUid);
   }
 
   /** The broker's live `max_payload` — the CEILING a frame is measured against, not a budget for a
@@ -934,8 +577,8 @@ export class CotalEndpoint extends EventEmitter {
   }
 
   /** Publish a payload frame on this principal's forge-locked sibling event rail. */
-  async publishEventPayload(opts: { parts: Part[]; id: string; expectedLastSubjectSeq: number }): Promise<{ ack: { seq: number; duplicate: boolean } }> {
-    return this.messaging.publishEventPayload(opts);
+  async publishEventPayload(opts: { parts: Part[]; id: string; expectedLastSubjectSeq: number }, retry = false): Promise<{ ack: { seq: number; duplicate: boolean } }> {
+    return this.messaging.publishEventPayload(opts, retry);
   }
 
   /** Read payload history through a single native-filtered consumer, never through CHAT. */
@@ -964,7 +607,7 @@ export class CotalEndpoint extends EventEmitter {
   async unicastAttributed(
     instanceId: string,
     text: string,
-    opts?: { parts?: Part[]; replyTo?: string; contextId?: string },
+    opts?: { parts?: Part[]; replyTo?: string; contextId?: string; addressFence?: { lifecycleUid: string; sequence: number } },
   ): Promise<{ msg: CotalMessage; ack: { seq: number; duplicate: boolean } }> {
     return this.messaging.unicastAttributed(instanceId, text, opts);
   }
@@ -998,8 +641,8 @@ export class CotalEndpoint extends EventEmitter {
    *  is (SPEC §5): one whose payload sender is not the subject's sender is dropped, and one that
    *  passes carries the channel, recipient or role its subject names, not the payload's (#3741).
    *  A `chat`, `inst` or `svc` message whose parts cannot be read is dropped, as history drops it.
-   *  Any other frame reaches the handler as decoded. An exception from the handler is emitted as
-   *  `error`, and the feed keeps reading (#7060). */
+   *  Frames carrying stored-message headers are dropped on any subject. Handler exceptions emit
+   *  `error`, and the feed keeps reading. Other frames reach the handler as decoded. */
   tap(
     handler: (subject: string, msg: CotalMessage | undefined) => void,
     opts?: { subject?: string },
@@ -1015,11 +658,10 @@ export class CotalEndpoint extends EventEmitter {
     authed: () => this.authed,
     notLiveMsg: () => this.notLiveMsg(),
     requireLifecycleUid: (what) => this.requireLifecycleUid(what),
-    reportSubscriptionDenial: (error) => this.connection.reportSubscriptionDenial(error),
     ref: () => this.ref(),
     reconnect: () => this.reconnect(),
     emit: (event, ...args) => this.emit(event, ...args),
-  });
+  }, this.parts);
 
   /** Serve control requests for a service. Returns the subscription so a caller that re-registers on
    *  reconnect (the delivery daemon) can drop the stale one. `boundReply` is REQUIRED for any service
@@ -1042,12 +684,7 @@ export class CotalEndpoint extends EventEmitter {
     return this.controlPlane.serveControl(service, handler, opts);
   }
 
-  /** Forwards to the control plane's {@link EndpointControlPlane.requestBoundReply}. */
-  private async requestBoundReply(nc: NatsConnection, subject: string, body: string, reply: string, timeoutMs: number): Promise<Msg> {
-    return this.controlPlane.requestBoundReply(nc, subject, body, reply, timeoutMs);
-  }
-
-  /** Send a control request to a service and await its reply (client side). Like {@link requestDelivery},
+  /** Send a control request to a service and await its reply (client side). Like {@link EndpointControlPlane.requestDelivery},
    *  the reply rides a BOUNDED subject UNDER the request subject (`ctl.<service>.<id>.reply.<uuid>`), not
    *  the per-id `_INBOX`.
    *  `noMux` lets us name the reply subject while keeping NoResponders detection. The random suffix is
@@ -1081,14 +718,17 @@ export class CotalEndpoint extends EventEmitter {
     return this.controlPlane.followServiceGoal(endpoint, submit, deadlineMs, opts);
   }
 
-  /** The resolved, digest-verified command surface of `endpoint` as this connection's caller sees
-   *  it. Unpinned calls cache the complete discovery surface, and `refresh` drops both the full
-   *  handle and any command-specific invocation handles. `instanceId` selects one instance without
-   *  reading or populating either class cache, as a pinned invoke does. The caller's existing
-   *  credential must permit that route. */
-  async describeService(endpoint: string, opts: { deadlineMs?: number; signal?: AbortSignal; refresh?: boolean; instanceId?: string } = {}): Promise<ResolvedService> {
+  /** Resolve a digest-verified invocation handle. `refresh` clears both class caches.
+   *  An explicit `instanceId` bypasses those caches and requires its pinned grant. */
+  async describeService(endpoint: string, opts: { deadlineMs?: number; signal?: AbortSignal; refresh?: boolean; instanceId?: string; reportNoResponders?: boolean } = {}): Promise<ResolvedService> {
     return this.controlPlane.describeService(endpoint, opts);
   }
+
+  /** Read command contracts without binding an invocation. */
+  discoverService = this.controlPlane.discoverService.bind(this.controlPlane);
+
+  /** Call an Auth display label command on this session's issued listing generation. */
+  displayLabels = this.controlPlane.displayLabels.bind(this.controlPlane);
 
   /** The caller a registry listing rides (SPEC 13.15). An issued connection lists as itself. Any
    *  other connection reads the listing generation the issuer bound to the credential it presented,
@@ -1152,44 +792,28 @@ export class CotalEndpoint extends EventEmitter {
     endpoint: string,
     command: string,
     args?: Record<string, unknown>,
-    opts: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; signal?: AbortSignal; instanceId?: string; classInstanceId?: string } = {},
+    opts: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; signal?: AbortSignal; instanceId?: string; classInstanceId?: string; fitArgs?: EpArgsFit; repairPermission?: false } = {},
   ): Promise<EpAttributedReply> {
     return this.controlPlane.invokeService(endpoint, command, args, opts);
   }
+  invokeLiveManager = this.controlPlane.invokeLiveManager.bind(this.controlPlane);
 
-  /** Send a durable-membership request to the SERVER-SIDE delivery daemon (`ctl.delivery`) and await its
-   *  reply. The reply rides a subject UNDER `ctl.delivery.<id>.>` (not the per-id `_INBOX`), so the
-   *  scoped delivery cred can answer without broad inbox-publish — see
-   *  CONTROL_DELIVERY. `noMux` lets us name the reply subject while keeping NoResponders detection (so a
-   *  caller can fail-closed vs. degrade to live-only when no daemon is present). */
-  private async requestDelivery(op: string, args: Record<string, unknown>, timeoutMs = 5000): Promise<ControlReply> {
-    if (!this.conn.nc) throw new Error(this.notLiveMsg());
-    const reqSubject = controlServiceSubject(this.space, CONTROL_DELIVERY, this.identity.owner, this.identity.actor); // ctl.delivery.<owner>.<actor>
-    // Reply rides the sender's OWN subtree so the daemon's serveControl boundReply guard accepts it
-    // (`${reqSubject}.reply.…`). The sender-bound guard is the COMPLETE confused-deputy closure. The
-    // random suffix is genuine defense-in-depth (NOT cosmetic): `noMux` subscribes this SPECIFIC named
-    // reply subject (not a standing `.reply.>` wildcard), so a predictable suffix would let a peer target
-    // an in-flight reply subscription — randomUUID brings it to parity with the nuid-protected `_INBOX`
-    // model. Keep both; don't regress to a counter. (Confirmed by the review panel's fact-check.)
-    const reply = `${reqSubject}.reply.${randomUUID()}`;
-    const body: ControlRequest = { op, args, from: this.ref() };
-    const m = await this.requestBoundReply(this.conn.nc, reqSubject, JSON.stringify(body), reply, timeoutMs);
-    return m.json<ControlReply>();
+  checkedEndpoints = this.controlPlane.checkedEndpoints.bind(this.controlPlane);
+
+  /** Call only on the dedicated file rail chosen by this endpoint's trusted admission. */
+  invokeLiveArtifact(command: string, args: Record<string, unknown>, opts?: { fitArgs?: EpArgsFit; signal?: AbortSignal }): Promise<EpAttributedReply> {
+    if (!this.mediatedArtifacts) throw new EpEnvelopeError("unimplemented", "this connection has no dedicated file ingress", undefined, "not-executed");
+    return this.controlPlane.invokeLiveArtifact(command, args, opts);
   }
 
   /** Send a PRIVILEGED delivery-admin request to the server-side delivery daemon and await its reply
    *  (the D5 rail-split: `reloadCreds` now, the eviction executor next). Same bounded-reply shape as
-   *  {@link requestDelivery}; the cred layer is the real gate — only the manager's supervisor profile
+   *  {@link EndpointControlPlane.requestDelivery}; the cred layer is the real gate — only the manager's supervisor profile
    *  holds the request-publish grant, so an agent calling this gets a broker denial, not a handler
    *  refusal. NoResponders (no daemon) surfaces as the thrown request error — callers decide whether
    *  that degrades (renewal falls back to the daemon's 75% re-read backstop) or fails. */
-  async requestDeliveryAdmin(op: string, args: Record<string, unknown>, timeoutMs = 5000): Promise<ControlReply> {
-    if (!this.conn.nc) throw new Error(this.notLiveMsg());
-    const reqSubject = controlServiceSubject(this.space, CONTROL_DELIVERY_ADMIN, this.identity.owner, this.identity.actor);
-    const reply = `${reqSubject}.reply.${randomUUID()}`;
-    const body: ControlRequest = { op, args, from: this.ref() };
-    const m = await this.requestBoundReply(this.conn.nc, reqSubject, JSON.stringify(body), reply, timeoutMs);
-    return m.json<ControlReply>();
+  requestDeliveryAdmin(op: string, args: Record<string, unknown>, timeoutMs = 5000): Promise<ControlReply> {
+    return this.controlPlane.requestDeliveryAdmin(op, args, timeoutMs);
   }
 
   // ---- presence ------------------------------------------------------------
@@ -1278,11 +902,20 @@ export class CotalEndpoint extends EventEmitter {
     return this.presence.setCardCwd(cwd);
   }
 
-  /** Change the card's display name and republish presence at once (SPEC §6). The principal stays
-   *  as it is, and every later message carries the new `from.name`. Throws on a name
-   *  {@link assertValidName} refuses; the same name changes nothing. */
-  async setCardName(name: string): Promise<void> {
-    return this.presence.setCardName(name);
+  /** Apply `changes` to the card's advisory `meta`, each key set or removed with `undefined`, then
+   *  republish presence once, so no record shows part of them. A call before the first connect
+   *  shows on the first presence record; values the card already has change nothing. Throws on an
+   *  empty key. */
+  async setCardMeta(changes: CardMetaChanges): Promise<void> {
+    return this.presence.setCardMeta(changes);
+  }
+
+  /** Change the card's display name, and its `meta` by `meta` as {@link setCardMeta} does, then
+   *  republish presence at once in one record (SPEC §6). The principal stays as it is, and every
+   *  later message carries the new `from.name`. Throws on a name {@link assertValidName} refuses; a
+   *  name and meta the card already has change nothing. */
+  async setCardName(name: string, meta?: CardMetaChanges): Promise<void> {
+    return this.presence.setCardName(name, meta);
   }
 
   // ---- channel discovery ---------------------------------------------------
@@ -1291,20 +924,14 @@ export class CotalEndpoint extends EventEmitter {
    *  endpoint. Every dependency is read when it is used, so a field assigned after construction is seen. */
   private readonly channelDiscovery = new EndpointChannelDiscovery(this.identity, this.conn, this.channelRegistry, {
     notLiveMsg: () => this.notLiveMsg(),
-    bindKvWatch: (kv) => this.bindKvWatch(kv),
     emitRecoverable: (err) => this.emitRecoverable(err),
     emit: (event, ...args) => this.emit(event, ...args),
-  });
-
-  /** Forwards to the channel discovery component's {@link EndpointChannelDiscovery.readsChannelsOnDemand}. */
-  private get readsChannelsOnDemand(): boolean {
-    return this.channelDiscovery.readsChannelsOnDemand;
-  }
+  }, this.parts);
 
   /**
    * Read the channel registry from the broker now, for a consumer that reads presence on demand. One
    * batched Direct Get that binds no consumer, decoded as the watch decodes; the result replaces the
-   * cache, so an entry removed since the last read is gone. {@link listChannels} and a join or leave
+   * cache, so an entry removed since the last read is gone. {@link listChannels} and a join
    * read through here first; other cache readers see the last read.
    *
    * Calls made while a read is in flight share it, and every other call reads anew. A failed read
@@ -1317,6 +944,12 @@ export class CotalEndpoint extends EventEmitter {
   /** This channel's registry config from the local cache (undefined if unset). */
   getChannelConfig(channel: string): ChannelConfig | undefined {
     return this.channelDiscovery.getChannelConfig(channel);
+  }
+
+  /** Every channel's registry config from the local cache, by channel name: what {@link getChannelConfig}
+   *  answers for one. A copy, so it doesn't follow later changes. */
+  channelConfigs(): ReadonlyMap<string, ChannelConfig> {
+    return this.channelDiscovery.channelConfigs();
   }
 
   /** Effective replay-on-join policy for a channel: per-channel override ?? space default ??
@@ -1352,30 +985,21 @@ export class CotalEndpoint extends EventEmitter {
    *  dependency is read when it is used, so a field assigned after construction is seen. */
   private readonly subscriptions: EndpointSubscriptions = new EndpointSubscriptions(this.identity, this.conn, this.lifecycle, this.channelRegistry, this.delivery, {
     authed: () => this.authed,
-    readsChannelsOnDemand: () => this.readsChannelsOnDemand,
     notLiveMsg: () => this.notLiveMsg(),
-    readChannels: () => this.readChannels(),
-    armJoin: (channels) => this.armJoin(channels),
-    backfillArmed: (frontiers, floorSeq) => this.backfillArmed(frontiers, floorSeq),
-    subscribeChat: (channel) => this.consumers.subscribeChat(channel),
-    unsubscribeChat: (channel) => this.consumers.unsubscribeChat(channel),
-    confirmChatSub: () => this.consumers.confirmChatSub(),
-    durableJoinChannel: (channel) => this.durableJoinChannel(channel),
-    durableLeaveChannel: (...args) => this.durableLeaveChannel(...args),
-    fetchMemberships: (channel) => this.fetchMemberships(channel),
-    presence: () => this.presence,
-    membersRegistry: () => this.membersRegistry(),
-    deliveryClassFresh: (channel) => this.deliveryClassFresh(channel),
-    recordOwnWatchConsumer: (info): string => this.connection.recordOwnWatchConsumer(info),
-    watchConsumerDeleteDenied: (stream, name, owner) => this.watchConsumerDeleteDenied(stream, name, owner),
+    armJoin: (channels) => this.positions.armJoin(channels),
+    watchConsumerDeleteDenied: (stream, name, owner) => this.connection.watchConsumerDeleteDenied(stream, name, owner),
     deleteMembershipConsumer: (jsm, stream, name) => this.deleteMembershipConsumer(jsm, stream, name),
     emit: (event, ...args) => this.emit(event, ...args),
-  });
+  }, this.parts);
 
   /** The channels this endpoint is currently subscribed to (live — reflects join/leave). */
   joinedChannels(): string[] {
+    if (this.liveChannels) return this.liveChannels.channels();
     return this.subscriptions.joinedChannels();
   }
+
+  /** Explicitly continue after a reported oversized mediated message. */
+  skipOversizedChannelMessage(channel: string, sequence: number): void { this.liveChannels?.skipOversized(channel, sequence); }
 
   /**
    * Join a channel mid-session: open a native core subscription (manager-free live read, broker-
@@ -1389,6 +1013,7 @@ export class CotalEndpoint extends EventEmitter {
   async joinChannel(
     channel: string,
   ): Promise<{ joined: boolean; backfilled: number; durable: boolean; reason?: string }> {
+    if (this.liveChannels) return this.liveChannels.join(channel);
     return this.subscriptions.joinChannel(channel);
   }
 
@@ -1400,6 +1025,7 @@ export class CotalEndpoint extends EventEmitter {
    *  read while the backstop keeps delivering. `legacyDiscoveryMessage` lets the caller supply the
    *  remedy when membership discovery predates lifecycle support, without changing the refusal. */
   async leaveChannel(channel: string, legacyDiscoveryMessage?: string): Promise<{ left: boolean }> {
+    if (this.liveChannels) return this.liveChannels.leave(channel);
     return this.subscriptions.leaveChannel(channel, legacyDiscoveryMessage);
   }
 
@@ -1472,39 +1098,7 @@ export class CotalEndpoint extends EventEmitter {
     return this.subscriptions.watchMembership(onChange, onClosed);
   }
 
-
-  /** Skip only a delete the authenticated connection's well-formed publish claims exclude.
-   *  This is request avoidance, not authority: the broker still enforces every request we send. */
-  private watchConsumerDeleteDenied(stream: string, name: string, owner: object | undefined): boolean {
-    const permission = owner && this.conn.watchDeletePermissions.get(owner)?.();
-    return Boolean(permission && !issuedPermitsSubject(permission, `$JS.API.CONSUMER.DELETE.${stream}.${name}`));
-  }
-
-  /** Delete one of this connection's own KV-watch consumers. A refused delete is the designed
-   *  outcome for a profile without a stream-wide CONSUMER.DELETE (#691): the broker reaps the
-   *  consumer at its inactive threshold. */
-  private async deleteOwnConsumer(consumer: Consumer | PushConsumer): Promise<void> {
-    const { stream_name, name } = await consumer.info(true);
-    if (this.watchConsumerDeleteDenied(stream_name, name, consumer)) return;
-    try { await consumer.delete(); }
-    catch (e) {
-      if (!isJetStreamMissing(e, JetStreamApiCodes.ConsumerNotFound) && !isPublishPermissionDenied(e)) throw e;
-    }
-  }
-
-  /** Delete one membership-watch consumer, swallowing ONLY already-gone and a refused delete. */
-  private async deleteMembershipConsumer(jsm: JetStreamManager, stream: string, name: string): Promise<boolean> {
-    try { return await jsm.consumers.delete(stream, name); }
-    catch (err) {
-      if (membershipConsumerReleased(err)) return true;
-      throw err;
-    }
-  }
-
-  /** Forwards to the subscriptions component's {@link EndpointSubscriptions.disarmMembershipWatch}. */
-  private async disarmMembershipWatch(watch: MembershipFeedWatch): Promise<void> {
-    return this.subscriptions.disarmMembershipWatch(watch);
-  }
+  private readonly deleteMembershipConsumer = deleteMembershipConsumer;
 
   /** Fetch recent messages from a channel's JetStream backlog. `signal` cancels the active pull and
    *  reclaims its ephemeral consumer before the promise rejects. Returns `HistoryMessage[]`
@@ -1521,18 +1115,34 @@ export class CotalEndpoint extends EventEmitter {
     channel: string,
     opts?: { limit?: number; signal?: AbortSignal; publisher?: { owner: string; actor: string } },
   ): Promise<HistoryMessage[]> {
+    if (this.liveChannels) {
+      if (channel === eventChannel(this.principal)) return (await this.channelHistoryPage(channel, opts)).items;
+      if (opts?.publisher) throw new EpEnvelopeError("unimplemented", "publisher-filtered live channel history is not available");
+      return (await readLiveChannelHistory(this, channel, opts?.limit, opts?.signal)).items;
+    }
     return this.history.channelHistory(channel, opts);
   }
 
-  /** Read one concrete channel using this lifecycle's single-filter CHAT grant (SPEC §8/§9).
-   *  No observer authority, presence or delivery ACL mirror is required. Returns the newest page,
-   *  oldest-first, including this caller's own sends. `complete` says no older valid row remains.
-   *  Reads have a ten-second budget, shortened by `signal`. Concurrent connections sharing this
-   *  lifecycle wait for native consumer inactivity cleanup; they never delete another reader. */
+  /** Read an ordinary channel's retained stream after an acknowledged sequence. */
+  async retainedChannelAfter(channel: string, after: number, limit: number): ReturnType<EndpointHistory["retainedChannelAfter"]> {
+    return this.history.retainedChannelAfter(channel, after, limit);
+  }
+
+  /** One page of a channel's retained posts, as far back as the channel replays: see {@link readChannelPosts}. */
+  async channelPosts(channel: string, options: ChannelPostsOptions): Promise<ChannelPostsPage> {
+    return this.liveChannels ? readLiveChannelPosts(this, channel, options) : this.history.channelPosts(channel, options);
+  }
+
+  /** The newest page of one concrete channel, oldest first. See {@link EndpointHistory.channelHistoryPage}. */
   async channelHistoryPage(
     channel: string,
     opts?: ChannelHistoryPageOptions,
   ): Promise<HistoryPage> {
+    if (this.liveChannels) {
+      if (channel === eventChannel(this.principal)) return this.history.channelHistoryPage(channel, { ...opts, publisher: opts?.publisher ?? this.principal });
+      if (opts?.publisher) throw new EpEnvelopeError("unimplemented", "publisher-filtered live channel history is not available");
+      return readLiveChannelHistory(this, channel, opts?.limit, opts?.signal);
+    }
     return this.history.channelHistoryPage(channel, opts);
   }
 
@@ -1599,229 +1209,40 @@ export class CotalEndpoint extends EventEmitter {
    *  different authorization model, and one handler with two authz paths is the wrong shape on the
    *  surface where a mistake exposes private messages). */
   async readHistory(channel: string, opts?: { limit?: number }): Promise<HistoryPage> {
+    if (this.liveChannels) return this.channelHistoryPage(channel, opts);
     return this.history.readHistory(channel, opts);
   }
 
+  /** Reauthorize and fetch one retained plugin mention on the delivery service. */
+  readPluginMentionHistory(pointer: PluginMentionPointer): Promise<CotalMessage | undefined> { return this.history.readPluginMentionHistory(pointer); }
+
   /** Fetch recent DMs (any sender→any recipient) from the space's DM backlog. `signal` cancels the
-   *  active pull and reclaims its ephemeral consumer. God-view only:
-   *  a normal agent/observer's ACL denies CONSUMER.CREATE on DM_<space>, so this throws-and-
-   *  skips for them — only an `admin`-profile cred can read it. Returns `HistoryMessage[]`
-   *  (#1413): every field present on a row was checked by the drain before the row was
-   *  returned — a stored row missing `ts` / `space` / `parts` / `from.name` is dropped, never
-   *  returned with that member silently `undefined`. */
-  async dmHistory(opts?: { limit?: number; signal?: AbortSignal }): Promise<HistoryMessage[]> {
+   *  active pull and reclaims its ephemeral consumer. The read returns an empty page on a broker
+   *  permission refusal unless `throwOnDenied` is true. Invalid stored rows are dropped. */
+  async dmHistory(opts?: { limit?: number; signal?: AbortSignal; throwOnDenied?: boolean }): Promise<HistoryMessage[]> {
     return this.history.dmHistory(opts);
   }
 
   /** The newest `limit` DMs (100 by default) sent to or by any of `principals`, oldest first. Each
    *  principal is a concrete `<owner>.<actor>`; anything else throws, because a wildcard would widen
    *  the read to other principals' DMs. The broker filters on the DM subject, so every row's `to` or
-   *  `from.id` is one of them. Only an `admin` credential may read the DM backlog. Where
-   *  {@link dmHistory} returns an empty list for any other, this returns `denied`. */
-  async dmHistoryOf(principals: readonly string[], opts?: { limit?: number; signal?: AbortSignal }): Promise<DmHistoryRead> {
-    const keys = [...new Set(principals)].map((p) => {
-      const key = parsePrincipalKey(p);
-      if (!key) throw new Error(`dmHistoryOf: "${p}" is not a principal <owner>.<actor>`);
-      return key;
-    });
-    if (!keys.length) return { state: "read", items: [] };
-    const limit = opts?.limit ?? 100;
-    const read = (subjects: string[]) => this.streamHistory(dmStream(this.space), subjects, limit, undefined, opts?.signal);
-    let rows: { seq: number; msg: HistoryMessage }[];
-    try {
-      // A consumer refuses overlapping filters, and a DM between two of these principals matches a
-      // recipient filter and a sender filter, so each direction is its own read.
-      rows = (await Promise.all([
-        read(keys.map((k) => unicastRecvFilter(this.space, k.owner, k.actor))),
-        read(keys.map((k) => unicastSubject(this.space, "*", "*", k.owner, k.actor))),
-      ])).flat();
-    } catch (e) {
-      if (isPermissionDenied(e)) return { state: "denied", reason: (e as Error).message };
-      throw e;
-    }
-    const bySeq = new Map(rows.map((r) => [r.seq, r.msg]));
-    return { state: "read", items: [...bySeq].sort(([a], [b]) => a - b).slice(-limit).map(([, msg]) => msg) };
-  }
-
-  /**
-   * The `limit` MOST RECENT messages matching `subject`, oldest-first within the page.
-   *
-   * **This used to return the OLDEST N.** `js.consumers.get(stream, {...})` builds an ORDERED
-   * consumer, which defaults to `DeliverPolicy.StartSequence` with `opt_start_seq: 1` — the very
-   * beginning of the stream. Capping the fetch at `limit` therefore took the first N messages ever
-   * sent, while this method is documented as "recent" and every caller (the dashboard feed, the
-   * agent-facing history tools) presents the result as the latest. Confirmed live against a
-   * 123-message channel: `limit=10` returned the ten oldest, not the ten newest.
-   *
-   * Fixing it by draining from the start and keeping the tail would be correct and ruinous: it
-   * transfers the entire backlog to show one screen. Instead, find the newest matching sequence and
-   * consume a WINDOW ending there, widening geometrically until the window holds `limit` matches.
-   * A filtered subject's sequences are non-contiguous (other channels interleave in the same
-   * stream), so the window cannot be computed arithmetically. A FAILED attempt holds fewer than a
-   * page by definition, so wasted transfer stays page-sized and geometric growth keeps the number of
-   * attempts logarithmic. A channel with fewer than `limit` matches used to keep widening until
-   * sequence 1 and drain the stream's whole retained set (#840). The walk now stops at the
-   * subject's FIRST matching sequence (the mirror of the last-matching ceiling), probed on the
-   * same CREATE surface, and only after a short drain so a dense page never pays for the floor.
-   *
-   * `before` pages toward the past: pass the `seq` of the oldest message you already have.
-   */
-  private async streamHistory(
-    stream: string,
-    subjects: string[],
-    limit: number,
-    before?: number,
-    signal?: AbortSignal,
-  ): Promise<{ seq: number; subject: string; msg: HistoryMessage }[]> {
-    return this.history.streamHistory(stream, subjects, limit, before, signal);
+   *  `from.id` is one of them. Only an `admin` credential may read the DM backlog. A broker
+   *  permission refusal returns `denied`. */
+  dmHistoryOf(principals: readonly string[], opts?: { limit?: number; signal?: AbortSignal }): Promise<DmHistoryRead> {
+    return this.history.dmHistoryOf(principals, opts);
   }
 
   // ---- internals -----------------------------------------------------------
 
-  /**
-   * Surface the connection's async status errors on our `error` event. NATS reports
-   * publish permission violations *only* here (subscription ones too), never on the
-   * failing call — so without this an over-tight ACL silently drops the agent's
-   * traffic and it just looks "absent". A denied request is the exception: nats.js also
-   * rejects that request with the denial, so its caller owns it (see {@link trackRequestDenials}).
-   * So is a refused channel subscription, whose callback owns it (see {@link EndpointConsumers.subscribeChat}).
-   * We annotate permission denials explicitly so a denial is never mistaken for absence
-   * (which already has a benign cause: MCP reconnect).
-   */
-  private watchStatus(): void {
-    const nc = this.conn.nc;
-    if (!nc) return;
-    const handedToRequest = this.trackRequestDenials(nc);
-    void (async () => {
-      for await (const s of nc.status()) {
-        // A rebuild can replace `this.nc` before the old iterator finishes. Late disconnect/close
-        // from that old epoch says nothing about the replacement and must not flip its liveness.
-        if (this.conn.nc !== nc) continue;
-        // A requested reconnect is reported before the socket closes and `disconnect` follows.
-        if (nativeBindingAfter(s.type) === false) this.conn.nativeBound = false;
-        if (s.type === "disconnect") {
-          this.emit("transport", { connected: false, server: s.server } satisfies TransportState);
-          continue;
-        }
-        if (s.type === "reconnect") {
-          this.armAuthExpiryReconnectFence(nc);
-          // The library re-subscribed on a connection the broker authorized again: re-run the check.
-          this.rebindPrincipalServes(true);
-          this.emit("transport", { connected: true, server: s.server } satisfies TransportState);
-          for (const follower of this.delivery.activeGoalFollowers) {
-            follower.reconnected(nc);
-          }
-          continue;
-        }
-        if (s.type === "close") {
-          this.emit("transport", { connected: false } satisfies TransportState);
-          continue;
-        }
-        if (s.type !== "error") continue;
-        if (s.error instanceof PermissionViolationError && this.consumers.ownsChatSubRefusal(s.error)) continue;
-        // A refused principal-route request publish or subscription belongs to the call that throws
-        // it or the serve that ends on it (SPEC 13.21). A refused reply publish has no owner, so it
-        // is reported below.
-        if (s.error instanceof PermissionViolationError && this.ownedPrincipalRouteRefusal(s.error)) continue;
-        if (s.error instanceof PermissionViolationError && handedToRequest.has(s.error)) continue;
-        // The predecessor nats.js deleted while rebuilding one of this connection's watches, scans or
-        // history reads, whose refusal can arrive after that delete timed out.
-        if (s.error instanceof PermissionViolationError && s.error.operation === "publish"
-          && this.connection.isOwnWatchDelete(s.error.subject))
-          continue;
-        if (!this.connection.reportSubscriptionDenial(s.error)) this.emit(expiryAwareErrorEvent(s.error, this.listenerCount("error") > 0), describeStatusError(s.error));
-      }
-    })().catch((e) => {
-      // Defensive symmetry with the reachable in-loop epoch guard above. Measured against five real
-      // broker loss/reconnect/terminal-close cycles on pinned nats.js 3.4.0: status iterators ended
-      // normally and this catch never fired. Keep an old epoch from surfacing an error if a runtime or
-      // future client version can reject here, but do not treat this as a currently reachable edge.
-      if (!this.lifecycle.stopped && this.conn.nc === nc) this.emit("error", e as Error);
-    });
-    // The transport is already live when connect() returns, while the Cotal bind below is still in
-    // progress. Seed this contract explicitly rather than requiring consumers to combine it with the
-    // later, differently-scoped `connection:true` event.
-    //
-    // The same stopped race as the readiness emit at the end of connectAndBind, and it reaches here
-    // FIRST: connectAndBind calls watchStatus right after the dial, so a stop() landing while the
-    // dial is still pending has this seed fire on an endpoint that is already stopped. Measured
-    // through a real pending dial, a stopped endpoint announced a live transport it never had.
-    if (this.lifecycle.stopped) return;
-    this.emit("transport", { connected: true, server: nc.getServer() } satisfies TransportState);
-  }
-
-
-  /** Wrap `nc.request` to record each publish denial nats.js rejects one of this connection's requests
-   *  with, and to keep one class of request off the wire. nats.js rejects the pending request on the
-   *  denied subject with the denial and then dispatches that same error instance on the connection
-   *  status, so the caller that received it (an empty history read, a refused consumer delete) owns it
-   *  and the status loop skips it. nats.js settles the request before it dispatches the status and this
-   *  reaction sits directly on the promise it returns, so it runs before the status loop body, which is
-   *  further microtasks away behind the status iterator. Any other denial is a different instance and is
-   *  not recorded, including one on the same subject and one that arrives after its request timed out.
-   *  A refused request inbox is rejected into every pending request but breaks every later one, so it
-   *  is not recorded either.
-   *
-   *  The request that never reaches the broker is a delete of this connection's own watch consumer
-   *  whose subject the credential's publish claims exclude (#4123). nats.js rebuilds an ordered
-   *  consumer after a stall or a delivery gap by deleting its predecessor itself, with no hook before
-   *  the send and the refusal ignored, so the endpoint's own cleanup checks never see it. The claims
-   *  that exclude the subject are the same ones {@link watchConsumerDeleteDenied} reads, and unknown
-   *  claims still send: the broker remains the authority for every request that leaves. The rejection
-   *  handed back is the one a broker refusal produces, so the caller that ignores a refusal ignores
-   *  this one and the status loop treats it as a refusal it already owns. */
-  private trackRequestDenials(nc: NatsConnection): WeakSet<PermissionViolationError> {
-    const handed = new WeakSet<PermissionViolationError>();
-    const request = nc.request.bind(nc);
-    nc.request = (subject, payload, opts) => {
-      if (typeof subject === "string" && this.ungrantedOwnWatchDelete(subject)) {
-        const violation = new PermissionViolationError(
-          `Permissions Violation for Publish to "${subject}"`, "publish", subject,
-        );
-        handed.add(violation);
-        return Promise.reject(new RequestError("permissions violation", { cause: violation }));
-      }
-      const reply = request(subject, payload, opts);
-      reply.catch(({ cause }: Error) => {
-        if (cause instanceof PermissionViolationError && cause.operation === "publish") handed.add(cause);
-      });
-      return reply;
-    };
-    return handed;
-  }
-
-  /** A delete of one of this connection's own recorded watch consumers that its publish claims
-   *  exclude. Any other subject, and a delete whose claims are unknown, is sent. */
-  private ungrantedOwnWatchDelete(subject: string): boolean {
-    if (!this.connection.isOwnWatchDelete(subject)) return false;
-    const permission = this.conn.watchDeletePermissions.get(this.conn.nc!)?.();
-    return Boolean(permission && !issuedPermitsSubject(permission, subject));
-  }
-
   /** The error message for a guard that finds the endpoint unbound: "reconnecting" during a
    *  rebuild's null window OR an inter-retry backoff (so a concurrent op reports the real
-   *  reason, not "not started" — `reestablishing` spans the whole retry loop incl. backoff),
+   *  reason, not "not started" — `reestablishing` spans the whole retry loop incl. backoff), the
+   *  refusal of the sign-in instead when the last attempt met one,
    *  else "endpoint not started" (genuine pre-start). */
   private notLiveMsg(): string {
     return this.lifecycle.reconnecting || this.lifecycle.reestablishing
-      ? "reconnecting - try again shortly"
+      ? this.lifecycle.signInRefusal ?? "reconnecting - try again shortly"
       : "endpoint not started";
-  }
-
-  private async publishMsg(subject: string, msg: CotalMessage): Promise<void> {
-    if (!this.conn.js) throw new Error(this.notLiveMsg());
-    assertPartsSerializable(msg.parts);
-    // msgID = message id → free server-side dedup across JetStream redelivery.
-    try {
-      await this.conn.js.publish(subject, JSON.stringify(msg), { msgID: msg.id });
-    } catch (error) {
-      if (error instanceof TimeoutError)
-        throw new Error(
-          `${error.message} publishing to ${JSON.stringify(subject)}. The send outcome is unknown: the broker may have stored the message. Check before resending.`,
-          { cause: error },
-        );
-      throw error;
-    }
   }
 
   /** Stream creation and the privileged DM, DELIVER and TASK durable provisioning of this endpoint.
@@ -1829,8 +1250,7 @@ export class CotalEndpoint extends EventEmitter {
   private readonly provisioning = new EndpointProvisioning(this.identity, this.conn, {
     authed: () => this.authed,
     notLiveMsg: () => this.notLiveMsg(),
-    manager: () => this.manager(),
-  });
+  }, this.parts);
 
   /** Create this open space's message streams if they are not there yet, as a consuming endpoint
    *  does when it starts. For a sender that consumes nothing and may be the space's first
@@ -1849,6 +1269,12 @@ export class CotalEndpoint extends EventEmitter {
    */
   async provisionDmInbox(owner: string, actor: string, lifecycleUid: string): Promise<void> {
     return this.provisioning.provisionDmInbox(owner, actor, lifecycleUid);
+  }
+
+  /** Issuer check before exposing a new lifecycle's address or credentials. Invalidate the
+   * predecessor before opening this activation revision. Reads consumer metadata, not DMs. */
+  async assertDmAddressInbox(owner: string, actor: string, uid: string, activation: number): Promise<void> {
+    return this.provisioning.assertDmAddressInbox(owner, actor, uid, activation);
   }
 
   /**
@@ -1872,39 +1298,14 @@ export class CotalEndpoint extends EventEmitter {
     return this.provisioning.provisionTaskQueue(role);
   }
 
-  // ---- Plane-3: durable backstop (SPEC §8) — privileged, hosted by the server-side DELIVERY DAEMON ----
-  //
-  // Two daemon loops + two privileged membership ops (served to agents on `ctl.delivery`). The FAN-OUT
-  // writer (routing, not auth) reads every chat message and copies it into each eligible owner's MIXED
-  // inbox (`dinbox.<owner>`); the TRUSTED READER (the auth gate) re-authorizes each entry against the
-  // CURRENT ACL + membership interval and TRANSFERS the authorized copy to the owner's per-member
-  // DELIVER store (`dlv.<owner>`), which the agent binds + acks via native JetStream. The agent holds no
-  // read on the mixed store. (v3: this all moved off the manager — the manager is lifecycle-only; it
-  // records the read-ACL at mint via commitAcl.) See `.internal/research/stage4-impl-design.md`.
+  // ---- Delivery daemon's privileged durable backstop (SPEC §8) ------------
 
   /** The Plane-3 registries, manager and daemon-renewal leases, and durable membership writes of this
    *  endpoint. Every dependency is read when it is used, so a field assigned after construction is seen. */
   private readonly durableBackstop: EndpointDurableBackstop = new EndpointDurableBackstop(this.identity, this.conn, {
     authed: () => this.authed,
-    presence: () => this.presence,
-    deliveryPlane: () => this.deliveryPlane,
     notLiveMsg: () => this.notLiveMsg(),
-    consumerInfo: (stream, durable) => this.consumers.consumerInfo(stream, durable),
-    manager: () => this.manager(),
-    chatFrontier: () => this.chatFrontier(),
-    aclAllows: (owner, lifecycleUid, channel) => this.aclAllows(owner, lifecycleUid, channel),
-    catchupCopy: (...args) => this.durable.catchupCopy(...args),
-  });
-
-  /** Forwards to the durable backstop's {@link EndpointDurableBackstop.membersRegistry}. */
-  private async membersRegistry(): Promise<KV> {
-    return this.durableBackstop.membersRegistry();
-  }
-
-  /** Forwards to the durable backstop's {@link EndpointDurableBackstop.aclRegistry}. */
-  private async aclRegistry(): Promise<KV> {
-    return this.durableBackstop.aclRegistry();
-  }
+  }, this.parts);
 
   /** Privileged ({@link DurableProvisioner}): record an agent's read ACL in the durable registry at
    *  provision/mint time — the same act as baking it into the JWT, persisted so the server-side
@@ -1920,28 +1321,48 @@ export class CotalEndpoint extends EventEmitter {
    * Process discipline: call only in the same act that bakes `allowSubscribe` into the JWT; the
    * write is not crypto-bound to credential bytes.
    */
-  async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[]): Promise<void> {
-    return this.durableBackstop.reissueAcl(targetId, lifecycleUid, allowSubscribe);
+  async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[], currentReads?: () => Promise<readonly string[]>, pluginChannelsEnabled?: boolean): Promise<string[]> {
+    return this.durableBackstop.reissueAcl(targetId, lifecycleUid, allowSubscribe, currentReads, pluginChannelsEnabled);
+  }
+
+  /** Privileged: whoever edits the grant of a living agent calls this right after the edit, with the
+   *  provisioning authority. It cuts the agent's read record down to the grant and never adds to it
+   *  (see {@link narrowGrantedReads}). A throw means unconfirmed: keep the edit pending and call again. */
+  async narrowGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>, opts?: { pluginChannelsEnabled?: boolean }): Promise<"narrowed" | "absent"> {
+    return this.durableBackstop.narrowGrantedReads(target, readGrant, opts);
+  }
+
+  /** Privileged: restore reads in the committed grant within the mint-time ceiling.
+   *  `"retiring"` is a final refusal. Do not retry it.
+   *  A throw means unconfirmed: keep the edit pending and call again. */
+  async restoreGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>, opts?: { pluginChannelsEnabled?: boolean }): Promise<"restored" | "absent" | "retiring"> {
+    return this.durableBackstop.restoreGrantedReads(target, readGrant, opts);
   }
 
   /** The server-side delivery daemon's fresh-per-entry ACL read: one LIFECYCLE's current read ACL
    *  (`allowSubscribe`) from the durable registry (exact key `<owner>.<actor>.<uid>`), or `undefined`
    *  if no record (an unknown lifecycle — the reader DEFERS, never drops). A present `[]` (known
    *  no-read) returns `[]` (the reader DROPS). */
-  async aclForOwner(owner: string, lifecycleUid: string): Promise<string[] | undefined> {
-    return this.durableBackstop.aclForOwner(owner, lifecycleUid);
+  async aclForOwner(owner: string, lifecycleUid: string, opts?: import("./read-rules.js").ReadRuleOptions): Promise<string[] | undefined> {
+    return this.durableBackstop.aclForOwner(owner, lifecycleUid, opts);
+  }
+
+  async lifecycleRetired(owner: string, lifecycleUid: string): Promise<boolean> {
+    return this.durableBackstop.lifecycleRetired(owner, lifecycleUid);
   }
 
   /** Resolve an ALIAS to its single live lifecycle-keyed ACL row (`readAclForAlias`): the daemon's
    *  authz seam for callers that arrive with alias identity only (a `ctl.delivery` durable-join).
    *  THROWS {@link AmbiguousAclAlias} on two live rows — first-match would let a stale lifecycle
    *  authorize the successor (SPEC 13.1: at most one live lifecycle per alias). */
-  async aclForAlias(principal: string): Promise<{
+  async aclForAlias(principal: string, opts?: import("./read-rules.js").ReadRuleOptions): Promise<{
     allowSubscribe: string[];
     issuedAllowSubscribe: string[];
     lifecycleUid: string;
+    fileSharer?: true;
+    denied?: true;
   } | undefined> {
-    return this.durableBackstop.aclForAlias(principal);
+    return this.durableBackstop.aclForAlias(principal, opts);
   }
 
   /** Is this shard's lease row one THIS ENDPOINT INSTANCE wrote? The question a daemon whose renew
@@ -1993,29 +1414,10 @@ export class CotalEndpoint extends EventEmitter {
     return this.deliveryLease.renewDeliveryLease(shardIndex, revision);
   }
 
-  /** Release the held lease on clean shutdown so a replacement daemon re-acquires immediately (a
-   *  crash just lets the bucket TTL expire it).
-   *
-   *  THE REVISION IS WHAT MAKES THIS A RELEASE RATHER THAN A DELETE. An unconditional delete removes
-   *  whatever row is there, and by shutdown time the row is not necessarily still ours: the exit
-   *  paths that matter most are precisely the ones where another daemon has taken the shard, so the
-   *  departing process would delete the REPLACEMENT's lease on its way out and leave the shard with
-   *  no holder at all. Passing the revision this endpoint last owned makes the delete a compare-and-
-   *  swap (`previousSeq` becomes JetStream's `ExpectedLastSubjectSequence`), so a row that has moved
-   *  on is left alone.
-   *
-   *  A RELEASE THAT DID NOT COMMIT REJECTS. The broker's CAS refusal and any broker failure reach the
-   *  caller, because only the caller knows whether that matters: a shutdown that must finish anyway
-   *  catches it, and a close that reports whether a successor can start learns the outcome here.
-   *
-   *  THE ARGUMENT IS REQUIRED, AND EXPLICITLY NULLABLE RATHER THAN OPTIONAL. `undefined` means "this
-   *  process no longer holds a revision it can argue for", which is the takeover paths' honest
-   *  answer and correctly releases nothing, the bucket TTL is the crash-safe authority and expires
-   *  a genuinely stale row. But if that were the DEFAULT, every existing `releaseDeliveryLease(0)`
-   *  call site would keep compiling and silently stop releasing: the same omission hole
-   *  `standaloneConnectOpts` closed by deleting its `= {}`. Measured, not theorised, this landed as
-   *  a red in `smoke:delivery-lease`, where a caller that genuinely held the lease released nothing
-   *  and the next acquire was refused. A caller must now say which it means. */
+  /** Release the held lease on clean shutdown so a replacement daemon re-acquires immediately. It
+   *  deletes only the row at `revision`, and rejects when the release did not commit. `undefined`
+   *  says this process holds no revision it can argue for, and releases nothing. See
+   *  {@link EndpointDeliveryLease.releaseDeliveryLease}. */
   async releaseDeliveryLease(shardIndex: number, revision: number | undefined): Promise<void> {
     return this.deliveryLease.releaseDeliveryLease(shardIndex, revision);
   }
@@ -2027,79 +1429,11 @@ export class CotalEndpoint extends EventEmitter {
     return this.deliveryLease.readDeliveryLease(shardIndex);
   }
 
-  /** Watch THIS shard's lease key and nothing else, for the daemon's loss trigger (#1596).
-   *
-   *  A KV watch is the native JetStream push for "the row changed hands NOW": a filtered ordered
-   *  consumer on the lease bucket delivers the row's own writes the moment the broker applies them,
-   *  instead of the daemon waiting for its next renew tick to notice. The watch is a TRIGGER, never a
-   *  decision: every event is handed to `onEvent` with the row as the broker now states it (PUT) or
-   *  the fact it is gone (DEL/PURGE, `info` undefined), and the caller re-runs the SAME decision tree
-   *  its renew tick would (`leaseAction`, `mayServeOn`, `readOwnLease`-style ownership tests). An
-   *  event the daemon itself caused (its acquire, its renew, its ready flip) is an ordinary input to
-   *  that tree — the row still reads `held` by this endpoint — so it never quiesces on its own write;
-   *  no event filtering happens here.
-   *
-   *  Like the presence watch, this survives a connection rebuild as INTENT: the iterator dies with
-   *  its connection and {@link connectAndBind} rebinds it onto the fresh one, so a reconnect can
-   *  never leave the daemon blind to the row for the rest of its life. The rebind replays the
-   *  bucket's current last-per-subject state, so a change that landed during the null window is
-   *  delivered on the fresh watch. Resolves a stop handle. */
+  /** Watch this shard's lease key and nothing else, for the daemon's loss trigger. Every event is a
+   *  trigger and never a decision, and the watch survives a connection rebuild. Resolves a stop
+   *  handle. See {@link EndpointDeliveryLease.watchDeliveryLease}. */
   async watchDeliveryLease(shardIndex: number, onEvent: (info: DeliveryLeaseInfo | undefined) => void): Promise<() => void> {
     return this.deliveryLease.watchDeliveryLease(shardIndex, onEvent);
-  }
-
-  /** Wait for the lease-watch binds still in flight, then for every retired watch's consumer delete.
-   *  {@link stop} and a live-epoch rebuild run this before they close the connection those deletes
-   *  need (#3966). */
-  private async settleDeliveryLeaseWatches(): Promise<void> {
-    return this.deliveryLease.settleDeliveryLeaseWatches();
-  }
-
-  /** Stop a presence or channel-registry watch and delete its ordered consumer, which the stop
-   *  alone leaves on the broker until its five-minute inactive threshold (#3914). A connection
-   *  that closed on its own cannot carry the delete, so that consumer is left to the threshold. A
-   *  failed delete is a warning: the broker still reaps the consumer, and a rejected {@link stop}
-   *  would read as unproved consumer custody. */
-  private retireKvWatch(iter: Awaited<ReturnType<KV["watch"]>>): void {
-    try { iter.stop(); } catch { /* already closed with its connection */ }
-    if (!this.conn.nc || this.conn.nc.isClosed()) return;
-    const deleting = this.deleteOwnConsumer(kvWatchConsumer(iter)).catch((e: Error) => this.emitRecoverable(
-      new Error(`a retired KV watch consumer was not deleted (${e.message}); the broker reaps it at its inactive threshold`),
-    ));
-    this.kvWatchDeletes.add(deleting);
-    void deleting.then(() => this.kvWatchDeletes.delete(deleting));
-  }
-
-  /** Wait for the presence and channel-registry watch binds still in flight, then for every retired
-   *  watch's consumer delete. {@link stop} and a live-epoch rebuild run this before they close the
-   *  connection those deletes need (#3914). */
-  private async settleKvWatches(): Promise<void> {
-    await Promise.allSettled(this.kvWatchBinds);
-    await Promise.all(this.kvWatchDeletes);
-  }
-
-  /** Bind a watch on `kv` for the current epoch and record its consumer as this connection's own.
-   *  A bind that {@link stop} or a rebuild overtook retires its late watch, consumer delete
-   *  included, and resolves undefined: the epoch that asked for it is gone, and the one that
-   *  replaced it binds its own through {@link connectAndBind}. A stopped endpoint binds nothing,
-   *  because its teardown may already have settled the flights it waits for. */
-  private bindKvWatch(kv: KV): Promise<{ iter: Awaited<ReturnType<KV["watch"]>>; info: ConsumerInfo } | undefined> {
-    if (this.lifecycle.stopped) return Promise.resolve(undefined);
-    const epoch = this.lifecycle.presenceEpoch;
-    const binding = (async () => {
-      const permission = this.conn.nc && this.conn.watchDeletePermissions.get(this.conn.nc);
-      const iter = await kv.watch();
-      const info = await kvWatchConsumer(iter).info(true);
-      this.connection.recordOwnWatchConsumer(info);
-      if (permission) this.conn.watchDeletePermissions.set(kvWatchConsumer(iter), permission);
-      if (epoch === this.lifecycle.presenceEpoch && !this.lifecycle.stopped) return { iter, info };
-      this.retireKvWatch(iter);
-      return undefined;
-    })();
-    const settled = () => { this.kvWatchBinds.delete(binding); };
-    this.kvWatchBinds.add(binding);
-    void binding.then(settled, settled);
-    return binding;
   }
 
   /** The principal recorded as holding a shard's delivery lease, read by THIS process from the row,
@@ -2197,19 +1531,14 @@ export class CotalEndpoint extends EventEmitter {
    *  presence/existence check for the CLI's `spawn -f` reuse and `waitLeaseGone`, which only need "is any
    *  manager here". Open-only — never creates the bucket, so a probe that finds no manager leaves none
    *  behind. (Instance-precise enumeration for the class scatter comes from the registration records KV
-   *  in 3b-4, not this liveness bucket.)
-   *
-   *  MULTI-INSTANCE EXACT, and it has to be read that way rather than as a point get. Several managers
-   *  may hold one space, each renewing its own `lease.<instanceId>`. A single `last_by_subj` over
-   *  `lease.*` returns the newest message under the wildcard REGARDLESS OF KEY — so a stopping peer's
-   *  DEL tombstone, being newest, answered "no manager here" while a sibling was alive and renewing.
-   *  Only an explicit `kv.delete` writes that tombstone: a manager whose lease TTL-expires is removed by
-   *  limits and leaves nothing behind, so the poisoning case was the ORDINARY one (stop a manager
-   *  cleanly, then `spawn -f`), not the crash. Enumerating live entries collapses to the greatest
-   *  revision PER KEY and drops keys whose final state is a marker, so a peer's DEL can only retire that
-   *  peer's own key and can never mask a live one. */
+   *  in 3b-4, not this liveness bucket.) */
   async readManagerLease(): Promise<ManagerLeaseInfo | undefined> {
     return this.durableBackstop.readManagerLease();
+  }
+  /** Every live manager liveness lease of the space, the newest write first. A read that could not be
+   *  completed throws: it says nothing about who is live. */
+  async readManagerLeases(): Promise<ManagerLeaseInfo[]> {
+    return this.durableBackstop.readManagerLeases();
   }
 
   /** Privileged: one owner's NON-TOMBSTONED durable memberships as `{channel, generation, activated}` —
@@ -2262,20 +1591,9 @@ export class CotalEndpoint extends EventEmitter {
   /** The agent-side durable membership of this endpoint. Every dependency is read when it is used, so a
    *  field assigned after construction is seen. */
   private readonly durable: EndpointDurable = new EndpointDurable(this.identity, this.conn, this.lifecycle, this.delivery, {
-    aclRegistry: () => this.aclRegistry(),
-    deliveryClassFresh: (channel) => this.deliveryClassFresh(channel),
-    deleteConsumerIfPresent: (stream, durable) => this.consumers.deleteConsumerIfPresent(stream, durable),
-    publishDinbox: (principal, lifecycleUid, entry) => this.durableBackstop.publishDinbox(principal, lifecycleUid, entry),
-    requestDelivery: (op, args, timeoutMs) => this.requestDelivery(op, args, timeoutMs),
     requireLifecycleUid: (what) => this.requireLifecycleUid(what),
     emitRecoverable: (err) => this.emitRecoverable(err),
-    membershipPause: (attempt) => this.reconnection.membershipPause(attempt),
-  });
-
-  /** Forwards to the durable-membership component's {@link EndpointDurable.aclAllows}. */
-  private aclAllows(owner: string, lifecycleUid: string, channel: string): Promise<boolean> {
-    return this.durable.aclAllows(owner, lifecycleUid, channel);
-  }
+  }, this.parts);
 
   /** Privileged durable-LEAVE write: tombstone the membership at `leaveCursor = frontier` so the
    *  backstop denies `seq > leaveCursor` while a pre-leave entry stays deliverable (SPEC §7 interval). */
@@ -2288,11 +1606,11 @@ export class CotalEndpoint extends EventEmitter {
    *  maps an owner id to its current read ACL for the reader's re-authorization — read FRESH per entry
    *  from the durable ACL registry (async). Call once after connect; idempotent durable creation lets it
    *  resume on a daemon restart. Both the JS loops AND the `ctl.delivery` subscription are (re)bound by
-   *  {@link armPlane3} on EVERY (re)connect — a reconnect drains the old connection, so re-binding both
+   *  {@link EndpointDeliveryPlane.armPlane3} on EVERY (re)connect — a reconnect drains the old connection, so re-binding both
    *  is required, not optional (the responder would otherwise be lost on a broker blip). */
   async startPlane3(
     aclFor: (owner: string, lifecycleUid: string) => MaybePromise<string[] | undefined>,
-    opts: { reloadMembershipCreds?: (expected?: string) => Promise<unknown>; evictPrincipal?: (principal: string) => Promise<unknown>; evictPrincipals?: (principals: string[]) => Promise<unknown>; planeConnLiveness?: (query: unknown) => Promise<unknown>; principalLiveness?: (principal: string) => Promise<unknown>; reloadStoreIdentity?: () => SecretStoreIdentity; onDeliveryCredsAdopted?: () => void; startupComplete?: () => boolean } = {},
+    opts: Parameters<EndpointDeliveryPlane["startPlane3"]>[1] = {},
   ): Promise<void> {
     return this.deliveryPlane.startPlane3(aclFor, opts);
   }
@@ -2341,23 +1659,14 @@ export class CotalEndpoint extends EventEmitter {
     return this.deliveryPlane.rearmPlane3();
   }
 
-  /** Forwards to the delivery plane's {@link EndpointDeliveryPlane.armPlane3}. */
-  private async armPlane3(): Promise<void> {
-    return this.deliveryPlane.armPlane3();
-  }
-
   /** The anycast request rail of this endpoint. Every dependency is read when it is used, so a field
    *  assigned after construction is seen. */
   private readonly anycastRail: EndpointAnycast = new EndpointAnycast(this.identity, this.conn, this.delivery, {
     authed: () => this.authed,
     emitRecoverable: (err) => this.emitRecoverable(err),
-    plane3MayAct: () => this.deliveryPlane.plane3MayAct(),
     notLiveMsg: () => this.notLiveMsg(),
     ref: () => this.ref(),
-    requestBoundReply: (nc, subject, body, reply, timeoutMs) => this.requestBoundReply(nc, subject, body, reply, timeoutMs),
-    readTaskEpoch: () => this.consumers.readTaskEpoch(),
-    requestDelivery: (op, args, timeoutMs) => this.requestDelivery(op, args, timeoutMs),
-  });
+  }, this.parts);
 
   // ---- the peer-readable liveness surface (#1577) --------------------------
 
@@ -2365,53 +1674,13 @@ export class CotalEndpoint extends EventEmitter {
    *  when it is used, so a field assigned after construction is seen. */
   private readonly liveness = new EndpointLiveness(this.identity, this.conn, this.delivery, {
     notLiveMsg: () => this.notLiveMsg(),
-    requestBoundReply: (nc, subject, body, reply, timeoutMs) => this.requestBoundReply(nc, subject, body, reply, timeoutMs),
-    isNoResponders: (e) => this.isNoResponders(e),
     emitRecoverable: (err) => this.emitRecoverable(err),
     emit: (event, ...args) => this.emit(event, ...args),
-  });
+  }, this.parts);
 
-  /** Bind this endpoint as the liveness RESPONDER for one plane, answering presence and nothing
-   *  else to any credentialed peer that asks (`live.<plane>.<owner>.<actor>`).
-   *
-   *  THE HANDLER IS THE PRIVACY BOUNDARY, and that is the entire reason this is a request/reply
-   *  probe rather than a KV read grant. `readState` returns the responder's OWN verdict, derived
-   *  from the lease it can already read; the LEASE ROW NEVER LEAVES THIS PROCESS. A peer therefore
-   *  learns one enum about one plane and cannot learn the holder, the workspace root, the pid, the
-   *  instance id, the runtime, or that any of those exist. Handing a peer the manager bucket instead
-   *  would have handed it the operator's filesystem path and a pid to signal.
-   *
-   *  `queue`-grouped by plane, so several manager instances in one space answer a probe ONCE rather
-   *  than N times. A queue group is correct here and would be wrong on a roster-style surface: the
-   *  question is "is ANY responder bound", which any one member can answer.
-   *
-   *  THE ANSWER NAMES WHICH RESPONDER GAVE IT (`instance`), and that field exists because the queue
-   *  group alone leaves a real ambiguity. Manager instances coexist per instance id by design, each
-   *  member answers only about ITSELF, and the group delivers one probe to an arbitrary member. So
-   *  when two instances hold opposite verdicts, identical probes alternate between them, and without
-   *  a discriminator the two answers are indistinguishable from one instance changing state. With
-   *  the field, a caller that probes more than once can see that two DIFFERENT responders answered
-   *  and that the verdicts disagree. The field is the responder's own endpoint-scoped instance
-   *  token, never the lease row's `instanceId`, its holder, its pid or its root: see
-   *  {@link LivenessAnswer} for why none of those may cross the wire.
-   *
-   *  ONE PROBE STILL SAMPLES ONE MEMBER. This does not aggregate N instances, and a single probe
-   *  cannot report a split; it makes the split OBSERVABLE to a caller that asks again, where before
-   *  it was not observable at all.
-   *
-   *  BOUNDED REPLY, for the same confused-deputy reason `serveControl` documents: this responder
-   *  holds a wildcard publish grant over `live.<plane>.*.*.reply.>`, so without the bound check an
-   *  authenticated caller could name a PEER's reply lane as its reply target and have us publish
-   *  into it. The broker does not permission-check a requester's embedded reply subject; we do.
-   *
-   *  A HANDLER THAT THROWS ANSWERS `unknown`, never silence and never health. Silence would reach
-   *  the prober as a timeout, which it correctly grades `unknown` anyway — but only after burning
-   *  the full deadline, and an operator staring at a hung probe learns less than one told plainly
-   *  that the axis could not be checked.
-   *
-   *  THE BINDING IS KEPT AS INTENT and re-bound on every (re)connect, so a reconnect does not leave
-   *  the plane answered by the broker's no-responders status while this endpoint is serving. A second
-   *  call for the same plane replaces the first. */
+  /** Answer a plane's liveness probe with one queue member's verdict and its endpoint-scoped
+   *  instance token. Lease details stay private, replies stay on the authenticated caller's rail,
+   *  and a handler failure answers `unknown`. A new binding replaces the previous one for this plane. */
   serveLiveness(plane: LivenessPlane, readState: () => Promise<ResponderState> | ResponderState): void {
     return this.liveness.serveLiveness(plane, readState);
   }
@@ -2455,11 +1724,11 @@ export class CotalEndpoint extends EventEmitter {
    * and runtime id, with no registration. `handlers` serves the cluster's commands with
    * `AGENT_CONTRACTS`; `describe` is built in.
    *
-   * Throws on an open mesh and on a static credential, where no row names who may call, without a
-   * lifecycle UID, before the endpoint has started, while it already serves `agent`, for an
-   * `endpoint` or `cluster` field, which this entry point does not take, and for a set of handlers
-   * that is not the cluster's commands with its contracts. It subscribes this process's own subject
-   * with no queue group.
+   * Serves under a user-auth or static credential, whose rows name who may call, and on an open mesh,
+   * where the broker confines no caller (SPEC 13.21). Throws without a lifecycle UID, before start,
+   * after stop begins, while already serving `agent`, for an `endpoint` or `cluster` field, or for
+   * handlers that do not match the cluster's commands and contracts. It subscribes this process's
+   * own subject with no queue group.
    *
    * `ready` is a positive check: it resolves only after the broker accepted the subscription
    * (subscribe, flush, and no permission violation for that subject), and rejects with the
@@ -2469,102 +1738,68 @@ export class CotalEndpoint extends EventEmitter {
    * handlers' `signal`, and waits for each handler in flight until its request's deadline at most.
    */
   servePrincipal(spec: { handlers: EpPrincipalCommandDef[] }): PrincipalServe {
-    if ("endpoint" in spec || "cluster" in spec)
-      throw new Error(`servePrincipal serves only the "${AGENT_ENDPOINT}" endpoint with AGENT_CLUSTER and takes handlers alone; an endpoint or cluster is refused, never ignored (SPEC 13.22)`);
-    const serve = { endpoint: AGENT_ENDPOINT, cluster: AGENT_CLUSTER, handlers: spec.handlers };
-    if (!this.authed)
-      throw new Error("the principal route is served only on an authenticated mesh: on an open mesh no row says who may call (SPEC 13.21)");
-    if (!this.identity.userMode)
-      throw new Error("the principal route is served only under a user-auth credential: a static credential names no one who may call (SPEC 13.21)");
-    const uid = this.identity.ownLifecycleUid;
-    if (uid === undefined)
-      throw new Error("serving the principal route needs this endpoint's lifecycleUid: the subject names it (SPEC 13.21)");
-    const nc = this.conn.nc;
-    if (!nc) throw new Error(this.notLiveMsg());
-    endpointToken(serve.endpoint);
-    if (this.delivery.principalServes.has(serve.endpoint))
-      throw new Error(`this endpoint already serves "${serve.endpoint}" on the principal route`);
-    const self: EpPrincipal = { owner: this.identity.owner, actor: this.identity.actor, uid, runtimeId: assertRuntimeToken(processRuntime(uid).id) };
-    const serverKey = `${this.space}\n${self.runtimeId}\n${serve.endpoint}`;
-    if (principalServers.has(serverKey))
-      throw new Error(`another endpoint in this process already serves "${serve.endpoint}" for lifecycle ${uid}: both would subscribe the same principal-route subject and answer one request twice (SPEC 13.21); stop that one first`);
-    let resolveReady!: () => void, rejectReady!: (e: Error) => void, resolveFailed!: (e: Error) => void;
-    const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
-    ready.catch(() => { /* the caller observes it; this keeps an unobserved refusal from being unhandled */ });
-    const failed = new Promise<Error>((resolve) => { resolveFailed = resolve; });
-    const intent: PrincipalServeIntent = {
-      serve, self, serverKey, handles: [], ended: false, readySettled: false, resolveReady, rejectReady, resolveFailed,
-    };
-    // Construction refuses an invalid cluster before anything is kept or subscribed.
-    const handle = this.bindPrincipalHandle(intent, nc);
-    this.delivery.principalServes.set(serve.endpoint, intent);
-    principalServers.set(serverKey, intent);
-    // A fresh `seq` per serve: the last serve may have ended with prompts open, and the pair
-    // `(runtime.id, seq)` it showed then must not name this serve's empty list (SPEC §6).
-    if (serve.endpoint === AGENT_ENDPOINT) this.principalServe.openPrompts();
-    void this.armPrincipalServe(intent, nc, handle);
-    return { ready, failed, stop: () => this.stopPrincipalServe(intent) };
+    if (this.lifecycle.stopped) throw new Error(this.notLiveMsg());
+    return this.principalServe.servePrincipal(spec);
   }
 
   /** The principal serve and prompts of this endpoint. Every dependency is read when it is used, and
    *  every endpoint method is looked up at call time, so a member a caller replaced on the endpoint runs. */
   private readonly principalServe = new EndpointPrincipalServe(this.identity, this.conn, this.delivery, {
-    principalServers: () => principalServers,
-    publishPresence: () => this.publishPresence(),
     emitRecoverable: (err) => this.emitRecoverable(err),
     requireLifecycleUid: (what) => this.requireLifecycleUid(what),
     notLiveMsg: () => this.notLiveMsg(),
-  });
+  }, this.parts);
 
-  /** Forwards to the principal-serve component's {@link EndpointPrincipalServe.bindPrincipalHandle}. */
-  private bindPrincipalHandle(intent: PrincipalServeIntent, nc: NatsConnection): EpPrincipalServeHandle {
-    return this.principalServe.bindPrincipalHandle(intent, nc);
-  }
-
-  /** Forwards to the principal-serve component's {@link EndpointPrincipalServe.ownedPrincipalRouteRefusal}. */
-  private ownedPrincipalRouteRefusal(err: PermissionViolationError): boolean {
-    return this.principalServe.ownedPrincipalRouteRefusal(err);
-  }
-
-  /** Forwards to the principal-serve component's {@link EndpointPrincipalServe.armPrincipalServe}. */
-  private async armPrincipalServe(intent: PrincipalServeIntent, nc: NatsConnection, handle: EpPrincipalServeHandle): Promise<void> {
-    return this.principalServe.armPrincipalServe(intent, nc, handle);
-  }
-
-  /** Forwards to the principal-serve component's {@link EndpointPrincipalServe.rebindPrincipalServes}. */
-  private rebindPrincipalServes(reconnected: boolean): void {
-    return this.principalServe.rebindPrincipalServes(reconnected);
-  }
-
-  /** Forwards to the principal-serve component's {@link EndpointPrincipalServe.stopPrincipalServe}. */
-  private async stopPrincipalServe(intent: PrincipalServeIntent, republish = true): Promise<void> {
-    return this.principalServe.stopPrincipalServe(intent, republish);
-  }
-
-  /**
-   * Set this process's `prompts` presence field and write presence at once (SPEC §6): how many
-   * prompts it holds `open` or `sent`, and a counter that goes up by one each time a prompt opens or
-   * changes state. The field shows only while the `agent` endpoint is served and the broker accepted
-   * its subscription on the current connection. Until this is called it shows `open: 0` with the
-   * fresh `seq` the serve took from {@link nextPromptsSeq} when it started. Throws when the `agent`
-   * endpoint is not served, and a RangeError for a `seq` below one this runtime already used.
-   */
+  /** Set this process's `prompts` presence field and write presence at once (SPEC §6): how many
+   *  prompts it holds `open` or `sent`, and a counter that goes up by one each time a prompt opens or
+   *  changes state. The field shows only while the `agent` endpoint is served and the broker accepted
+   *  its subscription on the current connection. Until this is called it shows `open: 0` with the
+   *  fresh `seq` the serve took from {@link nextPromptsSeq} when it started. Throws when the `agent`
+   *  endpoint is not served, and a RangeError for a `seq` below one this runtime already used. */
   async setPromptsPresence(prompts: PresencePrompts): Promise<void> {
     return this.principalServe.setPromptsPresence(prompts);
   }
 
-  /**
-   * Take the next `prompts` `seq` for this process's runtime (SPEC §6): 0 the first time, then one
-   * above every `seq` this process used under its runtime id, whichever endpoint object used it. A
-   * prompt desk takes every `seq` it shows from here. Throws without a lifecycle UID.
-   */
+  /** Take the next `prompts` `seq` for this process's runtime (SPEC §6): 0 the first time, then one
+   *  above every `seq` this process used under its runtime id, whichever endpoint object used it. A
+   *  prompt desk takes every `seq` it shows from here. Throws without a lifecycle UID. */
   nextPromptsSeq(): number {
     return this.principalServe.nextPromptsSeq();
   }
 
-  /** Forwards to the principal-serve component's {@link EndpointPrincipalServe.servedPrompts}. */
-  private servedPrompts(): PresencePrompts | undefined {
-    return this.principalServe.servedPrompts();
+  /** Set this process's `agentEndpoint` presence field (SPEC §6), and with `native` its `nativeControls` counter in the same record (`null` removes it).
+   *  Shown under the same gate as `prompts`; written when changed. Throws when the `agent` endpoint is not served, and a TypeError for a bad flag. */
+  async setAgentEndpointPresence(served: PresenceAgentEndpoint, native?: PresenceNativeControls | null): Promise<void> {
+    return this.principalServe.setAgentEndpointPresence(served, native);
+  }
+
+  /** Set this process's `sent` presence field (SPEC §6): how many items its read-back store holds
+   *  `queued` and the store's `seq`, shown under the same gate as `prompts`, or remove it with
+   *  `undefined`. Presence is written when the value changed. Throws when the `agent` endpoint is not
+   *  served, and a TypeError for a count that is not a non-negative safe integer. */
+  async setSentPresence(sent: PresenceSent | undefined): Promise<void> {
+    return this.principalServe.setSentPresence(sent);
+  }
+
+  /** Set this process's `options` (settings) or `nativeControls` (native controls) presence counter
+   *  (SPEC §6), shown under the same gate as `prompts`, or remove it with `undefined`. Presence is
+   *  written when it changed. Throws when the `agent` endpoint is not served, and a TypeError for a
+   *  counter that is not a non-negative safe integer. */
+  async setOptionsPresence(options: PresenceOptions | undefined): Promise<void> {
+    return this.principalServe.setOptionsPresence(options);
+  }
+  async setNativeControlsPresence(native: PresenceNativeControls | undefined): Promise<void> { return this.principalServe.setNativeControlsPresence(native); }
+  /** The `seq` a new read-back store starts at for this process's runtime (SPEC 13.22): 0 the first
+   *  time, then one above every `sent` `seq` this process showed under its runtime id. Throws without a
+   *  lifecycle UID. */
+  nextSentSeqStart(): number {
+    return this.principalServe.nextSentSeqStart();
+  }
+
+  /** Record that a read-back store of this process's runtime reached `seq`, shown in presence or not,
+   *  so the next store starts above it (SPEC 13.22). Never lowers the record. */
+  noteSentSeq(seq: number): void {
+    this.principalServe.noteSentSeq(seq);
   }
 
   /**
@@ -2588,6 +1823,8 @@ export class CotalEndpoint extends EventEmitter {
     args?: Record<string, unknown>;
     deadlineMs: number;
     contract?: { input: CompiledContract; output: CompiledContract };
+    /** Output digests accepted by the downstream native-controls reader; omission selects legacy. */
+    readerAccepts?: readonly string[];
     signal?: AbortSignal;
   }): Promise<EndpointReply> {
     return this.principalServe.callPrincipal(call);
@@ -2615,16 +1852,6 @@ export class CotalEndpoint extends EventEmitter {
     return this.durable.pendingDurableLeaves();
   }
 
-  /** Forwards to the anycast component's {@link EndpointAnycast.isNoResponders}. */
-  private isNoResponders(e: unknown): boolean {
-    return this.anycastRail.isNoResponders(e);
-  }
-
-  /** Forwards to the anycast component's {@link EndpointAnycast.takeAnycast}. */
-  private takeAnycast(role: string, seq: number, id: string, count: number, epoch: string, nak: () => void): Promise<AnycastTakeOutcome> {
-    return this.anycastRail.takeAnycast(role, seq, id, count, epoch, nak);
-  }
-
   /** The status of one of this endpoint's own anycast requests, from the delivery daemon's record
    *  or, with no record, from the queue (SPEC §8.1). `id` narrows the answer to that request. Throws
    *  on an open mesh, which runs no delivery daemon. */
@@ -2642,14 +1869,9 @@ export class CotalEndpoint extends EventEmitter {
    *  this endpoint. Every dependency is read when it is used, and every endpoint method is looked up
    *  at call time, so a test that replaces one on the endpoint is seen here. */
   private readonly bootMemberships = new EndpointBootMemberships(this.identity, this.lifecycle, this.delivery, {
-    requestDelivery: (op, args, timeoutMs) => this.requestDelivery(op, args, timeoutMs),
     requireLifecycleUid: (what) => this.requireLifecycleUid(what),
-    deliveryClassFresh: (channel) => this.deliveryClassFresh(channel),
-    durableJoinChannel: (channel) => this.durableJoinChannel(channel),
-    membershipPause: (attempt) => this.reconnection.membershipPause(attempt),
-    isNoResponders: (e) => this.isNoResponders(e),
     emitRecoverable: (err) => this.emitRecoverable(err),
-  });
+  }, this.parts);
 
   /** Agent-side: current lifecycle memberships, or all principal-owned rows for an explicit channel,
    *  from the delivery service. The agent holds no read on the privileged members KV. `undefined` ⇒ NO control responder
@@ -2672,30 +1894,43 @@ export class CotalEndpoint extends EventEmitter {
     authed: () => this.authed,
     notLiveMsg: () => this.notLiveMsg(),
     requireLifecycleUid: (what) => this.requireLifecycleUid(what),
-    ensureDmDurable: (owner, actor, lifecycleUid, opts) => this.provisioning.ensureDmDurable(owner, actor, lifecycleUid, opts),
-    pumpDlv: () => this.deliveryPlane.pumpDlv(),
-    armJoin: (channels) => this.armJoin(channels),
-    backfillArmed: (frontiers, floorSeq) => this.backfillArmed(frontiers, floorSeq),
-    armBootDurableMemberships: () => this.bootMemberships.armBootDurableMemberships(),
-    takeAnycast: (role, seq, id, count, epoch, nak) => this.takeAnycast(role, seq, id, count, epoch, nak),
+    armJoin: (channels) => this.positions.armJoin(channels),
     emitRecoverable: (err) => this.emitRecoverable(err),
-    closeRefusedMembership: (channel, generation) => this.durable.closeRefusedMembership(channel, generation),
     emit: (event, ...args) => this.emit(event, ...args),
-  });
+  }, this.parts);
 
-  /** Forwards to the consumers component's {@link EndpointConsumers.manager}. */
-  private manager(): Promise<JetStreamManager> {
-    return this.consumers.manager();
+  /** Where the chat stream and each plugin channel stand, and recall from a saved position. Every
+   *  dependency is read when it is used. */
+  private readonly positions = new EndpointChannelPositions(this.identity, this.conn, {
+    channelRoutingMode: () => this.channelRoutingMode(),
+    chatFrontier: () => this.chatFrontier(),
+  }, this.parts);
+
+  /** The route admitted on the current connection, or undefined while it is unknown. */
+  channelRoutingMode(): "legacy" | "isolated" | undefined {
+    return this.connection.channelRoutingMode();
   }
 
-  /** Current frontier (last sequence) of the chat stream — a channel's join watermark, the
-   *  focus-watermark a connector captures on entering `focus` (recall reads ambient after it), and
-   *  the backfill floor a preservation cut records for each retained seat. The manager reads it in
-   *  open mode over its own `consume: false` endpoint, which binds no JetStream manager at start, so
-   *  the manager is obtained lazily here rather than assumed. */
+  /** The latest channel access known to this endpoint, with its currency on the resident wire. */
+  channelAccess(): ChannelAccess {
+    return this.connection.channelAccess();
+  }
+
+  installChannelAccess(...args: Parameters<EndpointConnection["installChannelAccess"]>): boolean {
+    return this.connection.installChannelAccess(...args);
+  }
+
+  /** Save a position for recall on this isolated plugin channel only. */
+  async channelFrontier(channel: string, options: { bindEpoch: true }): Promise<PluginChannelPosition>;
+  /** The CHAT stream frontier or the last matching plugin sequence. Never mix the two positions. */
+  async channelFrontier(channel: string): Promise<number>;
+  async channelFrontier(channel: string, options?: { bindEpoch: true }): Promise<number | PluginChannelPosition> {
+    return options?.bindEpoch ? this.positions.bound(channel) : this.positions.channelFrontier(channel);
+  }
+
+  /** Current frontier of the ordinary chat stream, including on a non-consuming endpoint. */
   async chatFrontier(): Promise<number> {
-    const jsm = await this.manager();
-    return (await jsm.streams.info(chatStream(this.space))).state.last_seq;
+    return this.consumers.chatFrontier();
   }
 
   /** Whether this connection's account has a JetStream stream of this name. A missing stream is
@@ -2711,133 +1946,10 @@ export class CotalEndpoint extends EventEmitter {
     return this.consumers.storedBytes();
   }
 
-  /** Phase 1 of a join: capture each channel's current CHAT stream frontier before opening the
-   *  core subscription. The frontier bounds the {@link backfillArmed} read (`seq <= frontier`),
-   *  and the live subscription carries everything published after it. */
-  private async armJoin(channels: string[]): Promise<Map<string, number>> {
-    const frontiers = new Map<string, number>();
-    for (const ch of channels) {
-      frontiers.set(ch, await this.chatFrontier());
-    }
-    return frontiers;
-  }
-
-  /** Phase 2 of a join — backfill each armed channel's history up to its frontier (replay-gated),
-   *  AFTER the filter flip. `floorSeq`, when set, is this incarnation's last-consumed CHAT stream
-   *  sequence before a preservation cut (SPEC-external, manager-recorded) — it bounds the read from
-   *  below so a resumed seat does not re-read messages it already consumed. Only the boot-channel
-   *  call site (`start()`) passes it; `joinChannel`'s mid-session call never does (a channel joined
-   *  after the cut was never read by this incarnation, so its replay window is the join contract).
-   *  Returns the total backfilled. */
-  private async backfillArmed(frontiers: Map<string, number>, floorSeq?: number): Promise<number> {
-    let total = 0;
-    for (const [ch, frontier] of frontiers) {
-      const policy = await this.joinPolicyFresh(ch);
-      if (policy.replay) total += await this.backfillChannel(ch, frontier, policy.windowMs, floorSeq);
-    }
-    return total;
-  }
-
-  /** Replay policy + backfill window read straight from the registry bucket (vs the watch cache)
-   *  — the authoritative read for a join decision (a join is infrequent, and at startup the async
-   *  cache may not have caught up). Falls to the built-in default only with no registry open. */
-  private async joinPolicyFresh(channel: string): Promise<{ replay: boolean; windowMs?: number }> {
-    if (!this.conn.channelKv) return { replay: effectiveReplay(undefined, undefined) };
-    // A wildcard subscription (`review.>`) has no single registry entry — and `>`/`*` are illegal
-    // KV keys, so a per-channel get would throw. Read only the space defaults for it; concrete
-    // channels still get their per-channel override.
-    const [cfg, defaults] = await Promise.all([
-      isConcreteChannel(channel) ? readChannelConfig(this.conn.channelKv, channel) : Promise.resolve(undefined),
-      readChannelDefaults(this.conn.channelKv),
-    ]);
-    return { replay: effectiveReplay(cfg, defaults), windowMs: effectiveReplayWindowMs(cfg, defaults) };
-  }
-
-  /**
-   * Read retained chat history on ONE channel subject through a name-scoped, single-filter
-   * EPHEMERAL pull consumer — the broker-contained replacement for the removed Direct Get. The
-   * create rides `$JS.API.CONSUMER.CREATE.<CHAT>.<chathist_id>.<subject>`, whose trailing filter
-   * token nats-server pins to the request body (JSConsumerCreateFilterSubjectMismatchErr, code
-   * 10131) — so an agent can only ever replay a channel its `allowSubscribe` grants. Single filter
-   * only (plural isn't ACL-constrainable); `AckPolicy.None` + `mem_storage` so it leaves no durable
-   * state, and it is deleted right after. Returns raw messages in stream order from `start`,
-   * stopping once past `untilSeq` (exclusive of it) or after `limit`. The per-instance name means
-   * calls must be serial — every reader here awaits to completion, so they are.
-   */
-  private async collectHistory(
-    subject: string,
-    start: { seq: number } | { time: Date },
-    opts: { untilSeq?: number; limit?: number } = {},
-  ): Promise<JsMsg[]> {
-    return this.history.collectHistory(subject, start, opts);
-  }
-
-  /** Read a channel's retained history up to `upToSeq` (the join frontier) and emit each message
-   *  as a `historical` "message" event. `sinceMs` bounds how far back via a native consumer
-   *  `start_time` (now − window); unset ⇒ the full retained window. `floorSeq`, when set, is a
-   *  tighter lower bound than the window: this incarnation had already consumed everything up to
-   *  and including it before a preservation cut, so the read starts at `floorSeq + 1` and the
-   *  `sinceMs` window is not consulted (the floor is the tighter bound by construction — the seat
-   *  was live for the window's tail). `floorSeq >= upToSeq` means there is nothing new to read at
-   *  all; return 0 without creating a consumer. A floor below the stream's oldest retained sequence
-   *  is fine: JetStream's `DeliverPolicy.StartSequence` begins at the first retained message at or
-   *  after it, which is exactly the catch-up. New messages (`seq > upToSeq`) are skipped — the live
-   *  tail owns them. Reads through the contained {@link collectHistory}. */
-  private async backfillChannel(channel: string, upToSeq: number, sinceMs?: number, floorSeq?: number): Promise<number> {
-    return this.history.backfillChannel(channel, upToSeq, sinceMs, floorSeq);
-  }
-
-  /**
-   * Replay-gated pull of a channel's retained ambient from `sinceSeq` (exclusive) forward — the
-   * focus-recall read behind `cotal_inbox`. Returns the messages (NOT emitted — this is a pull,
-   * not a push into context) plus `dropped: true` when the window may not be complete: the stream's
-   * limits may have removed posts after the watermark ({@link chatMayHaveLost}: a sender at the
-   * per-sender limit, or the stream's oldest post already past the watermark), or replay is off
-   * for the channel below. Either way the caller must say so rather than silently reporting an
-   * empty, complete window. `seqs[i]` is the chat
-   * stream sequence of `messages[i]`, the one identity two identical messages do not share.
-   * `unanswered` is true when no history read answered (replay is off, or the read failed), so
-   * `messages` says nothing about what the channel retains.
-   *
-   * Honors the **same** per-channel replay gate as join-backfill ({@link joinPolicyFresh}): a
-   * `replay=off` channel returns no messages, so `focus` can't become a history bypass for a
-   * channel that denies replay to everyone else (the read ACL bounds *which* channels recall can
-   * touch; this app gate bounds *whether* a permitted channel replays). Ingest still ack-drops
-   * focus-mode ambient/mentions on this channel on the promise that they stay recallable (#977) —
-   * the gate means that promise cannot be kept, so it reports `dropped: true` rather than pretend
-   * the window was empty and complete.
-   */
-  async recallChannel(
-    channel: string,
-    sinceSeq: number,
-  ): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }> {
-    return this.history.recallChannel(channel, sinceSeq);
-  }
-
-  /** Whether the chat stream's limits may have removed posts on `subject` after `sinceSeq`, read from
-   *  the stream's own config rather than a compiled default. Throws when it cannot read, so no caller
-   *  takes an unread stream for a complete one. It reports possible loss, never proof: a removed
-   *  sequence does not record its subject, so the stream cannot say which channel lost it.
-   *
-   *  Either rule is enough. The stream's oldest retained post is past the watermark, so every post up
-   *  to it is gone, from this channel or another. Or a sender on the channel is at the stream's
-   *  per-sender limit and the channel's oldest retained post is past the watermark, so that sender's
-   *  eviction may have reached into the window; a sender at exactly the limit may have lost nothing.
-   *  A hole behind a retained older post, as a channel-filtered purge leaves, sets neither. */
-  private async chatMayHaveLost(subject: string, sinceSeq: number): Promise<boolean> {
-    if (!this.conn.jsm) throw new Error(this.notLiveMsg());
-    const info = await this.conn.jsm.streams.info(chatStream(this.space), { subjects_filter: subject });
-    if (info.state.first_seq > sinceSeq + 1) return true;
-    const cap = info.config.max_msgs_per_subject;
-    let maxPerSubject = 0;
-    for (const count of Object.values(info.state.subjects ?? {})) maxPerSubject = Math.max(maxPerSubject, count);
-    if (cap < 1 || maxPerSubject < cap) return false; // no sender at the cap ⇒ none evicted
-    const oldest = (await this.collectHistory(subject, { seq: 1 }, { limit: 1 }))[0]?.seq;
-    return oldest !== undefined && oldest > sinceSeq + 1;
-  }
-
-  private async publishPresence(): Promise<void> {
-    return this.presence.publishPresence();
+  /** Pull a channel's retained posts after `sinceSeq`: the focus recall behind `cotal_inbox`. See
+   *  {@link EndpointChannelPositions.recallChannel} for `dropped`, `seqs` and `unanswered`. */
+  recallChannel(channel: string, sinceSeq: number | PluginChannelPosition): ReturnType<EndpointChannelPositions["recallChannel"]> {
+    return this.positions.recallChannel(channel, sinceSeq);
   }
 
   /** #1356: the presence bucket has been refusing writes since this time, or `undefined` when the
@@ -2857,26 +1969,5 @@ export class CotalEndpoint extends EventEmitter {
     stuck: boolean;
   } | undefined {
     return this.presence.presenceWriteFailure();
-  }
-
-  /** Bind a presence watch on the current connection. Resolves the bound consumer's info when
-   *  the watch was installed, undefined when the endpoint stopped or rebuilt while the bind was
-   *  in flight: that bind's watch is retired by {@link bindKvWatch} and nothing is installed,
-   *  because the epoch that asked for it is gone and the epoch that replaced it binds its own
-   *  watch through {@link connectAndBind}. Without this fence a bind that completes after
-   *  {@link stop} would resurrect a watch on a stopped endpoint, and one that completes after a
-   *  rebuild would overwrite the fresh epoch's watch with a dead-connection iterator. */
-  private async startPresenceWatch(): Promise<ConsumerInfo | undefined> {
-    return this.presence.startPresenceWatch();
-  }
-
-  /** {@link EndpointOptions.readOnce}: fill the roster from one read of the presence bucket. Stale
-   *  and offline records resolve as they do in a watch's initial replay. */
-  private async readPresenceOnce(): Promise<void> {
-    return this.presence.readPresenceOnce();
-  }
-
-  private sweep(): void {
-    return this.presence.sweep();
   }
 }

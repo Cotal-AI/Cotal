@@ -29,8 +29,8 @@
     {
       "name": "the second pre-send guard consumes the kickoff after steering settles",
       "file": "extensions/connector-jcode/src/host-turns.ts",
-      "find": "    if (hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId) {\n      hostState.driving = false;",
-      "replace": "    if (hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId) {\n      hostState.pendingKickoff = undefined;\n      hostState.driving = false;",
+      "find": "    if (unavailable()) {\n      hostState.driving = false;",
+      "replace": "    if (unavailable()) {\n      hostState.pendingKickoff = undefined;\n      hostState.driving = false;",
       "expectRed": "a startup kickoff survives native state changing while steering settles",
       "cell": "a startup kickoff survives native state changing while steering settles",
       "command": "pnpm smoke:jcode-provider-disconnect --startup-only"

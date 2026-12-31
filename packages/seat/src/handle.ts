@@ -1,4 +1,4 @@
-import { SeatClient } from "./client.js";
+import { SeatClient, type ReleaseOutcome } from "./client.js";
 import type { SeatRecord } from "./record.js";
 import { DEFAULT_COLS, DEFAULT_ROWS, type SeatExit } from "./protocol.js";
 
@@ -21,12 +21,34 @@ export interface SeatHandle {
   status(): "running" | "exited";
   exitInfo(): SeatExit | undefined;
   stop(opts?: { graceful?: boolean }): void;
+  /** Gives the seat up on a clean stop, so the next Manager can claim it. */
   release(): void;
+  /** {@link release}, reporting whether the custodian holds the seat for the next claim (see
+   *  `SeatClient.releaseConfirmed`). */
+  releaseConfirmed(timeoutMs?: number): Promise<ReleaseOutcome>;
+  /** The protocol and generation this handle holds the seat under (see `SeatClient.custody`). */
+  custody(): Promise<{ protocol: number; gen?: number }>;
+  /** Called once if another controller takes the seat; the handle then refuses every operation. */
+  onSuperseded(fn: () => void): () => void;
   waitForExit(): Promise<void>;
   interrupt(): void;
   write(data: string): Promise<number>;
   attach(): SeatAttachSession;
   close(): void;
+}
+
+/** A handle's confirmed release: drop its live subscriptions, wait for the claim, then ask. A seat that was
+ *  never claimed is not held. */
+async function releaseConfirmed(client: SeatClient, whenReady: () => Promise<SeatClient>, liveUnsubs: Set<() => void>, timeoutMs?: number): Promise<ReleaseOutcome> {
+  for (const u of liveUnsubs) u();
+  liveUnsubs.clear();
+  try {
+    await whenReady();
+  } catch (e) {
+    client.close();
+    return { state: "not-held", reason: `the seat was never claimed: ${(e as Error).message}` };
+  }
+  return client.releaseConfirmed(timeoutMs);
 }
 
 export function adoptSeatSync(record: SeatRecord): SeatHandle {
@@ -58,16 +80,13 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
       .catch(() => undefined);
   };
 
-  later((c) => {
-    c.onExit(() => {
-      status = "exited";
-    });
-  });
+  later((c) => c.onExit(() => (status = "exited")));
 
-  const close = (): void => {
+  const close = (release = false): void => {
     for (const u of liveUnsubs) u();
     liveUnsubs.clear();
-    client.close();
+    if (release) client.release();
+    else client.close();
   };
 
   return {
@@ -81,7 +100,10 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
     stop: (opts) => {
       later((c) => c.stop(opts?.graceful === false ? "hard" : "graceful"));
     },
-    release: close,
+    release: () => close(true),
+    releaseConfirmed: (timeoutMs) => releaseConfirmed(client, whenReady, liveUnsubs, timeoutMs),
+    custody: async () => (await whenReady()).custody(),
+    onSuperseded: (fn) => client.onSuperseded(fn),
     waitForExit: async () => {
       try {
         const c = await whenReady();
@@ -99,11 +121,12 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
     },
     write: async (data) => (await whenReady()).write(data),
     attach: () => {
-      const sessionUnsubs = new Set<() => void>();
       // Fast-exit children print and die before hello. onData must replay the
       // screen, and onExit must wait for that replay so a dump-then-exit spawn
       // is not observed as an empty attach (env-isolate printenv).
       let pendingOutput = Promise.resolve();
+      // Above 0 while a snapshot waits for that replay. What arrives until then is in the snapshot, so onData skips it.
+      let snapshotsWaiting = 0;
       return {
         get cols() {
           return cols;
@@ -113,6 +136,9 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
         },
         backlog: async () => {
           const c = await whenReady();
+          snapshotsWaiting++;
+          await pendingOutput;
+          snapshotsWaiting--;
           const snap = await c.snapshot();
           cols = snap.cols;
           rows = snap.rows;
@@ -128,14 +154,12 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
           pendingOutput = pendingOutput.then(() => outputReady);
           later(async (c) => {
             try {
-              const u = await c.subscribeOutput(fn);
+              const u = await c.subscribeOutput((chunk) => { if (!cancelled && snapshotsWaiting === 0) fn(chunk); });
               unsub = u;
-              if (cancelled) {
-                u();
-                return;
-              }
-              sessionUnsubs.add(u);
+              if (cancelled) return u();
               liveUnsubs.add(u);
+              // The saved output follows the answer to the subscription, so the answer to a later request says it is through.
+              await c.health();
             } finally {
               releaseOutput();
             }
@@ -143,7 +167,6 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
           return () => {
             cancelled = true;
             unsub();
-            sessionUnsubs.delete(unsub);
             liveUnsubs.delete(unsub);
           };
         },
@@ -154,13 +177,11 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
             await pendingOutput;
             if (cancelled) return;
             unsub = c.onExit(fn);
-            sessionUnsubs.add(unsub);
             liveUnsubs.add(unsub);
           });
           return () => {
             cancelled = true;
             unsub();
-            sessionUnsubs.delete(unsub);
             liveUnsubs.delete(unsub);
           };
         },
@@ -176,7 +197,7 @@ export function adoptSeatSync(record: SeatRecord): SeatHandle {
         },
       };
     },
-    close,
+    close: () => close(),
   };
 }
 

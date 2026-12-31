@@ -6,23 +6,22 @@ import { createToolResultConsentSigner, type ToolResultConsentSignerOptions } fr
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
-import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
-import { dialerFor, endpointToken, assertDerivedOwnerToken, EpEnvelopeError, isReachable, parseSecretStoreIdentity, sameSecretStoreIdentity, invokeCommand, resolveService, mintLifecycleUid, type EpAttributedReply, type EpCaller, type EpGateState, type ParsedArgs, type PlatformControlAssignment, type PlatformControlAuthorityRequest, type PlatformControlAuthorityResult, type PlatformControlInnerRequest, type RemoteRetainedAgentValidationRequest, type SecretStore } from "@cotal-ai/core";
+import type { NatsConnection } from "@nats-io/transport-node";
+import { dialerFor, endpointToken, assertDerivedOwnerToken, EpEnvelopeError, isReachable, parseSecretStoreIdentity, sameSecretStoreIdentity, invokeCommand, resolveService, mintLifecycleUid, nativeCredsAuthenticator, type EpAttributedReply, type EpCaller, type EpGateState, type ParsedArgs, type PlatformControlAssignment, type PlatformControlAuthorityRequest, type PlatformControlAuthorityResult, type PlatformControlInnerRequest, type RemoteRetainedAgentValidationRequest, type SecretStore } from "@cotal-ai/core";
 import { findCotalRoot, loadManagerInstanceIdentity, runSpaceHost, userAuthStateDir, workspaceSecretStore, type SpaceLane, type HostedContextInputs, type HostedContextKey, type HostedServiceHandle, type HostedServiceState, type ManagerInstanceIdentity } from "@cotal-ai/workspace";
 import { platformControlOwner } from "./derive.js";
 import { makePlatformControlAuthority, makePlatformControlReadiness, type ManagerAuthorityHolder } from "./platform-control.js";
 import { OwnedConnections, type AuthConnectionState, type AuthServiceClosed } from "./owned-connections.js";
 import { makePlatformSupervisorAuthority, makePlatformSupervisorEnd, requirePlatformSupervisorAdmin, type PlatformSupervisorInput, type PlatformSupervisorAuthorityRequest } from "./platform-supervisor.js";
-import { calloutLimits, type AuthCalloutLimits } from "./callout.js";
+import { calloutLimits, flushDrainingCallout, type AuthCalloutLimits } from "./callout.js";
 import { runCalloutHost } from "./callout-host.js";
 import { runAuthCalloutReplica } from "./callout-replica.js";
 import { serveCallout } from "./callout-authority.js";
 import { ConnectLimiter, type ConnectLimits } from "./connect-limit.js";
 import { createIdpBridge } from "./idp.js";
 import { pinnedJwksResolver } from "./issuer.js";
-import { completeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
+import { settleRetainedAgentValidation } from "./retained-agent-settlement.js";
 import { type ObserveManagerGate } from "./managed-agent-enrollment.js";
-import { validateRetainedManagedAgent } from "./continuity.js";
 import { openAuthorityClient, platformReadinessGrants, type AuthorityClient } from "./authority-client.js";
 import { type ServiceEndpointHost } from "./service-host-contract.js";
 import { serviceEndpointsOption } from "./own-broker-caller-payload.js";
@@ -44,6 +43,8 @@ import {
   spaceIssuer,
 } from "./store.js";
 import { authServiceConfiguration, authHostSettings, checkPublicFace, type PublicFaceInput } from "./service-config.js";
+import type { startLocalPolicyService } from "./local-policy-service.js";
+import { openRemovedAgents } from "./removed-agents.js";
 import {
   type AuthAuthorityPlane,
   type AuthServiceRuntimeOptions,
@@ -68,6 +69,7 @@ interface AuthDaemonLifecycle extends AuthServiceRuntimeOptions {
   readonly onReady: () => void | Promise<void>;
   readonly onClosed: () => void | Promise<void>;
   readonly quiet?: true;
+  readonly localPolicy?: Omit<Parameters<typeof startLocalPolicyService>[0], "stateDir" | "assertServing">;
 }
 
 /** Run the auth service. Flags: `--space` (required), `--server` (broker URL, required), `--port`
@@ -85,7 +87,11 @@ interface AuthDaemonLifecycle extends AuthServiceRuntimeOptions {
 export async function runAuthService(args: ParsedArgs, store?: SecretStore, options: AuthServiceRuntimeOptions | AuthDaemonLifecycle = {}): Promise<void> {
   const interactiveManagerSelection = runtimeSelection(options);
   const lifecycle = "root" in options ? options : undefined;
-  const { space, spaces, server, port, publicFace, serviceEndpoints, registry: registryEnabled, calloutOnly, calloutLimits: limits } = authServiceConfiguration(args);
+  const { space, spaces, server, port, publicFace, serviceEndpoints, admitServiceRequests, registry: registryEnabled, calloutOnly, calloutLimits: limits } = authServiceConfiguration(args);
+  if (lifecycle?.localPolicy !== undefined && (store !== undefined || spaces !== undefined || calloutOnly))
+    throw new Error("local policy requires the primary self-hosted auth service");
+  if (calloutOnly && options.liveChannelAdmission !== undefined)
+    throw new Error("Service-checked enrollment requires one issuer; a callout-only replica cannot enforce its channel admission record.");
   if (calloutOnly && (options.registry !== undefined || options.registryCredentialTtlSeconds !== undefined))
     throw new Error("auth-service: a callout-only replica cannot host a registry");
   const registry = options.registry ?? (registryEnabled ? await extensionRegistry.load<RegistryService>("registry-service", "builtin") : undefined);
@@ -121,7 +127,7 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
   }
   // Own-broker caller issuance rides the retained system-account signing seed, when this root has
   // one; otherwise the engine and door open without it and caller grants refuse as unsupported.
-  const endpoints = await serviceEndpointsOption(secrets, space, serviceEndpoints);
+  const endpoints = await serviceEndpointsOption(secrets, space, serviceEndpoints, admitServiceRequests);
   if (endpoints.log !== undefined) console.error(`auth-service: ${endpoints.log}`);
   const started = await startAuthContext({
     space,
@@ -131,14 +137,21 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
     identityRoot: root,
     secrets,
     hostedStore: store !== undefined,
+    ...(lifecycle?.localPolicy !== undefined ? { localPolicy: lifecycle.localPolicy } : {}),
     ...(publicFace !== undefined ? { publicFace } : {}),
     ...(endpoints.option !== undefined ? { serviceEndpoints: endpoints.option } : {}),
     // The CLI composition's local manager is this workspace root's persisted instance, re-read per
     // selection exactly as before. A hosted context passes no local manager at all.
     localManager: () => loadManagerInstanceIdentity(root, space),
     eventPayloadsWithheld: options.eventPayloadsWithheld,
+    removedAgentAnswers: options.removedAgentAnswers,
+    standingChannelAccess: options.standingChannelAccess,
     ...(interactiveManagerSelection !== undefined ? { interactiveManagerSelection } : {}),
     ...(options.runCancelLimits !== undefined ? { runCancelLimits: options.runCancelLimits } : {}),
+    ...(options.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: options.liveRightsChannelPolicy } : {}),
+    ...(options.liveChannelAdmission !== undefined ? { liveChannelAdmission: options.liveChannelAdmission } : {}),
+    ...(options.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: options.liveManagerAdmissionSource } : {}),
+    ...(options.checkedEndpointIngress !== undefined ? { checkedEndpointIngress: options.checkedEndpointIngress } : {}),
     ...(registry !== undefined ? { registry } : {}),
     ...(options.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: options.registryCredentialTtlSeconds } : {}),
     ...(limits !== undefined ? { calloutLimits: limits } : {}),
@@ -210,6 +223,7 @@ async function openAuthServiceLane(o: {
   hostedStore: boolean;
   publicFace: PublicFaceInput | null;
   serviceEndpoints: boolean;
+  admitServiceRequests?: true;
   registry: boolean;
   limits?: AuthCalloutLimits;
   runtime: AuthServiceRuntimeOptions;
@@ -219,7 +233,7 @@ async function openAuthServiceLane(o: {
   const dir = userAuthStateDir(root, space);
   // No discovery scrub before the claim: while another process still serves this space, the file is
   // its own, and a stale one names a dead pid that every reader treats as not running.
-  const endpoints = await serviceEndpointsOption(o.secrets, space, o.serviceEndpoints);
+  const endpoints = await serviceEndpointsOption(o.secrets, space, o.serviceEndpoints, o.admitServiceRequests);
   if (endpoints.log !== undefined) log(`auth-service: ${endpoints.log}`);
   const selection = runtimeSelection(o.runtime);
   const registry = o.registry ? o.runtime.registry ?? await extensionRegistry.load<RegistryService>("registry-service", "builtin") : undefined;
@@ -235,8 +249,14 @@ async function openAuthServiceLane(o: {
     ...(endpoints.option !== undefined ? { serviceEndpoints: endpoints.option } : {}),
     localManager: () => loadManagerInstanceIdentity(root, space),
     eventPayloadsWithheld: o.runtime.eventPayloadsWithheld,
+    removedAgentAnswers: o.runtime.removedAgentAnswers,
+    standingChannelAccess: o.runtime.standingChannelAccess,
     ...(selection !== undefined ? { interactiveManagerSelection: selection } : {}),
     ...(o.runtime.runCancelLimits !== undefined ? { runCancelLimits: o.runtime.runCancelLimits } : {}),
+    ...(o.runtime.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: o.runtime.liveRightsChannelPolicy } : {}),
+    ...(o.runtime.liveChannelAdmission !== undefined ? { liveChannelAdmission: o.runtime.liveChannelAdmission } : {}),
+    ...(o.runtime.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: o.runtime.liveManagerAdmissionSource } : {}),
+    ...(o.runtime.checkedEndpointIngress !== undefined ? { checkedEndpointIngress: o.runtime.checkedEndpointIngress } : {}),
     ...(registry !== undefined ? { registry, ...(o.runtime.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: o.runtime.registryCredentialTtlSeconds } : {}) } : {}),
     ...(o.limits !== undefined ? { calloutLimits: o.limits } : {}),
     log,
@@ -293,7 +313,10 @@ async function runAuthServiceHost(args: { manifest: string; server: string; root
     startup: "servable",
     open: (space, entry) => openAuthServiceLane({
       space, server, root, secrets, hostedStore: store !== undefined, publicFace: entry.publicFace,
-      serviceEndpoints: entry.serviceEndpoints, registry: entry.registry === true, runtime: args.runtime, log: (l) => log(`[${space}] ${l}`),
+      serviceEndpoints: entry.serviceEndpoints, admitServiceRequests: entry.admitServiceRequests,
+      registry: entry.registry === true, runtime: args.runtime,
+      // The line of an answered connect names its space itself, in the one format operators parse.
+      log: (l) => log(l.startsWith("auth callout: ") ? l : `[${space}] ${l}`),
       ...(args.limits !== undefined ? { limits: args.limits } : {}),
     }),
     label: "auth service host",
@@ -314,6 +337,10 @@ async function runAuthServiceHost(args: { manifest: string; server: string; root
 /** An embedded auth-service context: what `runAuthService` writes to `auth-service.json` (the
  *  loopback URL, the public URL and the capability) plus the hosted lifecycle handle. */
 export interface AuthServiceHandle extends HostedServiceHandle {
+  /** Trusted in-process surface; the embedding host verifies the reviewer's sign-in. */
+  liveRights?: AuthAuthorityPlane["liveRights"];
+  /** Leader-served routing state for host-side delegated launch admission. */
+  resolvePluginChannelState: AuthAuthorityPlane["resolvePluginChannelState"];
   /** Trusted host door. The embedder authenticates the space operator or same-account owner. */
   deregisterEndpoint: AuthAuthorityPlane["deregisterEndpoint"];
   /** Settles after clean-close ordering and every owned connection's terminal closed signal.
@@ -425,6 +452,14 @@ export async function startAuthService(inputs: HostedContextInputs & {
   toolResultConsents?: ToolResultConsentSignerOptions;
   /** Default off. Forwarded unchanged to {@link openAuthAuthorityPlane}. No CLI flag sets it. */
   serviceEndpoints?: OpenAuthAuthorityPlaneOptions["serviceEndpoints"];
+  liveRightsChannelPolicy?: AuthServiceRuntimeOptions["liveRightsChannelPolicy"];
+  standingChannelAccess?: AuthServiceRuntimeOptions["standingChannelAccess"];
+  removedAgentAnswers?: AuthServiceRuntimeOptions["removedAgentAnswers"];
+  liveChannelAdmission?: AuthServiceRuntimeOptions["liveChannelAdmission"];
+  liveManagerAdmissionSource?: AuthServiceRuntimeOptions["liveManagerAdmissionSource"];
+  checkedEndpointIngress?: AuthServiceRuntimeOptions["checkedEndpointIngress"];
+  /** Enables the Manager v1 freshness handshake for this account and space. */
+  managerCapabilityAuthority?: OpenAuthAuthorityPlaneOptions["managerCapabilityAuthority"];
   /** Default off. Auth hosts this registry using this context's own assigned secret store. */
   registry?: RegistryService;
   /** Trusted-host-only credential lifetime for registry renewal rehearsal, 5..900 seconds. */
@@ -435,6 +470,17 @@ export async function startAuthService(inputs: HostedContextInputs & {
   /** Trusted-host only: connects a minute per actor, per owner and per client host whose bearer
    *  does not verify. Absent fields keep the defaults, 60, 600 and 60. No CLI flag sets it. */
   connectLimits?: Partial<ConnectLimits>;
+  /** Private broker fault rehearsal. The daemon CLI does not set it. */
+  probeDisplayLabelWriter?: OpenAuthAuthorityPlaneOptions["probeDisplayLabelWriter"];
+  /** Synthetic service host probes. The daemon CLI does not set them. */
+  probeServiceHost?: OpenAuthAuthorityPlaneOptions["probeServiceHost"];
+  /** Trusted-host only. Forwarded unchanged to {@link openAuthAuthorityPlane}, which bounds it to
+   *  100..3600000 ms. Absent: the 30 s default. No CLI flag and no request field sets it. */
+  sessionSweepMs?: number;
+  /** Where the lane's own lines go. Absent: `console.error`. The plane already takes one; declaring
+   *  it here is what lets a caller read the lines the service emits, such as the expiry sweep's
+   *  report of a row it could not act on, instead of only the state the sweep leaves behind. */
+  log?: (line: string) => void;
 }): Promise<AuthServiceHandle> {
   if (!inputs.context?.accountPublicKey || !inputs.context.lifecycleUid || !inputs.space || !inputs.servers || !inputs.stateDir)
     throw new Error("auth-service: hosted context needs an account, lifecycle, space, server and stateDir");
@@ -477,10 +523,21 @@ export async function startAuthService(inputs: HostedContextInputs & {
     ...(inputs.issuerSessionTtlSeconds !== undefined ? { issuerSessionTtlSeconds: inputs.issuerSessionTtlSeconds } : {}),
     ...(inputs.toolResultConsents !== undefined ? { toolResultConsents: inputs.toolResultConsents } : {}),
     ...(inputs.serviceEndpoints !== undefined ? { serviceEndpoints: inputs.serviceEndpoints } : {}),
+    ...(inputs.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: inputs.liveRightsChannelPolicy } : {}),
+    standingChannelAccess: inputs.standingChannelAccess,
+    ...(inputs.liveChannelAdmission !== undefined ? { liveChannelAdmission: inputs.liveChannelAdmission } : {}),
+    ...(inputs.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: inputs.liveManagerAdmissionSource } : {}),
+    ...(inputs.checkedEndpointIngress !== undefined ? { checkedEndpointIngress: inputs.checkedEndpointIngress } : {}),
+    ...(inputs.managerCapabilityAuthority !== undefined ? { managerCapabilityAuthority: inputs.managerCapabilityAuthority } : {}),
     ...(inputs.registry !== undefined ? { registry: inputs.registry } : {}),
     ...(inputs.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: inputs.registryCredentialTtlSeconds } : {}),
     ...(inputs.calloutLimits !== undefined ? { calloutLimits: inputs.calloutLimits } : {}),
     ...(inputs.connectLimits !== undefined ? { connectLimits: inputs.connectLimits } : {}),
+    ...(inputs.probeDisplayLabelWriter !== undefined ? { probeDisplayLabelWriter: inputs.probeDisplayLabelWriter } : {}),
+    ...(inputs.probeServiceHost !== undefined ? { probeServiceHost: inputs.probeServiceHost } : {}),
+    ...(inputs.sessionSweepMs !== undefined ? { sessionSweepMs: inputs.sessionSweepMs } : {}),
+    ...(inputs.removedAgentAnswers !== undefined ? { removedAgentAnswers: inputs.removedAgentAnswers } : {}),
+    ...(inputs.log !== undefined ? { log: inputs.log } : {}),
   });
   return { ...started.handle, readiness: (): HostedServiceState => ({ ...started.status(), context: inputs.context }) };
 }
@@ -492,6 +549,8 @@ type AuthContextEnd = { kind: "fenced"; cause: string } | { kind: "broker"; caus
 type AuthContextStatus = { state: "ready" | "draining" } | { state: "unavailable"; cause: string };
 
 interface AuthContextOptions extends AuthServiceRuntimeOptions {
+  probeServiceHost?: OpenAuthAuthorityPlaneOptions["probeServiceHost"];
+  probeDisplayLabelWriter?: OpenAuthAuthorityPlaneOptions["probeDisplayLabelWriter"];
   toolResultConsents?: ToolResultConsentSignerOptions;
   space: string;
   server: string;
@@ -502,6 +561,7 @@ interface AuthContextOptions extends AuthServiceRuntimeOptions {
   hostedStore: boolean;
   publicFace?: PublicFaceInput;
   localManager: () => ManagerInstanceIdentity | undefined;
+  localPolicy?: AuthDaemonLifecycle["localPolicy"];
   /** Present only for a hosted context: the assigned account the loaded data account must match. */
   context?: HostedContextKey;
   /** Present only for a hosted platform composition: builds the platform control door. */
@@ -510,15 +570,50 @@ interface AuthContextOptions extends AuthServiceRuntimeOptions {
   standingRenewableTtlSeconds?: number;
   issuerSessionTtlSeconds?: number;
   serviceEndpoints?: OpenAuthAuthorityPlaneOptions["serviceEndpoints"];
+  managerCapabilityAuthority?: OpenAuthAuthorityPlaneOptions["managerCapabilityAuthority"];
   calloutLimits?: AuthCalloutLimits;
   connectLimits?: Partial<ConnectLimits>;
   /** Diagnostics sink. Default `console.error`. */
   log?: (line: string) => void;
 }
 
-async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<AuthServiceHandle, "readiness">; status(): AuthContextStatus; ended: Promise<AuthContextEnd>; abandon(): Promise<void> }> {
-  const { space, server, dir, secrets, port } = o;
-  const log = o.log ?? ((l: string) => console.error(l));
+/** Stop HTTP admission and let accepted requests settle before closing idle or stuck connections. */
+async function closeServer(srv: ReturnType<typeof createServer> | undefined): Promise<void> {
+  if (srv === undefined || !srv.listening) return;
+  const closed = new Promise<void>((resolve) => srv.close(() => resolve()));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { await Promise.race([closed, new Promise<void>((resolve) => { timer = setTimeout(resolve, PUBLIC_DEADLINE_MS); })]); }
+  finally { clearTimeout(timer); }
+  srv.closeAllConnections();
+  await closed;
+}
+
+function drainingCallout(
+  unavailable: () => boolean, flushing: () => Promise<void>,
+): () => Promise<void> {
+  let calloutDrained = false;
+  return async () => {
+    if (calloutDrained || unavailable()) return;
+    calloutDrained = true;
+    return flushing();
+  };
+}
+
+async function openLocalPolicy(o: AuthContextOptions, account: string, nc: NatsConnection, plane: AuthAuthorityPlane) {
+  if (o.localPolicy !== undefined) {
+    if (o.hostedStore || o.localPolicy.account !== account || o.localPolicy.space !== o.space)
+      throw new Error("local policy placement does not match the auth service");
+    const calloutConnection = nc;
+    const { startLocalPolicyService } = await import("./local-policy-service.js");
+    return await startLocalPolicyService({ ...o.localPolicy, stateDir: o.dir, assertServing: () => {
+      plane.assertServing();
+      if (calloutConnection.isClosed() || calloutConnection.isDraining()) throw new Error("local auth authority is unavailable");
+    } });
+  }
+}
+
+async function loadContextMaterial(o: AuthContextOptions) {
+  const { space, dir, secrets } = o;
   const keys = await loadServiceKeys(secrets, space);
   const callout = await loadCalloutAuth(secrets, space);
   const issuer = await loadIssuer(secrets, space);
@@ -540,6 +635,13 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     throw new Error(`auth-service: issuer pin ${issuer.issuer} does not match space "${space}"`);
   if (o.context !== undefined && keys.dataAccount.pub !== o.context.accountPublicKey)
     throw new Error("auth-service: the store's data account does not match the assigned hosted context");
+  return { keys, callout, issuer, ownerSecret, idp };
+}
+
+async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<AuthServiceHandle, "readiness">; status(): AuthContextStatus; ended: Promise<AuthContextEnd>; abandon(): Promise<void> }> {
+  const { space, server, dir, secrets, port } = o;
+  const log = o.log ?? ((l: string) => console.error(l));
+  const { keys, callout, issuer, ownerSecret, idp } = await loadContextMaterial(o);
 
   if (!(await isReachable(server, { creds: callout.calloutCreds })))
     throw new Error(`auth-service: can't reach the broker at ${server} with the callout creds - is the mesh up (with the callout account preloaded)?`);
@@ -558,33 +660,33 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     log,
     localManager: o.localManager,
     eventPayloadsWithheld: o.eventPayloadsWithheld,
+    standingChannelAccess: o.standingChannelAccess,
     ...(o.interactiveManagerSelection !== undefined ? { interactiveManagerSelection: o.interactiveManagerSelection } : {}),
     ...(o.runCancelLimits !== undefined ? { runCancelLimits: o.runCancelLimits } : {}),
     ...(o.standingRenewableTtlSeconds !== undefined ? { standingRenewableTtlSeconds: o.standingRenewableTtlSeconds } : {}),
     ...(o.issuerSessionTtlSeconds !== undefined ? { issuerSessionTtlSeconds: o.issuerSessionTtlSeconds } : {}),
     ...(o.serviceEndpoints !== undefined ? { serviceEndpoints: o.serviceEndpoints } : {}),
+    ...(o.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: o.liveRightsChannelPolicy } : {}),
+    ...(o.liveChannelAdmission !== undefined ? { liveChannelAdmission: o.liveChannelAdmission } : {}),
+    ...(o.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: o.liveManagerAdmissionSource } : {}),
+    ...(o.checkedEndpointIngress !== undefined ? { checkedEndpointIngress: o.checkedEndpointIngress } : {}),
+    ...(o.managerCapabilityAuthority !== undefined ? { managerCapabilityAuthority: o.managerCapabilityAuthority } : {}),
+    sessionCalloutTimeoutMs: o.calloutLimits?.authTimeoutMs ?? 2000,
+    ...(o.sessionSweepMs !== undefined ? { sessionSweepMs: o.sessionSweepMs } : {}),
     ...(o.registry !== undefined ? { registry: o.registry, registryStore: secrets } : {}),
     ...(o.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: o.registryCredentialTtlSeconds } : {}),
+    ...(o.probeDisplayLabelWriter !== undefined ? { probeDisplayLabelWriter: o.probeDisplayLabelWriter } : {}),
+    ...(o.probeServiceHost !== undefined ? { probeServiceHost: o.probeServiceHost } : {}),
   }, onConnection);
   let nc: NatsConnection | undefined;
   let http: ReturnType<typeof createServer> | undefined;
   let publicHttp: ReturnType<typeof createServer> | undefined;
-  // Stop admission, let accepted requests settle within the public request deadline, then cut
-  // whatever is still open so a stuck client cannot hold this context's close forever.
-  const closeServer = async (srv: ReturnType<typeof createServer> | undefined): Promise<void> => {
-    if (srv === undefined || !srv.listening) return;
-    const closed = new Promise<void>((r) => srv.close(() => r()));
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([closed, new Promise<void>((r) => { timer = setTimeout(r, PUBLIC_DEADLINE_MS); })]);
-    clearTimeout(timer);
-    srv.closeAllConnections();
-    await closed;
-  };
+  let localPolicy: Awaited<ReturnType<typeof startLocalPolicyService>> | undefined;
   try {
     // ---- Plane 2: the callout, on its own callout-account connection ----
     nc = await dialerFor(server)({
       servers: server,
-      authenticator: credsAuthenticator(new TextEncoder().encode(callout.calloutCreds)),
+      authenticator: nativeCredsAuthenticator(callout.calloutCreds),
       name: `cotal:auth-service:${space}`,
     });
     onConnection(nc, `cotal:auth-service:${space}`);
@@ -592,7 +694,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     // One limiter for the callout and the exchange: an actor whose connects are refused is refused a
     // fresh bearer too.
     const connectLimiter = new ConnectLimiter(o.connectLimits);
-    serveCallout(nc as never, {
+    const calloutService = serveCallout(nc as never, {
       eventPayloadsWithheld: o.eventPayloadsWithheld,
       space,
       dir,
@@ -600,13 +702,18 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       dataAccount: { pub: keys.dataAccount.pub, signingSeed: keys.dataAccount.signingSeed },
       issuer,
       hooks: plane,
+      liveChannelAdmission: o.liveChannelAdmission?.checkedEndpointReady ? { ...o.liveChannelAdmission,
+        checkedEndpointReady: async target => plane.checkedEndpointReady?.() === true && await o.liveChannelAdmission?.checkedEndpointReady?.(target) === true,
+      } : o.liveChannelAdmission,
       ...(serviceCallout !== undefined ? { serviceAuthority: serviceCallout } : {}),
       connectLimiter,
       ...(o.calloutLimits !== undefined ? { limits: o.calloutLimits } : {}),
+      log,
     });
     // The subscription must be ON the broker before readiness is signaled — an `up` that recorded a
     // usable user mesh while the SUB was still in flight would intermittently deny first connects.
     await nc.flush();
+    localPolicy = await openLocalPolicy(o, keys.dataAccount.pub, nc, plane);
 
     // ---- Plane 1: the exchange + JWKS, loopback HTTP ----
     const bridgeIdp = { issuer: idp.issuer, audience: idp.audience, key: pinnedJwksResolver(idp.jwksUri) };
@@ -634,19 +741,29 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     const serviceEngine = plane.serviceEndpointHost !== undefined ? serviceHostEngineOf(plane.serviceEndpointHost) : undefined;
     const ctx: HandlerCtx = {
       connectLimiter,
+      ...(o.liveChannelAdmission === undefined ? {} : { liveChannelAdmission: o.liveChannelAdmission }),
+      readManagedChannelAccess: plane.readManagedChannelAccess,
+      readAdmittedChannelAccess: plane.readAdmittedChannelAccess,
+      ...(plane.liveRights !== undefined ? { liveRights: plane.liveRights } : {}),
       ...(issueToolResultConsent ? { issueToolResultConsent } : {}),
-      ...(serviceEngine !== undefined ? { serviceAuthority: { space, accountPublicKey: keys.dataAccount.pub, engine: serviceEngine, material: issuer } } : {}),
+      ...(serviceEngine !== undefined ? { serviceAuthority: { space, accountPublicKey: keys.dataAccount.pub, engine: serviceEngine, material: issuer,
+        ...(plane.admitServiceRequest ? { admitRequest: plane.admitServiceRequest } : {}),
+        ...(plane.checkedEndpoint ? { checkedEndpoint: plane.checkedEndpoint } : {}) } } : {}),
       ...(plane.serviceEndpointHost !== undefined ? { serviceHost: plane.serviceEndpointHost } : {}),
       issuer,
       bridge,
       bridgeIdp,
       ownerSecret,
       authorizeActor,
+      releasePolicy: plane.releasePolicy,
       managerServiceAuthority: plane.issueManagerServiceAuthority,
       deregisterEndpoint: plane.deregisterEndpoint,
       maintainRemoteManager: plane.maintainRemoteManager,
       validateRetainedAgent: plane.validateRetainedAgent,
+      readRetainedRootExpiresAt: plane.readRetainedRootExpiresAt,
+      readRetainedLifecycleHead: plane.readRetainedLifecycleHead,
       verifyManagedAgentEnrollment: plane.verifyManagedAgentEnrollment,
+      commitManagedAgentEnrollment: plane.commitManagedAgentEnrollment,
       verifyManagedAgentPrepareRetirement: plane.verifyManagedAgentPrepareRetirement,
       verifyManagedAgentRuntime: plane.verifyManagedAgentRuntime,
       enrollManagedAgent: (args) => {
@@ -657,6 +774,8 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       prepareManagedAgentRetirement: plane.prepareManagedAgentRetirement,
       scanManagerGoalIndex: plane.scanManagerGoalIndex,
       authorizeManagerAdmin: plane.authorizeManagerAdmin,
+      authorizeManagerCapability: plane.authorizeManagerCapability,
+      authorizeManagerSkills: plane.authorizeManagerSkills,
       authorizeManagerParticipation: plane.authorizeManagerParticipation,
       admitManagerRun: plane.admitManagerRun,
       submitManagerRun: plane.submitManagerRun,
@@ -673,7 +792,9 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       badCaps,
       space,
       dir,
+      removedAgentAnswers: o.removedAgentAnswers,
       mintConnectCredential: plane.mintConnectCredential,
+      resolvePluginChannelState: plane.resolvePluginChannelState,
       selectManagerInstance: plane.selectManagerInstance,
       listManagerInstances: plane.listManagerInstances,
       verifySession: plane.verifySession,
@@ -687,6 +808,8 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       loopback.once("error", reject);
       loopback.listen(port, "127.0.0.1", () => resolvePort());
     });
+    const stopRemovedAgents = openRemovedAgents(dir, o.removedAgentAnswers === true, log);
+    loopback.once("close", stopRemovedAgents);
     const addr = loopback.address();
     const boundPort = typeof addr === "object" && addr ? addr.port : port;
     const url = `http://127.0.0.1:${boundPort}`;
@@ -728,6 +851,8 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     let closePromise: Promise<void> | undefined;
     let closeAdmission: Promise<void> | undefined;
     let closeStarted = false;
+    const drainCallout = drainingCallout(() => state === "unavailable" || callNc.isClosed(),
+      () => flushDrainingCallout(calloutService, callNc, plane.fenced, o.calloutLimits?.authTimeoutMs ?? 2000, log, space));
     // The readiness reader: one standing connection pinned to the assigned instance, replaced when
     // the assignment names another instance.
     let reader: { instanceId: string; caller: EpCaller; client: Promise<AuthorityClient> } | undefined;
@@ -737,12 +862,15 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       if (state === "ready") state = "draining";
       const flight = (async () => {
         const admissionFlight = closeAdmission ??= (async () => {
-          await Promise.all([closeServer(http), closeServer(publicHttp)]);
+          await Promise.all([closeServer(http), closeServer(publicHttp), localPolicy?.close()]);
           await reader?.client.then((c) => c.close(), () => {});
         })();
+        const [admission] = await Promise.allSettled([admissionFlight, drainCallout()]);
         let admissionFailure: unknown;
-        try { await admissionFlight; }
-        catch (e) { admissionFailure = e; if (closeAdmission === admissionFlight) closeAdmission = undefined; }
+        if (admission.status === "rejected") {
+          admissionFailure = admission.reason;
+          if (closeAdmission === admissionFlight) closeAdmission = undefined;
+        }
         let planeFailure: unknown;
         try { await plane.close(); } catch (e) { planeFailure = e; }
         let calloutFailure: unknown;
@@ -775,19 +903,9 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     const platformControl = o.platformControl;
     const host = platformControl?.host;
     // The human route's retained-validation composition, for the platform holder.
-    const validateRetainedForHolder = async (holder: Extract<ManagerAuthorityHolder, { holder: "platform" }>, request: RemoteRetainedAgentValidationRequest) => {
-      const retained = await plane.validateRetainedAgent({ ...holder, request });
-      const authority = await validateRetainedManagedAgent({
-        store: secrets,
-        dir,
-        space,
-        owner: retained.target.owner,
-        actor: retained.target.actor,
-        actorToken: retained.actorToken,
-        sentinelCreds: retained.sentinelCreds,
-      });
-      return completeRemoteRetainedAgentValidation(retained, holder.owner, authority);
-    };
+    const validateRetainedForHolder = async (holder: Extract<ManagerAuthorityHolder, { holder: "platform" }>, request: RemoteRetainedAgentValidationRequest) =>
+      settleRetainedAgentValidation({ store: secrets, dir, space, readLifecycleHead: plane.readRetainedLifecycleHead, readRootExpiry: plane.readRetainedRootExpiresAt, log },
+        await plane.validateRetainedAgent({ ...holder, request }), holder.owner);
     const refuseUnlessReady = () => {
       if (state !== "ready" || closePromise !== undefined)
         throw new EpEnvelopeError("unavailable", "auth-service context is not ready");
@@ -825,12 +943,14 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     };
     const service: Omit<AuthServiceHandle, "readiness"> = {
       deregisterEndpoint: (request, granter) => { refuseUnlessReady(); return plane.deregisterEndpoint(request, granter); },
+      resolvePluginChannelState: (requestedSpace) => { refuseUnlessReady(); return plane.resolvePluginChannelState(requestedSpace); },
       url,
       ...(publicUrl !== undefined ? { publicUrl } : {}),
       cap,
       closed: owned.closed,
       connections: () => owned.connections(),
       ...(plane.serviceEndpointHost !== undefined ? { serviceEndpointHost: hostedServiceEndpoints(plane.serviceEndpointHost, refuseUnlessReady) } : {}),
+      ...(plane.liveRights !== undefined ? { liveRights: plane.liveRights } : {}),
       ...(o.platformSupervisor !== undefined ? {
         platformSupervisorAuthority: async (owner: string) => {
           refuseUnlessReady();
@@ -908,6 +1028,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
      *  leave the claim row as the failed close left it. */
     const abandon = async (): Promise<void> => {
       for (const srv of [http, publicHttp]) if (srv?.listening) { srv.closeAllConnections(); srv.close(); }
+      await localPolicy?.close().catch(() => {});
       await owned.closeRemaining().catch(() => {});
       owned.complete();
     };
@@ -916,6 +1037,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     // A failed start releases only what THIS context acquired, in reverse order.
     await closeServer(publicHttp).catch(() => {});
     await closeServer(http).catch(() => {});
+    await localPolicy?.close().catch(() => {});
     await nc?.close().catch(() => {});
     await plane.close().catch((r: unknown) => log(r instanceof Error ? r.message : String(r)));
     throw e;

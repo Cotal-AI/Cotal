@@ -1,11 +1,14 @@
-import { bindGoal, canonicalJson, clearGoalIndex, commitGoalResult, createGoal, DEV_OWNER, EpEnvelopeError, goalAlreadyTerminal, goalRefOf, oneLine, parsePrincipalKey, readGoalIndex, readGoalResult, readGoalSpec, recordGoalIndex, rejectionText, settleGoalUncertain, submissionFingerprint } from "@cotal-ai/core";
+import { bindGoal, canonicalJson, clearGoalIndex, commitGoalResult, createGoal, DEV_OWNER, EpEnvelopeError, firstCommandId, goalAlreadyTerminal, goalRefOf, oneLine, parsePrincipalKey, readGoalIndex, readGoalResult, readGoalSpec, recordGoalIndex, rejectionText, settleGoalUncertain, submissionFingerprint } from "@cotal-ai/core";
 import type { ControlReply, EpErrorCode, EpServeContext, GoalIndexEntry, GoalRef } from "@cotal-ai/core";
 import type { Manager } from "./manager.js";
-import type { SpawnAcceptance, SpawnHooks } from "./seat-types.js";
+import type { GoalWriter } from "./goal-writer.js";
+import type { SpawnAcceptance, SpawnHooks, SpawnOutcome } from "./seat-types.js";
+import { failedStartData } from "./start-failure.js";
 import { caughtEnvelope, goalKey } from "./turn-relay.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
+import { heldSeatDiagnosticReported } from "./resume.js";
 
 /** The failed terminal a post-accept fallback commits for `error` and `source`'s optional details.
  *  `commitGoalResult` refuses a payload that is not interchangeable JSON, and this terminal must commit
@@ -28,6 +31,8 @@ function failedTerminal(error: string, source: { details?: unknown } | undefined
 /** What {@link SpawnGoal} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface SpawnGoalDeps {
+  /** The goals whose acceptance is under way, the relay's turns among them. */
+  accepts: () => Manager["turnRelay"]["accepts"];
   agentGoals: () => Manager["agentGoals"];
   onceWatched: () => Manager["onceWatched"];
   acceptOnceTurn: (...args: Parameters<Manager["acceptOnceTurn"]>) => ReturnType<Manager["acceptOnceTurn"]>;
@@ -42,6 +47,7 @@ export interface SpawnGoalDeps {
  *  field the Manager assigns later is current and a member a test replaces on the instance is the one that runs. */
 export function spawnGoalDeps(m: Manager): SpawnGoalDeps {
   return {
+    accepts: () => m["turnRelay"].accepts,
     agentGoals: () => m["agentGoals"],
     onceWatched: () => m["onceWatched"],
     acceptOnceTurn: (...args) => m["acceptOnceTurn"](...args),
@@ -71,13 +77,14 @@ export class SpawnGoal {
   private executionRefusal(...args: Parameters<Manager["executionRefusal"]>): ReturnType<Manager["executionRefusal"]> { return this.deps.executionRefusal(...args); }
   private settleOnceTurn(...args: Parameters<Manager["settleOnceTurn"]>): ReturnType<Manager["settleOnceTurn"]> { return this.deps.settleOnceTurn(...args); }
 
-  /** A spawn's refusal reaches only its caller's terminal, so the manager also writes one line for it
-   *  to its own log, naming the request ID the caller printed, the persona and the reason. */
+  /** A start refused before acceptance reaches only its caller. The Manager logs its request ID,
+   *  persona and reason. */
   async loggedSpawnRefusal<T>(ctx: EpServeContext, serve: () => Promise<T>): Promise<T> {
     try { return await serve(); }
     catch (e) {
+      if (heldSeatDiagnosticReported(this.state, rejectionText(e))) throw e;
       const persona = (ctx.request.args as { name?: unknown } | undefined)?.name;
-      console.error(oneLine(`! spawn request ${ctx.request.id} for persona "${String(persona ?? "")}" refused (${e instanceof EpEnvelopeError ? e.code : "error"}): ${rejectionText(e)}`));
+      console.error(oneLine(`! ${ctx.subject.command} request ${ctx.request.id} for persona "${String(persona ?? "")}" refused (${e instanceof EpEnvelopeError ? e.code : "error"}): ${rejectionText(e)}`));
       throw e;
     }
   }
@@ -98,7 +105,14 @@ export class SpawnGoal {
     // acceptance never races the sweep (settling a live goal mid-flight would steal its real terminal).
     if (!this.parts.goalWriter.goalReconcileDone)
       throw new EpEnvelopeError("unavailable", "the manager is still reconciling accepted goals at boot; retry shortly (SPEC 13.6)", undefined, "not-executed");
+    return await this.deps.accepts().join(goalKey(goalRefOf(ctx.subject, ctx.request.id)), ctx, () => this.acceptSpawnGoal(ctx, run, gw));
+  }
+
+  /** The acceptance {@link serveSpawnGoal} serves. */
+  private async acceptSpawnGoal(ctx: EpServeContext, run: (hooks: SpawnHooks) => Promise<ControlReply>, gw: NonNullable<GoalWriter["goalWriter"]>): Promise<SpawnAcceptance> {
     const goalId = ctx.request.id;
+    // Derived from the goal id, as the spawn door named it, so a retried spawn answers the same id.
+    const first = (ctx.request.args as { firstCommand?: unknown } | undefined)?.firstCommand !== undefined ? { firstCommand: { id: firstCommandId(goalId) } } : {};
     const { fingerprint } = submissionFingerprint(ctx.request as unknown, ctx.subject);
     const ref = goalRefOf(ctx.subject, goalId);
     const key = goalKey(ref);
@@ -120,7 +134,7 @@ export class SpawnGoal {
     if (accepted !== undefined) {
       if (accepted.fingerprint !== fingerprint)
         throw new EpEnvelopeError("failed-precondition", `goal "${goalId}" was accepted under a different submission; one goalId never carries two specs (SPEC 13.6)`, undefined, "not-executed");
-      return prior ?? this.cachedSpawnAcceptance(ref, goalId, fingerprint, executor);
+      return { ...(prior ?? await this.cachedSpawnAcceptance(ref, goalId, fingerprint, executor)), ...first };
     }
 
     let resolveAccept!: (a: SpawnAcceptance) => void;
@@ -149,6 +163,7 @@ export class SpawnGoal {
     let ownsGoal = false;
     // Set by onEffect. A refusal that arrives with it still false changed nothing.
     let effectStarted = false;
+    let redriveRetirement: (() => void) | undefined;
     // Set by onUndone: the host's code for a later refusal that left nothing behind.
     let undone: EpErrorCode | undefined;
     // The task of a once spawn, once accepted.
@@ -164,7 +179,7 @@ export class SpawnGoal {
     // Named rather than inlined into the hooks below so the H1 post-accept fallback drives THIS
     // path — one commit site, so the progress event, the index clear and the `agentGoals` cleanup
     // cannot drift between a normal outcome and a recovered one.
-    const onOutcome = async (o: { kind: "succeeded" | "failed" | "uncertain"; data?: unknown }): Promise<boolean> => {
+    const onOutcome = async (o: SpawnOutcome): Promise<boolean> => {
       // THE AUTHORITY CHECK, and the only one. An attempt that never won the bind provisioned
       // nothing and has no outcome to report: the goal belongs to whoever won it, in this
       // incarnation or a sibling. Refusing here rather than at each unwind site is the point --
@@ -187,7 +202,10 @@ export class SpawnGoal {
           this.emitGoalProgress(ref, epoch, { phase: "presence" });
           ({ fact } = await commitGoalResult(gw.ctx, { ref, now: Date.now(), cause: "complete", state: "succeeded", data: o.data, committer: { instanceId: this.managerInstanceId, epoch } }));
         } else if (o.kind === "failed") {
-          ({ fact } = await commitGoalResult(gw.ctx, { ref, now: Date.now(), cause: "complete", state: "failed", data: o.data, committer: { instanceId: this.managerInstanceId, epoch } }));
+          const now = Date.now();
+          const committer = { instanceId: this.managerInstanceId, epoch };
+          const data = failedStartData({ v: 1, goalId, fingerprint, state: "failed", committer, ts: now }, o.data, o.cause);
+          ({ fact } = await commitGoalResult(gw.ctx, { ref, now, cause: "complete", state: "failed", data, committer }));
         } else {
           // Forward the readiness detail as the terminal's reason: this manager owns the deadline,
           // so it owns what elapsing it MEANS. Absent, core commits its own generic line (#605).
@@ -273,6 +291,7 @@ export class SpawnGoal {
         resolveAccept(acceptance);
         this.emitGoalProgress(ref, epoch, { phase: "handoff" });
       },
+      onRegistered: () => this.emitGoalProgress(ref, epoch, { phase: "registered" }),
       onLaunched: () => this.emitGoalProgress(ref, epoch, { phase: "launched" }),
       onReadinessWindow: (value) => { readinessTimeoutMs = value; },
       onOutcome,
@@ -281,6 +300,7 @@ export class SpawnGoal {
       // `failed` that would race that `cancel` (first-terminal-fact-wins).
       onTerminalDeferred: () => { terminalEntered = true; },
       onEffect: () => { effectStarted = true; },
+      onRetirementRefusal: (redrive) => { redriveRetirement = redrive; },
       onUndone: (code) => { undone = code; },
       onOnce: async (task) => {
         try {
@@ -289,20 +309,21 @@ export class SpawnGoal {
           return accepted;
         } catch (e) {
           // The spawn goal is already bound, so its refusal is a terminal: nothing has launched.
-          await onOutcome({ kind: "failed", data: { error: `the once task was not accepted: ${rejectionText(e)}` } });
+          await onOutcome({ kind: "failed", cause: "launch-error", data: { error: `the once task was not accepted: ${rejectionText(e)}` } });
           throw e;
         }
       },
     });
     bg.then((reply) => {
       // Refused BEFORE onAccepted (hard-pin collision, capacity, persona-not-found) — no goal bound.
-      // Only a refusal before the first effect, or one whose effects were all removed, states
-      // `not-executed`; a later one, such as the alias gate that re-drives a teardown, leaves the
-      // outcome unknown.
+      // Only a refusal before this command's first effect, or one whose effects were all removed,
+      // states `not-executed`.
       if (acceptance === undefined) {
         const details = reply.details;
         const code = undone ?? reply.code ?? "failed-precondition";
         rejectAccept(new EpEnvelopeError(code as EpErrorCode, reply.error ?? "spawn refused at accept", details, effectStarted && undone === undefined ? undefined : "not-executed"));
+        // Let the reply's promise chain publish the refusal before starting the predecessor's teardown.
+        if (redriveRetirement) setImmediate(redriveRetirement);
         return;
       }
       // H1: `run` CATCHES its own body (a throw in buildLaunch/runtime.spawn) and RESOLVES `{ok:false}`
@@ -311,15 +332,15 @@ export class SpawnGoal {
       // the caller follows epe to a terminal that never comes, and the reconcile index that would
       // settle it is only swept at BOOT, so a manager that stays up never converges it.
       if (reply.ok === false && !terminalEntered)
-        return onOutcome({ kind: "failed", data: failedTerminal(reply.error ?? "spawn failed after accept", reply) });
+        return onOutcome({ kind: "failed", cause: "launch-error", data: failedTerminal(reply.error ?? "spawn failed after accept", reply) });
     }).catch((e) => {
       if (acceptance === undefined) { rejectAccept(e); return; }
       // Same obligation for a genuine rejection (one that escaped `run`'s own catch).
       if (!terminalEntered)
-        return onOutcome({ kind: "failed", data: failedTerminal(rejectionText(e), caughtEnvelope(e)) });
+        return onOutcome({ kind: "failed", cause: "launch-error", data: failedTerminal(rejectionText(e), caughtEnvelope(e)) });
       console.error(`! spawn-as-action async body for ${goalId}: ${rejectionText(e)}`);
     }).catch((e) => console.error(`! goal terminal fallback for ${goalId}: ${rejectionText(e)}`));
-    return acceptP;
+    return acceptP.then((a) => ({ ...a, ...first }));
   }
 
   /** H2: an acceptance served from a WINNER'S durable acceptance floor (the goal-index entry it

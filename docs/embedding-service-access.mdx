@@ -50,16 +50,16 @@ error text. Expiry has no clock tolerance.
 For a serving connection, the auth provider's `serviceEndpointRenewal({ store, dir, witness })` hook
 returns that loop as a bearer function. It is an `AuthProvider` method, not a package export. Pass
 its `bearer` as `EndpointOptions.bearer` and its `sentinelCreds` with it. The
-first pull activates on the signed-in login and every later pull renews on the stored renewal proof.
-If that proof has expired, as after a machine was off for more than a day, the next pull replays the
-same activate request on the signed-in login, which mints again while the root and the approval stand.
+first pull activates on the signed-in login. Later pulls renew on the stored proof while it is valid.
+If the proof has expired or the authority answers a renewal with `unauthenticated`, the pull replays
+the same activate request once using the signed-in login. The authority mints again while the root
+and approval stand.
 It keeps one activate and one renew requestId per witness, written to `store` before the first send,
 and replays them, with fresh material each time, for as long as the root and the approval allow.
-Concurrent pulls share one request. `credential()` is that same pull answering the validated
-`credential` result without its renewal proof, which never leaves the source, as a copy per caller;
-it is what `authorizeGuestServeGrant` takes. `bearer()` and `credential()` share one pull, so the
-two in flight together send one request under the same persisted ids, and an ended or closed
-source refuses both the same way. It owns no timer. A transport failure, `rate-limited`, a missing
+Concurrent `bearer()` and `credential()` calls share one pull, including any reactivation. Each
+`credential()` caller gets its own copy of the validated result for `authorizeGuestServeGrant`.
+The renewal proof stays in the source. An ended or closed source refuses both kinds of call.
+The source owns no timer. A transport failure, `rate-limited`, a missing
 or rejected sign-in, or a store failure leaves it `unavailable`, and the next pull replays the same
 request; any other denial from the space ends it, and later pulls send nothing. For record read,
 parse, create or write failures, the stock source reports `{ state: "unavailable", cause: "store" }`.

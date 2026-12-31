@@ -39,10 +39,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { CotalEndpoint, seedChannelRegistry, isReachable, unicastSubject, parsePrincipalKey } from "@cotal-ai/core";
 import { connect as rawConnect } from "@nats-io/transport-node";
-import { MeshAgent, startControlServer, cotalToolSpecs, type InboxItem } from "../../connector-core/dist/index.js";
+import { AUTOMATIC_QUEUE_STALL_MS, MeshAgent, registerCotalGatewayTools, registerCotalTools, startControlServer, cotalToolSpecs, type InboxItem } from "../../connector-core/dist/index.js";
+import { MAX_IN_FLIGHT } from "../../connector-core/dist/agent-inbox-model.js";
 import { createClaudeHandle, createWakePolicy } from "../src/hooks.js";
+import { createSessionGate } from "../src/session-gate.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, controlTranscriptMac, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -87,6 +92,7 @@ const agent = new MeshAgent({
   id: "otto",
   kind: "agent",
   role: "generalist",
+  connector: "claude",
   servers,
   subscribe: ["team"],
   allowSubscribe: ["team"],
@@ -114,9 +120,21 @@ const wake = createWakePolicy(
   () => {},
 );
 
+// ---- the command module's side: a second policy that submits prompts, for the cells that turn it on -----
+const submitted: string[] = [];
+let moduleOn = false;
+/** Lets Claude Code answer the prompt it was given last. */
+let answerSubmit = (): void => {};
+const byCommand = createWakePolicy(agent, async () => {}, () => {}, () => moduleOn
+  ? (text) => { submitted.push(text); return new Promise<void>((resolve) => { answerSubmit = resolve; }); }
+  : undefined);
+
 // ---- the hook side: the SHIPPED handler behind the SHIPPED control server ---------------------
 // Wired to the wake policy as `mcp.ts` wires it: a frame that surfaces an item spends its nudge.
-const claude = createClaudeHandle({ surfaced: (items) => wake.surfaced(items) });
+const claude = createClaudeHandle({
+  surfaced: (items) => { wake.surfaced(items); byCommand.surfaced(items); },
+  wakePromptSeen: (spent) => byCommand.promptSeen(spent),
+});
 const inboxSpec = cotalToolSpecs(agent.config, "claude-code", undefined, undefined, claude.inboxDeliveryNote).find((s) => s.name === "cotal_inbox")!;
 const controlServer = startControlServer(agent, { path: socketPath, token: TOKEN, version: 1 }, claude.handle, {
   onReply: claude.onReply,
@@ -226,6 +244,110 @@ const dmOtto = async (text: string): Promise<void> => {
 /** Pending count for a specific message body — the honest "is it still recoverable" question. */
 const stillPending = (text: string): boolean => agent.peekInbox("all").some((i: InboxItem) => i.text.includes(text));
 
+async function nativeStallNotice(expected: string): Promise<void> {
+  const native = createClaudeHandle({ delivery: false });
+  await native.handle(agent, { hook_event_name: "UserPromptSubmit" });
+  check("native lifecycle hooks do not become a second delivery owner when stalled",
+    Object.keys(await native.handle(agent, { hook_event_name: "PostToolBatch" })).length === 0);
+
+  const connection = { id: "claude-native-stall", agent, config: agent.config };
+  const server = new McpServer({ name: "claude-native-stall", version: "0.0.0" });
+  registerCotalGatewayTools(server, {
+    account: () => "claude-smoke",
+    open: async () => connection,
+    find: async (_, id) => id === connection.id ? connection : undefined,
+    close: async () => false,
+  }, "claude-local", { wake: { signal: () => true, listening: () => "Inline reader attached", inboxNotice: () => false } });
+  const client = new Client({ name: "claude-native-stall-client", version: "0.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+  try {
+    const result = await client.callTool({ name: "cotal_status", arguments: { connection_id: connection.id } });
+    check("a stalled native session reports pending messages independently of its inline reader",
+      !result.isError && (result.content as Array<{ text?: string }>).some((part) => part.text === expected));
+  } finally {
+    await client.close();
+    await server.close();
+  }
+}
+
+async function stalledAutomaticDelivery(): Promise<void> {
+  const batch = (scope: Record<string, unknown> = {}) => ({ hook_event_name: "PostToolBatch", ...scope });
+  const scope = (p: InboxItem) => p.text.includes("aged queue");
+  const roster = () => pub.getRoster().find((p) => p.card.id === ottoId);
+  const tooLarge = `aged queue oversized ${"x".repeat(10_000)}`;
+  const short = "aged queue short message";
+  await fireHookViaRealRelay({ hook_event_name: "UserPromptSubmit" });
+  const activity = `working on the request ${"x".repeat(200)}`;
+  await agent.setActivity(activity);
+  await dmOtto(tooLarge);
+  await dmOtto(short);
+  await waitFor("both automatic DMs", () => stillPending(tooLarge) && stillPending(short));
+  check("a healthy tool batch does not change automatic delivery timing", !injected((await fireHookViaRealRelay(batch())).stdout));
+
+  // Advance only the inbox clock of deliveries that actually arrived from the broker.
+  const slots = (agent as unknown as { inboxState: { inbox: { item: InboxItem; receivedAt: number }[] } }).inboxState.inbox;
+  for (const slot of slots.filter((p) => scope(p.item))) slot.receivedAt -= AUTOMATIC_QUEUE_STALL_MS + 1_000;
+  const head = agent.oldestAutomaticReceivedAt()!;
+  const notice = `2 Cotal messages are waiting. The oldest has been queued since ${new Date(head).toISOString()}. Read them with \`cotal_inbox\`.`;
+  // Previous tests may have drained the head recently. Age that local progress mark too.
+  const inbox = (agent as unknown as { inboxState: { _lastAutomaticHeadDrainedAt?: number } }).inboxState;
+  if (inbox._lastAutomaticHeadDrainedAt !== undefined) inbox._lastAutomaticHeadDrainedAt = head;
+  check("transport stays live while the queue is stalled", agent.connectionState === "stalled" && agent.transportConnected);
+  await waitFor("sender-visible queue activity without a hook", () => /inbound: 2 automatic queued/.test(roster()?.activity ?? ""));
+  check("the roster retains normal activity and working status beside the queue notice",
+    roster()?.status === "working" && roster()?.activity === `inbound: 2 automatic queued, oldest since ${new Date(head).toISOString()} · ${activity}`);
+  const subagent = await fireHookViaRealRelay(batch({ agent_id: "child" }));
+  check("a stalled subagent batch does not surface the main session's inbox", !injected(subagent.stdout) && stillPending(short));
+  await nativeStallNotice(notice);
+
+  const server = new McpServer({ name: "claude-stalled-inbox-smoke", version: "0.0.0" });
+  registerCotalTools(server, agent, agent.config, "claude-code");
+  const client = new Client({ name: "claude-stalled-inbox-smoke-client", version: "0.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+  try {
+    const status = await client.callTool({ name: "cotal_status", arguments: {} });
+    const content = status.content as Array<{ type: string; text?: string }>;
+    check("MCP reports the stall without a hook and does not drain either DM",
+      !status.isError && content[0]?.text?.startsWith("Status: working") === true &&
+      content.some((part) => part.text === notice) &&
+      stillPending(tooLarge) && stillPending(short));
+
+    // Fill the existing hold limit with simulated outstanding frames. The notice needs no hold.
+    const occupied = Array.from({ length: MAX_IN_FLIGHT }, (_, i) => `other-frame-${i}`);
+    assert(agent.holdInFlight(occupied));
+    try {
+      const held = await fireHookViaRealRelay(batch());
+      check("a stalled batch reports an unavailable delivery hold without consuming the DM",
+        injected(held.stdout) === notice && stillPending(short));
+    } finally {
+      agent.releaseInFlight(occupied);
+    }
+
+    const dropped = await fireHook(batch(), { dropReply: true });
+    check("an abandoned stalled tool batch leaves the DM available", dropped === undefined && stillPending(short));
+    const main = await fireHookViaRealRelay(batch());
+    check("a stalled main tool batch carries the whole short DM and leaves the oversized one queued",
+      main.code === 0 && injected(main.stdout).includes(short) && !injected(main.stdout).includes(tooLarge) && stillPending(tooLarge));
+    await waitFor("the short DM receipt", () => !stillPending(short));
+
+    const nextPrompt = await fireHookViaRealRelay({ hook_event_name: "UserPromptSubmit" });
+    check("a prompt says when its stalled oversized DM arrived without consuming it",
+      injected(nextPrompt.stdout).includes(`1 Cotal message is waiting. The oldest has been queued since ${new Date(head).toISOString()}.`) && stillPending(tooLarge));
+    const drained = await client.callTool({ name: "cotal_inbox", arguments: {} });
+    check("the manual inbox can read the remaining message and clear the stall",
+      (drained.content as Array<{ text?: string }>).some((part) => part.text?.includes(tooLarge)) && !stillPending(tooLarge) && agent.connectionState === "ready");
+    await waitFor("the sender's roster to clear the queue notice", () => roster()?.activity === activity);
+    const recovered = await client.callTool({ name: "cotal_status", arguments: {} });
+    check("a recovered Claude tool result has no stall notice", (recovered.content as unknown[]).length === 1);
+  } finally {
+    await client.close();
+    await server.close();
+    await fireHook({ hook_event_name: "Stop" });
+  }
+}
+
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 200 });
   await seedChannelRegistry({ servers, space, file: { defaults: { replay: false }, channels: { team: { replay: false } } } });
@@ -242,10 +364,13 @@ try {
   await waitFor("activation to reconcile the buffered pre-handshake DM", () => nudges.length === 1);
   check("activation emits one batch wake for the buffered pre-handshake DM", nudges[0].includes("Cotal message"), nudges);
 
-  // Boot: SessionStart surfaces whatever was waiting.
+  // Boot: a session start begins no turn, so what waits stays for the turn its wake starts.
   const boot = await fireHook({ hook_event_name: "SessionStart", model: "claude-opus-5" });
-  check("SessionStart injects the messages that arrived before the session was up", injected(boot).includes("pre-handshake dm"), injected(boot));
-  check("a delivered SessionStart batch is committed", !stillPending("pre-handshake dm"));
+  check("a SessionStart outside a turn shows no waiting message and acks none", !injected(boot).includes("pre-handshake dm") && stillPending("pre-handshake dm"), injected(boot));
+  const firstTurn = await fireHook({ hook_event_name: "UserPromptSubmit" });
+  check("the turn that wake started carries the message that arrived before the session was up", injected(firstTurn).includes("pre-handshake dm"), injected(firstTurn));
+  check("a delivered first batch is committed", !stillPending("pre-handshake dm"));
+  await fireHook({ hook_event_name: "Stop" });
 
   // Real relay presence: permission waits name the tool, never its command or other input.
   const presence = () => pub.getRoster().find((p) => p.card.id === ottoId);
@@ -264,7 +389,7 @@ try {
   const permissionRow = presence();
   check("permission waiting retains the native approval condition",
     permissionRow?.condition?.code === "approval" && permissionRow.condition.source === "permission_prompt" &&
-    permissionRow.condition.message === "Claude needs permission to use Bash");
+    permissionRow.condition.message === "The agent waits for an approval.");
   await fireHookViaRealRelay({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: "private-path-marker" } });
   check("another tool in the open turn does not clear an unresolved permission wait", agent.status === "waiting");
   await fireHook({ hook_event_name: "PostToolBatch" });
@@ -290,6 +415,7 @@ try {
   await fireHookViaRealRelay({ hook_event_name: "StopFailure", error: "rate_limit" });
   await waitFor("the failed tool-started turn to stop", () => presence()?.status === "idle" && presence()?.condition?.code === "rate_limit");
   check("StopFailure closes a tool-started turn and keeps its native failure condition", presence()?.status === "idle" && presence()?.condition?.code === "rate_limit");
+  await stalledAutomaticDelivery();
 
   // ---- 1. a DM wakes an idle session -----------------------------------------------------------
   const nudgesBeforeFirstDm = nudges.length;
@@ -319,7 +445,54 @@ try {
     (await plainInbox.run(agent, agent.config, {})).text === "Inbox empty, no new messages.");
   await fireHook({ hook_event_name: "Stop" });
 
+  // ---- 1b. a wake whose messages were read meanwhile starts no turn ----------------------------
+  // Claude Code holds a prompt that is submitted during a turn until the turn is over. By then the agent can have read the message itself.
+  moduleOn = true;
+  const personal = await fireHook({ hook_event_name: "UserPromptSubmit", prompt: "a person's words" });
+  check("a person's prompt is never refused, also when nothing waits", !personal?.includes("block"), personal);
+  await dmOtto("dm-read: read in the running turn");
+  await waitFor("the wake for the message", () => submitted.length === 1 && stillPending("dm-read"));
+  const readId = agent.peekInbox("all").find((i: InboxItem) => i.text.includes("dm-read"))!.id;
+  const read = (await inboxSpec.run(agent, agent.config, {})).text;
+  await fireHook({ hook_event_name: "Stop" });
+  const refused = await fireHookViaRealRelay({ hook_event_name: "UserPromptSubmit", prompt: submitted[0] });
+  check("a wake whose message was read meanwhile starts no turn",
+    read.includes("dm-read") && JSON.parse(refused.stdout || "{}").decision === "block" && agent.status === "idle", { said: refused.stdout, status: agent.status });
+  const nothing = (await inboxSpec.run(agent, agent.config, {})).text;
+  const cleared = `The last messages cotal_inbox cleared for you: 1 message (${readId}).`;
+  check("an empty inbox names the message cotal_inbox cleared last", nothing.includes(cleared), nothing);
+  await dmOtto("dm-late: comes while that prompt is still open");
+  await waitFor("the late message to buffer", () => stillPending("dm-late"));
+  const peeked = (await inboxSpec.run(agent, agent.config, { peek: true })).text;
+  answerSubmit();
+  await waitFor("a wake of its own for the late message", () => submitted.length === 2);
+  const late = await fireHook({ hook_event_name: "UserPromptSubmit", prompt: submitted[1] });
+  check("a message that comes after the refusal gets its own wake, and the turn has its text", injected(late).includes("dm-late"), { submitted, late });
+  await waitFor("its commit", () => !stillPending("dm-late"));
+  const afterPeek = (await inboxSpec.run(agent, agent.config, {})).text;
+  check("a peek at a later message changes nothing about what cotal_inbox cleared last", peeked.includes("dm-late") && afterPeek.includes(cleared), { peeked, afterPeek });
+  answerSubmit();
+  await agent.setAttention("dnd");
+  await dmOtto("dm-read-too: read in the running turn");
+  await waitFor("the wake for the next message", () => submitted.length === 3 && stillPending("dm-read-too"));
+  await inboxSpec.run(agent, agent.config, {});
+  await fireHook({ hook_event_name: "Stop" });
+  await pub.multicast("a post that wakes nobody in dnd", { channel: "team" });
+  await waitFor("the post to buffer", () => stillPending("a post that wakes nobody"));
+  const gate = createSessionGate(agent, claude.handle);
+  await gate.handle(agent, { hook_event_name: "UserPromptSubmit", prompt: submitted[2] }, {} as never);
+  check("the refused prompt leaves no turn open for the seat", !gate.exportState().turnOpen && agent.status === "idle", { gate: gate.exportState().turnOpen, status: agent.status });
+  answerSubmit();
+  await sleep(300);
+  check("a post that wakes nobody asks for no wake after a refused one", submitted.length === 3 && stillPending("a post that wakes nobody"), submitted);
+  const typed = await fireHook({ hook_event_name: "UserPromptSubmit", prompt: submitted[2] });
+  check("a person who types the wake's own words gets a turn", agent.pendingWake() === 0 && !typed?.includes("block") && agent.status === "working", { typed, status: agent.status });
+  moduleOn = false;
+  await agent.setAttention("open");
+  await inboxSpec.run(agent, agent.config, {});
+
   // ---- 2. THE BUG: a reply the runtime never receives must not consume the message --------------
+  const receipt = claude.inboxDeliveryNote();
   // This is the relay's 2s timeout (or a killed hook): the connector answers into a socket nobody
   // is reading. Pre-fix the handler had already acked at format time, so the DM was gone for good.
   await dmOtto("dm-two: reply is lost");
@@ -333,7 +506,7 @@ try {
     { inbox: agent.peekInbox("all").map((i) => i.text) },
   );
   check("an unconfirmed hook reply does not update the delivery receipt",
-    claude.inboxDeliveryNote() === afterHook.text);
+    claude.inboxDeliveryNote() === receipt);
   // Un-acked means JetStream is still on the hook for it: the message comes back on its own.
   const nudgesBeforeRedelivery = nudges.length;
   await waitFor("JetStream to redeliver the abandoned DM", () => nudges.length > nudgesBeforeRedelivery, ACK_WAIT_MS * 3);
@@ -446,39 +619,47 @@ try {
   await fireHook({ hook_event_name: "Stop" });
 
   // ---- 5. the ack ITSELF fails — the branch that runs when the commit does not ------------------
-  // A JetStream ack publishes, so a closed connection throws. `drainInboxDeliveries` removes the batch from
-  // the in-memory buffer BEFORE acking, so a throw part-way through leaves the remainder neither
-  // acked nor marked handled. That is the safe direction — JetStream still owns it — but it is the
-  // branch nobody exercises, and it is safe ONLY because `commitPending` acks before it marks
-  // handled. Swap those two lines in connector-core and a failed ack becomes permanent loss: marked
-  // handled, so `ingest` silently acks the redelivery. That is this branch's original bug, one layer
-  // down, in code this fix depends on and does not own. This is the check that would catch it.
-  await dmOtto("dm-five-a: acks cleanly");
+  // Fail the first ack before it publishes. The next ack in the batch must still succeed,
+  // and the unacknowledged delivery must return from JetStream rather than the local buffer.
   await dmOtto("dm-five-b: ack throws");
+  await dmOtto("dm-five-a: acks cleanly");
   await waitFor("both DMs buffered", () => stillPending("dm-five-a") && stillPending("dm-five-b"));
   const pendings = ((agent as unknown as { inboxState: unknown }).inboxState as unknown as { inbox: { item: InboxItem; ack: () => void }[] }).inbox;
   const doomed = pendings.find((p) => p.item.text.includes("dm-five-b"));
   check("the fault target is buffered and reachable, so the fault is really wired", !!doomed, {
     buffered: pendings.map((p) => p.item.text),
   });
+  const clean = pendings.find((p) => p.item.text.includes("dm-five-a"))!;
+  const cleanAck = clean.ack;
   let ackAttempted = false;
+  let cleanAcked = false;
+  clean.ack = () => {
+    cleanAck();
+    cleanAcked = ackAttempted;
+  };
   doomed!.ack = () => {
     ackAttempted = true;
     throw new Error("simulated: connection closed before the ack could publish");
   };
+  const originalDeliveryCount = doomed!.item.deliveryCount;
+  check("the ack fault targets the broker's first delivery", originalDeliveryCount === 1, originalDeliveryCount);
+  const overlap = { hook_event_name: "UserPromptSubmit" };
+  const overlappingReply = await claude.handle(agent, overlap);
+  check("an overlapping hook carries the same DM", JSON.stringify(overlappingReply).includes("dm-five-b"));
   const bothSurfaced = await fireHook({ hook_event_name: "UserPromptSubmit" });
   check(
     "both DMs reach the model in one batch",
     injected(bothSurfaced).includes("dm-five-a") && injected(bothSurfaced).includes("dm-five-b"),
     injected(bothSurfaced),
   );
-  await sleep(300); // the verdict lands just after the reply is written
+  await waitFor("the hook verdict to attempt the failing ack", () => ackAttempted);
   check("the failing ack was attempted, so the batch really did try to commit", ackAttempted);
-  check("a throwing ack does not take the session down: the clean sibling still commits", !stillPending("dm-five-a"));
+  check("a throwing ack does not take the session down: the clean sibling still commits", cleanAcked && !stillPending("dm-five-a"));
   check("the un-acked message left the local buffer, because the drain removes before it acks", !stillPending("dm-five-b"));
-  // ...and comes BACK. Un-acked AND un-handled is the only state from which JetStream can recover it.
+  claude.onReply(overlap, true); // late confirmation must not mark the absent failed key handled
   await waitFor("the un-acked DM to be redelivered", () => stillPending("dm-five-b"), ACK_WAIT_MS + 8_000);
-  check("a message whose ack threw is redelivered, not lost", stillPending("dm-five-b"));
+  const replay = agent.peekInbox("all").find((i) => i.text.includes("dm-five-b"));
+  check("the un-acked DM came back on its second broker delivery", replay?.deliveryCount === 2, replay?.deliveryCount);
   check("and its cleanly-acked sibling is NOT redelivered with it", !stillPending("dm-five-a"));
   const afterAckFailure = await fireHook({ hook_event_name: "UserPromptSubmit" });
   check(
@@ -589,6 +770,8 @@ try {
 
   // Real relay, same >10KB batch as the host reproduction. Each reply is bounded, and its
   // own verdict clears only the complete bodies it carried. A late mention remains readable.
+  // Both compactions below land in an open turn.
+  await fireHook({ hook_event_name: "UserPromptSubmit" });
   for (let n = 0; n < 12; n++) await dmOtto(`bounded-${String(n).padStart(2, "0")}: ${"z".repeat(1_000)}`);
   await waitFor("the bounded batch to buffer", () => agent.inboxCount("automatic") === 12);
   const firstBounded = injected((await fireHookViaRealRelay({ hook_event_name: "SessionStart", source: "compact" })).stdout);
@@ -602,6 +785,7 @@ try {
     remainder.includes("bounded-11:") && carried.every((mark) => !remainder.includes(mark)) && agent.inboxCount("automatic") === 0);
   await fireHook({ hook_event_name: "Stop" });
 
+  await fireHook({ hook_event_name: "UserPromptSubmit" });
   await dmOtto("briefing-overflow: must remain unread");
   await waitFor("the briefing overflow body", () => stillPending("briefing-overflow"));
   const realBriefing = agent.channelBriefing.bind(agent);

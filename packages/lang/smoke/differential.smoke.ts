@@ -648,6 +648,19 @@ log("rounds", rounds, r.status);`,
     'const a = await spawn("one"); const c = channel("t"); log(message(c), idle(a), down(a), replied(a));',
     {},
   ],
+  // Each of them is a function a scope can call, as any other value of the free table is.
+  [
+    "a pure primitive or an event constructor as the function of a scope",
+    `const a = await spawn("one"); const c = channel("t");
+log(await fanOut(["x", "y"], channel, { name: "channels", key: (x) => x }));
+log(await fanOut([a], replied, { name: "replies", key: (m) => m.agent }), await fanOut([a], down, { name: "downs", key: (m) => m.agent }));
+log(await fanOut([c], idle, { name: "idles", key: (x) => x.channel }), await fanOut([c], message, { name: "messages", key: (x) => x.channel }));
+const both = await parallel({ here: run, there: run }, { name: "runs" });
+const first = await race({ only: run }, { name: "first" });
+log(both.here.id === both.there.id, first.index, first.value.id === both.here.id);`,
+    {},
+  ],
+  ["refusals: an event constructor over a value that is no agent", 'await fanOut(["x", 5], replied, { name: "f", key: (x) => `${x}` });', {}, "L3050"],
   // A RECORD HAS NO PROTOTYPE TO REACH, so these three are undefined rather than refused - measured,
   // because the cell that assumed a refusal here was the one a mutation walked straight past.
   ["a record has no prototype to reach", "const o = { a: 1 }; log(o.constructor, o.toString, o.__proto__);", {}],
@@ -1221,13 +1234,21 @@ const RESUMABLE: readonly (readonly [string, string, object])[] = [
     // The pins are resolved ONCE and travel with the journal, the way a run record carries them.
     const pins = resolvePins({ runId: "d", seed: SEED, startedAt: AT }, AT, wrote === "walker" ? WALKER_LANGUAGE_VERSION : ENGINE_LANGUAGE_VERSION);
     const journal = new Journal({ run: "d" });
-    let asked = 0;
+    // RELEASE ON EFFECTS RECORDED, never on calls to this function. An earlier version counted its
+    // own invocations and released on the third, which held only while the interpreter asked once
+    // per effect. It asks twice: `perform.ts` reads `shouldStop` before anything is begun, and again
+    // after the entry is begun and before the handler is dispatched. So the third call arrived inside
+    // the SECOND effect and released with one entry written, failing a cell that names two. Settled
+    // entries are the unit the cell is about, and a pending entry is not one: counting every entry
+    // would release at the second effect's post-begin read and settle a refusal for a sleep that
+    // never ran.
+    const settled = () => journal.entries().filter((e) => e.endedAt !== undefined).length;
     const first = {
       runId: "d",
       handler: new SimHandler({}),
       journal,
       pins,
-      shouldStop: () => (asked++ >= 2 ? "operator paused" : undefined),
+      shouldStop: () => (settled() >= 2 ? "operator paused" : undefined),
     };
     let stopped: string | null = null;
     try {

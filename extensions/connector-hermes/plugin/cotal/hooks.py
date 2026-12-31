@@ -23,11 +23,13 @@ extract what they need, so a signature change degrades to "no detail" rather tha
 from __future__ import annotations
 
 import os
-import socket
 import sys
 from typing import Any
 
+from . import approvals, journal, streams
+from .bridge_client import get_client
 from .control_exchange import ClientExchange, ControlConfigError, ExchangeRefused, control_key, socket_dir_problem
+from .transport import dial
 
 _TIMEOUT_S = 2.0
 _warned = False
@@ -67,10 +69,8 @@ def relay(event_name: str, **fields: Any) -> None:
             _warn_once(f"{reason}, so the hook connected to nothing - presence relays are disabled for this session")
         return
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s = dial(path, _TIMEOUT_S)
         try:
-            s.settimeout(_TIMEOUT_S)
-            s.connect(path)
             exchange = ClientExchange(s, key)
             exchange.open({"event": {"hook_event_name": event_name, **fields}})
             try:
@@ -105,17 +105,100 @@ def on_session_start(*args: Any, **kwargs: Any) -> None:
 
 
 def pre_llm_call(*args: Any, **kwargs: Any) -> None:
-    relay("pre_llm_call")
+    session = str(kwargs.get("session_id") or "")
+    journal.model_called(str(kwargs.get("platform") or ""), str(kwargs.get("sender_id") or ""), session)
+    if _own_review():
+        return
+    _failed_sessions.discard(session)
+    relay("pre_llm_call", session=session)
 
 
 def pre_tool_call(*args: Any, **kwargs: Any) -> None:
     name, inp = _extract_tool(args, kwargs)
-    relay("pre_tool_call", tool_name=name, tool_input=inp)
+    approvals.tool_started(name, str(kwargs.get("tool_call_id") or ""))
+    if not _own_review():
+        relay("pre_tool_call", tool_name=name, tool_input=inp)
+
+
+def pre_approval_request(*args: Any, **kwargs: Any) -> None:
+    approvals.approval_requested(str(kwargs.get("session_key") or ""))
+    relay("approval_wait")
+
+
+def post_approval_response(*args: Any, **kwargs: Any) -> None:
+    approvals.ended(get_client(), str(kwargs.get("session_key") or ""), str(kwargs.get("choice") or ""))
+    relay("approval_done")
 
 
 def post_llm_call(*args: Any, **kwargs: Any) -> None:
-    relay("post_llm_call")
+    session = str(kwargs.get("session_id") or "")
+    journal.model_answered(str(kwargs.get("platform") or ""), session, kwargs.get("assistant_response"))
+    if not _own_review():
+        relay("post_llm_call", session=session)
 
 
 def on_session_end(*args: Any, **kwargs: Any) -> None:
-    relay("on_session_end")
+    if not _own_review():
+        relay("on_session_end", session=str(kwargs.get("session_id") or ""))
+
+
+def _own_review() -> bool:
+    """Hermes reviews a chat by itself now and then, in a turn of its own under that chat's session id. It can run
+    beside the chat's next turn, so nothing of it is relayed as that turn's. Seen with Hermes 0.19.0: the review fires
+    every hook here, answered or refused, while its requests for a title or a summary fire none."""
+    try:
+        from tools.skill_provenance import is_background_review
+    except ImportError:
+        return False
+    return bool(is_background_review())
+
+
+# The chats whose last model request failed, by Hermes's session id.
+_failed_sessions: set[str] = set()
+
+
+def api_request_error(*args: Any, **kwargs: Any) -> None:
+    """A model request failed, once per attempt. Relays why, and whether Hermes sends it again."""
+    if _own_review():
+        return
+    session = str(kwargs.get("session_id") or "")
+    _failed_sessions.add(session)
+    status, tried, limit = (kwargs.get(k) for k in ("status_code", "retry_count", "max_retries"))
+    retry = bool(kwargs.get("retryable")) and isinstance(tried, int) and isinstance(limit, int) and tried + 1 < limit
+    relay("api_request_error", session=session, reason=str(kwargs.get("reason") or ""), status=status if isinstance(status, int) else None, retry=retry)
+
+
+def api_request_answered(*args: Any, **kwargs: Any) -> None:
+    """The model answered a request. Relayed only for a chat's first answer after a failed one."""
+    session = str(kwargs.get("session_id") or "")
+    if session in _failed_sessions and not _own_review():
+        _failed_sessions.discard(session)
+        relay("api_request_answered", session=session)
+
+
+# ---- event journal (see journal.py); each record wakes the sidecar's reader -----------------
+
+def journal_wake() -> None:
+    relay("event_journal")
+
+
+def pre_api_request(*args: Any, **kwargs: Any) -> None:
+    # Once per model request, inside the retry loop, so each stretch of a turn that breaks for a
+    # tool call starts here. The chat is read the way the record's own hook reads it.
+    platform = str(kwargs.get("platform") or "")
+    streams.request_started(platform)
+    journal.request_started(platform, str(kwargs.get("session_id") or ""))
+
+
+def post_api_request(*args: Any, **kwargs: Any) -> None:
+    platform = str(kwargs.get("platform") or "")
+    message = kwargs.get("assistant_message")
+    # The stream closes before the record is written, so none of its text follows the record.
+    stream = streams.response_saved(platform, journal.armed() and journal.has_text(message))
+    if journal.model_response(platform, message, stream):
+        journal_wake()
+
+
+def post_tool_call(*args: Any, **kwargs: Any) -> None:
+    if journal.tool_result(str(kwargs.get("tool_call_id") or ""), kwargs.get("result"), kwargs.get("status")):
+        journal_wake()

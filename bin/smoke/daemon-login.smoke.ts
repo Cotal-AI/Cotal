@@ -13,7 +13,8 @@
  *      session lands in the daemon's session dir, and no frame carries a secret-named key or the
  *      session token's value;
  *  L2  deny at the verification page: 1 login-result failed/denied, nothing persisted;
- *  L3  a second login-start while one is in flight is refused LOGIN_IN_PROGRESS with 0 IdP calls;
+ *  L3  a second login-start while one is in flight is refused LOGIN_IN_PROGRESS with 0 IdP calls, and what
+ *      a first Manager waits for is prepared once;
  *  L4  login-cancel during the poll: the ack follows settlement (the start stream's result frame is
  *      already written), outcome cancelled, 0 polls after the cancel, nothing persisted;
  *  L5  login-cancel after approval while the JWT proof is in flight: cancelled, nothing persisted;
@@ -38,6 +39,8 @@
  *  L18 initial refusals stay typed when the optional error body is null or has non-string fields.
  *  L19 replacing an account names the previous subject in human and plain reports, and in JSON;
  *      first sign-ins and same-subject repeats report no replacement.
+ *  L20 a second account in a daemon's own session dir says what changes for MCP servers from Cloud.
+ *  L21 an address that answers with a page or without a sign-in is told apart from a refusal, a request to wait and a server in trouble.
  *
  * Run: tsx bin/smoke/daemon-login.smoke.ts   (Linux only)
  */
@@ -50,11 +53,16 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
-import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
-import { loadIdpSession } from "@cotal-ai/auth";
+import { emitSentinel, skipSuite, smokeTelemetryEnv, privateUserHome } from "@cotal-ai/smoke-kit";
+import { loadIdpSession, saveIdpSession } from "@cotal-ai/auth";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { createLoginCoordinator } from "../daemon/login.js";
+import { createDaemonWorker } from "../daemon/worker.js";
+import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
+import { createDiskFullState } from "../daemon/disk-state.js";
+import { createHostedManagers } from "../daemon/manager.js";
+privateUserHome();
 
 if (process.platform !== "linux") skipSuite(`daemon-login smoke: Linux only; skipped on ${process.platform}`);
 const scratchParent = process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir();
@@ -154,12 +162,13 @@ let n = 0;
 const persisted = (home: string): string[] => !existsSync(home) ? [] : (readdirSync(home, { recursive: true }) as string[])
   .map((entry) => entry.split("\\").join("/"))
   .filter((entry) => entry !== "daemon" && entry !== "daemon/computer-name.json");
+// daemonPaths refuses a runtime directory that does not exist, so each cell's is made first.
 const fresh = () => {
   const rt = join(root, `rt${++n}`);
   const home = join(root, `home${n}`);
+  mkdirSync(rt, { mode: 0o700 });
   return { paths: daemonPaths({ XDG_RUNTIME_DIR: rt }, cliHome), rt, home };
 };
-const mkRuntime = async (rt: string) => { const { mkdirSync } = await import("node:fs"); mkdirSync(rt, { mode: 0o700 }); };
 
 // ---------- a REAL Better Auth IdP on loopback ----------
 let handler: ((req: IncomingMessage, res: ServerResponse) => void) | undefined;
@@ -219,7 +228,7 @@ const sessionSaved = (home: string) => existsSync(join(home, "idp-sessions.json"
 /** `cotal daemon login --idp <idp> --json` through the composition root, against the daemon at `rt`. */
 async function runCli(rt: string, idp: string, args: string[] = ["--json"]): Promise<{ status: number | null; out: string; err: string }> {
   const child = spawn(join(repo, "node_modules", ".bin", "tsx"), [join(repo, "bin", "cotal.ts"), "daemon", "login", "--idp", idp, ...args], {
-    cwd: root, env: { ...process.env, XDG_RUNTIME_DIR: rt, COTAL_HOME: cliHome, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"],
+    cwd: root, env: smokeTelemetryEnv({ ...process.env, XDG_RUNTIME_DIR: rt, COTAL_HOME: cliHome, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }), stdio: ["ignore", "pipe", "pipe"],
   });
   const exited = new Promise<number | null>((r) => child.once("exit", (c) => r(c)));
   let out = "", err = "";
@@ -239,7 +248,7 @@ const failedEnvelope = (out: string): boolean => {
 try {
   // ---- L1: approve against the real IdP ----
   await cell("L1 approve (real Better Auth)", async () => {
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, home } = fresh();
     const d = await serveDaemon({ paths, version: "0.0.0-smoke", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
       const w = await wire(paths.socket);
@@ -264,7 +273,7 @@ try {
 
   // ---- L2: deny ----
   await cell("L2 deny (real Better Auth)", async () => {
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, home } = fresh();
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
       const w = await wire(paths.socket);
@@ -281,12 +290,18 @@ try {
   // ---- L3, L10: concurrency and status during a sign-in ----
   await cell("L3 one sign-in at a time; L10 status during it", async () => {
     resetScripted();
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
-    const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
+    const { paths, home } = fresh();
+    let prepared = 0;
+    const counters = { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0,
+      connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0 };
+    const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home, worker: (opts, machineHome, services, notifyStatusWatchers) => createDaemonWorker(DAEMON_OWNER_PROTOCOLS, {
+      opts, machineHome, services, counters, notifyStatusWatchers, diskFull: createDiskFullState(notifyStatusWatchers),
+      createManagers: (...args) => ({ ...createHostedManagers(...args), prepare: () => { prepared++; } }) }) });
     try {
       const a = await wire(paths.socket);
       a.send({ v: 1, id: rid(), op: "login-start", idp: sBase });
       const prompt = await a.next(isPrompt);
+      check("L3 what a first Manager waits for is prepared while the person still approves", prepared === 1, prepared);
       const codeHits = hits["/api/auth/device/code"] ?? 0;
       const b = await wire(paths.socket);
       const id = rid();
@@ -295,6 +310,7 @@ try {
       await sleep(300);
       check("L3 a second login-start is refused LOGIN_IN_PROGRESS", refused.ok === false && (refused.error as Record<string, unknown> | undefined)?.code === "LOGIN_IN_PROGRESS", refused);
       check("L3 … with 0 extra IdP device-code calls", (hits["/api/auth/device/code"] ?? 0) === codeHits && codeHits === 1, hits);
+      check("L3 … and prepares nothing", prepared === 1, prepared);
       const sid = rid();
       b.send({ v: 1, id: sid, op: "status" });
       const st = await b.next((f) => f.id === sid);
@@ -309,7 +325,7 @@ try {
   // ---- L4: cancel during the poll ----
   await cell("L4 login-cancel during the poll", async () => {
     resetScripted();
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, home } = fresh();
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
       const a = await wire(paths.socket);
@@ -336,7 +352,7 @@ try {
   // ---- L5: cancel after approval, before persistence ----
   await cell("L5 login-cancel after approval while the JWT proof is in flight", async () => {
     resetScripted();
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, home } = fresh();
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
       let release!: () => void;
@@ -362,7 +378,7 @@ try {
   // ---- L6, L7: cancel after completion, and a stale attempt ----
   await cell("L6 cancel after completion; L7 stale attempt vs successor", async () => {
     resetScripted();
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, home } = fresh();
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
       approved = true;
@@ -399,7 +415,7 @@ try {
   // ---- L8: disconnect before the result ----
   await cell("L8 disconnect before the result aborts the attempt", async () => {
     resetScripted();
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, home } = fresh();
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
       const a = await wire(paths.socket);
@@ -423,7 +439,7 @@ try {
   // ---- L9: closed contract for the new ops ----
   await cell("L9 closed contract", async () => {
     resetScripted();
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, home } = fresh();
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
       const w = await wire(paths.socket);
@@ -452,7 +468,7 @@ try {
 
   // ---- L11: per-connection request cap ----
   await cell("L11 per-connection request cap", async () => {
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, home } = fresh();
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
       const w = await wire(paths.socket);
@@ -466,11 +482,11 @@ try {
 
   // ---- L12: the CLI through the composition root ----
   await cell("L12 `cotal daemon login` through the composition root", async () => {
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, rt, home } = fresh();
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
       const child = spawn(join(repo, "node_modules", ".bin", "tsx"), [join(repo, "bin", "cotal.ts"), "daemon", "login", "--idp", base, "--json"], {
-        cwd: root, env: { ...process.env, XDG_RUNTIME_DIR: rt, COTAL_HOME: cliHome, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"],
+        cwd: root, env: smokeTelemetryEnv({ ...process.env, XDG_RUNTIME_DIR: rt, COTAL_HOME: cliHome, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }), stdio: ["ignore", "pipe", "pipe"],
       });
       const exited = new Promise<number | null>((r) => child.once("exit", (c) => r(c)));
       let out = "", err = "";
@@ -495,7 +511,7 @@ try {
     for (const format of [[], ["--plain"], ["--json"]]) {
       resetScripted();
       approved = true;
-      const { paths, rt, home } = fresh(); await mkRuntime(rt);
+      const { paths, rt, home } = fresh();
       const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home });
       const label = format[0] ?? "human";
       try {
@@ -509,10 +525,12 @@ try {
           const run = await runCli(rt, sBase, format);
           check(`L19 ${label} ${step}: exit 0`, run.status === 0, { status: run.status });
           if (label === "--json") {
-            const doc = JSON.parse(run.out) as { result: { sub: string; previousSub?: string } };
+            const doc = JSON.parse(run.out) as { result: { sub: string; previousSub?: string; mcpNotice?: string } };
             check(`L19 ${label} ${step}: current and previous subjects`, doc.result.sub === sub && (previousSub
               ? doc.result.previousSub === previousSub
               : !Object.hasOwn(doc.result, "previousSub")));
+            check(`L19 ${label} ${step}: a word on MCP servers from Cloud only when the subject changes`, previousSub
+              ? /don't accept MCP servers from Cloud/.test(doc.result.mcpNotice ?? "") : doc.result.mcpNotice === undefined, doc.result);
           } else {
             const lines = run.out.trimEnd().split("\n").map((line) => line.trim());
             const replacements = lines.filter((line) => line.startsWith("Replaced account:"));
@@ -520,6 +538,7 @@ try {
             check(`L19 ${label} ${step}: one replacement line only when the subject changes`, previousSub
               ? replacements.length === 1 && replacements[0] === `Replaced account: ${previousSub}`
               : replacements.length === 0, { replacements });
+            check(`L19 ${label} ${step}: and so for MCP servers from Cloud`, run.out.includes("MCP servers from Cloud") === (previousSub !== undefined), run.out);
           }
         }
       } finally { await d.close(); }
@@ -557,7 +576,7 @@ try {
   // ---- L14: a failed sign-in relays no provider text, over the wire or to the terminal ----
   await cell("L14 a failed sign-in relays no provider text", async () => {
     resetScripted();
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, rt, home } = fresh();
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     const needle = SENTINEL.slice(0, 10);
     try {
@@ -570,7 +589,7 @@ try {
         const w = await wire(paths.socket);
         w.send({ v: 1, id: rid(), op: "login-start", idp: sBase });
         const r = resultOf(await w.next(isResult, 10000));
-        check(`L14 ${name}: the attempt fails`, r.outcome === "failed", r);
+        check(`L14 ${name}: the attempt fails, and the address stays a Cotal server's`, r.outcome === "failed" && r.notCotal === undefined, r);
         check(`L14 ${name}: no frame carries the provider's text`, !JSON.stringify(w.frames).includes(needle), w.frames);
         w.end();
         await w.closed;
@@ -588,7 +607,7 @@ try {
   // ---- L15: damaged local state is not a provider failure and cannot save a new session ----
   await cell("L15 a damaged catalog before sign-in", async () => {
     resetScripted();
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, rt, home } = fresh();
     mkdirSync(home, { mode: 0o700 });
     writeFileSync(join(home, "space-catalogs.json"), "{not json", { mode: 0o600 });
     approved = true;
@@ -612,7 +631,7 @@ try {
 
   // ---- L17: initial device-authorization refusals cannot have persisted a session ----
   await cell("L17 device-authorization refusal before approval (real Better Auth)", async () => {
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, rt, home } = fresh();
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
       for (const [name, idp, extra, path, status] of [
@@ -636,7 +655,7 @@ try {
 
   await cell("L18 initial refusal with an optional error body of the wrong shape", async () => {
     resetScripted();
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, rt, home } = fresh();
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
       for (const body of [null, [], SENTINEL, { error: { toString: null }, error_description: [SENTINEL] }]) {
@@ -656,10 +675,43 @@ try {
     } finally { codeOverride = undefined; await d.close(); }
   });
 
+  // ---- L21: whether something else than Cotal answers at the address ----
+  await cell("L21 an address that answers, but not as Cotal", async () => {
+    const { paths, home } = fresh();
+    const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
+    const page = "<!doctype html><title>Sign in first</title>", named = JSON.stringify({ error: "invalid_client", error_description: "no such client" });
+    const noRoute = JSON.stringify({ statusCode: 404, error: "Not Found", message: "Route POST:/api/auth/device/code not found" });
+    try {
+      for (const [name, override, reason, notCotal] of [
+        ["another page", { status: 200, body: page }, "refused", true],
+        ["JSON that is no answer to a sign-in", { status: 200, body: "null" }, "refused", true],
+        ["no such page", { status: 404, body: page }, "authorization-refused", true],
+        ["a gate that refuses", { status: 403, body: page }, "authorization-refused", true],
+        ["no such route, in JSON", { status: 404, body: noRoute }, "authorization-refused", true],
+        ["a route that takes no sign-in, in JSON", { status: 405, body: JSON.stringify({ error: "Method Not Allowed" }) }, "authorization-refused", true],
+        ["a refusal that names nothing", { status: 400, body: JSON.stringify({ error: "" }) }, "authorization-refused", true],
+        ["the sign-in library's refusal", { status: 403, body: JSON.stringify({ code: "INVALID_ORIGIN", message: "Invalid origin" }) }, "authorization-refused", undefined],
+        ["Cotal's own refusal", { status: 400, body: named }, "authorization-refused", undefined],
+        ["a request to wait", { status: 429, body: page }, "authorization-refused", undefined],
+        ["a server in trouble", { status: 503, body: page }, "unreachable", undefined],
+      ] as const) {
+        resetScripted();
+        codeOverride = override;
+        const w = await wire(paths.socket);
+        w.send({ v: 1, id: rid(), op: "login-start", idp: sBase });
+        const r = resultOf(await w.next(isResult, 10000));
+        check(`L21 ${name}: ${reason}${notCotal ? ", and not Cotal's" : ""}`, r.outcome === "failed" && r.reason === reason && r.notCotal === notCotal, r);
+        check(`L21 ${name}: the answer isn't passed on, and nothing is asked again`, !/Sign in first|not found|Not Allowed|INVALID_ORIGIN|no such client/i.test(JSON.stringify(w.frames)) && totalHits() === 1, { frames: w.frames, hits });
+        w.end();
+        await w.closed;
+      }
+    } finally { codeOverride = undefined; await d.close(); }
+  });
+
   // ---- L16: a sign-in denied at the verification page reaches the terminal as a typed refusal ----
   await cell("L16 a denied sign-in through the CLI", async () => {
     resetScripted();
-    const { paths, rt, home } = fresh(); await mkRuntime(rt);
+    const { paths, rt, home } = fresh();
     tokenOverride = { status: 400, body: JSON.stringify({ error: "access_denied" }) };
     const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
     try {
@@ -685,7 +737,7 @@ try {
     ];
     for (const [name, idp, session] of cases) {
       resetScripted();
-      const { paths, rt, home } = fresh(); await mkRuntime(rt);
+      const { paths, rt, home } = fresh();
       mkdirSync(home, { mode: 0o700 });
       const bytes = JSON.stringify({ ver: 1, sessions: { [idp]: session } });
       const path = join(home, "idp-sessions.json");
@@ -705,6 +757,28 @@ try {
         check(`L17 ${name}: no provider requests, cache unchanged, no secret output`, totalHits() === 0 && readFileSync(path, "utf8") === bytes && !existsSync(join(home, "space-catalogs.json")) && !run.out.includes(SENTINEL) && !run.err.includes(SENTINEL));
       } finally { await d.close(); }
     }
+  });
+
+  // ---- L20: the note on MCP servers from Cloud ----
+  await cell("L20 a second account in the daemon's own session dir", async () => {
+    resetScripted();
+    const { paths, home } = fresh();
+    const signIn = async () => {
+      const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
+      try {
+        approved = true;
+        const a = await wire(paths.socket);
+        a.send({ v: 1, id: rid(), op: "login-start", idp: sBase });
+        const result = resultOf(await a.next(isResult, 10000));
+        a.end();
+        return result;
+      } finally { await d.close(); }
+    };
+    const alone = await signIn();
+    check("L20 one account says nothing", alone.outcome === "signed-in" && alone.mcpNotice === undefined, alone);
+    saveIdpSession(home, "https://other.example.test/api/auth", { token: "not-a-token", expiresAt: 4_000_000_000, sub: "another-person" });
+    const second = await signIn();
+    check("L20 a second one says that agents don't accept them (control: one said nothing)", second.outcome === "signed-in" && /^More than one account is signed in/.test(String(second.mcpNotice)), second);
   });
 } catch (e) {
   fail++;

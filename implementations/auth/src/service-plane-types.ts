@@ -1,7 +1,7 @@
 /** The auth service's authority-plane surface, the operations the callout authority and the
  *  HTTP routes call. service.ts builds it and re-exports the type. */
 import type { ToolResultConsentRecorder } from "./tool-result-consent.js";
-import type { EpGateState, RemoteManagedAgentEnrollmentRequest, RemoteManagedAgentEnrollmentResult, RemoteManagedAgentPrepareRetirementRequest, RemoteManagedAgentPrepareRetirementResult, RemoteManagerAdminAuthorizationRequest, RemoteManagerAuthorityRequest, RemoteManagerMaintenanceRequest, RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
+import type { EpGateState, LifecycleMapping, RemoteManagedAgentEnrollmentRequest, RemoteManagedAgentEnrollmentResult, RemoteManagedAgentPrepareRetirementRequest, RemoteManagedAgentPrepareRetirementResult, RemoteManagerAdminAuthorizationRequest, RemoteManagerAuthorityRequest, RemoteManagerMaintenanceRequest, RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
 import type { ManagerAuthorityHolder } from "./platform-control.js";
 import type { CalloutAuthority } from "./callout-authority.js";
 import type { UserTokenIssuer } from "./issuer.js";
@@ -11,15 +11,27 @@ import type { ChatAdmissionRequest, ChatRetireRequest, ChatRetireResult, ChatSes
 import type { ServiceEndpointHost } from "./service-host-contract.js";
 import type { PlatformControlInput } from "./service-host.js";
 import type { ManagerCaller, ManagerInstanceCatalog } from "./service.js";
+import type { ServiceLiveRights } from "./service-live-rights.js";
+import type { ReadAdmittedChannelAccess, ReadManagedChannelAccess } from "./service-channel-access.js";
 
 /** The service's AUTHORITY PLANE (R1, SPEC 13.1): the two self-minted data-account connections
  *  behind (a) the composed connect authorizer — the file-ledger arm PLUS the credential deny-new
  *  arm through the supervised, shape-proved reader — and (b) the exchange-time root-credential
  *  ensure both exchange arms stamp `act.credentialId` from. */
 export interface AuthAuthorityPlane extends CalloutAuthority {
+  /** The policy this plane was opened with, for the routes whose requests the plane doesn't bind to a
+   *  person itself. Whoever serves them with a context of their own passes it on. */
+  releasePolicy?: import("./release-policy.js").ReleasePolicy;
+  readManagedChannelAccess?: ReadManagedChannelAccess;
+  readAdmittedChannelAccess?: ReadAdmittedChannelAccess;
+  liveRights?: ServiceLiveRights;
   deregisterEndpoint: (request: unknown, granter: EndpointDeregisterGranter) => Promise<import("@cotal-ai/core").RemoteEndpointDeregisterResult>;
   recordToolResultConsent: ToolResultConsentRecorder;
-  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<string>;
+  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string; interactive?: boolean; renewal?: boolean }) => Promise<string>;
+  /** The current root credential expiry for one incarnation, or absent when no root row exists. Reads only. */
+  readRetainedRootExpiresAt: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<number | undefined>;
+  /** Leader-served lifecycle head read for retained-agent refusal classification. */
+  readRetainedLifecycleHead: (owner: string, actor: string) => Promise<LifecycleMapping | undefined>;
   /** Admit one user-mode chat session for an owner the route derived from a verified IdP proof
    *  (the chat-only minting authority, SPEC 13.1). Same-holder retries converge on one session. */
   openChatSession: (args: ChatAdmissionRequest) => Promise<ChatSessionAdmitted>;
@@ -62,7 +74,9 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
     owner: string;
     scope: string[];
     request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest;
-  }) => Promise<{ request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest; parent: string }>;
+  }) => Promise<{ request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest; parent: string; attested: boolean; receiver?: import("@cotal-ai/core").SessionTransferReceiver }>;
+  /** The commit of one attested enrollment (the verify door with `commit`): the attested write and nothing else. It answers the write's result or throws its refusal, which carries the attempt state. */
+  commitManagedAgentEnrollment: (args: import("./managed-attested-write.js").AttestedWriteArgs) => Promise<import("./managed-attested-write.js").AttestedWriteResult>;
   /** Authorize one host-owned managed-agent terminal release preparation (#1972 phase P0/P1). */
   verifyManagedAgentPrepareRetirement: (args: {
     owner: string;
@@ -97,6 +111,8 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
   authorizeManagerAdmin: (args: ManagerAuthorityHolder & {
     request: RemoteManagerAdminAuthorizationRequest;
   }) => Promise<import("@cotal-ai/core").RemoteManagerAdminAuthorizationResult>;
+  authorizeManagerCapability?: (args: ManagerAuthorityHolder & { request: unknown }) => Promise<import("@cotal-ai/core").RemoteManagerCapabilityAuthorizationResult>;
+  authorizeManagerSkills: (args: { owner: string; scope: string[]; request: unknown }) => Promise<import("@cotal-ai/core").RemoteManagerSkillsAuthorizationResult>;
   authorizeManagerParticipation: (args: ManagerAuthorityHolder & {
     request: import("@cotal-ai/core").RemoteManagerParticipationAuthorizationRequest;
   }) => Promise<import("@cotal-ai/core").RemoteManagerParticipationAuthorizationResult>;
@@ -131,10 +147,14 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
    *  kept minting would look healthy while a successor reclaims its scanners). Never resolves on a
    *  clean close. */
   fenced: Promise<string>;
+  assertServing(): void;
   /** Present only with `serviceEndpoints`: the in-process service endpoint host (decide, revoke, the
    *  create-only name binding and the operation and proposal reads). Trusted embedder only: the
    *  caller must authenticate the granter it passes. */
   serviceEndpointHost?: ServiceEndpointHost;
+  admitServiceRequest?: import("./service-request-admission.js").ServiceRequestAdmission;
+  checkedEndpoint?: ReturnType<typeof import("./checked-endpoint-authority.js").checkedEndpointAuthority>;
+  checkedEndpointReady?(): boolean;
   /** Clean close (SPEC 13.13). Rejects when the plane did not release its claim; the barrier and
    *  the remaining clients still close. */
   close(): Promise<void>;

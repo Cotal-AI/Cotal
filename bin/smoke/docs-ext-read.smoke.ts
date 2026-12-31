@@ -8,7 +8,7 @@
  * Run: pnpm smoke:docs-ext-read
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
@@ -21,7 +21,8 @@ if (!existsSync(BIN)) {
 const { check, finish } = createSuite();
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
 const VERSION = (JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")) as { version: string }).version;
-const home = mkdtempSync(join(tmpdir(), "cotal-docs-ext-"));
+// The physical path: macOS reaches its temp folder through /var, a link, and cotal refuses a root it reads through one.
+const home = mkdtempSync(join(realpathSync.native(tmpdir()), "cotal-docs-ext-"));
 process.on("exit", () => rmSync(home, { recursive: true, force: true }));
 const xdg = join(home, ".config");
 
@@ -32,7 +33,7 @@ type Envelope = {
   target: unknown;
   result: Record<string, unknown> | null;
   warnings: { code: string; target: { pkg?: string } | null; message: string }[];
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; remedy?: string };
 };
 function run(args: string[], extraEnv: Record<string, string> = {}) {
   const r = spawnSync(process.execPath, [BIN, ...args], {
@@ -40,7 +41,20 @@ function run(args: string[], extraEnv: Record<string, string> = {}) {
     env: { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdg, COTAL_HOME: join(home, ".cotal-home"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", ...extraEnv },
     encoding: "utf8",
     timeout: 60_000,
+    // `docs spec --json` is ONE JSON line carrying the whole spec, and it passed spawnSync's
+    // default maxBuffer (measured on Node 24: the capture stops at 1,114,112 bytes). The envelope
+    // below was then parsed from a prefix of the answer and died as
+    // `SyntaxError: Unterminated string in JSON at position 1111928` — a message that names a
+    // column in a document nobody wrote, and reads nothing like "the capture was cut off".
+    maxBuffer: 64 * 1024 * 1024,
   });
+  // spawnSync reports a cut capture, a timeout and a failed spawn in `error`, never in `status`.
+  // Reading `stdout` without checking it is how the truncation above arrived as a JSON syntax
+  // error. A refusal under test still sets `status`, not `error`, so no negative cell wants this.
+  if (r.error) {
+    const code = (r.error as NodeJS.ErrnoException).code ?? r.error.message;
+    throw new Error(`cotal ${args.join(" ")}: the capture is not readable (${code}), so no cell below can grade it`);
+  }
   const stdout = r.stdout ?? "";
   const lines = stdout.split("\n").filter(Boolean);
   const envelope = lines.length === 1 && lines[0]!.startsWith("{") ? (JSON.parse(lines[0]!) as Envelope) : undefined;
@@ -72,15 +86,15 @@ let specBody = "";
 {
   const json = run(["docs", "architecture", "--json"]);
   const r = json.envelope?.result as { kind: string; slug: string; source: string; refresh: unknown; body: string } | undefined;
-  check("a page is the bundled copy, with no refresh asked", json.status === 0 && r?.kind === "docs-page" && r.slug === "architecture" && r.source === "bundled" && r.refresh === null && r.body.startsWith("# Architecture"), r && { ...r, body: r.body.slice(0, 80) });
+  check("a page is the bundled copy, with no refresh asked", json.status === 0 && r?.kind === "docs-page" && r.slug === "architecture" && r.source === "bundled" && r.refresh === null && r.body.startsWith("# How Cotal works"), r && { ...r, body: r.body.slice(0, 80) });
   const plain = run(["docs", "ARCHITECTURE.md", "--plain"]);
   const lines = plain.stdout.split("\n");
   // A line of the page with no punctuation that plain writes in ASCII, so it reads the same in both.
   const asciiLine = r?.body.split("\n").find((line) => line.length > 20 && /^[\x20-\x7e]+$/.test(line));
-  check("a page's slug is matched without case or .md, and the plain page says which copy it is", plain.status === 0 && lines[0] === `bundled v${VERSION}` && plain.stdout.includes("# Architecture") && plain.stdout.includes(asciiLine ?? "\u0000"), shown(plain));
+  check("a page's slug is matched without case or .md, and the plain page says which copy it is", plain.status === 0 && lines[0] === `bundled v${VERSION}` && plain.stdout.includes("# How Cotal works") && plain.stdout.includes(asciiLine ?? "\u0000"), shown(plain));
   // A page is drawn only on a terminal (the pty suite reads that); to a pipe it keeps its Markdown.
-  const piped = run(["docs", "cli"]);
-  check("the CLI hub read to a pipe keeps its Markdown heading and links", piped.status === 0 && piped.stdout.includes("\n# CLI reference\n") && piped.stdout.includes("[CLI usage](cli-usage.mdx#structured-output)"), shown(piped));
+  const piped = run(["docs", "cli-reference"]);
+  check("the full CLI reference read to a pipe keeps its Markdown heading and links", piped.status === 0 && piped.stdout.includes("\n# CLI reference (full)\n") && piped.stdout.includes("[CLI usage](cli-usage.mdx#structured-output)"), shown(piped));
   const usage = run(["docs", "cli-usage"]);
   check("a reference page read to a pipe keeps its Markdown table", usage.status === 0 && usage.stdout.includes("\n# CLI usage\n") && /^\|---\|---\|$/m.test(usage.stdout) && /^\| `schemaVersion` \| `1` \|$/m.test(usage.stdout), shown(usage));
   const structured = usage.stdout.split(/^## Structured output.*$/m)[1]?.split(/^## /m)[0]?.replace(/\s+/g, " ") ?? "";
@@ -90,7 +104,7 @@ let specBody = "";
   check("the bundled reference distinguishes finite JSON refusals from NDJSON streams",
     usage.status === 0 && structured.includes("Finite JSON output is one document on stdout") &&
     structured.includes("newline-delimited JSON (NDJSON)") && /usage error[^.]+finite `--json` output[^.]+`USAGE_INVALID`/.test(structured) &&
-    ["[`history --follow`](cli-messaging.mdx#history)", "[`channel members --follow`](cli-messaging.mdx#channel)", "[`watch`](cli-observation.mdx#observer-stream)"].every((link) => structured.includes(link)) &&
+    ["[`history --follow`](cli-messaging-reference.mdx#history)", "[`channel members --follow`](cli-messaging-reference.mdx#channel)", "[`watch`](cli-observation.mdx#observer-stream)"].every((link) => structured.includes(link)) &&
     history.status === 1 && history.envelope?.outcome === "refused" && history.envelope.error?.code === "USAGE_INVALID" &&
     follow.status === 1 && records.length === 2 && records[0]?.stream === "history" && records[0]?.type === "error" &&
     records[0]?.data?.code === "USAGE_INVALID" && records[1]?.type === "end" && records[1]?.data?.reason === "setup-failed", { history: shown(history), follow: shown(follow) });
@@ -101,7 +115,7 @@ let specBody = "";
   const help = run(["help"]);
   const mcpHelp = run(["mcp", "--help"]);
   check("the CLI command table links the MCP entry that help lists",
-    usage.status === 0 && /^\| Agents \| \[`mcp`\]\(cli-messaging\.mdx#mcp\) \|/m.test(usage.stdout) &&
+    usage.status === 0 && /^\| Agents \| \[`mcp`\]\(cli-messaging-reference\.mdx#mcp\) \|/m.test(usage.stdout) &&
     help.status === 0 && /^\s+mcp +serve Cotal tools over stdio/m.test(help.stdout) &&
     mcpHelp.status === 0 && mcpHelp.stdout.includes("cotal mcp [--space <name>]"),
     { usage: shown(usage), help: shown(help), mcpHelp: shown(mcpHelp) });
@@ -111,7 +125,33 @@ let specBody = "";
 }
 
 {
-  const docs = run(["docs", "cli-messaging", "--json"]);
+  const docs = run(["docs", "cli-agent-control", "--json"]);
+  const body = docs.envelope?.result?.body;
+  const managedSeats = typeof body === "string"
+    ? (body.split(/^## Managed seats(?: \[#managed-seats\])?$/m)[1]?.split(/^## /m)[0] ?? "").replace(/\s+/g, " ")
+    : "";
+  const startup = run(["docs", "cli-startup-reference.mdx#up", "--json"]);
+  check("the bundled managed seats reference qualifies bare up with the 263168-byte manager payload floor and restart link",
+    docs.status === 0 && startup.status === 0 &&
+    managedSeats.includes("Bare `cotal up` adds the manager when the running broker's `--max-payload` is at least 263168 bytes.") &&
+    managedSeats.includes("below 263168 bytes") &&
+    managedSeats.includes("`cotal down --yes`") &&
+    managedSeats.includes("`cotal up --max-payload 1048576`") &&
+    managedSeats.includes("[startup reference](cli-startup-reference.mdx#up)") &&
+    !managedSeats.includes("Bare `cotal up` adds the manager."),
+    managedSeats);
+  const input = typeof body === "string" ? body.split(/^## input(?: \[#input\])?$/m)[1]?.split(/^## /m)[0] ?? "" : "";
+  const flags = input.split("\n").filter((line) => line.startsWith("|"));
+  const raw = run(["input", "--name", "reviewer", "--text", "/compact", "--no-enter", "--space", "docs-input-ref",
+    "--server", "nats://127.0.0.1:38324", "--creds", "./does-not-exist.creds", "--json"]);
+  check("the bundled input flag table lists space and server but not raw credentials, which input refuses",
+    docs.status === 0 && flags.some((line) => line.includes("`--space <s>`") && line.includes("`--server <url>`")) &&
+    flags.every((line) => !line.includes("--creds")) && raw.status === 2 && raw.envelope?.outcome === "refused" &&
+    raw.envelope.error?.code === "UNSUPPORTED", { flags, raw: shown(raw) });
+}
+
+{
+  const docs = run(["docs", "cli-messaging-reference", "--json"]);
   const body = docs.envelope?.result?.body;
   const pending = typeof body === "string" ? body.split(/^## pending(?: \[#pending\])?$/m)[1]?.split(/^## /m)[0] ?? "" : "";
   const synopsis = /^cotal pending .*$/m.exec(pending)?.[0] ?? "";
@@ -153,7 +193,7 @@ let specBody = "";
 }
 
 {
-  const docs = run(["docs", "cli-endpoints", "--json"]);
+  const docs = run(["docs", "cli-endpoints-reference", "--json"]);
   const body = docs.envelope?.result?.body;
   const authoring = typeof body === "string" ? body.split(/^## Endpoint authoring$/m)[1]?.split(/^## /m)[0] ?? "" : "";
   const fields = ["result.kind", "local-endpoint-contract", "result.closureDigest", "result.commands", "inputDigest", "outputDigest",
@@ -187,7 +227,7 @@ let specBody = "";
 }
 
 {
-  const docs = run(["docs", "cli-agents", "--json"]);
+  const docs = run(["docs", "cli-agents-reference", "--json"]);
   const body = docs.envelope?.result?.body;
   const remedy = typeof body === "string" ? /`cotal (persona create default --file <persona\.md>)`/.exec(body)?.[1] : undefined;
   check("the bundled spawn reference gives a complete default persona remedy", docs.status === 0 && !!remedy, shown(docs));
@@ -262,6 +302,22 @@ for (const [args, why] of [
 }
 
 {
+  for (const args of [["cli", "--wibble"], ["--wibble", "cli"]]) {
+    const refused = run(["docs", ...args, "--json"]);
+    const error = refused.envelope?.error;
+    check(`docs ${args.join(" ")} says to drop the unknown option when the page is set`,
+      refused.status === 1 && refused.stderr === "" && refused.envelope?.command === "docs" && refused.envelope.outcome === "refused" &&
+      error?.code === "USAGE_INVALID" && error.message === "Unknown option '--wibble'" && error.remedy === "drop the unknown option", shown(refused));
+  }
+  const retry = run(["docs", "cli", "--json"]);
+  check("dropping the unknown option reads the requested page", retry.status === 0 && retry.stderr === "" &&
+    retry.envelope?.outcome === "ok" && retry.envelope.result?.kind === "docs-page" && retry.envelope.result.slug === "cli", shown(retry));
+  const noPage = run(["docs", "--wibble", "--json"]);
+  check("docs still suggests the separator when no page is set", noPage.status === 1 && noPage.stderr === "" &&
+    noPage.envelope?.error?.remedy === 'to pass a word that starts with "-", put -- before it', shown(noPage));
+}
+
+{
   const config = join(home, "damaged-inventory");
   const extensions = join(config, "cotal", "extensions");
   const manifest = join(extensions, "extensions.json");
@@ -278,9 +334,28 @@ for (const [args, why] of [
   check("plain docs opens with a damaged extension inventory",
     plain.status === 0 && plain.stderr === "" && plain.stdout.startsWith(`bundled v${VERSION}\n\n# CLI usage\n`), shown(plain));
   const list = run(["ext", "list", "--json"], env);
-  check("the extension listing still reports the damage, and docs leaves the manifest unchanged",
-    list.status === 1 && list.stdout === "" && list.stderr.includes('no "extensions" array') &&
+  check("the JSON extension listing reports the damage and leaves the manifest unchanged",
+    list.status === 1 && list.stderr === "" && list.envelope?.command === "ext" &&
+    list.envelope.outcome === "refused" && list.envelope.result === null &&
+    list.envelope.error?.code === "SCHEMA_INVALID" && list.envelope.error.message.includes('no "extensions" array') &&
+    list.envelope.error.remedy?.includes("cotal ext seed --repair") === true &&
     readFileSync(manifest, "utf8") === "{}\n", shown(list));
+
+  writeFileSync(manifest, "{\n");
+  for (const [prefixArgs, suffixArgs] of [
+    [["help", "docs"], ["docs", "--help"]],
+    [["--no-color", "help", "--all", "--", "docs", "cli-usage"], ["docs", "cli-usage", "--help"]],
+  ] satisfies [string[], string[]][]) {
+    const prefix = run(prefixArgs, env);
+    const suffix = run(suffixArgs, env);
+    check(`\`${prefixArgs.join(" ")}\` shows the same docs help without changing the damaged inventory`,
+      prefix.status === 0 && suffix.status === 0 && prefix.stderr === "" && suffix.stderr === "" &&
+      suffix.stdout.includes("Usage\n") && prefix.stdout === suffix.stdout && readFileSync(manifest, "utf8") === "{\n",
+      { prefix: shown(prefix), suffix: shown(suffix) });
+  }
+  const allHelp = run(["help"], env);
+  check("full help reports a corrupt extension inventory",
+    allHelp.status === 1 && allHelp.stdout === "" && allHelp.stderr.includes("corrupt extensions manifest"), shown(allHelp));
 
   const journal = join(config, "cotal", ".extensions-promotion.json");
   writeFileSync(journal, "{}\n", { mode: 0o600 });
@@ -372,6 +447,9 @@ for (const [args, why] of [
 {
   const root = run(["ext", "root"]);
   check("ext root prints only the path", root.status === 0 && root.stdout === `${join(xdg, "cotal", "extensions")}\n`, shown(root));
+  const unknownRootOption = run(["ext", "root", "--jso"]);
+  check("ext root tells the caller to drop an unknown option", unknownRootOption.status === 1 && unknownRootOption.stdout === "" &&
+    /Unknown option '--jso'\n  drop the unknown option\n/.test(unknownRootOption.stderr) && !unknownRootOption.stderr.includes("put -- before it"), shown(unknownRootOption));
   // Only the listing declares structured output, so the other modes refuse its flags as text, and keep
   // their own exits.
   for (const args of [["ext", "root", "--json"], ["ext", "root", "--plain"], ["ext", "remove", "x", "--json"], ["ext", "seed", "--plain"]]) {

@@ -121,7 +121,7 @@ export async function openConnectReader(nc: NatsConnection, space: string): Prom
  * `undefined` for a genuinely absent row; a DEL/PURGE marker or a garbled row THROWS (a deletion is
  * never absence, and garbled trusted-path state never authorizes).
  */
-async function readCredRowLeader(reader: ConnectReader, uid: string, credid: string): Promise<CredentialLedgerRow | undefined> {
+async function readCredRowLeader(reader: ConnectReader, uid: string, credid: string): Promise<{ row: CredentialLedgerRow; revision: number } | undefined> {
   const { jsm, space } = internals(reader);
   const bucket = epAuthBucket(space);
   const key = credRowKey(uid, credid);
@@ -136,7 +136,7 @@ async function readCredRowLeader(reader: ConnectReader, uid: string, credid: str
   const op = m.header?.get("KV-Operation");
   if (op)
     throw new EpEnvelopeError("failed-precondition", `the credential row ${key} carries a ${op} marker; a deletion is never absence; a revoked credential is a row with state:"revoked", not a tombstone (SPEC 13.1)`);
-  return parseLedgerRow(m.data, key);
+  return { row: parseLedgerRow(m.data, key), revision: m.seq };
 }
 
 /** A source chain that is EXACTLY the single `root` member (the root-issuance case, whose deny-new
@@ -171,7 +171,12 @@ export async function authorizeConnectCredential(reader: ConnectReader, t: Valid
   const uid = t.act.lifecycleUid;
   if (uid === undefined)
     throw new EpEnvelopeError("permission-denied", "the bearer carries no lifecycle claim; a credential row is keyed by lifecycle uid (SPEC 13.1)");
+  await authorizeNativeCredential(reader, { owner: t.owner, actor: t.act.actor, uid, credid }, now);
+}
 
+export async function authorizeNativeCredential(reader: ConnectReader,
+  { owner, actor, uid, credid }: { owner: string; actor: string; uid: string; credid: string }, now: () => number,
+  rootOnly = false): Promise<{ credentialRevision: number; headRevision?: number }> {
   const { jsm, space } = internals(reader);
   const custodyReader = {
     async getRecord(key: string) {
@@ -182,12 +187,13 @@ export async function authorizeConnectCredential(reader: ConnectReader, t: Valid
     },
   };
   await assertOrdinaryNativeMutation(custodyReader, { lifecycleUid: uid });
-  const row = await readCredRowLeader(reader, uid, credid);
-  if (row === undefined)
+  const entry = await readCredRowLeader(reader, uid, credid);
+  if (entry === undefined)
     throw new EpEnvelopeError("permission-denied", `no credential row cred.${uid}.${credid}; a revoked or never-issued credential does not connect (deny-new, SPEC 13.1)`);
+  const { row, revision: credentialRevision } = entry;
   if (row.state !== "active")
     throw new EpEnvelopeError("permission-denied", `credential cred.${uid}.${credid} is "${row.state}", not active; a revoked credential does not connect (deny-new, SPEC 13.1)`);
-  const holder = `${t.owner}.${t.act.actor}`;
+  const holder = `${owner}.${actor}`;
   if (row.holderPrincipal !== holder)
     throw new EpEnvelopeError("permission-denied", `credential cred.${uid}.${credid} is held by "${row.holderPrincipal}", not the connecting principal "${holder}"; a credential never authorizes a different principal (SPEC 13.1)`);
   if (row.lifecycleUid !== uid)
@@ -197,16 +203,19 @@ export async function authorizeConnectCredential(reader: ConnectReader, t: Valid
   if (row.exp <= now())
     throw new EpEnvelopeError("permission-denied", `credential cred.${uid}.${credid} expired at ${row.exp}; a lapsed credential does not connect (SPEC 13.1)`);
 
+  if (rootOnly && !isRootChain(row.sourceChain))
+    throw new EpEnvelopeError("permission-denied", "display labels require a current root credential");
   if (isRootChain(row.sourceChain)) {
-    const head = await readLifecycleMappingLeader(internals(reader).mapping, t.owner, t.act.actor);
+    const head = await readLifecycleMappingLeader(internals(reader).mapping, owner, actor);
     if (head === undefined)
-      throw new EpEnvelopeError("permission-denied", `no lifecycle head for "${t.owner}/${t.act.actor}"; a root credential connect requires the current head (SPEC 13.1)`);
-    if (head.mapping.state !== "active")
-      throw new EpEnvelopeError("permission-denied", `the lifecycle head for "${t.owner}/${t.act.actor}" is "${head.mapping.state}", not active; a root credential of a retiring/retired incarnation does not connect (SPEC 13.1)`);
+      throw new EpEnvelopeError("permission-denied", `no lifecycle head for "${owner}/${actor}"; a root credential connect requires the current head (SPEC 13.1)`);
+    if (head.mapping.lifecycleUid !== uid || head.mapping.state !== "active")
+      throw new EpEnvelopeError("permission-denied", `the lifecycle head for "${owner}/${actor}" is "${head.mapping.state}", not active; a root credential of a retiring/retired incarnation does not connect (SPEC 13.1)`);
     if (head.mapping.currentCredentialId !== credid)
-      throw new EpEnvelopeError("permission-denied", `the current root credential for "${t.owner}/${t.act.actor}" is ${head.mapping.currentCredentialId ?? "(none)"}, not ${credid}; a superseded root issuance does not connect (deny-new, SPEC 13.1)`);
-  } else {
-    // Root mapping reads already check alias custody. Descendants still need that check.
-    await assertOrdinaryNativeMutation(custodyReader, { owner: t.owner, actor: t.act.actor });
+      throw new EpEnvelopeError("permission-denied", `the current root credential for "${owner}/${actor}" is ${head.mapping.currentCredentialId ?? "(none)"}, not ${credid}; a superseded root issuance does not connect (deny-new, SPEC 13.1)`);
+    return { credentialRevision, headRevision: head.revision };
   }
+  // Root mapping reads already check alias custody. Descendants still need that check.
+  await assertOrdinaryNativeMutation(custodyReader, { owner, actor });
+  return { credentialRevision };
 }

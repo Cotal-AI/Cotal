@@ -71,7 +71,7 @@ export async function authorizeRemoteManagerMaintenance(args: ManagerAuthorityHo
     throw new EpEnvelopeError("permission-denied", `manager maintenance eviction may target only caller instance ${r.instanceId}, not ${r.targetInstanceId}`);
   const gate = await args.observeManagerGate(r.targetInstanceId);
   if (!gate || gate.state === "retired")
-    throw new EpEnvelopeError("failed-precondition", `manager maintenance found no live registration gate for instance ${r.targetInstanceId}`);
+    throw new EpEnvelopeError("failed-precondition", `manager maintenance found no live registration for instance ${r.targetInstanceId}`);
   if (args.holder === "platform" && gate.principal !== remoteManagerServePrincipal(args.owner, r.targetInstanceId))
     throw new EpEnvelopeError("permission-denied", `platform control maintenance gate belongs to ${gate.principal}, not the platform serve principal`);
   if (r.operation === "evict-family-principal") {

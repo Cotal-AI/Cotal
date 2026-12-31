@@ -1,38 +1,39 @@
 // The durable consumers of CotalEndpoint, as an internal component: the JetStream manager, binding the DM
 // inbox, chat and task consumers and pumping them, the DM-only bind, the per-channel chat subscriptions, and
 // the consumer and stream reads. Moved verbatim from endpoint.ts. It owns the task epoch, the first-connect
-// flag and the chat subscription refusals; the endpoint keeps the shared fields and chatFrontier and forwards
+// flag and the chat subscription refusals; the endpoint keeps the shared fields and forwards
 // to these. Not re-exported by the index.
 import type { DeliveryState } from "./endpoint-delivery-state.js";
 import type { LifecycleState } from "./endpoint-lifecycle-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
+import type { EndpointParts } from "./endpoint-parts.js";
 import { withDeadline } from "./deadline.js";
-import { ackWaitOf, durableDelivery, isRecord } from "./endpoint-inbound.js";
+import { endpointChannelRoute, isRoutedPluginChannel } from "./endpoint-channel-route.js";
+import { ackWaitOf, durableDelivery, isRecord, recordBound } from "./endpoint-inbound.js";
 import { authenticatedMessage, kindFromParsed, isUsableMessageId, isFromSubjectSender, dmOnlyDelivery } from "./endpoint-messages.js";
+import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { DmDurableMissingError, type DmOnlyOptions, DmBindRefusedError } from "./endpoint-options.js";
 import { isConsumerNotFound, isJetStreamMissing, isStreamNotFound } from "./jetstream-missing.js";
 import { taskDurableConfig } from "./streams.js";
-import { dmDurable, dmStream, taskStream, taskDurable, type ParsedSubject, parseSubject, chatSubject } from "./subjects.js";
-import type { AnycastTakeOutcome, MessageMeta, CotalMessage, Delivery } from "./types.js";
-import { type JetStreamManager, type ConsumerMessages, jetstreamManager, type Consumer, type JsMsg, JetStreamApiCodes, type ConsumerInfo } from "@nats-io/jetstream";
+import { dmDurable, dmStream, taskStream, taskDurable, type ParsedSubject, parseSubject, chatStream, subjectMatches } from "./subjects.js";
+import type { MessageMeta, CotalMessage, Delivery } from "./types.js";
+import { InboxReader, type ReaderReport } from "./inbox-reader.js";
+import { type JetStreamManager, jetstreamManager, type Consumer, type JsMsg, JetStreamApiCodes, type ConsumerInfo } from "@nats-io/jetstream";
 import { PermissionViolationError } from "@nats-io/transport-node";
+
+const PLUGIN_RECENT_RECEIPTS = 8192;
 
 /** What the consumers component reads from its endpoint. State is read when it is used, never copied, a
  *  field it reassigns is written back through its setter, and every method is looked up on the endpoint
- *  at call time, so a member a caller replaced on the endpoint is the one that runs. */
+ *  at call time, so a member a caller replaced on the endpoint is the one that runs. A peer part is read
+ *  from the parts record at call time. */
 export interface EndpointConsumersDeps {
   authed: () => boolean;
   notLiveMsg: () => string;
   requireLifecycleUid: (what: string) => string;
-  ensureDmDurable: (owner: string, actor: string, lifecycleUid: string, opts: { ackWaitMs?: number; inactiveThresholdMs?: number }) => Promise<void>;
-  pumpDlv: () => Promise<void>;
   armJoin: (channels: string[]) => Promise<Map<string, number>>;
-  backfillArmed: (frontiers: Map<string, number>, floorSeq?: number) => Promise<number>;
-  armBootDurableMemberships: () => Promise<void>;
-  takeAnycast: (role: string, seq: number, id: string, count: number, epoch: string, nak: () => void) => Promise<AnycastTakeOutcome>;
   emitRecoverable: (err: Error) => void;
-  closeRefusedMembership: (channel: string, generation: number) => Promise<void>;
   emit: (event: string, ...args: unknown[]) => boolean;
 }
 
@@ -47,29 +48,32 @@ export class EndpointConsumers {
    *  Persists across reconnect (NOT connection-scoped). Replaces the legacy chat-durable consumed-cursor
    *  signal now that there is no per-instance chat durable. */
   private firstConnect = true;
+  private readonly pluginHistoryFrontiers = new Map<string, { seq: number; epoch: number | undefined }>();
+  private readonly pluginReceipts = new Map<string, Set<string>>();
+  private pluginReceiptEpoch?: number;
+  private pluginHistoryRecovery?: Promise<void>;
   /** The refusals a channel's live subscription callback received. nats.js hands a subscription
    *  refusal to the refused subscription's callback and then dispatches that same instance on the
    *  connection status, so the callback owns it (see {@link EndpointConsumers.subscribeChat}) and watchStatus skips it. */
   private readonly chatSubRefusals = new WeakSet<PermissionViolationError>();
 
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly delivery: DeliveryState, private readonly deps: EndpointConsumersDeps) {}
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly delivery: DeliveryState, private readonly deps: EndpointConsumersDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "bootMemberships" | "deliveryPlane" | "durable" | "history" | "provisioning">) {}
 
   private get authed() { return this.deps.authed(); }
   private notLiveMsg(): string { return this.deps.notLiveMsg(); }
   private requireLifecycleUid(what: string): string { return this.deps.requireLifecycleUid(what); }
-  private ensureDmDurable(owner: string, actor: string, lifecycleUid: string, opts: { ackWaitMs?: number; inactiveThresholdMs?: number }): Promise<void> { return this.deps.ensureDmDurable(owner, actor, lifecycleUid, opts); }
-  private pumpDlv(): Promise<void> { return this.deps.pumpDlv(); }
   private armJoin(channels: string[]): Promise<Map<string, number>> { return this.deps.armJoin(channels); }
-  private backfillArmed(frontiers: Map<string, number>, floorSeq?: number): Promise<number> { return this.deps.backfillArmed(frontiers, floorSeq); }
-  private armBootDurableMemberships(): Promise<void> { return this.deps.armBootDurableMemberships(); }
-  private takeAnycast(role: string, seq: number, id: string, count: number, epoch: string, nak: () => void): Promise<AnycastTakeOutcome> { return this.deps.takeAnycast(role, seq, id, count, epoch, nak); }
   private emitRecoverable(err: Error): void { return this.deps.emitRecoverable(err); }
-  private closeRefusedMembership(channel: string, generation: number): Promise<void> { return this.deps.closeRefusedMembership(channel, generation); }
   private emit(event: string, ...args: unknown[]) { return this.deps.emit(event, ...args); }
 
   /** Whether a live chat subscription's own callback already received this refusal. */
   ownsChatSubRefusal(err: PermissionViolationError): boolean {
     return this.chatSubRefusals.has(err);
+  }
+
+  pluginReplayFence(channel: string): () => boolean {
+    const sub = this.delivery.chatSubs.get(channel);
+    return () => sub !== undefined && this.delivery.chatSubs.get(channel) === sub && !this.lifecycle.stopped;
   }
 
   /** Lazily obtain a JetStream manager — so a non-consuming endpoint (e.g. the supervisor,
@@ -92,7 +96,7 @@ export class EndpointConsumers {
       // Open-mode self-create rides the SAME per-lifecycle ensure as the privileged pre-create: an
       // existing `dm_…-<uid>` durable (this lifecycle's own restart) is kept with its ORIGINAL
       // activation frontier; a fresh lifecycle captures its frontier at creation.
-      await this.ensureDmDurable(this.identity.owner, this.identity.actor, ownUid, {
+      await this.parts.provisioning.ensureDmDurable(this.identity.owner, this.identity.actor, ownUid, {
         ackWaitMs: this.identity.ackWaitMs,
         inactiveThresholdMs: this.identity.inactiveThresholdMs,
       });
@@ -110,7 +114,7 @@ export class EndpointConsumers {
     // Plane-3 (SPEC §8): bind + pump our per-member DELIVER durable (`dlv_<id>`) — the re-authorized
     // durable-backstop channel copies the trusted reader transfers to us. No-op when it isn't present
     // (open mode / un-provisioned). Auth-only feature; the pump self-guards on the durable's existence.
-    await this.pumpDlv();
+    await this.parts.deliveryPlane.pumpDlv();
 
     // Multicast: open a native CORE subscription for each channel (live, manager-free, broker-enforced
     // by sub.allow) — boot + runtime joins use the SAME path; there is no per-instance chat durable.
@@ -118,21 +122,30 @@ export class EndpointConsumers {
     // self-join, the delivery daemon's fan-out writer + trusted reader deliver via the `dlv_<id>` pump
     // above; open dev mode is live-only — the durable plane needs the daemon's trusted reader, the
     // security boundary). Per-
-    // channel history is the explicit replay-gated backfill, on FIRST connect only; a reconnect reopens
-    // the subs without re-backfilling (the durable backstop redelivers any missed window via dlv).
+    // channel history is replay-gated backfill. Reconnect uses the existing CHAT backstop and the
+    // plugin history position only when it belongs to this route epoch.
     if (this.identity.channels.length) {
-      // Arm the per-channel join watermarks BEFORE opening the subs: the backfill reads <= frontier and
-      // the core-sub delivers > frontier, so they never overlap (first connect). On reconnect we reopen
-      // without arming/backfilling.
-      const armed = this.firstConnect ? await this.armJoin(this.identity.channels) : undefined;
+      const plugin = (channel: string) => isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel);
+      const armed = await this.armJoin(this.firstConnect ? this.identity.channels.filter((ch) => !plugin(ch)) : []);
       for (const ch of this.identity.channels) this.subscribeChat(ch);
       await this.confirmChatSub();
-      if (armed) await this.backfillArmed(armed, this.identity.backfillFloor);
+      if (this.firstConnect) {
+        for (const ch of this.identity.channels.filter(plugin)) {
+          const stillJoined = this.pluginReplayFence(ch);
+          if (!stillJoined()) continue;
+          const frontier = await this.parts.history.pluginJoinFrontier(ch);
+          if (frontier !== undefined && stillJoined()) armed.set(ch, frontier);
+        }
+        await this.parts.history.backfillArmed(armed, this.identity.backfillFloor);
+      } else {
+        await this.recoverPluginChannels();
+      }
     }
     // First connect, auth mode: self-join BOOT durable channels via the server-side delivery daemon
     // (it owns membership now — there is no manager-written boot membership). Seeds plane3Channels so a
     // later leave can tombstone the §7 boundary; idempotent on relaunch. Open mode has no Plane-3.
-    if (this.firstConnect && this.authed && this.identity.channels.length) await this.armBootDurableMemberships();
+    if (this.firstConnect && this.authed && this.identity.channels.length)
+      await this.parts.bootMemberships.armBootDurableMemberships((channel) => isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel));
     this.firstConnect = false;
 
     // Anycast: a shared work-queue consumer for our role — one instance grabs each task.
@@ -150,31 +163,105 @@ export class EndpointConsumers {
     }
   }
 
+  rememberPluginHistory(channel: string, frontier: number): void {
+    if (isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel) && !this.delivery.chatSubDenied.has(channel))
+      this.pluginHistoryFrontiers.set(channel, { seq: frontier, epoch: this.conn.pluginChannelEpoch });
+  }
+
+  /** A live core message has no stream sequence. Coalesce by authenticated subject and ID
+   * instead of moving the recovery cursor past rows that might never have been delivered. */
+  recordPluginReceipt(channel: string, subject: string, id: string): boolean {
+    if (id === "") return true;
+    if (this.pluginReceiptEpoch !== this.conn.pluginChannelEpoch) {
+      this.pluginReceiptEpoch = this.conn.pluginChannelEpoch;
+      this.pluginReceipts.clear();
+    }
+    const key = JSON.stringify([subject, id]);
+    let receipts = this.pluginReceipts.get(channel);
+    if (!receipts) this.pluginReceipts.set(channel, receipts = new Set());
+    if (receipts.has(key)) return false;
+    let first = true;
+    for (const other of this.pluginReceipts.values()) {
+      if (other !== receipts && other.has(key)) { first = false; break; }
+    }
+    receipts.add(key);
+    if (receipts.size > PLUGIN_RECENT_RECEIPTS) receipts.delete(receipts.values().next().value!);
+    return first;
+  }
+
+  /** Pin the recent live receipts during replay, so replay itself cannot evict a live overlap. */
+  pluginReceiptSnapshot(channel: string): ReadonlySet<string> {
+    return new Set(this.pluginReceiptEpoch === this.conn.pluginChannelEpoch ? this.pluginReceipts.get(channel) : undefined);
+  }
+
+  recoverPluginChannels(stillCurrent: () => boolean = () => true): Promise<void> {
+    const nc = this.conn.nc;
+    const epoch = this.conn.pluginChannelEpoch;
+    const onSameRoute = () => this.conn.nc === nc && this.conn.pluginChannelEpoch === epoch &&
+      this.conn.pluginChannelsEnabled && !this.lifecycle.stopped && stillCurrent();
+    const previous = this.pluginHistoryRecovery?.catch(() => {});
+    const recovery = Promise.resolve(previous).then(() => this.recoverPluginHistoryWindows(onSameRoute));
+    this.pluginHistoryRecovery = recovery;
+    const clear = () => { if (this.pluginHistoryRecovery === recovery) this.pluginHistoryRecovery = undefined; };
+    void recovery.then(clear, clear);
+    return recovery;
+  }
+
+  private async recoverPluginHistoryWindows(stillCurrent: () => boolean): Promise<void> {
+    for (const channel of [...this.identity.channels]) {
+      if (!stillCurrent()) return;
+      if (!isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel)) continue;
+      const from = this.pluginHistoryFrontiers.get(channel);
+      const replayFence = this.pluginReplayFence(channel);
+      const stillJoined = () => stillCurrent() && replayFence() && this.pluginHistoryFrontiers.get(channel) === from;
+      if (!stillJoined()) continue;
+      const through = await this.parts.history.pluginJoinFrontier(channel);
+      if (through === undefined || !stillJoined()) continue;
+      if (!from || from.epoch !== this.conn.pluginChannelEpoch) {
+        // No usable position yet: finish replay with the join policy, not an unbounded recovery from zero.
+        await this.parts.history.backfillPluginJoin(channel, through, stillJoined);
+        continue;
+      }
+      if (through <= from.seq) continue;
+      const complete = await this.parts.history.recoverPluginHistory(channel, from.seq, through, stillJoined);
+      if (complete && stillJoined()) this.pluginHistoryFrontiers.set(channel, { ...from, seq: through });
+    }
+  }
+
   /** Drive one consumer: decode and hand each message to listeners with ack control. Our own sends are
    *  delivered too: on the DM inbox and the role queue they were addressed to us, so none is an echo,
    *  and acking one unseen on the work queue would delete the only copy of the request. */
   private async pump(stream: string, durable: string, opts: { inbox?: boolean; takeRole?: string } = {}): Promise<void> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
+    const nc = this.conn.nc;
     const consumer = opts.takeRole === undefined
       ? await this.conn.js.consumers.get(stream, durable)
       : await this.bindTaskConsumer(stream, durable);
     const ackWaitMs = await ackWaitOf(consumer);
-    const msgs = await consumer.consume();
+    const bound = await recordBound(this.conn, nc, consumer);
+    const msgs = new InboxReader(nc!, consumer, opts.inbox ? this.watchInbox(stream, durable) : undefined);
     this.delivery.streamMsgs.push(msgs);
-    if (opts.inbox) this.watchInbox(msgs, stream, durable);
+    // Hoisted out of the loop: a closure built in the loop body belongs to that iteration's scope, and
+    // V8 puts a variable in that scope only when some closure there names it. Anything the endpoint
+    // keeps past the handler would otherwise reach this copy through a sibling closure's scope and
+    // hold its payload, so no closure below names `m`.
+    const stopped = () => this.lifecycle.stopped;
     void (async () => {
       for await (const m of msgs) {
+        if (this.conn.nc !== nc) break;
         const authed = this.authenticateStreamMsg(m);
         if (!authed) continue;
         const { msg, parsed } = authed;
-        const delivery = durableDelivery(m, ackWaitMs);
+        const delivery = durableDelivery(m, ackWaitMs, this.conn, bound, nc, stopped);
         // On an auth mesh a role request carries its take: the holder records it with the delivery
         // daemon before showing the request, so its sender can cancel it until then (SPEC §8.1).
         // The copy carries the creation time of the stream it came from, read at bind.
         const role = opts.takeRole;
         if (role !== undefined) {
           const epoch = this.taskEpoch!;
-          delivery.take = () => this.takeAnycast(role, m.seq, msg.id, m.info.deliveryCount, epoch, () => m.nak());
+          const seq = m.seq;
+          const deliveryCount = m.info.deliveryCount;
+          delivery.take = () => this.parts.anycastRail.takeAnycast(role, seq, msg.id, deliveryCount, epoch, delivery.nak);
         }
         this.emit("message", authenticatedMessage(msg, parsed), delivery, {
           historical: false,
@@ -206,39 +293,35 @@ export class EndpointConsumers {
 
   /** Warn once when the broker reports this endpoint's own DM inbox missing while the connection is
    *  up, as after a store reset that the client's reconnect rode through, or after a manager restart
-   *  deletes the inbox. nats.js keeps checking and resumes pulling if the inbox comes back, so this
-   *  only reports. A `consumer_deleted` status is the consumer going away, so it warns at once. A
-   *  not-found can be a passing state, so that warning waits for a second report; the several 409s a
-   *  delete answers pending pulls with count once. A pull means the consumer was found again, which
-   *  re-arms the warning. The loop ends when the consumer is stopped, by `stop()` or by a rebuild
-   *  replacing this connection. */
-  private watchInbox(msgs: ConsumerMessages, stream: string, durable: string): void {
+   *  deletes the inbox. The reader keeps checking and resumes pulling if the inbox comes back, so this
+   *  only reports. `deleted` is the consumer going away, so it warns at once. `missing` can be a passing
+   *  state, so that warning waits for a second report. `found` re-arms the warning. A listener that throws
+   *  is reported as an error and does not end the reader. */
+  private watchInbox(stream: string, durable: string): (report: ReaderReport) => void {
     const boundNc = this.conn.nc;
-    void (async () => {
-      let absences = 0;
-      let deleted = false;
-      for await (const s of msgs.status()) {
-        if (this.lifecycle.stopped || this.conn.nc !== boundNc) break;
-        if (s.type === "next") {
-          absences = 0;
-          deleted = false;
-          continue;
-        }
-        if (s.type === "consumer_deleted") {
-          if (deleted) continue;
-          deleted = true;
-          absences = 1; // the deletion itself is the second report: warn on this one
-        } else if (s.type !== "consumer_not_found" && s.type !== "stream_not_found") continue;
-        if (++absences === 2)
-          this.emitRecoverable(new Error(
-            `DM inbox missing: the broker reports consumer "${durable}" on stream "${stream}" missing, so direct ` +
-              "messages to this endpoint are not delivered. The endpoint keeps checking; if the inbox does not " +
-              "come back, end this session and start a new one",
-          ));
+    let absences = 0;
+    let deleted = false;
+    return (report) => {
+      if (this.lifecycle.stopped || this.conn.nc !== boundNc) return;
+      if (report === "found") {
+        absences = 0;
+        deleted = false;
+        return;
       }
-    })().catch((e) => {
-      if (!this.lifecycle.stopped) this.emit("error", e as Error);
-    });
+      if (report === "deleted") {
+        if (deleted) return;
+        deleted = true;
+        absences = 1; // the deletion itself is the second report: warn on this one
+      }
+      if (++absences === 2)
+        void (async () => this.emitRecoverable(new Error(
+          `DM inbox missing: the broker reports consumer "${durable}" on stream "${stream}" missing, so direct ` +
+            "messages to this endpoint are not delivered. The endpoint keeps checking; if the inbox does not " +
+            "come back, end this session and start a new one",
+        )))().catch((e) => {
+          if (!this.lifecycle.stopped) this.emit("error", e as Error);
+        });
+    };
   }
 
   /** Decode one stream copy and apply the authenticity guard (fail closed): the sender is encoded in
@@ -247,6 +330,11 @@ export class EndpointConsumers {
    *  A rejected copy is `term()`ed (permanently invalid, never redelivered) and reported, and
    *  `undefined` returns, so no handler ever sees it. */
   private authenticateStreamMsg(m: JsMsg): { msg: CotalMessage; parsed: ParsedSubject } | undefined {
+    if (hasStoredOrigin(m.headers)) {
+      m.term();
+      this.emit("error", new Error("dropped message carrying stored-message headers. Send a fresh message without those headers."));
+      return undefined;
+    }
     let msg: CotalMessage;
     try {
       msg = m.json<CotalMessage>();
@@ -339,12 +427,17 @@ export class EndpointConsumers {
    *  every channel (boot + runtime). For a `durable` channel it is also the low-latency wake-hint
    *  alongside the Plane-3 durable copy, coalesced by the receiver's id-dedup. Drops our own echo +
    *  spoofed senders. */
-  subscribeChat(channel: string): void {
+  subscribeChat(channel: string, onLive?: (id: string) => void): void {
     if (!this.conn.nc || this.delivery.chatSubs.has(channel)) return;
     this.delivery.chatSubDenied.delete(channel);
-    const subject = chatSubject(this.identity.space, "*", "*", channel);
-    const sub = this.conn.nc.subscribe(subject, {
+    const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
+    const subject = route.subject("*", "*");
+    const nc = this.conn.nc;
+    const epoch = this.conn.pluginChannelEpoch;
+    const sub = nc.subscribe(subject, {
       callback: (err, m) => {
+        if (route.kind !== "chat" && (this.conn.nc !== nc || !this.conn.pluginChannelsEnabled ||
+          this.conn.pluginChannelEpoch !== epoch || this.delivery.chatSubs.get(channel) !== sub || this.lifecycle.stopped)) return;
         if (err) {
           // async sub.allow refusal (or sub error): the live feed for this channel is dead — never a
           // leak (the broker refused it). Drop the channel from local joined state even if it was
@@ -355,6 +448,8 @@ export class EndpointConsumers {
           if (err instanceof PermissionViolationError) this.chatSubRefusals.add(err);
           this.delivery.chatSubDenied.add(channel);
           this.delivery.chatSubs.delete(channel);
+          this.pluginHistoryFrontiers.delete(channel);
+          this.pluginReceipts.delete(channel);
           const i = this.identity.channels.indexOf(channel);
           if (i >= 0) {
             this.identity.channels.splice(i, 1);
@@ -364,7 +459,7 @@ export class EndpointConsumers {
             // succeeds, clearing the mirror only then; while pending it is surfaced via cotal_channels —
             // never a silent drop, never lost retry state.
             const gen = this.delivery.plane3Channels.get(channel);
-            if (gen !== undefined) void this.closeRefusedMembership(channel, gen);
+            if (gen !== undefined) void this.parts.durable.closeRefusedMembership(channel, gen);
             this.emit(
               "error",
               new Error(`left channel "${channel}": its live subscription was refused by the broker`, { cause: err }),
@@ -373,7 +468,8 @@ export class EndpointConsumers {
           return;
         }
         const parsed = parseSubject(m.subject);
-        if (!parsed || parsed.kind !== "chat") return;
+        if (!parsed || parsed.kind !== route.kind || !subjectMatches(subject, m.subject) || hasStoredOrigin(m.headers)) return;
+        if (route.kind === "chat" && isRoutedPluginChannel(this.conn.pluginChannelsEnabled, parsed.rest)) return;
         let msg: CotalMessage;
         try {
           msg = m.json<CotalMessage>();
@@ -384,6 +480,8 @@ export class EndpointConsumers {
         if (!isRecord(msg) || !isUsableMessageId(msg.id)) return; // malformed envelope (SPEC sec 5) — live is at-most-once: drop
         if (!isFromSubjectSender(msg, parsed)) return; // spoof/malformed/old-shape-alias — drop (at-most-once)
         if (msg.from.id === this.identity.card.id) return; // our own echo
+        if (route.kind !== "chat" && !this.recordPluginReceipt(channel, m.subject, msg.id)) return;
+        onLive?.(msg.id);
         const delivery: Delivery = { ack: () => {}, nak: () => {}, durable: false }; // live = at-most-once, not acked
         this.emit("message", authenticatedMessage(msg, parsed), delivery, {
           historical: false,
@@ -396,6 +494,8 @@ export class EndpointConsumers {
 
   /** Close a channel's core subscription (manager-free leave). */
   unsubscribeChat(channel: string): void {
+    this.pluginHistoryFrontiers.delete(channel);
+    this.pluginReceipts.delete(channel);
     const sub = this.delivery.chatSubs.get(channel);
     if (sub) {
       try {
@@ -442,6 +542,13 @@ export class EndpointConsumers {
     } catch (e) {
       if (!isJetStreamMissing(e, JetStreamApiCodes.ConsumerNotFound, JetStreamApiCodes.StreamNotFound)) throw e;
     }
+  }
+
+  /** Current frontier (last sequence) of the chat stream, read through the lazily obtained
+   *  {@link manager}. */
+  async chatFrontier(): Promise<number> {
+    const jsm = await this.manager();
+    return (await jsm.streams.info(chatStream(this.identity.space))).state.last_seq;
   }
 
   /** Whether this connection's account has a JetStream stream of this name. A missing stream is

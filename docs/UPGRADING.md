@@ -1,5 +1,498 @@
 # Upgrading a running deployment
 
+## A store of your own for large files
+
+`uploads` of an `ArtifactStore` from `@cotal-ai/core` now has `holdsBlock(digest, uploadId, index)`. It resolves `true` while that block of that upload is stored, and it has to read where the store writes, never a copy that may be behind.
+When another file service held the space in between, the file service asks it before it goes on with an upload and before it commits one.
+
+`putBlock` now also gets `endsAt`, when the upload ends at the latest. Keep it with each block, and return it from the new `endsAt(digest, uploadId)`. The clean-up removes what a cut upload left once that time is over. A block can still land after its upload was removed, so `list` also has to name an upload that has lost its first block. It need not do so in every answer.
+
+A store of your own that has `uploads` no longer compiles without the two functions. In plain JavaScript the file service refuses to go on with an upload it cannot check, and the clean-up fails for the uploads that nobody holds. A store without `uploads` needs no change.
+
+## Files in a space that `cotal up` starts
+
+A new start of an authenticated space now also serves files, without `--serve artifacts`. A space that already runs does not change until you run `cotal down` and then `cotal up`.
+No agent gets a new permission from this: only an agent that holds `artifacts` or `artifacts-read` can use files.
+To keep a space without files, start it with `cotal up --serve none`. That choice also holds for later starts.
+A space that cannot serve files, because its nats-server is older than 2.12.6 or its folder holds no system signing seed, starts as before. `cotal up` says why files are off.
+If you started a space with `--serve artifacts` in an earlier release and want such a start to fail instead, run `cotal down` and then `cotal up --serve artifacts` once.
+
+## Write access to the Cotal folder on Windows
+
+If another account or a company group can write to `%LOCALAPPDATA%\Cotal`, Cotal leaves the folder as it is and shows the repair command when it refuses to save the space list or selection, skills or their settings, trusted projects, prepared spaces, remembered chats, or other protected records. Other writers still remove grants to Everyone, Authenticated Users and Users when they secure their files and folders, as before. Agents that already run go on.
+
+The PowerShell repair limits access to the folder and items that inherit its permissions. Files and folders already inside keep their own access entries.
+
+A Cotal folder that is a link or a junction is refused as well, also one that worked before. No command repairs that. Stop your agents and Cotal's background service, remove the link, move the real folder to its place, and start Cotal again.
+
+## A team's file permission after 0.249.2
+
+When the Manager starts an agent of a [team file](manifest.mdx) again, a file permission that the agent got from you is never more than your grant still holds. Before, a restarted Manager gave it the permission also when you had lost it.
+On a mesh with its own sign-in, this counts the grant that you started the team with. `cotal actor grant` replaces your grant, also when nothing in it changes. After that, a restarted Manager starts these agents without files, and its log says why. If `cotal up -f` started the team, run `cotal down` and `cotal up -f` to hand on what you hold now.
+If `cotal team boot` started it, run `cotal down` and `cotal team boot` with the same file.
+On such a mesh, a Manager of 0.249.2 or earlier does not start a team that a later version saved with your file permission. It refuses the saved team as a whole. After going back, `cotal down` and `cotal up -f` start the team again if `cotal up -f` started it before. Going back loses a team that `cotal team boot` started, because those versions do not boot a team again in its folder: start its agents one by one with `cotal spawn`.
+A team that was started with an earlier version keeps its saved permission until you start it again.
+
+A third-party `AuthProvider` must return `lifecycleUid` from `actorGrant`, the lifecycle of the grant it read. Without it, the agents of a team file get no file permission on a mesh with its own sign-in.
+
+## The file permission of a new agent
+
+After the Manager and the agent's connector are updated, a helper that an agent starts with `cotal_spawn` gets that agent's file permission when its persona names no `capabilities`. Before, it got none.
+To start a helper without it, write `capabilities: []` in its persona. A persona that lists capabilities gets the same as before, unless it has `fileAccess: starter`, as the shipped default persona now does.
+Earlier releases did not keep an empty list when `cotal_persona` or `save: true` wrote the file, so such a persona has no list on disk. Write `capabilities: []` in it again to keep its helpers without files.
+Where a mesh refuses to hand the permission on and the helper starts with less, `cotal_spawn` says so in its answer.
+Agents that already run keep what they have. With an older Manager or an older connector the helper gets no file permission, and the start still works.
+
+The same holds for an agent that you start with `cotal spawn`: it gets your own file permission when its persona names no `capabilities`, and with the shipped default persona, which now has `fileAccess: starter`. An untouched copy of the earlier default persona is updated. An edited one stays as it is; add the line to it if you want the same.
+`cotal spawn --no-files` starts an agent without the permission. A Manager of an earlier release refuses that switch, and it ignores `fileAccess`.
+
+An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. With `personaPermissions: include`, so does one whose persona has `fileAccess: starter` beside a list that is not empty, unless the team file lists `capabilities` for it. Write `capabilities: []` for that agent to start it without. A team that already runs keeps what it has, and this makes none of its agents stale.
+
+A helper that a [workflow](workflows.mdx) starts normally gets the file permission of the run's starter, under the same condition. The [specification](../SPEC.md#1323-the-artifacts-endpoint) has the exact rule for each kind of mesh. Write `capabilities: []` in its persona to start it without.
+
+On a space with its own sign-in, `cotal auth grant <name> --full` now also gives `artifacts`, so the person and the agents they start can send and open files. A grant from before stays as it is until you grant it again. With `--full` that adds the file permission, also when you grant again for another reason. To keep files out, name the list yourself with `--scope`.
+
+A third-party `AuthProvider` must return `kind` from `actorGrant`: `interactive` for a person's own row, `managed-agent` for an agent's. Without it, an agent that a person starts gets no file permission from that person on a mesh that runs its own sign-in. A hosted mesh does not ask the provider for it.
+
+## MCP servers from Cloud after 0.244.0
+
+Until 0.244.0 a computer accepted MCP servers from Cloud only after `cotal host mcp allow`. Now your own
+agents accept them on a computer you registered for yourself. The update says so once in its output, and
+`cotal host mcp` shows the setting at any time.
+
+- To keep them off, run `cotal host mcp deny`. If you ran it before, they stay off.
+- After a `deny`, `cotal host mcp reset` turns them on again for your own agents only. `cotal host mcp allow`
+  turns them on for every agent that a Manager starts there.
+- Where more than one account is signed in on the same computer account, no agent accepts them, even if
+  you ran `cotal host mcp allow` before. Sign the other account out with `cotal logout`, then restart the
+  agent.
+
+An agent that already runs keeps what it was started with, until you restart it. Once it was started by
+this version, a `deny` and another account that signs in also count for it at once.
+
+## Workflows after their starter is removed
+
+Removing an agent or a person no longer ends a workflow they started. Cancel the workflow.
+Taking `run` from a starter without removing their grant does not stop turns from an already running workflow.
+Find its run ID with `cotal run ps` on its hosting Manager. The owner can send the
+[`run-cancel` command](workflow-operations.mdx#run-admission) with the run ID and a reason.
+
+Upgrade Auth and the Manager hosting the run together. An older host can still hold a credential
+that predates Auth's caller records. An updated answering Manager refuses those requests until
+the hosting Manager renews the credential with updated Auth or starts a new attempt.
+
+## Manager rollback with retained seats
+
+An older Manager rejects the whole resume inventory before starting any agent if even one entry contains `spawnerLifecycleUid`. Its seat records are strict too: it skips an individual record carrying that field and cannot wake an affected asleep or waking seat. Before rolling back, finish any pending resume or wake and end the affected seats with `cotal stop <name>` while the updated Manager still runs. Start fresh seats after rollback. If the older Manager has already refused the records, bring back the updated Manager to recover them before rolling back again.
+
+## The default persona's channel access
+
+Setup, local `up`, and a default launch update an untouched copy of either older shipped template. Edited files stay as written. The new file uses `channelAccess: starter` and starts with `subscribe: []`.
+If a launcher cannot replace a readable old file, it uses that file's explicit lists, so a starter with limited channels can still be refused by the old wildcard grant check.
+Upgrade the Manager before using the new file there. An older Manager ignores the key and grants no ordinary channel access to the shipped file. A hosted launcher that cannot establish the starter's channel grant refuses the start.
+
+## Restarting sign-in
+
+Where `--callout-only` is supported, start the new replica and wait for it to answer broker connects before stopping the old one; a connect already assigned to the old replica may need to retry.
+The full sign-in service restarts in place: on an isolated Linux test, `0.235.0` returned the first successful exchange about 1.4 seconds after the stop signal.
+
+## Files an agent may send in 0.227.0
+
+From 0.227.0 on, `cotal_artifact_send` also takes files from the folder a manager started the agent in.
+Two things change for agents that already use it:
+
+- A relative path starts at the folder the agent was started in. Before, it started at the manager's
+  workspace root. For an agent that runs in that root, relative paths name the same files as before. An
+  agent in another folder has to name a file under the root by its absolute path.
+- No file in a `.cotal` folder is sent, in the root or in the start folder. The exception is
+  `.cotal/attachments` in the root, where fetched attachments are saved. Copy another file out of the `.cotal` folder first if it is meant to be shared.
+
+Which channels an agent may post to does not change, and neither does the `artifacts` capability. Only
+which local files the tool accepts does. The start folder is part of an agent's launch, so an agent that
+is already running keeps the old rules until it is started again on the new version.
+
+## Registry discovery credentials
+
+This update prepares the credential mint for a future `see` cutover. Upgrades and renewals keep
+the existing permission rows and require no credential reissue.
+
+## Registry discovery decision readers
+
+Upgrade the auth and registry hosts before enabling any owner control that records discovery
+decisions. This release adds read-side support; it does not add an owner control or turn on
+`see`. The shipped deployment has no receipt source wired in this release. Upgrading does not
+record an On or a Stop.
+
+## Endpoint presence checks
+
+This update adds the authority's read-only endpoint presence check. Updating a space does not
+activate `see`, alter credentials, or change which endpoints are listed.
+
+## Registry client compatibility
+
+Core clients can list endpoints from either registry revision 1 or revision 2. Hosts continue
+to serve revision 1, so existing clients still work and credentials need no reissue. The internal
+`resolve` engine now checks instance status, reserved-name coverage and reply size. It does not open
+a new registry subscription. Update callers before any future cutover to revision 2. Earlier
+clients refuse its listing contract with `contract-mismatch`.
+
+Agent clients can use registry `resolve` when the broker refuses a class `describe` and the
+client can verify the listing generation's resolve permission from its own credential.
+`cotal_describe` can display the registry's command contracts without a pinned describe.
+`cotal_invoke` still requires a supported instance that answers a pinned `describe`.
+Explicit instance routes and reserved endpoints keep their direct discovery paths.
+
+## Changing the service request admission setting
+
+When a host enables service request admission, an existing connection keeps its listing and its
+recorded permissions until the caller obtains a new generation. When the host switches it off or
+returns to stock that predates it, a same-name reconnect can lose its listing or be refused if a
+listing is required; the managed endpoint rebuilds with a fresh connection name after a terminal
+close, while a client that keeps reusing the old name should open a fresh connection.
+
+## Terminal sessions verified against the manager's signing key
+
+On a user-auth space, `cotal attach` opens a session by presenting a grant the serving manager
+signed. The auth service now verifies that grant against the signing anchors the manager publishes
+in its service status, and takes the session's holder from the signed grant.
+
+Update the auth service and the managers together. One machine with `cotal up` moves both. A manager
+publishes its anchors when it starts, so restart each manager after updating it. Until a manager has
+restarted on 0.211.2 or later, the auth service decides its sessions on the stored session row
+alone, as earlier releases did. A later minor release removes the row-only path. Until then a
+manager that has not restarted since updating is decided on the row alone.
+
+An auth service older than 0.211.2 ignores the published anchors and keeps deciding on the row.
+
+## Spawns from an agent whose parent link is broken
+
+An agent whose recorded parent link no longer verifies is issued its scope without `tags`. It can no
+longer hand `tags` to a new child either: a spawn that asks for `tags` from it is refused and writes no row.
+A spawn without `tags` still enrolls as before. Children enrolled earlier keep their rows.
+
+## Display labels for channels
+
+Update the auth service before the clients. Until then `cotal channel remove --purge`, and the console and web delete, refuse with a new client and remove nothing. One machine with `cotal up` moves both together.
+
+An embedder that calls the channel clear (`clearChannel`) on a user-auth space must now pass the signed-in session bearer as `labelDiscoveryBearer`. A purge with only the channel-purger bearer refuses by name before anything is removed.
+
+A channel-purger credentials file minted by an earlier release must be minted again only when the purge is run without the space's signing material at hand.
+
+Every user-auth space gets a label store at its first signed-in delete of a channel that exists, tags used or not, and from then on a purge with a channel-purger credentials file is refused there. Delete the channel signed in instead. On a space with no Auth service that has a display label store, run the purge on the machine that holds the space's signing material.
+
+`cotal actor grant --full` now includes `tags` for people.
+
+## Running an earlier release after label backups
+
+Full space backups now carry display label history. Upgrading needs no action. Two limits apply
+only if you run an earlier release afterwards, and both refuse before anything changes.
+
+A backup written by this release uses `cotal-space-backup/v4`. An earlier release cannot read it and
+reports that the manifest "is not a valid cotal-space-backup manifest: it names an unsupported
+format". Restore it with this release or a later one.
+
+A restore that keeps its previous store only because that store may hold display label history
+writes a version 2 maintenance journal. An earlier release refuses that journal and keeps the
+store. `cotal backup cleanup-fallback <id> --yes --json` exits 2 with `LIFECYCLE_BLOCKED` and the
+message "the local root has no safely readable single-space maintenance record; no recovery or
+cleanup was attempted". `cotal clean restore-fallback --attempt <id> --force` exits 1 with
+"✗ unsupported maintenance journal version". Releases 0.198.0 and 0.199.1 print these. Run the
+cleanup with this release instead. A journal with any other reason stays version 1 and an earlier
+release handles it as before.
+
+## Ended terminal sessions on user-auth spaces
+
+A user-auth terminal connection closes when the full auth service or a callout replica confirms
+that its session ended and delivery disconnects it. Other sessions and control connections for
+the same actor stay connected. Open a new session with `cotal attach <agent>` instead of reusing
+an ended session. Connections admitted by a release that does not record receipts keep their
+original expiry.
+
+Upgrade the full auth service, every `--callout-only` replica, and delivery together to
+the release that carries this change. For a local stack, stop it with `cotal down`, run
+`cotal update`, then run `cotal up` with the same
+space and startup options from the same project. For a hosted space, deploy the updated auth
+and delivery packages together and restart those services. An older delivery service cannot
+confirm targeted eviction, so auth retains the receipt and retries after delivery is upgraded.
+
+Set `--auth-timeout` on the full auth service and every callout replica to the broker's
+authorization timeout. Every replica sweeps, and a shorter setting can make it remove a
+receipt while the broker is still waiting for another callout to answer. A callout-only replica
+mints a short-lived `supervisor` credential from its existing data-account signing seed and
+uses it for one `ctl.delivery-admin` connection per eviction.
+
+If auth cannot read the active session or write its connection receipt before the broker's
+authorization deadline, the broker refuses the connection. Check the auth service log for
+the cause. Restore access to the auth store if the log reports a receipt write failure, then
+run `cotal attach <agent>` again. Trusted auth-store readers can read the receipt's session ID,
+holder principal, and lifecycle ID.
+
+If you embed delivery, edit the `startPlane3` eviction hook to take
+`(principal, connections)` as two explicit parameters. When `connections` is present, restrict
+the scan, disconnect, and verification to those broker `{serverId, cid}` pairs for that
+principal, then return the same ordered pairs in the result's `connections` field. A
+principal-only hook still handles ordinary principal eviction. Omit the `connections` field
+from `evictPrincipal` if you intend to evict the entire principal. A request that supplies it
+is limited to the exact pairs or refused, never treated as a principal-wide eviction.
+
+Make the eviction hook reentrant. Delivery can run up to four targeted calls at once, and
+they can overlap calls from the in-order admin chain. Keep per-call state separate or protect
+any state the calls share.
+
+## Agent names that start with a hyphen
+
+`cotal personas new` refuses new catalog names starting with `-`. In scripts, replace the name with
+one that starts with a letter, digit or `_`, for example `cotal personas new reviewer --prompt "Review changes" --subscribe ""`.
+When editing a persona, change its `name:` to `reviewer` rather than `-reviewer`.
+The same name rule applies when defining a persona through `cotal_persona`.
+
+`cotal team check` and `cotal team deploy` refuse a manifest with an `agents:` key starting with `-`.
+Rename the key from `-reviewer` to `reviewer` and change the corresponding channel `subscribe`,
+`allowSubscribe` and `allowPublish` entries, then run `cotal team check cotal.yaml` before deploying.
+A refused manifest creates no channels or agents.
+
+If you call the tmux, herdr, cmux or Orca runtime directly, pass `reviewer` instead of `-reviewer`
+as the first argument to `spawn`.
+
+Existing cards are still available for inspection and removal. On the CLI, put flags before `--`:
+`cotal persona show -- -reviewer` or `cotal persona remove --yes -- -reviewer`.
+
+## Trusted project folders
+
+A project folder's own `.cotal` may now declare `connectors.<name>.mcpServers` entries, `spawn.env`
+names and persona `launchOptions` only when the folder is trusted. A spawn that reads them from any
+other folder refuses, names the folder, and launches nothing. This holds for a spawn in this
+terminal and for one a manager runs.
+
+### What changes for you
+
+- The upgrade records trust for existing registrations and prepared spaces on this machine. It runs
+  before the first new space registration or when a command such as `cotal status` or `cotal spawn`
+  reaches the migration step. Commands that refuse or are interrupted before that point do not write
+  trust records. With no roots to migrate, it does not create `trusted-projects.json`. This happens
+  once per Cotal home: a record beside the space registry keeps later registrations out, even if
+  `trusted-projects.json` is removed or another shell uses a different config folder. Removing
+  `trusted-projects.json` leaves no folder trusted until you run `cotal trust <path>` again.
+  Removing `trusted-projects-seed.json` in the Cotal home lets the next migration trust the folders
+  registered or prepared before it runs.
+  If the upgrade cannot read the registry, it warns and trusts no roots from that attempt. Review
+  each affected folder and run `cotal trust <path>` explicitly. With `--json`, the warning is in
+  the command's result envelope. `cotal update` does not run this migration.
+- `cotal setup`, `cotal space create` and `cotal up` trust a folder only when they made its
+  `.cotal` in that run. A folder that already had one, such as a cloned repository, needs
+  `cotal trust <path>` once if it declares servers, `spawn.env` or persona launch options.
+- A project with no space registered or prepared before the upgrade needs `cotal trust <path>`
+  if it uses these settings. A persona file a manifest names (`cotal up -f`, `cotal team deploy`)
+  follows the same rule for its `launchOptions`. The manifest's own `launchOptions` on an agent
+  are not checked: a manifest you run is trusted as you run it. The persona's launch options are
+  refused when the path you give, any symbolic link or folder on the way, or the file reached lies
+  under the `.cotal/agents` of a folder that is not trusted.
+- A project config is refused if its file or `.cotal` belongs to another account. Copy the settings
+  into a project folder and config file your account owns, then review the folder and run
+  `cotal trust <path>` if the settings require trust.
+- Restart a running manager at this version so its spawns apply the rule. Run the printed trust
+  command on the execution host, as the account that runs the manager. A manager service also
+  checks project trust before it starts with project-supplied environment names.
+- `cotal up` can leave a partially started stack if the manager refuses project settings. It keeps
+  the components that started, names the trust command as the next step, and starts the missing
+  manager when you trust the project and retry.
+- Manifest previews and foreground `cotal spawn --dry-run` recognize folders eligible for the
+  upgrade without recording trust or starting anything. They still refuse settings that require
+  trust from folders that are neither trusted nor eligible for the upgrade.
+- A foreground `cotal spawn --dry-run` reads the same project config as the launch, even for a
+  connector without launch validation. It can refuse an untrusted, foreign-owned or invalid config
+  that an older preview did not read. The Manager's model catalog and harness-command listing also
+  read this config, including when requested by a remote client. Review the project and record
+  trust on the Manager's host before retrying those reads with project settings that require trust.
+
+If you call `loadCotalConfig` from `@cotal-ai/core`, pass a trust check as its second argument,
+for example `loadCotalConfig(root, isTrustedProject)` with `isTrustedProject` from `@cotal-ai/workspace`.
+
+## Messages carrying stored-message headers
+
+Cotal drops channel posts, DMs, role requests, delivery copies, event payloads and legacy control requests
+that carry `Nats-Stream`, `Nats-Subject`, `Nats-Sequence` or `Nats-Time-Stamp`, even when the
+claimed sender matches the subject. The operator tap drops marked frames on any subject. Lang
+`wait` ignores marked posts. Marked rows already stored are omitted from history, so older and
+newer readers can show different results for the same stored history.
+
+Upgrade and restart the delivery daemon before updating agents and clients. An older daemon can
+still serve marked history and can deliver a durable copy without the original headers, leaving
+the new reader unable to recognize it. If the space is hosted elsewhere, ask its operator to
+upgrade the delivery daemon first.
+
+If your integration forwards messages from storage, replace that forwarding call with a fresh
+send under the integration's own identity. For example, use
+`await endpoint.multicast(text, { channel: "general" })` for a channel post,
+`await endpoint.unicast(peer, text)` for a DM, or `await endpoint.anycast(role, text)` for a
+role request. For a legacy control request, use `await endpoint.requestControl(service, request)`.
+Do not copy the stored headers, sender or message ID. For custom receivers, core exports
+`hasStoredOrigin(headers)` to identify these reserved names. Do not apply it to answers to
+storage reads your client initiated, such as a roster lookup.
+
+If resuming a Lang run refuses a recorded wait match with these headers, start a new run with
+`cotal run start --file <program>` and have the sender post a fresh message once the wait is ready.
+
+## Labelling an agent from its thread title
+
+The `agent` cluster advances to revision 7 with `set-label`, which the owner calls to set the label
+an agent shows in place of its name. The auth callout grants it, so update and restart every member
+of the callout queue, then reconnect each person's clients. A connect that an old member answers
+gets no `set-label` permission. An agent whose connector predates `set-label` answers it
+`unimplemented`, and `cotal acp` says so in the thread and titles the thread with the name the agent
+shows.
+
+## User-auth reply inbox names
+
+Updated clients set their NATS connection name to `<owner>-<actor>-<nonce>` and their inbox prefix to
+`_INBOX_<owner>-<actor>-<nonce>`. The owner and actor come from the bearer, and the nonce is fresh
+for each new client. After the first release containing this change becomes the latest release,
+update a CLI installation with `npm install -g cotal-ai@latest` to use this form.
+Static and open meshes are unchanged. Existing user-auth clients that send a bare nonce still connect.
+
+Update every auth callout replica before relying on the principal check or using a connection name
+longer than 120 characters. An older replica may accept a mismatched name or refuse a longer name.
+If a new replica refuses a mismatched name, the broker returns `Authorization Violation` to the
+client and the callout log gives the correct settings. Set `name` to `<sub>-<act.actor>-<nonce>`,
+using the bearer's `sub` and `act.actor` claims and a fresh nonce of 8 to 128 letters, digits or
+underscores. Set `inboxPrefix` to `_INBOX_` followed by that exact name.
+
+## Why live member counts can fall
+
+`cotal channel members` can show fewer live members after an upgrade. A read-only
+`cotal history <channel> --follow` still receives posts, but it does not count as a live member
+when the CLI marks the connection as an observer and the delivery service recognizes that mark.
+History access, real live joins and durable membership are unchanged.
+
+Update the delivery service before rolling out the updated CLI, then restart old history follows.
+A follower that does not mark its connection can still count as a live member, even with updated
+delivery. An older delivery service can still count a marked follower. In particular, a service
+that recognizes only the legacy `ibx_observer_` marker can count a user-auth follower with a
+principal-bound inbox. The current delivery service recognizes both forms. Older clients reading
+the census from updated delivery see the same count as newer clients.
+
+## Switching a running agent's model
+
+The `agent` cluster advances to revision 6 with `set-model`, which the owner
+calls to switch a running agent's model and variant. The auth callout grants it, so update and
+restart every member of the callout queue, then reconnect each person's clients. A connect that an
+old member answers gets no `set-model` permission. An agent whose connector predates `set-model`
+omits `setModel` from its presence `agentEndpoint`, and a client reads that as not served.
+
+Presence `agentEndpoint` gains the optional boolean `setModel`. A reader older than this accepts the
+field, because it checks only the four flags it knows.
+
+A Manager keeps a switch the agent's presence shows and starts the agent on it when it restarts or
+resumes it. An older Manager starts it on its launch model. The Manager and `cotal spawn` also tell
+an agent whose role `modelPolicy` governs, through `COTAL_MODEL_POLICY`, so it refuses every switch.
+An agent launched by an older Manager or CLI is not told, so on a space whose cotal config sets
+`modelPolicy`, update the Manager and the CLI with the connectors.
+
+## Managers name their machine
+
+The Manager cluster advances to revision 57. A Manager's `status` and its presence card now carry
+`machine`, an HMAC of the host's OS machine identity. `cotal acp` decides which manager runs on its
+own machine by this value. The host name cannot decide it, because macOS changes it when the
+network changes. The closed status schema of revision 56 rejects the field, so update Managers and
+their callers together. A Manager service that an older release started on this machine keeps
+running after `cotal update --self` and names no machine. `cotal acp` still recognises it as
+running here, by the native instance that `cotal manager status` shows for the space, and starts no
+second Manager. Any other Manager that names no machine counts as another computer's until it runs
+the new version.
+
+## Linear account tool restrictions
+
+An upgraded Linear extension enforces `allowedTools` in `<cotal-home>/linear/<name>.json` for
+both `linear call` and endpoint `call-tool`. An empty list refuses every tool. If a tool should
+be callable, have the account operator add its case-sensitive name to the list, for example
+`"allowedTools": ["list_issues", "get_issue"]`. For each running managed Linear service for this
+account, run `cotal service restart <name> --space <space> --yes` before retrying endpoint calls.
+If a service has several instances, run the command for each with `--instance <id>`. For a service
+started with `cotal linear serve`, press Ctrl+C and repeat the original command. Direct calls read
+the list on each invocation. If an account has no `allowedTools` field, upstream permissions still
+decide what it can call. Inventory still lists tools the upstream advertises.
+
+Every command that opens or replaces the account record refuses a malformed `allowedTools` list,
+including `cotal linear account add`, `cotal linear account login`, and Linear service startup.
+Repair the named JSON file before rerunning the command. Set `name` to the account name and `mode`
+to `write` or `readonly`. Set `auth` to `token` with `tokenFile` set to the absolute path of the
+private token file, or set `auth` to `oauth`. Keep the intended `allowedTools` list, using distinct
+nonempty tool names without whitespace at either end or terminal controls.
+
+If you downgrade or share the same account records between CLI installs, older Linear extensions
+do not enforce `allowedTools`. Running `cotal linear account add` or `cotal linear account login`
+with one of those extensions also rewrites the account record without the list. Use an upgraded
+extension everywhere you use that account. If an older extension has rewritten the record, restore
+the intended list before using the account again, then restart its services as described above.
+
+A missing or mismatched OAuth `state` gets HTTP 400 and leaves the pending login open. Return to
+the authorization URL printed by that login and finish there.
+
+## Personas saved over the wire
+
+`define-persona` refuses channel lists outside the definer's grant before writing, even if a later
+spawner holds those channels. This applies to prompt frontmatter, explicit arguments and lists kept
+on redefine. A static definer without issued evidence cannot include any channels, even channels
+its credential can read or post to. Start the definer with `cotal spawn --detach` so it has issued
+evidence, or save without channels. Replace `subscribe`, `allowSubscribe` and `allowPublish` with
+channels the definer holds. To save without channels, pass `subscribe: []`, `allowSubscribe: []`
+and `allowPublish: []`.
+For a hosted user-auth manager, also pass `capabilities: []` to save without granting capabilities.
+If saved `quiet` or `muted` entries name a channel you remove, have the operator remove those entries
+with `cotal persona edit <name>` on the manager host.
+
+A redefine that omits `capabilities` or `endpoints` keeps the saved list and checks it against the
+definer's grant. A CLI invocation that receives a `define-persona` grant refusal exits with status
+2. JSON reports `refused` with `PERMISSION_DENIED`.
+
+Upgrading does not rewrite previously saved files. On the manager host, use `cotal persona` to
+list the catalog and `cotal persona show <name> --json` to check existing definitions for channel
+grants and `launchOptions`. Correct entries that should not be there with `cotal persona edit <name>`.
+
+A wire save drops `launchOptions` from the prompt and from a file it redefines. This includes
+options an operator added to an agent-owned persona with `cotal persona edit <name>`. If the owner
+redefines that persona over the wire, the options are removed without a warning in the reply.
+Use `cotal spawn <name> --opt key=value` for options that must survive a redefine, or edit and maintain
+the definition locally on the manager host.
+
+Third-party `AuthProvider` implementations must add `actorGrant({ dir, owner, actor })`. Read the
+current principal row and return `{ scope, allowSubscribe, allowPublish }`, or return `undefined`
+if the principal has no grant. A manager using a provider without the method refuses definitions
+that grant capabilities or channels before writing. It can still save content without grants.
+Update the provider together with the manager.
+
+## The agent endpoint on every space
+
+Agents now serve their `agent` endpoint on a static space and on an open mesh, as they do where
+people sign in. A static agent started by an older release keeps a credential without the serve
+rows, because a renewal keeps what its first issuance recorded. It runs on, and its connector logs
+that the broker refused the serve and says to respawn the agent. Despawn it and start it again to
+give it the endpoint.
+
+On a static space, `cotal acp` calls agents through an `agent-caller` credential it mints in memory
+from the space's signing key, so a thread there shows the agent's questions and commands, and `/name`
+renames a running agent. On an open mesh any client that reaches the broker can answer an agent's
+questions and run its commands.
+
+The Manager's `status.connectors[].prompts` is now the connector's declaration on every mesh mode.
+Its schema and the Manager cluster revision are unchanged.
+
+## Opt-in launch fields
+
+The Manager cluster advances to revision 56. Its `spawn` takes the optional `askPermissions` and
+`reasoningEvents`, and every `status.connectors` row carries both. The closed schemas of revision 55
+reject either, so update Managers and their callers together. A launch without the fields runs as
+before.
+
+## Agents that label themselves
+
+The Manager cluster advances to revision 55: `spawn` takes `autoName: true`, and a revision-54
+Manager refuses the field. Check that a Manager reports revision 55 or later before you send it.
+A seat labels itself only when the Manager and the seat's connector are both updated. An older
+connector ignores `COTAL_AUTO_NAME` and shows no label. The label is card metadata,
+`meta["ai.cotal.label"]`, and the seat keeps its launch name as its address. A client that lists
+agents shows `meta["ai.cotal.label"] ?? name`.
+
 ## A person's control of their own agents
 
 On a space where people sign in, a person can now stop, attach to, type into and interrupt every
@@ -22,6 +515,18 @@ unless you pass a mode, and then it asks nothing.
 The Manager cluster advances to revision 52. Every `status.connectors` row carries `prompts`, and
 the closed status schema of revision 51 rejects such a row. Upgrade Managers and their callers
 together.
+
+## Tool details of another person's agent
+
+An agent or signed-in chat session gets the tool inputs and results of another person's agent only
+when that agent's exact event channel is granted at every step of its starter chain, up to an
+administrator or the top of the chain. Otherwise it reads the agent's activity: messages, tool
+names, times and status. The auth callout decides this at each connection, so an agent keeps what
+it has until it reconnects. No start is refused and no stored grant changes.
+
+For user-auth spaces, update and restart the auth callout. If an agent should have the details and
+shows only activity, grant the exact event channel to its starter and to any non-administrator
+starters above it. `cotal actor list` marks such a channel `(activity only)`.
 
 ## Participant payload history after 0.168.0
 
@@ -57,8 +562,8 @@ to answer from another session. This release removes that. Claude Code's own dia
 only way to answer a prompt.
 
 The removal reaches an agent once its connector runs this release. `cotal update` replaces the
-installed files. A running Claude session keeps the plugin it already loaded, so reload plugins
-or reopen the session. Until then the session runs the 0.165 connector. No shipped command or
+installed files. A running Claude Code process can keep the 0.165 connector after a plugin
+reload. Start a new Claude Code process to use the updated connector. No shipped command or
 dashboard answered a held prompt in 0.165, and none does now. Claude Code's own dialog answers
 the prompt as before.
 
@@ -105,7 +610,7 @@ channel history and backup coverage remain deferred. The private consent path in
 requirements, for holders not admitted to the payload rail. See the
 [connector reference](claude-connector-reference.mdx#event-plane) for limits and recovery details.
 
-> **Guide** (informative) · **For:** operators upgrading a mesh that already exists · **See also:** [Interface stability](stability.md), [Run a mesh](run-a-mesh.mdx), [Identity and auth](identity-and-auth.mdx)
+> **Guide** (informative) · **For:** operators upgrading a mesh that already exists · **See also:** [Interface stability](stability.md), [Run your own mesh](self-hosted-mesh.mdx), [Credential authority](identity-authority.mdx)
 
 [Interface stability](stability.md) says what the version numbers promise. This page says what to
 do when a deployment already exists, holds credentials, and cannot be torn down and recreated. Every
@@ -161,7 +666,8 @@ broker connection view and durable members registry. When plain `cotal up` start
 broker for a stopped stack, it converts a legacy File-backed membership feed before starting the
 space's services and prints one conversion line. Durable members, channel metadata and message
 history are kept. A running stack, remote broker or adopted listener is not converted automatically.
-Stop the stack before using the still-supported `cotal up --recreate-membership-store` flag.
+A refresh of a running legacy stack with a File-backed feed refuses with `LIFECYCLE_BLOCKED` (exit 2).
+For a stack started by `cotal up`, run the shutdown preview from the project folder named in the refusal. Stop the stack from that same folder. For an externally started broker, use its own launcher to stop it. Then repeat the original start from its original folder with `--recreate-membership-store`.
 
 If you stopped the stack with `cotal down --preserve-state`, run
 `cotal up --recreate-membership-store` from the same project. It converts the derived feed
@@ -214,6 +720,8 @@ Manager-place question and lists the live Managers with their `--on` selectors.
 
 A new `cotal actor grant --full` with no `--scope` now grants `spawn,run,role:default`.
 The added `run` scope allows workflow runs where supported and covers the shipped default persona.
+With display labels, the same default also includes `tags`, so it is `spawn,run,tags,role:default`.
+The shipped default persona does not gain `tags`: a started agent gets nothing from it in this release, and an older row without `tags` still starts the default persona.
 Explicit scopes, including an empty scope, still override this default.
 
 Existing actor rows keep their scope during upgrade. To add workflow permission to an existing
@@ -397,7 +905,7 @@ the one call, and the helper does that read.
 ## More streams take a history limit after 0.139.1
 
 `cotal history limit` now also sets the limits of the delivery daemon's streams and of DMs, and
-takes `none` for any age or count ([CLI messaging](cli-messaging.mdx#history)). An upgrade changes no
+takes `none` for any age or count ([CLI messaging](cli-messaging-reference.mdx#history)). An upgrade changes no
 stream's limit. A space keeps 1000 stored copies per agent and every DM, as before.
 
 ### What changes for you
@@ -414,7 +922,7 @@ stream's limit. A space keeps 1000 stored copies per agent and every DM, as befo
 
 A Jcode launch that cannot read Cursor's `User/globalStorage/state.vscdb` used to stop with
 `private_state`. It now waits up to 2 seconds for a lock that Cursor holds, then stops with
-`cursor_state_unreadable` and a reason ([Connect Jcode](connect-jcode.mdx)).
+`cursor_state_unreadable` and a reason ([Jcode](connect-more-apps.mdx#jcode)).
 
 One kind of database that used to launch now stops. If a value under an auth key that Jcode reads
 is not text, or is larger than 16 KB, the launch stops. The previous reader copied that value as
@@ -445,10 +953,10 @@ reset and no manual pin deletion.
 
 Multi-space auth, callout, and delivery hosts now admit four lane opens at a time. While the
 remaining spaces wait for admission, a ready line can include `queued <s>, <s>`. The first ready
-line does not prove that the whole manifest is serving, so read per-space health. Each batch reads
-the manifest again, so a queued space that leaves the manifest never starts. The 30-second opening
-deadline starts at admission. An open that is still running after that deadline keeps its slot
-until it settles. No credentials, manifests, or timeout settings need to change.
+line does not prove that the whole manifest is serving, so read per-space health. An open that
+settles gives its slot to the next queued space at once. Every admission reads the manifest again,
+so a queued space that leaves the manifest never starts. The 30-second opening deadline starts at
+admission. An open that is still running after that deadline keeps its slot until it settles. No credentials, manifests, or timeout settings need to change.
 
 ## The pre-1.0 upgrade contract
 
@@ -578,6 +1086,19 @@ refusal also covers a persona's endpoint commands ([above](#personas-read-endpoi
   door now gets `parent` in the answer, and the door refuses a helper wider than that parent. Record
   `parent` on the grant you write, and fill a list the request leaves out from the parent's grant at
   most, never from the owner's wider row.
+- Agents that were enrolled before this release with a recorded parent link lose the rights that depend
+  on that link as soon as the parent's grant is replaced. Today that is agent label writes: the exchange
+  no longer issues the `tags` capability to such an agent, and a later grant to the same parent does not
+  restore it. The agent keeps its read and post access and its role. A conversation resume check, the
+  connect gate and the credential mint follow the same rule as the exchange, so a bearer minted before
+  the break no longer carries `tags` either. This applies on stock and on Cloud. An agent with no
+  recorded link keeps its rights.
+- An agent whose recorded link is broken can still spawn. Its child is enrolled as an unattested row with
+  no recorded link, as the child of a name-only parent is, instead of being refused. A spawn that asks for
+  `tags` from such an agent is refused, because the agent is no longer issued `tags` itself.
+- The `verify-enrollment` door answers `attested` and takes an optional `commit`. See
+  [embedding-manager](embedding-manager.mdx) for the shapes. An older auth host answers `commit` with a
+  400 for an unknown field; upgrade the host before switching a caller to `commit`.
 
 ## Channel posts keep no age limit after 0.134.0
 
@@ -856,7 +1377,7 @@ mount or a folder that another user owns. The host then stops at startup with no
   into a directory that user can write, and point the unit at the new path.
 - The file holds `{"version": 1, "sha256": "<hex>"}`, the SHA-256 of the manifest the host applied.
   A tool that stops one space by removing it from the manifest can wait for that hash. See
-  [Server daemons](cli.mdx#server-daemons).
+  [Server daemons](cli-reference.mdx#server-daemons).
 
 ## Issued-authority stores after 0.111.0
 
@@ -908,7 +1429,7 @@ start.
 
 If your own composition provisions a space instead of `cotal up`, run the same step through
 `removeIssuedStoresBeforeRetention`. See
-[Older issued-authority stores](embedding.mdx#issued-authority-stores-from-before-01110) in
+[Older issued-authority stores](embedding-reference.mdx#issued-authority-stores-from-before-01110) in
 Embedding Cotal.
 
 ### What refuses
@@ -961,7 +1482,7 @@ stderr. See [Deprecated daemon entries](#deprecated-daemon-entries). `cotal mana
 supported yet, and refuses. In a unit that you write yourself, run
 `cotal manager start --foreground --space <space>`. A unit that runs `supervise` keeps working.
 
-`--execution`, `--spawn`, `--seat-cap`, and the resume flags have no `manager start` form yet. A
+`--execution`, `--spawn`, `--seat-cap`, `--max-agents`, and the resume flags have no `manager start` form yet. A
 `supervise` run that names one of them says so, instead of naming `manager start`. Keep `supervise`
 for such a run.
 
@@ -1551,7 +2072,7 @@ always comes from a unit, script, or container that you can change.
 
 `supervise` was deprecated with them in 0.91.0. It was not deprecated from 0.101.3, and it is
 deprecated again after 0.105.0, now with `cotal manager start` as its replacement. `manager start`
-has no `--execution`, `--spawn`, `--seat-cap`, or resume flags yet. A `supervise` run that names one
+has no `--execution`, `--spawn`, `--seat-cap`, `--max-agents`, or resume flags yet. A `supervise` run that names one
 of them says that `manager start` lacks the flag, instead of naming the replacement. Those callers
 keep `supervise` until `manager start` has the flags. `cotal manager start` uses a registered space,
 so a container that ran `supervise --server <url>` first runs
@@ -1562,8 +2083,9 @@ so a container that ran `supervise --server <url>` first runs
 A manager unit that an earlier `cotal service install` wrote keeps calling `supervise`. After the
 upgrade it starts the new binary and prints the deprecation line. This release does not rewrite
 that unit, and `cotal manager install` refuses until a unit that Cotal writes can run the manager.
-A unit you write yourself runs `cotal manager start --foreground --space <space>` with
-`KillMode=mixed`.
+On Linux, a systemd user unit you write yourself runs
+`cotal manager start --foreground --space <space>` with `KillMode=mixed`. On Windows, run
+`cotal up` from the folder that hosts the local space to start its Manager.
 
 A unit that this release's `cotal service install <name>` writes runs the hidden `__service-unit`
 entry, which an earlier binary does not have. To downgrade:
@@ -2221,7 +2743,19 @@ What happens to existing seats during the upgrade depends on their runtime:
 - The default `auto` selects the in-process `pty` runtime, whose seats cannot survive a manager
   restart. Drain those seats at an approved idle window. Or take the documented preserve-state cut
   with `cotal down --preserve-state`, and recover with `up`. The cut ends the seats' processes, and
-  `up` resumes the seats.
+  `up` resumes the same seat lifecycles. Cuts with more than 50 seats require a CLI and Manager
+  that support the wide resume inventory. The cut carries a format marker, so older readers do
+  not take it over. Keep a compatible build available until `up` completes the recovery.
+
+The Manager keeps `--max-agents` in `.cotal/manager.<space-key>.max-agents.json`. Startup reuses
+the saved value and accepts an explicit value from 1 to 120. The Manager saves the new value once
+it starts serving. A refused start leaves the record unchanged. If the record cannot be read, startup
+and status identify the problem. The Manager still restores retained seats and uses 50 as the limit
+for new spawns. Start with `cotal up --max-agents <n>` to rewrite the record. The local daemon keeps
+a 48 KiB inventory budget inside its 64 KiB frame. If the detailed inventory is unreadable, a known
+positive seat count still blocks a hosted Manager replacement. A child already observed to have
+exited before the count does not block replacement. A failed count request to a live child still
+refuses it.
 
 A managed launch now accepts the authorized workspace in Claude's native startup dialog. You no
 longer have to open `claude` in that directory and trust it by hand first. Claude keeps its normal
@@ -2543,7 +3077,7 @@ it reaches.
 
 The cotal config reader now checks each server under `connectors.<name>.mcpServers` when it reads
 the file. It refuses a server that cannot launch as written, and the refusal names the file and the
-field. The rules are in [the config file](config.mdx#the-config-file).
+field. The rules are in [the config file](config-reference.mdx#the-config-file).
 
 ### What stops working
 
@@ -3005,7 +3539,7 @@ already hold that frame, so the halt cannot settle it.
    Clearing the halt means purging the agent's event channel and removing the agent's whole
    directory under the events state root. You then abandon the pending frame whether or not the
    broker has it. The purge also drops the earlier frames of every session of that agent. See
-   [Inspect events](connect-claude.mdx#event-plane).
+   [Inspect events](claude-connector-reference.mdx#event-plane).
 4. When step 2 prints nothing, upgrade.
 
 If a session halts with `egress-run-error` after the upgrade, go back to step 3 for that session on
@@ -3253,7 +3787,7 @@ is promised. Ordinary agent sessions survive only where their runtime and creden
 verification fails, keep mutations paused and repair forward from the preserved state instead of
 resetting it. This release does not add host-backed enrollment or terminal release for stock
 participant detached agents. See
-[Remote supervised agents](run-a-mesh.mdx#remote-supervised-agents).
+[Split the broker from the Manager](operate-and-upgrade.mdx#split-the-broker-from-the-manager).
 
 ## From 0.48.2 to 0.49.0
 

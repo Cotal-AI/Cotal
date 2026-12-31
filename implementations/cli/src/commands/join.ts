@@ -5,6 +5,7 @@ import {
   assertValidChannel,
   parseJoinLink,
   resolvePeer,
+  sleepingDmNotice,
   AmbiguousPeerError,
   mintLifecycleUid,
   assertLifecycleToken,
@@ -18,7 +19,6 @@ import {
   openAclRegistry,
   openMembersRegistry,
   principalKey,
-  partsToText,
   peerLabel,
   isConsumerNotFound,
   DmDurableMissingError,
@@ -28,9 +28,9 @@ import {
   DEV_OWNER,
   dmStream,
   dmDurable,
-  chatStream,
+  channelRoute,
   chatHistDurable,
-  chatSubject,
+  PLUGIN_CHANNEL_ROOT,
   importNativeSubjectPermissions,
   issuedPermitsPattern,
   issuedPermitsSubject,
@@ -44,9 +44,10 @@ import {
 import { CommandFailure, activateTerminalSeat, issueTerminalSeat, retireTerminalSeat, seatExpiryAt, credsSpace, findMesh, inputDisabledByFlag, isConnectRefusal, preflightOrThrow, reachableOrThrow, readCredsFile, refreshRegistrationPolicy, refuseStaticCredsForKnownUserAuth, resolveTargetOrThrow, connectUserControlOrThrow, endpointAuth, type Connection, type MeshEntry, offlineRecipientNotice } from "@cotal-ai/workspace";
 import { withControlConnection } from "@cotal-ai/workspace/control";
 import { credentialEnded } from "../lib/connect.js";
-import { shellWord } from "../lib/endpoint-errors.js";
+import { grantOption, shellWord } from "../lib/endpoint-errors.js";
 import { FlagValueRefusal } from "../lib/flag-value-refusal.js";
-import { withProvisioner } from "../lib/provisioner.js";
+import { joinMessageLine } from "../lib/join-message.js";
+import { withPluginChannelProvisioner } from "../lib/provisioner.js";
 import { resolveSpace } from "../lib/status.js";
 import { activityDetail, c, presenceDetail, statusBadge, stderrLine } from "../ui.js";
 
@@ -62,8 +63,12 @@ export function joinPeerLabel(card: { name: string; id?: string; role?: string }
 // Unexpected failures still propagate unchanged.
 function joinAuthFailure(e: unknown, space: string, credential?: { lifecycleUid: string; channel: string }): CommandFailure | undefined {
   const msg = (e as Error)?.message ?? String(e);
+  if (msg.startsWith("plugin-channel-state-unavailable:"))
+    return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the protected plugin channel state for ${space} could not be read, so no join credential was minted`, {
+      remedy: "repair the protected plugin channel state, then retry the join",
+    });
   const missingInbox = e instanceof DmDurableMissingError || /consumer not found|no responders|not provisioned/i.test(msg);
-  if (msg === "server does not support 'tls'")
+  if (msg === "server does not support 'tls'" || msg.startsWith("provisioner-unavailable:") && msg.includes("server does not support 'tls'"))
     return new CommandFailure("refused", "UNSUPPORTED", `TLS is required to join ${space}, but this server does not support TLS`, { remedy: "ask the mesh operator for its TLS-enabled broker address" });
   // A --creds join binds the inbox its lifecycle was provisioned with. A credential minted without
   // --provision has none, and neither `cotal up` nor another --creds can make one from here.
@@ -90,14 +95,14 @@ function joinAuthFailure(e: unknown, space: string, credential?: { lifecycleUid:
 }
 
 function credentialInboxRemedy(space: string, channel: string): string {
-  const read = `--allow-subscribe ${shellWord(channel)}`;
+  const read = grantOption("--allow-subscribe", channel);
   return `ask the space's owner to mint the credential with \`cotal auth mint <name> --provision ${read} --space ${shellWord(space)} --no-persona --out <file>\`, then join with the lifecycle UID that mint reports. To keep the original grants, replace \`${read}\` with \`--identity <original-file>\``;
 }
 
 /** Diagnose the lifecycle-keyed grants of a static agent credential. The broker still
  * authenticates it first and enforces admission, provisioning and the current ACL. */
-function checkCredentialJoin(creds: string, space: string, uid: string, channel: string): void {
-  const pub = credsClaims(creds).nats?.pub;
+function checkCredentialJoin(creds: string, space: string, uid: string, channel: string, mode: "legacy" | "isolated"): void {
+  const { pub, sub } = credsClaims(creds).nats ?? {};
   const actor = idFromCreds(creds);
   const inboxPrefix = `$JS.API.CONSUMER.INFO.${dmStream(space)}.dm_${DEV_OWNER}-${actor}-`;
   // Other profiles do not carry an agent's lifecycle-keyed inbox. Leave their refusal
@@ -109,10 +114,22 @@ function checkCredentialJoin(creds: string, space: string, uid: string, channel:
     throw new CommandFailure("refused", "PERMISSION_DENIED", `this credential does not grant inbox access for lifecycle ${uid} in ${space}`, {
       remedy: "pass --lifecycle-uid with the lifecycle UID that `cotal auth mint <name> --provision` reported for this credential; a different UID cannot bind its inbox",
     });
-  const history = `$JS.API.CONSUMER.CREATE.${chatStream(space)}.${chatHistDurable(DEV_OWNER, actor, uid)}.${chatSubject(space, "*", "*", channel)}`;
+  const { stream, subject, rail } = channelRoute(space, "*", "*", channel, mode);
+  const history = `$JS.API.CONSUMER.CREATE.${stream}.${chatHistDurable(DEV_OWNER, actor, uid)}.${subject}`;
+  if (rail.kind === PLUGIN_CHANNEL_ROOT) {
+    // Queue-qualified service subscriptions cannot authorize a plain channel subscription.
+    const allow = sub?.allow?.filter(row => !/\s/.test(row)) ?? [];
+    const live = allow.length > 0 && issuedPermitsPattern(
+      importNativeSubjectPermissions({ sub: { allow, deny: sub?.deny ?? [] } }).subscribe, subject);
+    if (!live || !issuedPermitsPattern(permission, history))
+      throw new CommandFailure("refused", "PERMISSION_DENIED", `this credential does not grant live and history access to #${channel} in ${space}`, {
+        remedy: `ask the space's owner for a provisioned credential with read access to #${channel} and its paired lifecycle UID`,
+      });
+    return;
+  }
   if (!issuedPermitsPattern(permission, history))
     throw new CommandFailure("refused", "PERMISSION_DENIED", `this credential does not grant read access to #${channel} in ${space}`, {
-      remedy: `ask the space's owner to mint it with \`cotal auth mint <name> --provision --allow-subscribe ${channel}\`, then join with the lifecycle UID that mint reports; add --allow-publish ${channel} if you also need to post`,
+      remedy: `ask the space's owner to mint it with \`cotal auth mint <name> --provision ${grantOption("--allow-subscribe", channel)} --space ${shellWord(space)} --no-persona --out <file>\`, then join with the lifecycle UID that mint reports; add ${grantOption("--allow-publish", channel)} if you also need to post`,
     });
 }
 
@@ -134,6 +151,11 @@ export async function join(args: ParsedArgs): Promise<void> {
   } catch (e) {
     throw isConnectRefusal(e) ? e.failure() : e;
   }
+}
+
+export function validateJoinArguments(args: ParsedArgs): void {
+  if (args.values.creds === "")
+    throw new CommandFailure("refused", "USAGE_INVALID", "--creds requires a nonempty credential path", { remedy: "pass a credential file path or omit --creds to join without supplying one", selfContained: true });
 }
 
 function resolveJoinChannel(flag: string | undefined, linked: string | undefined): string {
@@ -159,7 +181,7 @@ function resolveJoinChannel(flag: string | undefined, linked: string | undefined
 }
 
 function readJoinCreds(path: string, channel: string, space: string | undefined): string {
-  const read = `--allow-subscribe${channel.startsWith("-") ? "=" : " "}${shellWord(channel)}`;
+  const read = grantOption("--allow-subscribe", channel);
   const replacement = "If you need a replacement, ask the space's owner to mint it with " +
     `\`cotal auth mint <name> --provision ${read}${space === undefined ? "" : ` --space ${shellWord(space)}`} --no-persona --out <file>\`, then join with --lifecycle-uid set to the new UID that mint reports`;
   try {
@@ -170,7 +192,10 @@ function readJoinCreds(path: string, channel: string, space: string | undefined)
   }
 }
 
-async function joinSpace(args: ParsedArgs): Promise<void> {
+/** Parse and validate `cotal join`'s flags: the join link, landing channel, auth material and the
+ *  lifecycle UID pairing rules (SPEC 13.1). Pure validation - no connection is attempted here. */
+function parseJoinFlags(args: ParsedArgs) {
+  validateJoinArguments(args);
   const values = args.values as { space?: string; name?: string; role?: string; channel?: string; server?: string; kind?: string; link?: string; token?: string; creds?: string; "lifecycle-uid"?: string; tls?: boolean; "expires-in"?: string; "expires-at"?: string };
   const expiresAt = seatExpiryAt(values);
   const expiryRefusal = (why: string) => new FlagValueRefusal(`--expires-in and --expires-at set the expiry of the credential a bare join mints on a static mesh; ${why}`, "drop the flag");
@@ -187,6 +212,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
   // somewhere and talk, so a landing channel is the point of the command. `general` stays the
   // default HERE only - an agent's read set comes from its persona and defaults to no channel.
   const channel = resolveJoinChannel(values.channel, link?.channels?.[0]);
+  const reserved = channel.split(".", 1)[0] === PLUGIN_CHANNEL_ROOT;
   const auth = {
     token: values.token ?? link?.token,
     user: link?.user,
@@ -213,13 +239,12 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
     let profile: string | undefined;
     try { profile = credsClaims(auth.creds).name; } catch { /* leave undecodable credentials to preflight */ }
     if (profile === "observer" || profile === "admin") {
-      const ch = shellWord(channel);
       throw new CommandFailure(
         "refused",
         "PERMISSION_DENIED",
         `an ${profile}-profile credential cannot join as a mesh participant: \`cotal join\` requires a provisioned agent credential`,
         {
-          remedy: `mint an agent credential with \`cotal auth mint <name> --provision --allow-subscribe ${ch} --out <file>\`, then join with the --lifecycle-uid that mint reports; add --allow-publish ${ch} if you also need to post`,
+          remedy: `mint an agent credential with \`cotal auth mint <name> --provision ${grantOption("--allow-subscribe", channel)} --out <file>\`, then join with the --lifecycle-uid that mint reports; add ${grantOption("--allow-publish", channel)} if you also need to post`,
         },
       );
     }
@@ -239,6 +264,13 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
       "--creds is lifecycle-paired (SPEC 13.1): the credential's durable grants name exact lifecycle-keyed resources, so a made-up uid would name durables it cannot bind",
       { remedy: "pass --lifecycle-uid <uid> (or set COTAL_LIFECYCLE_UID) with the UID that `cotal auth mint <name> --provision` reported for this credential", selfContained: true },
     );
+  return { values, expiresAt, expiryRefusal, link, name, channel, reserved, auth, lifecycleUid };
+}
+
+async function joinSpace(args: ParsedArgs): Promise<void> {
+  const parsed = parseJoinFlags(args);
+  const { values, expiresAt, expiryRefusal, link, name, channel, reserved, auth } = parsed;
+  let lifecycleUid = parsed.lifecycleUid;
 
   let space: string;
   let server: string;
@@ -282,9 +314,9 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
     const addressFlags = values.server !== undefined ? (link ? "--server and --link" : "--server") : link ? "--link" : undefined;
     await reachableOrThrow(server, auth, values.creds ? {
       space, path: values.creds, named: values.space !== undefined || link !== undefined || resolved !== undefined,
-      addressFlags, provision: true,
+      addressFlags, landingChannel: channel,
     } : undefined);
-    if (values.creds) checkCredentialJoin(auth.creds!, space, lifecycleUid!, channel);
+    if (values.creds && !reserved) checkCredentialJoin(auth.creds!, space, lifecycleUid!, channel, "legacy");
   } else {
     // Self-mint: a bare `cotal join` becomes a console on the running mesh. In auth mode it self-provisions
     // exactly like the manager does at spawn — open a short-lived `provisioner`, pre-create THIS console's
@@ -325,7 +357,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
       const seatTarget = { server, space, tlsRequired: target.tlsRequired, auth: spaceAuth };
       const thisSeat = { actor: identity.id, alias: identity.id, lifecycleUid };
       try {
-        await withProvisioner({ space, servers: server, auth: spaceAuth }, "join-provisioner", async (prov) => {
+        await withPluginChannelProvisioner({ space, servers: server, tls: target.tlsRequired, auth: spaceAuth }, "join-provisioner", async (prov, pluginChannelsEnabled) => {
           await activateTerminalSeat(seatTarget, thisSeat);
           retireSeat = async () => {
             await retireTerminalSeat(seatTarget, thisSeat);
@@ -356,6 +388,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
               expiresAt: issue.expiresAt,
               issued: issue.issued,
               issuance: issue.issuance,
+              pluginChannelsEnabled,
             });
           });
           mintedFrom = spaceAuth;
@@ -395,9 +428,16 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
     return fresh.bearer;
   } : undefined;
 
-  const ep = new CotalEndpoint({
+  const ep: CotalEndpoint = new CotalEndpoint({
     space,
     servers: server,
+    readChannelRoutingProjection: reserved,
+    // Admission runs on this connection after routing is known, before presence or subscriptions.
+    beforeBind: reserved ? async () => {
+      const mode = ep.channelRoutingMode();
+      if (mode === undefined) throw new CommandFailure("refused", "PERMISSION_DENIED", "the channel route is unknown");
+      if (values.creds) checkCredentialJoin(auth.creds!, space, lifecycleUid!, channel, mode);
+    } : undefined,
     ...(userConnection ? { ...endpointAuth(userConnection), bearer } : auth),
     // Absent for a bare open/token join: the endpoint self-mints its per-session lifecycle at
     // construction. Set for auth joins: self-provisioned above, or --creds-paired (never invented).
@@ -416,13 +456,16 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
   const publishPermission = auth.creds === undefined ? undefined
     : importNativeSubjectPermissions(publishClaims === undefined ? {} : { pub: publishClaims }).publish;
   const concreteChannel = isConcreteChannel(channel);
-  const canBroadcast = concreteChannel && (publishPermission === undefined ||
-    issuedPermitsSubject(publishPermission, chatSubject(space, ep.card.owner!, ep.card.actor!, channel)));
+  const canBroadcast = () => {
+    const mode = reserved ? ep.channelRoutingMode() : "legacy";
+    return mode !== undefined && concreteChannel && (publishPermission === undefined ||
+      issuedPermitsSubject(publishPermission, channelRoute(space, ep.card.owner!, ep.card.actor!, channel, mode).subject));
+  };
   const patternBroadcastNotice = "Broadcasts need a concrete channel, not a subscription pattern.";
   const broadcastDenied = () => `this session is read-only on #${channel}: it lacks publish permission; nothing was sent. ` +
-    (userConnection
+    (userConnection || (reserved && ep.channelRoutingMode() !== "legacy")
       ? `ask the space's owner to grant this identity permission to post to #${channel}`
-      : `ask the space's owner to mint a credential with \`cotal auth mint <name> --provision --allow-subscribe ${channel} --allow-publish ${channel} --out <file>\`, then join with the lifecycle UID that mint reports`);
+      : `ask the space's owner to mint a credential with \`cotal auth mint <name> --provision ${grantOption("--allow-subscribe", channel)} ${grantOption("--allow-publish", channel)} --out <file>\`, then join with the lifecycle UID that mint reports`);
 
   // A headless join holds presence and logs mesh events without reading stdin.
   const terminal = process.stdout.isTTY ? process.stdout : process.stderr.isTTY ? process.stderr : undefined;
@@ -465,17 +508,15 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
   };
 
   ep.on("message", (m: CotalMessage, d: Delivery) => {
+    // A refused ack leaves the copy unacknowledged. Its redelivery has the printed id and is acknowledged
+    // without a second print.
+    const ack = (): void => { try { d.ack(); } catch { /* redelivered under the broker's policy */ } };
     if (alreadyPrinted(m.id)) {
-      d.ack(); // the other path's copy of a message already printed
+      ack(); // the other path's copy of a message already printed
       return;
     }
-    const text = partsToText(m.parts);
-    if (m.to === me)
-      print(`${c.magenta("(DM)")} ${who(m.from)} ${c.dim("→ you:")} ${text}`);
-    else if (m.toService)
-      print(`${c.yellow("(@" + m.toService + ")")} ${who(m.from)}: ${text}`);
-    else print(`${c.cyan("#" + (m.channel ?? "?"))} ${who(m.from)}: ${text}`);
-    d.ack(); // printed = surfaced
+    print(joinMessageLine(m, me, who(m.from)));
+    ack(); // printed = surfaced
   });
 
   ep.on("presence", (ev) => {
@@ -484,6 +525,8 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
       print(c.green(`→ ${who(ev.presence.card)} joined `) + statusBadge(ev.presence.status) + presenceDetail(ev.presence));
     else if (ev.type === "offline")
       print(c.dim(`← ${who(ev.presence.card)} went offline`));
+    else if (ev.presence.status === "asleep")
+      print(`${c.dim("•")} ${who(ev.presence.card)} is asleep (${statusBadge(ev.presence.status)})`);
     else
       print(
         `${c.dim("•")} ${who(ev.presence.card)} ${statusBadge(ev.presence.status)}${presenceDetail(ev.presence)}${activityDetail(ev.presence)}`,
@@ -609,7 +652,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
   );
   terminal.write(
     c.dim(
-      `${!concreteChannel ? patternBroadcastNotice : canBroadcast ? "Type to broadcast." : `Read-only on #${channel}; this credential has no publish permission.`} Commands: /who  /dm <name> <msg>  /anycast <role> <msg>  /working [x]  /waiting [x]  /idle  /me <activity>  /quit\n\n`,
+      `${!concreteChannel ? patternBroadcastNotice : canBroadcast() ? "Type to broadcast." : `Read-only on #${channel}; this credential has no publish permission.`} Commands: /who  /dm <name> <msg>  /anycast <role> <msg>  /working [x]  /waiting [x]  /idle  /me <activity>  /quit\n\n`,
     ),
   );
   setTimeout(() => {
@@ -671,7 +714,8 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
               await ep.unicast(peer.card.id, text);
               const label = joinPeerLabel({ name: peer.card.name, id: peer.card.id });
               print(`${c.magenta("(DM)")} ${c.dim("you →")} ${c.bold(label)}: ${text}`);
-              if (peer.status === "offline") print(c.yellow(offlineRecipientNotice(label)));
+              const notice = sleepingDmNotice(peer.status) ?? (peer.status === "offline" ? offlineRecipientNotice(label) : undefined);
+              if (notice) print(c.yellow(notice));
             }
           } catch (e) {
             if (!(e instanceof AmbiguousPeerError)) throw e;
@@ -691,7 +735,8 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
         }
       } else {
         if (!concreteChannel) print(c.red(`! ${patternBroadcastNotice} Nothing was sent.`));
-        else if (!canBroadcast) print(c.red(`! ${broadcastDenied()}`));
+        else if (reserved && ep.channelRoutingMode() === undefined) print(c.red("! The channel route is unknown; nothing was sent."));
+        else if (!canBroadcast()) print(c.red(`! ${broadcastDenied()}`));
         else {
           try {
             await ep.multicast(line, { channel });

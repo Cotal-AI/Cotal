@@ -193,14 +193,16 @@
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
+import fs, { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, watch, writeFileSync, type Stats } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
-import { assertSmokeSandboxDown, createSuite, freePort, listenOn, recordSmokeSandbox, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, assertSmokeSandboxTargetDown, createSuite, freePort, listenOn, recordSmokeSandbox, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
 import { CotalEndpoint, deliveryLeaseHolderFor, idFromCreds, LEASE_TTL_MS, leaseKey, mintCreds, mintLifecycleUid, newIdentity, openDeliveryRegistry, type DeliveryLeaseInfo } from "@cotal-ai/core";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
-import { agentLifecycleSecretFilePaths, canonicalLocalProcessPath, codeSpan, shellPath, deliveryCredsKey, findMesh, getSpaceAuth, isCommandFailure, processStopped, resolveOnPath, workspaceSecretStore, MANAGER_DELIVERY_AWARE_MARKER, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, readServiceStopRequest, spaceSegment, stopReservationPath, acquireMaintenanceLock, releaseMaintenanceLock } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, canonicalLocalProcessPath, codeSpan, shellPath, deliveryCredsKey, findMesh, getSpaceAuth, isCommandFailure, processStopped, resolveOnPath, workspaceSecretStore, MANAGER_DELIVERY_AWARE_MARKER, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, readServiceStopReceipts, readServiceStopRequest, spaceKey, spaceSegment, stopReservationPath, acquireMaintenanceLock, releaseMaintenanceLock, type NativeServiceStopRequest } from "@cotal-ai/workspace";
 import { execWords } from "../src/lib/exec-words.js";
+import { findNatsServer } from "../src/lib/nats-bin.js";
 
 const WT = resolve(import.meta.dirname, "..", "..", "..");
 const CLI = join(WT, "bin", "cotal.ts");
@@ -219,7 +221,7 @@ for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete
 process.env.COTAL_HOME = home;
 const env = { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
 const { observeServiceProcess, serviceInstances, serviceInstanceStore } = await import("../src/lib/service-instances.js");
-const { readStackJournal } = await import("../src/lib/stack-journal.js");
+const { readStackJournal, stackJournalPath } = await import("../src/lib/stack-journal.js");
 const { serviceDefinitionStore } = await import("../src/lib/service-definitions.js");
 // Registers the broker adapter, which a definition saved from this process is checked against.
 await import("../src/lib/broker-service.js");
@@ -234,7 +236,8 @@ type Envelope = { outcome: string; target?: Record<string, unknown>; result?: Re
 type Run = { status: number | null; signal: NodeJS.Signals | null; ms: number; stdout: string; stderr: string; env?: Envelope };
 const cliAs = (childEnv: NodeJS.ProcessEnv, cwd: string, ...args: string[]): Run => {
   const options = { cwd, env: childEnv, encoding: "utf8" as const, timeout: 180_000 };
-  assertSmokeSandboxDown(anchors.get(cwd), args, options);
+  if (args[0] === "down" && args[1] === "web") assertSmokeSandboxTargetDown(anchors.get(cwd), args, options);
+  else assertSmokeSandboxDown(anchors.get(cwd), args, options);
   const began = Date.now();
   const run = spawnSync(process.execPath, ["--import", TSX_IMPORT, CLI, ...args], options);
   let parsed: Envelope | undefined;
@@ -267,6 +270,38 @@ const until = async (cond: () => boolean, ms: number) => {
   while (Date.now() < end) { if (cond()) return true; await sleep(20); }
   return cond();
 };
+const pollLocalRecord = (ready: () => boolean): boolean => {
+  try { return ready(); }
+  catch (error) {
+    if (isCommandFailure(error) && error.code === "CONFLICT" && error.message === "the local record source changed while it was read") return false;
+    throw error;
+  }
+};
+
+async function pollAcrossJournalReplacement(journal: Stats | undefined, poll: () => Promise<boolean>): Promise<boolean> {
+  if (!journal) return poll();
+  const fstat = fs.fstatSync;
+  const restore = () => { fs.fstatSync = fstat; syncBuiltinESMExports(); };
+  const tick = new Int32Array(new SharedArrayBuffer(4));
+  let overlapped = false;
+  fs.fstatSync = ((fd: number, ...options: unknown[]) => {
+    const before = Reflect.apply(fstat, fs, [fd, ...options]);
+    if (before?.dev !== journal.dev || before.ino !== journal.ino) return before;
+    restore();
+    // Keep the real descriptor open until the foreground child replaces its directory entry.
+    const deadline = Date.now() + 15_000;
+    while (fstat(fd).nlink !== 0 && Date.now() < deadline) Atomics.wait(tick, 0, 0, 1);
+    overlapped = fstat(fd).nlink === 0;
+    return before;
+  }) as typeof fstat;
+  syncBuiltinESMExports();
+  try {
+    const ready = await poll();
+    check("the foreground restart poll reaches completion after an overlapping journal write", overlapped && ready);
+    return ready;
+  } finally { restore(); }
+}
+
 /** The pinned pid of a stack definition's single instance, read from its own record. */
 const pidOf = (space: string, definition: string): number | null => {
   try { return serviceInstances(space, definition)[0]?.record.value.process?.pid ?? null; } catch { return null; }
@@ -307,6 +342,43 @@ const prepare = (space: string): string => {
   return root;
 };
 
+async function checkStoppedReservation(): Promise<void> {
+  const holder = "stopped-reservation", holderRoot = join(projects, holder);
+  mkdirSync(join(holderRoot, ".cotal"), { recursive: true, mode: 0o700 });
+  anchors.set(holderRoot, recordSmokeSandbox({ root: holderRoot, cotalHome: home, xdgConfigHome: configDir }));
+  roots.push(holderRoot);
+  const port = await freePort(), server = `nats://127.0.0.1:${port}`;
+  const started = cli(holderRoot, "up", "--detach", "--open", "--server", server);
+  const stopped = cli(holderRoot, "down", "--yes");
+  check("legacy down leaves the other space registered at the stopped address",
+    started.status === 0 && stopped.status === 0 && findMesh(holder)?.server === server, { started: shown(started), stopped: shown(stopped) });
+
+  const probe = createServer();
+  await listenOn(probe, port);
+  await new Promise<void>((done) => probe.close(() => done()));
+
+  const space = "reserved-address", root = prepare(space);
+  const refused = cli(root, "up", "--foreground", "--open", "--server", server);
+  const retry = /`(?:pnpm )?cotal (up --foreground --open --server nats:\/\/127\.0\.0\.1:(\d+))`/.exec(refused.stderr);
+  check("a first foreground start refuses the stopped reservation and names a checked alternate",
+    refused.status === 2 && refused.stderr.includes("CONFLICT") && refused.stderr.includes(`space ${holder} in ${holderRoot} reserves ${server}`)
+    && retry !== null && Number(retry[2]) !== port && !refused.stderr.includes("inspect the stack's members")
+    && pidOf(space, "stack-broker") === null, shown(refused));
+  if (!retry || Number(retry[2]) === port) return;
+
+  const retried = cliAsync(root, ...retry[1]!.split(" "));
+  const ready = await until(() => pollLocalRecord(() => runningPidOf(space, "stack-broker") !== null && runningPidOf(space, "stack-manager") !== null
+    && readStackJournal(root)?.journal.operation.phase === "completed"), 60_000);
+  track(space);
+  const startedAt = findMesh(space)?.server;
+  const down = cli(root, "down", "--yes", "--json");
+  const result = await retried;
+  check("running the suggested foreground command starts both members and keeps the stopped reservation",
+    ready && down.status === 0 && result.status === 0 && result.stdout.includes("Foreground stack lifetime")
+    && startedAt === `nats://127.0.0.1:${retry[2]}` && findMesh(holder)?.server === server,
+    { ...shown(result), down: shown(down) });
+}
+
 /** Publish 900 KB messages over an operator credential until the broker refuses one; the refusal. */
 const fillStore = async (root: string, space: string): Promise<unknown> => {
   const auth = (await getSpaceAuth(workspaceSecretStore(root), space))!;
@@ -339,6 +411,51 @@ process.on("exit", () => {
   rmSync(storeDirs, { recursive: true, force: true });
   rmSync(projects, { recursive: true, force: true });
 });
+
+async function checkDownDuringForegroundStart(): Promise<void> {
+  const space = "foreground-first", root = prepare(space), port = await freePort();
+  const bin = join(root, "bin"), probed = join(bin, "probed"), resume = join(bin, "resume");
+  const journalPath = join(root, ".cotal", "stack-controller.json");
+  const broker = await findNatsServer();
+  mkdirSync(bin);
+  // Hold the real broker's version probe before any instance is recorded, then let the real startup finish.
+  writeFileSync(join(bin, "nats-server"), `#!/bin/sh
+set -eu
+: > ${shellPath(probed)}
+while [ ! -e ${shellPath(resume)} ]; do sleep .02; done
+ln -sf ${shellPath(broker.path)} "$0"
+exec "$0" "$@"
+`, { mode: 0o700 });
+  const child = spawn(process.execPath, ["--import", TSX_IMPORT, CLI, "up", "--foreground", "--open", "--no-manager", "--server", `nats://127.0.0.1:${port}`], {
+    cwd: root, env: { ...env, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  let out = "", err = "";
+  child.stdout!.setEncoding("utf8").on("data", (chunk: string) => { out += chunk; });
+  child.stderr!.setEncoding("utf8").on("data", (chunk: string) => { err += chunk; });
+  try {
+    if (!await until(() => existsSync(probed), 20_000)) throw new Error("the foreground start did not reach its broker version probe");
+    const before = readFileSync(journalPath, "utf8");
+    const refused = cli(root, "down", "--yes", "--json");
+    check("down during first foreground startup says to wait, without changing the journal or stopping a member",
+      refused.status === 2 && refused.env?.error?.code === "TARGET_UNAVAILABLE" &&
+      refused.env.error.remedy === "wait for startup to finish, then retry `cotal down --yes`" &&
+      readFileSync(journalPath, "utf8") === before && serviceInstances(space, "stack-broker").length === 0, shown(refused));
+    writeFileSync(resume, "");
+    const started = await until(() => out.includes("Controller stack started") || child.exitCode !== null, 30_000);
+    if (!started || !out.includes("Controller stack started")) throw new Error(`the foreground start did not report completion: ${out}\n${err}`);
+    track(space);
+    const stopped = cli(root, "down", "--yes", "--json");
+    check("the same down stops the stack after foreground startup completes", stopped.status === 0 && gone(space, "stack-broker"), shown(stopped));
+  } finally {
+    writeFileSync(resume, "");
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      if (!await until(() => child.exitCode !== null || child.signalCode !== null, 15_000)) child.kill("SIGKILL");
+      await exited(child);
+    }
+    track(space);
+  }
+}
 
 try {
   // 1 + 2. Crash mid-start, then a broker crash after a completed start (B2-01, LA-03, LA-04, B2-04, B2-09).
@@ -374,8 +491,9 @@ try {
     check("a second down --yes is a no-op", again.status === 0 && again.env?.outcome === "no-op", shown(again));
     for (const [flag, name] of [["--open", "open"], ["--user-auth", "user auth"]] as const) {
       const pinned = cli(root, "up", flag, "--no-manager", "--json");
+      const firstStart = flag === "--user-auth" ? `${flag} --idp <auth base URL>` : flag;
       check(`up ${flag} on the stopped static-auth root refuses CONFLICT, exit 2, and names another folder for ${name}`,
-        pinned.status === 2 && pinned.env?.error?.code === "CONFLICT" && Boolean(pinned.env.error.remedy?.includes(`for ${name} run \`cotal space create <space>\`, then \`cotal up ${flag} --no-manager\`, in another folder`)), shown(pinned));
+        pinned.status === 2 && pinned.env?.error?.code === "CONFLICT" && Boolean(pinned.env.error.remedy?.includes(`for ${name} run \`cotal space create <space>\`, then \`cotal up ${firstStart} --no-manager\`, in another folder`)), shown(pinned));
     }
 
     // A bare up adds the manager, so the restart keeps --no-manager for the ps refusal.
@@ -546,6 +664,8 @@ try {
         && /\nNext\n  (?:pnpm )?cotal up  Start the stack again from its journal and saved definitions$/.test(finalDown.stdout.trimEnd()), finalDown.stdout);
   }
 
+  if (process.platform === "linux") await checkDownDuringForegroundStart();
+
   // 2b. A ps while an up is still starting the manager. Delivery is frozen once pinned, so the up
   // waits on its readiness with the manager planned.
   {
@@ -584,6 +704,8 @@ try {
     const cleared = cli(other, "use", "--clear", "--json");
     check("the caller clears its selection", cleared.status === 0, shown(cleared));
   }
+
+  await checkStoppedReservation();
 
   // 3. A busy port on the first up (B2-02).
   {
@@ -675,6 +797,7 @@ try {
 
     const occupant = createServer();
     await listenOn(occupant, movedPort);
+    let foregroundRetry: string | undefined;
     try {
       const status = cli(second, "status", "--space", other, "--json");
       const history = cli(second, "history", "--space", other, "general", "--json");
@@ -684,6 +807,18 @@ try {
       check("status names the stopped stack's occupied address and how to free it", status.status === 0 && selected?.message?.includes(`another process holds that address 127.0.0.1:${movedPort}`) === true && hints?.includes(remedy) === true && !hints.some((hint) => hint.startsWith("start it again with")), shown(status));
       check("history refuses the stopped stack and names the same address and remedy", history.status === 2 && history.env?.error?.code === "TARGET_UNAVAILABLE" && history.env.error.message.includes(`another process holds that address 127.0.0.1:${movedPort}`) && history.env.error.remedy === remedy, shown(history));
       const retry = cli(second, "up", "--no-manager", "--json");
+      check("an occupied broker-only background restart keeps --no-manager in its retry",
+        retry.status === 2 && retry.env?.error?.remedy === remedy.replace(`\` in ${realpathSync(second)};`, ` --json\` from ${realpathSync(second)};`), shown(retry));
+      const policy = cli(second, "up", "--no-manager", "--max-payload", "2097152", "--json");
+      check("a blocked payload change calls for the original startup command", policy.status === 2 && policy.env?.error?.code === "CONFLICT" &&
+        policy.env.error.remedy?.includes("repeat your original startup command from the same folder with the same options") === true, shown(policy));
+      const journalBefore = readStackJournal(second)?.sha256;
+      const foreground = cli(second, "up", "--foreground", "--no-manager");
+      const output = foreground.stdout + foreground.stderr;
+      foregroundRetry = /then run `([^`]+)` from .*; this stack keeps its recorded address/.exec(output)?.[1];
+      check("an occupied foreground broker-only restart keeps both flags without changing the journal",
+        foreground.status === 2 && foregroundRetry === `${launcher} up --foreground --no-manager`
+        && journalBefore !== undefined && readStackJournal(second)?.sha256 === journalBefore, { status: foreground.status, output });
       const after = cli(second, "status", "--space", other, "--json");
       const afterSelected = after.env?.result?.selected as { message?: string } | undefined;
       const afterHints = after.env?.result?.hints as string[] | undefined;
@@ -696,8 +831,28 @@ try {
     } finally {
       await new Promise<void>((done) => occupant.close(() => done()));
     }
-    const free = cli(second, "history", "--space", other, "general", "--json");
+    // A cross-folder remedy names the `cotal` on PATH, else this process's own node and loader, so the read runs with a launcher first on PATH.
+    const historyLauncher = mkdtempSync(join(home, "launcher-"));
+    writeFileSync(join(historyLauncher, "cotal"), `#!/bin/sh\nexec ${shellPath(process.execPath)} --import ${shellPath(TSX_IMPORT)} ${shellPath(CLI)} "$@"\n`, { mode: 0o700 });
+    const free = cliAs({ ...env, PATH: `${historyLauncher}${delimiter}${process.env.PATH ?? ""}` }, second, "history", "--space", other, "general", "--json");
     check("history goes back to ordinary stopped-stack guidance when the address is clear", free.status === 2 && free.env?.error?.remedy?.startsWith("start it again with `cotal up --no-manager` in ") === true, shown(free));
+    if (launcher !== undefined && foregroundRetry === `${launcher} up --foreground --no-manager`) {
+      const previousOperation = readStackJournal(second)?.journal.operation.id;
+      const journalBefore = process.platform === "linux" ? statSync(stackJournalPath(second)) : undefined;
+      const started = cliAsync(second, ...execWords(foregroundRetry.slice(launcher.length + 1)));
+      const ready = await pollAcrossJournalReplacement(journalBefore, () => until(() => pollLocalRecord(() => {
+        const operation = readStackJournal(second)?.journal.operation;
+        return operation?.kind === "up" && operation.phase === "completed" && operation.id !== previousOperation;
+      }), 30_000));
+      track(other);
+      check("the printed foreground retry starts only the broker at its recorded address", ready
+        && readStackJournal(second)?.journal.server === `nats://127.0.0.1:${movedPort}`
+        && runningPidOf(other, "stack-broker") !== null && runningPidOf(other, "stack-manager") === null);
+      const stopped = cli(second, "down", "--yes", "--json");
+      const released = await started;
+      check("down stops the retried stack and releases the foreground terminal", stopped.status === 0
+        && released.status === 0 && released.stderr.includes("Foreground stack released"), { stopped: shown(stopped), released: shown(released) });
+    }
     // Once it ran, it keeps that address, so a broker another space started there must stop first.
     const third = "takenport";
     const taker = prepare(third);
@@ -767,7 +922,7 @@ try {
     const refused = await fillStore(root, space);
     check("rig: the broker refuses a publish once the store is over its cap", (refused as { code?: unknown } | undefined)?.code === 10023, String(refused));
     const sent = cli(root, "send", "-c", "general", "after the store filled", "--json");
-    check("send on a full store refuses DEPENDENCY_UNAVAILABLE, exit 2, naming the store and the cap, and leads with history clear", sent.status === 2 && sent.env?.error?.code === "DEPENDENCY_UNAVAILABLE" && sent.env.error.message === `the broker's JetStream store ${store} is full at its --max-file-store cap of 70000000 bytes, so it refused the message; nothing was stored` && sent.env.error.cause?.code === "10023" && Boolean(sent.env.error.remedy?.startsWith("make room with `cotal history clear --yes`")), shown(sent));
+    check("send on a full store refuses DEPENDENCY_UNAVAILABLE, exit 2, naming the store and the cap and directing recovery to the selected broker", sent.status === 2 && sent.env?.error?.code === "DEPENDENCY_UNAVAILABLE" && sent.env.error.message === `the broker's JetStream store ${store} is full at its --max-file-store cap of 70000000 bytes, so it refused the message; nothing was stored` && sent.env.error.cause?.code === "10023" && sent.env.error.remedy === "increase JetStream storage capacity on the selected broker, or ask its operator to do so, then retry the original send", shown(sent));
     const status = cli(root, "status", "--json");
     const full = status.env?.result?.store as { state?: string; used?: number; cap?: number; path?: string } | undefined;
     check("status --json shows the store full with its bytes, cap and path", status.status === 0 && full?.state === "full" && full.cap === 70000000 && (full.used ?? 0) > 70000000 && full.path === store, { status: status.status, store: full });
@@ -940,10 +1095,11 @@ try {
   {
     const space = "sizecapped";
     const root = prepare(space);
-    // 200 blocks of 512 bytes leave room for every stream up creates and a few issuance records.
-    const limited = spawnSync("/bin/sh", ["-c", 'ulimit -f 200 && exec "$@"', "sh", process.execPath, "--import", TSX_IMPORT, CLI, "up", "--server", `nats://127.0.0.1:${await freePort()}`, "--json"], { cwd: root, env, encoding: "utf8", timeout: 180_000 });
+    // 400 blocks of 512 bytes leave room for every stream up creates. The largest holds the endpoint contracts, about
+    // 250 blocks. Each ps below adds about 14 to the issuance stream.
+    const limited = spawnSync("/bin/sh", ["-c", 'ulimit -f 400 && exec "$@"', "sh", process.execPath, "--import", TSX_IMPORT, CLI, "up", "--server", `nats://127.0.0.1:${await freePort()}`, "--json"], { cwd: root, env, encoding: "utf8", timeout: 180_000 });
     track(space);
-    check(`${space}: up under ulimit -f 200 starts the stack`, limited.status === 0, { status: limited.status, stderr: limited.stderr.slice(-1500) });
+    check(`${space}: up under ulimit -f 400 starts the stack`, limited.status === 0, { status: limited.status, stdout: limited.stdout.slice(0, 3000), stderr: limited.stderr.slice(-1500) });
     // Each ps takes a control credential whose issuance record the broker stores.
     let filled: Run | undefined;
     for (let i = 0; i < 80 && filled === undefined; i++) { const ps = cli(root, "ps", "--json"); if (ps.status !== 0) filled = ps; }
@@ -963,10 +1119,23 @@ try {
         && down.env.error.message.includes(`KV_cotal_issued_${space}`)
         && (down.env.error.remedy ?? "").startsWith(`end the manager on this host with kill -TERM ${managerPid}, which stops its agents by its default policy, then run \`cotal down\`; `)
         && managerPid !== null && alive(managerPid) && !gone(space, "stack-delivery") && !gone(space, "stack-broker"), shown(down));
-    if (managerPid !== null) process.kill(managerPid, "SIGTERM");
+    if (managerPid !== null && alive(managerPid)) process.kill(managerPid, "SIGTERM");
     check("rig: the manager exits on SIGTERM", managerPid !== null && await until(() => !alive(managerPid), 30_000), managerPid);
     const stopped = cli(root, "down", "--yes", "--json");
     check("down --yes then stops the other members", stopped.status === 0 && gone(space, "stack-delivery") && gone(space, "stack-broker"), shown(stopped));
+  }
+
+  // 3h3. A file-size limit too small for the endpoint contracts, so the manager cannot store them and does not start.
+  {
+    const space = "sizeshort";
+    const root = prepare(space);
+    const short = spawnSync("/bin/sh", ["-c", 'ulimit -f 200 && exec "$@"', "sh", process.execPath, "--import", TSX_IMPORT, CLI, "up", "--server", `nats://127.0.0.1:${await freePort()}`, "--json"], { cwd: root, env, encoding: "utf8", timeout: 180_000 });
+    track(space);
+    const error = (JSON.parse(short.stdout) as { error?: { message?: string; remedy?: string } }).error;
+    check("an up whose broker cannot store the contracts names the failed write, its cause and the way out",
+      short.status === 4 && /; the broker logged a store write failure at \d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d: write .+: file too large\)/.test(error?.message ?? "")
+        && (error?.remedy ?? "").startsWith(`from ${root}, run \`cotal down\`; fix what failed the write to `) && (error?.remedy ?? "").endsWith("file too large, then run `cotal up`"), { status: short.status, error });
+    check("down --yes stops what it left", cli(root, "down", "--yes", "--json").status === 0);
   }
 
   // 3e. A journal removed after `down` dropped the registration, as the way out of a damaged one
@@ -1121,9 +1290,9 @@ try {
     const status = cli(root, "status", "--space", space, "--json");
     const selected = status.env?.result?.selected as { code?: string; message?: string } | undefined;
     const hints = (status.env?.result?.hints as string[] | undefined) ?? [];
-    const statusRetry = /\bcotal up --foreground --server nats:\/\/127\.0\.0\.1:(\d+)`/.exec(hints.join("\n"));
+    const statusRetry = /`--server nats:\/\/127\.0\.0\.1:(\d+)` and all other options unchanged/.exec(hints.join("\n"));
     check("status keeps the prepared verdict and names how to free or change the refused first-start address",
-      status.status === 0 && selected?.code === "not-started" && selected.message?.includes(`"${space}" is prepared but not started; another process holds that address 127.0.0.1:${port}`) === true && !!statusRetry && Number(statusRetry[1]) !== port && hints.some((hint) => hint.includes(`stop the process listening on 127.0.0.1:${port}`)) && !hints.some((hint) => hint.startsWith("start it with")), shown(status));
+      status.status === 0 && selected?.code === "not-started" && selected.message?.includes(`"${space}" is prepared but not started; another process holds that address 127.0.0.1:${port}`) === true && !!statusRetry && Number(statusRetry[1]) !== port && hints.some((hint) => hint.includes(`stop the process listening on 127.0.0.1:${port}, then repeat your original startup command from the same folder`)) && !hints.some((hint) => /`(?:pnpm )?cotal up\b/.test(hint)), shown(status));
     const bareRetry = cli(root, "up", "--no-manager", "--json");
     check("retrying without a server override refuses at the same address", bareRetry.status === 2 && bareRetry.env?.error?.code === "CONFLICT" && bareRetry.env.error.message.includes(`127.0.0.1:${port}`), shown(bareRetry));
     check("no broker instance was recorded", serviceInstances(space, "stack-broker").length === 0, serviceInstances(space, "stack-broker").map((row) => row.record.value.state));
@@ -1244,7 +1413,20 @@ try {
     const previewArgs = /`cotal (down --dry-run [^`]+)`/.exec(unknown.env?.error?.remedy ?? "")?.[1];
     const whole = previewArgs ? cli(root, ...execWords(previewArgs)) : undefined;
     check("the printed preview reaches the requested stack and leaves its members running", whole?.status === 0 && whole.env?.target?.space === space && setManager !== null && alive(setManager) && setDelivery !== null && alive(setDelivery), whole && shown(whole));
-    const unknownOne = cli(otherRoot, "down", "nosuch", "--space", space, "--dry-run", "--json");
+    const alias = cli(otherRoot, "down", "nats", "--space", space, "--dry-run", "--json");
+    const memberArgs = /`cotal (down stack-broker --dry-run [^`]+)`/.exec(alias.env?.error?.remedy ?? "")?.[1];
+    const memberPlan = memberArgs ? cli(otherRoot, ...execWords(memberArgs)) : undefined;
+    check("a refused member preview suggests only the selected broker preview",
+      alias.status === 2 && !alias.env?.error?.remedy?.includes("`cotal down`") && memberPlan?.status === 0
+        && memberPlan.env?.result?.kind === "service-operation-preview" && memberPlan.env.target?.space === space
+        && memberPlan.env.target.name === "stack-broker" && setManager !== null && alive(setManager), shown(alias));
+    for (const names of [["web"], ["nosuch"], ["manager", "nosuch"]]) {
+      const missing = cli(names[0] === "web" ? root : otherRoot, "down", ...names, "--space", space, "--dry-run", "--json");
+      check(`missing ${names.join(" ")} preview stays a scoped inventory read`, missing.status === 2
+        && missing.env?.error?.code === "TARGET_NOT_FOUND" && missing.env.target?.space === space
+        && missing.env?.error?.remedy === `list this space's saved definitions with \`cotal service --space ${space} --json\``, shown(missing));
+    }
+    const unknownOne = cli(otherRoot, "down", "nosuch", "--space", space, "--yes", "--json");
     const unknownSet = cli(otherRoot, "down", "delivery", "nosuch", "--space", space, "--yes", "--json");
     const remedy = unknownSet.env?.error?.remedy;
     check("a missing name refuses the whole set and names the same scoped inventory as single named down",
@@ -1328,8 +1510,9 @@ try {
     check("up starts the stack again for the dead-broker refusal", resumedStart.status === 0 && broker !== null && manager !== null, shown(resumedStart));
     if (broker !== null) process.kill(broker, "SIGKILL");
     await until(() => gone(space, "stack-broker"), 10_000);
-    const blocked = cli(root, "down", "--yes", "--json");
-    check("down with a live manager and a dead broker refuses before any stop and names up", blocked.status === 2 && Boolean(blocked.env?.error?.remedy?.includes(`cotal up --space ${space}`)) && manager !== null && alive(manager), shown(blocked));
+    const blocked = cli(root, "down", "--yes", "--with-agents", "--json");
+    const recovery = blocked.env?.error?.remedy ?? "";
+    check("down with a dead broker keeps the space, agent policy, confirmation and format in its recovery", blocked.status === 2 && recovery.includes(`cotal up --space ${space} --json\``) && recovery.includes(`cotal down --with-agents --yes --space ${space} --json\``) && manager !== null && alive(manager), shown(blocked));
     const seatBlocked = cliAs(seat, root, "down", "--yes", "--json");
     check("a managed seat's down with a dead broker refuses the same way, not as a raw dial error", seatBlocked.status === 2 && Boolean(seatBlocked.env?.error?.remedy?.includes(`cotal up --space ${space}`)) && manager !== null && alive(manager), shown(seatBlocked));
     rmSync(seatCreds, { force: true });
@@ -1465,21 +1648,53 @@ try {
     const manager = serviceInstances(space, "stack-manager")[0];
     const pid = manager?.record.value.process?.pid ?? null;
     const states = serviceInstanceStore(space).directory();
+    const hook = join(home, "freeze-unconfirmedagents-manager.cjs");
+    const frozenMarker = join(home, "unconfirmedagents-manager-frozen");
+    let first: Run;
     let frozen = false;
-    const watcher = states && pid !== null ? watch(states, (_event, name) => {
-      if (frozen || !String(name ?? "").endsWith(".stop.json")) return;
-      frozen = true;
-      try { process.kill(pid, "SIGSTOP"); } catch { /* the checks below report it */ }
-    }) : undefined;
-    const first = await cliAsync(root, "down", "--with-agents", "--yes", "--json");
-    watcher?.close();
-    let request: string | undefined;
-    try { request = manager && states ? readServiceStopRequest({ space, instanceId: manager.name, launchRequestId: manager.record.value.launchRequestId, stateDirectory: states })?.requestId : undefined; } catch { request = undefined; }
+    if (pid !== null) {
+      writeFreezeBeforeSigtermHook(hook, frozenMarker, pid);
+      const downEnv: NodeJS.ProcessEnv = {
+        ...env,
+        NODE_OPTIONS: `${process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : ""}--require ${JSON.stringify(hook)}`,
+      };
+      try {
+        first = cliAs(downEnv, root, "down", "--with-agents", "--yes", "--json");
+        frozen = existsSync(frozenMarker);
+      } finally {
+        rmSync(hook, { force: true });
+        rmSync(frozenMarker, { force: true });
+      }
+    } else {
+      first = cli(root, "down", "--with-agents", "--yes", "--json");
+    }
     const intent = canonicalLocalProcessPath(MANAGER_SHUTDOWN_INTENT, { root, space });
     const armed = () => { try { return lstatSync(intent).isFile(); } catch { return false; } };
-    if (pid !== null) process.kill(pid, "SIGKILL");
+    if (pid !== null) {
+      try { process.kill(pid, "SIGKILL"); }
+      catch (error: unknown) {
+        if (!(typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH")) throw error;
+      }
+    }
     await until(() => gone(space, "stack-manager"), 10_000);
-    check(`${space}: the unconfirmed --with-agents stop leaves its shutdown intent armed after the manager exits`, started.status === 0 && frozen && first.env?.outcome === "unknown" && request !== undefined && armed(), { up: shown(started), frozen, first: shown(first), request, armed: armed() });
+    const stopContext = manager && states
+      ? { space, instanceId: manager.name, launchRequestId: manager.record.value.launchRequestId, stateDirectory: states }
+      : undefined;
+    let stopRequest: NativeServiceStopRequest | undefined;
+    try { stopRequest = stopContext ? readServiceStopRequest(stopContext) : undefined; } catch { stopRequest = undefined; }
+    const request = stopRequest?.requestId;
+    const receipts = stopContext ? readStopReceiptPhases(stopContext, stopRequest) : [];
+    const isArmed = armed();
+    const detail = { up: shown(started), frozen, first: shown(first), request, receipts, armed: isArmed };
+    if (!frozen || receipts.includes("accepted")) {
+      check(`${space}: setup missed: the manager was not held before the --with-agents stop reached it`, false, detail);
+    } else {
+      check(
+        `${space}: the unconfirmed --with-agents stop leaves its shutdown intent armed after the manager exits`,
+        started.status === 0 && frozen && first.env?.outcome === "unknown" && request !== undefined && isArmed,
+        detail,
+      );
+    }
     const abandoned = cli(root, "down", "--abandon-stop", request ?? "none", "--yes", "--json");
     check(`${space}: down --abandon-stop removes that intent with the request and stops the stack`, abandoned.status === 0 && abandoned.env?.outcome === "ok" && !armed() && gone(space, "stack-broker") && findMesh(space) === undefined, { ...shown(abandoned), armed: armed() });
     const again = cli(root, "up", "--json");
@@ -1950,9 +2165,13 @@ try {
   // 13. An up interrupted before it registers the space leaves its broker running unregistered.
   {
     const space = "stranded";
-    const root = prepare(space);
-    const port = await freePort();
-    const child = spawn(process.execPath, ["--import", TSX_IMPORT, CLI, "up", "--server", `nats://127.0.0.1:${port}`, "--json"], { cwd: root, env, stdio: ["ignore", "ignore", "pipe"] });
+    const root = prepare(space), caller = mkdtempSync(join(projects, "caller-"));
+    const launcher = mkdtempSync(join(home, "launcher-"));
+    writeFileSync(join(launcher, "cotal"), `#!/bin/sh\nexec ${shellPath(process.execPath)} --import ${shellPath(TSX_IMPORT)} ${shellPath(CLI)} "$@"\n`, { mode: 0o700 });
+    const childEnv = { ...env, PATH: `${launcher}${delimiter}${process.env.PATH ?? ""}` };
+    const port = await freePort(), args = ["up", "--root", `../${space}`, "--space", space, "--server", `nats://127.0.0.1:${port}`, "--json"];
+    const stop = codeSpan(`cd ${shellPath(root)} && cotal down --yes`);
+    const child = spawn(process.execPath, ["--import", TSX_IMPORT, CLI, ...args], { cwd: caller, env: childEnv, stdio: ["ignore", "ignore", "pipe"] });
     let upErr = "";
     child.stderr!.on("data", (chunk: Buffer) => { upErr += chunk.toString(); });
     // Freeze the broker once its process is pinned, so the up is provably waiting on it when it dies.
@@ -1963,15 +2182,18 @@ try {
     check("the up still waits on broker readiness when it is interrupted", pinned && child.exitCode === null, { pinned, exitCode: child.exitCode });
     child.kill("SIGINT");
     await exited(child);
-    check("the interrupted up exits 130 naming its unregistered broker's pid, cotal down --yes and then cotal up", child.exitCode === 130 && upErr.includes(`its broker keeps running as pid ${broker}. Run \`cotal down --yes\`, then \`cotal up\`.`), { exitCode: child.exitCode, stderr: upErr.slice(-400) });
+    check("the interrupted up from another folder exits 130 and scopes its stop to the owning project", child.exitCode === 130 && upErr.includes(`its broker keeps running as pid ${broker}`) && upErr.includes(stop), { exitCode: child.exitCode, stderr: upErr.slice(-400) });
     if (broker !== null) process.kill(broker, "SIGCONT");
     check("the killed up left its broker running and the space unregistered", broker !== null && alive(broker) && findMesh(space) === undefined, { broker, registered: findMesh(space) !== undefined });
     const blocked = cli(root, "up", "--json");
     check("the next up refuses LIFECYCLE_BLOCKED naming the broker's pid and down --yes, and starts nothing",
       blocked.status === 2 && blocked.env?.error?.code === "LIFECYCLE_BLOCKED" && Boolean(blocked.env.error.message.includes(`pid ${broker}`)) && Boolean(blocked.env.error.remedy?.includes("cotal down --yes")) && pidOf(space, "stack-delivery") === null && broker !== null && alive(broker), shown(blocked));
+    const retry = cliAs(childEnv, caller, ...args);
+    check("the same retry from the invoking folder names the same project-scoped stop", retry.status === 2 && retry.env?.error?.code === "LIFECYCLE_BLOCKED" && retry.env.error.remedy?.includes(stop) === true, shown(retry));
     const stopped = cli(root, "down", "--yes", "--json");
     check("down --yes stops that broker", stopped.status === 0 && await until(() => broker === null || !alive(broker), 10_000), shown(stopped));
-    const started = cli(root, "up", "--json");
+    const started = cliAs(childEnv, caller, ...args);
+    check("restarting from the invoking folder leaves it untouched", readdirSync(caller).length === 0);
     track(space);
     check("up then starts the whole stack", started.status === 0 && pidOf(space, "stack-manager") !== null, shown(started));
     // A frozen manager holds the down in its impact read, which holds the root's maintenance lock.
@@ -2089,11 +2311,33 @@ try {
     const broker = pidOf(space, "stack-broker");
     if (broker !== null) process.kill(broker, "SIGSTOP");
     track(space);
+    const starting = cli(root, "status", "--components", "--space", space);
+    check(`${space}: status tells the operator to wait while the startup writer is alive`,
+      pinned && child.exitCode === null && starting.status === 1 && starting.stdout.includes("Startup in progress") && starting.stdout.includes("Wait for startup to finish, then check again")
+      && !starting.stdout.includes(" down --yes") && !starting.stdout.includes("last up ended"), { ...shown(starting), stdout: starting.stdout });
+    const outside = cli(projects, "status", "--plain", "--space", space);
+    const outsideHealth = cli(projects, "status", "--components", "--space", space);
+    const startupMessage = `"${space}" is prepared and its stack is starting`;
+    const outsideNext = outside.stdout.split("\nNext\n")[1]?.split("\n")[0] ?? "";
+    check(`${space}: status outside the project reports the same live writer and leads with waiting`,
+      outside.status === 0 && outside.stdout.includes(startupMessage) && outside.stdout.includes("Startup in progress") &&
+      ["cotal", "pnpm cotal"].some((cmd) => outsideNext.trimStart().startsWith(`${cmd} status --space ${space} `)) &&
+      outsideNext.includes("Wait for startup to finish, then check again") && !outside.stdout.includes("has no recorded outcome"), outside.stdout);
+    check(`${space}: component status outside the project keeps exit 1 and shows the active startup`,
+      outsideHealth.status === 1 && outsideHealth.stdout.split("\nComponent Health\n")[1]?.includes(`absent · not-started · ${startupMessage}`), outsideHealth.stdout);
+    const startingJson = cli(root, "status", "--space", space, "--json");
+    const startingFolder = startingJson.env?.result?.folder as Record<string, unknown> | undefined;
+    check(`${space}: status --json reports no interrupted operation and adds no startup field`,
+      startingJson.status === 0 && startingFolder?.stackBlock === null && startingFolder.stackUnfinished === null && !Object.hasOwn(startingFolder, "stackStarting"), { ...shown(startingJson), folder: startingFolder });
     child.kill("SIGKILL");
     await exited(child);
     if (broker !== null) process.kill(broker, "SIGCONT");
     check(`${space}: the up killed while its broker is frozen left its operation applying and registered no space`, pinned && readStackJournal(root)?.journal.operation.phase === "applying" && findMesh(space) === undefined, { pinned, registered: findMesh(space) !== undefined });
     const cut = `"${space}" is prepared, and the last up of its stack in ${root} has no recorded outcome`;
+    const outsideCut = cli(projects, "status", "--plain", "--space", space);
+    check(`${space}: outside status names settlement instead of waiting when the writer is gone`,
+      outsideCut.status === 0 && outsideCut.stdout.includes(cut) && !outsideCut.stdout.includes("Startup in progress") &&
+      ["cotal", "pnpm cotal"].some((cmd) => outsideCut.stdout.includes(`run \`${cmd} status\` in ${root}, which names the step that finishes or settles it`)), outsideCut.stdout);
     const status = cli(root, "status");
     const [first, second] = status.stdout.slice(status.stdout.indexOf("\nNext\n") + 6).split("\n");
     check(`${space}: status names the half-started stack under the selected space and leads Next with down, then the up that starts it again`,
@@ -2136,7 +2380,7 @@ try {
     let downErr = "";
     stopping.stderr!.on("data", (chunk: Buffer) => { downErr += chunk.toString(); });
     const record = () => serviceInstances(space, "stack-delivery")[0]?.record.value;
-    const signalled = await until(() => record()?.state === "stopping", 60_000);
+    const signalled = await until(() => pollLocalRecord(() => record()?.state === "stopping"), 60_000);
     const request = record()?.requestId;
     stopping.kill("SIGINT");
     await exited(stopping);
@@ -2201,7 +2445,7 @@ try {
     let downErr = "";
     stopping.stderr!.on("data", (chunk: Buffer) => { downErr += chunk.toString(); });
     const record = () => serviceInstances(space, "stack-broker")[0]?.record.value;
-    const held = await until(() => record()?.state === "stopping" && gone(space, "stack-broker"), 60_000);
+    const held = await until(() => pollLocalRecord(() => record()?.state === "stopping" && gone(space, "stack-broker")), 60_000);
     const request = record()?.requestId;
     stopping.kill("SIGINT");
     await exited(stopping);
@@ -2295,4 +2539,67 @@ function checkMovedStackRemedies(root: string, moved: string, space: string, pat
   check(`status --space there names the same step with ${launcher}`, status.status === 0 && ((status.env?.result?.hints as string[] | undefined) ?? []).includes(way), status.env?.result?.hints ?? shown(status));
   check(`history --follow there names the same step with ${launcher}`, follow.status === 2 && follow.stdout.includes(JSON.stringify(way)), follow.stdout || shown(follow));
   return status;
+}
+
+/** Preload hook for `down`: freezes the manager and confirms stopped state `T` before sending `SIGTERM`. */
+function writeFreezeBeforeSigtermHook(hookPath: string, markerPath: string, pid: number): void {
+  writeFileSync(hookPath, `
+    const fs = require("node:fs");
+    const { spawnSync } = require("node:child_process");
+    const { syncBuiltinESMExports } = require("node:module");
+    const pid = ${pid};
+    const marker = ${JSON.stringify(markerPath)};
+    const kill = process.kill.bind(process);
+    const word = new Int32Array(new SharedArrayBuffer(4));
+    function stopped() {
+      if (process.platform === "linux") {
+        const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8");
+        return stat[stat.lastIndexOf(")") + 2] === "T";
+      }
+      if (process.platform === "darwin") {
+        const out = spawnSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" });
+        return out.status === 0 && typeof out.stdout === "string" && out.stdout.trim().startsWith("T");
+      }
+      throw new Error("cannot confirm SIGSTOP state on " + process.platform);
+    }
+    function waitForStopped() {
+      const deadline = Date.now() + 20000;
+      while (!stopped()) {
+        if (Date.now() >= deadline) throw new Error("manager SIGSTOP barrier timed out");
+        Atomics.wait(word, 0, 0, 5);
+      }
+    }
+    let frozen = false;
+    process.kill = function (target, signal) {
+      if (target === pid && signal === "SIGTERM" && !frozen) {
+        kill(pid, "SIGSTOP");
+        waitForStopped();
+        frozen = true;
+        fs.writeFileSync(marker, "");
+      }
+      return kill(target, signal);
+    };
+    syncBuiltinESMExports();
+  `);
+}
+
+/** Read every stop-receipt phase present for one manager launch, verifying against the stop request when available. */
+function readStopReceiptPhases(
+  context: { space: string; instanceId: string; launchRequestId: string; stateDirectory: string },
+  stopRequest: NativeServiceStopRequest | undefined,
+): string[] {
+  if (stopRequest) {
+    try { return readServiceStopReceipts(context, stopRequest).map((row) => row.phase); }
+    catch { /* fall back to phase filenames below so diagnostics still list present receipts */ }
+  }
+  const prefix = `.${spaceKey(context.instanceId)}.${spaceKey(context.launchRequestId)}.`;
+  const phases: string[] = [];
+  try {
+    for (const file of readdirSync(context.stateDirectory)) {
+      if (!file.startsWith(prefix)) continue;
+      const phase = /\.(accepted|refused|completed|failed)\.json$/.exec(file)?.[1];
+      if (phase !== undefined && !phases.includes(phase)) phases.push(phase);
+    }
+  } catch { /* directory unreadable */ }
+  return phases;
 }

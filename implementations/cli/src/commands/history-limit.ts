@@ -10,6 +10,7 @@ import { ConfirmationRequired, CommandFailure, authDir, brokerAddressForDisplay,
 import { canPrompt } from "./meshes-wizard.js";
 import { yesRequired } from "../lib/confirmation-required.js";
 import { noticeOnInterrupt } from "../lib/interrupt-notice.js";
+import { pluginChannelRefusal, pluginHistoryState } from "../lib/plugin-history.js";
 
 interface Values {
   space?: string;
@@ -201,6 +202,11 @@ export async function historyLimit(values: Values): Promise<void> {
   try {
     requireBrokerFloor(nc);
     const jsm = await jetstreamManager(nc, { checkAPI: false });
+    const pluginHistory = selected.mode === "open" ? "none" : await pluginHistoryState(nc, selected.space, { acceptEnabled: true });
+    // The provisioner cannot read the plugin channel stream, and a list without it would pass for complete.
+    if (readOnly && pluginHistory === "enabled") throw pluginChannelRefusal("plugin-channels-limit-read", selected.space,
+      "history limit cannot show the limits of the plugin channel streams yet, and plugin channels are switched on, so no limits were shown",
+      "to change the limits of channel posts, the inbox, stored copies or DMs, give a limit flag; the plugin channel streams keep theirs");
     // Every requested stream is read and checked before the first write, so a refusal on a later
     // stream never comes after an earlier one changed.
     const rows: Row[] = [];
@@ -224,7 +230,9 @@ export async function historyLimit(values: Values): Promise<void> {
     const readAt = new Date();
     const limitRows = (rowsOf: readonly Row[], pick: (row: Row) => HistoryLimit): [string, string][] => rowsOf.map((row) => [LABEL[row.kind], describeHistoryLimit(row.kind, pick(row))]);
     if (readOnly) {
-      writeResult(presentation, { command: "history", target, result: { kind: "history-limits", streams: rows.map((row) => ({ stream: row.stream, limit: row.kind, holds: view(row.from) })) } }, (): Report => ({ sections: [{ title: "History limits", blocks: [{ kind: "fields", rows: [["Space", selected.space], ...limitRows(rows, (row) => row.from)] }] }] }));
+      const native = rows.map((row) => ({ stream: row.stream, limit: row.kind, holds: view(row.from) }));
+      const labels: [string, string][] = pluginHistory === "retained" ? [["Plugin channel posts", "Retained separately. Limits unavailable while plugin channels are off."]] : [];
+      writeResult(presentation, { command: "history", target, result: { kind: "history-limits", streams: native } }, (): Report => ({ sections: [{ title: "History limits", blocks: [{ kind: "fields", rows: [["Space", selected.space], ...limitRows(rows, (row) => row.from), ...labels] }] }] }));
       return;
     }
     const resultOf = (changed: boolean, extra: Record<string, unknown> = {}) => ({ kind: "history-limit", changed, streams: rows.map((row) => ({ stream: row.stream, limit: row.kind, from: view(row.from), to: view(row.to), outcome: row.outcome ?? "unchanged" })), ...extra });
@@ -278,6 +286,7 @@ export async function historyLimit(values: Values): Promise<void> {
       ...changing.map((row) => `${row.stream} now keeps ${describeHistoryLimit(row.kind, row.to)}.`),
       ...(changing.some((row) => row.to.maxAgeMs === 0 && row.to.perSubject === HISTORY_NO_COUNT) ? ["With no age and no count limit, only the server's storage limit bounds a stream; a full store refuses new messages."] : []),
       "Entries the broker deleted under an earlier limit do not come back.",
+      ...(pluginHistory === "enabled" ? ["Plugin channel posts are stored separately, and their limits were not changed."] : []),
     ];
     writeResult(presentation, { command: "history", target, result: resultOf(true, snapshots.length ? { lowered: snapshots } : {}) }, (): Report => ({ sections: [{ title: "History limits changed", blocks: [{ kind: "fields", rows: [["Space", selected.space], ["Broker", target.broker], ...changing.flatMap((row): [string, string][] => [[`${LABEL[row.kind]} before`, describeHistoryLimit(row.kind, row.from)], [`${LABEL[row.kind]} now`, describeHistoryLimit(row.kind, row.to)]])] }, { kind: "lines", lines }] }] }));
   } finally {

@@ -1,9 +1,10 @@
 /** Drive setup with the real Desktop Code binary, without a standalone claude command or login
  * state. Usage: tsx smoke/desktop-only-setup-live.smoke.ts /path/to/Desktop/bundled/claude */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,11 +70,17 @@ try {
   const validate = spawnSync(actual, ["plugin", "validate", plugin], { env, encoding: "utf8", timeout: 30_000 });
   assert.equal(validate.status, 0, `${validate.stdout}\n${validate.stderr}`);
   assert.match(validate.stdout, /index\.js hooks: .*session\.append\{door=prompt\}.*command\.describe/);
-  const health = spawnSync(actual, ["mcp", "list"], { env, encoding: "utf8", timeout: 30_000 });
+  // `mcp list` starts a server only in a folder the person has trusted.
+  const statePath = join(root, ".claude", ".claude.json");
+  const state = JSON.parse(readFileSync(statePath, "utf8")) as { projects?: Record<string, object> };
+  const folder = project.replaceAll("\\", "/");
+  state.projects = { ...state.projects, [folder]: { ...state.projects?.[folder], hasTrustDialogAccepted: true } };
+  writeFileSync(statePath, JSON.stringify(state));
+  const health = spawnSync(actual, ["mcp", "list"], { env, cwd: project, encoding: "utf8", timeout: 30_000 });
   assert.equal(health.status, 0, `${health.stdout}\n${health.stderr}`);
   const cotalServer = `${health.stdout}${health.stderr}`.split("\n").find((line) => line.startsWith("cotal:"));
   assert.ok(cotalServer, "native MCP discovery must include the installed Cotal server");
-  assert.ok(cotalServer.includes(join(plugin, "dist", "seat.cjs")), cotalServer);
+  assert.ok(cotalServer.replaceAll("\\", "/").includes(join(plugin, "dist", "seat.cjs").replaceAll("\\", "/")), cotalServer);
   assert.match(cotalServer, /Connected/, "the server must start with the app's minimal PATH");
   console.log(`Desktop bundled Code ${number}, sha256 ${createHash("sha256").update(readFileSync(actual)).digest("hex")}`);
   console.log("DESKTOP-ONLY SETUP PASSED: no standalone Claude CLI, copied login, manual MCP config or launch flags");

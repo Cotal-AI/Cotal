@@ -33,7 +33,7 @@
     {
       "name": "M2 abort steer when session_status reports idle",
       "file": "extensions/connector-jcode/src/host-turns.ts",
-      "find": "        if (!items.length || !sessionBusy()) return;",
+      "find": "        if (!items.length || !turnRuns(hostState)) return;",
       "replace": "        if (!items.length || !hostState.turnActive) return;",
       "expectRed": "a DM during advisory idle inside a live Cotal-owned run reaches the recipient session (#1075)",
       "cell": "a DM during advisory idle inside a live Cotal-owned run reaches the recipient session (#1075)"

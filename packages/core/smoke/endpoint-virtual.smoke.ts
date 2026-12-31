@@ -38,10 +38,12 @@ import {
   reconcileEscalation, parseActivationPolicy, freezeExpectedSet,
   writeServiceStatus, RESTART_HISTORY_FIELD, RETIRED_MARK_FIELD,
   SERVICE_ESCALATED, SERVICE_EXITED, SERVICE_READY,
+  parseServiceStatus, generationAnchor,
   RECORD_KINDS, recordSpecKey, recordStatusKey, createRecordEntry,
   type EpCaller, type WorkItemRef, type WorkPoolContext, type ServiceStatus,
   type ActivatorContext, type RestartHistoryEntry,
 } from "../src/index.js";
+import { mintSupervisorWrite } from "../src/endpoint-supervisor.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -545,6 +547,75 @@ try {
     const admitVerdict = await admitVirtualWork(ctx, { endpoint: "manager", pool: "vbuilds", instanceId: IIDA, now: NOW });
     c("the admission verdict carries the re-proven registration revision (bound to the acceptance commit)",
       admitVerdict.policyRevision === specRev, { policyRevision: admitVerdict.policyRevision, specRev });
+  }
+
+  console.log("H. the instance's session anchors in its status");
+  {
+    // The wire name and bound are written out: a renamed field or a moved bound must fail here.
+    const A = "sessionAnchors", MAX = 8;
+    const anchor = (keyId: string, over: Record<string, unknown> = {}) => ({
+      ...generationAnchor({ keyId, publicKey: `pub-${keyId}`, owner: "manager", roles: ["sessions"], scope: { sessions: ["manager"] }, now: 1_000_000, ttlMs: 60_000 }),
+      ...over,
+    });
+    const row = (anchors: unknown, state = SERVICE_READY) => ({ epoch: 1, state, observedSpecRevision: 0, ...(anchors === undefined ? {} : { [A]: anchors }) });
+    const refuses = (n: string, anchors: unknown) => {
+      let refused = false;
+      try { parseServiceStatus(row(anchors)); } catch { refused = true; }
+      c(n, refused);
+    };
+    c("a status with a well-formed sessions anchor parses", (parseServiceStatus(row([anchor("k0")]))[A] as unknown[]).length === 1);
+    refuses("an empty anchor list is not a status", []);
+    refuses("an anchor list that is not an array is not a status", { k0: anchor("k0") });
+    refuses(`more than ${MAX} anchors is not a status`, Array.from({ length: MAX + 1 }, (_, i) => anchor(`k${i}`)));
+    c(`${MAX} anchors is still a status`, (parseServiceStatus(row(Array.from({ length: MAX }, (_, i) => anchor(`k${i}`))))[A] as unknown[]).length === MAX);
+    refuses("an anchor with no keyId is not a status", [{ ...anchor("k0"), keyId: undefined }]);
+    refuses("an anchor with a window that is not an integer is not a status", [anchor("k0", { validTo: "later" })]);
+    refuses("an anchor without the sessions role is not a status", [anchor("k0", { roles: ["handles"], scope: undefined })]);
+    refuses("the same keyId twice is not a status", [anchor("k0"), anchor("k0")]);
+
+    const spec = { endpoint: "manager", owner: "u_wrk", clusterDigests: [`sha256:${"0".repeat(64)}`], protocol: { v: 1 }, activation: { mode: "on-demand", capacity: 2, maxRestarts: 1 } };
+    const IIDS = "h".repeat(26);
+    await createRecordEntry(kv, recordSpecKey(RECORD_KINDS.svc, ["manager", IIDS]), spec);
+    let epochNow = 1;
+    const readEpoch = () => epochNow;
+    const stored = async (): Promise<ServiceStatus> => JSON.parse(td.decode((await kv.get(recordStatusKey(RECORD_KINDS.svc, ["manager", IIDS])))!.value)) as ServiceStatus;
+    const write = (epoch: number, status: Record<string, unknown>, supervisor = false) => writeServiceStatus(kv, {
+      endpoint: "manager", instanceId: IIDS, epoch, status: { epoch, state: SERVICE_READY, observedSpecRevision: 0, ...status },
+      readProcessEpoch: readEpoch, ...(supervisor ? { supervisor: mintSupervisorWrite() } : {}),
+    });
+    const same = (got: unknown, want: unknown) => JSON.stringify(got) === JSON.stringify(want);
+    const specLeader = async () => { const e = await kv.get(recordSpecKey(RECORD_KINDS.svc, ["manager", IIDS])); return e && e.operation === "PUT" ? { value: JSON.parse(td.decode(e.value)), revision: e.revision } : undefined; };
+    const note = (now: number, epoch: number) => noteInstanceRestart(kv, { endpoint: "manager", instanceId: IIDS, epoch, now, readProcessEpoch: readEpoch, readSpecLeader: specLeader, retireLifecycle: async () => {} });
+
+    const gen0 = [anchor("k0")], gen01 = [anchor("k0"), anchor("k1")];
+    await write(1, { [A]: gen0 });
+    c("the instance's first status at an epoch carries the anchors it names", same((await stored())[A], gen0), await stored());
+    await write(1, { connectors: [] });
+    c("an instance write that names no anchors keeps the ones published at this epoch", same((await stored())[A], gen0) && Array.isArray((await stored()).connectors), await stored());
+    await write(1, { [A]: gen01 });
+    c("an instance write that names anchors at the same epoch replaces the list", same((await stored())[A], gen01), await stored());
+    await write(1, { [A]: [anchor("forged")] }, true);
+    c("a supervisor write cannot set or change the anchors: the stored list stands", same((await stored())[A], gen01), await stored());
+    await note(2_000_000, 1);
+    {
+      const s = await stored();
+      c("a restart note at the same epoch carries the anchors forward", s.state === SERVICE_EXITED && same(s[A], gen01), s);
+    }
+    epochNow = 2;
+    await write(2, { [A]: [anchor("forged")], [RESTART_HISTORY_FIELD]: (await stored())[RESTART_HISTORY_FIELD] }, true);
+    c("a supervisor write at a later epoch drops the predecessor's anchors and sets none", (await stored())[A] === undefined && (await stored()).epoch === 2, await stored());
+    epochNow = 3;
+    await write(3, {});
+    c("a successor's status that names no anchors carries none", (await stored())[A] === undefined && (await stored()).epoch === 3, await stored());
+    const gen3 = [anchor("k3")];
+    await write(3, { [A]: gen3 });
+    c("anchors first named later in an epoch are stored", same((await stored())[A], gen3), await stored());
+    const out = await note(2_000_500, 3);
+    {
+      const s = await stored();
+      c("an escalated and retired row still carries the anchors of its epoch",
+        out.escalated && s.state === SERVICE_ESCALATED && s[RETIRED_MARK_FIELD] === 2_000_500 && same(s[A], gen3), s);
+    }
   }
 } finally {
   broker.kill("SIGKILL");

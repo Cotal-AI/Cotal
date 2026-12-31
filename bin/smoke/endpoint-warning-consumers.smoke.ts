@@ -20,14 +20,16 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const compact = (text: string): string => text.replace(/\s+/g, "");
 const occurrences = (text: string, needle: string): number => text.split(needle).length - 1;
 const BUNDLED_MESH_AGENT_ARTIFACTS = [
+  "extensions/connector-claude-code/dist/mcp-worker.cjs",
   "extensions/connector-claude-code/dist/mcp.cjs",
-  "extensions/connector-codex/dist/host.js",
+  "extensions/connector-claude-code/dist/structured-host.cjs",
+  "extensions/connector-codex/dist/host-worker.js",
   "extensions/connector-codex/dist/personal.js",
   "extensions/connector-hermes/dist/launch.js",
   "extensions/connector-hermes/plugin/cotal/_sidecar/standalone.cjs",
   "extensions/connector-jcode/dist/host.js",
   "extensions/connector-opencode/dist/plugin/index.js",
-  "extensions/pi/dist/index.js",
+  "extensions/pi/dist/extension.js",
   "extensions/pi/dist/standalone.js",
 ] as const;
 
@@ -126,17 +128,6 @@ const sites: Site[] = [
     distNeedle: 'attempt.on("warning",(e)=>{if(opened)report("warning",e);elseheld.push(["warning",e]);});',
     proof: "structural",
     limit: "the shipped registration is proven; individual send/endpoints/personas commands are not spawned",
-  },
-  {
-    cell: "transient stream probe deliberately ignores recoverable side-channel warnings",
-    consumer: "CLI transient stream probe",
-    disposition: "ignore",
-    source: "implementations/cli/src/lib/transient.ts",
-    dist: "implementations/cli/dist/lib/transient.js",
-    sourceNeedle: 'probe.on("warning", () => {});',
-    distNeedle: 'probe.on("warning",()=>{});',
-    proof: "structural",
-    limit: "the explicit ignore is proven; the awaited stream-info result owns the probe verdict",
   },
   {
     cell: "broker store probe deliberately ignores recoverable side-channel warnings",
@@ -269,6 +260,17 @@ const sites: Site[] = [
     distNeedle: 'ep.on("warning",say);',
     proof: "structural",
     limit: "delivery-renewal owns the daemon behavior; this census keeps the shipped registration in the full closure",
+  },
+  {
+    cell: "a saved session's transfer writes its connection's warnings to the Manager's log",
+    consumer: "Manager session transfer name",
+    disposition: "surface",
+    source: "implementations/manager/src/session-transfer-name.ts",
+    dist: "implementations/manager/dist/session-transfer-name.js",
+    sourceNeedle: 'ep.on("warning", report);',
+    distNeedle: 'ep.on("warning",report);',
+    proof: "structural",
+    limit: "the shipped registration is proven; the Manager's stderr is not captured by this suite",
   },
   {
     cell: "Linear user-auth serve deliberately ignores recoverable side-channel warnings",

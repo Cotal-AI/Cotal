@@ -17,12 +17,22 @@
  * Needs nats-server on PATH. Run: pnpm smoke:web-agent-session-live
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { tmpdir } from "node:os";
+import { createConnection, createServer, type Socket } from "node:net";
+import { once } from "node:events";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CotalEndpoint, eventChannel, isReachable, newIdentity, setupSpaceStreams, type CotalMessage, type Part } from "@cotal-ai/core";
-import { PortInUseError, SMOKE_BROKER_TOKEN, freePort, onFreePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { PortInUseError, SMOKE_BROKER_TOKEN, freePort, killAndAwaitExit, onFreePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { EventSource } from "eventsource";
+import { openFeed as browserFeed, type FeedSource } from "../client/src/api/feed.js";
+import { httpApi } from "../client/src/api/http.js";
+import { startDashboard } from "../client/src/state/boot.js";
+import { createStore } from "../client/src/state/store.js";
+import { initialState } from "../client/src/state/types.js";
+import { gate } from "./controller-harness.js";
 import { MAX_HISTORY_LIMIT } from "../src/web.js";
 
 let cells = 0, failed = 0;
@@ -106,8 +116,9 @@ try {
   await setupSpaceStreams({ servers: SERVER, space: SPACE });
 
   const runWeb = fileURLToPath(new URL("./run-web.mts", import.meta.url));
-  const bootWeb = (env: Record<string, string> = {}): Promise<{ cookie: string; base: string }> => onFreePort(async (port) => {
-    const ch = spawn(process.execPath, ["--import", "tsx", runWeb, "--space", SPACE, "--server", SERVER,
+  const bootWeb = (env: Record<string, string> = {}, target?: { space: string; servers: string; file: string }): Promise<{ cookie: string; base: string }> => onFreePort(async (port) => {
+    const ch = spawn(process.execPath, ["--import", "tsx", runWeb, "--space", target?.space ?? SPACE, "--server", target?.servers ?? SERVER,
+      ...(target ? ["--creds", target.file] : []),
       "--port", String(port), "--no-open"], { stdio: ["ignore", "pipe", "pipe"], env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), ...env } });
     webs.push(ch);
     let log = "";
@@ -125,6 +136,143 @@ try {
     if (exchange?.status !== 302 || session === undefined) throw new Error(`web launch failed: ${log.slice(-300)}`);
     return { cookie: `cotal_web_session=${session}`, base: `http://127.0.0.1:${port}` };
   });
+  const fixture = await startEnabledPluginSpace();
+  // Only the dashboard uses this loopback hop. Drop its transport without stopping the broker,
+  // disconnecting the publisher or touching either browser connection.
+  const sockets = new Set<Socket>();
+  let offline = false;
+  const relay = createServer(client => {
+    if (offline) return client.destroy();
+    const upstream = createConnection(Number(new URL(fixture.servers).port), "127.0.0.1");
+    sockets.add(client);
+    client.on("close", () => { sockets.delete(client); upstream.destroy(); });
+    upstream.on("close", () => client.destroy());
+    client.on("error", () => client.destroy());
+    upstream.on("error", () => upstream.destroy());
+    client.pipe(upstream).pipe(client);
+  });
+  try {
+    relay.listen(0, "127.0.0.1");
+    await once(relay, "listening");
+    const address = relay.address();
+    if (!address || typeof address === "string") throw new Error("dashboard relay did not bind");
+    const servers = `nats://127.0.0.1:${address.port}`;
+    const { space, channel, chatChannel, hiddenChannel } = fixture;
+    const writer = await fixture.mintAgent({ read: [channel], post: [channel, chatChannel] });
+    const source = fixture.endpoint({ creds: writer.creds, lifecycleUid: writer.lifecycleUid,
+      channels: [], consume: false, registerPresence: false, card: { kind: "agent", name: "poster" } });
+    await source.start();
+    const retained = await source.multicast("retained plugin post", { channel });
+    ok("the scoped publisher can read its retained plugin post",
+      (await source.channelHistoryPage(channel)).items.some(m => m.id === retained.id));
+    await fixture.seedMembership(writer.principal, { live: [chatChannel, channel], durable: [hiddenChannel] });
+    const file = join(store, "observer.creds");
+    writeFileSync(file, await fixture.mintObserver(), { mode: 0o600 });
+    const shared = await bootWeb({ COTAL_HOME: store }, { space, servers, file });
+    const read = (path: string) => call(`${shared.base}/api/${path}`, shared.cookie);
+    const feeds = [openFeed(`${shared.base}/feed`, shared.cookie), openFeed(`${shared.base}/feed`, shared.cookie)];
+    feedsOpen.push(...feeds);
+    const visible = (text: string) => text.includes(chatChannel) && !text.includes(channel) && !text.includes(hiddenChannel);
+    const [list, membership, history] = await Promise.all([read("channels"), read("membership"), read(`channels/${channel}/history`)]);
+    ok("the dashboard lists chat without the saved plugin entry", list?.status === 200 && visible(list.body));
+    ok("HTTP membership keeps chat and omits plugin edges", membership?.status === 200 && visible(membership.body));
+    ok("shared history returns no plugin rows", history?.status === 200 && history.body === "[]", history?.status);
+    const bothSaw = (marker: string) => until(() => feeds.every(feed => feed.events.some(e =>
+      e.event === "membership" && JSON.stringify(e.data).includes(marker))));
+    ok("both opening membership snapshots contain only chat", await bothSaw(chatChannel) &&
+      feeds.every(feed => visible(JSON.stringify(feed.events))));
+    await fixture.seedMembership(writer.principal, { live: [chatChannel, hiddenChannel, "changed-chat"], durable: [channel] });
+    ok("both live membership snapshots omit plugin edges", await bothSaw("changed-chat") &&
+      feeds.every(feed => visible(JSON.stringify(feed.events.filter(e => JSON.stringify(e.data).includes("changed-chat"))))));
+    const live = await source.multicast("live plugin post", { channel });
+    const control = await source.multicast("ordinary control", { channel: chatChannel });
+    ok("both shared feeds receive chat without plugin traffic", await until(() => feeds.every(feed => idsOf(feed, "message").includes(control.id))) &&
+      feeds.every(feed => !idsOf(feed, "message").includes(live.id)));
+    const activity = await read("activity");
+    ok("activity includes the ordinary control without plugin posts", activity?.status === 200 && activity.body.includes(control.id) &&
+      !activity.body.includes(retained.id) && !activity.body.includes(live.id));
+    for (const feed of feeds) feed.close();
+
+    // Run the shipped boot and history merge with an EventSource that supplies the test cookie.
+    const releaseReads = gate<void>();
+    let delayReads = false;
+    const pages = ["activity", "history"].map(readName => {
+      let attempts = 0, held = false;
+      const state = createStore(structuredClone(initialState));
+      const dash = startDashboard({
+        store: state,
+        api: httpApi(async (path, init) => {
+          const response = await fetch(`${shared.base}${path}`, { ...init, headers: { cookie: shared.cookie } });
+          if (delayReads && !held && String(path).includes(`/${readName}?`)) {
+            held = true;
+            await releaseReads.promise;
+          }
+          return response;
+        }),
+        openFeed: h => browserFeed(h, path => new EventSource(`${shared.base}${path}`, {
+          fetch: (url, init) => {
+            attempts++;
+            return fetch(url, { ...init, headers: { ...init.headers, cookie: shared.cookie } });
+          },
+        }) as unknown as FeedSource),
+      });
+      feedsOpen.push({ close: dash.stop });
+      return { ...dash, state, retried: () => attempts > 1, held: () => held };
+    });
+    const both = (check: (s: typeof initialState) => boolean) => pages.every(p => check(p.state.get()));
+    ok("both dashboards are live and have the retained control", await until(() => both(s =>
+      s.connection === "connected" && s.activity.some(e => e.msg.id === control.id))));
+    await Promise.all(pages.map(p => p.controller.open(chatChannel)));
+    await fixture.recreatePluginHistoryAtNextEpoch();
+    if (!sockets.size) throw new Error("dashboard was not connected through the relay");
+    offline = true;
+    for (const socket of sockets) socket.destroy();
+    const missed = await source.multicast("post during observer outage", { channel: chatChannel });
+    ok("both dashboards show the interrupted feed", await until(() => both(s => s.connection === "reconnecting"), 5000));
+    ok("both clients retry while the observer is offline", await until(() => pages.every(p => p.retried())));
+    await fixture.seedMembership(writer.principal, { live: [chatChannel, channel, "rebound-chat"], durable: [] });
+    offline = false;
+    ok("both dashboards recover membership without plugin names", await until(() => both(s =>
+      s.connection === "connected" && JSON.stringify(s.membership).includes("rebound-chat") && visible(JSON.stringify(s.membership))), 25_000));
+    const after = await read("activity");
+    ok("the outage post is retained and readable", after?.status === 200 && after.body.includes(missed.id));
+    await Promise.all(pages.map(p => p.controller.refreshChannels()));
+    const next = await source.multicast("post after rebind", { channel: chatChannel });
+    ok("both dashboards receive live chat again", await until(() => both(s => s.activity.some(e => e.msg.id === next.id && "senderId" in e && e.senderId))));
+    ok("Activity and the open channel each show the outage post and both controls once", await until(() => both(s =>
+      [control, missed, next].every(({ id }) => s.activity.filter(e => e.msg.id === id).length === 1 &&
+        s.open?.messages.filter(e => e.msg.id === id).length === 1) && visible(JSON.stringify(s.activity)))));
+    // A second interruption, this time on the same routing epoch. Delay real responses from
+    // before the cut: Activity on one page and the open channel on the other.
+    delayReads = true;
+    const oldReads = Promise.all([pages[0]!.controller.refresh(), pages[1]!.controller.open(chatChannel)]);
+    ok("both pre-cut responses are in flight", await until(() => pages.every(p => p.held())));
+    offline = true;
+    for (const socket of sockets) socket.destroy();
+    const overlap = await source.multicast("post behind pending reads", { channel: chatChannel });
+    ok("both pages see the second interruption", await until(() => both(s => s.connection === "reconnecting")));
+    offline = false;
+    ok("the feed reopens while the pre-cut responses are still held", await until(() => both(s => s.connection === "connected"), 25_000));
+    const fence = await source.multicast("live after second reconnect", { channel: chatChannel });
+    ok("both reopened feeds deliver the live marker", await until(() => both(s => s.activity.some(e => e.msg.id === fence.id && "senderId" in e && e.senderId))));
+    ok("the page with pending channel history has completed its Activity catch-up", await until(() =>
+      pages[1]!.state.get().activity.some(e => e.msg.id === overlap.id)));
+    releaseReads.resolve();
+    await oldReads;
+    ok("older reads cannot absorb the reconnect catch-up", await until(() => both(s =>
+      [overlap, fence].every(({ id }) => s.activity.filter(e => e.msg.id === id).length === 1 &&
+        s.open?.messages.filter(e => e.msg.id === id).length === 1))), pages.map(p => ({
+          activity: p.state.get().activity.filter(e => e.msg.id === overlap.id).length,
+          channel: p.state.get().open?.messages.filter(e => e.msg.id === overlap.id).length,
+        })));
+    for (const page of pages) page.stop();
+    await killAndAwaitExit(webs.pop()!);
+  } finally {
+    relay.close();
+    for (const socket of sockets) socket.destroy();
+    await fixture.close();
+  }
+
   const web = await bootWeb();
   const W = web.base;
 
@@ -279,6 +427,9 @@ try {
   ok("8.2 the events route reads only the frames the agent published: the forged one is absent and the agent's own are all there",
     !historyIds.includes(forged.id) && JSON.stringify(historyIds) === JSON.stringify([...frameIds, after.id]),
     { historyIds, forged: forged.id });
+  const legacy = await agent.multicast("legacy chat", { channel: "ext.fixture.issue" });
+  const legacyHistory = await call(`${W}/api/channels/ext.fixture.issue/history`, web.cookie);
+  ok("legacy reserved names still have ordinary dashboard history", legacyHistory?.status === 200 && legacyHistory.body.includes(legacy.id));
 } finally {
   for (const f of feedsOpen) f.close();
   await mallory?.stop().catch(() => {});

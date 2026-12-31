@@ -1,0 +1,2 @@
+# An agent reads a channel's earlier posts a page at a time, over its own sign-in and against a real broker.
+smoke:channel-history-tool

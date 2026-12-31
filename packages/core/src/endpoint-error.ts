@@ -24,6 +24,9 @@ export interface EpErrorDetail {
   [key: string]: unknown;
 }
 
+/** A launch was refused because a dependency on its execution host could not start. */
+export const EP_LAUNCH_DEPENDENCY = "ai.cotal.launch-dependency";
+
 /**
  * `details[].kind` for a refusal raised because a responder ANSWERED but was not the incarnation
  * this handle resolved against (§13.2): `failed-precondition` for a DIFFERENT instance, `expired`
@@ -166,6 +169,18 @@ export function undeclaredArg(e: unknown): string | undefined {
   if (!(e instanceof EpEnvelopeError)) return undefined;
   return (e.details?.find((d) => d.kind === EP_UNDECLARED_ARG) as EpUndeclaredArgDetail | undefined)?.property;
 }
+
+const unsent = new WeakSet<EpEnvelopeError>();
+
+/** Record that this process raised `e` over a call's args, before it published anything. */
+export function markUnsent(e: EpEnvelopeError): EpEnvelopeError {
+  unsent.add(e);
+  return e;
+}
+
+/** Whether `e` was refused here, over the call's args, with nothing published. It rests on the error object
+ *  itself: a refusal that a responder returned is never one, whatever its outcome and details say. */
+export const refusedUnsent = (e: unknown): boolean => e instanceof EpEnvelopeError && unsent.has(e);
 
 /** The bound instance a caller-side {@link EP_UNDECLARED_ARG} refusal names, or `undefined` when the
  *  request bound none. A surface naming the version skew asks this instance for its version. */
@@ -362,6 +377,28 @@ export function seatCapRefused(message: string, facts: SeatCapFacts): EpEnvelope
 /** The seat-cap marker on a thrown envelope, an `EpError`, or a ControlReply-shaped object. */
 export function seatCapFrom(source: unknown): EpSeatCapDetail | undefined {
   return detailsOf(source)?.find((d): d is EpSeatCapDetail => d.kind === EP_SEAT_CAP);
+}
+
+/**
+ * `details[].kind` for a principal-route call refused before the publish because its request body
+ * is larger than the `max_payload` of the connection that would send it (SPEC 13.21). The refusal
+ * is `resource-exhausted`, `not-executed`: nothing was published and no reply read was opened.
+ */
+export const EP_REQUEST_SIZE = "ai.cotal.ep.request-size";
+
+/** The {@link EP_REQUEST_SIZE} payload: the call, the encoded request's bytes, and the sending
+ *  connection's `max_payload`. */
+export interface EpRequestSizeDetail extends EpErrorDetail {
+  kind: typeof EP_REQUEST_SIZE;
+  endpoint: string;
+  command: string;
+  bytes: number;
+  limit: number;
+}
+
+/** The request-size marker on a thrown envelope, an `EpError`, or a ControlReply-shaped object. */
+export function requestSizeFrom(source: unknown): EpRequestSizeDetail | undefined {
+  return detailsOf(source)?.find((d): d is EpRequestSizeDetail => d.kind === EP_REQUEST_SIZE);
 }
 
 /** Append a stable `[lifecycle …]` suffix so a string-only caller still carries the facts. */

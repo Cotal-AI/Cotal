@@ -8,6 +8,7 @@
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
@@ -17,10 +18,10 @@ import type { StatusStream } from "../src/endpoint-publish-denial.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import {
   compileContract, createSpaceAuth, describeEndpoint, DEV_OWNER, EpEnvelopeError, epCall, epCast,
-  epProbeInstanceInterest, invokeCommand, isReachable, mintCreds, mintLifecycleUid, newIdentity, serverConfig,
+  epProbeInstanceInterest, invokeCommand, isPublishPermissionDenied, isReachable, mintCreds, mintLifecycleUid, newIdentity, serverConfig,
   standaloneConnectOpts, unansweredRequest, CotalEndpoint, setupSpaceStreams,
   serviceContractTable, singleDocumentClosure, contractStoreContext, publishContractArtifact, contractArtifactCanonicalBytes,
-  parseEpSubject, deriveReplySubject, epServeFilter, epClassQueueGroup, epeSubject, goalProgressTopic,
+  parseEpSubject, deriveReplySubject, epServeFilter, epInstanceServeFilter, epClassQueueGroup, epeSubject, goalProgressTopic,
   type EpCaller, type ResolvedService,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
@@ -168,6 +169,27 @@ try {
   console.log(`   listeners before=${before2} after ${ROUNDS} denied casts and ${ROUNDS} denied probes=${after2}`);
   check(`${ROUNDS} denied casts and ${ROUNDS} denied probes leave the listener count where they found it`, after2 === before2, { before: before2, after: after2 });
 
+  console.log("5b. a connection made with the CommonJS build of the NATS client is refused the same way");
+  // The client ships two builds with a class each, and a program that loads it with `require` hands core the other one.
+  const cjs = createRequire(import.meta.url)("@nats-io/transport-node") as typeof import("@nats-io/transport-node");
+  check("the two builds have a class each (else these cells prove nothing)", cjs.PermissionViolationError !== PermissionViolationError);
+  const cjsNc = await cjs.connect({ servers: SERVERS, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: 0 });
+  const pinnedRail = { mode: "inst", instanceId: IID } as const;
+  const op = { endpoint: "manager", command: "status", contract: { input: empty, output: empty }, caller };
+  for (const [verb, run] of [
+    ["describe", () => describeEndpoint(cjsNc, space, "manager", caller, { deadlineMs: DEADLINE_MS, instanceId: IID })],
+    ["invoke", () => invokeCommand(cjsNc, space, service, "status", undefined, { deadlineMs: DEADLINE_MS })],
+    ["cast", () => epCast(cjsNc, space, pinnedRail, op, { deadlineMs: DEADLINE_MS })],
+    ["probe", () => epProbeInstanceInterest(cjsNc, space, "manager", IID, caller, { deadlineMs: DEADLINE_MS })],
+  ] as const) {
+    const refused = await caught(run);
+    check(`a refused ${verb} on that connection is permission-denied, not a deadline`,
+      refused.code === "permission-denied" && refused.elapsed < DEADLINE_MS / 2, refused);
+  }
+  const request = await caught(() => cjsNc.request(`cotal.${space}.nobody.may`, "", { timeout: DEADLINE_MS }));
+  check("a refused request on that connection counts as a refused publish", isPublishPermissionDenied(request.err), request);
+  await cjsNc.close();
+
   console.log("6. permission recovery holds the entire follow setup, but not an accepted goal");
   // Wire fixture, not a Manager: real broker-enforced caller rows, published contract artifacts,
   // and attributed replies drive CotalEndpoint.invokeService without launching another agent.
@@ -187,6 +209,79 @@ try {
   const closure = singleDocumentClosure(doc);
   const store = await contractStoreContext(storeNc, space);
   for (const value of [...table.artifactValues(), doc, closure.manifest]) await publishContractArtifact(store, contractArtifactCanonicalBytes(value));
+
+  const affinityEndpoint = "affinity-probe";
+  const affinityInstance = "p".repeat(26);
+  const affinityTable = serviceContractTable([{ name: "turn-pending", input: { type: "object" }, output: { type: "object" } }]);
+  const affinityPair = affinityTable.contracts["turn-pending"]!;
+  const affinityDoc = { urn: "ai.cotal.affinity-probe", revision: 1, attributes: [], events: [], commands: [{
+    name: "turn-pending", class: "ephemeral", targeted: true, modes: ["self"], capability: "manager.call",
+    inputDigest: affinityPair.input.closureDigest, outputDigest: affinityPair.output.closureDigest,
+  }] };
+  const affinityClosure = singleDocumentClosure(affinityDoc);
+  for (const value of [affinityDoc, affinityClosure.manifest])
+    await publishContractArtifact(store, contractArtifactCanonicalBytes(value));
+  const affinityHostId = newIdentity();
+  const affinityHostJwt = await encodeUser("affinity-fixture", fromPublic(affinityHostId.id), fromPublic(auth.account.pub), {
+    pub: { allow: [`cotal.${space}.ep.reply.${affinityEndpoint}.${affinityInstance}.1.>`] },
+    sub: { allow: [epInstanceServeFilter(space, affinityEndpoint, affinityInstance), `_INBOX_${affinityHostId.id}.>`] },
+  }, { signer: fromSeed(new TextEncoder().encode(auth.account.signingSeed)) });
+  const affinityHostCreds = new TextDecoder().decode(fmtCreds(affinityHostJwt, fromSeed(new TextEncoder().encode(affinityHostId.seed))));
+  const affinityHost = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: affinityHostCreds, tls: false }) });
+  connections.push(affinityHost);
+  affinityHost.subscribe(epInstanceServeFilter(space, affinityEndpoint, affinityInstance), { callback: (_err, msg) => {
+    const parsed = parseEpSubject(msg.subject);
+    if (parsed?.plane !== "request") return;
+    const request = msg.json<{ id: string }>();
+    const data = parsed.command === "describe"
+      ? { public: true, descriptor: { endpoint: affinityEndpoint, owner: DEV_OWNER, clusters: [{ digest: affinityClosure.closureDigest, commands: ["turn-pending"] }] } }
+      : { turns: [], notices: true };
+    affinityHost.publish(deriveReplySubject(space, parsed, { instanceId: affinityInstance, epoch: 1 }),
+      new TextEncoder().encode(JSON.stringify({ v: 1, id: request.id, ok: true, data })));
+  } });
+  await affinityHost.flush();
+  const affinityCallerId = newIdentity();
+  const affinityCallerUid = mintLifecycleUid();
+  let affinityCallerNc!: NatsConnection;
+  const affinityPublications: Array<{ command: string; route: string; instanceId?: string }> = [];
+  const affinityCaller = new CotalEndpoint({
+    space,
+    servers: SERVERS,
+    creds: await mintCreds(auth, affinityCallerId, "agent", {
+      lifecycleUid: affinityCallerUid,
+      endpointCapabilities: [
+        { endpoint: affinityEndpoint, command: "describe", instanceId: affinityInstance, instanceOnly: true },
+        { endpoint: affinityEndpoint, command: "turn-pending", instanceId: affinityInstance, instanceOnly: true, target: { mode: "self" } },
+      ],
+    }),
+    lifecycleUid: affinityCallerUid,
+    card: { name: "affinity-caller", kind: "endpoint" },
+    consume: false,
+    registerPresence: false,
+    watchPresence: false,
+    watchChannels: false,
+    onConnection(next) { affinityCallerNc = next; },
+  });
+  endpoints.push(affinityCaller);
+  affinityCaller.on("error", () => {});
+  await affinityCaller.start();
+  const affinityPublish = affinityCallerNc.publish.bind(affinityCallerNc);
+  affinityCallerNc.publish = ((subject, data, opts) => {
+    const parsed = parseEpSubject(subject);
+    if (parsed?.plane === "request" && parsed.endpoint === affinityEndpoint)
+      affinityPublications.push({ command: parsed.command, route: parsed.route, instanceId: parsed.instanceId });
+    return affinityPublish(subject, data, opts);
+  }) as NatsConnection["publish"];
+  const affinityReply = await affinityCaller.invokeService(affinityEndpoint, "turn-pending", {}, {
+    instanceId: affinityInstance, target: { mode: "self" }, deadlineMs: 4000,
+  });
+  check("an instance-pinned self call publishes describe on its exact instance rail",
+    affinityPublications[0]?.command === "describe" && affinityPublications[0].route === "inst" && affinityPublications[0].instanceId === affinityInstance,
+    affinityPublications);
+  check("an instance-pinned self call publishes its command on the same exact instance rail",
+    affinityReply.reply.ok === true && affinityPublications[1]?.command === "turn-pending" && affinityPublications[1].route === "inst" && affinityPublications[1].instanceId === affinityInstance,
+    { affinityReply, affinityPublications });
+
   const hostId = newIdentity();
   const enc = new TextEncoder();
   const hostJwt = await encodeUser("follow-fixture", fromPublic(hostId.id), fromPublic(auth.account.pub), {
@@ -290,6 +385,74 @@ try {
     terminal("held-goal");
     await Promise.allSettled([heldResult]);
   }
+
+  console.log("7. a replaced instance's successor is reached after one rebuild when the live connection holds no row for it");
+  // Real broker-enforced JWT rows. The caller's credential source re-mints the same nkey with the
+  // successor's rows added. The endpoint takes it only when it replaces the connection, and the
+  // renewal point is passed first so that the rebuild fetches it.
+  const SWAP_EP = "replaced";
+  const IID_A = "k".repeat(26), IID_B = "m".repeat(26);
+  const executed: string[] = [];
+  const hostInstance = async (instanceId: string): Promise<NatsConnection> => {
+    const id = newIdentity();
+    const jwt = await encodeUser(`swap-${instanceId[0]}`, fromPublic(id.id), fromPublic(auth.account.pub), {
+      pub: { allow: [`cotal.${space}.ep.reply.${SWAP_EP}.${instanceId}.1.>`] },
+      sub: { allow: [`${epServeFilter(space, "one", SWAP_EP)} ${epClassQueueGroup(SWAP_EP)}`, epInstanceServeFilter(space, SWAP_EP, instanceId), `_INBOX_${id.id}.>`] },
+    }, { signer: fromSeed(new TextEncoder().encode(auth.account.signingSeed)) });
+    const instance = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: new TextDecoder().decode(fmtCreds(jwt, fromSeed(new TextEncoder().encode(id.seed)))), tls: false }) });
+    connections.push(instance);
+    const answer = (_err: unknown, msg: { subject: string; json<T>(): T }) => {
+      const parsed = parseEpSubject(msg.subject);
+      if (!parsed || parsed.plane !== "request") return;
+      const request = msg.json<{ id: string }>();
+      if (parsed.command !== "describe") executed.push(instanceId);
+      const data = parsed.command === "describe"
+        ? { public: true, descriptor: { endpoint: SWAP_EP, owner: DEV_OWNER, clusters: [{ digest: closure.closureDigest, commands: Object.keys(table.contracts) }] } }
+        : { which: instanceId };
+      instance.publish(deriveReplySubject(space, parsed, { instanceId, epoch: 1 }), new TextEncoder().encode(JSON.stringify({ v: 1, id: request.id, ok: true, data })));
+    };
+    instance.subscribe(epServeFilter(space, "one", SWAP_EP), { queue: epClassQueueGroup(SWAP_EP), callback: answer });
+    instance.subscribe(epInstanceServeFilter(space, SWAP_EP, instanceId), { callback: answer });
+    await instance.flush();
+    return instance;
+  };
+  const swapId = newIdentity(), swapUid = mintLifecycleUid();
+  const swapRows = (instances: string[]) => [{ endpoint: SWAP_EP, command: "describe" },
+    ...instances.flatMap(instanceId => ["describe", "define-persona"].map(command => ({ endpoint: SWAP_EP, command, instanceId, instanceOnly: true })))];
+  const mintSwap = (instances: string[]) => mintCreds(auth, swapId, "agent", { lifecycleUid: swapUid, endpointCapabilities: swapRows(instances), expiresInSeconds: 10 });
+  let swapCreds = await mintSwap([IID_A]);
+  let swapNc!: NatsConnection;
+  let swapRebuilds = 0;
+  const swapWarnings: string[] = [];
+  const swapper = new CotalEndpoint({ space, servers: SERVERS, creds: async () => swapCreds, lifecycleUid: swapUid,
+    card: { name: "swap_caller", id: swapId.id, kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+    onConnection(next) { swapNc = next; } });
+  endpoints.push(swapper);
+  swapper.on("error", () => {});
+  swapper.on("warning", (warning: Error) => swapWarnings.push(warning.message));
+  await swapper.start();
+  swapper.on("connection", ({ connected }: { connected: boolean }) => { if (connected) swapRebuilds++; });
+  const instanceA = await hostInstance(IID_A);
+  const unaddressed = () => swapper.invokeService(SWAP_EP, "define-persona", { name: "swap" }, { deadlineMs: 4000 });
+  const firstSwap = await caught(unaddressed);
+  check("an unaddressed call runs on A with only A's instance rows", firstSwap.code === "ok" && executed.join() === IID_A, { firstSwap, executed });
+  await instanceA.close();
+  await hostInstance(IID_B);
+  const renewalPassed = async () => {
+    for (let i = 0; i < 120 && !swapWarnings.some(w => /previous generation/.test(w)); i++) await wait(100);
+    return swapWarnings.some(w => /previous generation/.test(w));
+  };
+  check("the credential passed its renewal point without a new generation", await renewalPassed(), swapWarnings);
+  swapCreds = await mintSwap([IID_A, IID_B]);
+  const swapViolations: string[] = [];
+  const swapWatch = swapNc.status() as StatusStream;
+  void (async () => { for await (const s of swapWatch) if (s.type === "error" && s.error instanceof PermissionViolationError) swapViolations.push(s.error.subject); })().catch(() => {});
+  const nextSwap = await caught(unaddressed);
+  swapWatch.stop();
+  check("the live connection was refused B's instance rail before the rebuild",
+    swapViolations.some(subject => subject.includes(`.ep.inst.${SWAP_EP}.${IID_B}.define-persona.`)), swapViolations);
+  check("the next unaddressed call reaches B after one rebuild, and A's retired route ran nothing",
+    nextSwap.code === "ok" && executed.join() === [IID_A, IID_B].join() && swapRebuilds === 1, { nextSwap, executed, swapRebuilds });
 
   await nc.drain().catch(() => nc.close());
 } catch (e) {

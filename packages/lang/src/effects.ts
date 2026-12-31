@@ -115,6 +115,7 @@ export interface InlineSpawnDefinition {
   readonly capabilities?: readonly string[];
   /** Endpoint commands to hand on. The manager checks the names and bounds them against the run. */
   readonly endpoints?: readonly InlineSpawnEndpoint[];
+  readonly tags?: readonly string[];
   readonly save?: boolean;
 }
 
@@ -339,7 +340,7 @@ export class Cancelled extends Error {
 export class RunReleased extends Error {
   readonly code = "L5012";
 
-  constructor(readonly reason: string) {
+  constructor(readonly reason: string, readonly pending = false, readonly handover = false) {
     super(`this run was released before its next effect: ${reason}`);
     this.name = "RunReleased";
   }

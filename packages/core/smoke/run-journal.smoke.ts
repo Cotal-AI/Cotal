@@ -18,10 +18,11 @@
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { connect as connectSocket, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, headers as natsHeaders } from "@nats-io/transport-node";
-import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { connect, headers as natsHeaders, TimeoutError } from "@nats-io/transport-node";
+import { jetstream, jetstreamManager, type Consumer } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
   isReachable,
@@ -34,6 +35,7 @@ import {
   RunJournalStalled,
   RunJournalReplayRaced,
   RunJournalPrefixTruncated,
+  RunJournalReplayIncomplete,
   StaleLeaseToken,
   RunNotResumable,
   RunAlreadyStarted,
@@ -141,6 +143,164 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
   const act = records[0]!.record as RunJournalActivation;
   c("the activation records who took over, under which lease token and epoch",
     act.holder === "d1" && act.fencingToken === 1 && act.epoch === 1, act);
+}
+
+// ── 1b) a journal larger than what the broker holds for one connection ────────────────────────
+// 120 results of 900 KB are 108 MB, and the broker cuts off a connection that has 64 MB waiting. A replay
+// that asked for all of it in one pull lost its connection, so the run could not be resumed. The link
+// takes nothing for a second after it was asked for records, so what the replay asked for does pile up.
+{
+  const a = await activateRun(js, jsm, startRun("r-large", "d1", 1));
+  const result = "x".repeat(900_000);
+  for (let i = 0; i < 120; i++) await a.append({ step: i, result }, 1);
+  let connections = 0, held = false;
+  const link = createServer((near) => {
+    connections++;
+    const far = connectSocket(PORT, "127.0.0.1");
+    near.on("error", () => {}); far.on("error", () => {});
+    far.pipe(near);
+    let tail = "";
+    near.on("data", (bytes: Buffer) => {
+      const text = tail + bytes.toString("latin1");
+      tail = text.slice(-20);
+      if (!held && text.includes("CONSUMER.MSG.NEXT")) { held = true; far.unpipe(near); far.pause(); setTimeout(() => far.pipe(near), 1_000); }
+      far.write(bytes);
+    });
+    near.on("close", () => far.destroy()); far.on("close", () => near.destroy());
+  });
+  await new Promise<void>((ready) => link.listen(0, "127.0.0.1", ready));
+  const slow = await connect({ servers: `127.0.0.1:${(link.address() as { port: number }).port}` });
+  const { records } = await replayRunJournal(jetstream(slow), await jetstreamManager(slow), SPACE, "r-large", tid());
+  await slow.close();
+  link.close();
+  c("the link was held once, and the replay kept its connection", held && connections === 1, { held, connections });
+  c("a journal of 120 large results reads back whole and in order",
+    records.length === 121 && records.every((r, i) => r.record.n === i && (i === 0 || r.seq > records[i - 1]!.seq)), records.length);
+  c("with every result as it was recorded",
+    records.slice(1).every((r, i) => { const { entry } = r.record as unknown as { entry: { step: number; result: string } }; return entry.step === i && entry.result === result; }));
+}
+// More records than the pulls of one replay hold together, which is 400.
+{
+  const a = await activateRun(js, jsm, startRun("r-long", "d1", 1));
+  for (let i = 0; i < 1000; i++) await a.append({ step: i }, 1);
+  const began = Date.now(), { records } = await replayRunJournal(js, jsm, SPACE, "r-long", tid()), took = Date.now() - began;
+  c("a journal of 1,000 short records reads back whole and in order", records.length === 1001 && records.every((r, i) => r.record.n === i), records.length);
+  c("in less than five seconds", took < 5_000, took);
+}
+
+// ── 1c) a journal that changes, or comes again, while a replay reads ──────────────────────────
+// The hook runs when the replay has taken its count and has asked for nothing yet.
+{
+  const a = await activateRun(js, jsm, startRun("r-growing", "d1", 1));
+  const readWith = async (hook: (consumer: Consumer) => Promise<void>, run = "r-growing") => {
+    let counted = -1, error: Error | undefined;
+    const get = async (stream: string, name: string): Promise<Consumer> => {
+      const consumer = await js.consumers.get(stream, name);
+      counted = (await consumer.info(true)).num_pending;
+      await hook(consumer);
+      return consumer;
+    };
+    const read = await replayRunJournal({ consumers: { get } } as unknown as typeof js, jsm, SPACE, run, tid())
+      .then(({ records }) => records.map((r) => r.record.n), (e: Error) => { error = e; return e.name; });
+    return { counted, read, error };
+  };
+  const whole = ({ counted, read }: { counted: number; read: number[] | string }) =>
+    typeof read !== "string" && counted > 0 && read.length === counted && read.every((n, i) => n === i);
+  const rounds: Awaited<ReturnType<typeof readWith>>[] = [];
+  for (let round = 0; round < 40; round++)
+    rounds.push(await readWith(async () => { for (let i = 0; i < 3; i++) await a.append({ round, i }, 1); }));
+  c("40 replays each return what they counted, without the three records appended after the count",
+    rounds.every(whole) && rounds.at(-1)!.counted === 1 + 39 * 3, rounds.find((r) => !whole(r)));
+
+  // Another reader takes the first record for a minute, and the run goes on appending meanwhile.
+  const busy = await activateRun(js, jsm, startRun("r-busy", "d1", 1));
+  for (let i = 0; i < 4; i++) await busy.append({ i }, 1);
+  let reading = true, appended = 0;
+  const startedAt = Date.now();
+  const [silent] = await Promise.all([
+    readWith(async (consumer) => { await consumer.next(); }, "r-busy").finally(() => { reading = false; }),
+    (async () => { while (reading && Date.now() - startedAt < 50_000) { await busy.append({ appended: appended++ }, 1); await new Promise((r) => setTimeout(r, 250)); } })(),
+  ]);
+  const silentMs = Date.now() - startedAt;
+  c("a read that misses a record ends after 20 seconds, although the run goes on appending",
+    silent.read === "TimeoutError" && silentMs > 19_000 && silentMs < 30_000 && appended > 40, { read: silent.read, silentMs, appended });
+
+  // Record 3 is gone for good, and records 0 and 1 are taken back for two seconds.
+  const torn = await activateRun(js, jsm, startRun("r-torn", "d1", 1));
+  for (let i = 0; i < 6; i++) await torn.append({ i }, 1);
+  await jsm.streams.deleteMessage(STREAM, (await replayRunJournal(js, jsm, SPACE, "r-torn", tid())).records[3]!.seq);
+  const tornAt = Date.now();
+  const hole = await readWith(async (consumer) => { for (let i = 0; i < 2; i++) (await consumer.next())!.nak(2_000); }, "r-torn");
+  const gap = hole.error as RunJournalPrefixTruncated, tornMs = Date.now() - tornAt;
+  c("a journal without record 3 is refused for that record, once the two records that were taken back have come again",
+    hole.counted === 6 && gap instanceof RunJournalPrefixTruncated && gap.expectedN === 3 && gap.foundN === 4 && tornMs > 1_500 && tornMs < 10_000,
+    { counted: hole.counted, read: hole.read, expected: gap?.expectedN, found: gap?.foundN, tornMs });
+  const plainAt = Date.now(), plain = await readWith(async () => {}, "r-torn"), plainMs = Date.now() - plainAt;
+  c("and at once where nothing was taken back", plain.error instanceof RunJournalPrefixTruncated && plain.error.expectedN === 3 && plain.error.foundN === 4 && plainMs < 1_500, { read: plain.read, plainMs });
+  let kept: number | undefined;
+  const heldAt = Date.now(), held = await readWith(async (consumer) => { kept = (await consumer.next())?.json<{ n: number }>().n; }, "r-torn");
+  const short = held.error as RunJournalReplayIncomplete, heldMs = Date.now() - heldAt;
+  c("and after 20 seconds as incomplete, without naming a record, where another reader keeps record 0",
+    kept === 0 && short instanceof RunJournalReplayIncomplete && short.expected === 6 && short.delivered === 5 && short.message.includes("5 of 6 records") && heldMs > 19_000 && heldMs < 30_000,
+    { kept, read: held.read, expected: short?.expected, delivered: short?.delivered, message: short?.message, heldMs });
+
+  // Reads that end in silence although the broker has nothing left for them. In the first, record 3 is gone and
+  // record 0 comes twice, so the record that shows the hole looks like one that was appended since. In the
+  // second, record 3 goes after the count. In the third, nothing is gone: another reader took record 0 for good.
+  const lost = await activateRun(js, jsm, startRun("r-lost", "d1", 1));
+  for (let i = 0; i < 6; i++) await lost.append({ i }, 1);
+  const third = (await replayRunJournal(js, jsm, SPACE, "r-lost", tid())).records[3]!.seq;
+  // In the fourth, another reader took record 0 for good too, and the run appends while the broker is asked.
+  const raced = await activateRun(js, jsm, startRun("r-asked", "d1", 1));
+  for (let i = 0; i < 2; i++) await raced.append({ i }, 1);
+  // In the fifth, record 0 of two is gone before the count and record 1 comes twice, so no record is kept.
+  const headless = await activateRun(js, jsm, startRun("r-headless", "d1", 1));
+  await headless.append({ i: 0 }, 1);
+  await jsm.streams.deleteMessage(STREAM, (await replayRunJournal(js, jsm, SPACE, "r-headless", tid())).records[0]!.seq);
+  const quiet = async (hook: (consumer: Consumer) => Promise<void>, run?: string) => {
+    const from = Date.now(), read = await readWith(hook, run);
+    return { ...read, ms: Date.now() - from };
+  };
+  const [twice, late3, taken, asked, none] = await Promise.all([
+    // The flush puts the repeat ahead of the other records.
+    quiet(async (consumer) => { (await consumer.next())!.nak(); await nc.flush(); }, "r-torn"),
+    quiet(async () => { await jsm.streams.deleteMessage(STREAM, third); }, "r-lost"),
+    quiet(async (consumer) => { await (await consumer.next())!.ackAck(); }),
+    quiet(async (consumer) => {
+      await (await consumer.next())!.ackAck();
+      const info = consumer.info.bind(consumer);
+      consumer.info = async (cached) => {
+        const answer = await info(cached);
+        if (!cached) { await raced.append({ late: true }, 1); await wait(500); }
+        return answer;
+      };
+    }, "r-asked"),
+    quiet(async (consumer) => { (await consumer.next())!.nak(); await nc.flush(); }, "r-headless"),
+  ]);
+  const names3 = (e?: Error) => e instanceof RunJournalPrefixTruncated && e.expectedN === 3 && e.foundN === 4;
+  const told = (r: typeof twice) => ({ counted: r.counted, read: r.read, message: r.error?.message, ms: r.ms });
+  c("a journal without record 3 is refused for that record after 20 seconds, where record 0 came twice",
+    twice.counted === 6 && names3(twice.error) && twice.ms > 19_000 && twice.ms < 30_000, told(twice));
+  c("and where record 3 went after the count", late3.counted === 7 && names3(late3.error), told(late3));
+  c("and as incomplete where the one record that came cannot be told from an append", none.counted === 1
+    && none.error instanceof RunJournalReplayIncomplete && none.error.delivered === 0 && none.ms > 19_000, told(none));
+  c("but a record that another reader took is not called missing", taken.read === "TimeoutError", told(taken));
+  c("also where the run appends while the broker is asked", asked.counted === 3 && asked.read === "TimeoutError"
+    && (await replayRunJournal(js, jsm, SPACE, "r-asked", tid())).records.length === 4, told(asked));
+
+  // The read fails, and so does the removal of its consumer: it gets no answer, or the broker refuses it.
+  for (const error of [new TimeoutError(), new Error("insufficient resources")]) {
+    const deaf = { ...jsm, consumers: { add: jsm.consumers.add.bind(jsm.consumers), delete: async () => { throw error; } } } as unknown as typeof jsm;
+    const torn3 = await replayRunJournal(js, deaf, SPACE, "r-torn", tid()).catch((e: Error) => e);
+    c(`a journal without record 3 is refused for that record although its consumer was not removed (${error.message})`, torn3 instanceof Error && names3(torn3), String(torn3));
+  }
+
+  // One record is taken back for 17 seconds. Its next delivery has a number above the count, and it comes
+  // after every pull that was open at the start has expired without it.
+  const began = Date.now();
+  const late = await readWith(async (consumer) => { (await consumer.next())!.nak(17_000); });
+  c("a record that the broker delivers again after 17 seconds is still read, in its own place", whole(late) && Date.now() - began > 16_000,
+    { counted: late.counted, read: typeof late.read === "string" ? late.read : late.read.length, ms: Date.now() - began });
 }
 
 // ── 2) THE HANDOFF, ordering A: the activation wins ───────────────────────────────────────────
@@ -1056,6 +1216,132 @@ const step = (run: string, n: number, ord: number) => ({ v: 1, kind: "step", run
   const stillStale = await pub("e6", e1.landed ? e1.seq : 0, cmp);
   c("while the comparator form refuses that same driver, which is the difference the extra header is carrying",
     !stillStale.landed && stillStale.code === 10071, stillStale);
+}
+
+// ── 11) a replay whose link is cut while its fetch is outstanding ─────────────────────────────
+//
+// The replay is a few pulls. Their 15s `expires` is the SERVER's; the client has no timer of
+// its own, and its idle-heartbeat monitor is cancelled while the connection is down. A drive's
+// connections reconnect without bound, so a link cut inside a replay left the read waiting for as
+// long as the outage lasted: no error, no append, nothing logged.
+//
+// The cut is made by a relay this suite owns, not by anything in the product: it forwards bytes
+// until it sees the pull request for the WFJ stream, then swallows that request, destroys every
+// socket and refuses new dials. The client reconnects forever and never gets a link.
+{
+  const RUN = "r-cut";
+  // The limit is 20s without a record, and the delete that follows on a dead
+  // link has the client's own 5s timeout. This wait sits a little above that sum.
+  const REPLAY_BOUND_MS = 30_000;
+  const PULL_SUBJECT = `$JS.API.CONSUMER.MSG.NEXT.${STREAM}.`;
+  const brokerPort = Number(new URL(servers).port);
+
+  const pullRelay = async () => {
+    const sockets = new Set<Socket>();
+    let armed = false, cut = false, pulls = 0, refused = 0;
+    let cutAt: number | undefined;
+    const server = createServer((client) => {
+      if (cut) { refused += 1; client.destroy(); return; }
+      const upstream = connectSocket(brokerPort, "127.0.0.1");
+      let tail = "";
+      for (const s of [client, upstream]) {
+        sockets.add(s);
+        s.on("error", () => s.destroy());
+        s.once("close", () => { sockets.delete(s); client.destroy(); upstream.destroy(); });
+      }
+      upstream.pipe(client);
+      client.on("data", (bytes: Buffer) => {
+        const text = tail + bytes.toString("latin1");
+        tail = text.slice(-(PULL_SUBJECT.length - 1));
+        if (text.includes(PULL_SUBJECT)) {
+          pulls += 1;
+          if (armed && !cut) {
+            cut = true;
+            cutAt = Date.now();
+            for (const s of sockets) s.destroy();
+            return;
+          }
+        }
+        upstream.write(bytes);
+      });
+    });
+    await new Promise<void>((ready, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", ready); });
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("relay has no TCP address");
+    return {
+      url: `nats://127.0.0.1:${address.port}`,
+      arm: () => { armed = true; },
+      pulls: () => pulls,
+      refused: () => refused,
+      cutAt: () => cutAt,
+      close: async () => { for (const s of sockets) s.destroy(); await new Promise<void>((done2) => server.close(() => done2())); },
+    };
+  };
+  const throughRelay = async (url: string) => {
+    const conn = await connect({ servers: url, maxReconnectAttempts: -1, reconnectTimeWait: 100 });
+    return { conn, js: jetstream(conn), jsm: await jetstreamManager(conn) };
+  };
+  const shape = (replay: Awaited<ReturnType<typeof replayRunJournal>>) =>
+    replay.records.map(({ seq, record }) => `${seq}:${record.n}:${record.kind}`).join(",");
+
+  const a = await activateRun(js, jsm, startRun(RUN, "d1", 1));
+  await a.append({ step: "one" }, 1);
+  await a.append({ step: "two" }, 2);
+  await a.append({ step: "three" }, 3);
+  const baseline = shape(await replayRunJournal(js, jsm, SPACE, RUN, tid()));
+  c("the cut run has four records to replay, so the replay does fetch", baseline.split(",").length === 4, baseline);
+
+  // (b) the control: the same relay and the same replay, never armed.
+  {
+    const relay = await pullRelay();
+    const via = await throughRelay(relay.url);
+    try {
+      const got = shape(await replayRunJournal(via.js, via.jsm, SPACE, RUN, tid()));
+      c("control: a replay through the uncut relay returns the records in order", got === baseline, { got, baseline });
+      c("control: the relay saw the replay's pull request on the wire (never saw a pull request)", relay.pulls() >= 1, relay.pulls());
+    } finally {
+      await via.conn.close();
+      await relay.close();
+    }
+  }
+
+  // (a) the cut: swallow the pull request, destroy the sockets, refuse every redial.
+  const abortedTakeover = tid();
+  const relay = await pullRelay();
+  const via = await throughRelay(relay.url);
+  relay.arm();
+  const started = Date.now();
+  const replay = replayRunJournal(via.js, via.jsm, SPACE, RUN, abortedTakeover).then(
+    (replayed) => ({ kind: "records" as const, replayed }),
+    (error: unknown) => ({ kind: "error" as const, error }),
+  );
+  const outcome = await Promise.race([replay, wait(REPLAY_BOUND_MS).then(() => ({ kind: "pending" as const }))]);
+  const elapsed = Date.now() - started;
+  const sawPull = relay.cutAt() !== undefined;
+  c("the relay saw the replay's pull request and cut there (never saw a pull request)", sawPull, { pulls: relay.pulls() });
+  if (sawPull) {
+    const seen = outcome.kind === "pending" ? `still pending after ${elapsed}ms`
+      : outcome.kind === "records" ? `returned ${outcome.replayed.records.length} records after ${elapsed}ms`
+        : `${(outcome.error as Error)?.name}: ${(outcome.error as Error)?.message} after ${elapsed}ms`;
+    c(`the cut replay ends in a TimeoutError within ${REPLAY_BOUND_MS}ms while the broker is unreachable (${seen})`,
+      outcome.kind === "error" && outcome.error instanceof TimeoutError, seen);
+    c("the broker stayed unreachable for the whole wait: the client redialled and was refused", relay.refused() >= 1, relay.refused());
+  }
+  // Whatever happened, end the aborted replay here: closing its connection is what stops a fetch that
+  // has no deadline, and its outcome is read so nothing is left pending behind the next cells.
+  await via.conn.close();
+  await replay;
+  await relay.close();
+
+  // (c) the link is back (a direct connection): a replay on a new takeover id returns the same
+  // ordered records, nothing skipped by the aborted one and nothing duplicated.
+  const after = shape(await replayRunJournal(js, jsm, SPACE, RUN, tid()));
+  c("after the cut, a replay on a new takeover id returns identical ordered records", after === baseline, { after, baseline });
+
+  // (d) the aborted replay's own takeover id: whatever consumer it left behind does not disturb the
+  // next replay on that name, which removes it and reads from the top.
+  const again = shape(await replayRunJournal(js, jsm, SPACE, RUN, abortedTakeover));
+  c("a replay on the aborted replay's own takeover id returns identical ordered records", again === baseline, { again, baseline });
 }
 
 await nc.drain();

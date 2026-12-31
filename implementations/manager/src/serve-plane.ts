@@ -7,29 +7,41 @@ import {
   contractStoreContext, publishContractArtifact, contractArtifactCanonicalBytes,
   provisionEndpointGateOpen, endpointRegistrationBarrier, serveIssuanceGateKv,
   readEndpointGateGeneration, registerServingInstance, mintLifecycleUid, rejectionText,
-  commitSiblingIssuance, credentialIdOf, newArtifactSigner, RotatingSigner,
-  generationAnchor, sessionsBucket, SESSION_GRANT_MAX_TTL_MS, epgateKey,
-  markLedgerRowRevoked, epcredRowKey,
+  commitSiblingIssuance, credentialIdOf, sessionsBucket, SESSION_GRANT_MAX_TTL_MS, epgateKey,
+  markLedgerRowRevoked, epcredRowKey, RECORD_KINDS, recordStatusKey, decodeRecordJson,
+  parseServiceStatus, writeServiceStatus, SERVICE_SESSION_ANCHORS_FIELD,
   type Identity, type SpaceAuth, type EpServeGrant, type EpServeHandle, type EpCommandDef,
-  type ServiceNameAuthority, type dialerFor,
+  type ServiceNameAuthority, type SignerAnchor, type dialerFor,
 } from "@cotal-ai/core";
 import { claimManagerSiblingIdentities } from "@cotal-ai/workspace";
 import { servedConnectorStatuses } from "./connector-inventory.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { MANAGER_ENDPOINT, managerClusterArtifacts, managerContractArtifactValues, type ManagerConnectorStatus } from "./manager-service-contract.js";
 import { ManagerSessionPlane, openSessionLedgerKv, type SessionServing } from "./session/index.js";
+import { ManagerSessionSigner, type SessionSigner } from "./session-signer.js";
 import type { ManagerOptions } from "./manager.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { caughtEnvelope } from "./turn-relay.js";
 import { lifecycleBlocked, lifecycleBlockedFrom } from "@cotal-ai/core";
-import { REMOTE_STANDING_BUDGET_MS, remoteStandingTimeLeft } from "./credential-renewal.js";
+import { OVER_STANDING_BUDGET, REMOTE_STANDING_BUDGET_MS, remoteStandingTimeLeft } from "./credential-renewal.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+import { managerFamilyCopyFile } from "./family-copy-file.js";
+import { CONTENTION_MS, registerAfterContention } from "./registration-contention.js";
+import { logCredentialHistory } from "./registration-progress.js";
+import { hintLocalSeats } from "./seat-retry-hint.js";
+import type { ManagedAgent } from "./seat-types.js";
+import { serveLiveManagerIngress } from "./live-ingress.js";
+
+/** The serve connection's ping, the same as every agent connection's (CotalEndpoint's default), so a
+ *  Manager and its agents judge one outage alike: every 10 s, stale after 2 unanswered. */
+const SERVE_PING_INTERVAL_MS = 10_000;
+const SERVE_MAX_PING_OUT = 2;
 
 type ServiceServe = { handle: EpServeHandle; nc: NatsConnection; identity: Identity; grant: EpServeGrant; creds?: string };
-type SessionLedgerConnection = { nc: NatsConnection; creds?: string };
+type SessionLedgerConnection = { nc: NatsConnection; kv: KV; creds?: string };
 type ExecutorStores = { recordsKv: KV; authKv: KV; nc: NatsConnection };
 
 /** Why a frozen manager gate stays frozen on an open mesh. Reconciliation must prove the holder
@@ -57,6 +69,7 @@ function openMeshFrozenGateRefusal(e: unknown, instanceId: string): unknown {
 
 /** Current manager authority and shared renewal state, read when an operation runs. */
 export interface ServePlaneDeps {
+  localSeats?: () => ReadonlyMap<string, ManagedAgent>;
   managerServeIdentity(): Identity;
   leaseStopping(): boolean;
   remoteStandingBudgetMs: number;
@@ -83,6 +96,7 @@ export interface ServePlaneDeps {
  *  field the Manager assigns later is current and a member a test replaces on the instance is the one that runs. */
 export function servePlaneDeps(m: Manager): ServePlaneDeps {
   return {
+    localSeats: () => m["agents"],
     managerServeIdentity: () => m["managerServeIdentity"],
     leaseStopping: () => m["leaseStopping"],
     remoteStandingBudgetMs: REMOTE_STANDING_BUDGET_MS,
@@ -95,7 +109,7 @@ export function servePlaneDeps(m: Manager): ServePlaneDeps {
     withOpenServeConnection: (...args) => m["withOpenServeConnection"](...args),
     boundedReconnect: (...args) => m["boundedReconnect"](...args),
     renewRemoteBeforeRedial: (...args) => m["renewRemoteBeforeRedial"](...args),
-    stop: (...args) => m["stop"](...args),
+    stop: () => m["stop"]({ unasked: "lost-service" }),
     healFrozenRegistrationGate: (...args) => m["healFrozenRegistrationGate"](...args),
     mintAndStageGoalWriter: (...args) => m["mintAndStageGoalWriter"](...args),
     retireConnection: (...args) => m["retireConnection"](...args),
@@ -106,8 +120,30 @@ export function servePlaneDeps(m: Manager): ServePlaneDeps {
   };
 }
 
+/** What a caller that already registered hands over: the identities, grants and credentials the
+ *  serve connection stands on, so this plane dials rather than registers. */
+type RemoteAuthority = Pick<NonNullable<ManagerOptions["remoteAuthority"]>,
+  "owner" | "accountPublicKey" | "identities" | "goalWriterCreds" | "sessionLedgerCreds" | "serveCreds" | "serveGrant" | "mintSessionServing" | "sessionSigner">;
+
 /** Registers and recovers the manager control service and its dedicated session authority. */
 export class ServePlane {
+  private retryHintGeneration = 0;
+  private readonly nativeHandles = new WeakMap<NatsConnection, { handle: EpServeHandle }>();
+
+  /** Install one proved replacement. A routine credential rotation is not a recovery edge. */
+  replaceServeConnection(state: ServiceServe, replacement: Pick<ServiceServe, "nc" | "handle">): void {
+    const recovering = this.parts.brokerTransport.isDown(state.nc);
+    state.nc = replacement.nc;
+    state.handle = replacement.handle;
+    if (recovering) this.hintRecoveredSeats(state.nc);
+  }
+
+  private hintRecoveredSeats(nc: NatsConnection): void {
+    const edge = ++this.retryHintGeneration;
+    const seats = this.deps.localSeats?.();
+    if (!seats || this.serviceServe?.nc !== nc || this.leaseStopping) return;
+    void hintLocalSeats(seats, () => edge === this.retryHintGeneration && this.serviceServe?.nc === nc && !this.leaseStopping && !this.parts.brokerTransport.isDown(nc)).catch(() => {});
+  }
   /** Maps credentialId → the nkey that credential was minted for, for the live per-session
    *  SERVING credentials. The §13.1 ledger row records the holder principal, and the row is written
    *  at stage time (after the mint), so the two steps need this one hop. Entries are dropped at
@@ -125,6 +161,11 @@ export class ServePlane {
   /** Renews the session signing key long before its window closes. A key that expires unattended
    *  takes the whole session plane down until the manager is restarted, which kills live sessions. */
   sessionKeyRenewTimer?: ReturnType<typeof setInterval>;
+  /** The key that signs session grants. Made before registration so its first anchor rides in the
+   *  registration's first status. */
+  sessionSigner?: SessionSigner;
+  /** Whether the registration's status already carries {@link sessionSigner}'s anchors. */
+  private sessionAnchorsRegistered = false;
   /** The STABLE session-LEDGER identity (auth mode) — minted once at registration
    *  alongside the serve + goal-writer identities; a renewal re-mints the SAME nkey with a fresh
    *  bounded exp and re-stages its distinct credId into the §13.1 revocation family. The current
@@ -139,18 +180,17 @@ export class ServePlane {
   sessionLedgerCreds?: string;
 
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: ServePlaneDeps, private readonly parts: Pick<ManagerParts, "brokerTransport" | "connectorInventory" | "credentialRenewal" | "goalWriter">, private readonly state: ManagerStartState) {}
-  private get userMode() { return this.state.userMode; }
 
   private get auth(): SpaceAuth | undefined { return this.state.auth; }
-  private get remoteAuthority(): Pick<NonNullable<ManagerOptions["remoteAuthority"]>, "identities" | "goalWriterCreds" | "sessionLedgerCreds" | "serveCreds" | "serveGrant" | "mintSessionServing"> | undefined { return this.config.remoteAuthority; }
+  private get remoteAuthority(): RemoteAuthority | undefined { return this.config.remoteAuthority; }
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
   private get managerServeIdentity(): Identity { return this.deps.managerServeIdentity(); }
   private get leaseStopping(): boolean { return this.deps.leaseStopping(); }
-  /** The connector rows a status read serves (see {@link servedConnectorStatuses}), after retrying the unavailable ones. */
+  /** The connector rows a status read serves (see {@link servedConnectorStatuses}), after refreshing the inventory. */
   private get connectorStatuses(): readonly ManagerConnectorStatus[] {
     const inventory = this.parts.connectorInventory;
-    inventory.refreshUnavailableConnectors();
-    return servedConnectorStatuses(inventory.connectorStatuses, this.userMode);
+    inventory.refreshConnectors();
+    return servedConnectorStatuses(inventory.connectorStatuses);
   }
 
   /** #2073: dial the manager's ONE control-plane connection and serve its typed command surface on
@@ -169,9 +209,18 @@ export class ServePlane {
       ...(state.creds !== undefined ? standaloneConnectOpts({ creds: readCreds, tls: false }) : {}),
       inboxPrefix: `_INBOX_${state.identity.id}`,
       maxReconnectAttempts: -1,
+      // A silent network loss resets no socket, so only pings find it, and the liveness grade above
+      // reads this transport. At the nats.js default (120 s, 2 outstanding) a computer that lost its
+      // network reported its Manager connected for minutes; this calls the link stale within 30 s.
+      pingInterval: SERVE_PING_INTERVAL_MS,
+      maxPingOut: SERVE_MAX_PING_OUT,
     };
     const nc = await (deadline === undefined ? this.deps.dial(opts) : this.deps.dialRemoteStanding(opts, deadline));
-    this.parts.brokerTransport.trackTransport(nc);
+    this.parts.brokerTransport.trackTransport(nc, connected => {
+      if (this.serviceServe?.nc !== nc) return;
+      if (connected) this.hintRecoveredSeats(nc);
+      else this.retryHintGeneration++;
+    });
     let handle: EpServeHandle | undefined;
     try {
       // The typed surface + the derived `describe`. The descriptor stays PUBLIC in static
@@ -180,11 +229,11 @@ export class ServePlane {
       // command names; the trusted per-caller `view(caller)` scoping joins the user-mode
       // registration follow-up (where actorScope is the trusted source). Every ordinary handler
       // runs the SHARED admission chokepoint ({@link serveGated}).
-      handle = this.serveOnConnection(nc, state.grant);
+      handle = await this.bindServe(nc, state.grant);
       // A subscribed replacement must be visible to the broker before the old rails retire.
       if (deadline === undefined) await nc.flush();
       else await this.deps.withTimeout(nc.flush(), this.deps.remoteStandingTimeLeft(deadline),
-        "remote manager standing serve flush exceeded its 10000ms aggregate budget");
+        `remote manager standing serve flush ${OVER_STANDING_BUDGET}`);
     } catch (e) {
       await this.parts.brokerTransport.discardServeCandidate(nc, handle);
       throw e;
@@ -197,22 +246,45 @@ export class ServePlane {
     return { nc, handle };
   }
 
-  private serveOnConnection(nc: NatsConnection, grant: EpServeGrant): EpServeHandle {
-    return serveEndpoint(nc, this.config.space, grant, this.deps.managerServiceDefs(), { public: true }, {
+  private serveOnConnection(nc: NatsConnection, grant: EpServeGrant, defs = this.deps.managerServiceDefs()): EpServeHandle {
+    return serveEndpoint(nc, this.config.space, grant, defs, { public: true }, {
       resolveTarget: (t) => this.deps.resolveTarget(t),
       omitClassCommands: this.deps.omitClassCommands(),
     });
   }
 
-  /** Add the class spawn rails when the first application becomes available, without redialing. */
-  enableClassSpawn(): void {
+  private async bindServe(nc: NatsConnection, grant: EpServeGrant): Promise<EpServeHandle> {
+    const defs = this.deps.managerServiceDefs();
+    const native = { handle: this.serveOnConnection(nc, grant, defs) };
+    const authority = this.config.liveManagerAuthority;
+    if (!authority?.commands.length || this.config.execution === "none") return native.handle;
+    if (this.remoteAuthority && (authority.callerOwner !== this.remoteAuthority.owner || authority.dataAccount !== this.remoteAuthority.accountPublicKey ||
+        typeof authority.observeRequest !== "function")) {
+      await native.handle.stop();
+      throw new Error("the dedicated authority must match this Manager's registered owner and account and provide an issuer observation");
+    }
+    let live: EpServeHandle;
+    try { live = await serveLiveManagerIngress(nc, grant, defs, authority); }
+    catch (error) { await native.handle.stop(); throw error; }
+    this.nativeHandles.set(nc, native);
+    void nc.closed().then(() => live.stop()).catch(() => undefined);
+    return {
+      bound: async () => { await Promise.all([native.handle.bound(), live.bound()]); },
+      stop: async () => { await Promise.all([native.handle.stop(), live.stop()]); },
+    };
+  }
+
+  /** Update the class spawn rails when application availability crosses zero, without redialing. */
+  syncClassSpawn(): void {
     const serving = this.serviceServe;
-    if (!serving || this.leaseStopping) return;
+    if (!serving || this.leaseStopping || serving.nc.isClosed()) return;
     const replacement = this.serveOnConnection(serving.nc, serving.grant);
+    const native = this.nativeHandles.get(serving.nc) ?? serving;
     // Reusing the incarnation queues keeps overlap single-delivery. Do not await the old
-    // handlers here: the status or launch that discovered the application can be one of them.
-    const drained = serving.handle.stop();
-    serving.handle = { stop: async () => { await Promise.all([replacement.stop(), drained]); } };
+    // handlers here: the status or launch that changed availability can be one of them.
+    let draining: Promise<void> | undefined = native.handle.stop();
+    void draining.finally(() => { draining = undefined; });
+    native.handle = { stop: async () => { await Promise.all([replacement.stop(), draining]); }, bound: () => replacement.bound() };
   }
 
   /** #2073: re-mint the SAME `endpoint-serve` identity through the SAME scoped one-shot executor and
@@ -251,10 +323,10 @@ export class ServePlane {
       // Let an admitted renewal finish owning its candidate before recovery opens another.
       if (deadline === undefined) await this.parts.credentialRenewal.remoteBundleRenewal;
       else await this.deps.withTimeout(Promise.resolve(this.parts.credentialRenewal.remoteBundleRenewal), this.deps.remoteStandingTimeLeft(deadline),
-        "remote manager closed-serve renewal wait exceeded its 10000ms aggregate budget");
+        `remote manager closed-serve renewal wait ${OVER_STANDING_BUDGET}`);
       if (this.leaseStopping || this.serviceServe !== s || s.nc !== closed) return true;
       if (deadline !== undefined) await this.deps.withTimeout(this.deps.renewRemoteBeforeRedial("serve", () => s.creds), this.deps.remoteStandingTimeLeft(deadline),
-        "remote manager closed-serve renewal wait exceeded its 10000ms aggregate budget");
+        `remote manager closed-serve renewal wait ${OVER_STANDING_BUDGET}`);
       else if (inspectCredHealth(s.creds ?? "").state !== "healthy" && s.creds !== undefined) {
         s.creds = await this.remintServeCreds(s);
         this.parts.credentialRenewal.scheduleServeRenewal(s.creds);
@@ -265,8 +337,8 @@ export class ServePlane {
         try { await handle.stop(); } finally { await nc.close(); }
         return true;
       }
-      s.nc = nc;
-      s.handle = handle;
+      this.replaceServeConnection(s, { nc, handle });
+      this.syncClassSpawn();
       console.error(`manager service endpoint re-dialed: ${MANAGER_ENDPOINT}/${this.managerInstanceId} (epoch ${s.grant.epoch})`);
       return true;
     });
@@ -276,6 +348,32 @@ export class ServePlane {
     );
     await this.deps.stop();
     process.exit(1);
+  }
+
+  /** Stand the serve connection on identities and grants a caller already holds, instead of
+   *  registering for them. The whole §13.7 and §13.9 path below is skipped: the caller did it. */
+  private async activateRemoteServe(remote: RemoteAuthority): Promise<void> {
+    this.parts.goalWriter.goalWriterIdentity = remote.identities.goalWriter;
+    this.sessionLedgerIdentity = remote.identities.sessionLedger;
+    // A caller that registered with a signer's anchors hands the same signer over. Without one
+    // the session plane makes its own and publishes its anchor before it stands.
+    this.sessionSigner = remote.sessionSigner;
+    this.sessionAnchorsRegistered = remote.sessionSigner !== undefined;
+    this.parts.goalWriter.goalWriterCreds = remote.goalWriterCreds;
+    this.sessionLedgerCreds = remote.sessionLedgerCreds;
+    const state = {
+      handle: undefined as unknown as EpServeHandle,
+      nc: undefined as unknown as NatsConnection,
+      identity: remote.identities.serve,
+      grant: remote.serveGrant,
+      creds: remote.serveCreds,
+    };
+    // The shared dialer wires the closed-connection handler, which re-dials through the all-duty family.
+    const { nc, handle } = await this.dialServeConnection(state);
+    state.handle = handle;
+    state.nc = nc;
+    this.serviceServe = state;
+    console.error(`remote manager service endpoint activated: ${MANAGER_ENDPOINT}/${this.managerInstanceId} (epoch ${state.grant.epoch})`);
   }
 
   /** Register the manager as an ordinary v0.4 `service` endpoint and serve its typed
@@ -293,27 +391,7 @@ export class ServePlane {
    *  old open-mesh ctl trust ("open = single-trusted-host"). */
   async registerManagerService(): Promise<void> {
     const auth = this.auth;
-    if (this.remoteAuthority) {
-      const remote = this.remoteAuthority;
-      this.parts.goalWriter.goalWriterIdentity = remote.identities.goalWriter;
-      this.sessionLedgerIdentity = remote.identities.sessionLedger;
-      this.parts.goalWriter.goalWriterCreds = remote.goalWriterCreds;
-      this.sessionLedgerCreds = remote.sessionLedgerCreds;
-      const state = {
-        handle: undefined as unknown as EpServeHandle,
-        nc: undefined as unknown as NatsConnection,
-        identity: remote.identities.serve,
-        grant: remote.serveGrant,
-        creds: remote.serveCreds,
-      };
-      // The shared dialer wires the closed-connection handler, which re-dials through the all-duty family.
-      const { nc, handle } = await this.dialServeConnection(state);
-      state.handle = handle;
-      state.nc = nc;
-      this.serviceServe = state;
-      console.error(`remote manager service endpoint activated: ${MANAGER_ENDPOINT}/${this.managerInstanceId} (epoch ${state.grant.epoch})`);
-      return;
-    }
+    if (this.remoteAuthority) return this.activateRemoteServe(this.remoteAuthority);
     // The §13.7 contract store is REGISTRATION's dependency, ensured here MODE-NEUTRALLY:
     // it used to ride the static-only lifecycle reconcile, so a USER-mode manager registered
     // against an absent stream and its artifact publish died no-responders (live-repro'd). A
@@ -366,9 +444,16 @@ export class ServePlane {
     // the takeover barrier revokes a deposed manager's ledger cred alongside its goal-writer. The
     // per-session serving creds join the same family, each with its own fresh identity.
     this.sessionLedgerIdentity = siblings.sessionLedger;
+    // The session signing key exists before registration, so the first status a verifier can read
+    // at this epoch already names its anchor.
+    const sessionSigner = new ManagerSessionSigner(siblings.sessionLedger.id);
+    const firstAnchors = sessionSigner.anchors();
+    this.sessionSigner = sessionSigner;
+    this.sessionAnchorsRegistered = false;
     // One registration operation for this boot. Fresh executors may replace a dead connection, but
     // they must resume THIS freeze rather than minting a new op that discards Phase-2 progress.
     const registrationOpId = mintLifecycleUid();
+    let contentionDeadline: number | undefined;
     const executorExpired = (e: unknown): boolean => /closed connection/i.test(rejectionText(e));
     const retryExpiredExecutor = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
       for (;;) {
@@ -416,10 +501,14 @@ export class ServePlane {
       // error text - a crash-restart never silently skips eviction (no-fallbacks).
       const barrier = endpointRegistrationBarrier(authKv, this.config.space, {
         endpoint: MANAGER_ENDPOINT, instanceId: iid, opId: registrationOpId,
+        familyCopy: managerFamilyCopyFile(this.config.workspaceRoot, { space: this.config.space, endpoint: MANAGER_ENDPOINT, instanceId: iid }),
+        onFamilyReadComplete: logCredentialHistory,
         evict: auth ? makeManagerEndpointHolderEvictor({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth, log: (line) => console.error(line), unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }) : this.deps.openMeshUnverifiedEviction,
       });
       const spec = { endpoint: MANAGER_ENDPOINT, owner: DEV_OWNER, clusterDigests: [artifacts.closureDigest], protocol: { v: 1 as const } };
-      const { grant } = await registerServingInstance(recordsKv, {
+      // Another Manager of this space can be registering at the same moment, as after a restart of the computer.
+      contentionDeadline ??= Date.now() + CONTENTION_MS;
+      const { grant } = await registerAfterContention(() => registerServingInstance(recordsKv, {
         space: this.config.space, spec, instanceId: iid, registrant: { owner: DEV_OWNER }, authority, barrier, readClusterArtifact,
         // #1393: when a FOREIGN instance holds the endpoint governance slot, let core tell an
         // in-flight registration from one abandoned by a predecessor that died between its
@@ -428,8 +517,8 @@ export class ServePlane {
         // reopened past the slot's stamp.
         observeHolderGeneration: (holderInstanceId) =>
           readEndpointGateGeneration(authKv, { endpoint: MANAGER_ENDPOINT, instanceId: holderInstanceId }),
-        status: { connectors: [...this.connectorStatuses] },
-      });
+        status: { connectors: [...this.connectorStatuses], [SERVICE_SESSION_ANCHORS_FIELD]: firstAnchors },
+      }), contentionDeadline);
       const fence = serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId: iid });
       // Open mesh: NO mint - the §13.1 fence is issuance-only and nothing is ever issued, so the
       // gate keeps an empty `epcred` family; the serve connection below stays bare.
@@ -468,6 +557,8 @@ export class ServePlane {
       registration = await this.deps.withOpenServeConnection(completeRegistration).catch((e: unknown) => { throw this.deps.openMeshFrozenGateRefusal(e, iid); });
     }
     if (!registration) throw new Error("manager registration produced no serve authority");
+    this.sessionAnchorsRegistered = true;
+    sessionSigner.notePublished(firstAnchors);
     const { grant, creds, goalWriterCreds, sessionLedgerCreds } = registration;
     this.parts.goalWriter.goalWriterCreds = goalWriterCreds;
     this.sessionLedgerCreds = sessionLedgerCreds;
@@ -509,7 +600,9 @@ export class ServePlane {
     const observed = await fence.observe();
     if (observed === null)
       throw new Error(`the issuance gate for ${MANAGER_ENDPOINT}/${iid} vanished; the session-ledger cred cannot join its §13.1 revocation family`);
-    const creds = await mintCreds(auth, identity, "session-ledger");
+    // Pinned to the same registration instanceId: the rows this credential writes are the keys
+    // `sessionLedgerKeyAt` puts under this instance, so it can write its own sessions and no peer's.
+    const creds = await mintCreds(auth, identity, "session-ledger", { sessionLedger: { instanceId: iid } });
     const exp = inspectCredHealth(creds).exp;
     if (exp === undefined)
       throw new Error(`the session-ledger credential for ${MANAGER_ENDPOINT}/${iid} is unbounded; the §13.1 ledger row requires an expiry`);
@@ -526,23 +619,27 @@ export class ServePlane {
     return creds;
   }
 
-  /** #2073: dial the session-ledger's ONE standing connection - shared by the initial start and the
-   *  closed-connection recovery ({@link onSessionLedgerConnectionClosed}), the same shape {@link
-   *  dialGoalWriter} uses for its rail. The KV/JetStream clients the session plane opened from the
-   *  connection at start stay bound to it for this incarnation's life; a redial refreshes the
-   *  standing authenticator connection the credential renewal presents onto (mirroring `sw.creds`),
-   *  which is what a closed-connection fault on this rail needs restored. */
+  /** Bind the session-ledger connection and its KV together, both at startup and on recovery.
+   *  The session plane keeps its signer and bridges while the holder changes transports. */
   async dialSessionLedgerConnection(
-    sw: { nc: NatsConnection; creds?: string }, identity: Identity,
+    sw: SessionLedgerConnection, identity: Identity,
   ): Promise<void> {
     const nc = await this.deps.dial({
       ...((this.auth || this.remoteAuthority) ? standaloneConnectOpts({ creds: () => sw.creds!, tls: false }) : {}),
       inboxPrefix: `_INBOX_${identity.id}`,
       maxReconnectAttempts: -1,
     });
+    try {
+      const kv = await openSessionLedgerKv(nc, sessionsBucket(this.config.space));
+      if (this.leaseStopping) throw new Error("manager stopped while binding the session ledger");
+      sw.kv = kv;
+      sw.nc = nc;
+    } catch (e) {
+      await nc.close().catch(() => {});
+      throw e;
+    }
     nc.closed().then((err) => { void this.onSessionLedgerConnectionClosed(err ?? undefined); });
     this.parts.brokerTransport.trackTransport(nc);
-    sw.nc = nc;
   }
 
   /** #2073: the session-ledger rail's closed-connection fault, the same bounded shape {@link
@@ -586,39 +683,30 @@ export class ServePlane {
     const identity = (this.auth || this.remoteAuthority) ? this.sessionLedgerIdentity! : newIdentity();
     // The mutable holder captured by the authenticator (mirrors the goal-writer): a half-TTL renewal
     // updates `sw.creds` and the next (re)connect presents the refreshed credential.
-    const sw: { nc: NatsConnection; creds?: string } =
-      { nc: undefined as unknown as NatsConnection, creds: (this.auth || this.remoteAuthority) ? this.sessionLedgerCreds : undefined };
-    await this.dialSessionLedgerConnection(sw, identity);
-    const nc = sw.nc;
     const serveEpoch = this.serviceServe?.grant.epoch;
     if (serveEpoch === undefined)
       throw new Error("the manager session plane needs the serve grant epoch; registerManagerService must run first");
-    const ledgerKv = await openSessionLedgerKv(nc, sessionsBucket(this.config.space));
-    // The session signing key ROTATES. It used to be minted once here with a flat 24h window and
-    // handed back frozen forever, so a manager that stayed up past 24h lost its session plane
-    // permanently: every attach failed closed with "outside its validity window", and the only
-    // recovery was restarting the manager, which kills every live session. It happened three times
-    // in one day. Failing closed on an expired key is correct (SPEC 13.10); the defect was that
-    // nothing ever renewed the key, so the correct refusal became permanent.
-    //
-    // Renewal is driven from two places on purpose - a timer below, and opportunistically before
-    // each signature. A timer alone stops if the loop is starved or the host suspends; an
-    // opportunistic check alone never fires on an idle plane that must sign after a long quiet
-    // period. Expiry now requires both to fail at once.
-    const rotating = new RotatingSigner((seq, now) => {
-      const kp = newArtifactSigner();
-      const keyId = seq === 0
-        ? `mgr-sessions-${identity.id.slice(0, 12)}`
-        : `mgr-sessions-${identity.id.slice(0, 12)}-g${seq}`;
-      return {
-        keyId,
-        keyPair: kp,
-        anchor: generationAnchor({
-          keyId, publicKey: kp.publicKey, owner: MANAGER_ENDPOINT, roles: ["sessions"],
-          scope: { sessions: [MANAGER_ENDPOINT] }, now, ttlMs: SESSION_GRANT_MAX_TTL_MS,
-        }),
-      };
-    }, Date.now());
+    const sw = { creds: (this.auth || this.remoteAuthority) ? this.sessionLedgerCreds : undefined } as SessionLedgerConnection;
+    await this.dialSessionLedgerConnection(sw, identity);
+    // The session signing key rotates: a key that expired unattended took the whole session plane
+    // down until the manager was restarted, which kills every live session. Renewal is asked for
+    // from two places, a timer below and each signature, because a timer alone stops when the host
+    // suspends and a signature alone never comes on an idle plane.
+    const signer = this.sessionSigner ?? new ManagerSessionSigner(identity.id);
+    this.sessionSigner = signer;
+    if (!this.sessionAnchorsRegistered) {
+      // The registration carried no anchors for this key, so publish before anything is signed.
+      await this.publishSessionAnchors(signer.anchors());
+      this.sessionAnchorsRegistered = true;
+    }
+    const renew = (): void => {
+      void signer.renew((anchors) => this.publishSessionAnchors(anchors)).then(
+        (rotated) => {
+          if (rotated) console.error(`manager session signing key rotated to ${rotated}; its anchor was published before it signed, and earlier keys stay verifiable through their overlap`);
+        },
+        (error) => console.error(`! manager session signing key renewal did not publish its anchor, so the current key keeps signing until its window ends: ${rejectionText(error)}`),
+      );
+    };
     this.sessionPlane = new ManagerSessionPlane({
       space: this.config.space,
       // The session's serving identity is the persisted REGISTRATION instanceId, not the
@@ -626,15 +714,15 @@ export class ServePlane {
       // an ADVANCED epoch, so a client re-attaches by the same instance while the epoch fences the
       // old incarnation's sessions.
       serving: { instanceId: this.managerInstanceId, epoch: serveEpoch },
-      // Read through the rotator on EVERY use rather than capturing a key: signing takes the newest
-      // generation, and resolution accepts any generation still inside its overlap so an artifact
-      // signed a moment before a swap is not orphaned a moment after it.
+      // Read through the signer on every use rather than capturing a key: signing takes the newest
+      // published generation, and resolution accepts any generation still inside its overlap.
       signer: {
-        get keyId() { rotating.maybeRenew(Date.now()); return rotating.current().keyId; },
-        keyPair: { sign: (input: Uint8Array) => rotating.current().keyPair.sign(input) },
+        get keyId() { renew(); return signer.keyId; },
+        keyPair: { sign: (input: Uint8Array) => signer.sign(input) },
       },
-      resolveAnchor: (id) => rotating.resolve(id),
-      ledgerKv, ttlMs: SESSION_GRANT_MAX_TTL_MS,
+      resolveAnchor: (id) => signer.resolve(id),
+      get ledgerKv() { return sw.kv; },
+      ttlMs: SESSION_GRANT_MAX_TTL_MS,
       servingCredential: this.sessionServingCredentials(),
       ...(this.config.maxSessions !== undefined ? { maxSessions: this.config.maxSessions } : {}),
     });
@@ -642,14 +730,7 @@ export class ServePlane {
     // The belt to the signing path's braces: renew on a timer as well, so a plane that sits idle
     // for longer than a window still holds a live key when work finally arrives. Checked well
     // inside the renewal margin, unref'd so it never holds the process open.
-    const renewTimer = setInterval(() => {
-      const rotated = rotating.maybeRenew(Date.now());
-      if (rotated)
-        console.error(
-          `manager session signing key rotated to ${rotated} (previous generations stay verifiable ` +
-            `through their overlap; a key is never allowed to expire unattended)`,
-        );
-    }, 15 * 60 * 1000);
+    const renewTimer = setInterval(renew, 15 * 60 * 1000);
     renewTimer.unref?.();
     this.sessionKeyRenewTimer = renewTimer;
     console.error(`manager session plane standing (endpoint ${MANAGER_ENDPOINT}, epoch ${serveEpoch}, ${(this.auth || this.remoteAuthority) ? "scoped session-ledger cred, §13.1 family-staged" : "open/bare"})`);
@@ -764,6 +845,37 @@ export class ServePlane {
         this.sessionServingKeys.delete(credentialId);
       },
     };
+  }
+
+  /** Write the session anchors into this instance's own status, keeping every other field. It
+   *  runs over the one-shot scoped executor, or a bare connection on an open mesh, and is fenced on
+   *  this incarnation's epoch: a successor's registration makes it refuse. Throws when the write
+   *  did not land. */
+  private async publishSessionAnchors(anchors: readonly SignerAnchor[]): Promise<void> {
+    const epoch = this.serviceServe?.grant.epoch;
+    if (epoch === undefined) throw new Error("the manager has no serve grant; its session anchors have no status to ride in");
+    const instanceId = this.managerInstanceId;
+    const write = async ({ recordsKv, authKv }: { recordsKv: KV; authKv: KV }): Promise<void> => {
+      const key = recordStatusKey(RECORD_KINDS.svc, [MANAGER_ENDPOINT, instanceId]);
+      const stored = await recordsKv.get(key);
+      if (!stored || stored.operation !== "PUT") throw new Error(`the service status of ${MANAGER_ENDPOINT}/${instanceId} is absent`);
+      const status = parseServiceStatus(decodeRecordJson(stored.value, key));
+      if (status.epoch !== epoch) throw new Error(`the service status of ${MANAGER_ENDPOINT}/${instanceId} is at epoch ${status.epoch}, not this manager's ${epoch}`);
+      await writeServiceStatus(recordsKv, {
+        endpoint: MANAGER_ENDPOINT, instanceId, epoch,
+        status: { ...status, [SERVICE_SESSION_ANCHORS_FIELD]: anchors },
+        expectedStatusRevision: stored.revision,
+        readProcessEpoch: async () => {
+          const gate = await serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId }).observe();
+          if (gate === null) throw new Error(`no issuance gate for ${MANAGER_ENDPOINT}/${instanceId}`);
+          return gate.processEpoch;
+        },
+      });
+    };
+    if (this.auth || this.remoteAuthority) await this.deps.withEndpointServeExecutor(write);
+    else await this.deps.withOpenServeConnection(write);
+    // The status now names these keys and no others, whoever asked for the write.
+    this.sessionSigner?.notePublished(anchors);
   }
 
   /** Tear the session plane down (best-effort, both exit paths): end every live bridge with the

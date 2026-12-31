@@ -1,0 +1,1 @@
+smoke:manager-claude-session-proof

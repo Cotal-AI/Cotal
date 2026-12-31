@@ -2,9 +2,11 @@ import { join } from "node:path";
 import { lstatSync, readFileSync } from "node:fs";
 import {
   assertLifecycleToken,
+  credentialIdOf,
   credsFromJwt,
   admissionSnapshot,
   revocationSnapshot,
+  writeSecretFileAtomic,
   type RemoteRunRevokeRequest,
   type RemoteRunCancelRequest,
   type RemoteRunCancelResult,
@@ -15,14 +17,20 @@ import {
   mintLifecycleUid,
   newIdentity,
   parseGoalIndexEntry,
+  parseOptionalRootExpiresAt,
   parseRemoteManagedAgentRuntimeResult,
   remoteManagerActors,
+  remoteManagerKeeperPrincipal,
+  remoteManagerRegistrationProof,
   remoteManagerParticipationAuthorizationRequest as coreParticipationAuthorizationRequest,
   remoteManagerParticipationAuthorized as coreParticipationAuthorized,
   REMOTE_MANAGER_IDENTITY_NAMES,
+  REMOTE_RETAINED_AGENT_REFUSAL_REASONS,
   type Identity,
   type RemoteManagerAdminAuthorizationRequest,
   type RemoteManagerAdminAuthorizationResult,
+  type RemoteManagerSkillsAuthorizationRequest,
+  type RemoteManagerSkillsAuthorizationResult,
   type RemoteManagerParticipationAuthorizationRequest,
   type RemoteManagerParticipationAuthorizationResult,
   type RemoteManagerAuthorityMaterial,
@@ -37,14 +45,17 @@ import {
   type RemoteManagedAgentPrepareRetirementResult,
   type RemoteManagedAgentRuntimeRequest,
   type RemoteManagedAgentRuntimeResult,
+  type RemoteRetainedAgentRefusalReason,
+  type RemoteRetainedAgentRefusalResult,
+  type RemoteRetainedAgentValidationAnswer,
   type RemoteRetainedAgentValidationRequest,
-  type RemoteRetainedAgentValidationResult,
   type RemoteRunAdmissionRequest,
   type RemoteRunAdmissionResult,
   type RemoteRunAttemptRequest,
   type RemoteRunAttemptResult,
   type RunAdmission,
   type RetainedAgentAuthority,
+  sessionTransferOf,
 } from "@cotal-ai/core";
 import { claimIdentityRecord, identityOf, spaceKey } from "@cotal-ai/workspace";
 import type { RunHostingContext } from "./run-hosting.js";
@@ -283,6 +294,25 @@ export function remoteManagerAdminAuthorized(
   return result.authorized;
 }
 
+export function remoteManagerSkillsAuthorizationRequest(
+  state: RemoteManagerIdentityState, proof: string, epoch: number, subject: string,
+): RemoteManagerSkillsAuthorizationRequest {
+  return { v: 1, kind: "manager-skills-authorization", space: state.space, actor: "cli", instanceId: state.instanceId,
+    managerLifecycleUid: state.lifecycleUid, requestId: mintLifecycleUid(), registrationProof: proof, serveEpoch: epoch,
+    identities: publicIdentities(state), subject };
+}
+
+export function remoteManagerSkillsAuthorized(
+  result: RemoteManagerSkillsAuthorizationResult, request: RemoteManagerSkillsAuthorizationRequest, owner: string,
+): boolean {
+  exactKeys(result, [...Object.keys(request), "owner", "authorized"], "skills authorization");
+  for (const key of Object.keys(request) as (keyof RemoteManagerSkillsAuthorizationRequest)[]) {
+    if (JSON.stringify(result[key]) !== JSON.stringify(request[key])) throw new Error("Skills authorization returned different request coordinates.");
+  }
+  if (result.owner !== owner || typeof result.authorized !== "boolean") throw new Error("Skills authorization returned an invalid decision.");
+  return result.authorized;
+}
+
 export function remoteManagerParticipationAuthorizationRequest(
   state: RemoteManagerIdentityState,
   actor: string,
@@ -344,8 +374,15 @@ export function loadRemoteManagerInstanceId(root: string, space: string): string
 }
 
 /** Load or create one participant-owned manager lifecycle identity. Private seeds never leave it. */
-export function loadOrCreateRemoteManagerIdentity(root: string, space: string): RemoteManagerIdentityState {
-  return claimIdentityRecord(stateFile(root, space), "the remote manager authority state", remoteManagerStateOf(space), () => ({
+export function loadOrCreateRemoteManagerIdentity(root: string, space: string, beforeCreate?: () => void): RemoteManagerIdentityState {
+  return claimIdentityRecord(stateFile(root, space), "the remote manager authority state", remoteManagerStateOf(space), () => {
+    beforeCreate?.();
+    return newRemoteManagerIdentity(space);
+  });
+}
+
+function newRemoteManagerIdentity(space: string): RemoteManagerIdentityState {
+  return {
     v: 1,
     space,
     instanceId: mintLifecycleUid(),
@@ -357,16 +394,59 @@ export function loadOrCreateRemoteManagerIdentity(root: string, space: string): 
       goalWriter: newIdentity(),
       sessionLedger: newIdentity(),
     },
-  }));
+  };
+}
+
+/**
+ * Load this computer's Manager identity and make its first authority request, `prepare`. The space may
+ * answer that it ended this instance together with the person's access (`instance-retired`). Nothing is
+ * ever issued to that instance again, so the recorded identity is replaced by a new one, once, and the
+ * new one asks. Everything after that is an ordinary first registration. `ended` runs before the new
+ * identity is recorded, `replaced` after it and before the new one asks.
+ *
+ * `asksAnew` answers whether a person chose to register this computer again and this refusal is one that a
+ * new identity may settle. The new identity asks first then. Unless the space accepts it, the recorded one
+ * stays, and the space's answer to the new one is the refusal.
+ */
+export async function prepareRemoteManager<T>(args: {
+  root: string;
+  space: string;
+  beforeCreate?: () => void;
+  ended?: () => Promise<void>;
+  replaced?: () => Promise<void>;
+  asksAnew?: (error: unknown) => boolean;
+  prepare: (state: RemoteManagerIdentityState) => Promise<T>;
+}): Promise<{ state: RemoteManagerIdentityState; material: T }> {
+  const { root, space, prepare } = args;
+  const state = loadOrCreateRemoteManagerIdentity(root, space, args.beforeCreate);
+  const replace = async (next: RemoteManagerIdentityState) => {
+    await args.ended?.();
+    if (loadRemoteManagerInstanceId(root, space) !== state.instanceId)
+      throw new Error("the recorded remote Manager identity changed while it was being replaced");
+    writeSecretFileAtomic(stateFile(root, space), JSON.stringify(next, null, 2));
+    await args.replaced?.();
+  };
+  try { return { state, material: await prepare(state) }; }
+  catch (error) {
+    if ((error as { refusal?: unknown } | null)?.refusal !== "instance-retired") {
+      if (!args.asksAnew?.(error)) throw error;
+      const next = newRemoteManagerIdentity(space), material = await prepare(next);
+      await replace(next);
+      return { state: next, material };
+    }
+  }
+  const next = newRemoteManagerIdentity(space);
+  await replace(next);
+  return { state: next, material: await prepare(next) };
 }
 
 export function remoteManagerAuthorityRequest(
   state: RemoteManagerIdentityState,
   actor: string,
   operation: RemoteManagerAuthorityRequest["operation"],
-  coordinates: Pick<RemoteManagerAuthorityRequest, "registrationProof" | "contractArtifacts" | "session" | "retirement" | "transferReader"> = {},
+  coordinates: Pick<RemoteManagerAuthorityRequest, "registrationProof" | "contractArtifacts" | "session" | "retirement" | "transferReader" | "serveEpoch" | "keeper" | "managerCapabilityAuthorizationVersion"> = {},
 ): RemoteManagerAuthorityRequest {
-  const { registrationProof, contractArtifacts, session, retirement, transferReader } = coordinates;
+  const { registrationProof, contractArtifacts, session, retirement, transferReader, serveEpoch, keeper, managerCapabilityAuthorizationVersion } = coordinates;
   const requestId = `${operation}${mintLifecycleUid()}`;
   return {
     v: 1,
@@ -382,6 +462,9 @@ export function remoteManagerAuthorityRequest(
     ...(session ? { session } : {}),
     ...(retirement ? { retirement } : {}),
     ...(transferReader ? { transferReader } : {}),
+    ...(serveEpoch !== undefined ? { serveEpoch } : {}),
+    ...(keeper ? { keeper } : {}),
+    ...(operation === "activate" && managerCapabilityAuthorizationVersion === 1 ? { managerCapabilityAuthorizationVersion } : {}),
     identities: publicIdentities(state),
   };
 }
@@ -478,6 +561,7 @@ export function remoteRetainedAgentValidationRequest(
   target: { owner: string; actor: string; lifecycleUid: string },
   actorToken: string,
   sentinelCreds: string,
+  includeRootExpiresAt?: boolean,
 ): RemoteRetainedAgentValidationRequest {
   return {
     v: 1,
@@ -493,6 +577,7 @@ export function remoteRetainedAgentValidationRequest(
     target,
     actorToken,
     sentinelCreds,
+    ...(includeRootExpiresAt !== undefined ? { includeRootExpiresAt } : {}),
   };
 }
 
@@ -507,24 +592,58 @@ export function currentRegistrationProof(material: RemoteManagerAuthorityMateria
   return proof;
 }
 
-/** Bind a host result back to every request coordinate before Manager consumes its authority row. */
-export function retainedAgentAuthority(
-  result: RemoteRetainedAgentValidationResult,
+const RETAINED_VALIDATION_COORDINATE_KEYS = [
+  "actor", "instanceId", "kind", "managerLifecycleUid", "owner",
+  "registrationProof", "requestId", "serveEpoch", "space", "target", "v",
+] as const;
+
+/** Typed refusal returned by the host for a retained-agent validation request. Callers inspect
+ *  `reason` and `lifecycleUid` directly rather than matching on error text. */
+export class RetainedAgentRefusalError extends Error {
+  readonly seat: string;
+  readonly lifecycleUid: string;
+  readonly reason: RemoteRetainedAgentRefusalReason;
+  constructor(readonly refusal: RemoteRetainedAgentRefusalResult) {
+    const seat = `${refusal.target.owner}.${refusal.target.actor}`;
+    super(`retained agent validation refused for ${seat} (lifecycle ${refusal.target.lifecycleUid}): ${refusal.reason}`);
+    this.name = "RetainedAgentRefusalError";
+    this.seat = seat;
+    this.lifecycleUid = refusal.target.lifecycleUid;
+    this.reason = refusal.reason;
+  }
+}
+
+function sameRetainedValidationCoordinates(
+  result: RemoteRetainedAgentValidationAnswer,
   request: RemoteRetainedAgentValidationRequest,
-): RetainedAgentAuthority {
-  exactKeys(result, [
-    "actor", "authority", "instanceId", "kind", "managerLifecycleUid", "owner",
-    "registrationProof", "requestId", "serveEpoch", "space", "target", "v",
-  ], "manager retained-agent validation");
-  if (result.v !== 1 || result.kind !== "manager-retained-agent-validation" ||
-      result.space !== request.space || result.actor !== request.actor || result.instanceId !== request.instanceId ||
-      result.managerLifecycleUid !== request.managerLifecycleUid || result.requestId !== request.requestId ||
-      result.registrationProof !== request.registrationProof || result.serveEpoch !== request.serveEpoch ||
-      JSON.stringify(result.target) !== JSON.stringify(request.target) || result.owner !== request.target.owner)
+): boolean {
+  return result.v === 1 &&
+    result.space === request.space && result.actor === request.actor && result.instanceId === request.instanceId &&
+    result.managerLifecycleUid === request.managerLifecycleUid && result.requestId === request.requestId &&
+    result.registrationProof === request.registrationProof && result.serveEpoch === request.serveEpoch &&
+    JSON.stringify(result.target) === JSON.stringify(request.target) && result.owner === request.target.owner;
+}
+
+/** Bind a host retained-validation answer (authority or closed typed refusal) to every request coordinate. */
+export function retainedAgentValidationAnswer(
+  result: RemoteRetainedAgentValidationAnswer,
+  request: RemoteRetainedAgentValidationRequest,
+): { ok: true; authority: RetainedAgentAuthority } | { ok: false; refusal: RemoteRetainedAgentRefusalResult } {
+  if (result !== null && typeof result === "object" && !Array.isArray(result) && result.kind === "manager-retained-agent-refusal") {
+    exactKeys(result, [...RETAINED_VALIDATION_COORDINATE_KEYS, "reason"], "manager retained-agent validation");
+    if (!sameRetainedValidationCoordinates(result, request))
+      throw new Error("manager retained-agent validation returned different lifecycle or target coordinates");
+    if (typeof result.reason !== "string" || !(REMOTE_RETAINED_AGENT_REFUSAL_REASONS as readonly string[]).includes(result.reason))
+      throw new Error("manager retained-agent validation returned an invalid refusal reason");
+    return { ok: false, refusal: result };
+  }
+  exactKeys(result, [...RETAINED_VALIDATION_COORDINATE_KEYS, "authority"], "manager retained-agent validation");
+  if (result.kind !== "manager-retained-agent-validation" || !sameRetainedValidationCoordinates(result, request))
     throw new Error("manager retained-agent validation returned different lifecycle or target coordinates");
   const authority = result.authority;
   if (!authority || typeof authority !== "object" || Array.isArray(authority) ||
-      Object.keys(authority).some((key) => !["owner", "actor", "lifecycleUid", "scope", "allowSubscribe", "allowPublish", "role", "parent"].includes(key)) ||
+      Object.keys(authority).some((key) => !["owner", "actor", "lifecycleUid", "scope", "allowSubscribe", "allowPublish", "role", "parent", "rootExpiresAt", "channelProfile"].includes(key)) ||
+      (Object.hasOwn(authority, "channelProfile") && authority.channelProfile !== "service-checked") ||
       authority.owner !== request.target.owner || authority.actor !== request.target.actor ||
       authority.lifecycleUid !== request.target.lifecycleUid || !Array.isArray(authority.scope) ||
       !authority.scope.every((value) => typeof value === "string") ||
@@ -533,7 +652,21 @@ export function retainedAgentAuthority(
       (authority.role !== undefined && typeof authority.role !== "string") ||
       (authority.parent !== undefined && typeof authority.parent !== "string"))
     throw new Error("manager retained-agent validation returned an invalid or replacement authority");
-  return authority;
+  parseOptionalRootExpiresAt(authority.rootExpiresAt, "retained agent authority");
+  if (Object.hasOwn(authority, "rootExpiresAt") && request.includeRootExpiresAt !== true)
+    throw new Error("manager retained-agent validation returned an expiry that was not requested");
+  return { ok: true, authority };
+}
+
+/** Bind a host result back to every request coordinate before Manager consumes its authority row.
+ *  Throws {@link RetainedAgentRefusalError} on a closed typed refusal. */
+export function retainedAgentAuthority(
+  result: RemoteRetainedAgentValidationAnswer,
+  request: RemoteRetainedAgentValidationRequest,
+): RetainedAgentAuthority {
+  const answer = retainedAgentValidationAnswer(result, request);
+  if (!answer.ok) throw new RetainedAgentRefusalError(answer.refusal);
+  return answer.authority;
 }
 
 export function remoteManagerGoalIndexScanRequest(
@@ -746,7 +879,18 @@ export function remoteManagedAgentEnrollmentMaterial(
     throw new Error("managed agent enrollment returned different lifecycle, request, or owner coordinates");
   const m = result.material;
   const materialKeys = ["owner", "actor", "lifecycleUid", "sentinelCreds", "subscribe", "allowSubscribe", "allowPublish", "agentBearerExchangeUrl"];
-  exactKeys(m, materialKeys, "managed agent enrollment material");
+  if (!m || typeof m !== "object" || Array.isArray(m))
+    throw new Error("managed agent enrollment material returned a non-closed result");
+  const { rootExpiresAt, channelProfile, receiver, ...rest } = m;
+  exactKeys(rest, materialKeys, "managed agent enrollment material");
+  parseOptionalRootExpiresAt(rootExpiresAt, "managed agent enrollment material");
+  if (Object.hasOwn(m, "channelProfile") && channelProfile !== "service-checked")
+    throw new Error("Managed agent enrollment returned an unsupported channel profile. Update the issuer and Manager before starting this agent.");
+  // The receiver the host recorded comes with the source's name of a session transfer and with no other (SPEC 13.22).
+  const source = sessionTransferOf(request.target.actor)?.side === "out";
+  if (source ? !receiver : receiver !== undefined)
+    throw new Error(`managed agent enrollment returned ${source ? "no" : "a"} session transfer receiver for "${request.target.actor}"`);
+  if (receiver !== undefined) exactKeys(receiver, ["transfer", "owner", "instanceId", "lifecycleUid"], "session transfer receiver");
   // The envelope owner and the material owner are the SAME authority. A result that disagreed with
   // itself would let one field name the audited owner and the other the owner actually granted.
   if (m.owner !== result.owner)
@@ -874,4 +1018,46 @@ export function remoteManagedAgentRuntimeState(
   request: RemoteManagedAgentRuntimeRequest,
 ): RemoteManagedAgentRuntimeResult {
   return parseRemoteManagedAgentRuntimeResult(result, request);
+}
+
+/** Issue and verify-evict host-ledgered `presenceKeeper` credentials for a remote Manager. */
+export function remotePresenceKeeperAuthority(args: {
+  state: RemoteManagerIdentityState;
+  owner: string;
+  call: (request: RemoteManagerAuthorityRequest) => Promise<RemoteManagerAuthorityMaterial>;
+  maintain: (request: RemoteManagerMaintenanceRequest) => Promise<RemoteManagerMaintenanceResult>;
+}) {
+  const { state, owner, call, maintain } = args;
+  const proof = remoteManagerRegistrationProof(owner, state);
+  return {
+    keepPresence: async ({ identity, target, serveEpoch }: {
+      identity: Identity;
+      target: { owner: string; actor: string; lifecycleUid: string };
+      serveEpoch: number;
+    }): Promise<{ creds: string; credentialId: string; holderPrincipal: string; exp: number }> => {
+      const request = remoteManagerAuthorityRequest(state, "cli", "keepPresence", {
+        registrationProof: proof,
+        serveEpoch,
+        keeper: { id: identity.id, target },
+      });
+      const material = await call(request);
+      if (material.operation !== "keepPresence" || material.owner !== owner || material.serveEpoch !== serveEpoch ||
+          JSON.stringify(material.keeper) !== JSON.stringify(request.keeper) ||
+          Object.keys(material.credentials).join(",") !== "presenceKeeper")
+        throw new Error("manager-service presence keeper returned different target or epoch coordinates");
+      const entry = material.credentials.presenceKeeper!;
+      const creds = materialCredential(material, "presenceKeeper", identity);
+      return {
+        creds,
+        credentialId: credentialIdOf(entry.jwt),
+        holderPrincipal: remoteManagerKeeperPrincipal(owner, state.instanceId, target.actor),
+        exp: entry.exp,
+      };
+    },
+    evictPresenceKeeper: async (holderPrincipal: string): Promise<boolean> => {
+      const request = remoteManagerMaintenanceRequest(state, "cli", "evict-family-principal", state.instanceId, [holderPrincipal]);
+      const result = remoteManagerMaintenanceResult(await maintain(request), request, owner);
+      return result.evictions?.[0]?.verifiedGone === true;
+    },
+  };
 }

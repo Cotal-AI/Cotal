@@ -4,7 +4,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import type { KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { remoteStandingTimeLeft } from "./credential-renewal.js";
+import { OVER_STANDING_BUDGET, remoteStandingTimeLeft } from "./credential-renewal.js";
 import { withScopedEndpoint } from "./endpoint-evict.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import { withTimeout } from "./manager-timeout.js";
@@ -13,6 +13,10 @@ import type { ManagerParts } from "./manager-parts.js";
 import { appendStaticCredentialRow, recordSlotCredential, staticLifecycleTransport } from "./static-lifecycle.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+
+/** Close a one-shot connection whose requests are all answered. Its user does not wait for the teardown, which takes two
+ *  more round trips to the broker. */
+const closeLater = (nc: NatsConnection): void => { void drainAndClose(nc).catch(() => {}); };
 
 /** What {@link BrokerTransport} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
@@ -71,7 +75,7 @@ export class BrokerTransport {
     const ms = remoteStandingTimeLeft(deadline);
     const pending = this.deps.dialViaManager({ ...opts, timeout: ms });
     try {
-      const nc = await withTimeout(pending, ms, "remote manager standing dial exceeded its 10000ms aggregate budget");
+      const nc = await withTimeout(pending, ms, `remote manager standing dial ${OVER_STANDING_BUDGET}`);
       remoteStandingTimeLeft(deadline);
       if (this.leaseStopping) throw new Error("manager stopped while a remote standing dial was in flight");
       return nc;
@@ -105,15 +109,19 @@ export class BrokerTransport {
     if (handle) void handle.stop().catch((e) => console.error(`! remote manager discarded serve candidate cleanup: ${rejectionText(e)}`));
   }
 
+  isDown(nc: NatsConnection): boolean { return nc.isClosed() || this.transportDown.has(nc); }
+
   /** Track a dedicated connection's transport into {@link transportDown} from the first moment:
    *  nats.js reports `disconnect` when the socket drops and `reconnect` only after it has re-sent the
    *  connection's subscriptions. If the status stream itself fails, the transport can no longer be
    *  observed, so it counts as down. */
-  trackTransport(nc: NatsConnection): void {
+  trackTransport(nc: NatsConnection, changed?: (connected: boolean) => void): void {
     void (async () => {
       for await (const st of nc.status()) {
-        if (st.type === "disconnect") this.transportDown.add(nc);
-        else if (st.type === "reconnect") this.transportDown.delete(nc);
+        if (st.type === "disconnect") {
+          this.transportDown.add(nc);
+          changed?.(false);
+        } else if (st.type === "reconnect" && this.transportDown.delete(nc)) changed?.(true);
       }
     })().catch(() => this.transportDown.add(nc));
   }
@@ -138,7 +146,7 @@ export class BrokerTransport {
       const authKv = await kvm.open(epAuthBucket(this.config.space));
       return await fn(staticLifecycleTransport(recordsKv, authKv));
     } finally {
-      await drainAndClose(nc);
+      closeLater(nc);
     }
   }
 
@@ -152,9 +160,9 @@ export class BrokerTransport {
     const nc = await this.deps.dialViaManager({ ...standaloneConnectOpts({ creds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 });
     try {
       const kvm = new Kvm(nc);
-      return await fn(await bindIssuedStores(kvm, await jetstreamManager(nc), this.config.space));
+      return await fn(await bindIssuedStores(kvm, await jetstreamManager(nc, { checkAPI: false }), this.config.space));
     } finally {
-      await drainAndClose(nc);
+      closeLater(nc);
     }
   }
 

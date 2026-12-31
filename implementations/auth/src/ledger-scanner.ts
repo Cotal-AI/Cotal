@@ -62,11 +62,11 @@
  *    class, excluded by the one-plane-per-space composition; a foreign re-resolution of the name is
  *    made loud by the per-message filter validation in the drain.
  */
-import { jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
+import { jetstream, type JetStreamClient } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { EpEnvelopeError, assertInboxConnId, assertLifecycleToken, endpointToken, epAuthBucket, type PlaneConnTuple } from "@cotal-ai/core";
+import { EpEnvelopeError, assertInboxConnId, assertLifecycleToken, connectionRecordPrefix, endpointToken, epAuthBucket, parseAgentUid, type PlaneConnTuple } from "@cotal-ai/core";
 import { openAuthorityClient, type AuthorityClient } from "./authority-client.js";
-import { drainLiteralConsumer, type LiteralConsumerProbe } from "./literal-consumer.js";
+import { drainLiteralConsumer, lazyScannerManager, type LiteralConsumerProbe } from "./literal-consumer.js";
 import { guardedScan, type ScanGuard } from "./plane-claim.js";
 import { serializedFor } from "./serialized.js";
 import type { ServiceKeys } from "./store.js";
@@ -79,6 +79,13 @@ const SCANNER_CONSUMER_NAME = "cotal-ledger-scan";
 /** fact-5 ENFORCED (panel HIGH): the serialization critical section for a space's literal consumer
  *  name lives at MODULE level, keyed by space, shared by every instance for that space. */
 const SPACE_SCAN_CHAINS = new Map<string, Promise<unknown>>();
+
+/** One permanent agent ID, which has no dot and no wildcard, so it forms exactly one key segment. */
+function assertAgentUidSegment(v: string): string {
+  try { return parseAgentUid(v); } catch {
+    throw new EpEnvelopeError("failed-precondition", `the sealed scanner's agent ID ${JSON.stringify(v)} is not a canonical permanent agent ID (SPEC 13.9)`);
+  }
+}
 
 /** One KV key segment (no dots — the separator — no wildcards): the closed ops validate every
  *  id token before it forms a filter, so a dot/wildcard can never widen the scan. */
@@ -99,6 +106,8 @@ export interface RawScanEntry {
   data: Uint8Array;
   seq: number;
   op: string | undefined;
+  /** The `Nats-Marker-Reason` header value, or undefined: `MaxAge` on the marker a per-message TTL leaves. */
+  markerReason: string | undefined;
 }
 
 /** The sealed auth-ledger scanner: CLOSED, validated ops only — no raw prefix, no NATS/JS handle,
@@ -109,6 +118,13 @@ export interface AuthLedgerScanner {
   /** LastPerSubject over `cred.<lifecycleUid>.>` — the current last of every credential row in the
    *  agent family (markers included). */
   scanCredentialFamily(lifecycleUid: string): Promise<RawScanEntry[]>;
+  /** LastPerSubject over `cred.>`: the current last of every credential row in the space, root rows
+   *  and the handle and session rows derived from them alike, markers included, whichever lifecycle
+   *  index does or does not name it. */
+  scanCredentialRoots(): Promise<RawScanEntry[]>;
+  /** LastPerSubject over `agentlinkjournal.<agentUid>.>`: every link journal of one permanent ID,
+   *  under whatever actor alias or lifecycle each names (markers included). */
+  scanAgentLinkJournals(agentUid: string): Promise<RawScanEntry[]>;
   /** LastPerSubject over one endpoint instance's `epcred.<endpoint>.<instanceId>.>` family. */
   scanEndpointCredentialFamily(endpoint: string, instanceId: string): Promise<RawScanEntry[]>;
   /** LastPerSubject over `bysrc.<issuerKeyId>.<id>.>` — the current last of every lineage-index row
@@ -122,6 +138,10 @@ export interface AuthLedgerScanner {
    *  this instance's ONE literal consumer name + lock with the credential-ledger scans (fact-5:
    *  auth-ledger and session operations are one scanner over the one auth stream). */
   scanSessions(): Promise<RawScanEntry[]>;
+  /** LastPerSubject over `conn.<lifecycleUid>.<credentialId>.>` — the connection records of one
+   *  credential (markers included). A longer credential id that shares the prefix is also returned;
+   *  `listConnectionRecords` tells them apart. */
+  scanConnectionRecords(lifecycleUid: string, credentialId: string): Promise<RawScanEntry[]>;
   /** Tear down the owned credential+connection. */
   close(): Promise<void>;
 }
@@ -152,6 +172,8 @@ export interface LedgerScannerCandidate {
   tuple: PlaneConnTuple;
   /** Resolves when the non-reconnecting connection is permanently gone (the fencing signal). */
   gone: Promise<void>;
+  /** The fixed class of the error that closed the connection. */
+  closeClass: Promise<string>;
   /** WINNER-ONLY, once: build the branded sealed scanner, its every scan wrapped in the plane
    *  guard (claim re-validated before AND after, inside the serialized critical section). */
   activate(guard: ScanGuard): AuthLedgerScanner;
@@ -185,6 +207,7 @@ export async function openAuthLedgerScannerCandidate(opts: {
   return {
     tuple: client.tuple,
     gone: client.gone,
+    closeClass: client.closeClass,
     activate: (guard: ScanGuard): AuthLedgerScanner => {
       if (closed) throw new EpEnvelopeError("failed-precondition", "this auth-ledger scanner candidate is closed (a losing plane open never activates)");
       if (activated) throw new EpEnvelopeError("failed-precondition", "this auth-ledger scanner candidate is already activated (one branded scanner per candidate)");
@@ -213,9 +236,8 @@ function buildScanner(nc: NatsConnection, space: string, onClose: () => Promise<
   const bucket = epAuthBucket(space);
   const stream = `KV_${bucket}`;
   const keyPrefixLen = `$KV.${bucket}.`.length;
-  let jsmP: Promise<JetStreamManager> | undefined;
   let jsRef: JetStreamClient | undefined;
-  const jsmOf = (): Promise<JetStreamManager> => (jsmP ??= jetstreamManager(nc));
+  const jsmOf = lazyScannerManager(nc);
   const jsOf = (): JetStreamClient => (jsRef ??= jetstream(nc));
 
   // Serialize every scan over the shared literal consumer name on the MODULE-LEVEL per-space
@@ -230,7 +252,7 @@ function buildScanner(nc: NatsConnection, space: string, onClose: () => Promise<
       label: "the sealed scanner", stream, name: SCANNER_CONSUMER_NAME, filter: `$KV.${bucket}.${prefix}>`, probe,
     });
     const out: RawScanEntry[] = [];
-    for (const [subject, v] of latest) out.push({ key: subject.slice(keyPrefixLen), data: v.data, seq: v.seq, op: v.op });
+    for (const [subject, v] of latest) out.push({ key: subject.slice(keyPrefixLen), data: v.data, seq: v.seq, op: v.op, markerReason: v.markerReason });
     return out;
   };
 
@@ -241,12 +263,17 @@ function buildScanner(nc: NatsConnection, space: string, onClose: () => Promise<
     scanManagerGates: () => serialized(() => guardedScan(guard, () => scanOnce("epgate.manager."))),
     scanCredentialFamily: (lifecycleUid: string) =>
       serialized(() => guardedScan(guard, () => scanOnce(`cred.${assertLifecycleToken(lifecycleUid)}.`))),
+    scanCredentialRoots: () => serialized(() => guardedScan(guard, () => scanOnce("cred."))),
+    scanAgentLinkJournals: (agentUid: string) =>
+      serialized(() => guardedScan(guard, () => scanOnce(`agentlinkjournal.${assertAgentUidSegment(agentUid)}.`))),
     scanEndpointCredentialFamily: (endpoint: string, instanceId: string) =>
       serialized(() => guardedScan(guard, () => scanOnce(`epcred.${endpointToken(endpoint)}.${assertLifecycleToken(instanceId, "instanceId")}.`))),
     scanBysrc: (issuerKeyId: string, id: string) =>
       serialized(() => guardedScan(guard, () => scanOnce(`bysrc.${assertSegment(issuerKeyId, "issuerKeyId")}.${assertSegment(id, "handle id")}.`))),
     scanStageFamily: () => serialized(() => guardedScan(guard, () => scanOnce("stage."))),
     scanSessions: () => serialized(() => guardedScan(guard, () => scanOnce("session."))),
+    scanConnectionRecords: (lifecycleUid: string, credentialId: string) =>
+      serialized(() => guardedScan(guard, () => scanOnce(connectionRecordPrefix(lifecycleUid, credentialId)))),
     close: onClose,
   });
   // BRAND the scanner with its exact space so the barrier registry's assertScannerSpace can reject a

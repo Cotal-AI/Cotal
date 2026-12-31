@@ -5,7 +5,8 @@
  * (instanceId,epoch) seen-set for duplicate reporting, non-terminal invalid frames, and the
  * adversarial probes the review round required (wrong-endpoint/same-id scatter, invalid-then-valid,
  * invalid-last-pending, repeated churn/late => duplicate, stale-epoch / wrong-instance / no-responder
- * calls, all-rail cast deadline, timer-bound deadline).
+ * calls, all-rail cast deadline, timer-bound deadline), and a `one` reply that arrives after the wall
+ * clock jumped, as when the computer slept while the call waited.
  *
  * Responders read the caller triple + nonce off the request SUBJECT (never the body), like a real
  * serve responder, and reply via epReplySubject. One subscriber on the `all` rail emits the crafted
@@ -21,7 +22,7 @@ import { connect, headers } from "@nats-io/transport-node";
 import type { NatsConnection, Subscription } from "@nats-io/transport-node";
 import {
   isReachable, EpEnvelopeError, respondedButUnbound, EP_UNBOUND_RESPONDER, unansweredRequest, registryReadFailed, EP_UNANSWERED,
-  compileContract,
+  compileContract, EP_BIND_REFUSED, replyRefusedBeforeEffect, type EpError,
   parseEpSubject, epReplySubject, epeSubject, spacePrefix,
   epCall, epCast, epWatchEvents, epScatter,
   type EpCaller, type EpVerbOp, type ParsedEpRequest, type FrozenInstance, type EpAttributedEvent,
@@ -61,11 +62,11 @@ const okReconcile = (m: Record<string, number>) => async () => new Map(Object.en
 // One crafted reply for a simulated instance. `endpoint` overrides the responder endpoint (the
 // wrong-endpoint probe); `ok:false` sends a structured app error; malformed `data` fails the boundary;
 // `status` forges a NATS status header (the 503-spoof probe) on the responder's OWN normal subject.
-interface CraftedReply { instanceId: string; epoch: number; ok: boolean; data?: unknown; endpoint?: string; delayMs?: number; status?: number }
+interface CraftedReply { instanceId: string; epoch: number; ok: boolean; data?: unknown; error?: EpError; endpoint?: string; delayMs?: number; status?: number }
 function publishReply(nc: NatsConnection, req: ParsedEpRequest, requestId: string, r: CraftedReply) {
   const subject = epReplySubject(SPACE, { endpoint: r.endpoint ?? req.endpoint, instanceId: r.instanceId, epoch: r.epoch, caller: req.caller, nonce: req.nonce });
   const env = r.ok ? { v: 1, id: requestId, ok: true, ...(r.data !== undefined ? { data: r.data } : {}) }
-                   : { v: 1, id: requestId, ok: false, error: { code: "failed-precondition", message: "app said no" } };
+                   : { v: 1, id: requestId, ok: false, error: r.error ?? { code: "failed-precondition", message: "app said no" } };
   nc.publish(subject, enc.encode(JSON.stringify(env)), r.status !== undefined ? { headers: headers(r.status, "No Responders") } : undefined);
 }
 function respond(nc: NatsConnection, filter: string, batch: (req: ParsedEpRequest, requestId: string, replyExpected: boolean) => CraftedReply[]): Subscription {
@@ -341,6 +342,41 @@ try {
       e instanceof Error && /SUCCESSOR/.test(e.message) && !/SUPERSEDED incarnation/.test(e.message), e instanceof Error ? e.message.slice(0, 200) : e);
   }
   {
+    const boundTo = { instanceId: IID, epoch: 3 };
+    const servedBy = { instanceId: IID, epoch: 9 };
+    const error = { code: "expired", message: "the bound incarnation is different", outcome: "not-executed" } as const;
+    const marked = { ...error, details: [{ kind: EP_BIND_REFUSED, endpoint: ENDPOINT, command: "ping", boundTo, servedBy }] };
+    const call = (options: { acceptEpochBindRefusal?: boolean } = {}) =>
+      epCall(nc, SPACE, { mode: "inst", ...boundTo }, opFor({ bind: boundTo }), { deadlineMs: 500, ...options });
+    const stale = (error: unknown) => {
+      const detail = unboundDetail(error);
+      return error instanceof EpEnvelopeError && error.code === "expired" && detail?.answeredBy === IID
+        && detail.answeredEpoch === servedBy.epoch && detail.heldEpoch === boundTo.epoch;
+    };
+    const optIn = { acceptEpochBindRefusal: true };
+    for (const cell of [
+      { label: "epCall opt-in returns a verified not-executed bind refusal from another epoch", reply: { ...servedBy, ok: false, error: marked }, options: optIn, returns: true },
+      { label: "epCall opt-in still throws for a success from another epoch", reply: { ...servedBy, ok: true, data: { which: IID } }, options: optIn },
+      { label: "epCall opt-in still throws for an unmarked refusal from another epoch", reply: { ...servedBy, ok: false, error }, options: optIn },
+      { label: "epCall without opt-in still throws for a marked refusal from another epoch", reply: { ...servedBy, ok: false, error: marked } },
+    ]) {
+      const sub = respond(nc, instFilter, () => [cell.reply]);
+      try {
+        if (cell.returns) {
+          const result = await call(cell.options).then((reply) => ({ reply }), (error: unknown) => ({ error }));
+          const reply = "reply" in result ? result.reply : undefined;
+          c(cell.label, reply?.reply.ok === false && reply.reply.error.code === "expired" && replyRefusedBeforeEffect(reply.reply.error)
+            && reply.responder.instanceId === servedBy.instanceId && reply.responder.epoch === servedBy.epoch, result);
+        } else {
+          const error = await caught(() => call(cell.options));
+          c(cell.label, stale(error), error);
+        }
+      } finally {
+        await sub.drain();
+      }
+    }
+  }
+  {
     const sub = respond(nc, instFilter, () => [{ instanceId: "2".repeat(26), epoch: 3, ok: true, data: { which: "wrong" } }]); // replies as a DIFFERENT instance
     await rejects("epCall(inst) rejects a WRONG-instance reply as `internal` (identity bind)",
       () => epCall(nc, SPACE, { mode: "inst", instanceId: IID, epoch: 3 }, opFor(), { deadlineMs: 500 }), "internal");
@@ -400,6 +436,8 @@ try {
       respondedButUnbound(e) && d?.answeredBy === OID && d?.answeredEpoch === 4 && d?.heldEpoch === 5 && d?.reference === "registry" && d?.boundTo === undefined && d?.pinned === false, d);
     c("...and the message says a SUPERSEDED incarnation answered (answered 4 < registry 5), never that a handle is stale",
       e instanceof Error && /SUPERSEDED incarnation/.test(e.message) && !/SUCCESSOR|handle/.test(e.message), e instanceof Error ? e.message.slice(0, 200) : e);
+    c("...and the stale-reply guidance is neutral without CLI verbs",
+      e instanceof Error && e.message.includes("check whether the requested change took effect before re-issuing (SPEC 13.2, the stale-reply rejection rule)") && !e.message.includes("'ps'/'inspect'"), e instanceof Error ? e.message.slice(0, 240) : e);
   }
   {
     // The registry read can also LAG a restart: the responder answers AHEAD of the read. That is not
@@ -429,6 +467,61 @@ try {
     const e = await caught(() => epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 300, currentEpoch: () => new Promise<number>(() => { /* never settles */ }) }));
     c("a currency-read deadline after a valid reply is `deadline-exceeded` WITHOUT EP_UNANSWERED (the reply arrived)", e instanceof EpEnvelopeError && e.code === "deadline-exceeded" && !unansweredRequest(e), e);
     await sub.drain();
+  }
+
+  // epCall `one` across a computer that slept while the call waited. The wall clock jumps when the
+  // request reaches the responder (the jump starts there, so the publish ran before it), while the
+  // exchange's own timer does not move. A valid reply that won the race against that timer must be
+  // verified and returned, not discarded as "no budget left"; and its currency must still be checked.
+  {
+    const realNow = Date.now;
+    let shift = 0;
+    const clock = () => { Date.now = () => realNow.call(Date) + shift; };
+    const restore = () => { Date.now = realNow; shift = 0; };
+    const jumpOnRequest = (ms: number, delayMs: number) => respond(nc, oneFilter, () => {
+      shift = ms;
+      clock();
+      return [{ instanceId: OID, epoch: 4, ok: true, data: { which: "after-wake" }, delayMs }];
+    });
+    try {
+      const sub = jumpOnRequest(900_000, 50);
+      const e = await caught(async () => {
+        const r = await epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 2_000, currentEpoch: () => 4 });
+        if (!(r.reply.ok === true && r.responder.epoch === 4)) throw new Error(`unexpected reply ${JSON.stringify(r.reply)}`);
+      });
+      restore();
+      await sub.drain();
+      c("epCall `one` verifies and returns a valid reply that arrives after the wall clock jumped forward",
+        e === undefined, e instanceof Error ? e.message.slice(0, 200) : e);
+    } finally { restore(); }
+    try {
+      const sub = jumpOnRequest(-900_000, 50);
+      const e = await caught(() => epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 2_000, currentEpoch: () => 4 }));
+      restore();
+      await sub.drain();
+      c("epCall `one` returns a valid reply that arrives after the wall clock stepped back",
+        e === undefined, e instanceof Error ? e.message.slice(0, 200) : e);
+    } finally { restore(); }
+    try {
+      const sub = jumpOnRequest(900_000, 50);
+      const e = await caught(() => epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 2_000, currentEpoch: () => 5 }));
+      restore();
+      await sub.drain();
+      c("epCall `one` still checks currency after the wall clock jumped: a superseded reply is `expired`, not `deadline-exceeded`",
+        e instanceof EpEnvelopeError && e.code === "expired", e instanceof Error ? `${(e as EpEnvelopeError).code}: ${e.message.slice(0, 160)}` : e);
+    } finally { restore(); }
+  }
+  {
+    // Without any jump, the deadline still holds: a reply after it is `deadline-exceeded`, and a reply
+    // that leaves no time for the currency read is refused by that read's own bound.
+    const late = respond(nc, oneFilter, () => [{ instanceId: OID, epoch: 4, ok: true, data: { which: "late" }, delayMs: 300 }]);
+    await rejects("epCall `one` with no clock jump: a reply after the deadline is `deadline-exceeded`",
+      () => epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 150, currentEpoch: () => 4 }), "deadline-exceeded");
+    await late.drain();
+    const prompt = respond(nc, oneFilter, () => [{ instanceId: OID, epoch: 4, ok: true, data: { which: "prompt" }, delayMs: 50 }]);
+    await rejects("epCall `one` with no clock jump: a currency read slower than the time left is `deadline-exceeded`",
+      () => epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 300, currentEpoch: () => wait(600).then(() => 4) }), "deadline-exceeded");
+    await prompt.drain();
   }
 
   // ---- epCast: fire-and-forget; honors replyExpected=false; all-rail needs a deadline ------------

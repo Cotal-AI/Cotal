@@ -45,7 +45,7 @@
  *    op-pinned CAS plus the caller's own authenticated authority is what advances the gate),
  *    and a stranger can neither reopen nor terminalize another operation's freeze.
  */
-import { assertAuthorityStreamShape, type AuthorityStreamCfg } from "@cotal-ai/core";
+import { assertAuthorityStreamShape, requireBrokerFloor, type AuthorityStreamCfg } from "@cotal-ai/core";
 import { jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
@@ -69,6 +69,7 @@ import {
   uidReadReservation,
   headAdvanceEpochWithinTakeover,
   headSetCurrentRootCredential,
+  headRotateCurrentRootCredential,
   headBeginRetirement,
   headCompleteRetirement,
   runActivationSaga,
@@ -148,8 +149,10 @@ export { assertAuthorityStreamShape, type AuthorityStreamCfg } from "@cotal-ai/c
 
 /** Open the minting authority's sealed lifecycle registry: binds the space's primary records
  *  bucket AND its auth bucket. BOTH are shape-proved at bind (SPEC 13.12): primary, un-aged,
- *  no finite global eviction cap; the auth store additionally leader-only `allow_direct=false`. */
+ *  no finite global eviction cap; the auth store additionally leader-only `allow_direct=false`.
+ *  The broker must also be NATS 2.12 or later: the per-key TTL on connection records needs it. */
 export async function openLifecycleRegistry(nc: NatsConnection, space: string, scanner?: AuthLedgerScanner, recordsScanner?: RecordsScanner): Promise<LifecycleRegistry> {
+  requireBrokerFloor(nc);
   const jsm = await jetstreamManager(nc);
   const kvm = new Kvm(nc);
   // ONE encoder for the records-bucket name (core `recordsBucket`): the previous inline
@@ -166,7 +169,7 @@ export async function openLifecycleRegistry(nc: NatsConnection, space: string, s
     throw new EpEnvelopeError("failed-precondition", `the records store ${recordsBucket} is not provisioned (run space setup; SPEC 13.12): ${(e as Error)?.message ?? String(e)}`);
   }
   assertAuthorityStreamShape(recordsCfg, recordsBucket);
-  let authCfg: AuthorityStreamCfg;
+  let authCfg: AuthorityStreamCfg & { allow_msg_ttl?: boolean };
   try {
     authKv = await kvm.open(authBucket);
     authCfg = (await jsm.streams.info(`KV_${authBucket}`)).config;
@@ -176,6 +179,8 @@ export async function openLifecycleRegistry(nc: NatsConnection, space: string, s
   assertAuthorityStreamShape(authCfg, authBucket);
   if (authCfg.allow_direct !== false)
     throw new EpEnvelopeError("failed-precondition", `the auth store ${authBucket} has allow_direct=${String(authCfg.allow_direct)}, not false; a Direct-Get-capable gate store defeats read-your-writes (SPEC 13.1); reprovision`);
+  if (authCfg.allow_msg_ttl !== true)
+    throw new EpEnvelopeError("failed-precondition", `the auth store ${authBucket} has allow_msg_ttl=${String(authCfg.allow_msg_ttl)}, not true; the per-key TTL on connection records needs it; reprovision`);
   // The injected scanner must be a REAL scanner (built by ledger-scanner.ts) bonded to THIS space —
   // a hand-assembled structural object or a foreign-space scanner would enumerate an empty/wrong
   // family and let a barrier advance over live descendants (SPEC 13.1/13.12). Same anti-hand-
@@ -326,6 +331,17 @@ export async function setCurrentRootCredential(
   args: { owner: string; actor: string; lifecycleUid: string; credentialId: string },
 ): Promise<void> {
   return headSetCurrentRootCredential(transportOf(reg), args);
+}
+
+/** The §15.5 reissue's head CAS moving the root stamp from the superseded id to its replacement,
+ *  PACKAGE-INTERNAL for `root-rotation.ts`. Unlike {@link setCurrentRootCredential} it moves a stamp
+ *  from one value to another, pinned to the superseded id and to the revision of the head read the
+ *  reissue decided on. */
+export async function rotateCurrentRootCredential(
+  reg: LifecycleRegistry,
+  args: { owner: string; actor: string; lifecycleUid: string; from: string; credentialId: string; headRevision: number },
+): Promise<void> {
+  return headRotateCurrentRootCredential(transportOf(reg), args);
 }
 
 /** The retirement barrier's head CONTAINMENT CAS (SPEC 13.1: `active → retiring`, bound to the

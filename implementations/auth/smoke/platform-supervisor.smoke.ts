@@ -11,7 +11,7 @@ import { managerClusterArtifacts, registerRemoteManagerAuthority, remoteManagerC
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import type { AuthServiceHandle, PlatformSupervisorAssignment, PlatformSupervisorAuthorityRequest } from "../src/index.js";
 import { authorityBarrierGrants, openAuthorityClient, remoteManagerRegistrationProof } from "../src/authority-client.js";
-import { withIssuerSession } from "@cotal-ai/core";
+import { callerTokens, issuedBucket, remoteManagerActors, walkKvLatest, withIssuerSession } from "@cotal-ai/core";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 
 const { startAuthService } = process.argv.includes("--built-auth")
@@ -27,6 +27,7 @@ const names = [
   "U7-6 a caller without platform-admin cannot obtain issuance",
   "U7-7 recorded lifecycle expiry refuses renewal and registration",
   "U7-8 an ended assignment refuses registration, activation and renewal with held unexpired material",
+  "U7-9 an assignment ended while its material is being issued leaves no active generation",
 ];
 let passed = 0;
 let failed = 0;
@@ -54,6 +55,8 @@ const assignmentB: PlatformSupervisorAssignment = { ...assignment, owner: other,
 const ended = `u_${"c".repeat(26)}`;
 const stateC = remoteManagerClient.loadOrCreateRemoteManagerIdentity(join(fx.dir, "mgr-c"), a.space);
 const assignmentC: PlatformSupervisorAssignment = { ...assignment, owner: ended, instanceId: stateC.instanceId, lifecycleUid: stateC.lifecycleUid, expiresAt: Math.floor(Date.now() / 1000) + 300 };
+/** U7-9 ends each of these while its first prepare runs. */
+const racing = new Map<string, PlatformSupervisorAssignment>();
 let prepared: RemoteManagerAuthorityMaterial | undefined;
 let activated: RemoteManagerAuthorityMaterial | undefined;
 let registered: Awaited<ReturnType<typeof registerRemoteManagerAuthority>> | undefined;
@@ -68,7 +71,7 @@ try {
   service = await startAuthService({
     context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space,
     servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity,
-    platformSupervisor: { authorizePlatformAdmin: async () => admin, observeAssignment: async (requestedOwner) => requestedOwner === other ? assignmentB : requestedOwner === ended ? { ...assignmentC } : assignment },
+    platformSupervisor: { authorizePlatformAdmin: async () => admin, observeAssignment: async (requestedOwner) => racing.has(requestedOwner) ? { ...racing.get(requestedOwner)! } : requestedOwner === other ? assignmentB : requestedOwner === ended ? { ...assignmentC } : assignment },
   });
   door = await service.platformSupervisorAuthority!(owner);
   await cell(0, async () => {
@@ -246,6 +249,66 @@ try {
       : line.includes(`platform supervisor assignment for owner ${ended} has ended`);
     const leaked = refusals.filter((line) => line.endsWith("SUCCEEDED") || !named(line));
     assert.deepEqual(leaked, [], `every door must refuse held material by naming the ended assignment:\n${refusals.join("\n")}`);
+  });
+  await cell(8, async () => {
+    /** The state of every generation of one lifecycle, per duty, as the evidence store holds it. */
+    const generations = (racer: string, identity: { instanceId: string; lifecycleUid: string }) =>
+      withIssuerSession({ servers: fx.servers, space: a.space, auth: a.auth, tls: false }, async (session) => {
+        const issued = await new Kvm(session.nc).open(issuedBucket(a.space), { allow_direct: false });
+        const states = async (duty: "supervisor" | "executor") =>
+          (await walkKvLatest(issued, `attempt.v1.${callerTokens({ owner: racer, actor: remoteManagerActors(identity.instanceId)[duty], uid: identity.lifecycleUid }).join(".")}.*`))
+            .map((entry) => (JSON.parse(new TextDecoder().decode(entry.value)) as { state: string }).state);
+        return { supervisor: await states("supervisor"), executor: await states("executor") };
+      });
+    const start = async (round: number) => {
+      const racer = `u_${"d".repeat(24)}${String.fromCharCode(97 + Math.floor(round / 26), 97 + round % 26)}`;
+      const identity = remoteManagerClient.loadOrCreateRemoteManagerIdentity(join(fx.dir, `mgr-race-${round}`), a.space);
+      const row: PlatformSupervisorAssignment = { ...assignmentC, owner: racer, instanceId: identity.instanceId, lifecycleUid: identity.lifecycleUid, revision: 1, state: "assigned", expiresAt: Math.floor(Date.now() / 1000) + 300 };
+      racing.set(racer, row);
+      const doorR = await service!.platformSupervisorAuthority!(racer);
+      return { racer, identity, row, prepare: () => doorR({ v: 1, kind: "platform-supervisor-authority", owner: racer, assignmentRevision: 1, request: remoteManagerClient.remoteManagerAuthorityRequest(identity, "cli", "prepare") }) };
+    };
+    // The first prepare of a lifecycle, alone. The ends below are spread over as long as it takes.
+    const rounds = 50;
+    const control = await start(rounds);
+    const began = Date.now();
+    await control.prepare();
+    const took = Date.now() - began;
+    assert.deepEqual(await generations(control.racer, control.identity), { supervisor: ["active"], executor: ["active"] }, "control: a prepare alone leaves one active generation per duty");
+
+    const active: string[] = [];
+    const unexpected: string[] = [];
+    // Where the end fell: complete before the prepare settled, or still running then. Counted only when
+    // the prepare staged a generation for both duties, because only those rounds can leave one active.
+    const staged = { endedInside: 0, endedAfter: 0 };
+    let refusedBeforeStaging = 0;
+    for (let round = 0; round < rounds; round++) {
+      const { racer, identity, row, prepare } = await start(round);
+      let settled = false;
+      const issuing = prepare().then(() => "issued", (error: Error) => error.message).finally(() => { settled = true; });
+      await new Promise((resolve) => setTimeout(resolve, Math.round(took * round / rounds)));
+      row.state = "ended";
+      await service!.endPlatformSupervisorAssignment!(racer);
+      const inside = !settled;
+      const outcome = await issuing;
+      if (outcome !== "issued" && outcome !== `platform supervisor assignment for owner ${racer} has ended; its lifecycle has ended and material issued under it authorizes nothing`
+        // The end took the gate before the prepare created or read it.
+        && !outcome.includes(`found the manager gate for instance ${identity.instanceId} retired`) && !outcome.includes(`the row ${epgateKey("manager", identity.instanceId)} exists with FOREIGN content`)
+        // The end's first walk aborted a generation the prepare had staged and not released.
+        && !outcome.startsWith("wrong last sequence")) unexpected.push(`round ${round}: ${outcome}`);
+      const states = await generations(racer, identity);
+      for (const duty of ["supervisor", "executor"] as const) for (const state of states[duty]) if (state !== "revoked" && state !== "aborted") active.push(`round ${round}, prepare ${outcome}: ${duty} ${state}`);
+      if (states.supervisor.length && states.executor.length) staged[inside ? "endedInside" : "endedAfter"]++;
+      else refusedBeforeStaging++;
+      if (outcome === "issued" && !(states.supervisor.length && states.executor.length)) unexpected.push(`round ${round}: issued without recorded generations`);
+      // The host view is stale again: the retired gate has to refuse the next prepare by name.
+      row.state = "assigned";
+      await assert.rejects(prepare(), new RegExp(`platform supervisor assignment for owner ${racer} has ended`));
+    }
+    console.log(`    a prepare took ${took} ms; both duties staged: end complete inside the prepare ${staged.endedInside}, after it ${staged.endedAfter}; refused before staging ${refusedBeforeStaging}`);
+    assert.deepEqual(active, [], "after an end, no generation of that assignment is active");
+    assert.deepEqual(unexpected, [], "each first prepare is issued or refused for the end");
+    assert.ok(staged.endedInside > 0 && staged.endedAfter > 0, "the ends have to fall both inside and after a prepare that staged its generations");
   });
 } finally {
   await service?.close(); await reader?.close(); await fx.close();

@@ -1,5 +1,5 @@
-// Dialing, auth options, bearer lifetimes and the reachability probes, moved verbatim from endpoint.ts.
-// endpoint.ts re-exports the names it exported before, so the package's export set is unchanged.
+// Dialing, auth options, bearer lifetimes and reachability probes.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createConnection, isIP } from "node:net";
 import {
   connect,
@@ -10,8 +10,8 @@ import {
   TimeoutError,
   ConnectionError,
 } from "@nats-io/transport-node";
-import { wsconnect } from "@nats-io/nats-core";
-import { dialWebSocket } from "./websocket-dial.js";
+import { allowSlowConnects, slowConnectWithin } from "./slow-connects.js";
+import { connectWebSocket } from "./websocket-dial.js";
 import { type PushConsumer } from "@nats-io/jetstream";
 import { type KV } from "@nats-io/kv";
 import { nativeCredsAuthenticator } from "./creds-authenticator.js";
@@ -33,6 +33,7 @@ interface AuthOpts {
   /** Observe only the credential actually presented, including native reconnect authentication. */
   onCreds?: (creds: string) => void;
   bearer?: string | (() => string);
+  onBearer?: (bearer: string) => void;
   sentinelCreds?: string;
   tls?: boolean;
 }
@@ -48,7 +49,11 @@ export function authOpts(a: AuthOpts) {
     if (!a.sentinelCreds)
       throw new Error("user-mode bearer requires sentinelCreds");
     return {
-      authenticator: [nativeCredsAuthenticator(a.sentinelCreds), tokenAuthenticator(a.bearer)],
+      authenticator: [nativeCredsAuthenticator(a.sentinelCreds), tokenAuthenticator(() => {
+        const bearer = typeof a.bearer === "function" ? a.bearer() : a.bearer!;
+        a.onBearer?.(bearer);
+        return bearer;
+      })],
       tls,
     };
   }
@@ -69,6 +74,13 @@ export function authOpts(a: AuthOpts) {
     return { authenticator, tls };
   }
   return { token: a.token, user: a.user, pass: a.pass, tls };
+}
+
+/** An advisory projection of a bearer presented at CONNECT; the broker decides acceptance. */
+export function decodeBearerScope(bearer: string): readonly string[] {
+  const { act } = JSON.parse(Buffer.from(bearer.split(".")[1]!, "base64url").toString("utf8")) as { act?: { scope?: unknown } };
+  const scope = act?.scope;
+  return Object.freeze(Array.isArray(scope) && scope.every((item) => typeof item === "string") ? [...new Set<string>(scope)].sort() : []);
 }
 
 /** The bearer's `exp` as epoch ms — what the refresh schedule keys on. A bearer without a numeric
@@ -148,34 +160,7 @@ export function kvWatchConsumer(iter: Awaited<ReturnType<KV["watch"]>>): PushCon
   return consumer;
 }
 
-/** True ONLY for a denial on a **publish** — the single case that proves the message was never
- *  ACCEPTED or stored. (Not "never reached the server": the server necessarily received enough of
- *  it to reject it. The distinction matters precisely here, because this helper exists to separate
- *  provably-not-stored from possibly-stored, and the looser phrasing overstates the very thing
- *  being measured.) {@link isPermissionDenied} deliberately does not look at the operation: it exists to
- *  separate "denied" from "service down", and that answer is the same either way. The operation
- *  matters enormously to a caller that reports *delivery*, because a JetStream publish is
- *  request/PubAck and the subscription half is the reply inbox — a denial THERE rejects
- *  `js.publish()` while the stream may already hold the message. Verified against a live broker: a
- *  user allowed to publish but denied its `_INBOX` subscription got
- *  `Permissions Violation for Subscription to "_INBOX.….*"` back from `js.publish()`, and an
- *  unrestricted observer then read `messages: 1` off the stream.
- *
- *  Note what is deliberately NOT accepted: the untyped text fallback above. A permission-shaped
- *  message string carries no operation, so it cannot prove non-delivery, and guessing "publish"
- *  from wording would reintroduce exactly the false certainty this exists to prevent. Anything not
- *  provably a publish denial is unknown, and a caller reporting delivery must fail toward
- *  "I could not confirm" rather than toward "it did not happen" — the costly mistake is telling
- *  someone to re-send a message that was in fact stored. */
-export function isPublishPermissionDenied(e: unknown): boolean {
-  const typed =
-    e instanceof PermissionViolationError
-      ? e
-      : (e as { cause?: unknown } | null)?.cause instanceof PermissionViolationError
-        ? ((e as { cause: PermissionViolationError }).cause)
-        : undefined;
-  return typed?.operation === "publish";
-}
+export { isPublishPermissionDenied } from "./endpoint-publish-denial.js";
 
 /** Whether a server list dials over websocket: the FIRST entry's scheme decides (one list, one
  *  transport — a mixed tcp+ws list would race two transports over one identity). */
@@ -198,25 +183,43 @@ export function defaultProbeTimeoutMs(servers: string): number {
   return wsServers(servers) ? 5000 : 1000;
 }
 
+type StartupDial = { server: string; endpoint: string; name: string };
+const startupDial = new AsyncLocalStorage<StartupDial | undefined>();
+
+/** Use a checked numeric peer for this local startup's own dials, without changing the recorded URL. */
+export function withBrokerStartupDial<T>(pin: StartupDial | undefined, run: () => T): T {
+  return startupDial.run(pin, run);
+}
+
+function startupPin(server: string) {
+  const pin = startupDial.getStore();
+  return pin?.server === server ? pin : undefined;
+}
+
 /** Pick the dial function by SCHEME: `ws://`/`wss://` servers go through nats-core's
  *  `wsconnect` (the websocket transport - e.g. a broker published through an HTTPS edge at
  *  `wss://host/path`), everything else through the TCP transport. The websocket dial OWNS its
- *  transport options: a required TLS connection refuses any `ws://` target before dialing.
- *  `wss://` performs TLS itself, and the w3c transport refuses a `tls` block outright
- *  ("'tls' is not configurable"), so the block is removed after that check. Every websocket it
- *  opens is a {@link dialWebSocket} socket, which names a failed dial and bounds a close the peer
- *  never answers.
+ *  transport options: a required TLS connection checks that every target uses `wss://` before
+ *  dialing. `wss://` performs TLS itself, so `wssOnly` carries the requirement to the native
+ *  transport instead of a `tls` block. {@link connectWebSocket} names a failed dial and bounds a
+ *  close the peer never answers.
  *  A TCP dial that requires TLS to one IP address names that address as the host its certificate
- *  must cover (see {@link withDialedTlsHost}). */
+ *  must cover (see {@link withDialedTlsHost}).
+ *  The TCP transport looks up the addresses itself and tries each one, so {@link allowSlowConnects} is for the websocket
+ *  and for the requests this process makes later. */
 export function dialerFor(servers: string): typeof connect {
+  allowSlowConnects();
+  const pin = startupPin(servers);
+  if (pin) return (opts) => connect({ ...opts, servers: pin.endpoint,
+    tls: { servername: pin.name } as NonNullable<NonNullable<typeof opts>["tls"]>, reconnect: false, ignoreClusterUpdates: true });
   if (!wsServers(servers)) return ((opts?: Parameters<typeof connect>[0]) => connect(withDialedTlsHost(servers, opts))) as typeof connect;
-  return ((opts: Parameters<typeof connect>[0]) => {
-    const { tls, ...rest } = (opts ?? {}) as Record<string, unknown>;
-    const targets = Array.isArray(rest.servers) ? rest.servers : String(rest.servers ?? servers).split(",");
-    if (tls && targets.some((target) => !/^wss:\/\//i.test(String(target).trim())))
+  return (opts) => {
+    const { tls, ...rest } = opts ?? {};
+    const targets = Array.isArray(rest.servers) ? rest.servers : (rest.servers ?? servers).split(",");
+    if (tls && targets.some((target) => !/^wss:\/\//i.test(target.trim())))
       return Promise.reject(new Error("TLS-required WebSocket connections must use wss:// for every server"));
-    return (wsconnect as unknown as typeof connect)({ ...rest, wsFactory: dialWebSocket } as Parameters<typeof connect>[0]);
-  }) as typeof connect;
+    return connectWebSocket({ ...rest, wssOnly: tls ? true : undefined });
+  };
 }
 
 /** `opts` for a dial to `servers`, with the IP address it names as the host a TLS certificate must
@@ -232,7 +235,7 @@ function withDialedTlsHost(servers: string, opts: Parameters<typeof connect>[0])
   let host: string;
   try { ({ host } = hostPort(urls[0]!)); } catch { return opts; }
   // Node checks an upgraded socket's certificate against `host` when no server name is set.
-  return isIP(host) ? { ...opts, tls: { host, ...tls } as NonNullable<typeof tls> } : opts;
+  return { ...opts, tls: { ...(isIP(host) ? { host } : {}), ...tls } as NonNullable<typeof tls> };
 }
 
 /** Parse a NATS server URL (`nats://host:port`, `host:port`, a bare host, or a comma list — the
@@ -241,10 +244,11 @@ function hostPort(server: string): { host: string; port: number } {
   const raw = (server.split(",")[0] ?? "").trim();
   const scheme = raw.match(/^([a-z][a-z0-9+.-]*):\/\//i)?.[1]?.toLowerCase();
   const first = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, ""); // strip scheme
-  const u = new URL(`http://${first}`); // http:// so .hostname/.port resolve (incl. bracketed IPv6)
+  const u = new URL(`http://${first}`); // Normalize the host independently of the broker port.
   // A websocket broker rides the web's ports, not NATS's: `wss://host/path` reaches TCP 443.
   const fallback = scheme === "wss" ? 443 : scheme === "ws" ? 80 : 4222;
-  return { host: u.hostname, port: u.port ? Number(u.port) : fallback };
+  const port = u.port || URL.parse(`nats://${first}`)?.port;
+  return { host: u.hostname.replace(/^\[|\]$/g, ""), port: port ? Number(port) : fallback };
 }
 
 /** Silent credless liveness probe. Opens a plain TCP connection and confirms a NATS server is there
@@ -274,7 +278,7 @@ function tcpInfoProbe(server: string, timeoutMs: number): Promise<false | "silen
     };
     let host: string, port: number;
     try { ({ host, port } = hostPort(server)); } catch { return resolve(false); }
-    socket = createConnection({ host, port });
+    socket = createConnection({ host, port, ...slowConnectWithin(timeoutMs) });
     socket.setTimeout(timeoutMs);
     let buf = "";
     socket.on("data", (chunk: Buffer) => {
@@ -323,7 +327,7 @@ function tcpDialable(server: string, timeoutMs: number): Promise<boolean> {
     };
     let host: string, port: number;
     try { ({ host, port } = hostPort(server)); } catch { return resolve(false); }
-    socket = createConnection({ host, port });
+    socket = createConnection({ host, port, ...slowConnectWithin(timeoutMs) });
     socket.setTimeout(timeoutMs);
     socket.on("connect", () => finish(true));
     socket.on("timeout", () => finish(false)); // blackhole: SYN unanswered inside our deadline
@@ -336,6 +340,18 @@ function tcpDialable(server: string, timeoutMs: number): Promise<boolean> {
  *  up. The same errors {@link isReachable} reads as up after its own authenticated connect. */
 export function isAuthRejection(e: unknown): boolean {
   return e instanceof AuthorizationError || e instanceof UserAuthenticationExpiredError;
+}
+
+/** How a dial ended when the broker never answered its sign-in: it ran out of time, or the connection
+ *  closed first, which nats-core reports as `connection closed` or as the socket's own ECONNRESET or
+ *  EPIPE. Undefined for any other failure. Pass only a dial's own error. The sign-in itself may have
+ *  reached the broker by then, but no request is published before the broker admits the connection. */
+export function unansweredDial(e: unknown): "timeout" | "closed" | undefined {
+  if (e instanceof TimeoutError) return "timeout";
+  const code = (e as { code?: unknown } | undefined)?.code;
+  if (code === "ECONNRESET" || code === "EPIPE") return "closed";
+  const closed = (x: unknown) => x instanceof ConnectionError && x.message === "connection closed";
+  return closed(e) || (e instanceof ConnectionError && closed(e.cause)) ? "closed" : undefined;
 }
 
 /** The wait a credential source asked for with a numeric `retryAfterSeconds` on its error, in
@@ -357,6 +373,7 @@ export async function isReachable(
   servers: string = DEFAULT_SERVER,
   opts: AuthOpts & { timeoutMs?: number } = {},
 ): Promise<boolean> {
+  const endpoint = startupPin(servers)?.endpoint ?? servers;
   const timeoutMs = opts.timeoutMs ?? defaultProbeTimeoutMs(servers);
   if (!opts.creds && !opts.token && !opts.user && !opts.pass && !opts.tls) {
     // A websocket broker rides an HTTPS edge: the plaintext INFO probe reads TLS bytes and
@@ -374,7 +391,7 @@ export async function isReachable(
         return e instanceof AuthorizationError || e instanceof UserAuthenticationExpiredError;
       }
     }
-    return typeof (await tcpInfoProbe(servers, timeoutMs)) === "object";
+    return typeof (await tcpInfoProbe(endpoint, timeoutMs)) === "object";
   }
   // The credless branch above already owns its socket. This one reaches `connect()`, so it carries
   // the same orphaned-socket defects probeConnect did (#389, and the slow-greeting case #2156) and
@@ -387,7 +404,7 @@ export async function isReachable(
   // address that never completed a handshake.
   const started = Date.now();
   const gate = opts.tls || wsServers(servers) ? tcpDialable : tcpInfoProbe;
-  const reached = await gate(servers, timeoutMs);
+  const reached = await gate(endpoint, timeoutMs);
   if (!reached || reached === "silent") return false;
   try {
     const nc = await dialerFor(servers)({
@@ -452,7 +469,7 @@ export async function probeConnect(
   // off TLS/ws, one extra greeting read) on the reachable path; the deadline below is the
   // REMAINDER of the budget, because `connect()`'s own `timeout` always covered its handshake too.
   const gate = opts.tls || wsServers(server) ? tcpDialable : tcpInfoProbe;
-  const greeting = await gate(server, timeoutMs);
+  const greeting = await gate(startupPin(server)?.endpoint ?? server, timeoutMs);
   if (!greeting) return classifyProbeFailure(undefined, opts);
   // A peer that took the connection and never greeted is there but not answering, as a stopped or
   // overloaded broker is. That is the same latency verdict as a dial that ran out of its budget.

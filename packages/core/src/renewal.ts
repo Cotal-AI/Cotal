@@ -85,3 +85,19 @@ export function jitteredBackoffMs(attempt: number, baseMs: number, capMs: number
   const step = Math.min(capMs, baseMs * 2 ** attempt);
   return step / 2 + Math.random() * (step / 2);
 }
+
+/** A refused or failed sign-in is tried again after about this long, doubling per failure up to the cap. */
+const SIGN_IN_RETRY_MS = 5_000;
+const SIGN_IN_RETRY_CAP_MS = 60_000;
+/** A service that is restarting answers again within minutes, and a retry gap of up to a minute
+ *  then adds most of a minute to the outage. So the first minutes of a failure run retry at most
+ *  this far apart, and only a run that outlasts the window backs off to the cap above. */
+const SIGN_IN_QUICK_RETRY_CAP_MS = 10_000;
+const SIGN_IN_QUICK_RETRY_WINDOW_MS = 300_000;
+
+/** The wait before a sign-in is tried again, after `failures` earlier waits in a run of failures that
+ *  began at `failingSinceMs`. A running endpoint's renewal and a session's first join share it. */
+export function signInRetryMs(failures: number, failingSinceMs: number): number {
+  const quick = Date.now() - failingSinceMs < SIGN_IN_QUICK_RETRY_WINDOW_MS;
+  return jitteredBackoffMs(failures, SIGN_IN_RETRY_MS, quick ? SIGN_IN_QUICK_RETRY_CAP_MS : SIGN_IN_RETRY_CAP_MS);
+}

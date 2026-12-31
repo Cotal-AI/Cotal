@@ -146,6 +146,24 @@ if (process.platform !== "linux") {
   drop(adopted);
   drop(h);
 
+  {
+    // The constructor's assignment is reached through a cast so this file compiles before it exists.
+    type Assignment = { space: string; managerInstanceId: string };
+    const assignment: Assignment = { space: "space-under-test", managerInstanceId: "manager-instance-under-test" };
+    const Assigned = CustodialPtyRuntime as unknown as new (root: string, assigned: Assignment) => CustodialPtyRuntime;
+    const assigned = new Assigned(root, assignment);
+    const seat = assigned.spawn("assigned", { command: process.execPath, args: ["-e", "setInterval(()=>{},1000)"], env: { PATH: process.env.PATH ?? "" } }, process.cwd());
+    const written = JSON.parse(file(join(root, seat.reference!.id, "record.json")) || "{}") as { space?: string; managerInstanceId?: string };
+    check("assignment: the custodial launch writes the space and manager instance to the seat record", written.space === assignment.space && written.managerInstanceId === assignment.managerInstanceId, written);
+    const custody = await Promise.resolve()
+      .then(() => (seat as unknown as { custody(): Promise<{ protocol: number; gen?: number }> }).custody())
+      .catch((e: Error) => ({ error: e.message }));
+    check("assignment: the spawned handle holds generation 1 of its custodian", "protocol" in custody && custody.protocol === 2 && custody.gen === 1, custody);
+    seat.stop({ graceful: false });
+    await seat.waitForExit?.();
+    drop(seat);
+  }
+
   const fixture = join(root, "confirm-child.mjs");
   writeFileSync(fixture, `
 import { appendFileSync } from "node:fs";

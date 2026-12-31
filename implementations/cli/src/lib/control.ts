@@ -1,9 +1,9 @@
 import { assertLifecycleToken, type ControlReply, type FlagSpec } from "@cotal-ai/core";
-import { c, codeSpan, CommandFailure, recordOperationSpace, staleStoreHint, stderrLine } from "@cotal-ai/workspace";
+import { brokerAddressForDisplay, c, codeSpan, CommandFailure, recordOperationSpace, staleStoreHint, stderrLine } from "@cotal-ai/workspace";
 import type { ControlClient } from "@cotal-ai/workspace/control";
 import { compareSemver } from "../seed/reconcile.js";
 import { cliVersion } from "./version.js";
-import { shellWord } from "./endpoint-errors.js";
+import { grantOption, shellWord } from "./endpoint-errors.js";
 
 /** What this CLI hands every manager control call: its own release, for a refusal of an argument the
  *  manager's contract does not declare, and the roster read that names your managers. */
@@ -56,14 +56,13 @@ export function onInstance(on: string | undefined, verb: ManagerRetry, roster = 
   return on;
 }
 
-/** The command an `--on` refusal tells the caller to rerun: the verb, then the words it was given,
- *  each quoted for a shell, then the `--space` or `--server` given, so following it changes only
- *  `--on` (#7322, #7644). */
+/** A retry command with shell-quoted arguments and the selected space and display-safe broker address. */
 export function onRerun(verb: string, values: { space?: unknown; server?: unknown }, words: readonly string[] = []): string {
+  const server = typeof values.server === "string" ? brokerAddressForDisplay(values.server) : undefined;
   return [
     verb, ...words.map(shellWord),
-    ...(typeof values.space === "string" ? ["--space", shellWord(values.space)] : []),
-    ...(typeof values.server === "string" ? ["--server", shellWord(values.server)] : []),
+    ...(typeof values.space === "string" ? [grantOption("--space", values.space)] : []),
+    ...(server === undefined ? [] : ["--server", shellWord(server)]),
   ].join(" ");
 }
 

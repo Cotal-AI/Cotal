@@ -99,12 +99,21 @@ console.log("2. a retire reply becomes an honest close report");
   const pending = retireReport({ ok: true, data: { outcome: "failed", reason: "retirement pending: eviction not verified" } }, iid, until);
   check("failed reports requested and keeps the reason", pending.retirement === "requested" && pending.message.includes("retirement pending"), pending);
   const refused = retireReport({ ok: false, code: "failed-precondition", nativeOutcome: "not-executed", error: "belongs to manager instance j" }, iid, until);
-  check("a refusal reports requested and says the session is not retired", refused.retirement === "requested" && refused.message.includes("not retired"), refused);
+  check("a refusal reports requested and says the session is not retired", refused.retirement === "requested" && refused.message.includes("refused") && refused.message.includes("not retired"), refused);
   const silent = retireReport({ ok: false, unanswered: true, error: "no responder" }, iid, until);
   check("an unanswered retire reports unknown", silent.retirement === "unknown", silent);
+  const silentNotExecuted = retireReport({ ok: false, code: "unavailable", nativeOutcome: "not-executed", unanswered: true, error: "manager instance did not answer" }, iid, until);
+  check("an unanswered not-executed retire reports unknown without a refusal",
+    silentNotExecuted.retirement === "unknown" && !silentNotExecuted.message.includes("refused") && silentNotExecuted.message.includes("did not confirm the outcome"), silentNotExecuted);
+  const deadline = retireReport({ ok: false, code: "deadline-exceeded", nativeOutcome: "unknown", unanswered: true, error: "reply deadline elapsed" }, iid, until);
+  check("an unanswered deadline reports unknown without a refusal",
+    deadline.retirement === "unknown" && !deadline.message.includes("refused") && deadline.message.includes("did not confirm the outcome"), deadline);
+  const aborted = retireReport({ ok: false, error: "aborted" }, iid, until);
+  check("an aborted retire reports unknown without a refusal",
+    aborted.retirement === "unknown" && !aborted.message.includes("refused") && aborted.message.includes("did not confirm the outcome"), aborted);
   const odd = retireReport({ ok: true, data: { outcome: "notStarted" } }, iid, until);
   check("an unrecognized outcome reports unknown", odd.retirement === "unknown", odd);
-  const all = [retired, already, pending, refused, silent, odd];
+  const all = [retired, already, pending, refused, silent, silentNotExecuted, deadline, aborted, odd];
   check("the retirement outcome never changes the observed connection close", all.every((r) => r.connectionClosed === "confirmed"), all.map((r) => r.connectionClosed));
   check("every report names the leaf's broker validity", all.every((r) => r.credentialValidUntil === until && r.message.includes(validity)));
   check("no close report carries the credential bytes",

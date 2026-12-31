@@ -33,8 +33,8 @@ const REOPEN_WAIT_SECONDS = 5;
  *  one large manifest cannot consume the connection budgets of its own lanes. */
 const MAX_CONCURRENT_OPENS = 4;
 
-/** How long a pass waits for one space's open. Admitted opens run together, and an open
- *  that has not settled by then no longer holds the pass: the others are served, the ready line is
+/** How long startup and a stop wait for one space's open. Admitted opens run together, and an open
+ *  that has not settled by then no longer holds either: the others are served, the ready line is
  *  written, and the lane is taken or closed when that open settles. The acknowledgment is written
  *  too while the manifest still names the space, and held back once it does not. */
 const OPEN_DEADLINE_SECONDS = 30;
@@ -67,6 +67,10 @@ export interface SpaceSettings<S> {
   parse(space: string, fields: Readonly<Record<string, unknown>>): S;
   /** Refuse entries that conflict with each other, such as two spaces naming one port. */
   across?(settings: ReadonlyMap<string, S>): void;
+  /** The settings every space gets from a version 1 manifest (a list of names). Present, the host reads
+   *  version 1 and version 2 with this one parser, so a writer can move a file from one to the other
+   *  while the host runs. Absent, the host reads version 2 only. */
+  version1?: S;
 }
 
 /** One space's lane, as a host holds it. */
@@ -84,8 +88,8 @@ export interface SpaceLane {
 export interface SpaceHostOptions<S = undefined> {
   /** Path of the manifest file. */
   manifest: string;
-  /** Present for a host whose lanes take per-space settings: it reads version 2 manifests only.
-   *  Absent, the host reads version 1 only, so neither kind of host runs on the other's file. */
+  /** Present for a host whose lanes take per-space settings: it reads version 2 manifests, and version 1
+   *  as well when the settings give a `version1` default. Absent, the host reads version 1 only. */
   settings?: SpaceSettings<S>;
   /** Open one space's lane, or throw naming why the space cannot be served. */
   open(space: string, settings: S): Promise<SpaceLane>;
@@ -93,8 +97,8 @@ export interface SpaceHostOptions<S = undefined> {
    *  `servable` starts with the spaces that open, reports each one that does not, and retries it as
    *  reconcile does after startup. A manifest that does not read whole refuses either way. */
   startup?: "every" | "servable";
-  /** How many seconds a pass waits for one space's open before serving the others without it.
-   *  Default 30. */
+  /** How many seconds startup and a stop wait for one space's open before going on without it. No
+   *  pass waits for an open. Default 30. */
   openDeadlineSeconds?: number;
   /** Names the host in its log lines, such as `auth callout host`. */
   label: string;
@@ -111,7 +115,7 @@ export interface SpaceHostOptions<S = undefined> {
 /** A started host. `ended` resolves with the exit code once a signal has closed every lane. */
 export interface SpaceHost {
   readonly lanes: ReadonlyMap<string, SpaceLane>;
-  /** Spaces whose open outlived a pass's deadline and is still running. */
+  /** Spaces whose open is still running, inside its deadline or past it. */
   readonly opening: ReadonlySet<string>;
   /** Spaces waiting for admission. Their opening deadlines have not started. */
   readonly queued: ReadonlySet<string>;
@@ -121,7 +125,8 @@ export interface SpaceHost {
 }
 
 /** Parse a space manifest. Throws with what is wrong: the caller keeps its live lanes rather than
- *  acting on a file it could not read whole. With `settings` it reads version 2, otherwise version 1. */
+ *  acting on a file it could not read whole. Without `settings` it reads version 1. With `settings` it
+ *  reads version 2, and version 1 too when they give a `version1` default, which every space then gets. */
 export function parseSpaceManifest(text: string): SpaceManifest;
 export function parseSpaceManifest<S>(text: string, settings: SpaceSettings<S>): SpaceSettingsManifest<S>;
 export function parseSpaceManifest<S>(text: string, settings?: SpaceSettings<S>): SpaceManifest | SpaceSettingsManifest<S> {
@@ -138,21 +143,26 @@ export function parseSpaceManifest<S>(text: string, settings?: SpaceSettings<S>)
   const { version, spaces } = doc as { version?: unknown; spaces?: unknown };
   if (settings === undefined && version !== 1)
     throw new Error(`version must be 1, got ${JSON.stringify(version)}${version === 2 ? "; this host takes no per-space settings" : ""}`);
-  if (settings !== undefined && version !== 2)
-    throw new Error(`version must be 2, got ${JSON.stringify(version)}${version === 1 ? '; this host reads one object per space, {"space": "<s>", ...}' : ""}`);
-  if (!Array.isArray(spaces)) throw new Error(`spaces must be an array of ${settings === undefined ? "space names" : "space objects"}`);
+  const takesVersion1 = settings?.version1 !== undefined;
+  if (settings !== undefined && version !== 2 && !(takesVersion1 && version === 1))
+    throw new Error(`version must be ${takesVersion1 ? "1 or 2" : "2"}, got ${JSON.stringify(version)}${version === 1 ? '; this host reads one object per space, {"space": "<s>", ...}' : ""}`);
+  // From here on, `listOfNames` is whether the entries are bare space names.
+  const listOfNames = settings === undefined || version === 1;
+  if (!Array.isArray(spaces)) throw new Error(`spaces must be an array of ${listOfNames ? "space names" : "space objects"}`);
   if (spaces.length === 0) throw new Error("spaces is empty; a host serves at least one space");
   const names: string[] = [];
   const parsed = new Map<string, S>();
   for (const entry of spaces) {
     let name: unknown = entry;
     let fields: Record<string, unknown> = {};
-    if (settings === undefined) {
+    if (listOfNames) {
+      if (typeof entry === "object" && entry !== null && !Array.isArray(entry) && settings !== undefined)
+        throw new Error(`a version 1 manifest lists space names; the object ${JSON.stringify(entry)} is a version 2 entry, so set "version": 2 to give per-space settings`);
       if (typeof entry !== "string")
         throw new Error(`every entry of spaces must be a space name string, got ${JSON.stringify(entry)}; one host serves one broker, so run one host per broker rather than naming a server per space`);
     } else {
       if (typeof entry !== "object" || entry === null || Array.isArray(entry))
-        throw new Error(`every entry of spaces must be an object {"space": "<s>", ...}, got ${JSON.stringify(entry)}`);
+        throw new Error(`every entry of spaces must be an object {"space": "<s>", ...}, got ${JSON.stringify(entry)}${typeof entry === "string" && takesVersion1 ? '; a list of space names is version 1, so set "version": 1' : ""}`);
       ({ space: name, ...fields } = entry as Record<string, unknown>);
       if (typeof name !== "string") throw new Error(`every entry of spaces needs a space name string, got ${JSON.stringify(name)}`);
     }
@@ -160,6 +170,7 @@ export function parseSpaceManifest<S>(text: string, settings?: SpaceSettings<S>)
     if (names.includes(name as string)) throw new Error(`space ${JSON.stringify(name)} is named more than once`);
     names.push(name as string);
     if (settings === undefined) continue;
+    if (listOfNames) { parsed.set(name as string, settings.version1 as S); continue; }
     try {
       parsed.set(name as string, settings.parse(name as string, fields));
     } catch (e) {
@@ -168,6 +179,8 @@ export function parseSpaceManifest<S>(text: string, settings?: SpaceSettings<S>)
   }
   if (settings === undefined) return { version: 1, spaces: names };
   settings.across?.(parsed);
+  // Read through settings, a version 1 file is the same shape as a version 2 one: every lane's
+  // settings come from the map, so the reconcile compares them the same way across a rewrite.
   return { version: 2, spaces: names, settings: parsed };
 }
 
@@ -226,15 +239,15 @@ export async function runSpaceHost<S = undefined>(options: SpaceHostOptions<S>):
     });
   };
 
-  /** Opens that outlived their pass's deadline and have not settled. No second open starts for a
-   *  space here: the one pending is taken, or closed, when it settles. One whose space the manifest
-   *  no longer names holds back the acknowledgment until then. */
+  /** Opens that have not settled. Each occupies one admission slot, and no second open starts for its
+   *  space: the one pending is taken, or closed, when it settles. One whose space the manifest no
+   *  longer names holds back the acknowledgment until then. */
   const opening = new Set<string>();
   /** Names only: every pass reads settings afresh before admitting a queued lane. Set order keeps
-   *  retries behind spaces that have not had a turn. An overdue open still occupies its slot. */
+   *  retries behind spaces that have not had a turn. */
   const queued = new Set<string>();
   const retryAfter = new Map<string, number>();
-  /** The spaces the manifest the last pass read named. An open that settles after its deadline
+  /** The spaces the manifest the last pass read named. An open that fails after its deadline
    *  reads it to tell a retry of a space still wanted from one the acknowledgment is waiting on. */
   let wantedSpaces: ReadonlySet<string> = new Set<string>();
   const openDeadline = options.openDeadlineSeconds ?? OPEN_DEADLINE_SECONDS;
@@ -260,60 +273,64 @@ export async function runSpaceHost<S = undefined>(options: SpaceHostOptions<S>):
     }
   };
 
-  /** Open one space's lane, waiting at most the deadline. `opened` took the lane; `failed` was
-   *  reported and is the pass's to retry; `pending` means the open is still running past the
-   *  deadline, so the pass goes on without it and the open settles into {@link opening}'s rule. */
-  const openWithin = async (space: string, settings: S): Promise<"opened" | "failed" | "pending"> => {
-    const attempt = options.open(space, settings);
+  /** Open one space's lane in the slot {@link opening} holds for it, and run a pass once the open
+   *  settles: that pass gives the slot to the next queued space, retries a failure, or closes the
+   *  lane again if the manifest dropped or changed the space meanwhile. Resolves when the open
+   *  settles or its deadline passes, whichever is first. */
+  const openSpace = async (space: string, settings: S): Promise<void> => {
+    opening.add(space);
+    // Through an async function, so an `open` that throws at once is a failed open and frees its slot.
+    const attempt = (async () => options.open(space, settings))();
+    const failed = (why: string, when: string): void => {
+      opening.delete(space);
+      // A space the manifest dropped meanwhile opens no lane to retry.
+      const wanted = wantedSpaces.has(space);
+      if (wanted) retryAfter.set(space, performance.now() + REOPEN_WAIT_SECONDS * 1000);
+      log(wanted
+        ? `✗ ${label}: space "${space}" could not be served (${why})${when} - retrying in ${REOPEN_WAIT_SECONDS}s`
+        : `✗ ${label}: space "${space}" could not be served (${why})${when} - it left the manifest meanwhile, so it is not opened again`);
+      schedule(0);
+    };
     const settled = await within(attempt);
     if (settled.outcome === "opened") {
+      opening.delete(space);
       // A stop that landed while this open ran has already snapshotted the lanes to close: this one
       // is closed here instead of taken, and the stop waits for it (#4959).
-      if (stopping) { await settled.lane.close().catch(() => {}); return "opened"; }
+      if (stopping) {
+        await settled.lane.close().catch(() => {});
+        log(`${label}: space "${space}" opened during the stop - closed it`);
+        return;
+      }
       take(settled.lane, settings);
-      return "opened";
+      log(`${label}: space "${space}" opened - ${lanes.size} lane(s) up`);
+      schedule(0);
+      return;
     }
-    if (settled.outcome === "failed") {
-      retryAfter.set(space, performance.now() + REOPEN_WAIT_SECONDS * 1000);
-      log(`✗ ${label}: space "${space}" could not be served (${settled.why}) - retrying in ${REOPEN_WAIT_SECONDS}s`);
-      return "failed";
-    }
-    opening.add(space);
+    if (settled.outcome === "failed") return failed(settled.why, "");
     log(`✗ ${label}: space "${space}" did not open within ${openDeadline}s - serving the others without it; its open is still running and is not started again`);
     void attempt.then((lane) => {
       opening.delete(space);
-      // A host that is stopping takes nothing; otherwise the lane is taken as opened and the next
-      // pass closes it again if the manifest dropped or changed the space meanwhile.
+      // A host that is stopping takes nothing.
       if (stopping) { void lane.close().catch(() => {}); return; }
       take(lane, settings);
       log(`${label}: space "${space}" opened after its deadline - ${lanes.size} lane(s) up`);
       schedule(0);
-    }, (e: unknown) => {
-      opening.delete(space);
-      const why = e instanceof Error ? e.message : String(e);
-      // A space the manifest dropped meanwhile opens no lane to retry, and its pending open was
-      // holding back the acknowledgment: that pass runs now rather than after the retry wait.
-      const wanted = wantedSpaces.has(space);
-      if (wanted) retryAfter.set(space, performance.now() + REOPEN_WAIT_SECONDS * 1000);
-      log(wanted
-        ? `✗ ${label}: space "${space}" could not be served (${why}) after its deadline - retrying in ${REOPEN_WAIT_SECONDS}s`
-        : `✗ ${label}: space "${space}" could not be served (${why}) after its deadline - it left the manifest meanwhile, so it is not opened again`);
-      schedule(wanted && queued.size === 0 ? REOPEN_WAIT_SECONDS : 0);
-    });
-    return "pending";
+    }, (e: unknown) => failed(e instanceof Error ? e.message : String(e), " after its deadline"));
   };
 
-  /** Admit one bounded batch, then reconcile again for the rest. A fresh manifest read precedes
-   *  each batch, so a queued removal or settings replacement never starts from the old snapshot. */
-  const openWanted = async (wanted: SpaceManifest | SpaceSettingsManifest<S>, sha256: string): Promise<void> => {
-    if (stopping) return;
+  /** Give every free admission slot to a queued space, and return the opens started. It waits for
+   *  none of them: each one that settles runs another pass, which reads the manifest afresh, so a
+   *  slow open holds back no other slot and a queued removal or settings replacement never starts
+   *  from the old snapshot. */
+  const openWanted = (wanted: SpaceManifest | SpaceSettingsManifest<S>, sha256: string): Promise<void>[] => {
+    if (stopping) return [];
     // Closing a removed lane may have awaited I/O since the pass read its manifest. Do not admit
     // queued work from that snapshot if a replacement arrived during the close.
     try {
-      if (readManifestFile(manifestPath, options.settings).sha256 !== sha256) { schedule(0); return; }
+      if (readManifestFile(manifestPath, options.settings).sha256 !== sha256) { schedule(0); return []; }
     } catch (e) {
       log(`✗ ${label}: ${e instanceof Error ? e.message : String(e)} - keeping the ${lanes.size} lane(s) already open`);
-      return;
+      return [];
     }
     const want = new Set(wanted.spaces);
     const now = performance.now();
@@ -322,43 +339,33 @@ export async function runSpaceHost<S = undefined>(options: SpaceHostOptions<S>):
     for (const space of retryAfter.keys()) if (!want.has(space)) retryAfter.delete(space);
     for (const space of queued) if (!want.has(space) || !eligible(space)) queued.delete(space);
     for (const space of wanted.spaces) if (eligible(space)) queued.add(space);
-    const slots = Math.max(0, MAX_CONCURRENT_OPENS - opening.size - inflight.size);
-    await Promise.all([...queued].slice(0, slots).map(async (space) => {
-      if (stopping) return;
+    const started = [...queued].slice(0, Math.max(0, MAX_CONCURRENT_OPENS - opening.size)).map((space) => {
       queued.delete(space);
       retryAfter.delete(space);
-      const open = openWithin(space, settingsOf(wanted, space));
-      inflight.add(open);
-      try {
-        const outcome = await open;
-        if (outcome === "opened") log(stopping ? `${label}: space "${space}" opened during the stop - closed it` : `${label}: space "${space}" opened - ${lanes.size} lane(s) up`);
-      } finally {
-        inflight.delete(open);
-      }
-    }));
-    if (stopping) return;
-    let nextRetry = Infinity;
-    const afterBatch = performance.now();
-    for (const [space, at] of retryAfter) {
-      if (at <= afterBatch) queued.add(space);
-      else nextRetry = Math.min(nextRetry, at);
-    }
-    if (Number.isFinite(nextRetry)) schedule(Math.max(0, nextRetry - afterBatch) / 1000);
-    if (queued.size > 0 && opening.size + inflight.size < MAX_CONCURRENT_OPENS) schedule(0);
+      return tracked(openSpace(space, settingsOf(wanted, space)));
+    });
+    // A retry already due is queued above and takes the next slot that frees.
+    const nextRetry = Math.min(...[...retryAfter.values()].filter((at) => at > now));
+    if (Number.isFinite(nextRetry)) schedule((nextRetry - now) / 1000);
+    return started;
   };
 
-  /** Opens a pass is waiting on. A stop waits for them before it closes the lanes, so a lane that
-   *  opens under the stop is closed by it and not left to the process exit (#4959). Each is bounded
-   *  by the open deadline, so the wait is too. */
+  /** Opens inside their deadline, and the closes a pass is waiting for. A stop waits for them before
+   *  it closes the lanes that are left, so a lane that opens under the stop is closed by it and not
+   *  left to the process exit (#4959). An open is bounded by the open deadline. */
   const inflight = new Set<Promise<unknown>>();
+  const tracked = <T>(work: Promise<T>): Promise<T> => {
+    inflight.add(work);
+    const done = (): void => { inflight.delete(work); };
+    work.then(done, done);
+    return work;
+  };
 
   // ---- the acknowledgment ------------------------------------------------------------------------
-  // Sound because passes are serialized and each reads the manifest afresh: a pass that read an
-  // older manifest and is still opening a removed space is followed by one that closes it before
-  // it acknowledges, nothing opens a space except a pass whose own manifest names it, no pass
-  // acknowledges while a lane whose close rejected may still serve, and no pass acknowledges while
-  // an open it left running past its deadline could still bring up a lane for a space the manifest
-  // does not name (#5079).
+  // Sound because passes are serialized and each reads the manifest afresh: nothing opens a space
+  // except a pass whose own manifest names it, no pass acknowledges while a lane whose close
+  // rejected may still serve, and no pass acknowledges while an open still running could bring up a
+  // lane for a space the manifest does not name (#5079).
   const appliedPath = `${manifestPath}.applied`;
   let acknowledged: string | undefined;
   /** The digest a pending open already held back, so the hold is reported once per manifest rather
@@ -392,7 +399,7 @@ export async function runSpaceHost<S = undefined>(options: SpaceHostOptions<S>):
 
   const reconcile = async (): Promise<void> => {
     if (stopping) return;
-    // One reconcile at a time: a second trigger during a slow open coalesces into one more pass.
+    // One pass at a time: a trigger while a pass waits for a close leads to one more pass after it.
     if (reconciling) { pending = true; return; }
     reconciling = true;
     try {
@@ -413,7 +420,7 @@ export async function runSpaceHost<S = undefined>(options: SpaceHostOptions<S>):
         const heldOpening = [...opening].filter((space) => !want.has(space));
         for (const [space, lane] of [...unclosed]) {
           if (stopping) continue;
-          if (await closeLane(space, lane)) log(`${label}: space "${space}" closed its lane on a retry`);
+          if (await tracked(closeLane(space, lane))) log(`${label}: space "${space}" closed its lane on a retry`);
         }
         for (const [space, lane] of [...lanes]) {
           if (stopping) continue;
@@ -422,7 +429,7 @@ export async function runSpaceHost<S = undefined>(options: SpaceHostOptions<S>):
           // Out of the map before the close, so this lane's `lost` reads as the removal it is.
           lanes.delete(space);
           opened.delete(space);
-          if (!(await closeLane(space, lane))) continue;
+          if (!(await tracked(closeLane(space, lane)))) continue;
           log(changed
             ? `${label}: space "${space}" changed its settings - closed its lane to reopen it; ${lanes.size} lane(s) up`
             : `${label}: space "${space}" left the manifest - closed its lane; ${lanes.size} lane(s) up`);
@@ -441,7 +448,7 @@ export async function runSpaceHost<S = undefined>(options: SpaceHostOptions<S>):
           }
           schedule(REOPEN_WAIT_SECONDS);
         }
-        await openWanted(wanted, read.sha256);
+        openWanted(wanted, read.sha256);
       } while (pending && !stopping);
     } finally {
       reconciling = false;
@@ -483,8 +490,8 @@ export async function runSpaceHost<S = undefined>(options: SpaceHostOptions<S>):
     throw new Error(`${options.entry}: cannot write ${appliedPath} (${e instanceof Error ? e.message : String(e)}) - no lane was opened`);
   }
   if (options.startup === "servable") {
-    reconciling = true;
-    try { await openWanted(initial.manifest, initial.sha256); } finally { reconciling = false; }
+    // The ready line waits for the first opens only. The rest take their slots as those settle.
+    await Promise.all(openWanted(initial.manifest, initial.sha256));
   } else {
     // One space at a time, and the first that does not open refuses the host. An open still running
     // past the deadline closes its lane when it settles: the host is stopping by then.
@@ -516,12 +523,12 @@ export async function runSpaceHost<S = undefined>(options: SpaceHostOptions<S>):
       debounce.unref();
     });
   } catch (e) {
+    stopping = true;
     if (retry !== undefined) clearTimeout(retry);
+    await Promise.allSettled([...inflight]);
     await closeAll();
     throw new Error(`${options.entry}: cannot watch ${dirname(manifestPath)} for manifest changes (${e instanceof Error ? e.message : String(e)})`);
   }
-  // A trigger that arrived during a servable startup's opens runs now.
-  if (pending) setImmediate(() => schedule(0));
   const backstop = setInterval(() => schedule(0), BACKSTOP_INTERVAL_SECONDS * 1000);
   backstop.unref();
 

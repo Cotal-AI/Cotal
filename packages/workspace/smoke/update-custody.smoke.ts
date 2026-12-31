@@ -1,10 +1,14 @@
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { beginGlobalUpdateChild, claimGlobalNpmUpdateLock, inspectGlobalUpdateChild, updateCustodyPrivateGroup, type UpdateCustodyAccounts } from "../src/extension-mutation.js";
 import { acquireLock, processStartToken } from "../src/advisory-lock.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 const uid = process.getuid!(), gid = process.getgid!();
 const accounts: UpdateCustodyAccounts = {
@@ -75,7 +79,7 @@ try {
     const group = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
     const exited = new Promise(resolve => group.once("exit", resolve));
     try {
-      assert(group.pid);
+      assert.ok(group.pid);
       const evidence = JSON.stringify({ ...marker, owner: 2147483647, custody: { ownerStart: "1", pid: group.pid, start: `${processStartToken(group.pid)}-different` } });
       writeFileSync(markerPath, evidence);
       assert.throws(() => claimGlobalNpmUpdateLock(root), /child has surviving processes/);
@@ -91,3 +95,4 @@ try {
   }
 } finally { rmSync(scratch, { recursive: true, force: true }); }
 console.log("update-custody.smoke: local primary-group proof and real-path marker inspection passed");
+emitSentinel({ passed: counted.cells(), failed: 0 });

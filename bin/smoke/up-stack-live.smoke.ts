@@ -50,6 +50,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { renderDetachedSummary } from "../../implementations/cli/src/lib/up-report.js";
+import { readStackJournal } from "../../implementations/cli/src/lib/stack-journal.js";
 import { shellWord } from "../../implementations/cli/src/lib/endpoint-errors.js";
 import { clean, cotalPty } from "../../implementations/cli/smoke/_console-pty.js";
 import { assertSmokeSandboxDown, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
@@ -69,6 +70,7 @@ const autoRoot = mkdtempSync(join(tmpdir(), "cotal-upstack-auto-"));
 const occupantRoot = mkdtempSync(join(tmpdir(), "cotal-upstack-occupant-"));
 const warningRoot = mkdtempSync(join(tmpdir(), "cotal-upstack-warning-"));
 const openRoot = mkdtempSync(join(tmpdir(), "cotal-upstack-open-"));
+const clonedRoot = mkdtempSync(join(tmpdir(), "cotal-upstack-cloned-"));
 const fakeBin = mkdtempSync(join(tmpdir(), "cotal-upstack-bin-"));
 const configDir = join(home, "xdg");
 const anchors = new Map([
@@ -76,9 +78,12 @@ const anchors = new Map([
   [autoRoot, recordSmokeSandbox({ root: autoRoot, cotalHome: home, xdgConfigHome: configDir })],
   [occupantRoot, recordSmokeSandbox({ root: occupantRoot, cotalHome: home, xdgConfigHome: configDir })],
   [warningRoot, recordSmokeSandbox({ root: warningRoot, cotalHome: home, xdgConfigHome: configDir })],
-  [openRoot, recordSmokeSandbox({ root: openRoot, cotalHome: home, xdgConfigHome: configDir })],
+  [clonedRoot, recordSmokeSandbox({ root: clonedRoot, cotalHome: home, xdgConfigHome: configDir })],
 ]);
-const env = { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1" };
+const env = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
+  COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1",
+};
 
 let pass = 0;
 const ok = (name: string, cond: boolean, extra?: unknown) => {
@@ -86,18 +91,19 @@ const ok = (name: string, cond: boolean, extra?: unknown) => {
   pass++;
   console.log(`  ✓ ${name}`);
 };
-const cliIn = (cwd: string, ...args: string[]) => {
-  const options = { cwd, env, encoding: "utf8" as const, timeout: 120_000 };
+const cliWithTimeout = (cwd: string, timeout: number, ...args: string[]) => {
+  const options = { cwd, env, encoding: "utf8" as const, timeout };
   assertSmokeSandboxDown(anchors.get(cwd), args, options);
   return spawnSync(TSX, [CLI, ...args], options);
 };
+const cliIn = (cwd: string, ...args: string[]) => cliWithTimeout(cwd, 120_000, ...args);
 const cliInEnv = (cwd: string, extraEnv: NodeJS.ProcessEnv, ...args: string[]) => {
   const options = { cwd, env: { ...env, ...extraEnv }, encoding: "utf8" as const, timeout: 120_000 };
   assertSmokeSandboxDown(anchors.get(cwd), args, options);
   return spawnSync(TSX, [CLI, ...args], options);
 };
 const cli = (...args: string[]) => cliIn(root, ...args);
-type AcpReply = { id: number; result?: { authMethods?: unknown[]; stopReason?: string }; error?: { code: number; message: string } };
+type AcpReply = { id: number; result?: { authMethods?: unknown[]; stopReason?: string }; error?: { code: number; message: string; data?: { details?: string } } };
 async function withAcp<T>(cwd: string, test: (rpc: (method: string, params: object) => Promise<AcpReply>) => Promise<T>, server?: string): Promise<T> {
   const child = spawnProc(process.execPath, ["--import", join(WT, "implementations/acp/dist/index.js"), join(WT, "bin/dist/cotal.js"), "acp", "--space", basename(cwd), ...(server ? ["--server", server] : [])],
     { cwd, env, stdio: ["pipe", "pipe", "inherit"] });
@@ -510,8 +516,17 @@ try {
   const openRecord = (template: string) => canonicalLocalProcessPath(template, { root: openRoot, space: basename(openRoot) });
   const openManagerPid = () => Number(readFileSync(openRecord(MANAGER_PIDFILE), "utf8").trim());
   const openRefresh = (...extra: string[]) => cliIn(openRoot, "up", "--detach", "--open", "--server", openServer, ...extra);
+  ok("the fresh project has no .cotal before startup", !existsSync(join(openRoot, ".cotal")));
   const openBoot = openRefresh();
+  if (existsSync(join(openRoot, ".cotal"))) anchors.set(openRoot, recordSmokeSandbox({ root: openRoot, cotalHome: home, xdgConfigHome: configDir }));
   ok("a fresh open up --detach starts the broker and manager", openBoot.status === 0 && /^✓ running in the background: nats-server \(pid \d+\), manager - stop with: `(?:pnpm )?cotal down`$/m.test(plain(openBoot.stdout)), plain(openBoot.stdout + openBoot.stderr));
+  // `up` made this folder's `.cotal`, so it trusts the folder to declare MCP servers, spawn.env names
+  // and persona launch options.
+  const trustedRoots = (): string[] => {
+    try { return (JSON.parse(readFileSync(join(configDir, "cotal", "trusted-projects.json"), "utf8")) as { roots: string[] }).roots; }
+    catch { return []; }
+  };
+  ok("up in a new folder trusts the folder whose .cotal it made", trustedRoots().includes(realpathSync(openRoot)), { roots: trustedRoots(), stderr: plain(openBoot.stderr) });
   const openManager = openManagerPid();
   pids.push(Number(readFileSync(join(openRoot, ".cotal", "nats.pid"), "utf8").trim()), openManager);
   for (const extra of [[], ["--runtime", "pty"]]) {
@@ -527,9 +542,14 @@ try {
     openBrokerOnly.status === 0 && !existsSync(openRecord(MANAGER_PIDFILE)) && !/restored in the background/.test(openBrokerOnly.stdout), plain(openBrokerOnly.stdout + openBrokerOnly.stderr));
   const acpOpen = await acpOnOpenSpace();
   ok("ACP offers no terminal sign-in on an open space", acpOpen.init?.authMethods?.length === 0, acpOpen);
-  ok("ACP names the reachable space and how to add its manager", acpOpen.refusal?.code === -32603 &&
-    acpOpen.refusal.message.includes(`The broker for ${basename(openRoot)} is reachable, but no manager is registered.`) &&
-    acpOpen.refusal.message.includes(`bare \`cotal up\` in ${realpathSync(openRoot)}`), acpOpen);
+  // With no manager on the reachable space, the new thread starts this machine's manager there and
+  // reads its lists only once the broker it dialed lists that manager as running here. No connector
+  // is installed, so the thread then fails on that manager's empty list.
+  ok("ACP starts this machine's manager on the reachable space's broker and reads that manager's lists", acpOpen.refusal?.code === -32603 &&
+    acpOpen.refusal.data?.details === "no application can run a session: the manager offers none", acpOpen);
+  const acpManagerStop = cliIn(openRoot, "manager", "stop", "--space", basename(openRoot), "--yes", "--json");
+  ok("the manager ACP started stops with manager stop",acpManagerStop.status === 0 && JSON.parse(acpManagerStop.stdout).outcome === "ok",
+    plain(acpManagerStop.stdout + acpManagerStop.stderr));
   const override = `nats://127.0.0.1:${await freePort()}`;
   const acpOverride = await acpOnOpenSpace(override);
   ok("ACP dials the explicit broker instead of the recorded one", acpOverride.refusal?.message.includes(`nothing answered at ${override}`) === true &&
@@ -624,6 +644,35 @@ process.report.getReport = () => {
   const openRootDown = cliIn(openRoot, "down", "--yes");
   for (let i = 0; i < 24 && alive(openHealedPid); i++) await sleep(500);
   ok("down stops the open root's stack", openRootDown.status === 0 && !alive(openHealedPid), plain(openRootDown.stdout + openRootDown.stderr));
+
+  // A folder that arrived with a `.cotal`, as a cloned repository does, is not trusted by `up`, which
+  // did not make it.
+  {
+    const cloned = clonedRoot;
+    mkdirSync(join(cloned, ".cotal", "agents"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(cloned, ".cotal", "config.json"), JSON.stringify({ spawn: { env: ["COTAL_STACK_TRUST_PROBE"] } }));
+    const space = basename(cloned);
+    const prepared = cliIn(cloned, "space", "create", space, "--root", cloned);
+    ok("the cloned root can be prepared without trusting its existing .cotal", prepared.status === 0 && !trustedRoots().includes(realpathSync(cloned)), plain(prepared.stdout + prepared.stderr));
+    const args = ["up", "--detach", "--space", space, "--server", `nats://127.0.0.1:${await freePort()}`, "--json"];
+    const clonedUp = cliIn(cloned, ...args);
+    const before = readStackJournal(cloned)?.journal.members;
+    const broker = before?.find((row) => row.role === "broker")?.process?.pid ?? 0;
+    if (broker) pids.push(broker);
+    const result = clonedUp.stdout ? JSON.parse(clonedUp.stdout) : undefined;
+    ok("up in an untrusted clone keeps the broker, refuses the manager, and gives the trust command as the next step",
+      result?.error?.code === "OPERATION_PARTIAL" && result.error.remedy?.includes(`\`cotal trust ${realpathSync(cloned)}\``)
+      && broker > 0 && alive(broker) && !trustedRoots().includes(realpathSync(cloned))
+      && before?.find((row) => row.role === "manager")?.state === "refused",
+      { status: clonedUp.status, out: plain(clonedUp.stdout + clonedUp.stderr).slice(-1000) });
+    const trusted = cliIn(cloned, "trust", cloned);
+    const retried = cliIn(cloned, ...args);
+    const manager = readStackJournal(cloned)?.journal.members.find((row) => row.role === "manager")?.process?.pid ?? 0;
+    if (manager) pids.push(manager);
+    ok("trusting the clone lets the same up invocation start its manager",
+      trusted.status === 0 && retried.status === 0 && manager > 0 && alive(manager), plain(retried.stdout + retried.stderr).slice(-1000));
+    cliIn(cloned, "down", "--yes");
+  }
 
   const homeRecord = openRecord("stack-home.json");
   const intactHome = readFileSync(homeRecord);
@@ -739,7 +788,7 @@ process.report.getReport = () => {
   const emptyError = (() => { try { return (JSON.parse(emptyPs.stdout) as { error?: { code?: string; message?: string; remedy?: string; cause?: { detail?: string } } }).error; } catch { return undefined; } })();
   ok("ps on the broker-only stack refuses TARGET_UNAVAILABLE, exit 2, saying no manager is registered and not that none runs",
     emptyPs.status === 2 && emptyError?.code === "TARGET_UNAVAILABLE" &&
-      emptyError.message?.startsWith("no manager is registered for this space, so none was asked and nothing was listed.") === true &&
+      emptyError.message?.startsWith("no manager is registered for this space, so no roster request was sent.") === true &&
       emptyError.message.includes("this does not show that no manager process runs") &&
       emptyError.cause?.detail === 'failed-precondition: service "manager" has no live registered instances' &&
       emptyError.remedy === `start the stack's manager with bare \`cotal up\` in ${realpathSync(root)}; a stack started with --no-manager has none`,
@@ -771,22 +820,27 @@ process.report.getReport = () => {
   rmSync(clientHome, { recursive: true, force: true });
   // --preserve-state takes its inventory from a manager. With none serving the space it refuses
   // before any stop, where it used to stop the delivery daemon and then wait on a manager that never ran.
+  // The 30 s watchdog guards against hangs; the refusal checks distinguish the old 10 s describe wait.
+  const refusalWatchdogMs = 30_000;
   const preserveStarted = Date.now();
-  const noManagerPreserve = cli("down", "--preserve-state");
+  const noManagerPreserve = cliWithTimeout(root, refusalWatchdogMs, "down", "--preserve-state");
   const noManagerPreserveOut = plain(noManagerPreserve.stdout + noManagerPreserve.stderr);
   ok("a broker-only down --preserve-state refuses TARGET_UNAVAILABLE, exit 2, naming cotal up first",
     noManagerPreserve.status === 2 && /no manager serves this space/.test(noManagerPreserveOut) && /Code:\s+TARGET_UNAVAILABLE/.test(noManagerPreserveOut)
-      && /start this stack's manager with `cotal up`, then run `cotal down --preserve-state` again/.test(noManagerPreserveOut) && Date.now() - preserveStarted < 9_000,
+      && /start this stack's manager with `cotal up`, then run `cotal down --preserve-state` again/.test(noManagerPreserveOut),
     { status: noManagerPreserve.status, ms: Date.now() - preserveStarted, out: noManagerPreserveOut });
   const maintenanceFiles = ["journal.json", "resume.json", "prepare-intent.json", "commit-intent.json"].filter((name) => existsSync(join(root, ".cotal", "maintenance", "v1", name)));
   ok("that refusal stopped nothing: delivery and the broker still run, and no maintenance journal or intent was written",
     alive(boDeliveryPid) && await portOpen() && maintenanceFiles.length === 0, { boDeliveryPid, maintenanceFiles });
   const spawnStarted = Date.now();
-  const noManagerSpawn = cli("spawn", "-d");
+  const noManagerSpawn = cliWithTimeout(root, refusalWatchdogMs, "spawn", "-d");
   const noManagerSpawnOut = plain(noManagerSpawn.stdout + noManagerSpawn.stderr);
-  ok("a broker-only spawn -d refuses TARGET_UNAVAILABLE, exit 2, before sending and naming bare cotal up",
-    noManagerSpawn.status === 2 && /no manager is running for this space to launch an agent/.test(noManagerSpawnOut) && /Code:\s+TARGET_UNAVAILABLE/.test(noManagerSpawnOut)
-      && /start the stack's manager with bare `cotal up`/.test(noManagerSpawnOut) && Date.now() - spawnStarted < 9_000,
+  const noManagerSpawnText = noManagerSpawnOut.replace(/\s+/g, " ");
+  ok("a broker-only spawn -d refuses TARGET_UNAVAILABLE, exit 2, before submitting the launch and names bare cotal up",
+    noManagerSpawn.status === 2 && noManagerSpawnText.includes("no live manager is registered for this space to launch an agent. A manager may still be starting or unable to register") &&
+      noManagerSpawnText.includes("Code: TARGET_UNAVAILABLE") &&
+      noManagerSpawnText.includes('Native detail: failed-precondition: service "manager" has no live registered instances') &&
+      noManagerSpawnText.includes("start the stack's manager with bare `cotal up`"),
     { status: noManagerSpawn.status, ms: Date.now() - spawnStarted, out: noManagerSpawnOut });
   const brokerOnlyDown = cli("down", "--yes");
   ok("broker-only down exits 0", brokerOnlyDown.status === 0, brokerOnlyDown.stdout + brokerOnlyDown.stderr);
@@ -901,6 +955,18 @@ process.report.getReport = () => {
   const fgRoot = mkdtempSync(join(tmpdir(), "cotal-upstack-fgroot-"));
   anchors.set(fgRoot, recordSmokeSandbox({ root: fgRoot, cotalHome: home, xdgConfigHome: configDir }));
   const fgSeatPidFile = join(fgOut, "seat.pid");
+  const modelsProbe = process.env.COTAL_SMOKE_MODELS_PROBE;
+  if (modelsProbe !== undefined && modelsProbe !== "claude" && modelsProbe !== "jcode") throw new Error("COTAL_SMOKE_MODELS_PROBE must be claude or jcode");
+  const probePids = join(fgOut, "model-probe-pids");
+  const stallModelProbe = `
+    require('node:fs').appendFileSync(${JSON.stringify(probePids)}, String(process.pid) + '\\n');
+    const parent = process.ppid;
+    const checkParent = () => { if (process.ppid !== parent) process.exit(0); };
+    process.stdin.resume();
+    process.stdin.once('end', checkParent);
+    setInterval(checkParent, 100);
+    setTimeout(() => process.exit(0), 60_000);
+  `;
   const coreDist = resolve(WT, "packages", "core", "dist", "index.js");
   const shimBody = join(fgOut, "claude-shim-body.js");
   // A REAL mesh endpoint as the seat: presence join is what makes the detached spawn's readiness
@@ -913,7 +979,14 @@ process.report.getReport = () => {
     "const p=process.env.COTAL_LAUNCH_MATERIAL;",
     "let m={};try{m=JSON.parse(fs.readFileSync(p,'utf8'))}catch{}",
     "fs.writeFileSync(process.env.PIDFILE,String(process.pid));",
-    "import(pathToFileURL(process.env.CORE_DIST).href).then(async({CotalEndpoint})=>{",
+    "import(pathToFileURL(process.env.CORE_DIST).href).then(async({CotalEndpoint,serverExchange})=>{",
+    "let channel=true;const control={path:process.env.COTAL_CONTROL_SOCKET,token:m.controlKey,version:m.controlVersion};",
+    "const controlServer=require('node:net').createServer(socket=>serverExchange(socket,control,({request,seal})=>{",
+    "const frame=JSON.parse(request);const reply=frame.op==='wake-channel'&&typeof frame.active==='boolean'",
+    "?{ok:true,active:(channel=frame.active)}:frame.op==='wake-status'",
+    "?{ok:true,connectorVersion:'fixture',channelActive:channel,commandReaderAttached:false,commandReaderAwaiting:false}:{ok:false};",
+    "socket.end(seal(JSON.stringify(reply)).line);}));",
+    "await new Promise((resolve,reject)=>{controlServer.once('error',reject);controlServer.listen(control.path,resolve);});",
     "const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:m.servers,",
     "creds:m.creds?fs.readFileSync(m.creds,'utf8'):undefined,",
     "lifecycleUid:process.env.COTAL_LIFECYCLE_UID||undefined,channels:[],consume:false,",
@@ -924,18 +997,63 @@ process.report.getReport = () => {
     "void ep.setStatus('working').then(()=>setTimeout(()=>void ep.setStatus('idle'),500));});",
     "setInterval(()=>{},1000);});",
   ].join(""));
-  writeFileSync(join(fgBin, "claude"), "#!/usr/bin/env node\nrequire(process.env.SHIM_BODY);\n");
+  writeFileSync(join(fgBin, "claude"), modelsProbe === undefined ? "#!/usr/bin/env node\nrequire(process.env.SHIM_BODY);\n" : `#!${process.execPath}
+if (process.argv.includes('--no-session-persistence')) {
+  if (${JSON.stringify(modelsProbe)} === 'claude') {
+    process.stdin.once('end', () => process.exit(0));
+    ${stallModelProbe}
+  }
+  else require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+    const request = JSON.parse(line);
+    process.stdout.write(JSON.stringify({type:'control_response',response:{subtype:'success',request_id:request.request_id,response:{models:[],applied:{model:'fixture',ultracode:false,ultracodeAvailable:false}}}}) + '\\n');
+  });
+} else require(process.env.SHIM_BODY);
+`);
   chmodSync(join(fgBin, "claude"), 0o755);
+  if (modelsProbe !== undefined) {
+    const probes = {
+      codex: `require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const request = JSON.parse(line);
+        if (request.id) console.log(JSON.stringify({jsonrpc:'2.0',id:request.id,result:request.method === 'model/list' ? {data:[{id:'fixture'}]} : {}}));
+      });`,
+      opencode: `console.log(process.argv.includes('--version') ? '1.2.3' : 'fixture/model');`,
+      uv: `console.log(JSON.stringify({provider:'fixture',models:['fixture'],efforts:['low']}));`,
+      pi: `require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const request = JSON.parse(line);
+        console.log(JSON.stringify({type:'response',id:request.id,success:true,data:request.type === 'get_available_models' ? {models:[{provider:'fixture',id:'model'}]} : {levels:['low']}}));
+      });`,
+      // Jcode closes stdin on purpose before any answer. Parent exit, not that EOF, ends the stall.
+      jcode: modelsProbe === "jcode" ? `if (process.argv[2] === 'model') { ${stallModelProbe} } else console.log('0.1.0');` :
+        `console.log(JSON.stringify({provider:'fixture',models:['fixture'],routes:[{model:'fixture',provider:'fixture',available:true}]}));`,
+    };
+    for (const [file, body] of Object.entries(probes)) writeFileSync(join(fgBin, file), `#!${process.execPath}\n${body}\n`, { mode: 0o755 });
+    symlinkSync(process.execPath, join(fgBin, "node"));
+    for (const name of ["npm", "nats-server"]) {
+      const binary = resolveOnPath(name);
+      if (binary) symlinkSync(binary, join(fgBin, name));
+    }
+    for (const dir of ["/usr/bin", "/bin"]) {
+      if (!existsSync(dir)) continue;
+      for (const file of ["git", "npm", "nats-server", "env", "sh", "bash", "ps", "uname", "stty", "sleep", "cat", "curl"]) {
+        const link = join(fgBin, file);
+        const target = join(dir, file);
+        if (!existsSync(link) && existsSync(target)) symlinkSync(target, link);
+      }
+    }
+  }
   mkdirSync(join(fgRoot, ".cotal", "agents"), { recursive: true });
   writeFileSync(join(fgRoot, ".cotal", "agents", "seat.md"), "---\nname: seat\nrole: worker\nsubscribe: []\nallowPublish: []\n---\nA supervised seat that exists to be spared.\n");
   writeFileSync(join(fgRoot, ".cotal", "config.json"), JSON.stringify({ spawn: { env: ["CORE_DIST", "PIDFILE", "SHIM_BODY"] } }));
+  // A project config that names spawn.env applies only in a folder the operator trusts.
+  const fgTrust = cliIn(fgRoot, "trust", fgRoot);
+  ok("the foreground project folder is trusted", fgTrust.status === 0, plain(fgTrust.stderr));
   // Seeding installs the connector, not Claude's user configuration. Declare its wake-channel
   // server in this project so the shim launch does not depend on the host's Claude setup.
   writeFileSync(join(fgRoot, ".mcp.json"), JSON.stringify({
     mcpServers: { cotal: { command: process.execPath, args: [resolve(WT, "extensions", "connector-claude-code", "dist", "seat.cjs")] } },
   }));
   const fgEnv = {
-    ...env, PATH: `${fgBin}:${process.env.PATH ?? ""}`,
+    ...env, PATH: modelsProbe === undefined ? `${fgBin}:${process.env.PATH ?? ""}` : fgBin,
     CORE_DIST: coreDist, PIDFILE: fgSeatPidFile, SHIM_BODY: shimBody,
   };
   let fgUp: ChildProcess | undefined;
@@ -970,10 +1088,28 @@ process.report.getReport = () => {
     ok("the seat is a live OS process", fgSeatPid !== undefined && alive(fgSeatPid), fgSeatPid);
     const fgPs = cliInEnv(fgRoot, fgEnv, "ps");
     ok("cotal ps lists the managed seat", /bard/.test(plain(fgPs.stdout)), fgPs.stdout + fgPs.stderr);
+    let catalogEvidence: { status: number | null; elapsedMs: number; stdout: string; stderr: string } | undefined;
+    if (modelsProbe !== undefined) {
+      const catalogStarted = performance.now();
+      const catalog = cliInEnv(fgRoot, fgEnv, "models", "--json");
+      catalogEvidence = { elapsedMs: Math.round(performance.now() - catalogStarted), status: catalog.status, stdout: catalog.stdout, stderr: catalog.stderr };
+    }
     const prose = "/despawn is an example, please explain the syntax";
     const proseReply = await withAcp(fgRoot, async (rpc) => {
       await rpc("initialize", { protocolVersion: 1 });
+      const loadStarted = performance.now();
       const load = await rpc("session/load", { sessionId: "bard", cwd: fgRoot, mcpServers: [] });
+      if (catalogEvidence) {
+        const evidence = { slow: modelsProbe, catalog: catalogEvidence, loadMs: Math.round(performance.now() - loadStarted), loadError: load.error };
+        console.log("Model catalog and ACP load evidence", JSON.stringify(evidence));
+        if (modelsProbe === "jcode") {
+          const result = JSON.parse(catalogEvidence.stdout);
+          const rows = result.result?.items as { agent: string; error?: string; models?: unknown[] }[] | undefined;
+          ok("a slow connector leaves a partial catalog with successful peers", catalogEvidence.status === 4 && result.completeness === "partial" &&
+            !!rows?.some(row => row.agent === "jcode" && row.error) &&
+            ["opencode", "codex", "hermes", "pi"].every(name => rows?.some(row => row.agent === name && !row.error && row.models?.length)), evidence);
+        }
+      }
       ok("ACP loads the running seat", load.result !== undefined, load);
       return rpc("session/prompt", { sessionId: "bard", prompt: [{ type: "text", text: prose }] });
     });
@@ -1001,9 +1137,12 @@ process.report.getReport = () => {
     if (fgUp && alive(fgUp.pid ?? 0)) { try { fgUp.kill("SIGKILL"); } catch { /* gone */ } }
     if (fgSeatPid !== undefined && alive(fgSeatPid)) { try { process.kill(fgSeatPid, "SIGKILL"); } catch { /* gone */ } }
     cliIn(fgRoot, "down", "--with-agents", "--yes");
+    const probes = existsSync(probePids) ? readFileSync(probePids, "utf8").trim().split("\n").map(Number) : [];
+    const probesGone = probes.length > 0 && await until(() => probes.every(pid => !alive(pid)), 5_000);
     rmSync(fgBin, { recursive: true, force: true });
     rmSync(fgOut, { recursive: true, force: true });
     rmSync(fgRoot, { recursive: true, force: true });
+    if (modelsProbe !== undefined && probes.length > 0) ok("no stalled model probe survives fixture shutdown", probesGone, probes.filter(alive));
   }
 
   // 4b) #1307 round 2: the spare-capability assert is the SIGNAL GATE. With the capability file
@@ -1112,6 +1251,16 @@ process.report.getReport = () => {
     ok("with seeded connectors and no agent binary on PATH, empty ps recommends setup instead of spawn",
       /setup --help\s+See setup flags for scripts/.test(noAppPsNext) && !/\bspawn\s+Launch your default agent/.test(noAppPsNext), noAppPs);
 
+    writeFileSync(join(noAgentBin, "uv"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+    for (const command of ["status", "ps"]) {
+      const result = cliInEnv(recRoot, { ...noAppEnv, COTAL_DEFAULT_AGENT: "claude" }, command, "--plain");
+      const output = plain(result.stdout);
+      const next = output.split("\nNext\n")[1] ?? "";
+      ok(`${command} explains the missing Claude default even with Hermes available`,
+        result.status === 0 && (command === "status" ? /Agent applications:\s+hermes/.test(output) : output.includes("No managed agents.")) &&
+        next.includes("needs claude on PATH") && next.includes("https://docs.cotal.ai/docs/connect-claude/") && !/\bcotal spawn\b/.test(next), output);
+    }
+
     for (const badArgs of [["status", "nosuch", "--json", "--plain"], ["status", "nosuch", "--wide", "--json"], ["status", "nosuch", "--verbose", "--json"]]) {
       const bad = cliIn(recRoot, ...badArgs);
       ok(`${badArgs.join(" ")} fails USAGE_INVALID before querying managers`, bad.status === 1 && /"USAGE_INVALID"/.test(bad.stdout), bad.stdout + bad.stderr);
@@ -1124,8 +1273,8 @@ process.report.getReport = () => {
       for (const psArgs of [["ps", "--plain"], ["ps", "--slots", "--plain"]] as const) {
         const hungPs = cliIn(recRoot, ...psArgs);
         const hungOut = plain(hungPs.stdout + hungPs.stderr);
-        ok(`${psArgs.join(" ")} on a hung default-stack manager names its pid and the kill -KILL + cotal up recovery step`,
-          hungPs.status === 2 && hungOut.includes(`this space's stack manager (pid ${recMgrPid}) is running but did not answer`) && hungOut.includes(`end that process with kill -KILL ${recMgrPid}; then bare \`cotal up\` starts the manager again`), hungOut);
+        ok(`${psArgs.join(" ")} on a suspended manager names its pid and how to resume it`,
+          hungPs.status === 2 && hungOut.includes(`this space's stack manager (pid ${recMgrPid}) is suspended`) && hungOut.includes(`kill -CONT ${recMgrPid}`) && !hungOut.includes("kill -KILL"), hungOut);
       }
     } finally {
       process.kill(recMgrPid, "SIGCONT");
@@ -1162,8 +1311,9 @@ process.report.getReport = () => {
   cliIn(autoRoot, "down", "--yes");
   if (startedOccupant) cliIn(occupantRoot, "down", "--yes");
   cliIn(warningRoot, "down", "--yes");
-  cliIn(openRoot, "down", "--yes");
+  if (anchors.has(openRoot)) cliIn(openRoot, "down", "--yes");
+  cliIn(clonedRoot, "down", "--yes");
   for (const p of pids) if (alive(p)) { try { process.kill(p, "SIGTERM"); } catch { /* gone */ } }
   rmSync(home, { recursive: true, force: true });
-  for (const d of [root, autoRoot, occupantRoot, warningRoot, openRoot, fakeBin]) rmSync(d, { recursive: true, force: true });
+  for (const d of [root, autoRoot, occupantRoot, warningRoot, openRoot, clonedRoot, fakeBin]) rmSync(d, { recursive: true, force: true });
 }

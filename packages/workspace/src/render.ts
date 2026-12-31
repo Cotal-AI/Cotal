@@ -1,14 +1,17 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { boundedValue, oneLine } from "@cotal-ai/core";
+import { stackJournalPath } from "./auth-paths.js";
 import { brokerAddressForDisplay } from "./broker-display.js";
-import { brokerUrlKey, userCotalDir, homeCotalDir } from "./mesh-registry.js";
-import { shellPath } from "./protected-records.js";
+import { readLocalRecordSource } from "./local-record-source.js";
+import { brokerUrlKey, canonicalRoot, userCotalDir, homeCotalDir } from "./mesh-registry.js";
+import { decodeLocalJson, shellPath } from "./protected-records.js";
 import { codeSpan } from "./text-wrap.js";
 import type { MeshTarget, MeshTargetError } from "./mesh-target.js";
 import { SHOWN_VALUE_MAX } from "./output.js";
 import type { PreflightFailure } from "./preflight.js";
 import { PREFLIGHT_CONFIRM_TIMEOUT_MS } from "./preflight.js";
+import { projectRootProblem, projectRootProblemText, type ProjectRootProblem } from "./prepared-spaces.js";
 
 /**
  * The single home for the toolchain's `cotal …` wording — optional and presentation-only.
@@ -36,6 +39,18 @@ export interface WorkspaceErrorParts {
 
 const parts = (message: string, remedy?: string): WorkspaceErrorParts => (remedy === undefined ? { message } : { message, remedy });
 
+const spaceOperand = (space: string): string => `${space.startsWith("-") ? "-- " : ""}${shellPath(space)}`;
+const spaceOption = (space: string): string => `--space${space.startsWith("-") ? "=" : " "}${shellPath(space)}`;
+const forgetCommand = (space: string): string => codeSpan(`cotal space forget ${spaceOperand(space)}`);
+
+/** The choices when a prepared space's recorded path cannot be used. */
+export function preparedRootRemedy(space: string, problem: ProjectRootProblem, retryAfterMissing?: string): string {
+  if (problem === "inaccessible") return "restore access to the original project folder, then try again";
+  const name = shellPath(space);
+  const next = problem === "missing" && retryAfterMissing ? retryAfterMissing : `prepare it again with ${codeSpan(`cotal space create ${space.startsWith("-") ? "<name>" : name} --root <dir>`)}`;
+  return `restore the original project folder at its recorded path, or forget it with ${forgetCommand(space)}, then ${next}`;
+}
+
 /** A workspace failure as its message and remedy, for a caller that reports them apart, such as a
  *  structured command's `error.message` and `error.remedy`. */
 export function workspaceErrorParts(e: WorkspaceError): WorkspaceErrorParts {
@@ -56,9 +71,10 @@ export function renderWorkspaceError(e: WorkspaceError): string {
 }
 
 /** The step when the current home has no records of a root's running stack members. */
-export function stackHomeRemedy(recordedHome?: string): string {
+export function stackHomeRemedy(recordedHome?: string, recovery: "preview" | "restore" = "preview"): string {
   if (recordedHome !== undefined && recordedHome !== homeCotalDir())
     return `run the command from the stack's folder with COTAL_HOME=${shellPath(recordedHome)}, the Cotal home that started it`;
+  if (recovery === "restore") return "use the original stack member records with COTAL_HOME set to the Cotal home the stack was started under; if they were removed, restore them there from backup";
   return `if the records are in another home, run it with COTAL_HOME set to the Cotal home the stack was started under${process.env.COTAL_HOME ? `, or with COTAL_HOME unset if that was the default ${userCotalDir()}` : ""}; if that home's records were removed, run \`cotal down --dry-run\` in the stack's folder, then \`cotal down --yes\` to stop its creation-pinned members`;
 }
 
@@ -82,7 +98,7 @@ function targetErrorParts(err: MeshTargetError): WorkspaceErrorParts {
       if (d.server !== undefined)
         return parts(`multiple spaces recorded at ${brokerAddressForDisplay(d.server) ?? "an invalid broker address"}: ${(d.available ?? []).join(", ")}`, "pick one with `--space <name>` alongside --server, or remove --server after selecting a default with `cotal use <name>`");
       if (d.spaces)
-        return parts(err.message, `pick one with ${d.spaces.map((space) => codeSpan(`--space ${shellPath(space)}`)).join(" or ")}, or set a default with ${d.spaces.map((space) => codeSpan(`cotal use ${shellPath(space)}`)).join(" or ")}`);
+        return parts(err.message, `pick one with ${d.spaces.map((space) => codeSpan(spaceOption(space))).join(" or ")}, or set a default with ${d.spaces.map((space) => codeSpan(`cotal use ${spaceOperand(space)}`)).join(" or ")}`);
       return parts(`multiple meshes running: ${(d.available ?? []).join(", ")}`, "pick one with `--space <name>` or set a default with `cotal use <name>`");
     case "server-host-mismatch":
       return parts(
@@ -98,6 +114,8 @@ function targetErrorParts(err: MeshTargetError): WorkspaceErrorParts {
         ? parts(`registry entry "${d.space}" points at ${d.root}, whose auth is now for "${d.found}"`, `re-register it with ${codeSpan(`cotal meshes add ${d.space === undefined ? "<space>" : shellPath(d.space)} --server <url> --root <dir>`)} (\`--force\` replaces), or ${codeSpan(`cotal meshes rm ${d.space === undefined ? "<space>" : shellPath(d.space)}`)}`)
         : parts(`registry entry "${d.space}" points at ${d.root}, whose auth is now for "${d.found}"; stale entry removed`, "re-run `cotal up` or check `cotal meshes`");
     case "unreadable-auth":
+      if (d.rootProblem === "not-directory" && d.root !== undefined)
+        return parts(err.message, `restore the original project directory at ${shellPath(d.root)}, then retry`);
       // With no space, the root's trust folder itself could not be read or entered, or holds an
       // account record that will not load, so it names no space. A folder above it this account
       // cannot enter is named with no chmod, as it may belong to another account.
@@ -117,14 +135,23 @@ function targetErrorParts(err: MeshTargetError): WorkspaceErrorParts {
       // broker names that broker, and `up` there starts it again.
       // A folder moved from a prepared space's missing root, or holding a journal another folder
       // recorded, names the next step `up` and `down` name there.
-      if (d.space !== undefined) return d.rootMissing
-        ? d.stackRemedy !== undefined
-          ? parts(`"${d.space}" is prepared in ${d.root}, which no longer exists, and this folder's stack journal was recorded there, so this folder was moved from there`, d.stackRemedy)
-          : parts(`"${d.space}" is prepared in ${d.root}, which no longer exists`, `forget it with ${codeSpan(`cotal space forget ${shellPath(d.space)}`)}, then prepare it again with ${codeSpan(`cotal space create ${shellPath(d.space)} --root <dir>`)}`)
-        : d.unsettled !== undefined
-          ? parts(`"${d.space}" is prepared, and the last ${d.unsettled} of its stack in ${d.root} has no recorded outcome`, `run \`cotal status\` in ${d.root}, which names the step that finishes or settles it`)
-          : d.stopped !== undefined
-            ? { message: `"${d.space}" is stopped; its last operation, ${d.stopped.operation}, ${d.stopped.outcome}`, remedy: `start it again with ${codeSpan(d.stopped.noManager ? "cotal up --no-manager" : "cotal up")} in ${d.root}`, restartRoot: d.root }
+      if (d.space !== undefined && d.rootMissing) {
+        const problem = d.rootProblem ?? "missing";
+        const message = `"${d.space}" is prepared in ${d.root}, which ${projectRootProblemText(problem)}`;
+        return d.stackRemedy !== undefined
+          ? parts(`${message}, and this folder's stack journal was recorded there, so this folder was moved from there`, d.stackRemedy)
+          : parts(message, preparedRootRemedy(d.space, problem));
+      }
+      if (d.firstStartServer !== undefined && d.space !== undefined && d.root !== undefined) {
+        const message = `"${d.space}" is prepared but not started`;
+        if (d.firstStartServer === null) return parts(message, "check the requested broker and select its registered space; this prepared project has no recorded broker");
+        const start = `cotal up --root ${shellPath(d.root)} ${spaceOption(d.space)} --server ${shellPath(d.firstStartServer)}`;
+        return { message, remedy: `start it with ${codeSpan(start)}`, restartRoot: d.root };
+      }
+      if (d.space !== undefined) return d.unsettled !== undefined
+        ? parts(`"${d.space}" is prepared, and the last ${d.unsettled} of its stack in ${d.root} has no recorded outcome`, `run \`cotal status\` in ${d.root}, which names the step that finishes or settles it`)
+        : d.stopped !== undefined
+          ? { message: `"${d.space}" is stopped; its last operation, ${d.stopped.operation}, ${d.stopped.outcome}`, remedy: `start it again with ${codeSpan(d.stopped.noManager ? "cotal up --no-manager" : "cotal up")} in ${d.root}`, restartRoot: d.root }
           : { message: `"${d.space}" is prepared but not started`, remedy: `start it with \`cotal up\` in ${d.root}`, restartRoot: d.root };
       const broker = d.server === undefined ? "a broker" : `the broker ${brokerAddressForDisplay(d.server) ?? "at an invalid address"}`;
       // A legacy root whose space is registered for another folder, as a copy, a folder the name was
@@ -141,7 +168,7 @@ function targetErrorParts(err: MeshTargetError): WorkspaceErrorParts {
       }
       return d.home === undefined
         ? parts(`the stack in ${d.root} recorded ${broker}, and no space is registered for it here`, `prepare it again with ${codeSpan(`cotal space create ${d.stackSpace === undefined ? "<space>" : shellPath(d.stackSpace)} --root ${shellPath(d.root!)}`)}, then start it with \`cotal up\` there`)
-        : parts(`the stack in ${d.root} recorded ${broker}; its member records are missing from ${d.home}`, d.stackRemedy ?? stackHomeRemedy());
+        : parts(`the stack in ${d.root} recorded ${broker}; its member records are missing from ${d.home}`, d.stackRemedy ?? stackHomeRemedy(undefined, "restore"));
     }
     case "user-auth-unrecorded":
       // U11: without a TRUSTED local record of the space's IdP there is no actionable
@@ -157,17 +184,33 @@ function targetErrorParts(err: MeshTargetError): WorkspaceErrorParts {
 /** The next step for a broker that took the connection and did not answer in time. */
 const NOT_ANSWERING_REMEDY = "retry; if it keeps happening, check that the broker process is not stopped or overloaded and that the link to it is not too slow";
 
+/** Whether this project has a controller journal for the exact broker being diagnosed. */
+function isControllerBroker(t: MeshTarget): boolean {
+  if (t.origin !== "up") return false;
+  try {
+    const root = canonicalRoot(t.root);
+    const bytes = readLocalRecordSource(stackJournalPath(root), 64 * 1024, true);
+    if (bytes === undefined) return false;
+    const journal = decodeLocalJson(bytes) as { schemaVersion?: unknown; kind?: unknown; root?: unknown; space?: unknown; server?: unknown } | null;
+    return journal?.schemaVersion === 1 && journal.kind === "cotal-stack-controller" && journal.root === root &&
+      journal.space === t.space && typeof journal.server === "string" && brokerUrlKey(journal.server) === brokerUrlKey(t.server);
+  } catch { return false; }
+}
+
 /** "Is it live" failures on a registry-resolved target — the classified preflight sentence. */
 function preflightFailureParts(kind: PreflightFailure, t: MeshTarget, pruned: boolean, pid?: number, heldBy?: string): WorkspaceErrorParts {
   const server = brokerAddressForDisplay(t.server) ?? "an invalid broker address";
   const unrecordedAddress = (t.source === "flag-server" || t.source === "flag-space-override") &&
     (t.recordedServer === undefined || brokerUrlKey(t.recordedServer) !== brokerUrlKey(t.server));
   const recordedAddress = t.recordedServer === undefined ? undefined : brokerAddressForDisplay(t.recordedServer) ?? "an invalid broker address";
-  const recordedRetry = recordedAddress === undefined ? undefined : `check that address, or drop --server and retry with ${codeSpan(`--space ${shellPath(t.space)}`)} to reach its recorded broker at ${recordedAddress}`;
+  const recordedRetry = recordedAddress === undefined ? undefined : `check that address, or drop --server and retry with ${codeSpan(spaceOption(t.space))} to reach its recorded broker at ${recordedAddress}`;
   switch (kind) {
-    case "non-nats-listener":
-      if (pid !== undefined) return parts(`the broker address ${server} is held by stopped process ${pid}, which is not a NATS server`, "check which program holds that address and free it before restarting the broker, or use another broker address");
-      return parts(`another non-NATS listener holds ${server} while this folder's broker is stopped`, `stop the listener at ${server} and run \`cotal up\` in ${t.root}, or start on another port with \`cotal up --server nats://127.0.0.1:<port>\` there`);
+    case "non-nats-listener": {
+      const controller = isControllerBroker(t);
+      const restart = `stop the listener at ${server} and run \`cotal up\` in ${t.root}`;
+      if (pid !== undefined) return parts(`the broker address ${server} is held by stopped process ${pid}, which is not a NATS server`, controller ? restart : "check which program holds that address and free it before restarting the broker, or use another broker address");
+      return parts(`another non-NATS listener holds ${server} while this folder's broker is stopped`, controller ? restart : `${restart}, or start on another port with \`cotal up --server nats://127.0.0.1:<port>\` there`);
+    }
     case "auth-unsupported":
       return parts(`the NATS server at ${server} does not have Cotal authentication enabled for the recorded static-auth space "${t.space}"`, "stop that server and start this space's authenticated broker, or select the correct broker with --server");
     case "jetstream-unsupported":
@@ -182,18 +225,20 @@ function preflightFailureParts(kind: PreflightFailure, t: MeshTarget, pruned: bo
       // space, so the folder is what to name, with the step that prepares a space in it again.
       if (t.namesNoSpace)
         return parts(`no space is registered or prepared here for ${t.root}`, `prepare one there with \`cotal space create <name> --root ${shellPath(t.root)}\`, or select one with \`cotal use <name>\``);
-      // An operator-registered mesh usually runs on ANOTHER machine, so `cotal up` is the wrong
-      // remedy here — this machine can only wait for it or stop pointing at it.
-      if (t.origin === "manual" || t.origin === "catalog")
-        return parts(`no broker answered at ${server}; "${t.space}" is registered here but its mesh is not up`, t.origin === "catalog"
-          ? "start it where it runs, or remove it from the provider's catalog and run `cotal sync` to unregister it here"
-          : `start it where it runs, or ${codeSpan(`cotal space forget ${shellPath(t.space)}`)} to unregister it`);
+      // Missing a registered broker from here says nothing about whether it still serves its host.
+      if (t.origin === "manual" || t.origin === "catalog") {
+        const unregister = t.origin === "catalog" ? "remove it from the provider's catalog and run `cotal sync`" : `run ${forgetCommand(t.space)}`;
+        return parts(`no broker answered at ${server} from this machine; "${t.space}" is still registered here`,
+          `check the address and connection to the host; start the broker there if it is stopped. To unregister this space, ${unregister}`);
+      }
+      if (projectRootProblem(t.root) === "not-directory")
+        return parts(`no mesh running at ${server}; mesh "${t.space}" is recorded at ${t.root}, which is not a directory`, preparedRootRemedy(t.space, "not-directory"));
       // An `up` / pre-origin record is KEPT on a liveness miss. Keep `no mesh running at`
       // so existing attach/mint cells still recognise the classified refusal, and name
       // the recorded root so the operator restarts THAT mesh, not a new one from cwd.
       // A deleted root cannot be restarted from, so the step is moving it back or forgetting the space (#7318).
       if (!existsSync(t.root))
-        return parts(`no mesh running at ${server}; mesh "${t.space}" is recorded at ${t.root}, which no longer exists`, `if that folder was moved or renamed, move it back and run \`cotal up\` there; otherwise forget the space with ${codeSpan(`cotal space forget ${shellPath(t.space)}`)}`);
+        return parts(`no mesh running at ${server}; mesh "${t.space}" is recorded at ${t.root}, which no longer exists`, `if that folder was moved or renamed, move it back and run \`cotal up\` there; otherwise forget the space with ${forgetCommand(t.space)}`);
       return { message: `no mesh running at ${server}; mesh "${t.space}" is recorded at ${t.root} but not running`, remedy: "run `cotal up` there to restart", restartRoot: t.root };
     // The registry-mismatch pair, like `unreachable`, must not prescribe `cotal up` for a mesh this
     // machine only registered: the repair there is the credentials under `--root`, or re-registering
@@ -263,7 +308,7 @@ function reachableParts(
   const server = brokerAddressForDisplay(rawServer) ?? "an invalid broker address";
   if (reason === "stale-auth")
     return parts(`credential EXPIRED at ${server}; bounded lifetime reached (credential death)`, "run `cotal doctor auth` where the mesh runs, or re-mint the credential");
-  if (reason === "unreachable") return parts(`can't reach a broker at ${server}`, "is it running? (`cotal up`)");
+  if (reason === "unreachable") return parts(`can't reach a broker at ${server}`, "check that address and that a broker runs there");
   if (reason === "tls-unsupported") return parts(`the listener at ${server} does not offer the required TLS`, "check the address and configure TLS on the broker");
   if (reason === "timeout")
     return parts(`the broker at ${server} accepted the connection but is not answering: the connect did not complete within ${PREFLIGHT_CONFIRM_TIMEOUT_MS / 1000}s`, NOT_ANSWERING_REMEDY);

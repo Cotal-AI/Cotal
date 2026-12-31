@@ -1,0 +1,3 @@
+# The target's pre-install check and the daemon client's reply wait count a sleep or a freeze for at most two
+# seconds, and still stop a step that really hangs at the same limit, in the same words.
+smoke:update-waits-freeze

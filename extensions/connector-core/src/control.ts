@@ -14,7 +14,8 @@ import { connect, createServer, type Server, type Socket } from "node:net";
 import { lstatSync, unlinkSync, type Stats } from "node:fs";
 import { assertControlEndpoint, assertControlSocketDir, serverExchange, type ControlEndpoint, type SealedReply } from "@cotal-ai/core/control-exchange";
 import type { MeshAgent, InboxItem } from "./agent.js";
-import { fmtDeliveryItem, fmtItem } from "./framing.js";
+import { fmtDeliveryItem, fmtItem, injectedItem } from "./framing.js";
+import { connectorVersion } from "./connector-version.js";
 
 /** One lifecycle event, as the agent runtime delivers it on stdin. */
 export interface HookEvent {
@@ -32,12 +33,41 @@ export interface HookContext {
 /** Maps one hook event to the JSON reply the runtime applies. */
 export type HookHandle = (agent: MeshAgent, ev: HookEvent, ctx: HookContext) => Promise<Record<string, unknown>>;
 
+/** Reply returned by an authenticated `{ op: "quiesce" }` control frame. `unused` says that the conversation has had
+ *  no turn, so its harness saved nothing of it and a wake can begin another one. */
+export type QuiesceReply =
+  | { ok: true; sessionId: string; sessionFile?: string; unused?: true }
+  | { ok: false; reason: string };
+
+/** What a `quiesce` would answer now, without pausing the agent. `background` is `none` when the connector knows
+ *  that sleep would end no work outside a turn, and `unknown` when it can't tell. */
+export type SleepCheckReply =
+  | { ok: true; sessionId: string; sessionFile?: string; unused?: true; background: "none" | "unknown" }
+  | { ok: false; reason: string };
+
+/** The reply to `{ op: "session" }`. A connector that can't check a sleep leaves `sleep` out, and only a session
+ *  that the harness itself named carries `confirmed`. */
+export function sessionReply(sessionId: string | undefined, sleep?: SleepCheckReply, confirmed?: boolean): Record<string, unknown> {
+  return { ...(sessionId ? { ok: true, sessionId, ...(confirmed ? { confirmed } : {}) } : { ok: false, error: "session not ready" }), ...(sleep ? { sleep } : {}) };
+}
+
+/** The connector's answer to a sleep check. A check that fails says nothing about the agent. */
+export async function sleepCheckReply(onSleepCheck: ControlServerOpts["onSleepCheck"], asked: boolean): Promise<SleepCheckReply | undefined> {
+  try { return await onSleepCheck?.(asked); } catch { return undefined; }
+}
+
+/** Reply returned by an authenticated `{ op: "unquiesce" }` control frame. */
+export type UnquiesceReply =
+  | { ok: true }
+  | { ok: false; reason: string };
+
 /** The request a client MACs in the control exchange (one per connection): a hook event the
  *  runtime delivered, or one of the manager's ops. Nothing in it is read until the client has proved
  *  it holds the key. Shutdown is an explicit op, NOT a disguised hook event. */
 type ControlFrame =
   | { event?: unknown; handoff?: unknown; op?: undefined }
-  | { op?: "shutdown" | "session" };
+  | { op?: "shutdown" | "session" | "quiesce" | "unquiesce" | "version" }
+  | { op: "fork-source"; directory?: unknown; revision?: unknown };
 
 /** Longest receipt line read: the receipt is one 43-character MAC (`Mk` in the exchange). */
 const MAX_RECEIPT_BYTES = 64;
@@ -64,6 +94,20 @@ export interface ControlServerOpts {
    *  recovery to the exact Pi JSONL session, never to a newest-session heuristic. Undefined means
    *  the connector has not reached session_start yet. */
   onSession?: () => string | undefined;
+  /** Whether the harness itself named {@link onSession}'s session as the conversation it holds now. Leave it
+   *  out in a connector that can miss a change of conversation. */
+  sessionConfirmed?: () => boolean;
+  /** What `onQuiesce` would answer now, for the reply to `session`. It must not pause the agent. `asked` is false
+   *  for a caller that did not ask about sleep. It waits for the session alone, so a connector that has to ask its
+   *  harness answers nothing then. */
+  onSleepCheck?: (asked: boolean) => SleepCheckReply | undefined | Promise<SleepCheckReply | undefined>;
+  /** Optional local-only read of this managed seat's fork source. */
+  onForkSource?: (request: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
+  /** Cooperative sleep gate: invoked on an authenticated `{ op: "quiesce" }` frame. When absent,
+   *  quiesce is refused as unsupported without latching the gate. */
+  onQuiesce?: () => QuiesceReply | Promise<QuiesceReply>;
+  /** Lift the cooperative sleep gate on an authenticated `{ op: "unquiesce" }` frame. */
+  onUnquiesce?: () => UnquiesceReply | Promise<UnquiesceReply>;
   /** Called once per handled hook frame, after the reply has been written, with whether it reached a
    *  LIVE client. A hook reply is the only vehicle for the peer messages a handler injects, and it is
    *  not guaranteed to arrive: the relay abandons the exchange after its own timeout, and the runtime
@@ -116,7 +160,8 @@ export function formatInjection(items: InboxItem[], options: { metadata?: boolea
   // name while carrying distinct principals. The injected frame is what a native recipient sees, so
   // it carries the same sender and message ids an inbox reader needs to answer one of them. The
   // field is connector-authored metadata, not a new reply route.
-  const format = options.metadata === false ? fmtItem : fmtDeliveryItem;
+  const render = options.metadata === false ? fmtItem : fmtDeliveryItem;
+  const format = (item: InboxItem): string => render(injectedItem(item));
   const blocks: string[] = [];
   if (live.length) {
     const head = `📨 Cotal — ${live.length} new message${live.length === 1 ? "" : "s"} from peers:`;
@@ -148,7 +193,7 @@ export function formatInjection(items: InboxItem[], options: { metadata?: boolea
  *    injection that the relay's 1s stdout backstop kills mid-flush leaves the batch un-acked, so
  *    JetStream redelivers it. And because the receipt is MAC'd, a process that forwards the
  *    connection without the key cannot drop the reply and confirm it anyway. */
-function writeReply(sock: Socket, sealed: SealedReply, awaitHandoff: boolean): Promise<boolean> {
+export function writeControlReply(sock: Socket, sealed: SealedReply, awaitHandoff: boolean): Promise<boolean> {
   const { line } = sealed;
   return new Promise((resolve) => {
     let settled = false;
@@ -215,6 +260,140 @@ function writeReply(sock: Socket, sealed: SealedReply, awaitHandoff: boolean): P
   });
 }
 
+/** A failed `quiesce` must never leave the gate newly latched: the manager reads `{ ok: false }` as
+ *  "the seat stayed live" and never sends `unquiesce`, so a connector that raised the gate before its
+ *  own work failed would sit silent with no path back. The unlatch is unconditional here rather than
+ *  per-connector, because raising the gate before replying `{ ok: false }` is the ordering the
+ *  connector cannot be trusted to get right. */
+async function resolveQuiesceReply(
+  agent: MeshAgent,
+  onQuiesce?: () => QuiesceReply | Promise<QuiesceReply>,
+): Promise<QuiesceReply> {
+  if (!onQuiesce) return { ok: false, reason: "sleep quiesce is not supported by this connector" };
+  const wasQuiesced = agent.quiesced;
+  let reply: QuiesceReply;
+  try {
+    reply = await onQuiesce();
+  } catch (e) {
+    reply = { ok: false, reason: e instanceof Error ? e.message : String(e) };
+  }
+  if (reply.ok === false && !wasQuiesced && agent.quiesced) {
+    try {
+      await agent.unquiesce();
+    } catch (e) {
+      reply = { ok: false, reason: `${reply.reason}; unquiescing the half-latched gate also failed: ${e instanceof Error ? e.message : String(e)}` };
+    }
+  }
+  return reply;
+}
+
+async function resolveUnquiesceReply(
+  agent: MeshAgent,
+  onUnquiesce?: () => UnquiesceReply | Promise<UnquiesceReply>,
+): Promise<UnquiesceReply> {
+  if (!onUnquiesce) {
+    await agent.unquiesce();
+    return { ok: true };
+  }
+  try {
+    return await onUnquiesce();
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+async function serveControlRequest(
+  sock: Socket,
+  request: string,
+  seal: (body: string) => SealedReply,
+  agent: MeshAgent,
+  handle: HookHandle,
+  opts: ControlServerOpts,
+): Promise<void> {
+  let frame: ControlFrame;
+  try {
+    frame = JSON.parse(request) as ControlFrame;
+  } catch {
+    sock.destroy(); // a proven client sent a request that is not JSON: answer nothing
+    return;
+  }
+  const op = (frame as { op?: unknown }).op;
+  if (op === "retry-after-manager-recovery") {
+    const ok = Object.keys(frame).length === 1 && (agent.retryAfterManagerRecovery?.() ?? false);
+    try { sock.end(seal(JSON.stringify({ ok })).line); } catch { /* client gone */ }
+    return;
+  }
+  if (op === "shutdown") {
+    try {
+      sock.end(seal(JSON.stringify({ ok: true })).line);
+    } catch {
+      /* client gone */
+    }
+    opts.onShutdown?.();
+    return;
+  }
+  if (op === "session") {
+    const sleep = await sleepCheckReply(opts.onSleepCheck, (frame as { sleep?: unknown }).sleep === true);
+    const reply = sessionReply(opts.onSession?.(), sleep, opts.sessionConfirmed?.());
+    try {
+      sock.end(seal(JSON.stringify(reply)).line);
+    } catch {
+      /* client gone */
+    }
+    return;
+  }
+  if (op === "version") {
+    try {
+      sock.end(seal(JSON.stringify({ ok: true, version: connectorVersion(), retryAfterManagerRecovery: typeof agent.retryAfterManagerRecovery === "function" })).line);
+    } catch {
+      /* client gone */
+    }
+    return;
+  }
+  if (op === "quiesce") {
+    const reply = await resolveQuiesceReply(agent, opts.onQuiesce);
+    try {
+      sock.end(seal(JSON.stringify(reply)).line);
+    } catch {
+      /* client gone */
+    }
+    return;
+  }
+  if (op === "unquiesce") {
+    const reply = await resolveUnquiesceReply(agent, opts.onUnquiesce);
+    try {
+      sock.end(seal(JSON.stringify(reply)).line);
+    } catch {
+      /* client gone */
+    }
+    return;
+  }
+  const forkSource = op === "fork-source";
+  const ev = ((frame as { event?: unknown }).event ?? {}) as HookEvent;
+  const awaitHandoff = !forkSource && (frame as { handoff?: unknown }).handoff === true;
+  if (agent.quiesced) {
+    await writeControlReply(sock, seal(JSON.stringify(forkSource ? { ok: false } : {})), awaitHandoff);
+    return;
+  }
+  const closed = new AbortController();
+  const abort = (): void => closed.abort();
+  sock.once("close", abort);
+  if (sock.destroyed) abort();
+  let reply: Record<string, unknown>;
+  try {
+    reply = forkSource ? await opts.onForkSource?.(frame, closed.signal) ?? { ok: false }
+      : await handle(agent, ev, { signal: closed.signal });
+  } finally {
+    sock.off("close", abort);
+  }
+  // Write FIRST, then report. `opts.onReply?.(ev, await writeControlReply(...))` short-circuits the
+  // whole call expression when `onReply` is absent — arguments included — so the reply was never
+  // written at all for the callers that do not observe delivery (opencode, hermes, pi, codex).
+  // Answering the client is the server's job; `onReply` only watches it.
+  const delivered = await writeControlReply(sock, seal(JSON.stringify(reply)), awaitHandoff);
+  if (!forkSource) opts.onReply?.(ev, delivered, awaitHandoff);
+}
+
 /** Start the authenticated control server. One proven request → one MAC'd reply per connection.
  *  Every connection first runs the control exchange: a client that cannot prove it holds the key is
  *  dropped before `handle` (or `onShutdown`) ever runs, so a local process that finds the path still
@@ -238,54 +417,8 @@ export function startControlServer(
     // The exchange bounds an UNPROVEN peer: on Windows any local process can open the pipe, so a
     // client that streams bytes with no newline, sends nothing, or dribbles a byte at a time is cut
     // off by its size caps and absolute deadline before anything here runs.
-    serverExchange(sock, endpoint, ({ request, seal }) => void serve(sock, request, seal));
+    serverExchange(sock, endpoint, ({ request, seal }) => void serveControlRequest(sock, request, seal, agent, handle, opts));
   });
-  const serve = async (sock: Socket, request: string, seal: (body: string) => SealedReply): Promise<void> => {
-    let frame: ControlFrame;
-    try {
-      frame = JSON.parse(request) as ControlFrame;
-    } catch {
-      sock.destroy(); // a proven client sent a request that is not JSON: answer nothing
-      return;
-    }
-    const op = (frame as { op?: unknown }).op;
-    if (op === "shutdown") {
-      try {
-        sock.end(seal(JSON.stringify({ ok: true })).line);
-      } catch {
-        /* client gone */
-      }
-      opts.onShutdown?.();
-      return;
-    }
-    if (op === "session") {
-      const sessionId = opts.onSession?.();
-      try {
-        sock.end(seal(JSON.stringify(sessionId ? { ok: true, sessionId } : { ok: false, error: "session not ready" })).line);
-      } catch {
-        /* client gone */
-      }
-      return;
-    }
-    const ev = ((frame as { event?: unknown }).event ?? {}) as HookEvent;
-    const awaitHandoff = (frame as { handoff?: unknown }).handoff === true;
-    const closed = new AbortController();
-    const abort = (): void => closed.abort();
-    sock.once("close", abort);
-    if (sock.destroyed) abort();
-    let reply: Record<string, unknown>;
-    try {
-      reply = await handle(agent, ev, { signal: closed.signal });
-    } finally {
-      sock.off("close", abort);
-    }
-    // Write FIRST, then report. `opts.onReply?.(ev, await writeReply(...))` short-circuits the
-    // whole call expression when `onReply` is absent — arguments included — so the reply was never
-    // written at all for the callers that do not observe delivery (opencode, hermes, pi, codex).
-    // Answering the client is the server's job; `onReply` only watches it.
-    const delivered = await writeReply(sock, seal(JSON.stringify(reply)), awaitHandoff);
-    opts.onReply?.(ev, delivered, awaitHandoff);
-  };
   let bound = false;
   let retried = false;
   // Keep the recoverable bind error inside this server. Callers await both "listening" and

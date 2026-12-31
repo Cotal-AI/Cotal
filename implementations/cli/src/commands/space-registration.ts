@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import {
   CommandFailure,
   authDir,
+  brokerAddressForDisplay,
   brokerUrlKey,
   canonicalRoot,
   codeSpan,
@@ -15,6 +16,7 @@ import {
   rootControlProblem,
   clearCurrent,
   discoveryDocumentUrl,
+  explicitNoInputFlag,
   findMesh,
   findPreparedSpace,
   getCurrent,
@@ -27,10 +29,13 @@ import {
   meshFile,
   readMeshRegistry,
   personaDir,
-  pinnedFetch,
+  pinnedRegistrationFetch,
   PinnedFetchRefused,
   preparedRecordSpace,
+  preparedRootRemedy,
   preparedSpaceAt,
+  projectRootProblem,
+  projectRootProblemText,
   protectedLocalDirectory,
   readPreferences,
   recordMesh,
@@ -52,13 +57,17 @@ import {
   type Report,
   type UserBundle,
 } from "@cotal-ai/workspace";
+import { slowConnectWithin } from "@cotal-ai/core";
+import { localDiagnostic } from "../telemetry.js";
 import { forgetChatSessions } from "@cotal-ai/workspace/chat";
+import { recordNewProjectTrust } from "./up-project-trust.js";
 import { liveMeshOwner, unsettledStackMembers } from "./clean.js";
 import { brokerLaunchAt } from "../lib/broker-service.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { seedDefaultPersona } from "../lib/default-persona.js";
 import { mkdirPrivate } from "../lib/private-directory.js";
 import { removeStep } from "../lib/registry-errors.js";
+import { showSpaceCommand } from "../lib/space-show-command.js";
 import { displayCmd, displayRemedy, selfArgv } from "../lib/self-exec.js";
 import { adoptionRefusal, adoptStackJournal, goneStackRoot, journalRecordedElsewhere, readStackJournal, releaseStackDefinitions, runningStackRoles, stackRootGone, STACK_ADAPTER, STACK_DEFINITION } from "../lib/stack-journal.js";
 import { pruneEmptyServiceSpace } from "../lib/service-process.js";
@@ -172,26 +181,37 @@ const refuse = (code: RefusalCode, message: string, target: unknown, remedy?: st
 /** The registration a name already has when a new one added by hand may replace it. A prepared
  *  space, or a registration this machine started or a catalog lists, is never replaced that way, with
  *  or without `--force`: it is forgotten or stopped first. `space add` and `meshes add` share this. */
-export function handAddedRegistration(name: string, force: boolean, target: unknown): MeshEntry | undefined {
+export function handAddedRegistration(name: string, force: boolean, target: unknown, presentation: Presentation = "rich"): MeshEntry | undefined {
   const prepared = findPreparedSpace(name);
   if (prepared) {
-    const start = codeSpan(`${displayCmd()} up --root ${shellWord(prepared.root)} --space ${name}`);
-    throw refuse("CONFLICT", `"${name}" is a space prepared on this machine`, target, `to start the local space, restore its project folder first if it moved, then run ${start}; to register the other broker instead, run ${codeSpan(`${displayCmd()} space forget ${name}`)}, then repeat the add with the same options`);
+    const cli = presentation === "json" ? "cotal" : displayCmd();
+    const format = presentation === "rich" ? "" : ` --${presentation}`;
+    const forget = codeSpan(`${cli} space forget ${shellWord(name)}${format}`);
+    if (projectRootProblem(prepared.root) === "not-directory") throw refuse("CONFLICT", `"${name}" is prepared in ${prepared.root}, which is not a directory`, target,
+      `restore the original project folder at its recorded path, or run ${forget} to register the other broker, then repeat the add with the same options`);
+    const start = codeSpan(`${cli} up --root ${shellWord(prepared.root)} --space ${shellWord(name)}${format}`);
+    throw refuse("CONFLICT", `"${name}" is a space prepared on this machine`, target, `to start the local space, restore its project folder first if it moved, then run ${start}; to register the other broker instead, run ${forget}, then repeat the add with the same options`);
   }
   const existing = findMesh(name);
   // `--force` replaces only a registration added by hand, so the refusal offers it only for one.
   if (existing && existing.origin !== "manual") {
     const owner = existing.origin === "catalog" ? "listed by a signed-in space catalog" : "a space this machine started";
-    throw refuse("CONFLICT", force ? `"${name}" is ${owner}, so --force does not replace it` : `"${name}" is already registered at ${existing.server}; it is ${owner}`, target, `see it with \`cotal space show ${name}\``);
+    const show = codeSpan(`cotal space show ${shellWord(name)}${presentation === "rich" ? "" : ` --${presentation}`}`);
+    throw refuse("CONFLICT", force ? `"${name}" is ${owner}, so --force does not replace it` : `"${name}" is already registered at ${existing.server}; it is ${owner}`, target, `see it with ${show}`);
   }
   return existing;
 }
 
 /** A manual registration can be replaced with `--force` or checked in place when it matches. */
-function registrationBeforeAdd(name: string, force: boolean, target: unknown, matches?: (existing: MeshEntry) => boolean): MeshEntry | undefined {
-  const existing = handAddedRegistration(name, force, target);
-  if (existing && !force && !matches?.(existing))
-    throw refuse("CONFLICT", `"${name}" is already registered at ${existing.server}`, target, `forget it first with \`cotal space forget ${name}\`, or pass --force to replace it`);
+function registrationBeforeAdd(name: string, force: boolean, target: unknown, presentation: Presentation, matches?: (existing: MeshEntry) => boolean): MeshEntry | undefined {
+  const existing = handAddedRegistration(name, force, target, presentation);
+  if (existing && !force && !matches?.(existing)) {
+    const checks = matches
+      ? "This records the replacement without checking the broker; repeat the same add without --force to verify it."
+      : "The bundle checks still apply.";
+    throw refuse("CONFLICT", `"${name}" is already registered at ${existing.server}`, target,
+      `to replace it in place, repeat the add with --force. ${checks} Forgetting it with ${codeSpan(`cotal space forget ${name}`)} instead clears its selection, per-space preferences and remembered chat sessions`);
+  }
   return existing;
 }
 
@@ -223,7 +243,7 @@ export async function spaceAdd(rest: readonly string[], v: AddValues, presentati
   if (v.mode === "user" && !bundled)
     throw usage("--mode user needs the space's pinned trust", "pass --file <bundle.json> exported where the space runs, or --from <https url> to fetch its discovery document");
   const prompt = presentation !== "json" && canPrompt();
-  const added = bundled ? await addFromBundle(name, v, prompt) : await addFromServer(name, v, prompt);
+  const added = bundled ? await addFromBundle(name, v, prompt, presentation) : await addFromServer(name, v, prompt, presentation);
   if (added === undefined) {
     const target = name ? { space: name } : null;
     const result: AddCancelled = { kind: "space-add-cancelled", space: name ?? null };
@@ -236,7 +256,7 @@ export async function spaceAdd(rest: readonly string[], v: AddValues, presentati
 
 export type Added = { readonly result: SpaceAdded; readonly warnings: OutputWarning[]; readonly noOp?: true } | undefined;
 
-async function addFromServer(name: string | undefined, v: AddValues, prompt: boolean): Promise<Added> {
+async function addFromServer(name: string | undefined, v: AddValues, prompt: boolean, presentation: Presentation): Promise<Added> {
   if (name === undefined) throw usage("name the space to add", `repeat the same command with the space name after \`add\`${v.server === undefined ? " and its broker address in --server <url>" : ""}`);
   const target = { space: name };
   if (v.server === undefined) throw usage("--server <url> is required: a space that runs elsewhere has no address to infer", "pass its broker URL, for example --server nats://100.90.12.34:4222");
@@ -250,7 +270,7 @@ async function addFromServer(name: string | undefined, v: AddValues, prompt: boo
   const accounts = take(spacesAtRoot(root), target);
   const mode = take(checkMode(name, root, accounts, v.mode, false), target);
   const auth = take(checkTrust(mode, root, name), target);
-  const existing = registrationBeforeAdd(name, v.force === true, target, (existing) =>
+  const existing = registrationBeforeAdd(name, v.force === true, target, presentation, (existing) =>
     brokerUrlKey(existing.server) === brokerUrlKey(server) && canonicalRoot(existing.root) === canonicalRoot(root) && existing.mode === mode && (existing.tlsRequired === true) === tlsRequired &&
     (existing.unencryptedOverlay === true) === Boolean(dial.residual));
   const verified = v.force !== true;
@@ -287,26 +307,43 @@ async function addFromServer(name: string | undefined, v: AddValues, prompt: boo
  *  discovery document, which is fetched only after the operator agrees and is adopted only after
  *  they confirm the pins. Its checks run even under `--force`, which only replaces a record.
  *  `cotal setup --connection-file` registers a self-hosted space through it. */
-export async function addFromBundle(name: string | undefined, v: AddValues, prompt: boolean): Promise<Added> {
+export async function addFromBundle(name: string | undefined, v: AddValues, prompt: boolean, presentation: Presentation, fileFlag: "--file" | "--connection-file" = "--file"): Promise<Added> {
   const target = name ? { space: name } : null;
   let bundle: UserBundle;
   if (v.file !== undefined) {
-    bundle = readConnectionFile(v.file, "--file", target);
+    bundle = readConnectionFile(v.file, fileFlag, target);
   } else {
+    let from: URL;
     let disco: URL;
     try {
-      const from = new URL(v.from!);
+      from = new URL(v.from!);
       disco = from.pathname.endsWith("/.well-known/cotal-mesh") ? from : discoveryDocumentUrl(from);
     } catch {
       throw usage("--from is not a URL");
     }
     if (disco.protocol !== "https:") throw usage("--from must be an https:// URL: the discovery document carries the trust pins, and a plaintext fetch lets the network choose them");
-    if (!prompt) throw usage("--from needs interactive prompts, which --json disables; no discovery document was fetched", "to review the pins, retry in a terminal with prompts enabled and without --json; for scripted or JSON output, replace --from <url> with --file <bundle.json> exported where the space runs");
+    if (!prompt) {
+      const file = "replace --from <url> with --file <bundle.json> exported where the space runs";
+      if (presentation === "json") throw usage("--from needs interactive prompts, which --json disables; no discovery document was fetched", `to review the pins, retry in a terminal with prompts enabled and without --json; for scripted or JSON output, ${file}`);
+      const noInput = explicitNoInputFlag();
+      const envDisabled = process.env.COTAL_NO_PROMPT === "1";
+      const reason = noInput ? "--no-input disables prompts" : envDisabled ? "COTAL_NO_PROMPT=1 disables prompts" : "stdin and stdout must both be connected to a terminal";
+      const showCommand = !from.username && !from.password && !from.search && !from.hash &&
+        (v.server === undefined || brokerAddressForDisplay(v.server) === v.server);
+      const flags = ADD_FLAGS.flatMap((flag) => {
+        const value = v[flag];
+        return value === true ? [`--${flag}`] : typeof value === "string" ? [`--${flag}${value.startsWith("-") ? "=" : " "}${shellWord(value)}`] : [];
+      });
+      const retry = showCommand
+        ? codeSpan([`${displayCmd()} space add`, ...(name === undefined ? [] : [shellWord(name)]), ...flags, ...(presentation === "plain" ? ["--plain"] : [])].join(" "))
+        : `the same command${noInput ? " without --no-input" : ""}`;
+      throw usage(`--from needs interactive prompts: ${reason}. No discovery document was fetched`, `with stdin and stdout connected to a terminal${envDisabled ? " and COTAL_NO_PROMPT unset" : ""}, run ${retry}. For scripts, ${file}`);
+    }
     const io = clackIO();
     if ((await io.confirm({ message: `Fetch trust pins from ${disco}?`, initialValue: false })) !== true) return undefined;
     let res: Response;
     try {
-      res = await pinnedFetch(disco.toString(), `--from ${disco}`);
+      res = await pinnedRegistrationFetch(disco.toString(), `--from ${disco}`);
     } catch (e) {
       if (e instanceof PinnedFetchRefused) throw refuse("UNSUPPORTED", e.message, target);
       throw refuse("TARGET_UNAVAILABLE", `could not fetch ${disco} (${(e as Error).message})`, target);
@@ -323,8 +360,8 @@ export async function addFromBundle(name: string | undefined, v: AddValues, prom
   const dial = take(checkDialPolicy(server, { tlsRequired, allowUnencryptedOverlay: v["allow-unencrypted-overlay"] === true }), spaceTarget);
   const root = take(checkRoot(v.root, process.cwd()), spaceTarget);
   take(checkMode(space, root, [], "user", true), spaceTarget);
-  const replaced = registrationBeforeAdd(space, v.force === true, spaceTarget) !== undefined;
-  take(await verifyUserExchange(bundle.userAuth.endpoints.url, userExchangeIssuer(bundle.space)), spaceTarget);
+  const replaced = registrationBeforeAdd(space, v.force === true, spaceTarget, presentation) !== undefined;
+  take(await verifyUserExchange(bundle.userAuth.endpoints.url, userExchangeIssuer(bundle.space), "registration"), spaceTarget);
   take(await checkEnforcementAt("user", server, space, root, v.server === undefined ? "the bundle's server" : "--server"), spaceTarget);
   const rows: [string, string][] = [
     ["space", space],
@@ -345,12 +382,13 @@ export async function addFromBundle(name: string | undefined, v: AddValues, prom
 }
 
 /** A user-auth connection bundle read from `file` and checked; `flag` names the input in a refusal. */
-export function readConnectionFile(file: string, flag: string, target: unknown): UserBundle {
+export function readConnectionFile(file: string, flag: "--file" | "--connection-file", target: unknown): UserBundle {
   let raw: string;
   try {
     raw = readFileSync(file, "utf8");
   } catch (e) {
-    throw usage(`cannot read ${flag} ${file} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
+    throw usage(`cannot read ${flag} ${file} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`,
+      flag === "--connection-file" ? "pass the path to the exported connection bundle with `--connection-file`" : undefined);
   }
   return take(checkUserBundle(raw), target);
 }
@@ -368,7 +406,7 @@ export type SelfHostedSpace =
  * connection file that `space add --file` would accept. A connection file for a space already
  * registered must name the same space and broker, so a rerun with the same answers changes nothing.
  */
-export function checkSelfHostedSpace(space: string, project: string, connectionFile: string | undefined): SelfHostedSpace {
+export function checkSelfHostedSpace(space: string, project: string, connectionFile: string | undefined, presentation: Presentation): SelfHostedSpace {
   const target = { space };
   if (findPreparedSpace(space)) throw refuse("CONFLICT", `"${space}" is a space prepared on this machine`, target, "set it up with --destination local");
   const entry = findMesh(space);
@@ -383,22 +421,22 @@ export function checkSelfHostedSpace(space: string, project: string, connectionF
     if (bundle.space !== space) throw refuse("CONFLICT", `the bundle is for "${bundle.space}", not "${space}": a bundle adds the space it was exported for`, target);
     const server = take(checkServer(bundle.server, "the bundle's server"), target);
     if (server !== entry.server)
-      throw refuse("CONFLICT", `"${space}" is registered at ${entry.server}, and the bundle names ${server}`, target, `forget it first with \`cotal space forget ${space}\``);
+      throw refuse("CONFLICT", `"${space}" is registered at ${entry.server}, and the bundle names ${server}`, target, `inspect the registration with ${showSpaceCommand(space, presentation)}; if its broker is the one you intend, repeat setup without --connection-file and its value; otherwise confirm the intended broker with the space operator before changing the registration`);
   }
   if (canonicalRoot(entry.root) !== canonicalRoot(project)) {
     const custodyRoot = entry.origin === "catalog" ? entry.catalogRoot ?? entry.root : undefined;
     const unboundCatalog = custodyRoot !== undefined && canonicalRoot(entry.root) === canonicalRoot(custodyRoot);
     if (unboundCatalog) {
       const pathProblem = rootPathProblem(project) ?? rootPathProblem(canonicalRoot(project));
-      if (pathProblem) throw refuse("USAGE_INVALID", `${pathProblem}; nothing was written`, target, "rename the folder without those characters, or choose another --project <dir>");
+      if (pathProblem) throw localDiagnostic(refuse("USAGE_INVALID", `${pathProblem}; nothing was written`, target, "rename the folder without those characters, or choose another --project <dir>"));
       const control = rootControlProblem(project);
-      if (control) throw refuse("CONFLICT", `${control.message}; nothing was written`, { ...target, root: resolve(project), controlDirectory: control.controlDirectory }, control.project === undefined
+      if (control) throw localDiagnostic(refuse("CONFLICT", `${control.message}; nothing was written`, { ...target, root: resolve(project), controlDirectory: control.controlDirectory }, control.project === undefined
         ? "choose a project folder outside this machine's Cotal home"
-        : `run cotal from the project folder ${shellWord(control.project)}, or choose a folder outside any .cotal`);
+        : `if you meant the enclosing project, repeat setup with ${codeSpan(`--project ${shellWord(control.project)}`)}, or choose a folder outside any .cotal`));
       protectedLocalDirectory(project, "the project folder");
       return { kind: "bind", entry, project: canonicalRoot(project) };
     }
-    throw refuse("CONFLICT", `"${space}" is registered with the root ${entry.root}, not ${project}`, target, `pass ${codeSpan(`--project ${shellWord(entry.root)}`)}`);
+    throw localDiagnostic(refuse("CONFLICT", `"${space}" is registered with the root ${entry.root}, not ${project}`, target, `pass ${codeSpan(`--project ${shellWord(entry.root)}`)}`));
   }
   return { kind: "registered", entry };
 }
@@ -428,7 +466,7 @@ export async function spaceCreate(name: string, rootFlag: string | undefined, ad
   const root = resolve(rootFlag ?? process.cwd());
   const kind = projectRootKind(root);
   if (kind !== "directory" && (kind !== "missing" || rootFlag === undefined || adopt))
-    throw usage(`--root ${root} is not a directory`, "pass an existing directory");
+    throw usage("the project root is not a directory", `pass an existing directory instead of ${codeSpan(root)}`);
   if (adopt) {
     // Its own rules come first, so a folder moved on this machine is told to move back, not to forget.
     let found: ReturnType<typeof journalRecordedElsewhere>;
@@ -436,7 +474,7 @@ export async function spaceCreate(name: string, rootFlag: string | undefined, ad
     const blocked = found && adoptionRefusal(root, found);
     if (blocked) throw refuse("CONFLICT", `${blocked.message}; it was not adopted and nothing was written`, { space: name, root: canonicalRoot(root), recordedRoot: found!.recordedRoot }, displayRemedy(blocked.remedy));
   }
-  const state = checkLocalSpace(name, root, "--root", adopt ? false : "prepared", adopt);
+  const state = checkLocalSpace(name, root, "--root", adopt ? false : "prepared", adopt, presentation);
   const existing = state === "prepared" ? findPreparedSpace(name) : undefined;
   if (state === "prepared") {
     if (!existing || canonicalRoot(existing.root) !== canonicalRoot(root))
@@ -470,6 +508,11 @@ export async function spaceCreate(name: string, rootFlag: string | undefined, ad
  *  there before. */
 export type LocalSpaceState = "created" | "prepared" | "started";
 
+/** Only an omitted root can use the command's default folder. */
+export function validateRootFlag(root: string | undefined): void {
+  if (root !== undefined && !root.trim()) throw usage("--root cannot be empty", "pass --root <dir> with the intended project folder");
+}
+
 /** A local space must have a name that `up` can start. */
 export function validateLocalSpaceName(name: string): void {
   const requested = { requested: name };
@@ -486,33 +529,32 @@ export function validateLocalSpaceName(name: string): void {
  * be reused. With `adopting`, a stack journal another folder recorded here counts as
  * this root's own, as `space create --adopt` is about to make it.
  */
-export function checkLocalSpace(name: string, root: string, flag: "--root" | "--project", again: boolean | "prepared", adopting = false): LocalSpaceState {
+export function checkLocalSpace(name: string, root: string, flag: "--root" | "--project", again: boolean | "prepared", adopting = false, presentation: Presentation = "rich"): LocalSpaceState {
   const target = { space: name };
   validateLocalSpaceName(name);
   if (resolve(root, ".cotal") === resolve(homeCotalDir()) || canonicalRoot(root) === canonicalRoot(homedir()))
     throw refuse("CONFLICT", `${root} is your home folder, whose .cotal holds this machine's own records`, target, `create the space in a project folder, or pass ${flag} <dir>`);
   // Such a space could be prepared but never started: its first `up` would refuse to record the root.
   const pathProblem = rootPathProblem(root) ?? rootPathProblem(canonicalRoot(root));
-  if (pathProblem) throw refuse("USAGE_INVALID", `${pathProblem}; nothing was written`, target, `rename the folder without those characters, or create the space in another folder with ${flag} <dir>`);
+  if (pathProblem) throw localDiagnostic(refuse("USAGE_INVALID", `${pathProblem}; nothing was written`, target, `rename the folder without those characters, or create the space in another folder with ${flag} <dir>`));
   const control = rootControlProblem(root);
-  if (control) throw refuse("CONFLICT", `${control.message}; nothing was written`, { ...target, root: resolve(root), controlDirectory: control.controlDirectory }, control.project === undefined
+  if (control) throw localDiagnostic(refuse("CONFLICT", `${control.message}; nothing was written`, { ...target, root: resolve(root), controlDirectory: control.controlDirectory }, control.project === undefined
     ? `create the space in a project folder with ${flag} <dir>`
-    : `run cotal from the project folder ${shellWord(control.project)}, or create the space in a folder outside any .cotal with ${flag} <dir>`);
+    : `if you meant the enclosing project, repeat your command with ${codeSpan(`${flag} ${shellWord(control.project)}`)}, or choose a folder outside any .cotal with ${flag} <dir>`));
   const here = (other: string): boolean => canonicalRoot(other) === canonicalRoot(root);
   const registered = findMesh(name);
   if (registered) {
     if (again === true && registered.origin === "up" && here(registered.root)) return "started";
-    throw refuse("CONFLICT", `"${name}" is already registered at ${registered.server}`, target, `see it with \`cotal space show ${name}\``);
+    throw refuse("CONFLICT", `"${name}" is already registered at ${registered.server}`, target, `see it with ${showSpaceCommand(name, presentation)}`);
   }
   const prepared = findPreparedSpace(name);
   if (prepared) {
     if (again && here(prepared.root)) return "prepared";
-    const gone = !existsSync(prepared.root);
-    throw refuse("CONFLICT", `"${name}" is already prepared in ${prepared.root}${gone ? ", which no longer exists" : ""}`, target, gone
-      ? `forget it with \`cotal space forget ${name}\`, then run ${flag === "--project" ? "setup" : "this create"} again`
-      : flag === "--project"
+    const problem = projectRootProblem(prepared.root);
+    throw localDiagnostic(refuse("CONFLICT", `"${name}" is already prepared in ${prepared.root}${problem ? `, which ${projectRootProblemText(problem)}` : ""}`, target, problem
+      ? displayRemedy(preparedRootRemedy(name, problem, `run ${flag === "--project" ? "setup" : "this create"} again`), presentation === "json" ? "cotal" : undefined) : flag === "--project"
         ? `rerun setup with ${codeSpan(`--project ${shellWord(prepared.root)}`)}, or choose another --space name for this project`
-        : `start it with \`cotal up\` there, or forget it with \`cotal space forget ${name}\``);
+        : `inspect the prepared space with ${showSpaceCommand(name, presentation)}, or choose another space name for this project`));
   }
   // Missing member records do not prove another home. Do not prepare over the running stack.
   let journal: Parameters<typeof stackRunsUnderOtherHome>[1] | undefined;
@@ -533,7 +575,11 @@ export function checkLocalSpace(name: string, root: string, flag: "--root" | "--
       target, remedy: `${displayCmd()} space create ${shellWord(elsewhere.journal.space)} --adopt --root ${shellWord(canonicalRoot(root))}`, remedyIsCommand: true,
     });
   }
-  const held = [...new Set([...take(spacesAtRoot(root), target), ...loadMeshes().filter((m) => here(m.root)).map((m) => m.space), ...[preparedSpaceAt(root)?.space].filter((s): s is string => s !== undefined)])];
+  const accounts = take(spacesAtRoot(root), target);
+  const registrations = loadMeshes().filter((m) => here(m.root));
+  const preparation = preparedSpaceAt(root);
+  const recorded = [...new Set([...registrations.map(m => m.space), ...(preparation ? [preparation.space] : [])])];
+  const held = [...new Set([...accounts, ...recorded])];
   // A space started here before and stopped since keeps its trust in this root.
   if (again === true && held.length === 1 && held[0] === name) return "started";
   if (held.length > 0) {
@@ -554,12 +600,17 @@ export function checkLocalSpace(name: string, root: string, flag: "--root" | "--
       const link = cotalDirLink(root);
       throw refuse("CONFLICT", link !== undefined ? `${join(root, ".cotal")} is a link to ${link}, which holds the records of "${held[0]}" at ${origin}` : `${root} holds records copied or moved from ${origin}, the root of "${held[0]}"`, target, `create "${name}" in another folder with ${flag} <dir>`);
     }
-    const stopped = held.length === 1 && journaled === undefined && !loadMeshes().some((m) => here(m.root)) && preparedSpaceAt(root) === undefined;
+    const conflict = `${root} is already the root of "${held.join('", "')}"`;
+    if (recorded.length) {
+      const inspections = recorded.map(space => showSpaceCommand(space, presentation)).join(", ");
+      throw localDiagnostic(refuse("CONFLICT", conflict, target, `inspect what uses this folder with ${inspections}; to create "${name}", choose another folder with ${flag} <dir>`));
+    }
+    const stopped = held.length === 1 && journaled === undefined;
     // The next step names the space already here, so whoever meant it can start, select or forget it.
     const which = held.length === 1 ? held[0]! : "<space>";
-    throw refuse("CONFLICT", `${root} is already the root of "${held.join('", "')}"`, target, stopped
+    throw localDiagnostic(refuse("CONFLICT", conflict, target, stopped
       ? `start "${held[0]}" again with \`cotal up\` from ${root}${held[0] === name ? "" : `, or create "${name}" in another folder with ${flag} <dir>`}`
-      : `create "${name}" in another folder with ${flag} <dir>; for "${held.join('", "')}", which ${held.length === 1 ? "uses" : "use"} this folder, start it with \`cotal up\` from ${root}, select it with \`cotal use ${which}\`, or forget it with \`cotal space forget ${which}\``);
+      : `create "${name}" in another folder with ${flag} <dir>; for "${held.join('", "')}", which ${held.length === 1 ? "uses" : "use"} this folder, start it with \`cotal up\` from ${root}, select it with \`cotal use ${which}\`, or forget it with \`cotal space forget ${which}\``));
   }
   return "created";
 }
@@ -577,26 +628,31 @@ export function recordLocalSpace(name: string, root: string, flag: "--root" | "-
     if ((error as NodeJS.ErrnoException).code === "ENOENT" && lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink())
       throw refuse("TARGET_NOT_FOUND", `${dir} links to ${resolve(root, readlinkSync(dir))}, which does not exist; nothing was written`, target, "remove the link or make the folder it names, then run this create again");
     if (!unwritable(error)) throw localWriteFailure(error, dir, { requested: name, root });
-    throw refuse("PERMISSION_DENIED", `${root} is not writable by this account, so its .cotal could not be made; nothing was written`, target, `create the space in a folder you own, or pass ${flag} <dir>`);
+    throw localDiagnostic(refuse("PERMISSION_DENIED", `${root} is not writable by this account, so its .cotal could not be made; nothing was written`, target, `create the space in a folder you own, or pass ${flag} <dir>`));
   }
   protectedLocalDirectory(dir, "the project's .cotal directory");
   const preparedAt = new Date().toISOString();
-  try { return { file: recordPreparedSpace({ space: name, root, ts: preparedAt }), preparedAt }; }
+  let file: string;
+  try { file = recordPreparedSpace({ space: name, root, ts: preparedAt }); }
   catch (error) {
     if (!unwritable(error)) throw error;
     // The empty `.cotal` this call made goes too, so the refusal leaves the root as it was.
     if (made !== undefined) rmdirSync(dir);
     throw refuse("PERMISSION_DENIED", `this account cannot write this machine's Cotal home ${homeCotalDir()}, so the space could not be recorded; nothing was written`, target, "make that folder writable by you, or set COTAL_HOME to a folder you own");
   }
+  if (made !== undefined) recordNewProjectTrust(root);
+  return { file, preparedAt };
 }
 
 const unwritable = (error: unknown): boolean => ["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "");
 
-function projectRootKind(path: string): "directory" | "missing" | "other" {
+export function projectRootKind(path: string): "directory" | "missing" | "other" {
   try {
     return statSync(path).isDirectory() ? "directory" : "other";
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "other";
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM") throw refuse("PERMISSION_DENIED", "this account cannot inspect the project root", { root: path }, `check access to ${codeSpan(path)} and its parent directories, then retry`);
+    return code === "ENOENT" ? "missing" : "other";
   }
 }
 
@@ -667,10 +723,13 @@ export async function spaceForget(rest: readonly string[], presentation: Present
       removeMesh(name);
       return forgotten(presentation, { space: name, server: null, root: null, origin: null, releasedDefinitions: [], keptServices: savedServicesLeft(name, undefined) }, preferencesRevision, damagedWarnings);
     }
+    // A non-directory cannot contain root-local ownership records. The space-wide check above
+    // still guards controller instances, and definition release checks their removability below.
     let runningOwner: string | undefined;
-    try { runningOwner = liveMeshOwner(p.root, name); }
+    try { if (projectRootProblem(p.root) !== "not-directory") runningOwner = liveMeshOwner(p.root, name); }
     catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code ?? ((error as Error)?.cause as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ELOOP") throw refuse("LIFECYCLE_BLOCKED", "a symbolic link loop prevents checking whether the prepared space is running; nothing was forgotten", { ...target, root: p.root }, "inspect the project folder and its process records for a symbolic link loop; restore the original path, then retry");
       if (code !== "EACCES" && code !== "EPERM") throw error;
       throw refuse("PERMISSION_DENIED", "this account cannot check whether the prepared space is running; nothing was forgotten", { ...target, root: p.root },
         "restore access to the project folder and its process records, then try again");
@@ -686,21 +745,28 @@ export async function spaceForget(rest: readonly string[], presentation: Present
     throw refuse("CONFLICT", `"${name}" is listed by a signed-in space catalog, so this machine does not own its registration`, target, "it is removed when the catalog no longer lists it and `cotal sync` runs");
   let unsettled: string[] = [];
   if (m.origin !== "manual") {
+    const obstructed = m.stoppedByDown === true && projectRootProblem(m.root) === "not-directory";
     let running: string | undefined, stack = false;
     try {
-      running = liveMeshOwner(m.root, m.space);
-      unsettled = unsettledStackMembers(m.root, m.space);
-      stack = running !== undefined && readStackJournal(m.root)?.journal.space === name;
+      if (!obstructed) {
+        running = liveMeshOwner(m.root, m.space);
+        unsettled = unsettledStackMembers(m.root, m.space);
+        stack = running !== undefined && readStackJournal(m.root)?.journal.space === name;
+      }
     } catch (e) {
       throw refuse("LIFECYCLE_BLOCKED", `could not tell whether "${name}" is running from ${m.root}: ${(e as Error).message}`, target, "check it with `cotal status`");
     }
     // A stack's down keeps the space prepared at its root, so it is forgotten by a second forget.
-    if (running) throw refuse("LIFECYCLE_BLOCKED", `"${name}" is running from ${m.root} (${running})`, target, stack
-      ? `stop it with \`cotal down\` in ${m.root}, which keeps it as a prepared space there, then run \`cotal space forget ${name}\` again`
-      : keepsRegistration(m) ? `stop it with \`cotal down\` in ${m.root}, which keeps its record, then run \`cotal space forget ${name}\` again` : `stop it with \`cotal down\` in ${m.root}, which also drops its record`);
+    if (running) {
+      const confirm = presentation === "json" || !canPrompt();
+      const remedy = stack
+        ? `stop it with \`cotal down${confirm ? " --yes" : ""}\` in ${m.root}${confirm ? " to explicitly confirm the stop" : ""}. The stop keeps it as a prepared space there. Then run \`cotal space forget ${name}\` again.`
+        : keepsRegistration(m) ? `stop it with \`cotal down\` in ${m.root}, which keeps its record, then run \`cotal space forget ${name}\` again` : `stop it with \`cotal down\` in ${m.root}, which also drops its record`;
+      throw refuse("LIFECYCLE_BLOCKED", `"${name}" is running from ${m.root} (${running})`, target, stack && presentation !== "json" ? displayRemedy(remedy) : remedy);
+    }
     // A deleted folder takes the pidfiles and stack journal that check reads, so a stack left running
     // there shows only in this machine's instance records or at its recorded address (#7325).
-    if (!existsSync(m.root) || goneLegacyRoot(m.space, m) !== undefined) await refuseGoneFolderStack(m, registry.entries);
+    if (obstructed || !existsSync(m.root) || goneLegacyRoot(m.space, m) !== undefined) await refuseGoneFolderStack(m, registry.entries);
   }
   const release = releaseStackDefinitions(m.root, name), keptServices = savedServicesLeft(name, release.kept);
   removeDamaged();
@@ -738,8 +804,9 @@ function unregisteredStackStop(space: string, damaged: boolean): string {
  *  holding its port with nothing on this machine naming it. */
 async function refuseGoneFolderStack(m: MeshEntry, entries: readonly MeshEntry[]): Promise<void> {
   const target = { space: m.space, root: m.root, server: m.server };
-  const gone = `"${m.space}" started in ${m.root}, which no longer exists`;
-  const members = stackRootGone(m.space, m.root) ? runningStackRoles(m.space) : [];
+  const problem = projectRootProblem(m.root);
+  const gone = `"${m.space}" started in ${m.root}, which ${projectRootProblemText(problem === "not-directory" ? problem : "missing")}`;
+  const members = (problem === "not-directory" || stackRootGone(m.space, m.root)) ? runningStackRoles(m.space) : [];
   if (members.length) throw refuse("LIFECYCLE_BLOCKED", `${gone}, but its stack's ${members.join(", ")} still ${members.length === 1 ? "runs" : "run"}; nothing was forgotten`, target, `stop it with \`cotal down --space ${m.space} --yes\`, which also drops this record`);
   if (goneLegacyRoot(m.space, m) !== undefined) {
     const retained = goneLegacyMembers(m.space, m.root, m);
@@ -758,7 +825,7 @@ function listenerAt(server: string): Promise<string | undefined> {
   try { url = new URL(server); } catch { return Promise.resolve(undefined); }
   const host = url.hostname.replace(/^\[(.*)\]$/, "$1"), port = Number(url.port) || 4222;
   return new Promise((done) => {
-    const socket = createConnection({ host, port });
+    const socket = createConnection({ host, port, ...slowConnectWithin(500) });
     const finish = (listening: boolean) => { socket.destroy(); done(listening ? `${url.hostname}:${port}` : undefined); };
     socket.setTimeout(500);
     socket.once("connect", () => finish(true));
@@ -808,11 +875,15 @@ function forgotten(presentation: Presentation, r: Omit<SpaceForgotten, "kind" | 
 }
 
 function forgottenView(r: SpaceForgotten): Report {
+  const root = r.root === null ? "its record could not be read, so it named no folder"
+    : projectRootProblem(r.root) === "not-directory" ? `the entry at ${r.root} was left untouched`
+    : !existsSync(r.root) ? `its folder ${r.root} no longer exists`
+    : `the files under ${r.root} are kept`;
   const lines: Cell[] = [
     { text: `forgot ${r.space}`, tone: "ok", mark: "✓" },
     r.origin === null && r.root === null
       ? { text: "  its registration could not be read, so it named no broker or folder", tone: "hint" }
-      : { text: `  ${r.server === null ? "prepared, not running" : r.server}; ${r.root === null ? "its record could not be read, so it named no folder" : existsSync(r.root) ? `the files under ${r.root} are kept` : `its folder ${r.root} no longer exists`}`, tone: "hint" },
+      : { text: `  ${r.server === null ? "prepared, not running" : r.server}; ${root}`, tone: "hint" },
   ];
   const removed = Object.entries(r.removedPreferences).filter(([, value]) => value !== undefined);
   if (removed.length) lines.push({ text: `  removed its per-space preferences: ${removed.map(([key, value]) => `${key}=${value}`).join(", ")} - \`cotal config set <key> <value> --space ${r.space}\` sets one again`, tone: "hint" });

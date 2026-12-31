@@ -1,20 +1,32 @@
 import { randomUUID } from "node:crypto";
-import { boundedValue, oneLine, type PresenceCondition } from "@cotal-ai/core";
+import { boundedValue, oneLine, reportedCondition, type PresenceCondition } from "@cotal-ai/core";
 import type { InboxItem, MeshAgent } from "@cotal-ai/connector-core";
-import { fmtChannel, fmtFrom, formatInjection } from "@cotal-ai/connector-core";
+import { fmtChannel, fmtFrom, formatInjection, goOnNote } from "@cotal-ai/connector-core";
 import { InboxTurn } from "./inbox-turn.js";
 
 const CUSTOM_TYPE = "cotal-inbox";
 const BATCH_LIMIT = 32;
 const DEFAULT_START_TIMEOUT_MS = 5_000;
-// A non-terminal agent_end with a batch pending is retried this many times, with this fixed
-// backoff, before the driver holds for operator intervention instead (issue #726: the hold's
-// only exit was a turn nothing in the process could start).
+// A non-terminal agent_end with a batch pending is continued this many times before the driver
+// holds for operator intervention instead (issue #726: the hold's only exit was a turn nothing in
+// the process could start).
 const CONTINUATION_ATTEMPT_LIMIT = 2;
-const CONTINUATION_BACKOFF_MS = 50;
-// The most characters of Pi's error a held reason repeats, so a provider's long error body does not
-// fill the presence line.
+// How long Pi has to stay quiet after a failed turn before the driver continues it. Pi repeats most
+// failed requests itself, by default after 2, 4 and 8 s, and each repeat is an agent start that ends
+// this wait. A continuation sent earlier runs beside Pi's own repeat of the same turn.
+const CONTINUATION_WAIT_MS = 10_000;
+// A compaction Pi started for the failed turn gets this many waits, because it asks the model for a summary.
+const COMPACTION_WAITS = 12;
+// How a once task ends whose session is gone before its turn was through.
+const REPLACED_NOTE = "Pi's session was replaced before the task was finished, and a once task is not run again";
+// The most characters of Pi's error a terminal notice repeats, so a provider's long error body does
+// not fill the screen.
 const ERROR_EXCERPT_LIMIT = 300;
+/** Pi's own error text on one bounded line, for the person at its terminal. */
+function errorExcerpt(text: unknown): string {
+  const line = typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
+  return line ? oneLine(boundedValue(line, ERROR_EXCERPT_LIMIT)) : "";
+}
 // How often a due command checks again whether Pi settled after its last turn.
 const SETTLE_POLL_MS = 10;
 
@@ -29,6 +41,7 @@ export interface CotalBatchDetails {
 export interface PiContextLike {
   signal?: AbortSignal;
   isIdle(): boolean;
+  hasPendingMessages?(): boolean;
   hasUI: boolean;
   ui: { notify(message: string, level?: "info" | "warning" | "error"): void };
   shutdown(): void;
@@ -48,11 +61,18 @@ interface Batch {
   content: string;
   started: boolean;
   confirmed: boolean;
+  confirmedTurn?: object;
+  /** Pi's session holds the batch: it stays there when the model then fails, so its content is sent once. */
+  inSession?: true;
   watchdog?: ReturnType<typeof setTimeout>;
   /** Run-turn goal ids riding this batch; they commit as surfaced only once the provider took the
    *  request carrying it (two-phase — a lost batch re-surfaces them instead of arming a `done` for
    *  unseen work). */
   turnIds?: string[];
+  /** The run turn is a once task, which is handed over at most once. */
+  once?: true;
+  /** The mention hint the batch carries. No inbox message stands for it. */
+  nudge?: string;
 }
 
 function detailsOf(message: unknown): CotalBatchDetails | undefined {
@@ -88,12 +108,15 @@ export class PiDriver {
   private nudges: string[] = [];
   private presence = Promise.resolve();
   private activeSignal?: AbortSignal;
+  private currentTurn?: object;
   /** Pi is running a turn: set at its agent start, cleared at its agent end. */
   private running = false;
   private pendingContinuation = false;
   private overflowRetry = false;
   private continuationAttempts = 0;
   private continuationTimer?: ReturnType<typeof setTimeout>;
+  /** A held delivery goes on by itself. Otherwise it waits for a turn that a person starts. */
+  private goesOn = false;
   private _state: DriverState = "idle";
   private heldReason?: string;
   /** A batch's role requests are being taken; the take's own pump dispatches it. */
@@ -106,16 +129,83 @@ export class PiDriver {
   private lastWasCommand = false;
   private readonly startWaiters = new Set<() => void>();
   private readonly endWaiters = new Set<() => void>();
+  private skillWait?: Promise<void>;
+  /** A role request taken just as a skill change arrived keeps its place across the reload. */
+  private skillBatch?: { force: boolean; taken: InboxItem[] };
 
   constructor(
     private readonly mesh: MeshAgent,
     private readonly startTimeoutMs = DEFAULT_START_TIMEOUT_MS,
+    private readonly pendingSteer: () => boolean = () => false,
+    private readonly skills?: () => { pending: boolean; reloading: boolean; settle(): Promise<void> } | undefined,
+    private readonly continuationWaitMs = CONTINUATION_WAIT_MS,
   ) {
     this.inbox = new InboxTurn(mesh);
   }
 
   get state(): DriverState {
     return this._state;
+  }
+
+  /** Opaque handle of the active pi turn while it is running and not aborting. */
+  get activeTurn(): object | undefined {
+    return this.running && this.currentTurn && this.context && !this.context.isIdle() && !this.activeSignal?.aborted
+      ? this.currentTurn : undefined;
+  }
+
+  /** Whether a dispatched Cotal batch is still waiting for pi to dequeue it. */
+  get hasUnstartedBatch(): boolean {
+    return this.batches.some((batch) => !batch.started);
+  }
+
+  /** Pi and this driver have no turn, batch, take or command in flight, so Pi is not writing its
+   *  session file. */
+  get forkIdle(): boolean {
+    return this._state === "idle" && this.context !== undefined && !this.running && this.context.isIdle() &&
+      this.context.hasPendingMessages?.() !== true && !this.pendingSteer() &&
+      this.batches.length === 0 && !this.taking && !this.commandTaking && !this.skills?.()?.reloading && this.mesh.queuedCommands === 0;
+  }
+
+  get skillIdle(): boolean {
+    return this._state !== "shuttingDown" && !this.mesh.quiesced && !!this.context?.isIdle() && !this.running &&
+      !this.skillBlocked && !this.pendingSteer() && !this.commandTaking && !this.taking;
+  }
+
+  private get skillBlocked(): boolean {
+    return (this._state !== "held" && this.hasUnstartedBatch) || this.context?.hasPendingMessages?.() === true;
+  }
+
+  /** Why this agent cannot sleep now: Pi or this driver has a turn, batch, take or command in flight, or a workflow
+   *  turn or turn pull is held on the mesh side. */
+  get sleepRefusal(): string | undefined {
+    if (this._state === "shuttingDown") return "driver is shuttingDown";
+    const turnRefusal = this.mesh.quiesceTurnRefusalReason();
+    if (turnRefusal) return turnRefusal;
+    if (this._state !== "idle") return `driver is ${this._state}`;
+    if (!this.context) return "Pi session context is not ready";
+    if (this.running || !this.context.isIdle()) return "Pi turn is active";
+    if (this.batches.length > 0) return "dispatched Cotal batch is still in flight";
+    if (this.taking) return "role request take is in flight";
+    return this.commandTaking || this.mesh.queuedCommands > 0 || this.context.hasPendingMessages?.() === true || this.pendingSteer() || this.skills?.()?.reloading
+      ? "owner command is in flight" : undefined;
+  }
+
+  /** Cooperative sleep gate. The synchronous checkpoint runs only before a new latch, so a failed write leaves the
+   *  gate down. */
+  quiesce(beforeLatch?: () => void): { ok: true } | { ok: false; reason: string } {
+    if (this.mesh.quiesced && this._state !== "shuttingDown") return { ok: true };
+    const reason = this.sleepRefusal;
+    if (reason) return { ok: false, reason };
+    beforeLatch?.();
+    this.mesh.quiesce();
+    return { ok: true };
+  }
+
+  /** Lift the cooperative sleep gate and dispatch any traffic or commands held while quiesced. */
+  async unquiesce(): Promise<{ ok: true }> {
+    await this.mesh.unquiesce();
+    this.pump();
+    return { ok: true };
   }
 
   get reason(): string | undefined {
@@ -126,18 +216,50 @@ export class PiDriver {
     this.host = host;
   }
 
-  onSessionStart(context: PiContextLike): void {
+  /** `replaced` says that this is another session than the last one ({@link takeBack}). */
+  onSessionStart(context: PiContextLike, replaced = false): void {
     this.context = context;
     this.running = false;
+    this.currentTurn = undefined;
     if (this._state === "shuttingDown") {
       context.shutdown();
       return;
     }
+    if (replaced) this.takeBack();
     this.pump();
+  }
+
+  /** The session that these batches went to is gone, and the one that replaced it holds none of them. What they carried
+   *  waits again and is sent in full, except a once task the model took: running it a second time is what its spawner
+   *  could not see, so it ends as blocked. A hold that waits for a person still does, and then their next turn carries it. */
+  private takeBack(): void {
+    if (this.batches.length === 0) return;
+    this.clearWatchdogs();
+    for (const batch of this.batches) {
+      this.mesh.releaseInFlight(batch.ids);
+      if (batch.nudge) this.nudges.unshift(batch.nudge);
+      if (!batch.turnIds) continue;
+      if (batch.once && batch.confirmed)
+        for (const turn of batch.turnIds) void this.mesh.yieldTurn("blocked", { turn, note: REPLACED_NOTE }).catch(() => {});
+      this.mesh.releaseTurns(batch.turnIds);
+      this.mesh.unsurfaceTurns(batch.turnIds);
+    }
+    this.batches = [];
+    this.contextBatchIds.clear();
+    this.requestBatchIds.clear();
+    this.terminalEvidenceBatchIds.clear();
+    this.pendingContinuation = false;
+    this.continuationAttempts = 0;
+    if (this._state === "held" && !this.goesOn) return;
+    if (this.continuationTimer) clearTimeout(this.continuationTimer);
+    this.continuationTimer = undefined;
+    this.heldReason = undefined;
+    this._state = "idle";
   }
 
   onSessionShutdown(): void {
     this.context = undefined;
+    this.currentTurn = undefined;
   }
 
   onIncoming(): void {
@@ -172,6 +294,7 @@ export class PiDriver {
       return;
     }
     this.activeSignal = context.signal;
+    this.currentTurn = {};
     this.running = true;
     this.overflowRetry = false;
     if (this.pendingContinuation) {
@@ -199,6 +322,7 @@ export class PiDriver {
     const batch = this.batches.find((candidate) => candidate.id === details.batchId);
     if (!batch || batch.ids.length !== details.ids.length || !batch.ids.every((id, i) => id === details.ids[i])) return;
     batch.started = true;
+    batch.inSession = true;
     // The batch is in Pi's session now. Its acceptance comes with the provider's answer, which a once
     // task's handoff bound does not measure.
     if (batch.turnIds) this.mesh.noteTurnsDispatched(batch.turnIds);
@@ -268,6 +392,7 @@ export class PiDriver {
     // must be the current one, or a turn ending without a Cotal batch never published idle.
     this.context = context;
     this.running = false;
+    this.currentTurn = undefined;
     const lastAssistant = [...messages]
       .reverse()
       .find((message) => message && typeof message === "object" && (message as { role?: unknown }).role === "assistant") as
@@ -283,15 +408,12 @@ export class PiDriver {
         lastAssistant?.stopReason === "toolUse" ||
         (lastAssistant?.stopReason === "length" && (lastAssistant.usage?.output ?? 0) > 0));
 
-    // Pi's own error names the cause, such as a missing model provider. It is relayed as the
-    // presence condition, the field observers read for a failed turn, and also carried in the held
-    // reason below. `failed` is the only code pi's signal supports: its stop reason says the turn
-    // failed, and its error is free text this connector does not classify.
-    const error =
-      typeof lastAssistant?.errorMessage === "string" ? lastAssistant.errorMessage.replace(/\s+/g, " ").trim() : "";
-    const excerpt = error ? oneLine(boundedValue(error, ERROR_EXCERPT_LIMIT)) : "";
+    // Pi's own error names the cause, such as a missing model provider. The person at this terminal
+    // reads it with the held reason below. Presence is the whole space's and says only that the turn
+    // failed: `failed` is the only code pi's stop reason supports.
+    const excerpt = errorExcerpt(lastAssistant?.errorMessage);
     if (!aborted && lastAssistant?.stopReason === "error") {
-      this.enqueueCondition({ code: "failed", source: "error", ...(excerpt ? { message: excerpt } : {}), since: Date.now() });
+      this.enqueueCondition(reportedCondition("failed", { source: "error" }));
     }
 
     if (!terminal) {
@@ -299,7 +421,10 @@ export class PiDriver {
       if (this.batches.length === 0) {
         this.continuationAttempts = 0;
         this._state = "idle";
-        this.publishIdleWhenSettled(context);
+        // A turn with no batch of ours, such as an owner's turn that was stopped, still frees pi for
+        // whatever queued behind it.
+        this.pump();
+        if (this._state === "idle") this.publishIdleWhenSettled(context);
         return;
       }
       this.pendingContinuation = true;
@@ -308,17 +433,16 @@ export class PiDriver {
         this.hold("Pi turn was aborted; Cotal delivery is retained until a proven clean continuation completes");
         return;
       }
-      const reasonLabel =
-        `Pi turn ended with ${lastAssistant?.stopReason ?? "an unknown stop reason"}` + (excerpt ? ` (${excerpt})` : "");
+      const reasonLabel = `Pi turn ended with ${lastAssistant?.stopReason ?? "an unknown stop reason"}`;
       if (this.continuationAttempts < CONTINUATION_ATTEMPT_LIMIT) {
-        this.continuationAttempts++;
-        this.hold(`${reasonLabel}; Cotal delivery is retained until a proven clean continuation completes`);
+        this.hold(`${reasonLabel}; Cotal delivery is retained until a proven clean continuation completes`, excerpt);
         this.scheduleContinuation();
         return;
       }
       this.hold(
         `${reasonLabel} after ${CONTINUATION_ATTEMPT_LIMIT} automatic continuation attempts; Cotal delivery ` +
           "needs intervention: start a new turn in this session, or replace the seat.",
+        excerpt,
       );
       return;
     }
@@ -336,17 +460,20 @@ export class PiDriver {
     if (this._state === "shuttingDown") return;
     if (reason !== "overflow" || !willRetry) return;
     this.overflowRetry = true;
+    if (this.continuationTimer) this.scheduleContinuation();
   }
 
   requestShutdown(): void {
     if (this._state === "shuttingDown") return;
     this._state = "shuttingDown";
+    this.currentTurn = undefined;
     this.clearTimers();
     if (this.context) this.context.shutdown();
   }
 
   async quit(): Promise<void> {
     this._state = "shuttingDown";
+    this.currentTurn = undefined;
     this.clearTimers();
     await this.presence.catch(() => {});
   }
@@ -412,13 +539,19 @@ export class PiDriver {
   /** Dispatch the next batch. `taken` is a batch whose role requests were just taken for it, which
    *  goes out ahead of anything else so nothing taken waits behind a later choice. */
   private pump(force = false, taken?: InboxItem[]): void {
-    if (!this.host || !this.context || this._state === "shuttingDown" || this.commandTaking) return;
+    if (!this.host || !this.context || this._state === "shuttingDown" || this.commandTaking || this.mesh.quiesced) return;
+    if (this.waitForSkills(force, taken)) return;
     if (this.mesh.queuedCommands > 0 && this.commandDue(this.inbox.preview())) return this.startCommand(this.context);
     if (this._state === "held") return;
     if (this.batches.some((batch) => !batch.confirmed)) return;
     if (this.taking && !taken) {
       if (force) this.forcedDuringTake = true;
       return;
+    }
+    if (this.skillBatch) {
+      force ||= this.skillBatch.force;
+      taken ??= this.skillBatch.taken;
+      this.skillBatch = undefined;
     }
 
     this.inbox.discardTombstoned();
@@ -432,8 +565,12 @@ export class PiDriver {
       return;
     }
 
+    // A queued steer is still waiting. Only the turn that accepted this batch can take it off the stall clock.
+    let batch: Batch | undefined;
+    const inTurn = () => batch?.confirmedTurn !== undefined && batch.confirmedTurn === this.activeTurn && this._state !== "held";
     let ids: string[] = [];
     let content: string | undefined;
+    let nudge: string | undefined;
     // A taken batch whose takes left nothing that wakes goes out only when forced or with a run turn.
     // Otherwise the next batch is chosen again.
     if (taken?.length && (force || turnPeek || taken.some((item) => wakeable(this.mesh, item)))) {
@@ -442,10 +579,10 @@ export class PiDriver {
       const items = taken.filter((item) => live.has(item.recvKey));
       ids = items.map((item) => item.recvKey);
       // Held for its turn like any other batch, or its ack wait runs out mid-turn (#5637).
-      if (ids.length > 0 && !this.mesh.holdInFlight(ids)) return;
+      if (ids.length > 0 && !this.mesh.holdInFlight(ids, inTurn)) return;
       content = items.length > 0 ? formatInjection(items) : undefined;
     } else if (this.nudges.length > 0) {
-      content = this.nudges.splice(0).join("\n");
+      content = nudge = this.nudges.splice(0).join("\n");
     } else {
       const items = this.inbox.select(reserved, BATCH_LIMIT);
       // A role request is shown only once its take is recorded (SPEC §8.1), and only the batch
@@ -464,7 +601,7 @@ export class PiDriver {
       ids = items.map((item) => item.recvKey);
       // The batch stays this seat's until its turn commits it: unheld, a role request's ack wait runs
       // out mid-turn and the broker hands it to another holder (#5637). At the hold ceiling, defer.
-      if (ids.length > 0 && !this.mesh.holdInFlight(ids)) return;
+      if (ids.length > 0 && !this.mesh.holdInFlight(ids, inTurn)) return;
       content = items.length > 0 ? formatInjection(items) : undefined;
     }
     // The turns' permit, right before the dispatch with no await between. Without it, a once task
@@ -473,22 +610,41 @@ export class PiDriver {
     if (turns) content = content ? `${content}\n\n${turns.text}` : turns.text;
     if (!content) return;
 
-    const batch: Batch = { id: randomUUID(), ids, content, started: false, confirmed: false, ...(turns ? { turnIds: turns.goalIds } : {}) };
+    batch = { id: randomUUID(), ids, content, started: false, confirmed: false,
+      ...(turns ? { turnIds: turns.goalIds, ...(turns.once ? { once: true } : {}) } : {}), ...(nudge ? { nudge } : {}) };
     this.lastWasCommand = false;
     this.batches.push(batch);
     this._state = "dispatching";
     this.dispatch(batch);
   }
 
+  private waitForSkills(force: boolean, taken?: InboxItem[]): boolean {
+    const skills = this.skills?.();
+    if (!skills || (!skills.pending && !skills.reloading)) return false;
+    if (taken?.length) this.skillBatch = { force, taken };
+    if (this.running) return true;
+    if (this.skillWait || this.skillBlocked) return true;
+    if (!this.skillIdle && !skills.reloading) {
+      this.skillWait = new Promise((resolve) => setTimeout(resolve, SETTLE_POLL_MS).unref());
+    } else {
+      this.skillWait = skills.settle();
+    }
+    void this.skillWait.finally(() => {
+      this.skillWait = undefined;
+      this.pump(force);
+    });
+    return true;
+  }
+
   /** The only call to `host.sendMessage`, the only thing that starts a Pi turn. Shared by `pump`
-   *  (new content) and `continueBatch` (re-dispatch of an already-batched, still-unconfirmed one). */
-  private dispatch(batch: Batch): void {
+   *  (new content) and `continueBatch` (an already-batched one whose turn failed). */
+  private dispatch(batch: Batch, content = batch.content): void {
     if (!this.host) return;
     try {
       this.host.sendMessage(
         {
           customType: CUSTOM_TYPE,
-          content: batch.content,
+          content,
           display: true,
           details: { version: 1, batchId: batch.id, ids: [...batch.ids] },
         },
@@ -504,7 +660,7 @@ export class PiDriver {
         batch.watchdog.unref?.();
       }
     } catch (error) {
-      this.hold(`Pi rejected Cotal dispatch: ${error instanceof Error ? error.message : String(error)}`);
+      this.hold("Pi rejected Cotal dispatch", errorExcerpt(error instanceof Error ? error.message : String(error)));
     }
   }
 
@@ -513,6 +669,7 @@ export class PiDriver {
    *  turn is refused for a turn that is not surfaced yet. */
   private confirm(batch: Batch): void {
     batch.confirmed = true;
+    batch.confirmedTurn = this.currentTurn;
     if (batch.turnIds) this.mesh.commitSurfacedTurns(batch.turnIds);
   }
 
@@ -537,44 +694,60 @@ export class PiDriver {
     if (this._state === "idle") this.publishIdleWhenSettled(context);
   }
 
-  /** Fires once after the fixed backoff to re-dispatch the still-unconfirmed batch through the same
+  /** Fires once when Pi stayed quiet for the whole wait, to continue the failed turn through the same
    *  host.sendMessage path `pump` uses, giving Pi a bounded number of real turns to clear the hold
    *  itself before the driver gives up and holds for intervention. */
   private scheduleContinuation(): void {
+    this.goesOn = true;
     if (this.continuationTimer) clearTimeout(this.continuationTimer);
-    this.continuationTimer = setTimeout(() => this.continueBatch(), CONTINUATION_BACKOFF_MS);
+    this.continuationTimer = setTimeout(() => this.continueBatch(), this.continuationWaitMs * (this.overflowRetry ? COMPACTION_WAITS : 1));
     this.continuationTimer.unref?.();
   }
 
   private continueBatch(): void {
     this.continuationTimer = undefined;
     if (this._state !== "held" || !this.pendingContinuation || !this.host) return;
-    const batch = this.batches.find((candidate) => !candidate.confirmed);
+    // Newer Pi says that it still has a repeat of its own to make. No context means that Pi is changing the session.
+    if (!this.context?.isIdle()) return this.scheduleContinuation();
+    const skills = this.skills?.();
+    if (skills?.pending) {
+      if (!this.skillIdle) return this.scheduleContinuation();
+      void skills.settle().then(() => this.continueBatch());
+      return;
+    }
+    // The model may have taken every batch and failed later in the turn. That work is unfinished too.
+    const batch = this.batches.find((candidate) => !candidate.confirmed) ?? this.batches.at(-1);
     if (!batch) return;
     // A re-dispatch takes the permit again. A once task's permit was spent on the first dispatch, so
-    // its batch stays held: the manager ends that task and stops this seat.
-    if (batch.turnIds && !this.mesh.claimTurns(batch.turnIds)) return;
+    // its batch stays held: the manager ends that task and stops this seat. A task the model took keeps
+    // its permit, and going on with it is no second start.
+    if (!batch.confirmed && batch.turnIds && !this.mesh.claimTurns(batch.turnIds)) return;
+    this.continuationAttempts++;
     batch.started = false;
-    this.dispatch(batch);
+    const held = this.batches.filter((candidate) => candidate.inSession);
+    const goOn = held.length > 0 ? goOnNote(Math.max(1, held.flatMap((candidate) => candidate.ids).length)) : "";
+    this.dispatch(batch, !goOn ? batch.content : batch.inSession ? goOn : `${goOn}\n\n${batch.content}`);
   }
 
-  private hold(reason: string): void {
+  /** `piError` is for the person at this terminal alone: `reason` goes to the whole space. */
+  private hold(reason: string, piError = ""): void {
     if (this._state === "shuttingDown") return;
     this._state = "held";
+    this.goesOn = false;
     this.heldReason = reason;
     this.clearWatchdogs();
     // A once task in a batch Pi has not confirmed may have run in part: it is sealed and reported,
     // never dispatched again.
     for (const batch of this.batches) if (!batch.confirmed && batch.turnIds) this.mesh.releaseTurns(batch.turnIds);
     this.enqueuePresence("waiting", reason);
-    if (this.context?.hasUI) this.context.ui.notify(`Cotal delivery held: ${reason}`, "warning");
+    if (this.context?.hasUI) this.context.ui.notify(`Cotal delivery held: ${piError ? `${reason.replace(/\.$/, "")}. Pi's error: ${piError}` : reason}`, "warning");
     // A command queued behind the turn that ended here, such as one its owner interrupted, starts now.
     if (this.mesh.queuedCommands > 0) queueMicrotask(() => this.pump());
   }
 
   private publishIdleWhenSettled(context: PiContextLike): void {
     const check = (): void => {
-      if (this._state !== "idle") return;
+      if (this._state !== "idle" || this.mesh.quiesced) return;
       if (this.context !== context) return;
       if (!context.isIdle()) {
         setTimeout(check, 10).unref?.();
@@ -586,8 +759,10 @@ export class PiDriver {
   }
 
   private enqueuePresence(status: "idle" | "working" | "waiting", activity?: string): void {
+    // This write can go out after the next turn began.
+    const turns = this.mesh.shownTurns();
     this.presence = this.presence
-      .then(() => this.mesh.setStatus(status, activity))
+      .then(() => this.mesh.setStatus(status, activity, undefined, turns))
       .catch(() => {});
   }
 
@@ -610,5 +785,6 @@ export class PiDriver {
     this.clearWatchdogs();
     if (this.continuationTimer) clearTimeout(this.continuationTimer);
     this.continuationTimer = undefined;
+    this.skillBatch = undefined;
   }
 }

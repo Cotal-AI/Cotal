@@ -13,9 +13,10 @@
  * key joins `order` and before any effect fires — an async contract, which a port hop preserves
  * with the awaits lining up exactly as they line up over a PubAck today. Every `EffectHandler`
  * member except `now()` is async for the same reason. What is genuinely synchronous is `now()`
- * (a journal stamp) and the stop flag, and both go over shared memory: the stop buffer as it
- * always has, the clock over a dedicated SharedArrayBuffer this module owns — post the request,
- * `Atomics.wait`, read the answer. The handler's clock is injectable, so the bridge may not
+ * (a journal stamp), the host's `beforeEffect` policy and the stop flag, and they go over shared
+ * memory: the stop buffer as it always has, the clock and the policy's answer over a dedicated
+ * SharedArrayBuffer this module owns — post the request, `Atomics.wait`, read the answer. The
+ * handler's clock is injectable, so the bridge may not
  * shortcut it with the thread's own `Date.now()`: a simulated clock bridged that way would run a
  * program under two disagreeing times.
  *
@@ -37,14 +38,20 @@
 
 import type { MessagePort } from "node:worker_threads";
 import type { EffectContext, EffectHandler } from "../effects.js";
-import { Cancelled, EffectError, EffectRefused } from "../effects.js";
+import { Cancelled, EffectError, EffectRefused, RunReleased } from "../effects.js";
 import type { EntryState, JournalEntry, JournalStore } from "../journal.js";
 import { EffectResultTooLarge, JournalAppendRejected } from "../journal.js";
 import type { StepKey } from "../keys.js";
 import { messageOf, nameOf } from "../errors.js";
+import { EFFECT_KINDS, type EffectKind } from "../primitives.js";
+import type { RunOptions } from "../interpret.js";
+import { policyReason } from "../perform.js";
 
-/** One 16-byte SharedArrayBuffer: an Int32 answer flag at 0, the Float64 clock value at 8. */
-export const CLOCK_BYTES = 16;
+/** Room for a policy's reason, as for a stop's: a longer one is cut between characters. */
+const REASON_CAPACITY = 512;
+/** The answers the thread waits for: an Int32 answer flag at 0, the Float64 clock value at 8, and a
+ *  policy's reason from 16 with its byte length at 4, which is -1 for no reason. */
+export const CLOCK_BYTES = 16 + REASON_CAPACITY;
 
 /** The async members of {@link EffectHandler}, the only methods the bridge will forward. */
 const METHODS = [
@@ -77,12 +84,17 @@ type WireError = { readonly name: string; readonly message: string } & (
   // Flattened to a plain Error it would settle `failed` for a branch that lost a race, which is the
   // journal recording a failure the program never had.
   | { readonly class: "cancelled"; readonly reason: string }
+  // A host release raised from the effect host (dispatch gate or post-release pause guard):
+  // graded on class by perform.ts, which settles unattempted entries `refused` and leaves armed
+  // pending entries untouched instead of settling `failed` with L5012.
+  | { readonly class: "released"; readonly reason: string; readonly pending: boolean; readonly handover: boolean }
   // The durability failures: graded on class by perform.ts, which lets them leave uncatchable with
   // nothing settled. Flattened to a plain Error, a host handler rethrowing its refused `ctx.bind`
   // would settle the step `failed`, recording an outcome for an append the store refused.
   | { readonly class: "too-large"; readonly stepKey: string; readonly bytes: number; readonly bound: number }
   // `indeterminate` is read off the store's throw by `JournalAppendRejected`, so it crosses on the cause.
-  | { readonly class: "rejected"; readonly stepKey: string; readonly state: EntryState; readonly reason: string; readonly indeterminate?: true }
+  // `append` is the number of the append the store refused.
+  | { readonly class: "rejected"; readonly stepKey: string; readonly state: EntryState; readonly reason: string; readonly indeterminate?: true; readonly append?: number }
   // Graded on shape, not class: the identifying fields cross, and `indeterminate` must survive for
   // the journal's L5010 text to say the honest thing about an append nobody saw land.
   | { readonly class: "error"; readonly code?: string; readonly indeterminate?: true }
@@ -97,6 +109,7 @@ interface WireCtx {
 }
 
 type ToHost =
+  | { readonly kind: "before-effect"; readonly effectKind: EffectKind }
   | { readonly kind: "effect"; readonly seq: number; readonly method: Method; readonly req: unknown; readonly ctx: WireCtx }
   | { readonly kind: "append"; readonly seq: number; readonly entry: JournalEntry }
   | { readonly kind: "cancel"; readonly seq: number; readonly reason: string }
@@ -109,6 +122,13 @@ type ToThread =
   | { readonly kind: "answer"; readonly seq: number; readonly ok: true; readonly value: unknown }
   | { readonly kind: "answer"; readonly seq: number; readonly ok: false; readonly error: WireError }
   | { readonly kind: "bind"; readonly bseq: number; readonly seq: number; readonly external: Readonly<Record<string, unknown>> };
+
+/**
+ * The number of the append each store refusal answered, on either side of the port. One step can lose several
+ * appends in the same state, so only the number tells a host which of the refusals it saw ended the run.
+ */
+const refusedAppends = new WeakMap<Error, number>();
+export const refusedAppendOf = (e: JournalAppendRejected): number | undefined => refusedAppends.get(e.reason);
 
 function flatten(e: unknown): WireError {
   if (e instanceof EffectError) {
@@ -128,11 +148,13 @@ function flatten(e: unknown): WireError {
   // A cancellation is graded on class the same way (perform.ts settles it `cancelled`), and a
   // handler that observes its signal throws one from the host side of this port (#532).
   if (e instanceof Cancelled) return { class: "cancelled", name: e.name, message: e.message, reason: e.reason };
+  if (e instanceof RunReleased) return { class: "released", name: e.name, message: e.message, reason: e.reason, pending: e.pending, handover: e.handover };
   // Ahead of `JournalAppendRejected`, which it extends.
   if (e instanceof EffectResultTooLarge) {
     return { class: "too-large", name: e.name, message: e.message, stepKey: e.stepKey, bytes: e.bytes, bound: e.bound };
   }
   if (e instanceof JournalAppendRejected) {
+    const append = refusedAppendOf(e);
     return {
       class: "rejected",
       name: e.name,
@@ -141,6 +163,7 @@ function flatten(e: unknown): WireError {
       state: e.state,
       reason: e.reason.message,
       ...(e.indeterminate ? { indeterminate: true } : {}),
+      ...(append !== undefined ? { append } : {}),
     };
   }
   const err = e as { code?: unknown; indeterminate?: unknown };
@@ -162,11 +185,14 @@ function rehydrate(w: WireError): Error {
       return new EffectRefused(w.code, w.message);
     case "cancelled":
       return new Cancelled(w.reason);
+    case "released":
+      return new RunReleased(w.reason, w.pending, w.handover);
     case "too-large":
       return new EffectResultTooLarge(w.stepKey, w.bytes, w.bound);
     case "rejected": {
       const cause = new Error(w.reason);
       if (w.indeterminate === true) (cause as Error & { indeterminate?: boolean }).indeterminate = true;
+      if (w.append !== undefined) refusedAppends.set(cause, w.append);
       return new JournalAppendRejected(w.stepKey, w.state, cause);
     }
     case "error": {
@@ -175,6 +201,10 @@ function rehydrate(w: WireError): Error {
       if (w.code !== undefined) (e as Error & { code?: string }).code = w.code;
       if (w.indeterminate === true) (e as Error & { indeterminate?: boolean }).indeterminate = true;
       return e;
+    }
+    default: {
+      const fallback = w as { message?: unknown };
+      return new Error(typeof fallback?.message === "string" ? fallback.message : "unknown worker error");
     }
   }
 }
@@ -186,7 +216,11 @@ function rehydrate(w: WireError): Error {
  * so a host-initiated `bind` reaches the real context (and through it, the real journal), and so
  * a cancellation fires at the host the moment the thread's signal fires.
  */
-export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer): { handler: EffectHandler; store: JournalStore } {
+export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer): {
+  handler: EffectHandler;
+  store: JournalStore;
+  beforeEffect: NonNullable<RunOptions["beforeEffect"]>;
+} {
   const flag = new Int32Array(clock, 0, 1);
   const value = new Float64Array(clock, 8, 1);
   let seq = 0;
@@ -285,6 +319,7 @@ export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer): { hand
           },
           reject: (e) => {
             appending--;
+            refusedAppends.set(e, s);
             reject(e);
           },
         }),
@@ -294,12 +329,31 @@ export function bridgedSeam(port: MessagePort, clock: SharedArrayBuffer): { hand
     },
   };
 
-  return { handler, store };
+  return {
+    handler,
+    store,
+    // Asked as the clock is above.
+    beforeEffect: (effectKind) => {
+      Atomics.store(flag, 0, 0);
+      port.postMessage({ kind: "before-effect", effectKind } satisfies ToHost);
+      Atomics.wait(flag, 0, 0);
+      const length = new Int32Array(clock, 4, 1)[0] as number;
+      return length < 0 ? undefined : new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(clock, 16).slice(0, length));
+    },
+  };
+}
+
+/** An append the live store refused, as this host saw it. */
+export interface RefusedAppend {
+  readonly entry: JournalEntry;
+  readonly reason: Error;
 }
 
 export interface BridgeHost {
-  /** The buffer the thread's `now()` blocks on; hand it to the worker beside the port. */
+  /** The buffer the thread's `now()` and its policy question block on; hand it to the worker beside the port. */
   readonly clock: SharedArrayBuffer;
+  /** The refused append with this number. */
+  refused(append: number): RefusedAppend | undefined;
   /** Stop servicing. Called once the run has answered; a message after that has no run behind it. */
   close(): void;
 }
@@ -318,7 +372,7 @@ export interface BridgeHost {
  */
 export function serviceBridge(
   port: MessagePort,
-  seam: { readonly handler: EffectHandler; readonly store: JournalStore },
+  seam: { readonly handler: EffectHandler; readonly store: JournalStore; readonly beforeEffect?: RunOptions["beforeEffect"] },
   disagree: (e: Error) => void,
 ): BridgeHost {
   const clock = new SharedArrayBuffer(CLOCK_BYTES);
@@ -327,10 +381,12 @@ export function serviceBridge(
   let bseq = 0;
   const binds = new Map<number, { resolve: () => void; reject: (e: Error) => void }>();
   const cancels = new Map<number, { fire: (reason: string) => void }>();
+  const refused = new Map<number, RefusedAppend>();
   // Every message posted to the thread is counted, so an `idle` names which of them it covers.
   let sent = 0;
   let idleAt = -1;
-  let waiters: (() => void)[] = [];
+  const waiters: (() => void)[] = [];
+  const wake = (): void => { for (const w of waiters.splice(0)) w(); };
   const toThread = (m: ToThread): void => {
     sent++;
     port.postMessage(m);
@@ -345,11 +401,7 @@ export function serviceBridge(
   port.on("message", (m: ToHost) => {
     if (m.kind === "idle") {
       idleAt = m.seen;
-      if (idleAt === sent) {
-        const ready = waiters;
-        waiters = [];
-        for (const w of ready) w();
-      }
+      if (idleAt === sent) wake();
       return;
     }
     if (m.kind === "now") {
@@ -358,10 +410,24 @@ export function serviceBridge(
       Atomics.notify(flag, 0);
       return;
     }
+    if (m.kind === "before-effect") {
+      if (seam.beforeEffect === undefined || !EFFECT_KINDS.includes(m.effectKind)) {
+        disagree(new Error("cotal-lang effect bridge: the thread asked the before-effect policy about an unknown kind, or this host has no policy; the thread and the host disagree about the boundary"));
+        return;
+      }
+      const reason = policyReason(seam.beforeEffect, m.effectKind);
+      new Int32Array(clock, 4, 1)[0] = reason === undefined ? -1 : new TextEncoder().encodeInto(reason, new Uint8Array(clock, 16)).written;
+      Atomics.store(flag, 0, 1);
+      Atomics.notify(flag, 0);
+      return;
+    }
     if (m.kind === "append") {
       void seam.store.append(m.entry).then(
         () => toThread({ kind: "answer", seq: m.seq, ok: true, value: undefined } satisfies ToThread),
-        (e: unknown) => toThread({ kind: "answer", seq: m.seq, ok: false, error: flatten(e) } satisfies ToThread),
+        (e: unknown) => {
+          refused.set(m.seq, { entry: m.entry, reason: e as Error });
+          toThread({ kind: "answer", seq: m.seq, ok: false, error: flatten(e) } satisfies ToThread);
+        },
       );
       return;
     }
@@ -445,12 +511,11 @@ export function serviceBridge(
 
   return {
     clock,
+    refused: (append) => refused.get(append),
     close: () => {
       closed = true;
       release?.();
-      const ready = waiters;
-      waiters = [];
-      for (const w of ready) w();
+      wake();
       port.close();
     },
   };

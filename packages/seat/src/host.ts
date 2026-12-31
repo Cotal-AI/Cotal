@@ -64,6 +64,7 @@ export type DarwinLaunchdLookup =
   | { readonly state: "unavailable"; readonly reason: string };
 
 type HostNative = {
+  execCurrentProcess?: (args: string[]) => never;
   peercred?: (fd: number) => PeerCredentials;
   flockExclusiveNb?: (fd: number) => boolean;
   lockExclusiveNb?: (fd: number) => boolean;
@@ -82,6 +83,11 @@ function native<K extends keyof HostNative>(name: K): NonNullable<HostNative[K]>
   const fn = loadNativeHelper<HostNative>()[name];
   if (typeof fn !== "function") throw new Error(`@cotal-ai/seat: ${name} is not available on ${process.platform}`);
   return fn as NonNullable<HostNative[K]>;
+}
+
+/** Replace the Linux process without changing its systemd MainPID. The new program keeps its standard input and output. */
+export function execCurrentProcess(args: string[]): never {
+  return native("execCurrentProcess")(args);
 }
 
 /** The kernel's credentials for the peer of a connected unix socket: `SO_PEERCRED` on Linux,
@@ -148,7 +154,10 @@ export function listenPipe(name: string): PipeListener {
   const handle = native("pipeListen")(name);
   const accept = native("pipeAccept");
   const close = native("pipeClose");
-  return { accept: () => accept(handle), close: () => close(handle) };
+  // Node joins its worker threads when the process ends, and a waiting accept keeps one until the listener is closed.
+  const atExit = () => close(handle);
+  process.once("exit", atExit);
+  return { accept: () => accept(handle), close: () => { process.off("exit", atExit); close(handle); } };
 }
 
 /** Windows: open pipe `name`, authenticate its server process, and write nothing. Rejects with code

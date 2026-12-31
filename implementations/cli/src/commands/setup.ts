@@ -6,6 +6,7 @@ import { parseCommandArgs, registry, token, writePrivateRecord, type ClientSetup
 import {
   CommandFailure,
   OFFICIAL_CONNECTORS,
+  cmdSpawnSpec,
   codeSpan,
   isCommandFailure,
   isConnectRefusal,
@@ -48,10 +49,12 @@ import {
   type Presentation,
   type Report,
 } from "@cotal-ai/workspace";
-import { OFFICIAL_CLIENT_APPS, OFFICIAL_RUNTIMES, OFFICIAL_RUNTIME_TOOLS, extensionNames, materializeExtension } from "../ext-loader.js";
-import { agentSkillsHome, agentSkillsSkew, canonicalSkillsDir, installAgentSkills, type AgentSkillsResult } from "../lib/agent-skills.js";
+import { preferredWindowsCodex, resolvedWindowsCodex } from "@cotal-ai/workspace";
+import { OFFICIAL_CLIENT_APPS, OFFICIAL_RUNTIMES, OFFICIAL_RUNTIME_TOOLS, extensionNames, materializeExtension, nonReleaseCoreSkew } from "../ext-loader.js";
+import { agentSkillsHome, agentSkillsSkew, canonicalSkillsDir, installAgentSkills, validateAgentSkillsManifest, type AgentSkillsResult } from "../lib/agent-skills.js";
 import { cliVersion } from "../lib/version.js";
 import { seedWriterKind } from "../seed/paths.js";
+import { localDiagnostic, recordTelemetryError } from "../telemetry.js";
 import { brand, brandBold, dim, note, splash } from "../lib/theme.js";
 import { runSteps, type Step } from "../lib/steps.js";
 import { abortIfCancel } from "../lib/cancel.js";
@@ -62,17 +65,19 @@ import { resolveNatsServer } from "../lib/nats-bin.js";
 import { isOnboarded, markOnboarded } from "../lib/onboard.js";
 import { seedDefaultPersona } from "../lib/default-persona.js";
 import { shellWord } from "../lib/endpoint-errors.js";
-import { cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
+import { applyServiceHiddenApplication, connectorPrograms, cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
 import { addExtension, ExtensionAddInterrupted, exitOnInterruptedAdd } from "./ext.js";
 import { canPrompt } from "./meshes-wizard.js";
+import { setupHarnessProblem, setupProviderAvailable } from "./setup-harness-readiness.js";
 import type { ManagedLaunchResult } from "@cotal-ai/workspace/launch";
 import { joinedAgentRows } from "./agents.js";
 import type { SetupStackStartResult } from "./setup-start.js";
 import { runtimeProviders } from "./runtimes.js";
 import { onInstanceId } from "../lib/control.js";
-import { signedInSpace } from "../lib/conversation-identity.js";
-import { addFromBundle, checkLocalSpace, checkSelfHostedSpace, recordLocalSpace, type LocalSpaceState, type SelfHostedSpace } from "./space-registration.js";
+import { connectorPersonalSetupInput } from "../lib/connector-personal-setup.js";
+import { addFromBundle, checkLocalSpace, checkSelfHostedSpace, projectRootKind, recordLocalSpace, type LocalSpaceState, type SelfHostedSpace } from "./space-registration.js";
 import { mkdirPrivate } from "../lib/private-directory.js";
+import { refreshDeferral, type RefreshDeferral } from "./refresh-deferral.js";
 
 const ONBOARD_VERSION = "2";
 
@@ -212,10 +217,17 @@ interface SetupCancelled {
 }
 
 const usage = (message: string, remedy?: string): CommandFailure => new CommandFailure("refused", "USAGE_INVALID", message, remedy ? { remedy } : {});
-const SCRIPTED_FORM = "cotal setup --destination local --harness <connector> --project <dir> --space <name> [--runtime <name>]";
-const SELF_HOSTED_FORM = "cotal setup --destination self-hosted --harness <connector> --project <dir> --space <name> [--connection-file <bundle.json>] [--runtime <name>]";
 /** What to do about a harness setup cannot set up. */
 const HARNESS_REMEDY = "pass one of them with --harness, or install another connector with `cotal ext add <npm-package>`";
+
+function setupLauncher(): string {
+  const launcher = displayCmd();
+  if (process.platform !== "win32") return launcher;
+  if (launcher === "cotal" && resolveOnPath("cotal.cmd")) return "cotal.cmd";
+  if (launcher === "npx cotal-ai") return "npx.cmd -y cotal-ai";
+  if (launcher.startsWith("pnpm ") && resolveOnPath("pnpm.cmd")) return `pnpm.cmd${launcher.slice("pnpm".length)}`;
+  return launcher;
+}
 
 /** Input-only validation before connector seeding or preparation writes. */
 export function validateSetupArguments(args: ParsedArgs): void {
@@ -228,7 +240,7 @@ export function validateSetupArguments(args: ParsedArgs): void {
     return;
   }
   if (values.destination !== undefined) destinationOf(values.destination);
-  if (values.project === "") throw usage("--project cannot be empty", "pass a project directory, or use --project . for the current directory");
+  if (values.project?.trim() === "") throw usage("--project cannot be empty", "pass a project directory, or use --project . for the current directory");
   if (values.start && values["configure-only"]) throw usage("choose --start or --configure-only, not both");
   if (values.detach && !values.start) throw usage("--detach requires an explicit --start");
   const interactive = presentationOf(values) === "rich" && !values.yes && canPrompt();
@@ -274,7 +286,7 @@ export async function setup(args: ParsedArgs): Promise<void> {
   const inputs = interactive ? await askInputs(values, runtimes) : scriptedInputs(values, runtimes);
   if (inputs === undefined) return cancelled(presentation, values.space);
   if (values.on !== undefined && inputs.destination !== "self-hosted") throw usage("--on selects a self-hosted manager; local startup pins the manager this root starts");
-  const plan = await planSetup(inputs, runtimes, values.start === true);
+  const plan = await planSetup(inputs, runtimes, values.start === true, presentation);
   await prepare(plan, { demo: Boolean(values.demo) || Boolean(values.full), interactive, presentation, start: values.start === true, detach: values.detach === true, configureOnly: values["configure-only"] === true, managerInstanceId: values.on }).catch(exitOnInterruptedAdd);
 }
 
@@ -282,6 +294,7 @@ export async function setup(args: ParsedArgs): Promise<void> {
  *  then reconcile `~/.agents/skills`. Does not seed personas, offer a global install, or write the
  *  onboarded stamp. */
 async function runSkillsOnly(): Promise<void> {
+  validateAgentSkillsManifest();
   await reconcileConnectorSkills();
   seedAgentSkills();
 }
@@ -292,18 +305,23 @@ async function runSkillsOnly(): Promise<void> {
 function destinationOf(value: string): Destination {
   if (value === "local" || value === "self-hosted") return value;
   if (value === "cloud")
-    throw new CommandFailure("refused", "UNSUPPORTED", "setup has no separate Cloud destination: a Cloud space is set up as a registered space", { remedy: "sign in with `cotal login`, which registers your Cloud spaces here (`cotal space` lists them), then run `cotal setup --destination self-hosted --space <name>`" });
-  throw usage(`--destination ${value} is not a destination: pass local or self-hosted`);
+    throw new CommandFailure("refused", "UNSUPPORTED", "setup has no separate Cloud destination: a Cloud space is set up as a registered space", { remedy: "`cotal space` lists registered spaces. If your Cloud space is missing, sign in with `cotal login`. In your original setup command, replace `--destination cloud` with `--destination self-hosted`, use `--space <name>` for the registered space, and keep your other options. For scripted setup, include `--harness <connector>` and `--project <dir>` if missing" });
+  throw localDiagnostic(usage(`--destination ${value} is not a destination: pass local or self-hosted`));
 }
 
 /** The inputs of a run that asks nothing: every one is a flag. With `--yes`, a missing local project folder is created. No
  *  `--runtime` sets up no runtime beyond `pty`. */
 function scriptedInputs(v: SetupValues, choices: readonly RuntimeChoice[]): SetupInputs {
   const missing = REQUIRED.filter((flag) => v[flag] === undefined);
-  if (missing.length > 0) throw new MissingFlags(`setup asks nothing here, so every input is a flag: pass ${missing.map((flag) => `--${flag}`).join(", ")}`, v.destination === "self-hosted" ? SELF_HOSTED_FORM : SCRIPTED_FORM);
+  if (missing.length > 0) {
+    const additions = setupFlags.flatMap(flag => "value" in flag && missing.some(name => name === flag.name) ? [`--${flag.name} ${flag.value}`] : []);
+    const remedy = `repeat your original setup command, adding ${codeSpan(additions.join(" "))} with your values`;
+    throw new MissingFlags(`setup asks nothing here, so every input is a flag: pass ${missing.map((flag) => `--${flag}`).join(", ")}`, remedy);
+  }
   const project = resolve(v.project!);
-  const createProject = v.destination === "local" && v.yes === true && !existsSync(project);
-  if (!isDir(project) && !createProject) throw usage(`--project ${project} is not a directory`, "create the folder first, or pass an existing one");
+  const kind = projectRootKind(project);
+  const createProject = kind === "missing" && v.destination === "local" && v.yes === true;
+  if (kind !== "directory" && !createProject) throw localDiagnostic(usage(`--project ${project} is not a directory`, kind === "missing" ? "create the folder first, or pass an existing one" : "pass an existing directory with --project"));
   return { destination: destinationOf(v.destination!), harness: v.harness!, runtimes: runtimeFlags(v.runtime ?? [], choices), project, createProject, space: v.space!, ...(v["connection-file"] === undefined ? {} : { connectionFile: v["connection-file"] }) };
 }
 
@@ -570,7 +588,7 @@ function runtimeChoices(): RuntimeChoice[] {
 function runtimeFlags(names: readonly string[], choices: readonly RuntimeChoice[]): string[] {
   for (const name of names) {
     const choice = choices.find((r) => r.name === name);
-    if (!choice) throw usage(`--runtime ${name} is not a runtime: pass ${choices.map((r) => r.name).join(", ")}`, "install a third-party runtime with `cotal ext add <package>` first");
+    if (!choice) throw localDiagnostic(usage(`--runtime ${name} is not a runtime: pass ${choices.map((r) => r.name).join(", ")}`, "install a third-party runtime with `cotal ext add <package>` first"));
     if (choice.tools.length > 0 && choice.found === null)
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the ${name} runtime drives ${choice.tools.join(" or ")}, which is not on PATH`, { remedy: `install ${choice.tools[0]}, then run the same setup again` });
   }
@@ -589,7 +607,7 @@ interface SetupPlan {
 /** Every check setup makes before it writes: the space name, the application, the preferences
  *  folder it saves the harness in, the space at the destination, and the NATS server if the
  *  invocation explicitly requests local startup. */
-async function planSetup(inputs: SetupInputs, runtimes: readonly RuntimeChoice[], start: boolean): Promise<SetupPlan> {
+async function planSetup(inputs: SetupInputs, runtimes: readonly RuntimeChoice[], start: boolean, presentation: Presentation): Promise<SetupPlan> {
   const target = { space: inputs.space };
   const problem = preferenceSpaceProblem(inputs.space);
   if (problem) {
@@ -601,10 +619,11 @@ async function planSetup(inputs: SetupInputs, runtimes: readonly RuntimeChoice[]
   const candidates = await harnessCandidates(inputs.harness);
   const candidate = candidates.find((c) => c.value === inputs.harness);
   if (!candidate) throw usage(`no harness ${JSON.stringify(inputs.harness)}; known harnesses: ${candidates.map((c) => c.value).join(", ")}`, HARNESS_REMEDY);
+  if (candidate.launchRestriction) throw new CommandFailure("refused", "UNSUPPORTED", candidate.launchRestriction, { target });
   assertPreferencesFolderProtected();
-  if (inputs.destination === "self-hosted") return { inputs, runtimes, candidate, space: checkSelfHostedSpace(inputs.space, inputs.project, inputs.connectionFile) };
+  if (inputs.destination === "self-hosted") return { inputs, runtimes, candidate, space: checkSelfHostedSpace(inputs.space, inputs.project, inputs.connectionFile, presentation) };
   if (inputs.connectionFile !== undefined) throw usage("--connection-file registers a self-hosted space", "pass --destination self-hosted, or drop --connection-file");
-  let state: LocalSetupState = checkLocalSpace(inputs.space, inputs.project, "--project", true);
+  let state: LocalSetupState = checkLocalSpace(inputs.space, inputs.project, "--project", true, false, presentation);
   if (state === "started") {
     const registered = findMesh(inputs.space);
     const broker = registered?.origin === "up" && canonicalRoot(registered.root) === canonicalRoot(inputs.project)
@@ -646,6 +665,7 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
   const { inputs, candidate } = plan;
   const target = { space: inputs.space };
   if (opts.demo) checkDemoPersonaPaths(inputs);
+  validateAgentSkillsManifest();
   const written: Written[] = [];
   const wrote = (what: string, path: string): void => {
     written.push({ what, path });
@@ -655,7 +675,7 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
 
   let spaceState: SetupResult["spaceState"];
   if (plan.space.kind === "add") {
-    const added = await addFromBundle(inputs.space, { file: plan.space.file, root: inputs.project, yes: !opts.interactive }, opts.interactive);
+    const added = await addFromBundle(inputs.space, { file: plan.space.file, root: inputs.project, yes: !opts.interactive }, opts.interactive, opts.presentation, "--connection-file");
     if (added === undefined) return cancelled(opts.presentation, inputs.space);
     warnings.push(...added.warnings);
     written.push({ what: "space registration", path: meshFile(inputs.space) });
@@ -711,9 +731,7 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
   const actions = actionRunner(narrate, opts.interactive, log);
   if (candidate.missing.length === 0) {
     const provider = await connectorSetupProvider(candidate.connector);
-    const entry = findMesh(inputs.space);
-    const signedIn = provider?.connector && entry?.mode === "user" ? await signedInSpace(entry) : undefined;
-    if (provider?.connector) await actions.run(candidate.value, actionStep(provider.connector, { cotal: selfArgv(), wrote, ...(signedIn ? { signedIn } : {}) }, provider));
+    if (provider?.connector) await actions.run(candidate.value, actionStep(provider.connector, await connectorPersonalSetupInput(provider, findMesh(inputs.space), wrote), provider));
     // Recheck inside each selected action so lost readiness is a recorded failure, never a skipped step.
     const share = await connectorSetupProvider(candidate.connector);
     if (share?.mcpServers) await actions.run(candidate.value, actionStep(share.mcpServers, connectorShareInput(candidate.connector), share));
@@ -737,28 +755,11 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
     wrote("onboarded stamp", join(homeCotalDir(), "onboarded.json"));
   }
   if (narrate) await offerGlobalInstall(!opts.interactive);
-
   const failed = actions.failed ?? null;
-  const local = inputs.destination === "local" && spaceState !== "started";
-  const startup: SetupStartup = { requested: opts.start, requestedManagerInstanceId: opts.managerInstanceId ?? null, state: "not-requested", stackAttempted: false, stack: null, agent: null, joinedAt: null, failure: null };
-  const result: SetupResult = {
-    kind: "setup",
-    destination: inputs.destination,
-    space: inputs.space,
-    project: inputs.project,
-    spaceState,
-    harness: { name: candidate.value, missing: candidate.missing, unavailable: candidate.unavailable && (candidate.connector.requires ?? []).every((bin) => !!resolveOnPath(bin)), failed },
-    actions: actions.ran,
-    runtimes: runtimes.rows,
-    written,
-    startup,
-    next: candidate.missing.length > 0
-      ? { command: `install or repair ${candidate.missing.join(", ")}, then run the same setup again`, cwd: inputs.project }
-      : local ? { command: `${displayCmd()} up`, cwd: inputs.project } : { command: `${displayCmd()} spawn --space ${inputs.space}${opts.managerInstanceId ? ` --on ${opts.managerInstanceId}` : ""}`, cwd: null },
-  };
+  if (candidate.missing.length > 0) recordTelemetryError("the selected agent application was unavailable during setup");
   const problems: Problem[] = [
     ...(candidate.missing.length > 0
-      ? [{ message: candidate.unavailable ? `${candidate.value} is unavailable, so its own setup did not run` : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`, remedy: `install or repair ${candidate.missing.join(", ")}, then run the same setup again` }]
+      ? [setupHarnessProblem(candidate)]
       : failed
         ? [{ message: `${failed.title} did not finish (${failed.message})`, remedy: "fix it, then run the same setup again" }]
         : []),
@@ -768,6 +769,24 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
   const partial = problems.length === 0
     ? undefined
     : { message: `${problems.map((x) => x.message).join("; ")}; the rest is saved`, remedy: [...new Set(problems.map((x) => x.remedy))].join("; ") };
+  const local = inputs.destination === "local" && spaceState !== "started";
+  const launcher = opts.presentation === "json" ? displayCmd() : setupLauncher();
+  const startup: SetupStartup = { requested: opts.start, requestedManagerInstanceId: opts.managerInstanceId ?? null, state: "not-requested", stackAttempted: false, stack: null, agent: null, joinedAt: null, failure: null };
+  const result: SetupResult = {
+    kind: "setup",
+    destination: inputs.destination,
+    space: inputs.space,
+    project: inputs.project,
+    spaceState,
+    harness: { name: candidate.value, missing: candidate.missing, unavailable: candidate.unavailable && (candidate.connector.requires ?? []).every(setupHarnessFound), failed },
+    actions: actions.ran,
+    runtimes: runtimes.rows,
+    written,
+    startup,
+    next: partial
+      ? { command: partial.remedy, cwd: process.cwd() }
+      : local ? { command: `${launcher} up`, cwd: inputs.project } : { command: `${launcher} spawn --space ${inputs.space}${opts.managerInstanceId ? ` --on ${opts.managerInstanceId}` : ""}`, cwd: null },
+  };
   if (partial && opts.start) startup.state = "preparation-incomplete";
   let start = opts.start && partial === undefined;
   if (!partial && !opts.start && !opts.configureOnly && opts.interactive) {
@@ -978,7 +997,7 @@ function setupView(r: SetupResult, connectionRefused = false): Report {
     ["destination", r.destination],
     ["project", r.project],
     ["space", `${r.space} · ${SPACE_STATE[r.spaceState]}`],
-    ["application", application],
+    ["application", applyServiceHiddenApplication(r.destination !== "local" && r.harness.missing.length === 0 && !r.harness.unavailable && !r.harness.failed, r.harness.name, application)],
     ...r.runtimes.filter((x) => x.selected || x.state !== "left-out").map((x): [string, Cell] => ["runtime", runtimeCell(x)]),
     ...(leftOut.length === 0 ? [] : [["not set up", leftOut.join(", ")] as [string, Cell]]),
     ...r.actions.map((a): [string, Cell] => ["ran", `${a.title}${a.detail ? ` · ${a.detail}` : ""}`]),
@@ -1070,14 +1089,15 @@ function isDir(path: string): boolean {
  *  failure we warn with the manual command and continue; setup never aborts over a PATH convenience. */
 export async function offerGlobalInstall(yes: boolean): Promise<void> {
   if ((!isNpx() && !isPnpmDlx()) || cotalOnPath()) return; // already have `cotal`, or not an ephemeral runner
-  const runnerCmd = isPnpmDlx() ? "pnpm dlx cotal-ai" : "npx cotal-ai";
+  const runnerCmd = setupLauncher();
+  const installCmd = `${process.platform === "win32" ? "npm.cmd" : "npm"} i -g cotal-ai`;
 
   if (!yes && process.stdin.isTTY && !inputDisabledByFlag()) {
     const go = abortIfCancel(
-      await p.confirm({ message: "Install `cotal` globally so you can just type `cotal`?", initialValue: true }),
+      await p.confirm({ message: "Install `cotal` globally?", initialValue: true }),
     );
     if (!go) {
-      p.log.info(`No problem - keep using ${dim(runnerCmd)}. Install later with ${dim("npm i -g cotal-ai")}.`);
+      p.log.info(`Keep using ${codeSpan(runnerCmd)}. Install later with ${codeSpan(installCmd)}.`);
       return;
     }
   }
@@ -1085,16 +1105,21 @@ export async function offerGlobalInstall(yes: boolean): Promise<void> {
   const pkg = `cotal-ai@${runningVersion() ?? "latest"}`;
   const s = p.spinner();
   s.start("Installing cotal globally");
-  const r = withInstallUmask(() => spawnSync("npm", ["install", "-g", pkg], { encoding: "utf8" }));
-  if (r.status === 0) {
-    s.stop("Installed - you can now run `cotal`");
-  } else {
-    s.stop("Couldn't install globally");
-    const tail = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim().split("\n").slice(-3).join("\n");
-    p.log.warn(
-      `${tail ? `${tail}\n\n` : ""}Install it yourself with ${dim("npm i -g cotal-ai")}, or keep using ${dim(runnerCmd)}.`,
-    );
+  let detail: string;
+  try {
+    const { file, args, windowsVerbatimArguments } = cmdSpawnSpec("npm", ["install", "-g", pkg]);
+    const r = withInstallUmask(() => spawnSync(file, args, { encoding: "utf8", windowsHide: true, windowsVerbatimArguments }));
+    if (r.status === 0) {
+      s.stop(`Installed ${codeSpan("cotal-ai")} globally. Run ${codeSpan(setupLauncher())}.`);
+      return;
+    }
+    detail = r.error?.message ?? (`${r.stdout ?? ""}${r.stderr ?? ""}`.trim().split("\n").slice(-3).join("\n") ||
+      (r.signal ? `npm stopped with signal ${r.signal}` : `npm exited with status ${r.status}`));
+  } catch (error) {
+    detail = error instanceof Error ? error.message : String(error);
   }
+  s.stop("Couldn't install globally");
+  p.log.warn(`${detail}\n\nInstall it yourself with ${codeSpan(installCmd)}, or keep using ${codeSpan(runnerCmd)}.`);
 }
 
 /** The version of the running `cotal-ai` package (from the package.json next to the entry script),
@@ -1117,18 +1142,23 @@ export interface SetupConnectorCandidate {
   hint: string;
   missing: string[];
   unavailable: boolean;
+  launchRestriction?: string;
 }
+
+const setupHarnessFound = (bin: string): boolean => !!resolveOnPath(bin === "codex" ? preferredWindowsCodex() ?? bin : bin);
 
 /** Every connector becomes a choice. Its provider owns setup readiness; the connector's launch
  * requirements apply when no provider overrides them. Names never gate membership. */
 export async function setupConnectorCandidates(
   connectors: readonly Connector[],
-  pathProbe: (bin: string) => boolean = (bin) => !!resolveOnPath(bin),
+  pathProbe: (bin: string) => boolean = setupHarnessFound,
   providerFor: (connector: Connector) => Promise<ConnectorSetupProvider | null> = connectorSetupProvider,
 ): Promise<SetupConnectorCandidate[]> {
   return Promise.all([...connectors]
     .sort((a, b) => a.name.localeCompare(b.name))
     .map(async (connector) => {
+      const launchRestriction = connector.launchUnavailable?.();
+      if (launchRestriction) return { connector, value: connector.name, label: connector.name, missing: [connector.name], unavailable: true, hint: launchRestriction, launchRestriction };
       const provider = await providerFor(connector);
       const available = provider?.available?.();
       const missing = available === undefined
@@ -1252,22 +1282,46 @@ async function reconcileOtherConnectorSkills(
   }
 }
 
-/** Run every present connector's refresh, so what an earlier setup installed in its harness moves to
- *  this release. Returns one line per connector that declares one; a refresh that fails throws. */
-export async function refreshConnectorInstalls(): Promise<string[]> {
-  const lines: string[] = [];
-  for (const connector of await setupConnectorSurface()) {
+/** Update reports refreshes and throws after the pass; migration stops at the first failure; a deferral is returned. */
+export async function refreshConnectorInstalls(report?: (line: string) => void, selfUpdate = false, owed?: (provider: ConnectorSetupProvider) => boolean): Promise<{ lines: string[]; deferred: RefreshDeferral[] }> {
+  const lines: string[] = [], failures: string[] = [], deferred: RefreshDeferral[] = [];
+  let programs: ReturnType<typeof connectorPrograms> | undefined;
+  const names = [...new Set([...registry.all<Connector>("connector").map((c) => c.name), ...manifestExtensionNames("connector")])].sort();
+  for (const name of names) {
+    const connectorSkew = nonReleaseCoreSkew({ kind: "connector", name });
+    if (connectorSkew) { console.error(`! ${connectorSkew}`); continue; }
+    const connector = await materializeExtension<Connector>({ kind: "connector", name });
+    const setupSkew = connector.setup ? nonReleaseCoreSkew(connector.setup) : undefined;
+    if (setupSkew) { console.error(`! ${setupSkew}`); continue; }
     // Refresh owns installed state even when a harness executable disappeared. Its provider must
     // distinguish an absent integration from one it cannot update; availability must not hide it.
-    const refresh = (await connectorSetupProvider(connector))?.refresh;
-    if (refresh) {
-      const started = Date.now();
-      console.error(`Refreshing ${refresh.title}`);
-      lines.push(`${refresh.title}: ${await refresh.run({ cotal: selfArgv(), skills: connectorSkillsInput() })}`);
-      console.error(`✓ integration ${connector.name} refreshed (${((Date.now() - started) / 1000).toFixed(1)} s)`);
+    const provider = await connectorSetupProvider(connector), refresh = provider?.refresh;
+    if (!provider || !refresh || owed?.(provider) === false) continue;
+    const input = { ...(programs ??= connectorPrograms()), skills: connectorSkillsInput(), ...(connector.name === "codex" ? resolvedWindowsCodex() : {}) };
+    const started = Date.now();
+    console.error(refresh.title);
+    let detail: string;
+    try {
+      detail = await refresh.run(input);
+    } catch (error) {
+      const deferral = refreshDeferral(error);
+      if (deferral) { deferred.push({ connector: connector.name, ...deferral }); continue; }
+      if (selfUpdate && error instanceof Error && error.name === "ForeignConnectorRegistrationError") {
+        // The explicit refresh reports the skip once, even when seed migration also runs this pass.
+        if (report) console.error(`Skipped ${connector.name} integration refresh: ${error.message}`);
+        continue;
+      }
+      if (!report) throw error;
+      failures.push(`${connector.name}: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
     }
+    console.error(`✓ integration ${connector.name} checked (${((Date.now() - started) / 1000).toFixed(1)} s)`);
+    const line = `${refresh.title}: ${detail}`;
+    if (report) report(line);
+    else lines.push(line);
   }
-  return lines;
+  if (failures.length > 0) throw new Error(failures.join("\n"));
+  return { lines, deferred };
 }
 
 /**
@@ -1306,22 +1360,27 @@ async function setUpClients(space: string, narrate: boolean, interactive: boolea
     }
     if (!provider.connector || !setupProviderAvailable(provider)) continue;
     const runner = actionRunner(narrate, interactive, log);
-    await runner.run(provider.name, actionStep(provider.connector, { cotal: selfArgv(), wrote, space }, provider));
+    await runner.run(provider.name, actionStep(provider.connector, { cotal: selfArgv(), wrote, space, ...(provider.name === "codex" ? resolvedWindowsCodex() : {}) }, provider));
     ran.push(...runner.ran);
     if (runner.failed) problems.push({ message: `${runner.failed.title} did not finish (${runner.failed.message})`, remedy: "fix it, then run the same setup again" });
   }
   return { ran, problems };
 }
 
-/** Run every installed client provider's refresh, so the entries an earlier setup wrote in each
- *  application run this cotal. `cotal update` calls it once the operator extensions are current, since
- *  a client provider ships in one. Returns one line per provider that declares a refresh; a refresh
- *  that fails throws. */
-export async function refreshClientInstalls(): Promise<string[]> {
+/** Refresh existing client entries after updating their provider extensions. Return completed refreshes.
+ * Without a failure handler, the first provider error stops the refresh. */
+export async function refreshClientInstalls(onFailure?: (problem: string, error: unknown) => void): Promise<string[]> {
   const lines: string[] = [];
   for (const name of extensionNames("client-setup")) {
-    const refresh = (await materializeExtension<ClientSetupProvider>({ kind: "client-setup", name })).refresh;
-    if (refresh) lines.push(`${refresh.title}: ${await refresh.run({ cotal: selfArgv() })}`);
+    const skew = nonReleaseCoreSkew({ kind: "client-setup", name });
+    if (skew) { console.error(`! ${skew}`); continue; }
+    try {
+      const refresh = (await materializeExtension<ClientSetupProvider>({ kind: "client-setup", name })).refresh;
+      if (refresh) lines.push(`${refresh.title}: ${await refresh.run({ cotal: selfArgv() })}`);
+    } catch (error) {
+      if (!onFailure) throw error;
+      onFailure(`${name}: ${error instanceof Error ? error.message : String(error)}`, error);
+    }
   }
   return lines;
 }
@@ -1335,12 +1394,6 @@ async function connectorAssists(): Promise<ConnectorAssist[]> {
     if (provider?.assist) assists.push(provider.assist);
   }
   return assists;
-}
-
-/** Provider-owned readiness or the declared executable check. An unavailable harness is skipped;
- * an installed integration's refresh obligation is checked separately, without this filter. */
-export function setupProviderAvailable(provider: Pick<ConnectorSetupProvider, "requires" | "available">): boolean {
-  return provider.available?.() ?? !(provider.requires?.some((command) => !resolveOnPath(command)) ?? false);
 }
 
 /** Reconcile Cotal's authored skills into the cross-vendor `~/.agents/skills` directory that Codex,

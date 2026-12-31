@@ -47,6 +47,7 @@ const ENDPOINT_CONTRACTS = [
   { endpoint: "auth", file: "implementations/auth/dist/auth-service-contract.js", doc: "authClusterDocument", values: "authContractArtifactValues" },
   { endpoint: "linear", file: "implementations/linear/dist/contract.js", doc: "linearClusterDocument", values: "linearContractArtifactValues" },
   { endpoint: "registry", file: "packages/core/dist/registry-contract.js", doc: "registryClusterDocument", values: "registryContractArtifactValues" },
+  { endpoint: "artifacts", file: "packages/core/dist/artifacts-contract.js", doc: "artifactsClusterDocument", values: "artifactsContractArtifactValues" },
 ] as const;
 
 /** Every input field of a schema, nested object fields included, as dotted paths. */
@@ -82,10 +83,10 @@ export async function endpointItems(): Promise<CensusItem[]> {
   return items;
 }
 
-/** Agent tools and their arguments, from a clean open-mode config so no tool is hidden. */
+/** Agent tools and their arguments, from a clean open-mode config that also holds `tags`. */
 export async function toolItems(): Promise<CensusItem[]> {
   const { cotalToolSpecs, configFromEnv } = await import("@cotal-ai/connector-core");
-  const config = configFromEnv({ COTAL_NAME: "census", COTAL_SPACE: "census", COTAL_SERVERS: "nats://127.0.0.1:4222" });
+  const config = { ...configFromEnv({ COTAL_NAME: "census", COTAL_SPACE: "census", COTAL_SERVERS: "nats://127.0.0.1:4222", COTAL_CAPABILITIES: "tags" }), liveRightsAsk: true };
   const source = "extensions/connector-core/src/tool-specs.ts";
   const items: CensusItem[] = [];
   for (const spec of cotalToolSpecs(config, "census")) {
@@ -218,7 +219,7 @@ export function modelItems(): CensusItem[] {
 
 /** The keys a manager roster file accepts: the top-level list and each entry's keys. */
 export function rosterItems(): CensusItem[] {
-  const file = "implementations/manager/src/roster.ts";
+  const file = "packages/workspace/src/manager-roster.ts";
   const sf = ts.createSourceFile(file, readFileSync(join(REPO, file), "utf8"), ts.ScriptTarget.Latest, true);
   let keys: string[] | undefined;
   sf.forEachChild((node) => {

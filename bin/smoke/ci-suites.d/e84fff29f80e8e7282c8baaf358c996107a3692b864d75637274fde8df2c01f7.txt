@@ -1,0 +1,2 @@
+# The process one launch started: its pin, the reference made of it, and its end by a later manager.
+smoke:launch-process

@@ -1,0 +1,3 @@
+# The OpenCode 2.x seat's session mode: the cotal and cotal-plan agents the launch installs, default or plan
+# from the next turn, only those two names ever sent, and a switch at the terminal shown on the next read.
+smoke:opencode2-options

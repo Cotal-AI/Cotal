@@ -15,9 +15,24 @@ const candidateVersion = baseVersion.replace(/\d+$/, patch => String(Number(patc
 const nextVersion = baseVersion.replace(/\d+$/, patch => String(Number(patch) + 2000));
 const cell = process.argv[2];
 const baseCandidate = process.env.COTAL_SETUP_CANDIDATE;
-const nextHop = ['installed-candidate-to-next', 'app-installed', 'app-update-mode'].includes(cell);
-const appInstalled = ['app-installed', 'app-update-mode', 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
-const candidateNextChecks = ['installed-candidate-to-next', 'app-installed', 'app-update-mode', 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
+// app-update-bridge is app-update-mode with an outlived app bridge, the shape a real app update meets.
+// drain-unrelated is the same update with a program setup never recorded, started from the installed Node
+// after prepare: drain must leave it alone and refuse with code 24, the one way that code is reached.
+// drain-reopen opens the app again while setup waits, which setup ends and completes (main completes it too).
+// copy-exe-held and copy-held hold a file open across the copy: the app executable (B1, no dialog may
+// appear) and the Node beside it (code 25 is reached, the service stays off, and the app opens to say so).
+// Both stay in place until the copy writes them. Drain sets the runtime folder aside, so none of its files does.
+const holdCells = ['copy-exe-held', 'copy-held', 'copy-reopen', 'recover-drain-unrelated'];
+// copy-reopen is copy-held with the app opened again during the copy's retries, as the Start menu would:
+// each pass ends that window first, so setup still stops with code 25 and opens exactly one app, visibly.
+// recover-drain-unrelated first stops a copy partway (code 25), then runs the update again while a program
+// setup never recorded runs from the installation: setup's recovery of the open handover refuses with code 21
+// without restarting the previous service on the partly replaced files, and leaves the handover open (B5).
+const updateMode = ['app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells].includes(cell);
+const nextHop = ['installed-candidate-to-next', 'agent-private-node', 'app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells].includes(cell);
+const appInstalled = ['app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells, 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
+const candidateNextChecks = ['installed-candidate-to-next', 'agent-private-node', 'app-installed', 'app-update-mode', 'app-update-bridge', 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
+let unrelated, reopened, holder, bridgeTimer;
 const expectedVersion = nextHop ? nextVersion : candidateVersion;
 const candidate = nextHop ? process.env.COTAL_SETUP_NEXT : baseCandidate;
 assert.ok(candidate && existsSync(candidate));
@@ -31,7 +46,7 @@ const cli = join(runtime, 'dist', 'cotal.js');
 const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const proofStartedAt = new Date().toISOString();
-const report = { head: process.env.GITHUB_SHA, repeat: process.env.COTAL_SETUP_REPEAT ?? null, inheritedPSModulePath: process.env.PSModulePath ?? null, candidate: { kind: process.env.COTAL_SETUP_CANDIDATE_KIND ?? 'untraced', file: candidate, sha256: createHash('sha256').update(readFileSync(candidate)).digest('hex') }, cell, calls: [], checks: [], limits: [] };
+const report = { proofPid: process.pid, head: process.env.GITHUB_SHA, repeat: process.env.COTAL_SETUP_REPEAT ?? null, inheritedPSModulePath: process.env.PSModulePath ?? null, candidate: { kind: process.env.COTAL_SETUP_CANDIDATE_KIND ?? 'untraced', file: candidate, sha256: createHash('sha256').update(readFileSync(candidate)).digest('hex') }, cell, calls: [], checks: [], limits: [] };
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('COTAL_') && !['NODE_OPTIONS', 'NODE_PATH', 'PSModulePath'].includes(key)));
 Object.assign(env, { COTAL_SKIP_CONNECTOR_SEED: '1', COTAL_TELEMETRY: 'off', DO_NOT_TRACK: '1', COTAL_SETUP_ROOT: root, COTAL_SETUP_VERSION: expectedVersion });
 const save = () => writeFileSync(join(output, 'result.json'), JSON.stringify(report, null, 2));
@@ -161,7 +176,7 @@ async function observeInstalledService(label) {
     `$st=if($receipt){try{Get-ScheduledTask -TaskPath '\\' -TaskName $receipt.unit -ErrorAction Stop}catch{$null}}else{$null}; ` +
     `$sti=if($receipt){try{Get-ScheduledTaskInfo -TaskPath '\\' -TaskName $receipt.unit -ErrorAction Stop}catch{$null}}else{$null}; ` +
     `$procs=@(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate | Where-Object { $_.Name -in @('cotal-desktop.exe','node.exe','uninstall.exe') -or ($_.ExecutablePath -and $_.ExecutablePath -like '*\\Cotal\\*') } | ForEach-Object { @{pid=[int]$_.ProcessId;parentPid=[int]$_.ParentProcessId;name=$_.Name;executablePath=$_.ExecutablePath;commandLine=$_.CommandLine;created=$(if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('o')}else{$null})} }); ` +
-    `@{receipt=$receipt;xml=@{command=$xmlCommand;arguments=$xmlArgs;workingDirectory=$xmlWorkDir};task=$(if($task){@{name=$task.Name;enabled=[bool]$task.Enabled;state=[int]$task.State;scheduledTaskState=$(if($st){[string]$st.State}else{$null});instances=[int]$task.GetInstances(0).Count;lastRunTime=$(if($task.LastRunTime){$task.LastRunTime.ToUniversalTime().ToString('o')}else{$null});scheduledTaskLastRunTime=$(if($sti -and $sti.LastRunTime){$sti.LastRunTime.ToUniversalTime().ToString('o')}else{$null});lastTaskResult=[int]$task.LastTaskResult;lastTaskResultHex=('0x{0:X8}' -f ([uint32]([int64]$task.LastTaskResult -band 0xFFFFFFFFL)));scheduledTaskLastResult=$(if($sti){[int]$sti.LastTaskResult}else{$null});numberOfMissedRuns=$(if($sti){[int]$sti.NumberOfMissedRuns}else{$null});actionPath=$(if($action){[string]$action.Path}else{$null});actionArguments=$(if($action){[string]$action.Arguments}else{$null});actionWorkingDirectory=$(if($action){[string]$action.WorkingDirectory}else{$null})}}else{$null});processes=$procs} | ConvertTo-Json -Depth 6 -Compress`
+    `@{receipt=$receipt;xml=@{command=$xmlCommand;arguments=$xmlArgs;workingDirectory=$xmlWorkDir};task=$(if($task){@{name=$task.Name;enabled=[bool]$task.Enabled;state=[int]$task.State;scheduledTaskState=$(if($st){[string]$st.State}else{$null});instances=[int]$task.GetInstances(0).Count;lastRunTime=$(if($task.LastRunTime){$task.LastRunTime.ToUniversalTime().ToString('o')}else{$null});scheduledTaskLastRunTime=$(if($sti -and $sti.LastRunTime){$sti.LastRunTime.ToUniversalTime().ToString('o')}else{$null});lastTaskResult=[int]$task.LastTaskResult;lastTaskResultHex=('0x{0:X8}' -f ([uint32]([int64]$task.LastTaskResult -band 0xFFFFFFFFL)));scheduledTaskLastResult=$(if($sti){[int64]$sti.LastTaskResult}else{$null});numberOfMissedRuns=$(if($sti){[int]$sti.NumberOfMissedRuns}else{$null});actionPath=$(if($action){[string]$action.Path}else{$null});actionArguments=$(if($action){[string]$action.Arguments}else{$null});actionWorkingDirectory=$(if($action){[string]$action.WorkingDirectory}else{$null})}}else{$null});processes=$procs} | ConvertTo-Json -Depth 6 -Compress`
   ]);
   const parsed = JSON.parse(obs.stdout);
   parsed.daemonLog = daemonLog;
@@ -257,13 +272,64 @@ async function observeDaemonLockState(label, statusPid) {
   save();
   return entry;
 }
+// The NSIS root is also the running service's Cotal home. These names are its own bookkeeping,
+// created and removed while setup is refused, so they are not installed files.
+const serviceState = new Set([
+  'daemon', // service lock, logs, hosted manager records, and per-space state
+  '.update-closure.lock', // held while the service closes its update generation
+  'update-settings.json', // saved automatic-update and notice preferences
+  'update-recovery.json', // interrupted update journal the service reads and retires
+  'update-recovery-observed.json', // first observation of that journal
+  'update-check.json', // cached registry result rewritten by each check
+  'update-check.lock', // created for one check and deleted when the check releases it
+  'update-attempt.json', // scheduled attempt record rewritten by the service
+  'update-attempt.log', // output of an automatic update the service starts
+  'update-windows.json', // Windows update task receipt
+  'update-windows-paused.json', // pause after an interrupted Windows helper
+  'update-windows-clear.json', // request that clears that pause
+  'update-windows-activation.json', // result of activating the replaced Windows service
+  'meshes', // registered mesh records rewritten while the service answers
+  'trusted-projects-seed.json', // project-trust seed written when the service records a mesh
+  'idp-sessions.json', // signed-in sessions kept beside the service
+  'idp-sessions.lock', // lock around those signed-in sessions
+  'acp', // account and connector session records
+  'agent-skills.json', // reconciled skill record
+  'app-identities', // desktop app identity records
+  'catalog', // signed-in space catalog
+  'chat-sessions', // remembered desktop chat sessions
+  'current-mesh', // mesh selected by the running service
+  'linear', // Linear connector state
+  'onboarded.json', // onboarding marker read at service start
+  'prepared', // spaces prepared on this machine
+  'service-launchd', // retained service launch records
+  'services', // connected service records
+]);
+function serviceOwned(file) {
+  const name = file.split('/')[0];
+  return serviceState.has(name)
+    || /^update-check\.[^/]+\.tmp$/.test(file) // private sibling of one update-check write
+    || /^update-check\.lock\.[0-9a-f]{16}\.tmp$/.test(file) // private sibling of one lock publish
+    || /^update-check\.lock\.reclaim$/.test(file) // sentinel while a stale lock is reclaimed
+    || /^update-check\.lock\.reclaim\.[0-9a-f]{16}\.tmp$/.test(file) // private sibling of that sentinel
+    || /^cotal-update-[0-9a-f]{32}\.xml$/.test(file) // task definition for one Windows update nonce
+    || /^cotal-update-[0-9a-f]{32}\.gate$/.test(file); // gate beside that task
+}
 function inventory() {
   const rows = [];
   function visit(directory, prefix = '') {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name), file = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (serviceOwned(file)) continue;
       if (entry.isDirectory()) visit(path, file);
-      else if (entry.isFile()) rows.push({ file, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') });
+      else if (entry.isFile()) {
+        let bytes;
+        try { bytes = readFileSync(path); }
+        catch (error) {
+          if (error?.code === 'ENOENT') throw new Error(`Installed file disappeared during inventory: ${file}`);
+          throw error;
+        }
+        rows.push({ file, sha256: createHash('sha256').update(bytes).digest('hex') });
+      }
       else throw new Error('Unexpected non-file in owned installation');
     }
   }
@@ -374,6 +440,34 @@ async function runUpdateModeSetup(installerPath, appChild) {
   save();
   return { ...launch, code: parsed.setupExitCode };
 }
+// What setup recorded as held when it stopped partway (code 25), for the run that just returned.
+const heldRecord = () => existsSync(join(setupHome, 'stopped-partway.txt')) ? readText(join(setupHome, 'stopped-partway.txt')).trim() : null;
+// A child that has not exited yet. One ended by a signal keeps exitCode null, so a check on exitCode alone
+// would wait again for an exit that already happened, and the proof would never finish.
+const running = child => Boolean(child) && child.exitCode === null && child.signalCode === null;
+// The app's own bridge: the status watch the app starts on the installed Node, which on the lab machine
+// outlived the app by 18-44 s and held a runtime file while setup replaced it. Wait for the app to start
+// it, then poll that process until it is gone, so the cell records when it ended against the copy.
+async function watchAppBridge(appPid, timeoutMs = 90_000) {
+  const until = Date.now() + timeoutMs;
+  let row;
+  do {
+    const obs = await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+      `$ErrorActionPreference='Stop'; $rows=@(Get-CimInstance Win32_Process -Filter "Name = 'node.exe' AND ParentProcessId = ${appPid}" | Where-Object { $_.CommandLine -like '*daemon desktop*' } | ForEach-Object { @{pid=[int]$_.ProcessId;commandLine=[string]$_.CommandLine;executablePath=[string]$_.ExecutablePath} }); ConvertTo-Json -InputObject @($rows) -Compress`]);
+    row = JSON.parse(obs.stdout)[0];
+    if (!row) await delay(1000);
+  } while (!row && Date.now() < until);
+  const held = { pid: row?.pid, executablePath: row?.executablePath, seenAt: new Date().toISOString(), exitedAt: undefined };
+  report.appBridge = held;
+  save();
+  if (!row) return held;
+  // The poll's timer stays outside the report: the report is written as JSON, and a timer handle is circular.
+  bridgeTimer = setInterval(() => {
+    try { process.kill(held.pid, 0); }
+    catch { held.exitedAt = new Date().toISOString(); clearInterval(bridgeTimer); bridgeTimer = undefined; save(); }
+  }, 250);
+  return held;
+}
 async function pollRelaunchedApp(previousPid, previousBirth, timeoutMs = 30_000) {
   const until = Date.now() + timeoutMs;
   let lastRows = [];
@@ -392,7 +486,47 @@ async function pollRelaunchedApp(previousPid, previousBirth, timeoutMs = 30_000)
   return { allDesktopProcesses: lastRows, appInstances: lastRows.filter(row => !row.commandLine?.includes('--daemon')) };
 }
 
-let fixture, seat, locker, app, elevatedExternalPid, systemExternalTask, stopExternalSpawner;
+// The occupied cells' cleanup uninstall has been refused because the service started by the retried setup
+// was gone (#11323). From the post-retry status on, the proof records that service's parent chain, every
+// process from the installation and when each exits, and Task Scheduler's events for the service task.
+let serviceWatch;
+const serviceWatchFile = join(output, 'service-watch.jsonl');
+const serviceWatchStop = join(output, 'service-watch.stop');
+async function watchService(servicePid) {
+  const task = existsSync(join(root, 'daemon', 'service-unit.json')) ? JSON.parse(readText(join(root, 'daemon', 'service-unit.json'))).unit ?? null : null;
+  const tree = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+    `$ErrorActionPreference='Stop'; $rows=@(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate); ` +
+    `$byPid=@{}; foreach($r in $rows){$byPid[[int]$r.ProcessId]=$r}; $row=$byPid[${Number(servicePid)}]; $chain=@(); ` +
+    `while($row -and $chain.Count -lt 4){ $chain+=@{pid=[int]$row.ProcessId;parentPid=[int]$row.ParentProcessId;name=$row.Name;executablePath=$row.ExecutablePath;commandLine=$row.CommandLine;created=$(if($row.CreationDate){$row.CreationDate.ToUniversalTime().ToString('o')}else{$null})}; $row=$byPid[[int]$row.ParentProcessId] }; ` +
+    `$installed=@($rows | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${root.replaceAll("'", "''")}\\', [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { @{pid=[int]$_.ProcessId;parentPid=[int]$_.ParentProcessId;name=$_.Name;commandLine=$_.CommandLine;created=$(if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('o')}else{$null})} }); ` +
+    `@{observedAt=[DateTime]::UtcNow.ToString('o');chain=$chain;installed=$installed} | ConvertTo-Json -Depth 5 -Compress`], 30_000);
+  let observed = null;
+  try { observed = JSON.parse(tree.stdout); } catch {}
+  const pids = [...new Set([...(observed?.chain ?? []).map(row => row.pid), ...(observed?.installed ?? []).map(row => row.pid)])].filter(Number.isInteger);
+  report.serviceWatch = { task, servicePid, observed, watched: pids, treeError: observed ? undefined : tree.stderr || tree.stdout };
+  save();
+  if (!pids.length) return;
+  serviceWatch = spawn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(repo, 'desktop/test/setup-service-watch.ps1'), '-Pids', pids.join(','), '-Out', serviceWatchFile, '-Stop', serviceWatchStop], { env, windowsHide: true, stdio: 'ignore' });
+}
+async function finishServiceWatch() {
+  if (!report.serviceWatch) return;
+  if (running(serviceWatch)) {
+    const ended = new Promise(resolve => serviceWatch.once('exit', resolve));
+    writeFileSync(serviceWatchStop, '');
+    await Promise.race([ended, delay(5_000)]);
+    if (running(serviceWatch)) { serviceWatch.kill(); await ended; }
+  }
+  report.serviceWatch.events = existsSync(serviceWatchFile) ? readText(serviceWatchFile).split('\n').filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return { unreadable: line }; } }) : [];
+  const task = report.serviceWatch.task;
+  if (task) {
+    const events = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; $start=[DateTime]::Parse('${proofStartedAt}').ToUniversalTime(); $events=@(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TaskScheduler/Operational';StartTime=$start} -ErrorAction SilentlyContinue | Where-Object { $_.Message -like '*${task.replaceAll("'", "''")}*' } | Sort-Object TimeCreated); ConvertTo-Json -InputObject @($events|ForEach-Object{@{time=$_.TimeCreated.ToUniversalTime().ToString('o');id=$_.Id;message=$_.Message}}) -Compress`], 30_000);
+    try { report.serviceWatch.taskEvents = JSON.parse(events.stdout); } catch { report.serviceWatch.taskEventsError = events.stderr || events.stdout; }
+  }
+  save();
+}
+
+let fixture, seat, locker, app, bridge, elevatedExternalPid, systemExternalTask, stopExternalSpawner;
+let pathProbeProcess;
 let serviceInstalled = false;
 let seatStopped = false;
 try {
@@ -400,9 +534,12 @@ try {
   if (cell === 'path-probe') {
     const probeOutput = join(output, 'probe');
     const probeRun = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(repo, 'desktop/test/setup-path-probe.ps1'), '-Installer', candidate, '-Output', probeOutput, '-ExpectedVersion', candidateVersion], 420_000);
+    const { code, signal, stdout, stderr } = probeRun;
+    pathProbeProcess = { code, signal, stdout, stderr };
+    report.pathProbe = pathProbeProcess;
     const probeResultPath = join(probeOutput, 'result.json');
     const probeReport = existsSync(probeResultPath) ? JSON.parse(readText(probeResultPath)) : null;
-    report.pathProbe = probeReport ?? { code: probeRun.code, stderr: probeRun.stderr };
+    report.pathProbe = { ...probeReport, ...pathProbeProcess };
     check('Path-identity probe script exited 0', probeRun.code === 0);
     check('All 28 guard and recovery cases completed with zero issues or failures', probeReport?.status === 'fixed-acceptance-complete' && probeReport?.cases?.length === 28 && probeReport?.observationIssues?.length === 0 && probeReport?.acceptanceFailures?.length === 0);
     check('Missing-folder /S installer rerun cleared the stale handover', probeReport?.recovery?.handoverRemoved === true);
@@ -431,7 +568,7 @@ try {
         const beforeManifest = readText(join(runtime, 'desktop-runtime.json'));
         check(nextHop ? 'Installed candidate runtime inventory matches N' : 'Installed published runtime inventory matches source version', JSON.parse(beforeManifest).version === sourceVersion);
         writeFileSync(join(output, 'runtime-before.json'), beforeManifest);
-        report.candidateNext = { fromVersion: sourceVersion, toVersion: expectedVersion, appInstalled, updateMode: cell === 'app-update-mode', usePrefix: appInstalled, baseInstaller: { file: previous, sha256: createHash('sha256').update(readFileSync(previous)).digest('hex') }, nextInstaller: report.candidate, signing: 'unsigned direct NSIS setup, no updater signatures' };
+        report.candidateNext = { fromVersion: sourceVersion, toVersion: expectedVersion, appInstalled, updateMode, usePrefix: appInstalled, baseInstaller: { file: previous, sha256: createHash('sha256').update(readFileSync(previous)).digest('hex') }, nextInstaller: report.candidate, signing: 'unsigned direct NSIS setup, no updater signatures' };
       }
       if (appInstalled) {
         await installServiceViaAppBridge(true);
@@ -557,7 +694,7 @@ try {
       ]);
       report.systemExternalNode = JSON.parse(started.stdout);
     }
-    if (cell === 'app-update-mode') {
+    if (updateMode) {
       app = spawn(join(root, 'cotal-desktop.exe'), ['--background'], { env, stdio: 'ignore', windowsHide: false });
       await delay(8000);
       check('Candidate N app remains alive in tray with --background before update launch', app.pid && app.exitCode === null);
@@ -590,17 +727,24 @@ try {
         report.lockerShortProcessObservation = JSON.parse(shortObs.stdout);
       }
     }
-    if (cell === 'occupied' || cell === 'occupied-ui') {
+    if (['occupied', 'occupied-ui', 'agent-private-node'].includes(cell)) {
+      // Task Scheduler's own log is off by default on the runner; turn it on so the service task's starts and
+      // stops are recorded. The runner account is an administrator.
+      report.taskSchedulerLog = await run(join(process.env.SystemRoot, 'System32', 'wevtutil.exe'), ['sl', 'Microsoft-Windows-TaskScheduler/Operational', '/e:true'], 30_000);
       Object.assign(process.env, env);
       const { createFixtureSpace } = await import('../../bin/smoke/_fixture-space.mjs');
       const { installFixtureSeat } = await import('../../bin/smoke/_fixture-seat.mjs');
       fixture = await createFixtureSpace({ root: join(process.env.RUNNER_TEMP, 'seat-fixture'), machineHome: root, runtime, node, env });
-      seat = await installFixtureSeat({ root: join(process.env.RUNNER_TEMP, 'seat-fixture'), runtime, node, env, cwd: fixture.participant, space: fixture.space });
+      seat = await installFixtureSeat({ root: join(process.env.RUNNER_TEMP, 'seat-fixture'), runtime, node, env, cwd: fixture.participant, space: fixture.space, bareNode: cell === 'agent-private-node' });
       const manager = await fixture.startManager();
       report.manager = manager;
       report.seat = await seat.spawn(manager.instanceId);
       const birth = await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${report.seat.pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`]);
       report.seat.birth = birth.stdout.trim();
+      if (cell === 'agent-private-node') {
+        const prefix = join(root, 'daemon', 'mr').toLowerCase() + '\\', used = report.seat.execPath?.toLowerCase() ?? '';
+        check('Bare Node in the agent runs from the copy of its Manager before setup', used.startsWith(prefix) && /^[0-9a-f]{24}\\node\.exe$/.test(used.slice(prefix.length)));
+      }
       const status = JSON.parse((await daemon('status')).stdout).result;
       report.activeAgents = status.agents.filter(row => row.state === 'read').reduce((sum, row) => sum + row.agents.filter(agent => agent.state === 'running').length, 0);
       check('Real hosted Manager inventory contains the live fixture', status.agents.some(row => row.state === 'read' && row.agents.some(agent => agent.name === 'upgrade_fixture' && agent.state === 'running')));
@@ -608,13 +752,101 @@ try {
     const before = cell === 'fresh' ? [] : inventory();
     const start = Date.now();
     let result;
+    if (cell === 'interactive') {
+      // The silent base install made a desktop shortcut. Remove it so the person's choice on the finish page is what shows.
+      report.desktopShortcut = join((await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "[Environment]::GetFolderPath('Desktop')"])).stdout.trim(), 'Cotal.lnk');
+      rmSync(report.desktopShortcut, { force: true });
+    }
     if (cell === 'interactive' || cell === 'occupied-ui') {
       result = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(repo, 'desktop/test/setup-ui.ps1'), '-Installer', candidate, '-Mode', cell === 'occupied-ui' ? 'occupied' : 'install', '-Output', join(output, 'ui.json')], 300_000);
       check('Actual UI Automation driver completed', result.code === 0);
       report.ui = JSON.parse(result.stdout);
       result.code = report.ui.exitCode;
-    } else if (cell === 'app-update-mode') {
+    } else if (updateMode) {
+      if (cell === 'app-update-bridge') {
+        bridge = await watchAppBridge(app.pid);
+        check('The app started its status bridge on the installed Node before the update', bridge.pid !== undefined && bridge.executablePath?.toLowerCase() === node.toLowerCase());
+      }
+      if (cell === 'drain-unrelated') {
+        // Started once prepare has taken its census (its helper is running), so setup never recorded it.
+        const started = Date.now();
+        void (async () => {
+          while (Date.now() - started < 120_000 && !unrelated) {
+            const prepared = existsSync(join(setupHome, 'service-update.json')) && JSON.parse(readText(join(setupHome, 'service-update.json'))).phase === 'copying';
+            if (prepared) {
+              unrelated = spawn(node, ['-e', 'setInterval(()=>{},1000)'], { env, windowsHide: true, stdio: 'ignore' });
+              report.unrelated = { pid: unrelated.pid, startedAt: new Date().toISOString() };
+              save();
+              return;
+            }
+            await delay(100);
+          }
+        })();
+      }
+      if (cell === 'drain-reopen') {
+        // Reopen the installed app once setup has prepared, as the Start menu or a link would.
+        const started = Date.now();
+        void (async () => {
+          while (Date.now() - started < 120_000 && !reopened) {
+            if (existsSync(join(setupHome, 'service-update.json')) && JSON.parse(readText(join(setupHome, 'service-update.json'))).phase === 'copying') {
+              reopened = spawn(join(root, 'cotal-desktop.exe'), [], { env, stdio: 'ignore', windowsHide: false });
+              report.reopened = { pid: reopened.pid, startedAt: new Date().toISOString() };
+              reopened.once('exit', (code, signal) => { report.reopened.exitedAt = new Date().toISOString(); report.reopened.code = code; report.reopened.signal = signal; save(); });
+              save();
+              return;
+            }
+            await delay(100);
+          }
+        })();
+      }
+      if (holdCells.includes(cell)) {
+        // Open the file with no sharing once drain is done (the copy is next), and keep it open until this
+        // proof releases it after setup has returned, so every pass of the copy meets it however long setup
+        // takes. A bound of 10 minutes keeps a lost holder from outliving the job. Logged for the report.
+        const target = join(root, cell === 'copy-exe-held' ? 'cotal-desktop.exe' : 'node.exe');
+        const script = `$ErrorActionPreference='Stop'; $f=[IO.File]::Open('${target.replaceAll("'", "''")}','Open','Read','None'); [Console]::Out.WriteLine('held'); Start-Sleep -Seconds 600; $f.Close()`;
+        const started = Date.now();
+        void (async () => {
+          while (Date.now() - started < 120_000 && !holder) {
+            if (existsSync(join(setupHome, 'helper.log')) && readText(join(setupHome, 'helper.log')).includes('"mode":"drain","code":0')) {
+              holder = spawn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+              report.holder = { file: target, pid: holder.pid, startedAt: new Date().toISOString() };
+              // It says so only once it has the file: a running holder that found no file holds nothing.
+              holder.stdout.once('data', () => { report.holder.heldAt = new Date().toISOString(); save(); });
+              save();
+              return;
+            }
+            await delay(50);
+          }
+        })();
+      }
+      if (cell === 'copy-reopen') {
+        // Reopen the app once the file is held and a close-app pass has run (each pass logs on exit), so a
+        // later pass, among the copy's retries, meets the reopened window.
+        const started = Date.now();
+        void (async () => {
+          while (Date.now() - started < 180_000 && !reopened) {
+            if (holder && existsSync(join(setupHome, 'helper.log')) && readText(join(setupHome, 'helper.log')).includes('"mode":"close-app"')) {
+              reopened = spawn(join(root, 'cotal-desktop.exe'), [], { env, stdio: 'ignore', windowsHide: false });
+              report.reopened = { pid: reopened.pid, startedAt: new Date().toISOString() };
+              reopened.once('exit', (code, signal) => { report.reopened.exitedAt = new Date().toISOString(); report.reopened.code = code; report.reopened.signal = signal; save(); });
+              save();
+              return;
+            }
+            await delay(100);
+          }
+        })();
+      }
       result = await runUpdateModeSetup(candidate, app);
+      // Setup has returned: release the held file, and record when, so the cell's checks and any later run
+      // see the installation free.
+      if (running(holder)) {
+        const ended = new Promise(resolve => holder.once('exit', resolve));
+        holder.kill();
+        await ended;
+        report.holder.releasedAt = new Date().toISOString();
+        save();
+      }
     } else result = await runUser(candidate, ['/S'], 420_000);
     if (stopExternalSpawner) stopExternalSpawner();
     report.setup = result;
@@ -647,8 +879,76 @@ try {
     if (cell === 'interactive') {
       const ui = JSON.parse(readText(join(output, 'ui.json')).replace(/^\uFEFF/, ''));
       check('Newer default click-through never offers the unsafe old-uninstaller choice', !ui.some(row => row.names?.some(name => /uninstall before installing/i.test(name))));
+      check('The finish page offered Create desktop shortcut and the driver cleared it', JSON.parse(result.stdout.trim().split('\n').at(-1)).desktopShortcutCleared === true);
+      check('A cleared Create desktop shortcut leaves no desktop shortcut', !existsSync(report.desktopShortcut));
+      const startMenu = JSON.parse((await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "@(Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('Programs')) -Recurse -Filter 'Cotal.lnk' -ErrorAction SilentlyContinue).Count | ConvertTo-Json"])).stdout.trim());
+      check('The Start menu shortcut is still created', startMenu >= 1);
     }
-    if (['occupied', 'occupied-ui', 'locker', 'locker-filtered', 'locker-short', 'early', 'cannot-start'].includes(cell)) {
+    if (cell === 'copy-reopen') {
+      check('The app was reopened while the copy was retrying', report.reopened?.pid !== undefined);
+      check('A pass of the copy ended the reopened window', report.reopened?.exitedAt !== undefined);
+      // The relaunch check below then sees one visible app: the one setup opened after code 25.
+    }
+    if (cell === 'drain-reopen') {
+      check('The app was reopened while setup prepared', report.reopened?.pid !== undefined);
+      check('Setup ended the reopened app window and completed', report.reopened?.exitedAt !== undefined && result.code === 0 && diagnostic?.code === 0);
+    }
+    if (holdCells.includes(cell)) {
+      check('A file was held open across the copy', report.holder?.heldAt !== undefined);
+      // runUpdateModeSetup fails at its 360 s bound if setup waits on a box, so reaching here is the proof;
+      // this also records that no setup window is left open.
+      const windows = await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `@(Get-Process | Where-Object { $_.MainWindowTitle -like '*Setup*' } | ForEach-Object { $_.MainWindowTitle }) | ConvertTo-Json -Compress`]);
+      report.setupWindowsAfter = windows.stdout.trim();
+      check('Setup ended on its own, with no setup window left waiting', report.setupWindowsAfter === '' || report.setupWindowsAfter === '[]' || report.setupWindowsAfter === 'null');
+      check('Setup stopped partway with code 25', result.code === 25 && diagnostic?.code === 25);
+      // The stop records which file was held and by what: here, the file this cell held, by its holder.
+      report.held = heldRecord();
+      const heldPath = report.holder?.file?.slice(root.length + 1);
+      check('The stop names the file this cell held, and its holder', typeof report.held === 'string' && report.held.split(/\r?\n/).some(line => line.startsWith(`${heldPath}: `) && line.endsWith(`(${report.holder.pid})`)));
+      const opened = await pollRelaunchedApp(report.appUpdateModeBefore.pid, report.appUpdateModeBefore.birth, 30_000);
+      report.stoppedRelaunch = opened;
+      if (cell === 'copy-exe-held') {
+        // Known limit: the held file is the app executable itself, so setup cannot start the app from it at
+        // code 25. The app stays closed until the holder lets go and the installer runs again.
+        check('No app started from the held app executable after code 25', opened.appInstances.length === 0);
+      } else {
+        check('The app opened visibly after code 25, not in the background', opened.appInstances.length === 1 && !opened.appInstances[0]?.commandLine?.includes('--background'));
+      }
+      const handover = existsSync(join(setupHome, 'service-update.json')) ? JSON.parse(readText(join(setupHome, 'service-update.json'))) : null;
+      check('The handover stays open for the next run to finish', handover?.phase === 'copying');
+      check('The background service was not started on a partial install', !(await daemon('status')).stdout.includes('"state":"ready"'));
+    }
+    if (cell === 'drain-unrelated') {
+      check('The unrelated program started after prepare, from the installed Node', report.unrelated?.pid !== undefined);
+      // Every shipped file is still the previous version's, byte for byte.
+      compare(before, inventory());
+      check('Setup refused with code 24 and replaced nothing', result.code === 24 && diagnostic?.code === 24 && diagnostic.message.includes(`node.exe (${unrelated?.pid})`) && diagnostic.message.includes('No files were replaced'));
+      check('Drain left the unrelated program running', unrelated?.exitCode === null && unrelated?.signalCode === null);
+      check('The installed version is still the previous one', JSON.parse(readText(join(runtime, 'package.json'))).version === sourceVersion);
+      const restored = await ready(sourceVersion);
+      check('The previous background service is running again', restored.version === sourceVersion);
+    } else if (cell === 'recover-drain-unrelated') {
+      // The holder was released when the first run returned, so only the recorded-less program remains.
+      check('The held file was released before the second run', report.holder?.releasedAt !== undefined);
+      const again = spawn(node, ['-e', 'setInterval(()=>{},1000)'], { env, windowsHide: true, stdio: 'ignore' });
+      report.unrelatedOnRecover = { pid: again.pid };
+      try {
+        const second = await runUser(candidate, ['/P', '/UPDATE'], 420_000);
+        report.recoverRun = second;
+        const recovered = existsSync(join(setupHome, 'result.json')) ? JSON.parse(readText(join(setupHome, 'result.json'))) : null;
+        report.recoverDiagnostic = recovered;
+        // Setup's recovery of the open handover finds a program it can't identify as Cotal's still running from
+        // the installation, and refuses with code 21 before drain is reached. Nothing is restarted on the partly
+        // replaced files, and the handover stays open for a later run.
+        check('The recovered run refused with code 21 and recovery\'s own message', second.code === 21 && recovered?.code === 21 && recovered?.message === 'Another program still uses the interrupted installation or could not be identified. Close it before running setup again.');
+        check('The recovered run did not restart the previous service on a partly replaced install', !(await daemon('status')).stdout.includes('"state":"ready"'));
+        const open = existsSync(join(setupHome, 'service-update.json')) ? JSON.parse(readText(join(setupHome, 'service-update.json'))) : null;
+        check('The handover stays open for a later run to finish', open?.phase === 'copying');
+        check('The unrelated program was left running', running(again));
+      } finally { if (running(again)) { const ended = new Promise(resolve => again.once('exit', resolve)); again.kill(); await ended; } }
+    } else if (holdCells.includes(cell)) {
+      // Checked above: code 25, no window left waiting, the app opened, the handover open, the service off.
+    } else if (['occupied', 'occupied-ui', 'locker', 'locker-filtered', 'locker-short', 'early', 'cannot-start'].includes(cell)) {
       check('Setup refuses before replacing files', result.code !== 0);
       compare(before, inventory());
       const postSetupStatus = await ready(sourceVersion);
@@ -670,6 +970,9 @@ try {
         await observeSeatStop('after-stop');
         report.retry = await run(candidate, ['/S'], 420_000);
         report.retryDiagnostic = JSON.parse(readText(join(setupHome, 'result.json')));
+        report.retryHeld = heldRecord();
+        // This proof's own process must hold no file of the installation, or it stops the retry itself.
+        check('The proof itself holds no installation file', !(report.retryHeld ?? '').split(/\r?\n/).some(line => line.endsWith(`(${process.pid})`)));
         await observeSeatStop('after-first-retry');
         if (report.retry.code !== 0) {
           report.delayedRetries = [];
@@ -679,7 +982,7 @@ try {
             const startedSinceStopMs = Date.now() - stoppedAt;
             const result = await run(candidate, ['/S'], 420_000);
             const diagnostic = JSON.parse(readText(join(setupHome, 'result.json')));
-            report.delayedRetries.push({ offsetMs, startedSinceStopMs, sinceStopMs: Date.now() - stoppedAt, result, diagnostic });
+            report.delayedRetries.push({ offsetMs, startedSinceStopMs, sinceStopMs: Date.now() - stoppedAt, result, diagnostic, held: heldRecord() });
             await observeSeatStop(`after-retry-${offsetMs}`);
             save();
             if (result.code === 0) break;
@@ -687,6 +990,7 @@ try {
         }
         check('Setup completes after the real seat stops and the user retries', report.retry.code === 0);
         report.after = await ready(expectedVersion);
+        await watchService(report.after.pid);
         check('Retry confirms the new running service', report.after.version === expectedVersion);
       }
       if (cell === 'locker' || cell === 'locker-filtered' || cell === 'locker-short') {
@@ -703,11 +1007,23 @@ try {
     } else {
       check('Setup confirms success', result.code === 0);
       check('New files are installed', JSON.parse(readText(join(runtime, 'package.json'))).version === expectedVersion);
+      if (cell === 'agent-private-node') {
+        const birth = await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${report.seat.pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`]);
+        check('The agent on the Manager\'s Node stayed running across setup', birth.stdout.trim() === report.seat.birth);
+        report.nodeAfterUpdate = await seat.checkNode();
+        check('The same agent can start a fresh bare Node after setup', report.nodeAfterUpdate.pid === report.seat.pid && !report.nodeAfterUpdate.error && report.nodeAfterUpdate.execPath.toLowerCase() === report.seat.execPath.toLowerCase());
+      }
       if (cell === 'foreign') {
         const status = JSON.parse((await required(process.execPath, [report.foreignCli, 'daemon', 'status', '--json'])).stdout).result;
         check('Foreign CLI service keeps its old PID and version', status.pid === report.before.pid && status.version === report.before.version);
         check('Foreign service receipt is unchanged', readText(join(root, 'daemon', 'service-unit.json')) === report.foreignReceipt);
         check('Setup names untouched foreign service', diagnostic.message.includes('another installation'));
+        // The app's uninstaller removes only the service its own installation registered.
+        const uninstalled = await run(join(root, 'uninstall.exe'), ['/S', `_?=${root}`], 300_000);
+        check('App uninstaller exits 0 beside a foreign CLI service', uninstalled.code === 0);
+        const kept = JSON.parse((await required(process.execPath, [report.foreignCli, 'daemon', 'status', '--json'])).stdout).result;
+        check('App uninstall keeps the foreign CLI service and its PID', kept.pid === report.before.pid);
+        check('App uninstall keeps the foreign service receipt', readText(join(root, 'daemon', 'service-unit.json')) === report.foreignReceipt);
       } else if (cell === 'absent' || cell === 'fresh') check('No service was installed', !existsSync(join(root, 'daemon/service-unit.json')));
       else if (cell === 'stopped') {
         const stopped = await daemon('status');
@@ -744,7 +1060,14 @@ try {
         const afterManifest = readText(join(runtime, 'desktop-runtime.json'));
         check(nextHop ? 'Synthetic next runtime inventory matches N plus1000' : 'Candidate runtime inventory matches target version', JSON.parse(afterManifest).version === expectedVersion);
         if (appInstalled) check('App bridge install answered within its 15s deadline', report.appBridgeInstall?.ok === true);
-        if (cell === 'app-update-mode') {
+        if (cell === 'app-update-bridge') {
+          // The bridge stood in for one the app started; it must not survive into the copy, and setup must
+          // never have waited on its file dialog (the 360 s bound above would have failed first).
+          // On a build whose app leaves the bridge running, setup waits on a file dialog and runUpdateModeSetup
+          // fails at its 360 s bound before these checks. Here the bridge went with the app or was drained.
+          check('The app bridge was gone before setup finished', bridge?.exitedAt !== undefined && Date.parse(bridge.exitedAt) <= Date.parse(diagnostic.completedAt));
+        }
+        if (updateMode) {
           check('Candidate N app ended with exit code 0 at update launch without window close', report.appUpdateModeLaunch?.appExitCode === 0 && report.appUpdateModeLaunch?.nodeObservedAppExitCode === 0);
           check('Uninstaller was skipped in update mode', existsSync(join(root, 'daemon', 'service-unit.json')) && diagnostic?.outcome === 'updated' && !report.serviceObservation_after?.processes?.some(p => p.name === 'uninstall.exe'));
           const relaunched = await pollRelaunchedApp(report.appUpdateModeBefore.pid, report.appUpdateModeBefore.birth, 30_000);
@@ -764,7 +1087,7 @@ finally {
   if (systemExternalTask) {
     await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `& "$env:SystemRoot\\System32\\schtasks.exe" /End /TN '${systemExternalTask}' 2>$null | Out-Null; & "$env:SystemRoot\\System32\\schtasks.exe" /Delete /TN '${systemExternalTask}' /F 2>$null | Out-Null; if (${report.systemExternalNode?.pid ?? 0} -gt 0) { Stop-Process -Id ${report.systemExternalNode?.pid ?? 0} -Force -ErrorAction SilentlyContinue }`], 15_000);
   }
-  for (const file of ['helper.log', 'service-update.json', 'result.json', 'message.txt']) {
+  for (const file of ['helper.log', 'service-update.json', 'result.json', 'message.txt', 'stopped-partway.txt']) {
     const path = join(setupHome, file);
     if (existsSync(path)) writeFileSync(join(output, `setup-${file}`), readFileSync(path));
   }
@@ -789,11 +1112,19 @@ finally {
     if (path && existsSync(path)) writeFileSync(join(output, name), readFileSync(path));
   }
   if (seat && !seatStopped) { await seat.stop(report.manager.instanceId).catch(error => { report.seatCleanupFailure = error.message; process.exitCode = 1; }); }
-  if (app?.exitCode === null) { const ended = new Promise(resolve => app.once('exit', resolve)); app.kill(); await ended; }
-  if (cell === 'app-update-mode') {
+  if (running(app)) { const ended = new Promise(resolve => app.once('exit', resolve)); app.kill(); await ended; }
+  if (bridgeTimer) clearInterval(bridgeTimer);
+  if (running(unrelated)) { const ended = new Promise(resolve => unrelated.once('exit', resolve)); unrelated.kill(); await ended; }
+  if (running(holder)) { const ended = new Promise(resolve => holder.once('exit', resolve)); holder.kill(); await ended; }
+  if (running(reopened)) { const ended = new Promise(resolve => reopened.once('exit', resolve)); reopened.kill(); await ended; }
+  if (updateMode) {
     await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process -Filter "Name = 'cotal-desktop.exe'" | Where-Object { $_.CommandLine -notlike '*--daemon*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`], 15_000);
   }
-  if (locker?.exitCode === null) { const ended = new Promise(resolve => locker.once('exit', resolve)); locker.kill(); await ended; }
+  if (running(locker)) { const ended = new Promise(resolve => locker.once('exit', resolve)); locker.kill(); await ended; }
+  if (report.serviceWatch) {
+    const alive = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `$p=Get-Process -Id ${Number(report.serviceWatch.servicePid)} -ErrorAction SilentlyContinue; @{observedAt=[DateTime]::UtcNow.ToString('o');alive=[bool]($null -ne $p)} | ConvertTo-Json -Compress`], 15_000);
+    try { report.serviceWatch.beforeUninstall = JSON.parse(alive.stdout); } catch {}
+  }
   if (serviceInstalled) {
     const runtimePkgPath = report.foreignCli
       ? join(process.env.RUNNER_TEMP, 'cli-service', 'node_modules', 'cotal-ai', 'package.json')
@@ -872,9 +1203,11 @@ finally {
       report.cleanupOutcome = 'ok';
     }
   }
+  await finishServiceWatch();
   const events = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; $start=[DateTime]::Parse('${proofStartedAt}').ToUniversalTime(); $events=@(Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000;StartTime=$start} -ErrorAction SilentlyContinue); ConvertTo-Json -InputObject @($events|ForEach-Object{@{time=$_.TimeCreated.ToUniversalTime().ToString('o');id=$_.Id;message=$_.Message}}) -Compress`], 30_000);
   writeFileSync(join(output, 'application-events-1000.json'), JSON.stringify(events, null, 2));
   await fixture?.close();
   save();
-  console.log(JSON.stringify({ cell, failure: report.failure, cleanup: report.cleanupOutcome ?? null, checks: report.checks, output }, null, 2));
+  const probeFailure = report.failure ? pathProbeProcess : undefined;
+  console.log(JSON.stringify({ cell, failure: report.failure, probeFailure, cleanup: report.cleanupOutcome ?? null, checks: report.checks, output }, null, 2));
 }

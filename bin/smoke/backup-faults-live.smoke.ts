@@ -21,6 +21,8 @@ import { acquireMaintenanceLock, authDir, loadSoleSpaceAuth, releaseMaintenanceL
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { BACKUP_MANIFEST_FORMAT, type BackupManifest } from "../../implementations/cli/src/lib/backup-artifact.js";
 
+// Standalone runs start real CLI children and deliberately trigger backup failures.
+process.env.DO_NOT_TRACK = "1";
 const worktree = resolve(import.meta.dirname, "..", "..");
 const cliPath = join(worktree, "bin", "cotal.ts");
 const taskSeedPath = join(worktree, "implementations", "cli", "smoke", "seed-task-durable.ts");
@@ -96,6 +98,110 @@ const attemptResidue = (root: string): string[] => {
   return existsSync(attempts) ? readdirSync(attempts) : [];
 };
 
+function assertAttemptsDestinationRefusal(root: string, run: (...args: string[]) => SpawnSyncReturns<string>): void {
+  const attempts = join(root, ".cotal", "maintenance", "attempts");
+  mkdirSync(attempts, { mode: 0o700, recursive: true });
+  const destination = join(attempts, "forbidden");
+  const journal = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  const journalBefore = readFileSync(journal);
+  const attemptsBefore = attemptResidue(root).sort();
+  const message = `the backup destination ${destination} overlaps the maintenance attempt directory ${attempts}. No backup was created.`;
+  const remedy = `name a destination outside ${attempts}`;
+  const plain = run("backup", "create", ".cotal/maintenance/attempts/forbidden", "--plain");
+  assert.equal(plain.status, 1, plain.stderr);
+  assert.match(plain.stderr, /Code:\s+USAGE_INVALID/);
+  assert.ok(plain.stderr.includes(message) && plain.stderr.includes(remedy), plain.stderr);
+  assert.doesNotMatch(plain.stderr, /LIFECYCLE_BLOCKED|before recovery|Usage:/);
+  const json = run("backup", "create", destination, "--json");
+  assert.equal(json.status, 1, `${json.stdout}${json.stderr}`);
+  const envelope = JSON.parse(json.stdout);
+  assert.equal(envelope.outcome, "refused");
+  assert.equal(envelope.error.code, "USAGE_INVALID");
+  assert.equal(envelope.error.message, message);
+  assert.equal(envelope.error.remedy, remedy);
+  assert.deepEqual(envelope.target, { directory: destination, attemptId: null, priorClaimAttemptId: null });
+  const nested = join(attempts, "missing-parent", "backup");
+  const missing = run("backup", "create", nested, "--json");
+  const refusal = JSON.parse(missing.stdout);
+  assert.equal(missing.status, 1);
+  assert.equal(refusal.error.code, "USAGE_INVALID");
+  assert.equal(refusal.error.remedy, remedy);
+  assert.deepEqual(refusal.target, { directory: nested, attemptId: null, priorClaimAttemptId: null });
+  assert.equal(existsSync(join(attempts, "missing-parent")), false);
+  assert.deepEqual(readFileSync(journal), journalBefore);
+  assert.deepEqual(attemptResidue(root).sort(), attemptsBefore);
+  assert.equal(existsSync(destination), false);
+  assert.equal(existsSync(join(root, ".cotal", "maintenance", "lock.json")), false);
+}
+
+function assertReservedMaintenanceDestinationRefusal(root: string, run: (...args: string[]) => SpawnSyncReturns<string>): void {
+  const maintenance = join(root, ".cotal", "maintenance");
+  const journalDir = join(maintenance, "v1");
+  const lock = join(maintenance, "lock.json");
+  const reaper = join(maintenance, "lock-reaper.json");
+  const journal = join(journalDir, "journal.json");
+  const journalBefore = readFileSync(journal);
+  const attemptsBefore = attemptResidue(root).sort();
+  const cases = [
+    [".cotal/maintenance/v1/private-artifact", `is inside this root's maintenance journal directory ${journalDir}`, journalDir],
+    [".cotal/maintenance/lock.json", "is this root's maintenance lock path", lock],
+    [".cotal/maintenance/lock.json/nested", `is inside this root's maintenance lock path ${lock}`, lock],
+    [".cotal/maintenance/lock-reaper.json", "is this root's maintenance lock recovery path", reaper],
+  ] as const;
+  for (const [relativePath, relation, reserved] of cases) {
+    const destination = resolve(root, relativePath);
+    const message = `the backup destination ${destination} ${relation}; nothing was written`;
+    const remedy = `name a destination outside ${reserved}`;
+    const plain = run("backup", "create", relativePath, "--only", "registry", "--plain");
+    assert.equal(plain.status, 1, plain.stderr);
+    assert.match(plain.stderr, /Code:\s+USAGE_INVALID/);
+    assert.ok(plain.stderr.includes(message) && plain.stderr.includes(remedy), plain.stderr);
+    const json = run("backup", "create", relativePath, "--json");
+    assert.equal(json.status, 1, `${json.stdout}${json.stderr}`);
+    const envelope = JSON.parse(json.stdout);
+    assert.equal(envelope.outcome, "refused");
+    assert.equal(envelope.error.code, "USAGE_INVALID");
+    assert.equal(envelope.error.message, message);
+    assert.equal(envelope.error.remedy, remedy);
+    assert.deepEqual(envelope.target, { directory: destination, overlaps: reserved });
+    assert.equal(existsSync(destination), false);
+  }
+  assert.deepEqual(readFileSync(journal), journalBefore);
+  assert.deepEqual(attemptResidue(root).sort(), attemptsBefore);
+  assert.equal(existsSync(lock), false);
+  assert.equal(existsSync(reaper), false);
+}
+
+function assertMissingCleanupDestinationRefusal(root: string, run: (...args: string[]) => SpawnSyncReturns<string>): void {
+  const auth = join(root, ".cotal", "auth");
+  const journal = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  const journalBefore = readFileSync(journal);
+  const attemptsBefore = attemptResidue(root).sort();
+  const controlLink = join(root, "control-link");
+  assert.equal(existsSync(auth), false, "the unprepared open space has no auth folder");
+  symlinkSync(join(root, ".cotal"), controlLink, "junction");
+  for (const [path, flag] of [[".cotal/auth/new", "--plain"], [join(controlLink, "auth", "nested", "new"), "--json"]] as const) {
+    const result = run("backup", "create", path, flag);
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, 1, output);
+    const remedy = `name a destination outside ${auth}`;
+    if (flag === "--json") {
+      const envelope = JSON.parse(result.stdout);
+      assert.equal(envelope.error.code, "USAGE_INVALID");
+      assert.equal(envelope.error.remedy, remedy);
+      assert.deepEqual(envelope.target, { directory: path, removedBy: auth });
+    } else {
+      assert.match(output, /Code:\s+USAGE_INVALID/);
+      assert.ok(output.includes(remedy), output);
+    }
+    assert.doesNotMatch(output, /create that folder first/);
+  }
+  assert.equal(existsSync(auth), false);
+  assert.deepEqual(readFileSync(journal), journalBefore);
+  assert.deepEqual(attemptResidue(root).sort(), attemptsBefore);
+  assert.equal(existsSync(join(root, ".cotal", "maintenance", "lock.json")), false);
+}
+
 function assertBackupUsage(run: (...args: string[]) => SpawnSyncReturns<string>): void {
   const restore = run("backup", "restore", "--help");
   const refused = run("backup", "restore", "sample-backup", "--only", "full");
@@ -144,13 +250,16 @@ function assertArtifactSearchRefusal(root: string, folder: string, artifact: str
 }
 
 /** Parse a published artifact as a real consumer would: the format tag, the exact stream inventory
- *  for the selection, and a files list whose recorded SHA-256 matches the bytes on disk. */
-function assertValidManifest(directory: string, space: string, selection: SpaceBackupSelection): BackupManifest {
+ *  for the selection, and a files list whose recorded SHA-256 matches the bytes on disk. A full backup holds
+ *  the display label stream exactly when the store has one, which a store that a restore filled always does:
+ *  `labelStore` says which of the two the caller's store is. */
+function assertValidManifest(directory: string, space: string, selection: SpaceBackupSelection, labelStore = false): BackupManifest {
   const manifest = JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8")) as BackupManifest;
   assert.equal(manifest.format, BACKUP_MANIFEST_FORMAT, "retried artifact declares the current backup format");
   assert.equal(manifest.space, space);
   assert.equal(manifest.selection, selection);
-  const expected = [...spaceBackupInventory(space)[selection]].sort();
+  assert.equal(manifest.displayLabels, labelStore ? "snapshot" : "absent", "retried artifact holds the label stream exactly when the store has one");
+  const expected = [...spaceBackupInventory(space, false, labelStore)[selection]].sort();
   assert.deepEqual(manifest.streams.map((stream) => stream.stream).sort(), expected, "retried artifact snapshots the whole selection");
   // One snapshot per stream plus the checkpoints file: a partial retry would publish fewer.
   assert.equal(manifest.files.length, expected.length + 1, "retried artifact publishes one file per stream plus checkpoints");
@@ -225,6 +334,7 @@ async function backupStageFaultScenario(): Promise<void> {
     assert.equal(created.error?.code, "TARGET_NOT_FOUND", "a create into a missing folder is TARGET_NOT_FOUND");
     assert.equal(created.target?.missing, "folder", "it says the folder is missing");
     assert.match(created.error?.message ?? "", /there is no folder \S*no-such-folder to create the backup in/, "it names that folder");
+    assertMissingCleanupDestinationRefusal(root, run);
     if (process.platform !== "win32") {
       const notFolder = join(root, "parent-file"), loop = join(root, "loop-a");
       writeFileSync(notFolder, "owned fixture");
@@ -232,6 +342,17 @@ async function backupStageFaultScenario(): Promise<void> {
       symlinkSync("loop-a", join(root, "loop-b"));
       const journal = join(root, ".cotal", "maintenance", "v1", "journal.json");
       const prior = createHash("sha256").update(readFileSync(journal)).digest("hex");
+      const dangling = join(root, "dangling-parent");
+      symlinkSync("missing-storage", dangling);
+      for (const destination of [join(dangling, "backup"), join(dangling, "nested", "backup")]) {
+        const refused = run("backup", "create", destination, "--json");
+        const reply = JSON.parse(refused.stdout);
+        assert.equal(refused.status, 2);
+        assert.equal(reply.error.code, "TARGET_NOT_FOUND");
+        assert.equal(reply.target.link, dangling);
+        assert.match(reply.error.remedy, /repair the linked folder/);
+        assert.equal(createHash("sha256").update(readFileSync(journal)).digest("hex"), prior);
+      }
       for (const [destination, code] of [[join(notFolder, "backup"), "ENOTDIR"], [join(loop, "backup"), "ELOOP"]] as const) {
         const refused = run("backup", "create", destination, "--json");
         const reply = JSON.parse(refused.stdout) as { error?: { code?: string; message?: string; cause?: { code?: string } }; target?: { directory?: string; folder?: string } };
@@ -293,6 +414,8 @@ async function backupStageFaultScenario(): Promise<void> {
     assert.ok(inside.status === 1 && insideEnvelope.error?.code === "USAGE_INVALID" && (insideEnvelope.error.message ?? "").includes(`is inside the preserved store ${sourcePath}`), `a destination inside the store is a usage refusal\n${inside.stdout}${inside.stderr}`);
     const insidePlain = run("backup", "create", join(sourcePath, "bk1"));
     assert.ok(insidePlain.status === 1 && !insidePlain.stderr.includes("Usage"), `that refusal prints no command help\n${insidePlain.stderr}`);
+    assertAttemptsDestinationRefusal(root, run);
+    assertReservedMaintenanceDestinationRefusal(root, run);
     // So is one inside the space's material folder, which `clean all` removes with whatever it
     // holds, named directly or through a link outside `.cotal`.
     const material = readdirSync(join(root, ".cotal")).find((entry) => entry.startsWith("space."));
@@ -352,7 +475,7 @@ async function backupStageFaultScenario(): Promise<void> {
       assert.notEqual(faulted.status, 0, `${stage} fault must fail the backup\nstdout:\n${faulted.stdout}`);
       assert.match(faulted.stderr, injected, `${stage} fault reports its injected failure`);
       if (!noSpace) {
-        assert.match(faulted.stderr, new RegExp(`then run \`cotal backup create \\S*artifact-${stage}\` again`), `${stage} fault names the same create as its next step`);
+        assert.match(faulted.stderr, new RegExp(`then run \`(?:pnpm )?cotal backup create \\S*artifact-${stage}\` again`), `${stage} fault names the same create as its next step`);
         assert.match(faulted.stderr, /the preserved cut is still ready; fix the cause in the native detail/, `${stage} fault says the cut is still ready`);
       }
       assert.equal(journalState(root), "ready", `${stage} fault returns the maintenance journal to ready`);
@@ -365,9 +488,9 @@ async function backupStageFaultScenario(): Promise<void> {
       if (noSpace) {
         assert.equal(faulted.status, 5, `disk-full failure exits 5\n${faulted.stderr}`);
         const next = faulted.stderr.split("\nNext\n")[1] ?? "";
-        const retry = /then run (`{2,})(cotal backup create .+?)\1 again/.exec(next)?.[2];
-        assert.ok(retry, `Next gives a copyable retry after freeing space\n${faulted.stderr}`);
-        must("paste the disk-full retry", spawnSync("sh", ["-c", `cotal() { "$COTAL_TEST_TSX" "$COTAL_TEST_CLI" "$@"; }\n${retry}`], {
+        const retry = /then run (`{2,})((?:pnpm )?cotal backup create .+?)\1 again/.exec(next)?.[2];
+        assert.ok(retry?.endsWith(" --plain"), `Next keeps plain output on the retry after freeing space\n${faulted.stderr}`);
+        must("paste the disk-full retry", spawnSync("sh", ["-c", `cotal() { "$COTAL_TEST_TSX" "$COTAL_TEST_CLI" "$@"; }; pnpm() { "$@"; }\n${retry}`], {
           cwd: root, env: { ...env, COTAL_TEST_TSX: tsx, COTAL_TEST_CLI: cliPath }, encoding: "utf8", timeout: 240_000,
         }));
         must("verify at the original disk-full destination", run("backup", "verify", destination));
@@ -499,7 +622,7 @@ async function restoreExactIdTimeoutReplayScenario(): Promise<void> {
     must("re-cut the replayed mesh", run("down", "--preserve-state"));
     const verification = join(root, "verification-backup");
     must("verification backup", run("backup", "create", verification));
-    const replayed = assertValidManifest(verification, space, "full");
+    const replayed = assertValidManifest(verification, space, "full", true);
     for (const stream of spaceBackupInventory(space).backedUp.filter((entry) => entry.class === "messages")) {
       const before = manifest.streams.find((entry) => entry.stream === stream.name);
       const after = replayed.streams.find((entry) => entry.stream === stream.name);
@@ -550,7 +673,7 @@ async function interruptedRestoreScenario(): Promise<void> {
       const envelope = JSON.parse(lost.stdout) as { target?: { attemptId?: unknown; holderPid?: unknown; holderOperation?: unknown }; error?: { code?: string; message?: string; remedy?: string } };
       assert.equal(lost.status, 2, `a create that meets the lock refuses\n${lost.stdout}${lost.stderr}`);
       assert.ok(envelope.error?.code === "LIFECYCLE_BLOCKED" && envelope.error.message === `backup create is refused: a backup create, process ${process.pid}, has held this root's maintenance lock since ${contender.owner.startedAt}; nothing was changed`
-        && envelope.error.remedy?.startsWith(`wait for process ${process.pid} to finish, then run \`cotal backup create ${join(root, "contended")}\` again`)
+        && envelope.error.remedy?.startsWith(`wait for process ${process.pid} to finish, then run \`cotal backup create ${join(root, "contended")} --json\` again`)
         && envelope.target?.holderPid === process.pid && envelope.target.holderOperation === "backup create" && !("attemptId" in envelope.target), `the losing create names the lock holder\n${lost.stdout}`);
     } finally { releaseMaintenanceLock(contender); }
 
@@ -715,10 +838,11 @@ async function interruptedCreateScenario(): Promise<void> {
     const parked = join(root, "parked-backup");
     renameSync(destination, parked);
     try {
+      const empty = readdirSync(parked).length === 0;
       cpSync(parked, destination, { recursive: true });
       const replacement = run("backup", "verify", destination);
-      assert.equal(replacement.status, 1, replacement.stderr);
-      assert.match(replacement.stderr, /verify another intact copy/);
+      assert.equal(replacement.status, empty ? 2 : 1, replacement.stderr);
+      assert.match(replacement.stderr, empty ? /Code:\s+TARGET_NOT_FOUND/ : /verify another intact copy/);
       assert.doesNotMatch(replacement.stderr, /backup recover/);
     } finally {
       rmSync(destination, { recursive: true, force: true });

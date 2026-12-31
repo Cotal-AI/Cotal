@@ -12,10 +12,11 @@ import type { ControlCtx } from "@cotal-ai/workspace/control";
  *  arrive over the observer's whole-space tap. Open mesh only: the console's authed observers hold
  *  no presence-write grant and no live read of their own inbox, so Root offers no factory there.
  *  Not started here: App owns its lifecycle (start on first send, stop with the console). */
-export function makeParticipant(observer: CotalEndpoint, server: string): CotalEndpoint {
+export function makeParticipant(observer: CotalEndpoint, server: string, tls?: boolean): CotalEndpoint {
   const peer = new CotalEndpoint({
     space: observer.space,
     servers: server,
+    tls,
     card: { ...observer.card },
     channels: [],
     consume: false,
@@ -34,6 +35,8 @@ export function makeParticipant(observer: CotalEndpoint, server: string): CotalE
  */
 export function Root({
   server,
+  mesh,
+  tls,
   auth,
   space,
   canWrite,
@@ -42,6 +45,8 @@ export function Root({
   name = "console",
 }: {
   server: string;
+  mesh?: string;
+  tls?: boolean;
   auth: ObserverAuth;
   space?: string;
   canWrite?: boolean;
@@ -55,12 +60,12 @@ export function Root({
   // Build the observer lazily, once per selected space (App's useMesh owns start/stop). It stays
   // off the roster until the operator speaks (App's participant upgrade).
   const ep = useMemo(
-    () => (selected === undefined ? null : openObserver({ space: selected, server, auth, name, operator: true })),
-    [selected, server, auth, name],
+    () => (selected === undefined ? null : openObserver({ space: selected, server, tls, auth, name, operator: true })),
+    [selected, server, tls, auth, name],
   );
 
   if (selected === undefined || ep === null)
-    return <SpacePicker server={server} creds={auth.creds} canWrite={canWrite} onSelect={setSelected} />;
+    return <SpacePicker server={server} mesh={mesh} tls={tls} creds={auth.creds} canWrite={canWrite} onSelect={setSelected} />;
 
   return (
     <App
@@ -71,7 +76,7 @@ export function Root({
       canWrite={canWrite}
       canControl={canControl}
       controlCtx={controlCtx}
-      makeParticipant={auth.creds || auth.user ? undefined : () => makeParticipant(ep, server)}
+      makeParticipant={auth.creds || auth.user ? undefined : () => makeParticipant(ep, server, tls)}
     />
   );
 }

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { processStartToken, reapSeat } from "../src/index.js";
+import { makeSeatRoot } from "@cotal-ai/smoke-kit";
+import { drainSeats, processStartToken, reapSeat, socketPath } from "../src/index.js";
 
 if (process.platform !== "linux") {
   const root = mkdtempSync(join(tmpdir(), "seat-group-unsupported-"));
@@ -73,8 +75,44 @@ try {
   check("unverified group descendant retains its exact identity", processStartToken(descendant) === descendantStart);
   check("ambiguous group ownership refuses reaping", /group ownership is unproved/.test(refusal));
   check("ambiguous group retains the custody record", existsSync(record));
-  assert.equal(checks, 8);
-  console.log(`SEAT GROUP IDENTITY (${checks} passed, 0 failed; simulated stale record, real kernel group)`);
+
+  // A record from another container: neither of its processes is here, and its custodian answers on the
+  // seat's socket. The processes are simulated by one that has ended, the custodian by a real listener.
+  const ended = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+  await new Promise<void>((resolve) => ended.once("exit", () => resolve()));
+  assert.ok(ended.pid && processStartToken(ended.pid) === undefined);
+  const elsewhere = makeSeatRoot("seat-elsewhere-");
+  const custodian = createServer((sock) => sock.resume());
+  try {
+    const other = "e".repeat(32), socket = socketPath(elsewhere, other), kept = join(elsewhere, other, "record.json");
+    mkdirSync(join(elsewhere, other), { mode: 0o700 });
+    writeFileSync(kept, JSON.stringify({ version: 1, id: other, name: "in-another-container", socket, token: "fixture-only",
+      custodianPid: ended.pid, custodianStart: "1", childPid: ended.pid, childStart: "1",
+      bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() }) + "\n", { mode: 0o600 });
+    await new Promise<void>((resolve) => custodian.listen(socket, () => resolve()));
+    const [listed] = await drainSeats(elsewhere);
+    check("a seat whose custodian answers from another container is listed as running",
+      listed?.state === "live-child" && listed.detail === "its custodian runs in another container on this computer; kept");
+    const [drained] = await drainSeats(elsewhere, { drain: true, graceMs: 400 });
+    check("a drain keeps that seat and its record", drained?.state === "live-child" && existsSync(kept));
+    let kind = "";
+    try { await reapSeat(elsewhere, other, { graceMs: 400 }); } catch (error) { kind = (error as Error).message; }
+    check("a reap of that seat is refused and keeps its record", /runs in another container on this computer/.test(kind) && existsSync(kept));
+    await new Promise<void>((resolve) => custodian.close(() => resolve()));
+    // A socket path that leads to itself refuses nobody and answers nobody.
+    symlinkSync(socket, socket);
+    const [unclear] = await drainSeats(elsewhere, { drain: true, graceMs: 400 });
+    check("a seat whose socket gives no clear answer is kept, and its line claims no more than that",
+      unclear?.state === "live-child" && unclear.detail === "its socket gives no clear answer, so its custodian may run in another container on this computer; kept" && existsSync(kept));
+    rmSync(socket);
+    const [over] = await drainSeats(elsewhere, { drain: true, graceMs: 400 });
+    check("the same record is drained once nothing answers on its socket", over?.state === "drained" && !existsSync(kept));
+  } finally {
+    custodian.close();
+    rmSync(elsewhere, { recursive: true, force: true });
+  }
+  assert.equal(checks, 13);
+  console.log(`SEAT GROUP IDENTITY (${checks} passed, 0 failed; simulated stale records, real kernel group and socket)`);
 } finally {
   process.kill = realKill;
   if (descendantStart && processStartToken(descendant) === descendantStart) realKill(descendant, "SIGKILL");

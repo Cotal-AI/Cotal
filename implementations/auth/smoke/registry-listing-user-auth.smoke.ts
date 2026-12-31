@@ -84,6 +84,17 @@ try {
   suite.check("the callout bound the listing generation to the agent's actor-ledger row",
     evidence?.sources.length === 1 && evidence.sources[0]!.key === `actor.${owner}.lister.${row.lifecycleUid}`, evidence?.sources);
 
+  await first.reconnect();
+  const rebound = await first.listingCaller();
+  const again = await first.listEndpoints({});
+  suite.check("the same endpoint has a listing caller after reconnect", rebound !== undefined);
+  suite.check("the new connection has a fresh generation for the original lifecycle",
+    !!caller && !(caller instanceof Error) && !!rebound && rebound.generation !== caller.generation
+      && rebound.owner === caller.owner && rebound.actor === caller.actor && rebound.uid === caller.uid);
+  suite.check("reconnect still lists only the registry command",
+    !again.unbound && again.page?.source === "recorded-ceiling" && again.page.rows.length === 1
+      && again.page.rows[0]!.endpoint === "registry" && again.page.rows[0]!.commands.map(c => c.name).join() === "endpoints");
+
   const second = await connect();
   const other = await second.listingCaller().catch((e: unknown) => e as Error);
   const generationOf = (c: IssuedCaller | Error | undefined) => (c instanceof Error || c === undefined ? undefined : c.generation);

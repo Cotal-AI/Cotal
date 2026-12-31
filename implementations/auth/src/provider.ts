@@ -1,6 +1,10 @@
 import { exchangeRateLimit, readAuthResponseJson, type ExchangeRateLimit } from "./response-json.js";
-import { idpSessionDir, remoteExchangeRetryDeadline } from "./session-context.js";
-import { loadManagerAuthorityRoute, managerAuthorityRouteUrl, pinManagerAuthorityRoute } from "./manager-authority-route.js";
+import { conversationLogoutLogin, idpSessionDir } from "./session-context.js";
+import { agentExchangeUrl, exchangeAgentToken } from "./agent-exchange.js";
+import { readKeptSignIns, signInKeys } from "./kept-sign-ins.js";
+import { exchangeBody, isGatewayOutage, postRemoteExchange } from "./remote-exchange.js";
+import { dedicatedManagerRefusal, ManagerAuthorityRefusal, ManagerAuthorityTransportError, postManagerAuthority } from "./manager-authority-client.js";
+import { foldCloudManagerAuthorityRoute, loadManagerAuthorityRoute, managerAuthorityRouteUrl, pinManagerAuthorityRoute } from "./manager-authority-route.js";
 /**
  * The core `auth-provider` extension — how a composition root gets user-mode auth WITHOUT importing
  * this package from the CLI (`bin/cotal.ts` imports `@cotal-ai/auth`; `@cotal-ai/cli` resolves the
@@ -16,19 +20,27 @@ import { loadManagerAuthorityRoute, managerAuthorityRouteUrl, pinManagerAuthorit
  *  - the service handle: the `auth-service` command name + the readiness contract (poll the
  *    discovery file the daemon writes only after BOTH planes are bound, then confirm /health).
  */
-import { assertDerivedOwnerToken, assertLifecycleToken, isCredentialTransportUrl, registry, type AuthPreflightInput, type AuthPreflightVerdict, type AuthPrepareInput, type AuthPrepared, type AuthProvider, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAdminAuthorizationResult, type RemoteManagerAuthorityMaterial, type RemoteManagerAuthorityRequest, type RemoteManagerGoalIndexScanRequest, type RemoteManagerGoalIndexScanResult, type RemoteManagerMaintenanceRequest, type RemoteManagerMaintenanceResult, type RemoteManagerParticipationAuthorizationRequest, type RemoteManagerParticipationAuthorizationResult, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagedAgentPrepareRetirementResult, type RemoteManagedAgentRuntimeRequest, type RemoteManagedAgentRuntimeResult, type RemoteRetainedAgentValidationRequest, type RemoteRetainedAgentValidationResult, type RemoteRunAdmissionRequest, type RemoteRunAdmissionResult, type RemoteRunAttemptRequest, type RemoteRunAttemptResult, type SecretStore, type UserAuthGrant, type ManagerInstanceListing, type UserCredentialsRequest, type UserCredentialsResult } from "@cotal-ai/core";
-import { loginRecoveryCommand, assertUserAuthInfo, credentialFailure, findMesh, homeCotalDir, loadMeshes, probeLiveness, spaceSegment, userAuthStateDir, type UserAuthInfo } from "@cotal-ai/workspace";
+import { assertDerivedOwnerToken, assertLifecycleToken, assertManagedGrantCustody, isCredentialTransportUrl, registry, retryAfterSeconds, type AuthPreflightInput, type AuthPreflightVerdict, type AuthPrepareInput, type AuthPrepared, type AuthProvider, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAdminAuthorizationResult, type RemoteManagerAuthorityMaterial, type RemoteManagerAuthorityRequest, type RemoteManagerGoalIndexScanRequest, type RemoteManagerGoalIndexScanResult, type RemoteManagerMaintenanceRequest, type RemoteManagerMaintenanceResult, type RemoteManagerParticipationAuthorizationRequest, type RemoteManagerParticipationAuthorizationResult, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagedAgentPrepareRetirementResult, type RemoteManagedAgentRuntimeRequest, type RemoteManagedAgentRuntimeResult, type RemoteRetainedAgentValidationAnswer, type RemoteRetainedAgentValidationRequest, type RemoteRunAdmissionRequest, type RemoteRunAdmissionResult, type RemoteRunAttemptRequest, type RemoteRunAttemptResult, type SecretStore, type UserAuthGrant, type ManagerInstanceListing, type UserCredentialsRequest, type UserCredentialsResult } from "@cotal-ai/core";
+import { readLocalSpawnRouting, readRegisteredSpawnRouting, type SpawnBroker } from "./spawn-routing-observation.js";
+import { loginRecoveryCommand, assertUserAuthInfo, canonicalRoot, credentialFailure, findMesh, homeCotalDir, isCommandFailure, isMeshRegistryError, loadMeshes, probeLiveness, readMesh, spaceSegment, userAuthStateDir, type UserAuthInfo } from "@cotal-ai/workspace";
 import { readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
-import { AGENT_LIFECYCLE_HELD, AgentGrantConflictError, EP_ERROR_CODES, EpEnvelopeError, agentLifecycleHeld, type AgentLifecycleRelease, type EpEffectOutcome, type EpErrorCode } from "@cotal-ai/core";
+import { setTimeout as delay } from "node:timers/promises";
+import { AGENT_LIFECYCLE_HELD, AgentGrantConflictError, EP_ERROR_CODES, EpEnvelopeError, agentLifecycleHeld, lifecycleBlockedDetail, type AgentLifecycleRelease, type EpEffectOutcome, type EpErrorCode } from "@cotal-ai/core";
 import { parseServiceAuthorityEnvelope, parseServiceAuthorityRequest } from "@cotal-ai/core";
 import { parseRemoteEndpointDeregisterRequest, parseRemoteEndpointDeregisterResult } from "@cotal-ai/core";
-import { CommandFailure } from "@cotal-ai/workspace";
+import { CommandFailure, type ConversationAccount } from "@cotal-ai/workspace";
 import { readRemoteServiceAuthorityInfo, postRemoteServiceAuthority, serviceAuthorityUrl, withServiceAuthorityBudget, assertServiceViewFreshness } from "./service-authority-client.js";
-import { deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
+import { closeServiceRegistrationProposal } from "./service-registration-repair.js";
+import { checkRetainedExpiryRefusal, validateLocalRetainedAgent } from "./retained-agent-client.js";
+import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, idpTimeoutMs, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
-import { findActorUnified, findInteractiveActor, hashActorToken, newActorToken, notGrantedReason, withManagedGrantTransaction } from "./ledger.js";
-import { userAuthTrustFingerprint, validateRetainedManagedAgent } from "./continuity.js";
+import { findActorUnified, findInteractiveActor, hashActorToken, newActorToken, notGrantedReason, SpawnerGrantRefusal, withCurrentGrantRead, withManagedGrantTransaction } from "./ledger.js";
+import { recordLocalStart } from "./local-start-record.js";
+import { inheritedRestrictions, narrowedStandingGrant } from "./live-native-restriction.js";
+import { unsupportedEventReads } from "./managed-event-reads.js";
+import { userAuthTrustFingerprint } from "./continuity.js";
+import { decideCurrentCapabilityGrant } from "./current-capability-grant.js";
 import { serviceEndpointRenewal } from "./service-endpoint-renewal.js";
 import {
   AUTH_PROVIDER_NAME,
@@ -47,9 +59,40 @@ import {
   loadCalloutAuth,
   loadOwnerSecret,
   loadPinnedIdp,
+  loadServiceKeys,
   saveServiceKeys,
   type AuthServiceRefusal,
 } from "./store.js";
+
+function registeredSpawnBroker(dir: string, space: string): SpawnBroker | undefined {
+  let entry;
+  try { entry = readMesh(space); }
+  catch (error) {
+    if (isMeshRegistryError(error)) return undefined;
+    throw error;
+  }
+  if (entry?.mode !== "user" || entry.userAuth?.provider !== AUTH_PROVIDER_NAME || entry.userAuth.remote === true || entry.unchecked === true || entry.stoppedByDown === true)
+    return undefined;
+  let ledgerDir;
+  try { ledgerDir = userAuthStateDir(entry.root, space, { readOnly: true }); }
+  catch (error) {
+    if (isCommandFailure(error) && error.code === "LIFECYCLE_BLOCKED") return undefined;
+    throw error;
+  }
+  if (canonicalRoot(dir) !== canonicalRoot(ledgerDir)) return undefined;
+  return { server: entry.server, ...(entry.tlsRequired === true ? { tlsRequired: true } : {}) };
+}
+
+async function localSpawnRouting(store: SecretStore, dir: string, space: string, explicit: SpawnBroker | undefined): Promise<boolean> {
+  // A stopped/damaged registration, legacy layout or non-answering registered broker keeps the
+  // local write on legacy rules. The issuance checks are in service-exchange-routes.ts:265 and ledger.ts:753.
+  const broker = explicit ?? registeredSpawnBroker(dir, space);
+  if (!broker) return false;
+  const keys = await loadServiceKeys(store, space);
+  if (!keys) throw new Error("delegated grant requires local auth service signing material to read channel routing state");
+  const observation = { ...broker, space, dataAccount: keys.dataAccount };
+  return explicit ? readLocalSpawnRouting(observation) : readRegisteredSpawnRouting(observation);
+}
 
 /** The pre-effect half of {@link cotalAuthProvider.prepareServer}: the space segment, the IdP pin
  *  requirement and match, and on a first enable the JWKS probe. Reads only: no directory, pin, key
@@ -105,18 +148,26 @@ function startupRefusal(r: AuthServiceRefusal): EpEnvelopeError {
 
 const deprovisionSecretKeys = (space: string) => [authCalloutKey(space), authIssuerKey(space), authOwnerSecretKey(space), authServiceKeysKey(space), authClientSentinelKey(space)];
 
+/** For the command line's own reads, which load this module and not the whole package. */
+export { listIdpAccounts, normalizeIdpUrl } from "./login.js";
+export { ManagerAuthorityTransportError } from "./manager-authority-client.js";
+
 export const cotalAuthProvider: AuthProvider = {
   kind: "auth-provider",
   name: AUTH_PROVIDER_NAME,
   async deregisterEndpoint({ store, dir, request }) {
     const parsed = parseRemoteEndpointDeregisterRequest(request);
-    let route: Awaited<ReturnType<typeof managerAuthorityEndpoint>>;
+    let route: Awaited<ReturnType<typeof managerAuthorityEndpoint>> | undefined;
     let idpJwt: string;
     try {
       route = await managerAuthorityEndpoint(store, dir, request.space, "removing a stale manager registration");
       const session = requireIdpSession(idpSessionDir(), route.idpUrl);
       idpJwt = await fetchIdpJwt(route.idpUrl, session.token);
-    } catch {
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code === "signed-out" || error instanceof IdpSessionRejectedError)
+        throw new CommandFailure("refused", "AUTH_REQUIRED", `not signed in to ${route?.idpUrl ?? "this space's provider"}; endpoint deregistration was not sent`, {
+          ...(route?.idpUrl ? { remedy: `run \`${loginRecoveryCommand(route.idpUrl)}\`, then retry` } : {}),
+        });
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "endpoint deregistration was not sent; restore the original authority and sign-in before retrying");
     }
     const endpoint = route.endpoint.replace(/\/manager-service-authority$/, "/endpoint-deregister");
@@ -136,21 +187,38 @@ export const cotalAuthProvider: AuthProvider = {
   },
   async requestRemoteRunAdmission({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteRunAdmissionRequest }): Promise<RemoteRunAdmissionResult> {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "admitting a hosted run");
-    return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager run admission") as Promise<RemoteRunAdmissionResult>;
+    try { return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager run admission") as RemoteRunAdmissionResult; }
+    catch (error) { throw dedicatedManagerRefusal(error, request.space, request.run.subject) ?? error; }
   },
   async requestRemoteRunAttempt({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteRunAttemptRequest }): Promise<RemoteRunAttemptResult> {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "issuing hosted run credentials");
     try {
       return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager run issuance") as RemoteRunAttemptResult;
     } catch (error) {
-      if (error instanceof ManagerAuthorityRefusal && error.status === 503 && request.operator && request.operator.answers === undefined)
-        throw new EpEnvelopeError("unavailable", "the run authority is temporarily unavailable; retry the read in a few seconds", undefined, "not-executed");
+      if (isRunAuthorityOutage(error, request.space)) {
+        if (request.operator && request.operator.answers === undefined) {
+          const message = error instanceof ManagerAuthorityRefusal && isGatewayOutage(error.status)
+            ? "the run authority is temporarily unavailable; retry the read in a few seconds" : error.message;
+          throw new EpEnvelopeError("unavailable", message, undefined, "not-executed");
+        }
+        if (request.attempt && request.attempt.served === undefined)
+          throw new EpEnvelopeError("unavailable", error.message, undefined,
+            error instanceof IdpTokenServerError || error instanceof IdpUnreachableError ? "not-executed" : "unknown");
+      }
       throw error;
     }
   },
   async requestRemoteRunCancel({ store, dir, request }) {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "cancelling a hosted run");
-    return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager run cancel") as Promise<import("@cotal-ai/core").RemoteRunCancelResult>;
+    try {
+      return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager run cancel") as import("@cotal-ai/core").RemoteRunCancelResult;
+    } catch (error) {
+      // Inspect grants nothing, so a host refusal there executed nothing. The sentence is fixed: the host's
+      // own words differ by cause and would tell an unknown run from an unauthorized caller.
+      if (request.stage === "inspect" && error instanceof ManagerAuthorityRefusal && error.status < 500 && error.status !== 429)
+        throw new EpEnvelopeError("permission-denied", "run-cancel request is not authorized", undefined, "not-executed");
+      throw error;
+    }
   },
   async requestRemoteRunRevoke({ store, dir, request }) {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "revoking a hosted run");
@@ -165,7 +233,7 @@ export const cotalAuthProvider: AuthProvider = {
   syncSpaceCatalogAfterLogin: async ({ dir, idpUrl, validate, apply }) => {
     const results = await prepareIdpSpaceCatalogs({ dir, idpUrl, force: true, validate, apply });
     const failed = results.find((r) => r.state === "failed");
-    if (failed) throw new Error(`space catalog for ${idpUrl} failed after login: ${failed.error}`);
+    if (failed) throw new (failed.sessionRejected ? IdpSessionRejectedError : Error)(`space catalog for ${idpUrl} failed after login: ${failed.error}`);
     return results;
   },
   hasSpaceCatalog: ({ dir, idpUrl, sub }) => hasIdpSpaceCatalog(dir, idpUrl, sub),
@@ -301,7 +369,10 @@ export const cotalAuthProvider: AuthProvider = {
     try {
       res = await fetch(`${info.url}/exchange`, {
         method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` },
+        redirect: "manual",
+        // The service closes an idle connection after five seconds. A process that was busy meanwhile has not seen
+        // that, and a request it sends on that connection fails.
+        headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}`, connection: "close" },
         body: exchangeBody(idpJwt, request),
         signal: AbortSignal.timeout(15_000),
       });
@@ -311,7 +382,18 @@ export const cotalAuthProvider: AuthProvider = {
         `the user-auth service for space "${space}" did not answer at ${info.url} (${e instanceof Error ? e.message : String(e)}) - restart it with \`cotal up\``,
       );
     }
+    if (res.status >= 300 && res.status < 400)
+      throw credentialFailure("refused", `the auth service's exchange at ${info.url}/exchange answered ${res.status} with redirect Location ${JSON.stringify(res.headers.get("location") ?? "")} - redirects are refused so the login proof cannot be walked onto another host`);
     if (!res.ok) {
+      // A 5xx is the service failing, not it denying this caller: the same outage the remote arm
+      // reports, so a classified view exchange reads as a dependency, never as a permission.
+      if (res.status >= 500) {
+        await res.body?.cancel().catch(() => {});
+        throw credentialFailure(
+          "unavailable",
+          `the user-auth service for space "${space}" answered HTTP ${res.status} at ${info.url}/exchange - restart it with \`cotal up\` (or \`cotal auth-service --space ${space} --server <broker>\`)`,
+        );
+      }
       const body = (await readAuthResponseJson(res, `the auth service's exchange at ${info.url}/exchange`)) as { error?: string };
       const limited = exchangeRateLimit(res.status, body, actor);
       if (limited) throw rateLimitedFailure(limited);
@@ -352,6 +434,7 @@ export const cotalAuthProvider: AuthProvider = {
         throw credentialFailure("unavailable", `the user-auth service for space "${space}" is not running - restart it with \`cotal up\``);
       url = `${info.url}/manager-instances`;
       headers.authorization = `Bearer ${info.cap}`;
+      headers.connection = "close"; // As for the exchange above.
     }
     const idpToken = await fetchIdpJwt(idpUrl, session.token);
     let res: Response;
@@ -433,20 +516,24 @@ export const cotalAuthProvider: AuthProvider = {
     return { outcome: r.outcome, ...(typeof r.pending === "string" ? { pending: r.pending } : {}) };
   },
 
-  async managerServiceAuthority({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteManagerAuthorityRequest }): Promise<RemoteManagerAuthorityMaterial> {
+  async managerServiceAuthority({ store, dir, request, starting, signedInAs }: { store: SecretStore; dir: string; request: RemoteManagerAuthorityRequest; starting?: boolean; signedInAs?(account: string[] | undefined, server: string[]): void }): Promise<RemoteManagerAuthorityMaterial> {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "requesting manager-service authority");
+    const proof = starting ? await managerStartProof(idpUrl, signedInAs) : undefined;
     try {
-      return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager-service authority") as RemoteManagerAuthorityMaterial;
+      return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager-service authority", proof) as RemoteManagerAuthorityMaterial;
     } catch (error) {
       if (error instanceof ManagerAuthorityRefusal && error.status === 503 && request.operation === "renewStandingBundle")
         throw new EpEnvelopeError("unavailable", error.message, undefined, "unknown");
+      if (error instanceof ManagerAuthorityRefusal && error.status === 503 && request.operation === "renewRunDriver")
+        throw new EpEnvelopeError("unavailable", error.message, undefined, "not-executed");
       throw error;
     }
   },
 
-  async maintainRemoteManager({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteManagerMaintenanceRequest }): Promise<RemoteManagerMaintenanceResult> {
+  async maintainRemoteManager({ store, dir, request, starting }: { store: SecretStore; dir: string; request: RemoteManagerMaintenanceRequest; starting?: boolean }): Promise<RemoteManagerMaintenanceResult> {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "requesting manager maintenance");
-    return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager maintenance") as Promise<RemoteManagerMaintenanceResult>;
+    const proof = starting ? await managerStartProof(idpUrl) : undefined;
+    return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager maintenance", proof) as Promise<RemoteManagerMaintenanceResult>;
   },
 
   async scanRemoteManagerGoalIndex({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteManagerGoalIndexScanRequest }): Promise<RemoteManagerGoalIndexScanResult> {
@@ -465,7 +552,10 @@ export const cotalAuthProvider: AuthProvider = {
       return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager admin authorization", undefined, controller.signal) as RemoteManagerAdminAuthorizationResult;
     } catch (error) {
       if (controller.signal.aborted)
-        throw new EpEnvelopeError("unavailable", "manager admin authorization exceeded its 5000ms dependency budget; no operation was executed", undefined, "not-executed");
+        throw new EpEnvelopeError("unavailable", "manager admin authorization exceeded its 5000ms dependency budget; check the space's auth service, then retry", undefined, "not-executed");
+      if (error instanceof ManagerAuthorityTransportError || error instanceof IdpTokenServerError ||
+        (error instanceof ManagerAuthorityRefusal && error.status >= 500))
+        throw credentialFailure("unavailable", error.message, "check the space's auth service and identity provider, then retry");
       throw error;
     } finally {
       clearTimeout(timer);
@@ -478,9 +568,49 @@ export const cotalAuthProvider: AuthProvider = {
     return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager participation authorization") as Promise<RemoteManagerParticipationAuthorizationResult>;
   },
 
-  async validateRemoteRetainedAgent({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteRetainedAgentValidationRequest }): Promise<RemoteRetainedAgentValidationResult> {
+  async authorizeRemoteManagerCapability({ store, dir, request, signal, budgetMs }) {
+    const what = "manager capability authorization";
+    const deadline = performance.now() + budgetMs;
+    const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, what);
+    const read = () => postManagerAuthority(endpoint, idpUrl, authorization, request, what, undefined, signal).catch((error: unknown) => {
+      if (error instanceof ManagerAuthorityRefusal && error.status === 403) {
+        const body = error.body as { code?: unknown; outcome?: unknown; error?: unknown } | null;
+        if (body?.code === "permission-denied" && body.outcome === "not-executed" && typeof body.error === "string")
+          throw new EpEnvelopeError("permission-denied", body.error, undefined, "not-executed");
+      }
+      throw error;
+    });
+    try { return await read(); }
+    catch (error) {
+      const refusal = error as { status?: number; retryAfterSeconds?: number } | null;
+      // The Manager supplies the same signal for the whole lookup. A retry sends only the read.
+      const waitMs = (refusal?.retryAfterSeconds ?? Infinity) * 1000;
+      if (refusal?.status !== 429 || waitMs + performance.now() >= deadline || signal.aborted) throw error;
+      if (waitMs > 0) await delay(waitMs, undefined, { signal });
+      return read();
+    }
+  },
+
+  /** The host's own refusal rejects as `permission-denied`. Any other failure found out nothing about the caller. */
+  async authorizeRemoteManagerSkills({ store, dir, request }) {
+    const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "checking skills authority");
+    try {
+      return await postManagerAuthority(endpoint, idpUrl, authorization, request, "skills authorization", undefined, AbortSignal.timeout(5_000)) as import("@cotal-ai/core").RemoteManagerSkillsAuthorizationResult;
+    } catch (error) {
+      if (!isRunAuthorityOutage(error, request.space) && error instanceof ManagerAuthorityRefusal && error.status < 500 && error.status !== 429)
+        throw new EpEnvelopeError("permission-denied", error.message, undefined, "not-executed");
+      throw error;
+    }
+  },
+
+  async validateRemoteRetainedAgent({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteRetainedAgentValidationRequest }): Promise<RemoteRetainedAgentValidationAnswer> {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "validating retained manager authority");
-    return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager retained-agent validation") as Promise<RemoteRetainedAgentValidationResult>;
+    try {
+      return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager retained-agent validation") as RemoteRetainedAgentValidationAnswer;
+    } catch (error) {
+      if (error instanceof ManagerAuthorityRefusal) checkRetainedExpiryRefusal(error.body);
+      throw error;
+    }
   },
 
   /** Client half of host-owned managed agent enrollment (#1972 §3.4). The request carries only the
@@ -496,6 +626,8 @@ export const cotalAuthProvider: AuthProvider = {
     try {
       return await postManagerAuthority(endpoint, idpUrl, authorization, request, "managed agent enrollment") as RemoteManagedAgentEnrollmentResult;
     } catch (error) {
+      const live = dedicatedManagerRefusal(error, request.space, request.spawn?.served);
+      if (live) throw live;
       if (error instanceof ManagerAuthorityRefusal && error.status === 409) throw heldConflict(error.message, error.body, request.target.actor);
       if (error instanceof ManagerAuthorityRefusal && error.status < 500)
         throw new EpEnvelopeError("permission-denied", error.message, undefined, "not-executed");
@@ -608,32 +740,7 @@ export const cotalAuthProvider: AuthProvider = {
     return { outcome: "unknown", ...at, status: released.status, ...(typeof reason === "string" ? { reason } : {}) };
   },
 
-  async requestConversationIdentity({ url, idpUrl, method, body }) {
-    const endpoint = new URL(url);
-    if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.hash)
-      throw new Error("conversation identity authority must use HTTPS without userinfo or a fragment");
-    const session = requireIdpSession(idpSessionDir(), idpUrl);
-    let response: Response;
-    try {
-      response = await fetch(endpoint, {
-        method,
-        redirect: "manual",
-        credentials: "omit",
-        headers: { authorization: `Bearer ${session.token}`, ...(body ? { "content-type": "application/json" } : {}),
-          ...(method === "POST" ? { "Cotal-Conversation-Refusals": "1" } : {}) },
-        ...(body ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(30_000),
-      });
-    } catch {
-      throw new Error("conversation identity request outcome is unknown; retain its saved request and retry that same lifecycle");
-    }
-    if (response.status >= 300 && response.status < 400)
-      throw new Error("conversation identity authority returned a redirect; no redirect was followed");
-    const parsed: unknown = await response.json().catch(() => undefined);
-    if (parsed === undefined)
-      throw new Error("conversation identity authority returned no JSON; retain its saved request for recovery");
-    return { status: response.status, body: parsed };
-  },
+  requestConversationIdentity: sendConversationIdentity,
 
   /** Redeem one pre-minted remote enrollment. The URL itself carries the one-time secret, so this
    *  method names it nowhere, sends no Authorization header, and performs exactly one manual-redirect
@@ -736,6 +843,8 @@ export const cotalAuthProvider: AuthProvider = {
     };
   },
 
+  keptSignIns: readKeptSignIns,
+
   async confirmLogin({ dir, space }) {
     const idpUrl = loadPinnedIdp(dir)?.url ?? remoteUserAuthEntry(dir, space)?.idp.url;
     if (!idpUrl) throw new Error(`space "${space}" has no user-auth material on this machine`);
@@ -753,21 +862,22 @@ export const cotalAuthProvider: AuthProvider = {
    *  IdP-exchangeable by construction) carrying the agent's ACLs + the hash of a fresh per-agent
    *  secret. Upsert semantics rotate the secret on respawn — a captured old secret dies the moment
    *  its agent is respawned. */
-  async grantAgent({ store, dir, space, owner, actor, scope, allowSubscribe, allowPublish, eventPayloads, role, parent, label, lifecycleUid, fresh, custody }) {
+  async grantAgent({ store, dir, space, broker, owner, actor, scope, allowSubscribe, allowPublish, eventPayloads, role, parent, label, lifecycleUid, fresh, custody, start }) {
     // Async work first: the callout material is loaded before the transaction, never inside it.
     const callout = await loadCalloutAuth(store, space);
     if (!callout)
       throw new Error(`space "${space}" has no user-auth material under ${dir} - enable it with \`cotal up --user-auth --idp <url>\` before spawning user-mode agents`);
     if (custody?.kind !== "local-manager" && custody?.kind !== "foreground")
       throw new Error("grantAgent: custody is required and is local-manager or foreground; a remote-manager row is written only by the auth service's enrollment");
+    const enabled = parent === undefined ? false : await localSpawnRouting(store, dir, space, broker);
     // ONE synchronous transaction: the `fresh` occupancy read, the token mint and the write are
     // decided under the same lock, so no other writer can land between the read and the upsert.
     // An earlier occupancy read by the caller authorizes nothing here; this one is authoritative.
-    const actorToken = withManagedGrantTransaction(dir, (tx) => {
+    return withManagedGrantTransaction(dir, (tx) => {
       if (fresh && tx.read(owner, actor) !== undefined)
         throw new AgentGrantConflictError(actor);
       const minted = newActorToken();
-      tx.grantManaged({
+      const input: Parameters<typeof tx.grantManaged>[0] = {
         owner,
         actor,
         scope,
@@ -780,19 +890,37 @@ export const cotalAuthProvider: AuthProvider = {
         tokenHash: minted.tokenHash,
         lifecycleUid,
         custody,
-      });
-      return minted.actorToken;
+      };
+      try {
+        const row = tx.grantManaged(input, enabled);
+        recordLocalStart(dir, space, tx.read, row, start);
+        const activityOnlySubscribe = unsupportedEventReads(tx.read, row);
+        return {
+          actorToken: minted.actorToken,
+          sentinelCreds: callout.sentinelCreds,
+          ...(activityOnlySubscribe.length ? { activityOnlySubscribe } : {}),
+        };
+      } catch (error) {
+        if (error instanceof SpawnerGrantRefusal)
+          throw new EpEnvelopeError("permission-denied", error.message, undefined, "not-executed");
+        throw error;
+      }
     });
-    return { actorToken, sentinelCreds: callout.sentinelCreds };
   },
 
-  async revokeAgent({ dir, owner, actor, lifecycleUid, actorToken, expectCustody }) {
-    if (expectCustody !== undefined && lifecycleUid === undefined)
-      throw new Error("revokeAgent: expectCustody pins an exact lifecycle, so lifecycleUid is required with it");
+  async revokeAgent({ dir, owner, actor, lifecycleUid, actorToken, expectCustody, heldBy }) {
+    if ((expectCustody !== undefined || heldBy !== undefined) && lifecycleUid === undefined)
+      throw new Error("revokeAgent: a custody pins an exact lifecycle, so lifecycleUid is required with it");
+    if (heldBy !== undefined) assertManagedGrantCustody(heldBy);
     // The token check and the removal are one transaction: the row compared is the row removed.
     return withManagedGrantTransaction(dir, (tx) => {
       if (actorToken !== undefined && tx.read(owner, actor)?.tokenHash !== hashActorToken(actorToken)) return false;
       if (expectCustody !== undefined) return tx.revokeManagedIf(owner, actor, { lifecycleUid: lifecycleUid!, custody: expectCustody }) === "revoked";
+      if (heldBy !== undefined && tx.read(owner, actor)?.custody !== undefined) {
+        const result = tx.revokeManagedIf(owner, actor, { lifecycleUid: lifecycleUid!, custody: heldBy });
+        if (result === "custody-mismatch") throw new Error(`the grant of "${actor}" at lifecycle ${lifecycleUid} is held by another Manager or by a foreground start, so it was left`);
+        return result === "revoked";
+      }
       return lifecycleUid === undefined ? tx.revokeManaged(owner, actor) : tx.revokeManagedAt(owner, actor, lifecycleUid);
     });
   },
@@ -826,18 +954,90 @@ export const cotalAuthProvider: AuthProvider = {
     return row ? [...row.scope] : undefined;
   },
 
+  /** The same fresh unified read as {@link actorScope}, with the row's channel lists and whose row it is. */
+  async actorGrant({ dir, owner, actor, standing }) {
+    if (standing) return withCurrentGrantRead(dir, read => {
+      const row = read(owner, actor);
+      if (row === undefined) return undefined;
+      const restrictions = inheritedRestrictions(dir, standing.space, row, read);
+      return { kind: row.kind, ...(row.lifecycleUid !== undefined ? { lifecycleUid: row.lifecycleUid } : {}), ...narrowedStandingGrant(row, restrictions, standing.pluginChannelsEnabled) };
+    });
+    const row = findActorUnified(dir, owner, actor);
+    return row ? { kind: row.kind, ...(row.lifecycleUid !== undefined ? { lifecycleUid: row.lifecycleUid } : {}), scope: [...row.scope], allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish] } : undefined;
+  },
+
+  decideCurrentManagerGrant: decideCurrentCapabilityGrant,
+
+  async decideCurrentArtifactsGrant(dir, caller, options) {
+    return (await decideCurrentCapabilityGrant(dir, { artifactCaller: caller, command: options?.command, space: options?.space }, options)).decision;
+  },
+
   async trustFingerprint({ store, dir, space }) {
     return userAuthTrustFingerprint(store, dir, space);
   },
 
-  async validateRetainedAgent(opts) {
-    return validateRetainedManagedAgent(opts);
-  },
+  validateRetainedAgent: validateLocalRetainedAgent,
 
   agentBearerCommand: "agent-bearer",
+  exchangeAgentToken: ({ exchangeUrl, space, ...body }) => exchangeAgentToken({ exchangeUrl: agentExchangeUrl(exchangeUrl, "the exchange URL"), space, body }),
 };
 
-registry.register(cotalAuthProvider);
+
+function conversationLogin(idp: string) {
+  return conversationLogoutLogin(normalizeIdpUrl(idp)) ?? requireIdpSession(idpSessionDir(), idp);
+}
+
+const conversationAccount: ConversationAccount = {
+  kind: "conversation-account", name: AUTH_PROVIDER_NAME,
+  async key(idp) {
+    const session = conversationLogoutLogin(normalizeIdpUrl(idp)) ?? loadIdpSession(idpSessionDir(), normalizeIdpUrl(idp));
+    const key = session && conversationAccountKey(idp, session.sub);
+    if (!key) return undefined;
+    // The cached expiry is advisory (IdpSession). Once it has passed, the provider decides.
+    if (session.expiresAt <= Date.now() / 1000) {
+      try { await fetchIdpJwt(idp, session.token, undefined, true); }
+      catch (error) {
+        if (error instanceof IdpSessionRejectedError) return undefined;
+        throw error;
+      }
+    }
+    return key;
+  },
+  async request(key, input) { return sendConversationIdentity(input, key); },
+};
+
+async function sendConversationIdentity({ url, idpUrl, method, body, signal }: Parameters<NonNullable<AuthProvider["requestConversationIdentity"]>>[0], key?: string) {
+  const endpoint = new URL(url);
+  if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.hash)
+    throw new Error("conversation identity authority must use HTTPS without userinfo or a fragment");
+  const session = conversationLogin(idpUrl);
+  if (key !== undefined && conversationAccountKey(idpUrl, session.sub) !== key)
+    throw new Error("the sign-in changed to another account before the request; nothing was sent");
+  let response: Response;
+  try {
+    response = await fetch(endpoint, {
+      method,
+      redirect: "manual",
+      credentials: "omit",
+      headers: { authorization: `Bearer ${session.token}`, ...(body ? { "content-type": "application/json" } : {}),
+        ...(method === "POST" ? { "Cotal-Conversation-Refusals": "1" } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
+    });
+  } catch {
+    throw new Error("conversation identity request outcome is unknown; retain its saved request and retry that same lifecycle");
+  }
+  if (response.status >= 300 && response.status < 400)
+    throw new Error("conversation identity authority returned a redirect; no redirect was followed");
+  const parsed: unknown = await response.json().catch(() => undefined);
+  if (parsed === undefined && response.status === 401)
+    throw new Error("conversation identity authority answered HTTP 401 with no JSON; retain its saved request for recovery");
+  if (parsed === undefined)
+    throw new Error("conversation identity authority returned no JSON; retain its saved request for recovery");
+  return { status: response.status, body: parsed };
+}
+
+registry.register(cotalAuthProvider, conversationAccount);
 
 /** The pinned exchange base -> the POST target. Same composition as `agent-bearer
  *  --exchange-url` (append `/exchange`, drop search/hash), same transport rule as the
@@ -898,6 +1098,31 @@ export async function retainManagerAuthorityRoute(store: SecretStore, dir: strin
   await managerAuthorityEndpoint(store, dir, space, "retaining hosted Manager cleanup authority");
 }
 
+/** Verify the retained or pinned Manager authority route and return its IdP URL without mutating state. */
+export async function preflightManagerAuthorityRoute(store: SecretStore, dir: string, space: string): Promise<{ idpUrl: string }> {
+  const { idpUrl } = await managerAuthorityEndpoint(store, dir, space, "removing a hosted Manager registration");
+  return { idpUrl };
+}
+
+/** The route a space's remote registration names, as {@link managerAuthorityEndpoint} computes it. */
+function registeredManagerAuthorityRoute(space: string): { endpoint: string; idpUrl: string } | undefined {
+  const entry = findMesh(space);
+  const ua = entry?.mode === "user" ? entry.userAuth : undefined;
+  if (ua?.remote !== true || typeof ua.endpoints?.url !== "string" || ua.provider !== AUTH_PROVIDER_NAME) return undefined;
+  pinnedExchangeUrl(ua.endpoints.url, space);
+  return { endpoint: managerAuthorityUrl(managerAuthorityRouteUrl(ua.endpoints.url), space), idpUrl: managerAuthorityRouteUrl(ua.idp.url) };
+}
+
+/** After the Cotal Cloud address fold moved a space's registration, move its retained
+ *  Manager authority route with it. Call ONLY once the registration itself is proven folded: same
+ *  person through the two Cloud addresses, same issuer and stable space id. The route module accepts
+ *  just the old-to-current Cloud origin move with an identical path; any other difference moves
+ *  nothing and the endpoint keeps refusing it. Returns whether the pin moved. */
+export function foldManagerAuthorityRoute(store: SecretStore, dir: string, space: string): boolean {
+  const route = registeredManagerAuthorityRoute(space);
+  return route !== undefined && foldCloudManagerAuthorityRoute(store, dir, space, route);
+}
+
 /** Resolve local authority or the original pinned remote route without substituting credentials. */
 async function managerAuthorityEndpoint(
   store: SecretStore,
@@ -935,75 +1160,31 @@ async function managerAuthorityEndpoint(
   throw new Error(`space "${space}" has no pinned remote manager-authority endpoint - re-register it with \`cotal meshes add ${space} --from <url>\``);
 }
 
-/** POST one typed manager-authority request with this machine's fresh login proof. Redirects are
- *  refused: a 302 could walk the proof, and the authority it buys, onto a host the registry never
- *  pinned. The parsed body comes back verbatim — the CALLER binds it to its own request. */
-async function postManagerAuthority(
-  endpoint: string,
-  idpUrl: string,
-  authorization: string | undefined,
-  request: unknown,
-  what: string,
-  preparedIdpJwt?: string,
-  signal?: AbortSignal,
-): Promise<unknown> {
-  signal?.throwIfAborted();
-  const idpJwt = preparedIdpJwt ?? await fetchIdpJwt(idpUrl, requireIdpSession(idpSessionDir(), idpUrl).token, signal);
-  signal?.throwIfAborted();
-  const response = await fetch(endpoint, {
-    method: "POST",
-    redirect: "manual",
-    headers: { "content-type": "application/json", ...(authorization ? { authorization } : {}) },
-    body: JSON.stringify({ idpToken: idpJwt, request }),
-    signal: signal ?? AbortSignal.timeout(30_000),
-  }).catch((error) => { throw new Error(`the ${what} endpoint did not answer at ${endpoint} (${error instanceof Error ? error.message : String(error)})`, { cause: error }); });
-  if (response.status >= 300 && response.status < 400)
-    throw new Error(`the ${what} endpoint answered ${response.status} with redirect Location ${JSON.stringify(response.headers.get("location") ?? "")} - redirects are refused`);
-  // A stand-in object would reach the caller as a result the endpoint never sent.
-  const body = await response.json().catch(() => {
-    const message = `the ${what} endpoint at ${endpoint} answered HTTP ${response.status} with a body that could not be read as JSON`;
-    if (response.status === 503) throw new ManagerAuthorityRefusal(message, response.status, undefined);
-    throw new Error(message);
-  });
-  signal?.throwIfAborted();
-  if (!response.ok) throw managerAuthorityRefusal(what, request, body, response.status);
-  return body;
+/** The login proof for a request of a Manager's start. No person waits for it, and a start that gives up begins again
+ *  from nothing, so an answer that is only slow is worth waiting for: on a bad path some took up to 39 s. With the 30 s
+ *  the request itself may take, a start still reports progress within the 90 s its supervisor allows. */
+async function managerStartProof(idpUrl: string, signedInAs?: (account: string[] | undefined, server: string[]) => void): Promise<string> {
+  const { token, sub } = requireIdpSession(idpSessionDir(), idpUrl);
+  signedInAs?.(sub ? signInKeys(idpUrl, sub) : undefined, signInKeys(idpUrl, undefined));
+  return fetchIdpJwt(idpUrl, token, undefined, false, idpTimeoutMs(50_000));
 }
 
-/** This build's version. The release group versions every package in lockstep, so it is also the
- *  version of the manager whose requests this client sends. */
-const COTAL_VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
-
-/** A host's non-2xx answer to a manager-authority request, with the HTTP status and body it answered. */
-class ManagerAuthorityRefusal extends Error {
-  constructor(message: string, readonly status: number, readonly body: unknown) {
-    super(message);
-  }
+function isRunAuthorityOutage(error: unknown, space: string): error is Error {
+  if (error instanceof ManagerAuthorityTransportError || error instanceof IdpTokenServerError || error instanceof IdpUnreachableError) return true;
+  if (!(error instanceof ManagerAuthorityRefusal)) return false;
+  // Some issuers report a restart as 403. Only the exact restart refusal is temporary.
+  // A 429 or 501 is not an outage here: the caller receives the refusal, and recovery reads its status.
+  return isGatewayOutage(error.status) || (error.status === 403 && (error.body as { error?: unknown } | null)?.error ===
+    `the auth service for space "${space}" is momentarily unavailable (it detected a fault and is restarting); retry shortly`);
 }
 
 /** A host's 409 about `actor`: nothing was done, and its typed held answer, when it sent one, rides
  *  verbatim with the actor it answered about. */
 function heldConflict(message: string, body: unknown, actor: string): EpEnvelopeError {
   const held = agentLifecycleHeld(body);
-  return new EpEnvelopeError("conflict", message, held ? [{ kind: AGENT_LIFECYCLE_HELD, code: "AGENT_LIFECYCLE_HELD", actor, held }] : undefined, "not-executed");
-}
-
-/** A manager-authority refusal, with the host's reason verbatim. The protocol is closed, so a host
- *  that names a field this request carries as unknown predates that field: say it is version skew
- *  and which side has to move. The field is never dropped to fit the older host. */
-function managerAuthorityRefusal(what: string, request: unknown, body: unknown, status: number): ManagerAuthorityRefusal {
-  const why = (body as { error?: unknown } | null)?.error;
-  const reason = typeof why === "string" ? why : `HTTP ${status}`;
-  const field = /unknown field "?([A-Za-z_$][\w$]*)"?/.exec(reason)?.[1];
-  const skew = field !== undefined && carriesField(request, field)
-    ? ` - version skew: this manager runs Cotal ${COTAL_VERSION} and the host's auth service predates the field "${field}" it sends; it needs a host at Cotal ${COTAL_VERSION} or later`
-    : "";
-  return new ManagerAuthorityRefusal(`signed in, but ${what} was refused: ${reason}${skew}`, status, body);
-}
-
-function carriesField(value: unknown, field: string): boolean {
-  return value !== null && typeof value === "object" &&
-    (Object.hasOwn(value, field) || Object.values(value).some((v) => carriesField(v, field)));
+  if (held) return new EpEnvelopeError("conflict", message, [{ kind: AGENT_LIFECYCLE_HELD, code: "AGENT_LIFECYCLE_HELD", actor, held }], "not-executed");
+  const retiring = (body as { code?: unknown } | null)?.code === "AGENT_LIFECYCLE_RETIRING";
+  return new EpEnvelopeError("conflict", message, retiring ? [lifecycleBlockedDetail({ blockedOp: "retirement" })] : undefined, "not-executed");
 }
 
 /** The registry entry's user-auth position for a REMOTE space, bound to the CALLER'S state dir the
@@ -1062,16 +1243,13 @@ function serviceClientTarget(store: SecretStore, dir: string, space: string): {
   return { base: info.url, idpUrl: idp.url, readSentinel: () => store.get(authClientSentinelKey(space)) };
 }
 
+export function closeRemoteServiceRegistration(input: Parameters<typeof closeServiceRegistrationProposal>[1] & { store: SecretStore; dir: string }) {
+  return closeServiceRegistrationProposal(serviceClientTarget(input.store, input.dir, input.request.space), input);
+}
+
 /** The exchange's rate limit as a `rate-limited` credential failure, carrying its wait and bucket. */
 function rateLimitedFailure(limited: ExchangeRateLimit): Error {
   return credentialFailure("rate-limited", limited.message, limited.remedy, { retryAfterSeconds: limited.retryAfterSeconds, limit: limited.limit });
-}
-
-/** The `/exchange` body both client arms send. It names each coordinate rather than spreading the
- *  request because the service also reads `owner`, `actorToken` and `ttlSec` from this body, and a
- *  wider object passed as the request must not reach them. */
-function exchangeBody(idpToken: string, { actor, view, managerInstanceId, sessionGrant, transferWriter }: UserCredentialsRequest): string {
-  return JSON.stringify({ idpToken, actor, view, managerInstanceId, sessionGrant, transferWriter });
 }
 
 /** Client side of a REMOTE user mesh: the registry entry `cotal meshes add --from` recorded is
@@ -1101,57 +1279,10 @@ async function remoteUserCredentials(request: UserCredentialsRequest): Promise<U
   const exchangeUrl = pinnedExchangeUrl(remote.endpoints.url, space);
   // The no-fallback login gate: throws the exact `cotal login --idp ...` line when not signed in.
   const session = requireIdpSession(idpSessionDir(), remote.idp.url);
-  // Only the updater opts in, and only repeatable base/Manager-view credential issuance retries.
-  // Each attempt still checks the current grant and keeps the original Manager instance pin.
-  const deadline = view === undefined || view === "manager-caller" ? remoteExchangeRetryDeadline() : undefined;
-  const hostUnavailable = () => credentialFailure("unavailable", `the host at ${exchangeUrl} did not answer the continuity exchange for space "${space}" within 120 seconds`, "restore the host connection, then run `cotal update` again");
-  let res: Response | undefined;
-  let body: unknown;
-  for (;;) {
-    const remaining = deadline === undefined ? undefined : deadline - Date.now();
-    if (remaining !== undefined && remaining <= 0) throw hostUnavailable();
-    // Re-enter the proof reader on each attempt so its normal freshness/revocation bounds hold.
-    const proofSignal = remaining === undefined ? undefined : AbortSignal.timeout(remaining);
-    let idpJwt: string;
-    try { idpJwt = await fetchIdpJwt(remote.idp.url, session.token, proofSignal); }
-    catch (e) { if (proofSignal?.aborted) throw hostUnavailable(); throw e; }
-    const exchangeRemaining = deadline === undefined ? 15_000 : deadline - Date.now();
-    if (exchangeRemaining <= 0) throw hostUnavailable();
-    const signal = AbortSignal.timeout(Math.min(15_000, exchangeRemaining));
-    try {
-      res = await fetch(exchangeUrl, {
-        method: "POST",
-        // The public face is capless: the proof in the body is the whole credential.
-        headers: { "content-type": "application/json" },
-        body: exchangeBody(idpJwt, request),
-        signal,
-      });
-    } catch (e) {
-      if (deadline === undefined || !signal.aborted) {
-        throw credentialFailure(
-          "unavailable",
-          `the exchange for space "${space}" did not answer at ${exchangeUrl} (${e instanceof Error ? e.message : String(e)}) - check the network, or re-register with \`cotal meshes add ${space} --from <url>\` if the mesh moved`,
-        );
-      }
-      res = undefined;
-    }
-    if (res && (deadline === undefined || res.status < 500 || res.status > 599)) {
-      try { body = await readAuthResponseJson(res, `the exchange at ${exchangeUrl}`); break; }
-      catch (e) {
-        // A 4xx still refuses once, even if its body stalls. Only a timed-out success may retry.
-        if (deadline === undefined || !res.ok || !signal.aborted) throw e;
-      }
-    }
-    // Do not parse a proxy's 5xx body as a credential denial, or leave it holding a connection.
-    if (res) await res.body?.cancel().catch(() => {});
-    if (deadline === undefined) throw new Error("exchange retry requires a deadline");
-    const wait = deadline - Date.now();
-    if (wait <= 0) throw hostUnavailable();
-    console.error(`host at ${exchangeUrl} is not answering the continuity exchange; retrying for up to ${Math.ceil(wait / 1000)}s`);
-    await new Promise((resolve) => setTimeout(resolve, Math.min(5000, wait)));
-  }
+  const { res, body } = await postRemoteExchange(request, exchangeUrl, remote.idp.url, session.token);
   if (!res.ok) {
-    const refusal = body as { error?: string };
+    const refusal = (body ?? {}) as { error?: string };
+    const reason = typeof refusal.error === "string" ? refusal.error : "";
     const limited = exchangeRateLimit(res.status, refusal, actor);
     if (limited) throw rateLimitedFailure(limited);
     // A refused exchange is an authenticated denial with the reason; surface it verbatim - the
@@ -1163,14 +1294,16 @@ async function remoteUserCredentials(request: UserCredentialsRequest): Promise<U
     const actorLabel = `actor "${actor}"${view ? ` (view "${view}")` : ""}`;
     // This machine holds no ledger for the space, so the operator's grant command that follows a
     // not-granted reason is not a step this user can take. The spaces the account discovered are.
-    if (refusal.error?.startsWith(notGrantedReason(actor)))
+    if (res.status !== 429 && reason.startsWith(notGrantedReason(actor)))
       throw credentialFailure("refused", `signed in, but space "${space}" has not granted ${actorLabel} to this account, and only that space's operator can grant it`, discoveredSpacesRemedy(space, remote.idp.url));
-    throw credentialFailure(
+    const refused = credentialFailure(
       "refused",
-      refusal.error
-        ? `signed in, but the exchange for ${actorLabel} was refused: ${refusal.error}`
+      reason
+        ? `signed in, but the exchange for ${actorLabel} was refused: ${reason}`
         : `signed in, but the exchange for ${actorLabel} was refused, and the exchange face withheld the reason (HTTP ${res.status})`,
     );
+    // Without the typed shape a 429 stays a refusal. A launch reads the status and the wait.
+    throw res.status === 429 ? Object.assign(refused, { status: 429, retryAfterSeconds: retryAfterSeconds(res.headers.get("retry-after")) }) : refused;
   }
   const out = body as { token?: string; owner?: unknown; grant?: unknown };
   if (typeof out.token !== "string" || !out.token)

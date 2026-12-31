@@ -1,5 +1,6 @@
-import { MAX_SCHEDULE_MS, parsePrincipalKey, rejectionText } from "@cotal-ai/core";
-import type { ControlReply, EpCaller, InlinePersona } from "@cotal-ai/core";
+import { controlReplyFromThrown, EpEnvelopeError, MAX_SCHEDULE_MS, parsePrincipalKey, rejectionText } from "@cotal-ai/core";
+import type { ControlReply, EpCaller, FirstCommand, InlinePersona, LaunchModes } from "@cotal-ai/core";
+import { manifestPersonaLaunchOptionsRefusal } from "@cotal-ai/workspace";
 import { authorizeLaunch } from "./authorize.js";
 import { launchAgentToStartOpts, launchSpecForRun, materializePersona, parseLaunchSpec, persistLaunchSpec } from "./launch.js";
 import type { Manager } from "./manager.js";
@@ -10,10 +11,21 @@ import type { ManagerStartState } from "./manager-start-state.js";
 /** A `once` spawn's task deadline when the caller names none: one hour from the spawn's accept. */
 const ONCE_DEFAULT_DEADLINE_MS = 60 * 60_000;
 
+/** Why this caller gets no agent with an event plane here: it would belong to the Manager's person, who is not the caller. */
+function notTheirs(callerOwner: string | undefined): { reason: string; remedy: string } {
+  return callerOwner?.startsWith("u_")
+    ? {
+      reason: "this Manager belongs to another person, and an agent started on it would belong to that person",
+      remedy: "Start the agent on a Manager of your own and choose it by its instance ID, which `cotal ps` shows. In a workflow, name the Manager that hosts the run as `placement`",
+    }
+    : { reason: "no signed-in person asked for it, and every agent on this Manager belongs to one", remedy: "Sign in with `cotal login` and start it again" };
+}
+
 /** What {@link StartDoors} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface StartDoorsDeps {
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
+  resolveConnector: (...args: Parameters<Manager["resolveConnector"]>) => ReturnType<Manager["resolveConnector"]>;
   startAgent: (...args: Parameters<Manager["startAgent"]>) => ReturnType<Manager["startAgent"]>;
 }
 
@@ -22,6 +34,7 @@ export interface StartDoorsDeps {
 export function startDoorsDeps(m: Manager): StartDoorsDeps {
   return {
     executionRefusal: (...args) => m["executionRefusal"](...args),
+    resolveConnector: (...args) => m["resolveConnector"](...args),
     startAgent: (...args) => m["startAgent"](...args),
   };
 }
@@ -41,7 +54,7 @@ export class StartDoors {
   /** Parse a served `spawn` request into {@link StartAgentOpts}. The compiled spawn input contract
    *  is the shape check: it already refused a non-mapping `launchOptions`, a `supervise` that is not
    *  the closed `{ restarts, windowMs }` pair, and a list on `subscribe`, `allowSubscribe`,
-   *  `allowPublish`, `shareTools`, `join` or `callerAcl` that is not an array of strings. This reads
+   *  `allowPublish`, `shareTools`, `join`, `callerAcl` or `callerCapabilities` that is not an array of strings. This reads
    *  those fields as admitted, the way it reads the string fields. The connector still validates the
    *  launch-option keys, and `startAgent` still refuses a supervise budget the seat record would not
    *  take. `once` is shape-checked by that same contract. Its omitted `deadlineMs` takes the default
@@ -65,6 +78,8 @@ export class StartDoors {
     // before `startAgent` (which mints credentials), so a refusal provisions nothing.
     if (args.eventPayloads !== undefined && typeof args.eventPayloads !== "boolean")
       return Promise.resolve({ ok: false, error: "eventPayloads must be a boolean" });
+    if (args.autoName !== undefined && typeof args.autoName !== "boolean")
+      return Promise.resolve({ ok: false, error: "autoName must be a boolean" });
     const requestedEvents = typeof args.events === "boolean" ? args.events : undefined;
     let eventsNotice: string | undefined;
     let events: boolean | undefined = requestedEvents;
@@ -76,21 +91,14 @@ export class StartDoors {
     const childOwner = this.remoteAuthority?.owner ?? (callerOwner?.startsWith("u_") ? callerOwner : undefined);
     const ownsChild = this.userMode && callerOwner !== undefined && callerOwner === childOwner;
     if (!admin && !ownsChild) {
-      if (requestedEvents === true)
-        return Promise.resolve({
-          ok: false,
-          error: `spawn is operator reach; the caller's current ledger grant does not carry "admin" (SPEC 13.2): events: arming the event plane needs the admin tier`,
-        });
-      if (this.config.eventsRequired)
-        return Promise.resolve({
-          ok: false,
-          error: `spawn is operator reach; the caller's current ledger grant does not carry "admin" (SPEC 13.2): space "${this.config.space}" requires the event plane by registration policy, which cannot be met without the admin tier`,
-        });
+      const { reason, remedy } = notTheirs(callerOwner);
+      if (requestedEvents === true || this.config.eventsRequired)
+        return Promise.resolve({ ok: false, error: `the agent was not started: ${reason} (SPEC 13.2). ${remedy}` });
       // Omission arms by default in startAgent; serve it DISARMED and say so (never a silent
       // downgrade). An explicit `false` is already the opt-out — served as-is, no notice.
       if (requestedEvents === undefined) {
         events = false;
-        eventsNotice = `event plane not armed: arming it on spawn needs the admin tier; the spawn was served with events: false`;
+        eventsNotice = `event plane not armed: ${reason}; the spawn was served with events: false`;
       }
     }
     return this.startAgent(
@@ -106,20 +114,27 @@ export class StartDoors {
         ...(typeof args.runId === "string" ? { runId: args.runId } : {}),
         model: args.model as string | undefined,
         variant: args.variant as string | undefined,
+        modes: args.modes as LaunchModes | undefined,
         launchOptions: args.launchOptions as Record<string, unknown> | undefined,
         resume: args.resume as string | undefined,
         resumeClaim: args.resumeClaim as string | undefined,
         resumeAgent: args.resumeAgent as string | undefined,
         events,
         eventPayloads: args.eventPayloads as boolean | undefined,
+        askPermissions: args.askPermissions as boolean | undefined,
+        reasoningEvents: args.reasoningEvents as boolean | undefined,
         eventsNotice,
         cwd: args.cwd as string | undefined,
         prompt: args.prompt as string | undefined,
+        firstCommand: args.firstCommand as FirstCommand | undefined,
+        ...(args.autoName === true ? { autoName: true } : {}),
         subscribe: args.subscribe as string[] | undefined,
         allowSubscribe: args.allowSubscribe as string[] | undefined,
         allowPublish: args.allowPublish as string[] | undefined,
         join: args.join as string[] | undefined,
         callerAcl,
+        callerCapabilities: args.callerCapabilities as string[] | undefined,
+        files: args.files as boolean | undefined,
         shareTools: args.shareTools as string[] | undefined,
         ...(supervise !== undefined ? { supervise } : {}),
         ...(once !== undefined ? { once } : {}),
@@ -160,8 +175,9 @@ export class StartDoors {
         spec = parseLaunchSpec(args.spec, `inline launch spec (run ${runId})`);
         if (spec.runId !== runId)
           return { ok: false, error: `inline launch spec runId "${spec.runId}" does not match requested "${runId}"` };
-        hooks?.onEffect?.();
-        persistLaunchSpec(this.config.workspaceRoot, spec);
+        const requested = spec.agents.find((a) => a.name === name);
+        const refusal = requested && manifestPersonaLaunchOptionsRefusal(requested.personaPath, requested.launchOptions);
+        if (refusal) return { ok: false, error: refusal };
       } catch (e) {
         return { ok: false, error: rejectionText(e) };
       }
@@ -187,10 +203,16 @@ export class StartDoors {
     }
     let configPath: string;
     try {
+      if (la.launchOptions) {
+        const connector = await this.deps.resolveConnector(la.agent, !this.userMode && !this.remoteAuthority);
+        connector.validateLaunchOptions?.({ name: la.name, configPath: la.personaPath, launchOptions: la.launchOptions });
+      }
       hooks?.onEffect?.();
+      if (args.spec !== undefined) persistLaunchSpec(this.config.workspaceRoot, spec);
       configPath = materializePersona(this.config.workspaceRoot, runId, la);
     } catch (e) {
-      return { ok: false, error: rejectionText(e) };
+      const error = rejectionText(e);
+      return e instanceof EpEnvelopeError ? controlReplyFromThrown(e, error) : { ok: false, error };
     }
     const reply = await this.startAgent({ ...launchAgentToStartOpts(la, configPath, spec.owner, runId), route }, caller, hooks);
     if (reply.ok)

@@ -18,10 +18,15 @@ The normative contracts are in [SPEC §4](../SPEC.md#4-delivery-modes), [§6](..
 
 Presence is a per-space directory keyed by instance ID.
 Each peer writes its own identity card and state. The card describes its name, role, kind, tags, and capabilities.
-The state reports whether the peer is `idle`, `waiting`, `working`, or `offline`.
+The state reports whether the peer is `idle`, `waiting`, `working`, `asleep`, or `offline`.
+An asleep agent keeps its name and can receive stored messages, but is not running or ready to take a turn.
+A fresh workflow turn to an asleep agent fails without submitting the turn. Ask the Manager that holds the agent to wake it.
+A turn that arrives while an agent is still falling asleep keeps it awake: the sleep is refused, and the agent takes the turn. Once the agent's stop has begun, the turn is refused as for an asleep agent. A turn that was already carried out is never reported that way.
+An expired heartbeat reads as offline, not asleep. Presence alone does not tell you whether an offline agent crashed or is updating.
 
 A connector publishes a changed status and its activity in one record, so readers never combine the new activity with the old status.
 `waiting` can mean that the agent needs input, approval, or another peer.
+While a tool runs or the agent waits for an answer, the activity names the kind of work, such as the tool, and never its content. The condition of a failed turn holds a code and a fixed sentence, with the application's name for the error and the HTTP status if the application reports them. The model provider's own answer is not part of it. The roster shows the code. Some applications set no condition. An agent can write a note of its own with `cotal_status`.
 
 A peer refreshes its record with heartbeats. Observers use those timestamps to detect a peer that stops publishing.
 They can retain offline peers in the roster so that a disappearance remains visible.
@@ -106,7 +111,7 @@ Receivers derive the delivery mode from the broker-authorized subject.
 Payload routing fields are advisory and cannot establish that a message is a private DM or role request.
 
 The endpoint sets the subject-derived `channel`, `to`, or `toService` field before calling listeners and removes the other two routing fields.
-See [SPEC §4](../SPEC.md#4-delivery-modes) and [Identity and auth](identity-and-auth.mdx).
+See [SPEC §4](../SPEC.md#4-delivery-modes) and [Credential authority](identity-authority.mdx).
 The connector then frames received content as peer messages and reminds the agent to do requested work, verify it, and reply.
 That instruction cannot prove that the agent followed it. The [framing reference](connector-runtime-reference.mdx#message-framing) describes the boundary.
 
@@ -119,7 +124,7 @@ Retained channel history and durable channel delivery use JetStream too, with di
 
 A stored sequence proves that the broker accepted the publication.
 It does not prove that a recipient read it or completed the work.
-The [CLI send receipt](cli-messaging.mdx#send) includes that sequence.
+The [CLI send receipt](cli-messaging-reference.mdx#send) includes that sequence.
 `cotal_dm` names the recipient and warns when the recipient is offline or has no roster row.
 Its success text does not show the stored sequence or confirm delivery or wakeup.
 The [send receipt reference](connector-runtime-reference.mdx#send-receipts) describes offline and unrostered recipients.
@@ -127,11 +132,17 @@ The [send receipt reference](connector-runtime-reference.mdx#send-receipts) desc
 A DM durable belongs to the recipient's lifecycle.
 The same lifecycle can receive pending DMs after reconnect, while a new agent spawned under the same name starts a new inbox interval.
 The [NATS binding](../SPEC.md#8-nats--jetstream-binding) defines that interval.
-[`cotal pending`](cli-messaging.mdx#pending) exposes the pending DM count.
+[`cotal pending`](cli-messaging-reference.mdx#pending) exposes the pending DM count.
+
+An inbox can still exist after the recipient disappears from presence. A sender that never saw the recipient needs its host to resolve the name to the approved session. Without that lookup, an unknown name sends nothing. When a signed-in host supplies an offline address for the sender's own agent, the broker checks that address as it stores the DM. If the address expired or changed, the sender must resolve it again. If the acknowledgement was lost, check before resending: the broker may already have stored the message.
 
 Connectors acknowledge a durable copy at their handoff boundary, which varies by integration.
 A queued DM evicted from a full local inbox stays unacknowledged so that the broker can offer it again.
 A connector that holds a message through a turn can renew its acknowledgement wait while that turn runs.
+Reading a queued message with `cotal_inbox` and `peek` acknowledges nothing, so the connector still delivers it.
+A direct message or role request that a peek showed in full is acknowledged when the agent answers it with `cotal_dm` and its `message_id` in `replyTo`.
+A message that a running turn already carries is acknowledged by the end of that turn instead, so a turn that fails brings it again.
+An answer without `replyTo` leaves the message queued, because the agent may mean another one.
 The [acknowledgement reference](connector-runtime-reference.mdx#acknowledgement-and-redelivery) links the connector-specific contracts.
 
 At-least-once delivery permits repeated work.
@@ -164,7 +175,7 @@ The [delivery daemon](delivery-daemon.mdx) retains a copy for each current membe
 A busy or offline member can receive that copy later.
 When a connector first receives a durable channel copy more than five minutes old by its sender timestamp, it marks that copy historical, including mentions. Those copies stay pull-only and do not start turns, even with replay off. Recent copies received after a short gap and live subscription traffic keep their normal wake behavior. Sender clock skew beyond five minutes can affect this comparison. Pending DMs and role requests keep their normal delivery behavior.
 Receiving both paths still represents one logical message, so the receiver deduplicates by message ID.
-A member keeps its newest 1000 stored copies unless an operator sets another limit with [`cotal history limit`](cli-messaging.mdx#history). When it returns to a full store, its next `cotal_inbox` reply says earlier copies may have been dropped.
+A member keeps its newest 1000 stored copies unless an operator sets another limit with [`cotal history limit`](cli-messaging-reference.mdx#history). When it returns to a full store, its next `cotal_inbox` reply says earlier copies may have been dropped.
 An agent following a family such as `team.>` gets stored copies of posts on the durable channels under it, as [channel families](channels-and-permissions.mdx#families) describes.
 [SPEC §4](../SPEC.md#4-delivery-modes) defines deduplication, including empty IDs and malformed envelopes.
 
@@ -177,6 +188,8 @@ Backfilled messages carry a historical marker so an agent can distinguish an old
 All historical channel messages, including mentions, stay pull-only through `cotal_inbox` in every attention mode. They do not wake the session or instruct it to act on old requests. New mentions and DMs retain their normal wake behavior. Redelivery of mail already buffered in this process keeps its earlier classification.
 Disabling replay suppresses automatic backfill while leaving authorized on-demand history reads available.
 The [replay reference](channels-and-permissions.mdx#replay) defines the configuration and limits.
+
+![Replay animation: alice posts to a durable stream while bob reads live; dave goes offline after the first message, keeps his bookmark, and catches up from it when he returns](../assets/replay.webp)
 
 ## Attention [#attention]
 
@@ -192,7 +205,7 @@ The [attention reference](claude-connector-reference.mdx#attention) gives the be
 
 ## Related [#related]
 
-- [Spaces](spaces.mdx) explains the collaboration boundary and channel topics.
+- [Channel permissions](channels-and-permissions.mdx) explains channel names and who may read each channel.
 - [Delivery daemon](delivery-daemon.mdx) explains the durable channel backstop.
-- [Identity and auth](identity-and-auth.mdx) explains who may publish and read.
+- [Credential authority](identity-authority.mdx) explains who may publish and read.
 - [Watch a mesh](watch-a-mesh.mdx) shows presence and traffic in operator views.

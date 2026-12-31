@@ -133,6 +133,7 @@ try {
   // Trusted recovery through the stock renewal owner: remintDaemonCreds re-signs the EXPIRED
   // delivery cred for its existing nkey through the same injected store, gated by a real broker
   // preflight. The root is a path that does not exist, so no cwd or workspace store can serve.
+  const broker = { servers: fx.servers, tls: false };
   const expiredCred = await a.store.get(key);
   const memKey = membershipRwCredsKey(a.space, { injected: true });
   const initialMembershipCred = await a.store.get(memKey);
@@ -142,12 +143,12 @@ try {
   // The renewal owner's signer lives in the same injected store (stock putSpaceAuth), the store the
   // manager passes remintDaemonCreds as its secretStore. A store with no signer cannot renew.
   check("an injected store without the space signer renews nothing and preserves the last-good cred",
-    (await remintDaemonCreds(join(fx.dir, "no-such-root"), a.space, a.store)).every((r) => !r.ok) && (await a.store.get(key)) === expiredCred);
+    (await remintDaemonCreds(join(fx.dir, "no-such-root"), a.space, a.store, broker)).every((r) => !r.ok) && (await a.store.get(key)) === expiredCred);
   await putSpaceAuth(a.store, a.auth);
-  const refused = await remintDaemonCreds(join(fx.dir, "no-such-root"), a.space, a.store, { preflight: async () => false });
+  const refused = await remintDaemonCreds(join(fx.dir, "no-such-root"), a.space, a.store, broker, { preflight: async () => false });
   check("a candidate the broker preflight refuses preserves the last-good cred",
     refused.every((r) => !r.ok) && (await a.store.get(key)) === expiredCred);
-  const reminted = await remintDaemonCreds(join(fx.dir, "no-such-root"), a.space, a.store, {
+  const reminted = await remintDaemonCreds(join(fx.dir, "no-such-root"), a.space, a.store, broker, {
     preflight: async (creds) => (await probeConnect(fx.servers, { creds })).ok,
   });
   const renewedCred = await a.store.get(key);

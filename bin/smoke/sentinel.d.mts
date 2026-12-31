@@ -8,6 +8,9 @@ export type ParsedSentinel = {
   cells: number;
   passed: number;
   failed: number;
+  /** Cells a legacy banner reported as not reached. Absent on a banner that states no such count,
+   *  which is not the same as a banner stating zero: only the second one promises it ran them all. */
+  notReached?: number;
   kind: "canonical" | "legacy";
 };
 

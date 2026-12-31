@@ -1,0 +1,3 @@
+# An agent start that fails after its process was launched: the second attempt to take the slot, the end of the
+# process before the retirement, and the reason in the log. No broker and no process.
+smoke:failed-start

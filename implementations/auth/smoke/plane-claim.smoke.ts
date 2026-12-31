@@ -119,6 +119,9 @@ try {
   const stage = await scanner1.scanStageFamily();
   check("a guarded sealed scan runs end-to-end over the REAL profiles (scanner grants + the guard's leader-served plane reads)", Array.isArray(stage) && stage.length === 0, stage);
   check("a candidate activates exactly once", await rejects(async () => c1.ledger.activate(hold1.guard)) !== "");
+  const roots = await scanner1.scanCredentialRoots();
+  const journals = await scanner1.scanAgentLinkJournals(`ag_${"a".repeat(26)}`);
+  check("G17-i the closed root and journal scans run under a held claim", Array.isArray(roots) && roots.length === 0 && Array.isArray(journals) && journals.length === 0);
 
   // ---- C. the three refusal faces ----
   console.log("C. refusal faces (live / unknown / rail-down)");
@@ -131,7 +134,7 @@ try {
   check("STATE 2 unknown: fail-safe wording, cause included", unk.includes("cannot confirm the previous auth plane") && unk.includes("FAIL-SAFE"));
   check("STATE 2 NEVER says to stop the other process (the ghost-chase class)", !unk.includes("stop the other"));
   const raildown = await rejects(() => acquirePlaneClaim({ nc: b2.nc, space, ledger: c2.ledger.tuple, records: c2.records.tuple, oracle: verdictOracle("unknown", "unknown", false, "the delivery-admin rail is unreachable (no responders)"), log: quiet }));
-  check("STATE 2 rail-down variant names the delivery daemon and the two-step recovery", raildown.includes("delivery daemon") && raildown.includes("cotal up"));
+  check("STATE 2 rail-down variant names the delivery daemon and cotal up", raildown.includes("delivery daemon") && raildown.includes("`cotal up` starts the delivery daemon before this service"));
   const contradictory = await rejects(() => acquirePlaneClaim({ nc: b2.nc, space, ledger: c2.ledger.tuple, records: c2.records.tuple, oracle: verdictOracle("gone", "gone", false), log: quiet }));
   check("a gone verdict under an INCOMPLETE sweep never reclaims (refuses as state 2)", contradictory.includes("cannot confirm"));
   const foreign = await rejects(() => acquirePlaneClaim({ nc: b2.nc, space, ledger: c2.ledger.tuple, records: c2.records.tuple, oracle: foreignEchoOracle, log: quiet }));
@@ -148,6 +151,9 @@ try {
   check("a dead pair under a COMPLETE sweep reclaims by revision-CAS (generation bumps)", hold2.generation === 2);
   check("the dead plane's stale guard REFUSES its next scan (a successor owns the claim)",
     (await rejects(() => scanner1.scanStageFamily())).includes("no longer held"));
+  check("G17-i the dead plane's stale guard refuses both new scans too",
+    (await rejects(() => scanner1.scanCredentialRoots())).includes("no longer held")
+    && (await rejects(() => scanner1.scanAgentLinkJournals(`ag_${"a".repeat(26)}`))).includes("no longer held"));
 
   // ---- E. claim loss around a scan: pre refuses, mid discards ----
   console.log("E. guard around the scan");
@@ -167,9 +173,13 @@ try {
   const refused = await rejects(() => guarded.scanStageFamily());
   check("a lost claim refuses BEFORE the next scan (pre-scan guard)", refused.includes("refusing to enumerate"));
   // A fenced guard refuses with the ux state-3 copy without any broker round.
-  hold2.fence(scannerDeathCopy(space, "records"));
+  hold2.fence(scannerDeathCopy(space, "records", "none"));
   const fenced = await rejects(() => guarded.scanStageFamily());
   check("a fenced guard refuses with the STATE 3 copy (deliberate stop, restart NEXT)", fenced.includes("STOPPED scanning") && fenced.includes("restart the auth service"));
+  const fencedRoots = await rejects(() => guarded.scanCredentialRoots());
+  const fencedJournals = await rejects(() => guarded.scanAgentLinkJournals(`ag_${"a".repeat(26)}`));
+  check("G17-i a fenced guard refuses both new scans with the same STATE 3 copy",
+    fencedRoots.includes("STOPPED scanning") && fencedJournals.includes("STOPPED scanning"));
   await c2.ledger.close();
   await c2.records.close();
 

@@ -1,9 +1,13 @@
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spaceKey } from "../src/auth-paths.js";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { serviceLoginStores, serviceLoginStoresReport, assertServiceLoginStore, serviceLoginRecovery } from "../src/service-login-stores.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 if (process.platform === "linux") {
   const root = mkdtempSync(join(tmpdir(), "service-login-stores-"));
@@ -79,6 +83,7 @@ if (process.platform === "linux") {
     assert.throws(serviceLoginStores);
     console.log("PASS tolerant discovery: mixed units, template overrides, proven recovery and duplicate invalidation");
     console.log("PASS service login discovery: legacy product unit, custom unit excluded, source/store pins, physical paths and parser refusals");
+    emitSentinel({ passed: counted.cells(), failed: 0 });
   } finally {
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     rmSync(root, { recursive: true, force: true });

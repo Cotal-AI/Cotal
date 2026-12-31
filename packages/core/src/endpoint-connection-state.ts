@@ -34,12 +34,32 @@ export interface ConnectionState {
   readonly watchDeletePermissions: WeakMap<object, () => IssuedSubjectPermission | undefined>;
   /** Includes detached predecessors until their actual connection reports closed. */
   readonly ownedConnections: Set<NatsConnection>;
-  readonly requestsAwaitingReply: Map<NatsConnection, Set<(error: Error) => void>>;
+  readonly requestsAwaitingReply: Map<NatsConnection, Map<(error: Error) => void, { reply: string; settled: Promise<void> }>>;
+  /** Detached connection owned by the rebuild until its bounded reply wait ends. */
+  retiringConnection?: { nc: NatsConnection; stop: AbortController };
   /** The issuer-bound generation, learned once per connection from the accepted row. */
   issuedGeneration?: string;
+  /** Routing metadata from the last validated agent transport. Not a broker grant. */
+  pluginChannelsEnabled: boolean;
+  pluginChannelEpoch?: number;
   /** Whether the current connection has a binding to report: the last `transport` edge, cleared
    *  when a reconnect is requested on it. Read by {@link nativeConnections}. */
   nativeBound: boolean;
+  /** The durable consumers the current connection bound, by stream and name: the broker's creation
+   *  time of each and the connection that bound it. A copy is answered only for a consumer recorded
+   *  here on the connection the answer goes out on. */
+  boundConsumers: Map<string, { created: string; nc: NatsConnection }>;
+  /** The connection whose bind completed: set where the endpoint announces the connection bound, and
+   *  cleared with the rest of the connection's state, so a bind that failed or is still running never
+   *  has it. */
+  bound?: NatsConnection;
+  /** The NAK that answers each durable copy still waiting on this endpoint, keyed by the consumer
+   *  that delivered it and the message's stream sequence. One entry per message, so a redelivery of
+   *  a message already held replaces its entry instead of adding one, and an entry holds the copy's
+   *  acknowledgement subject rather than its payload. An entry goes when the message is acked through
+   *  any of its delivery handles, and when the handle that owns it naks it. Drained only after pull
+   *  consumers have unsubscribed during a handoff stop (`publishOffline: false`). */
+  pendingDurableNaks: Map<string, () => void>;
 }
 
 /** A state with no connection: every handle unset and every collection empty. */
@@ -48,7 +68,10 @@ export function newConnectionState(): ConnectionState {
     membershipFeedWatches: new Set<MembershipFeedWatch>(),
     watchDeletePermissions: new WeakMap<object, () => IssuedSubjectPermission | undefined>(),
     ownedConnections: new Set<NatsConnection>(),
-    requestsAwaitingReply: new Map<NatsConnection, Set<(error: Error) => void>>(),
+    requestsAwaitingReply: new Map(),
+    pluginChannelsEnabled: false,
     nativeBound: false,
+    boundConsumers: new Map(),
+    pendingDurableNaks: new Map(),
   };
 }

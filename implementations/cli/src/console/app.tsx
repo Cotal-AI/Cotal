@@ -1,7 +1,7 @@
 import { writeSync } from "node:fs";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useApp, useFocusManager, useInput, useStdout } from "ink";
-import { mentionsIn, type CotalEndpoint, type Presence } from "@cotal-ai/core";
+import { mentionsIn, sleepingDmNotice, type CotalEndpoint, type Presence } from "@cotal-ai/core";
 import { useMesh } from "./mesh.js";
 import { attachSeat } from "../commands/agents.js";
 import { detachKey } from "@cotal-ai/workspace/attach";
@@ -42,6 +42,13 @@ type ComposeTarget =
  *  deliberately slow. */
 const PS_POLL_MS = 10_000;
 
+function dmReceipt(ep: CotalEndpoint, lead: string, id: string, name: string): string {
+  const shown = composeName(name, id);
+  const status = ep.getRoster().find((p) => p.card.id === id)?.status;
+  const notice = sleepingDmNotice(status) ?? (status === "offline" ? offlineRecipientNotice(shown) : undefined);
+  return notice ? `${lead}${shown}  ${notice}` : lead + shown;
+}
+
 /**
  * The lazygit-style console: channel tabs · golden-signal tiles · roster · live feed · status bar,
  * plus the NEEDS-YOU rail (`n`), the DM lens (`d`), and the Ctrl+P operator command palette. `useMesh`
@@ -70,7 +77,7 @@ export function App({
   /** Builds the operator's presence peer (root.tsx); absent where the mesh cannot host one. */
   makeParticipant?: () => CotalEndpoint;
 }) {
-  const mesh = useMesh(ep, { tapSubject });
+  const { mesh, discardChatHistory } = useMesh(ep, { tapSubject });
   const { exit } = useApp();
   const { stdout } = useStdout();
   const { focus, focusNext, focusPrevious } = useFocusManager();
@@ -420,23 +427,18 @@ export function App({
     if (!text) return;
     const ok = (label: string) => () => setNotice(label);
     const fail = (e: unknown) => setNotice("send: " + (e as Error).message);
-    // A DM to a peer the roster shows offline at send also says what happens to it.
-    const dmLabel = (lead: string, id: string, name: string) => {
-      const shown = composeName(name, id);
-      return ep.getRoster().find((p) => p.card.id === id)?.status === "offline" ? `${lead}${shown}  ${offlineRecipientNotice(shown)}` : lead + shown;
-    };
     void ensureParticipant().then((ready) => {
       if (!ready) return;
       if (c.kind === "channel")
         void ep.multicast(text, { channel: c.channel, mentions: mentionsIn(text) }).then(ok("→ #" + c.channel)).catch(fail);
-      else if (c.kind === "dm") void ep.unicast(c.toId, text).then(ok(dmLabel("→ ", c.toId, c.toName))).catch(fail);
+      else if (c.kind === "dm") void ep.unicast(c.toId, text).then(ok(dmReceipt(ep, "→ ", c.toId, c.toName))).catch(fail);
       else {
         const e = c.entry;
         const channel = e.delivery === "multicast" && e.channel;
         const send = channel
           ? ep.multicast(text, { channel, replyTo: e.id, mentions: mentionsIn(text) })
           : ep.unicast(e.from.id, text, { replyTo: e.id });
-        void send.then(ok(channel ? "↩ " + composeName(e.from.name, e.from.id) : dmLabel("↩ ", e.from.id, e.from.name))).catch(fail);
+        void send.then(ok(channel ? "↩ " + composeName(e.from.name, e.from.id) : dmReceipt(ep, "↩ ", e.from.id, e.from.name))).catch(fail);
       }
     }, fail); // a participant start that throws before its own catch must not drop the message silently
   };
@@ -482,7 +484,10 @@ export function App({
       );
     } else if (c?.kind === "purge") {
       setNotice(`purging ${c.space}…`);
-      void ctl("purge", {}).then((r) => setNotice(r.ok ? "purged space history" : `purge: ${r.error ?? "failed"}`));
+      void ctl("purge", {}).then((r) => {
+        if (r.ok) discardChatHistory();
+        setNotice(r.ok ? "purged space history" : `purge: ${r.error ?? "failed"}`);
+      });
     } else if (c?.kind === "delchan") {
       // Core's clearChannel with the web's per-action authority (console/control.ts). The tab
       // vanishes on the next channel poll (MeshView rebuilds the list from the broker) and its
@@ -490,7 +495,9 @@ export function App({
       setNotice(`deleting #${c.channel}…`);
       void deleteChannel({ ...controlCtx, space: ep.space }, c.channel).then((r) => {
         if (!r.ok) return setNotice(`delchan: ${r.error}`);
-        setNotice(`deleted #${c.channel} · ${r.purged} messages purged`);
+        discardChatHistory(c.channel);
+        const labels = r.displayLabels === "cleared" ? "cleared" : r.displayLabels === "restored-empty" ? "none (restored store is read-only)" : "none to clear";
+        setNotice(`deleted #${c.channel} · ${r.purged} messages purged · display labels: ${labels}`);
         setActiveChannel((ch) => (ch === c.channel ? null : ch));
       });
     }
@@ -498,7 +505,6 @@ export function App({
 
   useInput(
     (input, key) => {
-      if (helpOpen) return setHelpOpen(false);
       if (detail) {
         if (detail.kind === "agent" && !key.escape && !key.return) return;
         return setDetail(null);
@@ -535,32 +541,21 @@ export function App({
         if (idx < tabs.length) setActiveChannel(tabs[idx]);
       }
     },
-    { isActive: !attachTarget && !palette.active && !newAgent && confirm === null && compose === null },
+    { isActive: !helpOpen && !attachTarget && !palette.active && !newAgent && confirm === null && compose === null },
   );
 
   // Attached: render nothing so Ink releases stdin/stdout to the seat (the suspend effect owns the
   // terminal). App stays mounted, so the observer endpoint + MeshView survive in the background.
   if (attachTarget) return null;
-  if (helpOpen) return <Help focusedId={focusedId} width={size.cols} height={size.rows} />;
+  if (helpOpen) return <Help focusedId={focusedId} width={size.cols} height={size.rows} onClose={() => setHelpOpen(false)} />;
   if (detail) return <Detail ep={ep} target={detail} feed={mesh.feed} width={size.cols} height={size.rows} managed={managed} />;
   if (confirm)
     return (
       <Confirm target={confirm} width={size.cols} height={size.rows} onConfirm={onConfirmed} onCancel={() => setConfirm(null)} />
     );
-  if (railOverlay)
-    return (
-      <NeedsYou
-        waiting={mesh.signals.waiting}
-        boxWidth={size.cols}
-        boxHeight={size.rows}
-        blocked={blocked}
-        onFocus={onFocus}
-        onOpenDetail={openAgent}
-      />
-    );
 
-  return (
-    <Box flexDirection="column" width={size.cols} height={size.rows}>
+  const mainView = (
+    <>
       <Tabs tabs={tabs} active={activeChannel} counts={counts} unread={unread} width={size.cols} />
       <Tiles counts={mesh.signals.counts} stalestLiveTs={mesh.signals.stalestLiveTs} width={size.cols} />
       {mode === "dm" ? (
@@ -670,6 +665,24 @@ export function App({
         onRoster={onRoster}
         width={size.cols}
       />
+    </>
+  );
+  function renderView() {
+    if (railOverlay) return (
+        <NeedsYou
+          waiting={mesh.signals.waiting}
+          boxWidth={size.cols}
+          boxHeight={size.rows}
+          blocked={blocked}
+          onFocus={onFocus}
+          onOpenDetail={openAgent}
+        />
+      );
+    return mainView;
+  }
+  return (
+    <Box flexDirection="column" width={size.cols} height={size.rows}>
+      {renderView()}
       {palette.active || newAgent ? <Box position="absolute" width={size.cols} height={size.rows}
         alignItems="center" justifyContent="center">
         {newAgent ? <NewAgent space={ep.space} width={size.cols} height={size.rows}
@@ -678,7 +691,7 @@ export function App({
           onClose={() => setNewAgent(false)}
           onBack={() => { setNewAgent(false); setPalette({ active: true, query: "" }); }} />
           : <CommandPalette active query={palette.query} snapshot={mesh} canWrite={!!canWrite}
-            canControl={!!canControl} width={size.cols} readManaged={readPaletteAgents}
+            canControl={!!canControl} canBack={!!onBack} width={size.cols} readManaged={readPaletteAgents}
             onChange={(query) => setPalette({ active: true, query })} onRun={runPaletteLine}
             onNewAgent={() => { setPalette({ active: false, query: "" }); setNewAgent(true); }}
             onCancel={() => setPalette({ active: false, query: "" })} />}

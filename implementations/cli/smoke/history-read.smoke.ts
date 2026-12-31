@@ -2,7 +2,8 @@
  * `cotal history [channel]` on the structured output contract, against brokers this suite owns. Real
  * agents post to channels and DM each other; the CLI child reads with its own one-shot credential.
  * Covers one channel and every channel, `--limit`, `--since` by sequence and by time, `--from` and
- * `--grep`, `--dms`, the usage refusals, a credential that may not read history, writes an observer
+ * `--grep`, `--dms`, the usage refusals, a credential that may not read history and the telemetry
+ * of a grant refusal (sent only to a local sink), writes an observer
  * credential may not make, one another space's
  * account issued (also with `--server`, when that space is registered here at another address),
  * `--follow` as NDJSON
@@ -18,9 +19,9 @@
  *
  * Run: pnpm smoke:history-read
  */
-import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { execFile, spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { connect as connectTcp, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -41,6 +42,8 @@ import {
   dialerFor,
   dmStream,
   idFromCreds,
+  HISTORY_READERS,
+  historyReaderConsumer,
   isReachable,
   mintCreds,
   mintLifecycleUid,
@@ -55,11 +58,12 @@ import {
   unicastSubject,
   type ChannelRegistryRead,
 } from "@cotal-ai/core";
-import { awaitBrokerReady, createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
+import { awaitBrokerReady, createSuite, killAndAwaitExit, openTelemetryIntake, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, clearCurrent, recordMesh, removeMesh, saveSpaceAuth, setCurrent } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { execWords } from "../src/lib/exec-words.js";
-import { clean, nodePty } from "./_console-pty.js";
+import { clean, nodePty, screen } from "./_console-pty.js";
 import { credentialEnded } from "../src/lib/connect.js";
 import { MAX_BUFFER } from "@cotal-ai/workspace/chat";
 
@@ -103,7 +107,8 @@ writeFileSync(openConfig, openServerConfig({ transport: { kind: "plaintext" }, p
 const openBroker = spawn("nats-server", ["-c", openConfig], { stdio: "ignore" });
 const releaseOpenBroker = teardownOnSignal(openBroker, openStore);
 
-const home = mkdtempSync(join(tmpdir(), "cotal-history-home-"));
+// The physical path: macOS reaches its temp folder through /var, a link, and cotal refuses a root it reads through one.
+const home = mkdtempSync(join(realpathSync.native(tmpdir()), "cotal-history-home-"));
 const releaseHome = teardownPathOnSignal(home);
 mkdirSync(join(home, ".cotal"), { recursive: true, mode: 0o700 });
 const xdg = join(home, "xdg");
@@ -118,7 +123,8 @@ mkdirSync(join(shell, ".cotal"), { recursive: true });
 const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_") || key === "FORCE_COLOR" || key === "NO_COLOR") delete cleanEnv[key];
 // Usage telemetry is off: in a fresh home on a terminal it would also print its one-time notice.
-const isolatedEnv: NodeJS.ProcessEnv = { ...cleanEnv, HOME: home, USERPROFILE: home, TMPDIR: home, COTAL_HOME: join(home, ".cotal"), XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off" };
+// The checks that turn it on write its settings to the user's folder, which Windows finds through LOCALAPPDATA.
+const isolatedEnv: NodeJS.ProcessEnv = { ...cleanEnv, HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, "AppData", "Local"), TMPDIR: home, COTAL_HOME: join(home, ".cotal"), XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off" };
 
 const run = (args: string[], cwd = shell, extra: NodeJS.ProcessEnv = {}, timeout = 120_000): Promise<{ status: number; stdout: string; stderr: string; envelope?: Envelope }> =>
   new Promise((resolve) => {
@@ -130,6 +136,147 @@ const run = (args: string[], cwd = shell, extra: NodeJS.ProcessEnv = {}, timeout
   });
 const shown = (r: { status: number; stdout: string; stderr: string }) => ({ status: r.status, stdout: r.stdout.slice(0, 1500), stderr: r.stderr.slice(0, 600) });
 const texts = (r: { envelope?: Envelope }) => (r.envelope?.result?.items ?? []).map((i) => i.text);
+const quotedChannel = (name: string) => process.platform === "win32" ? `"#${name}"` : `'#${name}'`;
+
+async function checkHistoryDamageScope(alternate: string[]): Promise<void> {
+  const root = mkdtempSync(join(home, "damage-root-")), machine = mkdtempSync(join(home, "damage-home-"));
+  mkdirSync(join(root, ".cotal"));
+  writeFileSync(join(root, ".cotal", "nats.pid"), `${openBroker.pid}\n`);
+  writeFileSync(join(root, ".cotal", "nats.log"), `[${openBroker.pid}] 2026/10/25 01:28:58.973104 [WRN] Filestore [CHAT_${openSpace}] indexCacheBuf corrupt fixture record\n`, { mode: 0o600 });
+  const prior = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = machine;
+  try { recordMesh({ space: openSpace, root, server: openServers, origin: "up", mode: "open", ts: new Date().toISOString() }); }
+  finally { if (prior === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prior; }
+  for (const [label, target, warned] of [["recorded address", ["--space", openSpace, "--server", `${openServers}/`], true], ["alternate address", alternate, false]] as const) {
+    const r = await run(["history", "general", "--json", ...target], root, { COTAL_HOME: machine });
+    check(`history at the ${label} ${warned ? "includes" : "excludes"} the local broker's damage warning`,
+      r.status === 0 && r.envelope?.result?.kind === "history" && r.envelope.warnings.some(w => w.code === "STORE_DAMAGE_LOGGED") === warned, shown(r));
+  }
+}
+
+async function checkHistoryReaderDial(): Promise<void> {
+  let connections = 0;
+  let forwarded = Infinity;
+  let holdRead = false;
+  let closeAtSignIn = false;
+  let heldRead = 0;
+  const readSubject = `$JS.API.CONSUMER.CREATE.${chatStream(openSpace)}`;
+  const peers = new Set<Socket>();
+  const relay = createServer(socket => {
+    connections++;
+    peers.add(socket);
+    socket.on("error", () => {});
+    socket.once("close", () => peers.delete(socket));
+    if (forwarded-- <= 0) {
+      if (closeAtSignIn) {
+        socket.write('INFO {"server_id":"closing","version":"2.14.0","proto":1,"headers":true,"max_payload":1048576}\r\n');
+        socket.once("data", () => socket.end());
+      } else socket.resume();
+      return;
+    }
+    const upstream = connectTcp(openPort, "127.0.0.1");
+    upstream.on("error", () => socket.destroy());
+    upstream.once("close", () => socket.destroy());
+    socket.once("close", () => upstream.destroy());
+    upstream.pipe(socket);
+    if (!holdRead) { socket.pipe(upstream); return; }
+    let tail = "";
+    let held = false;
+    socket.on("data", (chunk: Buffer) => {
+      if (held) return;
+      const pending = tail + chunk.toString("latin1");
+      if (pending.includes(readSubject)) { heldRead++; held = true; return; }
+      // The ASCII subject can straddle TCP chunks. Keep only the possible prefix.
+      tail = pending.slice(1 - readSubject.length);
+      upstream.write(chunk);
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    relay.once("error", reject);
+    relay.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = relay.address();
+    if (!address || typeof address === "string") throw new Error("the history fixture relay did not bind a TCP port");
+    const target = ["--space", openSpace, "--server", `nats://127.0.0.1:${address.port}`];
+    const args = ["history", "general", "--json", ...target];
+    const healthy = await run(args);
+    check("history reads through a healthy relay after both preflights", healthy.status === 0 && healthy.envelope?.result?.kind === "history" && connections === 3, shown(healthy));
+    connections = 0;
+    holdRead = true;
+    const timedOut = await run(args, shell, {}, 45_000);
+    holdRead = false;
+    check("a post-connect history request timeout is a failed read with a retry, not a dial refusal or an empty result",
+      connections === 3 && heldRead === 1 && timedOut.status === 5 && timedOut.envelope?.outcome === "failed" && timedOut.envelope.result === null &&
+      timedOut.envelope.error?.code === "OPERATION_FAILED" && timedOut.envelope.error.message === "the history read timed out after connecting to the broker" &&
+      timedOut.envelope.error.remedy === "Check the broker connection, then retry.", { connections, heldRead, ...shown(timedOut) });
+    connections = 0;
+    // The command's target preparation and connectOrThrow each preflight; only its reader sees silence.
+    forwarded = 2;
+    const stalled = await run(args, shell, {}, 45_000);
+    check("a timed-out history reader connection returns unavailable without a read result",
+      connections === 3 && stalled.status === 2 && stalled.envelope?.outcome === "refused" && stalled.envelope.result === null &&
+      (stalled.envelope.target as { space?: string } | null)?.space === openSpace && stalled.envelope.error?.code === "TARGET_UNAVAILABLE" &&
+      stalled.envelope.error.message === "the history reader's broker connection timed out", { connections, ...shown(stalled) });
+    connections = 0;
+    forwarded = 2;
+    const members = await run(["channel", "members", "general", "--json", ...target], shell, {}, 45_000);
+    const memberTarget = members.envelope?.target as { space?: string; channel?: string } | null | undefined;
+    check("a timed-out membership reader connection returns unavailable without a census",
+      connections === 3 && members.status === 2 && members.envelope?.outcome === "refused" && members.envelope.result === null &&
+      memberTarget?.space === openSpace && memberTarget.channel === "general" && members.envelope.error?.code === "TARGET_UNAVAILABLE" &&
+      members.envelope.error.message === "the membership reader's broker connection timed out", { connections, ...shown(members) });
+    for (const fixture of [
+      { label: "history follow", words: ["history", "general", "--follow"], stream: "history", status: 2,
+        code: "TARGET_UNAVAILABLE", reason: "setup-failed", message: stalled.envelope?.error?.message },
+      { label: "watch", words: ["watch"], stream: "watch", status: 2, code: "TARGET_UNAVAILABLE", reason: "observer-failed",
+        message: "the observer's broker connection timed out" },
+      { label: "membership follow", words: ["channel", "members", "general", "--follow"], stream: "membership", status: 2,
+        code: "TARGET_UNAVAILABLE", reason: "setup-failed", message: members.envelope?.error?.message },
+    ]) {
+      connections = 0;
+      forwarded = 2;
+      const followed = await run([...fixture.words, "--json", ...target], shell, {}, 45_000);
+      const records = followed.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as {
+        type: string; stream: string; target: { space?: string }; data: { code?: string; message?: string; reason?: string };
+      });
+      check(`${fixture.label} exits after its setup failure without waiting for the silent socket to close`,
+        connections === 3 && followed.status === fixture.status && followed.stderr === "" && records.map(record => record.type).join() === "error,end" &&
+        records.every(record => record.stream === fixture.stream && record.target.space === openSpace) && records[0]?.data.code === fixture.code &&
+        (fixture.message === undefined || records[0]?.data.message === fixture.message) && records[1]?.data.reason === fixture.reason,
+        { connections, ...shown(followed) });
+    }
+    // The reader's broker greets it and then closes the connection without admitting or refusing it.
+    closeAtSignIn = true;
+    for (const [label, words, reader] of [
+      ["history reader", ["history", "general"], "the history reader's"],
+      ["membership reader", ["channel", "members", "general"], "the membership reader's"],
+      ["watch", ["watch"], "the observer's"],
+    ] as const) {
+      connections = 0;
+      forwarded = 2;
+      const closed = await run([...words, "--json", ...target], shell, {}, 45_000);
+      const error = label === "watch"
+        ? (JSON.parse(closed.stdout.split("\n")[0] || "{}") as { data?: { code?: string; message?: string } }).data : closed.envelope?.error;
+      check(`a ${label} connection closed before it was admitted returns unavailable`,
+        connections === 3 && closed.status === 2 && error?.code === "TARGET_UNAVAILABLE" &&
+        error.message === `${reader} broker connection closed before it was admitted`, { connections, ...shown(closed) });
+    }
+    closeAtSignIn = false;
+    connections = 0;
+    forwarded = 2;
+    const plain = await run(["watch", "--plain", ...target], shell, {}, 45_000);
+    check("plain watch prints its setup failure and exits while the reader socket is still held",
+      connections === 3 && plain.status === 2 && plain.stdout.includes(openSpace) &&
+      plain.stderr.includes("Observer error: the observer's broker connection timed out") &&
+      plain.stderr.includes("Observer ended. No agent stop request was sent."), { connections, ...shown(plain) });
+    forwarded = Infinity;
+    await checkHistoryDamageScope(target);
+  } finally {
+    for (const socket of peers) socket.destroy();
+    await new Promise<void>(resolve => relay.close(() => resolve()));
+  }
+}
 
 async function checkDottedHistory(): Promise<void> {
   const dotted = "a.".repeat(2047) + "bc";
@@ -196,6 +343,27 @@ async function checkChannelReplayRetry(): Promise<void> {
       && read === `cotal channel show ${name} --space ${openSpace} --json`
       && shownAgain?.status === 0 && entry(shownAgain)?.replay === false,
     { show: shown(show), shownAgain: shownAgain && shown(shownAgain) });
+
+  const explicitScope = ["--space", openSpace, "--server", openServers, "--json"];
+  const leading = await run(["channel", "set", "--replay", "off", "true", "--desc", "replay probe", ...explicitScope]);
+  const retry = /^run `(.+)`$/.exec(leading.envelope?.error?.remedy ?? "")?.[1];
+  const savedLeading = retry ? await run(execWords(retry).slice(1)) : undefined;
+  const target = await run(["channel", "show", "true", ...explicitScope]);
+  const other = await run(["channel", "show", "off", ...explicitScope]);
+  const entries = (r: Awaited<ReturnType<typeof run>>) =>
+    (r.envelope?.result as unknown as { registry?: ChannelRegistryRead } | undefined)?.registry?.channels;
+  check("a replay flag before a boolean-like channel retries the intended channel and replay setting",
+    leading.status === 1 && leading.envelope?.error?.code === "USAGE_INVALID"
+      && retry === `cotal channel set true --no-replay --desc 'replay probe' --space ${openSpace} --server ${openServers} --json`
+      && savedLeading?.status === 0 && savedLeading.envelope?.outcome === "ok"
+      && target.status === 0 && entries(target)?.true?.replay === false && entries(target)?.true?.description === "replay probe"
+      && other.status === 0 && JSON.stringify(entries(other)) === "{}",
+    { leading: shown(leading), retry, saved: savedLeading && shown(savedLeading), target: shown(target), other: shown(other) });
+
+  const ambiguous = await run(["channel", "set", "true", "off", "--replay", ...explicitScope]);
+  check("a boolean word not following the replay flag gets guidance without naming a channel to edit",
+    ambiguous.status === 1 && ambiguous.envelope?.error?.code === "USAGE_INVALID"
+      && ambiguous.envelope.error.remedy?.startsWith("name one channel") === true, shown(ambiguous));
 }
 
 async function checkFollowUsageRefusals(): Promise<void> {
@@ -211,6 +379,10 @@ async function checkFollowUsageRefusals(): Promise<void> {
     const server = `nats://127.0.0.1:${address.port}`;
     const historyTarget = { space: null, channel: "general", dms: false };
     const membershipTarget = { space: "triage", channel: "volume.posts" };
+    const recordsFrom = (stdout: string) => stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
+      schemaVersion?: number; stream?: string; type?: string; target?: Record<string, unknown>;
+      data?: { code?: string; message?: string; remedy?: string; reason?: string; lastAsOf?: number | null };
+    });
     for (const { base, invalid, stream, target, followAfter } of [
       { base: ["history", "--json"], invalid: ["--limit", "0"], stream: "history", target: { ...historyTarget, channel: null } },
       { base: ["history", "general", "--json"], invalid: ["--limit"], stream: "history", target: historyTarget, followAfter: true },
@@ -221,10 +393,7 @@ async function checkFollowUsageRefusals(): Promise<void> {
       const args = [...base, "--server", server];
       const finite = await run([...args, ...invalid]);
       const followed = await run(followAfter ? [...args, ...invalid, "--follow"] : [...args, "--follow", ...invalid]);
-      const records = followed.stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
-        schemaVersion?: number; stream?: string; type?: string; target?: Record<string, unknown>;
-        data?: { code?: string; message?: string; remedy?: string; reason?: string; lastAsOf?: number | null };
-      });
+      const records = recordsFrom(followed.stdout);
       const error = finite.envelope?.error;
       check(`${stream} ${invalid.join(" ")} refuses with a receipt for finite reads and error then end for follows`,
         finite.status === 1 && finite.stderr === "" && finite.envelope?.command === (stream === "history" ? "history" : "channel")
@@ -236,6 +405,20 @@ async function checkFollowUsageRefusals(): Promise<void> {
           && records[0]?.data?.code === error.code && records[0]?.data?.message === error.message && records[0]?.data?.remedy === error.remedy
           && records[1]?.data?.reason === "setup-failed" && (stream !== "membership" || records[1].data.lastAsOf === null),
         { follow: shown(followed), finite: shown(finite), connections });
+    }
+    for (const name of ["general", "#true"]) {
+      const followed = await run(["channel", "members", "--replay", "off", name, "--follow", "--space", "triage", "--server", server, "--json"]);
+      const records = recordsFrom(followed.stdout);
+      const retryName = name === "general" ? name : "'#true'";
+      check(`membership follow after a leading replay value names ${name} in its error and end records`,
+        followed.status === 1 && followed.stderr === "" && connections === 0
+          && records.map((record) => record.type).join() === "error,end"
+          && records.every((record) => record.schemaVersion === 1 && record.stream === "membership"
+            && record.target?.space === "triage" && record.target?.channel === name.replace(/^#/, ""))
+          && records[0]?.data?.code === "USAGE_INVALID"
+          && records[0]?.data?.remedy === `run \`cotal channel members ${retryName} --follow --space triage --server ${server} --json\``
+          && records[1]?.data?.reason === "setup-failed" && records[1].data.lastAsOf === null,
+        { follow: shown(followed), connections });
     }
     for (const args of [["history", "--json", "--limit", "--", "--follow"], ["history", "clear", "--json", "--follow", "--limit"],
       ["channel", "show", "volume.posts", "--json", "--follow", "--creds"]]) {
@@ -307,9 +490,24 @@ async function checkEventShapedChannelHistory(): Promise<void> {
   }
 }
 
+async function checkGreekSigmaHistory(): Promise<void> {
+  const target = ["--space", openSpace, "--server", openServers, "--json"];
+  const saved = await run(["channel", "set", "greek", "--desc", "Filter demo", ...target]);
+  const sent = await run(["send", "-c", "greek", "ΟΣ", ...target]);
+  check("fixture: the Greek channel accepts a post", saved.status === 0 && sent.status === 0,
+    { saved: shown(saved), sent: shown(sent) });
+  for (const sigma of ["Σ", "σ", "ς"]) {
+    const history = await run(["history", "greek", "--grep", sigma, ...target]);
+    check(`history --grep ${sigma} matches the retained word-final sigma`,
+      history.status === 0 && history.stderr === "" && history.envelope?.result?.window.read === 1
+        && texts(history).length === 1 && texts(history)[0] === "ΟΣ",
+      shown(history));
+  }
+}
+
 /** A follow child: its stdout lines as they arrive, and a way to wait for one. */
-function follow(args: string[]) {
-  const child = spawn(process.execPath, [BIN, ...args], { cwd: shell, env: isolatedEnv, stdio: ["ignore", "pipe", "pipe"] });
+function follow(args: string[], env = isolatedEnv) {
+  const child = spawn(process.execPath, [BIN, ...args], { cwd: shell, env, stdio: ["ignore", "pipe", "pipe"] });
   const lines: string[] = [];
   let buffered = "";
   let stderr = "";
@@ -330,6 +528,57 @@ function follow(args: string[]) {
     return false;
   };
   return { child, lines, exited, until, stderr: () => stderr };
+}
+
+async function checkPluginHistory(): Promise<void> {
+  const fixture = await startEnabledPluginSpace();
+  const { space, servers, channel, hiddenChannel, chatChannel } = fixture;
+  try {
+    const writer = await fixture.mintAgent({ post: [channel, hiddenChannel, chatChannel] });
+    const publisher = fixture.endpoint({ creds: writer.creds, lifecycleUid: writer.lifecycleUid, channels: [],
+      consume: false, registerPresence: false, watchPresence: false, card: { kind: "agent", name: "poster" } });
+    await publisher.start();
+    const reader = await fixture.mintAgent({ read: [channel] });
+    const file = join(home, "thread-reader.creds");
+    writeFileSync(file, reader.creds, { mode: 0o600 });
+    const scope = ["--space", space, "--server", servers, "--creds", file, "--json"];
+    await publisher.multicast("ordinary post", { channel: chatChannel });
+    await publisher.multicast("outside grant", { channel: hiddenChannel });
+    const kept = await publisher.multicast("retained thread post", { channel });
+    const snapshot = await run(["history", channel, ...scope]);
+    const report = snapshot.envelope?.result;
+    check("named plugin history uses the scoped reader without a CHAT position or retention report",
+      snapshot.status === 0 && report?.items.length === 1 && report.items[0].id === kept.id &&
+      report.items[0].seq === null && report.retention === null, shown(snapshot));
+    const numeric = await run(["history", channel, "--since", "1", ...scope]);
+    check("a CHAT cursor cannot select plugin history", numeric.status === 1 && numeric.envelope?.error?.code === "USAGE_INVALID", shown(numeric));
+    const denied = await run(["history", hiddenChannel, ...scope]);
+    check("an unrelated plugin thread is refused without returning its post", denied.status === 2 &&
+      denied.envelope?.error?.code === "PERMISSION_DENIED" && !denied.stdout.includes("outside grant"), shown(denied));
+    const all = await run(["history", ...scope]);
+    check("history discovery shows only the explicitly readable thread",
+      all.envelope?.result?.channels.includes(channel) === true && texts(all).includes("retained thread post") &&
+      !all.stdout.includes(hiddenChannel) && !all.stdout.includes("ordinary post"), shown(all));
+    const chatOnly = await fixture.mintAgent({ read: [">"] });
+    const chatFile = join(home, "chat-reader.creds");
+    writeFileSync(chatFile, chatOnly.creds, { mode: 0o600 });
+    const chatScope = ["--space", space, "--server", servers, "--creds", chatFile, "--json"];
+    const ordinary = await run(["history", chatChannel, ...chatScope]);
+    const isolated = await run(["history", channel, ...chatScope]);
+    check("a CHAT wildcard reads ordinary history but does not select plugin history",
+      texts(ordinary).includes("ordinary post") && isolated.status === 2 &&
+      isolated.envelope?.error?.code === "PERMISSION_DENIED" && !isolated.stdout.includes(kept.id), shown(isolated));
+    const live = follow(["history", channel, "--follow", ...scope]);
+    try {
+      await live.until((line) => line.includes('"type":"snapshot"') || line.includes('"type":"error"'));
+      const ready = live.lines.some((line) => line.includes('"type":"snapshot"') && line.includes(kept.id));
+      await publisher.multicast("outside live", { channel: hiddenChannel });
+      const fresh = await publisher.multicast("live thread post", { channel });
+      check("a plugin follow continues on its own thread after the retained snapshot", ready &&
+        await live.until((line) => line.includes('"type":"event"') && line.includes(fresh.id)) &&
+        !live.lines.some((line) => line.includes("outside live")), live.lines);
+    } finally { await killAndAwaitExit(live.child, "SIGINT"); }
+  } finally { await fixture.close(); }
 }
 
 async function checkWatchHistoryHint(watchedSpace: string): Promise<void> {
@@ -360,6 +609,40 @@ async function checkWatchHistoryHint(watchedSpace: string): Promise<void> {
   const history = await run(execWords(hint.replace(/^(?:pnpm )?cotal /, "")));
   check("the printed history command returns the full post from the watched space",
     history.status === 0 && targetSpace(history) === watchedSpace && texts(history).includes(text), shown(history));
+}
+
+async function checkReplyHistory() {
+  const target = ["--space", openSpace];
+  const channel = "reply-linkage";
+  const args = ["history", channel, "--json", "--grep", "reply linkage", ...target];
+  const send = async (text: string, parent?: string) => {
+    const sent = await run(["send", "-c", channel, text, "--json", ...target, ...(parent ? ["--reply-to", parent] : [])]);
+    const id = (sent.envelope?.result as { messageId?: string } | undefined)?.messageId;
+    if (sent.status !== 0 || !id) throw new Error(`reply-history fixture could not send: ${sent.stderr}`);
+    return id;
+  };
+  const parent = await send("reply linkage original");
+  const reply = await send("reply linkage retained", parent);
+  const pageMatches = (items: Array<Item & { replyTo?: string }>) =>
+    items.some(item => item.id === parent && !("replyTo" in item)) &&
+    items.some(item => item.id === reply && item.replyTo === parent);
+  const finite = await run(args);
+  check("finite history preserves the reply parent and omits it on the original",
+    finite.status === 0 && pageMatches(finite.envelope?.result?.items ?? []), shown(finite));
+  const live = follow([...args, "--follow"]);
+  const parse = (line: string) => JSON.parse(line) as { type: string; data: Item & { items?: Item[]; replyTo?: string } };
+  try {
+    const ready = await live.until(line => parse(line).type === "snapshot");
+    const snapshot = live.lines.map(parse).find(record => record.type === "snapshot");
+    check("the follow snapshot preserves the reply parent and omits it on the original",
+      ready && pageMatches(snapshot?.data.items ?? []), snapshot);
+    const id = await send("reply linkage live", parent);
+    const seen = await live.until(line => parse(line).type === "event" && parse(line).data.id === id);
+    const event = live.lines.map(parse).find(record => record.type === "event" && record.data.id === id);
+    check("the follow event preserves the reply parent", seen && event?.data.replyTo === parent, event);
+  } finally {
+    await killAndAwaitExit(live.child, "SIGINT");
+  }
 }
 
 async function checkFollowResume(alice: CotalEndpoint, bob: CotalEndpoint, timestamp: string) {
@@ -404,6 +687,7 @@ async function checkFollowResume(alice: CotalEndpoint, bob: CotalEndpoint, times
 
 const endpoints: CotalEndpoint[] = [];
 let provisioner: CotalEndpoint | undefined;
+let signalIntake: Awaited<ReturnType<typeof openTelemetryIntake>> | undefined;
 try {
   for (const s of [servers, openServers]) {
     let ready = false;
@@ -413,6 +697,7 @@ try {
     }
     check(`control: the owned broker at ${s} is ready`, ready, s);
   }
+  await checkPluginHistory();
   // Nothing has provisioned history on the open broker yet.
   const empty = await run(["history", "clear", "--server", openServers, "--yes", "--plain"]);
   check("history clear on a fresh open broker reports zero and names the absent chat stream",
@@ -429,6 +714,7 @@ try {
   await setupSpaceStreams({ servers, space, creds: provisionerCreds });
   await seedChannelRegistry({ servers, space, creds: provisionerCreds, file: { channels: { general: { replay: true, replayWindow: "24h" }, ops: { replay: false } } } });
   await setupSpaceStreams({ servers: openServers, space: openSpace });
+  await checkHistoryReaderDial();
   await setupSpaceStreams({ servers: openServers, space: dottedSpace });
   const watchedSpace = `histwatch-${randomUUID().slice(0, 8)}`;
   await setupSpaceStreams({ servers: openServers, space: watchedSpace });
@@ -494,6 +780,25 @@ try {
 
   const all = await run(["history", "--json"]);
   check("history with no channel reads every channel, newest last", JSON.stringify(texts(all)) === JSON.stringify(["deploy started", "looks good", "paging ops", "deploy finished"]) && all.envelope?.result?.items[2]?.channel === "ops", texts(all));
+
+  for (const names of [["general"], ["general", "ops"]]) {
+    const id = newIdentity(), file = join(home, `named-${names.length}.creds`);
+    const { pub, sub } = credsClaims(await mintCreds(auth, id, "observer")).nats!;
+    const create = `$JS.API.CONSUMER.CREATE.${chatStream(space)}`;
+    const allow = (pub?.allow ?? []).filter(route => route !== create && !route.startsWith(`${create}.`));
+    for (let slot = 0; slot < HISTORY_READERS; slot++) for (const ch of names)
+      allow.push(`${create}.${historyReaderConsumer(id.id, slot)}.${chatSubject(space, "*", "*", ch)}`);
+    const signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
+    try {
+      const jwt = await encodeUser("observer", fromPublic(id.id), fromPublic(auth.account.pub), { pub: { ...pub, allow }, sub }, { signer, exp: Math.floor(Date.now() / 1000) + 60 });
+      writeFileSync(file, credsFromJwt(jwt, id), { mode: 0o600 });
+    } finally { signer.clear(); }
+    const read = await run(["history", "--creds", file, "--space", space, "--server", servers, "--json"]);
+    const partial = names.length === 1;
+    check(`an all-channel read uses ${names.length} named history grants and keeps stream order`,
+      read.status === (partial ? 4 : 0) && read.envelope?.warnings.some(w => w.code === "CHANNELS_DENIED") === partial &&
+      JSON.stringify(read.envelope?.result?.items) === JSON.stringify((partial ? general : all).envelope?.result?.items), shown(read));
+  }
 
   const two = await run(["history", "general", "--limit", "2", "--json"]);
   check("--limit 2 keeps the two newest and says older ones are retained", JSON.stringify(texts(two)) === JSON.stringify(["looks good", "deploy finished"]) && two.envelope?.result?.window.olderRetained === true, two.envelope?.result);
@@ -576,6 +881,21 @@ try {
 
   const unavailable = `nats://127.0.0.1:${await pickFreePort()}`;
   await checkUnreachableHistoryFollow(unavailable);
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const root = mkdtempSync(join(home, "mode-read-"));
+    const dir = join(root, ".cotal", "auth");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const args = ["history", "general", "--json", "--space", space, "--server", unavailable, "--creds", join(root, "absent.creds")];
+    try {
+      chmodSync(dir, 0);
+      const refused = await run(args, root);
+      check("an unreadable local authentication mode refuses before reading the missing credential",
+        refused.status === 2 && refused.envelope?.error?.code === "PERMISSION_DENIED" && refused.envelope.error.message.includes("authentication mode")
+          && (refused.envelope.target as { root?: string })?.root === realpathSync(root) && Boolean(refused.envelope.error.remedy), shown(refused));
+    } finally { chmodSync(dir, 0o700); }
+    const missing = await run(args, root);
+    check("a readable empty mode directory reaches the missing credential refusal", missing.status === 2 && missing.envelope?.error?.code === "TARGET_NOT_FOUND", shown(missing));
+  }
   const tooOld = await run(["history", "--since", "999999999999999999999999999999999999999999999999d", "--server", unavailable, "--json"]);
   check("an unrepresentable --since age is a usage error before connecting", tooOld.status === 1 && tooOld.envelope?.error?.code === "USAGE_INVALID", shown(tooOld));
   // A value that starts with a dash used to be refused by the parser as "ambiguous", and a channel
@@ -671,12 +991,28 @@ try {
   // An agent's credential reads one channel at a time through its own history consumer, and a
   // channel its grant leaves out is refused with the grant it holds.
   const agentCreds = join(home, "agent.creds");
-  writeFileSync(agentCreds, await provisionAgent(provisioner, auth, newIdentity(), { lifecycleUid: mintLifecycleUid(), subscribe: [], allowSubscribe: ["general"], allowPublish: ["general"] }), { mode: 0o600 });
+  const historyAgent = newIdentity(), agentUid = mintLifecycleUid();
+  const agentCredential = await provisionAgent(provisioner, auth, historyAgent, { lifecycleUid: agentUid, subscribe: [], allowSubscribe: ["general"], allowPublish: ["general"] });
+  writeFileSync(agentCreds, agentCredential, { mode: 0o600 });
+  const historyGrant = `$JS.API.CONSUMER.CREATE.CHAT_${space}.chathist_local-${historyAgent.id}-${agentUid}.cotal.${space}.chat.*.*.general`;
   const byAgent = await run(["history", "general", "--json", "--creds", agentCreds]);
-  check("an agent credential whose grant names #general reads it", byAgent.status === 0 && JSON.stringify(texts(byAgent)) === JSON.stringify(["deploy started", "looks good", "deploy finished"]), shown(byAgent));
+  check("an agent credential reads #general through its exact stored history grant",
+    credsClaims(agentCredential).nats?.pub?.allow?.includes(historyGrant) === true && byAgent.status === 0 && JSON.stringify(texts(byAgent)) === JSON.stringify(["deploy started", "looks good", "deploy finished"]), shown(byAgent));
   const outside = await run(["history", "ops", "--json", "--creds", agentCreds]);
   check("a channel its grant leaves out is PERMISSION_DENIED, quoting the grant it holds",
     outside.status === 2 && outside.envelope?.error?.code === "PERMISSION_DENIED" && outside.envelope.error.message === `this credential may not read #ops in ${space}: its history grant is #general`, shown(outside));
+  // Its telemetry, sent only to a local sink, keeps the code and names no space or channel in any field.
+  const grantIntake = await openTelemetryIntake();
+  try {
+    const measured = await run(["history", "ops", "--json", "--creds", agentCreds], shell, { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: grantIntake.url });
+    await grantIntake.waitForCommand(0, row => row.command === "history");
+    const events = grantIntake.received.filter(row => row.event === "command" && row.command === "history");
+    const event = events[0], sent = JSON.stringify(grantIntake.received);
+    check("a grant refusal's telemetry is PERMISSION_DENIED with fixed text and no space, requested channel or granted channel",
+      measured.status === 2 && events.length === 1 && event?.outcome === "refused" && event.errorCode === "PERMISSION_DENIED" && event.exitCode === 2 &&
+        event.errorMessage === "the credential may not read the requested channel" && event.errorStack === null &&
+        !sent.includes(space) && !/\bops\b/.test(sent) && !/\bgeneral\b/.test(sent), { event, run: shown(measured) });
+  } finally { grantIntake.server.close(); }
   const everyAgent = await run(["history", "--json", "--creds", agentCreds]);
   check("with no channel named, it reads #general and names #ops as denied, quoting the grant",
     everyAgent.status === 4 && JSON.stringify(texts(everyAgent)) === JSON.stringify(["deploy started", "looks good", "deploy finished"]) &&
@@ -694,6 +1030,12 @@ try {
   const observer = join(home, "observer.creds");
   writeFileSync(observer, await mintCreds(auth, newIdentity(), "observer"), { mode: 0o600 });
   const asObserver = ["--creds", observer, "--space", space, "--server", servers, "--json"];
+  const restrictedDms = await run(["history", "--dms", ...asObserver]);
+  check("history --dms keeps readable chat and reports a refused DM read as partial",
+    restrictedDms.status === 4 && restrictedDms.envelope?.completeness === "partial" &&
+    restrictedDms.envelope.warnings.filter((w) => w.code === "DM_STREAM_UNREAD").length === 1 &&
+    restrictedDms.envelope.warnings.some((w) => w.code === "DM_STREAM_UNREAD" && /^direct-message history could not be read:.*permissions? violation/i.test(w.message)) &&
+    texts(restrictedDms).includes("deploy started") && !texts(restrictedDms).includes("a private note"), shown(restrictedDms));
   const deniedWrites: [string, string[], RegExp][] = [
     ["channel set", ["channel", "set", "general", "--desc", "x"], /^this observer credential may not write channel metadata in \S+, so nothing was saved: Permissions Violation/],
     ["channel remove", ["channel", "remove", "general", "--yes"], /^this observer credential may not remove channel metadata in \S+, so nothing was removed: Permissions Violation/],
@@ -707,7 +1049,9 @@ try {
   }
 
   // ── --follow ────────────────────────────────────────────────────────────────────────────────────
-  const f = follow(["history", "general", "--since", "0", "--follow", "--json"]);
+  signalIntake = await openTelemetryIntake();
+  const measured = { ...isolatedEnv, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: signalIntake.url };
+  const f = follow(["history", "general", "--since", "0", "--follow", "--json"], measured);
   const snap = await f.until((l) => l.includes('"type":"snapshot"'));
   const records = () => f.lines.map((l) => JSON.parse(l) as { schemaVersion: number; stream: string; type: string; data: { text?: string; reason?: string; items?: Item[] } });
   check("--follow --json starts with one snapshot record of the window", snap && records()[0]?.type === "snapshot" && records()[0]?.stream === "history" && records()[0]?.schemaVersion === 1 && records()[0]?.data.items?.length === 3, { lines: f.lines.slice(0, 2), stderr: f.stderr() });
@@ -731,9 +1075,11 @@ try {
   const live = records().find((r) => r.type === "event");
   check("a sequence cutoff applies only to the snapshot, whose items carry their sequence",
     records()[0]?.data.items?.every((item) => typeof item.seq === "number") === true && live !== undefined && !("seq" in live.data), { snapshot: records()[0]?.data.items?.map((item) => item.seq), event: live?.data });
+  // Windows ends a process outright instead of delivering a signal, so no exit report is written there.
+  const signals = process.platform !== "win32";
   f.child.kill("SIGINT");
   const code = await f.exited;
-  check("an interrupted follow ends with an end record and exit 130", code === 130 && records().at(-1)?.type === "end" && records().at(-1)?.data.reason === "interrupted", { code, last: f.lines.at(-1), stderr: f.stderr() });
+  if (signals) check("an interrupted follow ends with an end record and exit 130", code === 130 && records().at(-1)?.type === "end" && records().at(-1)?.data.reason === "interrupted", { code, last: f.lines.at(-1), stderr: f.stderr() });
   check("every follow line is one parseable stream record", f.lines.every((l) => { try { const r = JSON.parse(l); return r.schemaVersion === 1 && r.stream === "history"; } catch { return false; } }), f.lines);
 
   const timed = follow(["history", "general", "--since", midpoint, "--follow", "--json"]);
@@ -754,14 +1100,21 @@ try {
   check("a live follow excludes an event at the time cutoff and emits a later event",
     timedSnap && timedEvent && timedEvents.map((r) => r.data.text).join() === "after the cutoff", timed.lines);
   await checkFollowResume(alice, bob, midpoint);
+  await checkReplyHistory();
 
-  const fp = follow(["history", "--follow", "--plain", "--grep", "plain"]);
+  const fp = follow(["history", "--follow", "--plain", "--grep", "plain"], measured);
   await fp.until((l) => /replay to new members/.test(l));
   await bob.multicast("a plain line", { channel: "ops" });
   await alice.multicast("filtered out", { channel: "general" });
   const shownLine = await fp.until((l) => l.includes("a plain line"));
-  fp.child.kill("SIGINT");
-  await fp.exited;
+  fp.child.kill("SIGTERM");
+  const plainExit = await fp.exited;
+  if (signals) for (const [signal, status, expected] of [["SIGINT", code, 130], ["SIGTERM", plainExit, 143]] as const) {
+    await signalIntake.waitForCommand(0, row => row.command === "history" && row.exitCode === expected);
+    const event = signalIntake.received.find(row => row.event === "command" && row.command === "history" && row.exitCode === expected);
+    check(`history follow records its handled ${signal} without a stack`, status === expected && event?.outcome === "error" && event.errorCode === null &&
+      event.errorMessage === `history follow ended after ${signal}` && event.errorStack === null);
+  }
   // A followed line is written as watch --plain writes one: [space] time, sender, destination, text.
   const scriptShape = (l: string, sender: string, destination: string, text: string) => new RegExp(`^\\[${space}\\] \\d\\d:\\d\\d:\\d\\d  ${sender}  ${destination}  ${text}$`).test(l);
   check("--follow --plain appends each matching message as a line in watch --plain's form", shownLine && fp.lines.some((l) => scriptShape(l, "bob", "#ops", "a plain line")) && !fp.lines.some((l) => l.includes("filtered out")), fp.lines.slice(-4));
@@ -784,7 +1137,7 @@ try {
     for (const [i, f] of [scopedAll, scopedNamed].entries()) {
       const records = f.lines.map((line) => JSON.parse(line) as { type: string; data: { text?: string; reason?: string } });
       check(`a scoped credential follows ${i === 0 ? "all granted channels" : "a named channel"} without subscription errors or out-of-scope events`,
-        snapshots[i] && codes[i] === 143 && records.map((r) => r.type).join() === "snapshot,event,end" && records[1]?.data.text === "inside scoped follow" && records[2]?.data.reason === "terminated", f.lines);
+        snapshots[i] && records.map((r) => r.type).join() === (signals ? "snapshot,event,end" : "snapshot,event") && records[1]?.data.text === "inside scoped follow" && (!signals || codes[i] === 143 && records[2]?.data.reason === "terminated"), f.lines);
     }
   } finally {
     await Promise.all([scopedAll, scopedNamed].map((f) => killAndAwaitExit(f.child, "SIGTERM")));
@@ -811,9 +1164,10 @@ try {
   const refusedFollow = follow(["history", "--follow", "--json", "--creds", restricted]);
   try {
     const ended = await refusedFollow.until((line) => line.includes('"type":"end"'));
-    const records = refusedFollow.lines.map((line) => JSON.parse(line) as { type: string; data: { code?: string; remedy?: string; reason?: string } });
-    check("a broker denial of the live wildcard ends the follow and says to name a channel",
-      ended && await refusedFollow.exited === 2 && records.map((r) => r.type).join() === "error,end" && records[0]?.data.code === "PERMISSION_DENIED" && records[0]?.data.remedy?.includes("name a channel") === true && records[1]?.data.reason === "setup-failed", refusedFollow.lines);
+    const records = refusedFollow.lines.map((line) => JSON.parse(line) as { type: string; data: { code?: string; message?: string; remedy?: string; reason?: string } });
+    check("a broker denial names the exact live wildcard, ends the follow and says to name a channel",
+      ended && await refusedFollow.exited === 2 && records.map((r) => r.type).join() === "error,end" && records[0]?.data.code === "PERMISSION_DENIED" &&
+      records[0]?.data.message?.includes(`"cotal.${space}.chat.>"`) === true && records[0]?.data.remedy?.includes("name a channel") === true && records[1]?.data.reason === "setup-failed", refusedFollow.lines);
   } finally { await killAndAwaitExit(refusedFollow.child, "SIGTERM"); }
 
   // A follow whose credential expires ends on its own, with the refusal a one-shot read of that file gets.
@@ -874,7 +1228,7 @@ try {
   await bob.multicast(`wrapped ${words}`, { channel: "ops" });
   for (const t0 = Date.now(); Date.now() - t0 < 30_000 && !clean(ttyOut).includes("papa"); ) await wait(100);
   tty.kill();
-  const ttyLines = clean(ttyOut).split(/\r?\n/);
+  const ttyLines = (await screen(ttyOut, 60, 30)).split("\n");
   check("a followed line wraps at word boundaries in a 60-column terminal", clean(ttyOut).includes("papa") && ttyLines.every((l) => l.length <= 60) && words.split(" ").every((w) => ttyLines.some((l) => new RegExp(`\\b${w}\\b`).test(l))), ttyLines.slice(-6));
 
   // `--limit` bounds messages, and one message can be close to a megabyte, so a row shows the first
@@ -888,6 +1242,23 @@ try {
     longPlain.status === 0 && longPlain.stdout.includes(`long ${"y".repeat(495)}`) && !longPlain.stdout.includes("y".repeat(496))
       && longPlain.stdout.includes(`${long.length - 500} text code units not shown; --json carries the whole text`) && texts(longJson)[0] === long,
     { plain: longPlain.stdout.slice(-300), json: texts(longJson)[0]?.length });
+
+  const controlText = "history-fixture\rnext\tline\nend";
+  await bob.multicast("", { channel: "ops", parts: [{
+    kind: "ag-ui.frame", protocol: "ag-ui/0.0.57", threadId: "thread", runId: "run", epoch: "epoch", seq: 1,
+    events: [
+      { type: "TEXT_MESSAGE_START", messageId: "text", role: "assistant" },
+      { type: "TEXT_MESSAGE_CONTENT", messageId: "text", delta: controlText },
+      { type: "TEXT_MESSAGE_END", messageId: "text" },
+    ],
+  }] });
+  const controlPlain = await run(["history", "ops", "--limit", "1", "--plain"]);
+  const controlJson = await run(["history", "ops", "--limit", "1", "--json"]);
+  check("history plain drops carriage returns from a frame and displays tabs and line breaks as escapes",
+    controlPlain.status === 0 && controlPlain.stdout.includes("history-fixturenext\\u0009line\\u000a") && !controlPlain.stdout.includes("\r"));
+  const renderedControlText = "» history-fixture\rnext\tline\n» end";
+  check("history JSON preserves rendered frame text and escapes controls in serialization",
+    controlJson.status === 0 && texts(controlJson)[0] === renderedControlText && controlJson.stdout.includes(JSON.stringify(renderedControlText)));
 
   // Payload times can disagree with broker arrival order across publishers.
   {
@@ -984,7 +1355,7 @@ try {
 
   // Channel receipts and reads recommend scoped commands even when the channel name is a history verb.
   {
-    const channels = ["clear", "limit", "ordinary"];
+    const channels = ["clear", "limit", "baseline"];
     const scope = ["--space", openSpace, "--server", openServers];
     const printedLines = (stdout: string) => stdout.split("\n").map((line) => line.trim().replace(/^pnpm cotal /, "cotal "));
     for (const channel of channels) {
@@ -998,7 +1369,7 @@ try {
       const history = suggestion("history");
       const target = scope.join(" ");
       const listed = inventory === `cotal ch ${target}` ? await run([...execWords(inventory).slice(1), "--plain"]) : undefined;
-      const read = history === `cotal history '#clear' ${target}` ? await run([...execWords(history).slice(1), "--json"]) : undefined;
+      const read = history === `cotal history ${quotedChannel("clear")} ${target}` ? await run([...execWords(history).slice(1), "--json"]) : undefined;
       check("channel set receipt inventory keeps the explicit target when another space is selected",
         listed?.status === 0 && listed.stdout.includes(`Mesh: ${openSpace}`) && listed.stdout.includes("#clear"), { receipt: shown(saved), listed });
       check("channel set receipt history reads the quoted channel instead of the history verb",
@@ -1006,14 +1377,16 @@ try {
     }
     for (const channel of channels) {
       const card = await run(["channel", "show", channel, "--space", openSpace, "--plain"]);
-      const [, word, targetSpace] = card.stdout.match(/^\s+(?:pnpm )?cotal history '(#[\w.-]+)' --space (\S+)\s+Read retained messages within your grant$/m) ?? [];
+      const [, command] = card.stdout.match(/^\s+((?:pnpm )?cotal history .+?) {2,}Read retained messages within your grant\r?$/m) ?? [];
       // Only execute the quoted channel form. An unexpected administrative command is a test failure.
-      const read = word === `#${channel}` && targetSpace === openSpace ? await run(["history", word, "--space", targetSpace, "--json"]) : undefined;
-      const messages = read?.envelope?.result?.items;
-      check(`channel show #${channel} recommends a history read for that channel only`,
+      const read = command && ["cotal", "pnpm cotal"].some((cli) => command === `${cli} history ${quotedChannel(channel)} --space ${openSpace}`)
+        ? spawnSync(`${command.replace(/^(?:pnpm )?cotal /, () => `"${process.execPath}" "${BIN}" `)} --json`,
+          { shell: true, cwd: shell, env: isolatedEnv, encoding: "utf8", timeout: 120_000 }) : undefined;
+      const messages = read?.status === 0 ? (JSON.parse(read.stdout) as Envelope).result?.items : undefined;
+      check(`pasting the channel show #${channel} history command reads that channel only`,
         card.status === 0 && read?.status === 0 && messages?.length === 1
           && messages[0]?.channel === channel && messages[0].text === `retained in ${channel}`,
-        { card: shown(card), read: read && shown(read) });
+        { card: shown(card), read: read && { status: read.status, stdout: read.stdout, stderr: read.stderr, error: read.error } });
     }
     const writer = join(home, "channel writer.creds");
     writeFileSync(writer, await mintCreds(auth, newIdentity(), "channel-writer"), { mode: 0o600 });
@@ -1289,6 +1662,23 @@ try {
   }
 
   {
+    const target = ["--space", openSpace, "--server", openServers, "--json"];
+    const description = "Output contract test";
+    const typo = await run(["channel", "set", "results", "--description", description, ...target]);
+    const unsupported = await run(["channel", "set", "results", "--mystery-option", ...target]);
+    const retry = await run(["channel", "set", "results", "--desc", description, ...target]);
+    const readback = await run(["channel", "show", "results", ...target]);
+    const result = readback.envelope?.result as { registry?: ChannelRegistryRead } | undefined;
+    check("channel set with a name suggests --desc for --description, not another operand",
+      typo.status === 1 && typo.stderr === "" && typo.envelope?.outcome === "refused"
+        && typo.envelope.error?.code === "USAGE_INVALID" && typo.envelope.error.remedy === "use --desc"
+        && unsupported.status === 1 && unsupported.envelope?.error?.remedy === "drop the unknown option"
+        && retry.status === 0 && retry.envelope?.outcome === "ok" && readback.status === 0
+        && result?.registry?.channels?.results?.description === description,
+      { typo: shown(typo), unsupported: shown(unsupported), retry: shown(retry), readback: shown(readback) });
+  }
+
+  {
     const saved = await run(["channel", "set", "wire.window", "--window", " 24h ", "--space", openSpace, "--json"]);
     const readback = await run(["channel", "show", "wire.window", "--space", openSpace, "--json"]);
     const patch = (saved.envelope?.result as unknown as { patch?: { replayWindow?: string } })?.patch;
@@ -1329,7 +1719,7 @@ try {
       await wait(300);
       check("duplicate nonempty ID is not surfaced", !historyFeed.lines.some((line) => line.includes("duplicate-nonempty")) && !consoleFeed.lines.some((line) => line.includes("duplicate-nonempty")), { history: historyFeed.lines, console: consoleFeed.lines });
       await killAndAwaitExit(consoleFeed.child, "SIGINT");
-      check("stopping the open mesh console exits 130 without reporting a broker outage",
+      if (signals) check("stopping the open mesh console exits 130 without reporting a broker outage",
         await consoleFeed.exited === 130 && !/was lost|re-establishing/.test(consoleFeed.stderr()), consoleFeed.stderr());
       const limits = await run(["history", "limit", "--plain", "--space", openSpace]);
       check("the open broker still answers after the console stops", limits.status === 0 && limits.stdout.includes("History limits"), shown(limits));
@@ -1345,7 +1735,7 @@ try {
     const openCard = await run(["channel", "show", "general", "--space", openSpace, "--plain"]);
     check("channel show explains unavailable membership on an open mesh and still suggests history",
       openCard.status === 0 && openCard.stdout.includes("Broker-observed channel membership is unavailable on open meshes.")
-      && !openCard.stdout.includes("cotal ch members") && openCard.stdout.includes("cotal history '#general'"), shown(openCard));
+      && !openCard.stdout.includes("cotal ch members") && openCard.stdout.includes(`cotal history ${quotedChannel("general")}`), shown(openCard));
     const authCard = await run(["channel", "show", "general", "--space", space, "--plain"]);
     check("channel show still suggests membership on the auth mesh",
       authCard.status === 0 && authCard.stdout.includes("cotal ch members general"), shown(authCard));
@@ -1609,7 +1999,9 @@ try {
     { read: shown(stoppedRead), follow: shown(stoppedFollow) });
   await checkMembershipSetupRefusal(space, "updates", "TARGET_UNAVAILABLE", "--server", servers);
   await checkEventShapedChannelHistory();
+  await checkGreekSigmaHistory();
 } finally {
+  signalIntake?.server.close();
   for (const ep of endpoints) await ep.stop().catch(() => {});
   await provisioner?.stop().catch(() => {});
   await killAndAwaitExit(broker);

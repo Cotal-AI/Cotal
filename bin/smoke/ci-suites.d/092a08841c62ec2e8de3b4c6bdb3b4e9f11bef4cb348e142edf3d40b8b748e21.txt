@@ -1,0 +1,2 @@
+# An account's spaces connect side by side, and one that is still connecting is taken off without waiting for its start.
+smoke:account-connect-together

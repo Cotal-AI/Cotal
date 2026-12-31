@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, serverConfig, type SecretStore, type SpaceAuth } from "@cotal-ai/core";
+import { addRequestAccountClassCommands, composeSpaceAuth, createBrokerAuth, createRequestAccount, createSpaceAccountAuth, importRequestAccount, isReachable, serverConfig, type RequestAccountAuth, type RequestClassCommand, type SecretStore, type SpaceAuth } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, saveServiceKeys } from "../src/store.js";
 import { pickFreePort } from "./_free-port.js";
@@ -26,6 +26,7 @@ export interface HostedAuthAccount {
   sentinelCreds: string;
   /** The composed space auth, including the broker $SYS signing seed for the smoke-only KICK. */
   auth: SpaceAuth;
+  requestAccount?: RequestAccountAuth;
 }
 
 export interface HostedAuthFixture {
@@ -49,19 +50,25 @@ export interface HostedAuthFixture {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export async function startHostedAuthFixture(label: string, count = 2, opts: { websocket?: boolean; maxPayload?: number; clusterPort?: number; clusterName?: string; fullResolver?: boolean; keepFiles?: boolean } = {}): Promise<HostedAuthFixture> {
+export async function startHostedAuthFixture(label: string, count = 2, opts: { websocket?: boolean; maxPayload?: number; clusterPort?: number; clusterName?: string; fullResolver?: boolean; keepFiles?: boolean; idpUrl?: string; serverName?: string; requestClassCommands?: RequestClassCommand[]; requestEndpoints?: string[] } = {}): Promise<HostedAuthFixture> {
   const port = await pickFreePort();
   const wsPort = opts.websocket ? await pickFreePort() : undefined;
   const servers = `nats://127.0.0.1:${port}`;
   const broker = await createBrokerAuth(`${label}-broker`);
   const stamp = Date.now();
-  const spaces = Array.from({ length: count }, (_, i) => `${label}-${String.fromCharCode(97 + i)}-${stamp}`);
+  const spaces = Array.from({ length: count }, (_, i) => `${label}-${"a".repeat(Math.floor(i / 26))}${String.fromCharCode(97 + i % 26)}-${stamp}`);
   const spaceAccounts = await Promise.all(spaces.map((s) => createSpaceAccountAuth(broker, s)));
   const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
   const accounts: HostedAuthAccount[] = [];
   const calloutAccounts: Array<{ pub: string; jwt: string }> = [];
   for (const [i, space] of spaces.entries()) {
     const auth = composeSpaceAuth(broker, spaceAccounts[i]);
+    const requestAccount = opts.requestClassCommands && await addRequestAccountClassCommands(broker,
+      await createRequestAccount(broker, space, opts.requestEndpoints ?? ["artifacts"]), opts.requestClassCommands);
+    if (requestAccount) {
+      auth.account.jwt = await importRequestAccount(broker, auth.account.jwt, requestAccount);
+      calloutAccounts.push(requestAccount.account);
+    }
     const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
     const callout = await ensureCalloutAuth(store, { space, operatorSeed: broker.operator.seed!, accountPub: auth.account.pub });
     await ensureIssuer(store, space);
@@ -69,9 +76,9 @@ export async function startHostedAuthFixture(label: string, count = 2, opts: { w
     await saveServiceKeys(store, space, { dataAccount: { pub: auth.account.pub, signingSeed: auth.account.signingSeed! } });
     const stateDir = join(dir, `state-${i}`);
     mkdirSync(stateDir, { recursive: true });
-    ensurePinnedIdp(stateDir, "http://127.0.0.1:1/api/auth");
+    ensurePinnedIdp(stateDir, opts.idpUrl ?? "http://127.0.0.1:1/api/auth");
     calloutAccounts.push({ pub: callout.account.pub, jwt: callout.account.jwt });
-    accounts.push({ space, accountPublicKey: auth.account.pub, store, stateDir, sentinelCreds: callout.sentinelCreds, auth });
+    accounts.push({ space, accountPublicKey: auth.account.pub, store, stateDir, sentinelCreds: callout.sentinelCreds, auth, ...(requestAccount ? { requestAccount } : {}) });
   }
   const clusterPeer = opts.clusterPort === undefined ? undefined : { port: await pickFreePort(), route: await pickFreePort() };
   // Mutable so `reloadBroker` can re-render the same broker with one more account or another
@@ -81,12 +88,14 @@ export async function startHostedAuthFixture(label: string, count = 2, opts: { w
     transport: { kind: "plaintext" }, port: clientPort, storeDir: join(dir, `js-${node}`), extraAccounts: calloutAccounts,
     ...(opts.fullResolver ? { accountResolver: { kind: "full" as const, directory: join(dir, `resolver-${node}`), limit: Math.max(64, count * 2 + 8), intervalMs: 120_000 } } : {}),
     ...(maxPayload === undefined ? {} : { maxPayload }), ...(wsPort !== undefined ? { wsPort } : {}),
-  }) + (route === undefined ? "" : `\nserver_name: "owned-payload-${node}"\ncluster {\n name: ${JSON.stringify(opts.clusterName ?? "owned-fixture")}\n host: 127.0.0.1\n port: ${route}\n routes: ["nats://127.0.0.1:${opts.clusterPort}", "nats://127.0.0.1:${clusterPeer!.route}"]\n}\n`);
+  }) + (route === undefined ? (opts.serverName === undefined ? "" : `\nserver_name: ${JSON.stringify(opts.serverName)}\n`)
+    : `\nserver_name: "owned-payload-${node}"\ncluster {\n name: ${JSON.stringify(opts.clusterName ?? "owned-fixture")}\n host: 127.0.0.1\n port: ${route}\n routes: ["nats://127.0.0.1:${opts.clusterPort}", "nats://127.0.0.1:${clusterPeer!.route}"]\n}\n`);
   writeFileSync(join(dir, "server.conf"), render(port, "primary", opts.clusterPort));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
   let peer: ChildProcess | undefined, releasePeer: (() => void) | undefined;
   if (clusterPeer) {
     writeFileSync(join(dir, "peer.conf"), render(clusterPeer.port, "peer", clusterPeer.route));
-    peer = spawn("nats-server", ["-c", join(dir, "peer.conf")], { stdio: "ignore" });
+    peer = spawn("nats-server", ["-c", join(dir, "peer.conf")], { env, stdio: "ignore" });
     releasePeer = teardownOnSignal(peer, opts.keepFiles ? undefined : dir);
   }
   let startupError = "";
@@ -100,7 +109,7 @@ export async function startHostedAuthFixture(label: string, count = 2, opts: { w
     partial = lines.pop() ?? "";
     for (const line of lines) if (line.includes("Reloaded server configuration")) reloads++;
   };
-  let nats: ChildProcess = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: ["ignore", "ignore", "pipe"] });
+  let nats: ChildProcess = spawn("nats-server", ["-c", join(dir, "server.conf")], { env, stdio: ["ignore", "ignore", "pipe"] });
   nats.stderr?.on("data", absorb);
   let release = teardownOnSignal(nats, opts.keepFiles ? undefined : dir);
   let up = false;
@@ -115,7 +124,7 @@ export async function startHostedAuthFixture(label: string, count = 2, opts: { w
       release();
     },
     async restartBroker() {
-      nats = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: ["ignore", "ignore", "pipe"] });
+      nats = spawn("nats-server", ["-c", join(dir, "server.conf")], { env, stdio: ["ignore", "ignore", "pipe"] });
       nats.stderr?.on("data", absorb);
       release = teardownOnSignal(nats, opts.keepFiles ? undefined : dir);
       for (let i = 0; i < 50; i++) { if (await isReachable(servers)) return; await wait(200); }

@@ -245,6 +245,9 @@ function reap(handle: AgentHandle, cause: FreeSlotCause): { lines: string[]; sea
 {
   const { seat } = reap(fakeHandle("worker", { exitInfo: () => ({ code: 1 }) }), "pi-crash-loop");
   check("a crash-loop retirement names that cause specifically", /crash loop/i.test(seat ?? ""), seat);
+  // Every agent program that can continue its conversation is recovered this way, so neither sentence names one.
+  const failed = reap(fakeHandle("worker", { exitInfo: () => ({ code: 1 }) }), "pi-recovery-failed").seat;
+  check("a failed session recovery is named without naming an agent program", /after its session recovery failed/.test(failed ?? "") && !/\bPi\b/.test(`${seat} ${failed}`), { seat, failed });
 }
 
 // ── Cells 4-6 — WHAT THE RUNTIME SAW ─────────────────────────────────────────────────────────

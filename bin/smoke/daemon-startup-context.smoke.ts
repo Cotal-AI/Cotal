@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 
 if (process.platform !== "linux") skipSuite("daemon-startup-context: owned Linux foreground daemons; native service acceptance is separate");
@@ -45,7 +45,7 @@ try {
         executable = "/bin/sh";
         words = ["-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", gone, process.execPath, bin, ...args];
       }
-      const child = spawn(executable, words, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn(executable, words, { cwd, env: smokeTelemetryEnv(env), stdio: ["pipe", "pipe", "pipe"] });
       children.add(child); child.once("close", () => children.delete(child));
       return child;
     }

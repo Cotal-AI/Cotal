@@ -22,7 +22,7 @@ import {
   defaultStartToken,
 } from "./pid.js";
 
-/** One-shot policy handoff written by `cotal down --with-agents` before it signals the manager.
+/** One-shot policy handoff written by `cotal down` before it signals the manager.
  * Version 1 binds stable process-start tokens. Version 2 is the honest legacy/Windows fallback:
  * exact manager pid plus the live stop reservation's inode, so another attempt cannot replay it. */
 export const MANAGER_SHUTDOWN_INTENT = "manager.{space}.shutdown-intent";
@@ -35,14 +35,14 @@ export type ManagerSpareSeats = "release" | "stop";
 
 interface PinnedManagerShutdownIntent {
   version: 1;
-  policy: "with-agents";
+  policy: "with-agents" | "spare";
   target: ProcessIdentityRecord;
   stopper: ProcessIdentityRecord;
 }
 
 interface LegacyManagerShutdownIntent {
   version: 2;
-  policy: "with-agents";
+  policy: "with-agents" | "spare";
   target: { pid: number };
   stopper: { pid: number; reservation: string };
 }
@@ -51,6 +51,7 @@ type ManagerShutdownIntent = PinnedManagerShutdownIntent | LegacyManagerShutdown
 
 export interface ManagerShutdownDecision {
   withAgents: boolean;
+  requested?: true;
   warning?: string;
 }
 
@@ -58,7 +59,7 @@ function exactIntent(value: unknown): ManagerShutdownIntent | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const row = value as Record<string, unknown>;
   if (Object.keys(row).sort().join(",") !== "policy,stopper,target,version") return undefined;
-  if (row.policy !== "with-agents") return undefined;
+  if (row.policy !== "with-agents" && row.policy !== "spare") return undefined;
   const exactRecord = (value: unknown): ProcessIdentityRecord | undefined => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
     const process = value as Record<string, unknown>;
@@ -71,7 +72,7 @@ function exactIntent(value: unknown): ManagerShutdownIntent | undefined {
   if (row.version === 1) {
     const target = exactRecord(row.target);
     const stopper = exactRecord(row.stopper);
-    return target && stopper ? { version: 1, policy: "with-agents", target, stopper } : undefined;
+    return target && stopper ? { version: 1, policy: row.policy, target, stopper } : undefined;
   }
   if (row.version !== 2) return undefined;
   const target = row.target && typeof row.target === "object" && !Array.isArray(row.target) ? row.target as Record<string, unknown> : undefined;
@@ -82,7 +83,7 @@ function exactIntent(value: unknown): ManagerShutdownIntent | undefined {
       typeof stopper.reservation !== "string" || !/^\d+:\d+$/.test(stopper.reservation)) return undefined;
   return {
     version: 2,
-    policy: "with-agents",
+    policy: row.policy,
     target: { pid: target.pid },
     stopper: { pid: stopper.pid, reservation: stopper.reservation },
   };
@@ -197,7 +198,7 @@ export function assertManagerCanSpare(
 }
 
 /**
- * Durably arm a destructive shutdown for the exact manager and the exact live `cotal down` process
+ * Durably publish a shutdown request for the exact manager and the exact live `cotal down` process
  * holding its `.stopping` reservation. Pinned targets use start tokens for both processes. A legacy
  * target has no token by definition, so it binds the recorded pid plus the reservation inode and a
  * live reservation owner. This is called only from stopLocalProcess's before-signal hook. If that
@@ -205,26 +206,30 @@ export function assertManagerCanSpare(
  */
 export function armManagerShutdownIntent(
   context: LocalProcessContext,
-  attempt: { target: { pid: number; token?: string }; stopper: { pid: number; marker: string } },
+  attempt: { target: { pid: number; token?: string }; stopper: { pid: number; marker: string }; withAgents?: boolean },
   tokenAt: ProcessStartTokenReader = defaultStartToken,
 ): void {
+  const policy = attempt.withAgents === false ? "spare" : "with-agents";
+  const cannotArm = (reason: string): Error => new Error(policy === "spare"
+    ? `cannot publish the manager stop request: ${reason}`
+    : `cannot arm --with-agents: ${reason}; destructive policy was not published`);
   const pidPath = canonicalLocalProcessPath(MANAGER_PIDFILE, context);
   if (attempt.stopper.marker !== stopReservationPath(pidPath))
-    throw new Error("cannot arm --with-agents: stop reservation marker is not this manager's; destructive policy was not published");
+    throw cannotArm("stop reservation marker is not this manager's");
   let stopperPid: number | undefined;
   try { stopperPid = parsePid(readFileSync(attempt.stopper.marker, "utf8")); } catch { stopperPid = undefined; }
   if (stopperPid === undefined)
-    throw new Error("cannot arm --with-agents: manager stop reservation is absent or unattributable; destructive policy was not published");
+    throw cannotArm("manager stop reservation is absent or unattributable");
   if (stopperPid !== attempt.stopper.pid)
-    throw new Error("cannot arm --with-agents: stop reservation owner is not this process; destructive policy was not published");
+    throw cannotArm("stop reservation owner is not this process");
   const path = canonicalLocalProcessPath(MANAGER_SHUTDOWN_INTENT, context);
   if (attempt.target.token === undefined) {
     const recordedPid = parsePid(readFileSync(pidPath, "utf8"));
     if (recordedPid !== attempt.target.pid)
-      throw new Error("cannot arm --with-agents: stop attempt target does not match the recorded legacy manager process; destructive policy was not published");
+      throw cannotArm("stop attempt target does not match the recorded legacy manager process");
     publishAtomic(path, {
       version: 2,
-      policy: "with-agents",
+      policy,
       target: { pid: attempt.target.pid },
       stopper: { pid: stopperPid, reservation: reservationIdentity(attempt.stopper.marker) },
     } satisfies LegacyManagerShutdownIntent);
@@ -233,14 +238,14 @@ export function armManagerShutdownIntent(
   const managerProcess = { pid: attempt.target.pid, token: attempt.target.token };
   let recorded: ProcessIdentityRecord;
   try { recorded = recordedManagerProcess(context, tokenAt); }
-  catch (e) { throw new Error(`cannot arm --with-agents: ${(e as Error).message}; destructive policy was not published`); }
+  catch (e) { throw cannotArm((e as Error).message); }
   if (recorded.pid !== managerProcess.pid || recorded.token !== managerProcess.token)
-    throw new Error("cannot arm --with-agents: stop attempt target does not match the recorded manager process; destructive policy was not published");
+    throw cannotArm("stop attempt target does not match the recorded manager process");
   const stopperToken = tokenAt(stopperPid);
   if (stopperToken === undefined)
-    throw new Error("cannot arm --with-agents: manager stop reservation owner has no verifiable process identity; destructive policy was not published");
+    throw cannotArm("manager stop reservation owner has no verifiable process identity");
   const stopper = { pid: stopperPid, token: stopperToken };
-  publishAtomic(path, { version: 1, policy: "with-agents", target: managerProcess, stopper } satisfies ManagerShutdownIntent);
+  publishAtomic(path, { version: 1, policy, target: managerProcess, stopper } satisfies ManagerShutdownIntent);
 }
 
 /** Whether a `--with-agents` intent is armed, and if so whether this exact manager process and this
@@ -310,7 +315,7 @@ export function consumeManagerShutdownIntent(
         return { withAgents: false, warning: "ignored legacy manager shutdown intent because its stop reservation inode changed; managed agents were spared" };
       if (probeLiveness(parsed.stopper.pid) === "dead")
         return { withAgents: false, warning: "ignored legacy manager shutdown intent because its stop reservation owner exited; managed agents were spared" };
-      return { withAgents: true };
+      return { withAgents: parsed.policy === "with-agents", requested: true };
     }
     const targetVerdict = assertRecordIdentity(parsed.target, tokenAt);
     if (targetVerdict.kind !== "match")
@@ -322,7 +327,7 @@ export function consumeManagerShutdownIntent(
     const stopperVerdict = assertRecordIdentity(parsed.stopper, tokenAt);
     if (stopperVerdict.kind !== "match")
       return { withAgents: false, warning: `ignored manager shutdown intent with ${stopperVerdict.kind} stopper identity; managed agents were spared` };
-    return { withAgents: true };
+    return { withAgents: parsed.policy === "with-agents", requested: true };
   } finally {
     rmSync(claimed, { force: true });
   }

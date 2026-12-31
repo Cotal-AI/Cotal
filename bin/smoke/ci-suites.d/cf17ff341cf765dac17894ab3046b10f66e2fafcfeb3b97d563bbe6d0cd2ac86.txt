@@ -1,0 +1,2 @@
+# The CLI reading of the Linux package worker's run record, against the shared result cases.
+smoke:update-linux-package-result

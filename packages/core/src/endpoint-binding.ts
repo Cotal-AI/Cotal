@@ -37,6 +37,9 @@ import { epjStreamName, epfStreamName, canonDurable, IDEMPOTENCY_HORIZON_MS_DEFA
 import { recordsBucket } from "./endpoint-records.js";
 import { AUTHORITY_STORE_IMMUTABLE_FLAGS, WRITE_ONCE_PER_KEY, ensureIssuedStores, issuedStoreStreamNames } from "./issued-authority.js";
 import { admissionBucket, ensureAdmissionStore } from "./run-admission.js";
+import { readStream } from "./stream-read.js";
+import { addUnlessSettled } from "./settled-adds.js";
+import { spaceResourceCreationConfig } from "./space-resource-creation.js";
 
 // Re-exported so the binding module presents the complete §13.12 name table even though the
 // journal/records helpers own the definitions their own logic is written against.
@@ -130,11 +133,9 @@ export function endpointPlaneStreamNames(space: string): string[] {
   ];
 }
 
-/** The stores {@link createEndpointStreams} HARDENS with a one-time `STREAM.UPDATE` right after
- *  creation (the records store, the two issued-authority stores and the run admission store).
- *  Every credential that runs the creation seam needs an UPDATE row on exactly these and no other
- *  stream; the provisioner and the restore-side infrastructure login both read this list, so a
- *  store added to the hardening step cannot leave one of them without the grant. */
+/** The authority stores whose protections releases up to 0.221.0 added with a `STREAM.UPDATE` after
+ *  creation. Creation now sends them in its one request and needs no such update. The provisioner and
+ *  the restore-side infrastructure login still read this list for the UPDATE rows they hold. */
 export function hardenedAuthorityStreamNames(space: string): string[] {
   return [`KV_${recordsBucket(space)}`, ...issuedStoreStreamNames(space), `KV_${admissionBucket(space)}`];
 }
@@ -368,7 +369,7 @@ export async function createEndpointStreams(
   space: string,
   opts: EndpointStreamOptions = {},
 ): Promise<void> {
-  for (const definition of endpointDataStreamConfigs(space, opts)) await jsm.streams.add(definition);
+  for (const definition of endpointDataStreamConfigs(space, opts)) await addUnlessSettled(jsm, definition);
   await ensureContractStore(jsm, space);
   await ensureAuthorityStores(jsm, kvm, space);
   // The issued-authority stores (SPEC 13.15) and the run admission store (SPEC 14.8) join the
@@ -399,7 +400,7 @@ export function endpointContractStreamConfig(space: string) {
   };
 }
 
-/** Native authority-bucket creation inputs and post-create hardening. Reading a definition
+/** Native authority-bucket creation inputs, with the protections creation sends along. Reading a definition
  *  does not replace the binding, leader-read or drift checks in {@link ensureAuthorityStores}. */
 export function endpointAuthorityStoreDefinitions(space: string) {
   return {
@@ -462,15 +463,16 @@ export async function ensureContractStore(jsm: JetStreamManager, space: string):
   const definition = endpointContractStreamConfig(space);
   const name = definition.name;
   const hardening = WRITE_ONCE_PER_KEY;
-  if (await jsm.streams.info(name).catch(() => undefined) === undefined) {
+  const existing = await readStream(jsm, name);
+  let settled = existing;
+  if (existing === undefined) {
     await jsm.streams.add(definition);
   } else {
     // Upgrade path: an EPC stream from a pre-hardening release lacks the per-subject cap. Add it
     // idempotently (a live update of max_msgs_per_subject + discard settings is allowed and, tested,
     // leaves a CLEAN store's artifacts intact). A stream that WON'T take the update surfaces at the
     // verify below.
-    const info = await jsm.streams.info(name);
-    const cur = info.config;
+    const cur = existing.config;
     if (cur.max_msgs_per_subject !== 1 || cur.discard !== DiscardPolicy.New || cur.discard_new_per_subject !== true) {
       // HEAL-OR-FAIL, never cement (critic upgrade-trim residual): applying max_msgs_per_subject:1
       // TRIMS each subject to its NEWEST message. On a CLEAN legacy store (create-only, ≤1 message
@@ -482,13 +484,15 @@ export async function ensureContractStore(jsm: JetStreamManager, space: string):
       // daemon silently trim-cementing a pre-existing shadow. (Fresh deploys are born at config B and
       // never reach this; the check only guards a legacy store that was shadowed before its first
       // config-B boot.)
-      const { messages, num_subjects } = info.state;
+      const { messages, num_subjects } = existing.state;
       if (messages > 0 && (num_subjects === undefined || messages > num_subjects))
         throw new Error(`the contract store ${name} is a pre-hardening stream that cannot be proven clean (${messages} messages across ${String(num_subjects)} subjects) - a subject holding more than one message means a shadow-append predates this immutability upgrade, and applying the per-subject cap would TRIM to the newest (shadow) message and delete the honest artifact; reprovision a clean store rather than cement the shadow (SPEC 13.7/13.12)`);
       await jsm.streams.update(name, { ...cur, ...hardening });
+      settled = undefined;
     }
   }
-  const cfg = (await jsm.streams.info(name)).config as StreamConfig & { discard_new_per_subject?: boolean };
+  // A store this call added or updated is read back; one it found clean is already read.
+  const cfg = (settled ?? await jsm.streams.info(name)).config as StreamConfig & { discard_new_per_subject?: boolean };
   assertContractStoreConfig(cfg, space);
 }
 
@@ -520,6 +524,11 @@ export function assertContractStoreConfig(cfg: StreamConfig & { discard_new_per_
  * space gets both stores created; an existing store is verified against the exact flags above and
  * a drift FAILS LOUD naming the store — a drifted authority store is an operator error, never
  * silently adopted (§13.12: the flags are load-bearing for deny-new and the barrier CAS fences).
+ *
+ * The records store is created with its protections in ONE request, so a start that ends at any
+ * point leaves either no store or a whole one. A store without them, also one an earlier release left
+ * between its two requests, is refused like any other drift. It is not finished here, because nothing
+ * keeps another client from writing to it between the look and the update.
  */
 export async function ensureAuthorityStores(jsm: JetStreamManager, kvm: Kvm, space: string): Promise<void> {
   // CREATE-IF-ABSENT then UNCONDITIONALLY VERIFY: `Kvm.create` opens an existing stream WITHOUT
@@ -529,21 +538,18 @@ export async function ensureAuthorityStores(jsm: JetStreamManager, kvm: Kvm, spa
   // an operator error, never silently adopted (§13.12: the flags + store-binding are load-bearing
   // for deny-new and the barrier CAS fences).
   const definitions = endpointAuthorityStoreDefinitions(space);
-  const recordBucket = definitions.records.bucket;
-  const recordStream = `KV_${recordBucket}`;
-  if (await jsm.streams.info(recordStream).catch(() => undefined) === undefined) {
-    await kvm.create(recordBucket, definitions.records.createOptions);
-    const recordConfig = (await jsm.streams.info(recordStream)).config;
-    await jsm.streams.update(recordStream, { ...recordConfig, ...definitions.records.hardenAfterCreate });
-  }
-  const recordCfg = (await jsm.streams.info(recordStream)).config;
+  const recordStream = recordsKvStreamName(space);
+  // A store found here is verified from that read; one this call created is read back.
+  const foundRecords = await readStream(jsm, recordStream);
+  if (foundRecords === undefined) await jsm.streams.add(spaceResourceCreationConfig({ kind: "kv", stream: recordStream, ...definitions.records, verification: "records" }));
+  const recordCfg = (foundRecords ?? await jsm.streams.info(recordStream)).config;
   assertRecordsStoreConfig(recordCfg, space);
 
   const authBucket = definitions.auth.bucket;
   const authStream = `KV_${authBucket}`;
-  if (await jsm.streams.info(authStream).catch(() => undefined) === undefined)
-    await kvm.create(authBucket, definitions.auth.createOptions);
-  const authCfg = (await jsm.streams.info(authStream)).config as StreamConfig & { allow_msg_ttl?: boolean };
+  const foundAuth = await readStream(jsm, authStream);
+  if (foundAuth === undefined) await kvm.create(authBucket, definitions.auth.createOptions);
+  const authCfg = (foundAuth ?? await jsm.streams.info(authStream)).config as StreamConfig & { allow_msg_ttl?: boolean };
   assertAuthStoreConfig(authCfg, space);
 }
 
@@ -562,9 +568,9 @@ export async function createSessionsStore(jsm: JetStreamManager, kvm: Kvm, space
   const definition = endpointSessionStoreDefinition(space);
   const bucket = definition.bucket;
   const stream = `KV_${bucket}`;
-  if (await jsm.streams.info(stream).catch(() => undefined) === undefined)
-    await kvm.create(bucket, definition.createOptions);
-  const cfg = (await jsm.streams.info(stream)).config as StreamConfig & { allow_msg_ttl?: boolean };
+  const found = await readStream(jsm, stream);
+  if (found === undefined) await kvm.create(bucket, definition.createOptions);
+  const cfg = (found ?? await jsm.streams.info(stream)).config as StreamConfig & { allow_msg_ttl?: boolean };
   assertSessionsStoreConfig(cfg, space);
 }
 
@@ -1415,25 +1421,44 @@ function selfMediatedGoalWriterRows(space: string, endpoint: string, connId: str
  *  session's bytes at that epoch. Splitting on the lifetime boundary is what removes the wildcard:
  *  the standing half no longer has rails to widen.
  *
- *  Its store is the DEDICATED {@link sessionsBucket}, NOT the auth bucket. The write is
- *  `$KV.<sessions>.session.*` (create-only CAS + revision-pinned update; `sessionLedgerKey` is the
- *  single-token `session.<id>`). The read is a bucket-blind leader `STREAM.MSG.GET` (allow_direct=
+ *  Its store is the DEDICATED {@link sessionsBucket}, NOT the auth bucket. The writes are the two
+ *  key shapes §13.6 defines (create-only CAS + revision-pinned update on each).
+ *  The read is a bucket-blind leader `STREAM.MSG.GET` (allow_direct=
  *  false, so `kv.get` is a body-selected read that cannot be key-pinned) — but the dedicated bucket
  *  holds ONLY `session.>` rows, so that blind read exposes nothing but session ledger state,
  *  structurally closing the §13.9 subject-blindness the auth bucket carries (creds + gates). The
  *  reply inbox is connection-scoped. NO auth-bucket, records-bucket, or messaging-plane grant.
  *
- *  NAMED RESIDUAL: `session.*` is one token wide and carries no endpoint component, because a
- *  `sessionId` is an opaque unguessable token with no endpoint inside it. So this credential can
- *  read and CAS any session row in its space, including another endpoint's. That was equally true
- *  of the credential it replaces; it is not a regression, and it is confined to ledger STATE — row
- *  state and credential ids — never to session bytes, which now require a per-session credential
- *  this profile cannot mint. */
-export function sessionLedgerGrants(space: string, connId: string): { publish: string[]; subscribe: string[] } {
+ *  The SCOPED write is pinned to the SERVING INSTANCE's own subtree. A session row's key carries the
+ *  instance that serves it (`session.<instanceId>.<sessionId>`), so one manager's ledger credential
+ *  authorizes writes to its own sessions and to no other instance's. `session.*` is one token wide
+ *  and carries no instance component, so under it any manager could CAS any session row in its space
+ *  including another manager's; that is the breadth the pin removes for the scoped family.
+ *
+ *  COMPATIBILITY ROW, dated: `session.*` stays until the AGTEC-9287 removal date, because a manager
+ *  of an earlier release writes the bare `session.<sessionId>` and this auth service answers its
+ *  registration too. Dropping the row would stop every older manager from creating a session the
+ *  moment the auth service updated. Both rows are present, and the compatibility row cannot reach a
+ *  scoped key: `session.*` matches ONE token, so it covers no `session.<instanceId>.<sessionId>`.
+ *  When the bare key goes, this row goes with it and the pin is the only write.
+ *
+ *  NAMED RESIDUAL: the READ stays bucket-wide. `kv.get` is a leader-served `STREAM.MSG.GET` whose
+ *  key rides the payload, so it cannot be subject-limited, and §13.6 requires a durable authority
+ *  that can still resolve a row after the endpoint serving it is gone. So this credential reads
+ *  every session row in its space and writes only its own, and the read is confined to ledger
+ *  STATE — row state and credential ids — never to session bytes, which require a per-session
+ *  credential this profile cannot mint. */
+export function sessionLedgerGrants(space: string, connId: string, instanceId: string): { publish: string[]; subscribe: string[] } {
   const SESS = sessionsBucket(space);
+  // Validated with the SAME token rule `sessionLedgerKeyAt` writes the key under, so a grant and the
+  // key it authorizes can never disagree on what an instance id is.
+  const iid = assertLifecycleToken(instanceId, "serving.instanceId");
   return {
     publish: [
-      `$KV.${SESS}.session.*`,              // ledger create/update — single-token key (`session.<id>`)
+      // ledger create/update — the serving instance's own subtree (`session.<instanceId>.<sessionId>`)
+      `$KV.${SESS}.session.${iid}.*`,
+      // the bare `session.<sessionId>` an earlier release writes; removed with that key (AGTEC-9287)
+      `$KV.${SESS}.session.*`,
       `${JSAPI}.STREAM.MSG.GET.KV_${SESS}`, // kv.get: leader-served body-selected read, confined to the sessions bucket
       `${JSAPI}.STREAM.INFO.KV_${SESS}`,    // Kvm bind probe (§13.12)
       `${JSAPI}.INFO`,                       // JS-API context info (KV client)

@@ -315,6 +315,7 @@ test('shipped preflight refuses missing symlink directory and uncertain workspac
   } finally { changed.mock.restore(); }
 });
 test('the real acquisition entry calls preflight before any pnpm or git child', t => {
+  assert.match(process.version, /^v22\./, `The real acquisition entry needs Node 22, runs on ${process.version}`);
   const f = preflightFixture(t);
   const event = join(f.base, 'event.json');
   // The entry prepares its private resolve workspace before checking external config.

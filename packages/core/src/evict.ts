@@ -36,6 +36,7 @@ import { fromPublic } from "@nats-io/nkeys";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { dialerFor } from "./endpoint.js";
 import { credsClaims, isAccountNkey, isUserNkey } from "./identity.js";
+import { standaloneConnectOpts } from "./standalone-connect.js";
 import { accountCensusInboxPrefix, connzRequestSubject, isPrincipalOwnerToken, parsePrincipalKey, principalFromConnz, serverKickSubject, MEMBERSHIP_INBOX_PREFIX } from "./subjects.js";
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -43,10 +44,12 @@ const MAX_PAGES = 64; // fan-out pagination guard (mirrors the membership feed's
 
 /** One live connection, projected for eviction: which server holds it (KICK is per-server) and its
  *  attributed principal (the callout/mint-stamped `principal:` tag — NEVER the ephemeral nkey). */
-interface LiveConn {
+interface LiveConn extends KickTarget {
   cid: number;
   serverId: string;
   principal: string;
+  /** The user key it authenticated with, when CONNZ reports one (a static credential's `authorized_user`). */
+  userNkey?: string;
 }
 
 interface ConnzConn {
@@ -61,10 +64,16 @@ interface ConnzReply {
    *  the server's OWN topology declaration: set (config-named or dynamically generated) whenever
    *  clustering is configured, absent only for a standalone process — the plane-reclaim
    *  discriminator (SPEC 13.13) reads it, never inferring topology from who happened to reply. */
-  server?: { id?: string; cluster?: string };
+  server?: { id?: string; name?: string; cluster?: string };
   data?: { server_id?: string; total?: number; offset?: number; num_connections?: number; connections?: ConnzConn[] };
   /** `ServerAPIResponse.error` — a reply carrying it is a FAILED request, never an empty page. */
   error?: unknown;
+}
+
+function hasConnzPage(reply: ConnzReply | null): reply is ConnzReply & { data: { connections: ConnzConn[]; total: number } } {
+  const data = reply?.data;
+  return reply?.error === undefined && Array.isArray(data?.connections) &&
+    typeof data.total === "number" && Number.isSafeInteger(data.total) && data.total >= 0;
 }
 
 /** The structured outcome of an eviction attempt — every field a repair/flip gate reads to decide
@@ -89,6 +98,14 @@ export interface EvictionResult {
 /** Options bounding the scan→kick→re-scan loop. Defaults suit a local single-server broker; the
  *  cluster case widens the settle window. */
 export interface EvictOptions {
+  /** Restrict eviction to these broker-authenticated connection coordinates, in addition to principal. */
+  connections?: readonly KickTarget[];
+  /** Exclude the current holder's own connections from a sweep of its service identity. */
+  keepConnections?: readonly KickTarget[];
+  /** Restrict eviction to connections authenticated with one of these user keys, in addition to
+   *  principal. A superseded credential and its successor share a principal; only the key tells them
+   *  apart, so a takeover evicts by key and leaves the successor connected (SPEC 13.1). */
+  userKeys?: readonly string[];
   /** How many verify re-scans to attempt before reporting `remaining` (default 3). */
   maxVerifyRounds?: number;
   /** Per-CONNZ-round settle window in ms after the last reply (default 250). */
@@ -100,9 +117,8 @@ export interface EvictOptions {
 
 /** Scan this account's live connections, projected to `{cid, serverId, principal}`. Returns
  *  `complete:false` when any round under-reported — zero replies (broker unreachable/denied), a
- *  MAX_PAGES truncation, OR a reply that names no server id (its connections can't be routed a
- *  KICK, so the scan can't act on what it saw) — so a caller never mistakes a partial read for "no
- *  such connection". */
+ *  MAX_PAGES truncation, an API error or a malformed page — so a caller never mistakes a partial
+ *  read for "no such connection". */
 async function scanLive(
   observerConn: NatsConnection,
   accountId: string,
@@ -111,7 +127,7 @@ async function scanLive(
   const conns: LiveConn[] = [];
   let gotAnyReply = false;
   let truncated = false;
-  let unroutable = false; // a reply named no server id → its conns can't be KICKed → scan is not complete
+  let malformed = false;
   const sweep = randomUUID(); // per-sweep reply-inbox nonce: concurrent sweeps must never cross-talk
   let seq = 0;
   // See the lost-page check below: servers that owe a page after the previous round.
@@ -125,16 +141,17 @@ async function scanLive(
     const deliveredThisRound = new Set<string>();
     const owesAfterThisRound = new Set<string>();
     for (const r of replies) {
-      const serverId = r.data?.server_id ?? r.server?.id;
-      if (!serverId) {
-        // KICK is per-server; a reply with no server id can't be routed. Fail CLOSED (mark the whole
-        // scan incomplete) so an unroutable-but-live connection is never read as "gone" — even an
-        // empty such reply, since it signals a malformed CONNZ round we can't fully trust.
-        unroutable = true;
+      if (!hasConnzPage(r)) {
+        malformed = true;
         continue;
       }
-      const cs = r.data?.connections ?? [];
-      for (const c of cs) {
+      const { connections, total } = r.data;
+      const serverId = r.data.server_id ?? r.server?.id;
+      if (typeof serverId !== "string" || serverId.length === 0) {
+        malformed = true;
+        continue;
+      }
+      for (const c of connections) {
         // Attribute across BOTH cred shapes — a callout user surfaces its principal as the
         // `authorized_user` name-form (no tags), a static user surfaces the `principal:` tag.
         const principal = principalFromConnz(c, { allowPlatform: true });
@@ -143,15 +160,14 @@ async function scanLive(
           // An ATTRIBUTABLE connection with no usable cid can't be KICK-routed — same fail-closed
           // posture as a missing server id: mark the scan incomplete so a still-live-but-unkickable
           // target is never read as "gone". (A non-attributable row without a cid is just infra.)
-          unroutable = true;
+          malformed = true;
           continue;
         }
-        conns.push({ cid: c.cid, serverId, principal });
+        conns.push({ cid: c.cid, serverId, principal, ...(isUserNkey(c.authorized_user) ? { userNkey: c.authorized_user } : {}) });
       }
-      const total = r.data?.total ?? 0;
       // Same progress rule as `livenessSweep`: answering is not delivering (see there).
-      if (cs.length > 0 || offset >= total) deliveredThisRound.add(serverId);
-      if (cs.length >= opts.pageLimit && offset + cs.length < total) {
+      if (connections.length > 0 || offset >= total) deliveredThisRound.add(serverId);
+      if (connections.length >= opts.pageLimit && offset + connections.length < total) {
         fullPageSomewhere = true;
         owesAfterThisRound.add(serverId);
       }
@@ -165,7 +181,7 @@ async function scanLive(
     if (!fullPageSomewhere) break; // no server still has a full page → done
     if (page === MAX_PAGES - 1) truncated = true;
   }
-  return { conns, complete: gotAnyReply && !truncated && !unroutable && !lostPage };
+  return { conns, complete: gotAnyReply && !truncated && !malformed && !lostPage };
 }
 
 /** One CONNZ round: fan out the account request, collect every server's reply within the window. */
@@ -302,6 +318,16 @@ export async function evictDeniedPrincipals(
   principals: readonly string[],
   options: EvictOptions = {},
 ): Promise<EvictionResult[]> {
+  const { keepConnections } = options;
+  if (keepConnections && (principals.length !== 1 || options.userKeys?.length !== 1 || options.connections !== undefined || keepConnections.length === 0 ||
+      keepConnections.some((t) => !/^N[A-Z2-7]{55}$/.test(t.serverId) || !Number.isSafeInteger(t.cid) || t.cid < 1)))
+    throw new Error("evictDeniedPrincipals: a holder exclusion requires one principal, one user key and valid connection bindings");
+  const same = (a: KickTarget, b: KickTarget) => a.serverId === b.serverId && a.cid === b.cid;
+  if (options.connections !== undefined && (options.connections.length === 0 || options.connections.length > 256 ||
+    options.connections.some((t) => !t || !/^N[A-Z2-7]{55}$/.test(t.serverId) || !Number.isSafeInteger(t.cid) || t.cid <= 0)))
+    throw new Error("evictDeniedPrincipals: exact connections must be non-empty serverId and positive cid pairs");
+  if (options.userKeys !== undefined && (options.userKeys.length === 0 || options.userKeys.length > 256 || options.userKeys.some((k) => !isUserNkey(k))))
+    throw new Error("evictDeniedPrincipals: userKeys must be a non-empty list of user public keys");
   const opts = {
     maxVerifyRounds: options.maxVerifyRounds ?? 3,
     settleMs: options.settleMs ?? 250,
@@ -315,15 +341,24 @@ export async function evictDeniedPrincipals(
   const answer = () => principals.map((p) => out.get(p)!);
   const byPrincipal = (conns: LiveConn[], among: Iterable<string>) => {
     const m = new Map<string, LiveConn[]>([...among].map((p) => [p, []]));
-    for (const c of conns) m.get(c.principal)?.push(c);
+    for (const c of conns) {
+      if (keepConnections?.some((t) => same(t, c))) continue;
+      if (options.connections !== undefined && !options.connections.some((t) => t.serverId === c.serverId && t.cid === c.cid)) continue;
+      if (options.userKeys !== undefined && (c.userNkey === undefined || !options.userKeys.includes(c.userNkey))) continue;
+      m.get(c.principal)?.push(c);
+    }
     return m;
   };
 
   const first = await scanLive(observerConn, accountId, opts);
   if (!first.complete) {
     for (const p of set)
-      out.set(p, { principal: p, kicked: 0, remaining: 0, verifiedGone: false, scanComplete: false, note: "CONNZ scan under-reported (no responder or truncated) - eviction UNKNOWN, not attempted" });
+      out.set(p, { principal: p, kicked: 0, remaining: 0, verifiedGone: false, scanComplete: false, note: "CONNZ scan under-reported (no responder, truncation, API error, or malformed reply) - eviction UNKNOWN, not attempted" });
     return answer();
+  }
+  if (keepConnections && !keepConnections.every((t) => first.conns.some((c) => same(t, c) && set.includes(c.principal) &&
+      (options.userKeys === undefined || c.userNkey !== undefined && options.userKeys.includes(c.userNkey))))) {
+    return principals.map(principal => ({ principal, kicked: 0, remaining: 0, verifiedGone: false, scanComplete: true, note: "the holder was not seen in CONNZ" }));
   }
 
   // A complete scan that matches nothing is verified-gone on its own. The evictor supplier is not
@@ -502,7 +537,18 @@ export interface LivenessSweep {
   singleServerProven: boolean;
   clusterDeclared: boolean;
   repliers: number;
+  /** The one replying server's id, present exactly when {@link singleServerProven} is true. It comes from
+   *  the reply envelope, so an account with no live connection still names its server. */
+  provenServerId?: string;
+  /** The broker names and IDs reported by the successful account census replies. */
+  brokerNames: { serverId: string; name: string }[];
+  /** That server's own clock in Unix seconds, the earliest its reply envelopes read; present only with
+   *  {@link provenServerId} and when every reply carried a readable time. */
+  provenServerNow?: number;
 }
+
+/** A server envelope's `time`: an RFC 3339 date-time with a zone, as nats-server writes it. */
+const ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 
 /**
  * The read-only CONNZ sweep both liveness verdicts are drawn from — ONE fail-closed observation,
@@ -536,6 +582,9 @@ async function livenessSweep(
   // must not read that silence as the end of the data (see `lostPage`).
   let owed = new Set<string>();
   let lostPage = false;
+  let serverNow: number | null | undefined;
+  const brokerNames = new Map<string, string>();
+  let namesComplete = true;
   for (let page = 0; page < MAX_PAGES; page++) {
     const offset = page * opts.pageLimit;
     const replies = await connzRound(observerConn, accountId, offset, opts, sweep, seq++);
@@ -544,15 +593,16 @@ async function livenessSweep(
     const deliveredThisRound = new Set<string>();
     const owesAfterThisRound = new Set<string>();
     for (const r of replies) {
+      if (!hasConnzPage(r)) {
+        malformed = true;
+        continue;
+      }
       const envId = r.server?.id;
       const cluster = (r.server as { cluster?: unknown } | undefined)?.cluster;
       if (
-        r.error !== undefined ||
         typeof envId !== "string" || envId.length === 0 ||
         (cluster !== undefined && (typeof cluster !== "string" || cluster.length === 0)) ||
-        (r.data?.server_id !== undefined && r.data.server_id !== envId) ||
-        r.data === undefined || !Array.isArray(r.data.connections) ||
-        typeof r.data.total !== "number" || !Number.isSafeInteger(r.data.total) || r.data.total < 0 ||
+        (r.data.server_id !== undefined && r.data.server_id !== envId) ||
         (r.data.offset !== undefined && (typeof r.data.offset !== "number" || !Number.isSafeInteger(r.data.offset) || r.data.offset < 0))
       ) {
         malformed = true;
@@ -560,6 +610,13 @@ async function livenessSweep(
       }
       const serverId = envId;
       repliers.add(serverId);
+      const name = r.server?.name;
+      const lastName = brokerNames.get(serverId);
+      if (typeof name !== "string" || !name || (lastName !== undefined && lastName !== name)) namesComplete = false;
+      else brokerNames.set(serverId, name);
+      const rawTime = (r.server as { time?: unknown } | undefined)?.time;
+      const time = typeof rawTime === "string" && ISO_DATE_TIME.test(rawTime) ? Date.parse(rawTime) : Number.NaN;
+      serverNow = Number.isFinite(time) && time > 0 && serverNow !== null ? Math.min(serverNow ?? Infinity, Math.floor(time / 1000)) : null;
       if (typeof cluster === "string") clusterDeclared = true;
       const cs = r.data.connections as PlaneConnzConn[];
       for (const c of cs) {
@@ -597,9 +654,12 @@ async function livenessSweep(
     if (page === MAX_PAGES - 1) truncated = true;
   }
   const sweepComplete = gotAnyReply && !truncated && !malformed && !lostPage;
+  const singleServerProven = sweepComplete && !clusterDeclared && repliers.size === 1;
   return {
-    conns, gotAnyReply, truncated, sweepComplete, clusterDeclared, repliers: repliers.size,
-    singleServerProven: sweepComplete && !clusterDeclared && repliers.size === 1,
+    conns, gotAnyReply, truncated, sweepComplete, clusterDeclared, repliers: repliers.size, singleServerProven,
+    ...(singleServerProven ? { provenServerId: [...repliers][0]! } : {}),
+    brokerNames: namesComplete ? [...brokerNames].map(([serverId, name]) => ({ serverId, name })) : [],
+    ...(singleServerProven && typeof serverNow === "number" ? { provenServerNow: serverNow } : {}),
   };
 }
 
@@ -682,11 +742,14 @@ export async function observeAccountLivenessWithCreds(opts: {
   observerCreds: string;
   accountId: string;
   options?: EvictOptions;
+  /** Require TLS on the observer dial, as every other dial to this broker does. */
+  tls?: boolean;
 }): Promise<LivenessSweep> {
   if (!isAccountNkey(opts.accountId))
     throw new Error("account liveness requires one account public key");
   const observer = await dialerFor(opts.servers)({
     servers: opts.servers,
+    ...standaloneConnectOpts({ tls: opts.tls === true }),
     authenticator: credsAuthenticator(enc(opts.observerCreds)),
     inboxPrefix: MEMBERSHIP_INBOX_PREFIX,
     maxReconnectAttempts: 0,
@@ -697,6 +760,21 @@ export async function observeAccountLivenessWithCreds(opts: {
     await drainAndClose(observer);
   }
 }
+
+/** Resolve the one account connection on the named broker. A deployment must verify its expected
+ *  server inventory: a reachable partition might not report an identically named server. */
+export function resolvePublisherServer(
+  sweep: LivenessSweep, expectedServerIds: ReadonlySet<string>, publisher: { serverName: string; cid: number; principal: string },
+): string | undefined {
+  if (!sweep.sweepComplete || expectedServerIds.size === 0 || sweep.brokerNames.length !== expectedServerIds.size ||
+      !sweep.brokerNames.every(({ serverId }) => expectedServerIds.has(serverId))) return undefined;
+  const matches = sweep.brokerNames.filter(({ name }) => name === publisher.serverName);
+  if (matches.length !== 1) return undefined;
+  const { serverId } = matches[0]!;
+  const rows = sweep.conns.filter((row) => row.serverId === serverId && row.cid === publisher.cid);
+  return rows.length === 1 && rows[0]!.principal === publisher.principal ? serverId : undefined;
+}
+
 
 export type AccountCensusResult = {
   accountId: string; expectedServerId: string; observedAt: number;
@@ -769,6 +847,7 @@ export async function observeAccountCensusWithCreds(opts: {
  *  {@link observePlaneLiveness}, drain. Read-only: no evictor cred enters this path. */
 export async function observePlaneLivenessWithCreds(opts: {
   servers: string;
+  tls: boolean;
   observerCreds: string;
   accountId: string;
   query: PlaneLivenessQuery;
@@ -776,6 +855,7 @@ export async function observePlaneLivenessWithCreds(opts: {
 }): Promise<PlaneLivenessResult> {
   const observer = await dialerFor(opts.servers)({
     servers: opts.servers,
+    ...standaloneConnectOpts({ tls: opts.tls }),
     authenticator: credsAuthenticator(enc(opts.observerCreds)),
     inboxPrefix: MEMBERSHIP_INBOX_PREFIX,
     maxReconnectAttempts: 0,
@@ -872,6 +952,7 @@ export async function observePrincipalLiveness(
  *  {@link observePrincipalLiveness}, drain. Read-only: no evictor cred enters this path. */
 export async function observePrincipalLivenessWithCreds(opts: {
   servers: string;
+  tls: boolean;
   observerCreds: string;
   accountId: string;
   principal: string;
@@ -879,6 +960,7 @@ export async function observePrincipalLivenessWithCreds(opts: {
 }): Promise<PrincipalLivenessResult> {
   const observer = await dialerFor(opts.servers)({
     servers: opts.servers,
+    ...standaloneConnectOpts({ tls: opts.tls }),
     authenticator: credsAuthenticator(enc(opts.observerCreds)),
     inboxPrefix: MEMBERSHIP_INBOX_PREFIX,
     maxReconnectAttempts: 0,
@@ -899,6 +981,7 @@ export async function observePrincipalLivenessWithCreds(opts: {
  *  (the same placement rule as the membership feed), so edge packages never import the transport. */
 export async function evictDeniedPrincipalWithCreds(opts: {
   servers: string;
+  tls: boolean;
   observerCreds: string;
   evictorCreds?: string;
   /** Loaded only after a complete scan finds a live match. Wins over `evictorCreds` when both are set. */
@@ -915,6 +998,7 @@ export async function evictDeniedPrincipalWithCreds(opts: {
  *  connection and at most one evictor connection for the whole set. */
 export async function evictDeniedPrincipalsWithCreds(opts: {
   servers: string;
+  tls: boolean;
   observerCreds: string;
   evictorCreds?: string;
   /** Loaded only after a complete scan finds a live match. Wins over `evictorCreds` when both are set. */
@@ -928,8 +1012,10 @@ export async function evictDeniedPrincipalsWithCreds(opts: {
   options?: EvictOptions;
 }): Promise<EvictionResult[]> {
   const enc = (s: string) => new TextEncoder().encode(s);
+  const transport = standaloneConnectOpts({ tls: opts.tls });
   const observer = await dialerFor(opts.servers)({
     servers: opts.servers,
+    ...transport,
     authenticator: credsAuthenticator(enc(opts.observerCreds)),
     inboxPrefix: MEMBERSHIP_INBOX_PREFIX,
     maxReconnectAttempts: 0,
@@ -942,6 +1028,7 @@ export async function evictDeniedPrincipalsWithCreds(opts: {
         throw new Error("evictDeniedPrincipal: a live match requires the kick-only evictor credential");
       evictor = await dialerFor(opts.servers)({
         servers: opts.servers,
+        ...transport,
         authenticator: credsAuthenticator(enc(creds)),
         maxReconnectAttempts: 0,
       });

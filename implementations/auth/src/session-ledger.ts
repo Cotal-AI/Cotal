@@ -43,45 +43,30 @@ import type { KV } from "@nats-io/kv";
 import { Kvm } from "@nats-io/kv";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { SignJWT, type CryptoKey } from "jose";
 import {
   EpEnvelopeError,
   epAuthBucket,
-  epsSubject,
   isCasLoss,
   endpointToken,
-  parsePrincipalKey,
   epgateKey,
-  parseEndpointGate,
   serveIssuanceGateKv,
   type EndpointGateRow,
   sessionLedgerKey,
+  sessionLedgerKeyAt,
   assertSessionStateTransition,
-  sweepSessionRow,
   SESSION_TERMINAL_STATES,
   type SessionLedger,
   type SessionLedgerRow,
   type SessionRedemptionHooks,
-  type SessionCredential,
   type SessionTerminalState,
-  type LifecycleGatePin,
   type EpIssuanceGate,
 } from "@cotal-ai/core";
 import {
-  observeGate,
   registryStores,
   assertOrdinaryRegistryMutation,
-  readLifecycleMappingLeader,
   type LifecycleRegistry,
-  type LifecycleMappingReader,
 } from "./lifecycle-registry.js";
-import {
-  createRowByteIdempotent,
-  markLedgerRowRevoked,
-  parseLedgerRow,
-  type CredentialLedgerRow,
-} from "./credential-ledger.js";
-import { assertScannerSpace, type AuthLedgerScanner } from "./ledger-scanner.js";
+import { markLedgerRowRevoked } from "./credential-ledger.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -141,7 +126,7 @@ export async function openSessionAuthStore(nc: NatsConnection, space: string): P
 
 // ---- the session ledger over session.<sessionId> rows ------------------------------------------
 
-function parseRow(raw: Uint8Array, key: string): SessionLedgerRow {
+function parseRow(raw: Uint8Array, key: string, scope?: string): SessionLedgerRow {
   let o: unknown;
   try {
     o = JSON.parse(dec.decode(raw));
@@ -163,10 +148,16 @@ function parseRow(raw: Uint8Array, key: string): SessionLedgerRow {
     typeof r.state !== "string" || !states.includes(r.state) || !uint(r.exp)
   )
     throw new EpEnvelopeError("internal", `the session row ${key} does not validate; garbled trusted-path state never authorizes (SPEC 13.3)`);
-  // KEY BINDING: the embedded sessionId MUST equal the `session.<id>` key, so a key-mismatched
-  // poison row can never make a transition/sweep/release act on a DIFFERENT session.
-  if (key !== sessionLedgerKey(r.sessionId))
-    throw new EpEnvelopeError("internal", `the session row at ${key} embeds sessionId "${r.sessionId}" (key ${sessionLedgerKey(r.sessionId)}); a key-mismatched row never authorizes (SPEC 13.6)`);
+  // KEY BINDING: the embedded sessionId MUST equal the key the row was read at, so a
+  // key-mismatched poison row can never make a transition/sweep/release act on a DIFFERENT
+  // session. Under a scoped key the row must also name THAT key's serving instance: a row under
+  // one instance's subtree that names another is that instance's row by its own account, and
+  // acting on it here would let a credential narrowed to one instance collect another's session.
+  const expected = scope === undefined ? sessionLedgerKey(r.sessionId) : sessionLedgerKeyAt(scope, r.sessionId);
+  if (key !== expected)
+    throw new EpEnvelopeError("internal", `the session row at ${key} embeds sessionId "${r.sessionId}" (key ${expected}); a key-mismatched row never authorizes (SPEC 13.6)`);
+  if (scope !== undefined && r.serving.instanceId !== scope)
+    throw new EpEnvelopeError("internal", `the session row at ${key} names serving instance "${r.serving.instanceId}", not the instance its key scopes it to; a cross-instance row never authorizes (SPEC 13.6)`);
   // CREDENTIAL-ID BINDING: each id must be the DETERMINISTIC per-party coordinate, so a
   // semantically poisoned row cannot swap the caller/serving rails.
   if (r.credCaller !== callerCredId(r.holder.lifecycleUid, r.sessionId) || r.credServing !== servingCredId(r.endpoint, r.serving.instanceId, r.sessionId))
@@ -174,11 +165,27 @@ function parseRow(raw: Uint8Array, key: string): SessionLedgerRow {
   return r as SessionLedgerRow;
 }
 
+/** A sessions-store handle that can read and CAS a row and cannot remove one. */
+export type SessionRowStore = Pick<KV, "get" | "create" | "update">;
+
 /** The real-KV {@link SessionLedger}: create-only CAS for the one-use `issuing` row,
- *  revision-pinned CAS for every transition, monotonic states enforced on the write path. */
-export function kvSessionLedger(kv: KV): SessionLedger {
+ *  revision-pinned CAS for every transition, monotonic states enforced on the write path.
+ *
+ *  With `instanceId`, every key is the §13.6 INSTANCE-SCOPED shape
+ *  (`session.<instanceId>.<sessionId>`) and a row must name that instance; without it, the older
+ *  `session.<sessionId>`. The sweep binds one of these per key it walks, so the two shapes share
+ *  ONE parser, one CAS discipline and one marker rule instead of a second adapter that could
+ *  disagree with this one.
+ *
+ *  The handle is narrowed to {@link SessionRowStore}: a session row is never deleted (a deleted row
+ *  takes both credential ids with it, §13.12), and a KV delete is a publish to the row's OWN subject
+ *  with a `KV-Operation` header, so no subject grant can exclude it. The TYPE is what excludes it —
+ *  no `delete` or `purge` call compiles against this handle. */
+export function kvSessionLedger(kv: SessionRowStore, instanceId?: string): SessionLedger {
+  const keyOf = (sessionId: string): string =>
+    instanceId === undefined ? sessionLedgerKey(sessionId) : sessionLedgerKeyAt(instanceId, sessionId);
   const readEntry = async (sessionId: string) => {
-    const key = sessionLedgerKey(sessionId);
+    const key = keyOf(sessionId);
     const entry = await kv.get(key);
     if (!entry) return undefined;
     // A DEL/PURGE marker is CORRUPTION, never absence: session rows are terminal-state
@@ -187,7 +194,7 @@ export function kvSessionLedger(kv: KV): SessionLedger {
     // reconciliation ("nothing to reconcile") and every sweep.
     if (entry.operation !== "PUT")
       throw new EpEnvelopeError("failed-precondition", `the session row ${key} carries a ${entry.operation} marker; a session row is never deleted (corruption, not absence, SPEC 13.12)`);
-    return { row: parseRow(entry.value, key), revision: entry.revision };
+    return { row: parseRow(entry.value, key, instanceId), revision: entry.revision };
   };
   return {
     async read(sessionId) {
@@ -195,7 +202,7 @@ export function kvSessionLedger(kv: KV): SessionLedger {
     },
     async createIssuing(row) {
       try {
-        await kv.create(sessionLedgerKey(row.sessionId), enc.encode(JSON.stringify(row)));
+        await kv.create(keyOf(row.sessionId), enc.encode(JSON.stringify(row)));
         return "created";
       } catch (e) {
         if (isCasLoss(e)) return "exists";
@@ -206,7 +213,7 @@ export function kvSessionLedger(kv: KV): SessionLedger {
       const cur = await readEntry(sessionId);
       if (!cur || cur.row.state !== "issuing") return false;
       try {
-        await kv.update(sessionLedgerKey(sessionId), enc.encode(JSON.stringify({ ...cur.row, state: "active" })), cur.revision);
+        await kv.update(keyOf(sessionId), enc.encode(JSON.stringify({ ...cur.row, state: "active" })), cur.revision);
         return true;
       } catch (e) {
         if (isCasLoss(e)) return false; // a racing close/sweep/barrier won
@@ -220,7 +227,7 @@ export function kvSessionLedger(kv: KV): SessionLedger {
         if ((SESSION_TERMINAL_STATES as readonly string[]).includes(cur.row.state)) return false;
         assertSessionStateTransition(cur.row.state, to);
         try {
-          await kv.update(sessionLedgerKey(sessionId), enc.encode(JSON.stringify({ ...cur.row, state: to })), cur.revision);
+          await kv.update(keyOf(sessionId), enc.encode(JSON.stringify({ ...cur.row, state: to })), cur.revision);
           return true;
         } catch (e) {
           if (isCasLoss(e)) continue; // re-read: terminal now → false; still live → retry the pin
@@ -238,7 +245,7 @@ export function kvSessionLedger(kv: KV): SessionLedger {
           throw new EpEnvelopeError("failed-precondition", `credential ${credentialId} is not named by session ${sessionId}; marks are by-name (SPEC 13.6)`);
         if (cur.row.revoked[which]) return;
         try {
-          await kv.update(sessionLedgerKey(sessionId), enc.encode(JSON.stringify({ ...cur.row, revoked: { ...cur.row.revoked, [which]: true } })), cur.revision);
+          await kv.update(keyOf(sessionId), enc.encode(JSON.stringify({ ...cur.row, revoked: { ...cur.row.revoked, [which]: true } })), cur.revision);
           return;
         } catch (e) {
           if (isCasLoss(e)) continue;
@@ -287,25 +294,6 @@ export async function writeEndpointGate(kv: KV, endpoint: string, instanceId: st
   await kv.put(epgateKey(endpoint, instanceId), enc.encode(JSON.stringify(gate)));
 }
 
-/** Observe the serving instance's endpoint gate (candidate read feeding the pinned touch). A
- *  DEL/PURGE marker refuses loudly — a gate is never deleted (corruption, not absence). A native
- *  service gate is never a session serving gate: its issuance runs only through the service
- *  callout, so both this observation and stagePair's fresh read refuse it before any pin or row. */
-async function observeEndpointGate(kv: KV, endpoint: string, instanceId: string, what: string): Promise<{ pin: LifecycleGatePin; gate: EndpointGateRow }> {
-  const key = epgateKey(endpoint, instanceId);
-  const entry = await kv.get(key);
-  if (!entry)
-    throw new EpEnvelopeError("permission-denied", `${what} has no endpoint issuance gate (${key}); an unregistered instance mints nothing (SPEC 13.1)`);
-  if (entry.operation !== "PUT")
-    throw new EpEnvelopeError("failed-precondition", `the endpoint gate ${key} carries a ${entry.operation} marker; a gate is never deleted (corruption, not absence, SPEC 13.12)`);
-  const gate = parseEndpointGate(entry.value, key);
-  if (gate.authorityFamily === "service")
-    throw new EpEnvelopeError("permission-denied", `${what}'s endpoint gate ${key} belongs to a native service; a session never serves on a service gate (SPEC 13.6)`);
-  if (gate.state !== "open")
-    throw new EpEnvelopeError("permission-denied", `${what}'s endpoint issuance gate is "${gate.state}"; only an open gate mints (a frozen gate is a barrier in flight, a retired one is terminal, SPEC 13.1)`);
-  return { pin: { key, revision: entry.revision }, gate };
-}
-
 /** The durable serve-issuance gate (§13.1) over the durable endpoint families — the real-KV
  *  implementation of core's `EpIssuanceGate` seam: core's serve mint (`mintCreds`, profile
  *  `endpoint-serve`) fences its release on the `epgate.<endpoint>.<instanceId>` key and stages
@@ -343,253 +331,30 @@ export function kvServeIssuanceGate(store: SessionAuthStore, args: { endpoint: s
   return serveIssuanceGateKv(store.kv, store.space, args);
 }
 
-// ---- the session stage pins (stage.session.<sessionId>.<c|s>) + the deterministic release -------
-
-/** The IMPLEMENTATION pins a deterministic release needs, staged beside the normative ledger
- *  row — in the `stage.` family, never under a ledger prefix a barrier enumerates (§13.1).
- *  Revocation state does NOT live here: the normative `cred.`/`epcred.` row is the authority
- *  a release checks and a barrier revokes. */
-interface SessionStagePin {
-  v: 1;
-  kind: "session";
-  sessionId: string;
-  party: "caller" | "serving";
-  /** The signing key id PINNED at stage: release resolves THIS key, so a signer rotation
-   *  between the first release and the lost-response retry still yields byte-identical bytes. */
-  kid: string;
-  /** The pinned key's public thumbprint: release refuses if the kid now resolves to different
-   *  key material (a rebound label is not the pinned key). */
-  kidThumbprint: string;
-  exp: number;
-}
-
-const stagePinKey = (sessionId: string, party: "caller" | "serving"): string =>
-  `stage.session.${sessionId}.${party === "caller" ? "c" : "s"}`;
-
-function parseStagePin(raw: Uint8Array, key: string): SessionStagePin {
-  let o: unknown;
-  try {
-    o = JSON.parse(dec.decode(raw));
-  } catch {
-    throw new EpEnvelopeError("internal", `the session stage pin ${key} is not JSON; garbled trusted-path state never authorizes (SPEC 13.3)`);
-  }
-  if (!isRec(o)) throw new EpEnvelopeError("internal", `the session stage pin ${key} is not an object`);
-  const allowed = new Set(["v", "kind", "sessionId", "party", "kid", "kidThumbprint", "exp"]);
-  for (const k of Object.keys(o)) if (!allowed.has(k)) throw new EpEnvelopeError("internal", `the session stage pin ${key} carries the unknown field "${k}" (closed schema; a garbled trusted write never authorizes, SPEC 13.3)`);
-  const r = o as Record<string, unknown>;
-  if (r.v !== 1 || r.kind !== "session" || typeof r.sessionId !== "string" || (r.party !== "caller" && r.party !== "serving") ||
-      typeof r.kid !== "string" || r.kid.length === 0 || typeof r.kidThumbprint !== "string" || r.kidThumbprint.length === 0 || !uint(r.exp))
-    throw new EpEnvelopeError("internal", `the session stage pin ${key} does not validate; a structurally malformed pin never becomes a signed capability (SPEC 13.3)`);
-  if (key !== stagePinKey(r.sessionId, r.party))
-    throw new EpEnvelopeError("internal", `the session stage pin at ${key} embeds (${r.sessionId}, ${r.party}); a key-mismatched pin never authorizes (SPEC 13.6)`);
-  return r as unknown as SessionStagePin;
-}
-
-/** The adapter's signing identity for released session credentials (EdDSA/Ed25519). Determinism
- *  is the point: Ed25519 signatures are deterministic and the payload is constructed identically
- *  per (session, party), so the idempotent re-release returns byte-identical creds. New stages
- *  pin `current.kid`; release resolves the PINNED kid via `resolve` (rotation-safe: a rotated
- *  signer still reproduces the row's original bytes), returning undefined for an unknown/retired
- *  key so a release whose signing key is gone fails loud rather than re-minting under a new key. */
-export interface SessionSigner {
-  current: { kid: string; key: CryptoKey };
-  resolve(kid: string): CryptoKey | undefined;
-  /** The stable public-key THUMBPRINT for a kid (RFC 7638 JWK thumbprint). Pinned in the
-   *  credential row at stage and re-checked at release, so a signer that rebinds a `kid` label
-   *  to a DIFFERENT key cannot silently re-sign a session's credential under new key material. */
-  thumbprint(kid: string): string | undefined;
-}
-
-export interface SessionHookDeps {
-  /** The BRANDED per-space auth store ({@link openSessionAuthStore}) — the KV bonded to its
-   *  space, so a caller cannot mix space-A authority rows with space-B rails, and the eps rails
-   *  are RE-DERIVED from the bonded space at release. */
-  store: SessionAuthStore;
-  /** The sealed D13 lifecycle registry (the SAME trusted authority; the holder-gate observe
-   *  goes through it, so the session path consumes the registry's own marker/parse discipline). */
-  registry: LifecycleRegistry;
-  /** The sealed leader-served mapping reader (the holder's current-epoch seam: the alias HEAD,
-   *  `active`-only currency, bound to the presented holder's own lifecycleUid). */
-  reader: LifecycleMappingReader;
-  signer: SessionSigner;
-  now?: () => number;
-}
-
-/** Build the production {@link SessionRedemptionHooks} over the branded auth store + the
- *  sealed D13 registry/reader (both brands enforced — a hand-assembled context never
- *  authorizes, at construction for the store/registry and at first use for the reader). */
-export function sessionRedemptionHooks(deps: SessionHookDeps): SessionRedemptionHooks {
-  assertStore(deps.store);
-  registryStores(deps.registry); // brand check: throws on a hand-assembled registry
-  const { kv, space } = deps.store;
-  const { signer, registry, reader } = deps;
-  if (registry.space !== space || reader.space !== space)
-    throw new EpEnvelopeError("failed-precondition", `the lifecycle registry/reader are bonded to spaces "${registry.space}"/"${reader.space}", not the auth store's "${space}"; cross-space authority never composes (SPEC 13.12)`);
-  const ledger = kvSessionLedger(kv);
-  const now = deps.now
-    ? () => { const t = deps.now!(); if (!Number.isSafeInteger(t) || t < 0) throw new EpEnvelopeError("failed-precondition", `the session clock returned ${JSON.stringify(t)}, not a non-negative safe integer; a malformed clock never authorizes (SPEC 13.10)`); return t; }
-    : undefined;
-
-  // Re-derive the two eps rails from durable session coordinates (space, endpoint, serving
-  // epoch, sessionId) — NEVER the stored subject arrays — so a corrupt credential row cannot
-  // sign widened/foreign subjects as authority.
-  const railSubjects = (row: SessionLedgerRow, party: "caller" | "serving") => {
-    const inSubj = epsSubject(space, row.endpoint, row.sessionId, row.serving.epoch, "in");
-    const outSubj = epsSubject(space, row.endpoint, row.sessionId, row.serving.epoch, "out");
-    return party === "caller" ? { pub: [inSubj], sub: [outSubj] } : { pub: [outSubj], sub: [inSubj] };
-  };
-
-  const release = async (sessionId: string, credentialId: string): Promise<SessionCredential> => {
-    const rowEntry = await kv.get(sessionLedgerKey(sessionId));
-    if (!rowEntry || rowEntry.operation !== "PUT")
-      throw new EpEnvelopeError("failed-precondition", `no session row for ${sessionId}; nothing releases without its authority row (SPEC 13.6)`);
-    const row = parseRow(rowEntry.value, sessionLedgerKey(sessionId));
-    if (row.state !== "active")
-      throw new EpEnvelopeError("failed-precondition", `session ${sessionId} is "${row.state}", not active; a credential is authority only once its row is active (SPEC 13.6)`);
-    // The NORMATIVE ledger row is the authority a release checks (§13.1: unledgered mints
-    // cannot occur — no row, no release; a revoked row never re-releases).
-    const ledgerKey = credLedgerKey(credentialId);
-    const ledgerEntry = await kv.get(ledgerKey);
-    if (!ledgerEntry || ledgerEntry.operation !== "PUT")
-      throw new EpEnvelopeError("failed-precondition", `credential ${credentialId} has no ledger row at ${ledgerKey}; release follows the ledger, never invents (SPEC 13.1)`);
-    const ledgerRow: CredentialLedgerRow = parseLedgerRow(ledgerEntry.value, ledgerKey);
-    if (!ledgerRow.sourceChain.includes(`session.${sessionId}`) || !ledgerRow.credentialId.startsWith(`${sessionId}.`))
-      throw new EpEnvelopeError("internal", `the ledger row ${ledgerKey} does not carry session ${sessionId}'s lineage; a mis-bound credential never authorizes (SPEC 13.1/13.6)`);
-    if (ledgerRow.state === "revoked")
-      throw new EpEnvelopeError("permission-denied", `credential ${credentialId} is revoked; a revoked half never re-releases (SPEC 13.6)`);
-    // The IMPLEMENTATION pins (kid, thumbprint, party) ride the stage.-family pin row.
-    const party: "caller" | "serving" = credentialId.endsWith(".c") ? "caller" : "serving";
-    const pinEntry = await kv.get(stagePinKey(sessionId, party));
-    if (!pinEntry || pinEntry.operation !== "PUT")
-      throw new EpEnvelopeError("failed-precondition", `credential ${credentialId} has no stage pin at ${stagePinKey(sessionId, party)}; release follows the stage, never invents (SPEC 13.6)`);
-    const pin = parseStagePin(pinEntry.value, stagePinKey(sessionId, party));
-    const key = signer.resolve(pin.kid);
-    if (key === undefined)
-      throw new EpEnvelopeError("unavailable", `the signing key ${pin.kid} pinned by credential ${credentialId} is not resolvable; release fails closed rather than re-minting under a different key (SPEC 13.6/13.10)`);
-    if (signer.thumbprint(pin.kid) !== pin.kidThumbprint)
-      throw new EpEnvelopeError("permission-denied", `the signing key ${pin.kid} now resolves to different key material (thumbprint mismatch); a rebound kid label is not the pinned key, release fails closed (SPEC 13.10)`);
-    // DETERMINISTIC mint under the PINNED key: identical payload + EdDSA => identical bytes on
-    // every re-release. Subjects RE-DERIVED from the row, never trusted from storage.
-    const jwt = await new SignJWT({ act: { kind: "session", sessionId, party, subjects: railSubjects(row, party) } })
-      .setProtectedHeader({ alg: "EdDSA", kid: pin.kid })
-      .setSubject(party === "caller" ? row.holder.principal : row.endpoint)
-      .setExpirationTime(Math.floor(row.exp / 1000))
-      .sign(key);
-    return { id: credentialId, creds: jwt, exp: row.exp };
-  };
-
-  return {
-    ledger,
-    allocateCredentialIds(grant) {
-      // DETERMINISTIC, distinct, bounded, key-recoverable, and ENDPOINT-QUALIFIED on the serving
-      // side (an instanceId is unique only within (space, endpoint)): a redemption retry
-      // re-allocates the SAME names, and equal instanceIds under two endpoints never collide.
-      return {
-        credCaller: callerCredId(grant.holder.lifecycleUid, grant.sessionId),
-        credServing: servingCredId(grant.endpoint, grant.serving.instanceId, grant.sessionId),
-      };
-    },
-    async holderProcessEpoch(holder) {
-      // The holder's CURRENT epoch is the ALIAS HEAD (SPEC 13.1, amended): leader-served,
-      // `active`-ONLY currency, and the head must name the PRESENTED holder's own
-      // lifecycleUid — a superseded/replaced incarnation's grant yields no epoch and dies.
-      const p = parsePrincipalKey(holder.id);
-      if (!p)
-        throw new EpEnvelopeError("failed-precondition", `holder id ${JSON.stringify(holder.id)} is not a principal dot-form; no head read routes (SPEC 13.1)`);
-      const head = await readLifecycleMappingLeader(reader, p.owner, p.actor);
-      if (head === undefined || head.mapping.state !== "active" || head.mapping.lifecycleUid !== holder.lifecycleUid) return undefined;
-      return head.mapping.processEpoch;
-    },
-    async servingEpoch(endpoint, instanceId) {
-      const key = epgateKey(endpoint, instanceId);
-      const entry = await kv.get(key);
-      if (!entry) return undefined;
-      if (entry.operation !== "PUT")
-        throw new EpEnvelopeError("failed-precondition", `the endpoint gate ${key} carries a ${entry.operation} marker; a gate is never deleted (corruption, not absence, SPEC 13.12)`);
-      return parseEndpointGate(entry.value, key).processEpoch;
-    },
-    async observeHolderGate(holder) {
-      // The REAL D13 registry gate (SPEC 13.1): the registry's own observe carries the
-      // marker/closed-parse discipline; only an OPEN gate mints.
-      const gate = await observeGate(registry, holder.lifecycleUid);
-      if (gate === undefined)
-        throw new EpEnvelopeError("permission-denied", `holder ${holder.id} has no lifecycle issuance gate (gate.${holder.lifecycleUid}); a never-activated or retired lifecycle mints nothing (SPEC 13.1)`);
-      if (gate.row.state !== "open")
-        throw new EpEnvelopeError("permission-denied", `holder ${holder.id}'s lifecycle issuance gate is "${gate.row.state}"; only an open gate mints (a frozen gate is a barrier in flight, a retired one is terminal, SPEC 13.1)`);
-      return { key: `gate.${holder.lifecycleUid}`, revision: gate.revision };
-    },
-    async observeServingGate(endpoint, instanceId) {
-      return (await observeEndpointGate(kv, endpoint, instanceId, `serving ${endpoint}/${instanceId}`)).pin;
-    },
-    async stagePair(grant, ids, pins) {
-      // Stage the NORMATIVE ledger rows + the implementation stage pins CREATE-ONLY (rows
-      // write BEFORE the gate CAS, §13.1 mint protocol; staged rows confer nothing until the
-      // session row finalizes `active`), then TOUCH-CAS both gates pinned at their observed
-      // revisions: the gate write IS the §13.1 fence — a barrier that moved either gate since
-      // observation makes the pinned touch LOSE, and the redemption collects and refuses.
-      const tp = signer.thumbprint(signer.current.kid);
-      if (tp === undefined) throw new EpEnvelopeError("unavailable", `the current signing key ${signer.current.kid} has no resolvable thumbprint; staging fails closed (SPEC 13.10)`);
-      // The serving side's evictable principal is the endpoint instance's CONNZ-attributable
-      // connection principal, recorded on the endpoint gate (NOT the endpoint name, which CONNZ
-      // cannot KICK). The epcred key is built from the `endpoint` field, keeping the KEY identity
-      // and the eviction target disjoint (§13.1).
-      const { gate: servingGate } = await observeEndpointGate(kv, grant.endpoint, grant.serving.instanceId, `serving ${grant.endpoint}/${grant.serving.instanceId}`);
-      const stage = async (id: string, party: "caller" | "serving") => {
-        // The normative §13.1 row, in its party's family (a create loss is a RETRY over this
-        // session's own deterministic ids — the one-use already fenced foreign sessions — so
-        // byte-identical proceeds and foreign content refuses).
-        const ledgerRow: CredentialLedgerRow = party === "caller"
-          ? { credentialId: `${grant.sessionId}.c`, holderPrincipal: grant.holder.id, lifecycleUid: grant.holder.lifecycleUid, sourceChain: [`session.${grant.sessionId}`], state: "active", exp: grant.exp }
-          : { credentialId: `${grant.sessionId}.s`, holderPrincipal: servingGate.principal, lifecycleUid: grant.serving.instanceId, endpoint: grant.endpoint, sourceChain: [`session.${grant.sessionId}`], state: "active", exp: grant.exp };
-        await createRowByteIdempotent(kv, credLedgerKey(id), ledgerRow);
-        const pinRow: SessionStagePin = { v: 1, kind: "session", sessionId: grant.sessionId, party, kid: signer.current.kid, kidThumbprint: tp, exp: grant.exp };
-        await createRowByteIdempotent(kv, stagePinKey(grant.sessionId, party), pinRow);
-      };
-      await stage(ids.credCaller, "caller");
-      await stage(ids.credServing, "serving");
-      // Touch each DISTINCT gate key ONCE, in CANONICAL (sorted) order. Deduping is essential:
-      // a self-session whose holder and serving name the SAME gate would otherwise touch it
-      // twice and the second touch would deterministically lose its own now-bumped pin.
-      // Canonical order prevents the crossed-pair livelock (two reciprocal redemptions each
-      // winning one gate and losing the other, burning BOTH one-uses with no barrier): both
-      // contend the lexicographically-first key first, so exactly one wins and proceeds.
-      const byKey = new Map<string, number>();
-      for (const pin of [pins.holder, pins.serving]) {
-        const seen = byKey.get(pin.key);
-        if (seen !== undefined && seen !== pin.revision)
-          throw new EpEnvelopeError("internal", `the same gate ${pin.key} was observed at two revisions (${seen} vs ${pin.revision}); a single observation feeds the pinned touch (SPEC 13.1)`);
-        byKey.set(pin.key, pin.revision);
-      }
-      for (const key of [...byKey.keys()].sort()) {
-        const revision = byKey.get(key)!;
-        const entry = await kv.get(key);
-        if (!entry || entry.operation !== "PUT" || entry.revision !== revision)
-          throw new EpEnvelopeError("permission-denied", `the lifecycle gate ${key} moved since its observation (revision ${entry?.revision ?? "gone"} vs pinned ${revision}); the staged pair loses (SPEC 13.1)`);
-        try {
-          await kv.update(key, entry.value, revision);
-        } catch (e) {
-          if (isCasLoss(e))
-            throw new EpEnvelopeError("permission-denied", `the lifecycle gate ${key} moved during the stage; the pinned write LOSES (SPEC 13.1)`);
-          throw new EpEnvelopeError("unavailable", `the gate touch for ${key} is ambiguous; redemption fails closed (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
-        }
-      }
-    },
-    releaseCredential: release,
-    async revokeCredential(id) {
-      // Route to the NORMATIVE ledger row and mark it revoked (monotonic). A NEVER-STAGED id
-      // re-revokes successfully (idempotent — the refuse-and-collect path revokes ids whose
-      // stage may not have run); an existing row's marker/parse discipline stays loud.
-      const key = credLedgerKey(id);
-      const entry = await kv.get(key);
-      if (!entry) return; // a dead (never-staged) id re-revokes successfully
-      if (key.startsWith("cred.")) await assertOrdinaryRegistryMutation(registry, { lifecycleUid: key.split(".")[1] });
-      await markLedgerRowRevoked(kv, key);
-    },
-    ...(now ? { now } : {}),
+/** Revoke ONE per-session credential by id against the AUTH store's normative credential-ledger
+ *  row, marking it revoked (monotonic). A NEVER-STAGED id re-revokes successfully (idempotent — the
+ *  refuse-and-collect path and the sweep's terminal-row retry both revoke ids whose stage may not
+ *  have run); an existing row's marker/parse discipline stays loud.
+ *
+ *  Standalone because the two parties that revoke live in DIFFERENT stores: the credential rows are
+ *  auth-store families (`cred.`, `epcred.`), while a session row sits in the dedicated sessions
+ *  store. The §13.6 sweep drives session rows from that store and revokes through THIS seam, so
+ *  both paths revoke by the same rule rather than through two implementations. */
+export function sessionCredentialRevoker(store: SessionAuthStore, registry: LifecycleRegistry): SessionRedemptionHooks["revokeCredential"] {
+  assertStore(store);
+  registryStores(registry); // brand check: a hand-assembled registry never authorizes a revoke
+  if (registry.space !== store.space)
+    throw new EpEnvelopeError("failed-precondition", `the lifecycle registry is bonded to space "${registry.space}", not the auth store's "${store.space}"; cross-space authority never composes (SPEC 13.12)`);
+  return async (id: string) => {
+    const key = credLedgerKey(id);
+    const entry = await store.kv.get(key);
+    if (!entry) return; // a dead (never-staged) id re-revokes successfully
+    if (key.startsWith("cred.")) await assertOrdinaryRegistryMutation(registry, { lifecycleUid: key.split(".")[1] });
+    await markLedgerRowRevoked(store.kv, key);
   };
 }
 
-// ---- the authenticated close op + the expiry sweep ----------------------------------------------
+// ---- the authenticated close op ------------------------------------------------------------
 
 /** The authenticated presenter of a close: one of the session's two parties (their identity
  *  established by the auth path's own context, §9/§10) or the operator. */
@@ -601,16 +366,28 @@ export type SessionCloser =
 /**
  * The §13.6 authoritative close: verify party membership against the AUTHORITATIVE row (never
  * a caller projection), transition the row terminal, and revoke BOTH credentials by name, each
- * marked on success (the sweep's terminal-row retry backstops any failure). Idempotent for an
- * already-terminal row (`transitioned: false`, the marks still retried).
+ * marked on success (the §13.6 sweep's terminal-row retry backstops any failure). Idempotent for
+ * an already-terminal row (`transitioned: false`, the marks still retried).
+ *
+ * TWO STORES, because the two rows live in two buckets: the session row is in the dedicated
+ * `cotal_sessions_<space>` store, and the credential rows it names are auth-store families
+ * (`cred.`, `epcred.`). The LEDGER is built here from `stores.sessions` rather than accepted,
+ * so a caller cannot hand a ledger bonded to the wrong bucket and close against a row that is
+ * not the authority. `args.instanceId` is the serving instance whose subtree holds the row
+ * (§13.6); absent names the bare `session.<sessionId>` key an earlier release wrote, which goes
+ * with that key (AGTEC-9287). Whoever closes a session read it from a key that already carries
+ * the instance, so this asks for nothing the caller has to invent.
  */
 export async function closeSession(
-  store: SessionAuthStore,
-  hooks: Pick<SessionRedemptionHooks, "ledger" | "revokeCredential">,
-  args: { sessionId: string; closer: SessionCloser; to?: SessionTerminalState },
+  stores: { auth: SessionAuthStore; sessions: SessionRowStore },
+  revokeCredential: SessionRedemptionHooks["revokeCredential"],
+  args: { sessionId: string; instanceId?: string; closer: SessionCloser; to?: SessionTerminalState },
 ): Promise<{ transitioned: boolean; fullyRevoked: boolean }> {
+  const store = stores.auth;
   assertStore(store);
-  const row = await hooks.ledger.read(args.sessionId);
+  const ledger = kvSessionLedger(stores.sessions, args.instanceId);
+  const hooks = { ledger, revokeCredential };
+  const row = await ledger.read(args.sessionId);
   if (row === undefined)
     throw new EpEnvelopeError("not-found", `session ${args.sessionId} has no ledger row (SPEC 13.6)`);
   const c = args.closer;
@@ -655,109 +432,3 @@ export async function closeSession(
   return { transitioned, fullyRevoked };
 }
 
-/**
- * The SESSION-PAIR reconciler a §13.1 lifecycle barrier injects (as
- * `credential-ledger`'s `TakeoverDeps.reconcileSessionPair`): when a takeover or handle
- * revocation revokes a `cred.` row whose lineage names `session.<sessionId>`, this tears down
- * BOTH halves of that session so the SERVING half cannot outlive the barrier. It terminalizes
- * `session.<sessionId>` as `superseded` (the barrier's own terminal reason), revokes both
- * ledger rows (the caller `cred.` and the serving `epcred.`), and RETURNS the serving row's
- * CONNZ-attributable holder principal so the barrier can UNION it into its verified-eviction
- * set (SPEC 13.6: both credentials revoked WITH eviction — the row alone leaves an
- * already-connected serving session live). Idempotent: an already-reconciled session still
- * returns its principals (a resumed barrier must still evict); fail-closed if it cannot fully
- * revoke both halves. The barrier only ever names a session it read from a NEVER-DELETED
- * credential row's lineage, and session rows are never deleted either, so TRUE ABSENCE here is
- * corruption, never "nothing to reconcile".
- */
-export async function reconcileSessionForTakeover(
-  store: SessionAuthStore,
-  hooks: Pick<SessionRedemptionHooks, "ledger" | "revokeCredential">,
-  sessionId: string,
-): Promise<{ servingPrincipals: readonly string[] }> {
-  assertStore(store);
-  const row = await hooks.ledger.read(sessionId);
-  if (row === undefined)
-    throw new EpEnvelopeError("failed-precondition", `session ${sessionId} is named by a live credential lineage but has no ledger row; session rows are never deleted, so a barrier cannot treat this as settled (corruption, SPEC 13.12)`);
-  const res = await closeSession(store, hooks, { sessionId, closer: { kind: "operator" }, to: "superseded" });
-  if (!res.fullyRevoked)
-    throw new EpEnvelopeError("unavailable", `the takeover reconciliation of session ${sessionId} did not fully revoke both halves; the barrier fails closed (SPEC 13.1)`);
-  // The serving half's EVICTION TARGET: the epcred row's holderPrincipal (the serving
-  // instance's connection principal recorded at gate registration). Read AFTER the close so a
-  // just-revoked row still names it; the row parse enforces the principal grammar.
-  const servingKey = credLedgerKey(row.credServing);
-  const entry = await store.kv.get(servingKey);
-  if (entry !== null && entry !== undefined) {
-    if (entry.operation !== "PUT")
-      throw new EpEnvelopeError("failed-precondition", `the serving credential row ${servingKey} of reconciled session ${sessionId} carries a ${entry.operation} marker; ledger rows are never deleted (corruption, SPEC 13.12)`);
-    const serving = parseLedgerRow(entry.value, servingKey);
-    return { servingPrincipals: [serving.holderPrincipal] };
-  }
-  // TRUE ABSENCE of the serving row is legitimate in exactly one shape: a redemption that
-  // crashed between its two stage writes never created it, and the sweep's terminal-row retry
-  // durably MARKED the never-staged id revoked (the fully-revoked proof). A credential that was
-  // never staged was never released, so no connection exists under it — nothing to evict.
-  // Anything else is corruption.
-  const after = await hooks.ledger.read(sessionId);
-  if (after !== undefined && after.revoked.serving) return { servingPrincipals: [] };
-  throw new EpEnvelopeError("failed-precondition", `the serving credential row ${servingKey} of reconciled session ${sessionId} does not exist and the session row carries no fully-revoked proof for it; ledger rows are never deleted (corruption, SPEC 13.12)`);
-}
-
-/** Enumerate `session.>` and run core's per-row sweep decision: expiry transitions + the
- *  terminal-row unmarked-id revoke retry. Corruption is LOUD but LOCAL: a single malformed row
- *  is collected and reported, never allowed to abort containment of the other valid rows (else
- *  one poison row would block the whole bucket's expiry/revocation backstop). Returns how many
- *  rows this pass acted on plus the keys that failed. */
-export async function sweepSessions(
-  store: SessionAuthStore,
-  hooks: Pick<SessionRedemptionHooks, "ledger" | "revokeCredential">,
-  opts: { now: number; marginMs?: number },
-  scanner: AuthLedgerScanner,
-): Promise<{ acted: number; failed: string[] }> {
-  assertStore(store);
-  // The scanner brand/space bond, at THIS public dispatch (not only at registry/mediator install):
-  // a hand-assembled `{ scanSessions: async () => [] }` would report a successful sweep while
-  // expired session credentials stay active, and a real foreign-space scanner would drive local
-  // revoke hooks from foreign rows. Neither ever authorizes an enumeration (SPEC 13.12).
-  assertScannerSpace(scanner, store.space);
-  if (!Number.isSafeInteger(opts.now) || opts.now < 0)
-    throw new EpEnvelopeError("failed-precondition", `the sweep clock ${JSON.stringify(opts.now)} is not a non-negative safe integer; a malformed clock would expire live rows or spare dead ones (SPEC 13.6)`);
-  if (opts.marginMs !== undefined && (!Number.isSafeInteger(opts.marginMs) || opts.marginMs < 0))
-    throw new EpEnvelopeError("failed-precondition", `the sweep margin ${JSON.stringify(opts.marginMs)} is not a non-negative safe integer (SPEC 13.6)`);
-  let acted = 0;
-  const failed: string[] = [];
-  // A bucket's own `kv.keys()`/`kv.watch()` FILTERS DEL/PURGE markers before yielding (the
-  // installed @nats-io/kv skips them), so a tombstoned session key would be INVISIBLE to a
-  // keys-based sweep and its still-live credential rows would never be reported. The SEALED
-  // scanner's `session.>` read PRESERVES the KV-Operation header, so a deletion marker is SEEN and
-  // reported as corruption (never silently skipped). It is the SAME sealed scanner (one literal
-  // consumer name + lock over the auth stream) the credential-ledger barriers use — the sweep
-  // holds NO auth-stream CONSUMER.CREATE of its own (nats-server#8274; ledger-scanner.ts).
-  for (const item of await enumerateSessionEntries(scanner)) {
-    if (item.op === "DEL" || item.op === "PURGE") { failed.push(item.key); continue; } // a marker is corruption, reported, never invisible
-    try {
-      const row = parseRow(item.data, item.key);
-      if (await sweepSessionRow(row, hooks, opts)) acted++;
-    } catch {
-      failed.push(item.key); // one poison row never blocks the rest of the bucket's containment
-    }
-  }
-  return { acted, failed };
-}
-
-/** One raw enumerated `session.>` entry, WITH its KV operation (so the sweep sees markers a
- *  bucket's own key/watch enumeration would filter out). */
-interface RawSessionEntry {
-  key: string;
-  op: string | undefined;
-  data: Uint8Array;
-}
-
-/** Point-in-time enumeration of `session.>` through the SEALED auth-ledger scanner's fence-free
- *  LastPerSubject read (the credential-ledger enumeration pattern; ledger-scanner.ts). It includes
- *  DEL/PURGE markers (the scanner preserves the KV-Operation header), so a tombstoned session key
- *  the bucket's own `keys()`/`watch()` would hide is SEEN. The sweep therefore holds no auth-stream
- *  `CONSUMER.CREATE` of its own. */
-async function enumerateSessionEntries(scanner: AuthLedgerScanner): Promise<RawSessionEntry[]> {
-  return (await scanner.scanSessions()).map((e) => ({ key: e.key, op: e.op, data: e.data }));
-}

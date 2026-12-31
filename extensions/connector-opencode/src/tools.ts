@@ -15,30 +15,30 @@
  * silently. A type-only import keeps the bundle self-contained.
  */
 import type { ToolDefinition } from "@opencode-ai/plugin";
-import { cotalToolSpecs, parseToolArgs, type MeshAgent, type AgentConfig } from "@cotal-ai/connector-core";
-import type { OpenCode2ToolEditor } from "./opencode2-types.js";
+import { currentToolConfig, cotalToolSpecs, parseToolArgs, type MeshAgent, type AgentConfig } from "@cotal-ai/connector-core";
+import { CODE_MODE_WITHHELD, type OpenCode2Context, type OpenCode2ToolEditor } from "./opencode2-types.js";
 
-const INBOX_DESCRIPTION =
-  "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic stays queued; in focus mode, normal channel recall is also shown read-only. With peek, also shows the queued automatic messages without clearing anything; they still arrive at the end of your turn.";
+export const INBOX_DESCRIPTION =
+  "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic stays queued; in focus mode, normal channel recall is also shown read-only. With peek, also shows the queued automatic messages without clearing anything; they still arrive at the end of your turn, except one you answer with cotal_dm and its message_id as replyTo.";
 
 /** Build the cotal_* tool map wired to one mesh agent, rendered from the shared specs. */
 export function buildCotalTools(agent: MeshAgent, config: AgentConfig): Record<string, ToolDefinition> {
   const tools: Record<string, ToolDefinition> = {};
-  for (const spec of cotalToolSpecs(config, "opencode")) {
+  for (const spec of cotalToolSpecs(config, "opencode", undefined, undefined, undefined, undefined, true)) {
     if (spec.name === "cotal_inbox") {
       tools.cotal_inbox = {
         description: INBOX_DESCRIPTION,
         args: spec.schema.shape as Record<string, never>,
         // This host validates nothing, so check the caller's object against the published contract
-        // first, then pass `peek` on and supply our own scope.
+        // first, then pass it on and supply our own scope.
         async execute(args: unknown) {
-          let parsed: { peek?: boolean };
+          let parsed: Record<string, unknown>;
           try {
             parsed = parseToolArgs(spec, args);
           } catch (e) {
             return `⚠ ${(e as Error).message}`;
           }
-          const r = await spec.run(agent, config, { peek: parsed.peek, scope: "pull-only" });
+          const r = await spec.run(agent, config, { ...parsed, scope: "pull-only" });
           return r.isError ? `⚠ ${r.text}` : r.text;
         },
       };
@@ -83,20 +83,21 @@ export function buildCotalTools2(
   succeeded: (tool: string) => void,
 ): Parameters<OpenCode2ToolEditor["add"]>[0][] {
   const defs: Parameters<OpenCode2ToolEditor["add"]>[0][] = [];
-  for (const spec of cotalToolSpecs(config, "opencode")) {
+  for (const spec of cotalToolSpecs(currentToolConfig(agent, config), "opencode")) {
     if (spec.name === "cotal_inbox") {
       defs.push({
         name: "cotal_inbox",
+        options: CODE_MODE_WITHHELD,
         description: INBOX_DESCRIPTION,
         input: spec.schema,
         async execute(args: unknown) {
-          let parsed: { peek?: boolean };
+          let parsed: Record<string, unknown>;
           try {
             parsed = parseToolArgs(spec, args);
           } catch (e) {
             return { content: `⚠ ${(e as Error).message}` };
           }
-          const r = await spec.run(agent, config, { peek: parsed.peek, scope: "pull-only" });
+          const r = await spec.run(agent, config, { ...parsed, scope: "pull-only" });
           return { content: r.isError ? `⚠ ${r.text}` : r.text };
         },
       });
@@ -104,6 +105,7 @@ export function buildCotalTools2(
     }
     defs.push({
       name: spec.name,
+      options: CODE_MODE_WITHHELD,
       description: spec.description,
       input: spec.schema,
       async execute(args: unknown) {
@@ -120,4 +122,51 @@ export function buildCotalTools2(
     });
   }
   return defs;
+}
+
+/** One context's tool list. `queue` runs its registration and its renewals one at a time. */
+interface SeatToolList {
+  tool: OpenCode2Context["tool"];
+  queue: Promise<void>;
+  /** A renewal that has not started yet. It reads the newest rights, so further changes need no other. */
+  waiting: boolean;
+}
+
+/** Register a seat's cotal_* tools on an OpenCode 2.x context, from the SAME specs {@link buildCotalTools} renders for 1.x.
+ *  OpenCode builds the list again when the agent's rights change, on the newest context whose registration didn't fail.
+ *  Every context has its own queue, so a build that hangs on a closed context doesn't hold up the one that takes the seat
+ *  over. */
+export function seatTools2(
+  agent: MeshAgent,
+  config: AgentConfig,
+  opts: { signal: AbortSignal; succeeded: (tool: string) => void; log: (message: string) => void },
+): (target: OpenCode2Context) => Promise<void> {
+  /** The contexts that are registering or registered, oldest first. One that has registered replaces all before it. */
+  let lists: SeatToolList[] = [];
+  const renew = () => {
+    const list = lists.at(-1);
+    if (!list || list.waiting) return;
+    list.waiting = true;
+    list.queue = list.queue.then(async () => {
+      list.waiting = false;
+      if (opts.signal.aborted || list !== lists.at(-1)) return;
+      try { await list.tool.reload(); }
+      catch (error) { opts.log(`the tool list could not be renewed: ${(error as Error).message}`); }
+    });
+  };
+  if (config.userAuth) agent.on("capabilities-changed", renew);
+  return async ({ tool }) => {
+    const registered = Promise.resolve().then(() => tool.transform((ed) => {
+      for (const t of buildCotalTools2(agent, config, opts.succeeded)) ed.add(t);
+    }));
+    const list: SeatToolList = { tool, queue: registered.catch(() => {}), waiting: false };
+    lists.push(list);
+    try { await registered; }
+    catch (error) {
+      lists = lists.filter((other) => other !== list);
+      renew(); // the rights may have changed while the failed context was the newest one
+      throw error;
+    }
+    lists = lists.slice(Math.max(lists.indexOf(list), 0)); // not found: a newer context has registered already
+  };
 }

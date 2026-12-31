@@ -1,0 +1,2 @@
+# Prepare on the caller own retired manager gate refuses before anything is signed.
+smoke:manager-prepare-retired-gate

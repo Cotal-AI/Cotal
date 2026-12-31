@@ -1,9 +1,9 @@
 # Cotal Lang: the workflow language
 
-> **Status:** Draft, language version `2`, companion to [SPEC.md](../SPEC.md) §14 (v0.5). Version
-> `1` is the tree-walker and stays supported: it is the replay engine for every run recorded
-> under it, and §8.4 says what the two versions differ on. This
-> document is the normative reference for the language a Cotal workflow run executes: what a
+> **Status:** Draft, language versions `1`, `2`, and `3`, companion to [SPEC.md](../SPEC.md) §14 (v0.5).
+> Version `1` is the tree-walker and stays supported as the replay engine for runs recorded under it.
+> The differences between these versions are described in §8.4.
+> This document is the normative reference for the language a Cotal workflow run executes: what a
 > program may say, what it means, and what it writes into the step journal. SPEC.md §14 defines
 > the wire the journal and the run record travel on; this document defines their content and the
 > program that produces it. Where the reference implementation (`@cotal-ai/lang`) disagrees with
@@ -425,7 +425,7 @@ journal recorded. `channel()` and `run()` are pure primitives: they build a valu
 
 `persona` in `spawn` is a persona name, a record `{ persona, model?, variant? }`, or an **inline
 persona**: `{ name, prompt, role?, model?, variant?, description?, subscribe?, allowSubscribe?,
-allowPublish?, capabilities?, endpoints?, save? }`. A record with `prompt` is inline and a record with
+allowPublish?, capabilities?, endpoints?, tags?, save? }`. `tags` is a list of strings; the Manager checks its format (§13.7 of SPEC.md). A record with `prompt` is inline and a record with
 `persona` names the catalog. An inline record is closed: one that also names `persona`, carries another
 key, names no `name`, has a blank `prompt`, a string field that is blank, a list that is not of
 strings, or a `save` that is not a boolean is refused (L3049) before the step key is minted.
@@ -495,13 +495,16 @@ keys in a placement record are not projected, and key order never matters (§4.4
 
 ### 6.5 Semantics of each primitive
 
-- **`participant`** resolves the personal native session whose exact issued caller admitted the
-  hosted run and returns a handle with `kind: "participant"`. Program text cannot choose its owner,
-  actor, lifecycle or display name. The host reads those from the immutable run admission, requires
-  one exact live presence row, and journals the owner, actor, lifecycle, name and manager instance.
-  Resume rebuilds the run roster from that entry and never selects a successor lifecycle. It creates
-  no seat, worktree, permits or process custody. A host without an issued personal admission refuses
-  it as L4000; an absent exact live presence is L4002.
+- `participant({ name? })` returns a `kind: "participant"` handle for the admitted caller under SPEC
+  §14.3; `name` is only a step label, and the effect creates no seat, worktree, permits or process
+  custody. An unsupported or unissued admission reports L4000, and absent exact live presence reports
+  L4002. Hosted language versions 1 and 2 retain personal-only `participant`; version 3 also supports
+  the eligible managed caller in SPEC §14.3. A fresh hosted run for an issued managed caller MUST be
+  pinned to version 2 if a complete static examination of the validated source rules out calls to the
+  `participant` primitive, and to version 3 if a call is present or the host cannot rule one out.
+  Every other fresh hosted run MUST be pinned to version `2`. A host that does not serve the recorded
+  language version MUST release the run with L5023 before replay or dispatch and leave its recorded
+  pins and journal unchanged.
 - **`spawn`** brings an agent into the run and returns its handle. `permits` are budgets whose
   violation the handler reports as a catchable failure (L4001); `supervise` is a declarative
   restart policy; `onFork` is `"respawn"` (default) or `"adopt"` (§11.3); `events: false` starts the
@@ -518,6 +521,9 @@ keys in a placement record are not projected, and key order never matters (§4.4
   branches turning the same agent) MUST be serialized at the dispatch: the second begins when the
   first settles, in dispatch order, so an agent is never asked to take two turns at once and no
   handler has to defend against it.
+  A fresh relay (`turn`, `ask`, or a checkpoint relay) to an asleep agent is refused with L4030
+  when no wake trigger applies. A refused checkpoint relay leaves the checkpoint answerable.
+  An asleep agent is not down: wake it or wait for it, rather than respawn it.
 - **`ask`** is the narrow case where the program needs a value: the agent publishes a record, the
   program awaits it, and the handler checks it against `schema`; `attempts` (default 1) bounds how
   many non-conforming replies are tolerated before the handler reports L4006. `schema` (here and
@@ -581,8 +587,9 @@ keys in a placement record are not projected, and key order never matters (§4.4
 
 Event constructors are pure; they build a descriptor and `wait` observes it: `replied(agent)` (the
 agent finished a reply), `message(channel, { from?, matches? })` (a message landed on the channel,
-optionally filtered by sender or content), `idle(channel, duration)` (the channel went quiet for
-the duration), `down(agent)` (a monitored agent died; the value carries the reason).
+optionally filtered by sender or content; the first argument is a channel handle such as
+`channel("name")`), `idle(channel, duration)` (the channel went quiet for the duration),
+`down(agent)` (a monitored agent died; the value carries the reason).
 
 ### 6.7 Pure primitives
 
@@ -818,6 +825,7 @@ different value for any pin is refused (L5009), and a resume handed history with
 | `yieldEvery` | interpreter dispatches between yields to the host's event loop | 1024 |
 | `stepBudget` | interpreter dispatches allowed in **one walk** before L4013 | 1 000 000 |
 | `effectCeiling` | effects allowed in **the run** before L4009 | 10 000 |
+| `ceilings` | optional per-kind effect limits before L4029 | no per-kind limits |
 | `languageVersion` | the language version the run started under | the version of the engine that resolves them |
 
 `yieldEvery` selects no outcome (§7.3): it is pinned so a run record never churns, and a future
@@ -828,18 +836,40 @@ program two engines, and a recorded `stepBudget` is not comparable across versio
 resume counts the recorded distinct effect keys toward it, a `conclave`'s included, so re-entering a
 pending or refused step does not count it again.
 
+`ceilings` is an optional record whose keys are the journalled effect kinds: `spawn`,
+`participant`, `turn`, `ask`, `checkpoint`, `sleep`, `wait`, `waitUntil`, `notify`, `monitor`
+and `conclave`. Values MUST be nonnegative safe integers. Unknown keys and invalid values
+MUST be refused before execution. Zero forbids a new dispatch of that kind. Missing kinds
+have no additional limit. The total `effectCeiling` still applies independently.
+
+For example, a host may start a run with `ceilings: { spawn: 6 }`. Its seventh new spawn
+MUST raise L4029 before creating an entry or calling the handler. The fault names the kind
+and pinned limit. A program may catch it and continue other kinds, including turns.
+Counts come from distinct journalled keys of that kind across the whole run, including
+pending and refused entries. Replay and re-entry of an existing key MUST NOT charge it again.
+Concurrent branches share the same allowance.
+
+The resolved record is copied and frozen. Resume inherits it when no override is supplied;
+an override MUST name the same keys and values, independent of key order, or fail L5009.
+Old pins without `ceilings` retain no per-kind limits; an empty override is equivalent to
+that absence. Forks inherit the parent's language pins and count the retained effect prefix.
+Migration keeps the recorded pins. A run with per-kind limits MUST execute on an implementation
+that supports this field; an older implementation does not enforce these new limits.
+Path and worktree policy remain host responsibilities.
+
 ### 8.4 Language version
 
 The **language version** is bumped when a revision changes what a program means: the PRNG, a
-builtin, numeric behaviour, or the scheduling of the walker. It is deliberately not the package
-version.
+builtin, numeric behaviour, the scheduling of the walker, or which callers a hosted effect accepts.
+It is deliberately not the package version.
 
-There are two versions, and they are two languages rather than two speeds of one:
+Three language versions are served by two engines:
 
 | Version | Engine | What differs |
 | --- | --- | --- |
 | `1` | the tree-walker | a step is one walker dispatch; `log` takes any value the walker can print |
 | `2` | the compiled engine | a step is one transformed-site hit; `log` is **data** and refuses code (L4016) |
+| `3` | the compiled engine | the same step unit and `log` rules as version `2`; hosted `participant` also supports eligible managed callers (§6.5) |
 
 Version `1` is not deprecated and does not expire: a run recorded under it has nowhere else to go,
 so the walker remains its replay engine for as long as its records exist.
@@ -859,10 +889,10 @@ now refused L4016 at that line, before any recorded entry is consumed. The state
 because they answer different questions: which engine serves a recorded version, and what that
 engine's current semantics are.
 
-The version is a property of the ENGINE that runs a program, not of this document. An engine MUST
-stamp the pins it resolves with **its own** version and MUST compare a recorded version against
-**its own**, never against a shared notion of "the current language": an engine that stamped one
-version and compared another would refuse its own records.
+An engine MUST stamp a fresh run's pins with the language version it is executing and MUST compare
+the recorded version against that same version before replay. An engine that serves more than one
+version MUST select the semantics of the pinned version and MUST NOT substitute its default version
+on resume.
 
 Two refusals divide the work, and the difference is what the operator does next:
 
@@ -1321,6 +1351,8 @@ time, L5xxx durability, L6xxx simulation.
 | L4026 | A plane read did not answer before the client deadline |
 | L4027 | At-most-once step's outcome was never settled |
 | L4028 | Effect not admitted inside `once` |
+| L4029 | Run per-kind effect ceiling reached |
+| L4030 | Agent asleep |
 | L5001 | Run divergence |
 | L5002 | Program hash not available |
 | L5003 | Orphaned `spawn` on migrate |
@@ -1401,3 +1433,5 @@ answer; simulation is a tool, not part of this language, and this document does 
 | 2026-11-04 | A client deadline is an instance of the NATS client's `TimeoutError`, not an error that carries that name. The client's request and API deadlines reject that class with no cause. `AbortSignal.timeout` raises a `DOMException` of the same name, and any error can be renamed to it; matching the name retried those and, after the bound, failed the step as L4026. They are not a client deadline, so they fail on the first attempt as `L4000`. |
 | 2026-11-04 | An inline persona takes `endpoints`, a list of `{ endpoint, commands, instanceId? }` records naming the endpoint commands handed to the helper (§6.1). A malformed entry is refused with L3049 before the step key is minted, and the list is hashed with the rest of the definition (§6.4). |
 | 2026-11-17 | The free `map`, `filter`, `find`, `some` and `every` read the array's length once, before the first call, as their methods do (§5.2). Measured before it: a callback that pushed onto the array it walked was called for the appended element, so `map([1, 2], f)` with a push in the first call answered `[10, 20, 30]` where `xs.map(f)` answered `[10, 20]`, and a callback that pushed on every call ran until the run failed with L4013. |
+| 2026-11-29 | A fresh relay to an asleep agent is refused with L4030 when no wake trigger applies (§6.5). L4002 still means the agent is down. |
+| 2026-12-29 | Language version `3` adds hosted `participant` for eligible managed callers (§6.5), using the compiled engine (§8.4); fresh managed runs whose source rules out a `participant` call stay on version `2`, and older builds that do not serve version `3` leave its runs untouched (L5023). |

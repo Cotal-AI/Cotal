@@ -1,5 +1,7 @@
 /** Retirement diagnostics through the built Manager's public spawn and real endpoint rails.
  * Provisioning and host release are fixture callbacks. The connector throws before any seat starts.
+ * The last cells drive the loop that starts the Manager's own agents against a name whose retirement goes on, and against one
+ * that an agent on the mesh still has.
  * The broker, contract publication, discovery, invocation and detached rollback chain are real. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -14,10 +16,13 @@ import {
   contractStoreContext, createEndpointStreams, createSpaceAuth, endpointRegistrationBarrier,
   epAuthBucket, isReachable, managedRetirementOpId, mintCreds, mintLifecycleUid, newIdentity,
   openRecordsBucket, principalKey, provisionEndpointGateOpen, publishContractArtifact,
-  registerServingInstance, remoteManagerActors, registry, serveEndpoint, CotalEndpoint, resolveService, type Connector,
+  registerServingInstance, remoteManagerActors, registry, serveEndpoint, CotalEndpoint, resolveService, type Connector, type ControlReply, type Presence,
 } from "@cotal-ai/core";
 import { Manager, type ManagerOptions } from "@cotal-ai/manager";
+import { readTeamStartRefusals } from "@cotal-ai/workspace";
 import { authClusterArtifacts, authCommandDefs, authContractArtifactValues } from "../../auth/src/auth-service-contract.js";
+import { materializePersona } from "../src/launch.js";
+import { keepTeamStart, startOwnAgents, teamStart, type OwnStart } from "../src/own-starts.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const root = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}retirement-copy-`));
@@ -30,7 +35,8 @@ process.env.XDG_CONFIG_HOME = join(root, "config");
 mkdirSync(process.env.HOME, { recursive: true });
 const workspaceRoot = join(root, "workspace");
 mkdirSync(join(workspaceRoot, ".cotal", "agents"), { recursive: true });
-writeFileSync(join(workspaceRoot, ".cotal", "agents", "worker.md"), "---\nname: worker\n---\n");
+const persona = (name: string, field = "") => writeFileSync(join(workspaceRoot, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\n${field}---\n`);
+persona("worker");
 const connector: Connector = { kind: "connector", name: "retirement-copy", requires: ["node"],
   buildLaunch: () => { throw new Error("fixture launch refused after provisioning"); } };
 registry.register(connector);
@@ -59,7 +65,8 @@ type Internals = {
   userMode: boolean;
   managerInstanceId: string;
   managerServeIdentity: ReturnType<typeof newIdentity>;
-  provisionUserAgent(name: string, opts: { lifecycleUid: string }): Promise<unknown>;
+  provisionUserAgent(name: string, opts: { lifecycleUid: string; capabilities?: string[] }): Promise<unknown>;
+  leaseStopping: boolean;
   lifecycleInFlight: number;
   retirement: {
     retiring: Map<string, Hold>;
@@ -74,6 +81,7 @@ let answer: "expired" | "denied" | "ok" = "expired";
 const invoked: Array<{ uid: string; opId: unknown }> = [];
 const mappings = new Map<string, string>();
 let beforeAnswer: (() => void) | undefined;
+let prepareRefusal: string | undefined;
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   nc = await connect({ servers });
@@ -93,7 +101,12 @@ try {
     barrier: endpointRegistrationBarrier(authKv, space, { endpoint: AUTH_ENDPOINT, instanceId, opId: mintLifecycleUid() }),
     readClusterArtifact: (digest) => byDigest.get(digest),
   });
-  serving = serveEndpoint(nc, space, grant, authCommandDefs({ retireLifecycle: (ctx) => {
+  const unusedLabel = () => { throw new EpEnvelopeError("unimplemented", "This fixture serves retirement only."); };
+  serving = serveEndpoint(nc, space, grant, authCommandDefs({
+    "label-add": unusedLabel, "label-remove": unusedLabel, "label-set": unusedLabel, "label-claim": unusedLabel, "label-list": unusedLabel,
+    "label-list-many": unusedLabel,
+    "label-purge": unusedLabel,
+    retireLifecycle: (ctx) => {
     const uid = ctx.request.target!.lifecycleUid;
     const args = ctx.request.args as { opId: string };
     invoked.push({ uid, opId: args.opId });
@@ -123,6 +136,7 @@ try {
     mintSessionServing: async () => { throw new Error("not used"); },
     validateRetainedAgent: async () => { throw new Error("not used"); }, scanGoalIndex: async () => [], authorizeAdmin: async () => false,
     prepareAgentRetirement: async ({ target }) => {
+      if (prepareRefusal !== undefined) throw new Error(prepareRefusal);
       mappings.set(principalKey(target.owner, target.actor).key, target.lifecycleUid);
       prepared.push({ id: principalKey(target.owner, target.actor).key, name: target.actor, lifecycleUid: target.lifecycleUid });
     },
@@ -138,9 +152,11 @@ try {
   internal.managerServeIdentity = identities.serve;
   internal.servePlane.serviceServe = { grant: { epoch: 1 } };
   const allocated: Target[] = [];
+  const granted: { name: string; capabilities: string[] | undefined }[] = [];
   // Fixture provisioning replaces only allocation material, never rollback or retirement methods.
   internal.provisionUserAgent = async (name, opts) => {
     allocated.push({ id: principalKey(owner, name).key, name, lifecycleUid: opts.lifecycleUid });
+    granted.push({ name, capabilities: opts.capabilities });
     return { owner, lifecycleUid: opts.lifecycleUid, files: {}, launch: { owner, actor: name, sentinelCredsPath: "", bearerCmd: [] } };
   };
   const drain = async () => {
@@ -216,6 +232,24 @@ try {
       } finally { internal.retirement.retiring.delete("worker"); }
     });
   }
+  await cell("a retried teardown that fails before the rail is logged, and the next refusal quotes it", async () => {
+    answer = "denied"; internal.config.servers = servers;
+    const target = { id: `${owner}.worker`, name: "worker", lifecycleUid: mintLifecycleUid() };
+    const held = hold(target); internal.retirement.retiring.set("worker", held);
+    try {
+      await start(); await drain();
+      assert.equal(held.lastError, denied, "the first attempt reached the rail and was refused there");
+      prepareRefusal = 'the host has no agent "worker"';
+      lines.length = 0;
+      await Promise.all([start(), start()]); await drain();
+      const logged = lines.filter((line) => line.includes(prepareRefusal!));
+      assert.deepEqual(logged, [`deprovision worker (${target.id}): ${prepareRefusal}`], "one line for the attempt both spawns share");
+      const reply = await start(); await drain();
+      assert.equal(reply.ok, false);
+      assert.ok(reply.error!.includes(`(last attempt: ${prepareRefusal})`), reply.error);
+      assert.equal(internal.retirement.retiring.get("worker"), held, "the name stays held");
+    } finally { prepareRefusal = undefined; internal.retirement.retiring.delete("worker"); }
+  });
   for (const change of ["new", "replaced", "cleared"] as const) {
     await cell(`a hold ${change} during the rail await cannot supply predecessor despawn claims`, async () => {
       answer = "expired"; internal.config.servers = servers;
@@ -239,6 +273,167 @@ try {
       } finally { beforeAnswer = undefined; internal.retirement.retiring.delete("worker"); }
     });
   }
+  // The loop that starts the roster, `--spawn` and a saved team, with a second agent whose name is free. A start that
+  // passes the check of the name reaches the fixture's connector, which refuses it, so `granted` says what got that far.
+  persona("second");
+  const own = async (pauses: number[], onTry: (n: number, held: Hold) => void = () => {}) => {
+    answer = "denied"; internal.config.servers = servers; lines.length = 0; granted.length = 0;
+    const target = { id: `${owner}.worker`, name: "worker", lifecycleUid: mintLifecycleUid() };
+    const held = hold(target), tries: string[] = [], told: (string | undefined)[] = [];
+    internal.retirement.retiring.set("worker", held);
+    const entry = (ref: string): OwnStart => ({ ref, stagger: false, started: () => "started", refused: (error) => `${ref}: ${error}`,
+      answered: (reply) => { if (ref === "worker") told.push(reply.ok ? undefined : reply.error); },
+      start: async (identity) => {
+        tries.push(ref);
+        if (ref === "worker") onTry(tries.filter((name) => name === ref).length, held);
+        const reply = await manager.startAgent({ name: ref, ...(identity === undefined ? {} : { identity }), agent: "retirement-copy", events: false }, `${owner}.cli`);
+        await drain();
+        return reply;
+      } });
+    try { await startOwnAgents([entry("worker"), entry("second")], async () => true, pauses); }
+    finally { answer = "ok"; internal.retirement.retiring.delete("worker"); }
+    const said = (ref: string) => lines.filter((line) => line.includes(`✗ ${ref}: `));
+    return { tries, told, starts: granted.filter(({ name }) => name === "worker"), said: said("worker"), second: said("second") };
+  };
+  await cell("control: asked for once, an agent whose earlier namesake is still being retired is not started", async () => {
+    const got = await own([]);
+    assert.deepEqual(got.tries, ["worker", "second"]);
+    assert.equal(got.starts.length, 0);
+    assert.equal(got.said.length, 1); assert.match(got.said[0]!, /reserved pending retirement/);
+  });
+  await cell("the Manager asks for its own agent again until the retirement is done, after the agents whose names are free", async () => {
+    persona("worker", "capabilities: [artifacts]\n");
+    const got = await own([1, 1, 1, 1, 1], (n) => { if (n === 3) answer = "ok"; });
+    assert.deepEqual(got.tries, ["worker", "second", "worker", "worker", "worker"]);
+    assert.deepEqual(got.starts, [{ name: "worker", capabilities: ["artifacts"] }]);
+    assert.equal(got.said.length, 1); assert.match(got.said[0]!, /fixture launch refused after provisioning/);
+    assert.equal(got.second.length, 1);
+  });
+  await cell("every answer is told, also while the name is still held", async () => {
+    const got = await own([1, 1, 1, 1, 1], (n) => { if (n === 3) answer = "ok"; });
+    assert.equal(got.told.length, 4);
+    for (const reason of got.told.slice(0, 3)) assert.match(reason!, /reserved pending retirement/);
+    assert.match(got.told[3]!, /fixture launch refused after provisioning/);
+  });
+  await cell("the record keeps the last refusal of each agent, and a start takes it away", async () => {
+    const kept = () => readTeamStartRefusals(root, "a1b2").map(({ name, reason }) => `${name}: ${reason}`);
+    const answer = (name: string, reply: Parameters<typeof keepTeamStart>[3]) => keepTeamStart(root, "a1b2", name, reply);
+    answer("first", { ok: true });
+    assert.deepEqual(kept(), []);
+    answer("first", { ok: false, error: "still held" }); answer("second", { ok: false, error: "no slot" }); answer("first", { ok: false, error: "taken" });
+    assert.deepEqual(kept(), ["second: no slot", "first: taken"]);
+    answer("second", { ok: true });
+    assert.deepEqual(kept(), ["first: taken"]);
+  });
+  await cell("each new try reads the permissions again: one taken away during the wait is not granted", async () => {
+    const got = await own([1, 1, 1], (n) => { if (n === 2) { answer = "ok"; persona("worker", "capabilities: []\n"); } });
+    assert.deepEqual(got.starts, [{ name: "worker", capabilities: [] }]);
+  });
+  await cell("a retirement that does not end is asked about a fixed number of times, and the log names the agent and what to do", async () => {
+    const got = await own([1, 1, 1]);
+    assert.deepEqual(got.tries, ["worker", "second", "worker", "worker", "worker"]);
+    assert.equal(got.starts.length, 0);
+    assert.equal(got.said.length, 1); assert.match(got.said[0]!, /reserved pending retirement[^]*worker was not started\. Once this log says that the name is free, start this Manager again/);
+    assert.equal(granted.filter(({ name }) => name === "second").length, 1, "the other agent was started once");
+  });
+  await cell("a Manager that is stopped during the wait starts nothing and does not ask again", async () => {
+    try {
+      const got = await own([1, 1, 1], (n) => { if (n === 2) { answer = "ok"; internal.leaseStopping = true; } });
+      assert.deepEqual(got.tries, ["worker", "second", "worker"]);
+      assert.equal(got.starts.length, 0);
+      assert.equal(got.said.length, 1); assert.match(got.said[0]!, /manager is stopping/);
+    } finally { internal.leaseStopping = false; }
+  });
+  await cell("another agent that had the name during the wait ends it", async () => {
+    const got = await own([1, 1, 1], (n, held) => {
+      if (n === 2) internal.retirement.retiring.set("worker", hold({ ...held.target, lifecycleUid: mintLifecycleUid() }));
+    });
+    assert.deepEqual(got.tries, ["worker", "second", "worker"]);
+    assert.equal(got.starts.length, 0);
+    assert.equal(got.said.length, 1); assert.match(got.said[0]!, /reserved pending retirement/);
+  });
+  // The same loop with a saved team, while an agent on the mesh has the name of its first agent. `rows` says who has it at each
+  // try: an agent whose tab was closed a moment before leaves the mesh between two of them.
+  const namesake = (id = `${owner}.worker`, lifecycleUid: string | undefined = mintLifecycleUid()) =>
+    ({ card: { id, name: "worker", kind: "agent" }, status: "idle", ts: Date.now(), ...(lifecycleUid ? { lifecycleUid } : {}) }) as Presence;
+  let launches = 0;
+  const team = async (pauses: number[], rows: (n: number) => Presence[], opts: { again?: boolean } = {}) => {
+    answer = "ok"; internal.config.servers = servers; lines.length = 0; granted.length = 0;
+    const mesh = endpoint!, launch = { runId: `team${++launches}`, owner }, tries: string[] = [], replies: ControlReply[] = [];
+    const waiting = new Map<string, string | undefined>(), waited: unknown[] = [];
+    const entry = (name: string): OwnStart => {
+      const agent = { name, agent: "retirement-copy", hash: "retirementcopy", subscribe: [], allowSubscribe: [], allowPublish: [] };
+      if (opts.again) materializePersona(workspaceRoot, launch.runId, agent);
+      return teamStart(workspaceRoot, launch, agent, async (start, hooks) => {
+        tries.push(name);
+        waited.push([...waiting]);
+        if (name === "worker") { const now = rows(tries.filter((one) => one === name).length); mesh.getRoster = () => now; }
+        const reply = await manager.startAgent({ name, identity: start.name, agent: "retirement-copy", events: false }, `${owner}.cli`, hooks);
+        await drain();
+        if (name === "worker") replies.push(reply);
+        return reply;
+      });
+    };
+    try { await startOwnAgents([entry("worker"), entry("second")], async () => true, pauses, waiting); }
+    finally { delete (mesh as { getRoster?: unknown }).getRoster; }
+    return { tries, replies, waited: [...waited, [...waiting]], starts: granted.filter(({ name }) => name === "worker").length, said: lines.filter((line) => line.includes("✗ worker: ")), kept: readTeamStartRefusals(workspaceRoot, launch.runId).find((row) => row.name === "worker")?.reason };
+  };
+  await cell("a team's agent waits while an agent on the mesh has its name, after the agents whose names are free, and starts once that one has left", async () => {
+    const other = namesake(), got = await team([1, 1, 1, 1, 1], (n) => n < 3 ? [other] : []);
+    assert.deepEqual(got.tries, ["worker", "second", "worker", "worker"]);
+    assert.equal(got.starts, 1);
+    assert.equal(got.said.length, 1); assert.match(got.said[0]!, /fixture launch refused after provisioning/);
+  });
+  await cell("one that does not leave is asked about a fixed number of times; the log and the record name the agent that was not started", async () => {
+    const other = namesake(), got = await team([1, 1], () => [other]);
+    assert.deepEqual(got.tries, ["worker", "second", "worker", "worker"]);
+    assert.equal(got.starts, 0);
+    assert.equal(got.said.length, 1); assert.match(got.said[0]!, /already held by a live incarnation[^]*worker was not started\. Close the other agent that has this name, then start this Manager again/);
+    assert.match(got.kept!, /the name "worker" is hard-pinned/);
+    // While it is asked for again its name and owner are told to a stop by name, and no longer once the wait is over.
+    assert.deepEqual(got.waited, [[], [["worker", owner]], [["worker", owner]], [["worker", owner]], []]);
+  });
+  await cell("no refusal says who has the name", async () => {
+    const other = namesake(), got = await team([], () => [other]);
+    assert.equal(got.replies.length, 1); assert.match(got.replies[0]!.error!, /already held by a live incarnation/);
+    for (const told of [other.card.id, other.lifecycleUid!]) assert.ok(!JSON.stringify(got.replies).includes(told) && !lines.some((line) => line.includes(told)), told);
+  });
+  await cell("a Manager that starts again with the same launch does not wait for it", async () => {
+    const other = namesake(), got = await team([1, 1], (n) => n < 2 ? [other] : [], { again: true });
+    assert.deepEqual(got.tries, ["worker", "second"]);
+    assert.equal(got.starts, 0); assert.match(got.said[0]!, /already held by a live incarnation/);
+  });
+  const first = namesake();
+  for (const [what, rows, tries] of [
+    ["a new run of it that has the name by then", (n: number) => n < 2 ? [first] : [namesake()], 2],
+    ["another agent of this owner that has the name by then", (n: number) => n < 2 ? [first] : [namesake(`${owner}.other`, first.lifecycleUid)], 2],
+    ["an agent of another owner", (n: number) => n < 2 ? [namesake(`u_${"b".repeat(26)}.worker`)] : [], 1],
+    ["an agent whose id names no owner", (n: number) => n < 2 ? [namesake("worker")] : [], 1],
+    ["an agent without an id", (n: number) => n < 2 ? [namesake("")] : [], 1],
+    ["two agents that both have the name", (n: number) => n < 2 ? [first, namesake(`${owner}.other`)] : [], 1],
+  ] as const) {
+    await cell(`the refusal is final for ${what}`, async () => {
+      const got = await team([1, 1], rows);
+      assert.deepEqual(got.tries, ["worker", "second", "worker"].slice(0, tries + 1));
+      assert.equal(got.starts, 0); assert.match(got.said[0]!, /already held by a live incarnation/);
+    });
+  }
+  await cell("so it is while this Manager itself holds the name", async () => {
+    const reserved = (manager as unknown as { namesCapacity: { reserved: Map<string, string> } }).namesCapacity.reserved;
+    reserved.set("worker", owner);
+    try {
+      const got = await team([1, 1], () => [first]);
+      assert.deepEqual(got.tries, ["worker", "second"]);
+      assert.equal(got.starts, 0);
+    } finally { reserved.delete("worker"); }
+  });
+  await cell("a Manager that is stopped while a team's agent waits does not start it, although its name is free by then", async () => {
+    try {
+      const got = await team([1, 1, 1], (n) => { if (n === 2) internal.leaseStopping = true; return n < 2 ? [first] : []; });
+      assert.deepEqual(got.tries, ["worker", "second", "worker"]);
+      assert.equal(got.starts, 0); assert.match(got.said[0]!, /manager is stopping/);
+    } finally { internal.leaseStopping = false; }
+  });
   console.log(`retirement-copy: ${passed} passed, ${failed} failed; retained fixture ${root}`);
 } finally {
   console.error = originalError;

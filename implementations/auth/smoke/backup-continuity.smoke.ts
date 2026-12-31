@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSpaceAuth, mintLifecycleUid } from "@cotal-ai/core";
+import { createSpaceAuth, EpEnvelopeError, mintLifecycleUid } from "@cotal-ai/core";
 import { userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import {
   cotalAuthProvider,
@@ -16,6 +16,7 @@ import {
   loadPinnedIdp,
   USER_AUTH_TRUST_SCHEME,
 } from "../src/index.js";
+import { writeRevocationTombstone } from "../src/managed-revocations.js";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 const { check, finish, passed, failed } = createSuite();
@@ -83,10 +84,7 @@ try {
     allowPublish: ["ops", "general"],
     label: "first label",
   });
-  const retained = await cotalAuthProvider.grantAgent({ custody: { kind: "foreground" },
-    store,
-    dir,
-    space: SPACE,
+  const retained = await cotalAuthProvider.grantAgent({ custody: { kind: "foreground" }, store, dir, space: SPACE,
     owner: OWNER,
     actor: "worker",
     scope: ["spawn"],
@@ -262,9 +260,12 @@ try {
 
   const duplicatePath = join(dir, "actors", managedName);
   const managedRow = JSON.parse(readFileSync(join(managedDir, managedName), "utf8")) as Record<string, unknown>;
-  // A valid interactive row carries neither the agent token hash nor managed custody.
+  // A valid interactive row carries none of the managed-only fields: the agent token hash, managed
+  // custody, or the start chain. Leaving one in makes the reader refuse that field instead, and the
+  // duplicate-principal rule under test is never reached.
   delete managedRow.tokenHash;
   delete managedRow.custody;
+  delete managedRow.startChain;
   writeFileSync(duplicatePath, JSON.stringify(managedRow, null, 2));
   await rejects(
     "the same principal in both ledger spaces is refused",
@@ -350,6 +351,54 @@ try {
   );
   check("actor-mismatch rejection does not mutate provider state", snapshot(dir) === actorMismatchSnapshot);
   writeFileSync(interactivePath, interactiveJson);
+
+  console.log("G. a lifecycle that is over");
+  const endedUid = mintLifecycleUid();
+  const endedGrant = { custody: { kind: "foreground" as const }, store, dir, space: SPACE, owner: OWNER, actor: "worker_c", scope: [], allowSubscribe: ["general"], allowPublish: [] };
+  const ended = await cotalAuthProvider.grantAgent({ ...endedGrant, lifecycleUid: endedUid });
+  const endedPath = join(managedDir, `${OWNER}.worker_c.json`);
+  const tombstonePath = join(dir, "managed-revocations", `${endedUid}.json`);
+  /** What the check says about the ended lifecycle: `expired: …` only for the refusal that ends it for its Manager. */
+  const answer = async (change: Partial<Parameters<typeof cotalAuthProvider.validateRetainedAgent>[0]> = {}): Promise<string> => {
+    try {
+      await cotalAuthProvider.validateRetainedAgent({ store, dir, space: SPACE, owner: OWNER, actor: "worker_c", ...ended, lifecycleUid: endedUid, ...change });
+      return "valid";
+    } catch (error) {
+      if (error instanceof EpEnvelopeError && error.code === "expired" && error.outcome === "not-executed") return `expired: ${error.message}`;
+      return error instanceof Error ? error.message : String(error);
+    }
+  };
+  const says = async (name: string, expected: RegExp, change?: Parameters<typeof answer>[0]): Promise<void> => {
+    const got = await answer(change);
+    check(name, expected.test(got), got);
+  };
+  const unproved = /^(?!expired: ).*unknown agent or wrong secret/;
+  await says("the current lifecycle is valid", /^valid$/);
+  writeRevocationTombstone(dir, { owner: OWNER, actor: "worker_c", lifecycleUid: endedUid });
+  await says("a row that still names a revoked lifecycle does not end it", /^(?!expired: ).*live grant for it and also has a removal record/);
+  await says("without the agent's token the two records aren't named", unproved, { actorToken: "wrong" });
+  const kept = readFileSync(tombstonePath, "utf8");
+  writeFileSync(tombstonePath, "{");
+  await says("a live row with an unreadable removal record says so", /^(?!expired: ).*live grant for it and can't read its removal record/);
+  writeFileSync(tombstonePath, kept);
+  rmSync(endedPath);
+  await says("a revoked lifecycle without a row is over", /^expired: .*was revoked$/);
+  await says("another space's name does not end it", /^(?!expired: ).*missing/, { space: "other-space" });
+  await says("a foreign sentinel does not end it", /^(?!expired: ).*does not match/, { sentinelCreds: "wrong" });
+  const tombstone = readFileSync(tombstonePath, "utf8");
+  writeFileSync(tombstonePath, "{");
+  await says("an unreadable revocation does not end it", unproved);
+  writeFileSync(tombstonePath, tombstone);
+  await cotalAuthProvider.grantAgent({ ...endedGrant, lifecycleUid: mintLifecycleUid() });
+  await says("a lifecycle whose row names its successor is over", /^expired: .*was replaced$/);
+  await says("a foreign sentinel does not replace it", /^(?!expired: ).*does not match/, { sentinelCreds: "wrong" });
+  const chatActor = `chat_${"a".repeat(26)}`;
+  const chatUid = mintLifecycleUid();
+  writeRevocationTombstone(dir, { owner: OWNER, actor: chatActor, lifecycleUid: chatUid });
+  await says("a revoked lifecycle is over under a conversation's kind of name too", /^expired: .*was revoked$/, { actor: chatActor, lifecycleUid: chatUid });
+  mkdirSync(join(dir, "chat-sessions"), { recursive: true });
+  writeFileSync(join(dir, "chat-sessions", `${OWNER}.${chatActor}.json`), "{}");
+  await says("a conversation that holds the name does not end it", /^(?!expired: )/, { actor: chatActor, lifecycleUid: chatUid });
 
   if (process.platform !== "win32") {
     const externalRow = join(missing, "worker.json");

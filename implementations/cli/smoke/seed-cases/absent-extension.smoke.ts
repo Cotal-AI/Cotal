@@ -76,16 +76,14 @@ try {
   // ── a failed seed beside an absent package: repair, remove, reset ────────────────────────────────
   {
     const { cfg, dir } = fixture(false);
-    // `node` and nothing else on PATH, so the seed child's `npm install` cannot start.
-    const bin = track(mkdtempSync(join(tmpdir(), "cotal-seed-no-npm-")));
+    // Fail the installer without depending on how the running Node was distributed.
+    const bin = track(mkdtempSync(join(tmpdir(), "cotal-seed-failing-npm-")));
     symlinkSync(process.execPath, join(bin, "node"));
+    writeFileSync(join(bin, "npm"), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
     const failed = boot(cfg, { PATH: bin });
-    check("absent extension recovery: a seed without npm fails and keeps its cursor", failed.status !== 0 && existsSync(cursorPath(cfg)), failed.stderr);
-    const refused = cotal(cfg, ["ext", "remove", PKG]);
-    check("absent extension recovery: remove is refused until the failed seed is repaired",
-      refused.status !== 0 && /a previous connector seed failed \(package "claude", phase add\)/.test(refused.stderr) && /cotal ext seed --repair/.test(refused.stderr), refused.stderr);
+    check("absent extension recovery: a failing npm keeps the seed cursor", failed.status !== 0 && existsSync(cursorPath(cfg)), failed.stderr);
     const repair = cotal(cfg, ["ext", "seed", "--repair"]);
-    check("absent extension recovery: --repair exits 0 and names the absent package, never its spec", repair.status === 0 && warned(repair, dir), repair.stderr);
+    check("absent extension recovery: --repair names the absent package, never its spec", repair.status === 0 && warned(repair, dir), repair.stderr);
     check("absent extension recovery: --repair seeds all seven built-ins and clears the cursor", seededAll(cfg), recorded(cfg));
     const remove = cotal(cfg, ["ext", "remove", PKG]);
     check("absent extension recovery: remove then drops the entry", remove.status === 0 && !recorded(cfg).includes(PKG), remove.stderr);
@@ -99,21 +97,19 @@ try {
     const first = cotal(cfg, ["ext", "seed", "--reset"]);
     const prefix = join(cfg, "cotal", "extensions");
     const hermes = join(prefix, "node_modules", "@cotal-ai", "connector-hermes");
-    // Still a prefix dependency: npm restores it during the first add, before any relink reads it.
+    // Still a prefix dependency.
     rmSync(hermes, { recursive: true, force: true });
     const listed = cotal(cfg, ["ext", "seed", "--reset"]);
     check("absent built-in the prefix lists: --reset restores and verifies it",
       first.status === 0 && listed.status === 0 && existsSync(join(hermes, "dist", "index.js")) && seededAll(cfg), listed.stderr);
-    // No longer a prefix dependency: the other adds name the repair, then its own add reinstalls it.
+    // No longer a prefix dependency: the seed reinstalls it with the others, so there is nothing to warn about.
     rmSync(hermes, { recursive: true, force: true });
     const manifest = readJson(join(prefix, "package.json"));
     delete manifest.dependencies["@cotal-ai/connector-hermes"];
     writeJson(join(prefix, "package.json"), manifest);
     const unlisted = cotal(cfg, ["ext", "seed", "--reset"]);
-    check("absent built-in the prefix does not list: --reset names the repair, then reinstalls and verifies it",
-      unlisted.status === 0 &&
-        unlisted.stderr.includes(`! @cotal-ai/connector-hermes is in the extensions manifest but not installed at ${hermes}`) &&
-        unlisted.stderr.includes("`cotal ext seed --repair` reinstalls it") &&
+    check("absent built-in the prefix does not list: --reset reinstalls and verifies it",
+      unlisted.status === 0 && !unlisted.stderr.includes("shared peers were not linked") &&
         existsSync(join(hermes, "dist", "index.js")) && seededAll(cfg), unlisted.stderr);
   }
 

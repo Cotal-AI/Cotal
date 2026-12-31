@@ -1,0 +1,2 @@
+# A hosted Manager unit that refuses the daemon's prepare gets no native stop and no release.
+smoke:manager-refused-prepare

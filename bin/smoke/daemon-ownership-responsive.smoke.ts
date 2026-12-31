@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { killAndAwaitExit, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { openVerified, queryDaemon } from "../daemon/client.js";
 import { requestInstalledDaemon } from "../daemon/install.js";
@@ -20,6 +20,7 @@ const root = realpathSync.native(mkdtempSync(join(tmpdir(), "dor-")));
 const home = join(root, "home"), config = join(root, "config"), runtime = join(root, "rt"), native = join(root, "native");
 for (const directory of [home, config, runtime, native]) mkdirSync(directory, { mode: 0o700 });
 const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: config, XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: runtime, PATH: `${native}:${process.env.PATH}`, COTAL_DAEMON_NATIVE_SERVICE: "1", COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
+Object.assign(env, { INVOCATION_ID: "00000000000000000000000000000001" });
 const paths = daemonPaths(env, home);
 mkdirSync(paths.state, { recursive: true, mode: 0o700 });
 const entry = join(repo, "bin/dist/cotal.js");
@@ -33,7 +34,7 @@ writeFileSync(join(native, "systemctl"), `#!${process.execPath}\nconst fs=requir
 const seed = join(config, "cotal/seed"); mkdirSync(seed, { recursive: true, mode: 0o700 });
 const version = JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")).version;
 writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation: version }), { mode: 0o600 });
-const child = spawn(process.execPath, [entry, "daemon", "serve"], { env, cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+const child = spawn(process.execPath, [entry, "daemon", "serve"], { env: smokeTelemetryEnv(env), cwd: root, stdio: ["ignore", "pipe", "pipe"] });
 let output = ""; child.stdout.on("data", bytes => output += bytes); child.stderr.on("data", bytes => output += bytes);
 try {
   const startupDeadline = Date.now() + 30_000;
@@ -42,6 +43,8 @@ try {
   const started = Date.now();
   const reply = await Promise.race([queryDaemon({ paths }), delay(500).then(() => { throw new Error("client status blocked while native ownership check is running"); })]);
   assert.ok(reply.ok && reply.result?.state === "ready", "actual bundled client reads ready daemon during native check");
+  assert.match(reply.result.runtimeNotice ?? "", /dependencies outside the Cotal package.*restarts the service and its hosted Managers/);
+  assert.ok(!("hostedHandoff" in reply.result));
   assert.equal(reply.result.update?.automatic, true, "default automatic updates remain on during native verification");
   assert.equal(reply.result.update?.lastResult, "verifying native service ownership");
   const settings = join(home, "update-settings.json");

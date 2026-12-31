@@ -165,8 +165,8 @@ async function seat(w: Who): Promise<Seat> {
 }
 const warns: string[] = [];
 const desks: AgentEndpoint[] = [];
-async function deskOn(ep: CotalEndpoint, label: string): Promise<AgentEndpoint> {
-  const desk = await openAgentEndpoint(ep, { warn: (m) => warns.push(`${label}: ${m}`) });
+async function deskOn(ep: CotalEndpoint, label: string, promptAnswerers?: "owner" | "owner-or-grant"): Promise<AgentEndpoint> {
+  const desk = await openAgentEndpoint(ep, { warn: (m) => warns.push(`${label}: ${m}`), ...(promptAnswerers ? { promptAnswerers } : {}) });
   desks.push(desk);
   return desk;
 }
@@ -362,7 +362,7 @@ try {
   webRaw = await seat(W.web);
   builderRaw = await seat(W.builder);
 
-  console.log("\nopenAgentEndpoint refuses where no answer can arrive");
+  console.log("\nopenAgentEndpoint on every mesh mode, refused where the credential holds no serve row");
   {
     const legacyEp = await userEndpoint(W.legacy, { registerPresence: true });
     const r = await settled(openAgentEndpoint(legacyEp, { warn: () => {} }));
@@ -370,16 +370,25 @@ try {
       !r.ok && r.error instanceof EpEnvelopeError && r.error.code === "permission-denied", r);
     await until(() => roster(W.legacy) !== undefined, 8000);
     check("...and its presence carries no prompts field", roster(W.legacy) !== undefined && roster(W.legacy)!.prompts === undefined, roster(W.legacy));
-    const staticUid = mintLifecycleUid(), openUid = mintLifecycleUid();
-    const staticEp = own(new CotalEndpoint({ space, servers: SERVERS, creds: await mintCreds(auth, newIdentity(), "agent", { principal: { owner: "local", actor: "stat" }, lifecycleUid: staticUid }),
-      lifecycleUid: staticUid, card: { owner: "local", actor: "stat", name: "stat", kind: "agent" }, consume: false, registerPresence: false, watchPresence: false, watchChannels: false }), "static");
-    await staticEp.start();
+    const staticEndpoint = async (actor: string, principalServe?: false) => {
+      const uid = mintLifecycleUid();
+      const creds = await mintCreds(auth, newIdentity(), "agent", { principal: { owner: "local", actor }, lifecycleUid: uid, ...(principalServe === false ? { principalServe } : {}) });
+      const ep = own(new CotalEndpoint({ space, servers: SERVERS, creds, lifecycleUid: uid, card: { owner: "local", actor, name: actor, kind: "agent" }, consume: false, registerPresence: false, watchPresence: false, watchChannels: false }), actor);
+      await ep.start();
+      return ep;
+    };
+    const openUid = mintLifecycleUid();
     const openEp = own(new CotalEndpoint({ space, servers: OPEN_SERVERS, lifecycleUid: openUid, card: { actor: "open", name: "open", kind: "agent" }, consume: false, registerPresence: false, watchPresence: false, watchChannels: false }), "open");
     await openEp.start();
-    const s = await settled(openAgentEndpoint(staticEp, { warn: () => {} }));
+    const s = await settled(openAgentEndpoint(await staticEndpoint("stat"), { warn: () => {} }));
+    const old = await settled(openAgentEndpoint(await staticEndpoint("oldstat", false), { warn: () => {} }));
     const o = await settled(openAgentEndpoint(openEp, { warn: () => {} }));
-    check("a static credential: rejects", !s.ok && String((s.error as Error).message).includes("static credential"), s);
-    check("an open mesh: rejects", !o.ok && String((o.error as Error).message).includes("open mesh"), o);
+    check("a static credential: serves", s.ok, s.ok ? undefined : String((s.error as Error).message));
+    check("a static credential issued without the serve rows: rejects with the broker's refusal, and the message says to respawn the agent",
+      !old.ok && old.error instanceof EpEnvelopeError && old.error.code === "permission-denied" && /respawn the agent/.test(old.error.message), old.ok ? "served" : (old.error as Error).message);
+    check("an open mesh: serves", o.ok, o.ok ? undefined : String((o.error as Error).message));
+    if (s.ok) await s.value.close();
+    if (o.ok) await o.value.close();
   }
 
   // ── desk 1: presence, the answer checks, check, retries ──
@@ -1074,6 +1083,37 @@ try {
     let closedReason = "";
     try { openFake(desk6, "after close"); } catch (e) { closedReason = (e as PromptRefused).reason; }
     check("open on a closed desk is refused closed, so the harness answers that dialog", closedReason === "closed", closedReason);
+  }
+
+  // ── a personally connected conversation: the prompt commands are the owner's alone ──
+  console.log("\nowner-only desk: a grant caller is refused, the owner is served, and a default desk still serves the grant");
+  for (const answerers of ["owner", "owner-or-grant"] as const) {
+    const desk = await deskOn(coderEp, `desk ${answerers}`, answerers);
+    await until(() => roster(W.coder)?.prompts !== undefined, 8000);
+    const f = openFake(desk, `answerers ${answerers}`);
+    const asGrant = { ep: builderEp, authority: "grant" as const };
+    const prompts = await call(builderEp, "prompts", {}, { authority: "grant" });
+    const prompt = await call(builderEp, "prompt", { id: f.id }, { authority: "grant" });
+    const pending = answer(f, "deny", { note: "from the grantee" }, asGrant);
+    // A served answer waits for its hand-over; the fake confirms it once deliver holds it.
+    if (await until(() => f.verdicts.length > 0, 3000)) f.delivered({ kind: "confirmed" });
+    const byGrant = { prompts, prompt, answer: await pending };
+    if (answerers === "owner") {
+      check("owner-only: bob.builder's grant gets permission-denied, not-executed, for prompts, prompt and prompt-answer, with the owner-only message",
+        Object.values(byGrant).every((r) => refusedAs(r, "permission-denied") && !r.ok && /owner-only/.test(r.error.message)),
+        Object.fromEntries(Object.entries(byGrant).map(([k, r]) => [k, verdictOf(r)])));
+      check("...the refused answer reached no harness: no check, no deliver, and the prompt is still open",
+        f.checks === 0 && f.verdicts.length === 0 && show(await stateOf(f)) === "open", { checks: f.checks, verdicts: f.verdicts.length });
+      const own = (await accept(f, "allow")).reply;
+      f.delivered({ kind: "confirmed" });
+      check("...and alice.web, under the owner word, reads and answers it", show(stateIn(await own)) === "closed/answered" && f.verdicts[0]?.by.authority === "owner", f.verdicts[0]?.by);
+    } else {
+      check("control, default desk in the same run: bob.builder's grant is served prompts and prompt, and its answer is accepted",
+        byGrant.prompts.ok && byGrant.prompt.ok && show(stateIn(byGrant.answer)) === "closed/answered" && f.verdicts.length === 1 && f.verdicts[0]?.by.authority === "grant",
+        Object.fromEntries(Object.entries(byGrant).map(([k, r]) => [k, verdictOf(r)])));
+    }
+    await desk.close();
+    await until(() => roster(W.coder) !== undefined && roster(W.coder)!.prompts === undefined, 8000);
   }
 
   // ── a serve that fails on a reconnect ──

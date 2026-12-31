@@ -35,6 +35,8 @@ import { clean, cotalPty, repoRoot, wait } from "./_console-pty.js";
 import type { FolderCheck } from "../src/lib/manager-choice.js";
 import { checkSpawnPreflight } from "./_spawn-preflight-live.js";
 
+process.env.DO_NOT_TRACK = "1";
+
 const PORT = await freePort();
 const SERVER = `nats://127.0.0.1:${PORT}`;
 const CLI = join(repoRoot, "bin", "cotal.ts");
@@ -68,6 +70,7 @@ const { resolveControlTarget, findMesh, findPreparedSpace } = await import("@cot
 const { cliControl } = await import("../src/lib/control.js");
 const { askManagerFolder, managerSelection } = await import("../src/lib/manager-choice.js");
 const { launchServedHere } = await import("../src/commands/spawn.js");
+const { prepareManagedResume, resumePlacement } = await import("../src/commands/spawn-managed-launch.js");
 const { serviceDefinitionStore } = await import("../src/lib/service-definitions.js");
 
 const { check, finish } = createSuite();
@@ -94,7 +97,39 @@ async function pty(args: string[], keys?: string): Promise<{ out: string; code: 
   return { out: clean(out), code: exit?.exitCode };
 }
 
-try {
+async function checkResumePlacement(on: string) {
+  const { registry } = await import("@cotal-ai/core");
+  const { managerMachineId } = await import("@cotal-ai/workspace");
+  const resumeProbe = {
+    kind: "connector" as const, name: "resume-probe", requires: [],
+    resumeTranscript: { find: () => ({ path: join(root, "must-not-be-read.jsonl") }) },
+    buildLaunch: () => { throw new Error("the resume probe must not start an application"); },
+  };
+  registry.register(resumeProbe);
+  try {
+    const target = await resolveControlTarget(flags, "control-caller-privileged", undefined, { onRefusal: "throw" });
+    const answer = await prepareManagedResume(flags, target, undefined, [on], "session", resumeProbe.name).catch(error => ({ error: String(error) }));
+    const sent = "on" in answer && answer.on === on && answer.claim === undefined
+      ? await askManager(cliControl, target.space, target.server, "managerStatus", undefined, answer.target.auth, "owner", 5_000, { instanceId: answer.on }) : undefined;
+    check("a local managed resume pins the verified instance and carries no transcript",
+      sent?.ok === true && sent.managerInstanceId === on && (sent.data as { machine?: string }).machine === managerMachineId(),
+      { error: "error" in answer ? answer.error : sent?.error });
+    const remote = "krudqi08ilzx2viqeh8sv34ygs1surr";
+    const ambiguous = await prepareManagedResume(flags, target, undefined, [on, remote], "session", resumeProbe.name).catch(error => String(error));
+    check("an ambiguous resume refuses and names both Managers", typeof ambiguous === "string" && ambiguous.includes(on) && ambiguous.includes(remote), ambiguous);
+    for (const [label, bound, candidates, locality, expected] of [
+      ["one other Manager gives the explicit pin", undefined, [remote], false, { candidate: remote }],
+      ["unknown locality does not select an instance", undefined, [on], undefined, {}],
+      ["two local Managers do not make an unbound launch safe", undefined, [on, remote], true, {}],
+      ["a bound local launch stays with its own instance when two Managers run here", on, [on, remote], true, { local: on }],
+    ] as const) {
+      const selected = await resumePlacement(bound, candidates, async () => locality);
+      check(label, JSON.stringify(selected) === JSON.stringify(expected), selected);
+    }
+  } finally { registry.unregister(resumeProbe.kind, resumeProbe.name); }
+}
+
+async function run() {
   const up = cli("up", "-d", "--server", SERVER);
   check("the static stack starts", up.status === 0, up.stdout + up.stderr);
   const ps = cli("ps");
@@ -102,6 +137,10 @@ try {
   check("ps names the manager instance and the host it reports", instanceId !== undefined
     && new RegExp(`reported host:\\s*${hostname()}$`, "m").test(ps.stdout + ps.stderr), ps.stdout + ps.stderr);
   const on = instanceId!;
+  if (process.argv.includes("--resume-placement")) {
+    await checkResumePlacement(on);
+    return;
+  }
   const listed = cli("invoke", "manager", "list-dir", "--on", on, "--args", JSON.stringify({ path: inner }));
   check("generic CLI invokes directory listing on the pinned static Manager",
     listed.status === 0 && listed.stdout.includes(inner) && listed.stdout.includes('"directories"'), listed.stdout + listed.stderr);
@@ -137,7 +176,12 @@ try {
   // ── D. the mesh and the pin are read before anything is asked ──
   const unknown = await pty(["spawn", "default", "-d", "--on", "krudqi08ilzx2viqeh8sv34ygs1surr"]);
   check("an --on that names no running manager is refused TARGET_NOT_FOUND with no question asked",
-    unknown.code === 2 && unknown.out.includes("TARGET_NOT_FOUND") && !/should the agent work in/.test(unknown.out), unknown);
+    unknown.code === 2 && unknown.out.includes("TARGET_NOT_FOUND") && !/should the agent work in/.test(unknown.out) && unknown.out.includes("or without --on"), unknown);
+  for (const cwd of [[], ["--cwd", inner]]) {
+    const attached = await pty(["spawn", "--file", join(root, ".cotal", "agents", "default.md"), "--on", "krudqi08ilzx2viqeh8sv34ygs1surr", ...cwd]);
+    check("an attached spawn with a missing pin suggests the running Manager without changing placement",
+      attached.code === 2 && attached.out.includes("TARGET_NOT_FOUND") && attached.out.includes(`with --on ${on}`) && !attached.out.includes("without --on"), attached);
+  }
 
   // ── F. a runtime this root's own manager cannot run is refused before the launch is sent ──
   // "Managed launch" is printed just before the request goes out, and a sent request has a requestId.
@@ -168,6 +212,8 @@ try {
   check("a launch that may reach another manager, or that has no root, is left to the manager that serves it",
     !launchServedHere(here, "krudqi08ilzx2viqeh8sv34ygs1surr", undefined) && !launchServedHere(here, undefined, [on, "krudqi08ilzx2viqeh8sv34ygs1surr"])
     && !launchServedHere(here, undefined, undefined) && !launchServedHere({ space: SPACE }, on, undefined));
+
+  await checkResumePlacement(on);
 
   // ── G. spawn/space/service argument and pre-send validation (#7617, #7613, #7607, #7566, #7562) ──
   {
@@ -253,10 +299,12 @@ try {
         createRes.status === 1 && createRes.stderr.includes("--root cannot be empty") && findPreparedSpace("empty7562") === undefined,
         { status: createRes.status, stderr: createRes.stderr.slice(0, 200) });
 
-      const addRes = cli("space", "add", "emptyadd7562", "--server", SERVER, "--root", blank, "--force");
-      check(`#7562: space add --root ${JSON.stringify(blank)} refuses with exit 1 without registering a space`,
-        addRes.status === 1 && addRes.stderr.includes("--root cannot be empty") && findMesh("emptyadd7562") === undefined,
-        { status: addRes.status, stderr: addRes.stderr.slice(0, 200) });
+      for (const command of ["space", "meshes"]) {
+        const addRes = cli(command, "add", "emptyadd7562", "--server", SERVER, "--root", blank, "--force");
+        check(`#7562: ${command} add --root ${JSON.stringify(blank)} refuses with exit 1 without registering a space`,
+          addRes.status === 1 && addRes.stderr.includes("--root cannot be empty") && findMesh("emptyadd7562") === undefined,
+          { status: addRes.status, stderr: addRes.stderr.slice(0, 200) });
+      }
 
       const svcRes = cli("service", "add", "emptysvc7562", "--exec", "echo hi", "--cwd", blank, "--space", SPACE);
       check(`#7562: service add --cwd ${JSON.stringify(blank)} refuses with exit 1 without saving definition`,
@@ -316,6 +364,11 @@ try {
       stop.status === 2 && stop.stderr === "" && receipt?.command === "stop" && receipt.outcome === "refused"
       && receipt.error?.code === "TARGET_UNAVAILABLE" && receipt.error.remedy === "run `cotal up` there to restart",
       { status: stop.status, stdout: stop.stdout, stderr: stop.stderr });
+    const plain = cli("stop", "absent", "--plain", ...pin);
+    check(`plain stop ${pin.length ? "with" : "without"} a manager pin refuses TARGET_UNAVAILABLE with exit 2 after down`,
+      plain.status === 2 && plain.stdout === "" && /Code:\s+TARGET_UNAVAILABLE/.test(plain.stderr)
+      && plain.stderr.includes("run `cotal up` there to restart"),
+      { status: plain.status, stdout: plain.stdout, stderr: plain.stderr });
   }
   const stopped = await pty(["spawn", "default", "-d", "--on", on]);
   check("a launch on a stopped mesh is refused TARGET_UNAVAILABLE with no question asked",
@@ -323,6 +376,10 @@ try {
 
   await checkSpawnPreflight(check);
   console.log("\nSPAWN FOLDER LIVE SMOKE done");
+}
+
+try {
+  await run();
   finish();
 } finally {
   cli("down", "--yes");

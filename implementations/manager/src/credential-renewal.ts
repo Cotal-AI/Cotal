@@ -1,9 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { accountFromCreds, credsClaims, credsRenewalDelayMs, divergentSecretStoreNotice, EpEnvelopeError, inspectCredHealth, mintCreds, parseDaemonStoreAnswer, parseSecretStoreIdentity, rejectionText, REMOTE_MANAGER_IDENTITY_NAMES, requestSafeReconnect, sameSecretStoreIdentity, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, type ControlReply, type CredHealth, type DaemonStoreAnswer, type DeliveryLeaseInfo, type EpServeHandle, type SecretStoreIdentity } from "@cotal-ai/core";
-import { agentSecretKeyForFile, DELIVERY_CREDS_KIND, MEMBERSHIP_RW_CREDS_KIND, remintDaemonCreds, spaceMaterialKey, SYSTEM_CREDS_FILES, writeRenewalRecord, type RenewalRecord } from "@cotal-ai/workspace";
+import { accountFromCreds, credsClaims, credsRenewalDelayMs, DEFAULT_SERVER, divergentSecretStoreNotice, EpEnvelopeError, inspectCredHealth, mintCreds, parseDaemonStoreAnswer, parseSecretStoreIdentity, rejectionText, REMOTE_MANAGER_IDENTITY_NAMES, ReconnectBusyError, requestSafeReconnect, sameSecretStoreIdentity, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, type ControlReply, type CredHealth, type DaemonStoreAnswer, type DeliveryLeaseInfo, type EpServeHandle, type SecretStoreIdentity } from "@cotal-ai/core";
+import { agentSecretKeyForFile, DAEMON_ENDPOINT_BOOTSTRAPS, daemonEndpointAnswer, daemonEndpointRegistration, DELIVERY_CREDS_KIND, getSpaceAuth, isDaemonNotReady, MEMBERSHIP_RW_CREDS_KIND, readDaemonEndpointInstanceId, remintDaemonCreds, renewDaemonEndpoint, spaceMaterialKey, SYSTEM_CREDS_FILES, writeRenewalRecord, type RemintResult, type RenewalRecord } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { credsAuthenticator, RequestError, type NatsConnection } from "@nats-io/transport-node";
+import { DAEMON_ENDPOINT_CHECK_MS, DaemonEndpointCheck } from "./daemon-endpoint-check.js";
 import { isUnansweredDeliveryAdmin, untilDeliveryAdminAnswers } from "./endpoint-evict.js";
 import { STATIC_RECONCILE_RETRY_DELAYS_MS } from "./managed-static-lifecycle.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
@@ -18,6 +19,15 @@ import type { ManagerParts } from "./manager-parts.js";
  * daemon's STRUCTURED per-component failure, never a client-side timeout that the catch below would
  * misrecord as "no delivery-admin responder" (a false negative while the daemon is mid-proof). */
 const DELIVERY_ADMIN_RELOAD_TIMEOUT_MS = 15_000;
+
+/** A standing connection whose renewed credential is not presented yet. */
+interface PendingCredentialPush {
+  readonly duty: string;
+  /** A try found requests in flight for its whole wait. */
+  busy?: boolean;
+  /** The last reason logged for this push. */
+  logged?: string;
+}
 
 /** Pick a `setInterval` period for {@link Manager.renewDaemonCreds} that guarantees at least one
  * tick lands inside every renewal owner's `[renewAt, exp)` window.
@@ -40,12 +50,18 @@ export function credRenewIntervalMs(ttlSeconds: number): number {
   return Math.max(1, Math.floor((ttlSeconds / 4) * 1000));
 }
 
-export const REMOTE_STANDING_BUDGET_MS = 10_000;
+/** Long enough for a slow path, where one answer or one dial can take many seconds. A renewal pass comes at most 75 seconds
+ *  after the last, sooner for a short standing lifetime, and one that finds a renewal in flight joins it. */
+export const REMOTE_STANDING_BUDGET_MS = 30_000;
+/** How long a stopping Manager that has started waits for a renewal in flight. After it, the renewal's own stop check refuses
+ *  adoption. A stop during the start waits for the start itself, with its first renewal. */
+export const REMOTE_STANDING_STOP_WAIT_MS = 10_000;
+export const OVER_STANDING_BUDGET = `exceeded its ${REMOTE_STANDING_BUDGET_MS}ms aggregate budget`;
 
 /** One absolute budget across authority, preflight and adoption waits, or one closed-serve attempt. */
 export function remoteStandingTimeLeft(deadline: number): number {
   const left = deadline - performance.now();
-  if (left <= 0) throw new Error("remote manager standing operation exceeded its 10000ms aggregate budget");
+  if (left <= 0) throw new Error(`remote manager standing operation ${OVER_STANDING_BUDGET}`);
   return Math.ceil(left);
 }
 
@@ -83,6 +99,7 @@ export interface CredentialRenewalDeps {
   mintAndStageSessionLedger: (...args: Parameters<Manager["mintAndStageSessionLedger"]>) => ReturnType<Manager["mintAndStageSessionLedger"]>;
   probeStaticCredential: (...args: Parameters<Manager["probeStaticCredential"]>) => ReturnType<Manager["probeStaticCredential"]>;
   renewManagedStaticCred: (...args: Parameters<Manager["renewManagedStaticCred"]>) => ReturnType<Manager["renewManagedStaticCred"]>;
+  renewSleepingStaticCredentials: (nextPassSec: number) => Promise<void>;
   withEndpointServeExecutor: <T>(fn: (kvs: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>) => Promise<T>;
   renewRemoteStandingBundle: (...args: Parameters<Manager["renewRemoteStandingBundle"]>) => ReturnType<Manager["renewRemoteStandingBundle"]>;
 }
@@ -103,6 +120,7 @@ export function credentialRenewalDeps(m: Manager): CredentialRenewalDeps {
     mintAndStageSessionLedger: (...args) => m["mintAndStageSessionLedger"](...args),
     probeStaticCredential: (...args) => m["probeStaticCredential"](...args),
     renewManagedStaticCred: (...args) => m["renewManagedStaticCred"](...args),
+    renewSleepingStaticCredentials: (nextPassSec) => m["sleepComponent"].renewStaticCredentials(nextPassSec),
     withEndpointServeExecutor: (fn) => m["withEndpointServeExecutor"](fn),
     renewRemoteStandingBundle: (...args) => m["renewRemoteStandingBundle"](...args),
   };
@@ -141,7 +159,8 @@ export class CredentialRenewal {
   private remoteStandingRetry?: ReturnType<typeof setTimeout>;
   readonly credentialPushes: Map<NatsConnection, Promise<void>> = new Map<NatsConnection, Promise<void>>();
   supervisorCredentialPush?: Promise<void>;
-  readonly pendingCredentialPushes: Set<NatsConnection> = new Set<NatsConnection>();
+  /** Connections still presenting their old credential, each with its duty and the last reason logged. */
+  readonly pendingCredentialPushes: Map<NatsConnection, PendingCredentialPush> = new Map<NatsConnection, PendingCredentialPush>();
   supervisorCredentialPushPending: boolean = false;
 
   // The Manager members these bodies use, under their Manager names. Each reads or writes through
@@ -363,7 +382,7 @@ export class CredentialRenewal {
       this.credentialPushRetry = undefined;
       if (this.leaseStopping) return;
       void Promise.all([
-        ...[...this.pendingCredentialPushes].map((nc) => this.pushRenewedCreds(nc)),
+        ...[...this.pendingCredentialPushes].map(([nc, { duty }]) => this.pushRenewedCreds(nc, duty)),
         ...(this.supervisorCredentialPushPending ? [this.pushSupervisorCreds()] : []),
       ]);
     }, 1_000);
@@ -371,6 +390,8 @@ export class CredentialRenewal {
   }
 
   stopRetries(): void {
+    clearInterval(this.endpointCheckTimer);
+    this.endpointCheckTimer = undefined;
     clearTimeout(this.credentialPushRetry);
     this.credentialPushRetry = undefined;
     clearTimeout(this.remoteStandingRetry);
@@ -391,23 +412,32 @@ export class CredentialRenewal {
   }
 
   /** Retain a busy transport and retry its adopted credential without replaying requests. */
-  private pushRenewedCreds(nc: NatsConnection): Promise<void> {
+  private pushRenewedCreds(nc: NatsConnection, duty: string): Promise<void> {
     const active = this.credentialPushes.get(nc);
     if (active) return active;
-    const push = this.pushRenewedCredsOnce(nc).finally(() => { this.credentialPushes.delete(nc); });
+    const push = this.pushRenewedCredsOnce(nc, duty).finally(() => { this.credentialPushes.delete(nc); });
     this.credentialPushes.set(nc, push);
     return push;
   }
 
-  private async pushRenewedCredsOnce(nc: NatsConnection): Promise<void> {
-    this.pendingCredentialPushes.add(nc);
+  /** The first try waits for a moment with no request in flight. Steady traffic never leaves one, so
+   *  a try after a busy one holds new requests, within their own timeouts, until those in flight end.
+   *  A held request whose timeout runs out first fails unsent. Tries that fail in a row for the same
+   *  reason log it once. */
+  private async pushRenewedCredsOnce(nc: NatsConnection, duty: string): Promise<void> {
+    const pending = this.pendingCredentialPushes.get(nc) ?? { duty };
+    this.pendingCredentialPushes.set(nc, pending);
     try {
-      await requestSafeReconnect(nc);
+      await requestSafeReconnect(nc, undefined, { drain: pending.busy });
       this.pendingCredentialPushes.delete(nc);
+      if (pending.logged) console.error(`manager ${duty} connection now presents its renewed credential`);
     } catch (e) {
+      const reason = e instanceof ReconnectBusyError ? "busy" : rejectionText(e);
+      if (pending.logged !== reason) console.error(`! manager ${duty} credential push deferred: ${rejectionText(e)}`);
+      pending.logged = reason;
+      pending.busy ||= e instanceof ReconnectBusyError;
       if (nc.isClosed()) this.pendingCredentialPushes.delete(nc);
-      console.error(`! manager credential push deferred: ${rejectionText(e)}`);
-      if (!nc.isClosed()) this.scheduleCredentialPushRetry();
+      else this.scheduleCredentialPushRetry();
     }
   }
 
@@ -450,62 +480,122 @@ export class CredentialRenewal {
     return false;
   }
 
-  /** One class-2 renewal pass: re-sign `.cotal/delivery.creds` + `.cotal/membership-rw.creds`
-   *  for their existing nkeys, then request the delivery daemon's EXPLICIT `reloadCreds` adoption on the
-   *  delivery-admin rail and persist the audit record (`.cotal/renewal.<spaceKey>.json`) that `cotal doctor auth`
-   *  renders — so "file re-signed" and "daemon adopted" are distinguishable states. A missing daemon
-   *  (no responder) is recorded honestly: each daemon's own 75% renewal timer remains the adoption backstop.
-   *  Never throws — renewal failure must be LOUD (log + record), not fatal to the supervisor. */
+  /** Asks the daemon between two passes whether it serves each registered endpoint, and renews one it stopped serving. */
+  private readonly endpointCheck = new DaemonEndpointCheck({
+    endpoints: Object.keys(DAEMON_ENDPOINT_BOOTSTRAPS),
+    registration: (endpoint) => daemonEndpointRegistration(this.config.secrets, this.config.space, endpoint),
+    // One unanswered question says nothing, and the next check asks again.
+    ask: async (endpoint) => daemonEndpointAnswer(await this.ep.requestDeliveryAdmin("serveState", { endpoint }).catch((e: unknown): ControlReply => ({ ok: false, error: rejectionText(e) }))),
+    begin: () => this.beginLifecycle(),
+    owns: () => this.ownsDaemonRenewalNow(),
+    renew: async (endpoint) => {
+      const auth = await getSpaceAuth(this.config.secrets, this.config.space);
+      if (!auth) throw new Error(`no signing authority for space "${this.config.space}"`);
+      await renewDaemonEndpoint({
+        auth, servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, store: this.config.secrets,
+        log: (line) => console.error(line),
+      }, DAEMON_ENDPOINT_BOOTSTRAPS[endpoint]!());
+    },
+    notReady: isDaemonNotReady,
+    log: (line) => console.error(line),
+  });
+  private endpointCheckTimer?: ReturnType<typeof setInterval>;
+
+  /** Start the endpoint check. {@link stopRetries} ends it. */
+  startEndpointCheck(): void {
+    this.endpointCheckTimer ??= setInterval(() => { void this.checkDaemonEndpoints(); }, DAEMON_ENDPOINT_CHECK_MS);
+    this.endpointCheckTimer.unref?.();
+  }
+
+  /** One round of the endpoint check. Only the renewal owner asks. */
+  async checkDaemonEndpoints(): Promise<void> {
+    if (this.auth && this.daemonRenewalOwner && !this.leaseStopping) await this.endpointCheck.run();
+    else this.endpointCheck.reset();
+  }
+
+  /** Both conditions of {@link claimDaemonRenewalOwnership}, read again without changing either: a claim gives the
+   *  lease up when one challenge goes unanswered, and nothing would take it again before the next pass. */
+  private async ownsDaemonRenewalNow(): Promise<boolean> {
+    if (await this.daemonStoreRelation(STORE_CHALLENGE_TIMEOUT_MS) !== "shared") return false;
+    return (await this.ep.readDaemonRenewalLease())?.instanceId === this.managerInstanceId && this.daemonRenewalOwner;
+  }
+
+  /** Renew each registered delivery-served endpoint (A1). An endpoint this space never registered (no
+   *  persisted instance id) is skipped, so a daemon not asked to serve it is left alone. Never throws:
+   *  each outcome is one record row, and a failure is logged loudly. */
+  private async renewDaemonEndpoints(): Promise<RemintResult[]> {
+    const out: RemintResult[] = [];
+    let auth: Awaited<ReturnType<typeof getSpaceAuth>>;
+    try { auth = await getSpaceAuth(this.config.secrets, this.config.space); }
+    catch (e) { return [{ file: "endpoints", ok: false, error: rejectionText(e) }]; }
+    if (!auth) return [];
+    await this.endpointCheck.exclusive(async () => {
+      for (const name of Object.keys(DAEMON_ENDPOINT_BOOTSTRAPS)) {
+        const file = `endpoints/${name}`;
+        try {
+          if (await readDaemonEndpointInstanceId(this.config.secrets, this.config.space, name) === undefined) continue;
+          await this.endpointCheck.renew(name);
+          out.push({ file, ok: true });
+        } catch (e) {
+          console.error(`! credential renewal: endpoint ${name} was not renewed (${rejectionText(e)}); what still serves it does so until its credentials expire`);
+          out.push({ file, ok: false, error: rejectionText(e) });
+        }
+      }
+    });
+    return out;
+  }
+
+  /** Re-sign delivery-owned credentials after proving ownership, and record adoption separately. */
+  private async renewDeliveryCredentials(): Promise<void> {
+    // Re-check the store and lease on every pass; either can move while this manager is live.
+    await this.claimDaemonRenewalOwnership();
+    if (!this.daemonRenewalOwner) return;
+
+    // Prove broker acceptance before overwriting even when the signer is valid for this space label.
+    // The Manager has no TLS setting; its dials pass `tls: false` and follow what the broker announces.
+    const broker = { servers: this.config.servers ?? DEFAULT_SERVER, tls: false };
+    const results = await remintDaemonCreds(this.config.workspaceRoot, this.config.space, this.config.secrets, broker, {
+      preflight: (creds) => this.probeStaticCredential(creds).then((r) => r.ok),
+    });
+    const resigned = results.filter((r) => r.ok);
+    let adoption: RenewalRecord["adoption"];
+    if (resigned.length) {
+      // Hand the daemon the EXPECTED generation per component (SHA-256 of the JWT we just
+      // re-signed) so its reply proves it adopted THIS generation, not merely re-read some file.
+      const expected: { delivery?: string; membership?: string } = {};
+      for (const r of resigned) {
+        if (r.file === DELIVERY_CREDS_KIND && r.fingerprint) expected.delivery = r.fingerprint;
+        else if (r.file === MEMBERSHIP_RW_CREDS_KIND && r.fingerprint) expected.membership = r.fingerprint;
+      }
+      try {
+        const reply = await this.ep.requestDeliveryAdmin("reloadCreds", { expected }, DELIVERY_ADMIN_RELOAD_TIMEOUT_MS);
+        // Keep the component outcomes on both replies; `doctor auth` renders partial adoption.
+        adoption = reply.ok
+          ? { ok: true, detail: reply.data }
+          : { ok: false, error: reply.error, detail: reply.data };
+      } catch (e) {
+        adoption = { ok: false, error: `no delivery-admin responder (${rejectionText(e)}) - the daemon's 75% re-read backstop adopts the re-signed file` };
+      }
+    }
+    for (const r of results.filter((x) => !x.ok && !x.skipped))
+      console.error(`! credential renewal: could not re-sign ${r.file}: ${r.error} - the daemon dies loud at this cred's expiry unless it is reminted`);
+    if (adoption && !adoption.ok) console.error(`! credential renewal: daemon adoption failed: ${adoption.error}`);
+    if (this.daemonRenewalOwner) results.push(...await this.renewDaemonEndpoints());
+    if (this.daemonRenewalOwner)
+      writeRenewalRecord(this.config.workspaceRoot, this.config.space, { ts: new Date().toISOString(), owner: "manager", results, adoption });
+  }
+
+  /** Run one renewal pass under the manager's lifecycle admission. Delivery renewal and
+   *  manager-owned credentials have separate authority and failure paths. */
   async renewDaemonCreds(): Promise<void> {
     const release = this.beginLifecycle();
     if (!release) return;
     try {
-      // #1634: re-decide every pass, so a daemon that moved onto this manager's store becomes
-      // ownable, one that moved off retires this manager's ownership, and a crashed owner's expired
-      // lease is taken over by a survivor.
-      await this.claimDaemonRenewalOwnership();
-      // Re-sign through the manager's ONE store — the SAME store the delivery daemon reads
-      // (`runDelivery(args, store)`), so a hosted remint writes the store the daemon renews from,
-      // never a divergent one. Locally this is the workstation FS store (`.cotal/*.creds`).
-      // `this.config.space` gates cross-space signer swaps; the `preflight` proves broker acceptance before
-      // overwriting from ANY signer form (full or stripped). A same-label alternate full bundle is
-      // self-bound, not broker-bound, so the manager-hosted path proves every re-sign before it could
-      // clobber the last-good with a broker-dead cred; a wrong-account signer's cred is refused here.
-      const results = this.daemonRenewalOwner
-        ? await remintDaemonCreds(this.config.workspaceRoot, this.config.space, this.config.secrets, {
-            preflight: (creds) => this.probeStaticCredential(creds).then((r) => r.ok),
-          })
-        : [];
-      const resigned = results.filter((r) => r.ok);
-      let adoption: RenewalRecord["adoption"];
-      if (resigned.length) {
-        // Hand the daemon the EXPECTED generation per component (SHA-256 of the JWT we just
-        // re-signed) so its reply proves it adopted THIS generation, not merely re-read some file.
-        const expected: { delivery?: string; membership?: string } = {};
-        for (const r of resigned) {
-          if (r.file === DELIVERY_CREDS_KIND && r.fingerprint) expected.delivery = r.fingerprint;
-          else if (r.file === MEMBERSHIP_RW_CREDS_KIND && r.fingerprint) expected.membership = r.fingerprint;
-        }
-        try {
-          const reply = await this.ep.requestDeliveryAdmin("reloadCreds", { expected }, DELIVERY_ADMIN_RELOAD_TIMEOUT_MS);
-          // Keep the per-component aggregate on BOTH outcomes: on a top-level failure `reply.data`
-          // still carries which component adopted and which was refused, which `doctor auth` renders.
-          adoption = reply.ok
-            ? { ok: true, detail: reply.data }
-            : { ok: false, error: reply.error, detail: reply.data };
-        } catch (e) {
-          adoption = { ok: false, error: `no delivery-admin responder (${rejectionText(e)}) - the daemon's 75% re-read backstop adopts the re-signed file` };
-        }
+      try {
+        await this.renewDeliveryCredentials();
+      } catch (e) {
+        console.error(`! delivery credential renewal failed: ${rejectionText(e)}`);
       }
-      for (const r of results.filter((x) => !x.ok && !x.skipped))
-        console.error(`! credential renewal: could not re-sign ${r.file}: ${r.error} - the daemon dies loud at this cred's expiry unless it is reminted`);
-      if (adoption && !adoption.ok) console.error(`! credential renewal: daemon adoption failed: ${adoption.error}`);
-      // `writeRenewalRecord` redacts the ephemeral fingerprint at the persistence boundary (covering
-      // the `doctor auth --fix` writer too), so the results pass straight through.
-      // A non-owner (#1634) re-signed nothing, so it writes no record: an empty one renders in
-      // `doctor auth` as a pass that never ran.
-      if (this.daemonRenewalOwner)
-        writeRenewalRecord(this.config.workspaceRoot, this.config.space, { ts: new Date().toISOString(), owner: "manager", results, adoption });
       this.warnOnSystemCredExpiry();
       // The MANAGER is the renewal owner for its managed-static agent creds —
       // supervisor-side PUSH remint for recorded LIVE slots (the child JWT is never proof of
@@ -521,6 +611,7 @@ export class CredentialRenewal {
       // expired.
       const nextPassSec = Math.floor(Date.now() / 1000) + Math.ceil(credRenewIntervalMs(STANDING_RENEWABLE_TTL_SEC) / 1000);
       if (!this.userMode) {
+        await this.deps.renewSleepingStaticCredentials(nextPassSec);
         for (const a of [...this.agents.values()]) {
           // The `terminalizing` test here is an OPTIMISATION, NOT THE GUARD. There are awaits below
           // it, so an agent can latch mid-iteration and this filter will have already let it
@@ -565,7 +656,7 @@ export class CredentialRenewal {
             // catch below, not here — this re-mint already re-checks the issuance gate through
             // the SAME executor a fresh registration would use, so there is no second epoch read
             // to add before re-binding after a re-dial.
-            await this.pushRenewedCreds(s.nc);
+            await this.pushRenewedCreds(s.nc, "endpoint-serve");
             this.scheduleServeRenewal(s.creds);
           }
         } catch (e) {
@@ -584,7 +675,7 @@ export class CredentialRenewal {
             const fresh = await this.withEndpointServeExecutor(({ authKv }) => this.mintAndStageGoalWriter(authKv));
             this.parts.goalWriter.goalWriterCreds = fresh;
             gw.creds = fresh;
-            await this.pushRenewedCreds(gw.nc);
+            await this.pushRenewedCreds(gw.nc, "goal-writer");
           }
         } catch (e) {
           console.error(`! goal-writer renewal: ${rejectionText(e)} - spawn-as-action stops accepting at this cred's expiry unless the manager restarts`);
@@ -605,7 +696,7 @@ export class CredentialRenewal {
             const fresh = await this.withEndpointServeExecutor(({ authKv }) => this.mintAndStageSessionLedger(authKv));
             this.parts.servePlane.sessionLedgerCreds = fresh;
             sw.creds = fresh;
-            await this.pushRenewedCreds(sw.nc);
+            await this.pushRenewedCreds(sw.nc, "session-ledger");
           }
         } catch (e) {
           console.error(`! session-ledger renewal: ${rejectionText(e)} - attach stops establishing sessions at this cred's expiry unless the manager restarts`);
@@ -670,7 +761,7 @@ export class CredentialRenewal {
       this.parts.goalWriter.goalWriterCreds, this.parts.servePlane.sessionLedgerCreds];
     if (!force && current.every((cred) => cred && inspectCredHealth(cred).state === "healthy")) {
       await Promise.all([
-        ...[...this.pendingCredentialPushes].map((nc) => this.pushRenewedCreds(nc)),
+        ...[...this.pendingCredentialPushes].map(([nc, { duty }]) => this.pushRenewedCreds(nc, duty)),
         ...(this.supervisorCredentialPushPending ? [this.pushSupervisorCreds()] : []),
       ]);
       return;
@@ -685,7 +776,7 @@ export class CredentialRenewal {
       // Only this continuation can adopt. A host operation may still issue after this wait times
       // out, but its late result cannot re-enter preflight or change any Manager holder.
       candidate = await withTimeout(remote.renewStandingBundle(processEpoch), remoteStandingTimeLeft(deadline),
-        "remote manager standing authority exceeded its 10000ms aggregate budget; issuance outcome is unknown");
+        `remote manager standing authority ${OVER_STANDING_BUDGET}; issuance outcome is unknown`);
       if (Object.keys(candidate).sort().join(",") !== [...REMOTE_MANAGER_IDENTITY_NAMES].sort().join(","))
         throw new Error("host returned an incomplete or widened standing credential family");
       for (const name of REMOTE_MANAGER_IDENTITY_NAMES) {
@@ -710,8 +801,8 @@ export class CredentialRenewal {
         throw new Error("manager changed its active serve epoch or connection while standing renewal was in flight");
       if (REMOTE_MANAGER_IDENTITY_NAMES.some((name) => inspectCredHealth(candidate![name]).state !== "healthy"))
         throw new Error("standing candidate is no longer healthy after broker preflight");
-      serving.nc = replacement.nc;
-      serving.handle = replacement.handle;
+      this.parts.servePlane.replaceServeConnection(serving, replacement);
+      this.parts.servePlane.syncClassSpawn();
       replacement = undefined;
       this.remoteSupervisorCreds = candidate.supervisor;
       this.remoteExecutorCreds = candidate.executor;
@@ -740,9 +831,9 @@ export class CredentialRenewal {
             await previous.nc.close();
           }
         })().catch((e) => console.error(`! remote manager retired serve drainage after renewal: ${rejectionText(e)}`)),
-        ...(this.parts.goalWriter.goalWriter ? [this.pushRenewedCreds(this.parts.goalWriter.goalWriter.nc)] : []),
-        ...(this.parts.servePlane.sessionLedgerConn ? [this.pushRenewedCreds(this.parts.servePlane.sessionLedgerConn.nc)] : []),
-      ]), remoteStandingTimeLeft(deadline), "remote manager standing reconnect exceeded its 10000ms aggregate budget; adopted transports keep their native reconnect ownership");
+        ...(this.parts.goalWriter.goalWriter ? [this.pushRenewedCreds(this.parts.goalWriter.goalWriter.nc, "goal-writer")] : []),
+        ...(this.parts.servePlane.sessionLedgerConn ? [this.pushRenewedCreds(this.parts.servePlane.sessionLedgerConn.nc, "session-ledger")] : []),
+      ]), remoteStandingTimeLeft(deadline), `remote manager standing reconnect ${OVER_STANDING_BUDGET}; adopted transports keep their native reconnect ownership`);
     } catch (e) {
       if (replacement) {
         await this.parts.brokerTransport.discardServeCandidate(replacement.nc, replacement.handle);

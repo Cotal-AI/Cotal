@@ -1,18 +1,17 @@
-import { existsSync } from "node:fs";
 import * as prompts from "../lib/prompts.js";
 import { Kvm } from "@nats-io/kv";
-import { JetStreamApiCodes, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { JetStreamApiCodes, JetStreamApiError, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
 import { canPrompt } from "./meshes-wizard.js";
 import {
-  dialerFor, endpointNameOf, isJetStreamMissing, isTransferStream, liveKvEntries, mintCreds,
-  mintLifecycleUid, newIdentity, observeBrokerConnectionIdentity, presenceBucket, recordsBucket,
-  spaceDeletionStreams, standaloneConnectOpts, token, validateSpaceAuth,
+  dialerFor, displayLabelStream, endpointNameOf, isJetStreamMissing, isOptionalSpaceDeletionStream, isPublishPermissionDenied, isTransferStream, liveKvEntries, mintCreds,
+  mintLifecycleUid, newIdentity, observeBrokerConnectionIdentity, presenceBucket, readPluginMaintenanceState, recordsBucket,
+  purgeTransferStreams, spaceDeletionStreams, spacePluginStreams, standaloneConnectOpts, token, validateSpaceAuth,
   type ParsedArgs, type Presence, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
   ConfirmationRequired,
-  brokerAddressForDisplay, brokerAddressKey, canonicalRoot, codeSpan, CommandFailure, cotalDirLink, findCotalRoot, findMesh, findPreparedSpace, getSpaceAuth, isMeshRegistryError, loadMeshes, oneLine, presentationOf, renderReport, resolveNativeServiceTarget, shellPath, stackElsewhereRemedy, workspaceSecretStore, writeResult, type MeshEntry, type Report, type Block,
+  brokerAddressForDisplay, brokerAddressKey, canonicalRoot, codeSpan, CommandFailure, cotalDirLink, findCotalRoot, findMesh, findPreparedSpace, getSpaceAuth, isMeshRegistryError, loadMeshes, oneLine, presentationOf, projectRootProblem, projectRootProblemText, renderReport, resolveNativeServiceTarget, shellPath, stackElsewhereRemedy, workspaceSecretStore, writeResult, type MeshEntry, type Report, type Block,
 } from "@cotal-ai/workspace";
 import { runningStackMembers } from "../lib/stack-members.js";
 import { journalRecordedElsewhere, readStackJournal } from "../lib/stack-journal.js";
@@ -21,6 +20,37 @@ import { registryFailure } from "../lib/registry-errors.js";
 import { displayRemedy } from "../lib/self-exec.js";
 import { verdictSection } from "../lib/verdict.js";
 import { shellWord } from "../lib/endpoint-errors.js";
+
+function pluginDeletionFailure(error: unknown, space: string, streams: readonly string[], action: string): CommandFailure | undefined {
+  const denied = (cause: unknown) => cause instanceof PermissionViolationError
+    || (cause instanceof JetStreamApiError && cause.status === 403)
+    || (cause instanceof CommandFailure && (cause.code === "AUTH_REQUIRED" || cause.code === "PERMISSION_DENIED"));
+  if (!denied(error) && !(error instanceof Error && denied(error.cause))) return undefined;
+  const plugin = spacePluginStreams(space).find((name) => streams.includes(name));
+  if (!plugin) return undefined;
+  return new CommandFailure("refused", "AUTH_REQUIRED", `could not ${action} plugin channel history stream ${codeSpan(plugin)}; no delete request was submitted`, { target: { space } });
+}
+
+async function assertPluginDeletionState(entry: MeshEntry, space: string, auth: SpaceAuth, serverId: string): Promise<void> {
+  const target = { space };
+  const identity = newIdentity();
+  const creds = await mintCreds(auth, identity, "provisioner");
+  const reader = await dialerFor(entry.server)({ servers: entry.server, ...standaloneConnectOpts({ creds, tls: entry.tlsRequired === true }), reconnect: false, maxReconnectAttempts: 0 });
+  try {
+    if (reader.info?.server_id !== serverId || (await observeBrokerConnectionIdentity(reader, { user: identity.id, account: auth.account.pub })).state !== "matched")
+      throw new CommandFailure("refused", "CONFLICT", "the state reader did not reach the same authenticated broker; no delete request was submitted", { target });
+    // Deletion removes the plugin channel stream like any other, so a switched-on space is accepted.
+    try { await readPluginMaintenanceState(reader, space, { acceptEnabled: true }); }
+    catch (error) {
+      throw new CommandFailure("refused", "CONFLICT", `${(error as Error).message}; no delete request was submitted`, { target, remedy: `repair the plugin channel record or the broker's access to it, then inspect the deletion again with ${codeSpan(spaceDeleteCommand(space, " --dry-run"))}` });
+    }
+  } finally { await reader.close(); }
+}
+
+/** The refusal for a display label stream that appeared or disappeared after the impact was read. */
+function labelStreamChanged(label: string, appeared: boolean, target: { space: string }, remedy?: string): CommandFailure {
+  return new CommandFailure("refused", "CONFLICT", `the display label stream ${codeSpan(label)} ${appeared ? "appeared" : "disappeared"} since the impact read; no delete request was submitted`, { target, ...(remedy ? { remedy } : {}) });
+}
 
 /** Positional names beginning with a dash go after the command's options. */
 function spaceDeleteCommand(name: string, options = ""): string {
@@ -129,7 +159,15 @@ function resolveSpaceDeletionEntry(name: string, dryRun = false): MeshEntry {
       const reset = codeSpan(name.startsWith("-") ? `cotal reset store ${resetFlag} -- ${shellPath(name)}` : `cotal reset store ${shellPath(name)} ${resetFlag}`);
       const preview = `preview the impact of resetting its store with ${reset}. A stream inventory requires a running broker.`;
       const forget = codeSpan(spaceForgetCommand(name));
-      if (!existsSync(prepared.root)) {
+      const problem = projectRootProblem(prepared.root);
+      if (problem === "not-directory" || problem === "inaccessible") {
+        const restore = problem === "inaccessible" ? `restore access to the project folder at ${oneLine(prepared.root)}` : `restore the original project folder to ${oneLine(prepared.root)}`;
+        const localOnly = problem === "not-directory" ? `. To remove only the local preparation, run ${forget}` : "";
+        throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the recorded project path for "${oneLine(name)}" at ${oneLine(prepared.root)} ${projectRootProblemText(problem)}, so its stored streams could not be checked; no broker was contacted`, {
+          target, remedy: `${restore}, then run ${codeSpan(spaceDeleteCommand(name, " --dry-run"))} again${localOnly}`,
+        });
+      }
+      if (problem === "missing") {
         const project = canonicalRoot(findCotalRoot());
         let moved: ReturnType<typeof journalRecordedElsewhere>;
         if (cotalDirLink(project) === undefined) {
@@ -207,13 +245,16 @@ async function readSpaceDeletion(name: string, entry = resolveSpaceDeletionEntry
     }
     const jsm = await jetstreamManager(nc);
     const transfers: string[] = [];
-    for await (const stream of jsm.streams.names()) if (isTransferStream(name, stream)) transfers.push(stream);
+    for await (const stream of jsm.streams.names()) if (isOptionalSpaceDeletionStream(name, stream)) transfers.push(stream);
+    if (auth) await assertPluginDeletionState(entry, name, auth, info.server_id);
     let transferManager: Awaited<ReturnType<typeof jetstreamManager>> | undefined;
     if (transfers.length && auth) {
-      // The first credential can enumerate names but cannot inspect a transfer bucket it did
+      // The first credential can enumerate names but cannot inspect an optional store it did
       // not name at mint. Mint a second, exact-name grant; do not widen the first connection.
       const identity = newIdentity();
-      const creds = await mintCreds(auth, identity, "teardown", { lifecycleUid: mintLifecycleUid(), transferStreams: transfers });
+      const creds = await mintCreds(auth, identity, "teardown", { lifecycleUid: mintLifecycleUid(), transferStreams: transfers }).catch((error: unknown) => {
+        throw pluginDeletionFailure(error, name, transfers, "mint the exact credential for") ?? error;
+      });
       transferConnection = await dialerFor(entry.server)({ servers: entry.server, ...standaloneConnectOpts({ creds, tls: entry.tlsRequired === true }), inboxPrefix: `_INBOX_${identity.id}`, timeout: 2_000, reconnect: false, maxReconnectAttempts: 0 });
       if (transferConnection.info?.server_id !== info.server_id || transferConnection.info?.auth_required !== true)
         throw new CommandFailure("refused", "CONFLICT", "the exact-transfer reader did not reach the same authenticated broker; no combined impact was inferred", { target });
@@ -226,10 +267,13 @@ async function readSpaceDeletion(name: string, entry = resolveSpaceDeletionEntry
     for (const stream of spaceDeletionStreams(name, transfers)) {
       const kind = stream.startsWith("KV_") ? "bucket" : stream.startsWith("OBJ_") ? "object-store" : "stream";
       try {
-        const observed = await (isTransferStream(name, stream) && transferManager ? transferManager : jsm).streams.info(stream);
+        const observed = await (isOptionalSpaceDeletionStream(name, stream) && transferManager ? transferManager : jsm).streams.info(stream);
         streams.push({ name: stream, kind, state: "present", messages: observed.state.messages });
       } catch (error) {
-        if (!isJetStreamMissing(error, JetStreamApiCodes.StreamNotFound)) throw error;
+        if (!isJetStreamMissing(error, JetStreamApiCodes.StreamNotFound)) {
+          if (stream === displayLabelStream(name)) throw new CommandFailure("failed", "OPERATION_FAILED", `could not read display label stream ${codeSpan(stream)}; absence and impact were not inferred`, { target, cause: error });
+          throw pluginDeletionFailure(error, name, [stream], "inspect") ?? error;
+        }
         streams.push({ name: stream, kind, state: "absent", messages: null });
       }
     }
@@ -275,19 +319,28 @@ function previewView(data: Awaited<ReturnType<typeof readSpaceDeletion>>["result
 
 type DeletionObservation = Awaited<ReturnType<typeof readSpaceDeletion>>;
 
+export function isStreamDeletePermissionDenied(error: unknown): boolean {
+  return isPublishPermissionDenied(error) || error instanceof JetStreamApiError && error.status === 403;
+}
+
 /** How far one apply got: the deletes acknowledged, the stream whose delete is in flight, and
  *  whether the post-delete check began. An interrupt reports what it shows. */
-interface DeletionProgress { acknowledged: string[]; alreadyAbsent: string[]; submitted: string | null; postReadStarted: boolean }
+interface DeletionProgress { acknowledged: string[]; purged: string[]; alreadyAbsent: string[]; submitted: string | null; purging: boolean; postReadStarted: boolean }
 
 /** What a `space delete` interrupted by SIGINT or SIGTERM left, from its progress so far. */
-function interruptedDeletion(space: string, progress: DeletionProgress): CommandFailure {
+export function interruptedDeletion(space: string, progress: DeletionProgress): CommandFailure {
   const target = { space };
-  const { acknowledged, submitted, postReadStarted } = progress;
-  if (!acknowledged.length && submitted === null)
-    return new CommandFailure("failed", "OPERATION_FAILED", "space delete was interrupted before it deleted anything; the space's streams are as they were", { target, remedy: `run ${codeSpan(spaceDeleteCommand(space, " --yes"))} again` });
-  if (postReadStarted)
-    return new CommandFailure("unknown", "OPERATION_UNKNOWN", `space delete was interrupted after all ${acknowledged.length} deletes were acknowledged, before its check that nothing remains`, { target, changed: acknowledged, remedy: `confirm that nothing remains with ${codeSpan(spaceDeleteCommand(space, " --dry-run"))}` });
-  return new CommandFailure("partial", "OPERATION_PARTIAL", `space delete was interrupted after ${acknowledged.length} ${acknowledged.length === 1 ? "delete was" : "deletes were"} acknowledged${submitted === null ? "" : `, with the delete of ${submitted} unconfirmed`}; the other streams remain`, { target, changed: acknowledged, remedy: `see what remains with ${codeSpan(spaceDeleteCommand(space, " --dry-run"))}, then run ${codeSpan(spaceDeleteCommand(space, " --yes"))} to delete the rest` });
+  const { acknowledged, purged, submitted, purging, postReadStarted } = progress;
+  const changed = [...new Set([...acknowledged, ...purged])];
+  if (postReadStarted && changed.length)
+    return new CommandFailure("unknown", "OPERATION_UNKNOWN", `space delete was interrupted after all ${acknowledged.length} deletes were acknowledged, before its check that nothing remains`, { target, changed, remedy: `confirm that nothing remains with ${codeSpan(spaceDeleteCommand(space, " --dry-run"))}` });
+  const remedy = `see what remains with ${codeSpan(spaceDeleteCommand(space, " --dry-run"))}, then run ${codeSpan(spaceDeleteCommand(space, " --yes"))} to delete the rest`;
+  const count = `${acknowledged.length} ${acknowledged.length === 1 ? "delete was" : "deletes were"} acknowledged`;
+  if (submitted !== null)
+    return new CommandFailure("unknown", "OPERATION_UNKNOWN", `space delete was interrupted after ${count}, with the ${purging ? "purge" : "delete"} of ${submitted} unconfirmed`, { target, changed, remedy, native: { outcome: "unknown", detail: { unconfirmed: submitted, purged } } });
+  if (changed.length)
+    return new CommandFailure("partial", "OPERATION_PARTIAL", `space delete was interrupted after ${count} and ${purged.length} transfer-store purges were acknowledged`, { target, changed, remedy });
+  return new CommandFailure("failed", "OPERATION_FAILED", "space delete was interrupted before it deleted anything; the space's streams are as they were", { target, remedy: `run ${codeSpan(spaceDeleteCommand(space, " --yes"))} again` });
 }
 
 /** Every effect is on an exact stream name admitted by the fresh native observation. */
@@ -305,19 +358,19 @@ async function applySpaceDeletion(observed: DeletionObservation, progress: Delet
       if (current.operator.jwt !== auth.operator.jwt || current.operator.seed !== auth.operator.seed || current.sys.pub !== auth.sys.pub || current.sys.jwt !== auth.sys.jwt || current.account.pub !== auth.account.pub || current.account.jwt !== auth.account.jwt || current.account.signingPub !== auth.account.signingPub || current.account.signingSeed !== auth.account.signingSeed) throw new Error("trust changed");
     } catch { throw new CommandFailure("refused", "CONFLICT", "the local static trust changed since the impact read; no delete request was submitted", { target }); }
   }
-  const transfers = result.streams.filter((stream) => isTransferStream(result.space, stream.name)).map((stream) => stream.name);
+  const transfers = result.streams.filter((stream) => isOptionalSpaceDeletionStream(result.space, stream.name)).map((stream) => stream.name);
   let credential: { creds: string; id: string; account: string } | undefined;
   if (auth) {
     try {
       const identity = newIdentity();
       credential = { creds: await mintCreds(auth, identity, "teardown", { lifecycleUid: mintLifecycleUid(), transferStreams: transfers }), id: identity.id, account: auth.account.pub };
-    } catch { throw new CommandFailure("refused", "AUTH_REQUIRED", "the exact-scope teardown credential could not be minted; no delete request was submitted", { target }); }
+    } catch (error) { throw pluginDeletionFailure(error, result.space, transfers, "mint the exact credential for") ?? new CommandFailure("refused", "AUTH_REQUIRED", "the exact-scope teardown credential could not be minted; no delete request was submitted", { target }); }
   }
   let nc: NatsConnection;
   try {
     nc = await dialerFor(entry.server)({ servers: entry.server, ...standaloneConnectOpts({ ...(credential ? { creds: credential.creds } : {}), tls: entry.tlsRequired === true }), ...(credential ? { inboxPrefix: `_INBOX_${credential.id}` } : {}), timeout: 2_000, reconnect: false, maxReconnectAttempts: 0 });
   } catch { throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the exact-scope deletion connection could not be established; no delete request was submitted", { target }); }
-  const { acknowledged, alreadyAbsent } = progress;
+  const { acknowledged, purged, alreadyAbsent } = progress;
   let closed = false;
   try {
     const info = nc.info;
@@ -329,9 +382,15 @@ async function applySpaceDeletion(observed: DeletionObservation, progress: Delet
     }
     const jsm = await jetstreamManager(nc);
     const nowTransfers: string[] = [];
-    for await (const stream of jsm.streams.names()) if (isTransferStream(result.space, stream)) nowTransfers.push(stream);
-    if (nowTransfers.length !== transfers.length || nowTransfers.some((stream) => !transfers.includes(stream)))
-      throw new CommandFailure("refused", "CONFLICT", "the native transfer-stream target set changed; no delete request was submitted", { target });
+    for await (const stream of jsm.streams.names()) if (isOptionalSpaceDeletionStream(result.space, stream)) nowTransfers.push(stream);
+    if (nowTransfers.length !== transfers.length || nowTransfers.some((stream) => !transfers.includes(stream))) {
+      const label = displayLabelStream(result.space);
+      const changed = [...nowTransfers.filter((stream) => !transfers.includes(stream)), ...transfers.filter((stream) => !nowTransfers.includes(stream))];
+      const pluginTargets = [...nowTransfers, ...transfers].some((stream) => spacePluginStreams(result.space).includes(stream));
+      if (changed.includes(label)) throw labelStreamChanged(label, nowTransfers.includes(label), target);
+      throw new CommandFailure("refused", "CONFLICT", pluginTargets ? "the optional native stream target set changed; no delete request was submitted" : "the native transfer-stream target set changed; no delete request was submitted", { target });
+    }
+    if (auth) await assertPluginDeletionState(entry, result.space, auth, result.serverId);
     const names = spaceDeletionStreams(result.space, transfers);
     if (names.length !== result.streams.length || names.some((name, index) => name !== result.streams[index]?.name))
       throw new CommandFailure("refused", "CONFLICT", "the deletion credential and impact read name different resources; no delete request was submitted", { target });
@@ -339,11 +398,18 @@ async function applySpaceDeletion(observed: DeletionObservation, progress: Delet
       let state: "present" | "absent";
       try { await jsm.streams.info(stream.name); state = "present"; }
       catch (error) { if (!isJetStreamMissing(error, JetStreamApiCodes.StreamNotFound)) throw error; state = "absent"; }
+      if (state !== stream.state && stream.name === displayLabelStream(result.space)) throw labelStreamChanged(stream.name, state === "present", target);
       if (state !== stream.state) throw new CommandFailure("refused", "CONFLICT", "a stream changed since the fresh impact read; no delete request was submitted", { target });
     }
     alreadyAbsent.push(...result.streams.filter((stream) => stream.state === "absent").map((stream) => stream.name));
+    const transferTargets = result.streams.filter(stream => stream.state === "present" && isTransferStream(result.space, stream.name)).map(stream => stream.name);
     for (const stream of result.streams) {
       if (stream.state === "absent") continue;
+      if (stream.name === transferTargets[0]) {
+        progress.purging = true;
+        await purgeTransferStreams(jsm, transferTargets, { submitted: name => { progress.submitted = name; }, acknowledged: name => { purged.push(name); } });
+        progress.purging = false;
+      }
       progress.submitted = stream.name;
       const reply = await jsm.streams.delete(stream.name);
       if (reply !== true) throw new Error("stream deletion was not acknowledged");
@@ -357,20 +423,25 @@ async function applySpaceDeletion(observed: DeletionObservation, progress: Delet
       catch (error) { if (!isJetStreamMissing(error, JetStreamApiCodes.StreamNotFound)) throw error; }
     }
     for await (const stream of jsm.streams.names())
-      if (isTransferStream(result.space, stream) && !remaining.includes(stream) && !transfers.includes(stream)) remaining.push(stream);
-    if (remaining.length) throw new CommandFailure(acknowledged.length ? "partial" : "refused", acknowledged.length ? "OPERATION_PARTIAL" : "CONFLICT", "native post-delete inspection still sees space resources; no additional deletion was submitted", { target, changed: acknowledged, native: { outcome: "unknown", detail: { acknowledged, alreadyAbsent, remaining } }, remedy: "inspect these exact resources on the original broker before another deletion attempt" });
+      if (isOptionalSpaceDeletionStream(result.space, stream) && !remaining.includes(stream) && !transfers.includes(stream)) remaining.push(stream);
+    if (remaining.length) {
+      const changed = [...new Set([...acknowledged, ...purged])];
+      throw new CommandFailure(changed.length ? "partial" : "refused", changed.length ? "OPERATION_PARTIAL" : "CONFLICT", "native post-delete inspection still sees space resources; no additional deletion was submitted", { target, changed, native: { outcome: "unknown", detail: { acknowledged, purged, alreadyAbsent, remaining } }, remedy: "inspect these exact resources on the original broker before another deletion attempt" });
+    }
   } catch (error) {
-    if (error instanceof CommandFailure && progress.submitted === null && (!acknowledged.length || error.outcome === "partial")) throw error;
+    const changed = [...new Set([...acknowledged, ...purged])];
+    if (error instanceof CommandFailure && progress.submitted === null && (!changed.length || error.outcome === "partial")) throw error;
     const remaining = result.streams.map((stream) => stream.name).filter((name) => !acknowledged.includes(name) && !alreadyAbsent.includes(name));
-    if (!progress.submitted && !acknowledged.length)
+    if (progress.purging)
+      throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `The purge of transfer store ${progress.submitted} was not confirmed; no further deletion was submitted`, { target, changed, native: { outcome: "unknown", detail: { acknowledged, purged, remaining, unconfirmed: progress.submitted } } });
+    if (!progress.submitted && !changed.length)
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", progress.postReadStarted ? "post-delete inspection did not finish, but no native delete was submitted" : "native deletion preflight did not finish; no delete request was submitted", { target, native: { outcome: "not-executed", detail: { remaining, postRead: progress.postReadStarted ? "unconfirmed" : "not-started" } } });
-    const api = error && typeof error === "object" && "api_error" in error ? (error as { api_error?: { code?: unknown } }).api_error : undefined;
-    const denied = error instanceof PermissionViolationError || api?.code === 403;
+    const denied = isStreamDeletePermissionDenied(error);
     const absent = isJetStreamMissing(error, JetStreamApiCodes.StreamNotFound);
     const knownRefusal = progress.submitted !== null && (denied || absent);
-    if (knownRefusal && !acknowledged.length)
+    if (knownRefusal && !changed.length)
       throw new CommandFailure("refused", denied ? "PERMISSION_DENIED" : "TARGET_NOT_FOUND", "the broker refused the first exact stream delete; nothing was acknowledged or retried", { target, native: { outcome: "not-executed", detail: { acknowledged, alreadyAbsent, refused: progress.submitted, remaining } } });
-    throw new CommandFailure(knownRefusal ? "partial" : "unknown", knownRefusal ? "OPERATION_PARTIAL" : "OPERATION_UNKNOWN", "space deletion stopped after a native refusal or unconfirmed reply; no delete was retried", { target, changed: acknowledged, native: { outcome: knownRefusal ? "not-executed" : "unknown", detail: { acknowledged, alreadyAbsent, unconfirmed: knownRefusal ? null : progress.submitted, refused: knownRefusal ? progress.submitted : null, remaining, postRead: progress.postReadStarted ? "unconfirmed" : "not-started" } }, remedy: "inspect the original broker and each remaining stream before deciding whether to retry" });
+    throw new CommandFailure(knownRefusal ? "partial" : "unknown", knownRefusal ? "OPERATION_PARTIAL" : "OPERATION_UNKNOWN", "space deletion stopped after a native refusal or unconfirmed reply; no delete was retried", { target, changed, native: { outcome: knownRefusal ? (purged.length ? "executed" : "not-executed") : "unknown", detail: { acknowledged, purged, alreadyAbsent, unconfirmed: knownRefusal ? null : progress.submitted, refused: knownRefusal ? progress.submitted : null, remaining, postRead: progress.postReadStarted ? "unconfirmed" : "not-started" } }, remedy: "inspect the original broker and each remaining stream before deciding whether to retry" });
   } finally {
     try { await nc.close(); closed = nc.isClosed(); } catch { closed = false; }
   }
@@ -409,7 +480,7 @@ export async function spaceDelete(args: ParsedArgs): Promise<void> {
     throw new ConfirmationRequired("live space deletion requires a terminal to type the exact space name, or --yes with an exact positional name in a script", { target: { space: name }, remedy: `inspect ${codeSpan(spaceDeleteCommand(name, ` --dry-run${output}`))} first, then run ${codeSpan(spaceDeleteCommand(name, ` --yes${output}`))}` });
   }
   // From here an interrupt says what the deletion left, as `progress` records it.
-  const progress: DeletionProgress = { acknowledged: [], alreadyAbsent: [], submitted: null, postReadStarted: false };
+  const progress: DeletionProgress = { acknowledged: [], purged: [], alreadyAbsent: [], submitted: null, purging: false, postReadStarted: false };
   const stopReporting = reportOnInterrupt(presentation, "space delete", () => interruptedDeletion(name, progress));
   const initial = await readSpaceDeletion(name, registered);
   if (!yes) {
@@ -432,6 +503,9 @@ export async function spaceDelete(args: ParsedArgs): Promise<void> {
     streams: observation.result.streams.map((stream) => `${stream.name}:${stream.state}`).sort(),
     presences: observation.result.presences.map((peer) => peer.id).sort(),
   });
+  const label = displayLabelStream(name);
+  const labelPresent = (observation: DeletionObservation) => observation.result.streams.some((stream) => stream.name === label && stream.state === "present");
+  if (fingerprint(initial) !== fingerprint(refreshed) && labelPresent(initial) !== labelPresent(refreshed)) throw labelStreamChanged(label, labelPresent(refreshed), { space: name }, "inspect the new impact with space delete <name> --dry-run before confirming again");
   if (fingerprint(initial) !== fingerprint(refreshed))
     throw new CommandFailure("refused", "CONFLICT", "the native streams or presence identities changed since the reviewed impact; no delete request was submitted", { target: { space: name }, remedy: "inspect the new impact with space delete <name> --dry-run before confirming again" });
   // A typed confirmation was given for the message counts it showed, so a message stored or removed

@@ -28,6 +28,8 @@ export function authServiceConfiguration(args: ParsedArgs) {
     // for every space. The manifest entry alone says it, and the flag refuses rather than defaulting.
     if (!calloutOnly && v["service-endpoints"] !== undefined)
       throw new Error('auth-service: --spaces takes service endpoints per space - set "serviceEndpoints": true on the manifest entry of each space that hosts them and drop --service-endpoints');
+    if (!calloutOnly && v["admit-service-requests"] !== undefined)
+      throw new Error('auth-service: --spaces takes request admission per space - set "admitServiceRequests": true on the manifest entry and drop --admit-service-requests');
     if (!calloutOnly && v.registry !== undefined)
       throw new Error('auth-service: --spaces takes registry per space - set "registry": true on each intended manifest entry and drop --registry');
   } else if (!v.space) {
@@ -37,7 +39,7 @@ export function authServiceConfiguration(args: ParsedArgs) {
   const server = v.server;
   if (!server) throw new Error("auth-service: --server is required (the broker this callout serves)");
   if (calloutOnly) {
-    const http = ["port", "exchange-public-port", "exchange-public-url", "exchange-trusted-proxy", "advertised-server", "agent-provisioning-url", "service-endpoints", "registry"]
+    const http = ["port", "exchange-public-port", "exchange-public-url", "exchange-trusted-proxy", "advertised-server", "agent-provisioning-url", "service-endpoints", "admit-service-requests", "registry"]
       .filter((name) => v[name] !== undefined);
     if (http.length > 0)
       throw new Error(`auth-service: --callout-only answers the callout alone and serves no HTTP or service endpoint - drop ${http.map((name) => `--${name}`).join(", ")}`);
@@ -68,6 +70,8 @@ export function authServiceConfiguration(args: ParsedArgs) {
   // entry): an absent flag opens no engine, no discovery connection and no door, and the routes
   // answer 404 as before.
   const serviceEndpoints = v["service-endpoints"] !== undefined;
+  const admitServiceRequests = v["admit-service-requests"] !== undefined;
+  if (admitServiceRequests && !serviceEndpoints) throw new Error("auth-service: --admit-service-requests requires --service-endpoints");
   // The broker's `authorization { timeout }`, which `cotal up` renders and passes here from the same
   // value. Absent: the callout's default, which is nats-server's.
   const authTimeoutRaw = v["auth-timeout"];
@@ -77,7 +81,7 @@ export function authServiceConfiguration(args: ParsedArgs) {
   const limits: AuthCalloutLimits | undefined = authTimeout === undefined ? undefined : { authTimeoutMs: authTimeout * 1000 };
   if (limits !== undefined) calloutLimits(limits);
 
-  return { space, spaces, server, port, publicFace, serviceEndpoints, registry: v.registry !== undefined, calloutOnly, calloutLimits: limits };
+  return { space, spaces, server, port, publicFace, serviceEndpoints, admitServiceRequests, registry: v.registry !== undefined, calloutOnly, calloutLimits: limits };
 }
 
 /** The public-face fields of an `auth-service --spaces` manifest entry: the public-face flags of
@@ -86,7 +90,7 @@ const AUTH_HOST_FACE_FIELDS = ["exchangePublicPort", "exchangePublicUrl", "excha
 
 /** The fields of an `auth-service --spaces` manifest entry besides `space`: the public face, and
  *  `serviceEndpoints`, the per-space form of `--service-endpoints`. */
-const AUTH_HOST_ENTRY_FIELDS = [...AUTH_HOST_FACE_FIELDS, "serviceEndpoints", "registry"] as const;
+const AUTH_HOST_ENTRY_FIELDS = [...AUTH_HOST_FACE_FIELDS, "serviceEndpoints", "admitServiceRequests", "registry"] as const;
 
 /** One space's settings in an `auth-service --spaces` manifest, read from its entry. */
 export interface AuthHostEntry {
@@ -95,6 +99,7 @@ export interface AuthHostEntry {
   /** Whether the space's lane hosts service endpoints, as `--service-endpoints` does for one space.
    *  An absent field is `false`. */
   serviceEndpoints: boolean;
+  admitServiceRequests?: true;
   /** Default off; only this lane hosts the registry when true. */
   registry?: boolean;
 }
@@ -131,10 +136,12 @@ const authHostSettings: SpaceSettings<AuthHostEntry> = {
     const unknown = Object.keys(fields).filter((k) => !(AUTH_HOST_ENTRY_FIELDS as readonly string[]).includes(k));
     if (unknown.length) throw new Error(`unknown field(s) ${unknown.join(", ")}; an entry takes space, ${AUTH_HOST_ENTRY_FIELDS.join(", ")}`);
     const publicFace = authHostPublicFace(fields);
-    const { serviceEndpoints, registry } = fields;
+    const { serviceEndpoints, admitServiceRequests, registry } = fields;
     if (serviceEndpoints !== undefined && typeof serviceEndpoints !== "boolean") throw new Error(`serviceEndpoints must be true or false, got ${JSON.stringify(serviceEndpoints)}`);
+    if (admitServiceRequests !== undefined && typeof admitServiceRequests !== "boolean") throw new Error("admitServiceRequests must be true or false");
+    if (admitServiceRequests === true && serviceEndpoints !== true) throw new Error("admitServiceRequests requires serviceEndpoints: true");
     if (registry !== undefined && typeof registry !== "boolean") throw new Error("registry must be true or false");
-    return { publicFace, serviceEndpoints: serviceEndpoints === true, registry: registry === true };
+    return { publicFace, serviceEndpoints: serviceEndpoints === true, ...(admitServiceRequests === true ? { admitServiceRequests: true } : {}), registry: registry === true };
   },
   across(settings) {
     const ports = new Map<number, string>();

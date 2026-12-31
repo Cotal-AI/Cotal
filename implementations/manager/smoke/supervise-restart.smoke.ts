@@ -5,24 +5,26 @@
  * SIGKILL is the crash. Identity and lifecycle stay. A pending turn is still pullable after the
  * first restart and yieldable from the replacement process. Spending the budget retires the seat
  * (supervise-crash-loop). A relaunch that never joins presence retires (supervise-recovery-failed).
+ * A restart launches on the model the seat runs, which an owner's `set-model` may have switched.
  * A host that cannot honour the policy (user-mode, non-pty) refuses at accept, and so does an
  * in-process start whose budget the spawn schema would refuse.
  *
  * Run: pnpm smoke:manager-supervise-restart   (needs nats-server + node on PATH)
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect } from "@nats-io/transport-node";
+import "@cotal-ai/auth"; // registers the auth provider the user-mode Manager below needs to start
 import {
   createSpaceAuth, mintCreds, newIdentity, mintLifecycleUid, standaloneConnectOpts, setupSpaceStreams,
   DEV_OWNER, epCall, invokeCommand, resolveService, readAcceptedRow, readGoalResult, registry,
   type Connector, type EpCaller, type IssuedCaller, type LaunchOpts, type LaunchSpec,
 } from "@cotal-ai/core";
 import {
-  authDir, saveSpaceAuth, agentLifecycleSecretFilePaths, recordMesh, removeMesh, userAuthStateDir, workspaceSecretStore,
+  authDir, saveSpaceAuth, agentLifecycleSecretFilePaths, recordMesh, removeMesh, changeSeatSkills, userAuthStateDir, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { childlessRuntime } from "./_childless-runtime.js";
@@ -47,8 +49,9 @@ type ManagedRow = {
   id: string;
   lifecycleUid: string;
   handle: { pid?: number };
+  launch: { model?: string; variant?: string };
   issued?: { generation: string; acceptedToken: string };
-  restart?: { recovering: boolean; armed: boolean; policy?: { restarts: number; windowMs: number } };
+  restart?: { opts: LaunchOpts; recovering: boolean; armed: boolean; policy?: { restarts: number; windowMs: number } };
 };
 
 const waitFor = async (predicate: () => boolean, label: string, ms = 20_000): Promise<boolean> => {
@@ -71,7 +74,8 @@ const workspaceRoot = mkdtempSync(join(tmpdir(), "cotal-supervise-restart-"));
 mkdirSync(join(workspaceRoot, ".cotal", "agents"), { recursive: true });
 saveSpaceAuth(authDir(workspaceRoot), auth);
 // No role: the suite's spawner holds no issued evidence, so it hands on no role (SPEC 13.15).
-writeFileSync(join(workspaceRoot, ".cotal", "agents", "seat.md"), "---\nname: seat\n---\n");
+// The seat names a skill stack, so its restart shows what an in-place relaunch does with one.
+writeFileSync(join(workspaceRoot, ".cotal", "agents", "seat.md"), "---\nname: seat\nstacks: [coding]\n---\n");
 writeFileSync(join(workspaceRoot, ".cotal", "agents", "user.md"), "---\nname: user\n---\n");
 writeFileSync(join(workspaceRoot, ".cotal", "agents", "ext.md"), "---\nname: ext\n---\n");
 
@@ -186,6 +190,11 @@ try {
   const pendingOf = (mgr: Manager): { seatDiedAt?: number } | undefined =>
     (mgr as unknown as { turnRelay: { pendingTurns: Map<string, { seatDiedAt?: number }> } }).turnRelay.pendingTurns.get(`${runner.owner}.${runner.actor}.${runner.uid}.${g1}`);
 
+  // What the manager keeps once the seat's own presence marks an owner's `set-model` switch.
+  if (row) Object.assign(row.launch, { model: "switched-model", variant: "high" });
+  const launchSkills = row?.restart?.opts.skills;
+  const removed = launchSkills?.dir && changeSeatSkills(launchSkills.dir, launchSkills.view.revision, { remove: [{ package: "coding" }] });
+  c("the coding package is switched off while the process runs", !!removed && removed.ok);
   if (typeof firstPid === "number") {
     try { process.kill(firstPid, "SIGKILL"); } catch (e) { c("SIGKILL the live pid", false, e); }
   }
@@ -198,6 +207,11 @@ try {
   c("a supervised crash keeps the same managed row", recovered && after !== undefined && M.agents.has("seat"));
   c("a supervised crash keeps identity and lifecycle", after?.id === firstId && after?.lifecycleUid === firstUid, { id: after?.id, uid: after?.lifecycleUid, firstId, firstUid });
   c("the replacement process has a different pid", typeof after?.handle.pid === "number" && after.handle.pid !== firstPid, { firstPid, next: after?.handle.pid });
+  c("a restart launches on the model and variant the seat was switched to, not its launch model",
+    spawnedOpts[1]?.model === "switched-model" && spawnedOpts[1]?.variant === "high", { model: spawnedOpts[1]?.model, variant: spawnedOpts[1]?.variant });
+  c("the first launch carries all 17 coding skills", spawnedOpts[0]?.skills?.view.skills.length === 17, spawnedOpts[0]?.skills);
+  c("a restart uses the changed selection for the same lifecycle",
+    spawnedOpts[1]?.skills?.dir === launchSkills?.dir && spawnedOpts[1]?.skills?.view.skills.length === 0, spawnedOpts[1]?.skills);
   c("a restart never replays fork source or initial prompt",
     spawnedOpts.length >= 2 && spawnedOpts[1]?.resume === undefined && spawnedOpts[1]?.prompt === undefined, spawnedOpts[1]);
   c("a pending turn is not stamped dead across a restart", pendingOf(manager) !== undefined && pendingOf(manager)?.seatDiedAt === undefined, pendingOf(manager));
@@ -230,6 +244,7 @@ try {
   }
   await waitFor(() => !M.agents.has("seat"), "spent budget");
   c("spending the restart budget starts no further replacement", spawnedOpts.length === launchesBeforeSpend, spawnedOpts.length);
+  c("retiring the agent removes its skill list", launchSkills?.dir !== undefined && !existsSync(launchSkills.dir));
   c("a spent supervise budget retires the seat", !M.agents.has("seat"));
 
   writeFileSync(join(workspaceRoot, ".cotal", "agents", "fail.md"), "---\nname: fail\n---\n");
@@ -265,6 +280,26 @@ try {
   c("a failed supervised relaunch retires the seat",
     !M.agents.has("fail") && logs.some((l) => l.includes("this manager retired it after a supervised restart failed")),
     logs.filter((l) => /fail|reap|restart/i.test(l)).slice(-6));
+
+  writeFileSync(join(workspaceRoot, ".cotal", "agents", "restricted.md"), "---\nname: restricted\n---\n");
+  const restricted = await manager.startAgent({ name: "restricted", agent: "supervise-stub", cwd: repoRoot, events: false, supervise: { restarts: 2, windowMs: 60_000 } });
+  const restrictedPid = M.agents.get("restricted")?.handle.pid;
+  c("a supervised seat joins before its host preflight changes", restricted.ok && typeof restrictedPid === "number", restricted);
+  const refusal = "test connector cannot restart on this host";
+  let observedCwd: string | undefined;
+  const launches = spawnedOpts.length;
+  const restrictedLogs: string[] = [];
+  try {
+    stubCon.launchUnavailable = ({ cwd } = {}) => { observedCwd = cwd; return refusal; };
+    console.error = (...args: unknown[]) => { restrictedLogs.push(args.join(" ")); origErr(...args); };
+    if (typeof restrictedPid === "number") process.kill(restrictedPid, "SIGKILL");
+    await waitFor(() => !M.agents.has("restricted"), "host refused restart", 15_000);
+    c("crash recovery passes a managed cwd, preserves the refusal, and skips buildLaunch",
+      !!observedCwd && spawnedOpts.length === launches && restrictedLogs.some((line) => line.includes(refusal)), restrictedLogs);
+  } finally {
+    delete stubCon.launchUnavailable;
+    console.error = origErr;
+  }
 
   // The budget is the manager's to enforce, not only the wire's: the exported `startAgent` refuses
   // what the spawn schema refuses, before anything launches (#3298).
@@ -336,7 +371,7 @@ try {
   else process.env.COTAL_HOME = prevHome;
 }
 
-const EXPECTED = 31;
+const EXPECTED = 39;
 const ran = ok + fail;
 console.log(`supervise restart smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED) {

@@ -1,0 +1,1 @@
+smoke:capture-destination-edges

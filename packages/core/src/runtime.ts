@@ -1,3 +1,4 @@
+import type { PinnedProcess } from "./launch-process.js";
 import type { Extension } from "./registry.js";
 import type { LaunchSpec } from "./connector.js";
 import type { StartupOutcome } from "./startup-confirm.js";
@@ -7,6 +8,11 @@ import { assertLifecycleToken } from "./subjects.js";
 /** Which backend a manager spawns through. Open-ended: `pty` ships with the manager; every other
  *  name is contributed by a {@link RuntimeProvider}. */
 export type RuntimeKind = string;
+
+/** How a runtime sleeps a seat: `"stop"` ends the process and starts a fresh one on wake, while
+ *  `"pause"` freezes the seat in place and resumes it on wake. Absent means the runtime cannot
+ *  sleep seats. */
+export type RuntimeSleepPolicy = "stop" | "pause";
 
 /**
  * A runtime-owned durable handle reference. Its contents are intentionally opaque to the manager
@@ -43,11 +49,22 @@ export interface AttachSession {
 export interface AgentHandle {
   readonly name: string;
   readonly kind: RuntimeKind;
+  /** This launch has no terminal even when its runtime can stream other seats' terminals. */
+  readonly headless?: true;
   /** A local durable reference for a runtime that can later adopt this handle. */
   readonly reference?: RuntimeReference;
+  /** Present when the runtime learns {@link reference} only after the start. A manager waits for it before it
+   *  records the handle. It resolves once `reference` is final, which is absent when the agent has already ended.
+   *  It rejects when the agent never started or could not be identified, and the runtime has then closed it. */
+  referenceReady?(): Promise<void>;
+  /** A local durable reference for closing the launch's work scope independently of terminal custody. */
+  readonly workReference?: RuntimeReference;
   /** OS pid of the spawned child, when the backend owns a real process (pty/host); absent for
    *  backends that don't (tmux/cmux attach to an externally-owned process). */
   readonly pid?: number;
+  /** The agent's own program, where the runtime opened it in another program's terminal and pinned it itself. It is what a
+   *  manager writes down when it stops the agent, so that a later manager can tell whether that program still runs. */
+  readonly program?: PinnedProcess;
   status(): "running" | "exited";
   /** Tear the agent down. `graceful` (default) signals a clean exit (so the session
    *  leaves the mesh on its own) before ensuring the process/tab is gone; otherwise
@@ -130,17 +147,25 @@ export interface Runtime {
    * that hold no process-owning PTY master. */
   readonly supportsRelease?: boolean;
   /** True only when every spawned handle supplies authoritative waitForWorkExit. A requested
-   *  restart policy is refused before launch when absent or false. Built-in PTY does not provide
-   *  descendant containment and must not declare this. */
+   *  restart policy is refused before launch when absent or false. Built-in PTY scopes do not
+   *  contain work handed to other services and do not provide this proof. */
   readonly supportsWorkClosure?: boolean;
   /** Prove all local work for this durable launch reference ended before a successor manager
    *  restarts it. Requires the same ownership and closure guarantees as waitForWorkExit, including
    *  detached descendants. An absent record is unknown, never proof. Missing means restart across
    *  a manager crash is unsupported, even when ordinary seat-process reap is available. */
   reapWork?(reference: RuntimeReference): Promise<void>;
+  /** Whether new launches get a work scope, or why the runtime launches without one. */
+  readonly workScope?: { readonly available: true } | { readonly available: false; readonly reason: string };
+  /** End and verify the processes inside the scope addressed by a handle's workReference. This
+   *  does not prove that work handed to another service or machine has ended. */
+  closeWorkScope?(reference: RuntimeReference): Promise<void>;
   /** True when every handle this runtime spawns reports {@link AgentHandle.startupOutcome}. A `once`
    *  spawn on a connector with {@link Connector.onceNeedsConfirmed} is refused without it. */
   readonly reportsStartupOutcome?: boolean;
+  /** How this runtime puts a seat to sleep (`"stop"` or `"pause"`). Absent means this runtime
+   *  does not support sleeping seats, and the manager refuses `sleep` by runtime name. */
+  readonly sleepPolicy?: RuntimeSleepPolicy;
   /**
    * Mint the durable custody reference for a seat this runtime is ABOUT to spawn, before any
    * process exists. The caller records it durably and then hands the SAME reference back to

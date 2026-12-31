@@ -2,18 +2,29 @@
 // provisioner, issuer, registry reader, run admitter, lifecycle executor, goal writer, session,
 // endpoint-serve executor, deprovisioner, delivery, membership and connection-evictor profiles.
 // provision-permission-builders.ts re-exports each of them, so import paths are unchanged.
+import { PLUGIN_FANOUT_DURABLE, pluginChannelStream } from "./plugin-channel-route.js";
+import { mediatedChatPublishGrant } from "./subjects.js";
+import { PLUGIN_CHANNEL_PROJECTION_KEY } from "./plugin-channel-projection.js";
 import { eventPayloadStream } from "./event-payloads.js";
+import { artifactIndexStreamNames } from "./artifact-index-stores.js";
 import { TTL_RECONCILE_CANARY_KEY, ttlBuckets } from "./streams.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
-import { spacePrefix, principalKey, deprovisionTargetPrincipal, unicastSubject, artifactBucket, objectStoreStream, chatStream, dmStream, taskStream, dlvStream, inboxStream, dmDurable, dlvDurable, presenceBucket, channelBucket, membersBucket, aclBucket, aclKey, memberKey, assertLifecycleToken, type DeprovisionTarget, membershipBucket, deliveryBucket, managerBucket, connzRequestSubject, accountConnectSubject, accountDisconnectSubject, MEMBERSHIP_INBOX_PREFIX, INBOX_READER_DURABLE, livenessServeFilter, livenessReplyGrant, takeServeFilter, takeReplyGrant, anycastBucket } from "./subjects.js";
+import { dmAddressFenceSubject, spacePrefix, principalKey, deprovisionTargetPrincipal, unicastSubject, artifactBucket, objectStoreStream, chatStream, dmStream, taskStream, dlvStream, inboxStream, dmDurable, dlvDurable, presenceBucket, channelBucket, membersBucket, aclBucket, aclKey, memberKey, assertLifecycleToken, type DeprovisionTarget, membershipBucket, deliveryBucket, managerBucket, connzRequestSubject, accountConnectSubject, accountDisconnectSubject, MEMBERSHIP_INBOX_PREFIX, INBOX_READER_DURABLE, livenessServeFilter, livenessReplyGrant, takeServeFilter, takeReplyGrant, anycastBucket } from "./subjects.js";
 import { goalWriterGrants, sessionLedgerGrants, epAuthBucket, epcStreamName, endpointPlaneStreamNames, eptReqStreamName, eptStreamName, hardenedAuthorityStreamNames, timerWriterDurable, timerWriterGrants } from "./endpoint-binding.js";
 import { epsSubject } from "./endpoint-subjects.js";
 import { acceptedBucket, issuedBucket } from "./issued-authority.js";
 import { admissionBucket, admissionKey, revocationKey } from "./run-admission.js";
 import { runSubmissionKey } from "./run-submission.js";
 import { recordsBucket, recordSpecKey, recordStatusKey, recordAtomicKey, RECORD_KINDS, GOVERN_HEAD } from "./endpoint-records.js";
-import { lifecycleHeadKey, uidReservationKey, issuanceGateKey, staticSlotKey, STATIC_SLOT_PREFIX, epgateKey, epcredFamilyPrefix, eprepairKey } from "./lifecycle-state.js";
+import { ARTIFACTS_SERVE_DEADLINE_KEY, lifecycleHeadKey, uidReservationKey, issuanceGateKey, staticSlotKey, STATIC_SLOT_PREFIX, epgateKey, epcredFamilyPrefix, eprepairKey } from "./lifecycle-state.js";
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
+
+/** The subject of the channel registry key clients choose their plugin channel route from. Every
+ *  profile that may publish the whole registry denies a direct publish to this one subject. This
+ *  does not make the key safe from them: two other paths to it remain open and are tracked. */
+export function pluginChannelProjectionSubject(space: string): string {
+  return `$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`;
+}
 
 /** The ephemeral PURGER permission set — minted per-purge inside the daemon's
  *  `opPurge` and `cotal history clear`. Isolates the DESTRUCTIVE history-purge grant
@@ -55,20 +66,22 @@ export function purgerPermissions(space: string, pr: MintPrincipal): Record<stri
  *  `$JS` is an ENUMERATED allow-list, never `$JS.>`: STREAM.CREATE + INFO for the space streams/buckets,
  *  DM/DLV/TASK consumer CREATE/DURABLE.CREATE/INFO — and deliberately NO `MSG.NEXT`/`MSG.GET`/`ACK` on
  *  DM/DLV (it creates the bind-only mailbox but never reads it), and NO STREAM.DELETE/PURGE/MSG.DELETE
- *  (it provisions, it does not tear down). STREAM.UPDATE is held on EXACTLY thirteen streams and no others:
+ *  (it provisions, it does not tear down). STREAM.UPDATE is held on EXACTLY sixteen streams (seventeen with
+ *  plugin channels, whose own stream joins them) and no others:
  *  the three TTL'd KV buckets (presence + the two leases, #286: an existing bucket's `max_age` cannot be
- *  fixed by `kvm.create`, so reconciling a pre-TTL deployment requires updating it), the four hardened
- *  authority stores (records, issued, accepted, admission), each updated once at creation, and the
+ *  fixed by `kvm.create`, so reconciling a pre-TTL deployment requires updating it), the four protected
+ *  authority stores (records, issued, accepted, admission; see {@link hardenedAuthorityStreamNames}), and the
  *  membership KV and artifact Object Store, whose legacy `max_bytes` values setup reconciles to -1 (the
  *  reservation a positive cap holds against the broker's `max_file_store` is what stopped a tenth space
- *  from being provisioned; `Objm.create` cannot fix an existing bucket's cap either), and the CHAT,
+ *  from being provisioned; `Objm.create` cannot fix an existing bucket's cap either), the three artifact
+ *  index buckets, whose deletion markers setup lets expire (`ensureArtifactIndexStores`), and the CHAT,
  *  INBOX, DLV and DM streams, whose history limits `cotal history limit` writes (`setHistoryLimit`).
  *  Stated positively on purpose: this docblock previously read "NO …/UPDATE", which was already untrue of
  *  the records stream and became untrue of the buckets, and a comment that denies a credential's real
  *  power is worse than none — it is the document a reader trusts instead of checking. KV value-writes are
  *  scoped to exactly the two
  *  registries provisioning touches: the read-ACL bucket (`commitAcl`) and the channel registry (seed). */
-export function provisionerPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+export function provisionerPermissions(space: string, pr: MintPrincipal, opts: Pick<MintOpts, "pluginChannelsEnabled" | "dmAddressFence"> = {}): Record<string, unknown> {
   const CHAT = chatStream(space), DM = dmStream(space), TASK = taskStream(space);
   const INBOX = inboxStream(space), DLV = dlvStream(space);
   // Every non-endpoint KV backing stream the provisioner pre-creates. Endpoint control streams and
@@ -100,7 +113,10 @@ export function provisionerPermissions(space: string, pr: MintPrincipal): Record
   // object-store client reads by creating an ephemeral PUSH consumer with a caller-chosen
   // `deliver_subject`, so a CONSUMER.CREATE here would be an exporter of every artifact in the space.
   const OBJ = objectStoreStream(artifactBucket(space));
-  const streamSetup = [CHAT, DM, TASK, INBOX, DLV, eventPayloadStream(space), OBJ, ...endpointPlaneStreamNames(space), ...buckets].flatMap((s) => [
+  // The three artifact index buckets: create or verify, and the one STREAM.UPDATE below. The provisioner
+  // holds no value write and no read on them; the artifacts service is their only writer.
+  const pluginStream = opts.pluginChannelsEnabled ? pluginChannelStream(space) : undefined;
+  const streamSetup = [CHAT, DM, TASK, INBOX, DLV, eventPayloadStream(space), OBJ, ...artifactIndexStreamNames(space), ...endpointPlaneStreamNames(space), ...buckets, ...(pluginStream ? [pluginStream] : [])].flatMap((s) => [
     `$JS.API.STREAM.CREATE.${s}`,
     `$JS.API.STREAM.INFO.${s}`,
   ]);
@@ -130,7 +146,10 @@ export function provisionerPermissions(space: string, pr: MintPrincipal): Record
   // (SPEC §8). STREAM.UPDATE is a whole-config write, so the grant reaches every setting of them;
   // `setHistoryLimit` changes only `max_age` and `max_msgs_per_subject` and refuses a read back that is
   // not canonical apart from those two. TASK stays create-only.
-  const streamReconcile = [...ttlStreams, `KV_${membershipBucket(space)}`, OBJ, CHAT, INBOX, DLV, DM]
+  // ...plus the three artifact index buckets: `ensureArtifactIndexStores` turns on `allow_msg_ttl` there, at
+  // creation and once on a bucket from before it. This too reaches every setting of the three streams; the
+  // function refuses a bucket with another shape before it writes, and reads the result back.
+  const streamReconcile = [...ttlStreams, `KV_${membershipBucket(space)}`, OBJ, ...artifactIndexStreamNames(space), CHAT, INBOX, DLV, DM, ...(pluginStream ? [pluginStream] : [])]
     .map((s) => `$JS.API.STREAM.UPDATE.${s}`);
   // #404: one EXACT reserved key on each TTL bucket is the post-update enforcement canary. The
   // provisioner still cannot write presence identities or lease keys; it can only write this fixed
@@ -154,6 +173,7 @@ export function provisionerPermissions(space: string, pr: MintPrincipal): Record
         ...streamSetup,
         ...streamReconcile,
         ...ttlCanaries,
+        ...(opts.dmAddressFence ? [dmAddressFenceSubject(space, opts.dmAddressFence.owner, opts.dmAddressFence.actor, opts.dmAddressFence.lifecycleUid)] : []),
         ...consumerCreate,
         // KV value-writes — exactly the two registries provisioning writes: the agent read-ACL registry
         // (`commitAcl` at provision) and the channel registry (seed defaults at `cotal up`, channel admin).
@@ -169,15 +189,11 @@ export function provisionerPermissions(space: string, pr: MintPrincipal): Record
         `$JS.API.DIRECT.GET.KV_${aclBucket(space)}.>`, // keyed get: `.>` (the key rides the subject)
         `$JS.API.STREAM.MSG.GET.KV_${channelBucket(space)}`,
         `$JS.API.DIRECT.GET.KV_${channelBucket(space)}.>`, // keyed get: `.>` (the key rides the subject)
-        // The static-manager start path: `ensureAuthorityStores` UPDATEs the records store's
-        // deny-flags exactly once at fresh creation (create → update → verify), and the boot
-        // reconciliation sweep enumerates the manager's slot rows (`keys()` → an ordered consumer)
-        // then reads each slot BODY (phase/uid/actor) to plan resume — the reads ride the
-        // stream-scoped MSG.GET residual named below (records lifecycle metadata, no secrets).
-        // The issued, accepted and admission stores (SPEC 13.15, 14.8) take the same one-time
-        // hardening UPDATE at fresh creation as the records store: their rows are create-only and
-        // their markers permanent, and a holder's own key row would otherwise replace them as a
-        // value write. One list in core names the hardened stores for every seam that creates them.
+        // The static-manager start path: the boot reconciliation sweep enumerates the manager's slot
+        // rows (`keys()` → an ordered consumer) then reads each slot BODY (phase/uid/actor) to plan
+        // resume — the reads ride the stream-scoped MSG.GET residual named below (records lifecycle
+        // metadata, no secrets).
+        // One list in core names the stores these UPDATE rows cover, for every seam that creates them.
         ...hardenedAuthorityStreamNames(space).map((s) => `$JS.API.STREAM.UPDATE.${s}`),
         `$JS.API.CONSUMER.CREATE.KV_${recordsBucket(space)}.>`,
         `$JS.API.CONSUMER.INFO.KV_${recordsBucket(space)}.>`,
@@ -190,6 +206,7 @@ export function provisionerPermissions(space: string, pr: MintPrincipal): Record
         `$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`,
         `$JS.API.DIRECT.GET.KV_${recordsBucket(space)}.$KV.${recordsBucket(space)}.${STATIC_SLOT_PREFIX}.>`,
       ],
+      deny: [pluginChannelProjectionSubject(space)],
     },
     // Replies only: every stream/consumer/KV-create PubAck and JS API response lands on the per-id inbox.
     // NO chat/inst/dlv/ctl subscription — the provisioner never serves control nor reads any feed.
@@ -388,13 +405,14 @@ export function sessionServingPermissions(space: string, pr: MintPrincipal, pin:
 }
 
 /** The manager's SESSION-LEDGER rows: the DEDICATED sessions-bucket rows and nothing
- *  else — no session rail of any shape. Needs no pin: the grant carries no endpoint, epoch, or
- *  session component, because §13.6's durable revocation authority is per-space, not per-session
- *  (it must still be able to resolve and revoke a row after the endpoint that served it is gone).
- *  {@link sessionLedgerGrants} carries the row rationale, the §13.9 subject-blindness confinement,
- *  and the named `session.*` breadth residual. */
-export function sessionLedgerPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
-  const g = sessionLedgerGrants(space, pr.connId);
+ *  else — no session rail of any shape. The pin is the SERVING INSTANCE, not a session: §13.6's
+ *  durable revocation authority outlives any one session (it must still resolve and revoke a row
+ *  after the endpoint that served it is gone), but it never writes another instance's row, and a
+ *  session row's key carries the instance that serves it. {@link sessionLedgerGrants} carries the
+ *  row rationale, the §13.9 subject-blindness confinement, and the bucket-wide READ residual. */
+export function sessionLedgerPermissions(space: string, pr: MintPrincipal, pin: { instanceId: string } | undefined): Record<string, unknown> {
+  if (!pin) throw new Error('permissionsFor: "session-ledger" requires opts.sessionLedger ({instanceId}) - the serving instance whose session rows this cred may write');
+  const g = sessionLedgerGrants(space, pr.connId, pin.instanceId);
   return { pub: { allow: g.publish }, sub: { allow: g.subscribe } };
 }
 
@@ -414,9 +432,11 @@ export function sessionLedgerPermissions(space: string, pr: MintPrincipal): Reco
 export function endpointServeExecutorPermissions(
   space: string,
   pr: MintPrincipal,
-  pin: { endpoint: string; instanceId: string },
+  pin: { endpoint: string; instanceId: string; changeArtifactsDeadline?: true },
 ): Record<string, unknown> {
   const AUTH = epAuthBucket(space), REC = recordsBucket(space);
+  if (pin.changeArtifactsDeadline && pin.endpoint !== "artifacts")
+    throw new Error("deadline registration authority is only available for artifacts");
   // DERIVED from (endpoint, instanceId) via the core builders — never a caller literal.
   const gateKey = epgateKey(pin.endpoint, pin.instanceId);
   const credPrefix = epcredFamilyPrefix(pin.endpoint, pin.instanceId);
@@ -440,6 +460,7 @@ export function endpointServeExecutorPermissions(
         // two records-store keys (spec CAS + governance slot/promote). The value-publish carries
         // the key on the subject, so each grant names exactly this instance's keys.
         `$KV.${AUTH}.${gateKey}`,
+        ...(pin.changeArtifactsDeadline === true ? [`$KV.${AUTH}.${ARTIFACTS_SERVE_DEADLINE_KEY}`] : []),
         `$KV.${AUTH}.${repairKey}`,
         `$KV.${AUTH}.${credPrefix}.>`,
         ...recordKeys.map((k) => `$KV.${REC}.${k}`),
@@ -507,14 +528,17 @@ export function endpointServeExecutorPermissions(
  *  the absent ACL) if fired while T is still alive. It CANNOT read T's bodies, impersonate T, reach any peer, or
  *  delete a stream — and it is ephemeral (one per-exit teardown, minted then dropped). Contained and
  *  recoverable (re-provision T). */
-export function deprovisionerPermissions(space: string, pr: MintPrincipal, deprovisionTarget: DeprovisionTarget): Record<string, unknown> {
+export function deprovisionerPermissions(space: string, pr: MintPrincipal, deprovisionTarget: DeprovisionTarget, fence?: MintOpts["dmAddressFence"]): Record<string, unknown> {
   const DM = dmStream(space), DLV = dlvStream(space);
   const t = deprovisionTargetPrincipal(deprovisionTarget);
+  if (fence && (fence.owner !== t.owner || fence.actor !== t.actor || fence.lifecycleUid !== t.lifecycleUid))
+    throw new Error("DM address fence does not match the deprovision target");
   const target = principalKey(t.owner, t.actor);
   return {
     pub: {
       allow: [
         "$JS.API.INFO", // jetstreamManager bootstrap
+        ...(fence ? [dmAddressFenceSubject(space, t.owner, t.actor, t.lifecycleUid)] : []),
         // Delete the target LIFECYCLE's two bind-only durables BY EXACT NAME — no `.>`, no cross-agent
         // reach, and no reach into a same-alias successor: its names carry a different uid, so a
         // replayed teardown is broker-DENIED there (SPEC 13.1 / Appendix "deprovisioner").
@@ -542,6 +566,33 @@ export function deprovisionerPermissions(space: string, pr: MintPrincipal, depro
   };
 }
 
+/**
+ * Ephemeral, TARGET-PINNED boundary-hold pause profile for ONE lifecycle's two bind-only durables.
+ *
+ * Holds ONLY `CONSUMER.PAUSE` and `CONSUMER.INFO` on that lifecycle's exact `dm_` and `dlv_` durable
+ * names (never wildcards, never `svc_<role>`, never a peer or same-alias successor, and NO
+ * `CONSUMER.DELETE`, `CONSUMER.MSG.NEXT`, `$JS.ACK`, or KV/chat publish). Lifetime is bounded to the
+ * operator wait cap via the JWT `exp`. Because the broker cannot cap the `pause_until` timestamp
+ * inside a pause request body, abandoning, hitting the wait cap, or completing the cut MUST
+ * explicitly unpause both durables (`resume` / `pause_until: new Date(0)`).
+ */
+export function boundaryPauserPermissions(space: string, pr: MintPrincipal, boundaryTarget: DeprovisionTarget): Record<string, unknown> {
+  const DM = dmStream(space), DLV = dlvStream(space);
+  const t = deprovisionTargetPrincipal(boundaryTarget);
+  return {
+    pub: {
+      allow: [
+        "$JS.API.INFO",
+        `$JS.API.CONSUMER.PAUSE.${DM}.${dmDurable(t.owner, t.actor, t.lifecycleUid)}`,
+        `$JS.API.CONSUMER.PAUSE.${DLV}.${dlvDurable(t.owner, t.actor, t.lifecycleUid)}`,
+        `$JS.API.CONSUMER.INFO.${DM}.${dmDurable(t.owner, t.actor, t.lifecycleUid)}`,
+        `$JS.API.CONSUMER.INFO.${DLV}.${dlvDurable(t.owner, t.actor, t.lifecycleUid)}`,
+      ],
+    },
+    sub: { allow: [`_INBOX_${pr.connId}.>`] },
+  };
+}
+
 /** The scoped `delivery` daemon permission set (server-side Plane-3 infra; NEVER allow-all, never
  *  minted for an agent — `cotal mint` excludes it, like `manager`). Least-privilege: exactly what the
  *  fan-out writer + trusted reader + activation catch-up + membership/ACL reads + members-KV writes +
@@ -551,7 +602,7 @@ export function deprovisionerPermissions(space: string, pr: MintPrincipal, depro
  *  subscription — a leaked cred can't natively sniff the mixed pre-auth store. Honest blast radius
  *  (delivery-daemon.mdx): it can write any owner's `dlv` (the post-auth store agents trust); the future
  *  fan-out/reader cred split bounds that. */
-export function deliveryPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+export function deliveryPermissions(space: string, pr: MintPrincipal, pluginChannelsEnabled = false, mediatedChannelPost = false): Record<string, unknown> {
   const p = spacePrefix(space);
   const CHAT = chatStream(space), INBOX = inboxStream(space), DLV = dlvStream(space);
   const PKV = `KV_${presenceBucket(space)}`, CHKV = `KV_${channelBucket(space)}`;
@@ -581,11 +632,17 @@ export function deliveryPermissions(space: string, pr: MintPrincipal): Record<st
     // this stream and already reads all of it.
     `$JS.API.CONSUMER.CREATE.${CHAT}`,
     `$JS.API.CONSUMER.CREATE.${CHAT}.>`,
+    // `confirm-attach` (A1, S3) reads the ONE chat entry the caller names by its acknowledged sequence,
+    // to check the caller published the artifact reference it confirms. A strict subset of the consume
+    // power above: the daemon already reads every chat entry through the fan-out. It sits behind one
+    // sealed helper in the delivery daemon that returns the subject and parts only.
+    `$JS.API.STREAM.MSG.GET.${CHAT}`,
     `$JS.API.CONSUMER.DURABLE.CREATE.${CHAT}.>`,
     `$JS.API.CONSUMER.INFO.${CHAT}.>`,
     `$JS.API.CONSUMER.MSG.NEXT.${CHAT}.>`,
     `$JS.API.CONSUMER.DELETE.${CHAT}.>`,
     `$JS.ACK.${CHAT}.>`,
+    ...(pluginChannelsEnabled ? pluginHistoryDeliveryRows(space) : []),
     // Trusted reader on INBOX — NAME-PINNED to the single `reader` durable (the meaningful confinement:
     // no arbitrary INBOX consumer create against the mixed pre-auth store).
     `$JS.API.CONSUMER.CREATE.${INBOX}.${INBOX_READER_DURABLE}.>`,
@@ -629,12 +686,19 @@ export function deliveryPermissions(space: string, pr: MintPrincipal): Record<st
     `$JS.API.STREAM.MSG.GET.${eptStreamName(space)}`,
     `$JS.API.STREAM.INFO.KV_${recordsBucket(space)}`,
     `$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`,
+    // A delivery-served endpoint's bind (the `artifacts` service): before it serves on a credential
+    // the daemon re-proves the instance's issuance gate with two leader-served point reads of the
+    // `epgate` key. Read-only and body-selected: the same named residual the auth profile accepts for
+    // its gate read above. No auth-store write of any shape.
+    `$JS.API.STREAM.INFO.KV_${epAuthBucket(space)}`,
+    `$JS.API.STREAM.MSG.GET.KV_${epAuthBucket(space)}`,
     `${p}.ept.*.*.*.*.armed`,
     // Plane-3 data writes: dinbox (fan-out target) + dlv (post-auth handoff) for ANY lifecycle — the
     // identity slots widen to `.*.*.*` (owner+actor+lifecycleUid: dinbox/dlv are per-LIFECYCLE now,
     // SPEC 13.1; NATS subject arity is exact, so the old two-token form is broker-denied on every
     // three-token write).
     `${p}.dinbox.*.*.*`, `${p}.dlv.*.*.*`,
+    ...(mediatedChannelPost ? [mediatedChatPublishGrant(space)] : []),
     // ctl.delivery control REPLIES ONLY (requests arrive on the sub below; the daemon only ever
     // m.respond()s to a requester's reply subject `ctl.delivery.<owner>.<actor>.reply.<n>`). Scoped to
     // the `.reply.>` leaf so the daemon can't publish to the request subjects themselves — tighter than a
@@ -676,6 +740,20 @@ export function deliveryPermissions(space: string, pr: MintPrincipal): Record<st
     livenessServeFilter(space, "delivery"),
   ];
   return { pub: { allow: pub }, sub: { allow: sub } };
+}
+
+function pluginHistoryDeliveryRows(space: string): string[] {
+  const stream = pluginChannelStream(space);
+  return [
+    `$JS.API.STREAM.INFO.${stream}`,
+    `$JS.API.CONSUMER.CREATE.${stream}`,
+    `$JS.API.CONSUMER.CREATE.${stream}.>`,
+    `$JS.API.CONSUMER.DURABLE.CREATE.${stream}.${PLUGIN_FANOUT_DURABLE}`,
+    `$JS.API.CONSUMER.INFO.${stream}.>`,
+    `$JS.API.CONSUMER.MSG.NEXT.${stream}.>`,
+    `$JS.API.CONSUMER.DELETE.${stream}.>`,
+    `$JS.ACK.${stream}.${PLUGIN_FANOUT_DURABLE}.>`,
+  ];
 }
 
 /** The scoped DATA-account `membership-rw` permission set (the graph feed's conn B; NEVER allow-all,

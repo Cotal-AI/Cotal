@@ -13,7 +13,8 @@
  * is taken, or closed when its space has gone or the host refused; a manifest that drops a space
  * whose open is still running is acknowledged only once that open has settled and any lane it
  * produced is closed, including when that open settles while the pass is inside another lane's
- * close.
+ * close; a slot whose open settled goes to the next queued space at once, whatever the other slots
+ * do, and a manifest change is applied while opens still run.
  *
  * Run: pnpm smoke:space-host
  */
@@ -22,7 +23,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { runSpaceHost, type SpaceLane, type SpaceSettings } from "../src/space-host.js";
+import { parseSpaceManifest, runSpaceHost, type SpaceHost, type SpaceLane, type SpaceSettings } from "../src/space-host.js";
 
 const { check, finish } = createSuite();
 const dir = mkdtempSync(join(tmpdir(), "space-host-"));
@@ -53,6 +54,7 @@ const faults = new Map<string, { openFailures?: number; closeRejections?: number
 /** How many times each space's open was entered, held ones included. */
 const starts = new Map<string, number>();
 const logLines: string[] = [];
+const crowdHosts: SpaceHost[] = [];
 
 const openStub = async (space: string, settings: { port: number }): Promise<SpaceLane> => {
   starts.set(space, (starts.get(space) ?? 0) + 1);
@@ -293,15 +295,115 @@ try {
   check("failed lanes retry and the full requested cohort eventually serves", await until(() => fairHost.lanes.size === 9, 8_000)
     && [0, 1, 2, 3].every((i) => starts.get(`fair${i}`) === 2));
 
-  // ---- a cooldown that expires inside an admitted batch still schedules its retry ----------------------
+  // ---- a retry that comes due while every slot is taken runs in the next slot that frees ---------------
   const retryBatchManifest = join(dir, "retry-batch.json");
   faults.set("retryBatchFail", { openFailures: 1 });
-  faults.set("retryBatchSlow", { holdOpen: wait(6_000) });
-  write(retryBatchManifest, entries({ retryBatchFail: 501, retryBatchSlow: 502, retryBatchA: 503, retryBatchB: 504 }));
+  let releaseBatch!: () => void;
+  const holdBatch = new Promise<void>((r) => { releaseBatch = r; });
+  for (let i = 0; i < 4; i++) faults.set(`retryBatchSlow${i}`, { holdOpen: holdBatch });
+  write(retryBatchManifest, entries({ retryBatchFail: 501, ...Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`retryBatchSlow${i}`, 502 + i])) }));
+  // The retry is due after 5 seconds. The four slow opens hold every slot until this fires.
+  let startsWhileFull: number | undefined;
+  setTimeout(() => { startsWhileFull = starts.get("retryBatchFail"); releaseBatch(); }, 6_000);
   const retryBatchHost = await runSpaceHost({ manifest: retryBatchManifest, settings, startup: "servable", open: openStub,
     label: "retry batch host", entry: "retry-batch --spaces", serving: "serving", log: (l) => logLines.push(l) });
   check("a retry already due when another admitted open settles runs without waiting for the backstop",
-    await until(() => retryBatchHost.lanes.size === 4, 2_000) && starts.get("retryBatchFail") === 2);
+    await until(() => retryBatchHost.lanes.size === 5, 2_000) && startsWhileFull === 1 && starts.get("retryBatchFail") === 2, { startsWhileFull });
+
+  // ---- one slow open leaves the other slots to the spaces behind it --------------------------------------
+  {
+    const quick = Array.from({ length: 100 }, (_, i) => `crowd${i}`);
+    /** Open the crowd, with the slow space second in the manifest when asked, and return the time at
+     *  which the last quick space was up. */
+    const lastQuickUp = async (slowSpace?: string): Promise<{ ms: number; host: SpaceHost }> => {
+      const crowd = join(dir, `crowd-${slowSpace ?? "alone"}.json`);
+      const names = slowSpace === undefined ? quick : [quick[0]!, slowSpace, ...quick.slice(1)];
+      write(crowd, entries(Object.fromEntries(names.map((space, i) => [space, 1_000 + i]))));
+      const began = Date.now();
+      let last = 0;
+      const crowdHost = await runSpaceHost({
+        manifest: crowd, settings, startup: "servable", openDeadlineSeconds: 4,
+        open: async (space, value) => {
+          if (space !== slowSpace) await wait(20);
+          const lane = await openStub(space, value);
+          if (space !== slowSpace) last = Date.now();
+          return lane;
+        },
+        label: "crowd host", entry: "crowd --spaces", serving: "serving", log: (l) => logLines.push(l),
+      });
+      await until(() => quick.every((space) => crowdHost.lanes.has(space)), 15_000);
+      return { ms: last - began, host: crowdHost };
+    };
+    const alone = await lastQuickUp();
+    let releaseSlow!: () => void;
+    faults.set("crowdSlow", { holdOpen: new Promise<void>((r) => { releaseSlow = r; }) });
+    const beside = await lastQuickUp("crowdSlow");
+    check("a hundred quick spaces open beside one slow space without waiting for its deadline",
+      alone.host.lanes.size === 100 && quick.every((space) => beside.host.lanes.has(space)) && !beside.host.lanes.has("crowdSlow")
+      && beside.ms < 4_000 && beside.ms < alone.ms * 2 + 500, { alone: alone.ms, beside: beside.ms });
+    releaseSlow();
+    check("the slow space is served once its open settles", await until(() => beside.host.lanes.has("crowdSlow"), 3_000) && starts.get("crowdSlow") === 1);
+    crowdHosts.push(alone.host, beside.host);
+  }
+
+  // ---- the manifest changes while an open is still inside its deadline -----------------------------------
+  {
+    const moving = join(dir, "moving.json");
+    write(moving, entries({ mv: 601 }));
+    const movingHost = await runSpaceHost({ manifest: moving, settings, startup: "servable", open: openStub,
+      label: "moving host", entry: "moving --spaces", serving: "serving", log: (l) => logLines.push(l) });
+    crowdHosts.push(movingHost);
+    let releaseDropped!: () => void, releaseChanged!: () => void;
+    // Its close is slow enough to be seen, so a pass that acknowledged before closing it is caught.
+    faults.set("mvDropped", { holdOpen: new Promise<void>((r) => { releaseDropped = r; }), closeMs: 400 });
+    faults.set("mvChanged", { holdOpen: new Promise<void>((r) => { releaseChanged = r; }) });
+    write(moving, entries({ mv: 601, mvDropped: 602, mvChanged: 603 }));
+    await until(() => starts.get("mvDropped") === 1 && starts.get("mvChanged") === 1, 5_000);
+    const moved = write(moving, entries({ mv: 601, mvChanged: 604, mvNew: 605 }));
+    check("a manifest change is applied to the other spaces while two opens still run, and is not acknowledged",
+      await until(() => movingHost.lanes.has("mvNew"), 3_000) && applied(moving) !== moved
+      && starts.get("mvDropped") === 1 && starts.get("mvChanged") === 1, { opening: [...movingHost.opening] });
+    releaseDropped();
+    let droppedClosed: boolean | undefined;
+    check("the dropped space's lane is closed when its open settles, before the manifest is acknowledged",
+      await until(() => { if (applied(moving) !== moved) return false; droppedClosed = count("mvDropped", "closed") === 1; return true; }, 3_000)
+      && droppedClosed === true && !movingHost.lanes.has("mvDropped"), { droppedClosed });
+    releaseChanged();
+    check("a space whose settings changed while it opened is closed and opened again with the new settings",
+      await until(() => count("mvChanged", "open") === 2, 3_000) && count("mvChanged", "closed") === 1
+      && events.filter((e) => e.space === "mvChanged" && e.what === "open").at(-1)?.port === 604, events.slice(-3));
+    let failDropped!: () => void;
+    faults.set("mvFails", { openFailures: 1, holdOpen: new Promise<void>((r) => { failDropped = r; }) });
+    write(moving, entries({ mv: 601, mvChanged: 604, mvNew: 605, mvFails: 606 }));
+    await until(() => starts.get("mvFails") === 1, 5_000);
+    const without = write(moving, entries({ mv: 601, mvChanged: 604, mvNew: 605 }));
+    await until(() => logLines.some((l) => l.includes('"mvFails" left the manifest while still opening')), 3_000);
+    failDropped();
+    check("an open that fails after its space left the manifest is not announced as a retry, and the manifest is acknowledged",
+      await until(() => applied(moving) === without, 8_000) && starts.get("mvFails") === 1
+      && logLines.some((l) => l.includes('space "mvFails" could not be served (stub open failure) - it left the manifest meanwhile, so it is not opened again'))
+      && !logLines.some((l) => l.includes('"mvFails"') && l.includes("retrying in")), logLines.filter((l) => l.includes("mvFails")));
+  }
+
+  // ---- an open that throws at once is a failed open like any other ----------------------------------------
+  {
+    const thrown = join(dir, "thrown.json");
+    write(thrown, entries({ th0: 701, th1: 702, th2: 703, th3: 704, th4: 705 }));
+    let throwing = true;
+    const thrownHost = await runSpaceHost({
+      manifest: thrown, settings, startup: "servable",
+      open: (space, value) => {
+        if (throwing && space !== "th4") throw new Error("thrown at once");
+        return openStub(space, value);
+      },
+      label: "thrown host", entry: "thrown --spaces", serving: "serving", log: (l) => logLines.push(l),
+    });
+    crowdHosts.push(thrownHost);
+    check("four opens that throw at once give their slots back, so the fifth space opens",
+      await until(() => thrownHost.lanes.has("th4"), 3_000) && thrownHost.opening.size === 0, { opening: [...thrownHost.opening] });
+    throwing = false;
+    check("a space whose open threw at once is tried again", await until(() => thrownHost.lanes.size === 5, 8_000), { up: [...thrownHost.lanes.keys()] });
+  }
 
   // ---- a replacement arriving during a close is read before the next admission -------------------------
   const beforeClose: Record<string, number> = { ...queuedPorts, staleQueued: 401 };
@@ -330,6 +432,41 @@ try {
   check("the lane that open settles with after the refusal is closed, not served",
     await until(() => count("k", "closed") === 1, 3_000) && count("k", "open") === 1, events.slice(-2));
 
+  // ---- one parser for version 1 and version 2: a host with a version 1 default -----------------------
+  {
+    // Every space of a version 1 file gets the one default, so this host has no cross-entry rule.
+    const withDefault: SpaceSettings<{ port: number }> = { parse: settings.parse, version1: { port: 0 } };
+    const refusalOf = (text: string, opts?: SpaceSettings<{ port: number }>) => {
+      try { opts ? parseSpaceManifest(text, opts) : parseSpaceManifest(text); return "ok"; } catch (e) { return (e as Error).message; }
+    };
+    const v1 = parseSpaceManifest('{"version":1,"spaces":["a","b"]}', withDefault);
+    check("with a version 1 default, a version 1 manifest gives every space that default, through the version 2 shape",
+      v1.version === 2 && v1.spaces.join(",") === "a,b" && v1.settings.get("a")?.port === 0 && v1.settings.get("b")?.port === 0, v1);
+    const v2 = parseSpaceManifest(JSON.stringify(entries({ a: 4 })), withDefault);
+    check("the same host reads version 2 with each entry's own settings", v2.settings.get("a")?.port === 4);
+    check("a version 2 entry in a version 1 file is refused by name",
+      /a version 1 manifest lists space names; the object .* is a version 2 entry, so set "version": 2/.test(refusalOf('{"version":1,"spaces":[{"space":"a","port":1}]}', withDefault)));
+    check("without a version 1 default, a settings host stays version 2 only, and a host without settings stays version 1 only",
+      /version must be 2, got 1/.test(refusalOf('{"version":1,"spaces":["a"]}', settings)) && /version must be 1, got 2/.test(refusalOf(JSON.stringify(entries({ a: 1 })))));
+    check("a version other than 1 or 2 names both, for a host that takes either", /version must be 1 or 2, got 3/.test(refusalOf('{"version":3,"spaces":["a"]}', withDefault)));
+    check("version 2 with bare space names says that is the version 1 form",
+      /got "a"; a list of space names is version 1, so set "version": 1/.test(refusalOf('{"version":2,"spaces":["a"]}', withDefault)));
+
+    // A live rewrite from version 1 to version 2 reopens only the lane whose settings changed.
+    const live = join(dir, "v1-to-v2.json");
+    write(live, { version: 1, spaces: ["live1", "live2"] });
+    const liveHost = await runSpaceHost({
+      manifest: live, settings: withDefault, startup: "servable", open: openStub,
+      label: "stub host", entry: "stub --spaces", serving: "serving", log: (l) => logLines.push(l),
+    });
+    const opensAtStart = events.filter((e) => (e.space === "live1" || e.space === "live2") && e.what === "open").map((e) => `${e.space}:${e.port}`).join(",");
+    const rewritten = write(live, entries({ live1: 0, live2: 7 }));
+    const settled = await until(() => applied(live) === rewritten && count("live2", "open") === 2, 5_000);
+    check("a live rewrite from version 1 to version 2 is read by the same parser; only the lane whose settings changed reopens",
+      liveHost.lanes.size === 2 && opensAtStart === "live1:0,live2:0" && settled && count("live1", "open") === 1 && count("live1", "closed") === 0
+        && events.filter((e) => e.space === "live2" && e.what === "open").at(-1)?.port === 7, { opensAtStart, events: events.filter((e) => e.space.startsWith("live")) });
+  }
+
   // ---- a signal closes every lane, including one still opening when it lands (#4959) -----------------
   const stopping = join(dir, "stopping.json");
   write(stopping, entries({ p: 41 }));
@@ -341,7 +478,7 @@ try {
   faults.set("q", { holdOpen: new Promise<void>((r) => { releaseQ = r; }) });
   for (let i = 0; i < 8; i++) faults.set(`stopQueued${i}`, { holdOpen: faults.get("q")!.holdOpen });
   write(stopping, entries({ p: 41, q: 42, ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`stopQueued${i}`, 300 + i])) }));
-  check("a reconcile pass is inside the open of a space when the signal lands", await until(() => starts.get("q") === 1, 5_000), starts.get("q"));
+  check("the open of a space is still running when the signal lands", await until(() => starts.get("q") === 1, 5_000), starts.get("q"));
   process.kill(process.pid, "SIGTERM");
   let endedBeforeRelease = false;
   const stopEnded = stopHost.ended.then((c) => { if (!releasedQ) endedBeforeRelease = true; return c; });
@@ -357,7 +494,7 @@ try {
   check("shutdown never starts queued lanes and drains every admitted lane",
     [0, 1, 2].every((i) => count(`stopQueued${i}`, "open") === 1 && count(`stopQueued${i}`, "closed") === 1)
     && [3, 4, 5, 6, 7].every((i) => starts.get(`stopQueued${i}`) === undefined));
-  await Promise.all([queuedHost.ended, fairHost.ended, retryBatchHost.ended]);
+  await Promise.all([queuedHost.ended, fairHost.ended, retryBatchHost.ended, ...crowdHosts.map((h) => h.ended)]);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

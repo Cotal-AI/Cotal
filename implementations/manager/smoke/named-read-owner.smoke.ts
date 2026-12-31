@@ -40,6 +40,13 @@ const envFor = (o: LaunchOpts): Record<string, string> => ({
 });
 const stub: Connector = { kind: "connector", name: "e2e-stub", requires: ["node"], buildLaunch: (o): LaunchSpec => ({ command: "node", args: [join(here, "e2e-stub.mjs")], env: envFor(o) }) };
 registry.register(stub);
+/** Launch name to the name the seat shows once it has joined. */
+const shownNames: Record<string, string> = { "launched-one": "shown-one", "twin-one": "twin", "twin-two": "twin" };
+const renaming: Connector = { ...stub, name: "renaming-stub", buildLaunch: (o): LaunchSpec => {
+  const spec = stub.buildLaunch(o) as LaunchSpec;
+  return { ...spec, env: { ...spec.env, COTAL_E2E_RENAME_TO: shownNames[o.name]! } };
+} };
+registry.register(renaming);
 const toolConnector: Connector = { kind: "connector", name: "multi-tool-seat", requires: ["node"], buildLaunch: (o: LaunchOpts): LaunchSpec => ({
   command: "node", args: [join(here, "multi-tool-seat.mjs")], env: {
     ...envFor(o), HOME: process.env.HOME!, COTAL_HOME: process.env.COTAL_HOME!,
@@ -56,14 +63,14 @@ const auth = await createSpaceAuth(space);
 const root = (tag: string) => {
   const path = join(dir, tag);
   mkdirSync(join(path, ".cotal", "agents"), { recursive: true });
-  for (const name of ["first", "second", "helper", "denied-audit"])
+  for (const name of ["first", "second", "helper", "denied-audit", ...Object.keys(shownNames)])
     writeFileSync(join(path, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nagent: e2e-stub\n---\n`);
   saveSpaceAuth(authDir(path), auth);
   recordMesh({ space, server: servers, root: path, mode: "auth", ts: new Date().toISOString() });
   return path;
 };
 writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port, storeDir: join(dir, "js") }));
-type Priv = { managerInstanceId: string; leaseStopping: boolean; servePlane: { serviceServe: { nc: NatsConnection }; } };
+type Priv = { managerInstanceId: string; leaseStopping: boolean; psOwnerFilter: (...args: unknown[]) => Promise<string | undefined>; servePlane: { serviceServe: { nc: NatsConnection }; } };
 let broker: ReturnType<typeof spawn> | undefined;
 let release: (() => void) | undefined;
 let m1: InstanceType<typeof Manager> | undefined;
@@ -280,6 +287,8 @@ try {
     const refused = await cliAgent(command, "first");
     check(`actual CLI ${command} classifies ambiguity before submission`, refused.code === 2 && refused.out.includes("TARGET_AMBIGUOUS") && refused.out.includes('"outcome":"refused"'), refused);
   }
+  const pinnedPastPeer = await cliAgent("agentStatus", "first", false, iid1);
+  check("--on reads the named manager's own seat past an unmanaged peer of the same name", pinnedPastPeer.code === 0 && pinnedPastPeer.out.includes(iid1) && pinnedPastPeer.out.includes('"name":"first"'), pinnedPastPeer);
   const ambiguousReply = await askManager(client, space, servers, "status", { name: "first" }, { creds: granted.creds, epCaller: granted.epCaller }, "owner");
   check("askManager returns ambiguity rather than rejecting its promise", !ambiguousReply.ok && ambiguousReply.preSubmitRefusal && ambiguousReply.error?.includes("ambiguous"), ambiguousReply);
   await duplicateAgain.agent.stop();
@@ -300,6 +309,49 @@ try {
   const malformedReply = await askManager(client, space, servers, "status", { name: "bad-hint" }, { creds: granted.creds, epCaller: granted.epCaller }, "owner");
   check("askManager returns malformed hint rather than rejecting its promise", !malformedReply.ok && malformedReply.code === "unavailable" && malformedReply.preSubmitRefusal, malformedReply);
   await malformed.agent.stop();
+  // A renamed seat: rosters show the new name, and the manager's row keeps the launch name.
+  const renamed = [await m1.startAgent({ name: "launched-one", agent: "renaming-stub", cwd: repo, events: false }), await m1.startAgent({ name: "twin-one", agent: "renaming-stub", cwd: repo, events: false }), await m2.startAgent({ name: "twin-two", agent: "renaming-stub", cwd: repo, events: false })];
+  const shown = async () => (await roster()).filter(p => p.status !== "offline").map(p => p.card.name);
+  for (let i = 0; i < 100 && (await shown()).filter(name => name === "shown-one" || name === "twin").length < 3; i++) await wait(100);
+  check("three seats show another name than they were launched with", renamed.every(reply => reply.ok) && !(await shown()).some(name => name in shownNames), { renamed, shown: await shown() });
+  const shownRead = await invoke(granted.tool, "shown-one");
+  check("connector inspect finds a renamed seat by the name shown", !shownRead.isError && shownRead.text.includes("launched-one"), shownRead);
+  const shownStatus = await cliAgent("agentStatus", "shown-one");
+  check("actual CLI status finds a renamed seat by the name shown", shownStatus.code === 0 && shownStatus.out.includes('"name":"launched-one"'), shownStatus);
+  const launchStatus = await cliAgent("agentStatus", "launched-one");
+  check("actual CLI status still finds a renamed seat by its launch name", launchStatus.code === 0 && launchStatus.out.includes('"name":"launched-one"'), launchStatus);
+  const shownInput = await cliAgent("input", "shown-one");
+  check("actual CLI input reaches a renamed seat by the name shown", shownInput.code === 0 && shownInput.out.includes('"name":"launched-one"'), shownInput);
+  const shownStop = await cliAgent("stop", "shown-one");
+  check("actual CLI stop stops a renamed seat by the name shown", shownStop.code === 0 && shownStop.out.includes('"name":"launched-one"') && shownStop.out.includes('"stopped":true'), shownStop);
+  const twinUnpinned = await cliAgent("stop", "twin");
+  check("a name two managers' seats show stays ambiguous without --on", twinUnpinned.code === 2 && twinUnpinned.out.includes("TARGET_AMBIGUOUS"), twinUnpinned);
+  const twinTool = await invoke(granted.tool, "twin", iid2);
+  check("connector inspect with an instance reads that manager's seat of a shared name", !twinTool.isError && twinTool.text.includes("twin-two"), twinTool);
+  const twinGeneric = await cli("inspect", { args: JSON.stringify({ name: "twin" }), on: iid2 });
+  check("generic CLI inspect --on reads that manager's seat of a shared name", twinGeneric.code === 0 && twinGeneric.out.includes("twin-two"), twinGeneric);
+  const twinStop = await cliAgent("stop", "twin", false, iid1);
+  check("actual CLI stop --on stops that manager's seat of a shared name", twinStop.code === 0 && twinStop.out.includes('"name":"twin-one"') && twinStop.out.includes('"stopped":true'), twinStop);
+  const twinLeft = await cliAgent("agentStatus", "twin", false, iid2);
+  check("the other manager's seat of that name keeps running", twinLeft.code === 0 && twinLeft.out.includes('"name":"twin-two"'), twinLeft);
+  // Only the inspect reply is lost: describe answers, and the manager still serves every other command.
+  const m2Private = m2 as unknown as Priv, ownerFilter = m2Private.psOwnerFilter;
+  let answerInspect = () => {};
+  const inspectHeld = new Promise<void>(resolveHeld => { answerInspect = resolveHeld; });
+  m2Private.psOwnerFilter = async (...args) => { await inspectHeld; return ownerFilter.apply(m2, args); };
+  const lost = await Promise.all((["stop", "input", "attachSeat"] as const).map(async command => ({ command, result: await cliAgent(command, "second") })));
+  m2Private.psOwnerFilter = ownerFilter;
+  answerInspect();
+  for (const { command, result } of lost)
+    check(`actual CLI ${command} whose inspect reply was lost is refused as not sent`, result.code === 2 && result.out.includes('"outcome":"refused"') && result.out.includes("TARGET_UNAVAILABLE") && result.out.includes("the request was not sent"), result);
+  for (const { command, result } of lost) {
+    const cause = (JSON.parse(result.out) as { error: { cause?: { code?: string; outcome?: string; detail?: { actionSubmitted?: boolean } } } }).error.cause;
+    check(`actual CLI ${command} reports the lookup's own cause, with no effect outcome made up`, cause?.code === "deadline-exceeded" && cause.outcome !== "not-executed" && cause.detail?.actionSubmitted === false, cause);
+  }
+  const unsent = await cliAgent("agentStatus", "second");
+  check("the seat those commands named is still running", unsent.code === 0 && unsent.out.includes('"name":"second"'), unsent);
+  const controlStop = await cliAgent("stop", "twin-two");
+  check("positive control: the same stop with inspect answered stops the seat", controlStop.code === 0 && controlStop.out.includes('"stopped":true'), controlStop);
   const deniedSpawn = await ordinary.agent.spawn("denied-audit", undefined, { agent: "e2e-stub", model: "pinned-denied", cwd: repo, events: false });
   check("class-only spawn remains launched with an explicit permission-refused pin audit", deniedSpawn.ok && String((deniedSpawn.data as { pinAudit?: { error?: string } })?.pinAudit?.error).includes("permission-denied"), deniedSpawn);
   // Stop only the owned manager's serving connection while its real seat continues publishing.

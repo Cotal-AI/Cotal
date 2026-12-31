@@ -70,9 +70,9 @@ const HANDWRITTEN = eventChannel({ owner: "local", actor: "someone_elses_seat" }
     { COTAL_EVENTS: e.COTAL_EVENTS, allowPublish: HANDWRITTEN },
   );
   check(
-    "and it does not smuggle the workspace root in either",
-    e.COTAL_WORKSPACE_ROOT === undefined,
-    e.COTAL_WORKSPACE_ROOT,
+    "the workspace root still rides, as the attachment save location, and does not arm the plane",
+    e.COTAL_WORKSPACE_ROOT === WS && e.COTAL_EVENTS === undefined,
+    { root: e.COTAL_WORKSPACE_ROOT, events: e.COTAL_EVENTS },
   );
 }
 

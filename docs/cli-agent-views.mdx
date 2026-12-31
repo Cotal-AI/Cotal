@@ -23,11 +23,13 @@ the literal `cotal team deploy <file>` remedy, before agent allocation.
 
 `spawn --dry-run` never refreshes the catalog, repairs stale registrations,
 signs in to the broker, redeems enrollment, provisions or allocates an agent. A direct preview checks
-launch arguments if the installed connector supports validation without creating launch files. Where the launch reads
+launch arguments if the installed connector supports validation without creating launch files. It combines `--subscribe` and `--allow-subscribe` with the local persona's settings and refuses subscriptions outside the resulting list. Where the launch reads
 whether the recorded brokers answer to choose its space, as in a folder whose registered space may
 be stopped, the preview reads the same without signing in, so it names the space the launch uses.
 In the project of a stopped open stack, `spawn --detach --dry-run` can use the name saved by the
-last start without restarting the stack.
+last start without restarting the stack. If a prepared space's recorded project folder is missing or cannot be used, both preview routes report the folder problem before checking a persona or returning a launch preview.
+A foreground preview accepts `--json` or `--plain`. Omit `--creds` and `--on` for that preview.
+Keep `--dry-run` when switching to a managed preview; neither preview starts an agent.
 A managed preview checks an explicit `--name` with the launch's local name rule, including the
 actor-token rule for a selected user-auth space. An invalid name is refused with `USAGE_INVALID`
 (exit 1). A successful managed preview reports `completeness` as `not-checked`. The manager
@@ -81,22 +83,28 @@ readiness result, when that manager's runtime streams a terminal. The attachment
 not a second display-name guess. `--detach/-d` returns a finite JSON/plain-capable receipt after
 the same readiness result. While it waits, it prints the launch it asked for, with the space as a
 field, and says the manager answers when it refuses the launch or when the agent joins or exits.
-The receipt or refusal that follows names the mesh in its `Mesh:` heading. A launch the manager
+The receipt or refusal that follows names the mesh in its `Mesh:` heading.
+If the Manager pin is empty or names a roster principal, the refusal points to the Manager list for
+the requested space and broker and keeps the requested output format. If the pinned Manager is gone
+and only one remains, an attached spawn suggests that Manager's ID. Keep `--on` so the retry still
+launches through a Manager. A launch the manager
 reports failed, such as an agent whose process exits at once,
 fails `OPERATION_FAILED`, exit 5, with the manager's reason. The terminal receipt shows the full lifecycle, original request, accepted goal where reported,
 role and model request separately from any provider acceptance claim. When the host granted the
 agent other read or post channels than it asked for, as a host that narrows a request to your grant
 does, the receipt adds a `Granted` line with the channels it got and the ones it asked for, and
 `--json` carries both as `acl.requested` and `acl.effective`. Its Next section names the actual agent, space and accepting manager
-in attach/status commands when their tokens are safe shell words; it otherwise retains
-placeholders beside the full identity fields.
+in the `attach` and `status` commands when their tokens are safe shell words. Otherwise, it retains
+placeholders beside the full identity fields. Both commands keep `--server` when you pass it to `spawn`.
 
 A manager on a runtime that streams no terminal, which is `tmux`, `cmux`, `orca` and `herdr`,
 answers with that fact and the launch stops there: no attach is asked for, nothing is partial, and
 the command exits 0 with the agent running. Its `Runtime` row reads `<runtime> · no terminal
 stream`, its `View` row reads `not attached; the seat runs in the manager's <runtime> session`, and
 its Next gives `cotal watch` and `cotal send -t <name>` with one line saying `attach` is not
-available there. `--json` carries the same answer as `result.streamsTerminal`, beside the
+available there. Both the launch receipt and a refused attach keep the seat's space and any explicit
+broker in the send and watch commands. If the broker address cannot be printed unchanged, supply
+its original value in place of `<original-server>`. `--json` carries the same answer as `result.streamsTerminal`, beside the
 `result.runtime` that names the backend. A manager from before 0.104.2 reports neither, so
 `streamsTerminal` is null and the launch asks for an attach. When that manager refuses it because
 the runtime streams no terminal, the launch ends there too, with one line that names the runtime,
@@ -114,14 +122,28 @@ is running on its manager and host and waiting for you at Claude's session picke
 attaches to the agent at once, `-d` included; otherwise it prints the attach command. When the
 readiness window passes and the manager reports the agent's process still running, the CLI says
 the agent has not joined the mesh yet, attaches when the spawn was not detached, and otherwise
-prints the attach command. Both exit 0, and `--json` reports them as `managed-launch-running` with
+prints the attach command. The command names the space and manager and keeps `--server` when you
+pass it to `spawn`. Both exit 0, and `--json` reports them as `managed-launch-running` with
 `waitingFor` naming the screen or null. The outcome stays unknown when the manager cannot say
 whether the process runs.
 
-A launch whose connector wakes an idle seat only after a confirmed startup, and whose startup
-opened its input screen without that confirmation, succeeds with a `STARTUP_NOTICE` warning
-carrying the connector's clause: mesh traffic does not wake that seat. The same clause rides the
-seat's `ps` row as `startupNotice`, shown as `no idle wake` beside its mesh status.
+A launch whose runtime reports an input screen without Channels must establish another idle-wake
+route inside its startup bound. Otherwise the launch is refused with the connector's remedy. A
+runtime that cannot report startup outcome skips this proof and records no diagnostics from it.
+Current identity-verified presence can still add live wake diagnostics to `ps` and `inspect`.
+If both routes later disappear, the seat's current identity-verified `ps` row carries
+`startupNotice`.
+Both idle-wake and retained OpenCode permission notices appear as `startup notice` beside the mesh
+status, with the full text in `ps --wide` and `ps --json`.
+
+A supported managed agent that stops unexpectedly can keep its identity and conversation. Its row
+reports `stopped` with the observed time and reason. Starting it again requires an explicit request
+and reopens its saved conversation. The request refuses if that conversation is missing or if the
+Manager cannot establish that the earlier run and every replacement attempt ended. The Manager
+checks each run's own record or accepts a verified later boot of the same computer. Work the earlier
+run handed off can still be running.
+Workflow turns interrupted by the stop are not offered again.
+After an access change, a wake can be refused until the authority has issued a new sign-in.
 
 A managed launch prints its `Managed launch` plan on stdout before its receipt, so
 `cotal spawn <persona> -d > out.txt` keeps both, and a refusal prints on stderr. With `--json`,
@@ -160,8 +182,12 @@ The selected principal and lifecycle stay pinned through the read.
 On a user-auth space it keeps the authorized manager census. An explicit `--server` and
 unregistered `--space` retain the raw open-broker connection, with or without `--on`.
 JSON has `identity`, `execution`, `mesh` and `activity` fields; missing optional observations
-are null with source annotations. The Identity Agent field shows the id when the name is missing or only whitespace. JSON `identity.name` stays the name the manager returned.
+are null with source annotations. Execution shows a Session ID, `execution.sessionId` in JSON, when you may
+stop the agent and its application confirms which conversation it holds. This is the application's own ID, which
+Claude Code, Codex and Pi confirm. A sleeping agent shows the conversation it reopens when it wakes. In every
+other case the line and the field are left out. The Identity Agent field shows the id when the name is missing or only whitespace. JSON `identity.name` stays the name the manager returned.
 `--on <manager-instance>` restricts the read and never redirects to a different owner.
+The named status retry for an invalid manager selector keeps `--json` or `--plain`, if supplied.
 If `cotal ps` refuses an invalid manager ID, its roster lookup keeps the space and broker you supplied.
 On a static or open space, if the manager registry shows that the pin is absent, the refusal
 names the registered managers without waiting for a reply from the missing instance.
@@ -171,10 +197,13 @@ It takes no `--all`, `--components`, `--wide` or `--verbose`.
 `cotal status manager` keeps its manager diagnostic census. When a manager answers but runs
 no agent named `manager`, the refusal names the manager and points to `cotal status`.
 On an authenticated space it also points to `cotal endpoint describe manager`.
-Both reads keep the space and broker options you supplied. If the broker address cannot be shown,
-the refusal tells you to reuse those options without printing the address.
+Both reads keep your output format and any explicit space and broker options. With neither option,
+they name the space that answered, even if you select another one before running the read.
+If the broker address cannot be shown, the refusal asks you to reuse it without printing it.
 Passing an answering manager's own instance ID gives the same guidance on static and open spaces.
-A requested model is not provider-confirmed. Connector-reported provider
+A requested model is not provider-confirmed. If a Codex or OpenCode agent has no recorded model
+request, the human view shows the model and optional variant reported by that exact seat in current presence.
+JSON keeps the manager's recorded model and variant. Connector-reported provider
 information is labeled exact or name-matched under the same proof. A new manager
 row marks a roster observation exact only when its principal and lifecycle UID
 match the managed seat and its presence view is current. Older or mismatched rows leave exact presence
@@ -207,6 +236,7 @@ and auth mode in words, such as `boot returned` and `static auth`. The JSON resu
 recorded values, such as `broker-boot-returned` and `auth`. A deployment ID that no record in the
 root names is refused with `TARGET_NOT_FOUND`, which names the ID, by `team show` and by
 `team remove`; `team show` adds that an ID is 16 hex characters when the value has another shape.
+The suggested inventory command keeps any `--space`, `--json` or `--plain` flag from the lookup.
 When native `up -f` returns from its broker start, it writes a creation-only fresh
 summary with its full run ID, initial broker PID, declared agent/channel names
 and the initial control-plane, auth-service and delivery-responder results.
@@ -221,7 +251,11 @@ returned control plane, auth service and (for auth mode) bound delivery
 responder stays unsettled and
 blocks a later fresh boot. `team show <id>` and the team inventory expose the original intent without
 claiming whether its broker started. `team show` displays up to 100 declared names from a
-summary and retains the complete list in JSON; none are claimed to have joined. A missing
+summary and retains the complete list in JSON; none are claimed to have joined. It names each
+agent that the manager did not start, with the time and the manager's last reason, such as a taken
+name or no free slot. An agent that runs from another start, such as one by hand, stays in that list,
+so check `cotal ps` for what runs now. JSON has them in `notStarted`, which is `null` when that record can't be read; the
+command then warns and exits 4. A missing
 or refused summary after boot is not a reason to boot again. A summary records the absolute folder
 `up -f` ran in. After that folder is moved or copied, the summary still reads but names the old
 path. It settles nothing in the new folder and blocks no `up` or `down` there, and `team show <id>`
@@ -341,6 +375,10 @@ possibly live process records, the root's additive deployment ledgers and
 attempts, and fresh boot attempts/summaries, plus selected-space service
 definitions, instances, supervisor receipts and retained native attempts. An
 unreadable additive or fresh record is listed rather than treated as absent.
+If the selected root records a completed stack stop and an earlier team boot, the preview
+reports when that blocks this boot: nothing shows that the stop ended the earlier team's agents, or
+the earlier boot read another file. JSON includes this notice in `warnings`. A matched summary does
+not establish current liveness, and the preview does not authorize an apply.
 The team inventory separately lists unsettled fresh and additive attempts
 and returned agent/channel receipts. `team show <id>` distinguishes those
 historical records without inferring current card or broker state. Bare
@@ -352,10 +390,13 @@ intents and unremoved agent/channel receipts before effects. Bare `down` and a l
 blocks them. A complete matched
 removal receipt releases only its original deployment's blocker. The boot preview
 lists that deployment as history without warning that it blocks boot.
-A bare `up` of a stopped controller stack starts it again over a returned channel-only deployment
-made on that stack, and keeps the deployment's records and cards as they are. Any other retained
-deployment, such as an unsettled attempt or an agent deployment, still refuses the start with
-`LIFECYCLE_BLOCKED`, and its Next names `cotal team show <id>` for each one.
+After stopping a controller stack, run `cotal up` from its recorded root to restart it.
+A completed deployment to that stack does not block ordinary startup, whether it added channels,
+agents, or both. Startup keeps the deployment receipts and channel cards and does not relaunch
+agents stopped by `cotal down --with-agents`. Once the stack is running, preview removal with
+`cotal team remove <id> --dry-run`.
+Unreadable records, unsettled deployments, and unfinished removals of deployments with agents
+still block startup with `LIFECYCLE_BLOCKED`. Inspect a named deployment with `cotal team show <id>`.
 This is a known-blocker guard,
 not complete broker ownership. The service records belong to the workstation's selected-space store,
 not necessarily this boot root; their recorded
@@ -379,10 +420,13 @@ controller. A root without a stack journal takes the fresh static-auth or open r
 stopped stack can resume in static-auth, open or user-auth mode. The manifest's channels seed the broker. The stack's own manager
 starts its agents from a launch spec pinned by digest. One rich, JSON or plain receipt includes
 the controller members and requested topology. Agent joins are not checked, so the receipt is
-partial. A manifest that requests no agents leaves no join unchecked, so its receipt is `ok`. The fresh attempt and summary are launch records, not stop authority. No additive
+partial. It names `cotal team show <id> --space <space>`, which says why the manager did not start
+an agent. A manifest that requests no agents leaves no join unchecked, so its receipt is `ok`. The fresh attempt and summary are launch records, not stop authority. No additive
 ownership ledger is created; `cotal down` uses the stack journal and each member's native lifecycle.
 The text receipt offers `cotal team show <id> --space <space>` to read the launch summary in the
-booted space without changing your saved selection.
+booted space without changing your saved selection. Its stop preview changes to the booted project's
+root before running `cotal down --space <space> --dry-run`, so you can copy the command from the
+folder where you ran the boot.
 
 Before writes it checks the selected root, auth mode, broker address, runtime, connectors and
 retained ownership records. A journal, legacy PID record, possibly live component, service instance,
@@ -415,18 +459,59 @@ from its recorded project root to preview a stop. The preview and restart comman
 that root. The restart includes `--no-manager` when the stack started without a manager. To add new
 channels or agents, use `cotal team deploy <file>` with a separate manifest that declares only new
 resources.
-A recorded stack resumes only after its last whole-stack stop completed and its manager was never
-attempted. The manifest's `broker.servers`, `broker.host` and `broker.auth` must match that stack.
+A recorded stack resumes only after its last whole-stack stop completed. Its manager was never
+attempted, or an earlier boot of the same file started it and the stop ended the team's agents.
+The manifest's `broker.servers`, `broker.host` and `broker.auth` must match that stack.
 For a single broker URL, the scheme's letter case and an optional trailing slash do not affect
 the match. The stack resumes at its recorded address.
 A manifest that differs refuses `CONFLICT` (exit 2) and names each setting that differs with its
 recorded and declared values. Its Next names the manifest change that matches the stack, or a new
 space in another folder prepared with `cotal space create <space>`.
 The stack's broker inputs must be recorded, every applicable member must have its original
-settled stopped record, and no supervisor, retained custody or earlier team boot may remain. A
-stack that an earlier team boot started refuses with `LIFECYCLE_BLOCKED`, and its Next names
-`cotal up` in the root, which starts that stack again, and `cotal team show <id>` with each earlier
-boot's ID. The broker requires its kernel-exit receipt. Auth and delivery use their settled process
+settled stopped record, and no supervisor or retained custody may remain.
+
+To start a booted team again, stop its stack with `cotal down` and boot the same file. The agents
+start new runs from the files as they are now, with the permissions of the person who boots them
+now. If the team file or a persona file changed since the last boot, or the last boot left no record
+of the files it read, `team boot` names that and asks first. `--yes` answers it, and a run without a
+terminal needs `--yes`. On a stack with user sign-in another person is refused. If the record of who
+booted the team before is gone, `team boot` asks first, and the team then runs with the permissions
+of the person who boots it now. A team file at another path refuses `CONFLICT`.
+
+A plain `cotal down` ends the agents that run inside the Manager, as the built-in pty runtime runs
+them. After one that left an agent running or left one asleep, or whose Manager was killed or
+already gone, `team boot` refuses with `LIFECYCLE_BLOCKED`, because the agents could start twice. So
+it does after a stop by an earlier version, which kept no record of it. Its Next names `cotal up` in
+the root, which starts that stack again, and then `cotal down --with-agents`. The second command ends
+the agents that the restarted Manager took back, whichever runtime they run in.
+The Next also offers `cotal team show <id> --space <space>` for each recorded boot so you can inspect
+it without changing your saved space selection. A boot whose outcome was not recorded as settled
+refuses in the same way. A team that `cotal up -f` started in the folder before it had this stack
+does not hold up a `team boot`.
+
+An agent in cmux, Orca or Herdr runs in a tab of its own. The Manager records the process of the
+agent, so a restarted Manager takes the agent back while that process runs, and ends it with
+`cotal down --with-agents`, also when the tab program was restarted or is closed. An empty tab can
+stay open then. If you stop a Herdr session yourself with `herdr session stop`, Herdr ends the agents
+in it. An agent that an earlier version started has no such record, and Windows and other
+runtimes keep none. A restarted Manager takes such an agent's access away and leaves the program
+open in its tab, so close that tab yourself. `team boot` names these agents, and asks each time
+before it starts such a team again. `--yes` answers it.
+
+On an open space a restarted Manager takes no agent back, tmux included. The agent goes on in its
+tab after both stops, so close that tab yourself. `team boot` names these agents there too, and asks
+each time.
+
+If you give an open space credentials later, an agent from before can still run. A
+`<name>.runtime-ref` file without a `<name>.json` beside it, in `.cotal/seat-records/<space>`, stands
+for such an agent, or for one whose record was lost. No Manager takes it back. `team boot` names the
+agent, its runtime and the file, and asks, also when it is the first boot in that folder. Close the
+program first. After your yes the boot removes that file and starts the team. `--yes` says that the
+program is closed, and the boot then names the agent in an `AGENT_MAY_STILL_RUN` warning, as
+`--dry-run` does. If another stop leaves such a file after the boot looked for them, the boot refuses
+and starts nothing. Run it again.
+
+The broker requires its kernel-exit receipt. Auth and delivery use their settled process
 stop and released custody; that is not proof of credential, lease or authority retirement. A generic
 process stop now records a `process-exit` receipt on the stopped instance when that stop signalled
 the pinned process and saw it exit. `service stop --json` and `service status --json` expose it as
@@ -442,12 +527,13 @@ Preparation rechecks that explicit old store's directory identity instead of rec
 disappears. These checks do not exclude an unrelated local process changing the path. Open broker
 configuration stays inside the selected root's `.cotal` directory, even when its store is elsewhere.
 
-For a first user-auth team, prepare with `cotal up --user-auth --idp <url>`, then `cotal login`,
-explicitly grant the invoking user with `cotal auth grant cli --sub <subject> --full`, and run
-`cotal down` before `cotal team boot <file>`. Do not start the manager between preparation and that
-stop. Before any write, that boot confirms your sign-in with its IdP. Without one, or when the IdP
+For a first user-auth team, follow the preparation command in the refusal. It starts the manifest's
+broker in the selected project with `--no-manager`. Sign in to the same provider. The space owner
+grants your CLI access in that space. Stop the stack from its project folder, then retry the team
+boot from the folder where you first ran it. Before any write, that boot confirms your sign-in with its IdP. Without one, or when the IdP
 rejects it because it expired or was revoked, it refuses `AUTH_REQUIRED` (exit 2), says nothing was
-started or written, and Next names `cotal login --idp <base>`, then the team boot again. Any other
+started or written, and Next names `cotal login --idp <base>`. The suggested boot retry keeps the
+original manifest path, foreground choice and output format. Run it from the original folder. Any other
 failure of that check, such as an IdP that does not answer, is left to the boot. A
 static-auth or open preparation uses `cotal up --no-manager` before `cotal down`. No implicit owner
 grant or borrowed caller is substituted. A previously attempted manager is never adopted.
@@ -473,6 +559,8 @@ as creation candidates. Apply reports the invalid field before writing any cards
 If the manifest's explicit `broker.auth` differs from the registered mode, the preview
 warns that apply would refuse and lists no channel creation candidates. Omit `broker.auth`
 or set it to match the registered mode.
+If the manifest declares `broker.host`, the preview warns that apply would refuse
+and lists no channel creation candidates. Omit `broker.host` to deploy additively.
 Additive deploy does not
 seed manifest-wide defaults. For an existing
 unmanaged card, it names only explicitly declared fields that differ from the live value, never the live
@@ -492,7 +580,8 @@ runtime, connector, channel writer or launch grant will be ready. An unregistere
 only prepared space refuses. `--runtime` changes the requested runtime; `--allow-stale`
 is apply-only and refuses in preview. Apply accepts all-new live channel-only
 manifests, or bounded all-new agent and mixed manifests on static/open meshes
-through one native manager. An identical settled channel-only deployment returns
+through one native manager. A channel-only deployment receipt includes `team show <id> --space <space>`
+for the space that received the channels. An identical settled channel-only deployment returns
 a no-op only after its recorded target and every original create revision match
 leader-served native reads. It reuses that full deployment ID without issuing a
 channel writer, creating an intent or changing cards. Missing or changed cards,
@@ -552,8 +641,9 @@ deployment, with `--dry-run` for a read-only preview and `--yes` for scripted ap
 original receipt, root, broker, auth mode and TLS requirement, and refuses changed card revisions,
 conflicting retained ownership or unreadable records. A changed card refuses `CONFLICT` naming
 each changed card. With no registration for the space, as after the stack's `cotal down`, the
-refusal names `cotal up` in the deployment's root, which registers the stack again, and then the
-same `team remove`. The preview discloses delivery and replay
+refusal names `cotal up` in the deployment's root to register the stack again. For a preview,
+the retry command includes the deployment's space, `--dry-run` and the requested output format.
+The preview discloses delivery and replay
 fallback to space defaults and removal of description/instructions. A derived membership feed is
 display-only and never authorizes or blocks this metadata change.
 

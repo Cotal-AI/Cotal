@@ -80,6 +80,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // runtimes, project and space as flags. `--start`/`--detach` start the prepared space only on
   // explicit request, and `--on` pins the manager instance a self-hosted start launches through.
   setup: { flags: ["configure-only:boolean", "connection-file:string", "demo:boolean", "destination:string", "detach:boolean:d", "full:boolean", "harness:string:H", "json:boolean:j", "on:string", "plain:boolean", "project:string", "runtime:string", "skills:boolean", "space:string:s", "start:boolean", "yes:boolean:y"], positionals: false },
+  trust: { flags: ["hex:boolean", "json:boolean:j", "plain:boolean"], positionals: true },
   // `--space`/`--server`/`--creds` (2026-09): after disk reconciliation, `update` reports the
   // selected running manager's custody generation. `--check` reads without changing anything.
   update: { flags: [...TARGET, "auto:boolean", "check:boolean", "json:boolean:j", "notify:boolean", "on:string", "plain:boolean", "self:boolean", "stop-agents:boolean"], positionals: true },
@@ -97,7 +98,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   up: {
     flags: [
       "channels:string", "detach:boolean:d", "dry-run:boolean", "file:string:f", "host:string",
-      "idp:string", "manager-name:string", "max-sessions:string", "open:boolean", "runtime:string", "seat-cap:string", "server:string", "space:string",
+      "idp:string", "manager-name:string", "max-agents:string", "max-sessions:string", "open:boolean", "runtime:string", "seat-cap:string", "server:string", "space:string",
       // `up` starts in the background by default; `--foreground` keeps the stack in this terminal
       // and `--root` names the prepared project.
       "foreground:boolean", "root:string", "json:boolean:j", "plain:boolean",
@@ -142,6 +143,9 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
       // `--recreate-issued-stores` (2026-10): on a fresh broker start, back up the space's pre-0.111.0
       // issued-authority stores into a new directory, delete them and create them again.
       "recreate-issued-stores:string",
+      // `--serve` (2026-11): the delivery daemon also serves these endpoints (the artifacts plane),
+      // registered from the signer holder and recorded so every relaunch keeps them.
+      "serve:string",
       "store-dir:string", "tls-cert:string", "tls-key:string", "user-auth:boolean",
     ],
     positionals: false,
@@ -178,13 +182,14 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // `--enrollment-file` redeems a one-time enrollment for that seat. `--config`, `--agent` and
   // `--expect-owner`/`--expect-lifecycle-uid` (2026-10, #2420) are the delegated launch contract
   // version 0 an older manager writes. `--allow-stale`/`--runtime` refuse and name `team deploy`.
+  // `--mode` (2026-11) chooses a model's modes, which the catalog lists beside its variants.
   spawn: {
     flags: [
       "agent:string", "allow-publish:string", "allow-stale:string", "allow-subscribe:string",
       "config:string", "creds:string", "cwd:string:C", "detach:boolean:d", "dry-run:boolean",
       "enrollment-file:string", "events:boolean", "expect-lifecycle-uid:string", "expect-owner:string",
       "expires-at:string", "expires-in:string", "file:string:f", "foreground:boolean", "harness:string:H", "json:boolean:j", "live-only:boolean",
-      "model:string:m", "name:string:n", "no-event-payloads:boolean", "no-events:boolean", "on:string", "opt:string", "plain:boolean",
+      "mode:string", "model:string:m", "name:string:n", "no-event-payloads:boolean", "no-events:boolean", "no-files:boolean", "on:string", "opt:string", "plain:boolean",
       "prompt:string:p", "restart-window:string", "restarts:string", "resume:string", "role:string",
       "runtime:string", "server:string", "share-tools:string", "space:string:s", "subscribe:string",
       "variant:string",
@@ -202,12 +207,18 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // `stop <agent>`; `--self` stops the calling seat from its own shell and `--force` asks for the
   // hard despawn.
   stop: { flags: [...TARGET, "force:boolean", "json:boolean:j", "name:string", "on:string", "plain:boolean", "self:boolean"], positionals: true },
+  sleep: { flags: [...TARGET, "json:boolean:j", "name:string", "now:boolean", "on:string", "plain:boolean"], positionals: true },
+  wake: { flags: [...TARGET, "json:boolean:j", "name:string", "on:string", "plain:boolean"], positionals: true },
   // `input` (2026-08): type one line into a seat without attaching. `--text` is a VALUE
   // flag on purpose, so a payload that starts with `/` or `-` (a harness command such as
   // `/compact`) is taken verbatim instead of being parsed as an option; `--no-enter` is a declared
   // boolean rather than a negation of `--enter`, because parseArgs does not negate under strict.
   input: { flags: [...TARGET, "json:boolean:j", "name:string", "no-enter:boolean", "on:string", "plain:boolean", "text:string"], positionals: true },
   models: { flags: [...TARGET, "harness:string:H", "on:string", "refresh:boolean", "json:boolean:j", "plain:boolean"], positionals: false },
+  host: { flags: ["json:boolean:j", "plain:boolean"], positionals: true },
+  // `library` and `agent selection` (2026-12): local skill packages, and one agent's list of skills.
+  library: { flags: ["json:boolean:j", "plain:boolean"], positionals: true },
+  agent: { flags: ["add:string", "choose:string", "from:string", "json:boolean:j", "limit:string", "no-operating-model:boolean", "operating-model:string", "plain:boolean", "remove:string", "role:string", "set:string", "space:string"], positionals: true },
   // Read-only listing of the manager's spawn backends (pty + installed/known runtime providers).
   runtimes: { flags: ["json:boolean:j", "plain:boolean"], positionals: false },
   // Local definitions, or an exact manager's catalog with `--on`; `--announce` posts after a remote save.
@@ -221,7 +232,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   },
   team: { flags: ["allow-stale:string", "dry-run:boolean", "foreground:boolean", "graph:boolean", "json:boolean:j", "plain:boolean", "runtime:string", "space:string:s", "yes:boolean:y"], positionals: true },
   // One message to one explicit destination: -t/-c/-r, a body positionally or from -f/--stdin,
-  // repeatable `--mention` and `--reply-to` with `--to`.
+  // repeatable `--mention`, and `--reply-to` with `--to` or `--channel`.
   send: {
     flags: [
       ...TARGET, "channel:string:c", "file:string:f", "json:boolean:j", "mention:string", "plain:boolean",
@@ -247,6 +258,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
     ],
     positionals: true,
   },
+  tags: { flags: ["json:boolean:j", "plain:boolean", "server:string", "space:string:s"], positionals: true },
   // `history clear` confirms with `--yes` and previews with `--dry-run`; `--force` is the removed
   // spelling and refuses with that remedy. `history limit` sets the chat stream's limit with
   // `--max-age` and `--per-sender`.
@@ -259,7 +271,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // `--cwd` save a person's own program in one line (2026-10-26).
   service: {
     flags: [
-      "cwd:string:C", "dry-run:boolean", "exec:string", "file:string:f", "follow:boolean", "foreground:boolean", "instance:string",
+      "abandon-stop:string", "cwd:string:C", "dry-run:boolean", "exec:string", "file:string:f", "follow:boolean", "foreground:boolean", "idle-exit:string", "instance:string",
       "json:boolean:j", "new-instance:boolean", "no-open:boolean", "plain:boolean", "preset:string", "space:string:s",
       "tail:string", "with-agents:boolean", "yes:boolean:y",
     ],
@@ -275,6 +287,8 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
     ],
     positionals: true,
   },
+  // `artifacts store` (2026-12): show the space's artifact store binding, or unbind it back to the default.
+  artifacts: { flags: ["json:boolean:j", "plain:boolean", "space:string:s", "yes:boolean:y"], positionals: true },
   // Saved references, discovery and every control-surface verb. `--refresh` on describe refuses
   // because no contract is cached; `--handle`, `--since`, `--lease` and `--result` refuse until
   // their native adapters exist.
@@ -305,7 +319,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
     positionals: true,
   },
   login: { flags: ["client-id:string", "cloud:boolean", "idp:string", "migrate-from:string", "no-browser:boolean", "plain:boolean"], positionals: true },
-  logout: { flags: ["idp:string", "json:boolean:j", "local:boolean", "plain:boolean"], positionals: false },
+  logout: { flags: ["idp:string", "json:boolean:j", "local:boolean", "plain:boolean", "stop-agents:boolean"], positionals: false },
   // Account metadata, actor grants (the actor ledger's flags), credential mint (`--endpoint` mints an
   // endpoint caller), signer export and `retire --yes`, which refuses until its native path exists.
   // `--full` (2026-10): a grant takes the wide ACL defaults only when asked; without it the grant
@@ -336,18 +350,18 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // The manager's lifecycle verbs and guarded maintenance over the hidden `reconcile-gate` and `seats`
   // command objects below. The CLI runs `manager <verb>` as `service <verb> manager`, with the service
   // flags and the manager preset's options, so the group itself declares only maintenance flags.
-  manager: { flags: ["drain:boolean", "dry-run:boolean", "endpoint:string", "instance:string", "json:boolean:j", "plain:boolean", "server:string", "space:string:s", "yes:boolean:y"], positionals: true },
+  manager: { flags: ["drain:boolean", "dry-run:boolean", "endpoint:string", "instance:string", "json:boolean:j", "max-agents:string", "plain:boolean", "server:string", "space:string:s", "stop-held:string", "yes:boolean:y"], positionals: true },
 
   // ---- Hidden entries the design keeps --------------------------------------------------------
   // The four deprecated daemon entries keep their pre-cut parsers for persisted callers (OS units,
   // scripts, containers) and warn on each run. `up` launches the twins, which share each entry's
   // declaration without the warning.
   supervise: {
-    flags: ["console-host:string", "console-port:string", "execution:string", "launch:string", "max-sessions:string", "name:string", "resume-attempt:string", "resume-commit-file:string", "resume-commit-sha256:string", "resume-commit-token:string", "roster:string", "runtime:string", "seat-cap:string", "server:string", "space:string", "spawn:string", "ws-port:string"],
+    flags: ["console-host:string", "console-port:string", "execution:string", "launch:string", "max-agents:string", "max-sessions:string", "name:string", "resume-attempt:string", "resume-commit-file:string", "resume-commit-sha256:string", "resume-commit-token:string", "roster:string", "runtime:string", "seat-cap:string", "server:string", "space:string", "spawn:string", "ws-port:string"],
     positionals: false,
   },
   "__daemon-manager": {
-    flags: ["console-host:string", "console-port:string", "execution:string", "launch:string", "max-sessions:string", "name:string", "resume-attempt:string", "resume-commit-file:string", "resume-commit-sha256:string", "resume-commit-token:string", "roster:string", "runtime:string", "seat-cap:string", "server:string", "space:string", "spawn:string", "ws-port:string"],
+    flags: ["console-host:string", "console-port:string", "execution:string", "launch:string", "max-agents:string", "max-sessions:string", "name:string", "resume-attempt:string", "resume-commit-file:string", "resume-commit-sha256:string", "resume-commit-token:string", "roster:string", "runtime:string", "seat-cap:string", "server:string", "space:string", "spawn:string", "ws-port:string"],
     positionals: false,
   },
   deliver: {
@@ -355,21 +369,23 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
     // has carried a `tls:boolean` in this same inventory all along: the CLIENT half of TLS shipped
     // long ago and the SERVER half did not, which is this whole feature in one line.
     // `--root` (2026-10): name the workspace root instead of inheriting it from the cwd walk.
+    // `--serve` (2026-11): also serve the named endpoints (the artifacts plane); not given means none.
     flags: [
       "creds:string", "dev-mint:boolean", "durable:string", "json:boolean:j", "limit:string",
-      "root:string", "server:string", "shard:string", "shards:string", "space:string", "spaces:string", "tls:boolean",
+      "root:string", "serve:string", "server:string", "shard:string", "shards:string", "space:string", "spaces:string", "tls:boolean",
     ],
     positionals: true,
   },
   "__daemon-deliver": {
     flags: [
       "creds:string", "dev-mint:boolean", "durable:string", "json:boolean:j", "limit:string",
-      "root:string", "server:string", "shard:string", "shards:string", "space:string", "spaces:string", "tls:boolean",
+      "root:string", "serve:string", "server:string", "shard:string", "shards:string", "space:string", "spaces:string", "tls:boolean",
     ],
     positionals: true,
   },
   "auth-service": {
     flags: [
+      "admit-service-requests:boolean",
       // `--advertised-server` (2026-08): rides the public bundle, so it is threaded from `up` to
       // this daemon and must appear in both inventories.
       "advertised-server:string",
@@ -390,6 +406,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   },
   "__daemon-auth-service": {
     flags: [
+      "admit-service-requests:boolean",
       "advertised-server:string", "agent-provisioning-url:string", "callout-only:boolean",
       "exchange-public-port:string", "exchange-public-url:string", "exchange-trusted-proxy:boolean",
       "port:string", "registry:boolean", "server:string", "service-endpoints:boolean", "space:string", "auth-timeout:string", "spaces:string",
@@ -409,18 +426,22 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // `--manager-call` / `--manager-instance` (2026-09): mint a token bound to one manager instance.
   "agent-bearer": {
     flags: [
-      "actor:string", "dir:string", "exchange-url:string", "health-file:string", "manager-call:boolean",
-      "manager-instance:string", "owner:string", "space:string", "token-file:string",
+      "actor:string", "channel-access-material:boolean", "dir:string", "exchange-url:string", "health-file:string",
+      "manager-call:boolean", "manager-instance:string", "owner:string", "service-checked-channels:boolean",
+      "space:string", "token-file:string",
     ],
     positionals: false,
   },
   // `app-identity` (2026-10, #4082): hidden plumbing the Claude connector's local server runs to
   // open (`provision`) or retire one Claude app conversation's identity on a local mesh.
-  "app-identity": { flags: ["dir:string", "events:boolean", "name:string", "require-approval:boolean", "selection:string", "session:string", "space:string"], positionals: true },
+  // `plugin-release` arrived with #13148: the caller states its own release and `pluginSkew` holds
+  // it to this CLI's, so a plugin and a CLI that have drifted apart refuse rather than transact.
+  "app-identity": { flags: ["dir:string", "events:boolean", "name:string", "plugin-release:string", "require-approval:boolean", "selection:string", "session:string", "space:string", "suggest:boolean", "watch-approval:boolean"], positionals: true },
   // The children `service start` execs under controller custody, the owned user-unit entry and the
   // startup child `setup --start` execs. Each takes only the arguments its launcher writes.
   "__service-auth": {
     flags: [
+      "admit-service-requests:boolean",
       "advertised-server:string", "agent-provisioning-url:string", "exchange-public-port:string",
       "exchange-public-url:string", "exchange-trusted-proxy:boolean", "launch-request:string", "port:string",
       "ready-file:string", "registry:boolean", "root:string", "server:string", "service-endpoints:boolean", "service-instance:string",
@@ -429,7 +450,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
     positionals: false,
   },
   "__service-delivery": {
-    flags: ["creds:string", "ready-file:string", "root:string", "server:string", "service-instance:string", "service-request:string", "space:string", "tls:boolean"],
+    flags: ["creds:string", "ready-file:string", "root:string", "serve:string", "server:string", "service-instance:string", "service-request:string", "space:string", "tls:boolean"],
     positionals: false,
   },
   "__service-exec-endpoint": {
@@ -451,8 +472,8 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // `--roster`: the manager preset's roster file, whose agents start at each launch.
   "__service-manager": {
     flags: [
-      "console-host:string", "console-port:string", "launch:string", "launch-request:string", "launch-sha256:string",
-      "max-sessions:string", "name:string", "resume-attempt:string", "resume-commit-file:string", "resume-commit-sha256:string",
+      "console-host:string", "console-port:string", "idle-exit:string", "launch:string", "launch-request:string", "launch-sha256:string",
+      "max-agents:string", "max-sessions:string", "name:string", "resume-attempt:string", "resume-commit-file:string", "resume-commit-sha256:string",
       "root:string", "roster:string", "runtime:string", "seat-cap:string", "server:string", "service-instance:string", "space:string",
       "state-directory:string", "ws-port:string",
     ],
@@ -467,7 +488,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
     flags: ["dry-run:boolean", "endpoint:string", "instance:string", "json:boolean:j", "plain:boolean", "server:string", "space:string", "yes:boolean:y"],
     positionals: false,
   },
-  seats: { flags: ["drain:boolean", "dry-run:boolean", "json:boolean:j", "plain:boolean", "yes:boolean:y"], positionals: false },
+  seats: { flags: ["drain:boolean", "dry-run:boolean", "json:boolean:j", "plain:boolean", "stop-held:string", "yes:boolean:y"], positionals: false },
 
   // ---- Migration tombstones -------------------------------------------------------------------
   // Each refuses with its literal replacement and keeps the old flags so the old line parses.

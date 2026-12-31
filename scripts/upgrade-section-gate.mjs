@@ -248,6 +248,33 @@ function repoRootForDocs() {
   return join(dirname(fileURLToPath(import.meta.url)), "..");
 }
 
+/**
+ * The environment for every child the self-test starts, with Git's repository locators stripped.
+ *
+ * `cwd` does NOT decide which repository a child git acts on: `GIT_DIR` and its siblings win over
+ * discovery from the directory, so a child inherits them and acts on the CALLER's repository while
+ * appearing to work in the scratch directory. Measured on the fleet: a process that exported
+ * `GIT_DIR` at a linked worktree's metadata and `GIT_WORK_TREE` at an archive ran this self-test,
+ * and the scratch `git init`, the local identity write and the branch checkout all landed on the
+ * shared metadata instead. The scratch directory never got a `.git` at all.
+ *
+ * Node children get the same environment, because they run git themselves.
+ *
+ * The self-test's own three probes of THIS repository, the shallow check, its re-probe, and
+ * `runSelf`, are pinned to {@link repoRootForDocs} with this environment for the same reason that
+ * function exists: they assert facts about the repository the script ships in, and must not read
+ * whichever repository the caller happened to point at. The real grading path keeps the caller's
+ * environment, because grading the repository you are pointed at is what the tool is for.
+ */
+const CHILD_ENV = (() => {
+  const env = { ...process.env };
+  for (const name of [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES",
+  ]) delete env[name];
+  return env;
+})();
+
 if (process.argv.includes("--self-test")) {
   let pass = 0, fail = 0, skipped = 0;
   const cell = (name, ok, detail) => {
@@ -263,7 +290,7 @@ if (process.argv.includes("--self-test")) {
     skipped += 1;
     console.log(`  - UNGRADED: ${name} (${why})`);
   };
-  const historyIsTruncated = spawnSync("git", ["rev-parse", "--is-shallow-repository"], { encoding: "utf8" }).stdout.trim() === "true";
+  const historyIsTruncated = spawnSync("git", ["rev-parse", "--is-shallow-repository"], { cwd: repoRootForDocs(), encoding: "utf8", env: CHILD_ENV }).stdout.trim() === "true";
 
   // THE THREE LEGS, IN ONE INVOCATION. The third is the one that makes the other two mean
   // something: without it a gate that reds on EVERY changeset is indistinguishable from a gate
@@ -351,7 +378,7 @@ if (process.argv.includes("--self-test")) {
   // patch-to-major transition both refuse.
   {
     const tmp = mkdtempSync(join(tmpdir(), "upgrade-gate-changesets-"));
-    const git = (args, cwd) => spawnSync("git", args, { cwd, encoding: "utf8" });
+    const git = (args, cwd) => spawnSync("git", args, { cwd, encoding: "utf8", env: CHILD_ENV });
     const build = (name, baseBump, headBump, rawHead = false) => {
       const dir = join(tmp, name);
       mkdirSync(dir);
@@ -371,7 +398,7 @@ if (process.argv.includes("--self-test")) {
       git(["commit", "-qm", "docs: unrelated readme edit"], dir);
       return dir;
     };
-    const run = (dir) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--range", "HEAD^..HEAD"], { cwd: dir, encoding: "utf8" });
+    const run = (dir) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--range", "HEAD^..HEAD"], { cwd: dir, encoding: "utf8", env: CHILD_ENV });
     const buildLayouts = (name, baseFiles, headFiles) => {
       const dir = join(tmp, name);
       mkdirSync(dir);
@@ -481,7 +508,7 @@ if (process.argv.includes("--self-test")) {
       { status: addedAcrossFiles.status, stdout: addedAcrossFiles.stdout });
     const linkedGate = join(tmp, "gate-link.mjs");
     symlinkSync(fileURLToPath(import.meta.url), linkedGate);
-    const throughLink = spawnSync(process.execPath, [linkedGate, "--range", "HEAD^..HEAD"], { cwd: join(tmp, "new-major"), encoding: "utf8" });
+    const throughLink = spawnSync(process.execPath, [linkedGate, "--range", "HEAD^..HEAD"], { cwd: join(tmp, "new-major"), encoding: "utf8", env: CHILD_ENV });
     cell("invoking the gate through a symlink still executes and grades the range",
       throughLink.status === 1 && /REFUSED/.test(throughLink.stdout),
       { status: throughLink.status, stdout: throughLink.stdout, stderr: throughLink.stderr });
@@ -540,7 +567,7 @@ if (process.argv.includes("--self-test")) {
   // failure wearing a verdict's clothes: the reader is told a breaking change is missing its
   // section by a tool that graded nothing at all.
   const runSelf = (args) => {
-    const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...args], { encoding: "utf8" });
+    const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...args], { cwd: repoRootForDocs(), encoding: "utf8", env: CHILD_ENV });
     return r.status;
   };
   cell("EXIT 2 on an unresolvable ref: misuse is never reported as a refusal", runSelf(["--range", "qqzzNoSuchRef77..HEAD"]) === 2);
@@ -568,7 +595,7 @@ if (process.argv.includes("--self-test")) {
   // parent probe is shown to discriminate before any of them are believed.
   {
     const tmp = mkdtempSync(join(tmpdir(), "upgrade-gate-merge-"));
-    const git = (args, cwd) => spawnSync("git", args, { cwd, encoding: "utf8" });
+    const git = (args, cwd) => spawnSync("git", args, { cwd, encoding: "utf8", env: CHILD_ENV });
     const build = (name, subject) => {
       const dir = join(tmp, name);
       mkdirSync(dir);
@@ -614,7 +641,7 @@ if (process.argv.includes("--self-test")) {
         ungradedDirs += 1;
         return { status: -1, stdout: "", stderr: `self-test: refused to grade a repository this block did not build: ${dir}` };
       }
-      return spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...args], { cwd: dir, encoding: "utf8" });
+      return spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...args], { cwd: dir, encoding: "utf8", env: CHILD_ENV });
     };
     const saysIn = (dir, args, needle, code = 2) => {
       const r = runIn(dir, args);
@@ -689,7 +716,7 @@ if (process.argv.includes("--self-test")) {
   // simply refusing everything. A check that reds everywhere passes every mutation and is useless.
   {
     const tmp = mkdtempSync(join(tmpdir(), "upgrade-gate-shallow-"));
-    const q = (args, cwd) => spawnSync("git", args, { cwd, encoding: "utf8" });
+    const q = (args, cwd) => spawnSync("git", args, { cwd, encoding: "utf8", env: CHILD_ENV });
     const src = join(tmp, "src");
     mkdirSync(src);
     q(["init", "-q", "."], src);
@@ -702,11 +729,11 @@ if (process.argv.includes("--self-test")) {
     }
     q(["clone", "-q", "--depth", "1", `file://${src}`, "cut"], tmp);
     const cut = join(tmp, "cut");
-    const shallowSays = spawnSync("git", ["rev-parse", "--is-shallow-repository"], { cwd: cut, encoding: "utf8" }).stdout.trim();
-    const fullSays = spawnSync("git", ["rev-parse", "--is-shallow-repository"], { cwd: src, encoding: "utf8" }).stdout.trim();
+    const shallowSays = spawnSync("git", ["rev-parse", "--is-shallow-repository"], { cwd: cut, encoding: "utf8", env: CHILD_ENV }).stdout.trim();
+    const fullSays = spawnSync("git", ["rev-parse", "--is-shallow-repository"], { cwd: src, encoding: "utf8", env: CHILD_ENV }).stdout.trim();
     cell("the shallow probe DISCRIMINATES: true in a depth-1 clone, false in its full source",
       shallowSays === "true" && fullSays === "false", { shallowSays, fullSays });
-    const inCut = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--range", "HEAD~0..HEAD"], { cwd: cut, encoding: "utf8" });
+    const inCut = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--range", "HEAD~0..HEAD"], { cwd: cut, encoding: "utf8", env: CHILD_ENV });
     cell("EXIT 2 in a SHALLOW repository: a truncated history is misuse, never a silent pass",
       inCut.status === 2, { status: inCut.status });
     cell("…and it says so in words a reader can act on",
@@ -893,7 +920,7 @@ if (process.argv.includes("--self-test")) {
   // mechanism with no guard is a mute button, and an unguarded mute button on a gate is the exact
   // defect this tool exists to refuse. Re-probing here rather than reusing the variable is the
   // point: the claim under test is that the variable told the truth.
-  const reprobe = spawnSync("git", ["rev-parse", "--is-shallow-repository"], { encoding: "utf8" }).stdout.trim() === "true";
+  const reprobe = spawnSync("git", ["rev-parse", "--is-shallow-repository"], { cwd: repoRootForDocs(), encoding: "utf8", env: CHILD_ENV }).stdout.trim() === "true";
   cell("cells are only skipped when THIS repository is genuinely shallow",
     (skipped > 0) === reprobe && historyIsTruncated === reprobe,
     { skipped, historyIsTruncated, reprobe });

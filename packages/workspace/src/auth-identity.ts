@@ -63,8 +63,24 @@ function rootIdentityFile(root: string, space: string, name: string, ...legacy: 
   }
   return path;
 }
+const legacyManagerInstanceFile = (root: string, space: string): string => join(authDir(root), `manager-instance.${spaceKey(space)}.json`);
 function managerInstanceFile(root: string, space: string): string {
-  return rootIdentityFile(root, space, "manager-instance.json", join(authDir(root), `manager-instance.${spaceKey(space)}.json`));
+  return rootIdentityFile(root, space, "manager-instance.json", legacyManagerInstanceFile(root, space));
+}
+/** The instance this root's manager record for `space` names, for a report: undefined without a record, and
+ *  "unreadable" for a damaged one or two that differ, which every other reader refuses. It moves nothing. */
+export function observeManagerInstance(root: string, space: string): { instanceId: string } | "unreadable" | undefined {
+  const path = join(root, ".cotal", spaceSegment(space), "manager-instance.json"), legacy = legacyManagerInstanceFile(root, space);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      // The older place first: a start links the record to its current place before it removes the older entry.
+      const old = authRecordStat(legacy, MANAGER_INSTANCE), current = authRecordStat(path, MANAGER_INSTANCE);
+      if (old && current && (old.ino !== current.ino || old.dev !== current.dev)) return "unreadable";
+      const record = (old && readManagerInstanceRecord(legacy)) ?? readManagerInstanceRecord(path);
+      return record && { instanceId: record.instanceId };
+    } catch { /* Damaged, or moved between its lstat and its read: then the second attempt finds it. */ }
+  }
+  return "unreadable";
 }
 /** Load this workspace root's persisted manager instance identity for `space`, or undefined if a
  *  manager has never registered here. A present-but-MALFORMED file fails LOUD: minting a fresh id

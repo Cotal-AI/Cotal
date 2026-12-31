@@ -1,0 +1,3 @@
+# Codex steer through the lane and the shipped driver against the fake app-server: Codex's answer codes,
+# a steer on the open run delivered to its own turn, a stale turn refused by Codex's guard while another runs.
+smoke:codex-steer

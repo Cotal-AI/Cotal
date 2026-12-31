@@ -8,20 +8,11 @@
  * what stops the two routes from drifting into one gated path and one ungated one.
  */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { seatCheckpointDir } from "@cotal-ai/workspace";
+import { lstatSync, readFileSync } from "node:fs";
+import { CommandFailure, heldSeatRecordRemedies, parseResumeInventory, seatCheckpointDir } from "@cotal-ai/workspace";
 import { admitSeatCheckpoints } from "./seat-admission.js";
 import { restoreSeatCheckpoints } from "./seat-restore.js";
 import { c } from "../ui.js";
-
-/** The fields these paths read off one retained inventory entry. The manager owns
- *  `ManagerResumeAgent`; implementations never depend on each other, so the coordinator states the
- *  shape it actually reads. */
-interface RetainedSeat {
-  name?: string;
-  identity?: { lifecycleUid?: string };
-  launch?: { cwd?: string; sessionId?: string; source?: { configPath: string } };
-}
 
 /** One stale checkpoint the operator deliberately admitted, for the resume journal. */
 export interface StaleCheckpointConsent {
@@ -33,8 +24,14 @@ export interface StaleCheckpointConsent {
 
 /** This host's current revision for a seat's launch config, or undefined when the file is gone.
  *  A missing profile is not a mismatch: the manager's own relaunch check reports that separately,
- *  and inventing a digest here would turn an absent file into a false profile refusal. */
-function digestFileOrUndefined(path: string): string | undefined {
+ *  and inventing a digest here would turn an absent file into a false profile refusal.
+ *  The manager starts no agent from a link or anything else that is not a regular file. That is
+ *  refused here, because the manager is asked only after the working folders are restored. */
+function currentProfileDigest(name: string, path: string): string | undefined {
+  let regular: boolean;
+  try { regular = lstatSync(path).isFile(); } catch { return undefined; }
+  if (!regular)
+    throw new Error(`preserved resume is refused: the launch config of retained seat ${JSON.stringify(name)} is not a regular non-symlink file: ${path}; put the file itself back there, then resume`);
   try { return createHash("sha256").update(readFileSync(path)).digest("hex"); } catch { return undefined; }
 }
 
@@ -68,7 +65,17 @@ export function admitAndRestoreSeatCheckpoints(
   // The seats this resume is about to hand the manager. Admission is reconciled against this set,
   // because "no checkpoint" and "no seat" look identical to a reader of the checkpoint directory
   // alone, and only one of them is safe.
-  const retainedAgents = ((inventory as { agents?: RetainedSeat[] }).agents ?? []);
+  // The one parse of the inventory, before any gate: it refuses an entry with no recorded identity by name.
+  const { version, agents: retainedAgents } = parseResumeInventory(attemptId, inventory);
+  // The reader has no authority validator for a permanent link. Leave the entire cut alone
+  // rather than claim checkpoint custody or consume its only copy of the link at finalize.
+  const linked = version === "cotal-manager-resume/v3" && retainedAgents.find((entry) => "agentUid" in entry && entry.agentUid !== undefined);
+  if (linked) {
+    const name = typeof linked.name === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(linked.name) ? linked.name : undefined;
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED",
+      `${name === undefined ? "A retained agent" : `Retained agent "${name}"`} is held: its agent ID cannot be verified. No retained agent was started.`,
+      { target: { root, space, ...(name === undefined ? {} : { name }) }, remedy: heldSeatRecordRemedies });
+  }
   const retained = new Map(retainedAgents.map((agent) => [agent.name ?? "", agent]));
   const admitted = admitSeatCheckpoints({
     root,
@@ -79,7 +86,7 @@ export function admitAndRestoreSeatCheckpoints(
     // decision: without it the gate has nothing to compare and the override decides nothing.
     currentProfileConfigSha256: (name) => {
       const source = retained.get(name)?.launch?.source;
-      return source ? digestFileOrUndefined(source.configPath) : undefined;
+      return source ? currentProfileDigest(name, source.configPath) : undefined;
     },
     liveLifecycleUids: new Set<string>(),
     // Reconcile inside the admission, after the gates and BEFORE any generation is claimed. A
@@ -107,9 +114,9 @@ export function admitAndRestoreSeatCheckpoints(
       // checkpoint describes a different incarnation than the seat being resumed, which is the last
       // moment where refusing is still free.
       for (const seat of staged) {
-        const expected = retained.get(seat.checkpoint.name)?.identity?.lifecycleUid ?? "";
-        if (expected && expected !== seat.checkpoint.lifecycleUid)
-          throw new Error(`seat ${seat.checkpoint.name}: checkpoint records lifecycle ${seat.checkpoint.lifecycleUid}, the retained inventory says ${expected}`);
+        const expected = retained.get(seat.checkpoint.name)?.identity?.lifecycleUid;
+        if (expected !== seat.checkpoint.lifecycleUid)
+          throw new Error(`seat ${seat.checkpoint.name}: checkpoint records lifecycle ${seat.checkpoint.lifecycleUid}, the retained inventory says ${expected ?? "none"}`);
       }
       restoreSeatCheckpoints({
         root,

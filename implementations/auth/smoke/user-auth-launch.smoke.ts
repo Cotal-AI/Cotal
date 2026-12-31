@@ -51,12 +51,15 @@
  *
  * COTAL_HOME is sandboxed; kills only what it starts. Needs nats-server on PATH.
  * Run: pnpm smoke:user-auth-launch:live   (pnpm build first — the subprocesses run built dist)
+ * pnpm smoke:default-persona-launch:live runs the narrower launch matrix on this same stack, and
+ * pnpm smoke:team-boot-again-login:live starts a team again that a signed-in person booted before.
+ * pnpm smoke:manager-ended-early:live kills the Manager in the middle of a stop and starts the next one. It needs tmux, and with Herdr on PATH it checks that too.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertSmokeSandboxDown, recordSmokeSandbox, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
@@ -66,8 +69,12 @@ import { jwt } from "better-auth/plugins/jwt";
 import { deviceAuthorization } from "better-auth/plugins/device-authorization";
 import { bearer } from "better-auth/plugins/bearer";
 import { toNodeHandler } from "better-auth/node";
+import { DEFAULT_AGENT } from "../../cli/src/lib/default-persona.js";
+import { checkDefaultPersonaLaunches, checkLocalDefaultPersona, checkTeamFilePermission, installLaunchWitness } from "./_default-persona-launch.js";
 import { pickFreePort } from "./_free-port.js";
 import { approveDevice } from "./_device-approval.js";
+import { checkTeamBootAgain } from "./_team-boot-again.js";
+import { checkManagerEndedEarly } from "./_manager-ended-early.js";
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
 
 const home = mkdtempSync(join(tmpdir(), "cotal-ua-home-"));
@@ -117,6 +124,7 @@ const SPACE = `ua-launch-${Math.floor(Math.random() * 1e6)}`;
 const CLIENT_ID = "cotal-cli";
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts");
 const CLAUDE = join(import.meta.dirname, "..", "..", "..", "extensions", "connector-claude-code");
+const personaOnly = process.argv.includes("--default-persona");
 
 /** Run the REAL binary (built dist through bin/cotal.ts) in the sandboxed workspace. ASYNC on
  *  purpose: a sync child would block this process's event loop — and the in-process IdP with it —
@@ -187,14 +195,103 @@ let other: { root: string; home: string; env: Record<string, string>; sandbox: S
 let second: { home: string; env: Record<string, string>; roots: { root: string; sandbox: SmokeSandboxAnchor }[]; bare?: string } | undefined;
 // E5's TLS host, its proxy and the participant that joined it, likewise.
 let caRig: { hostRoot: string; hostHome: string; hostEnv: Record<string, string>; sandbox: SmokeSandboxAnchor; joinRoot: string; joinHome: string; joinEnv: Record<string, string>; proxy: HttpsServer } | undefined;
+async function teamBootAgainScenario(): Promise<void> {
+  delete childEnv.COTAL_NAME;
+  delete childEnv.COTAL_ID;
+  childEnv.COTAL_NO_PROMPT = "1";
+  writeFileSync(join(root, ".mcp.json"), '{"mcpServers":{"cotal":{"command":"node"}}}\n');
+  childEnv.PATH = `${installLaunchWitness(home)}:${childEnv.PATH}`;
+  const ext = await cotal(["ext", "add", CLAUDE]);
+  if (ext.status !== 0) throw new Error(ext.out);
+  const another = await ba.api.signUpEmail({ body: { email: "another@example.test", password: "correct-horse-battery", name: "Another 43" }, returnHeaders: true });
+  const cookies = { first: cookie, second: another.headers.get("set-cookie")!.split(";")[0]! };
+  const signIn = async (person: "first" | "second") =>
+    (await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: (p) => approveDevice({ base, cookie: cookies[person], origin }, p.userCode) })).sub;
+  await checkTeamBootAgain({ cotal, check, home, root, space: SPACE, server: SERVER, idp: base, signIn, firstName: "human", reachable: () => isReachable(SERVER),
+    readScope: (actor, owner) => loadActorLedger(userAuthStateDir(root, SPACE)).find((row) => row.actor === actor && (owner === undefined || row.owner === owner))?.scope });
+  console.log(`TEAM BOOT AGAIN, SIGNED IN: ${pass} passed, ${fail} failed`);
+  process.exitCode = fail || pass !== 7 ? 1 : 0;
+}
+
+async function managerEndedEarlyScenario(): Promise<void> {
+  delete childEnv.COTAL_NAME;
+  delete childEnv.COTAL_ID;
+  writeFileSync(join(root, ".mcp.json"), '{"mcpServers":{"cotal":{"command":"node"}}}\n');
+  const bin = installLaunchWitness(home);
+  childEnv.PATH = `${bin}:${childEnv.PATH}`;
+  for (const from of [CLAUDE, ...["tmux", "herdr"].map((name) => join(import.meta.dirname, "..", "..", "..", "extensions", name))]) {
+    const ext = await cotal(["ext", "add", from]);
+    if (ext.status !== 0) throw new Error(ext.out);
+  }
+  const { sub } = await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: p => approve(p.userCode) });
+  const up = await cotal(["up", "--user-auth", "--idp", base, "--detach", "--server", SERVER, "--space", SPACE]);
+  if (up.status !== 0 && up.status !== 4) throw new Error(up.out);
+  const grant = await cotal(["actor", "grant", "cli", "--sub", sub, "--full", "--allow-subscribe", "general", "--allow-publish", "general"]);
+  if (grant.status !== 0) throw new Error(grant.out);
+  const manager = await cotal(["manager", "start", "--space", SPACE]);
+  if (manager.status !== 0) throw new Error(manager.out);
+  const checks = await checkManagerEndedEarly({ cotal, check, home, root, space: SPACE, bin, managerPid: join(root, ".cotal", `manager.${spaceKey(SPACE)}.pid`) });
+  console.log(`MANAGER ENDED EARLY: ${pass} passed, ${fail} failed`);
+  process.exitCode = fail || pass !== checks ? 1 : 0;
+}
+
+async function defaultPersonaScenario(): Promise<void> {
+  delete childEnv.COTAL_NAME;
+  delete childEnv.COTAL_ID;
+  writeFileSync(join(root, ".mcp.json"), '{"mcpServers":{"cotal":{"command":"node"}}}\n');
+  childEnv.PATH = `${installLaunchWitness(home)}:${childEnv.PATH}`;
+  const ext = await cotal(["ext", "add", CLAUDE]);
+  if (ext.status !== 0) throw new Error(ext.out);
+  const { sub } = await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: p => approve(p.userCode) });
+  const up = await cotal(["up", "--user-auth", "--idp", base, "--detach", "--server", SERVER, "--space", SPACE]);
+  if (up.status !== 0 && up.status !== 4) throw new Error(up.out);
+  const grant = async (channels: string[]) => {
+    const result = await cotal(["actor", "grant", "cli", "--sub", sub, "--full", ...channels]);
+    if (result.status !== 0) throw new Error(result.out);
+  };
+  await grant(["--allow-subscribe", "general", "--allow-publish", "general"]);
+  const manager = await cotal(["manager", "start", "--space", SPACE]);
+  if (manager.status !== 0) throw new Error(manager.out);
+  const rig = { cotal, check, home, root, space: SPACE,
+    grantScope: (scope: string) => grant(["--scope", scope, "--allow-subscribe", "general", "--allow-publish", "general"]),
+    readGrant: (actor: string) => loadActorLedger(userAuthStateDir(root, SPACE)).find(row => row.actor === actor) };
+  await checkDefaultPersonaLaunches({ ...rig, grantFull: () => grant([]) });
+  await checkTeamFilePermission({ ...rig, server: SERVER, idp: base });
+  await cotal(["down", "--yes"]);
+  for (const [mode, flags] of [["open", ["--open"]], ["fixed", []]] as const) {
+    const localRoot = mkdtempSync(join(tmpdir(), "cotal-default-local-"));
+    const localSandbox = recordSmokeSandbox({ root: localRoot, cotalHome: home, xdgConfigHome: configDir });
+    try {
+      await checkLocalDefaultPersona(args => cotal(args, { cwd: localRoot, sandbox: localSandbox }), check, home, `${SPACE}-${mode}`, SERVER, [...flags]);
+    } finally { rmSync(localRoot, { recursive: true, force: true }); }
+  }
+  console.log(`DEFAULT PERSONA LAUNCH: ${pass} passed, ${fail} failed`);
+  process.exitCode = fail || pass !== 27 ? 1 : 0;
+}
+
 try {
+  if (process.argv.includes("--ended-early")) await managerEndedEarlyScenario(); else
+  if (process.argv.includes("--team-again")) await teamBootAgainScenario();
+  else if (personaOnly) await defaultPersonaScenario();
+  else {
   // ---------- A. up --user-auth ----------
   console.log("A) cotal up --user-auth --idp <real IdP> --auth-timeout 3 --detach");
   const malformed = await cotal(["up", "--user-auth", "--idp", `${origin}/bad-key`, "--detach", "--no-manager", "--space", SPACE, "--server", SERVER]);
   check("first enable with malformed JWKS starts no broker and leaves no IdP pin or project state", malformed.status === 2
     && field(malformed.out, "Code", "DEPENDENCY_UNAVAILABLE") && malformed.out.includes("did not serve usable JWKS")
     && !malformed.out.includes("Starting nats-server") && readdirSync(join(root, ".cotal")).length === 0, malformed.out);
-  const up = await cotal(["up", "--user-auth", "--idp", base, "--auth-timeout", "3", "--detach", "--server", SERVER, "--space", SPACE]);
+  const start = ["up", "--user-auth", "--idp", base, "--auth-timeout", "3", "--detach", "--server", SERVER, "--space", SPACE];
+  const open = await cotal(["up", "--open", "--no-manager", "--server", SERVER, "--space", SPACE]);
+  check("the original address hosts an open stack", open.status === 0, open.out);
+  const mismatch = await cotal(start);
+  check("a running stack refuses the auth change and keeps the original startup request", mismatch.status === 2 && field(mismatch.out, "Code", "LIFECYCLE_BLOCKED")
+    && mismatch.out.includes(root) && mismatch.out.includes("down --dry-run") && mismatch.out.includes("down --yes")
+    && mismatch.out.includes("retry the original startup command unchanged from its original folder"), mismatch.out);
+  const preview = await cotal(["down", "--dry-run"]);
+  check("reviewing the stop leaves the original listener up", (preview.status === 0 || preview.status === 4) && await isReachable(SERVER), preview.out);
+  const stopped = await cotal(["down", "--yes"]);
+  check("the reviewed stop closes the open listener", stopped.status === 0 && !await isReachable(SERVER), stopped.out);
+  const up = await cotal(start);
   check("up exits 0 on the same project with the corrected IdP", up.status === 0, up.out);
   check("up announces the user-auth service + login line", up.out.includes("user-auth service up") && up.out.includes(`cotal login --idp ${base}`), up.out);
   check(
@@ -299,8 +396,8 @@ try {
   check("interactive lifecycle retirement refuses a UID other than the current actor row",
     retireWrongUid.status === 409 && wrongUidBody?.outcome === "not-executed", wrongUidBody);
   // The --full grant covers the persona that up actually wrote; an explicit scope still narrows it.
-  check("--full grant takes the full envelope, scope spawn, run and role:default",
-    field(grant.out, "May read", ">") && field(grant.out, "May post", ">") && field(grant.out, "Capabilities", "spawn, run, role:default"), grant.out);
+  check("--full grant takes the full envelope, scope spawn, run, tags, artifacts and role:default",
+    field(grant.out, "May read", ">") && field(grant.out, "May post", ">") && field(grant.out, "Capabilities", "spawn, run, tags, artifacts, role:default"), grant.out);
   const shippedDefault = loadLaunchPersonaFile(join(root, ".cotal", "agents", "default.md"));
   const defaultIdentity = newIdentity();
   const defaultLifecycle = mintLifecycleUid();
@@ -308,16 +405,17 @@ try {
   try {
     await cotalAuthProvider.grantAgent({
       store: workspaceSecretStore(root), dir: stateDir, space: SPACE,
+      broker: { server: SERVER },
       owner: cliRow!.owner, actor: defaultIdentity.id, lifecycleUid: defaultLifecycle,
       scope: shippedDefault.capabilities ?? [], role: shippedDefault.role,
-      allowSubscribe: shippedDefault.allowSubscribe ?? [], allowPublish: shippedDefault.allowPublish ?? [],
+      allowSubscribe: shippedDefault.allowSubscribe ?? cliRow!.allowSubscribe, allowPublish: shippedDefault.allowPublish ?? cliRow!.allowPublish,
       parent: `${cliRow!.owner}.cli`, custody: { kind: "foreground" }, fresh: true,
     });
     defaultGranted = true;
-    check("full grant delegates the actual shipped default persona",
-      loadActorLedger(stateDir).some(row => row.actor === defaultIdentity.id && row.scope.includes("run")));
+    check("full grant delegates the actual shipped default persona, which does not include tags",
+      loadActorLedger(stateDir).some(row => row.actor === defaultIdentity.id && row.scope.includes("run") && !row.scope.includes("tags")));
   } catch (error) {
-    check("full grant delegates the actual shipped default persona", false, String(error));
+    check("full grant delegates the actual shipped default persona, which does not include tags", false, String(error));
   } finally {
     if (defaultGranted) await cotalAuthProvider.revokeAgent({ dir: stateDir, owner: cliRow!.owner, actor: defaultIdentity.id, lifecycleUid: defaultLifecycle });
   }
@@ -353,9 +451,6 @@ try {
   await cotal(["actor", "revoke", "widenprobe", "--sub", sub]);
   mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
   writeFileSync(join(root, ".cotal", "agents", "probe.md"), "---\nname: probe\nsubscribe: [general]\nallowPublish: [general]\n---\nprobe persona.\n");
-  // Isolated XDG + skip-seed: this suite is not a first-run seeder. Foreground
-  // spawn still materializes the default `claude` connector, so install THIS
-  // WORKTREE's connector into the sandbox prefix, never the operator store.
   const extAdd = await cotal(["ext", "add", CLAUDE]);
   check("sandbox ext add of the worktree claude connector succeeds", extAdd.status === 0, extAdd.out);
   const nativeBin = join(home, "bin");
@@ -375,6 +470,21 @@ try {
   const epSpawn = await cotal(["spawn", "ep-probe", "--foreground", "--space", SPACE], { env: nativeEnv });
   check("a foreground spawn of a persona naming endpoints is refused by name on a user-auth mesh",
     epSpawn.status !== 0 && epSpawn.out.includes("per-user auth mesh endpoint access comes from the service owner's grants") && epSpawn.out.includes("cotal service-endpoint grant"), epSpawn.out);
+
+  // A person granted --full before display labels holds spawn, run and role:default only (existing rows keep
+  // their scope). The shipped `up` leaves a byte-exact default persona alone, and that person still spawns it.
+  const olderFull = await cotal(["actor", "grant", "cli", "--sub", sub, "--full", "--scope", "spawn,run,role:default", "--label", "smoke human"]);
+  check("an older --full row [spawn, run, role:default] is stored by the shipped grant command", olderFull.status === 0 && field(olderFull.out, "Capabilities", "spawn, run, role:default"), olderFull.out);
+  const defaultFile = join(root, ".cotal", "agents", "default.md");
+  writeFileSync(defaultFile, DEFAULT_AGENT);
+  const refresh = await cotal(["up", "--server", SERVER, "--space", SPACE]);
+  check("the shipped `up` leaves the byte-exact default persona as it was written", refresh.status === 0 && readFileSync(defaultFile, "utf8") === DEFAULT_AGENT,
+    { status: refresh.status, capabilities: readFileSync(defaultFile, "utf8").split("\n").find((line) => line.startsWith("capabilities")) });
+  const olderSpawn = await cotal(["spawn", "--foreground", "--space", SPACE], { env: nativeEnv });
+  check("a person granted --full before the upgrade spawns the default persona after it",
+    olderSpawn.status === 0 && olderSpawn.out.includes("COTAL_PLACEMENT_NATIVE_REACHED") && !olderSpawn.out.includes("would exceed its spawner's grant"), olderSpawn.out.slice(-900));
+  const narrowAgain = await cotal(["actor", "grant", "cli", "--sub", sub, "--full", "--allow-subscribe", "general", "--allow-publish", "general", "--label", "smoke human"]);
+  check("the narrow cli row the next cells use is stored again", narrowAgain.status === 0 && field(narrowAgain.out, "May read", "general"), narrowAgain.out);
 
   // The witness: a directly-minted static admin tap (pre-flip static+user coexist) on the chat wire.
   const auth = loadSoleSpaceAuth(authDir(root))!;
@@ -809,10 +919,36 @@ try {
     const up2 = await cotal(["up", "-d", "--user-auth", "--idp", base, "--server", server2], { cwd: root2, env });
     check("with no sign-in, up starts the other members and names cotal login first",
       up2.status === 4 && field(up2.out, "Native code", "AUTH_REQUIRED") && plain(up2.out).includes(`\nNext\n  cotal login --idp ${base}, then`), up2.out);
+    const scopedUp = ["up", "--root", root2, "--space", SPACE, "--seat-cap", "3", "--json"];
+    check("the first partial start names the confirmed absence in its summary", up2.status === 4 && plain(up2.out).replace(/\s+/g, " ").includes("started its other members; no user is signed in for this space"));
+    // An empty directory in place of the cache makes the local read fail without creating a session.
+    const cacheDir = join(home2, "idp-sessions.json");
+    mkdirSync(cacheDir, { mode: 0o700 });
+    try {
+      const unreadable = await cotal(scopedUp, { cwd: home2, env });
+      const envelope = JSON.parse(unreadable.out.split("\n").find(line => line.startsWith("{")) ?? "null");
+      check("a reused stack with unreadable sign-in state does not report a missing login or grant", unreadable.status === 4 && envelope?.error?.code === "OPERATION_PARTIAL"
+        && envelope.error.message.includes("already running and were reused; this machine's login for the space could not be read")
+        && !envelope.error.message.includes("no signed-in, granted login exists") && !existsSync(managerPid));
+    } finally { rmdirSync(cacheDir); }
+    const partial = await cotal(scopedUp, { cwd: home2, env });
+    const retryUp = /then run `cotal ([^`]+)` again/.exec(partial.out)?.[1];
+    const copiedUp = retryUp === scopedUp.join(" ") ? await cotal(retryUp.split(" "), { cwd: home2, env }) : undefined;
+    check("the sign-in retry from another folder keeps the selected stack, manager seat cap and JSON receipt",
+      partial.status === 4 && copiedUp?.status === 4 && copiedUp.out.includes(`\"space\":\"${SPACE}\"`) && copiedUp.out.includes("AUTH_REQUIRED") && !existsSync(managerPid), partial.out);
     const refusedStart = await cotal(["manager", "start"], { cwd: root2, env });
     const refusedText = plain(refusedStart.out);
     check("manager start with no sign-in exits 2 under a Mesh: heading with AUTH_REQUIRED, and Next signs in, then starts it",
       refusedStart.status === 2 && refusedText.includes(`Mesh: ${SPACE}\n`) && field(refusedStart.out, "Code", "AUTH_REQUIRED") && refusedText.includes(`cotal login --idp ${base}, then \`cotal manager start\``), refusedStart.out);
+    for (const words of [["manager", "start"], ["service", "restart", "manager"]]) {
+      const scoped = await cotal([...words, "--space", SPACE, "--dry-run", "--json"], { cwd: root2, env });
+      const retry = /then `cotal ([^`]+)`/.exec(scoped.out)?.[1];
+      const copied = retry === [...words, "--space", SPACE, "--dry-run", "--json"].join(" ")
+        ? await cotal(retry.split(" "), { cwd: root2, env }) : undefined;
+      check(`${words.join(" ")} after sign-in keeps the requested space and JSON preview`, scoped.status === 2 && copied?.status === 2 && copied.out.includes("AUTH_REQUIRED") && copied.out.includes(`\"space\":\"${SPACE}\"`), scoped.out);
+    }
+    const withName = await cotal(["manager", "start", "--space", SPACE, "--name", "fixture", "--json"], { cwd: root2, env });
+    check("the sign-in remedy does not print a manager start stripped of its launch options", withName.status === 2 && withName.out.includes("retry the original command with all its options unchanged"), withName.out);
     const shown = await cotal(["service", "show", "manager"], { cwd: root2, env });
     check("…before anything was saved or launched",
       !refusedText.includes("saved manager") && !refusedText.includes("forgot manager") && shown.status === 2 && field(shown.out, "Code", "TARGET_NOT_FOUND") && !existsSync(managerPid), { start: refusedStart.out, show: shown.out });
@@ -851,13 +987,18 @@ try {
     const conflictError = (JSON.parse(conflictJson.out.split("\n").find((line) => line.startsWith("{")) ?? "null") as { error?: { code?: string; message?: string; remedy?: string } } | null)?.error;
     check("…and --json carries the same detail and remedy",
       conflictJson.status === 2 && conflictError?.code === "CONFLICT" && conflictError.message === modeConflict && conflictError.remedy === modeNext, conflictJson.out);
-    const teamFile = join(root2, "team.yaml");
+    const namedFile = "stopped team.yaml";
+    const teamFile = join(root2, namedFile);
     writeFileSync(teamFile, `apiVersion: cotal/v1\nkind: Mesh\nspace: ${SPACE}\nbroker:\n  servers: ${server2}\n  auth: user\n  idp: ${base}\nchannels:\n  general:\n    description: The general channel.\n`);
     const revokedBoot = await cotal(["team", "boot", teamFile], { cwd: root2, env });
     const revokedBootText = plain(revokedBoot.out);
     check("a team boot resuming it is refused AUTH_REQUIRED, exit 2, says nothing was started or written, and Next signs in at that IdP, then boots the team again",
       revokedBoot.status === 2 && field(revokedBoot.out, "Code", "AUTH_REQUIRED") && revokedBootText.includes("the IdP rejected this machine's sign-in, which has expired or was revoked; nothing was started or written") &&
-        !revokedBootText.includes("the manager was not attempted") && revokedBootText.includes(`cotal login --idp ${base}, then \`cotal team boot ${teamFile}\``), revokedBoot.out);
+        !revokedBootText.includes("the manager was not attempted") && revokedBootText.includes(`cotal login --idp ${base}, then `) && revokedBootText.includes(` team boot '${teamFile}'\``), revokedBoot.out);
+    const retryBoot = await cotal(["team", "boot", namedFile, "--json"], { cwd: root2, env });
+    const retryError = JSON.parse(retryBoot.out.split("\n").find((line) => line.startsWith("{")) ?? "null")?.error;
+    check("a stopped team's sign-in refusal keeps the quoted relative manifest and JSON output in its retry",
+      retryBoot.status === 2 && retryError?.code === "AUTH_REQUIRED" && retryError.remedy === `cotal login --idp ${base}, then \`cotal team boot '${namedFile}' --json\``, retryBoot.out);
     check("…before any effect: no broker answers and no manager runs", !(await isReachable(server2)) && !existsSync(managerPid), revokedBoot.out);
     const restarted = await cotal(["up"], { cwd: root2, env });
     check("a bare up of the stopped stack starts the other members and refuses the manager the same way",
@@ -874,7 +1015,7 @@ try {
     const revokedRestartText = plain(revokedRestart.out);
     check("with the sign-in revoked, manager restart over the running manager exits 2 with AUTH_REQUIRED, says the running manager was left running, and Next signs in at that IdP, then restarts it",
       revokedRestart.status === 2 && field(revokedRestart.out, "Code", "AUTH_REQUIRED") && revokedRestartText.includes(revokedRunning) && !revokedRestartText.includes("the manager was not attempted") &&
-        revokedRestartText.includes(`cotal login --idp ${base}, then \`cotal manager restart\``), revokedRestart.out);
+        revokedRestartText.includes(`cotal login --idp ${base}, then \`cotal manager restart --yes\``), revokedRestart.out);
     check("…before anything was stopped: the same manager still runs",
       readFileSync(managerPid, "utf8").trim() === String(pid2) && (() => { try { process.kill(pid2, 0); return true; } catch { return false; } })(), revokedRestart.out);
     deleteIdpSession(home2, base);
@@ -916,17 +1057,21 @@ try {
     const rootTb = await prepare(TB);
     const tbSandbox = second.roots.at(-1)!.sandbox;
     const serverTb = `nats://127.0.0.1:${await pickFreePort()}`;
-    const tbFile = join(rootTb, "team.yaml");
+    const tbFile = join(rootTb, "first team.yaml");
     writeFileSync(tbFile, `apiVersion: cotal/v1\nkind: Mesh\nspace: ${TB}\nbroker:\n  servers: ${serverTb}\n  auth: user\n  idp: ${base}\nchannels:\n  general:\n    description: The general channel.\n`);
-    const unprepared = await cotal(["team", "boot", tbFile], { cwd: rootTb, env });
-    check("a team boot of a root with no granted login is refused AUTH_REQUIRED, and Next grants the CLI with --full",
-      unprepared.status === 2 && field(unprepared.out, "Code", "AUTH_REQUIRED") && plain(unprepared.out).includes("then `cotal login`, then `cotal auth grant cli --sub <subject> --full`, then `cotal down`") && !existsSync(join(rootTb, ".cotal", "stack-controller.json")), unprepared.out);
-    const tbUp = await cotal(["up", "-d", "--user-auth", "--idp", base, "--server", serverTb], { cwd: rootTb, env });
+    const unprepared = await cotal(["team", "boot", tbFile, "--json"], { cwd: root3, env });
+    const error = JSON.parse(unprepared.out.split("\n").find((line) => line.startsWith("{")) ?? "null")?.error;
+    const prep = ["up", "--root", rootTb, "--space", TB, "--server", serverTb, "--user-auth", "--idp", base, "--no-manager"];
+    check("a first team boot from another project names its own preparation, grant, stop and quoted manifest retry",
+      unprepared.status === 2 && error?.code === "AUTH_REQUIRED" && [prep.join(" "), `login --idp ${base}`, `auth grant cli --sub <subject> --full --space ${TB}`,
+        `down --space ${TB}`, `team boot '${tbFile}' --json`].every((step) => error.remedy.includes(`cotal ${step}\``)) &&
+        error.remedy.includes(`cd ${rootTb} && cotal down`) && !existsSync(join(rootTb, ".cotal", "stack-controller.json")), unprepared.out);
+    const tbUp = await cotal(prep, { cwd: root3, env });
     const { sub: tbSub } = await establishIdpSession({ dir: home2, idpUrl: base, clientId: CLIENT_ID, onPrompt: (p: DeviceLoginPrompt) => approve(p.userCode) });
     const tbGrant = await cotal(["auth", "grant", "cli", "--sub", tbSub, "--full"], { cwd: rootTb, env });
     const tbDown = await cotal(["down", "--yes"], { cwd: rootTb, env, sandbox: tbSandbox });
     check("following it, up prepares the space, the grant it names succeeds, and down stops the stack",
-      tbUp.status === 4 && tbGrant.status === 0 && plain(tbGrant.out).includes("Actor grant stored") && tbDown.status === 0, { up: tbUp.out, grant: tbGrant.out, down: tbDown.out });
+      tbUp.status === 0 && tbGrant.status === 0 && plain(tbGrant.out).includes("Actor grant stored") && tbDown.status === 0, { up: tbUp.out, grant: tbGrant.out, down: tbDown.out });
     idpTokenUnavailable = true;
     const unconfirmed = await cotal(["team", "boot", tbFile], { cwd: rootTb, env });
     idpTokenUnavailable = false;
@@ -976,7 +1121,7 @@ try {
     const added = await cotal(["space", "add", "--file", bundleFile, "--root", joinRoot], { cwd: joinRoot, env: joinEnv });
     check("a participant under its own home registers the space from its bundle", added.status === 0, added.out);
     const { sub: joinSub } = await establishIdpSession({ dir: joinHome, idpUrl: base, clientId: CLIENT_ID, onPrompt: (p: DeviceLoginPrompt) => approve(p.userCode) });
-    const joinGrant = await cotal(["actor", "grant", "cli", "--sub", joinSub, "--full", "--scope", "spawn,run,role:default,supervise"], { cwd: hostRoot, env: hostEnv });
+    const joinGrant = await cotal(["actor", "grant", "cli", "--sub", joinSub, "--full", "--scope", "spawn,run,tags,role:default,supervise"], { cwd: hostRoot, env: hostEnv });
     check("the host grants the participant's signed-in CLI supervise", joinGrant.status === 0, joinGrant.out);
     const trusted = await cotal(["manager", "start", "--name", "joined"], { cwd: joinRoot, env: joinEnv });
     check("with NODE_EXTRA_CA_CERTS set, as docs/cli.mdx says, the participant's manager start comes up",
@@ -1064,7 +1209,7 @@ try {
     const revokedJoinRestartText = plain(revokedJoinRestart.out);
     check("with that sign-in revoked, the participant's manager restart exits 2 with AUTH_REQUIRED, says the running manager was left running, and Next signs in at that IdP, then restarts it",
       revokedJoinRestart.status === 2 && field(revokedJoinRestart.out, "Code", "AUTH_REQUIRED") && revokedJoinRestartText.includes("the IdP rejected this machine's sign-in, which has expired or was revoked; the running manager was left running") &&
-        revokedJoinRestartText.includes(`cotal login --idp ${base}, then \`cotal manager restart\``), revokedJoinRestart.out);
+        revokedJoinRestartText.includes(`cotal login --idp ${base}, then \`cotal manager restart --yes\``), revokedJoinRestart.out);
     check("…and leaves the running manager as it was", joinManagerRuns() && readFileSync(joinManagerPid, "utf8").trim() === joinRunningPid, revokedJoinRestart.out);
     await establishIdpSession({ dir: joinHome, idpUrl: base, clientId: CLIENT_ID, onPrompt: (p: DeviceLoginPrompt) => approve(p.userCode) });
     const joinStopped = await cotal(["manager", "stop", "--yes"], { cwd: joinRoot, env: joinEnv });
@@ -1114,18 +1259,28 @@ try {
   check("the controller stack starts with user auth", stackUp.status === 0 || stackUp.status === 4, stackUp.out);
   const stackDown = await cotal(["down", "--yes"]);
   check("down --yes stops the controller stack", stackDown.status === 0, stackDown.out);
+  const restartFlags = ["--user-auth", "--idp"];
+  const restartCommands = ["cotal", "pnpm cotal"].map((cli) => `\`${cli} up ${restartFlags.join(" ")} <auth base URL>\``);
   const resetPreview = await cotal(["reset", "space", STACK, "--dry-run"]);
+  const restart = restartCommands.find((command) => plain(resetPreview.out).includes(command));
   check("reset space --dry-run names the IdP trust and the actor ledger, and what a later up needs",
-    resetPreview.status === 0 && plain(resetPreview.out).includes("Removes the IdP trust and the actor ledger of this user-auth space, so every actor grant is lost. A later up needs `cotal up --user-auth --idp <auth base URL>`") && !resetPreview.out.includes("a later up starts it with a new identity"), resetPreview.out);
+    resetPreview.status === 0 && restart !== undefined && plain(resetPreview.out).includes("Removes the IdP trust and the actor ledger of this user-auth space, so every actor grant is lost.") && !resetPreview.out.includes("a later up starts it with a new identity"), resetPreview.out);
   const reset = await cotal(["reset", "space", STACK, "--yes"]);
   check("…and its receipt names them the same way",
-    reset.status === 0 && plain(reset.out).includes(`.cotal/auth/${spaceSegment(STACK)} (IdP trust and actor ledger)`) && plain(reset.out).includes("Removed the IdP trust and the actor ledger of this user-auth space") && !reset.out.includes("A later up creates a new local identity"), reset.out);
+    reset.status === 0 && restart !== undefined && plain(reset.out).includes(restart) && plain(reset.out).includes(`.cotal/auth/${spaceSegment(STACK)} (IdP trust and actor ledger)`) && plain(reset.out).includes("Removed the IdP trust and the actor ledger of this user-auth space") && !reset.out.includes("A later up creates a new local identity"), reset.out);
   const bareUp = await cotal(["up"]);
   check("a bare up then refuses and names --user-auth --idp, as the reset said",
-    bareUp.status === 1 && bareUp.out.includes("needs the IdP it trusts") && bareUp.out.includes("cotal up --user-auth --idp <auth base URL>"), bareUp.out);
+    bareUp.status === 1 && restart !== undefined && plain(bareUp.out).includes(restart) && bareUp.out.includes("needs the IdP it trusts"), bareUp.out);
+  const idpOnly = await cotal(["up", "--idp", base]);
+  check("adding only --idp still refuses before starting the broker",
+    idpOnly.status === 1 && idpOnly.out.includes("pair it with --user-auth") && !(await isReachable(SERVER)), idpOnly.out);
+  const restarted = await cotal(["up", ...restartFlags, base]);
+  check("the retry in the reset note starts the recorded user-auth broker and auth service",
+    (restarted.status === 0 || restarted.status === 4) && await isReachable(SERVER) && loadAuthServiceInfo(userAuthStateDir(root, STACK)) !== undefined, restarted.out);
 
   console.log(`\nUSER-AUTH LAUNCH SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
   if (fail) process.exitCode = 1;
+  }
 } catch (e) {
   fail++;
   console.error("  ✗ scenario threw:", e);

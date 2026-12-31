@@ -91,8 +91,9 @@ class ClosedStdioServerTransport implements Transport {
 }
 
 function content(result: ToolResult) {
-  const text = [{ type: "text" as const, text: result.text }];
-  return result.isError ? { content: text, isError: true as const } : { content: text };
+  const parts: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text" as const, text: result.text }];
+  for (const image of result.images ?? []) parts.push({ type: "image" as const, data: image.data, mimeType: image.mimeType });
+  return result.isError ? { content: parts, isError: true as const } : { content: parts };
 }
 
 function relayConfig(): AgentConfig {

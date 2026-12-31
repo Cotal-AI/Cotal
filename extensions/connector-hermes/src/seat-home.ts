@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { namedSeatHomeDir } from "@cotal-ai/core";
 
 const ILLEGAL = /[^A-Za-z0-9_-]/g;
 const tok = (s: string): string => s.trim().replace(ILLEGAL, "_").slice(0, 40) || "_";
@@ -33,6 +34,11 @@ export function hermesSeatHome(space: string, name: string): { root: string; hom
   return { root, home: join(root, "profiles", `cotal-${id}`) };
 }
 
+export function durableHermesHome(workspace: string, space: string, name: string) {
+  const root = namedSeatHomeDir(workspace, "hermes", space, name);
+  return { root, home: join(root, "profiles", `cotal-${seatId(space, name)}`) };
+}
+
 /**
  * Move a `--resume` fork left under the earlier layout, `<tmp>/cotal-hermes-<space>-<name>/profiles/cotal-<id>`,
  * to the seat's {@link hermesSeatHome}, so a relaunch under the same name continues that fork and still
@@ -54,3 +60,6 @@ export function moveLegacyHermesFork(space: string, name: string): string | unde
 
 /** The seat's record of a `--resume` fork, written by plugin/cotal/resume.py. */
 export const HERMES_FORK_RECORD = "cotal-resume.json";
+
+/** A local fork reference is not a native ID and never selects a source database. */
+export const isHermesForkRef = (value: string | undefined): value is `hfr1_${string}` => value !== undefined && /^hfr1_[A-Za-z0-9_-]{24}$/.test(value);

@@ -49,6 +49,7 @@ cell("renewal result matches every lifecycle, epoch, account and nkey echo", () 
     const creds = await mintCreds(auth, standingIdentities[name], name === "goalWriter" ? "goal-writer" : name === "sessionLedger" ? "session-ledger" : "remote-manager", {
       principal: { owner: bundleResult.owner, actor: name === "serve" ? remoteManagerActors(bundleRequest.instanceId).supervisor : actor },
       ...(name === "goalWriter" ? { goalWriter: { endpoint: "manager" } } : {}),
+    ...(name === "sessionLedger" ? { sessionLedger: { instanceId: bundleRequest.instanceId } } : {}),
       ...(name === "supervisor" || name === "executor" || name === "serve" ? { remoteManager: { instanceId: bundleRequest.instanceId, owner: bundleResult.owner, actor: name === "serve" ? remoteManagerActors(bundleRequest.instanceId).supervisor : actor } } : {}),
     });
     const token = jwtFromCreds(creds)!;

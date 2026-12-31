@@ -162,6 +162,56 @@ async function startBroker(tag: string, conf: string): Promise<{ log: string; ki
 }
 
 requireOpenssl();
+// Test dial options without opening a socket. A successful preflight alone does not
+// establish the options used for the operation that follows it.
+{
+  const optionCheck = `
+    import assert from "node:assert/strict";
+    import { registerHooks } from "node:module";
+    const url = ${JSON.stringify(import.meta.resolve("@nats-io/transport-node"))};
+    const stopped = new Error("fixture stops before opening a socket");
+    let options;
+    const connect = async (opts) => { options = opts; throw stopped; };
+    const key = Symbol.for("cotal.smoke.transport.connect");
+    globalThis[key] = connect;
+    const moduleSource = "export * from " + JSON.stringify(url) + "; export const connect = globalThis[Symbol.for('cotal.smoke.transport.connect')];";
+    const fixtureUrl = "data:text/javascript," + encodeURIComponent(moduleSource);
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier === "@nats-io/transport-node") return { url: fixtureUrl, shortCircuit: true };
+      return next(specifier, context);
+    } });
+    assert.equal((await import(fixtureUrl)).connect, connect);
+    const core = await import(${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)});
+    const calls = [
+      ["space history", core.clearSpaceHistory, {}],
+      ["channel history", core.clearChannel, { channel: "general" }],
+      ["registry seed", core.seedChannelRegistry, { file: { channels: { general: {} } } }],
+      ["registry read", core.readChannelRegistry, {}],
+      ["registry delete", core.deleteChannels, { channels: ["general"] }],
+      ["space picker list", core.listSpaces, {}],
+      ["space picker delete", core.deleteSpace, {}],
+    ];
+    const failures = [];
+    for (const [label, operation, extra] of calls) {
+      for (const tls of [true, false]) {
+        options = undefined;
+        try {
+          await assert.rejects(() => operation({ servers: "nats://127.0.0.1:4222", space: "scope", tls, ...extra }), (error) => error === stopped);
+          assert.equal(options?.tls !== undefined, tls);
+        } catch (error) { failures.push(label + " tls=" + tls + ": " + error.message); }
+      }
+    }
+    assert.deepEqual(failures, []);
+    const addresses = ["nats://127.0.0.1:4222", "nats://127.0.0.1:4223"];
+    await assert.rejects(() => core.clearSpaceHistory({ servers: addresses.join(", "), space: "scope", tls: true }), (error) => error === stopped);
+    assert.deepEqual(options.servers, addresses);
+    assert.deepEqual(options.tls, {});
+  `;
+  const r = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", optionCheck], {
+    encoding: "utf8", timeout: 15_000,
+  });
+  assert.equal(r.status, 0, `the operation's final dial carries TLS intent:\n${r.stdout}${r.stderr}`);
+}
 const auth = await createSpaceAuth(space);
 const creds = await mintCreds(auth, newIdentity(), "provisioner");
 const valid = mintCert("valid", "127.0.0.1", "IP:127.0.0.1,DNS:localhost");
@@ -288,6 +338,17 @@ await sleep(300);
     acceptedPlain.reply, /PONG/,
     `an OPEN plaintext broker should answer PING with PONG (no auth in the way); saw ${JSON.stringify(acceptedPlain.reply)}`,
   );
+  const namedDial = `
+    import assert from "node:assert/strict";
+    import { dialerFor } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+    const dial = (servers) => dialerFor(servers)({ servers, resolve: false, reconnect: false, timeout: 3000 });
+    const plain = await dial("nats://localhost:${openPlainPort}");
+    await plain.flush();
+    await plain.close();
+    await assert.rejects(() => dial("tls://localhost:${openPlainPort}"), /server does not support 'tls'/i);
+  `;
+  const namedControl = spawnSync(process.execPath, ["--dns-result-order=ipv4first", "--import", import.meta.resolve("tsx"), "--input-type=module", "-e", namedDial], { encoding: "utf8", timeout: 10_000 });
+  assert.equal(namedControl.status, 0, `a DNS TLS URL must refuse the plaintext listener that accepted the nats:// control:\n${namedControl.stdout}${namedControl.stderr}`);
   openPlain.kill();
   await sleep(300);
 
@@ -305,6 +366,19 @@ await sleep(300);
   assert.equal(openServed.fingerprint256, validMaterial.fingerprint256, "open-mode broker served a different leaf than the file on disk");
   openTls.kill();
   console.log(`  open mode: plaintext broker answered ${JSON.stringify(acceptedPlain.reply.replace(/\r\n/g, " "))}; TLS-required open listener refused cleartext and served the expected leaf`);
+}
+
+// Node rejects this reserved WebSocket port before delivering the socket to nats-core.
+{
+  const server = "wss://127.0.0.1:1";
+  const refused = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { dialerFor } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+    const servers = ${JSON.stringify(server)};
+    await assert.rejects(dialerFor(servers)({ servers, reconnect: false, timeout: 1500 }),
+      { name: "ConnectionError", message: /could not open a websocket to wss:\\/\\/127\\.0\\.0\\.1:1\\// });
+  `], { encoding: "utf8", timeout: 4000 });
+  assert.equal(refused.status, 0, `an early WebSocket refusal settles with its target:\n${refused.stderr}`);
 }
 
 // Required TLS must also survive the WebSocket transport's option boundary.
@@ -336,9 +410,26 @@ await sleep(300);
     const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))) };
     delete env.NODE_EXTRA_CA_CERTS;
     if (trust) env.NODE_EXTRA_CA_CERTS = leaf.certFile;
-    const code = `import { dialerFor } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
-      try { const nc = await dialerFor("wss://${host}:${wsPort}")({ servers: "wss://${host}:${wsPort}", tls: {}, reconnect: false, timeout: 3000 }); await nc.close(); console.log("ACCEPTED"); }
-      catch { console.log("REFUSED"); process.exitCode = 2; }`;
+    const code = `import assert from "node:assert/strict";
+      import { dialerFor } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+      const wsServer = "wss://${host}:${wsPort}", tcpServer = "nats://127.0.0.1:${tcpPort}";
+      let ws;
+      try { ws = await dialerFor(wsServer)({ servers: wsServer, tls: {}, timeout: 3000, maxReconnectAttempts: 1 }); }
+      catch { console.log("REFUSED"); process.exit(2); }
+      try {
+        const tcp = await dialerFor(tcpServer)({ servers: tcpServer, reconnect: false, timeout: 3000 });
+        try {
+          const reconnected = (async () => {
+            for await (const status of ws.status()) if (status.type === "reconnect") return true;
+            return false;
+          })();
+          await ws.reconnect();
+          assert.equal(await reconnected, true, "the WSS connection redials after a later TCP dial");
+          await ws.flush();
+          await tcp.flush();
+        } finally { await tcp.close(); }
+      } finally { await ws.close(); }
+      console.log("ACCEPTED");`;
     const child = spawnSync(process.execPath, ["--dns-result-order=ipv4first", "--import", import.meta.resolve("tsx"), "--input-type=module", "-e", code], { env, encoding: "utf8", timeout: 10000 });
     assert.equal(child.status, accepted ? 0 : 2, `WSS ${host}, trusted=${trust}: ${child.stderr}`);
     assert.equal(child.stdout.trim(), accepted ? "ACCEPTED" : "REFUSED", "native WSS trust and hostname result");

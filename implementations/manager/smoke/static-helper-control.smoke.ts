@@ -20,10 +20,11 @@ const { Manager } = await import("../dist/index.js");
 const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
 const here = dirname(fileURLToPath(import.meta.url)), repo = resolve(here, "../../..");
 const connector: Connector = {
-  kind: "connector", name: "static-helper-seat", requires: ["node"],
+  kind: "connector", name: "static-helper-seat", staticManagerInstanceRoutes: true, requires: ["node"],
   buildLaunch: o => ({ command: process.execPath, args: [join(here, "static-helper-seat.mjs")], env: {
     COTAL_SPACE: o.space, COTAL_SERVERS: String(o.servers), COTAL_CREDS: String(o.creds),
     COTAL_ID: String(o.id), COTAL_NAME: o.name, COTAL_LIFECYCLE_UID: String(o.lifecycleUid),
+    COTAL_MANAGER_INSTANCE: String(o.managerInstanceId ?? ""),
     COTAL_AGENT_FILE: String(o.configPath), COTAL_ACCEPTED_TOKEN: o.acceptedToken ?? "",
     COTAL_CAPABILITIES: (o.capabilities ?? []).join(","), COTAL_SUBSCRIBE: "", COTAL_ALLOW_SUBSCRIBE: "", COTAL_ALLOW_PUBLISH: "",
     HOME: process.env.HOME!, COTAL_HOME: process.env.COTAL_HOME!, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME!,

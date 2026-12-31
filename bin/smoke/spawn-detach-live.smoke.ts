@@ -21,11 +21,12 @@
  */
 import { execFile, spawn as spawnProc, spawnSync, type ChildProcess } from "node:child_process";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { assertScratchHeld, makeScratch } from "./_scratch.js";
+import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 
 /** Resolve once the child has actually exited (or immediately if it already has); bounded by ms. */
 const awaitExit = (p: ChildProcess, ms = 5000): Promise<void> =>
@@ -39,7 +40,11 @@ const awaitExit = (p: ChildProcess, ms = 5000): Promise<void> =>
 // finds its folder by walking up to the nearest one, and a home holding `.cotal` would answer.
 const scratch = makeScratch("cotal-detach-");
 const home = mkdtempSync(join(tmpdir(), "cotal-detach-home-"));
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 process.env.COTAL_HOME = home;
+// This Manager keeps its seat records here. In the real home their `.cotal` would stand above the scratch.
+process.env.COTAL_SEAT_ROOT = join(scratch, "seats");
+process.env.DO_NOT_TRACK = "1";
 
 const { parseCommandArgs, probeConnect, registry, CotalEndpoint, openSessionRail, EpEnvelopeError, eventChannel } = await import("@cotal-ai/core");
 const { connect } = await import("@nats-io/transport-node");
@@ -51,9 +56,15 @@ const TSX = join(import.meta.dirname, "..", "..", "node_modules", ".bin", "tsx")
 
 let pass = 0;
 const kids: ChildProcess[] = [];
+/** What the terminal of each launch printed, shown when a cell fails. */
+const terminals = new Map<string, string>();
 let releaseBroker: (() => void) | undefined;
 const ok = (name: string, cond: boolean, extra?: unknown) => {
-  if (!cond) throw new Error(`FAIL: ${name}${extra !== undefined ? ` — ${JSON.stringify(extra)}` : ""}`);
+  if (!cond) {
+    const last = [...terminals].at(-1);
+    if (last) console.error(`--- terminal of ${last[0]}\n${last[1].slice(-6000)}\n---`);
+    throw new Error(`FAIL: ${name}${extra !== undefined ? ` — ${JSON.stringify(extra)}` : ""}`);
+  }
   pass++;
   console.log(`  ✓ ${name}`);
 };
@@ -83,6 +94,11 @@ writeFileSync(
   join(workspaceRoot, ".cotal", "config.json"),
   JSON.stringify({ connectors: { e2e: { mcpServers: { alpha: { command: "true" }, beta: { command: "true" } } } } }),
 );
+// A project config that declares servers applies only in a folder the operator trusts. The trust
+// record lives in this suite's own config folder.
+process.env.XDG_CONFIG_HOME = join(home, "xdg");
+const { trustProject } = await import("@cotal-ai/workspace");
+trustProject(workspaceRoot);
 
 // The e2e connector: a REAL long-lived child (node keepalive) through the REAL pty runtime — no
 // Claude cold-start, but a genuine process the manager supervises and attach streams. The child
@@ -107,6 +123,9 @@ const e2eCon: Connector = {
   name: "e2e",
   requires: ["node"],
   supportsModelVariant: true,
+  // The Manager launches only a variant the catalog lists, and a persona that names no model uses
+  // the default row.
+  listModels: () => ({ models: [{ id: "fancy", isDefault: true, variants: [{ name: "high" }] }] }),
   supportsPrompt: true, // the suite spawns with --prompt; the contract is default-deny (#315)
   buildLaunch: (o) => {
     lastOpts = o;
@@ -232,6 +251,15 @@ try {
 
   mgr = new Manager({ space: SPACE, servers: SERVER, runtime: "pty", workspaceRoot });
   await mgr.start();
+  const { runtime } = mgr as unknown as { runtime: { spawn(name: string, ...rest: unknown[]): AgentHandle } };
+  const spawnSeat = runtime.spawn.bind(runtime);
+  runtime.spawn = (name, ...rest) => {
+    const handle = spawnSeat(name, ...rest);
+    terminals.delete(name);
+    terminals.set(name, "");
+    handle.attach().onData((data) => terminals.set(name, terminals.get(name)! + data.toString("utf8")));
+    return handle;
+  };
 
   // Exercise the real wrapper connectors through the CLI, manager and PTY, without provider calls.
   const fakeBin = join(workspaceRoot, "fake-bin");
@@ -250,7 +278,7 @@ try {
     const noModel = await hermesWithoutUv();
     ok("foreground Hermes without uv or a model reports both and gives a basic launch example",
       isCommandFailure(noModel) && noModel.code === "DEPENDENCY_UNAVAILABLE" && noModel.message.includes("needs uv on PATH")
-        && noModel.message.includes("needs a model") && noModel.remedy?.includes("spawn --harness hermes --no-events --model <model>") === true
+        && noModel.message.includes("needs a model") && noModel.remedy?.includes("spawn --harness hermes --model <model>") === true
         && !noModel.remedy.includes("then retry:"), noModel);
     const hasModel = await hermesWithoutUv(["--model", "test-model"]);
     ok("foreground Hermes with a model retains the missing-uv retry",
@@ -265,7 +293,8 @@ try {
         && !adopt.remedy.includes("then retry:"), adopt);
     delete process.env.COTAL_HERMES_ADOPT_HOME;
     const fixture = (name: string, body: string): void => writeFileSync(join(fakeBin, name), `#!${process.execPath}\n${body}\n`, { mode: 0o755 });
-    const errorLines = "console.error('harness error line 1: invalid provider key');console.error('harness error line 2: run auth login to reauthenticate');process.exit(1);";
+    const childErrors = ["invalid provider key", "run auth login to reauthenticate"];
+    const errorLines = childErrors.map(line => `console.error(${JSON.stringify(line)});`).join("") + "process.exit(1);";
     for (const name of ["codex", "opencode", "jcode", "hermes"]) fixture(name, errorLines);
     fixture("uv", "if(process.argv.includes('python')){console.log('0.19.0');process.exit(0)}const {spawnSync}=await import('node:child_process');const r=spawnSync('hermes',[],{stdio:'inherit'});process.exit(r.status??1);");
     process.env.PATH = `${fakeBin}:${previousPath ?? ""}`;
@@ -279,13 +308,63 @@ try {
       } catch (error) { return error; }
       return undefined;
     };
-    for (const harness of ["codex", "opencode"]) {
-      const error = await failedLaunch(harness, `failed_${harness}`);
-      ok(`${harness} immediate failure returns its own stderr`, isCommandFailure(error) && error.message.includes("run auth login to reauthenticate"), String(error));
-    }
+    const codexFailure = await failedLaunch("codex", "failed_codex");
+    const codexMessage = isCommandFailure(codexFailure) ? codexFailure.message : "";
+    ok("Codex reports the launch exit and explains why it withholds app-server output",
+      codexMessage.includes("failed_codex exited on launch") && codexMessage.includes("not logged because it can carry MCP server settings"), String(codexFailure));
+    ok("Codex keeps both child stderr lines out of the launch failure", childErrors.every(line => !codexMessage.includes(line)));
+    const opencodeFailure = await failedLaunch("opencode", "failed_opencode");
+    ok("OpenCode immediate failure returns its own stderr",
+      isCommandFailure(opencodeFailure) && opencodeFailure.message.includes("run auth login to reauthenticate"), String(opencodeFailure));
     fixture("opencode", "if(process.argv[2]==='--version'){console.log('1.2.0');process.exit(0)}" + errorLines);
     const serveFailure = await failedLaunch("opencode", "failed_serve");
-    ok("OpenCode serve failure returns child stderr rather than wrapper prose", isCommandFailure(serveFailure) && serveFailure.message.includes("run auth login to reauthenticate"), String(serveFailure));
+    const serveMessage = isCommandFailure(serveFailure) ? serveFailure.message : "";
+    const bootName = /boot log: .*[/\\](failed_serve\.[a-f0-9]+\.log)\./.exec(serveMessage)?.[1];
+    const bootPath = join(workspaceRoot, ".cotal", "opencode-boot", bootName ?? "");
+    ok("OpenCode serve failure identifies the exit and points to its private boot log",
+      !!bootName && serveMessage.includes("exited before its Cotal session was ready (code 1)") && serveMessage.includes(bootPath), serveMessage);
+    const bootOutput = readFileSync(bootPath, "utf8");
+    ok("OpenCode keeps both server errors in the owner-only boot log and out of the refusal",
+      (statSync(bootPath).mode & 0o777) === 0o600 && childErrors.every(line => bootOutput.includes(line) && !serveMessage.includes(line)));
+    const modelProbe = join(fakeBin, "model probe.md");
+    const slashModel = "deepseek-ai/DeepSeek-V3.2";
+    const modelList = [slashModel, "DeepSeek-V3.2", "gpt-6.2-sol", "persona-model", "unsafe;model", "org/unsafe;model"].map((model) => ({ model, provider: "Hugging Face", available: true }));
+    const listCommand = `if(process.argv[2]==='model'){console.log(JSON.stringify(${JSON.stringify({ provider: "Hugging Face", models: modelList.map(({ model }) => model), routes: modelList })}));process.exit(0)}`;
+    fixture("jcode", listCommand + errorLines);
+    const catalog = JSON.parse(await capture(() => run("models", ["--harness", "jcode", "--space", SPACE, "--json"])));
+    const listed = catalog.result.items[0].models.find(({ id }: { id: string }) => id === slashModel);
+    ok("Jcode lists the exact slash-bearing model ID", listed?.provider === "Hugging Face", listed);
+    const modelPersona = (model: string) => writeFileSync(modelProbe, `---\nname: model_probe\nrole: model_probe\nagent: jcode\nmodel: '${model}'\n---\nRespond only to test prompts.\n`);
+    const modelFailure = async (extra: string[] = []): Promise<unknown> => {
+      try { await capture(() => run("spawn", ["--file", modelProbe, "-d", "--space", SPACE, "--server", SERVER, "--cwd", fakeBin, "--no-events", ...extra])); }
+      catch (error) { return error; }
+    };
+    // A model prefixed with a provider is not an ID the catalog lists, so the spawn is refused
+    // before anything launches, and the refusal points at the catalog rather than at a retry command.
+    for (const [source, personaModel, model, extra] of [
+      ["persona", "fixture/persona-model", "fixture/persona-model", []],
+      ["flag", "fixture/persona-model", "cliproxy/gpt-6.2-sol", ["--harness", "jcode", "--model", "cliproxy/gpt-6.2-sol"]],
+      ["persona slash", `fixture/${slashModel}`, `fixture/${slashModel}`, []],
+      ["flag slash", "fixture/persona-model", `cliproxy/${slashModel}`, ["--harness", "jcode", "--model", `cliproxy/${slashModel}`]],
+      ["unsafe persona", "fixture/unsafe;model", "fixture/unsafe;model", []],
+      ["unsafe slash-bearing persona", "fixture/org/unsafe;model", "fixture/org/unsafe;model", []],
+    ] as const) {
+      modelPersona(personaModel);
+      const failure = await modelFailure([...extra]);
+      ok(`Jcode refuses the ${source} model with a provider prefix before launch, naming its catalog and suggesting no command`,
+        isCommandFailure(failure) && failure.outcome === "refused" && failure.message.includes(`jcode's catalog does not list model ${JSON.stringify(model)}`)
+          && failure.message.includes("`cotal models -H jcode` lists the models") && !failure.remedyIsCommand, failure);
+    }
+    const harness = join(import.meta.dirname, "../../extensions/connector-jcode/smoke/fake-jcode.mjs");
+    const modelLog = join(fakeBin, "model-harness.jsonl");
+    fixture("jcode", `${listCommand}process.env.FAKE_JCODE_LOG=${JSON.stringify(modelLog)};await import(${JSON.stringify(harness)});`);
+    modelPersona("fixture/persona-model");
+    const selected = await capture(() => run("spawn", ["--file", modelProbe, "--harness", "jcode", "--detach", "--space", SPACE, "--cwd", fakeBin, "--model", listed.id]));
+    const modelCalls = readFileSync(modelLog, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((e) => e.ev === "request" && e.frame?.req === "set_model");
+    ok("Jcode joins and receives the catalog ID verbatim even when its suffix is also listed",
+      joinedAs(selected, "model_probe") && modelCalls.length === 1 && modelCalls[0].frame.model === slashModel, { selected, modelCalls });
+    await capture(() => run("stop", ["--name", "model_probe", "--space", SPACE]));
+    fixture("jcode", errorLines);
     const originalCwd = process.cwd();
     const jcodeFailure = await (async () => {
       process.chdir(fakeBin);
@@ -300,10 +379,9 @@ try {
     ok("Jcode startup failure in a nested directory reports the full absolute path for a long workspace",
       !!logPath && isAbsolute(logPath) && logPath.startsWith(join(workspaceRoot, ".cotal", "jcode") + "/")
         && logPath.length > 240 && jcodeMessage.includes("startup_failed"), String(jcodeFailure));
-    const jcodeErrors = ["invalid provider key", "run auth login to reauthenticate"];
     const privateOutput = readFileSync(logPath!, "utf8");
     ok("Jcode retains both child errors in its owner-only log and not in the refusal",
-      (statSync(logPath!).mode & 0o777) === 0o600 && jcodeErrors.every((line) => privateOutput.includes(line) && !jcodeMessage.includes(line)), jcodeMessage);
+      (statSync(logPath!).mode & 0o777) === 0o600 && childErrors.every(line => privateOutput.includes(line) && !jcodeMessage.includes(line)), jcodeMessage);
     const hermesFailure = await failedLaunch("hermes", "failed_hermes", ["--model", "test-model"]);
     ok("Hermes gateway exit fails instead of reporting joined", isCommandFailure(hermesFailure) && hermesFailure.message.includes("run auth login to reauthenticate"), String(hermesFailure));
     // The stand-in gateway subscribes as the plugin does: with the bridge token derived from the
@@ -393,8 +471,8 @@ try {
   const pin = String(jsonRow?.instanceId);
   const portFlags = ["--space", SPACE, "--server", SERVER];
   const outsideEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
-  const fromOutside = (args: string[]) => new Promise<{ status: number | string | null; stdout: string; stderr: string }>((resolve) => execFile(process.execPath, [join(import.meta.dirname, "..", "dist", "cotal.js"), ...args], {
-    cwd: outside, env: { ...outsideEnv, HOME: outside, COTAL_HOME: join(outside, "home"), XDG_CONFIG_HOME: join(outside, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1" }, encoding: "utf8", timeout: 60_000,
+  const fromOutside = (args: string[], extraEnv?: NodeJS.ProcessEnv) => new Promise<{ status: number | string | null; stdout: string; stderr: string }>((resolve) => execFile(process.execPath, [join(import.meta.dirname, "..", "dist", "cotal.js"), ...args], {
+    cwd: outside, env: { ...outsideEnv, HOME: outside, COTAL_HOME: join(outside, "home"), XDG_CONFIG_HOME: join(outside, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1", ...extraEnv }, encoding: "utf8", timeout: 60_000,
   }, (error, stdout, stderr) => resolve({ status: error ? error.code ?? null : 0, stdout, stderr })));
   const remotePs = async () => {
     const row = await fromOutside(["ps", ...portFlags, "--on", pin, "--json"]);
@@ -414,6 +492,21 @@ try {
     noOp?.outcome === "no-op" && noOp?.result?.managerInstanceId === pin && noOp?.result?.attach?.endsWith(attachArgs), unpinned.stdout + unpinned.stderr);
   const afterRepeat = await remotePs();
   ok("the original lifecycle and process remain after both duplicate spawns", afterRepeat.length === 1 && afterRepeat[0]?.lifecycleUid === jsonRow?.lifecycleUid && afterRepeat[0]?.pid === jsonRow?.pid, afterRepeat);
+
+  const staleServer = `nats://127.0.0.1:${await freePort()}`;
+  const registered = await fromOutside(["meshes", "add", SPACE, "--root", outside, "--mode", "open", "--server", staleServer, "--force"]);
+  ok("the caller registers an offline broker for the space", registered.status === 0, registered.stderr);
+  const joined = await fromOutside([...repeat, "--plain"].map((arg) => arg === "bard" ? "joined-broker" : arg));
+  const joinedTarget = `joined-broker --space ${SPACE} --server ${SERVER} --on ${pin}`;
+  const printedCommand = (verb: string) => joined.stdout.split("\n").map((line) => line.trim().split(/\s{2,}/)[0] ?? "")
+    .find((command) => ["cotal", "pnpm cotal"].some((cli) => command.startsWith(`${cli} ${verb} `)));
+  ok("the joined receipt keeps the live broker and manager pin in both shortcuts despite the stale registration",
+    joined.status === 0 && joinedAs(joined.stdout, "joined-broker") && printedCommand("attach")?.endsWith(`attach ${joinedTarget}`) === true
+    && printedCommand("status")?.endsWith(`status ${joinedTarget}`) === true, joined.stdout + joined.stderr);
+  const joinedStatus = await fromOutside(printedCommand("status")!.replace(/^(?:pnpm )?cotal /, "").split(" "));
+  ok("the printed status command reaches the running agent from the stale registration",
+    joinedStatus.status === 0 && /Agent:\s+joined-broker/.test(joinedStatus.stdout) && /Process:\s+running/.test(joinedStatus.stdout), joinedStatus.stdout + joinedStatus.stderr);
+  await capture(() => run("stop", ["joined-broker", "--space", SPACE]));
 
   // B3 (#651, #905): a variant WITHOUT a model survives in the compact identity and JSON. The wide
   // continuation must not repeat it now that provenance lives in the identity row.
@@ -497,6 +590,19 @@ try {
   const psAfter = await capture(() => run("ps", ["--space", SPACE]));
   ok("ps is empty after stop", NO_AGENTS.test(psAfter), psAfter);
 
+  for (const [harness, role] of [["opencode", "research"], ["codex", "review"], ["claude", "assistant"]]) {
+    const guide = readFileSync(join(import.meta.dirname, `../../docs/connect-${harness}.mdx`), "utf8");
+    const example = /`\.cotal\/agents\/([\w-]+)\.md`[^\n]*\n\n```markdown\n([\s\S]+?)\n```[\s\S]+?^cotal spawn \1 --harness ([\w-]+) --detach$/m.exec(guide);
+    if (!example || example[3] !== harness) throw new Error(`The ${harness} guide must show how to create the persona before its detached launch`);
+    const [, persona, contents] = example;
+    writeFileSync(join(workspaceRoot, ".cotal", "agents", `${persona}.md`), `${contents}\n`);
+    // Use the suite harness to test catalog lookup against the real manager without native applications.
+    const name = `guide-${harness}`;
+    const launched = await capture(() => run("spawn", [persona, "--harness", "e2e", "--detach", "--no-events", "--space", SPACE, "--name", name]));
+    ok(`the ${harness} guide's persona launches by catalog name`, joinedAs(launched, name) && lastOpts?.role === role, launched);
+    await capture(() => run("stop", [name, "--space", SPACE]));
+  }
+
   // D — COTAL_DEFAULT_PERSONA supplies the persona for a bare detached spawn. The identity still
   // comes from --name, so this proves persona selection and identity override stay separate.
   {
@@ -560,6 +666,30 @@ try {
     }
   }
 
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const folder = join(workspaceRoot, "no-traverse");
+    const file = join(folder, "sample.md");
+    mkdirSync(folder, { mode: 0o700 });
+    writeFileSync(file, "---\nname: path-check\n---\nA sample persona.\n", { mode: 0o600 });
+    const args = ["--file", "./no-traverse/sample.md", "--detach", "--no-events", "--agent", "e2e", "--space", SPACE];
+    for (const [path, label] of [[folder, "its parent cannot be traversed"], [file, "the file cannot be read"]] as const) {
+      const mode = statSync(path).mode & 0o777;
+      chmodSync(path, path === folder ? 0o600 : 0o000);
+      try {
+        const failure = await capture(() => run("spawn", args))
+          .then(() => undefined, (error: unknown) => isCommandFailure(error) ? error : undefined);
+        ok(`managed spawn explains the persona permission problem when ${label}`,
+          failure?.outcome === "refused" && failure.code === "LIFECYCLE_BLOCKED" && exitCode(failure.outcome, failure.code) === 2 &&
+          failure.native?.code === "failed-precondition" && failure.native.outcome === "not-executed" &&
+          failure.message.includes(`cannot read persona: ${file} (EACCES) on the manager's host`) &&
+          failure.message.includes("the manager's account can read the file and traverse its parent directories") &&
+          lastOpts === undefined, failure);
+      } finally { chmodSync(path, mode); }
+    }
+    const psRefused = await capture(() => run("ps", ["--space", SPACE]));
+    ok("managed spawn permissions refusals leave ps empty", NO_AGENTS.test(psRefused), psRefused);
+  }
+
   // I — an agent whose process exits at once is a launch the manager reports failed. The CLI says so
   // with the manager's reason, OPERATION_FAILED, exit 5, never as an unknown outcome.
   {
@@ -574,6 +704,19 @@ try {
       isCommandFailure(failure) && failure.outcome === "failed" && failure.code === "OPERATION_FAILED" && exitCode(failure.outcome, failure.code) === 5, seen);
     ok("...with the manager's reason and the agent's last output",
       isCommandFailure(failure) && failure.message.includes("quitter exited on launch") && failure.message.includes("e2e-exit quits"), seen);
+    const intake = await openTelemetryIntake();
+    try {
+      const result = await fromOutside(["spawn", "poet", "--detach", "--no-events", "--harness", "e2e-exit", "--name", "telemetry-quitter", ...portFlags, "--on", pin, "--json"],
+        { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url });
+      const report = JSON.parse(result.stdout || "null");
+      await intake.waitForCommand();
+      const event = intake.received.find(row => row.event === "command" && row.command === "spawn");
+      ok("the built CLI keeps a failed launch and its terminal output in the local report", result.status === 5 && report?.error?.code === "OPERATION_FAILED" &&
+        report.error.cause?.code === "failed" && typeof report.error.cause.detail?.request?.goalId === "string" && report.error.message.includes("e2e-exit quits"));
+      ok("a confirmed launch failure reports fixed telemetry without terminal output or identifiers", event?.errorCode === "OPERATION_FAILED" &&
+        event.outcome === "error" && event.exitCode === 5 && event.errorMessage === "the manager confirmed the launch failed" && event.errorStack === null &&
+        !JSON.stringify(event).includes("e2e-exit quits") && !JSON.stringify(event).includes(pin));
+    } finally { intake.server.close(); }
     const psExited = await capture(() => run("ps", ["--space", SPACE]));
     ok("...and nothing is left running", NO_AGENTS.test(psExited), psExited);
   }
@@ -586,7 +729,10 @@ try {
   // validation under test is ever reached. The seed stays skipped so nothing npm-installs into
   // the sandbox either. Customers never see this state (the lockstep release publishes core +
   // connectors together).
-  const subEnv = { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: join(home, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1" };
+  const subEnv = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
+    COTAL_HOME: home, XDG_CONFIG_HOME: join(home, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1",
+  };
 
   {
     const retryConnector: Connector = { ...e2eCon, name: "retry-e2e", eventChannel };
@@ -744,28 +890,30 @@ try {
       }
       const before = attachCalls;
       // Forcing `isTTY` also turns the report's color on, so the receipt is read without it.
-      const fgOut = plain(await atTerminal(() => capture(() => run("spawn", ["poet", "--no-events", "--agent", "e2e", "--space", SPACE, "--name", "pane", "--on", on2]))));
+      const fgOut = plain(await atTerminal(() => capture(() => run("spawn", ["poet", "--no-events", "--agent", "e2e", "--space", SPACE, "--server", SERVER, "--name", "pane", "--on", on2]))));
       ok("a foreground launch on a runtime with no terminal joins and returns", joinedAs(fgOut, "pane"), fgOut);
       ok("and asks for no attach the detached launch did not also make", attachCalls - before === managerOwn, { foreground: attachCalls - before, detached: managerOwn });
       ok("nothing about it is partial", !/Partly completed|OPERATION_PARTIAL/.test(fgOut), fgOut);
       ok("its receipt names the runtime as streaming no terminal", /Runtime:\s+e2e-nostream [·-] no terminal stream/.test(fgOut), fgOut);
       ok("and says where the seat runs instead of claiming a view", /View:\s+not attached; the seat runs in the manager's e2e-nostream session/.test(fgOut), fgOut);
-      ok("its Next names what reaches the agent without a terminal", /watch --space/.test(fgOut) && /send -t pane/.test(fgOut), fgOut);
+      const scope = `--space ${SPACE} --server ${SERVER}`;
+      const scopedHints = (text: string) => text.includes(`watch ${scope}`) && text.includes(`send -t pane "<message>" ${scope}`);
+      ok("its Next reaches the launched seat's mesh without a terminal", scopedHints(fgOut), fgOut);
       ok("and says once that attach is not available here", /attach is not available here: the e2e-nostream runtime streams no terminal\./.test(fgOut), fgOut);
       const ptyJson = await capture(() => run("spawn", ["poet", "--detach", "--no-events", "--agent", "e2e", "--space", SPACE, "--name", "ptyseat", "--on", on1, "--json"]));
       ok("a pty manager reports the terminal it does have, so nothing skips its attach", (JSON.parse(ptyJson) as { result: { streamsTerminal: boolean | null } }).result.streamsTerminal === true, ptyJson);
       // And `attach` on such a seat refuses once, by the runtime's own guidance, naming what does
       // reach it — never "inspect and reattach", which that runtime cannot do either.
       let refusal: { code?: string; message?: string; remedy?: string } | undefined;
-      try { await run("attach", ["pane", "--space", SPACE, "--on", on2, "--no-reconnect"]); }
+      try { await run("attach", ["pane", "--space", SPACE, "--server", SERVER, "--on", on2, "--no-reconnect"]); }
       catch (e) { refusal = e as { code?: string; message?: string; remedy?: string }; }
       const said = { code: refusal?.code, message: refusal?.message, remedy: refusal?.remedy };
       ok("attach on that seat is refused UNSUPPORTED, not as a lifecycle condition to retry", refusal?.code === "UNSUPPORTED", said);
       ok("the refusal carries the runtime's own guidance", /e2e-nostream runtime: watch this agent where it runs/.test(refusal?.message ?? ""), said);
-      ok("and its Next names the mesh, never a reattach", /send -t pane/.test(refusal?.remedy ?? "") && !/reattach/.test(refusal?.remedy ?? ""), said);
+      ok("and its Next names the seat's space and broker, never a reattach", scopedHints(refusal?.remedy ?? "") && !/reattach/.test(refusal?.remedy ?? ""), said);
       for (const name of ["pane", "pane2", "ptyseat"]) await capture(() => run("stop", ["--name", name, "--space", SPACE]));
     } finally {
-      await mgr2.stop().catch(() => {});
+      await mgr2.stop({ withAgents: true }).catch(() => {});
     }
   }
 
@@ -863,7 +1011,7 @@ try {
       for (const name of ["oldpane0", "oldpane1", "oldpane2", "oldpane3", "brokenseat"]) await capture(() => run("stop", ["--name", name, "--space", SPACE]));
     } finally {
       process.exitCode = exitBefore;
-      await mgr3.stop().catch(() => {});
+      await mgr3.stop({ withAgents: true }).catch(() => {});
     }
   }
 
@@ -901,6 +1049,13 @@ try {
     assertScratchHeld(callerRoot, "resume probe caller");
     mkdirSync(join(resumeRoot, "offline"));
     mkdirSync(join(transcriptRoot, "projects", "synthetic"), { recursive: true });
+    // Another account's Claude leaves a folder and a transcript this account can't read (#11776).
+    const unreadableProject = process.platform !== "win32" && process.getuid?.() !== 0
+      ? join(transcriptRoot, "projects", "unreadable") : undefined;
+    if (unreadableProject) {
+      mkdirSync(unreadableProject, { mode: 0o000 });
+      writeFileSync(join(transcriptRoot, "projects", "synthetic", "22222222-2222-4333-8444-555555555555.jsonl"), "{}\n", { mode: 0o000 });
+    }
     const heldId = "11111111-2222-4333-8444-555555555555";
     const unheldId = "99999999-2222-4333-8444-555555555555";
     writeFileSync(join(transcriptRoot, "projects", "synthetic", `${heldId}.jsonl`), '{"type":"user","message":{"role":"user","content":"synthetic carry probe"}}\n');
@@ -910,9 +1065,14 @@ try {
     await new Promise<void>((resolve) => tarpit.listen(0, "127.0.0.1", resolve));
     const address = tarpit.address();
     if (!address || typeof address === "string") throw new Error("resume probe listener has no TCP address");
-    const childRun = (args: string[]): Promise<{ status: number | null; out: string; stdout: string; stderr: string }> => new Promise((resolve) => {
+    const intake = await openTelemetryIntake();
+    const childRun = (args: string[], measure = false): Promise<{ status: number | null; out: string; stdout: string; stderr: string }> => new Promise((resolve) => {
+      // Telemetry uses the OS home, not COTAL_HOME. Its .cotal would capture the implicit
+      // caller when RUNNER_TEMP is under the runner's home, and write outside the fixture.
+      const env = { ...subEnv, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, CLAUDE_CONFIG_DIR: transcriptRoot,
+        ...(measure ? { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url } : {}) };
       const child = spawnProc(TSX, [join(import.meta.dirname, "..", "cotal.ts"), ...args], {
-        cwd: callerRoot, env: { ...subEnv, CLAUDE_CONFIG_DIR: transcriptRoot }, stdio: ["ignore", "pipe", "pipe"],
+        cwd: callerRoot, env, stdio: ["ignore", "pipe", "pipe"],
       });
       kids.push(child);
       let out = "";
@@ -928,14 +1088,38 @@ try {
       ok("resume probe records its own offline broker", added.status === 0, added.out);
       const cleared = await childRun(["use", "--clear"]);
       ok("resume probe leaves the target to registry resolution", cleared.status === 0, cleared.out);
-      const on = (mgr as unknown as { managerInstanceId: string }).managerInstanceId;
+      const live = mgr as unknown as { managerInstanceId: string; managerStatusData(...args: unknown[]): object };
+      const on = live.managerInstanceId;
+      const here = await childRun(["spawn", "--detach", "--harness", "claude", "--space", SPACE, "--resume", heldId, "--json"]);
+      const sent = JSON.parse(here.stdout || "null");
+      ok("a resume without --on goes to the one Manager on this computer, which refuses a harness it does not have",
+        here.status === 2 && sent?.outcome === "refused" && sent.error?.code === "LIFECYCLE_BLOCKED" && sent.target?.managerInstanceId === on
+        && typeof sent.target?.requestId === "string" && !here.out.includes("carried session"), here);
+      // From here on the Manager says that it runs on another computer.
+      const answer = live.managerStatusData.bind(live);
+      live.managerStatusData = (...args) => ({ ...answer(...args), machine: "0".repeat(64) });
       for (const [harness, status, code] of [["claude", 1, "USAGE_INVALID"], ["no-such-connector", 2, "DEPENDENCY_UNAVAILABLE"]] as const) {
         const result = await childRun(["spawn", "--detach", "--harness", harness, "--space", SPACE, "--resume", heldId, "--json"]);
         const envelope = JSON.parse(result.stdout || "null");
         ok(`detached ${harness} resume writes a refusal envelope before sending a launch`,
           result.status === status && result.stderr === "" && envelope?.outcome === "refused" && envelope.error?.code === code
-          && envelope.target?.requestId === undefined && (harness !== "claude" || envelope.error?.remedy === "pass --on <instance>"), result);
+          && envelope.target?.requestId === undefined && (harness !== "claude" || envelope.error?.remedy === `pass --on ${on}`), result);
       }
+      const shortId = "fixture-local-session", title = "fixture session title";
+      writeFileSync(join(transcriptRoot, "projects", "synthetic", `${shortId}.jsonl`), JSON.stringify({ type: "custom-title", customTitle: title }) + "\n");
+      for (const selector of [shortId, title]) {
+        const before = intake.received.length;
+        const result = await childRun(["spawn", "--detach", "--harness", "claude", "--space", SPACE, "--resume", selector, "--json"], true);
+        await intake.waitForCommand(before);
+        const events = intake.received.slice(before).filter(event => event.event === "command");
+        ok("local transcript selection keeps its details in the refusal and out of the command event",
+          result.status === 1 && result.stdout.includes(shortId) && events.length === 1 && events[0]?.command === "spawn" &&
+          events[0].errorCode === "USAGE_INVALID" && events[0].errorMessage === null && events[0].errorStack === null &&
+          !JSON.stringify(events).includes(shortId) && !JSON.stringify(events).includes(title));
+      }
+      const settings = join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json");
+      ok("resume telemetry stays in the disposable OS home", statSync(settings).isFile());
+      assertScratchHeld(callerRoot, "resume probe caller after telemetry");
       for (const [label, id, explicit, expected] of [
         ["held implicit", heldId, false, 2],
         ["unheld implicit", unheldId, false, 2],
@@ -949,17 +1133,19 @@ try {
         ok(`${label} resume does not repeat the registry sweep`, probes === expected, { probes, expected });
       }
     } finally {
+      intake.server.close();
       const { removeMesh } = await import("@cotal-ai/workspace");
       removeMesh("resume-offline");
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => tarpit.close(() => resolve()));
+      if (unreadableProject) chmodSync(unreadableProject, 0o700);
       rmSync(resumeRoot, { recursive: true, force: true });
     }
   }
 
   console.log(`\nspawn-detach live e2e: ${pass} checks passed`);
 } finally {
-  await mgr?.stop().catch(() => {});
+  await mgr?.stop({ withAgents: true }).catch(() => {});
   console.log("spawn-detach:live manager-stop-returned");
   await Promise.all(kids.map((k) => {
     k.kill("SIGKILL");

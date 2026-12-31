@@ -400,7 +400,7 @@ try {
   const key11 = await until(() => dropper.agent.inboxKeys().find((k) => k === sent11.msg.id));
   await stopDaemon();
   const takeRail = await silentResponder(takeServeFilter(space), TAKE_ROUTE, () => true);
-  const waitMs11 = 8000;
+  const waitMs11 = 20_000;
   const started11 = Date.now();
   const read11 = dropper.agent.takeChosen("all", (preview) => preview.filter((i) => i.recvKey === key11), waitMs11);
   const asked11 = await takeRail.received;
@@ -543,6 +543,32 @@ try {
     await until(() => sender.agent.ep.getRoster().some((p) => p.card.id === h.id), 8000);
     return h;
   };
+
+  const overviewHolder = await holderOf("overview_holder", "overviewrole");
+  const overviewCall = await gatewayFor(overviewHolder);
+  for (const attention of ["open", "focus"] as const) {
+    await overviewHolder.agent.setAttention(attention);
+    const sent = await run({ role: "overviewrole", text: `unseen ${attention} role body` });
+    const seq = Number(/seq (\d+)/.exec(sent.text)?.[1]);
+    check(`the ${attention} role request is held, not yet visible`,
+      await until(() => overviewHolder.agent.inboxPreview().length - overviewHolder.agent.peekInbox().length === 1) === true);
+    const overview = await overviewCall("cotal_overview");
+    check(`overview reports only the ${attention} held role count`, overview.text.includes("1 role request waiting") &&
+      !overview.text.includes("role body") && !overview.text.includes(sender.id), overview);
+    const status = await run({ seq });
+    const cancelled = await run({ seq, cancel: true });
+    check(`the ${attention} sender can still cancel after overview`, status.text.includes("is waiting") &&
+      cancelled.text.startsWith(`Cancelled request seq ${seq}`), { status, cancelled });
+    const after = await overviewCall("cotal_inbox");
+    check(`the cancelled ${attention} role body never reaches the inbox tool result`,
+      !after.text.includes("role body") && overviewHolder.agent.inboxKeys().length === 0, after);
+    const next = await run({ role: "overviewrole", text: `normal ${attention} role body` });
+    check(`a second ${attention} role request reaches the holder`, !next.isError &&
+      await until(() => overviewHolder.agent.inboxPreview().length - overviewHolder.agent.peekInbox().length === 1) === true);
+    await overviewCall("cotal_overview");
+    const shown = await overviewCall("cotal_inbox");
+    check(`cotal_inbox can still take and show a role request after ${attention} overview`, shown.text.includes(`normal ${attention} role body`), shown);
+  }
 
   // ── 13. a held request waiting out its retry wakes nothing ────────────────────────────────
   console.log("[13] a role request waiting out a take nobody could decide wakes nothing until the wait ends");

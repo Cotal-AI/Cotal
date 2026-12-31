@@ -1,0 +1,2 @@
+# A shared OpenCode seat that was stopped reopens with the rights it has now, and only as itself.
+smoke:opencode-shared-wake

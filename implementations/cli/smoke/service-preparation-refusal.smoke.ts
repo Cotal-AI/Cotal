@@ -85,7 +85,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createSpaceAuth } from "@cotal-ai/core";
 import { createSuite, freePort } from "@cotal-ai/smoke-kit";
-import { authDir, loopbackListeners, recordMesh, saveSpaceAuth, spaceKey } from "@cotal-ai/workspace";
+import { authDir, loopbackListeners, recordMesh, saveSpaceAuth, spaceKey, userAuthStateDir } from "@cotal-ai/workspace";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 const LINEAR = join(import.meta.dirname, "..", "..", "linear", "dist", "index.js");
@@ -110,18 +110,42 @@ process.on("exit", () => rmSync(home, { recursive: true, force: true }));
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
 const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" };
 const run = (args: string[], extra: NodeJS.ProcessEnv = {}) => {
-  const r = spawnSync(process.execPath, [BIN, ...args, ...(args.includes("--json") ? [] : ["--json"])], { cwd: root, env: { ...env, ...extra }, encoding: "utf8", timeout: 120_000 });
+  const r = spawnSync(process.execPath, [BIN, ...args, ...(args.includes("--json") || args.includes("--plain") ? [] : ["--json"])], { cwd: root, env: { ...env, ...extra }, encoding: "utf8", timeout: 120_000 });
   let envelope: Envelope | undefined;
   try { envelope = JSON.parse(r.stdout) as Envelope; } catch { envelope = undefined; }
   return { status: r.status, stdout: r.stdout, stderr: r.stderr, envelope };
 };
 const shown = (r: ReturnType<typeof run>) => ({ status: r.status, stdout: r.stdout.slice(0, 900), stderr: r.stderr.slice(0, 600) });
 
+{
+  const project = mkdtempSync(join(home, "login-project-")), localHome = mkdtempSync(join(home, "login-home-"));
+  const local = { COTAL_HOME: localHome }, space = "login-read";
+  const prep = run(["space", "create", space, "--root", project], local);
+  check("prepare the isolated Manager login fixture", prep.status === 0, shown(prep));
+  const dir = userAuthStateDir(project, space), idp = "http://127.0.0.1:8000/auth";
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, "idp.json"), JSON.stringify({ ver: 1, url: idp, issuer: idp, audience: space, jwksUri: `${idp}/jwks` }), { mode: 0o600, flag: "wx" });
+  const words = ["manager", "start", "--space", space, "--dry-run", "--json"];
+  const absent = run(words, local);
+  check("an absent login still names the pinned provider", absent.status === 2 && absent.envelope?.error?.remedy?.includes(`cotal login --idp ${idp}`) === true);
+  const cache = join(localHome, "idp-sessions.json");
+  writeFileSync(cache, "{", { mode: 0o600, flag: "wx" });
+  const broken = run(words, local), error = broken.envelope?.error;
+  check("a damaged login cache still refuses the Manager start and remains unchanged", broken.status === 2 && error?.code === "AUTH_REQUIRED" && error.message.includes("could not be read") && readFileSync(cache, "utf8") === "{");
+  check("unreadable login state calls for a local read repair before the original retry", error?.remedy?.includes("readable") === true && !error.remedy.includes("cotal login") && error.remedy.includes(words.join(" ")));
+}
+
 const created = run(["space", "create", "b1", "--root", root]);
 check("rig: the space is prepared and not started", created.status === 0, shown(created));
 const added = run(["service", "add", "mymgr", "--preset", "manager", "--root", root, "--runtime", "pty", "--space", "b1"]);
 check("rig: the manager preset is saved without starting anything", added.status === 0 && added.envelope?.outcome === "ok", shown(added));
 
+for (const format of ["--json", "--plain"]) {
+  const absent = run(["service", "start", "web", "--space", "b1", "--no-open", "--dry-run", format]);
+  const next = format === "--json" ? absent.envelope?.error?.remedy ?? "" : absent.stderr;
+  check(`a missing dashboard start preview offers only a catalog read in ${format}`, absent.status === 2 && next.includes(`service --space b1 ${format}`)
+    && !next.includes("ext add") && !next.includes("service start web"), shown(absent));
+}
 const first = run(["service", "start", "mymgr", "--space", "b1"]);
 check("rig: the start reached allocation; the binary is a verified entry for an adapter launch", first.envelope?.error?.code !== "UNSUPPORTED", shown(first));
 const instance = first.envelope?.target?.instanceId;
@@ -145,9 +169,30 @@ const workerAdded = run(["service", "add", "worker", "--file", workerFile, "--sp
 const neverRestarted = run(["service", "restart", "worker", "--space", "b1", "--yes"]);
 check("restart with no recorded instance refuses and names the first start of this service in this space",
   workerAdded.status === 0 && neverRestarted.status === 2 && neverRestarted.envelope?.outcome === "refused" && neverRestarted.envelope.error?.code === "TARGET_NOT_FOUND" && neverRestarted.envelope.error.remedy === "cotal service start worker --space b1", shown(neverRestarted));
-const firstPreview = run(["service", "start", "worker", "--space", "b1", "--foreground", "--dry-run"]);
-check("the advised start can allocate the first instance, and preview changes nothing",
-  firstPreview.status === 0 && firstPreview.envelope?.result?.newInstanceWouldBeAllocated === true && firstPreview.envelope.result.allocated === false && firstPreview.envelope.result.signalled === false, shown(firstPreview));
+const restartPreview = run(["service", "restart", "worker", "--space", "b1", "--dry-run", "--json"]);
+const previewRemedy = restartPreview.envelope?.error?.remedy;
+const expectedPreviewRemedy = "cotal service start worker --space b1 --dry-run --json";
+check("a restart preview with no recorded instance preserves preview and JSON in its remedy",
+  restartPreview.status === 2 && restartPreview.envelope?.outcome === "refused" && restartPreview.envelope.error?.code === "TARGET_NOT_FOUND" &&
+  previewRemedy === expectedPreviewRemedy, shown(restartPreview));
+const firstPreview = previewRemedy === expectedPreviewRemedy ? run(previewRemedy.split(" ").slice(1)) : undefined;
+check("following the start preview remedy succeeds without allocating or signalling",
+  firstPreview?.status === 0 && firstPreview.envelope?.result?.newInstanceWouldBeAllocated === true && firstPreview.envelope.result.allocated === false && firstPreview.envelope.result.signalled === false, firstPreview && shown(firstPreview));
+const plainPreview = run(["service", "restart", "worker", "--space", "b1", "--dry-run", "--plain"]);
+check("a plain restart preview keeps both flags in the printed Next command",
+  plainPreview.status === 2 && ["cotal", "pnpm cotal"].some((cli) => plainPreview.stderr.split("\n").some((line) =>
+    line.trim() === `${cli} service start worker --space b1 --dry-run --plain`)), shown(plainPreview));
+const foregroundPreview = run(["service", "start", "worker", "--space", "b1", "--foreground", "--dry-run"]);
+check("a valid foreground start preview predicts the first instance and changes nothing",
+  foregroundPreview.status === 0 && foregroundPreview.envelope?.result?.newInstanceWouldBeAllocated === true && foregroundPreview.envelope.result.allocated === false && foregroundPreview.envelope.result.signalled === false && foregroundPreview.envelope.warnings?.length === 0, shown(foregroundPreview));
+const idleExitPreviewArgs = ["service", "start", "worker", "--space", "b1", "--foreground", "--idle-exit", "5", "--dry-run"];
+const idleExitPreview = run(idleExitPreviewArgs);
+check("a process start preview with the manager-only idle timeout completes and predicts no allocation",
+  idleExitPreview.status === 0 && idleExitPreview.envelope?.outcome === "ok" && idleExitPreview.envelope.result?.newInstanceWouldBeAllocated === false && idleExitPreview.envelope.result.allocated === false && idleExitPreview.envelope.result.signalled === false && idleExitPreview.envelope.warnings?.some((warning) => warning.code === "USAGE_INVALID" && warning.message.includes("Remove `--idle-exit` and its value")) === true, shown(idleExitPreview));
+const plainIdleExitPreview = run([...idleExitPreviewArgs, "--plain"]);
+const afterIdleExitPreview = run(["service", "status", "worker", "--space", "b1"]);
+check("the plain preview explains the refusal and neither preview leaves an instance",
+  plainIdleExitPreview.status === 0 && plainIdleExitPreview.stdout.includes("would not be allocated") && plainIdleExitPreview.stderr.includes("belongs to the manager") && afterIdleExitPreview.status === 0 && afterIdleExitPreview.envelope?.result?.instanceId === null && afterIdleExitPreview.envelope.result.recordedState === "not started", { plain: shown(plainIdleExitPreview), status: shown(afterIdleExitPreview) });
 const firstWorker = run(["service", "start", "worker", "--space", "b1"]);
 const secondWorker = run(["service", "start", "worker", "--new-instance", "--space", "b1"]);
 const [one, two] = [firstWorker, secondWorker].map((r) => r.envelope?.target?.instanceId);
@@ -156,10 +201,14 @@ const ambiguous = run(["service", "status", "worker", "--space", "b1"]);
 const ambiguousNext = ambiguous.envelope?.error?.remedy ?? "";
 check("a bare status with two records is TARGET_AMBIGUOUS, exit 2, naming each with its state",
   ambiguous.status === 2 && ambiguous.envelope?.error?.code === "TARGET_AMBIGUOUS" && [one, two].every((id) => new RegExp(`${id} \\(\\w+\\)`).test(ambiguousNext)), shown(ambiguous));
-check("its Next names the remove --instance command for each stopped record", [one, two].every((id) => ambiguousNext.includes(`cotal service remove worker --instance ${id} --space b1 --yes`)), ambiguous.envelope?.error);
+const choices = ambiguousNext.match(/`cotal service remove [^`]+`/g) ?? [];
+check("each stopped record has its own removal choice, never a chain of confirmed removals", choices.length === 2 && ambiguousNext.includes(choices.join(" or ")) && [one, two].every((id) => choices.includes(`\`cotal service remove worker --instance ${id} --space b1 --yes\``)), ambiguous.envelope?.error);
 const unconfirmed = run(["service", "remove", "worker", "--instance", String(two), "--space", "b1"]);
 const confirm = unconfirmed.envelope?.error?.remedy?.match(/^confirm with `cotal (.+)`$/)?.[1];
 check("remove --instance in a script needs --yes and its confirmation keeps --json", unconfirmed.status === 1 && unconfirmed.envelope?.error?.code === "USAGE_INVALID" && confirm === `svc remove worker --space b1 --instance ${two} --yes --json`, shown(unconfirmed));
+const unconfirmedPlain = run(["service", "remove", "worker", "--instance", String(two), "--space", "b1", "--plain", "--no-input"]);
+const confirmPlain = unconfirmedPlain.stderr.match(/`(?:pnpm )?cotal (svc remove [^`]+)`/)?.[1];
+check("a plain remove --instance confirmation keeps both the instance and --plain", unconfirmedPlain.status === 1 && confirmPlain === `svc remove worker --space b1 --instance ${two} --yes --plain`, shown(unconfirmedPlain));
 const cleared = run(confirm?.split(" ") ?? []);
 check("remove --instance forgets that stopped record, exit 0", cleared.status === 0 && cleared.envelope?.result?.kind === "service-instance-record-removed" && cleared.envelope.result.instanceId === two, shown(cleared));
 const again = run(["service", "remove", "worker", "--instance", String(two), "--space", "b1", "--yes"]);
@@ -211,7 +260,7 @@ check("service show lists the reference by name", shownText.status === 0 && /Env
 const envRemoved = run(["service", "remove", "envsvc", "--space", "b1", "--yes"]);
 check("rig: the definition is forgotten", envRemoved.status === 0, shown(envRemoved));
 const gone = run(["service", "show", "envsvc", "--space", "b1"]);
-check("service show of a definition that is not saved is TARGET_NOT_FOUND, exit 2, naming where the saved ones are", gone.status === 2 && gone.envelope?.error?.code === "TARGET_NOT_FOUND" && gone.envelope.error.remedy === "see the saved definitions with `cotal service --space b1`", shown(gone));
+check("service show of a definition that is not saved is TARGET_NOT_FOUND, exit 2, naming where the saved ones are", gone.status === 2 && gone.envelope?.error?.code === "TARGET_NOT_FOUND" && gone.envelope.error.remedy === "see the saved definitions with `cotal service --space b1 --json`", shown(gone));
 
 // A readiness value that breaks the schema names the field and its rule, never the value, and its
 // Next says to correct readiness.
@@ -255,7 +304,7 @@ const member = run(["service", "add", "stack-manager", "--preset", "manager", "-
 check("rig: a definition under a stack member's name is saved", member.status === 0, shown(member));
 const keptMember = run(["service", "remove", "stack-manager", "--space", "b1", "--yes"]);
 check("service remove of a stack member's definition refuses UNSUPPORTED, exit 2, naming down and space forget, and keeps it",
-  keptMember.status === 2 && keptMember.envelope?.error?.code === "UNSUPPORTED" && keptMember.envelope.error.remedy === "it goes with the stack: `cotal down --yes`, then `cotal space forget b1`"
+  keptMember.status === 2 && keptMember.envelope?.error?.code === "UNSUPPORTED" && keptMember.envelope.error.remedy === `inspect the definition with \`cotal service show stack-manager --space b1 --json\`. Only to stop the whole stack and forget its local registration: from ${realpathSync(root)}, run \`cotal down --space b1 --yes\`, then run \`cotal space forget b1\``
     && run(["service", "show", "stack-manager", "--space", "b1"]).status === 0, shown(keptMember));
 
 // A bare executable name, looked up once on add's PATH. The pinned script and a decoy of the same
@@ -359,6 +408,15 @@ const answering = (port: number, status: number) => ({ type: "process", executab
   const after = run(["service", "status", "broken", "--space", "b1"]);
   check("status then shows it failed with exit code 1", after.envelope?.result?.recordedState === "failed" && (after.envelope.result.exit as { code?: number } | null)?.code === 1, after.envelope?.result);
   check("rig: the definition is forgotten", run(["service", "remove", "broken", "--space", "b1", "--yes"]).status === 0);
+  const silentFile = join(home, "silent.json");
+  writeFileSync(silentFile, JSON.stringify({ schemaVersion: 1, space: "b1", launch: { type: "process", executable: node, args: ["-e", "process.exitCode = 1"], cwd: root }, readiness: { type: "process", timeoutMs: 3000 } }));
+  check("rig: a service that exits silently is saved", run(["service", "add", "silent", "--file", silentFile, "--space", "b1"]).status === 0);
+  const silent = run(["service", "start", "silent", "--space", "b1"]);
+  const instance = String(silent.envelope?.target?.instanceId), logs = run(["service", "logs", "silent", "--instance", instance, "--space", "b1"]);
+  check("a silent early exit reports the unavailable line and points to its empty instance log", exited(silent) &&
+    silent.envelope?.error?.message.endsWith("no log line was available from this start") === true && silent.envelope.error.remedy?.includes(`--instance ${instance} --space b1`) === true &&
+    logs.status === 0 && Array.isArray(logs.envelope?.result?.lines) && logs.envelope.result.lines.length === 0, shown(silent));
+  check("rig: the silent definition is forgotten", run(["service", "remove", "silent", "--space", "b1", "--yes"]).status === 0);
   // A last line longer than the quote holds keeps its start and its next step.
   const line = `fatal: ${"cause ".repeat(200)}; next: run the step that clears it`, longFile = join(home, "long.json");
   writeFileSync(longFile, JSON.stringify({ schemaVersion: 1, space: "b1", launch: { type: "process", executable: "/bin/sh", args: ["-c", "printf '%s\\n' \"$0\"; exit 1", line], cwd: root }, readiness: { type: "process", timeoutMs: 3000 } }));
@@ -534,7 +592,11 @@ if (process.platform === "linux") {
   writeFileSync(file, definition(join(dir, "nosuch.sh")));
   const missingAdd = run(["service", "add", "moved", "--file", file, "--space", "b1"]);
   check("add of an executable that does not exist refuses DEPENDENCY_UNAVAILABLE, exit 2, naming it and the field to correct",
-    unavailable(missingAdd, `the declared executable ${join(dir, "nosuch.sh")} does not exist`, "correct launch.executable in the definition, then run the command again"), shown(missingAdd));
+    unavailable(missingAdd, `the declared executable ${join(dir, "nosuch.sh")} does not exist`, "correct the program path in --exec or launch.executable in the definition file, then run the command again"), shown(missingAdd));
+  for (const [program, cwd, option] of [[join(dir, "nosuch.sh"), work, "--exec"], [script, join(dir, "nosuch-dir"), "--cwd"]] as const) {
+    const missing = run(["service", "add", "moved", "--exec", JSON.stringify(program), "--cwd", cwd, "--space", "b1"]);
+    check(`a missing path supplied on the command line names ${option} as the correction`, missing.status === 2 && missing.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" && missing.envelope.error.remedy?.includes(option) === true, shown(missing));
+  }
   writeFileSync(file, definition(script));
   check("rig: the definition is saved", run(["service", "add", "moved", "--file", file, "--space", "b1"]).status === 0);
   renameSync(script, `${script}.moved`);

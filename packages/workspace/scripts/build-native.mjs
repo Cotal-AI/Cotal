@@ -18,12 +18,26 @@ if (existsSync(join(dest, nativeFile(platform))) || existsSync(join(dest, "build
   process.exit(0);
 }
 if (platform === "win32") assert(process.env.VCToolsVersion && process.env.WindowsSDKVersion && process.env.WindowsSdkDir, "build Windows identity in the matching MSVC Developer Command Prompt");
+// Only a download that got no answer is tried again: a refused or failed connection, or a timeout. A
+// server's answer and a checksum mismatch fail at once.
+const ATTEMPTS = 3;
+const RETRY_WAIT_MS = 2_000;
+const noAnswer = (error) => error?.name === "TimeoutError" || (error instanceof TypeError && error.message === "fetch failed");
 const temp = mkdtempSync(join(tmpdir(), `cotal-${platform}-native-`));
 try {
   const download = async (path, expected, output) => {
-    const response = await fetch(`https://nodejs.org/dist/v${sdk.version}/${path}`, { signal: AbortSignal.timeout(60_000) });
-    assert(response.ok, `Node SDK download failed: ${response.status}`);
-    const bytes = Buffer.from(await response.arrayBuffer());
+    let bytes;
+    for (let attempt = 1; !bytes; attempt++) {
+      try {
+        const response = await fetch(`https://nodejs.org/dist/v${sdk.version}/${path}`, { signal: AbortSignal.timeout(60_000) });
+        assert(response.ok, `Node SDK download failed: ${response.status}`);
+        bytes = Buffer.from(await response.arrayBuffer());
+      } catch (error) {
+        if (!noAnswer(error)) throw error;
+        if (attempt === ATTEMPTS) throw new Error(`Node SDK download failed after ${ATTEMPTS} attempts: ${path}`, { cause: error });
+        await new Promise((resolve) => setTimeout(resolve, RETRY_WAIT_MS));
+      }
+    }
     assert.equal(sha256(bytes), expected, `Node SDK checksum mismatch: ${path}`);
     writeFileSync(output, bytes, { flag: "wx" });
   };
@@ -47,9 +61,11 @@ try {
     assert(existsSync(join(cppwinrt, "winrt", "base.h")), `C++/WinRT headers not found at ${cppwinrt}`);
     const compile = ["/nologo", "/c", "/O2", "/MT", "/W4", "/WX"];
     execFileSync("cl.exe", [...compile, "/std:c11", `/I${include}`, `/Fo${join(buildDir, "creation.obj")}`, join(root, "native/win32-process.c")], { cwd: buildDir, stdio: "inherit" });
-    execFileSync("cl.exe", [...compile, "/std:c++20", "/EHsc", "/permissive-", "/external:anglebrackets", "/external:W0", `/I${cppwinrt}`,
-      `/Fo${join(buildDir, "system-id.obj")}`, join(root, "native/win32-system-id.cpp")], { cwd: buildDir, stdio: "inherit" });
-    execFileSync("link.exe", ["/nologo", "/DLL", "/Brepro", `/OUT:${output}`, join(buildDir, "creation.obj"), join(buildDir, "system-id.obj"),
+    execFileSync("cl.exe", [...compile, "/std:c11", `/I${include}`, `/Fo${join(buildDir, "work-job.obj")}`, join(root, "native/win32-work-job.c")], { cwd: buildDir, stdio: "inherit" });
+    const cpp = [...compile, "/std:c++20", "/EHsc", "/permissive-", "/external:anglebrackets", "/external:W0"];
+    execFileSync("cl.exe", [...cpp, `/I${cppwinrt}`, `/Fo${join(buildDir, "system-id.obj")}`, join(root, "native/win32-system-id.cpp")], { cwd: buildDir, stdio: "inherit" });
+    execFileSync("cl.exe", [...cpp, `/I${include}`, `/Fo${join(buildDir, "scheduled-task.obj")}`, join(root, "native/win32-scheduled-task.cpp")], { cwd: buildDir, stdio: "inherit" });
+    execFileSync("link.exe", ["/nologo", "/DLL", "/Brepro", `/OUT:${output}`, join(buildDir, "creation.obj"), join(buildDir, "system-id.obj"), join(buildDir, "scheduled-task.obj"), join(buildDir, "work-job.obj"),
       library, "kernel32.lib", "advapi32.lib", "windowsapp.lib"], { cwd: buildDir, stdio: "inherit" });
     if (process.argv.includes("--test-controls")) {
       const testDir = join(root, "build/test", `win32-${arch}`);
@@ -63,7 +79,7 @@ try {
     // linker signs it ad hoc, as macOS requires of native code there.
     execFileSync("xcrun", ["clang", "-bundle", "-undefined", "dynamic_lookup", "-arch", arch === "x64" ? "x86_64" : "arm64",
       `-mmacosx-version-min=${darwinTarget}`, "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
-      `-I${include}`, "-o", output, join(root, "native/darwin-process.c")], { cwd: buildDir, stdio: "inherit" });
+      `-I${include}`, "-o", output, ...["darwin-process.c", "darwin-coalition.c", "darwin-work-io.c"].map((file) => join(root, "native", file))], { cwd: buildDir, stdio: "inherit" });
   }
   const bytes = readFileSync(output);
   const tool = (args) => execFileSync("xcrun", args, { encoding: "utf8" }).trim();

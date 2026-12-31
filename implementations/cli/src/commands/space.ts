@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { accessSync, constants } from "node:fs";
 import { dirname } from "node:path";
 import type { CompletionResult, FlagSpec, FlagValues, ParsedArgs } from "@cotal-ai/core";
 import {
@@ -8,6 +8,7 @@ import {
   brokerCheck,
   canonicalRoot,
   codeSpan,
+  cotalDir,
   cotalDirLink,
   findCotalRoot,
   findMesh,
@@ -24,14 +25,20 @@ import {
   loadPreparedSpaces,
   noteFolderSpace,
   noteFolderSpaceShown,
+  oneLine,
   plainFlag,
   preparedLifecycle,
+  preparedRootRemedy,
   presentationOf,
+  projectRootDisplaced,
+  projectRootProblem,
+  projectRootProblemText,
   readCurrent,
   readCurrentSelection,
   recordOperationSpaceNote,
   spaceKey,
   stackElsewhereRemedy,
+  stackJournalPath,
   stackJournalRoot,
   stoppedStack,
   writeResult,
@@ -41,15 +48,17 @@ import {
   type OutputWarning,
   type Presentation,
   type PreparedSpace,
+  type ProjectRootProblem,
   type Report,
   type Section,
 } from "@cotal-ai/workspace";
+import { spaceInventoryCommand } from "../lib/choose-target.js";
 import { completingFlagValue } from "../lib/completion.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { registryFailure } from "../lib/registry-errors.js";
 import { displayCmd, displayRemedy } from "../lib/self-exec.js";
 import { checkRoot, SPACE_MODES } from "./meshes-add.js";
-import { ADD_FLAGS, spaceAdd, spaceCreate, spaceForget, validateLocalSpaceName } from "./space-registration.js";
+import { ADD_FLAGS, spaceAdd, spaceCreate, spaceForget, validateLocalSpaceName, validateRootFlag } from "./space-registration.js";
 import { spaceDelete } from "./space-delete.js";
 import { spaceExport } from "./space-export.js";
 import { journalRecordedElsewhere, stackRootGone } from "../lib/stack-journal.js";
@@ -116,7 +125,7 @@ export interface PreparedRow {
   readonly root: string;
   readonly preparedAt: string;
   readonly current: boolean;
-  /** Its project folder no longer exists, so `up` cannot start it there. */
+  /** No project directory is available at its recorded root. */
   readonly rootMissing: boolean;
   /** What its root's stack records, as `status` reports it: never started, stopped, or a last
    *  `up` or `down` with no recorded outcome. */
@@ -158,8 +167,7 @@ export function validateSpaceArguments(args: ParsedArgs): void {
       });
     }
   }
-  if ((sub === "add" || sub === "create") && values.root !== undefined && !values.root.trim())
-    throw usage("--root cannot be empty");
+  if (sub === "add" || sub === "create") validateRootFlag(values.root);
   if (sub === "create") {
     if (args.positionals.length !== 2 || !name?.trim())
       throw usage("usage: cotal space create <name> [--root <dir>] [--adopt]");
@@ -225,7 +233,7 @@ async function read(sub: "show" | undefined, rest: string[], presentation: Prese
   const project = canonicalRoot(findCotalRoot(process.cwd()));
   const recordedRoot = cotalDirLink(project) === undefined ? stackJournalRoot(project) : undefined;
   let moved: ReturnType<typeof journalRecordedElsewhere>;
-  if (recordedRoot !== undefined && !existsSync(recordedRoot)) {
+  if (recordedRoot !== undefined && projectRootDisplaced(projectRootProblem(recordedRoot))) {
     try { moved = journalRecordedElsewhere(project); } catch { /* An unusable journal does not identify a moved project. */ }
   }
   if (sub === undefined) {
@@ -242,7 +250,7 @@ async function read(sub: "show" | undefined, rest: string[], presentation: Prese
     const prepared = loadPreparedSpaces().map((p) => preparedRow(p, current, moved?.recordedRoot === p.root && moved.journal.space === p.space ? project : undefined));
     const folder = folderSpaceOverSelection(process.cwd(), current, offline) ?? null;
     const result: SpacesResult = { kind: "spaces", current, currentRecorded: !selectionWarning && (current === null || items.some((s) => s.current)), folder, items, prepared };
-    writeResult(presentation, { command: "space", target: null, result, warnings: selectionWarning ? [selectionWarning] : selectionWarnings(result) }, (rows) => spacesView(rows, project, moved));
+    writeResult(presentation, { command: "space", target: null, result, warnings: selectionWarning ? [selectionWarning] : selectionWarnings(result) }, (rows) => spacesView(rows, project, moved, presentation));
     return;
   }
   if (sub === "show") {
@@ -286,7 +294,7 @@ async function read(sub: "show" | undefined, rest: string[], presentation: Prese
     if (!m) {
       const p = findPreparedSpace(name);
       // No space has the name, so the refusal is not headed with it.
-      if (!p) throw new CommandFailure("refused", "TARGET_NOT_FOUND", `no space named "${name}" is registered here`, { target: { requested: name }, remedy: "see the registered spaces with `cotal space`" });
+      if (!p) throw new CommandFailure("refused", "TARGET_NOT_FOUND", `no space named "${name}" is registered here`, { target: { requested: name }, remedy: `see the registered spaces with ${spaceInventoryCommand(presentation)}` });
       const matching = moved?.recordedRoot === p.root && moved.journal.space === p.space ? moved : undefined;
       const result: PreparedDetail = { kind: "prepared-space", ...preparedRow(p, current, matching && project) };
       writeResult(presentation, { command: "space", target: { space: p.space }, result }, (row) => preparedView(row, project, matching));
@@ -298,13 +306,15 @@ async function read(sub: "show" | undefined, rest: string[], presentation: Prese
       if (check !== "reachable" && check !== "not-checked") noteFolderSpaceShown(registered, "stopped", current);
       else noteFolderSpace(registered, current);
     }
-    writeResult(presentation, { command: "space", target: { space: m.space }, result: detail(m, current, check) }, spaceView);
+    const warning = stackRecordsPermissionWarning(m);
+    writeResult(presentation, { command: "space", target: { space: m.space }, result: detail(m, current, check, warning !== undefined), warnings: warning ? [warning] : [] }, spaceView);
     return;
   }
 }
 
 function preparedRow(p: PreparedSpace, current: string | null, moved?: string): PreparedRow {
-  const rootMissing = !existsSync(p.root);
+  const rootProblem = projectRootProblem(p.root);
+  const rootMissing = rootProblem !== undefined;
   const lifecycle = moved !== undefined ? preparedLifecycle(moved, p.space) : rootMissing ? undefined : preparedLifecycle(p.root, p.space);
   return { space: p.space, root: p.root, preparedAt: p.ts, current: p.space === current, rootMissing, state: lifecycle?.state ?? "prepared", lastOperation: lifecycle?.lastOperation ?? null };
 }
@@ -332,13 +342,28 @@ function row(m: MeshEntry, current: string | null, check: Check): SpaceRow {
   };
 }
 
+/** The journal lookup requires search permission, not permission to read the journal itself. */
+function stackRecordsPermissionWarning(m: MeshEntry): OutputWarning | undefined {
+  if (m.origin === "manual" || m.origin === "catalog") return undefined;
+  try {
+    accessSync(stackJournalPath(m.root), constants.F_OK);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM") {
+      const path = cotalDir(m.root);
+      return { code: "PERMISSION_DENIED", target: { space: m.space, path }, message: `Cannot check stack records in ${oneLine(path)}. Restore search permission before retrying.` };
+    }
+  }
+  return undefined;
+}
+
 /** One registration in full, as `space show` reports it. */
-export function detail(m: MeshEntry, current: string | null, check: Check): SpaceDetail {
+export function detail(m: MeshEntry, current: string | null, check: Check, rootSearchDenied = false): SpaceDetail {
   const base = row(m, current, check);
   return {
     kind: "space",
     ...base,
-    rootGone: stackRootGone(m.space, m.root),
+    rootGone: !rootSearchDenied && ((m.origin === "up" && projectRootProblem(m.root) === "not-directory") || stackRootGone(m.space, m.root)),
     recordedAt: m.ts,
     attachHost: m.attachHost ?? null,
     maxSessions: m.maxSessions ?? null,
@@ -374,12 +399,23 @@ function movedPreparedRemedy(project: string, moved: NonNullable<ReturnType<type
   return displayRemedy(stackElsewhereRemedy(project, moved.recordedRoot, moved.journal.space, moved.journal.members, moved.journal.operation));
 }
 
-function spacesView(result: SpacesResult, project: string, moved: ReturnType<typeof journalRecordedElsewhere>): Report {
+function preparedRootCell(p: PreparedRow, problem: ProjectRootProblem | undefined, moved: boolean, project: string): Cell {
+  const root = oneLine(p.root);
+  if (moved) return { text: `${project} (moved from ${root})`, tone: "waiting" };
+  if (!problem) return { text: root, tone: "hint" };
+  const reason = problem === "not-directory" ? "not a directory" : projectRootProblemText(problem);
+  return { text: `${root} (${reason})`, tone: "waiting" };
+}
+
+function spacesView(result: SpacesResult, project: string, moved: ReturnType<typeof journalRecordedElsewhere>, presentation: Presentation): Report {
   const cmd = displayCmd();
+  // The Next rows run from any folder, as the inventory itself may be reached from a refusal elsewhere.
+  const anywhere = displayCmd({ fromAnyFolder: true });
   const addBroker = checkRoot(undefined, process.cwd()).ok
-    ? { command: "cotal space add <name> --server <url>", description: "Register an existing broker" }
-    : { command: "cotal space add <name> --server <url> --root <dir>", description: "Register an existing broker. Use any existing folder for an open space, or the folder whose .cotal/auth holds the space's trust for an auth space." };
+    ? { command: `${anywhere} space add <name> --server <url>`, description: "Register an existing broker" }
+    : { command: `${anywhere} space add <name> --server <url> --root <dir>`, description: "Register an existing broker. Use any existing folder for an open space, or the folder whose .cotal/auth holds the space's trust for an auth space." };
   const movedRow = result.prepared.find((p) => moved?.recordedRoot === p.root && moved.journal.space === p.space);
+  const problems = new Map(result.prepared.filter((p) => p.rootMissing).map((p) => [p.space, projectRootProblem(p.root)]));
   // A space that ran and was stopped says so, as `status` does, rather than reading as never started.
   const ran = result.prepared.some((p) => p.state !== "prepared");
   const prepared: Section[] = result.prepared.length === 0 ? [] : [{
@@ -388,20 +424,24 @@ function spacesView(result: SpacesResult, project: string, moved: ReturnType<typ
       {
         kind: "table",
         columns: [{ key: "space", label: "Space" }, ...(ran ? [{ key: "state", label: "State" }] : []), { key: "root", label: "Project" }],
-        rows: result.prepared.map((p) => ({ space: nameCell(p, result.folder), state: lifecycleCell(p), root: p === movedRow ? { text: `${project} (moved from ${p.root})`, tone: "waiting" } : p.rootMissing ? { text: `${p.root} (no longer exists)`, tone: "waiting" } : { text: p.root, tone: "hint" } })),
+        rows: result.prepared.map((p) => ({ space: nameCell(p, result.folder), state: lifecycleCell(p), root: preparedRootCell(p, problems.get(p.space), p === movedRow, project) })),
       },
-      // A folder that is gone cannot be started, so its space names the steps `space show` gives.
       { kind: "commands", items: [
         ...(result.prepared.some((p) => !p.rootMissing) ? [{ command: `${cmd} up`, description: "Start a prepared space from its project folder" }] : []),
-        ...(result.prepared.some((p) => p.state === "unsettled") ? [{ command: `${cmd} status`, description: "Run in its project folder, it names the step that finishes or settles its last operation" }] : []),
-        ...result.prepared.filter((p) => p.rootMissing && p !== movedRow).map((p) => ({ command: `${cmd} space forget ${shellWord(p.space)}`, description: `Its folder is gone: forget it, then prepare it again with ${codeSpan(`${cmd} space create ${shellWord(p.space)} --root <dir>`)}` })),
+        ...(result.prepared.some((p) => !p.rootMissing && p.state === "unsettled") ? [{ command: `${cmd} status`, description: "Run in its project folder, it names the step that finishes or settles its last operation" }] : []),
+        ...result.prepared.flatMap((p) => {
+          const problem = problems.get(p.space);
+          if (!problem || p === movedRow) return [];
+          const name = shellWord(p.space);
+          return [{ command: `${cmd} space show ${presentation === "plain" ? "--plain " : ""}${p.space.startsWith("-") ? "-- " : ""}${name}`, description: displayRemedy(preparedRootRemedy(p.space, problem), cmd) }];
+        }),
       ] },
       ...(movedRow && moved ? [{ kind: "lines" as const, lines: [{ text: movedPreparedRemedy(project, moved), tone: "hint" as const }] }] : []),
     ],
   }];
   // A prepared space is listed below, so the empty line names what is missing without denying it.
   if (result.items.length === 0)
-    return { sections: [{ title: "Spaces", blocks: [{ kind: "lines", lines: result.prepared.length ? [ran ? "No space is running or registered." : "No space has been started or registered yet."] : ["No spaces registered.", { text: "Sign in to Cotal Cloud with `cotal login`, or prepare a local space.", tone: "hint" }] }] }, ...prepared, { title: "Next", blocks: [{ kind: "commands", items: [...(result.prepared.length ? [] : [{ command: "cotal login", description: "Sign in to Cotal Cloud" }]), { command: "cotal setup", description: "Choose a local or self-hosted space" }, addBroker] }] }] };
+    return { sections: [{ title: "Spaces", blocks: [{ kind: "lines", lines: result.prepared.length ? [ran ? "No space is running or registered." : "No space has been started or registered yet."] : ["No spaces registered.", { text: displayRemedy("Sign in to Cotal Cloud with `cotal login`, or prepare a local space.", anywhere), tone: "hint" }] }] }, ...prepared, { title: "Next", blocks: [{ kind: "commands", items: [...(result.prepared.length ? [] : [{ command: `${anywhere} login`, description: "Sign in to Cotal Cloud" }]), { command: `${anywhere} setup`, description: "Choose a local or self-hosted space" }, addBroker] }] }] };
   const root = canonicalRoot(process.cwd());
   const occupied = movedRow !== undefined || [...result.items, ...result.prepared].some((s) => canonicalRoot(s.root) === root) || listSpaceAccounts(authDir(root)).length > 0;
   return {
@@ -427,11 +467,11 @@ function spacesView(result: SpacesResult, project: string, moved: ReturnType<typ
         })),
       }],
     }, ...prepared, { title: "Next", blocks: [{ kind: "commands", items: [
-      { command: "cotal use <name>", description: "Select the space commands use" },
-      { command: "cotal space show <name>", description: "Inspect its connection and project" },
+      { command: `${anywhere} use <name>`, description: "Select the space commands use" },
+      { command: `${anywhere} space show <name>`, description: "Inspect its connection and project" },
       occupied
-        ? { command: "cotal space create <name> --root <dir>", description: "Prepare another local space in another folder" }
-        : { command: "cotal space create <name>", description: "Prepare another local space in this folder" },
+        ? { command: `${anywhere} space create <name> --root <dir>`, description: "Prepare another local space in another folder" }
+        : { command: `${anywhere} space create <name>`, description: "Prepare another local space in this folder" },
       addBroker,
     ] }] }],
   };
@@ -440,12 +480,16 @@ function spacesView(result: SpacesResult, project: string, moved: ReturnType<typ
 function preparedView(p: PreparedDetail, project: string, moved: ReturnType<typeof journalRecordedElsewhere>): Report {
   const cmd = displayCmd();
   const hints: Cell[] = [];
+  const problem = p.rootMissing ? projectRootProblem(p.root) : undefined;
+  if (moved && problem === "not-directory") hints.push(`${p.root} ${projectRootProblemText(problem)}`);
   if (moved !== undefined) {
     hints.push(
       { text: `this folder holds the stack journal of "${p.space}" and was moved from ${p.root}`, tone: "waiting" },
       { text: movedPreparedRemedy(project, moved), tone: "hint" });
-  } else if (p.rootMissing) {
-    hints.push({ text: `prepared in ${p.root}, which no longer exists`, tone: "waiting" }, { text: `forget it with ${codeSpan(`${cmd} space forget ${shellWord(p.space)}`)}, then prepare it again with ${codeSpan(`${cmd} space create ${shellWord(p.space)} --root <dir>`)}`, tone: "hint" });
+  } else if (problem !== undefined) {
+    hints.push(
+      { text: `prepared in ${p.root}, which ${projectRootProblemText(problem)}`, tone: "waiting" },
+      { text: displayRemedy(preparedRootRemedy(p.space, problem), cmd), tone: "hint" });
   } else if (p.state === "unsettled") {
     hints.push({ text: `run ${codeSpan(`${cmd} status`)} in ${p.root}, which names the step that finishes or settles it`, tone: "hint" });
   } else {
@@ -465,13 +509,14 @@ function preparedView(p: PreparedDetail, project: string, moved: ReturnType<type
 }
 
 function spaceView(s: SpaceDetail): Report {
+  const obstructed = s.rootGone && projectRootProblem(s.root) === "not-directory";
   const fields: [string, Cell][] = [
     ["space", nameCell(s)],
     ["broker", checkCell(s)],
     ["server", s.server],
     ["mode", s.modeChecked ? s.mode : { text: `${s.mode}, not checked: added with --force`, tone: "waiting" }],
     ["origin", originText(s.origin)],
-    ["root", s.rootGone ? { text: `${s.root} · folder was moved or deleted`, tone: "failed" } : s.root],
+    ["root", s.rootGone ? { text: `${s.root} · ${obstructed ? "not a directory" : "folder was moved or deleted"}`, tone: "failed" } : s.root],
     ["recorded", s.recordedAt],
   ];
   if (s.tlsRequired) fields.push(["tls", "required"]);
@@ -488,7 +533,8 @@ function spaceView(s: SpaceDetail): Report {
   }
   const space = shellWord(s.space);
   const hints: Cell[] = s.current ? [] : [{ text: `select it with ${codeSpan(`${displayCmd()} use ${s.space.startsWith("-") ? "-- " : ""}${space}`)}`, tone: "hint" }];
-  if (s.rootGone) hints.unshift({ text: `stop the stack whose folder was moved or deleted with ${codeSpan(`${displayCmd()} down --space ${space} --yes`)}`, tone: "waiting" });
+  if (obstructed) hints.unshift({ text: displayRemedy(preparedRootRemedy(s.space, "not-directory")), tone: "waiting" });
+  else if (s.rootGone) hints.unshift({ text: `stop the stack whose folder was moved or deleted with ${codeSpan(`${displayCmd()} down --space ${space} --yes`)}`, tone: "waiting" });
   if (!s.modeChecked && s.origin === "manual" && s.mode !== "user") {
     if (s.check === "reachable") {
       const flags = `${s.tlsRequired ? " --tls" : ""}${s.unencryptedOverlay ? " --allow-unencrypted-overlay" : ""}`;

@@ -19,9 +19,8 @@
  * already have; a dedicated narrow delivery-admin infra profile is the cleaner target once the
  * ledgered infra-mint family (#30) lands — migrate there, do not invent it here.
  */
-import { EVICT_PRINCIPALS_MAX, type EvictionResult } from "@cotal-ai/core";
-import type { EvictPrincipal } from "./credential-ledger.js";
-import { withDeliveryAdminEndpoint } from "./delivery-admin.js";
+import { CONFIRM_READ_RULES, EVICT_PRINCIPALS_MAX, readRulesPosition, type EvictionResult, type KickTarget, type ReadRulesPosition } from "@cotal-ai/core";
+import { DELIVERY_ADMIN_REQUEST_TIMEOUT_MS, withDeliveryAdminEndpoint } from "./delivery-admin.js";
 import type { ServiceKeys } from "./store.js";
 
 /** Accept one daemon eviction result only when it verifiably describes `principal`; anything else
@@ -69,6 +68,14 @@ function unreachableNote(e: unknown): string {
   return `the delivery-admin rail is unreachable (${e instanceof Error ? e.message : String(e)}); eviction is UNKNOWN and the barrier fails closed`;
 }
 
+function confirmsConnections(data: unknown, expected: readonly KickTarget[]): boolean {
+  const actual = (data as { connections?: unknown } | null)?.connections;
+  return Array.isArray(actual) && actual.length === expected.length && expected.every(({ serverId, cid }, i) => {
+    const target = actual[i] as Partial<KickTarget> | null | undefined;
+    return target?.serverId === serverId && target.cid === cid;
+  });
+}
+
 /**
  * Build the barrier executor's `evictPrincipal` capability over the delivery daemon's
  * `ctl.delivery-admin` rail. Per-call connection (an eviction is a rare, heavyweight barrier
@@ -80,13 +87,15 @@ export function makeDeliveryAdminEvictor(opts: {
   dataAccount: ServiceKeys["dataAccount"];
   onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"];
   log: (line: string) => void;
-}): EvictPrincipal {
+}): (principal: string, connections?: KickTarget[]) => Promise<EvictionResult> {
   const failClosed = failClosedWith(opts);
-  return async (principal: string): Promise<EvictionResult> => {
+  return async (principal: string, connections?: KickTarget[]): Promise<EvictionResult> => {
     try {
       return await withDeliveryAdminEndpoint(opts, "supervisor", "auth-barrier-evict", async (ep) => {
-        const r = await ep.requestDeliveryAdmin("evictPrincipal", { principal }, 15_000);
+        const r = await ep.requestDeliveryAdmin(connections !== undefined ? "evictSessionConnections" : "evictPrincipal", { principal, ...(connections !== undefined ? { connections } : {}) }, DELIVERY_ADMIN_REQUEST_TIMEOUT_MS);
         if (!r.ok) return failClosed(principal, `the delivery daemon refused the eviction: ${r.error ?? "(no error copy)"}`);
+        if (connections !== undefined && !confirmsConnections(r.data, connections))
+          return failClosed(principal, "the delivery daemon did not confirm the exact connection filter");
         return checkedEviction(principal, r.data, failClosed);
       });
     } catch (e) {
@@ -109,7 +118,7 @@ export function makeDeliveryAdminHolderEvictor(opts: Parameters<typeof makeDeliv
       await withDeliveryAdminEndpoint(opts, "supervisor", "auth-barrier-evict", async (ep) => {
         for (let i = 0; i < principals.length; i += EVICT_PRINCIPALS_MAX) {
           const chunk = principals.slice(i, i + EVICT_PRINCIPALS_MAX);
-          const r = await ep.requestDeliveryAdmin("evictPrincipals", { principals: chunk }, 15_000);
+          const r = await ep.requestDeliveryAdmin("evictPrincipals", { principals: chunk }, DELIVERY_ADMIN_REQUEST_TIMEOUT_MS);
           const results = r.ok && Array.isArray(r.data) && r.data.length === chunk.length ? (r.data as unknown[]) : undefined;
           const why = !r.ok
             ? `the delivery daemon refused the family eviction: ${r.error ?? "(no error copy)"}`
@@ -123,4 +132,14 @@ export function makeDeliveryAdminHolderEvictor(opts: Parameters<typeof makeDeliv
     }
     return evictions;
   };
+}
+
+/** A missing, old or unreachable delivery daemon cannot release the read-removal step. */
+export function makeTrustedReader(opts: Parameters<typeof makeDeliveryAdminEvictor>[0]) {
+  return (position: ReadRulesPosition) => withDeliveryAdminEndpoint(opts, "supervisor", "auth-trusted-reader", async ep => {
+    const reply = await ep.requestDeliveryAdmin(CONFIRM_READ_RULES, { position }, DELIVERY_ADMIN_REQUEST_TIMEOUT_MS);
+    if (!reply.ok) throw new Error(reply.error ?? "delivery did not confirm the policy position");
+    const confirmed = readRulesPosition((reply.data as { confirmed?: unknown } | undefined)?.confirmed);
+    return confirmed?.incarnation === position.incarnation && confirmed.sequence === position.sequence;
+  });
 }

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Box, Text, useApp, useInput, useStdout } from "ink";
 import { listSpaces, deleteSpace, type SpaceAuth, type SpaceInfo } from "@cotal-ai/core";
 import { findMesh, getSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
+import { displayRemedy } from "../../lib/self-exec.js";
 import { agentColor } from "./theme.js";
 import { Confirm } from "./Confirm.js";
 import { useListCursor } from "./useListCursor.js";
@@ -19,11 +20,15 @@ async function teardownAuth(server: string, space: string): Promise<SpaceAuth | 
  *  Self-sizing (mirrors App) so the command just renders it. See docs/watch-a-mesh.mdx. */
 export function SpacePicker({
   server,
+  mesh,
+  tls,
   creds,
   canWrite,
   onSelect,
 }: {
   server: string;
+  mesh?: string;
+  tls?: boolean;
   creds?: string;
   canWrite?: boolean;
   onSelect: (space: string) => void;
@@ -48,7 +53,7 @@ export function SpacePicker({
     let alive = true;
     setSpaces(null);
     setError(undefined);
-    listSpaces({ servers: server, creds })
+    listSpaces({ servers: server, space: mesh, tls, creds })
       .then((s) => alive && setSpaces(s))
       .catch((e) => {
         if (!alive) return;
@@ -58,7 +63,7 @@ export function SpacePicker({
     return () => {
       alive = false;
     };
-  }, [server, creds, nonce]);
+  }, [server, mesh, tls, creds, nonce]);
 
   const list = spaces ?? [];
   const { index: selClamped, up, down } = useListCursor(list.length);
@@ -85,7 +90,7 @@ export function SpacePicker({
           const space = del.space;
           setDel(null);
           void teardownAuth(server, space)
-            .then((auth) => deleteSpace({ servers: server, ...(auth ? { auth } : { creds }), space }))
+            .then((auth) => deleteSpace({ servers: server, tls, ...(auth ? { auth } : { creds }), space }))
             .then(() => setNonce((n) => n + 1), (e: Error) => setError(e.message));
         }}
         onCancel={() => setDel(null)}
@@ -118,7 +123,7 @@ export function SpacePicker({
         ) : error ? (
           <Text color="red">{"! " + error}</Text>
         ) : list.length === 0 ? (
-          <Text dimColor>no spaces found - run `cotal up` then `cotal demo`</Text>
+          <Text dimColor>{displayRemedy("no spaces found on this server. For a local mesh, run `cotal up` and connect to the address it reports.")}</Text>
         ) : (
           visible.map((s, i) => <Row key={s.space} s={s} selected={start + i === selClamped} />)
         )}

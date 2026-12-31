@@ -1,0 +1,2 @@
+# Codex native reads that Codex never answers neither kill the seat's app-server nor end its turn, and stay capped per seat.
+smoke:codex-native-timeouts

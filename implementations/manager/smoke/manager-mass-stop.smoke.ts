@@ -82,14 +82,16 @@ try {
   });
   // When each eviction returned, by principal.
   const evictedAt = new Map<string, number>();
-  // Whether each inventory found its lifecycle's ACL row narrowed to no reads when it reached the daemon.
+  // Whether each inventory found its lifecycle's retirement marker and no reads when it reached the daemon.
   const fencedAtInventory: boolean[] = [];
   let aclKv: KV | undefined;
   const d = daemon.ep as unknown as { deliveryPlane: { handleDeliveryAdmin(req: ControlRequest): Promise<ControlReply> } };
   const handle = d.deliveryPlane.handleDeliveryAdmin.bind(d.deliveryPlane);
   d.deliveryPlane.handleDeliveryAdmin = async (req) => {
-    if (req.op === "lifecycleMemberships" && aclKv)
-      fencedAtInventory.push((await readAcl(aclKv, String(req.args?.principal), String(req.args?.lifecycleUid)))?.record.allowSubscribe.length === 0);
+    if (req.op === "lifecycleMemberships" && aclKv) {
+      const acl = await readAcl(aclKv, String(req.args?.principal), String(req.args?.lifecycleUid));
+      fencedAtInventory.push(acl?.record.retiring === true && acl.record.allowSubscribe.length === 0);
+    }
     const reply = await handle(req);
     if (req.op === "evictPrincipal" && reply.ok) evictedAt.set(String(req.args?.principal), Date.now());
     return reply;

@@ -1,5 +1,5 @@
 import { accessSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, readdirSync, readSync, realpathSync, type Stats } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { boundedValue, DEFAULT_SERVER, DEFAULT_SPACE, MANAGER_START_PAYLOAD_FLOOR, personaDir, type SpaceAuth } from "@cotal-ai/core";
 import { isLoopbackLiteral } from "@cotal-ai/core/loopback";
 import { parse as parseYaml } from "yaml";
@@ -9,7 +9,7 @@ import { readBrokerPolicy } from "./broker-policy.js";
 import { DELIVERY_PIDFILE, localProcessPath, MANAGER_PIDFILE } from "./local-process.js";
 import { CommandFailure, isCommandFailure, recordOperationSpaceNote, recordOperationWarning, SHOWN_VALUE_MAX } from "./output.js";
 import { assertRecordIdentity, parsePid, probeLiveness, readPidfile, type ProcessIdentityRecord } from "./pid.js";
-import { findPreparedSpace, preparedSpaceAt } from "./prepared-spaces.js";
+import { findPreparedSpace, preparedSpaceAt, projectRootDisplaced, projectRootProblem, projectRootProblemText, type ProjectRootProblem } from "./prepared-spaces.js";
 import {
   canonicalRoot,
   brokerUrlKey,
@@ -25,7 +25,7 @@ import {
 import { decodeLocalJson, ProtectedRecordStore, shellPath, unsearchableFolder } from "./protected-records.js";
 import { rootNamesNoSpace } from "./space.js";
 import { codeSpan } from "./text-wrap.js";
-import { tlsIntent } from "./broker-url.js";
+import { firstStartServer, tlsIntent } from "./broker-url.js";
 import { spaceFromKey } from "./auth-paths.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 
@@ -109,7 +109,9 @@ export interface ResolveFlags {
    * preflight can name its root. Callers that do not sweep omit this; TAB completion must.
    */
   offline?: readonly string[];
-  /** Broker inventory evidence used only by the unflagged registry fallback. */
+  /** Report that folder precedence is unverified when the command does not probe brokers. */
+  reportUnverifiedFolderPrecedence?: boolean;
+  /** Broker inventory evidence for automatic target selection. */
   openInventory?: { served: readonly string[]; unserved: readonly string[] };
 }
 
@@ -175,8 +177,12 @@ export interface MeshTargetErrorDetails {
   /** For `not-started` in a folder whose stack journal another folder recorded: the next step that
    *  `up` and `down` name there too, from {@link stackElsewhereRemedy}. */
   stackRemedy?: string;
-  /** For `not-started` on a prepared space: its root no longer exists, so `up` cannot start it there. */
+  /** Explicit broker on a never-started target: a local startup address, or null when no local start can be suggested. */
+  firstStartServer?: string | null;
+  /** For `not-started` on a prepared space: no project directory is available at its root. */
   rootMissing?: boolean;
+  /** Why the recorded project directory is unavailable. */
+  rootProblem?: ProjectRootProblem;
   /** For `not-started` on a root with no registration: `server` is the broker its last start
    *  configured, which a bare `cotal up` there starts again. */
   lastRun?: boolean;
@@ -241,6 +247,8 @@ function loadTrustOrThrow(root: string, space: string): SpaceAuth | undefined {
   try {
     return loadSpaceAuth(authDir(root), space);
   } catch (e) {
+    if (projectRootProblem(root) === "not-directory")
+      throw new MeshTargetError("unreadable-auth", `the registered project path ${root} is not a directory`, { space, root, rootProblem: "not-directory" }, { cause: e });
     throw new MeshTargetError("unreadable-auth", (e as Error).message, { space, root, ...(isCommandFailure(e) && e.remedy ? { trustRemedy: e.remedy } : {}) });
   }
 }
@@ -311,6 +319,10 @@ export function targetFromEntry(m: MeshEntry, server: string, source: MeshTarget
     // the stale entry and fail loud rather than connect wrong.
     if (!auth) {
       const found = listSpaceAccounts(authDir(m.root));
+      if (found.includes(m.space))
+        throw new MeshTargetError("unreadable-auth", "the space account is present but its static trust is incomplete; the registration was kept", {
+          space: m.space, root: m.root, trustRemedy: "check the broker trust in the registered project directory; if it is missing, restore the matching record from backup and retry",
+        });
       if (found.length) {
         const removed = readOnly ? false : pruneMesh(m.space);
         throw new MeshTargetError(
@@ -439,18 +451,21 @@ export function isGenuineSpace(root: string): boolean {
 /** Refuses `space` when it is prepared and not started, before anything dials the address it would
  *  have: another broker may answer there. Run from `cwd` in the folder its missing root was moved to,
  *  whose stack journal names that root, it names the next step `up` and `down` name there. */
-function notStarted(space: string, cwd?: string): void {
+function notStarted(space: string, cwd?: string, server?: string): void {
   const prepared = findPreparedSpace(space);
   if (!prepared) return;
-  if (!existsSync(prepared.root)) {
-    const stack = cwd === undefined ? undefined : stackRecord(findCotalRoot(cwd));
+  const rootProblem = projectRootProblem(prepared.root);
+  if (rootProblem !== undefined) {
+    const stack = cwd !== undefined && projectRootDisplaced(rootProblem) ? stackRecord(findCotalRoot(cwd)) : undefined;
     const moved = stack?.stackSpace === space && stack.recordedRoot === prepared.root ? stack.stackRemedy : undefined;
-    throw new MeshTargetError("not-started", `"${space}" is prepared in ${prepared.root}, which no longer exists${moved ? ", and this folder's stack journal was recorded there, so this folder was moved from there" : ""}`, { space, root: prepared.root, rootMissing: true, ...(moved ? { stackRemedy: moved } : {}) });
+    throw new MeshTargetError("not-started", `"${space}" is prepared in ${prepared.root}, which ${projectRootProblemText(rootProblem)}${moved ? ", and this folder's stack journal was recorded there, so this folder was moved from there" : ""}`, { space, root: prepared.root, rootMissing: true, rootProblem, ...(moved ? { stackRemedy: moved } : {}) });
   }
   const lifecycle = preparedLifecycle(prepared.root, space);
   if (lifecycle.state === "unsettled") throw new MeshTargetError("not-started", `"${space}" is prepared, and the last ${lifecycle.unsettled} of its stack in ${prepared.root} has no recorded outcome`, { space, root: prepared.root, unsettled: lifecycle.unsettled, ...(lifecycle.stopped ? { stopped: lifecycle.stopped } : {}) });
   if (lifecycle.state === "stopped") throw new MeshTargetError("not-started", `"${space}" is stopped; its last operation, ${lifecycle.lastOperation}`, { space, root: prepared.root, stopped: lifecycle.stopped });
-  throw new MeshTargetError("not-started", `"${space}" is prepared but not started`, { space, root: prepared.root });
+  throw new MeshTargetError("not-started", `"${space}" is prepared but not started`, { space, root: prepared.root,
+    ...(server === undefined ? {} : { firstStartServer: firstStartServer(server) ?? null }),
+  });
 }
 
 /** What the root a space was prepared in records about its stack, as a command that targets it
@@ -665,7 +680,7 @@ export function stackAdoptionBlock(root: string, recordedRoot: string, space: st
 /** The next step in `root`, whose stack journal `recordedRoot` recorded for `space`, which every
  *  command run there names. A linked `.cotal`, and a copy whose recorded folder still holds the
  *  journal, use the stack from there. A moved folder moves back when this machine records its stack
- *  or its space. A confirmed stopped stack at a missing path can also be forgotten and adopted.
+ *  or its space. A confirmed stopped stack at a missing path can be forgotten and adopted.
  *  When the machine records neither, moving it back would not start it. */
 export function stackElsewhereRemedy(root: string, recordedRoot: string, space: string, members: unknown, operation?: unknown): string {
   if (cotalDirLink(root) !== undefined) return `use the stack from ${recordedRoot}, which holds it; this folder only links to its records`;
@@ -701,12 +716,33 @@ function stackRecord(root: string): { server?: string; stackSpace?: string; home
     const journal = JSON.parse(readFileSync(path, "utf8")) as { server?: unknown; space?: unknown; members?: unknown; root?: unknown; operation?: unknown; recovery?: { home?: unknown } } | null;
     if (!journal) return {};
     const elsewhere = typeof journal.root === "string" && journal.root !== canonicalRoot(root) ? journal.root : undefined;
-    return { ...(typeof journal.server === "string" ? { server: journal.server } : {}), ...(typeof journal.space === "string" ? { stackSpace: journal.space } : {}), ...(stackRunsUnderOtherHome(root, journal) ? { home: homeCotalDir() } : {}),
+    const missing = stackRunsUnderOtherHome(root, journal), home = homeCotalDir(), recordedHome = journal.recovery?.home;
+    const missingRemedy = !missing || typeof recordedHome !== "string" ? undefined : recordedHome !== resolve(home)
+      ? `run the command from this folder with COTAL_HOME=${shellPath(recordedHome)}`
+      : elsewhere === undefined ? "run `cotal down --dry-run` in this project to inspect the pinned members, then `cotal down --yes` if the preview confirms they can be stopped" : undefined;
+    return { ...(typeof journal.server === "string" ? { server: journal.server } : {}), ...(typeof journal.space === "string" ? { stackSpace: journal.space } : {}), ...(missing ? { home } : {}),
       ...(elsewhere !== undefined ? { recordedRoot: elsewhere, stackRemedy: stackElsewhereRemedy(canonicalRoot(root), elsewhere, typeof journal.space === "string" ? journal.space : "<space>", journal.members, journal.operation) } : {}),
-      ...(stackRunsUnderOtherHome(root, journal) && typeof journal.recovery?.home === "string" ? { stackRemedy: `run the command from this folder with COTAL_HOME=${shellPath(journal.recovery.home)}` } : {}) };
+      ...(missingRemedy === undefined ? {} : { stackRemedy: missingRemedy }) };
   } catch {
     return {};
   }
+}
+
+/** The space of this project's live open broker at the requested address. */
+function runningOpenStackSpace(root: string, requestedServer: string): string | undefined {
+  if (!isGenuineSpace(root) || cotalDirLink(root) !== undefined) return undefined;
+  try {
+    const bytes = readLocalRecordSource(stackJournalPath(root), 64 * 1024, true);
+    if (bytes === undefined) return undefined;
+    const journal = decodeLocalJson(bytes) as { schemaVersion?: unknown; kind?: unknown; root?: unknown; mode?: unknown; server?: unknown; space?: unknown; members?: unknown } | null;
+    if (journal?.schemaVersion !== 1 || journal.kind !== "cotal-stack-controller" || journal.root !== canonicalRoot(root) || journal.mode !== "open" ||
+        typeof journal.server !== "string" || brokerUrlKey(journal.server) !== requestedServer || typeof journal.space !== "string" || !journal.space || !Array.isArray(journal.members)) return undefined;
+    const broker = (journal.members as ({ role?: unknown; state?: unknown; process?: Partial<ProcessIdentityRecord> } | null)[]).find((row) => row?.role === "broker");
+    const pin = broker?.process;
+    if ((broker?.state === "started" || broker?.state === "reused") && typeof pin?.pid === "number" && parsePid(String(pin.pid)) === pin.pid &&
+        typeof pin.token === "string" && assertRecordIdentity({ pid: pin.pid, token: pin.token }).kind === "match") return journal.space;
+  } catch { /* Unusable journal evidence cannot change a raw target. */ }
+  return undefined;
 }
 
 /** The `host:` and `port:` a rendered broker configuration names, as a broker URL. */
@@ -876,7 +912,7 @@ function recordsRunElsewhere(folder: { root: string; registered: readonly string
  * A root with several running spaces, none of them the selection, keeps the selection and says so
  * before the command acts, with the `--space` that targets one of them instead.
  */
-function selectionTargetsHere(cwd: string, { space: current, source }: CurrentSelection, meshes: readonly MeshEntry[], offline: ReadonlySet<string>): boolean {
+function selectionTargetsHere(cwd: string, { space: current, source }: CurrentSelection, meshes: readonly MeshEntry[], offline: ReadonlySet<string>, flags: Pick<ResolveFlags, "openInventory" | "reportUnverifiedFolderPrecedence"> = {}): boolean {
   const folder = folderSpaces(cwd, meshes);
   if (source === "explicit") {
     if (folder && !folder.registered.includes(current) && folder.prepared !== current) {
@@ -887,7 +923,8 @@ function selectionTargetsHere(cwd: string, { space: current, source }: CurrentSe
     return true;
   }
   if (!folder || folder.registered.includes(current) || folder.prepared === current) return true;
-  const running = folder.registered.filter((space) => !offline.has(space));
+  const registered = folder.registered.filter((space) => !flags.openInventory?.unserved.includes(space));
+  const running = registered.filter((space) => !offline.has(space));
   if (running.length === 0) {
     if (recordsRunElsewhere(folder)) return false;
     const unfinished = unfinishedStackSpace(folder.root);
@@ -895,8 +932,17 @@ function selectionTargetsHere(cwd: string, { space: current, source }: CurrentSe
       noteFolderSpace(unfinished, current);
       return false;
     }
-    noteFolderSpaceHeld(folder, current);
+    noteFolderSpaceHeld({ ...folder, registered }, current);
     return true;
+  }
+  if (flags.reportUnverifiedFolderPrecedence) {
+    const space = running.length === 1 ? running[0]! : current;
+    const message = "This report uses local records. It cannot check whether this folder takes precedence over the automatically selected space. Name a space with `--space` to choose it explicitly.";
+    recordOperationSpaceNote(space, message);
+    recordOperationWarning(running.length === 1
+      ? { code: "BROKER_NOT_PROBED", target: { space }, message }
+      : { code: "SELECTION_NOT_FOLDER_SPACE", target: { space, folderSpaces: running, root: folder.root }, message }, { echo: false });
+    return running.length !== 1;
   }
   if (running.length === 1) {
     noteFolderSpace(running[0]!, current);
@@ -952,14 +998,18 @@ export function upCommand(_root: string, _space: string, ...args: string[]): str
 
 /** The space a folder holds that is not running: the one it prepared, the one its stopped stack is
  *  registered for, or the one its own stack journal or rendered broker configuration names after a
- *  legacy `down` dropped its registration. Undefined for a folder that holds none, and for one whose
- *  records are those of a stack that runs elsewhere ({@link recordsRunElsewhere}), which `cotal up`
- *  there does not start. */
+ *  legacy `down` dropped its registration. Undefined when a folder names no single space, and when
+ *  its records are those of a stack that runs elsewhere ({@link recordsRunElsewhere}), which
+ *  `cotal up` there does not start. */
 function heldSpace(folder: { root: string; registered: readonly string[]; prepared?: string }): { space: string; state: "prepared" | "stopped" } | undefined {
   if (folder.prepared !== undefined) return { space: folder.prepared, state: preparedLifecycle(folder.root, folder.prepared).state === "prepared" ? "prepared" : "stopped" };
   if (folder.registered.length === 1) return { space: folder.registered[0]!, state: "stopped" };
   if (recordsRunElsewhere(folder)) return undefined;
-  const named = stackRecord(folder.root)?.stackSpace ?? (retainedLegacyBroker(folder.root) ? soleSpaceOf(authDir(folder.root)) : undefined);
+  let named = stackRecord(folder.root)?.stackSpace;
+  if (named === undefined && retainedLegacyBroker(folder.root)) {
+    const { spaces } = rootInventory(folder.root);
+    if (spaces.length === 1) named = spaces[0];
+  }
   return named === undefined ? undefined : { space: named, state: "stopped" };
 }
 
@@ -1030,8 +1080,11 @@ export function folderSpace(cwd: string, { refuseAmbiguous = false } = {}): stri
  *  is the target. */
 export function folderSpaceOverSelection(cwd: string, current: string | null, offline: readonly string[] = []): string | undefined {
   if (current === null || readCurrentSelection()?.source === "explicit") return undefined;
-  const folder = folderSpace(cwd);
-  return folder !== undefined && folder !== current && !offline.includes(folder) ? folder : undefined;
+  const folder = folderSpaces(cwd, loadMeshes());
+  if (!folder || folder.registered.includes(current)) return undefined;
+  const running = folder.registered.filter((space) => !offline.includes(space));
+  const space = running.length === 1 ? running[0] : folder.registered.length === 0 ? unfinishedStackSpace(folder.root) : undefined;
+  return space !== undefined && space !== current && !offline.includes(space) ? space : undefined;
 }
 
 /** The one registration recorded for `root`, if any. A broker that runs several spaces records one
@@ -1127,7 +1180,7 @@ export function resolveMeshTarget(cwd: string, flags: ResolveFlags = {}): MeshTa
   if (flags.space) {
     const m = findMesh(flags.space);
     if (!m) {
-      notStarted(flags.space, cwd);
+      notStarted(flags.space, cwd, flags.server);
       const root = findCotalRoot(cwd);
       if (isGenuineSpace(root) && !stackRecord(root) && !preparedSpaceAt(root)) {
         const retained = retainedLegacyBroker(root);
@@ -1206,12 +1259,13 @@ export function resolveMeshTarget(cwd: string, flags: ResolveFlags = {}): MeshTa
         available: nearby.map((e) => `${e.space} (${brokerAddressForDisplay(e.server) ?? "an invalid broker address"})`),
       });
     }
-    return local;
+    const stackSpace = local.mode === "open" && local.space === DEFAULT_SPACE ? runningOpenStackSpace(local.root, requestedServer) : undefined;
+    return stackSpace === undefined ? local : { ...local, space: stackSpace };
   }
 
   const selection = readCurrentSelection();
   const meshes = loadMeshes();
-  if (selection && selectionTargetsHere(cwd, selection, meshes, offline)) {
+  if (selection && selectionTargetsHere(cwd, selection, meshes, offline, flags)) {
     const current = selection.space;
     const cur = meshes.find((m) => m.space === current);
     if (!cur) {
@@ -1251,7 +1305,8 @@ export function resolveMeshTarget(cwd: string, flags: ResolveFlags = {}): MeshTa
     // to `DEFAULT_SERVER` below, silently. `mesh-registry.ts` states the rule on `meshesForRoot`:
     // "a raw `===` silently misses". This is the same rule, one predicate, not a second spelling.
     // An adopted selection yields to the one registration here that the liveness sweep kept.
-    const recorded = registrationAt(root, meshes, selection?.source === "adopted" ? offline : undefined);
+    const recorded = registrationAt(root, meshes, selection?.source === "adopted"
+      ? new Set([...offline, ...(flags.openInventory?.unserved ?? [])]) : undefined);
     if (recorded) return targetFromEntry(recorded, recorded.server, "local-recorded", flags.readOnly);
     // A root whose own stack recorded a broker is not given the default address: with no
     // registration that stack is not running here, and the default port may hold another mesh. The

@@ -50,15 +50,20 @@ try {
     stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity,
     toolResultConsents: { keyId, resolveAnchor: async () => resolvedAnchor } };
   service = await startAuthService(input);
+  reader = await openAuthorityClient({ server: fx.servers, space: a.space, dataAccount: { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed! }, label: "consent-fixture-reader", grants: id => ({ publish: [">"], subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
+  const kv = await new Kvm(reader.nc).open(epAuthBucket(a.space));
+  const keysUnder = async (filter: string) => { const out: string[] = []; for await (const k of await kv.keys(filter)) out.push(k); return out.sort(); };
+  check("an available signer that issued nothing records no consent and no revocation row",
+    (await keysUnder("consent.>")).length === 0 && (await keysUnder("revocation.>")).length === 0);
   const issued = await post(body);
   assert.equal(issued.status, 200, `same-owner signed human obtains consent through actual auth service route (${JSON.stringify(issued.body)})`); passed++;
   const consent = parseToolResultConsent(issued.body.consent);
   verifyArtifactSignature(consent as unknown as Record<string, unknown>, anchor);
   check("consent preserves authorized target holder and 24-hour window", consent.exp - consent.iat === 86_400_000 && consent.holder.owner === owner && consent.holder.actor === "web" && consent.target.lifecycleUid === uid && consent.id === body.id);
-  reader = await openAuthorityClient({ server: fx.servers, space: a.space, dataAccount: { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed! }, label: "consent-fixture-reader", grants: id => ({ publish: [">"], subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
-  const kv = await new Kvm(reader.nc).open(epAuthBucket(a.space));
   const recorded = await kv.get(`consent.${body.id}`);
   check("signed consent row is durable before HTTP release", recorded !== null && JSON.stringify(recorded.json()) === JSON.stringify(consent));
+  check("one issued consent records only its own row and no revocation",
+    JSON.stringify(await keysUnder("consent.>")) === JSON.stringify([`consent.${body.id}`]) && (await keysUnder("revocation.>")).length === 0);
   for (const [name, change] of [
     ["foreign account", { accountPublicKey: createAccount().getPublicKey() }],
     ["cross-owner target", { target: { ...body.target, owner: `u_${"b".repeat(26)}` } }],
@@ -71,6 +76,21 @@ try {
     const id = `refuse_${passed}`;
     const answer = await post({ ...body, id, ...change });
     check(`${name} refuses before signed release`, answer.status >= 400 && answer.body.consent === undefined && await kv.get(`consent.${id}`) === null);
+  }
+  // The proof suite decides the claim grammar; these assert the issue ROUTE's own refusal and code.
+  const proofToken = (claims: Record<string, unknown>) => new SignJWT(claims).setProtectedHeader({ alg: "EdDSA", kid: "human-proof" })
+    .setIssuer(origin).setAudience(origin).setSubject("human").setIssuedAt(now).setExpirationTime(now + 900).sign(pair.privateKey);
+  const stale: Array<[string, Record<string, unknown>]> = [
+    ["a password event 301 seconds old", { auth_time: now - 301, amr: ["pwd"] }],
+    ["a device sign-in", { auth_time: now, amr: ["otp"] }],
+    ["an unmarked session", { auth_time: now }],
+  ];
+  for (const [name, claims] of stale) {
+    const id = `fresh_${passed}`;
+    const answer = await post({ ...body, id, idpToken: await proofToken(claims) });
+    check(`${name} refuses issuance as permission-denied with no row`,
+      answer.status === 403 && answer.body.error === "tool-result-consent-permission-denied" &&
+      answer.body.consent === undefined && await kv.get(`consent.${id}`) === null);
   }
   const duplicate = await Promise.all([post({ ...body, id: "duplicate" }), post({ ...body, id: "duplicate" })]);
   check("concurrent duplicate issuance has one winner and one refusal", duplicate.filter(r => r.status === 200).length === 1 && duplicate.filter(r => r.status === 409).length === 1);
@@ -145,6 +165,25 @@ try {
   service = await startAuthService(input);
   check("restart does not reopen a recorded consent id", (await post(body)).status === 409);
   check("restart preserves original signed consent bytes", JSON.stringify((await kv.get(`consent.${body.id}`))!.json()) === JSON.stringify(consent));
+  // The door's availability follows the host's signer input, and the door stays off the public face.
+  await service.close(); service = undefined;
+  const { toolResultConsents: _withheld, ...withoutSigner } = input;
+  service = await startAuthService(withoutSigner);
+  const offId = "signer_off";
+  const off = await post({ ...body, id: offId });
+  check("a host started without the consent signer answers 503 and records nothing",
+    off.status === 503 && off.body.error === "tool-result-consent-unavailable" && off.body.outcome === "not-executed" &&
+    off.body.consent === undefined && await kv.get(`consent.${offId}`) === null);
+  await service.close(); service = undefined;
+  service = await startAuthService({ ...input, publicFace: { port: 0, trustedProxy: false } });
+  check("the same host with the signer answers its loopback door", (await post({ ...body, id: "signer_on" })).status === 200);
+  const publicId = "public_face";
+  const onPublic = await fetch(new URL("/tool-result-consent/issue", service.publicUrl!), {
+    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service.cap}` },
+    body: JSON.stringify({ ...body, id: publicId }),
+  });
+  check("the public exchange face does not serve the consent door",
+    onPublic.status === 404 && await kv.get(`consent.${publicId}`) === null);
   console.log(`tool-result-consent final: ${passed} passed, 0 failed`);
   emitSentinel({ passed, failed: 0 });
 } finally {

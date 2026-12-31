@@ -1,0 +1,3 @@
+# The ACP bridge's session/load and /open replay with the owner's own words from sent: a turn tied to its run
+# placed before it, an untied one listed after the replay, dropped items counted. No broker, no manager.
+smoke:acp-load-sent

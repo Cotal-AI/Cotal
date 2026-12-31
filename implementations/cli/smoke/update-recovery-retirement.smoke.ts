@@ -23,7 +23,7 @@ function cell(name: string) {
   const receipt = join(env.COTAL_HOME, "update-recovery.json");
   const attempt = join(env.COTAL_HOME, "update-attempt.json");
   const observation = join(env.COTAL_HOME, "update-recovery-observed.json");
-  const save = (value: unknown = record) => writeFileSync(receipt, JSON.stringify(value, null, 2) + "\n");
+  const save = (value: unknown = record) => writeFileSync(receipt, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
   save();
   writeFileSync(attempt, '{"failures":2,"result":"old attempt","next":0}\n');
   const run = (extra: Record<string, string> = {}, words = ["update", "--self"]) => {

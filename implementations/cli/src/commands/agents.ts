@@ -1,22 +1,38 @@
-import { DEV_OWNER, assertLifecycleToken, peerLabel, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs, type Presence } from "@cotal-ai/core";
+import { DEV_OWNER, assertLifecycleToken, peerLabel, type AgentStopped, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs, type Presence } from "@cotal-ai/core";
 import {
+  authDir,
   brokerAddressForDisplay,
   brokerUrlKey,
+  cachedPreferences,
+  canonicalRoot,
   checkServer,
   codeSpan,
   CommandFailure,
+  connectSpace,
+  findCotalRoot,
   findMesh,
   instanceIdShaped,
   isCommandFailure,
   isConnectRefusal,
+  isGenuineSpace,
+  isMeshRegistryError,
   isWorkspaceTargetError,
   jsonFlag,
+  legacyStackOtherHome,
+  meshesForRoot,
   oneLine,
   renderReport,
   plainFlag,
+  preparedNeverStarted,
+  preparedSpaceAt,
   presentationOf,
+  processStopped,
+  projectRootProblem,
+  readMeshRegistry,
+  readPreparedSpaces,
   resolveSeatControlTarget,
   targetFlags,
+  windowsShellWord,
   writeResult,
   type Block,
   type ConnectFlags,
@@ -29,7 +45,9 @@ import {
   recordOperationSpace,
   resolveControlTarget,
   resolveMeshTarget,
+  resolvePreference,
   retainedLegacyBroker,
+  soleSpaceOf,
   spaceRootTarget,
   stoppedStack,
   workspaceErrorParts,
@@ -39,18 +57,24 @@ import * as prompts from "../lib/prompts.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { presenceFacts } from "../ui.js";
 import { cliControl, onInstance, onFlag, onRerun, refuseControlCreds } from "../lib/control.js";
-import { AgentManagerUnsettled, managerPin, noLiveManager } from "../lib/manager-choice.js";
+import { AgentManagerUnsettled, managerPin, managerRosterHint, noLiveManager } from "../lib/manager-choice.js";
 import { openTransient } from "../lib/transient.js";
-import { attachSeat as attachSeatWith, detachKey, type AttachTarget, type AttachVerdict } from "@cotal-ai/workspace/attach";
+import { attachSeat as attachSeatWith, detachKey, openDirectTerminal, type AttachCaller, type AttachTarget, type AttachVerdict } from "@cotal-ai/workspace/attach";
 import { completingFlagValue } from "../lib/completion.js";
-import { displayCmd } from "../lib/self-exec.js";
+import { crossFolderRemedy, displayCmd } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
-import { legacyBrokerPidfileBlock, runningStackManagerPid, stackManagerAbsent, stackManagerStarting, unusableStackJournal } from "../lib/stack-journal.js";
-import { connectorHarnesses } from "../lib/status.js";
+import { targetWords } from "../lib/confirmation-required.js";
+import { legacyBrokerPidfileBlock, readStackJournal, runningStackManagerPid, stackManagerAbsent, stackManagerStarting, unusableStackJournal } from "../lib/stack-journal.js";
+import { connectorHarnesses, defaultLaunchBlock } from "../lib/status.js";
+import { defaultPersonaPin, directPersonaPath } from "../lib/spawn-defaults.js";
 import { channelSeedRestartBlock } from "../lib/channel-seed.js";
+import { preparedRootWriteProblem } from "../lib/paths.js";
 import { legacyRestartAddressProblem } from "../lib/broker-service.js";
+import { retainedOpenSpace } from "../lib/legacy-start.js";
 import { rootStoreProblem } from "../lib/store-dir.js";
-import { askManager, scatterManager, managerFailure, readFailure, refuseUnregisteredManager, startStackManagerRemedy, unansweredDescribeRefusal, type ScatterInstanceLiveness, type ScatterInstanceReply, type ManagerPin, managersByInstance, type ManagerCandidate, askYourManagers, locateSeat, managerReadFailure, refusedManagers, seatMissRefusal } from "@cotal-ai/workspace/control";
+import { localDiagnostic, recordTelemetryError } from "../telemetry.js";
+import { preparedCatalogDiagnostics } from "./sync.js";
+import { askManager, scatterManager, managerFailure, readFailure, refuseUnregisteredManager, startStackManagerRemedy, unansweredDescribeRefusal, type ScatterInstanceLiveness, type ScatterInstanceReply, type ScatterReply, type ManagerPin, managersByInstance, type ManagerCandidate, askYourManagers, locateSeat, managerReadFailure, refusedManagers, seatMissRefusal } from "@cotal-ai/workspace/control";
 
 /**
  * The manager's operator clients — thin control-plane request/reply commands (`stop`/`ps`/
@@ -59,7 +83,7 @@ import { askManager, scatterManager, managerFailure, readFailure, refuseUnregist
  * Detached LAUNCH is `cotal spawn --detach` (spawn.ts) — one launch grammar for both modes.
  */
 
-const nameFlag = (what: string) =>
+export const nameFlag = (what: string) =>
   ({ name: "name", type: "string", value: "<n>", description: what }) as const;
 
 // #651: the same rows, two richer presentations. `--wide` stays human (one dim facts line per
@@ -91,37 +115,43 @@ export const inputFlags = [
   onFlag, jsonFlag, plainFlag,
 ] as const satisfies readonly FlagSpec[];
 
-export function managedAgentComplete(argv: string[]): CompletionResult {
-  const flag = completingFlagValue(argv, attachFlags);
+export function managedAgentComplete(argv: string[], flags: readonly FlagSpec[] = attachFlags): CompletionResult {
+  const flag = completingFlagValue(argv, flags);
   if (flag?.name === "name") return { items: [], directive: "nofiles" };
   if (argv.length <= 1)
-    return { items: attachFlags.map((f) => ({ value: `--${f.name}`, description: f.description })), directive: "nofiles" };
+    return { items: flags.map((f) => ({ value: `--${f.name}`, description: f.description })), directive: "nofiles" };
   return { items: [], directive: "nofiles" };
 }
 
+type ManagedTargetCommand = "stop" | "attach" | "sleep" | "wake";
+
+function checkAgentNameCount(args: ParsedArgs, operation: ManagedTargetCommand): void {
+  if (args.positionals.length > 1 || (args.positionals.length && typeof args.values.name === "string"))
+    throw new CommandFailure("refused", "USAGE_INVALID", `choose one agent to ${operation}`, { remedy: "in the original command, keep one positional name or one --name <name>, leaving the other options unchanged", selfContained: true });
+}
+
 /** The named target grammar, checked before any command preparation. */
-export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", allowPicker = false): string | undefined {
+export function managedTarget(args: ParsedArgs, operation: ManagedTargetCommand, allowPicker = false, retryWords?: string[]): string | undefined {
+  checkAgentNameCount(args, operation);
   const v = args.values;
   const named = typeof v.name === "string" ? v.name : undefined;
-  if (args.positionals.length > 1 || (args.positionals.length && named !== undefined))
-    throw new CommandFailure("refused", "USAGE_INVALID", `choose one agent: \`cotal ${operation} <name>\``);
   const name = args.positionals[0] ?? named;
   const { server, on } = v;
   if (typeof server === "string" && (typeof on === "string" || !name?.trim())) {
     const checked = checkServer(server, "--server");
     if (!checked.ok) throw new CommandFailure("refused", "USAGE_INVALID", `${checked.message.replace(/^✗ /, "")}; the command did not run`, { remedy: checked.remedy, selfContained: true });
   }
-  const options = operation === "stop" ? stopRetryWords(v) : v["no-reconnect"] ? ["--no-reconnect"] : [];
+  const options = retryWords ?? (operation === "stop" ? stopRetryWords(v) : v["no-reconnect"] ? ["--no-reconnect"] : []);
   const verb = `cotal ${operation}`;
-  if (typeof on === "string") onInstance(on, name === undefined ? onRerun(`${verb} <name>`, v, options) : onRemedyVerb(verb, { ...v, name }, options));
+  if (typeof on === "string") onInstance(on, name === undefined ? onRerun(`${verb} <name>`, v, options) : onRemedyVerb(verb, { ...v, name }, options), managerRosterHint(v));
   const pin = typeof on === "string" ? ["--on", on] : [];
-  const needsName = operation === "stop" ? !name?.trim() : name === undefined && allowPicker && !canPrompt();
+  const needsName = operation !== "attach" ? !name?.trim() : name === undefined && allowPicker && !canPrompt();
   if (needsName && typeof on === "string" && !instanceIdShaped(on)) {
     let mode: string | undefined;
     try { mode = resolveMeshTarget(process.cwd(), { space: typeof v.space === "string" ? v.space : undefined, server: typeof server === "string" ? server : undefined, readOnly: true }).mode; }
     catch { /* an unresolved target does not establish support for manager names or hosts */ }
     if (mode !== "user") {
-      const roster = codeSpan(onRerun("cotal ps", v));
+      const roster = codeSpan(rosterCommand(v));
       const retry = codeSpan(onRerun(`${verb} <name> --on <instance>`, v, options));
       throw new CommandFailure("refused", "USAGE_INVALID", `--on ${JSON.stringify(on)} is not a valid manager instance id. A manager's name or host is taken only on a user-auth mesh`, { remedy: `run ${roster}, then ${retry}`, selfContained: true });
     }
@@ -136,7 +166,7 @@ export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", al
   }
   if (name !== undefined && /[\u0000-\u001f\u007f]/u.test(name)) throw new CommandFailure("refused", "USAGE_INVALID", "the agent name contains terminal control characters");
   if (!name?.trim()) {
-    const roster = codeSpan(onRerun("cotal ps", v));
+    const roster = codeSpan(rosterCommand(v, pin));
     const retry = codeSpan(onRerun(`${verb} <name>`, v, [...pin, ...options]));
     throw new CommandFailure("refused", "USAGE_INVALID", `name the agent to ${operation}`, { remedy: `run ${roster}, then ${retry}` });
   }
@@ -177,7 +207,9 @@ export async function stop(args: ParsedArgs): Promise<void> {
   } else {
     name = managedTarget(args, "stop");
     refuseControlCreds(v.creds, v.space);
-    const refusal = { onRefusal: v.json ? "throw" as const : undefined };
+    // An unreachable mesh refuses through the command's output in every mode, as ps does, so plain
+    // and JSON callers get the same TARGET_UNAVAILABLE exit and telemetry keeps the code.
+    const refusal = { onRefusal: "throw" as const };
     pin = await pinForTarget({ ...v, name } as never, "cotal stop", stopRetryWords(v), refusal);
     on = pin.instanceId;
     // A typed pin the registry does not list is refused at once, as spawn refuses it. Stop's admin
@@ -191,7 +223,12 @@ export async function stop(args: ParsedArgs): Promise<void> {
   recordOperationSpace(t.space);
   const reply = await askManager(cliControl, t.space, t.server, v.self ? "stopSelf" : "stop", { ...(name ? { name } : {}), graceful: v.force !== true }, t.auth, t.auth.bearer ? "owner" : "any", undefined, { ...pin, instanceId: on });
   const target = { space: t.space, managerInstanceId: reply.managerInstanceId ?? on ?? null, selection: v.self ? "verified-self" : "named", ...(name ? { agent: name } : {}) };
-  if (!reply.ok) throw unansweredDescribeRefusal(reply, "agent stop", target) ?? managerFailure(reply, "agent stop", target, onRerun("cotal ps", v, v.on !== undefined && on ? ["--on", on] : []));
+  if (!reply.ok) {
+    // The lookup diagnostic can repeat the supplied name and native store details.
+    if (reply.preSubmitRefusal) recordTelemetryError("the stop target could not be resolved before submission");
+    throw unansweredDescribeRefusal(reply, "agent stop", target, unansweredActionRemedy(v, target))
+      ?? managerFailure(reply, "agent stop", target, rosterCommand({ ...v, space: t.space }, v.on !== undefined && on ? ["--on", on] : []));
+  }
   const data = reply.data as { name?: unknown; stopped?: unknown; graceful?: unknown } | undefined;
   if (!data || typeof data.name !== "string" || typeof data.stopped !== "boolean" || typeof data.graceful !== "boolean")
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the manager answered, but the stop receipt could not be read; the request was not repeated", { target, ...(reply.request ? { native: { detail: { request: reply.request } } } : {}) });
@@ -208,6 +245,7 @@ type AgentRow = {
   agent: string;
   mode: string;
   status: string;
+  stopped?: AgentStopped;
   uptimeMs: number;
   mesh: string;
   joinHealth?: { state: "degraded"; reason: string };
@@ -216,6 +254,7 @@ type AgentRow = {
   /** The connector's clause when the seat's startup showed that mesh traffic does not wake it while
    *  idle; absent when it does, or when the manager could not tell. */
   startupNotice?: string;
+  startupDiagnostics?: { connectorVersion: string; startupOutcome?: string; promptMatched?: boolean; commandReaderAttached: boolean; harnessVersion?: string; commandReaderReason?: string };
   /** Epoch ms of the seat's last reported work progress; absent when none was reported. */
   activeAt?: number;
   /** The manager's own presence-view state when it built the row; absent from older managers. */
@@ -244,9 +283,21 @@ type AgentRow = {
   id: string;
 };
 
+/** The harness's own ID of the conversation this agent holds now, for a caller who may stop the agent. A refusal, an
+ *  older Manager and an agent that confirms none all leave it out. */
+async function agentSessionId(values: ConnectFlags, row: AgentRow, instanceId: string): Promise<string | undefined> {
+  try {
+    const t = await resolveControlTarget(values, "control-caller-admin", instanceId, { onRefusal: "throw" });
+    const expectedSeat = { name: row.name, id: row.id, lifecycleUid: row.lifecycleUid };
+    const reply = await askManager(cliControl, t.space, t.server, "agentSession", { name: row.name }, t.auth, t.auth.bearer ? "owner" : "any", 5_000, { instanceId, expectedSeat });
+    const id = reply.ok ? (reply.data as { sessionId?: unknown } | undefined)?.sessionId : undefined;
+    return typeof id === "string" ? id : undefined;
+  } catch { return undefined; }
+}
+
 /** The named status contract separates process, presence and work observations. A missing
  * manager field is null, never inferred from a process handle or an old heartbeat. */
-function agentStatusProjection(row: AgentRow, managerInstanceId: string | null) {
+function agentStatusProjection(row: AgentRow, managerInstanceId: string | null, sessionId?: string) {
   const principal = row.id.split(".");
   const owner = principal.length === 1 ? DEV_OWNER : principal.length === 2 && principal[0] ? principal[0] : null;
   const actor = principal.length === 1 ? principal[0] || null : principal.length === 2 && principal[1] ? principal[1] : null;
@@ -261,8 +312,8 @@ function agentStatusProjection(row: AgentRow, managerInstanceId: string | null) 
     ? new Date(since).toISOString() : null;
   return {
     identity: { name: row.name, owner, actor, lifecycleUid: row.lifecycleUid || null, source: "manager-ps" },
-    execution: { managerInstanceId, host: row.host ?? null, harness: row.agent, model: row.model ?? null,
-      runtime: row.mode, pid: typeof row.pid === "number" && Number.isSafeInteger(row.pid) && row.pid > 0 ? row.pid : null, processState: row.status, source: "manager-ps" },
+    execution: { managerInstanceId, host: row.host ?? null, harness: row.agent, ...(sessionId === undefined ? {} : { sessionId }), model: row.model ?? null,
+      runtime: row.mode, pid: typeof row.pid === "number" && Number.isSafeInteger(row.pid) && row.pid > 0 ? row.pid : null, processState: row.status, stopped: row.stopped ?? null, source: "manager-ps" },
     mesh: { presenceState: exactPresence ? row.mesh : null, observedAt, nameMatchedState: !exactPresence && viewCurrent && row.mesh !== "absent" ? row.mesh : null,
       source: exactPresence ? "manager-ps-exact-principal-lifecycle-current-view" : "manager-ps-name-match-not-incarnation-verified" },
     activity: { state: exactPresence && ["idle", "working", "waiting"].includes(row.mesh) ? row.mesh : null,
@@ -274,7 +325,8 @@ function agentStatusProjection(row: AgentRow, managerInstanceId: string | null) 
       providerSource: row.provider ? exactPresence ? "exact-principal-lifecycle" : "name-match-unverified" : null, cwd: row.cwd ?? null,
       uptimeMs: row.uptimeMs, spawner: row.spawner ?? null, presenceView: row.meshView ?? null, presenceIdentityVerified: row.presenceIdentityVerified ?? null,
       presenceObservedAt: row.presenceObservedAt ?? null, offlineSince: row.offlineSince ?? null,
-      authHealth: row.authHealth ?? null, authReason: row.authReason ?? null, joinHealth: row.joinHealth ?? null, resume: row.resume ?? null },
+      authHealth: row.authHealth ?? null, authReason: row.authReason ?? null, joinHealth: row.joinHealth ?? null,
+      startupDiagnostics: row.startupDiagnostics ?? null, resume: row.resume ?? null },
   };
 }
 
@@ -304,7 +356,9 @@ function fmtUptime(ms: number): string {
 
 /** {@link onRerun} for a verb that names an agent: the agent, then the other words as given (#7322). */
 function onRemedyVerb(verb: string, v: { name?: unknown; space?: unknown; server?: unknown }, rest: readonly string[] = []): string {
-  return onRerun(verb, v, [String(v.name), ...rest]);
+  const name = String(v.name);
+  const named = name.startsWith("-") && /^(?:cotal )?(?:attach|stop|input|sleep|wake)$/.test(verb) ? `--name=${name}` : name;
+  return onRerun(verb, v, [named, ...rest]);
 }
 
 const stopRetryWords = (v: { force?: unknown; json?: unknown; plain?: unknown }): string[] => [
@@ -312,25 +366,27 @@ const stopRetryWords = (v: { force?: unknown; json?: unknown; plain?: unknown })
   ...(v.json === true ? ["--json"] : v.plain === true ? ["--plain"] : []),
 ];
 
-/** The words a terminal input retry needs to keep the original text and Enter behavior. */
-const inputRetryWords = (text: string, noEnter?: boolean): string[] => [
-  text.startsWith("-") ? `--text=${text}` : text,
-  ...(noEnter === true ? ["--no-enter"] : []),
+/** Keep the original text, Enter behavior and receipt format on a terminal input retry. */
+const inputRetryWords = (name: string, text: string, v: Pick<FlagValues<typeof inputFlags>, "no-enter" | "json" | "plain">): string[] => [
+  // With --name, a positional text would parse as a second name.
+  name.startsWith("-") || text.startsWith("-") ? `--text=${text}` : text,
+  ...(v["no-enter"] === true ? ["--no-enter"] : []),
+  ...(v.json === true ? ["--json"] : v.plain === true ? ["--plain"] : []),
 ];
 
 /** Resolve a targeted verb's manager and retain the presence-selected seat for its fresh caller.
  *  `rest` is the command words after the agent name that a remedy has to repeat. */
-async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest: readonly string[] = [], options: { openMesh?: boolean; onRefusal?: "throw" } = {}): Promise<ManagerPin> {
+export async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest: readonly string[] = [], options: { openMesh?: boolean; onRefusal?: "throw"; includeAsleep?: boolean } = {}): Promise<ManagerPin> {
   const named = onRemedyVerb(verb, v, rest);
   const on = await managerPin(v, named);
   if (on !== undefined) return { instanceId: on };
-  const loc = await locateSeat(cliControl, v, String(v.name), { onRefusal: options.onRefusal });
+  const loc = await locateSeat(cliControl, v, String(v.name), { onRefusal: options.onRefusal, freshRelay: verb === "cotal input", includeAsleep: options.includeAsleep });
   if (loc.kind === "pin") return { instanceId: loc.instanceId, expectedSeat: loc.expectedSeat };
   if (loc.kind === "unpinned") return {};
   // Refused before anything is sent, as `ps` refuses, rather than after a describe no manager can answer.
   if (loc.kind === "no-manager") {
     recordOperationSpace(loc.space);
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no manager is running for this space to reach agent "${oneLine(String(v.name))}"`, { target: { space: loc.space, managerInstanceId: null, agent: String(v.name) }, native: loc.native, remedy: startStackManagerRemedy(loc.space, loc.server) });
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no live manager is registered for this space, so no agent request was sent. A manager may still be starting or unable to register", { target: { space: loc.space, managerInstanceId: null, agent: String(v.name) }, native: loc.native, remedy: startStackManagerRemedy(loc.space, loc.server) });
   }
   // Refused before anything is sent, as the same miss with `--on` refuses: a whole space that answered
   // proves the name absent; one that did not cannot say where it is. A name held on several managers,
@@ -338,9 +394,9 @@ async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest:
   if (loc.space !== undefined) recordOperationSpace(loc.space);
   const agent = String(v.name), message = seatMissRefusal(agent, named, loc);
   if (loc.kind === "absent" && verb === "cotal status" && loc.instances.includes(agent))
-    throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the answering managers report no agent with that name or identity", { target: { space: loc.space ?? null, name: agent }, remedy: managerItselfRemedy(agent, options.openMesh === true, v) });
+    throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the answering managers report no agent with that name or identity", { target: { space: loc.space ?? null, name: agent }, remedy: managerItselfRemedy(agent, options.openMesh === true, v, loc.space) });
   if (loc.kind === "absent")
-    throw new CommandFailure("refused", "TARGET_NOT_FOUND", message, { target: { space: loc.space ?? null, agent, managerInstanceIds: loc.instances }, remedy: `run ${codeSpan(onRerun("cotal ps", v))} to see the agents each manager runs` });
+    throw localDiagnostic(new CommandFailure("refused", "TARGET_NOT_FOUND", message, { target: { space: loc.space ?? null, agent, managerInstanceIds: loc.instances }, remedy: `run ${codeSpan(rosterCommand({ ...v, space: loc.space ?? v.space }, [], displayCmd({ fromAnyFolder: true })))} to see the agents each manager runs` }));
   const shown = oneLine(agent);
   if (loc.kind === "several")
     throw new AgentManagerUnsettled(`"${shown}" is held on each of these ${loc.instances.length} managers. Which one should run this?`, managersByInstance(loc.instances, loc.managers), "TARGET_AMBIGUOUS", message, { space: loc.space ?? null, agent, managerInstanceIds: loc.instances });
@@ -402,8 +458,9 @@ export function meshCell(r: Pick<AgentRow, "mesh" | "meshView" | "condition" | "
   // active 40m ago`, not a bare `waiting`, and a turn that stopped advancing shows the age of its
   // last event.
   const { condition, ages } = presenceFacts(r, now);
-  // The manager's word that nothing wakes this seat while idle; `--wide` and `--json` carry the clause.
-  const detail = condition + ages + (r.startupNotice ? " · no idle wake" : "");
+  // The full notice is on `--wide` and `--json`.
+  const notice = r.startupNotice ? " · startup notice" : "";
+  const detail = condition + ages + notice;
   if (r.mesh === "absent") return { text: `not in roster${detail}`, tone: "waiting" };
   if (r.mesh === "offline")
     return { text: `${r.offlineSince === undefined ? "mesh offline" : `mesh offline for ${fmtUptime(now - r.offlineSince)}`}${detail}`, tone: "hint" };
@@ -411,6 +468,12 @@ export function meshCell(r: Pick<AgentRow, "mesh" | "meshView" | "condition" | "
   if (r.mesh === "waiting") return { text: `waiting${detail}`, tone: "waiting" };
   return { text: `${r.mesh}${detail}` };
 }
+
+/** Why a kept agent stopped, in words. A reason from a newer manager prints as it came. */
+const STOPPED_BECAUSE: Readonly<Record<string, string>> = {
+  exited: "its program ended", killed: "its program was killed", "out-of-memory": "the computer ran out of memory",
+  "host-restarted": "the computer restarted", requested: "on request",
+};
 
 /** The process column of one `ps` row, beside the mesh column and never folded into it.
  *
@@ -421,7 +484,12 @@ export function meshCell(r: Pick<AgentRow, "mesh" | "meshView" | "condition" | "
  *  "starting…", both false. `mesh: absent` means exactly "not in the presence roster", so it prints
  *  as that; the process age next to it tells the reader whether it is a fresh start or a seat that
  *  never joined. */
-function processCell(r: AgentRow): Styled {
+export function processCell(r: Pick<AgentRow, "status" | "uptimeMs" | "stopped">, now = Date.now()): Styled {
+  if (r.stopped) {
+    const { at, reason, signal, exitCode } = r.stopped;
+    const detail = signal ?? (exitCode === undefined ? undefined : `exit code ${exitCode}`);
+    return { text: `stopped ${fmtUptime(now - at)} ago · ${STOPPED_BECAUSE[reason] ?? reason}${detail ? ` (${detail})` : ""}`, tone: reason === "requested" ? "waiting" : "failed" };
+  }
   if (r.status === "running") return { text: `running ${fmtUptime(r.uptimeMs)}`, tone: "ok" };
   if (r.status === "exited") return { text: `exited after ${fmtUptime(r.uptimeMs)}`, tone: "failed" };
   return { text: `${r.status} ${fmtUptime(r.uptimeMs)}`, tone: "waiting" };
@@ -435,9 +503,15 @@ const authTone = (r: AgentRow): Tone => (r.authHealth === "auth-renewal-failed" 
  *  in the compact identity, so repeating them here would make wide output noisier without adding
  *  provenance. Only fields the manager actually recorded appear; lifecycle uid is required on every
  *  row. */
-function wideFields(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "lifecycleUid" | "instanceId" | "host" | "resume" | "startupNotice">): [string, string][] {
+function wideFields(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "lifecycleUid" | "instanceId" | "host" | "resume" | "startupNotice" | "startupDiagnostics">): [string, string][] {
   const fields: [string, string][] = [];
-  if (r.startupNotice) fields.push(["idle wake", `off: ${r.startupNotice}`]);
+  if (r.startupNotice) fields.push(["startup notice", r.startupNotice]);
+  if (r.startupDiagnostics) {
+    const d = r.startupDiagnostics;
+    fields.push(["startup", [d.startupOutcome ? `outcome ${d.startupOutcome}` : undefined, `connector ${d.connectorVersion}`, d.harnessVersion ? `Claude ${d.harnessVersion}` : undefined,
+      d.promptMatched === undefined ? undefined : `prompt ${d.promptMatched ? "matched" : "not matched"}`,
+      `command reader ${d.commandReaderAttached ? "attached" : "not attached"}`].filter(Boolean).join(" · ")]);
+  }
   if (r.provider) fields.push(["provider", r.provider]);
   if (r.cwd) fields.push(["cwd", r.cwd]);
   if (r.pid !== undefined) fields.push(["pid", String(r.pid)]);
@@ -453,7 +527,7 @@ function wideFields(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "
 }
 
 /** {@link wideFields} as one line of facts. */
-export function agentWideFacts(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "lifecycleUid" | "instanceId" | "host" | "resume" | "startupNotice">): string[] {
+export function agentWideFacts(r: Parameters<typeof wideFields>[0]): string[] {
   return wideFields(r).map(([label, value]) => `${label} ${value}`);
 }
 
@@ -472,11 +546,46 @@ export function joinedAgentRows(agent: { name: string; id: string; managerInstan
   return [["Agent", psSeatLabel({ name: agent.name, id: agent.id })], ["Identity", agent.id], ["Manager", agent.managerInstanceId]];
 }
 
-/** The seats one manager answered with: a table, or with `--wide` one labeled record per seat. A
- *  failing bearer refresh is a detached seat's only window to the operator, so the provider's own
- *  sentence follows, verbatim (it already names the repair). A record's labels read as its facts'
- *  do, and a field the seat leaves empty is left out. */
-function seatBlocks(rows: readonly AgentRow[], wide: boolean): Block[] {
+type AuthRemedyTarget = { space?: string; server?: string };
+type ResolvedAuthRemedyTarget = AuthRemedyTarget & { resolvedSpace: string };
+
+/** Keep the bearer reason as data. Only the reader knows the launcher and how it reached the manager. */
+function authRemedy(row: AgentRow, target: ResolvedAuthRemedyTarget | undefined, manager: string | undefined): Block[] {
+  if (row.authHealth !== "auth-renewal-failed" || !target || !manager) return [];
+  const diagnosis = /^agent-bearer: exchange refused: agent "([A-Za-z0-9_]+)": spawner "[A-Za-z0-9_]+\.[A-Za-z0-9_]+"(?: \(an ancestor\))? is no longer granted\. Renewal requires that spawner's grant in space /.exec(row.authReason ?? "");
+  const principal = /^[A-Za-z0-9_]+\.([A-Za-z0-9_]+)$/.exec(row.id);
+  if (!diagnosis || row.authReason !== `${diagnosis[0]}${JSON.stringify(target.resolvedSpace)}.` ||
+      principal?.[1] !== diagnosis[1] || !/^[A-Za-z0-9_]+$/.test(row.name)) return [];
+  try { assertLifecycleToken(manager, "instanceId"); } catch { return []; }
+  const targetArgs = recoveryTargetWords(target);
+  if (targetArgs === undefined) return [];
+  const persona = diagnosis[1]!;
+  const launcher = displayCmd();
+  const at = ` --on ${manager}${targetArgs}`;
+  return [
+    { kind: "lines", lines: ["While this refusal persists, the seat retries every two to four minutes and can reconnect if the grant returns.",
+      `If the saved persona is named ${persona}, use an unused name in place of NEW_NAME to start a replacement.`] },
+    { kind: "commands", items: [{ command: `${launcher} spawn ${persona} --name NEW_NAME --detach${at}`, description: "" }] },
+    { kind: "lines", lines: ["Once the replacement is up, stop the old seat so it stops retrying."] },
+    { kind: "commands", items: [{ command: `${launcher} stop ${row.name}${at}`, description: "" }] },
+  ];
+}
+
+function recoveryTargetWords(target: AuthRemedyTarget): string | undefined {
+  if (process.platform !== "win32") return targetWords(target);
+  let args = "";
+  for (const flag of ["space", "server"] as const) {
+    const value = target[flag];
+    if (value === undefined) continue;
+    const word = windowsShellWord(value);
+    if (word === undefined) return undefined;
+    args += ` --${flag}${value.startsWith("-") ? "=" : " "}${word}`;
+  }
+  return args;
+}
+
+/** The seats one manager answered with: a table, or with `--wide` one labeled record per seat. */
+function seatBlocks(rows: readonly AgentRow[], wide: boolean, target?: ResolvedAuthRemedyTarget, manager?: string): Block[] {
   const auth = rows.some((r) => r.authHealth);
   const cells = (r: AgentRow): [string, Cell][] => [
     ["NAME", psSeatLabel(r)],
@@ -492,8 +601,10 @@ function seatBlocks(rows: readonly AgentRow[], wide: boolean): Block[] {
         columns: cells(rows[0]!).map(([label]) => ({ key: label, label })),
         rows: rows.map((r) => Object.fromEntries(cells(r))),
       }];
-  const reasons = rows.filter((r) => r.authHealth && r.authReason).map((r): Cell => ({ text: `${psSeatLabel(r)}: ${r.authReason}`, tone: authTone(r) }));
-  if (reasons.length) blocks.push({ kind: "lines", lines: reasons });
+  for (const row of rows) if (row.authHealth && row.authReason) {
+    blocks.push({ kind: "lines", lines: [{ text: `${psSeatLabel(row)}: ${row.authReason}`, tone: authTone(row) }] });
+    blocks.push(...authRemedy(row, target, manager ?? row.instanceId));
+  }
   const joins = rows.filter((r) => r.joinHealth).map((r): Cell => ({ text: `${psSeatLabel(r)}: ${r.joinHealth!.reason}`, tone: "failed" }));
   if (joins.length) blocks.push({ kind: "lines", lines: joins });
   return blocks;
@@ -576,25 +687,28 @@ export interface PsResult {
  *  `status`'s reading that no agent application is set up here, so an empty list's Next agrees with
  *  the one `status` gives. `interactive` is whether a terminal is there to answer `setup`'s
  *  questions, as `status` reads it: without one, the Next points at `setup --help` instead. */
-export function psView(result: PsResult, wide: boolean, rowsOf: ReadonlyMap<string, readonly unknown[]> = new Map(), noApplication = false, mode?: string, interactive = true, spawnCommand?: string): Report {
+export function psView(result: PsResult, wide: boolean, rowsOf: ReadonlyMap<string, readonly unknown[]> = new Map(), noApplication = false, mode?: string, interactive = true, spawnCommand?: string, seatCommand?: (verb: "attach" | "stop") => string, launchBlock?: string, authTarget?: ResolvedAuthRemedyTarget): Report {
   const empty = result.kind === "slots" ? "No active static slots." : "No managed agents.";
-  const blocksFor = (rows: readonly unknown[]): Block[] =>
+  const blocksFor = (rows: readonly unknown[], manager?: string): Block[] =>
     !rows.length ? [{ kind: "lines", lines: [{ text: empty, tone: "hint" }] }]
     : result.kind === "slots" ? slotBlocks(rows as SlotRow[])
-    : seatBlocks(rows as AgentRow[], wide);
+    : seatBlocks(rows as AgentRow[], wide, authTarget, manager);
   // A single manager that answered is the common case: a flat list, no per-manager grouping noise.
   // Its instance id is still shown, with or without agents, because it is what `--on` takes.
   if (result.managers.length <= 1 && result.managers.every((m) => m.state === "answered")) {
-    const next = result.items.length ? [
-      { command: `${displayCmd()} attach <name>`, description: "Return to an agent's terminal" },
-      { command: `${displayCmd()} stop <name>`, description: "Stop one agent" },
+    const next = result.items.length ? seatCommand === undefined ? [] : [
+      { command: seatCommand("attach"), description: "Return to an agent's terminal" },
+      { command: seatCommand("stop"), description: "Stop one agent" },
     ] : noApplication ? [interactive ? { command: `${displayCmd()} setup`, description: "Set up an agent application" } : { command: `${displayCmd()} setup --help`, description: "See setup flags for scripts. Bare setup needs a terminal." }]
     : spawnCommand === undefined ? [] : [{ command: spawnCommand, description: "Launch your default agent" }];
     const sections: Section[] = [
-      { title: result.kind === "slots" ? "Static slots" : "Agents", blocks: blocksFor(result.items) },
+      { title: result.kind === "slots" ? "Static slots" : "Agents", blocks: blocksFor(result.items, result.managers[0]?.instanceId) },
       ...result.managers.map((m): Section => ({ title: "Manager", blocks: [{ kind: "fields", rows: [["instance", m.instanceId], ...(m.reportedHost ? [["reported host", m.reportedHost] as [string, string]] : [])] }] })),
     ];
-    if (next.length) sections.push({ title: "Next", blocks: [{ kind: "commands", items: next }] });
+    if (next.length || launchBlock) sections.push({ title: "Next", blocks: [
+      ...(next.length ? [{ kind: "commands" as const, items: next }] : []),
+      ...(launchBlock ? [{ kind: "lines" as const, lines: [{ text: launchBlock, tone: "hint" as const }] }] : []),
+    ] });
     return { sections };
   }
   // Several managers: one section each, named by the FULL instance id, since `--on` takes nothing
@@ -611,21 +725,48 @@ export function psView(result: PsResult, wide: boolean, rowsOf: ReadonlyMap<stri
       if (m.state === "refused") return { title, blocks: [{ kind: "lines", lines: [{ text: `list refused: ${m.error}`, tone: "failed" }] }] };
       const rows = rowsOf.get(m.instanceId) ?? [];
       const count = rows.length ? `${rows.length} ${result.kind === "slots" ? "slot" : "agent"}${rows.length === 1 ? "" : "s"}` : `no ${result.kind === "slots" ? "slots" : "agents"}`;
-      return { title, blocks: [{ kind: "lines", lines: [{ text: count, tone: "hint" }] }, ...(rows.length ? blocksFor(rows) : [])] };
+      return { title, blocks: [{ kind: "lines", lines: [{ text: count, tone: "hint" }] }, ...(rows.length ? blocksFor(rows, m.instanceId) : [])] };
     }),
   };
 }
 
-/** Whether no agent application is set up here, as `status` reports "Agent applications: not set up".
- *  An inventory that cannot be read says nothing, so the Next stays the launch. */
-function noApplicationHere(): boolean {
-  try { return connectorHarnesses().every((harness) => harness.missing.length > 0); } catch { return false; }
+/** Resolve the target of the suggested foreground launch, independently of the manager's defaults. */
+function psLaunchNext(scope: { space?: string; server?: string }, command?: string): { noApplication?: boolean; spawn?: string; block?: string } {
+  let noApplication = false;
+  try {
+    const connectors = connectorHarnesses();
+    noApplication = connectors.every((harness) => harness.missing.length > 0);
+    if (!command || !connectors.length) return { noApplication };
+    const { space, root } = resolveMeshTarget(process.cwd(), { ...scope, readOnly: true });
+    const context = { space, preferences: cachedPreferences() };
+    const persona = resolvePreference("persona", context).winner!;
+    const pin = defaultPersonaPin(directPersonaPath(root, persona.value), persona.source === "default");
+    const harness = resolvePreference("harness", { ...context, pin }).value!;
+    const block = defaultLaunchBlock(harness, connectors);
+    return block ? { noApplication, block } : { spawn: command };
+  } catch {
+    // This is optional advice. An unreadable inventory or persona cannot confirm a launch.
+    return { noApplication };
+  }
+}
+
+function rosterCommand(v: FlagValues<typeof psFlags>, words: readonly string[] = [], launcher = "cotal"): string {
+  const server = v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server ? "<original-server>" : v.server;
+  return onRerun(`${launcher} ps`, { space: v.space, server }, [...words, ...(v.json ? ["--json"] : v.plain ? ["--plain"] : [])]);
 }
 
 function psCommand(v: FlagValues<typeof psFlags>, slots = false): string | undefined {
   if (v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server) return undefined;
-  const words = [...(slots ? ["--slots"] : []), ...(v.on === undefined ? [] : ["--on", v.on]), ...(v.wide ? ["--wide"] : []), ...(v.json ? ["--json"] : []), ...(v.plain ? ["--plain"] : [])];
-  return onRerun("cotal ps", v, words);
+  return rosterCommand(v, [...(slots ? ["--slots"] : []), ...(v.on === undefined ? [] : ["--on", v.on]), ...(v.wide ? ["--wide"] : [])]);
+}
+
+function unansweredActionRemedy(v: Pick<FlagValues<typeof psFlags>, "server" | "json" | "plain">,
+  target: { space: string; managerInstanceId: string | null }): string {
+  const roster = psCommand({ ...v, space: target.space, on: target.managerInstanceId ?? undefined });
+  const inspect = roster === undefined
+    ? "check the selected manager with a roster read using the original space, broker and Manager options"
+    : `check whether the selected manager answers with ${codeSpan(roster)}`;
+  return `${inspect}, then retry the original command only once the manager answers`;
 }
 
 function psRerun(v: FlagValues<typeof psFlags>, slots = false): string {
@@ -633,8 +774,63 @@ function psRerun(v: FlagValues<typeof psFlags>, slots = false): string {
   return command ? codeSpan(command) : "the same command";
 }
 
-function liveSeatsRemedy(v: FlagValues<typeof psFlags>): string {
-  return `run ${psRerun(v)} without --slots to list live agents`;
+function liveSeatsRemedy(v: FlagValues<typeof psFlags>, resolvedSpace: string | undefined): string {
+  const target = v.space === undefined && v.server === undefined ? { ...v, space: resolvedSpace } : v;
+  return `run ${psRerun(target)} without --slots to list live agents`;
+}
+
+/** Surface an unusable local stack journal when `ps` fails against the local stack or its saved broker address. */
+function psUnusableJournalRefusal(e: unknown, v: FlagValues<typeof psFlags>): CommandFailure | undefined {
+  if (isWorkspaceTargetError(e) && e.code === "not-started" && e.details.root !== undefined && !e.details.rootMissing) {
+    const saved = v.server === undefined ? undefined : e.details.server ?? retainedLegacyBroker(e.details.root)?.server;
+    if (v.server === undefined || (saved !== undefined && brokerUrlKey(v.server) === brokerUrlKey(saved))) {
+      const journal = unusableStackJournal(e.details.root);
+      if (journal) return new CommandFailure("refused", journal.code, journal.message, { target: spaceRootTarget(e.details), remedy: journal.remedy });
+    }
+  }
+  if (v.server === undefined || v.creds !== undefined || !isConnectRefusal(e) || e.code !== "TARGET_UNAVAILABLE") return undefined;
+  if (typeof e.target?.root === "string") {
+    const { root, space } = e.target;
+    if (projectRootProblem(root) !== undefined) return undefined;
+    const entry = typeof space === "string" ? findMesh(space) : undefined;
+    const sameServer = entry
+      ? entry.origin === "up" && canonicalRoot(entry.root) === canonicalRoot(root) && brokerUrlKey(entry.server) === brokerUrlKey(v.server)
+      : isGenuineSpace(root) && (() => {
+          const saved = retainedLegacyBroker(root)?.server;
+          return saved !== undefined && brokerUrlKey(v.server) === brokerUrlKey(saved);
+        })();
+    if (!sameServer) return undefined;
+    const journal = unusableStackJournal(root);
+    if (!journal) return undefined;
+    const targetSpace = entry ? entry.space : v.space ?? preparedSpaceAt(root)?.space;
+    return new CommandFailure("refused", journal.code, journal.message, { target: spaceRootTarget({ space: targetSpace, root }), remedy: journal.remedy });
+  }
+  if (e.target?.root === undefined && v.space !== undefined) {
+    const root = findCotalRoot(process.cwd());
+    if (!isGenuineSpace(root) || projectRootProblem(root) !== undefined || meshesForRoot(root).length > 0 || preparedSpaceAt(root) !== undefined) return undefined;
+    try { if (legacyStackOtherHome(root) !== undefined) return undefined; } catch { return undefined; }
+    const retained = retainedLegacyBroker(root);
+    if (!retained || brokerUrlKey(v.server) !== brokerUrlKey(retained.server)) return undefined;
+    let space: string | undefined;
+    try { space = retained.open ? retainedOpenSpace(root) : soleSpaceOf(authDir(root)); } catch { space = undefined; }
+    if (space !== v.space) return undefined;
+    const journal = unusableStackJournal(root);
+    if (journal) return new CommandFailure("refused", journal.code, journal.message, { target: spaceRootTarget({ space: v.space, root }), remedy: journal.remedy });
+  }
+  return undefined;
+}
+
+/** An unreadable inventory does not establish that this is a first run. */
+function noRecordedLocalSpace(): boolean {
+  try {
+    const prepared = readPreparedSpaces();
+    const registered = readMeshRegistry();
+    return prepared.spaces.length === 0 && prepared.unusable.length === 0 &&
+      registered.unusable.length === 0 && !registered.entries.some((entry) => entry.origin !== "catalog");
+  } catch (error) {
+    if (!isMeshRegistryError(error)) throw error;
+    return false;
+  }
 }
 
 export async function ps(args: ParsedArgs): Promise<void> {
@@ -656,23 +852,27 @@ export async function ps(args: ParsedArgs): Promise<void> {
   let census: SeatCensus;
   try {
     if (v.on !== undefined) {
-      const unpinned = { ...v, on: undefined };
+      const space = v.server === undefined && v.space === undefined && !instanceIdShaped(v.on) ? connectSpace(v) : v.space;
+      const unpinned = { ...v, space, on: undefined };
       const retry = psCommand(unpinned, slots) ?? { remedy: "replace the --on value in the original command with the full manager instance id" };
       on = await managerPin(v, retry, psCommand(unpinned));
     }
     census = await readSeats(v, command, on);
   } catch (e) {
-    if (isWorkspaceTargetError(e) && e.code === "not-started" && e.details.root !== undefined && !e.details.rootMissing) {
-      const saved = v.server === undefined ? undefined : e.details.server ?? retainedLegacyBroker(e.details.root)?.server;
-      if (v.server === undefined || (saved !== undefined && brokerUrlKey(v.server) === brokerUrlKey(saved))) {
-        const journal = unusableStackJournal(e.details.root);
-        if (journal) throw new CommandFailure("refused", journal.code, journal.message, { target: spaceRootTarget(e.details), remedy: journal.remedy });
-      }
+    const journalRefusal = psUnusableJournalRefusal(e, v);
+    if (journalRefusal) throw journalRefusal;
+    const cause = isConnectRefusal(e) ? e.cause : e;
+    if (v.space === undefined && v.server === undefined && isWorkspaceTargetError(cause) && cause.code === "no-meshes" &&
+        cause.details.root === undefined && preparedCatalogDiagnostics().length === 0 && noRecordedLocalSpace()) {
+      const cli = presentation === "json" ? "cotal" : displayCmd();
+      throw new CommandFailure("refused", "TARGET_NOT_FOUND", "You are not signed in, and no local space is available.", {
+        remedy: `${cli} login`, remedyIsCommand: true,
+      });
     }
     const parts = isConnectRefusal(e) ? e.parts : isWorkspaceTargetError(e) && e.code === "not-started" ? workspaceErrorParts({ kind: "target", error: e }) : undefined;
     if (parts?.restartRoot !== undefined) {
-      const cause = isConnectRefusal(e) ? e.cause : e;
-      const block = channelSeedRestartBlock(parts.restartRoot) ?? (isWorkspaceTargetError(cause) && cause.details.lastRun
+      const writeProblem = isWorkspaceTargetError(cause) && cause.code === "not-started" && (cause.details.stopped || preparedNeverStarted(cause.details)) ? preparedRootWriteProblem(parts.restartRoot) : undefined;
+      const block = writeProblem ?? channelSeedRestartBlock(parts.restartRoot) ?? (isWorkspaceTargetError(cause) && cause.details.lastRun
         ? await legacyRestartAddressProblem(cause.details.server, `${displayCmd()} up`)
         : isWorkspaceTargetError(e) && e.details.stopped && e.details.space !== undefined
           ? legacyBrokerPidfileBlock(parts.restartRoot) ?? await (await import("./stack-up.js")).stackStartAddressProblem(parts.restartRoot, e.details.space, v.server)
@@ -690,9 +890,14 @@ export async function ps(args: ParsedArgs): Promise<void> {
     if (slots || on !== undefined || !failure || !(failure instanceof NoManagerAnswered || noLiveManager(failure))) throw e;
     return psFromPresence(v, presentation);
   }
-  const spawnCommand = v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server ? undefined
-    : onRerun(`${displayCmd()} spawn`, { space: v.server === undefined ? census.target.space : v.space, server: v.server });
-  const view = (result: PsResult): Report => psView(result, wide, census.rowsOf, !result.items.length && noApplicationHere(), census.mode, presentation === "rich" && canPrompt(), spawnCommand);
+  const scope = authRemedyTarget(v, census.target.space);
+  const spawnCommand = scope && onRerun(`${displayCmd()} spawn`, scope);
+  const manager = census.target.managerInstanceId;
+  const seatCommand = scope && ((verb: "attach" | "stop") => onRerun(`${displayCmd()} ${verb} <name>`, scope, manager ? ["--on", manager] : []));
+  const view = (result: PsResult): Report => {
+    const next = result.items.length || result.managers.length > 1 ? {} : psLaunchNext(scope ?? {}, spawnCommand);
+    return psView(result, wide, census.rowsOf, next.noApplication, census.mode, presentation === "rich" && canPrompt(), next.spawn, seatCommand, next.block, scope);
+  };
   writeResult(
     presentation,
     {
@@ -705,12 +910,17 @@ export async function ps(args: ParsedArgs): Promise<void> {
     },
     view,
   );
+  recordPartialRoster(census);
+}
+
+function recordPartialRoster(census: SeatCensus): void {
+  if (census.partial) recordTelemetryError("the Manager roster read was incomplete");
 }
 
 /** `ps` on a user-auth mesh where no manager of yours answers: your agents as presence shows them,
  *  read-only. A manager stops, attaches and types into them, so the Next starts one. */
 async function psFromPresence(v: FlagValues<typeof psFlags>, presentation: ReturnType<typeof presentationOf>): Promise<void> {
-  const { ep, space, connection } = await openTransient(v, "ps", { throwOnRefusal: true, report: () => {} });
+  const { ep, space, connection } = await openTransient(v, "ps", { throwOnRefusal: true, presenceOnly: true, report: () => {} });
   let roster: Presence[];
   try { roster = ep.getRoster(); } finally { await ep.stop().catch(() => {}); }
   recordOperationSpace(space);
@@ -742,14 +952,15 @@ function startManagerNext(root: string | undefined, space: string, named: boolea
   const pid = root === undefined ? undefined : runningStackManagerPid(root, space);
   if (pid !== undefined) return { command: `kill -KILL ${pid}`, description: "End the stack manager that does not answer; bare `cotal up` then starts it again" };
   const entry = findMesh(space);
-  if (root !== undefined && (stackManagerAbsent(root, space) || (entry?.origin === "up" && entry.root === root))) return { command: "cotal up", description: "Start the stack's manager" };
+  if (root !== undefined && (stackManagerAbsent(root, space, { unanswered: true }) || (entry?.origin === "up" && entry.root === root))) return { command: "cotal up", description: "Start the stack's manager" };
   return { command: `cotal manager start${at}`, description: "Start a manager for this space" };
 }
 
 /** Read one named seat from its presence-selected owner. User-auth keeps its authorized census. */
 async function readNamedSeat(values: FlagValues<typeof psFlags>, name: string): Promise<SeatCensus> {
   refuseControlCreds(values.creds, values.space);
-  const on = await managerPin(values, onRemedyVerb("cotal status", { ...values, name }));
+  const output = values.json === true ? ["--json"] : values.plain === true ? ["--plain"] : [];
+  const on = await managerPin(values, onRemedyVerb("cotal status", { ...values, name }, output));
   if (name === "manager") return readSeats(values, "ps", on);
   const { mode } = await connectOrThrow(values, "observer", { readOnly: true });
   if (mode === "user") return readSeats(values, "ps", on);
@@ -766,13 +977,33 @@ async function readNamedSeat(values: FlagValues<typeof psFlags>, name: string): 
 }
 
 /** Where the state of an answering manager, rather than one of its agents, is read. */
-function managerItselfRemedy(name: string, openMesh: boolean, { space, server }: Pick<ConnectFlags, "space" | "server">): string {
-  const at = space === undefined ? "" : ` --space${space.startsWith("-") ? "=" : " "}${shellWord(space)}`;
-  const read = (verb: string) => server !== undefined && brokerAddressForDisplay(server) !== server
-    ? `${verb} with your original space and broker options`
-    : codeSpan(onRerun(verb + at, { server }));
+function managerItselfRemedy(name: string, openMesh: boolean, v: FlagValues<typeof psFlags>, resolvedSpace: string | undefined): string {
+  const target = { space: v.space ?? (v.server === undefined ? resolvedSpace : undefined), server: v.server };
+  const format = v.json ? ["--json"] : v.plain ? ["--plain"] : [];
+  const read = (verb: string) => v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server
+    ? `${[verb, ...format].join(" ")} with your original space and broker options`
+    : codeSpan(onRerun(verb, target, format));
   const status = `${name} is this space's manager, which is answering, not an agent it runs. ${read("cotal status")} shows the manager's state.`;
   return openMesh ? status : `${status} ${read("cotal endpoint describe manager")} reads its commands.`;
+}
+
+/** Read the reported model and variant for a seat without a recorded model request. */
+async function observedSeatModel(values: ConnectFlags, row: AgentRow) {
+  const { ep } = await openTransient(values, "status", { throwOnRefusal: true, presenceOnly: true, report: () => {} });
+  try {
+    if (ep.presenceView().state !== "current") return;
+    const id = row.id.includes(".") ? row.id : `${DEV_OWNER}.${row.id}`;
+    const meta = ep.getRoster().find((p) => p.card.id === id && p.lifecycleUid === row.lifecycleUid)?.card.meta;
+    if (typeof meta?.model === "string" && meta.model)
+      return { model: meta.model, variant: typeof meta.variant === "string" && meta.variant ? meta.variant : undefined };
+  } finally {
+    await ep.stop().catch(() => {});
+  }
+}
+
+function authRemedyTarget(values: AuthRemedyTarget, resolvedSpace: string): ResolvedAuthRemedyTarget | undefined {
+  if (values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server) return undefined;
+  return { space: values.server === undefined ? resolvedSpace : values.space, server: values.server, resolvedSpace };
 }
 
 /** A named-agent detail uses its holding manager's inspect read and checks the selected lifecycle. */
@@ -793,7 +1024,7 @@ export async function agentStatus(args: ParsedArgs): Promise<void> {
   // `manager` and an answering manager's instance id name the manager itself, which runs no row of
   // its own, so the refusal says where its state is read.
   const managerItself = name === "manager" || census.managers.some((manager) => manager.state === "answered" && manager.instanceId === name);
-  if (!matches.length && !census.partial) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the answering managers report no agent with that name or identity", { target: { ...census.target, name }, ...(managerItself ? { remedy: managerItselfRemedy(name, census.mode === "open", values) } : {}) });
+  if (!matches.length && !census.partial) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the answering managers report no agent with that name or identity", { target: { ...census.target, name }, ...(managerItself ? { remedy: managerItselfRemedy(name, census.mode === "open", values, census.target.space) } : {}) });
   const item = matches[0] ?? null;
   const managerInstanceId = item ? [...census.rowsOf].find(([, rows]) => rows.includes(item))?.[0] ?? census.target.managerInstanceId ?? item.instanceId ?? null : null;
   let managerHint = "";
@@ -801,7 +1032,10 @@ export async function agentStatus(args: ParsedArgs): Promise<void> {
     try { managerHint = ` --on ${assertLifecycleToken(managerInstanceId, "instanceId")}`; }
     catch { managerHint = " --on <manager-instance>"; }
   }
-  const projected = item ? agentStatusProjection(item, managerInstanceId) : { identity: null, execution: null, mesh: null, activity: null, details: null };
+  const sessionId = item?.lifecycleUid && managerInstanceId ? await agentSessionId(values, item, managerInstanceId) : undefined;
+  const projected = item ? agentStatusProjection(item, managerInstanceId, sessionId) : { identity: null, execution: null, mesh: null, activity: null, details: null };
+  const observed = presentation !== "json" && (item?.agent === "opencode" || item?.agent === "codex") && !item.model && projected.mesh?.presenceState !== null && item.lifecycleUid
+    ? await observedSeatModel(values, item).catch(() => undefined) : undefined;
   writeResult(presentation, {
     command: "status",
     target: { ...census.target, name },
@@ -817,14 +1051,17 @@ export async function agentStatus(args: ParsedArgs): Promise<void> {
     ] };
     const identity = result.identity, execution = result.execution, mesh = result.mesh, activity = result.activity;
     const credential: [string, Cell][] = row.authHealth ? [["Credential", { text: row.authHealth, tone: authTone(row) }]] : [];
+    const model = execution.model ? `${execution.model} · requested, not provider-confirmed`
+      : observed ? `${observed.model} · reported by ${row.agent === "codex" ? "Codex" : "OpenCode"}` : "not reported";
     return { sections: [
       { title: "Identity", blocks: [
         ...(census.partial ? [{ kind: "lines" as const, lines: [{ text: "Other managers did not answer. This is one known match, not a complete uniqueness check.", tone: "waiting" as const }] }] : []),
         { kind: "fields", rows: [["Agent", psSeatLabel({ name: identity.name, id: row.id })], ["Space", census.target.space], ["Principal", row.id], ["Owner", identity.owner ?? "not established"], ["Actor", identity.actor ?? "not established"], ["Lifecycle", identity.lifecycleUid ?? "not reported"], ["Role", result.details.role ?? "not reported"]] },
       ] },
       { title: "Execution", blocks: [
-        { kind: "fields", rows: [["Process", processCell(row)], ["Application", execution.harness], ["Model", execution.model ? `${execution.model} · requested, not provider-confirmed` : "not reported"], ["Variant", result.details.variant ?? "not reported"], ["Reported provider", result.details.providerSource === "exact-principal-lifecycle" ? result.details.provider ?? "not reported" : "not established"], ["Name-matched provider", result.details.providerSource === "name-match-unverified" ? result.details.provider ?? "not reported" : "none"], ["Runtime", execution.runtime], ["PID", execution.pid === null ? "not reported" : String(execution.pid)], ["Host", execution.host ?? "not reported"], ["Folder", result.details.cwd ?? "not reported"], ["Manager", execution.managerInstanceId ?? "not reported"], ...credential] },
+        { kind: "fields", rows: [["Process", processCell(row)], ["Application", execution.harness], ...(execution.sessionId ? [["Session ID", execution.sessionId] as [string, Cell]] : []), ["Model", model], ["Variant", result.details.variant ?? observed?.variant ?? "not reported"], ["Reported provider", result.details.providerSource === "exact-principal-lifecycle" ? result.details.provider ?? "not reported" : "not established"], ["Name-matched provider", result.details.providerSource === "name-match-unverified" ? result.details.provider ?? "not reported" : "none"], ["Runtime", execution.runtime], ["PID", execution.pid === null ? "not reported" : String(execution.pid)], ["Host", execution.host ?? "not reported"], ["Folder", result.details.cwd ?? "not reported"], ["Manager", execution.managerInstanceId ?? "not reported"], ...credential] },
         ...(row.authReason ? [{ kind: "lines" as const, lines: [{ text: row.authReason, tone: authTone(row) }] }] : []),
+        ...authRemedy(row, authRemedyTarget(values, census.target.space), managerInstanceId ?? undefined),
       ] },
       { title: "Mesh", blocks: [
         { kind: "fields", rows: [["Exact presence", mesh.presenceState ?? "not established"], ["Connection", mesh.presenceState === null ? "not attributable to this lifecycle" : meshCell(row)], ["Name-matched roster", mesh.nameMatchedState === null ? "none separate" : meshCell(row)], ["Observed at", mesh.observedAt ?? "not reported"], ["Presence view", result.details.presenceView ?? "not reported"]] },
@@ -838,6 +1075,7 @@ export async function agentStatus(args: ParsedArgs): Promise<void> {
       { title: "Next", blocks: [{ kind: "commands", items: [{ command: `cotal ${onRemedyVerb("attach", { ...values, name: row.name.trim() ? row.name : name })}${managerHint}`, description: managerHint ? "Return to its terminal through this manager" : "Return to its terminal" }, { command: `cotal ${onRemedyVerb("stop", { ...values, name: row.name.trim() ? row.name : name })}${managerHint}`, description: managerHint ? "Stop the named agent through this manager" : "Stop the named agent" }] }] },
     ] };
   });
+  recordPartialRoster(census);
 }
 
 /** One census of the managed seats (or, for `slots`, the static slots): each answered manager
@@ -873,7 +1111,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
       const { root, space } = e.details;
       const sameServer = v.server === undefined || (typeof space === "string" && stoppedStack(root, space, v.server) !== undefined);
       const store = sameServer ? rootStoreProblem(root) : undefined;
-      if (store) throw new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: { space: space ?? null, root }, remedy: store.remedy });
+      if (store) throw localDiagnostic(new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: { space: space ?? null, root }, remedy: store.remedy }));
     }
     if (isConnectRefusal(e) && e.code === "TARGET_UNAVAILABLE" && typeof e.target?.root === "string") {
       const { root, space } = e.target;
@@ -883,7 +1121,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
         ? entry.root === root && brokerUrlKey(entry.server) === brokerUrlKey(v.server)
         : stopped && typeof space === "string" && stoppedStack(root, space, v.server) !== undefined);
       const store = sameServer && (stopped || entry?.origin === "up") ? rootStoreProblem(root) : undefined;
-      if (store) throw new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: e.target, remedy: store.remedy });
+      if (store) throw localDiagnostic(new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: e.target, remedy: store.remedy }));
     }
     if (isConnectRefusal(e) && e.code === "TARGET_UNAVAILABLE" && e.target?.root === undefined && v.space !== undefined && v.server !== undefined) {
       // The explicit broker did not answer. Check the named local stack's retained address without dialing again.
@@ -892,7 +1130,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
       if (isWorkspaceTargetError(local) && local.code === "not-started" && local.details.lastRun && local.details.root !== undefined
         && local.details.server !== undefined && brokerUrlKey(local.details.server) === brokerUrlKey(v.server)) {
         const store = rootStoreProblem(local.details.root);
-        if (store) throw new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: e.target, remedy: store.remedy });
+        if (store) throw localDiagnostic(new CommandFailure("refused", "PERMISSION_DENIED", store.message, { target: e.target, remedy: store.remedy }));
       }
     }
     // The exchange refused to pick one of your several live managers and named them, so each is
@@ -905,7 +1143,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
   if (command === "slots" && (t.mode === "open" || t.mode === "user"))
     throw new CommandFailure("refused", "UNSUPPORTED", "--slots applies only to static-auth spaces; open and user-auth managers own no durable static slot rows", {
       target: on !== undefined ? { space: t.space, scope: "manager", managerInstanceId: on } : { space: t.space, scope: t.auth.bearer ? "manager" : "all-managers" },
-      remedy: liveSeatsRemedy(v),
+      remedy: liveSeatsRemedy(v, t.space),
     });
   // A pin the registry does not list is refused at once, as spawn refuses it; only a registered manager is waited on.
   if (on !== undefined && !t.auth.bearer) await refuseUnregisteredManager(t.space, t.server, t.auth, on);
@@ -937,31 +1175,69 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
   // what this command established about it (pin 3).
   const target = { space: t.space, scope: "all-managers" };
   const scatter = await scatterManager(cliControl, t.space, t.server, command, t.auth, t.spaceAuth, undefined, { reportHosts: true });
+  if (!scatter.ok) throwScatterFailure(scatter, target, t, command, v);
+  return seatCensus(target, scatter.instances, command, t.mode, v);
+}
+
+/** Local Manager state can explain a failed roster read only at that stack's broker. */
+function stackAtRosterBroker(root: string, space: string, server: string): boolean {
+  try {
+    const stack = readStackJournal(root)?.journal;
+    if (stack) return stack.space === space && brokerUrlKey(stack.server) === brokerUrlKey(server);
+    const entry = findMesh(space);
+    return !!entry && entry.origin !== "manual" && entry.origin !== "catalog" && canonicalRoot(entry.root) === canonicalRoot(root) && brokerUrlKey(entry.server) === brokerUrlKey(server);
+  } catch { return false; }
+}
+
+/** Classify a failed `ps` / `slots` scatter against this root's local stack state without
+ *  mistaking an unanswered registered standalone manager for an absent stack manager. */
+export function throwScatterFailure(
+  scatter: Extract<ScatterReply, { ok: false }>,
+  target: { space: string; scope: string },
+  t: { root?: string; space: string; server: string },
+  command: "ps" | "slots",
+  v: FlagValues<typeof psFlags>,
+): never {
+  if (scatter.preSubmitRefusal) {
+    const failure = readFailure(scatter, target);
+    if (scatter.code === "failed-precondition" && scatter.targetRefusal === "TARGET_UNAVAILABLE") {
+      recordTelemetryError("the Manager registry read timed out");
+      const retry = psRerun({ ...v, space: v.server === undefined ? target.space : v.space }, command === "slots");
+      throw new CommandFailure(failure.outcome, failure.code, failure.message, {
+        target, native: failure.native, remedy: `retry ${crossFolderRemedy(retry)} once the broker's registry responds`,
+      });
+    }
+    throw failure;
+  }
   // An empty manager registry on this root's own controller stack, whose manager does not run, is
   // a known boundary with a remedy; the registry's own failure stays the cause. So is a registry
   // that still lists that manager after its process died: no manager answered the read. While an
   // `up` is still starting that manager, the answer is to wait for it, not to start another.
-  if (!scatter.ok && (scatter.code === "failed-precondition" || scatter.unanswered === true) && t.root !== undefined) {
+  if ((scatter.code === "failed-precondition" || scatter.unanswered === true) && t.root !== undefined && stackAtRosterBroker(t.root, t.space, t.server)) {
     const native = { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) };
     if (stackManagerStarting(t.root, t.space))
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the stack's manager is starting, so it has no managed agents to list yet", { target, native, remedy: `run ${psRerun(v, command === "slots")} again once \`cotal up\` reports the manager started` });
-    if (stackManagerAbsent(t.root, t.space))
+    if (stackManagerAbsent(t.root, t.space, { unanswered: scatter.unanswered === true }))
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is running for this space, so it has no managed agents to list", { target, native, remedy: psManagerStartRemedy(t) });
+    const silentPid = scatter.unanswered === true ? runningStackManagerPid(t.root, t.space) : undefined;
+    if (silentPid !== undefined) {
+      recordTelemetryError("the stack Manager did not answer the roster read");
+      const suspended = processStopped(silentPid);
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `this space's stack manager (pid ${silentPid}) is ${suspended ? "suspended" : "running"} but did not answer, so no agents were listed`, {
+        target, native,
+        remedy: suspended ? `when ready to resume it, use kill -CONT ${silentPid} and retry the read` : `if it stays unresponsive, end that process with kill -KILL ${silentPid}; then bare \`cotal up\` starts the manager again`,
+      });
+    }
   }
-  const silentPid = !scatter.ok && scatter.unanswered === true && t.root !== undefined ? runningStackManagerPid(t.root, t.space) : undefined;
-  if (!scatter.ok && silentPid !== undefined)
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `this space's stack manager (pid ${silentPid}) is running but did not answer, so no agents were listed`, { target, native: { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) }, remedy: `if it stays unresponsive, end that process with kill -KILL ${silentPid}; then bare \`cotal up\` starts the manager again` });
-  // Anywhere else, a registry that was read and lists no live manager is the same boundary: no
-  // manager was asked. It is not proof that no manager process runs, since one that is starting or
-  // cannot register is not listed, so the refusal says only what the registry showed.
-  if (!scatter.ok && scatter.noLiveManager)
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is registered for this space, so none was asked and nothing was listed. A manager that is still starting or cannot register has no registration either, so this does not show that no manager process runs", { target, native: { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) }, remedy: psManagerStartRemedy(t) });
-  if (!scatter.ok) throw readFailure(scatter, target);
-  return seatCensus(target, scatter.instances, command, t.mode, v);
+  // The registry was read and lists no live manager, so no roster request was sent.
+  // This says nothing about whether a manager process is running but still unregistered.
+  if (scatter.noLiveManager)
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is registered for this space, so no roster request was sent. A manager that is still starting or cannot register has no registration either, so this does not show that no manager process runs", { target, native: { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) }, remedy: psManagerStartRemedy(t) });
+  throw readFailure(scatter, target);
 }
 
 /** Diagnose the channel seed only for the recorded local stack at the broker we asked. */
-function psManagerStartRemedy(t: Awaited<ReturnType<typeof resolveControlTarget>>): string {
+function psManagerStartRemedy(t: { root?: string; space: string; server: string }): string {
   let entry: ReturnType<typeof findMesh>;
   try { entry = findMesh(t.space); } catch { entry = undefined; }
   if (entry?.origin === "up" && entry.root === t.root && brokerUrlKey(entry.server) === brokerUrlKey(t.server)) {
@@ -974,7 +1250,7 @@ function psManagerStartRemedy(t: Awaited<ReturnType<typeof resolveControlTarget>
 /** A census from the slots of a scatter: each answered instance's rows as it returned them, every
  *  instance's answer, a warning for each one that did not return its rows, and the partial notice
  *  when any did not. */
-function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanceReply[], command: "ps" | "slots", mode: string | undefined, flags: ConnectFlags): SeatCensus {
+function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanceReply[], command: "ps" | "slots", mode: string | undefined, flags: FlagValues<typeof psFlags>): SeatCensus {
   // Stable ordering: reachable instances first, then by instance id.
   const instances = [...slots].sort(
     (a, b) => Number(b.reachable) - Number(a.reachable) || a.instanceId.localeCompare(b.instanceId),
@@ -1015,6 +1291,7 @@ function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanc
   const unread = managers.filter((m) => m.state !== "answered").length;
   const silent = managers.filter((m) => m.state === "silent").map((m) => m.instanceId);
   const kind = command === "slots" ? "slots" : "seats";
+  const pinnedRead = unread ? psCommand({ ...flags, on: "<instance>" }, command === "slots") : undefined;
   const partial = unread
     ? {
         message: `Incomplete manager census: ${unread} of ${managers.length} instances did not return ${kind}. Rows above are partial, not a complete list.`,
@@ -1022,7 +1299,7 @@ function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanc
           ? `Managers in this space serve different ps contracts. ${mismatches.join("; ")}. Align the manager versions and retry.`
           : target.scope === "your-managers" && silent.length
             ? silentManagersNext(silent, target.space)
-            : `retry, or read one manager with ${codeSpan(onRerun("cotal ps --on <instance>", flags, command === "slots" ? ["--slots"] : []))}`,
+            : pinnedRead ? `retry, or read one manager with ${crossFolderRemedy(codeSpan(pinnedRead))}` : "retry, or add --on <instance> to the original read to ask one manager",
       }
     : undefined;
   return { target, items, managers, warnings, rowsOf, mode, ...(partial ? { partial } : {}) };
@@ -1055,7 +1332,7 @@ async function readYourManagers(v: ConnectFlags & FlagValues<typeof psFlags>, co
     if (space !== undefined) recordOperationSpace(space);
     throw new CommandFailure("refused", "UNSUPPORTED", "--slots applies only to static-auth spaces; open and user-auth managers own no durable static slot rows", {
       target: { space: space ?? null, scope: "your-managers" },
-      remedy: liveSeatsRemedy(v),
+      remedy: liveSeatsRemedy(v, space),
     });
   }
   const { space, mode, instances } = await askYourManagers(cliControl, v, command, managers);
@@ -1065,10 +1342,10 @@ async function readYourManagers(v: ConnectFlags & FlagValues<typeof psFlags>, co
   return seatCensus({ space, scope: "your-managers" }, instances, command, mode, v);
 }
 
-/** The remedy for a seat whose runtime streams no terminal, naming what does reach it in this
- *  CLI's own commands. */
-function noTerminalRemedy({ space, name }: { space: string; name: string }): string {
-  return `nothing was attached and the agent was not touched; follow the runtime's own guidance above, or reach the seat over the mesh with ${codeSpan(`${displayCmd()} send -t ${shellWord(name)} "<message>"`)} and ${codeSpan(`${displayCmd()} watch --space ${shellWord(space)}`)}`;
+/** Mesh commands for a seat whose runtime streams no terminal. Keep a private broker address out of the receipt. */
+export function noTerminalCommands(name: string, space: string, server?: string): { send: string; watch: string } {
+  const target = targetWords({ space, server: server !== undefined && brokerAddressForDisplay(server) !== server ? "<original-server>" : server });
+  return { send: `${displayCmd()} send -t ${shellWord(name)} "<message>"${target}`, watch: `${displayCmd()} watch${target}` };
 }
 
 /**
@@ -1079,11 +1356,24 @@ function noTerminalRemedy({ space, name }: { space: string; name: string }): str
  */
 export async function attachSeat(
   v: AttachTarget,
-  opts: { reconnect: boolean; onRefusal: "exit" | "throw"; on?: string },
+  opts: { reconnect: boolean; onRefusal: "exit" | "throw"; on?: string; direct?: AttachCaller["direct"] },
 ): Promise<AttachVerdict> {
   if (opts.onRefusal === "exit") refuseControlCreds(v.creds, v.space);
   const pin = opts.on === undefined && opts.onRefusal === "exit" ? await pinForTarget(v as never, "cotal attach") : { instanceId: opts.on };
-  return attachSeatWith({ ...v, expectedSeat: pin.expectedSeat ?? v.expectedSeat }, { ...opts, on: pin.instanceId, control: cliControl, verb: "cotal attach", noTerminalRemedy });
+  const expectedSeat = pin.expectedSeat ?? v.expectedSeat;
+  return attachSeatWith({ ...v, expectedSeat }, { ...opts, direct: opts.direct ?? directSeat(v, pin.instanceId), on: pin.instanceId, control: cliControl, verb: "cotal attach", noTerminalRemedy: ({ name, space }) => {
+    const { send, watch } = noTerminalCommands(name, space, v.server);
+    return `nothing was attached and the agent was not touched; follow the runtime's own guidance above, or reach the seat over the mesh with ${codeSpan(send)} and ${codeSpan(watch)}`;
+  } });
+}
+
+/** The terminal of a seat on this computer, asked of its own Manager instead of the mesh. Another broker or a seat's own caller names no such Manager. */
+function directSeat(v: AttachTarget, instance: string | undefined): AttachCaller["direct"] {
+  if (instance === undefined || v.server !== undefined || v.creds !== undefined || v.asSeat) return undefined;
+  let space = v.space;
+  try { space ??= resolveMeshTarget(process.cwd(), { readOnly: true }).space; } catch { return undefined; }
+  const request = { space, instance, agent: v.name };
+  return (lifecycle) => openDirectTerminal({ ...request, lifecycle });
 }
 
 async function pickAttach(values: FlagValues<typeof attachFlags>): Promise<{ name: string; on: string; expectedTarget: NonNullable<ManagerPin["expectedTarget"]> } | undefined> {
@@ -1115,8 +1405,7 @@ async function pickAttach(values: FlagValues<typeof attachFlags>): Promise<{ nam
 
 export async function attach(args: ParsedArgs): Promise<void> {
   if (args.values.creds !== undefined) {
-    if (args.positionals.length > 1 || (args.positionals.length && typeof args.values.name === "string"))
-      throw new CommandFailure("refused", "USAGE_INVALID", "choose one agent: `cotal attach <name>`");
+    checkAgentNameCount(args, "attach");
     refuseControlCreds(args.values.creds, args.values.space);
   }
   const name = managedTarget(args, "attach", true);
@@ -1129,22 +1418,29 @@ export async function attach(args: ParsedArgs): Promise<void> {
   const reconnecting = v["no-reconnect"] !== true;
   let verdict: AttachVerdict;
   try {
-    const on = v.on !== undefined ? (await pinForTarget(v as never, "cotal attach", reconnecting ? [] : ["--no-reconnect"])).instanceId : undefined;
+    const target: AttachTarget = { space: v.space, server: v.server, creds: v.creds, name: v.name, ...(selection ? { expectedTarget: selection.expectedTarget } : {}) };
+    // An agent on this computer opens without the mesh, so this comes before everything that asks the mesh.
+    const direct = directSeat(target, v.on);
+    let near = await direct?.(target.expectedTarget?.lifecycleUid);
+    const on = near ? v.on : v.on !== undefined ? (await pinForTarget(v as never, "cotal attach", reconnecting ? [] : ["--no-reconnect"])).instanceId : undefined;
     // A typed pin the registry does not list is refused at once, as stop refuses it.
-    if (selection === undefined && on !== undefined) {
+    if (!near && selection === undefined && on !== undefined) {
       const reader = await resolveControlTarget(v, "control-caller-privileged", on);
       if (!reader.auth.bearer) await refuseUnregisteredManager(reader.space, reader.server, reader.auth, on);
     }
-    verdict = await attachSeat({ space: v.space, server: v.server, creds: v.creds, name: v.name, ...(selection ? { expectedTarget: selection.expectedTarget } : {}) }, { reconnect: reconnecting, onRefusal: "exit", on });
+    verdict = await attachSeat(target, { reconnect: reconnecting, onRefusal: "exit", on, ...(near && direct ? { direct: async (run) => { const opened = near ?? await direct(run); near = undefined; return opened; } } : {}) });
   } catch (error) {
     if (isConnectRefusal(error) && error.code === "PERMISSION_DENIED") throw error.failure();
     throw error;
   }
   if (verdict.kind === "failed") throw new CommandFailure("failed", "OPERATION_FAILED", verdict.message);
   const detached = verdict.kind === "ended" && verdict.reason === "detached";
+  const census = v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server
+    ? `${codeSpan(`${displayCmd()} ps`)} with your original space and broker options`
+    : codeSpan(onRerun(`${displayCmd()} ps`, v));
   console.error(renderReport({ sections: [{ title: verdict.kind === "gone" ? "Attach target no longer available" : detached ? "Detached" : "Attach session ended", blocks: [
     { kind: "fields", rows: [["Agent", v.name]] },
-    { kind: "lines", lines: [{ text: verdict.kind === "gone" ? "The selected agent or incarnation was not available to this attach request." : detached ? "Detaching did not send a stop request." : "The terminal session ended. This view sent no agent stop request; run `cotal ps` to check the agent's current state.", tone: "hint" }] },
+    { kind: "lines", lines: [{ text: verdict.kind === "gone" ? "The selected agent or incarnation was not available to this attach request." : detached ? "Detaching did not send a stop request." : `The terminal session ended. This view sent no agent stop request. Run ${census} to check the agent's current state.`, tone: "hint" }] },
   ] }] }, "rich", process.stderr));
 }
 
@@ -1168,8 +1464,8 @@ export function inputArguments(args: ParsedArgs): { name: string; text: string }
   const name = positionalName ?? values.name;
   const text = positionalText ?? values.text;
   if (!name?.trim() || /[\u0000-\u001f\u007f]/u.test(name)) throw new CommandFailure("refused", "USAGE_INVALID", "input needs one concrete agent name without terminal control characters");
-  if (!text) throw new CommandFailure("refused", "USAGE_INVALID", "input needs nonempty text; use --text for a value beginning with a dash");
-  if (values.on !== undefined) onInstance(values.on, onRemedyVerb("cotal input", { ...values, name }, inputRetryWords(text, values["no-enter"])));
+  if (!text) throw new CommandFailure("refused", "USAGE_INVALID", "input needs nonempty text; use --text=<value> for a value beginning with a dash");
+  if (values.on !== undefined) onInstance(values.on, onRemedyVerb("cotal input", { ...values, name }, inputRetryWords(name, text, values)), managerRosterHint(values));
   return { name, text };
 }
 
@@ -1177,7 +1473,7 @@ export async function input(args: ParsedArgs): Promise<void> {
   const parsed = inputArguments(args);
   const v = { ...args.values, ...parsed } as FlagValues<typeof inputFlags> & { name: string; text: string };
   refuseControlCreds(v.creds, v.space);
-  const pin = await pinForTarget(v as never, "cotal input", inputRetryWords(v.text, v["no-enter"]), { onRefusal: "throw" });
+  const pin = await pinForTarget(v as never, "cotal input", inputRetryWords(v.name, v.text, v), { onRefusal: "throw" });
   const on = pin.instanceId;
   // A typed pin the registry does not list is refused at once, as stop refuses it.
   if (v.on !== undefined && on !== undefined) {
@@ -1189,7 +1485,8 @@ export async function input(args: ParsedArgs): Promise<void> {
   const reach = t.auth.bearer ? "owner" : "any";
   const reply = await askManager(cliControl, t.space, t.server, "input", { name: v.name, text: v.text, enter: v["no-enter"] !== true }, t.auth, reach, undefined, pin);
   const target = { space: t.space, managerInstanceId: reply.managerInstanceId ?? on ?? null, agent: v.name };
-  if (!reply.ok) throw unansweredDescribeRefusal(reply, "terminal input", target) ?? managerFailure(reply, "terminal input", target);
+  if (!reply.ok) throw unansweredDescribeRefusal(reply, "terminal input", target, unansweredActionRemedy(v, target))
+    ?? managerFailure(reply, "terminal input", target, rosterCommand({ ...v, space: t.space }, v.on !== undefined && on ? ["--on", on] : []));
   const data = reply.data as { name?: unknown; bytes?: unknown } | undefined;
   if (!data || typeof data.name !== "string" || typeof data.bytes !== "number" || !Number.isSafeInteger(data.bytes) || data.bytes < 0)
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the manager answered, but the terminal-input receipt was unreadable; the text was not sent again", { target, ...(reply.request ? { native: { detail: { request: reply.request } } } : {}) });

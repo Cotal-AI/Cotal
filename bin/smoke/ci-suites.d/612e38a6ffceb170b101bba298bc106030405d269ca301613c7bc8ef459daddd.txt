@@ -1,0 +1,3 @@
+# The owner's set-model on a Hermes seat: the model and reasoning effort the whole gateway runs,
+# written to the managed profile with every chat's own /model and /reasoning cleared.
+smoke:hermes-model-switch

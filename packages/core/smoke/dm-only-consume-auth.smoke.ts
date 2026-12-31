@@ -8,8 +8,9 @@
  *   P1   the stock agent profile receives one authenticated DM and publishes one.
  *   N0   the narrow credential reads and acks its own `dm_` natively, and is denied DM publish,
  *        `$JS.API.INFO` and presence STREAM.INFO, each paired with the agent credential allowed.
- *   P2c  stock consume:true with the narrow credential still fails start on `$JS.API.INFO` before
- *        any `dm_` request (the base behaviour this mode exists for).
+ *   P2c  stock consume:true with the narrow credential still fails start before any `dm_` request
+ *        (the base behaviour this mode exists for). The first refused request is the routing
+ *        projection read, or `$JS.API.INFO` / the registry STREAM.INFO on a build without it.
  * Mode cells:
  *   P2   dmOnly with the same credential starts, handles that DM, acks it.
  *   U1   start + handle + ack + renewal through a creds source + stop resolves after close.
@@ -28,6 +29,9 @@
  *        handler settles; reconnect while a handler is held makes that handler's ack throw and
  *        the copy redeliver on the new connection. The second copy is the extra pull a missed
  *        idle heartbeat issues, driven here without waiting out the heartbeat.
+ *   B    an authenticated agent endpoint bound with the stock agent table minus only the routing
+ *        projection read: the bind fails closed and the refusal names the subject to allow and that
+ *        it is a read of the channel registry; the unedited table binds as its control.
  *   custody  every endpoint, connection and the broker are proven closed or exited.
  * Output is cell names, PASS/FAIL and safe classes or counts. No error text, keys or creds.
  */
@@ -41,7 +45,7 @@ import { jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jet
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import {
-  CotalEndpoint, createSpaceAuth, serverConfig, mintCreds, newIdentity, isReachable,
+  CotalEndpoint, createSpaceAuth, serverConfig, mintCreds, permissionsFor, newIdentity, isReachable,
   setupSpaceStreams, provisionAgent, mintLifecycleUid, dmStream, dmDurable, principalKey,
   unicastSubject, presenceBucket, channelBucket, DEV_OWNER, DmDurableMissingError, DmBindRefusedError, isConsumerNotFound,
   type CotalMessage, type Delivery, type EndpointOptions, type Identity,
@@ -144,6 +148,15 @@ try {
     const i = await jsm.consumers.info(DM, durable);
     return { pending: i.num_pending, ackPending: i.num_ack_pending };
   };
+  /** The counts once nothing is left, or as they stand after a second. The broker takes an acknowledgement and counts it on two
+   *  separate paths, so a question right behind one can still see the copy as unacknowledged. A second is less than every ack wait
+   *  here, so a copy that was never acknowledged stays visible. */
+  const settled = async (jsm: JetStreamManager, durable: string) => {
+    const end = Date.now() + 1000;
+    let left = await pending(jsm, durable);
+    while ((left.pending > 0 || left.ackPending > 0) && Date.now() < end) { await sleep(25); left = await pending(jsm, durable); }
+    return left;
+  };
   // Redelivery has to be observable without waiting out the durable's default minute. The
   // provisioner owns the durable and can shorten its ack wait before the endpoint binds it.
   const adminJsm = await jetstreamManager(await ownConn(provCreds, provId.id), { checkAPI: false });
@@ -211,11 +224,15 @@ try {
       },
     }));
     const outcome = await within(ep.start().then(() => "started", () => "rejected"), 15000);
-    const known: Record<string, string> = { "$JS.API.INFO": "jsm-account-info", [`$JS.API.STREAM.INFO.KV_${channelBucket(space)}`]: "registry-stream-info" };
+    const known: Record<string, string> = {
+      "$JS.API.INFO": "jsm-account-info",
+      [`$JS.API.STREAM.INFO.KV_${channelBucket(space)}`]: "registry-stream-info",
+      [`$JS.API.STREAM.MSG.GET.KV_${channelBucket(space)}`]: "routing-projection-read",
+    };
     const cls = firstDenial === undefined ? "none" : (known[firstDenial] ?? "unexpected-subject");
     const before = sent.slice(0, firstDenial === undefined ? sent.length : sent.indexOf(firstDenial));
     check("P2c.stock-blocked: stock consume:true still refuses the narrow credential before any dm_ request",
-      outcome === "rejected" && (cls === "jsm-account-info" || cls === "registry-stream-info") && !before.some((s) => s.includes(R.durable)),
+      outcome === "rejected" && (cls === "jsm-account-info" || cls === "registry-stream-info" || cls === "routing-projection-read") && !before.some((s) => s.includes(R.durable)),
       { outcome, firstDenial: cls });
     await ep.stop().catch(() => {});
   }
@@ -230,7 +247,7 @@ try {
     for (let i = 0; i < 50 && got.length === 0; i++) await sleep(100);
     check("P2.recv: the DM reaches the handler with the authenticated sender", got.length >= 1 && got.some((m) => textOf(m) === "p2" && m.from.id === sKey), { count: got.length });
     await sleep(300);
-    const after = await pending(rJsm, R.durable);
+    const after = await settled(rJsm, R.durable);
     check("P2.acked: nothing is left pending or unacked", after.pending === 0 && after.ackPending === 0, after);
     await ep.stop();
   }
@@ -254,7 +271,7 @@ try {
     check("U1.after-renew: a DM sent after the first credential expired is still handled", got.includes("u1-a") && got.includes("u1-b"), { count: got.length });
     const stopped = await within(ep.stop().then(() => "ok", (e) => errClass(e)), 10000);
     check("U1.stop: stop resolves", stopped === "ok", { stopped });
-    const after = await pending(uJsm, U.durable);
+    const after = await settled(uJsm, U.durable);
     check("U1.drained: no copy left pending or unacked after stop", after.pending === 0 && after.ackPending === 0, after);
   }
 
@@ -275,7 +292,7 @@ try {
     check("U2.spoof: a payload from that is not the subject sender never reaches the handler", !seen.includes("spoof"), { seen: seen.length });
     check("U2.no-id: an id-less envelope never reaches the handler", !seen.includes("no-id"));
     check("U2.genuine: the authenticated DM after them still arrives", seen.includes("genuine"));
-    const after = await pending(gJsm, G.durable);
+    const after = await settled(gJsm, G.durable);
     check("U2.termed: rejected copies are terminated, not left pending", after.pending === 0 && after.ackPending === 0, after);
     await ep.stop();
   }
@@ -380,7 +397,7 @@ try {
     finishHandler();
     const res = await within(stopping, 10000);
     check("C.settled: stop resolves after the handler settles", res === "ok", { res });
-    const after = await pending(cJsm, Cx.durable);
+    const after = await settled(cJsm, Cx.durable);
     check("C.ack-landed: the handler's ack reached the broker before close", after.pending === 0 && after.ackPending === 0, after);
 
     const Hx = await recipient();
@@ -487,7 +504,7 @@ try {
     await sender.unicast(Pc.key, "p1");
     await sender.unicast(Pc.key, "p2");
     for (let i = 0; i < 50 && !(both.includes("p1") && both.includes("p2")); i++) await sleep(100);
-    const drained = await pending(pJsm, Pc.durable);
+    const drained = await settled(pJsm, Pc.durable);
     check("F.stop.control-both: without stop both copies reach the handler", both.includes("p1") && both.includes("p2"), { seen: both.length });
     check("F.stop.control-drained: without stop both copies are acked", drained.pending === 0 && drained.ackPending === 0, drained);
     await positive.stop();
@@ -529,7 +546,7 @@ try {
     for (let i = 0; i < 40 && !seen.some((t) => t.startsWith("r1:dc=") && Number(t.slice(6)) > 1); i++) await sleep(100);
     check("F.reconnect.ack-throws: the held handler's ack throws on the closed connection", ackErr instanceof Error && /DM-only ack refused/.test(ackErr.message) && seen.includes("r1:ack-threw"));
     check("F.reconnect.redelivered: the copy is handled again on the new connection", seen.some((t) => t.startsWith("r1:dc=") && Number(t.slice(6)) > 1), { seen: seen.length });
-    const after = await pending(rOnly, Rx.durable);
+    const after = await settled(rOnly, Rx.durable);
     check("F.reconnect.drained: the redelivered copy is acked", after.pending === 0 && after.ackPending === 0, after);
     await ep.stop();
 
@@ -564,6 +581,39 @@ try {
     check("F.reconnect.control-ack: without reconnect the held handler's ack succeeds", !ackThrew);
     check("F.reconnect.control-drained: without reconnect the copy is fully acked", quietAfter.pending === 0 && quietAfter.ackPending === 0, quietAfter);
     await quiet.stop();
+  }
+
+  // ---- B: an authenticated agent bind with a table that lacks only the registry routing read ------
+  {
+    const B = await recipient();
+    const registryRead = `$JS.API.STREAM.MSG.GET.KV_${channelBucket(space)}`;
+    const stock = permissionsFor("agent", space, { owner: DEV_OWNER, actor: B.id.id, connId: B.id.id, lifecycleUid: B.uid },
+      { allowSubscribe: [], lifecycleUid: B.uid }) as { pub: { allow: string[] } };
+    const lacking = { ...stock, pub: { ...stock.pub, allow: stock.pub.allow.filter((row) => row !== registryRead) } };
+    const credsOf = async (table: Record<string, unknown>) => {
+      const jwt = await encodeUser("agent-table", fromPublic(B.id.id), fromPublic(auth.account.pub), table,
+        { signer: fromSeed(enc(auth.account.signingSeed)) });
+      return new TextDecoder().decode(fmtCreds(jwt, fromSeed(enc(B.id.seed))));
+    };
+    const bindWith = (creds: string, name: string) => own(new CotalEndpoint({
+      space, servers: SERVERS, creds, lifecycleUid: B.uid, channels: [], consume: true,
+      watchPresence: false, registerPresence: false, watchChannels: false, card: { id: B.id.id, name, kind: "agent" },
+    }));
+    check("B.table: the stock agent table holds the row and the edited table holds nothing else less",
+      stock.pub.allow.includes(registryRead) && lacking.pub.allow.length === stock.pub.allow.length - 1);
+
+    const withRow = bindWith(await credsOf(stock), "with-row");
+    const bound = await within(withRow.start().then(() => "started", (e) => errClass(e)), 15000);
+    check("B.control: the same table with the row binds", bound === "started", { bound });
+    await withRow.stop().catch(() => {});
+
+    const without = bindWith(await credsOf(lacking), "without-row");
+    const refused = await within(without.start().then(() => "started", (e) => e), 15000);
+    const text = refused instanceof Error ? refused.message : "";
+    check("B.fail-closed: the table without the row does not bind", refused instanceof Error, { outcome: refused instanceof Error ? "rejected" : String(refused) });
+    check("B.names-subject: the refusal names the subject to allow", text.includes(registryRead));
+    check("B.names-purpose: the refusal says it is a read of the channel registry", /read/i.test(text) && /channel registry/i.test(text));
+    await without.stop().catch(() => {});
   }
 
   // ---- option refusals, each paired with the accepted shape -------------------------------------

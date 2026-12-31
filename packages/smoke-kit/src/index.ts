@@ -25,11 +25,16 @@ export {
 } from "./sandbox-guard.js";
 export { checkSelection, defaultJobs, runFiles, type FileResult, type RunFilesOptions } from "./run-files.js";
 export { PortInUseError, freePort, listenOn, onFreePort } from "./free-port.js";
+export { openTelemetryIntake } from "./telemetry-intake.js";
+export { assertSmokeTelemetryOff, smokeTelemetryEnv, smokeTelemetryOff } from "./telemetry-env.mjs";
 export { withDeadline } from "./deadline.js";
+export { runBounded, type BoundedCommandResult } from "./bounded-command.js";
+export { writeStandInConnector, type StandInConnector } from "./stand-in-connector.js";
 export { memorySubjectFrontier, type MemorySubjectFrontier } from "./subject-frontier.js";
 export { brokerHeap, heapSnapshotTop, procMem, type BrokerHeap, type BrokerPart, type HeapRow, type ProcMem } from "./memory-profile.js";
 export { controlTranscriptMac } from "./control-transcript.js";
 export { SEAT_MAX_SOCKET_PATH, SEAT_SOCKET_OVERHEAD, makeSeatRoot, rootFits } from "./seat-root.js";
+export { privateUserHome, type PrivateUserHome } from "./private-user-home.js";
 export { backdateMessages, highwayHash64, streamMsgsDir } from "./backdate-messages.js";
 export {
   SENTINEL_PREFIX,

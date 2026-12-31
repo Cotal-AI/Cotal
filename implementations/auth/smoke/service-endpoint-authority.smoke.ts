@@ -12,15 +12,17 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
 import { createAccount } from "@nats-io/nkeys";
+import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, VOID_SCHEMA_DIGEST, contractDigest, epAuthBucket, mintCreds, newIdentity, parseServiceAuthorityResult, setupSpaceStreams,
+  SERVICE_ACCESS_TTL_SECONDS, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, VOID_SCHEMA_DIGEST, contractDigest, epAuthBucket, epgateKey, mintCreds, newIdentity, parseServiceAuthorityResult, setupSpaceStreams,
   serveAuthenticityOf, singleDocumentClosure, type ParsedArgs, type SecretStore, type ServiceAuthorityRequest, type ServiceAuthorityResult,
 } from "@cotal-ai/core";
+import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { cotalAuthProvider } from "../src/provider.js";
 import { deriveOwnerForIdpSubject } from "../src/derive.js";
-import { grantActor } from "../src/ledger.js";
+import { grantActor, revokeActor } from "../src/ledger.js";
 import { fetchIdpJwt, saveIdpSession } from "../src/login.js";
 import { authClientSentinelKey, ensurePinnedIdp, loadOwnerSecret, saveAuthServiceInfo } from "../src/store.js";
 import type { ServiceEndpointHost, ServiceHostRequest, ServiceHostResult } from "../src/service-host-contract.js";
@@ -28,11 +30,16 @@ import { postRemoteServiceAuthority, readRemoteServiceAuthorityInfo } from "../s
 import { serviceEndpointHostCall } from "../src/service-host-client.js";
 import { mintServiceCallerPayloadObserverCreds } from "../src/service-caller-payload-bootstrap.js";
 import { serviceAuthorityEngineRequestId, serviceHostGranterFor } from "../src/service-endpoint-authority.js";
+import { SERVICE_EVICTION_HOLD_MARGIN_S, SERVICE_EVICTION_HOLD_ROUNDING_S } from "../src/service-host-decisions.js";
 import { serviceHostOperationId } from "../src/service-host-kernel.js";
+import { serviceMarkerCeilSeconds } from "../src/service-host-ops.js";
 import { authServiceConfiguration } from "../src/service.js";
 import { startAuthService, type AuthServiceHandle } from "../src/service-host.js";
+import { CLOCK_TOLERANCE_SEC } from "../src/token.js";
 import { checks } from "./_service-custody-fixture.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
+import { privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 const c = checks();
 const rid = () => randomBytes(16).toString("hex");
@@ -78,6 +85,7 @@ const space = a.space, accountPublicKey = a.accountPublicKey;
 const handles: AuthServiceHandle[] = [];
 const prevHome = process.env.COTAL_HOME;
 let harness: Awaited<ReturnType<typeof openAuthorityClient>> | undefined;
+let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
 try {
   await setupSpaceStreams({ servers: fx.servers, space, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
   const stateDir = join(fx.dir, "svauth-state"), clientDir = join(fx.dir, "svauth-client"), home = join(fx.dir, "svauth-home");
@@ -317,6 +325,58 @@ try {
   c.check("H8 an actual caller grant uses the instance readback and the owner reads its own web_app policy unfiltered",
     hGrant.body.state === "granted" && hPolicy.body.state === "present" && hPolicy.body.record.value.service === null
     && hPolicy.body.record.value.grants[0]?.serviceApprovalDigest === hReadValue?.approvalDigest, { hGrant, hPolicy });
+  // The actual HTTP face must prove the owner for appointment, the delegate for use, and both
+  // lifecycle rows even when the delegate has only a web row. Never accept a supplied granter.
+  const binding = { space, accountPublicKey, owner: ownerA, delegate: ownerB, appointment: rid() };
+  const management = async (idpToken: string, operation: string, extra: object, url = on.url, cap = true) => {
+    const response = await fetch(`${url}/service-management`, { method: "POST",
+      headers: { "content-type": "application/json", ...(cap ? { authorization: `Bearer ${on.cap}` } : {}) },
+      body: JSON.stringify({ ...binding, idpToken, operation, ...extra }) });
+    const body = await response.json().catch(() => ({})) as { state?: string; grant?: { grantId: string }; revision?: number; denyNew?: string };
+    return { status: response.status, body };
+  };
+  const appoint = { allowSelf: true };
+  const readService = { request: hostReq("instance-read", { endpoint, instanceId: i1 }) };
+  c.check("Appointment D1 no public appointment route", (await management(tokenA, "appoint", appoint, pub, false)).status === 404);
+  c.check("Appointment D2 no appointment without the local capability", (await management(tokenA, "appoint", appoint, on.url, false)).status === 401);
+  c.check("Appointment D3 neither a different person nor the wrong account can appoint",
+    (await management(tokenB, "appoint", appoint)).status === 403 && (await management(tokenA, "appoint", { ...appoint, accountPublicKey: "wrong" })).status === 403);
+  c.check("Appointment D4 management requires both decisions", (await management(tokenB, "manage", readService)).status === 403 &&
+    (await management(tokenA, "appoint", appoint)).status === 200 && (await management(tokenB, "manage", readService)).body.state === "present");
+  grantActor(stateDir, { owner: ownerB, actor: "cli", scope: [], allowSubscribe: [], allowPublish: [] });
+  c.check("Appointment D4a adding a cli row leaves the selected web row bound",
+    (await management(tokenB, "manage", readService)).body.state === "present");
+  const delegatedStatus = await management(tokenB, "status", { request: request("status", { target: { kind: "instance" } }, i1) });
+  c.check("Appointment D4b delegated instance status works without a service credential", delegatedStatus.status === 200 && delegatedStatus.body.state === "status");
+  c.check("Appointment D4c an appointment cannot read the owner's unfiltered caller policy", (await management(tokenB, "manage", {
+    request: hostReq("caller-policy-read", { grantee: { owner: ownerA, actor: "web_app", lifecycleUid: webApp.lifecycleUid! }, service: null }),
+  })).body.state === "absent");
+  c.check("Appointment D5 an owner proof is not the delegate, and a supplied granter is refused",
+    (await management(tokenA, "manage", readService)).status === 403 &&
+    (await management(tokenB, "manage", { request: { ...readService.request, granter: { kind: "owner", owner: ownerA } } })).status === 403);
+  c.check("Appointment D6 no service lifecycle right", (await management(tokenB, "manage", { request: hostReq("revoke", { endpoint, instanceId: i1,
+    cause: "owner-request", expectedAssignmentDigest: approval?.approvalDigest }) })).status === 403);
+  const recipient = grantActor(stateDir, { owner: ownerB, actor: "web_app", scope: [], allowSubscribe: [], allowPublish: [] });
+  const grantee = { owner: ownerB, actor: "web_app", lifecycleUid: recipient.lifecycleUid! };
+  const grant = { request: hostReq("caller-grant", { grantee, service: { endpoint, instanceId: i1, approvalDigest: approval?.approvalDigest },
+    capabilities: [{ endpoint, command: "lookup", instanceId: i1, instanceOnly: true }], expectedPolicyRevision: 0 }) };
+  const granted = await management(tokenB, "manage", grant);
+  c.check("Appointment D7 the named delegate can grant within the owner's ceiling", granted.body.state === "granted");
+  const withdrawnGrant = await management(tokenB, "manage", { request: hostReq("caller-revoke", { grantee, grantId: granted.body.grant?.grantId,
+    expectedPolicyRevision: granted.body.revision }) });
+  c.check("Appointment D8 delegated revoke is admitted", withdrawnGrant.status === 200 && (withdrawnGrant.body.state === "revoked" || withdrawnGrant.body.denyNew === "landed"));
+  c.check("Appointment D9 owner withdrawal blocks even identical grant replays", (await management(tokenB, "withdraw", {})).status === 403 &&
+    (await management(tokenA, "withdraw", {})).status === 200 && (await management(tokenB, "manage", grant)).status === 403);
+  const nextId = rid();
+  const nextRead = { ...readService, appointment: nextId };
+  c.check("Appointment D10 a new appointment can select cli when both rows exist",
+    (await management(tokenA, "appoint", { ...appoint, appointment: nextId })).status === 200 &&
+    (await management(tokenB, "manage", nextRead)).body.state === "present");
+  revokeActor(stateDir, ownerB, "cli");
+  c.check("Appointment D11 a missing cli row cannot roll over to web", (await management(tokenB, "manage", nextRead)).status === 403);
+  grantActor(stateDir, { owner: ownerB, actor: "cli", scope: [], allowSubscribe: [], allowPublish: [] });
+  c.check("Appointment D12 a replacement cli lifecycle needs a fresh id", (await management(tokenB, "manage", nextRead)).status === 403 &&
+    (await management(tokenA, "appoint", { ...appoint, appointment: nextId })).status === 409);
   const pageInstance = rid(), pageRegister = register(pageInstance), pageProposal = await viaProvider("a", pageRegister);
   const pageProposalId = pageProposal.state === "approval-required" ? pageProposal.proposalId : "";
   const pageProposalRead = await propRead(pageProposalId);
@@ -338,10 +398,17 @@ try {
   c.check("H6 a refused proposal reads refused and its register replay is denied", refused?.state === "refused" && s6.state === "status" && s6.status.state === "refused"
     && denied(again4, "proposal-refused"), { refused, s6, again4 });
 
-  // ---- I: revocation ----
-  const revoked = await call(host, { v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "revoke", granter: { kind: "owner", owner: ownerA },
-    input: { endpoint, instanceId: i1, expectedAssignmentDigest: approval?.assignment.assignmentDigest ?? "", cause: "owner-request" } });
-  c.check("I1 the host revoke lands deny-new and stays nonterminal", revoked.state === "pending" && revoked.denyNew === "landed", revoked);
+  // ---- I: revocation (no delivery daemon running yet) ----
+  const i1RevokeReq = { v: 1 as const, kind: "service-endpoint-host" as const, requestId: rid(), operation: "revoke" as const, granter: { kind: "owner" as const, owner: ownerA },
+    input: { endpoint, instanceId: i1, expectedAssignmentDigest: approval?.assignment.assignmentDigest ?? "", cause: "owner-request" as const } };
+  const revoked = await call(host, i1RevokeReq);
+  const revokedBeforeBound = await call(host, i1RevokeReq);
+  const i1HeldOp = revoked.state === "held" ? await opRead(revoked.operationId) : undefined;
+  c.check("I1 without a delivery daemon, revoke lands deny-new and holds at V5-evict on both initial call and replay before the bound",
+    revoked.state === "held" && revoked.reason === "eviction-unverified" && revoked.phase === "V5-evict" && revoked.denyNew === "landed"
+      && revokedBeforeBound.state === "held" && revokedBeforeBound.reason === "eviction-unverified" && revokedBeforeBound.phase === "V5-evict" && revokedBeforeBound.denyNew === "landed"
+      && i1HeldOp?.state === "present" && JSON.stringify((i1HeldOp.record.value as { progress?: unknown }).progress) === JSON.stringify({ state: "pending", phase: "admitted" }),
+    { revoked, revokedBeforeBound, i1HeldOp });
   const s7 = await viaProvider("a", status(i1, r1.requestId)), after = await viaProvider("a", r1);
   c.check("I2 status reports revoking once deny-new landed", s7.state === "status" && s7.status.state === "revoking" && s7.status.phase === "deny-new-landed", s7);
   c.check("I3 a register replay after revocation is denied approval-revoked", denied(after, "approval-revoked"), after);
@@ -505,6 +572,42 @@ try {
     mReg2.state === "approval-required" && /fetch failed/.test(mLost) && mLostId !== undefined
     && mUnseen?.state === "present" && (mUnseen.record.value as { state: string }).state === "proposed"
     && m4?.answer.state === "approved" && m4.answer.outcome === "applied" && m4.requestId === mLostId, { mLost, mUnseen, m4 });
+  const expectedHoldMargin = SERVICE_ACCESS_TTL_SECONDS + 2 * CLOCK_TOLERANCE_SEC + SERVICE_EVICTION_HOLD_ROUNDING_S;
+  const jsm = await jetstreamManager(harness.nc), authBucket = epAuthBucket(space);
+  const i1GateMsg = await jsm.streams.getMessage(`KV_${authBucket}`, { last_by_subj: `$KV.${authBucket}.${epgateKey(endpoint, i1)}` });
+  const i1DeniedAt = serviceMarkerCeilSeconds(i1GateMsg?.timestamp);
+  let midWindowHeld = false;
+  if (i1DeniedAt !== undefined) {
+    const midWaitMs = (i1DeniedAt + SERVICE_ACCESS_TTL_SECONDS + 2) * 1000 - Date.now();
+    if (midWaitMs > 0) await new Promise((r) => setTimeout(r, midWaitMs));
+    if (Math.floor(Date.now() / 1000) < i1DeniedAt + expectedHoldMargin) {
+      const midReplay = await call(host, i1RevokeReq);
+      midWindowHeld = Math.floor(Date.now() / 1000) >= i1DeniedAt + expectedHoldMargin
+        || (midReplay.state === "held" && midReplay.reason === "eviction-unverified" && midReplay.phase === "V5-evict" && midReplay.denyNew === "landed");
+    } else {
+      midWindowHeld = true;
+    }
+    const waitMs = (i1DeniedAt + expectedHoldMargin) * 1000 - Date.now() + 250;
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+  }
+  const revokedAfterBound = await call(host, i1RevokeReq);
+  const i1DoneOp = revokedAfterBound.state === "pending" ? await opRead(revokedAfterBound.operationId) : undefined;
+  c.check("I1b without a delivery daemon, replay holds past 60 s before ceil(T) + margin and reaches cancelled-nonterminal once the derived bound elapses",
+    SERVICE_EVICTION_HOLD_ROUNDING_S === 1 && SERVICE_EVICTION_HOLD_MARGIN_S === expectedHoldMargin
+      && i1DeniedAt !== undefined && midWindowHeld
+      && revokedAfterBound.state === "pending" && revokedAfterBound.phase === "cancelled-nonterminal" && revokedAfterBound.denyNew === "landed"
+      && i1DoneOp?.state === "present" && JSON.stringify((i1DoneOp.record.value as { progress?: unknown }).progress) === JSON.stringify({ state: "pending", phase: "cancelled-nonterminal" }),
+    { expectedHoldMargin, SERVICE_EVICTION_HOLD_MARGIN_S, i1DeniedAt, midWindowHeld, revokedAfterBound, i1DoneOp });
+  const m4Asg = m4?.answer.state === "approved" ? m4.answer.approval.assignment : undefined;
+  const m4RevokeReq = { v: 1 as const, kind: "service-endpoint-host" as const, requestId: rid(), operation: "revoke" as const, granter: { kind: "owner" as const, owner: ownerA },
+    input: { endpoint: m4Asg?.endpoint ?? endpoint, instanceId: m4Asg?.instanceId ?? "", expectedAssignmentDigest: m4Asg?.assignmentDigest ?? "", cause: "owner-request" as const } };
+  const m4Held = await call(host, m4RevokeReq);
+  delivery = await bootDeliveryDaemon({ space, servers: fx.servers, auth: a.auth, reloadStoreIdentity: a.store.identity });
+  const m4Resumed = await call(host, m4RevokeReq);
+  c.check("I1c once the delivery daemon answers, a held revoke replayed before the 71 s bound immediately reaches cancelled-nonterminal",
+    m4Held.state === "held" && m4Held.reason === "eviction-unverified" && m4Held.phase === "V5-evict" && m4Held.denyNew === "landed"
+      && m4Resumed.state === "pending" && m4Resumed.phase === "cancelled-nonterminal" && m4Resumed.denyNew === "landed",
+    { m4Held, m4Resumed });
   const parsed = (values: Record<string, string | boolean | undefined>) => authServiceConfiguration({ values: { space, server: "nats://127.0.0.1:1", ...values }, positionals: [], raw: [], positionalIndices: [] } as unknown as ParsedArgs);
   c.check("L10 --service-endpoints turns the engine on; its absence leaves it off", parsed({ "service-endpoints": true }).serviceEndpoints === true && parsed({}).serviceEndpoints === false);
   const refusedTimeout = (raw: string) => { try { parsed({ "auth-timeout": raw }); return false; } catch (e) { return /--auth-timeout must be a positive whole number of seconds/.test((e as Error).message); } };
@@ -515,6 +618,7 @@ try {
   await harness?.close().catch(() => {});
   if (prevHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevHome;
   for (const h of handles) await h.close().catch(() => {});
+  await delivery?.stop().catch(() => {});
   await fx.close();
   idp.closeAllConnections();
   await new Promise<void>((r) => idp.close(() => r()));

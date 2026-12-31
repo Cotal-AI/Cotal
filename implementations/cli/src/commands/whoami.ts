@@ -1,9 +1,11 @@
 import { resolve } from "node:path";
-import { credsClaims, dlvStream, dmStream, principalKey, resolveAuthProvider, spacePrefix, type FlagSpec, type FlagValues, type ParsedArgs, type UserAuthStatus } from "@cotal-ai/core";
-import { authDir, brokerAddressForDisplay, brokerUrlKey, recordOperationSpace, CLI_USER_ACTOR, CommandFailure, findMesh, hasUserAuthState, isMeshRegistryError, isWorkspaceTargetError, jsonFlag, loadSpaceAuth, MeshTargetError, plainFlag, presentationOf, readCredsFile, recordedRevocation, resolveMeshTarget, serverFlag, spaceFlag, spaceInCreds, userAuthStateDir, workspaceErrorParts, workspaceSecretStore, writeResult, type Cell, type OutputWarning, type Presentation, type Report, type Section } from "@cotal-ai/workspace";
+import { credsClaims, dlvStream, dmStream, principalKey, resolveAuthProvider, type FlagSpec, type FlagValues, type ParsedArgs, type UserAuthStatus } from "@cotal-ai/core";
+import { authDir, brokerAddressForDisplay, brokerUrlKey, codeSpan, recordOperationSpace, CLI_USER_ACTOR, CommandFailure, findMesh, hasUserAuthState, isMeshRegistryError, isWorkspaceTargetError, jsonFlag, loadSpaceAuth, MeshTargetError, plainFlag, presentationOf, readCredsFile, recordedRevocation, reportedChannelGrants, resolveMeshTarget, serverFlag, spaceFlag, spaceInCreds, userAuthStateDir, workspaceErrorParts, workspaceSecretStore, writeResult, type Cell, type OutputWarning, type Presentation, type Report, type Section } from "@cotal-ai/workspace";
 import { registryFailure } from "../lib/registry-errors.js";
-import { shellWord } from "../lib/endpoint-errors.js";
-import { displayRemedy } from "../lib/self-exec.js";
+import { targetWords } from "../lib/confirmation-required.js";
+import { displayCmd, displayRemedy } from "../lib/self-exec.js";
+import { showSpaceCommand } from "../lib/space-show-command.js";
+import { recordTelemetryError } from "../telemetry.js";
 
 const credsFlag = { name: "creds", type: "string", value: "<file>", description: "report what this credential file may do, from its own claims; no broker is contacted" } as const satisfies FlagSpec;
 
@@ -88,7 +90,7 @@ export async function whoami(args: ParsedArgs): Promise<void> {
     return await whoamiCredential(v.creds, presentation);
   }
   let t: ReturnType<typeof resolveMeshTarget>;
-  try { t = resolveMeshTarget(process.cwd(), { server: v.server, space: v.space }); }
+  try { t = resolveMeshTarget(process.cwd(), { server: v.server, space: v.space, reportUnverifiedFolderPrecedence: true }); }
   catch (error) {
     if (isMeshRegistryError(error)) throw registryFailure(error);
     if (!isWorkspaceTargetError(error) || error.code !== "not-started" || v.server !== undefined) throw error;
@@ -115,6 +117,7 @@ export async function whoami(args: ParsedArgs): Promise<void> {
     const message = t.mode === "open" && !t.auth
       ? `${server} is not registered here and this folder holds no trust for it; whoami does not contact the broker, so whether it authenticates, and what this identity may do there, is unknown`
       : `${server} is not where ${t.space} is registered here; whoami does not contact the broker, so whether it serves ${t.space}, and what this identity may do there, is unknown`;
+    recordTelemetryError("the selected space is not registered at the requested broker address");
     warnings.push({ code: "BROKER_NOT_PROBED", target: { ...target, server }, message });
     result = { ...base, mode: null, modeChecked: null, identity: { kind: "unknown", ...none }, read: null, post: null, dms: null, capabilities: null };
   } else if (t.mode === "open") {
@@ -168,8 +171,11 @@ export async function whoami(args: ParsedArgs): Promise<void> {
     }
   }
   // A mode `space add --force` recorded is what the operator gave, so what it implies is not stated as fact.
-  if (result.modeChecked === false)
+  if (result.modeChecked === false) {
+    recordTelemetryError("the registered identity mode was not checked against the broker");
     warnings.push({ code: "MODE_NOT_CHECKED", target, message: `${t.space} was added with --force, so its ${t.mode} mode was not checked against the broker; whoami does not contact the broker, so whether it enforces that mode, and what this identity may do there, is unknown` });
+  }
+  const registeredRead = codeSpan(`cotal whoami${targetWords({ space: t.space })}${presentation === "rich" ? "" : ` --${presentation}`}`);
   writeResult(
     presentation,
     {
@@ -179,28 +185,13 @@ export async function whoami(args: ParsedArgs): Promise<void> {
       completeness: warnings.length ? "partial" : "complete",
       warnings,
       ...(warnings.length ? { partial: result.identity.kind === "unknown"
-        ? { message: "whoami could not tell what this identity may do at that address; the warning names why", remedy: registered ? `run \`cotal whoami --space ${shellWord(t.space)}\` without --server to read it at the address it is registered at` : "add the space with `cotal space add <name> --server <url> --root <dir>`, which checks the broker, then run `cotal whoami --space <name>`" }
+        ? { message: "whoami could not tell what this identity may do at that address; the warning names why", remedy: registered ? `run ${registeredRead} without --server to read it at the address it is registered at` : "add the space with `cotal space add <name> --server <url> --root <dir>`, which checks the broker, then run `cotal whoami --space <name>`" }
         : result.modeChecked === false
-          ? { message: "whoami could not tell whether the broker enforces the registered mode; the warning names why", remedy: `run \`cotal space show ${shellWord(t.space)}\` to check the broker without removing its registration` }
+          ? { message: "whoami could not tell whether the broker enforces the registered mode; the warning names why", remedy: `run ${showSpaceCommand(t.space, presentation, displayCmd({ fromAnyFolder: true }))} to check the broker without removing its registration` }
           : { message: "whoami could not read this identity's grant; the warning names why", remedy: "run `cotal whoami` on the machine that hosts the space's auth service" } } : {}),
     },
     (r) => whoamiView(r),
   );
-}
-
-/** The channels a credential's allowed subjects reach on the space's chat plane: `all` for the whole
- *  plane, else the channel of each `chat.<owner>.<actor>.<channel>` row. */
-function chatChannels(rows: readonly string[], space: string): Grant {
-  const chat = `${spacePrefix(space)}.chat.`;
-  const channels: string[] = [];
-  for (const row of rows) {
-    if (!row.startsWith(chat)) continue;
-    const parts = row.slice(chat.length).split(".");
-    const channel = parts.slice(2).join(".");
-    if (parts.slice(0, 2).includes(">") || channel === ">") return "all";
-    if (channel) channels.push(channel);
-  }
-  return [...new Set(channels)];
 }
 
 /** {@link WhoamiCredentialResult} for one credential file, read as every `--creds` file is read. */
@@ -212,8 +203,9 @@ async function whoamiCredential(path: string, presentation: Presentation): Promi
   const tags = Array.isArray(nats.tags) ? nats.tags.filter((tag): tag is string => typeof tag === "string") : [];
   const tag = (name: string) => tags.find((t) => t.startsWith(`${name}:`))?.slice(name.length + 1);
   const owner = tag("owner"), actor = tag("actor");
-  const pub = nats.pub?.allow ?? [], sub = nats.sub?.allow ?? [];
+  const pub = nats.pub?.allow ?? [];
   const space = spaceInCreds(creds) ?? null;
+  const grants = space === null ? undefined : reportedChannelGrants(nats, space, owner, actor);
   let lifecycleUid: string | null = null;
   if (space !== null && owner !== undefined && actor !== undefined) {
     let name: string | undefined;
@@ -240,8 +232,8 @@ async function whoamiCredential(path: string, presentation: Presentation): Promi
     expiresAt: iso(claims.exp),
     expired: typeof claims.exp === "number" && claims.exp * 1000 <= Date.now(),
     revokedAt: iso(revokedAt),
-    read: space === null ? null : chatChannels(sub, space),
-    post: space === null ? null : chatChannels(pub, space),
+    read: grants?.read ?? null,
+    post: grants?.post ?? null,
     dms,
   };
   if (space !== null) recordOperationSpace(space);
@@ -275,8 +267,8 @@ function credentialView(r: WhoamiCredentialResult): Report {
     ["issued", r.issuedAt ?? unknown],
     ["expires", r.expiresAt === null ? "never: it has no expiry" : r.expired ? { text: `${r.expiresAt} (expired)`, tone: "waiting" } : r.expiresAt],
     ...(r.revokedAt === null ? [] : [["revoked", { text: `${r.revokedAt} with auth revoke-credential; the broker refuses this key once the stack starts after that`, tone: "waiting" }] as const]),
-    ["read", grantText(r.read, "no channels")],
-    ["post", grantText(r.post, "no channels")],
+    ["read", grantText(r.read, "no channels", "all chat")],
+    ["post", grantText(r.post, "no channels", "all chat")],
     ["dm history", r.dms === null ? unknown : DMS_TEXT[r.dms]],
   ];
   const hint: Cell = { text: "Read from the file's own claims: its signature is not checked and no broker is contacted. The broker enforces these permissions.", tone: "hint" };
@@ -297,8 +289,8 @@ function writePrepared(presentation: Presentation, space: string, root: string, 
   writeResult(presentation, { command: "whoami", target: { space, root }, result }, (r) => whoamiView(r, hint, stopped));
 }
 
-const grantText = (g: Grant | null, empty: string): Cell =>
-  g === null ? { text: "unknown", tone: "waiting" } : g === "all" ? "all" : g.length ? g.map((x) => (x === ">" ? "all" : x)).join(", ") : { text: empty, tone: "hint" };
+const grantText = (g: Grant | null, empty: string, wildcard = "all"): Cell =>
+  g === null ? { text: "unknown", tone: "waiting" } : g === "all" ? wildcard : g.length ? g.map((x) => (x === ">" ? wildcard : x)).join(", ") : { text: empty, tone: "hint" };
 
 const KIND_TEXT: Record<WhoamiResult["identity"]["kind"], string> = {
   open: "none: the broker authenticates nothing",

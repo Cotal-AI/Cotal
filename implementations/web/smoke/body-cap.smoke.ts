@@ -118,11 +118,29 @@ try {
   /** A raw socket, because the two facts that matter most here are how many bytes the CALLER got
    *  out before it was cut off, and whether a body with no `content-length` at all is still
    *  refused. `fetch` can express neither: it always declares a length and it never reports how
-   *  much of the body it managed to write. */
-  const raw = (head: string, body: Buffer, frame?: (b: Buffer) => Buffer): Promise<{ status: string; sent: number; text: string }> =>
+   *  much of the body it managed to write.
+   *
+   *  `trace` is what this socket saw, in order, for a cell that gets no status to print: each event
+   *  with the milliseconds since the connect, the bytes handed to `write` and the bytes received so far.
+   *  It is read when the cell prints, so it also holds the events that followed the first error. It
+   *  starts with the Node version, which is also the web child's: `bootWeb` spawns `process.execPath`.
+   *
+   *  `status` and `text` are what had arrived when the first error or close ended the wait. `response`
+   *  and `ended` are read at the moment they are asked for: the whole response so far, and whether the
+   *  server's side ended the connection by then (a socket this cell destroyed at its own deadline does not
+   *  count). A cell that waits a moment before it reads them sees what followed. */
+  const raw = (head: string, body: Buffer, frame?: (b: Buffer) => Buffer): Promise<{ status: string; sent: number; text: string; readonly trace: string; readonly response: string; readonly ended: boolean }> =>
     new Promise((resolve) => {
-      let resp = "", sent = 0, settled = false;
+      let resp = "", sent = 0, settled = false, dropped = 0, closed = false, gaveUp = false;
+      const started = Date.now();
+      const events: string[] = [];
+      const code = (e: Error): string => (e as NodeJS.ErrnoException).code ?? e.message;
+      const note = (what: string): void => {
+        if (events.length >= 30) { dropped++; return; }
+        events.push(`+${Date.now() - started}ms ${what} [handed to write ${sent}, received ${resp.length}]`);
+      };
       const sock = net.connect(WEB_PORT, "127.0.0.1", () => {
+        note("connected");
         sock.write(head);
         let off = 0;
         const pump = (): void => {
@@ -130,24 +148,51 @@ try {
             if (sock.destroyed) return;
             const end = Math.min(off + 65536, body.length);
             const piece = body.subarray(off, end);
-            const okToWrite = sock.write(frame ? frame(piece) : piece);
+            const okToWrite = sock.write(frame ? frame(piece) : piece, (e) => { if (e) note(`write failed ${code(e)}`); });
             sent += end - off; off = end;
             if (!okToWrite) { sock.once("drain", pump); return; }
           }
-          if (frame) sock.write("0\r\n\r\n");
+          if (frame) sock.write("0\r\n\r\n", (e) => note(e ? `terminator write failed ${code(e)}` : "terminator written"));
         };
         pump();
       });
-      sock.on("data", (d) => { resp += d.toString("latin1"); });
+      sock.on("data", (d) => { resp += d.toString("latin1"); note(`data ${d.length}B`); });
+      sock.on("end", () => note("end"));
+      sock.on("error", (e) => note(`error ${code(e)}`));
+      sock.on("close", (hadError) => { closed = true; note(hadError ? "close after an error" : "close"); });
       const done = (): void => {
         if (settled) return;
         settled = true;
-        resolve({ status: resp.split("\r\n")[0] ?? "", sent, text: resp.split("\r\n\r\n").slice(1).join("\r\n\r\n") });
+        resolve({
+          status: resp.split("\r\n")[0] ?? "", sent, text: resp.split("\r\n\r\n").slice(1).join("\r\n\r\n"),
+          get trace() { return `node ${process.version}: ${events.join("; ")}${dropped > 0 ? `; ${dropped} more events not kept` : ""} | ${Date.now() - started}ms in all`; },
+          get response() { return resp; },
+          get ended() { return closed && !gaveUp; },
+        });
       };
       sock.on("error", done);
       sock.on("close", done);
-      setTimeout(() => { sock.destroy(); done(); }, 25_000);
+      setTimeout(() => { gaveUp = true; note("the cell gave up and destroyed the socket"); sock.destroy(); done(); }, 25_000);
     });
+
+  /** What a refused UPLOAD can be held to. The server destroys a request it stops reading, and the
+   *  product says that the uploading caller reading the 413 is best effort and not claimed (the
+   *  comments after the refusal in `web.ts`; sections 8 and 9 below follow them). What it does promise
+   *  is the operator line, written before the reply. So a cell that sends a body the read loop refuses
+   *  holds the request to this: the caller saw no status or a 413 and never a 2xx or a 400, the
+   *  connection ended, and the operator line the READ gate writes ("exceeds", the declared-length
+   *  gate says "declares") appeared after `mark` with no "failed:". `mark` is `log.length` taken
+   *  before the request. An empty status passes only with that line and an ended connection. */
+  const refusedOnTheRead = async (r: Awaited<ReturnType<typeof raw>>, mark: number): Promise<{ held: boolean; detail: unknown }> => {
+    await wait(200);
+    const operator = log.slice(mark);
+    const statusLine = r.response.split("\r\n")[0] ?? "";
+    const line = new RegExp(`refused: request body exceeds \\d+ bytes, over the ${CAP} byte limit for this route`);
+    return {
+      held: (statusLine === "" || statusLine.includes("413")) && r.ended && line.test(operator) && !operator.includes("failed:"),
+      detail: { statusLine, ended: r.ended, sent: r.sent, operatorLine: operator.slice(-240), trace: r.trace },
+    };
+  };
 
   const COOKIE = `Cookie: ${authed.cookie}\r\n`;
   const CHUNKED_HEAD = "POST /api/channel/delete HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\n" + COOKIE +
@@ -216,11 +261,17 @@ try {
     const payload = JSON.stringify({ channel: PREFIX, pad: "a".repeat(CAP * 4) });
     ok("4.0 CONTROL: the channel this body names really is the first field, so a truncating cap would be holding a prefix that starts with it",
       payload.startsWith(`{"channel":"${PREFIX}"`), payload.slice(0, 40));
+    const mark = log.length;
     const r = await raw(CHUNKED_HEAD, Buffer.from(payload, "utf8"), asChunks);
     ok("4.1 the channel named in the first bytes of an oversized body is NOT purged: the body was declined, not shortened and acted on",
       await stillThere(PREFIX), r);
+    // The status is not required: this caller is still uploading when the server stops reading, and the
+    // product does not claim that it reads the 413 (see `refusedOnTheRead`). The operator line says the
+    // read gate refused for size, which a truncated parse could not produce. If a reply did arrive it
+    // must not be a complaint about a channel name.
+    const refused = await refusedOnTheRead(r, mark);
     ok("4.2 ...and the refusal is about the size, never a complaint about a channel name, which is what a truncated parse would produce",
-      r.status.includes("413") && !r.text.includes("channel required") && !r.text.includes("is not a channel"), r);
+      refused.held && !r.response.includes("channel required") && !r.response.includes("is not a channel"), refused.detail);
   }
 
   console.log("5. the two gates, separately");
@@ -233,7 +284,7 @@ try {
       `Connection: close\r\nContent-Length: ${20_000_000}\r\n\r\n`;
     const r = await raw(head, Buffer.from('{"channel":"a', "utf8"));
     ok("5.0 a body ANNOUNCED as oversized is refused on the announcement, without waiting for bytes the caller never sends",
-      r.status.includes("413"), { status: r.status, sent: r.sent, text: r.text.slice(0, 160) });
+      r.status.includes("413"), { status: r.status, sent: r.sent, text: r.text.slice(0, 160), trace: r.trace });
   }
   {
     // Declared: refused before the body is read at all.
@@ -242,14 +293,21 @@ try {
       `Connection: close\r\nContent-Length: ${body.length}\r\n\r\n`;
     const r = await raw(head, body);
     ok("5.1 a DECLARED oversize is refused and the caller never finishes the body it announced, so the read did not run to the end",
-      r.sent < body.length, { sent: r.sent, declared: body.length, status: r.status });
+      r.sent < body.length, { sent: r.sent, declared: body.length, status: r.status, trace: r.trace });
   }
   {
     // Chunked: there is no content-length to check, so only the streaming gate can refuse this.
     // Without that gate the header check alone would look like a cap and stop nothing.
+    //
+    // The status is not required: the caller finishes its upload while the server is stopping its read, and
+    // the product does not claim that it reads the 413 (see `refusedOnTheRead`). The operator line is the
+    // refusal it does promise, and its "exceeds" wording is the read gate's, so the header gate cannot
+    // satisfy it.
+    const mark = log.length;
     const r = await raw(CHUNKED_HEAD, Buffer.alloc(CAP * 8, 0x61), asChunks);
+    const refused = await refusedOnTheRead(r, mark);
     ok("5.2 a body with NO declared length is still refused, so the cap is enforced on the bytes as they arrive and not only on what the caller admits to",
-      r.status.includes("413"), { status: r.status, sent: r.sent, text: r.text.slice(0, 160) });
+      refused.held, refused.detail);
   }
   {
     // The same undeclared body, large enough that reading it to the end is visible from the
@@ -268,7 +326,7 @@ try {
     const body = Buffer.alloc(20_000_000, 0x61);
     const r = await raw(CHUNKED_HEAD, body, asChunks);
     ok("5.3 ...and the caller is cut off partway through an undeclared body, so the refusal happened AT the threshold rather than after reading to the end",
-      r.sent < body.length, { sent: r.sent, total: body.length, status: r.status });
+      r.sent < body.length, { sent: r.sent, total: body.length, status: r.status, trace: r.trace });
   }
 
   console.log("6. the threshold itself, one byte on each side of it");
@@ -300,11 +358,15 @@ try {
 
     const r3 = await raw(CHUNKED_HEAD, Buffer.from(atCapTe, "utf8"), asChunks);
     ok("6.3 the same body with NO declared length is accepted too, which is the read loop's own boundary rather than the header gate's",
-      r3.status.includes("200") && !(await stillThere(EDGE_TE)), { status: r3.status, text: r3.text.slice(0, 160) });
+      r3.status.includes("200") && !(await stillThere(EDGE_TE)), { status: r3.status, text: r3.text.slice(0, 160), trace: r3.trace });
 
+    // The status is not required here either: the server stops reading a body it has refused, and the
+    // product does not claim that the uploading caller reads the 413 (see `refusedOnTheRead`).
+    const mark4 = log.length;
     const r4 = await raw(CHUNKED_HEAD, Buffer.from(exact(PREFIX, CAP + 1), "utf8"), asChunks);
+    const refused4 = await refusedOnTheRead(r4, mark4);
     ok("6.4 ...and one byte past it is refused on the read loop as well, with the channel it names untouched",
-      r4.status.includes("413") && (await stillThere(PREFIX)), { status: r4.status, text: r4.text.slice(0, 160) });
+      refused4.held && (await stillThere(PREFIX)), refused4.detail);
   }
 
   console.log("7. routes that do not read bodies refuse them on the announcement");
@@ -319,7 +381,7 @@ try {
     const declared = await raw(noBodyHead("/api/roster", `Content-Length: ${NO_BODY.length}\r\n`), Buffer.alloc(0));
     ok("7.0 an announced 20 MB body to a no-body route is refused at its zero-byte limit before it can be accepted",
       declared.status.includes("413") && declared.text.includes("/api/roster") && declared.text.includes("takes no request body"),
-      { status: declared.status, text: declared.text.slice(0, 180) });
+      { status: declared.status, text: declared.text.slice(0, 180), trace: declared.trace });
 
     const beforeDeclared = log.length;
     const cutOff = await raw(noBodyHead("/api/roster", `Content-Length: ${NO_BODY.length}\r\n`), NO_BODY);
@@ -329,7 +391,7 @@ try {
       cutOff.sent < NO_BODY.length
       && declaredLog.includes("refused") && declaredLog.includes("/api/roster") && declaredLog.includes("takes no request body")
       && !declaredLog.includes("failed:"),
-      { sent: cutOff.sent, total: NO_BODY.length, operatorLine: declaredLog.slice(-240) });
+      { sent: cutOff.sent, total: NO_BODY.length, operatorLine: declaredLog.slice(-240), trace: cutOff.trace });
 
     const beforeChunked = log.length;
     const chunked = await raw(noBodyHead("/api/roster", "Transfer-Encoding: chunked\r\n"), NO_BODY, asChunks);
@@ -337,19 +399,19 @@ try {
     const chunkedLog = log.slice(beforeChunked);
     ok("7.2 transfer-encoding on a no-body route is refused on that framing announcement without reading the chunked body",
       chunked.sent < NO_BODY.length && /takes no request body/.test(chunkedLog),
-      { sent: chunked.sent, total: NO_BODY.length, status: chunked.status, operatorLine: chunkedLog.slice(-240) });
+      { sent: chunked.sent, total: NO_BODY.length, status: chunked.status, operatorLine: chunkedLog.slice(-240), trace: chunked.trace });
 
     const channels = await raw(noBodyHead("/api/channels", `Content-Length: ${NO_BODY.length}\r\n`), Buffer.alloc(0));
     ok("7.3 the same zero-byte guard covers a second no-body route rather than special-casing the roster",
       channels.status.includes("413") && channels.text.includes("/api/channels"),
-      { status: channels.status, text: channels.text.slice(0, 180) });
+      { status: channels.status, text: channels.text.slice(0, 180), trace: channels.trace });
 
     const get = await fetch(`http://127.0.0.1:${WEB_PORT}/api/roster`, { headers: authed });
     ok("7.4 CONTROL: a bodyless GET to the roster is still served normally",
       get.status === 200, { status: get.status, text: await get.text() });
     const zero = await raw(noBodyHead("/api/roster", "Content-Length: 0\r\n"), Buffer.alloc(0));
     ok("7.5 CONTROL: an explicit content-length of zero is not a body and reaches the route normally",
-      zero.status.includes("200"), { status: zero.status, text: zero.text.slice(0, 160) });
+      zero.status.includes("200"), { status: zero.status, text: zero.text.slice(0, 160), trace: zero.trace });
   }
 
   console.log("8. the bound does not depend on a header the CALLER chooses");
@@ -510,19 +572,19 @@ try {
     const stranger = await raw(strangerHead(`Content-Length: ${NO_BODY.length}\r\n`), NO_BODY);
     ok("9.0b ...and a caller sending that announced body is cut off before it finishes, so the gate's refusal is not drained",
       stranger.sent < NO_BODY.length,
-      { sent: stranger.sent, total: NO_BODY.length, status: stranger.status.slice(0, 60) });
+      { sent: stranger.sent, total: NO_BODY.length, status: stranger.status.slice(0, 60), trace: stranger.trace });
 
     const chunked = await raw(strangerHead("Transfer-Encoding: chunked\r\n"), NO_BODY, asChunks);
     ok("9.1 ...and the same with transfer-encoding: chunked",
       chunked.sent < NO_BODY.length,
-      { sent: chunked.sent, total: NO_BODY.length, status: chunked.status.slice(0, 60) });
+      { sent: chunked.sent, total: NO_BODY.length, status: chunked.status.slice(0, 60), trace: chunked.trace });
 
     const crossBodyless = await refusedHead("403", "Origin: http://evil.example\r\n");
     const crossOrigin = await raw(strangerHead(`Content-Length: ${NO_BODY.length}\r\nOrigin: http://evil.example\r\n`), NO_BODY);
     ok("9.2 a CROSS-ORIGIN announced body is refused with 403 and closed the same way",
       crossBodyless.split("\r\n")[0].includes("403") && /connection:\s*close/i.test(crossBodyless)
       && crossOrigin.sent < NO_BODY.length,
-      { head: crossBodyless.slice(0, 240), sent: crossOrigin.sent, total: NO_BODY.length });
+      { head: crossBodyless.slice(0, 240), sent: crossOrigin.sent, total: NO_BODY.length, trace: crossOrigin.trace });
 
     // THE NEGATIVE ARM, the reason the three cells above are scoped rather than a policy of
     // closing every refusal: a request that announces NO body keeps its socket, and the proof is
@@ -565,7 +627,7 @@ try {
     const declared = await raw(SEND_HEAD + `Content-Length: ${20_000_000}\r\n\r\n`, Buffer.alloc(0));
     ok("10.2 a post ANNOUNCED over the cap is refused with 413 on the announcement, naming the 8 KiB limit",
       declared.status.includes("413") && declared.text.includes("8192 byte limit for this route"),
-      { status: declared.status, text: declared.text.slice(0, 200) });
+      { status: declared.status, text: declared.text.slice(0, 200), trace: declared.trace });
 
     const beforeChunked = log.length;
     const chunked = await raw(SEND_HEAD.replace("Connection: close\r\n", "Connection: close\r\nTransfer-Encoding: chunked\r\n") + "\r\n",
@@ -574,7 +636,7 @@ try {
     const chunkedLog = log.slice(beforeChunked);
     ok("10.3 a post with NO declared length is refused on the read loop as a size, never as a body it read and disliked",
       /8192 byte limit/.test(chunkedLog) && !/must be a JSON object/.test(chunkedLog) && !chunked.status.includes("400"),
-      { status: chunked.status, operatorLine: chunkedLog.slice(-240) });
+      { status: chunked.status, operatorLine: chunkedLog.slice(-240), trace: chunked.trace });
   }
   console.log("11. delete uploads have a total body deadline");
   {

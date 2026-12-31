@@ -34,6 +34,9 @@ function read(): UpdatePending {
   if (result.kind === "version-mismatch") {
     assert.match(result.instruction, /`cotal update`/);
     assert.doesNotMatch(result.instruction, /--self/);
+  } else if (result.kind === "unreadable" && result.source === "receipt") {
+    assert.equal(result.instruction, "Cotal couldn't verify the last update. The update record is still saved.");
+    assert.doesNotMatch(`${result.instruction} ${result.error}`, /cotal update|update-recovery|JSON/);
   } else if (result.kind !== "none") assert.match(result.instruction, /cotal update --self/);
   return result;
 }
@@ -46,7 +49,7 @@ const skew = read();
 assert.equal(skew.kind, "version-mismatch");
 if (skew.kind === "version-mismatch") assert.deepEqual(skew.extensions, [{ package: "@cotal-ai/tmux", version: "0.161.1" }]);
 const recovery = { v: 1, previous: "0.161.1", target: "0.164.0", installed: "0.164.0", phase: "replacing", reason: "replacement pending", recordedAt: "2026-11-13T12:00:00.000Z" };
-writeFileSync(receipt, JSON.stringify(recovery));
+writeFileSync(receipt, JSON.stringify(recovery), { mode: 0o600 });
 const pending = read();
 assert.equal(pending.kind, "receipt", "receipt takes precedence over inventory skew");
 if (pending.kind === "receipt") assert.deepEqual(pending.recovery, recovery);

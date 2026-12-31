@@ -122,7 +122,7 @@ export const PRIMITIVES: Readonly<Record<string, PrimitiveSpec>> = deepFreeze({
     scope: null,
     signature:
       "spawn(persona, { name?, cwd?, placement?, worktree?, join?, role?, permits?, supervise?, onFork?, events?, runtime? }) -> AgentHandle",
-    doc: "Bring an agent into the run. persona is a catalog name, { persona, model?, variant? }, or an inline persona { name, prompt, role?, model?, variant?, description?, subscribe?, allowSubscribe?, allowPublish?, capabilities?, endpoints?, save? } hashed and journalled whole. Permits are budgets whose violation is catchable; supervise is a declarative restart policy; events: false starts the agent without an event plane; runtime names the terminal runtime for this one seat.",
+    doc: "Bring an agent into the run. persona is a catalog name, { persona, model?, variant? }, or an inline persona { name, prompt, role?, model?, variant?, description?, subscribe?, allowSubscribe?, allowPublish?, capabilities?, endpoints?, tags?, save? } hashed and journalled whole. Permits are budgets whose violation is catchable; supervise is a declarative restart policy; events: false starts the agent without an event plane; runtime names the terminal runtime for this one seat.",
     example: 'const builder = await spawn("builder", { worktree: "wt-1", join: [team] })',
   },
   turn: {
@@ -195,7 +195,7 @@ export const PRIMITIVES: Readonly<Record<string, PrimitiveSpec>> = deepFreeze({
     signature: "wait(event, { name?, timeout? }) -> value | null",
     doc: "Await one event. Resolves null on timeout rather than throwing, which is what makes ?? the recovery operator.",
     example:
-      'const m = await wait(message(team, { from: builder }), { name: "await-build", timeout: "20m" })\n           ?? await turn(planner, { name: "chase" })',
+      'const m = await wait(message(channel("team"), { from: builder }), { name: "await-build", timeout: "20m" })\n           ?? await turn(planner, { name: "chase" })',
   },
   waitUntil: {
     kind: "waitUntil",
@@ -326,8 +326,8 @@ export const EVENT_CONSTRUCTORS: Readonly<Record<string, CalleeDoc>> = deepFreez
   },
   message: {
     signature: "message(channel, { from?, matches? }) -> Event",
-    doc: "A message landed on the channel, optionally filtered by sender or content match.",
-    example: 'await wait(message(team, { from: builder }), { timeout: "20m" })',
+    doc: 'A message landed on the channel, optionally filtered by sender or content match. The first argument is a channel handle, such as channel("team").',
+    example: 'await wait(message(channel("team"), { from: builder }), { timeout: "20m" })',
   },
   idle: {
     signature: "idle(channel, duration) -> Event",

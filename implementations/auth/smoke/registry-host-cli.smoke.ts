@@ -114,9 +114,20 @@ try {
     suite.check("native stop ends the controller and removes auth discovery", loadAuthServiceInfo(stateDir) === undefined);
     const inventory = await command(["service", "--space", space, "--json"]);
     assert.equal(inventory.code, 0, "inspect native cleanup before the next start");
-    const records = JSON.parse(inventory.output) as { result: { instances: unknown[]; definitions: unknown[]; attempts: unknown[] } };
-    suite.check("foreground preset leaves no saved instance, definition or pending attempt", records.result.instances.length === 0
-      && records.result.definitions.length === 0 && records.result.attempts.length === 0);
+    const records = JSON.parse(inventory.output) as { result: {
+      instances: { instanceId: string; definition: string; recordedState: string; observedProcess: string }[];
+      definitions: { name: string }[]; attempts: { kind: string; definition: string; instanceId: string }[] } };
+    const left = {
+      pass: enabled ? "registry on" : "registry off",
+      instances: records.result.instances.map((row) => `${row.instanceId} of ${row.definition}: ${row.recordedState}, process ${row.observedProcess}`),
+      definitions: records.result.definitions.map((row) => row.name),
+      attempts: records.result.attempts.map((row) => `${row.kind} of ${row.definition} (${row.instanceId})`),
+    };
+    const [saved, ...others] = records.result.instances;
+    suite.check("foreground preset keeps its saved definition and one stopped instance record, with no pending attempt",
+      records.result.definitions.length === 1 && records.result.definitions[0]!.name === "auth-service"
+      && saved !== undefined && others.length === 0 && saved.definition === "auth-service"
+      && saved.recordedState === "stopped" && saved.observedProcess === "gone" && records.result.attempts.length === 0, left);
   }
   completed = true;
 } catch (error) {

@@ -1,14 +1,22 @@
 /** The node-free call path of the §13.5 verbs (`epCall`, `epCast`, the instance probe), shared by
  *  `endpoint-verbs` and the browser entry. Moved unchanged from `endpoint-verbs.ts`. */
+import { protectedConnection } from "./broker-protected.js";
+import { sealedCommand, sealedFailure } from "./endpoint-sealed.js";
 import { base64url } from "./base64url.js";
 import type { Msg, NatsConnection, Subscription } from "@nats-io/transport-node";
-import { PermissionViolationError } from "@nats-io/nats-core";
-import { BROKER_REFUSAL_CAUSE, openPublishDenialWatch } from "./endpoint-publish-denial.js";
+import { BROKER_REFUSAL_CAUSE, isPermissionViolation, openPublishDenialWatch } from "./endpoint-publish-denial.js";
 import { carriesStoredReplyProvenance } from "./endpoint-provenance.js";
 import { spacePrefix } from "./subjects.js";
 import { epRequestSubject, parseEpSubject, callerRailTokens, epPlaneTokens, assertIdToken, assertLifecycleToken, assertBoundedOwner, epPrincipalRequestSubject, epPrincipalReplySubject, epPrincipalCallerReplyFilter, epPrincipalNoRespondersSubject, isIssuedCaller, EP_PRINCIPAL_MAX_DEADLINE_MS, type EpCaller, type EpPrincipal, type EpRoute, type EpTarget, type PrincipalAuthority } from "./endpoint-subjects.js";
-import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG, EP_BIND_REFUSED, bindRefusalMarked, parseEndpointReply, assertArgsValid, assertOutputValid, type EndpointRequest, type EndpointReply, type EpCorrelation, type EpTargetBlock, type EpUnboundResponderDetail, type EpBindRefusedDetail, type EpUnansweredDetail, type EpRegistryReadFailedDetail, type EpErrorDetail, type EpBindBlock } from "./endpoint-envelope.js";
+import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG, EP_BIND_REFUSED, EP_REQUEST_SIZE, type EpRequestSizeDetail, bindRefusalMarked, parseEndpointReply, assertArgsValid, assertOutputValid, type EndpointRequest, type EndpointReply, type EpCorrelation, type EpTargetBlock, type EpUnboundResponderDetail, type EpBindRefusedDetail, type EpUnansweredDetail, type EpRegistryReadFailedDetail, type EpErrorDetail, type EpBindBlock } from "./endpoint-envelope.js";
+import { markUnsent, replyRefusedBeforeEffect } from "./endpoint-error.js";
 import type { CompiledContract } from "./schema-profile.js";
+import { trackServiceReply } from "./endpoint-service-replies.js";
+import { assertDisplayLabelReply } from "./display-label-reply.js";
+import type { RegistryForm } from "./registry-contract.js";
+import { coversProjectedCall, projectedCallValues, ProjectedCallRefusal } from "./registry-call-coverage.js";
+import { assertCheckedEndpointTime, checkedOutcomeUnknown, CHECKED_ENDPOINT_INGRESS, type CheckedEndpointRequest } from "./checked-endpoint-contract.js";
+import type { IssuedCaller } from "./endpoint-subjects.js";
 
 // ---- shared request construction ---------------------------------------------------------------
 
@@ -53,7 +61,7 @@ export interface EpVerbOp {
 
 const nonce = (): string => base64url(globalThis.crypto.getRandomValues(new Uint8Array(24))); // 32 tokens of [A-Za-z0-9_-], 192 bits
 
-function subjectTarget(t: EpVerbTarget): EpTarget {
+export function subjectTarget(t: EpVerbTarget): EpTarget {
   if (t.mode === "self") return { mode: "self" };
   if (t.mode === "handle" || t.mode === "exact")
     return { mode: t.mode, tOwner: t.owner, tActor: t.actor, tUid: t.lifecycleUid };
@@ -88,11 +96,14 @@ function validatedArgs(op: EpVerbOp): Record<string, unknown> | undefined {
     assertArgsValid(op.contract.input.validate, args);
   } catch (e) {
     if (!(e instanceof EpEnvelopeError)) throw e;
+    // A sealed command's local refusal names the rule broken, never a value or a property name.
+    const seal = sealedCommand(op.endpoint, op.command);
+    if (seal) throw new EpEnvelopeError(e.code, "refused (schema)", [{ kind: seal.detail, reason: "schema" }], "not-executed");
     // Nothing was published, so the refusal is `not-executed` (§13.3). A key the contract does not
     // declare is marked, with the instance the request binds, so a surface that knows both builds can
     // name the version skew and ask that instance which release it runs.
     const property = op.contract.input.validate.errors?.[0]?.additionalProperty;
-    throw new EpEnvelopeError(e.code, e.message, typeof property === "string" ? [{ kind: EP_UNDECLARED_ARG, property, ...(op.bind !== undefined ? { instanceId: op.bind.instanceId } : {}) }] : undefined, "not-executed");
+    throw markUnsent(new EpEnvelopeError(e.code, e.message, typeof property === "string" ? [{ kind: EP_UNDECLARED_ARG, property, ...(op.bind !== undefined ? { instanceId: op.bind.instanceId } : {}) }] : undefined, "not-executed"));
   }
   return args;
 }
@@ -135,7 +146,11 @@ export function buildRequest(
   op: EpVerbOp,
   verb: { replyExpected: boolean; deadlineMs?: number },
 ): { subject: string; requestId: string; n: string; body: Uint8Array } {
-  const args = validatedArgs(op);
+  return buildValidatedRequest(space, route, op, verb, validatedArgs(op));
+}
+
+function buildValidatedRequest(space: string, route: EpRoute, op: EpVerbOp,
+  verb: { replyExpected: boolean; deadlineMs?: number }, args: Record<string, unknown> | undefined) {
   // The responder refuses these too (§13.3), but a caller that would emit an unservable request
   // should not have to learn it from a round trip: `describe` is what produces a bind, and a
   // scatter addresses every incarnation, so neither can carry one.
@@ -156,6 +171,24 @@ export function buildRequest(
   return { subject, n, ...requestEnvelope(op, verb, args) };
 }
 
+/** The bytes one call puts on the wire before any header: its subject plus its serialized body, built
+ *  by {@link buildRequest} itself, so it cannot disagree with what is sent. `deadlineMs` is serialized
+ *  into the body, so it is measured with the value the attempt sends. */
+export function requestFrameBytes(space: string, route: EpRoute, op: EpVerbOp, deadlineMs?: number): number {
+  const req = buildRequest(space, route, op, { replyExpected: true, ...(deadlineMs !== undefined ? { deadlineMs } : {}) });
+  return new TextEncoder().encode(req.subject).byteLength + req.body.byteLength;
+}
+
+/** Headroom under `max_payload` for the headers a request carries. */
+export const EP_REQUEST_HEADER_ALLOWANCE = 256;
+
+/** Sizes one attempt's args against its own frame (E6, E21). Called INSIDE the attempt, once per
+ *  attempt (a re-issue or a re-resolve measures again), with `measure(args)` the bytes that attempt
+ *  would put on the wire for `args` (its real route, bind, caller, nonce length and deadline) and
+ *  `budget` the connection's `max_payload` less {@link EP_REQUEST_HEADER_ALLOWANCE}. Returns the args to
+ *  send; throws to refuse before anything is published. */
+export type EpArgsFit = (measure: (args: Record<string, unknown>) => number, budget: number) => Record<string, unknown>;
+
 // Node clamps a `setTimeout` delay beyond 2^31-1 ms (~24.8 days) to 1ms, so an over-large deadline
 // would fire IMMEDIATELY (an unbounded budget masquerading as a huge one). Bound every budget to the
 // timer range so the deadline the caller passes is the deadline the timer honors.
@@ -172,7 +205,7 @@ export function assertDeadline(deadlineMs: number, what = "deadlineMs"): number 
  *  A responder CAN attach a 503 header to its own reply, so this header alone is not proof of broker
  *  authorship: callers must trust it ONLY on the reserved no-responders sentinel subject (which carries
  *  no responder publish grant), never on a normal reply subject. */
-function isNoRespondersMsg(msg: Msg): boolean {
+export function isNoRespondersMsg(msg: Msg): boolean {
   const h = msg.headers as { code?: number; status?: string } | null | undefined;
   return h != null && (h.code === 503 || h.status === "503");
 }
@@ -294,7 +327,7 @@ export function replySubjectFor(space: string, caller: EpCaller, n: string): str
 /** The reserved no-responders sentinel on the caller's OWN rail (SPEC 13.5/13.9): no responder
  *  holds a publish grant for `_nr._nr._nr`, so only the broker's control frame reaches it. On the
  *  versioned rail the sentinel carries the generation too, inside the caller's read filter. */
-function noRespondersReplyTo(space: string, caller: EpCaller, n: string): string {
+export function noRespondersReplyTo(space: string, caller: EpCaller, n: string): string {
   return `${spacePrefix(space)}.${epPlaneTokens(caller).join(".")}.reply._nr._nr._nr.${callerRailTokens(caller).join(".")}.${n}`;
 }
 
@@ -343,11 +376,12 @@ function staleEpochRefusal(
     answeredEpoch: responder.epoch, heldEpoch: held, reference, pinned: rail === "inst",
   };
   return new EpEnvelopeError("expired",
-    `${situation}. THIS SAYS NOTHING ABOUT WHETHER THE COMMAND RAN: ${responder.instanceId} received the request and answered it, so if "${op.command}" mutates, that effect may already have landed; verify the outcome ('ps'/'inspect'/roster) before re-issuing (SPEC 13.2, the stale-reply rejection rule)`,
+    `${situation}. THIS SAYS NOTHING ABOUT WHETHER THE COMMAND RAN: ${responder.instanceId} received the request and answered it, so if "${op.command}" mutates, that effect may already have landed; check whether the requested change took effect before re-issuing (SPEC 13.2, the stale-reply rejection rule)`,
     [detail]);
 }
 
-export function parseAttributedReply(space: string, subject: string, data: Uint8Array, requestId: string, op: EpVerbOp, expect?: { instanceId?: string; epoch?: number }): EpAttributedReply {
+export function parseAttributedReply(space: string, subject: string, data: Uint8Array, requestId: string, op: EpVerbOp, expect?: { instanceId?: string; epoch?: number },
+  acceptEpochBindRefusal = false): EpAttributedReply {
   const parsed = parseEpSubject(subject);
   if (!parsed || parsed.plane !== "reply")
     throw new EpEnvelopeError("internal", `a message on the caller's reply rail does not parse as a reply subject: ${subject}`);
@@ -360,8 +394,9 @@ export function parseAttributedReply(space: string, subject: string, data: Uint8
     throw new EpEnvelopeError("internal", `reply endpoint "${parsed.endpoint}" is not the invoked endpoint "${op.endpoint}" (SPEC 13.2: the caller binds a reply to the requested identity, never trusts the subject alone)`);
   if (expect?.instanceId !== undefined && parsed.instanceId !== expect.instanceId)
     throw new EpEnvelopeError("internal", `reply instance "${parsed.instanceId}" is not the addressed instance "${expect.instanceId}" (SPEC 13.2)`);
-  if (expect?.epoch !== undefined && parsed.epoch !== expect.epoch)
-    throw staleEpochRefusal(op, { instanceId: parsed.instanceId, epoch: parsed.epoch }, expect.epoch, "bind", "inst");
+  const expectedEpoch = expect?.epoch;
+  if (expectedEpoch !== undefined && parsed.epoch !== expectedEpoch && !acceptEpochBindRefusal)
+    throw staleEpochRefusal(op, { instanceId: parsed.instanceId, epoch: parsed.epoch }, expectedEpoch, "bind", "inst");
   // §13.3: an unparseable body is THIS boundary's own structured refusal — the documented catalog
   // (`internal`) holds; a raw SyntaxError must never escape the verb (the watch path already wraps
   // its decode the same way).
@@ -371,6 +406,9 @@ export function parseAttributedReply(space: string, subject: string, data: Uint8
   const reply = parseEndpointReply(rawBody);
   if (reply.id !== requestId)
     throw new EpEnvelopeError("internal", `reply id "${reply.id}" does not echo the request id "${requestId}" on its nonce-scoped rail (SPEC 13.3)`);
+  if (expectedEpoch !== undefined && parsed.epoch !== expectedEpoch
+    && (reply.ok || reply.error.code !== "expired" || !replyRefusedBeforeEffect(reply.error)))
+    throw staleEpochRefusal(op, { instanceId: parsed.instanceId, epoch: parsed.epoch }, expectedEpoch, "bind", "inst");
   // §13.3: a success payload validates against the pinned output contract at ITS consuming
   // boundary, under the same fixed budget; the responder's bug never parses as caller success.
   if (reply.ok) assertOutputValid(op.contract.output.validate, reply.data);
@@ -412,15 +450,32 @@ export async function epCall(
   space: string,
   route: { mode: "one" } | { mode: "inst"; instanceId: string; epoch: number },
   op: EpVerbOp,
-  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; signal?: AbortSignal },
+  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; minEpoch?: number; signal?: AbortSignal; fitArgs?: EpArgsFit; projectedForms?: readonly RegistryForm[]; acceptEpochBindRefusal?: boolean },
 ): Promise<EpAttributedReply> {
   opts.signal?.throwIfAborted();
   const deadlineMs = assertDeadline(opts.deadlineMs);
   if (route.mode === "one" && opts.currentEpoch === undefined)
     throw new EpEnvelopeError("bad-request", "epCall on the `one` rail requires opts.currentEpoch: the queue winner is not implicitly current, and a superseded-but-connected member's reply must be rejected (SPEC 13.2, the stale-reply rejection rule)");
-  const req = buildRequest(space, route, op, { replyExpected: true, deadlineMs });
+  if (opts.fitArgs) {
+    const max = nc.info?.max_payload;
+    if (typeof max !== "number" || !Number.isSafeInteger(max) || max <= 0)
+      throw new EpEnvelopeError("unavailable", `${op.endpoint}.${op.command}: the connection reports no payload limit, so the request cannot be sized; nothing was sent`, undefined, "not-executed");
+    op = { ...op, args: opts.fitArgs((args) => requestFrameBytes(space, route, { ...op, args }, deadlineMs), max - EP_REQUEST_HEADER_ALLOWANCE) };
+  }
+  const args = validatedArgs(op);
+  const req = buildValidatedRequest(space, route, op, { replyExpected: true, deadlineMs }, args);
+  if (opts.projectedForms !== undefined) {
+    const target = op.target && subjectTarget(op.target);
+    const rail = isIssuedCaller(op.caller) ? "ep.v1" : "ep";
+    if (route.mode !== "inst" || !opts.projectedForms.some(form => form.rail === rail && form.route === route.mode
+      && form.mode === target?.mode && coversProjectedCall(form, { ...projectedCallValues(route.instanceId, target), nonce: req.n })))
+      throw new ProjectedCallRefusal();
+  }
   const expect = route.mode === "inst" ? { instanceId: route.instanceId, epoch: route.epoch } : undefined;
-  const started = Date.now();
+  // Timed on the clock the exchange's own deadline timer runs on, so the time left below agrees with
+  // that timer: a reply the timer let through was answered within the budget. The wall clock does not
+  // agree after the computer slept, jumping by the whole sleep while the timer did not fire.
+  const started = performance.now();
   // A no-responders reply-to that lands on THIS caller's OWN rail (within its §13.9 read grant, no
   // inbox prefix needed): responders answer on the DERIVED rail, so this sentinel only ever carries
   // the broker's no-responders 503, which our rail subscription observes and disposes with everything
@@ -431,11 +486,12 @@ export async function epCall(
     sentinel: noRespondersReplyTo(space, op.caller, req.n),
     what: `${op.endpoint}.${op.command}`,
     unanswered: unansweredDetail(op),
+    ...(opts.minEpoch !== undefined ? { accepts: (subject: string) => { const p = parseEpSubject(subject); return p !== null && p.plane === "reply" && p.epoch >= opts.minEpoch!; } } : {}),
     // The broker dropped the publish, so no responder received the command: `not-executed` (§13.3).
     refusal: () => new EpEnvelopeError("permission-denied",
       `the call for ${op.endpoint}.${op.command} was REFUSED BY THE BROKER, not unanswered: this caller's credential does not authorize publishing to "${req.subject}"${route.mode === "inst" ? ` (the instance rail for ${route.instanceId})` : ""}. The responder may be perfectly healthy. The current credential did not authorize this route, command or target, and the broker does not say which; ${BROKER_REFUSAL_CAUSE}`, undefined, "not-executed"),
   });
-  const attributed = parseAttributedReply(space, msg.subject, msg.data, req.requestId, op, expect);
+  const attributed = parseAttributedReply(space, msg.subject, msg.data, req.requestId, op, expect, opts.acceptEpochBindRefusal);
   // Taken BEFORE the currency check below, because a responder that fenced on the bind settled
   // the same question better: it knows it did not run the command, where the check can only
   // observe that the answer came from elsewhere. Returning the refusal keeps it an ordinary
@@ -479,7 +535,7 @@ export async function epCall(
     // deliberate disposition: a VALID reply that lands with no budget left to verify currency is
     // `deadline-exceeded`, not the reply — the operation could not complete-and-verify within its
     // budget. Recorded for the panel's §13.5 reconciliation (dedicated one-rail currency budget?).
-    const remaining = deadlineMs - (Date.now() - started);
+    const remaining = deadlineMs - (performance.now() - started);
     if (remaining <= 0) throw new EpEnvelopeError("deadline-exceeded", `no budget left to verify the \`one\` responder's currency within ${deadlineMs}ms (SPEC 13.5)`);
     // The hook is an untrusted caller-supplied boundary (same class as scatter's reconcile): its
     // own throw is normalized into the documented catalog, and its VALUE is runtime-fenced — a
@@ -497,6 +553,7 @@ export async function epCall(
     if (attributed.responder.epoch !== cur)
       throw staleEpochRefusal(op, attributed.responder, cur, opts.currencyReference ?? "registry", "one");
   }
+  if (attributed.reply.ok) assertDisplayLabelReply(op.endpoint, op.command, args, attributed.reply.data);
   return attributed;
 }
 
@@ -534,6 +591,7 @@ async function exchange(
   let denialWatch: { denied: Promise<never>; release(): void } | undefined;
   let onAbort: (() => void) | undefined;
   let published = false;
+  let settleReply: (() => void) | undefined;
   /** A refused reply read, waiting for its flush. */
   let readRefusal: EpEnvelopeError | undefined;
   const cancelled = new Promise<never>((_, reject) => {
@@ -546,7 +604,7 @@ async function exchange(
       sub = nc.subscribe(x.replyFilter, {
         callback: (err, msg) => {
           if (err) {
-            if (x.readRefused === "permission" && err instanceof PermissionViolationError) {
+            if (x.readRefused === "permission" && isPermissionViolation(err)) {
               const refusal = readRefusal = new EpEnvelopeError("permission-denied", `the broker refused this caller's reply read "${x.replyFilter}" for ${x.what}: the request was published and may have run, and its reply cannot be read here; ${BROKER_REFUSAL_CAUSE}`, [{ ...x.unanswered, requestId: x.requestId }], "unknown");
               void nc.flush().catch(() => undefined).then(() => new Promise<void>((resolve) => setImmediate(resolve))).then(() => reject(refusal));
               return;
@@ -574,14 +632,46 @@ async function exchange(
       x.signal?.throwIfAborted();
       nc.publish(x.subject, x.body, { reply: x.sentinel });
       published = true;
+      settleReply = trackServiceReply(nc, sub);
     });
     const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(readRefusal ?? new EpEnvelopeError("deadline-exceeded", `no reply to ${x.what} within the ${x.deadlineMs}ms budget (SPEC 13.5)`, [{ ...x.unanswered, requestId: x.requestId }], "unknown")), x.deadlineMs); });
     return await Promise.race([outcome, timeout, denialWatch.denied, cancelled]);
   } finally {
     sub?.unsubscribe();
+    settleReply?.();
     if (timer !== undefined) clearTimeout(timer);
     denialWatch?.release();
     if (onAbort) x.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/** One checked request and one observation, with no retry or direct fallback. */
+export async function exchangeCheckedEndpoint(nc: NatsConnection, space: string, caller: IssuedCaller,
+  request: CheckedEndpointRequest, signal?: AbortSignal): Promise<EndpointReply> {
+  signal?.throwIfAborted();
+  const now = Date.now();
+  assertCheckedEndpointTime(request, now);
+  const n = nonce(), body = new TextEncoder().encode(JSON.stringify(request));
+  const subject = epRequestSubject(space, { ...CHECKED_ENDPOINT_INGRESS, caller, nonce: n, route: { mode: "one" } });
+  if (body.byteLength + EP_REQUEST_HEADER_ALLOWANCE > (nc.info?.max_payload ?? 0))
+    throw new EpEnvelopeError("bad-request", "The checked request does not fit the broker payload.", undefined, "not-executed");
+  try {
+    const msg = await exchange(nc, { subject, body, requestId: request.id, deadlineMs: request.deadline - now, signal,
+      replyFilter: replySubjectFor(space, caller, n), sentinel: noRespondersReplyTo(space, caller, n), what: "checked endpoint request",
+      unanswered: { kind: EP_UNANSWERED, endpoint: request.target.endpoint, command: request.op === "invoke" ? request.target.command : "describe" },
+      accepts: reply => { const at = parseEpSubject(reply); return at?.plane === "reply" && at.endpoint === CHECKED_ENDPOINT_INGRESS.endpoint; },
+      refusal: () => new EpEnvelopeError("permission-denied", "The connection was not admitted to checked endpoint ingress.", undefined, "not-executed"),
+    });
+    const reply = parseEndpointReply(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(msg.data)));
+    if (reply.id !== request.id) throw checkedOutcomeUnknown(request.id);
+    return reply;
+  } catch (error) {
+    if (error instanceof EpEnvelopeError && error.outcome === "not-executed") {
+      if (error.code === "unavailable") throw new EpEnvelopeError("unavailable", "Checked endpoint ingress is unavailable. Try again later.", undefined, "not-executed");
+      throw error;
+    }
+    if (request.op === "describe") throw new EpEnvelopeError("unavailable", "Checked endpoint discovery is unavailable. Try again later.", undefined, "not-executed");
+    throw checkedOutcomeUnknown(request.id);
   }
 }
 
@@ -610,6 +700,20 @@ export function buildPrincipalRequest(
   return { subject, n, ...requestEnvelope(op, { replyExpected: true, deadlineMs: verb.deadlineMs }, args, op.command !== "describe") };
 }
 
+/** Refuse a request body larger than this connection's `max_payload` before anything is published or
+ *  subscribed (SPEC 13.21): `resource-exhausted`, `not-executed`, with the bytes and the limit in an
+ *  {@link EP_REQUEST_SIZE} detail. The limit is read from the connection that sends the call, because
+ *  connections to different servers can carry different limits. The publish carries no headers, so
+ *  the body is everything the broker counts. */
+function assertPrincipalRequestFits(nc: NatsConnection, op: EpVerbOp, body: Uint8Array): void {
+  const limit = nc.info?.max_payload;
+  if (typeof limit !== "number" || body.byteLength <= limit) return;
+  const detail: EpRequestSizeDetail = { kind: EP_REQUEST_SIZE, endpoint: op.endpoint, command: op.command, bytes: body.byteLength, limit };
+  throw new EpEnvelopeError("resource-exhausted",
+    `the ${op.endpoint}.${op.command} request is ${body.byteLength} bytes, over this connection's max_payload of ${limit} bytes; nothing was sent (SPEC 13.21)`,
+    [detail], "not-executed");
+}
+
 /**
  * Call one command of a principal's own endpoint on the principal route (SPEC 13.21) and await its
  * reply within `deadlineMs`. The caller subscribes its reply read for this nonce with the head
@@ -621,7 +725,9 @@ export function buildPrincipalRequest(
  *
  * Application-level failure is the returned reply's `ok: false`. This boundary throws only for its
  * own refusals: invalid args or a `deadlineMs` over {@link EP_PRINCIPAL_MAX_DEADLINE_MS}
- * `bad-request`, `not-executed`, before anything is published; no responder on the sentinel `unavailable`,
+ * `bad-request`, `not-executed`, before anything is published; a request body over the connection's
+ * `max_payload` `resource-exhausted`, `not-executed`, with an {@link EP_REQUEST_SIZE} detail, before
+ * anything is published or subscribed; no responder on the sentinel `unavailable`,
  * `not-executed`; a refused publish `permission-denied`, `not-executed` (the caller holds no row);
  * the deadline `deadline-exceeded`, `unknown`; and a reply that does not parse, echo or validate
  * `internal`.
@@ -635,7 +741,41 @@ export async function epPrincipalCall(
 ): Promise<EndpointReply> {
   opts.signal?.throwIfAborted();
   const deadlineMs = assertDeadline(opts.deadlineMs);
-  const req = buildPrincipalRequest(space, to, op, { deadlineMs });
+  const seal = sealedCommand(op.endpoint, op.command);
+  // A sealed body moves only over a live connection that is protected now, checked here because every
+  // caller passes through this function.
+  if (seal && !protectedConnection(nc)) throw sealedFailure(seal, "failed-precondition", "transport");
+  let req: ReturnType<typeof buildPrincipalRequest>;
+  try {
+    req = buildPrincipalRequest(space, to, op, { deadlineMs });
+  } catch (e) {
+    if (seal) throw sealedFailure(seal, e instanceof EpEnvelopeError ? e.code : "bad-request", "schema");
+    throw e;
+  }
+  if (seal && req.body.byteLength > seal.maxBytes) throw sealedFailure(seal, "resource-exhausted", "envelope");
+  if (seal) {
+    try {
+      assertPrincipalRequestFits(nc, op, req.body);
+      return await epPrincipalExchange(nc, space, to, op, req, deadlineMs, opts.signal);
+    } catch (e) {
+      throw e instanceof EpEnvelopeError ? sealedFailure(seal, e.code, "internal", e.outcome) : sealedFailure(seal, "internal", "internal", "unknown");
+    }
+  }
+  assertPrincipalRequestFits(nc, op, req.body);
+  return epPrincipalExchange(nc, space, to, op, req, deadlineMs, opts.signal);
+}
+
+/** The exchange and reply checks of {@link epPrincipalCall}, after the request is built. */
+async function epPrincipalExchange(
+  nc: NatsConnection,
+  space: string,
+  to: { principal: EpPrincipal; authority: PrincipalAuthority },
+  op: EpVerbOp,
+  req: ReturnType<typeof buildPrincipalRequest>,
+  deadlineMs: number,
+  signal: AbortSignal | undefined,
+): Promise<EndpointReply> {
+  const opts = { signal };
   const expected = epPrincipalReplySubject(space, { endpoint: op.endpoint, principal: to.principal, caller: op.caller, nonce: req.n });
   const msg = await exchange(nc, {
     subject: req.subject, body: req.body, requestId: req.requestId, deadlineMs, signal: opts.signal,

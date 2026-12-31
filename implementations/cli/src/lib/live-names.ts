@@ -6,12 +6,13 @@ import { CotalEndpoint, isReachable, mintCreds, newIdentity, type SpaceAuth } fr
  * can still race onto one name. Reading presence in auth mode needs a credential (the
  * bucket is open only to agents), so it mints a short-lived least-privilege operator one.
  */
-export async function liveMeshNames({ space, server, auth }: { space: string; server: string; auth?: SpaceAuth }, retired: ReadonlySet<string> = new Set()): Promise<Set<string> | undefined> {
+export async function liveMeshNames({ space, server, tls, auth }: { space: string; server: string; tls: boolean; auth?: SpaceAuth }, retired: ReadonlySet<string> = new Set()): Promise<Set<string> | undefined> {
   const creds = auth ? await mintCreds(auth, newIdentity(), "operator") : undefined;
-  if (!(await isReachable(server, { creds }))) return undefined;
+  if (!(await isReachable(server, { creds, tls }))) return undefined;
   const ep = new CotalEndpoint({
     space,
     servers: server,
+    tls,
     creds,
     channels: [],
     consume: false,

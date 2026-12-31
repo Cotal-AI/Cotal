@@ -1,5 +1,6 @@
 import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
-import { assertAdmittedSubscribe, chatStream, chatSubject, isConsumerNotFound, subjectMatches, waitConsumerConfig, waitConsumerName, type RunAdmissionView } from "@cotal-ai/core";
+import type { NatsConnection } from "@nats-io/transport-node";
+import { assertAdmittedSubscribe, chatStream, chatSubject, hasStoredOrigin, isConsumerNotFound, subjectMatches, throughOutages, waitConsumerConfig, waitConsumerName, type RunAdmissionView } from "@cotal-ai/core";
 import { RunScopeAuthority, RunScopeDenied, WaitReceipts, type WaitReceipt } from "./run-scope-authority.js";
 import { Cancelled } from "@cotal-ai/lang";
 
@@ -23,7 +24,7 @@ export interface RunWaitHost {
 }
 
 export function createRunWaitHost(
-  broker: { js: JetStreamClient; jsm: JetStreamManager; space: string },
+  broker: { nc: NatsConnection; js: JetStreamClient; jsm: JetStreamManager; space: string },
   authority: RunScopeAuthority,
   admission: () => Promise<RunAdmissionView>,
   cancellationObserved?: () => string | undefined,
@@ -31,9 +32,10 @@ export function createRunWaitHost(
   const stream = chatStream(broker.space);
   const receipts = new WaitReceipts();
   // SPEC 14.8: the admitted READ ceiling is checked on every path that hands channel bytes to the
-  // run: the fresh open, each fetch (so a revocation lands within one poll and the consumer is
-  // closed by the wait's own ending), and the recovered re-read of a matched message. The
-  // admission is re-read leader-served each time; a failed read refuses.
+  // run: the fresh open, each fetch before it polls and again before it returns what the poll
+  // brought (so a revocation lands within one poll and the consumer is closed by the wait's own
+  // ending), and the recovered re-read of a matched message before and after the message is read.
+  // The admission is re-read leader-served each time; a failed read refuses and returns no bytes.
   const admitted = async (channel: string): Promise<void> => {
     const view = await admission();
     const reason = cancellationObserved?.();
@@ -60,21 +62,32 @@ export function createRunWaitHost(
       if (info.config.filter_subject !== expected || (info.config.filter_subjects?.length ?? 0) !== 0)
         throw new RunScopeDenied(entry.run, requestId, "fetch changed wait filter");
       const messages: RunWaitMessage[] = [];
-      const batch = await consumer.fetch({ max_messages: 16, expires: 2_000 });
-      try {
-        for await (const message of batch) {
-          if (!subjectMatches(expected, message.subject))
-            throw new RunScopeDenied(entry.run, message.subject, "receive outside wait channel");
-          messages.push(Object.freeze({
-            sequence: message.seq,
-            subject: message.subject,
-            data: message.data.slice(),
-            receipt: receipts.issue(requestId, () => message.ack()),
-          }));
+      let pulled = false;
+      await throughOutages(broker.nc, async () => {
+        // One pull for each look of the wait, which checks its cancel and its deadline before the next one. What a
+        // pull brought before its broker went away is not delivered again soon, so it is handed on.
+        if (pulled) return;
+        pulled = true;
+        const batch = await consumer.fetch({ max_messages: 16, expires: 2_000 });
+        try {
+          for await (const message of batch) {
+            if (!subjectMatches(expected, message.subject))
+              throw new RunScopeDenied(entry.run, message.subject, "receive outside wait channel");
+            if (hasStoredOrigin(message.headers)) { message.ack(); continue; }
+            messages.push(Object.freeze({
+              sequence: message.seq,
+              subject: message.subject,
+              data: message.data.slice(),
+              receipt: receipts.issue(requestId, () => message.ack()),
+            }));
+          }
+        } finally {
+          batch.stop();
         }
-      } finally {
-        batch.stop();
-      }
+      });
+      // The read before the fetch does not order a marker written during the broker's long poll,
+      // so the admission is read again before any bytes the poll returned reach the run.
+      if (messages.length > 0) await admitted(channel);
       return messages;
     },
     async ack(requestId: string, receipt: WaitReceipt): Promise<void> {
@@ -100,6 +113,9 @@ export function createRunWaitHost(
         throw new Error(`wait ${requestId}'s recorded message ${sequence} no longer exists`);
       if (!subjectMatches(chatSubject(broker.space, "*", "*", channel), message.subject))
         throw new RunScopeDenied(entry.run, requestId, "read outside wait channel");
+      if (hasStoredOrigin(message.header))
+        throw new Error("the recorded wait message carries stored-message headers. Start a new run and have the sender post a fresh message.");
+      await admitted(channel);
       return message.data.slice();
     },
   });

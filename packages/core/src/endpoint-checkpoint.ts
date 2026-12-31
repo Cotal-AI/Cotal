@@ -754,12 +754,13 @@ function withStatusBudget<T>(p: Promise<T>, budgetMs: number, what: string): Pro
   return withDeadline(p, budgetMs, () => new EpEnvelopeError("unavailable", `${what} did not answer within ${budgetMs}ms; the timer writer is bounded and fails closed (SPEC 13.2)`));
 }
 
-/** LEADER-SERVED status read for the writer's fresh-check (distsys 8dcad72 M2): the fence the
- *  arm decision rests on needs read-your-writes against the leader. `kv.get` on the
+/** LEADER-SERVED status read, for the writer's fresh-check (distsys 8dcad72 M2) and for an owner that
+ *  waits until the recorded deadline: the fence the arm decision rests on needs read-your-writes
+ *  against the leader. `kv.get` on the
  *  `allow_direct` records bucket may be FOLLOWER-served and answer a superseded generation —
  *  a fresh-check over that answer would arm exactly the stale deadline the check exists to
  *  discard. Same rule and mechanism as {@link readLastFact}. */
-async function readCheckpointStatusLeader(
+export async function readCheckpointStatusLeader(
   jsm: JetStreamManager, space_: string, ref: CheckpointRef,
 ): Promise<{ value: CheckpointStatusValue; revision: number } | undefined> {
   const key = recordStatusKey(RECORD_KINDS.cp, cpQualifiers(ref));

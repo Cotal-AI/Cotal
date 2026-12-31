@@ -59,12 +59,17 @@ Under `<out>/<label>-<harness>-<scenario>/`:
 
 ## Where a run writes outside its sandbox
 
-Seats run under your own `HOME`, because Claude Code and jcode read your logins there. Claude Code
+Seats run under your own `HOME`, because Claude Code and jcode read your logins there. A Claude Code
+seat leaves out your own `CLAUDE.md` and MCP servers, so they neither steer the seats nor receive
+their writes. Your other Claude Code settings stay, because they can hold the login. Claude Code
 writes a project folder per working directory under `~/.claude/projects`. After the run the script
 deletes the folders this run created: a folder counts as the run's when it is new since the run
 started, is named for a path in the sandbox, and every transcript in it records a working directory
 inside the sandbox. Claude Code also adds an entry per working directory to `~/.claude.json`. The
 script leaves that file alone, because your live sessions write to it too.
+
+A rehearsed agent can call `cotal_feedback`. The sandbox points that tool at a closed port on this
+computer, so the call fails and nothing reaches the real intake.
 
 ## Teardown
 

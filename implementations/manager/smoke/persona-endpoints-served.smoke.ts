@@ -48,7 +48,7 @@ import {
   CotalEndpoint, lowerPersonaEndpoints,
   type CredentialLedgerRow, type EpCaller, type IssuedCaller,
 } from "@cotal-ai/core";
-import { cotalToolSpecs, type AgentConfig, type MeshAgent } from "@cotal-ai/connector-core";
+import { cotalToolSpecs, MeshAgent, type AgentConfig } from "@cotal-ai/connector-core";
 import { agentLifecycleSecretFilePaths, authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, emitSentinel, freePort, skipSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { MANAGER_CONTRACTS, MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
@@ -403,8 +403,13 @@ try {
   await helperEp.start();
   const toolConfig: AgentConfig = { space, name: "helper_pinned_tools", servers, tls: false, creds: pinnedCreds, kind: "agent", id: pinnedSeat.actor, lifecycleUid: pinnedSeat.uid, subscribe: [], allowSubscribe: [], allowPublish: [] };
   const tools = cotalToolSpecs(toolConfig, "smoke");
+  // A real agent, never started, whose port reads the helper's endpoint and whose invoke rides it.
+  const toolAgent = new MeshAgent(toolConfig);
+  toolAgent.on("error", () => {});
+  (toolAgent as unknown as { owner: { endpoint: () => CotalEndpoint } }).owner.endpoint = () => helperEp;
+  Object.defineProperty(toolAgent, "invokeEndpoint", { value: helperEp.invokeService.bind(helperEp) });
   const tool = async (name: "cotal_describe" | "cotal_invoke", args: Record<string, unknown>) => {
-    const r = await tools.find((t) => t.name === name)!.run({ ep: helperEp, invokeEndpoint: helperEp.invokeService.bind(helperEp) } as unknown as MeshAgent, toolConfig, args);
+    const r = await tools.find((t) => t.name === name)!.run(toolAgent, toolConfig, args);
     return { text: r.text, isError: r.isError === true };
   };
   const helperGot = (instance: string) => received.filter((r) => r.instance === instance && r.actor === pinnedSeat.actor).length;

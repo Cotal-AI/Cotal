@@ -49,6 +49,10 @@ export interface RunDriverGrantArgs {
    *  `{ endpoint, instanceId }`, routed as `EpRoute { mode: "inst", instanceId }`
    *  (endpoint-invoke.ts) — not a new field. Absent ⇒ legacy cwd-omitted behavior, unchanged. */
   placement?: { instanceId: string };
+  /** An auth-service-issued mediator holds no channel part: no chat-stream read or consumer, no
+   *  channel-registry row, no membership row, and no members' ACL read. A static or local mint omits
+   *  it and stays byte for byte. It is not derived from the admitted ceiling. */
+  channelPart?: "none";
 }
 
 export function runDriverGrants(space: string, args: RunDriverGrantArgs, connId: string): { publish: string[]; subscribe: string[] } {
@@ -90,6 +94,7 @@ export function runMediatorGrants(space: string, args: RunDriverGrantArgs, connI
   const run = assertIdToken(args.runId, "runId");
   const iid = assertLifecycleToken(args.instanceId, "instanceId");
   if (!Number.isSafeInteger(args.epoch) || args.epoch < 0) throw new Error(`epoch ${args.epoch} is not an unsigned integer`);
+  if (args.channelPart !== undefined && args.channelPart !== "none") throw new Error(`channelPart ${String(args.channelPart)} is not a channel part this grant knows`);
   const p = spacePrefix(space);
   const records = recordsBucket(space);
   const caller = runDriverCaller(run, args.owner);
@@ -112,14 +117,20 @@ export function runMediatorGrants(space: string, args: RunDriverGrantArgs, connI
     `${p}.ept.${e}.${iid}.${args.epoch}.*.schedule`,
     `$JS.API.STREAM.MSG.GET.${eptStreamName(space)}`,
     // Channels: the frontier read a conclave cursors on, the by-sequence re-read of a matched
-    // message, and the per-step `wfw_` wait durable (create/bind/ack/delete).
+    // message, and the per-step `wfw_` wait durable (create/bind/ack). An auth-service mint drops
+    // the whole of it, chat and registry alike: no start on such a mesh admits a run to a channel,
+    // so its waits and conclaves are refused before the broker is asked. The delete row stays for
+    // installed Managers, whose losing branch closes a wait that never opened. It names any consumer
+    // on the chat stream; the mediator's deny takes out only the shared fan-out.
+    ...(args.channelPart === "none" ? [] : [
     `$JS.API.STREAM.INFO.${CHAT}`,
     `$JS.API.STREAM.MSG.GET.${CHAT}`,
     `$JS.API.CONSUMER.CREATE.${CHAT}.>`,
     `$JS.API.CONSUMER.INFO.${CHAT}.>`,
     `$JS.API.CONSUMER.MSG.NEXT.${CHAT}.>`,
-    `$JS.API.CONSUMER.DELETE.${CHAT}.>`,
     `$JS.ACK.${CHAT}.>`,
+    ]),
+    `$JS.API.CONSUMER.DELETE.${CHAT}.>`,
     // Presence: the ordered-consumer read every agent holds (liveness for turn, down, conclave,
     // worktree claims).
     `$JS.API.STREAM.INFO.${PKV}`,
@@ -127,14 +138,16 @@ export function runMediatorGrants(space: string, args: RunDriverGrantArgs, connI
     `$JS.API.CONSUMER.INFO.${PKV}.>`,
     `$JS.API.CONSUMER.DELETE.${PKV}.>`,
     "$JS.FC.>",
-    // Conclaves: the channel registry row and the membership rows a conclave writes and reads.
+    // Conclaves: the channel registry row and the membership rows a conclave writes and reads, and
+    // the member lifecycle's exact read-ACL row it reads around each membership row it writes
+    // (#4995), a read only. An auth-service mint drops these too.
+    ...(args.channelPart === "none" ? [] : [
     `$KV.${channelBucket(space)}.>`,
     `$JS.API.STREAM.MSG.GET.KV_${channelBucket(space)}`,
     `$KV.${membersBucket(space)}.>`,
     `$JS.API.STREAM.MSG.GET.KV_${membersBucket(space)}`,
-    // The member lifecycle's exact read-ACL row a conclave reads around each membership row it
-    // writes (#4995): a read only, keyed by the row the write names.
     `$JS.API.STREAM.MSG.GET.KV_${aclBucket(space)}`,
+    ]),
     // The manager's lifecycle commands, as the run's own caller: describe (the resolve), spawn
     // (untargeted creation), inspect (whether a seat whose presence lapsed is still running), turn
     // and despawn (owner mode, pinned to the caller's owner), and the reserved goal cancel that

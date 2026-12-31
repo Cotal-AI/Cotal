@@ -12,7 +12,7 @@ audience: operators and implementers
 
 **One auth service per space** hosts both halves: the NATS auth callout and the token
 exchange. One process may host the services of several spaces, one lane each (below). Its default HTTP listener remains loopback-only and requires the per-start capability
-stored in the owner-only `auth-service.json` file. On the [legacy startup route](cli-startup.mdx#up),
+stored in the owner-only `auth-service.json` file. On the [legacy startup route](cli-startup-reference.mdx#up),
 an operator may add a second listener with
 `cotal up --user-auth ... --exchange-public-port <port> --exchange-public-url https://auth.example`.
 That listener still binds `127.0.0.1`; put a reverse proxy in front of it and terminate TLS there.
@@ -24,16 +24,22 @@ member of the space's callout queue group. `cotal auth-service` is a deprecated 
 existing units and scripts; new setups use the `auth-service` service preset
 ([deprecated daemon entries](UPGRADING.md#deprecated-daemon-entries)). The broker hands each connect to one member, so a
 replica keeps connects answered while the full auth service restarts or crashes, and adds capacity.
-A replica runs the same connect checks as the full service and holds nothing else: no HTTP
-listener, no `auth-service.json`, no plane claim, service registration, barrier, scanner or sweep,
-so it never competes with the full service for any of them. Its store connection reads
-the auth, records and sessions stores and creates each connect's issuance row; it creates no store,
-mints no credential and writes no gate. Like the full service, it holds its own issuer session for
+A replica runs the same connect checks and exact terminal-connection sweep as the full service.
+It can evict an ended terminal connection through delivery while the full service is down. It
+has no HTTP listener, `auth-service.json`, plane claim, service registration, barrier or scanner.
+Its store connection reads the auth, records and sessions stores, writes issuance evidence,
+and removes verified terminal connection receipts. It creates no store and writes no gate.
+Like the full service, it holds its own issuer session for
 the connects that need issued authority. A replica reads the actor ledger in the space's state dir
 and the same secret entries the full service's callout reads, the bearer issuer key among them, so
-it runs only on a host trusted like the full service's. A replica that loses a store connection or
-the broker stops answering and exits non-zero, and the broker sends later connects to the other
-members; restart it with the unit that runs it. It refuses the HTTP flags and `--service-endpoints`.
+it runs only on a host trusted like the full service's. A replica stays in the queue group during
+routine store credential renewal. A busy connection keeps serving while the replica retries renewal.
+Before the current credential expires, the replica stops sending new store requests briefly so
+outstanding requests can finish. New requests wait within their original timeouts. Sign-ons wait
+within the callout deadline until each reconnected store connection proves its stores. A replica
+that loses a store connection or the broker, or cannot renew a store credential, stops answering
+and exits non-zero. The broker sends later connects to the other members.
+Restart it with the unit that runs it. It refuses the HTTP flags and `--service-endpoints`.
 A replica cannot issue a service-endpoint connection, so it refuses to start in a space that admits
 service endpoints: one whose full service has run with `--service-endpoints`, or as a lane whose
 manifest entry sets `serviceEndpoints`. That first run opens the space's admission and nothing closes
@@ -97,10 +103,11 @@ dashboard's per-click channel delete) and the one-object `transfer-writer` (belo
 the scope-free `session-caller` view (below) and the narrowing `manager-caller` view for humans
 or managed agents. That view binds the bearer to one live registered manager instance. It adds no
 capability, except that a `spawn` holder's view may read that manager's `status`, `models`,
-`resolve-cwd` and `list-dir`, which a launch there needs, and `ps`, which lists the caller's own
+`resolve-cwd`, `list-dir` and `harness-commands`, which a launch there needs, and `ps`, which lists the caller's own
 agents, an `admin` holder's view carries the
 operator reads and `slots`, and a person's own view carries their agents'
-commands whatever the scope ([your own agents](identity-user-auth.mdx#delegation)). A manager using a delegated runtime refuses
+commands whatever the scope ([your own agents](identity-user-auth.mdx#delegation)), plus that
+manager's `harness-sessions`, `chat-receive` and `chat-send` when their scope holds `spawn`. A manager using a delegated runtime refuses
 host cwd resolution before filesystem lookup because its seats execute outside that host.
 God-view (`admin`), space-history `purger`, `deployer`, and `manager-service` stay
 loopback-only. A managed-agent secret exchange refuses every other view. This is not full remote
@@ -166,7 +173,8 @@ The client sees `Authorization Violation` for this denial as for any other, beca
 not pass a callout's reason to the client. The broker logs the reason after
 `Auth callout service returned an error`, and the callout logs it on its own line.
 
-Each answered request writes one line to the auth service's standard error:
+Each answered request writes one line to the auth service's standard error. A program that starts the
+service itself with `startAuthService` and a `log` gets the line there instead:
 
 ```
 auth callout: level=info outcome=minted space=<space> req=<user nkey> cid=<broker client id> owner=<owner> actor=<actor> queue_ms=0 verify_ms=1 ledger_ms=2 policy_ms=0 sign_ms=1 total_ms=4
@@ -195,8 +203,10 @@ broker's `authorization { timeout }` and starts the space's auth service with th
 callout deadline. The value is recorded with the root's broker policy, so a later `cotal up`
 renders it again and passes it to the auth service again. Without it the broker config has no
 `authorization` block and the auth service uses the defaults, which match nats-server's. `cotal up`
-does not start callout replicas, so start each one with the same `--auth-timeout <seconds>` as the
-broker config.
+does not start callout replicas. Give the full service and every replica the broker's timeout
+with `--auth-timeout <seconds>`. Each uses it to decide how long to keep checking for an ended
+session's connection. A shorter setting can stop those checks while the broker is still waiting
+for another callout to answer.
 
 A replica serves one space. `cotal auth-service --callout-only --spaces <manifest>` instead serves
 every space a manifest names from one process, one callout lane each, which is how a host runs one
@@ -205,7 +215,7 @@ and its own signing keys, so one space's key never signs another space's respons
 losing its store connection leaves the other lanes answering. The broker decides which lane sees a
 request: a lane's callout connection authenticates as its space's auth account, and a NATS account
 is a disjoint subject namespace, so another space's request cannot be delivered on it. See
-[`auth-service`](cli.mdx#server-daemons) for the manifest and how a space is added or removed while
+[`auth-service`](cli-reference.mdx#server-daemons) for the manifest and how a space is added or removed while
 the process runs.
 
 The full auth service can be hosted the same way. `cotal auth-service --spaces <manifest>`, without
@@ -213,7 +223,9 @@ The full auth service can be hosted the same way. `cotal auth-service --spaces <
 claim, callout, connections, connect limits and capability, and serves that space's exchange and JWKS
 on listeners of its own, so one space's request never reaches another space's keys. A lane hosts
 service endpoints only when its manifest entry sets `serviceEndpoints`. A fence or a lost
-broker connection stops that space's lane alone. Callout replica hosts listing the same spaces add
+broker connection stops that space's lane alone. A standing authority connection that the broker
+client closes for good fences the plane as a lost scanner connection does, except service host
+discovery, which stays closed until the plane opens again. Callout replica hosts listing the same spaces add
 event loops for connect bursts, since one process answers callouts on one thread. Removing a space
 from every host's manifest and waiting for each host's `<manifest>.applied` stops all minting and
 connect authorization for it while the other spaces keep serving.
@@ -344,7 +356,7 @@ than the decision and at most 300 seconds old, and signed `amr` must contain `pw
 recent JWT `iat` nor a session's creation time supplies password provenance. Missing, malformed,
 future or stale provenance refuses this decision without changing ordinary bearer exchange.
 The host-only proof door and the remaining activation limits are documented under
-[private tool results](embedding.mdx#private-tool-results).
+[private tool results](embedding-reference.mdx#private-tool-results).
 
 ## Related contracts
 

@@ -26,6 +26,8 @@ import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
   digestIdToken,
+  AGENT_ASLEEP_CODE,
+  AGENT_ASLEEP_DETAIL,
   isReachable,
   createEndpointStreams,
   createSpaceStreams,
@@ -180,8 +182,8 @@ const goalCtx = await actionContext(nc, SPACE);
 const spawnAccepts = new Map<string, Record<string, unknown>>();
 const allocations: Array<{ goalId: string; name: string; owner: string; actor: string; uid: string; persona: string }> = [];
 const mappings = new Map<string, { lifecycleUid: string; mappingRevision: number }>();
-const putPresence = async (name: string, u: string, principal: string): Promise<void> => {
-  const row: Presence = { card: { id: principal, name, kind: "agent" }, lifecycleUid: u, status: "idle", ts: Date.now() };
+const putPresence = async (name: string, u: string, principal: string, sleep?: Presence["sleep"]): Promise<void> => {
+  const row: Presence = { card: { id: principal, name, kind: "agent" }, lifecycleUid: u, status: sleep === undefined ? "idle" : "asleep", ts: Date.now(), ...(sleep === undefined ? {} : { sleep }) };
   await presenceKv.put(principal, JSON.stringify(row));
 };
 let seat = 0;
@@ -228,7 +230,11 @@ const turnInvokes: Array<{ goalId: string; payload: string; deadlineAt: number; 
 const turnAccepts = new Map<string, Record<string, unknown>>();
 /** Cell knob: refuse the next relay at accept, the way the real manager refuses a gone seat. */
 let refuseNextTurn: EpEnvelopeError | undefined;
+/** Cell knob: refuse the next relay once its goal is on record. */
+let refuseLandedTurn: EpEnvelopeError | undefined;
 
+/** How long the stand-in Manager takes for the next turn, when a cell sets it. */
+let nextTurnTakesMs = 0;
 const turnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const args = (ctx.request.args ?? {}) as Record<string, unknown>;
   const goalId = ctx.request.id;
@@ -258,18 +264,29 @@ const turnHandler = async (ctx: EpServeContext): Promise<unknown> => {
     acceptedEpoch: EXEC_EPOCH, requestId: goalId, sourceSeq: 0, acceptedAt, readinessDeadlineMs: deadlineAt - acceptedAt,
     target: { owner: t.owner, actor: t.actor, lifecycleUid: t.lifecycleUid, mappingRevision: 1 },
   });
+  if (refuseLandedTurn !== undefined) {
+    const refusal = refuseLandedTurn;
+    refuseLandedTurn = undefined;
+    throw refusal;
+  }
   const acceptance = {
     name, owner: t.owner, actor: t.actor, uid: t.lifecycleUid, goalId, fingerprint,
     deadlineAt, executor: { lifecycleUid: MGR_IID, epoch: EXEC_EPOCH },
   };
   turnAccepts.set(goalId, acceptance);
+  const takes = nextTurnTakesMs;
+  nextTurnTakesMs = 0;
+  if (takes > 0) await wait(takes);
   return acceptance;
 };
 
+/** Every relay the stand-in Manager ended by a cancel, with the state it ended in. */
+const withdrawn = new Map<string, string>();
 const cancelHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const { goalId, mode = "graceful" } = (ctx.request.args ?? {}) as { goalId: string; mode?: "graceful" | "terminate" };
   await requestGoalCancel(goalCtx, { request: ctx.subject, goalId, mode });
   const { fact } = await commitGoalResult(goalCtx, { ref: goalRefOf(ctx.subject, goalId), now: Date.now(), cause: "cancel", committer: { instanceId: MGR_IID, epoch: EXEC_EPOCH } });
+  withdrawn.set(goalId, fact.state);
   return { goalId, state: fact.state };
 };
 
@@ -461,6 +478,10 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
     pending?.external?.attempt === 1 && pending?.external?.askToken === pending?.requestId
       && typeof pending?.external?.deadlineAt === "number",
     JSON.stringify(pending?.external));
+  const spawned = allocations.map((a) => `${a.name}#${a.uid}`);
+  c("and with the agent it asks, as the handle the run spawned",
+    typeof pending?.external?.agent === "string" && spawned.filter((h) => h === pending.external!.agent).length === 1,
+    JSON.stringify({ bound: pending?.external?.agent, spawned }));
   const relay = relayOf(pending?.external?.askToken);
   c("the agent was TOLD: the attempt rode the turn relay under its own token, pinned to the spawned seat's incarnation",
     relay.count === 1 && relay.invoke?.target.lifecycleUid === allocations[0]?.uid && relay.run === "ak-1" && String(relay.step).includes("ask:size"),
@@ -487,11 +508,15 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
   c("the refusal names the field and the kind it wants, judged by the same check that refused it",
     typeof second?.external?.refused === "string" && second.external.refused.includes('"estimate" wants number'),
     second?.external?.refused);
+  if (typeof second?.external?.askToken === "string") {
+    for (let i = 0; i < 100 && relayOf(second.external.askToken).count === 0; i += 1) await wait(100);
+  }
   const relay2 = relayOf(second?.external?.askToken);
+  if (relay2.count === 0) console.log("  NOT REACHED: attempt 2 relay did not arrive within 10s");
   c("attempt 2 is relayed under its derived token, and the seat is told why its last answer was refused",
     relay2.count === 1 && relay2.ask?.attempt === 2 && relay2.ask?.attempts === 2
       && typeof relay2.ask?.refused === "string" && String(relay2.ask?.refused).includes('"estimate" wants number'),
-    JSON.stringify(relay2.ask));
+    relay2.count === 0 ? "NOT REACHED" : JSON.stringify(relay2.ask));
   await answerRun("ak-2", 2, { estimate: 7, tags: ["s"] });
   const out = await withDeadline(drv, 30_000, "the re-asked run");
   c("the conforming second answer completes the run", (out as { status?: string } | undefined)?.status === "completed", JSON.stringify(out));
@@ -666,28 +691,42 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
 // ── 7) a cancelled ask's CURRENT attempt is the pause the discharge ends ───────────────────────
 {
   console.log("• 7 — the discharge ends the attempt that is actually armed");
-  const T = token("e");
-  const h = mk("ak-7");
-  const a7 = await spawnSeat(h, "7");
-  const s = stepCtx(T);
-  const attempt = h.ask({ agent: a7, schema: { estimate: "number" }, attempts: 2, deadline: "10m" } as never, s.ctx);
-  attempt.catch(() => undefined);
-  for (let i = 0; i < 100 && s.bound.askToken === undefined; i += 1) await wait(100);
-  await answerToken(T, { estimate: "big" }); // attempt 1 settles non-conforming; attempt 2 arms
-  for (let i = 0; i < 100 && s.bound.attempt !== 2; i += 1) await wait(100);
-  const second = s.bound.askToken as string;
-  s.cancel("race lost");
-  const e = await withDeadline(attempt.then(() => null, (x: unknown) => x as Error), 15_000, "the cancelled ask");
-  c("the cancelled await ends Cancelled within one poll", e instanceof Cancelled, e === null ? "resolved" : (e as Error)?.name);
-  const entry = {
-    kind: "ask", requestId: T, state: "pending",
-    external: { attempt: 2, askToken: second, deadlineAt: s.bound.deadlineAt },
-  } as unknown as JournalEntry;
-  c("the discharge ended within its deadline",
-    await withDeadline(h.discharge([entry]).then(() => true), 20_000, "the discharge") === true);
-  const settled = await readCheckpointSettle(jsm, SPACE, { endpoint: EP, token: second });
+  /** Cancel an ask in its second attempt, at that attempt's bind or once its pause is armed, and discharge it. */
+  const cancelledOnce = async (when: "bound" | "armed", tag: string, T: string) => {
+    const h = mk(`ak-${tag}`);
+    const agent = await spawnSeat(h, tag);
+    const s = stepCtx(T);
+    const ctx: { bind(facts: Record<string, unknown>): Promise<void> } = s.ctx, bind = ctx.bind;
+    if (when === "bound") ctx.bind = async (facts) => { await bind(facts); if (facts.attempt === 2) s.cancel("race lost"); };
+    const asked = h.ask({ agent, schema: { estimate: "number" }, attempts: 2, deadline: "10m" } as never, s.ctx);
+    asked.catch(() => undefined);
+    for (let i = 0; i < 100 && s.bound.askToken === undefined; i += 1) await wait(100);
+    await answerToken(T, { estimate: "big" }); // attempt 1 settles non-conforming; attempt 2 opens
+    for (let i = 0; i < 100 && s.bound.attempt !== 2; i += 1) await wait(100);
+    const second = { endpoint: EP, token: s.bound.askToken as string };
+    // An attempt is bound, then relayed, then armed.
+    const armed = async () => (await readCheckpointStatus(kv, second))?.value.state === "waiting";
+    for (let i = 0; when === "armed" && i < 100 && !(await armed()); i += 1) await wait(100);
+    const wasArmed = await armed();
+    if (when === "armed") s.cancel("race lost");
+    const e = await withDeadline(asked.then(() => null, (x: unknown) => x as Error), 15_000, "the cancelled ask");
+    const entry = {
+      kind: "ask", requestId: T, state: "pending",
+      external: { attempt: 2, askToken: second.token, deadlineAt: s.bound.deadlineAt },
+    } as unknown as JournalEntry;
+    const discharged = await withDeadline(h.discharge([entry], "discharge").then(() => true), 20_000, "the discharge") === true;
+    return {
+      ended: e === null ? "resolved" : e?.name, cancelled: e instanceof Cancelled, discharged, wasArmed,
+      pause: await readCheckpointSpec(kv, second), settled: await readCheckpointSettle(jsm, SPACE, second),
+    };
+  };
+  const armed = await cancelledOnce("armed", "7", token("e")), bound = await cancelledOnce("bound", "7b", token("eBound"));
+  c("the cancelled await ends Cancelled within one poll, and the discharge ends within its deadline",
+    [armed, bound].every((x) => x.cancelled && x.discharged), JSON.stringify({ armed, bound }));
   c("the discharge settled the CURRENT attempt's pause, so its timer cannot fire into the run",
-    settled !== undefined, settled);
+    armed.wasArmed && armed.settled !== undefined, armed.wasArmed ? armed.settled : "attempt 2's pause was not armed within ten seconds");
+  c("an attempt cancelled between its bind and its arm has no pause, so no timer either",
+    !bound.wasArmed && bound.pause === undefined && bound.settled === undefined, JSON.stringify(bound));
 }
 
 // ── 8) the adoption re-arm inventory addresses the attempt in flight ───────────────────────────
@@ -838,9 +877,142 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
     await withDeadline(parked2.then(() => true), 15_000, "the unaddressed pause") === true);
 }
 
+{
+  console.log("• 12 — fresh relays refuse a sleeping addressee without submitting a turn");
+  const h = mk("ak-12");
+  const seat = await spawnSeat(h, "12");
+  const alloc = allocations.find((a) => `${a.name}#${a.uid}` === seat.agent);
+  if (alloc === undefined) throw new Error(`no allocation for ${seat.agent}`);
+  const sleepAt = new Date("2026-11-29T10:00:00.000Z");
+  const sleep = () => putPresence(alloc.name, alloc.uid, `${alloc.owner}.${alloc.actor}`, { at: sleepAt.getTime() });
+  const notice = `${alloc.name} is asleep since ${sleepAt.toISOString()}. Ask the Manager that holds it to wake it.`;
+
+  await sleep();
+  const ask = stepCtx(token("sleepAsk"));
+  const asked = safe(h.ask({ agent: seat, schema: { estimate: "number" }, deadline: "1m" } as never, ask.ctx));
+  const refused = await withDeadline(asked, 3_000, "the fresh ask to a sleeper") as { code?: string; kind?: string; message?: string } | undefined;
+  const askPause = await readCheckpointStatus(kv, { endpoint: EP, token: token("sleepAsk") });
+  c("the fresh ask refuses sleep before its deadline without submitting a goal or arming a pause",
+    refused?.code === "L4030" && refused.kind === "ask" && refused.message === notice && askPause === undefined
+      && !turnInvokes.some(({ goalId }) => goalId === token("sleepAsk")), JSON.stringify(refused));
+  ask.cancel("the cell has what it came for");
+  await withDeadline(asked, 15_000, "ask cleanup");
+
+  await sleep();
+  const checkpoint = stepCtx(token("sleepEscalation"), undefined, 1, "checkpoint");
+  const said: string[] = [];
+  const realErr = console.error;
+  console.error = (...args: unknown[]) => { said.push(args.map(String).join(" ")); };
+  const escalation = safe(h.checkpoint({ prompt: "Ship it?", timeout: "1h", onExpiry: "proceed", to: alloc.name } as never, checkpoint.ctx));
+  const ref = { endpoint: EP, token: token("sleepEscalation") };
+  try {
+    for (let i = 0; i < 30 && (await readCheckpointStatus(kv, ref))?.value.state !== "waiting"; i += 1) await wait(100);
+    const armed = await readCheckpointStatus(kv, ref);
+    c("a sleeping escalation addressee receives no goal and the warning leaves the durable pause answerable",
+      armed?.value.state === "waiting" && said.some((line) => line.includes(notice) && line.includes("answerable from anywhere"))
+        && !turnInvokes.some(({ goalId }) => goalId === ref.token), JSON.stringify({ state: armed?.value.state, said }));
+  } finally {
+    console.error = realErr;
+    checkpoint.cancel("the cell has what it came for");
+    await withDeadline(escalation, 15_000, "escalation cleanup");
+  }
+}
+
+{
+  console.log("• 13 — an ask that is cancelled and falls due while it is told to its agent ends as cancelled");
+  const h = mk("ak-13");
+  const seat = await spawnSeat(h, "13");
+  const step = stepCtx(token("dueAndCancelled"));
+  nextTurnTakesMs = 1_800;
+  const asked = safe(h.ask({ agent: seat, schema: { estimate: "number" }, deadline: "1s" } as never, step.ctx));
+  await wait(500);
+  step.cancel("a race decided against this branch");
+  const got = await withDeadline(asked, 15_000, "the cancelled ask") as { name?: string; code?: string } | undefined;
+  c("the ask unwinds as Cancelled, not as its own deadline",
+    got?.name === "Cancelled" && turnInvokes.some(({ goalId }) => goalId === token("dueAndCancelled")), JSON.stringify(got));
+  c("and the agent is no longer asked: its relay is withdrawn before the ask ends", withdrawn.get(token("dueAndCancelled")) === "cancelled", [...withdrawn]);
+}
+
+{
+  console.log("• 14 — a relay on record stands, also when the Manager says that the agent is asleep");
+  const h = mk("ak-14");
+  const seat = await spawnSeat(h, "14");
+  refuseLandedTurn = new EpEnvelopeError("failed-precondition", "the agent is asleep", [{ kind: AGENT_ASLEEP_DETAIL, code: AGENT_ASLEEP_CODE }], "not-executed");
+  const ask = stepCtx(token("landedAsk"));
+  const asked = safe(h.ask({ agent: seat, schema: { estimate: "number" }, deadline: "1m" } as never, ask.ctx));
+  const ref = { endpoint: EP, token: token("landedAsk") };
+  const armed = async () => (await readCheckpointStatus(kv, ref))?.value.state === "waiting";
+  for (let i = 0; i < 30 && !(await armed()); i += 1) await wait(100);
+  c("the ask goes on waiting for its answer", refuseLandedTurn === undefined && await armed(),
+    JSON.stringify(await Promise.race([asked, wait(100)])));
+  ask.cancel("the cell has what it came for");
+  await withDeadline(asked, 15_000, "ask cleanup");
+}
+
+{
+  console.log("• 15 — a question reaches its agent in a space with four Managers, three of which do not run it");
+  const h = mk("ak-15");
+  const seat = await spawnSeat(h, "15");
+  let siblingRuns = 0;
+  const siblings: Array<{ stop: () => Promise<unknown> }> = [];
+  // One after the other: two registrations of one endpoint at the same moment refuse each other.
+  for (const tag of ["x", "y", "w"]) {
+    const at = { endpoint: EP, instanceId: tag.repeat(26) };
+    await provisionEndpointGateOpen(authKv, { ...at, principal: "local.mgr" });
+    await registerServiceInstance(kv, {
+      space: SPACE, spec: { endpoint: EP, owner: "local", clusterDigests: [CLOSURE_DIGEST], protocol: { v: 1 } },
+      instanceId: at.instanceId, registrant: { owner: "local" }, authority, readClusterArtifact,
+      barrier: endpointRegistrationBarrier(authKv, SPACE, { ...at, opId: at.instanceId }),
+    });
+    const epoch = (await serveIssuanceGateKv(authKv, SPACE, at).observe())!.processEpoch;
+    const siblingGrant = await authorizeServeGrant(kv, {
+      space: SPACE, ...at, epoch, holder: { owner: "local" }, authority, readProcessEpoch: () => epoch, readClusterArtifact,
+    });
+    siblings.push(serveEndpoint(nc, SPACE, siblingGrant, defs.map((d) => ({ ...d, handler: () => {
+      siblingRuns += 1;
+      throw new EpEnvelopeError("internal", "a Manager without the agent ran a command");
+    } })), { public: true }, { resolveTarget: () => undefined }));
+  }
+  await nc.flush();
+  const ask = (tok: string, deadline = "1m") => safe(h.ask({ agent: seat, schema: { estimate: "number" }, deadline } as never, stepCtx(tok).ctx));
+
+  const QUESTIONS = 24;
+  const failed: string[] = [];
+  for (let i = 0; i < QUESTIONS; i += 1) {
+    const tok = token(`q15n${String(i).padStart(2, "0")}`);
+    const asked = ask(tok);
+    let settled = false;
+    void asked.then(() => { settled = true; });
+    while (!settled && !turnInvokes.some(({ goalId }) => goalId === tok)) await wait(20);
+    if (!settled) await answerToken(tok, { estimate: i });
+    const got = await withDeadline(asked, 30_000, `question ${i}`) as { estimate?: unknown; code?: string; message?: string } | undefined;
+    if (got?.estimate !== i) failed.push(`${i}: ${got?.code ?? ""} ${got?.message?.slice(0, 90) ?? JSON.stringify(got)}`);
+  }
+  c(`all ${QUESTIONS} questions reach the agent and get their answer`, failed.length === 0, { failed: failed.length, first: failed[0] });
+  c("and no other Manager runs anything", siblingRuns === 0, siblingRuns);
+
+  const alloc = allocations.find((a) => `${a.name}#${a.uid}` === seat.agent);
+  const key = `local.${alloc?.actor}`;
+  const mapping = mappings.get(key);
+  mappings.delete(key);
+  const gone = await withDeadline(ask(token("q15gone")), 60_000, "the question to an agent that is gone") as { code?: string; message?: string } | undefined;
+  c("an agent its own Manager no longer runs is L4002, and the error names that Manager's answer",
+    gone?.code === "L4002" && gone.message?.includes(`down on the manager that started it, ${MGR_IID}`) === true, JSON.stringify(gone));
+
+  if (mapping !== undefined) mappings.set(key, mapping);
+  await serve.stop();
+  await nc.flush();
+  const before = Date.now();
+  const away = await withDeadline(ask(token("q15away")), 60_000, "the question while the Manager is away") as { code?: string; message?: string } | undefined;
+  c("an agent whose Manager does not answer is L4002, and the error names the Manager that is silent",
+    away?.code === "L4002" && away.message?.includes(`the manager that started it, ${MGR_IID}, did not answer`) === true, JSON.stringify(away));
+  c("and that takes less than half a minute", Date.now() - before < 30_000, Date.now() - before);
+  await Promise.allSettled(siblings.map((s) => s.stop()));
+}
+
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
-const EXPECTED_CELLS = 53;
+const EXPECTED_CELLS = 64;
 const ran = ok + fail;
 console.log(`mesh-ask.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

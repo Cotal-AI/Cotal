@@ -3,17 +3,39 @@
 import { existsSync, readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import {
+  PLUGIN_CHANNEL_ROOT,
+  type CotalEndpoint,
+  type MembershipSnapshot,
+  type credsClaims,
   eventChannel,
   isEventChannel,
   isPermissionDenied,
   type CotalMessage,
 } from "@cotal-ai/core";
+import { namedHistoryFilter } from "@cotal-ai/workspace";
 import { BadRequest, classifyTap } from "./web-request.js";
 
 /** The one condition name for "the membership read did not answer", shared by the HTTP body and the
  *  SSE event so a browser matches ONE token and a test asserts the same token the server emits.
  *  Exported so a test asserts the token the server emits rather than a restated copy. */
 export const MEMBERSHIP_READ_FAILED = "membership-read-failed";
+
+/** A browser session shares the dashboard's observer. It has no personal plugin grant. */
+export function sharedChannels(route: CotalEndpoint["channelRoutingMode"]) {
+  const ordinary = (channel: string) => channel !== PLUGIN_CHANNEL_ROOT && !channel.startsWith(`${PLUGIN_CHANNEL_ROOT}.`);
+  return {
+    visible: (channel: string) => ordinary(channel) || route() === "legacy",
+    membership(snapshot: MembershipSnapshot): MembershipSnapshot {
+      if (route() === "legacy") return snapshot;
+      const members = snapshot.members.flatMap(member => {
+        const live = member.live.filter(ordinary), durable = member.durable.filter(ordinary);
+        if (live.length === member.live.length && durable.length === member.durable.length) return [member];
+        return live.length || durable.length ? [{ ...member, live, durable }] : [];
+      });
+      return { ...snapshot, members };
+    },
+  };
+}
 
 /** Content types for the files a client build contains. A file of any other type is not served,
  *  so a stray file dropped into the build directory never becomes a route. */
@@ -82,9 +104,25 @@ export interface ActivitySource {
   listChannels(): Promise<{ channel: string; messages: number; config?: unknown }[]>;
   multiChannelHistory(
     channels: readonly string[],
-    opts: { limit: number; signal?: AbortSignal },
+    opts: { limit: number; signal?: AbortSignal; batch?: number },
   ): Promise<{ channel: string; msg: CotalMessage }[]>;
-  dmHistory(opts: { limit: number; signal?: AbortSignal }): Promise<CotalMessage[]>;
+  dmHistory(opts: { limit: number; signal?: AbortSignal; throwOnDenied?: boolean }): Promise<CotalMessage[]>;
+}
+
+/** Choose native query routes for one dashboard's fixed static credential. The decoded claims
+ * are hints, not authority. Each read stays on the same connection and the broker can refuse it.
+ * This does not project a shared backend's grants onto a browser or inspect a callout bearer. */
+export function fixedReaderActivity(ep: ActivitySource, space: string, claims: ReturnType<typeof credsClaims>): ActivitySource {
+  const filter = namedHistoryFilter(space, claims);
+  if (!filter) return ep;
+  return {
+    listChannels: () => ep.listChannels(), dmHistory: opts => ep.dmHistory(opts),
+    multiChannelHistory(channels, opts) {
+      const named = channels.filter(filter);
+      if (channels.length && !named.length) throw new Error("no listed CHAT channel has a usable history reader grant");
+      return ep.multiChannelHistory(named, { ...opts, batch: 1 });
+    },
+  };
 }
 
 /** The channels this dashboard LISTS and BACKFILLS: chat only.
@@ -474,6 +512,7 @@ export async function activityBackfill(
   limit: number,
   deadlineMs: number = AGGREGATION_DEADLINE_MS,
   concurrency: number = AGGREGATION_CONCURRENCY,
+  visible: (channel: string) => boolean = () => true,
 ): Promise<ActivityPage> {
   const clock = deadline(deadlineMs);
   try {
@@ -514,12 +553,13 @@ export async function activityBackfill(
       {
         name: "chat",
         read: async (signal: AbortSignal) =>
-          (await ep.multiChannelHistory(chans.map((ch) => ch.channel), { limit, signal }))
+          (await ep.multiChannelHistory(chans.map((ch) => ch.channel).filter(visible), { limit, signal }))
+            .filter(row => visible(row.channel))
             .map(({ channel, msg }) => ({ mode: "chat" as const, channel, msg })),
       },
       {
         name: "direct messages",
-        read: async (signal: AbortSignal) => (await ep.dmHistory({ limit, signal })).map((msg) => ({ mode: "unicast" as const, msg })),
+        read: async (signal: AbortSignal) => (await ep.dmHistory({ limit, signal, throwOnDenied: true })).map((msg) => ({ mode: "unicast" as const, msg })),
       },
     ];
 

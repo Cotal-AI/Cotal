@@ -1,10 +1,11 @@
 import { isIP } from "node:net";
 import { homedir } from "node:os";
-import { accessSync, constants, existsSync, statSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { SERVICE_AUTHORITY_MAX_BYTES, SERVICE_CALLER_PAYLOAD_FLOOR, type ParsedArgs } from "@cotal-ai/core";
 import {
   parseSeatCapFlag,
+  parseManagerMaxAgentsFlag, inspectManagerMaxAgents, DEFAULT_MANAGER_MAX_AGENTS,
   CommandFailure,
   codeSpan,
   assertSingleSpaceBroker,
@@ -19,6 +20,8 @@ import {
   homeCotalDir,
   getCurrent,
   preparedSpaceAt,
+  projectRootProblem,
+  projectRootProblemText,
   localMeshesForRoot,
   presentationOf,
   parsePositiveIntegerFlag,
@@ -28,10 +31,13 @@ import {
   rootNamesNoSpace,
   SPACE_NAME_MAX,
   spaceNameTooLong,
+  DAEMON_ENDPOINT_BOOTSTRAPS,
+  parseServeEndpoints,
 } from "@cotal-ai/workspace";
+import { localDiagnostic } from "../telemetry.js";
 import { FlagValueRefusal } from "../lib/flag-value-refusal.js";
 import { resolveSpace } from "../lib/status.js";
-import { cotalRoot, homeHoldsStack, linkedCotalRefusal } from "../lib/paths.js";
+import { cotalRoot, homeHoldsStack, linkedCotalRefusal, upRootWriteProblem } from "../lib/paths.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { displayCmd } from "../lib/self-exec.js";
 import { managerRecordState } from "../lib/manager-proc.js";
@@ -52,7 +58,17 @@ import { serviceUninstallIntents } from "../lib/service-uninstall-intent.js";
 import { serviceUnitActionStore } from "../lib/service-unit-action.js";
 import { assertStoreDirArgument, startupStoreProblem } from "../lib/store-dir.js";
 import { parseMaxFileStore, parseAuthTimeout, parseMaxPayload, assertManagerPayload, parseAccountResolver, tlsAddress } from "./up-transport.js";
-import { WILDCARD_HOSTS } from "./up-host.js";
+import { tlsDialName, WILDCARD_HOSTS } from "./up-host.js";
+
+export function resolveUpMaxAgents(raw: string | undefined, root: string, space: string, noManager: boolean) {
+  if (noManager) return undefined;
+  const maxAgents = parseManagerMaxAgentsFlag(raw);
+  const { recorded, warning } = inspectManagerMaxAgents({ root, space });
+  if (maxAgents === undefined && warning) console.error(`! ${warning}`);
+  if (maxAgents !== undefined && (warning !== undefined || (recorded ?? DEFAULT_MANAGER_MAX_AGENTS) !== maxAgents) && managerRecordState(space, root).state === "alive")
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the running Manager did not apply the requested startup slot limit", { target: { root, space }, remedy: "use `cotal manager set --max-agents <n>` on an authenticated space, or pass `--max-agents` the next time this Manager starts" });
+  return maxAgents;
+}
 
 /** `--recreate-issued-stores <backup-dir>` names a directory the step creates, so it must not exist
  *  and its parent must. Checked before anything starts; the step checks again when it creates it. */
@@ -60,6 +76,14 @@ function assertIssuedBackupDirArgument(raw: string): void {
   const dir = resolve(raw);
   const problem = !raw.trim() ? "is empty" : existsSync(dir) ? `${dir} already exists` : !existsSync(dirname(dir)) ? `${dirname(dir)} does not exist` : undefined;
   if (problem) throw new CommandFailure("refused", "USAGE_INVALID", `--recreate-issued-stores names a new backup directory, and ${problem}; nothing was started`, { target: { backupDir: dir }, remedy: "name a directory that does not exist yet, inside one that does" });
+}
+
+function assertTlsPathArguments(values: ParsedArgs["values"]): void {
+  for (const [flag, file] of [["tls-cert", "a PEM certificate file"], ["tls-key", "a PEM private key file"]] as const) {
+    const value = values[flag];
+    if (typeof value === "string" && !value.trim())
+      throw new CommandFailure("refused", "USAGE_INVALID", `--${flag} is empty; name ${file}`);
+  }
 }
 
 /** Launch intent is checked by the kernel before seed or effect preparation. A recovery
@@ -70,6 +94,7 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
     throw new CommandFailure("refused", "USAGE_INVALID", "--file is empty, so it names no manifest; nothing was started or written", { remedy: "name a manifest with --file <cotal.yaml>, or omit --file to start the folder's stack" });
   if (args.values.restore === "")
     throw new CommandFailure("refused", "USAGE_INVALID", "--restore is empty, so it names no backup folder; nothing was started or written", { remedy: "pass the backup folder as --restore <dir>, or omit --restore to start without restoring", selfContained: true });
+  assertTlsPathArguments(args.values);
   // A `.cotal` that is a link, or leads nowhere, is refused before anything reads through it.
   const linked = args.values.root === undefined ? linkedCotalRefusal("up") : undefined;
   if (linked) throw linked;
@@ -109,8 +134,9 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
   const named = typeof args.values.space === "string" ? checkSpaceFlagValue(args.values.space) : undefined;
   if (named && !named.ok) throw new CommandFailure("refused", "USAGE_INVALID", `${named.message.replace(/^✗ /, "")}; nothing was started or written`, { remedy: named.remedy });
   // A manifest boot checks its own `--server` override against `broker.servers`.
-  const serverProblem = args.values.server !== undefined && !args.values.file ? upServerProblem(String(args.values.server)) : undefined;
-  if (serverProblem) throw new FlagValueRefusal(`${serverProblem}; nothing was started or written`, `pass the IP address the local broker listens on, for example ${serverExample(String(args.values.server))}`);
+  const server = args.values.server as string | undefined;
+  const serverProblem = server !== undefined && !args.values.file ? upServerProblem(server, args.values["tls-cert"] !== undefined) : undefined;
+  if (serverProblem) throw new FlagValueRefusal(`${serverProblem}; nothing was started or written`, `pass the IP address the local broker listens on, for example ${serverExample(String(args.values.server), args.values.host as string | undefined)}`);
   // A --host that is no bind host, or a bind that does not serve --server's address, refuses here,
   // before the controller stack writes its journal or trust.
   const hostProblem = !args.values.file ? upHostProblem(args.values.host as string | undefined, args.values.server as string | undefined) : undefined;
@@ -125,17 +151,15 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
   // checks the certificate against the address it names.
   if (!args.values.file && args.values["tls-cert"] !== undefined && typeof args.values.server === "string" && /^nats:\/\//i.test(args.values.server))
     throw new CommandFailure("refused", "USAGE_INVALID", "--tls-cert serves the broker over TLS, so --server must be a tls:// address; nothing was started or written", { remedy: `pass --server ${tlsAddress(args.values.server)}`, selfContained: true });
-  if (typeof args.values.file === "string" && args.values.foreground === true) {
-    const boot = `${presentation === "json" ? "cotal" : displayCmd()} team boot ${shellWord((args.values.file.startsWith("-") ? "./" : "") + args.values.file)} --foreground`;
-    const remedy = args.values["dry-run"] === true ? `preview with ${codeSpan(`${boot} --dry-run`)}`
-      : `prepare the project if needed with \`cotal space create <space> --root .\`, then run ${codeSpan(boot)}`;
-    throw new CommandFailure("refused", "UNSUPPORTED", "manifest boot has no native foreground custody path; a detached broker was not substituted for the requested terminal-bound lifetime", { remedy });
-  }
+  if (typeof args.values.file === "string" && args.values.foreground === true)
+    throw foregroundManifestRefusal(args.values.file, presentation, args.values["dry-run"] === true, args.values.server !== undefined);
   if (args.values.foreground === true && (args.values.json === true || args.values.plain === true)) throw new CommandFailure("refused", "USAGE_INVALID", "foreground up keeps native terminal custody and cannot produce a finite JSON or plain receipt", { remedy: `omit ${args.values.json ? "--json" : "--plain"} to keep the stack in this terminal, or omit --foreground for a finite receipt from a controller-owned stack` });
   // Flag values and combinations are usage, so they refuse here, before any effect. The run keeps
   // its own checks for maintenance re-entries, which do not pass through this validation.
   parsePositiveIntegerFlag("--max-sessions", args.values["max-sessions"] as string | undefined);
   parseSeatCapFlag("--seat-cap", args.values["seat-cap"] as string | undefined);
+  if (parseManagerMaxAgentsFlag(args.values["max-agents"] as string | undefined) !== undefined && (args.values.restore || args.values.file || args.values["no-manager"]))
+    throw new CommandFailure("refused", "USAGE_INVALID", "--max-agents sets the slot limit for the Manager a plain `cotal up` starts; it cannot be combined with --restore, --file or --no-manager");
   parseMaxFileStore(args.values["max-file-store"] as string | undefined);
   const logFile = args.values["log-file"] as string | undefined;
   if (logFile !== undefined && (!logFile.trim() || /[\u0000-\u001f\u007f]/u.test(logFile)))
@@ -185,18 +209,27 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
   }
   if (args.values["recreate-membership-store"] === true && (args.values.file !== undefined || args.values.restore !== undefined))
     throw new CommandFailure("refused", "USAGE_INVALID", `--recreate-membership-store cannot be combined with ${args.values.file !== undefined ? "--file/-f" : "--restore"}; nothing was started`, { remedy: "run `cotal up --space <space> --recreate-membership-store` on its own first" });
+  validateUpRootAndStore(args, presentation, beforeRestore);
+}
+
+function validateUpRootAndStore(args: ParsedArgs, presentation: ReturnType<typeof presentationOf>, beforeRestore: boolean): void {
   if (args.values.root !== undefined) preparedUpRoot(String(args.values.root));
   else if (!(args.values.file && args.values["dry-run"] === true)) {
+    const omitFormat = args.values.file && presentation !== "rich" ? `, but omit --${presentation}` : "";
     const inheritedRoot = inheritedMachineHomeRoot();
     if (inheritedRoot) {
       if (!freshFolderRoot(args.values)) {
-        const retry = args.values.file ? `repeat your manifest command from this folder${presentation === "rich" ? "" : `, but omit --${presentation}`}` : "run `cotal up` again from this folder";
+        const retry = args.values.file ? `repeat your manifest command from this folder${omitFormat}` : "repeat your restore command from this folder";
         throw new CommandFailure("refused", "CONFLICT", "this folder inherits the machine's home .cotal; up did not start a stack in that home root", { target: { root: process.cwd(), inheritedRoot }, remedy: `prepare this folder with \`cotal space create <space> --root .\`, then ${retry}` });
       }
+    } else if (emptyAncestorRoot() !== undefined && !freshFolderRoot(args.values)) {
+      const ancestor = emptyAncestorRoot()!;
+      const retry = args.values.file ? `repeat your manifest command from this folder${omitFormat}` : "repeat your restore command from this folder";
+      throw new CommandFailure("refused", "CONFLICT", "the .cotal in a folder above this one is empty, so up did not start a stack in that folder", { target: { root: process.cwd(), inheritedRoot: ancestor }, remedy: `prepare this folder with \`cotal space create <space> --root .\`, then ${retry}` });
     } else {
       const home = machineHomeRoot();
       if (home && !homeHoldsStack(home))
-        throw new CommandFailure("refused", "CONFLICT", `${home} is your home folder, whose .cotal holds this machine's own records, so up started no stack there`, { target: { root: home }, remedy: "prepare a project folder with `cotal space create <space> --root <dir>`, then run `cotal up` there, or pass --root <dir> from here" });
+        throw new CommandFailure("refused", "CONFLICT", `${home} is your home folder, whose .cotal holds this machine's own records, so up started no stack there`, { target: { root: home }, remedy: `prepare a project folder with \`cotal space create <space> --root <dir>\`, then repeat your original startup command from here with \`--root <dir>\`${omitFormat}` });
     }
   }
   if (args.values.restore !== undefined) refuseControllerCut(args.values.root !== undefined ? preparedUpRoot(String(args.values.root)) : cotalRoot(), "up --restore");
@@ -204,30 +237,30 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
     const root = args.values.root !== undefined ? preparedUpRoot(String(args.values.root)) : freshFolderRoot(args.values) ?? cotalRoot();
     // A path with a control character or a bidirectional formatting mark is refused before any write.
     const pathProblem = rootPathProblem(root) ?? rootPathProblem(canonicalRoot(root));
-    if (pathProblem) throw new CommandFailure("refused", "USAGE_INVALID", `${pathProblem}; nothing was started or written`, { target: { root }, remedy: "rename the folder without those characters, then run `cotal up` there" });
+    if (pathProblem) throw localDiagnostic(new CommandFailure("refused", "USAGE_INVALID", `${pathProblem}; nothing was started or written`, { target: { root }, remedy: "rename the folder without those characters, then run `cotal up` there" }));
     const control = rootControlProblem(root);
-    if (control) throw new CommandFailure("refused", "CONFLICT", `${control.message}; nothing was started or written`, { target: { root, controlDirectory: control.controlDirectory }, remedy: control.project === undefined
-      ? "prepare a project folder with `cotal space create <space> --root <dir>`, then run `cotal up` there"
-      : `run \`cotal up\` from the project folder ${shellWord(control.project)}` });
+    if (control) throw localDiagnostic(new CommandFailure("refused", "CONFLICT", `${control.message}; nothing was started or written`, { target: { root, controlDirectory: control.controlDirectory }, remedy: control.project === undefined
+      ? "prepare a project folder with `cotal space create <space> --root <dir>`, then repeat your original startup command with --root set to that folder"
+      : `repeat your original startup command with ${codeSpan(`--root ${shellWord(control.project)}`)} for the enclosing project` }));
     assertUpRootWritable(root);
     // A restore creates its own store. A manifest uses the explicit or default store, not a legacy one.
     if (args.values.restore === undefined) assertUpStoreWritable(root, typeof args.values["store-dir"] === "string" ? args.values["store-dir"] : args.values.file === undefined ? undefined : join(root, ".cotal", "nats"), beforeRestore);
   }
 }
 
-/** Every launch route writes under the root's .cotal first, or makes it when it is missing. A folder
- *  this account cannot write is refused here, by name, instead of as the raw error of whichever
- *  write came first. */
+function foregroundManifestRefusal(file: string, presentation: ReturnType<typeof presentationOf>, dryRun: boolean, serverOverride: boolean): CommandFailure {
+  const manifest = serverOverride ? "<manifest-copy>" : shellWord(file.startsWith("-") ? `./${file}` : file);
+  const boot = `${presentation === "json" ? "cotal" : displayCmd()} team boot ${manifest} --foreground`;
+  const preview = codeSpan(`${boot} --dry-run${presentation === "rich" ? "" : ` --${presentation}`}`);
+  const copy = serverOverride ? `copy the manifest beside the original, set ${codeSpan("broker.servers")} in the copy to the URL from ${codeSpan("--server")} without credentials, then ` : "";
+  const remedy = dryRun ? `${copy}preview with ${preview}`
+    : `prepare the project if needed with \`cotal space create <space> --root .\`, then ${copy}run ${codeSpan(boot)}`;
+  return new CommandFailure("refused", "UNSUPPORTED", "manifest boot has no native foreground custody path; a detached broker was not substituted for the requested terminal-bound lifetime", { remedy });
+}
+
 function assertUpRootWritable(root: string): void {
-  // A `.cotal` that is a file is refused by name before any command runs, so only a directory is tested here.
-  const path = statSync(join(root, ".cotal"), { throwIfNoEntry: false })?.isDirectory() ? join(root, ".cotal") : root;
-  try { accessSync(path, constants.W_OK | constants.X_OK); }
-  catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EROFS") throw new CommandFailure("refused", "PERMISSION_DENIED", `${path} is on a read-only file system (${code}); nothing was started or written`, { target: { root, path }, remedy: "retry with the project on a writable file system" });
-    if (code !== "EACCES" && code !== "EPERM") throw error;
-    throw new CommandFailure("refused", "PERMISSION_DENIED", `${path} does not grant this account both write and search access (${code}); nothing was started or written`, { target: { root, path }, remedy: `make it writable and searchable by you, for example with chmod u+wx ${shellWord(path)}` });
-  }
+  const problem = upRootWriteProblem(root);
+  if (problem) throw new CommandFailure("refused", "PERMISSION_DENIED", `${problem.message}; nothing was started or written`, { target: { root, path: problem.path }, remedy: problem.remedy });
 }
 
 /** The broker exits when it cannot write its store, naming the cause only in its own log. The store
@@ -235,14 +268,12 @@ function assertUpRootWritable(root: string): void {
  *  is refused here, by name, when this account cannot write it. */
 function assertUpStoreWritable(root: string, storeDir: string | undefined, beforeRestore: boolean): void {
   const problem = startupStoreProblem(root, storeDir, beforeRestore);
-  if (problem) throw new CommandFailure("refused", "PERMISSION_DENIED", `${problem.message}; nothing was started or written`, { target: { root, path: problem.path }, remedy: problem.remedy });
+  if (problem) throw localDiagnostic(new CommandFailure("refused", "PERMISSION_DENIED", `${problem.message}; nothing was started or written`, { target: { root, path: problem.path }, remedy: problem.remedy }));
 }
 
-/** Why `--server` cannot be the address a local broker listens on, or undefined when it can. Both
- *  launch routes need one nats:// or tls:// URL with an IP address and a TCP port, and without this
- *  check a typo reached their first write. The message names at most the host, never the whole
- *  value, which may carry a credential. */
-function upServerProblem(server: string): string | undefined {
+/** Validate one broker URL without exposing a value that may carry a credential. Only a legacy
+ *  TLS start can use a dial name instead of an IP address. */
+function upServerProblem(server: string, servesTls: boolean): string | undefined {
   let url: URL;
   try { url = new URL(server); } catch { return "--server is not a URL"; }
   if (url.protocol !== "nats:" && url.protocol !== "tls:") return "--server must be a nats:// or tls:// URL";
@@ -253,19 +284,18 @@ function upServerProblem(server: string): string | undefined {
   if (!url.port) return "--server names no port";
   if (url.port === "0") return "--server needs a TCP port from 1 to 65535";
   if (url.hostname.startsWith("[")) return IPV6_UNSERVED("--server");
-  // The broker reports its listener by IP address, which is how both launch routes find it ready.
-  if (!isIP(url.hostname)) return `--server names the host ${url.hostname}, and up needs the IP address the broker listens on`;
+  if (!isIP(url.hostname) && !(servesTls && url.protocol === "tls:")) return `--server names the host ${url.hostname}, and up needs the IP address the broker listens on`;
   return undefined;
 }
 
-/** The `--server` a refusal gives as its example: 127.0.0.1 on the port the user passed, or a
- *  placeholder when the value names none. */
-function serverExample(server: string): string {
+/** Keep a concrete IPv4 bind in the example. A wildcard listener is reachable on loopback. */
+function serverExample(server: string, host: string | undefined): string {
+  const address = host && isIP(host) === 4 && !WILDCARD_HOSTS.has(host) ? host : "127.0.0.1";
   let port: string | undefined;
   try { port = new URL(server).port || undefined; } catch { port = undefined; }
   port ??= /:(\d{1,5})\/?$/.exec(server)?.[1];
   const valid = port !== undefined && Number(port) >= 1 && Number(port) <= 65535;
-  return `--server ${/^tls:/i.test(server) ? "tls" : "nats"}://127.0.0.1:${valid ? Number(port) : "<port>"}`;
+  return `--server ${/^tls:/i.test(server) ? "tls" : "nats"}://${address}:${valid ? Number(port) : "<port>"}`;
 }
 
 /** The refusal of a manifest start whose effective `--server` or `broker.servers` lists more than
@@ -305,7 +335,7 @@ function upHostProblem(host: string | undefined, server: string | undefined): { 
   try { url = new URL(`nats://${host}:1`); } catch { url = undefined; }
   if (!url || url.port !== "1" || url.pathname || url.search || url.hash || url.username || url.password)
     return { problem: `--host ${host} is not a valid bind host: an IP or hostname only, with no port; the port comes from --server (or its default)`, remedy };
-  if (server !== undefined && !bindReaches(host, server))
+  if (server !== undefined && !tlsDialName(server) && !bindReaches(host, server))
     return { problem: `--host ${host} and --server ${server} name different addresses: the broker would bind ${host} but be probed at ${new URL(server).hostname}`, remedy };
   return undefined;
 }
@@ -316,7 +346,18 @@ function upHostProblem(host: string | undefined, server: string | undefined): { 
  *  still starts from the home. A manifest or a restore still needs a prepared folder. */
 export function freshFolderRoot(values: ParsedArgs["values"]): string | undefined {
   if (values.root !== undefined || values.file !== undefined || values.restore !== undefined) return undefined;
-  return inheritedMachineHomeRoot() !== undefined ? resolve(process.cwd()) : undefined;
+  return inheritedMachineHomeRoot() !== undefined || emptyAncestorRoot() !== undefined ? resolve(process.cwd()) : undefined;
+}
+
+/** The ancestor root this folder would inherit when its `.cotal` holds nothing a project owns: no record
+ *  names a space and it is empty, so it has no personas, channels file, manifest or configuration either.
+ *  A fresh folder below it starts as its own root, as one below the machine home does. */
+export function emptyAncestorRoot(): string | undefined {
+  const root = cotalRoot();
+  if (canonicalRoot(process.cwd()) === canonicalRoot(root) || machineHomeRoot(root) !== undefined) return undefined;
+  let entries: string[];
+  try { entries = readdirSync(join(root, ".cotal")); } catch { return undefined; }
+  return entries.length === 0 && recordsNameNoSpace(root) ? root : undefined;
 }
 
 /** The space a bare `up` starts in a new project: the name of the project folder, when no `--space`
@@ -364,8 +405,7 @@ export function inheritedMachineHomeRoot(): string | undefined {
 }
 
 /** The root this `up` resolves when it is the machine home, whose `.cotal` holds this machine's own records. */
-function machineHomeRoot(): string | undefined {
-  const root = cotalRoot();
+export function machineHomeRoot(root = cotalRoot()): string | undefined {
   return canonicalRoot(root) === canonicalRoot(homedir()) || canonicalRoot(join(root, ".cotal")) === canonicalRoot(homeCotalDir()) ? root : undefined;
 }
 
@@ -487,15 +527,30 @@ export function folderSpace(): string {
   return resolveSpace(process.cwd());
 }
 
-/** A bare `up` in a folder that names no space starts a space it names itself. When the selected
- *  space is prepared in a folder that no longer exists, as after that folder was moved, that space is
- *  not what was meant, so `up` refuses with the step that prepares the selection here. */
+/** An unavailable selected project must not turn an unnamed startup into a different space. */
 export function assertSelectionNotMoved(root: string, space: string): void {
   const current = getCurrent();
   const prepared = current === undefined || current === space ? undefined : findPreparedSpace(current);
-  if (!prepared || existsSync(prepared.root)) return;
-  throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the selected space "${current}" is prepared in ${prepared.root}, which no longer exists, and this folder names no space, so up did not start "${space}" here`, {
+  if (!prepared) return;
+  const problem = projectRootProblem(prepared.root);
+  if (!problem) return;
+  const recover = problem === "inaccessible" ? "restore access to the original project folder" : "restore the original project folder at its recorded path";
+  throw localDiagnostic(new CommandFailure("refused", "TARGET_UNAVAILABLE", `the selected space "${current}" is prepared in ${prepared.root}, which ${projectRootProblemText(problem)}, and this folder names no space, so up did not start "${space}" here`, {
     target: { root, space: current, preparedRoot: prepared.root },
-    remedy: `if this is that folder moved, forget it with \`cotal space forget ${current}\`, then prepare it here with \`cotal space create ${current}\` and run \`cotal up\`; to start "${space}" here, pass --space ${space}`,
-  });
+    remedy: `${recover}, then repeat your startup command in that folder; to start "${space}" here instead, add \`--space ${space}\` to your original command`,
+  }));
+}
+
+/** `--serve`: the endpoints the delivery daemon also serves, none of them for `none`, or `undefined` when not given. Parsed
+ *  before anything starts, so an unknown name is refused without touching a broker. An open mesh runs
+ *  no delivery daemon and a manifest launch renders no daemon flags, so either combination is refused,
+ *  never dropped. */
+export function parseUpServe(values: { serve?: string; open?: boolean; file?: string }): string[] | undefined {
+  if (values.serve === undefined) return undefined;
+  let serve: string[];
+  try { serve = values.serve.trim() === "none" ? [] : parseServeEndpoints(values.serve); }
+  catch (e) { throw new FlagValueRefusal(`${(e as Error).message}, so nothing was started`, `name ${Object.keys(DAEMON_ENDPOINT_BOOTSTRAPS).join(" or ")}, or none`); }
+  if (values.open) throw new FlagValueRefusal("--serve needs the delivery daemon, and an open mesh (--open) runs none, so nothing was started", "drop --serve, or drop --open to start an auth mesh");
+  if (values.file) throw new FlagValueRefusal("--serve cannot be combined with --file/-f: a manifest launch does not take it, so nothing was started", "drop --serve, or start the mesh without -f");
+  return serve;
 }

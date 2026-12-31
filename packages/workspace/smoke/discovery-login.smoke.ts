@@ -1,5 +1,9 @@
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { resolveDiscoveryLogin, isDiscoveryName } from "../src/discovery-login.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 const pins = { url: "https://native.example/api/auth", issuer: "https://issuer.example/realm", audience: "resource" };
 let typedPins = pins;
@@ -50,3 +54,4 @@ for (const phase of ["headers", "body"]) {
   assert.ok(Date.now() - start < 7_000, `${phase} deadline is bounded`);
 }
 console.log("PASS credential-free issuer-endorsed discovery and canonical origin separation");
+emitSentinel({ passed: counted.cells(), failed: 0 });

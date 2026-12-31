@@ -1,9 +1,9 @@
 /**
  * A ONCE TASK ON THE CLAUDE CODE HOOK FRAMES.
  *
- * A once task is handed to the session at most once. The hooks put it on an injectable frame
- * (`UserPromptSubmit`, `SessionStart`) ahead of anything else, claim it once the frame's text is
- * fixed, and confirm it only on the relay's receipt that the frame reached Claude. Every other end
+ * A once task is handed to the session at most once. `UserPromptSubmit`, `SessionStart` in an open
+ * turn and main-agent `PreToolUse` can carry the task. The hook claims it once the frame's text is fixed and
+ * confirms it only on the relay's receipt that the frame reached Claude. Every other end
  * seals it and reports it: an undelivered frame, a relay with no handoff receipt, and a turn or
  * session that ends before the verdict. A task that cannot ride the frame is left unclaimed, and so
  * is one whose frame a turn or session end overtook while the frame was being built.
@@ -14,7 +14,7 @@
 import { MeshAgent } from "@cotal-ai/connector-core";
 import type { AgentConfig, HookEvent } from "@cotal-ai/connector-core";
 import { mintLifecycleUid } from "@cotal-ai/core";
-import { HOOK_CONTEXT_CHARS, createClaudeHandle } from "../src/hooks.js";
+import { HOOK_CONTEXT_CHARS, createClaudeHandle, createWakePolicy } from "../src/hooks.js";
 
 let pass = 0, fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -24,7 +24,7 @@ const check = (name: string, cond: boolean, extra?: unknown) => {
 const tick = () => new Promise((r) => setTimeout(r, 25));
 
 /** One seat holding one once task, over a scripted endpoint that records its reports. */
-const seat = async (prompt = "write the summary", queuedDm?: string) => {
+const seat = async (prompt = "write the summary", queuedDm?: string, beforePull?: (agent: MeshAgent) => void) => {
   const uid = mintLifecycleUid();
   const cfg: AgentConfig = {
     space: "smoke", name: "seat", servers: "nats://127.0.0.1:1", kind: "agent", tls: false,
@@ -32,6 +32,7 @@ const seat = async (prompt = "write the summary", queuedDm?: string) => {
     subscribe: [], allowSubscribe: [], allowPublish: [],
   };
   const reports: string[] = [];
+  const yields: unknown[] = [];
   const agent = new MeshAgent(cfg);
   // Feed the real inbox before swapping the endpoint for scripted control calls.
   if (queuedDm !== undefined) {
@@ -56,15 +57,20 @@ const seat = async (prompt = "write the summary", queuedDm?: string) => {
         reports.push(String((args as { goalId?: unknown }).goalId));
         return { reply: { ok: true, data: { goalId: "o1", state: "failed" } } };
       }
+      if (command === "turn-yield") {
+        yields.push(args);
+        return { reply: { ok: true, data: { goalId: "o1", state: "succeeded" } } };
+      }
       return { reply: { ok: false, error: { message: `unscripted ${command}` } } };
     },
   };
   (agent as unknown as { _connected: boolean })._connected = true;
+  beforePull?.(agent);
   await (agent as unknown as { pollTurns(): Promise<void> }).pollTurns();
   // The handoff state, read from the process registry every copy of connector-core shares.
   const state = () => (globalThis as unknown as Record<symbol, { handoffs: Map<string, { state: string }> } | undefined>)[Symbol.for("cotal.once-handoff")]
     ?.handoffs.get(`${uid}:o1`)?.state ?? "pending";
-  return { agent, reports, state };
+  return { agent, reports, state, yields };
 };
 const contextOf = (reply: Record<string, unknown>): string =>
   String((reply.hookSpecificOutput as { additionalContext?: unknown } | undefined)?.additionalContext ?? "");
@@ -97,18 +103,30 @@ console.log("\n2. the budget: the task comes first, and what does not fit beside
 {
   const big = await seat();
   const card = "c".repeat(HOOK_CONTEXT_CHARS - 200);
-  const claude = createClaudeHandle({ orientation: async () => card });
+  const claude = createClaudeHandle({ orientation: async () => card, initial: { turnOpen: true } });
   const ev = frame("SessionStart");
   const text = contextOf(await claude.handle(big.agent, ev));
   check("a card that does not fit beside the task is left out of the frame, and the task rides it within the cap",
     TASK.test(text) && !text.includes("ccccc") && text.length <= HOOK_CONTEXT_CHARS && big.state() === "claimed", { length: text.length });
   claude.onReply(ev, true, true);
   const small = await seat();
-  const withCard = createClaudeHandle({ orientation: async () => "the orientation card" });
+  const withCard = createClaudeHandle({ orientation: async () => "the orientation card", initial: { turnOpen: true } });
   const ev2 = frame("SessionStart");
   const text2 = contextOf(await withCard.handle(small.agent, ev2));
   check("...and one that fits rides before it", text2.startsWith("the orientation card") && TASK.test(text2), text2.slice(0, 120));
   withCard.onReply(ev2, true, true);
+  // Nothing would act on the task before a turn, so a session that only starts does not get it.
+  const fresh = await seat();
+  const starting = createClaudeHandle({ orientation: async () => "the orientation card" });
+  const ev6 = frame("SessionStart");
+  const text6 = contextOf(await starting.handle(fresh.agent, ev6));
+  starting.onReply(ev6, true, true);
+  check("a session start outside a turn carries the card and leaves the task unclaimed", text6.startsWith("the orientation card") && !TASK.test(text6) && fresh.state() === "pending", { text6: text6.slice(0, 200), state: fresh.state() });
+  const ev7 = frame("UserPromptSubmit");
+  const text7 = contextOf(await starting.handle(fresh.agent, ev7));
+  starting.onReply(ev7, true, true);
+  await tick();
+  check("...and the first prompt hands it over", TASK.test(text7) && fresh.state() === "confirmed" && fresh.reports.length === 0, { state: fresh.state(), reports: fresh.reports });
   const huge = await seat("p".repeat(HOOK_CONTEXT_CHARS));
   const plain = createClaudeHandle();
   const ev3 = frame("UserPromptSubmit");
@@ -177,14 +195,14 @@ console.log("\n4. a terminal that arrives while a frame is still being built kee
   const frames = [
     { label: "a SessionStart frame awaiting its orientation card", build: (_s: Awaited<ReturnType<typeof seat>>) => {
       const h = hold();
-      return { claude: createClaudeHandle({ orientation: async () => { await h.p; return "card"; } }), ev: frame("SessionStart"), release: h.release };
+      return { claude: createClaudeHandle({ orientation: async () => { await h.p; return "card"; }, initial: { turnOpen: true } }), ev: frame("SessionStart"), release: h.release };
     } },
-    { label: "a UserPromptSubmit frame awaiting its presence write", build: (s: Awaited<ReturnType<typeof seat>>) => {
+    ...["UserPromptSubmit", "PreToolUse"].map((event) => ({ label: `a ${event} frame awaiting its presence write`, build: (s: Awaited<ReturnType<typeof seat>>) => {
       const h = hold();
       let first = true;
       (s.agent as unknown as { ep: { setStatus: () => Promise<void> } }).ep.setStatus = async () => { if (first) { first = false; await h.p; } };
-      return { claude: createClaudeHandle(), ev: frame("UserPromptSubmit"), release: h.release };
-    } },
+      return { claude: createClaudeHandle(), ev: frame(event), release: h.release };
+    } })),
   ];
   for (const f of frames) for (const end of ["SessionEnd", "Stop", "SessionStart"]) {
     const s = await seat();
@@ -205,7 +223,50 @@ console.log("\n4. a terminal that arrives while a frame is still being built kee
   }
 }
 
-const EXPECTED_CELLS = 20;
+console.log("\n5. a main-agent tool can carry the once task without a prompt hook");
+{
+  const s = await seat(undefined, "peer message stays queued");
+  const claude = createClaudeHandle();
+  const preTool = { ...frame("PreToolUse"), tool_name: "mcp__cotal__cotal_inbox" };
+  const native = createClaudeHandle({ delivery: false, turns: true });
+  const nativeReply = await native.handle(s.agent, preTool);
+  const childReply = await claude.handle(s.agent, { ...preTool, agent_id: "child" });
+  check("native lifecycle and subagent tool hooks leave the once task unclaimed",
+    !contextOf(nativeReply) && !contextOf(childReply) && s.state() === "pending");
+
+  const tools = [preTool, { ...preTool, tool_name: "Bash" }];
+  const replies = await Promise.all(tools.map((ev) => claude.handle(s.agent, ev)));
+  const carrying = replies.map((reply) => TASK.test(contextOf(reply)));
+  check("parallel main-agent tool hooks carry the task on only one frame and leave the peer message queued",
+    carrying.filter(Boolean).length === 1 && s.state() === "claimed" &&
+    replies.every((reply) => !contextOf(reply).includes("peer message")) && s.agent.inboxCount("automatic") === 1);
+  for (const ev of tools) claude.onReply(ev, true, true);
+  check("the tool frame handoff confirms the task before Stop", s.state() === "confirmed" && s.reports.length === 0);
+  await claude.handle(s.agent, frame("Stop"));
+  await tick();
+  const yielded = s.yields[0] as { goalId?: unknown; status?: unknown } | undefined;
+  check("Stop yields done once for the confirmed task", s.yields.length === 1 && yielded?.goalId === "o1" && yielded.status === "done", s.yields);
+}
+
+console.log("\n6. the wake: a task pulled into a live channel is announced as a task, and a wake with nothing waiting sends nothing");
+{
+  const notices: string[] = [];
+  const s = await seat(undefined, undefined, (agent) => {
+    createWakePolicy(agent, async ({ content }) => { notices.push(content); }).setChannelActive(true);
+  });
+  await tick();
+  check("the pulled task wakes the session with one notice that names one task", notices.length === 1 && notices[0]!.includes("1 Cotal task waiting"), notices);
+  const claude = createClaudeHandle();
+  const ev = frame("UserPromptSubmit");
+  const text = contextOf(await claude.handle(s.agent, ev));
+  claude.onReply(ev, true, true);
+  await tick();
+  s.agent.requestWake();
+  await tick();
+  check("...and once the frame carried it, a wake with nothing waiting sends no notice", TASK.test(text) && s.state() === "confirmed" && notices.length === 1, notices);
+}
+
+const EXPECTED_CELLS = 31;
 const ran = pass + fail;
 console.log(`\nonce-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

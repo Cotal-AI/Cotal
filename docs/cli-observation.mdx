@@ -26,10 +26,11 @@ The line stream runs when either stream is not a terminal or when you pass `--pl
 On `--plain`, and under a locale that is not UTF-8, it writes
 no status marks and its punctuation in ASCII. The line stream reports a lost connection in one line
 while it re-establishes it. A credential that can no longer connect ends it with the refusal a
-one-shot command with that credential gets, as [`history --follow`](cli-messaging.mdx#history) does. Ctrl-C or
+one-shot command with that credential gets, as [`history --follow`](cli-messaging-reference.mdx#history) does. Ctrl-C or
 SIGTERM ends either view at any time. On a
 user-auth mesh it rides the read-only admin view over your login, which needs ledger scope
-`admin`. Inside the TUI, operator control (`D` kill, `:spawn`, `:status`, `:purge`) rides the
+`admin`. A refused, signed-out or unanswered exchange ends the command under the refusal's own
+code with exit 2 and its report, before any view opens. Inside the TUI, operator control (`D` kill, `:spawn`, `:status`, `:purge`) rides the
 same per-action instrument path as `cotal stop` and `cotal ps`, never the observer; a raw
 `--creds` file cannot drive it. `a` (or `:attach <agent>`) runs
 [`cotal attach`](cli-agent-control.mdx#managed-seats) in place and returns to the console on detach. See
@@ -92,7 +93,7 @@ substituted. User-auth/open targets refuse, because no supported caller handoff 
 The service hides channel delete and refuses it before
 reading a delete body or opening a mutation connection. The broker still enforces the file's scope.
 Posting requires `--no-read-only` and a separate protected `--posting-creds` file.
-See [Authorize posting](web-dashboard.mdx#authorize-posting) for a channel-scoped setup.
+See [Authorize posting](watch-a-mesh.mdx) for a channel-scoped setup.
 
 
 ### Private launch record
@@ -142,8 +143,9 @@ comes back, after a broker restart too, the feed resumes and reports the transit
 are not supported by that stream. A line carries at most 16,384 code units of a message's text, the
 observer stream's row bound. A longer message is cut there, and its line ends with the count not
 shown and the read that carries the whole text: `cotal history '#<channel>' --json --space <s>`, or
-`cotal history --dms --json --space <s>` for a direct message. Keep `--space` set to the space
-watch is observing, even if another space is selected. A text or plain `history` row cuts a long
+`cotal history --dms --json --space <s>` for a direct message. On Windows the suggested channel
+argument uses double quotes. Keep `--space` set to the space watch is observing, even if another
+space is selected. A text or plain `history` row cuts a long
 message again. Authenticated observer views keep direct messages out of
 the channel tap. Opening this view never launches, stops or attaches an agent. If the reader
 of the stream closes it, as `| head` does, the observer stops at its next line, so on a quiet mesh it
@@ -154,9 +156,17 @@ exists, under the refusal's own code and exit 2, as `history`, `channel` and `ch
 folder. The terminal gets the refusal's report, with the mesh it resolved and its next step;
 `--json` gets that code, message and next step in the stream's `error` record, ahead of its `end`.
 Both records include `target.space` when a space resolved. `target.requestedSpace` holds the
-explicit `--space` value, or `null` when no space was requested.
+explicit `--space` value when it contains non-whitespace characters. It is `null` when the flag
+is omitted or its value is missing or blank, even if a later `--space` supplies a value.
 From the project folder of a stopped open space, `watch --space <name>` names the same restart step
 as bare `watch` when the name matches the last run.
+The printed restart uses the invoking CLI's launcher, even when `cotal` is not on PATH.
+On a user-auth mesh, a refused, signed-out or unanswered admin view exchange ends the same way
+before any view exists: the refusal's own code, exit 2, its report on the terminal, and under
+`--json` that code and message in the `error` record ahead of its `end`.
+If the plain observer fails before taking a snapshot, it prints the failure and exits without
+waiting for the broker to close its socket. If the reader's broker connection times out before
+opening, plain and JSON watch exit 2. JSON reports `TARGET_UNAVAILABLE` without a snapshot.
 After a controller stack stops cleanly, the next step is `cotal up --no-manager` in its project
 folder if the stop records no manager or the broker's payload limit is too low to start one.
 
@@ -166,8 +176,16 @@ folder if the stop records no manager or the broker's payload limit is too low t
 `watch --json` emits versioned watch NDJSON records from the same MeshView as the terminal.
 A missing flag value, an invalid `--server` URL or an empty `--space` value emits a `USAGE_INVALID`
 `error` record followed by an `end` record with `reason: "setup-failed"`. The command exits 1 without connecting.
+If `--space` names an unknown space, the JSON error suggests a local space inventory that also returns JSON. You can run it from another folder without a global CLI installation.
+An invalid local telemetry configuration also returns `error` and `end` for JSON watch, history follow and membership follow requests, before the observation starts.
+If the observer fails before writing any records, it writes `error` and `end`, then exits without
+waiting for the broker to close its socket.
+With a valid `--json` or `-j`, an extra `--json=false` is refused in the same stream format,
+regardless of the order of the two flags.
 Activity, events and messages filters use the shared classifier. Metadata snapshots identify
-scope, reported roster state, native channel counts and membership-read failures. Feed rows keep
+scope, reported roster state, native channel counts and membership-read failures. Each participant
+carries `reportedStatus`, `condition` and `activity`. `condition` says why an agent is blocked, such as
+`{"code": "billing", …}`, and is null when nothing holds it up. A new snapshot follows each change. Feed rows keep
 native message IDs and timestamps; coalesced updates are identified as observed rows, not new
 message publications or proof of task completion. No global sequence is invented.
 

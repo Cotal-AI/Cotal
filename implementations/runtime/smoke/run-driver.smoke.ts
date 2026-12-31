@@ -13,11 +13,12 @@
  *
  * Run: pnpm smoke:runtime-run-driver   (needs nats-server on PATH; part of smoke:ci)
  */
-import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { connect } from "@nats-io/transport-node";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { connect, TimeoutError } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { isReachable, createEndpointStreams, activateRun, replayRunJournal, openRecordsBucket, readRunRecord, createRunSpec, writeRunStatus, RunJournalTailTruncated } from "@cotal-ai/core";
@@ -38,11 +39,90 @@ let ok = 0, fail = 0;
 /** Every cell this run EXECUTED, in order, passed or failed. The seam check at the bottom reads it. */
 const EXECUTED: string[] = [];
 const c = (n: string, v: boolean, extra?: unknown) => { EXECUTED.push(n); if (v) { ok++; } else { fail++; console.log("  ✗ FAIL:", n, extra ?? ""); } };
+
+function checkPrunedWorker(): void {
+  const scratch = mkdtempSync(join(tmpdir(), "hosted-worker-release-"));
+  try {
+    const release = (source: string, label: string, redirects: Record<string, string> = {}) => {
+      const root = join(scratch, label);
+      mkdirSync(root);
+      for (const item of ["dist", "package.json"]) cpSync(join(source, item), join(root, item), { recursive: true });
+      const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+      for (const name of Object.keys(manifest.dependencies ?? {})) {
+        const link = join(root, "node_modules", name);
+        mkdirSync(dirname(link), { recursive: true });
+        const dependency = redirects[name] ?? join(source, "node_modules", name);
+        if (label === "lang") cpSync(realpathSync(dependency), link, { recursive: true });
+        else symlinkSync(dependency, link, "junction");
+      }
+      return root;
+    };
+    const lang = release(resolve(import.meta.dirname, "../../../packages/lang"), "lang");
+    const runtime = release(resolve(import.meta.dirname, ".."), "runtime", { "@cotal-ai/lang": lang });
+    const url = (root: string, file: string) => JSON.stringify(pathToFileURL(join(root, file)).href);
+    const host = url(runtime, "dist/engine-host.js");
+    const run = (label: string, code: string) => {
+      const script = join(scratch, `${label}.mjs`);
+      writeFileSync(script, code);
+      const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
+      return spawnSync(process.execPath, [script], {
+        env: { ...cleanEnv, HOME: scratch, COTAL_HOME: join(scratch, "home"), XDG_CONFIG_HOME: join(scratch, "config"), DO_NOT_TRACK: "1" },
+        encoding: "utf8", timeout: 15_000, windowsHide: true,
+      });
+    };
+    const artifact = join(lang, "dist/engine/worker-entry.retained.js");
+    const original = readFileSync(artifact);
+    const expectRefusal = (label: string) => {
+      const result = run(label, `await import(${host});`);
+      c(`the host refuses a ${label} retained worker at initialization`, result.status === 1
+        && /Could not load the retained workflow worker at .*worker-entry\.retained\.js/.test(result.stderr), result.error?.message ?? result.stderr.slice(-4000));
+    };
+    rmSync(artifact);
+    expectRefusal("missing");
+    mkdirSync(artifact);
+    expectRefusal("unreadable");
+    rmSync(artifact, { recursive: true });
+    writeFileSync(artifact, Buffer.concat([original, Buffer.from("\n// corrupt")]));
+    expectRefusal("corrupt");
+    writeFileSync(artifact, original);
+    const manifest = join(lang, "package.json"), manifestBytes = readFileSync(manifest);
+    writeFileSync(manifest, JSON.stringify({ ...JSON.parse(manifestBytes.toString()), version: "0.0.0-different" }));
+    expectRefusal("mismatched");
+    writeFileSync(manifest, manifestBytes);
+    const result = run("pruned", `
+      import assert from "node:assert/strict";
+      import { existsSync, rmSync } from "node:fs";
+      import { SimHandler, resolvePins, ENGINE_LANGUAGE_VERSION } from ${url(lang, "dist/index.js")};
+      import { resolveWorkerEntry, runOnHostedEngine } from ${host};
+      import { inspectCompiled } from ${url(runtime, "dist/inspect-compiled.js")};
+      assert.equal(resolveWorkerEntry().protocol, "data:");
+      const ses = new URL(${url(lang, "node_modules/ses/package.json")});
+      assert.ok(existsSync(ses));
+      rmSync(new URL(${url(lang, "")}), { recursive: true });
+      assert.equal(existsSync(ses), false);
+      const log = [], runId = "pruned-release", source = 'log("worker-ok", 1)';
+      const pins = resolvePins({ runId }, 0, ENGINE_LANGUAGE_VERSION);
+      const recorded = await runOnHostedEngine({ source, runId, pins,
+        handler: new SimHandler(), store: { append: async () => {} }, entries: [],
+        shouldStop: () => undefined, onLog: line => log.push(line.values) });
+      assert.deepEqual(log, [["worker-ok", 1]]);
+      console.log("hosted run passed");
+      const inspected = await inspectCompiled({ source, runId, pins: recorded.pins, entries: recorded.journal.entries() });
+      assert.deepEqual(inspected, { orphans: [], reachedCut: false });
+      console.log("inspection passed");
+    `);
+    const diagnostic = result.error?.message ?? result.stderr.slice(-4000);
+    c("the hosted worker starts after its release files and SES are pruned", result.stdout.includes("hosted run passed"), diagnostic);
+    c("the inspection worker starts after its release files and SES are pruned", result.status === 0 && result.stdout.includes("inspection passed"), diagnostic);
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+}
+
 const done = () => {
   try { broker.kill("SIGKILL"); } catch { /* already gone */ }
   rmSync(sd, { recursive: true, force: true });
 };
 process.on("exit", done);
+checkPrunedWorker();
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let up = false;
@@ -414,6 +494,71 @@ try {
     process.removeListener("uncaughtException", onUncaught);
     c("a stop check that throws on the poll's own stack is the RUN'S fault, never an uncaught exception",
       outcome === "rejected: the stop check exploded", outcome);
+  }
+
+  // The store refuses a row of each branch, a's before b's.
+  for (const lost of ["settled", "pending"] as const) {
+    const runId = `d-two-lost-${lost}`, refused: string[] = [];
+    const reason = await runOnHostedEngine({
+      source: 'await parallel({ a: async () => await sleep("1s", { name: "a" }), b: async () => await sleep("1s", { name: "b" }) }, { name: "s" });',
+      runId, pins: resolvePins({ runId }, 0, ENGINE_LANGUAGE_VERSION), handler: new SimHandler({}), entries: [], shouldStop: () => undefined,
+      store: { append: async (e) => {
+        if (e.kind !== "sleep" || e.state !== lost) return;
+        refused.push(e.name);
+        throw new Error(`the store refused ${e.name}`);
+      } },
+    }).then(() => undefined, (e: Error) => e);
+    c(`of two refused ${lost} rows, a hosted run reports the first, which ended it, with its cause`,
+      refused.join() === "a,b" && reason instanceof JournalAppendRejected && reason.stepKey.endsWith("/sleep:a#0") && reason.state === lost && reason.reason.message === "the store refused a",
+      [refused, String(reason)]);
+  }
+
+  // The store refuses two rows of one step in the same state. The handler goes on after the first, or it passes the
+  // first on after a clean-up that lost the second.
+  for (const ended of ["second", "first"] as const) {
+    const runId = `d-two-binds-${ended}`, causes = { first: new Error("not written"), second: Object.assign(new Error("no answer"), { indeterminate: true }) };
+    class TwoBinds extends SimHandler {
+      override async sleep(...[, ctx]: Parameters<SimHandler["sleep"]>): Promise<never> {
+        const lost = { first: await ctx.bind({ row: "first" }).catch((e: unknown) => e), second: await ctx.bind({ row: "second" }).catch((e: unknown) => e) };
+        throw lost[ended];
+      }
+    }
+    const reason = await runOnHostedEngine({
+      source: 'await sleep("1s", { name: "a" });', runId, pins: resolvePins({ runId }, 0, ENGINE_LANGUAGE_VERSION), handler: new TwoBinds({}), entries: [], shouldStop: () => undefined,
+      store: { append: async (e) => { if (e.external !== undefined) throw causes[e.external.row as "first" | "second"]; } },
+    }).then(() => undefined, (e: Error) => e);
+    c(`of two refused rows of one step, a hosted run reports the ${ended} when that one ended it, with its cause`,
+      reason instanceof JournalAppendRejected && reason.stepKey.endsWith("/sleep:a#0") && reason.state === "pending" && reason.reason === causes[ended] && reason.indeterminate === (ended === "second"),
+      String(reason));
+  }
+
+  // The policy releases a while b's sleep runs, and the store refuses b's finished row.
+  {
+    const runId = "d-released-and-lost";
+    const reason = await runOnHostedEngine({
+      source: 'await parallel({ a: async () => { await sleep("1s", { name: "a" }); await spawn("x", { name: "a" }); }, b: async () => await sleep("2s", { name: "b" }) }, { name: "s" });',
+      runId, pins: resolvePins({ runId }, 0, ENGINE_LANGUAGE_VERSION), handler: new SimHandler({}), entries: [], shouldStop: () => undefined,
+      beforeEffect: (kind) => kind === "spawn" ? "budget spent" : undefined,
+      store: { append: async (e) => { if (e.name === "b" && e.state === "settled") throw new Error("not written"); } },
+    }).then(() => undefined, (e: Error) => e);
+    c("a finished step whose row is refused beside a released branch ends a hosted run, with that row and its outcome",
+      reason instanceof JournalAppendRejected && reason.stepKey.endsWith("/sleep:b#0") && reason.state === "settled" && reason.status === "ok" && reason.reason.message === "not written", String(reason));
+  }
+
+  // The stop check of an append throws. The timer asks the same check, and is left out by its stack.
+  {
+    const runId = "d-append-stop";
+    let landed = false;
+    const reason = await runOnHostedEngine({
+      source: 'await sleep("1s", { name: "a" });', runId, pins: resolvePins({ runId }, 0, ENGINE_LANGUAGE_VERSION), handler: new SimHandler({}), entries: [],
+      store: { append: async () => { landed = true; } },
+      shouldStop: () => {
+        if (landed && !String(new Error().stack).includes("node:internal/timers")) throw new Error("the stop check exploded");
+        return undefined;
+      },
+    }).then(() => undefined, (e: Error) => e);
+    c("a stop check that throws at an append is a refused append, with the check's error as the cause",
+      reason instanceof JournalAppendRejected && reason.state === "settled" && reason.reason.message === "the stop check exploded", String(reason));
   }
 
   // AND THE POLL ITSELF IS LOAD-BEARING, graded in the one window only it serves: an effect parked
@@ -1021,7 +1166,73 @@ console.log(`  (${seam.cells.length} cited cells checked against ${EXECUTED.leng
     lost.status === "released" && lost.reason.name === "JournalAppendRejected", why(lost));
 }
 
-const EXPECTED_CELLS = 87;
+// Per-kind authority survives the real run record and the confined worker boundary.
+{
+  const handler = new CountingHandler();
+  const source = 'await sleep("1m", { name: "first" }); await sleep("1m", { name: "second" });';
+  const limited = await attempt(startRun(js, jsm, {
+    space: SPACE, endpoint: EP, kv, runId: "d-kind-ceiling", source,
+    lease: lease("m1", 1, 1), handler, ceilings: { sleep: 1 },
+  }));
+  c("hosted per-kind ceiling fails L4029 after exactly one real dispatch",
+    limited.status === "threw" && "code" in limited.reason && limited.reason.code === "L4029" && handler.effects.length === 1, why(limited));
+  const record = await readRunRecord(kv, EP, "d-kind-ceiling");
+  c("the immutable broker run record carries its resolved kind ceiling",
+    record?.spec.value.pins.ceilings?.sleep === 1, record?.spec.value.pins);
+  const changed = await attempt(driveRun(js, jsm, {
+    space: SPACE, endpoint: EP, kv, runId: "d-kind-ceiling", source,
+    lease: lease("m2", 2, 2), handler: new CountingHandler(), ceilings: { sleep: 2 },
+  }));
+  c("hosted resume forwards a changed kind override and refuses L5009",
+    changed.status !== "completed" && "code" in changed.reason && changed.reason.code === "L5009", why(changed));
+}
+
+// ── a journal that does not arrive whole at a takeover ───────────────────────────────────────
+//
+// The program has not run in that attempt and nothing was recorded, so the attempt is released.
+{
+  const handler = new CountingHandler();
+  const drive = (runId: string, over: typeof js, by: string, epoch: number) => attempt(driveRun(over, jsm, {
+    space: SPACE, endpoint: EP, kv, runId, source: PROGRAM, handler, lease: lease(by, epoch, epoch) }));
+  // Another reader keeps the first record of every read.
+  const holding = { publish: js.publish.bind(js), consumers: { get: async (stream: string, name: string) => {
+    const consumer = await js.consumers.get(stream, name);
+    await consumer.info(true);
+    await consumer.next();
+    return consumer;
+  } } } as unknown as typeof js;
+  for (const runId of ["d-late", "d-short", "d-again"])
+    await attempt(startRun(js, jsm, { space: SPACE, endpoint: EP, kv, runId, source: PROGRAM, handler, lease: lease("m1", 1, 1) }));
+  const effects = handler.effects.length;
+  const { records } = await replayRunJournal(js, jsm, SPACE, "d-short", "before");
+  await jsm.streams.deleteMessage("WFJ_" + SPACE, records[1]!.seq);
+  /** The last record of each journal, and the revision of each run's status. */
+  const written = async () => JSON.stringify(await Promise.all(["d-late", "d-short", "d-again"].map(async (runId) => [
+    (await jsm.streams.getMessage("WFJ_" + SPACE, { last_by_subj: `cotal.${SPACE}.wfj.${runId}` }))!.seq, (await readRunRecord(kv, EP, runId))!.status!.revision])));
+  const before = await written();
+  // The first read is whole, and the broker refuses the activation because its place in the journal is wrong. The
+  // second read misses a record.
+  let refused = 0;
+  const again = { consumers: { get: (stream: string, name: string) => (refused === 0 ? js : holding).consumers.get(stream, name) },
+    publish: (...[subject, body, opts]: Parameters<typeof js.publish>) => {
+      const at = "Nats-Expected-Last-Subject-Sequence";
+      refused++;
+      opts!.headers!.set(at, String(Number(opts!.headers!.get(at)) - 1));
+      return js.publish(subject, body, opts);
+    } } as unknown as typeof js;
+  const [late, short, second] = await Promise.all([drive("d-late", holding, "m2", 2), drive("d-short", holding, "m2", 2), drive("d-again", again, "m2", 2)]);
+  c("a takeover whose journal read runs out of time is released", late.status === "released" && late.reason.name === "TimeoutError", why(late));
+  c("a takeover whose journal arrives incomplete is released", short.status === "released" && short.reason.name === "RunJournalReplayIncomplete", why(short));
+  c("and so is one whose second read runs out of time after the broker refused its activation", refused === 1 && second.status === "released" && second.reason.name === "TimeoutError", { refused, why: why(second) });
+  const after = await written();
+  c("none performed an effect, and none wrote to its journal or its status", handler.effects.length === effects && after === before, { before, after });
+  // The activation lands and its answer is lost. That is not a journal that could not be read.
+  const unheard = { consumers: js.consumers, publish: async (...args: Parameters<typeof js.publish>) => { await js.publish(...args); throw new TimeoutError(); } } as unknown as typeof js;
+  const lost = await drive("d-late", unheard, "m3", 3);
+  c("a takeover whose activation got no answer is not called released", lost.status !== "released" && await written() !== after, why(lost));
+}
+
+const EXPECTED_CELLS = 107;
 console.log(`run-driver.smoke: ${ok} passed, ${fail} failed`);
 if (ok + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${ok + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

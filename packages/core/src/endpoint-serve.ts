@@ -18,9 +18,11 @@
  * run one per-message pipeline, `runRequest`, and differ only in the steps that read the serve
  * grant or the principal's own identity.
  */
+import { sealReply, sealedBodyFault, sealedCommand } from "./endpoint-sealed.js";
+import { protectedConnection } from "./broker-protected.js";
 import type { Msg, NatsConnection, Subscription } from "@nats-io/transport-node";
 import type { ContractValidator } from "./contract-validator.js";
-import { spacePrefix } from "./subjects.js";
+import { principalKey, spacePrefix } from "./subjects.js";
 import {
   endpointToken, assertCommandToken, assertLifecycleToken, epClassQueueGroup,
   deriveReplySubject, parseEpSubject, EP_RAIL_V1, EP_PRINCIPAL_AUTHORITIES,
@@ -42,6 +44,9 @@ import {
 import type { GuardObligation } from "./endpoint-guard.js";
 import { parseDescribeObservation, type DescribeRequestContext } from "./endpoint-describe-observation.js";
 import { carriesStoredProvenance } from "./endpoint-provenance.js";
+import { requestAccountBrokerFault, requestClassCommandSubjects, statedPublisher, statedPublisherConnection, type StatedPublisherConnection } from "./request-account.js";
+import { AGENT_CLUSTER_URN, AGENT_CMD_NATIVE_CONTROLS, AGENT_CMD_TURN_NOW, AGENT_ENDPOINT, turnNowTextContract } from "./agent-endpoint.js";
+import { AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA, type NativeControlsOutput } from "./agent-native-schema.js";
 
 // ---- the serve table ---------------------------------------------------------------------------
 
@@ -62,7 +67,13 @@ export interface EpServeIdentity {
 export interface EpServeContext {
   identity: EpServeIdentity;
   subject: ParsedEpRequest;
+  /** The broker-delivered request subject. */
+  requestSubject?: string;
+  /** Present only for requests attributed by the broker through the request account. */
+  publisherConnection?: StatedPublisherConnection;
   request: EndpointRequest;
+  /** Size of the received wire request before parsing. */
+  requestBytes?: number;
   /** This process's `performance.now()` when the request arrived, taken before validation. A
    *  host measures a request budget against it in this process only: it is never persisted, sent,
    *  or compared with another process's clock. */
@@ -70,6 +81,11 @@ export interface EpServeContext {
   obligations?: readonly GuardObligation[];
   /** Measure the complete success reply against this connection and a handler's byte ceiling. */
   replyFits?: (data: unknown, ceiling: number) => boolean;
+  /** After output validation, prepare a final synchronous check which can replace the held reply
+   *  with a refusal. No asynchronous work runs between invoking that check and publishing. */
+  beforeReply?: (prepare: () => Promise<() => void>) => void;
+  /** Prepare the final authorized payload, then fence its release after validation. */
+  prepareReply?: (prepare: () => Promise<{ data: unknown; release: () => void }>) => void;
 }
 
 const describeContexts = new WeakMap<EpServeContext, DescribeRequestContext>();
@@ -97,8 +113,10 @@ interface ServedCommand<C> {
   command: string;
   class: EpClass;
   digests?: { input: string; output: string };
+  previousInput?: CompiledContract;
   validate: { args: ContractValidator; output: ContractValidator };
   handler: (ctx: C) => Promise<unknown> | unknown;
+  projectOutput?: (data: unknown) => unknown;
 }
 
 /** A service-route command. `targeted`/`targetModes` are its REGISTERED §13.2/§13.7 admission
@@ -206,14 +224,17 @@ async function assertTargetCurrent(env: EndpointRequest, resolve: EpTargetResolv
  *  digest PRESENCE for every non-describe command; here the pinned values must EQUAL the served
  *  contract. `describe` has no contract to pin (`digests` absent exactly there), so a digest
  *  carried on it cannot be honored — `contract-mismatch`, never silently ignored. */
-function bindContract(env: EndpointRequest, def: Pick<ServedCommand<unknown>, "digests">): void {
+function bindContract(env: EndpointRequest, def: Pick<ServedCommand<unknown>, "digests" | "previousInput" | "validate">): ContractValidator {
   if (def.digests === undefined) {
     if (env.op.inputDigest !== undefined || env.op.outputDigest !== undefined)
       throw new EpEnvelopeError("contract-mismatch", "describe pins no contract; a digest carried on it cannot be honored (SPEC 13.7)");
-    return;
+    return def.validate.args;
   }
-  if (env.op.inputDigest !== def.digests.input || env.op.outputDigest !== def.digests.output)
-    throw new EpEnvelopeError("contract-mismatch", `pinned digests ${env.op.inputDigest}/${env.op.outputDigest} do not match the served contract ${def.digests.input}/${def.digests.output}; a member that cannot honor a pinned digest rejects, never coerces (SPEC 13.7)`);
+  if (env.op.outputDigest === def.digests.output) {
+    if (env.op.inputDigest === def.digests.input) return def.validate.args;
+    if (def.previousInput && env.op.inputDigest === def.previousInput.closureDigest) return def.previousInput.validate;
+  }
+  throw new EpEnvelopeError("contract-mismatch", `pinned digests ${env.op.inputDigest}/${env.op.outputDigest} do not match the served contract ${def.digests.input}/${def.digests.output}; a member that cannot honor a pinned digest rejects, never coerces (SPEC 13.7)`);
 }
 
 /** §13.2/§13.7 registered admission at the pre-effect seam: a command serves ONLY the form its
@@ -273,6 +294,7 @@ async function assertTargetModeAuthorized(
  *  both routes run it, so a request meets one validator whichever route it rode. A hook refuses by
  *  throwing an {@link EpEnvelopeError}. */
 interface RouteSteps<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D extends ServedCommand<C>> {
+  beginWork?: () => () => void;
   /** This route's request shape, or `null`: no sender, so it MUST NOT be handled. */
   parse(subject: string): P | null;
   /** Whether this process is the one the request is for, before anything is said about the
@@ -285,14 +307,23 @@ interface RouteSteps<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D 
   beforeEffect(env: EndpointRequest, parsed: P, def: D): Promise<readonly GuardObligation[] | undefined>;
   /** The handler's context. */
   context(a: {
-    parsed: P; env: EndpointRequest; def: D; subject: string; original: unknown; receivedAtMonotonicMs: number;
+    parsed: P; env: EndpointRequest; def: D; subject: string; original: unknown; receivedAtMonotonicMs: number; requestBytes: number;
+    publisherConnection?: StatedPublisherConnection;
     obligations: readonly GuardObligation[] | undefined; replyFits: (data: unknown, ceiling: number) => boolean;
+    beforeReply: (prepare: () => Promise<() => void>) => void;
+    prepareReply: (prepare: () => Promise<{ data: unknown; release: () => void }>) => void;
   }): C;
   /** The reply subject, derived from this process and the parsed request. */
   replySubject(parsed: P): string;
   /** Whether a reply may still go out. A route whose stop has stopped waiting drops a late one. */
   mayReply?(): boolean;
+  /** The reply as it will be sent, decided in the same synchronous step as the publish: no await
+   *  separates it from the wire. A route whose serving authority can end while a handler runs
+   *  replaces a reply that authority does not cover. */
+  finalReply?(reply: EndpointReply): EndpointReply;
 }
+
+type IncomingEndpointRequest = Pick<Msg, "subject" | "data"> & { publisherConnection?: StatedPublisherConnection };
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -311,19 +342,36 @@ function encodeReply(reply: EndpointReply): Uint8Array {
 async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D extends ServedCommand<C>>(
   nc: NatsConnection,
   steps: RouteSteps<P, C, D>,
-  pick: (parsed: P) => D | undefined,
-  msg: { subject: string; data: Uint8Array },
+  pick: (parsed: P, env: EndpointRequest) => D | undefined,
+  msg: IncomingEndpointRequest,
+  arrivedOn: NatsConnection = nc,
 ): Promise<void> {
   const receivedAtMonotonicMs = performance.now();
   const parsed = steps.parse(msg.subject);
   if (!parsed) return; // no sender: MUST NOT be handled (§13.2)
+  const seal = sealedCommand(parsed.endpoint, parsed.command);
   let env: EndpointRequest | undefined;
   let dispatched = false;
   let returned = false;
+  let prepareRelease: (() => Promise<() => void>) | undefined;
+  let prepareData: (() => Promise<{ data: unknown; release: () => void }>) | undefined;
+  let releasing = false;
   let reply: EndpointReply;
   try {
+    if (seal && sealedBodyFault(seal, msg.data))
+      throw new EpEnvelopeError("bad-request", "refused", [{ kind: seal.detail, reason: "envelope" }], "not-executed");
+    // The body arrived over this connection: refuse it unless the connection is protected now.
+    if (seal && !protectedConnection(arrivedOn))
+      throw new EpEnvelopeError("unimplemented", "refused", [{ kind: seal.detail, reason: "transport" }], "not-executed");
     const original: unknown = JSON.parse(dec.decode(msg.data));
     env = parseEndpointRequest(original);
+    // A sealed command is never a cast: a refusal of one must reach its caller, so a cast is refused
+    // and answered here. The log line names the command only.
+    if (seal && !env.replyExpected) {
+      console.error(`! a cast to the sealed command ${parsed.endpoint}.${parsed.command} was refused`);
+      env = { ...env, replyExpected: true };
+      throw new EpEnvelopeError("bad-request", "refused", [{ kind: seal.detail, reason: "envelope" }], "not-executed");
+    }
     checkRequestSubjectAgreement(env, parsed);
     // §13.2 FIRST among the semantic gates, and deliberately ahead of the command's own class,
     // contract, and args: whether this instance is the addressee at all is settled before
@@ -331,20 +379,23 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     // which can consume a one-use priced proof — the refusal claims nothing ran, so nothing may.
     steps.addressed(env, parsed);
     // A route served by one subscription for every command meets a command it does not serve.
-    const def = pick(parsed);
+    const def = pick(parsed, env);
     if (def === undefined)
       throw new EpEnvelopeError("unimplemented", `command "${parsed.command}" is not served here`);
     assertClassMatches(env, def.class);
-    bindContract(env, def);
+    const validateArgs = bindContract(env, def);
     // §13.2: the command admits only its declared form — before args validation, so an
     // unadmitted form learns nothing about the input contract.
     steps.admit(parsed, def);
     // §13.7: args validate against the input schema BEFORE any effect (bad-request).
-    assertArgsValid(def.validate.args, env.args);
+    assertArgsValid(validateArgs, env.args);
     const obligations = await steps.beforeEffect(env, parsed, def);
     const requestId = env.id;
     const ctx = steps.context({
-      parsed, env, def, subject: msg.subject, original, receivedAtMonotonicMs, obligations,
+      parsed, env, def, subject: msg.subject, original, receivedAtMonotonicMs, obligations, requestBytes: msg.data.byteLength,
+      ...(msg.publisherConnection && { publisherConnection: msg.publisherConnection }),
+      beforeReply: (prepare) => { prepareRelease = prepare; },
+      prepareReply: (prepare) => { prepareData = prepare; },
       replyFits: (data, ceiling) => {
         const maxPayload = nc.info?.max_payload;
         if (!Number.isSafeInteger(maxPayload) || maxPayload === undefined || maxPayload <= 0)
@@ -359,12 +410,21 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
       await def.handler(ctx);
       return; // cast: the responder MUST NOT reply (§13.5)
     }
-    const data = await def.handler(ctx);
+    let data = await def.handler(ctx);
     returned = true;
+    const prepared = prepareData ? await prepareData() : undefined;
+    if (prepared) data = prepared.data;
+    if (def.projectOutput) data = def.projectOutput(data);
     // §13.7: the reply validates against the output schema BEFORE it is published, under the
     // same fixed budget as args — an invalid reply is a server bug and fails loud, never
     // reaches the caller as success.
     assertOutputValid(def.validate.output, data);
+    if (prepareRelease) {
+      releasing = true;
+      const release = await prepareRelease();
+      release();
+    }
+    prepared?.release();
     reply = successReply(env.id, data);
   } catch (err) {
     if (env && !env.replyExpected) return; // a failed cast stays silent (§13.5 at-most-once)
@@ -378,9 +438,14 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     // whatever outcome it stated: the loop cannot tell how far it got.
     // The id echoes the request where one parsed; the reply subject is already nonce-scoped
     // to exactly this request's caller, so attribution never rides the echo.
-    const stated = !dispatched ? "not-executed" : returned ? "executed" : undefined;
+    const stated = !dispatched ? "not-executed" : returned && !releasing ? "executed" : undefined;
     reply = { v: 1, id: env?.id ?? "invalid", ok: false, error: stated === undefined ? error : { ...error, outcome: stated } };
   }
+  // Everything from here to the publish is synchronous, so the route's final decision on the reply
+  // is taken in the same step that puts it on the wire.
+  if (steps.finalReply) reply = steps.finalReply(reply);
+  // A sealed command's refusal carries only its fixed reason, whatever raised it (SPEC 13.22).
+  if (seal) reply = sealReply(seal, reply);
   // Replacing a reply that cannot be serialized or published changes nothing about whether the
   // command ran, so each replacement below keeps the outcome the replaced reply stated, and a
   // success states `executed`.
@@ -391,7 +456,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   } catch (err) {
     // A non-serializable payload or refusal detail (cycle, BigInt) must not silently drop the reply.
     const fallback: EndpointReply = { v: 1, id: reply.id, ok: false, error: { code: "internal", message: `the reply does not serialize: ${(err as Error).message}`, ...(outcome !== undefined ? { outcome } : {}) } };
-    bytes = enc.encode(JSON.stringify(fallback));
+    bytes = enc.encode(JSON.stringify(seal ? sealReply(seal, fallback) : fallback));
   }
   if (steps.mayReply?.() === false) return;
   const replySubject = steps.replySubject(parsed);
@@ -408,11 +473,14 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     // treatment. The replacement fits by construction — its message is one integer and a
     // bounded string — and `resource-exhausted` matches the §13.4 fact preflight, which refuses
     // an over-`max_payload` acceptance loudly rather than spilling it.
+    const limit = nc.info?.max_payload;
     const refused: EndpointReply = {
       v: 1, id: reply.id, ok: false,
-      error: { code: "resource-exhausted", message: `the serialized reply is ${bytes.length} bytes and the broker refused it (${(err as Error)?.message ?? String(err)}); a reply that cannot be published is refused loudly, never dropped`, ...(outcome !== undefined ? { outcome } : {}) },
+      error: { code: "resource-exhausted", message: typeof limit === "number" && bytes.length > limit
+        ? `the broker's payload limit is too small: the serialized reply is ${bytes.length} bytes and the broker's max_payload is ${limit}; a reply that cannot be published is refused loudly, never dropped`
+        : `the serialized reply is ${bytes.length} bytes and the broker refused it (${(err as Error)?.message ?? String(err)}); a reply that cannot be published is refused loudly, never dropped`, ...(outcome !== undefined ? { outcome } : {}) },
     };
-    nc.publish(replySubject, enc.encode(JSON.stringify(refused)));
+    nc.publish(replySubject, enc.encode(JSON.stringify(seal ? sealReply(seal, refused) : refused)));
   }
 }
 
@@ -422,6 +490,52 @@ export interface EpServeHandle {
   /** Drain every serve subscription, then await every in-flight handler: after `stop()`
    *  resolves this incarnation performs no further effects and publishes no further replies. */
   stop(): Promise<void>;
+  /** Resolve once the broker has accepted every serve subscription this handle installed; reject
+   *  with `permission-denied` when it refused any of them. The broker writes a refused
+   *  subscription's `-ERR` before the `PONG` that answers the flush, so a credential missing a
+   *  serve row cannot read as bound. Serving stays up either way: the caller decides whether a
+   *  rejection means `stop()`. */
+  bound(): Promise<void>;
+}
+
+/** The serve table's dispatch rows, one per declared def, each checked against the granted registered
+ *  surface: a granted ephemeral command, served once, never `describe`, with compiled contracts whose
+ *  closure digests EQUAL the registered declaration's (SPEC 13.7, 13.9). */
+function activeDefs(serve: EpServeGrant, commands: EpCommandDef[]): { defs: ActiveDef[]; seen: Set<string> } {
+  const seen = new Set<string>();
+  const defs: ActiveDef[] = [];
+  for (const def of commands) {
+    assertCommandToken(def.command);
+    if (def.command === "describe")
+      throw new Error("describe is reserved and built from the serve artifact; a custom describe def would bypass the authorization seam (SPEC 13.7)");
+    if (seen.has(def.command)) throw new Error(`command "${def.command}" is served twice`);
+    seen.add(def.command);
+    const decl = serve.surface[def.command];
+    if (decl === undefined)
+      throw new Error(`command "${def.command}" is not granted by the serve artifact; the serve table is exactly the granted registered surface (SPEC 13.9)`);
+    if (decl.class !== "ephemeral")
+      throw new Error(`command "${def.command}" is registered class "${decl.class}": only ephemeral commands are rail-served, so a journal command takes NO rail def; journal work rides epj submissions (SPEC 13.4/13.5)`);
+    // §13.7 digest-bound validators: the def carries provenance-BRANDED compiled contracts
+    // (a structural {validate, closureDigest} pair refuses — an arbitrary validator cannot
+    // wear a registered digest), and their closure digests must EQUAL the verified registered
+    // declaration's, so the schema the caller pinned at describe time is the schema this
+    // boundary enforces.
+    const input = assertCompiledContract(def.contract?.input, `command "${def.command}" input contract`);
+    const output = assertCompiledContract(def.contract?.output, `command "${def.command}" output contract`);
+    if (input.closureDigest !== decl.inputDigest || output.closureDigest !== decl.outputDigest)
+      throw new Error(`command "${def.command}" compiled contracts ${input.closureDigest}/${output.closureDigest} do not equal the registered declaration ${decl.inputDigest}/${decl.outputDigest} (SPEC 13.7: the registered cluster document is the schema authority)`);
+    defs.push({
+      command: def.command,
+      class: decl.class,
+      digests: { input: decl.inputDigest, output: decl.outputDigest },
+      validate: { args: input.validate, output: output.validate },
+      targeted: decl.targeted,
+      targetModes: new Set(decl.modes),
+      governed: decl.traits.some((t) => GOVERNED_TRAIT_URNS.includes(t)),
+      handler: def.handler,
+    });
+  }
+  return { defs, seen };
 }
 
 /**
@@ -484,6 +598,17 @@ export function serveEndpoint(
      *  The serve credential still grants the class rows; this only changes what this process
      *  consumes. `describe` is reserved and is never omitted. */
     omitClassCommands?: readonly string[];
+    /** Called synchronously right before each publish; a lease holder replaces a reply its ended
+     *  authority does not cover. */
+    replyGate?: (reply: EndpointReply) => EndpointReply;
+    beginWork?: () => () => void;
+    /** Take requests on `nc`, a connection of the space's request account, instead of the serve
+     *  connection, and only those that the broker states the named caller published from the data
+     *  account `dataAccount` (SPEC 13.2). `onStated` hears of each. Any other request gets no reply: the
+     *  broker did not name the caller of its subject as the publisher. `onRefused` hears of those. */
+    requests?: { nc: NatsConnection; dataAccount: string; onStated?: () => void; onRefused: (command: string, reason: string) => void };
+    /** Additional class-only aliases, served only on a broker-attributed request reader. */
+    dedicated?: { nc: NatsConnection; commands: readonly { command: string; handler: EpCommandDef["handler"] }[] };
   } = {},
 ): EpServeHandle {
   assertServeGrantAuthorized(serve); // §13.9: the serve table consumes ONLY registry-authorized serve authority
@@ -496,42 +621,7 @@ export function serveEndpoint(
       throw new Error(`command "${cmd}" declares principal-route authorities; a service route never serves it (SPEC 13.21)`);
   }
   const identity: EpServeIdentity = { endpoint: serve.endpoint, instanceId: serve.instanceId, epoch: serve.epoch };
-  const e = endpointToken(identity.endpoint);
-  const iId = assertLifecycleToken(identity.instanceId, "instanceId");
-  const incarnationQueue = `${e}.${iId}.${identity.epoch}`;
-  const seen = new Set<string>();
-  const defs: ActiveDef[] = [];
-  for (const def of commands) {
-    assertCommandToken(def.command);
-    if (def.command === "describe")
-      throw new Error("describe is reserved and built from the serve artifact; a custom describe def would bypass the authorization seam (SPEC 13.7)");
-    if (seen.has(def.command)) throw new Error(`command "${def.command}" is served twice`);
-    seen.add(def.command);
-    const decl = serve.surface[def.command];
-    if (decl === undefined)
-      throw new Error(`command "${def.command}" is not granted by the serve artifact; the serve table is exactly the granted registered surface (SPEC 13.9)`);
-    if (decl.class !== "ephemeral")
-      throw new Error(`command "${def.command}" is registered class "${decl.class}": only ephemeral commands are rail-served, so a journal command takes NO rail def; journal work rides epj submissions (SPEC 13.4/13.5)`);
-    // §13.7 digest-bound validators: the def carries provenance-BRANDED compiled contracts
-    // (a structural {validate, closureDigest} pair refuses — an arbitrary validator cannot
-    // wear a registered digest), and their closure digests must EQUAL the verified registered
-    // declaration's, so the schema the caller pinned at describe time is the schema this
-    // boundary enforces.
-    const input = assertCompiledContract(def.contract?.input, `command "${def.command}" input contract`);
-    const output = assertCompiledContract(def.contract?.output, `command "${def.command}" output contract`);
-    if (input.closureDigest !== decl.inputDigest || output.closureDigest !== decl.outputDigest)
-      throw new Error(`command "${def.command}" compiled contracts ${input.closureDigest}/${output.closureDigest} do not equal the registered declaration ${decl.inputDigest}/${decl.outputDigest} (SPEC 13.7: the registered cluster document is the schema authority)`);
-    defs.push({
-      command: def.command,
-      class: decl.class,
-      digests: { input: decl.inputDigest, output: decl.outputDigest },
-      validate: { args: input.validate, output: output.validate },
-      targeted: decl.targeted,
-      targetModes: new Set(decl.modes),
-      governed: decl.traits.some((t) => GOVERNED_TRAIT_URNS.includes(t)),
-      handler: def.handler,
-    });
-  }
+  const { defs, seen } = activeDefs(serve, commands);
   // Exact coverage applies to the EPHEMERAL (rail-served) subset only: every ephemeral command
   // needs a def (a rail nobody serves is a construction bug), while journal commands stay in the
   // credential/descriptor surface but ride epj submissions, never a rail def — so a journal-only
@@ -614,9 +704,6 @@ export function serveEndpoint(
       throw new Error(`omitClassCommands names "${name}", which is not in this serve table`);
   }
 
-  const p = spacePrefix(space);
-  const subs: Subscription[] = [];
-  const pending = new Set<Promise<void>>();
   const needsDescribeContext = describe.public !== true;
   const steps: RouteSteps<ParsedEpRequest, EpServeContext, ActiveDef> = {
     parse: (subject) => {
@@ -665,11 +752,13 @@ export function serveEndpoint(
         await assertTargetCurrent(env, opts.resolveTarget);
       return obligations;
     },
-    context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits }) => {
+    context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits, beforeReply, prepareReply, requestBytes, publisherConnection }) => {
       const ctx: EpServeContext = {
-        identity, subject: parsed, request: env, receivedAtMonotonicMs,
+        identity, subject: parsed, requestSubject: subject, request: env, receivedAtMonotonicMs,
+        requestBytes,
+        ...(publisherConnection && { publisherConnection }),
         ...(obligations !== undefined ? { obligations } : {}),
-        replyFits,
+        replyFits, beforeReply, prepareReply,
       };
       if (def.command === "describe" && needsDescribeContext) {
         const observed = parseDescribeObservation(space, subject, original);
@@ -680,37 +769,121 @@ export function serveEndpoint(
       return ctx;
     },
     replySubject: (parsed) => deriveReplySubject(space, parsed, identity),
+    ...(opts.replyGate ? { finalReply: opts.replyGate } : {}),
+    ...(opts.beginWork ? { beginWork: opts.beginWork } : {}),
   };
 
-  for (const def of defs) {
-    const cmd = def.command;
-    const cb = (_err: unknown, msg: Pick<Msg, "subject" | "data" | "headers">) => {
-      if (carriesStoredProvenance(msg)) return;
-      const run = runRequest(nc, steps, () => def, msg).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
+  const { requests } = opts;
+  return subscribeEndpoint(nc, space, identity, defs, omitClass, steps, requests, opts.dedicated);
+}
+
+type EndpointServeOptions = NonNullable<Parameters<typeof serveEndpoint>[5]>;
+
+function subscribeEndpoint(nc: NatsConnection, space: string, identity: EpServeIdentity, defs: ActiveDef[],
+  omitClass: Set<string>, steps: RouteSteps<ParsedEpRequest, EpServeContext, ActiveDef>,
+  requests: EndpointServeOptions["requests"], dedicatedReader: EndpointServeOptions["dedicated"]): EpServeHandle {
+  const p = spacePrefix(space);
+  const e = endpointToken(identity.endpoint);
+  const iId = assertLifecycleToken(identity.instanceId, "instanceId");
+  const incarnationQueue = `${e}.${iId}.${identity.epoch}`;
+  const subs: Subscription[] = [];
+  const pending = new Set<Promise<void>>();
+  const from = requests?.nc ?? nc;
+  const dedicated = dedicatedReader && dedicatedEndpointDefs(dedicatedReader, requests, nc, defs);
+  let acceptingDedicated = false;
+  let refusal: Error | undefined;
+  const deliver = (def: ActiveDef, reader: NatsConnection, attributed: typeof requests) =>
+    (err: unknown, msg: Pick<Msg, "subject" | "data" | "headers">) => {
+      if (err) {
+        refusal ??= new EpEnvelopeError("permission-denied", `the broker refused a serve subscription for "${identity.endpoint}.${def.command}": ${(err as Error)?.message ?? String(err)}.`);
+        return;
+      }
+      if (reader === dedicated?.nc && (!acceptingDedicated || requestAccountBrokerFault(reader.info?.version))) return;
+      const input = attributedEndpointRequest(msg, def.command, attributed);
+      if (!input) return;
+      const finish = steps.beginWork?.();
+      const run = runRequest(nc, steps, () => def, input, reader).catch(() => { /* runRequest() reports via the reply */ }).finally(() => finish?.());
       pending.add(run);
       void run.finally(() => pending.delete(run));
     };
+  for (const def of defs) {
+    const cmd = def.command;
+    const cb = deliver(def, from, requests);
     // Both rails per command (SPEC 13.15): the legacy `ep` and the issued `ep.v1`, each with the
     // same three shapes. The parsed subject carries which one a request rode; the handler reads
     // it off `ctx.subject.rail`, never off the body.
     for (const rail of ["ep", `ep.${EP_RAIL_V1}`]) {
       if (!omitClass.has(cmd))
-        subs.push(nc.subscribe(`${p}.${rail}.one.${e}.${cmd}.>`, { queue: epClassQueueGroup(identity.endpoint), callback: cb }));
-      subs.push(nc.subscribe(`${p}.${rail}.all.${e}.${cmd}.>`, { queue: incarnationQueue, callback: cb }));
-      subs.push(nc.subscribe(`${p}.${rail}.inst.${e}.${iId}.${cmd}.>`, { queue: incarnationQueue, callback: cb }));
+        subs.push(from.subscribe(`${p}.${rail}.one.${e}.${cmd}.>`, { queue: epClassQueueGroup(identity.endpoint), callback: cb }));
+      subs.push(from.subscribe(`${p}.${rail}.all.${e}.${cmd}.>`, { queue: incarnationQueue, callback: cb }));
+      subs.push(from.subscribe(`${p}.${rail}.inst.${e}.${iId}.${cmd}.>`, { queue: incarnationQueue, callback: cb }));
+    }
+  }
+  const dedicatedSubs: Subscription[] = [];
+  if (dedicated && requests) {
+    for (const def of dedicated.defs) {
+      const callback = deliver(def, dedicated.nc, requests);
+      for (const subject of requestClassCommandSubjects(space, { endpoint: identity.endpoint, command: def.command }))
+        dedicatedSubs.push(dedicated.nc.subscribe(subject, { queue: epClassQueueGroup(identity.endpoint), callback }));
     }
   }
 
   return {
+    async bound() {
+      await from.flush();
+      if (dedicated) await dedicated.nc.flush();
+      if (refusal !== undefined) throw refusal;
+      acceptingDedicated = true;
+    },
     async stop() {
+      acceptingDedicated = false;
       // No new deliveries. A drain settles on the server's PONG, and nats-core rejects no pending
       // flush when the connection closes, so a close mid-drain would strand stop() forever: each
       // drain is bounded by the connection's own closed() instead.
-      const gone = nc.closed().then(() => undefined);
+      const gone = from.closed().then(() => undefined);
       await Promise.all(subs.map((s) => Promise.race([s.drain().catch(() => undefined), gone])));
+      if (dedicated) {
+        const stopped = dedicated.nc.closed().then(() => undefined);
+        await Promise.all(dedicatedSubs.map(sub => Promise.race([sub.drain().catch(() => undefined), stopped])));
+      }
       await Promise.allSettled([...pending]); // in-flight handlers finish before "stopped"
     },
   };
+}
+
+function dedicatedEndpointDefs(dedicated: NonNullable<EndpointServeOptions["dedicated"]>, requests: EndpointServeOptions["requests"],
+  nc: NatsConnection, native: ActiveDef[]): { nc: NatsConnection; defs: ActiveDef[] } {
+  if (!requests || dedicated.nc === nc || dedicated.nc === requests.nc)
+    throw new Error("dedicated class requests require a separate attributed request reader");
+  const fault = requestAccountBrokerFault(dedicated.nc.info?.version);
+  if (fault) throw new Error(fault);
+  const used = new Set<string>();
+  const defs = dedicated.commands.map(({ command, handler }) => {
+    const original = native.find(def => def.command === command);
+    const alias = assertCommandToken(`live-${command}`);
+    if (!original || original.command === "describe" || original.targeted || original.governed ||
+        typeof handler !== "function" || used.has(alias) || native.some(def => def.command === alias))
+      throw new Error(`cannot bind the dedicated class alias for ${command}`);
+    used.add(alias);
+    return { ...original, command: alias, handler };
+  });
+  return { nc: dedicated.nc, defs };
+}
+
+function attributedEndpointRequest(
+  msg: Pick<Msg, "subject" | "data" | "headers">, command: string, requests: NonNullable<Parameters<typeof serveEndpoint>[5]>["requests"],
+): IncomingEndpointRequest | undefined {
+  if (!requests) return carriesStoredProvenance(msg) ? undefined : msg;
+  const stated = statedPublisher(msg.headers, requests.dataAccount);
+  const parsed = parseEpSubject(msg.subject);
+  if ("refused" in stated || parsed?.plane !== "request" || principalKey(parsed.caller.owner, parsed.caller.actor).key !== stated.principal) {
+    requests.onRefused(command, "refused" in stated ? stated.refused : "its publisher is not the caller it names");
+    return undefined;
+  }
+  requests.onStated?.();
+  if (carriesStoredProvenance(msg)) return undefined;
+  const publisherConnection = statedPublisherConnection(msg.headers, requests.dataAccount);
+  return publisherConnection ? { subject: msg.subject, data: msg.data, publisherConnection } : msg;
 }
 
 // ---- the principal route (SPEC 13.21) -----------------------------------------------------------
@@ -750,6 +923,37 @@ interface PrincipalDef extends ServedCommand<EpPrincipalServeContext> {
   authorities: ReadonlySet<string>;
 }
 
+let legacyNativeOutput: CompiledContract | undefined;
+
+/** Old owners still pin the original closed native-controls output. Strip only persistence, and
+ *  only after validating the current shape, so the legacy projection cannot hide a connector fault. */
+function legacyNativeControls(defs: readonly PrincipalDef[], endpoint: string, cluster: ClusterDocument): PrincipalDef | undefined {
+  if (endpoint !== AGENT_ENDPOINT || cluster.urn !== AGENT_CLUSTER_URN) return undefined;
+  const current = defs.find(def => def.command === AGENT_CMD_NATIVE_CONTROLS);
+  const digests = current?.digests;
+  if (!current || !digests || digests.output !== singleDocumentClosure(AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA).closureDigest) return undefined;
+  const output = legacyNativeOutput ??= compileContract({ root: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA });
+  return {
+    ...current,
+    digests: { input: digests.input, output: output.closureDigest },
+    validate: { args: current.validate.args, output: output.validate },
+    projectOutput(data) {
+      assertOutputValid(current.validate.output, data);
+      const page = data as NativeControlsOutput;
+      return page.kind === "mcp" ? {
+        ...page,
+        items: page.items.map(row => ({ ...row, actions: row.actions.map(({ persistence: _persistence, ...offer }) => offer) })),
+      } : page;
+    },
+  };
+}
+
+function principalPreviousInput(endpoint: string, cluster: ClusterDocument, command: string): CompiledContract | undefined {
+  if (endpoint === AGENT_ENDPOINT && cluster.urn === AGENT_CLUSTER_URN && cluster.revision >= 14 && command === AGENT_CMD_TURN_NOW)
+    return turnNowTextContract().input;
+  return undefined;
+}
+
 /** One subscription of a process to its own principal-route subject. */
 export interface EpPrincipalServeHandle {
   /** The subject this process serves. */
@@ -768,34 +972,20 @@ export interface EpPrincipalServeHandle {
   stop(): Promise<void>;
 }
 
-/**
- * Serve a principal's own command set on the principal route (SPEC 13.21), on one connection.
- * `Endpoint.servePrincipal` is the entry point an agent uses: it adds the refusals for an open mesh
- * and a static credential, re-binds on every replaced connection and owns the presence field.
+/** The table {@link servePrincipalRoute} serves, built and checked against the cluster before the
+ *  route subscribes.
  *
- * The cluster is a core constant, not a registration: construction parses it and refuses a command
- * that declares no `authorities`, one that is not ephemeral, one with a governed trait (this route
- * has no governed gate), and a set of defs that is not exactly the cluster's commands with compiled
- * contracts equal to the declared digests. `describe` is built here: it answers the cluster inline,
- * the same answer for every caller, and admits every authority word.
- *
- * The subscription is this process's own head with no queue group. Each request runs the shared
- * pipeline: a head that is not this process is dropped with no reply, the subject's authority word
- * MUST be one the command declares (`permission-denied`), and the reply goes to the subject derived
- * from this process and the parsed caller, never to a transport reply field.
- *
- * Stopping aborts every handler's `signal` and waits for each handler in flight until its request's
- * `deadlineMs` has passed since the request arrived, and no longer: the caller has stopped waiting
- * by then. The route refuses a `deadlineMs` over 30 s, so stop waits at most 30 s. A reply that comes
- * later is dropped.
- */
-export function servePrincipalRoute(
-  nc: NatsConnection,
-  space: string,
+ *  The cluster is a core constant, not a registration: this parses it and refuses a command that
+ *  declares no `authorities`, one that is not ephemeral, one with a governed trait (the route has no
+ *  governed gate), and a set of defs that is not exactly the cluster's commands with compiled
+ *  contracts equal to the declared digests. `describe` is built here: it answers the cluster inline,
+ *  the same answer for every caller, and admits every authority word. Every disagreement between the
+ *  declaration and the defs is a construction bug and throws, so the live route below holds a table
+ *  it can trust. */
+function principalServeTable(
   self: EpPrincipal,
   serve: { endpoint: string; cluster: ClusterDocument; handlers: EpPrincipalCommandDef[] },
-): EpPrincipalServeHandle {
-  const filter = epPrincipalServeFilter(space, serve.endpoint, self);
+): { byCommand: Map<string, PrincipalDef>; legacyNative: PrincipalDef | undefined } {
   const cluster = parseClusterDocument(serve.cluster);
   const declared = new Map(cluster.commands.map((c) => [c.name, c]));
   for (const c of cluster.commands) {
@@ -823,6 +1013,7 @@ export function servePrincipalRoute(
     defs.push({
       command: def.command, class: "ephemeral",
       digests: { input: decl.inputDigest, output: decl.outputDigest },
+      previousInput: principalPreviousInput(serve.endpoint, cluster, def.command),
       validate: { args: input.validate, output: output.validate },
       authorities: new Set(decl.authorities),
       handler: def.handler,
@@ -851,7 +1042,17 @@ export function servePrincipalRoute(
     authorities: new Set(EP_PRINCIPAL_AUTHORITIES),
     handler: () => answer,
   });
-  const byCommand = new Map(defs.map((d) => [d.command, d]));
+  return { byCommand: new Map(defs.map((d) => [d.command, d])), legacyNative: legacyNativeControls(defs, serve.endpoint, cluster) };
+}
+
+export function servePrincipalRoute(
+  nc: NatsConnection,
+  space: string,
+  self: EpPrincipal,
+  serve: { endpoint: string; cluster: ClusterDocument; handlers: EpPrincipalCommandDef[] },
+): EpPrincipalServeHandle {
+  const filter = epPrincipalServeFilter(space, serve.endpoint, self);
+  const { byCommand, legacyNative } = principalServeTable(self, serve);
 
   const steps: RouteSteps<ParsedEpPrincipalRequest, EpPrincipalServeContext, PrincipalDef> = {
     parse: (subject) => {
@@ -890,7 +1091,7 @@ export function servePrincipalRoute(
     callback: (err, msg) => {
       if (err) {
         if (refusal === undefined) {
-          refusal = new EpEnvelopeError("permission-denied", `the broker refused this process's subscription to its principal-route subject "${filter}": ${err.message}. The credential holds no serve row for it, which a credential minted before the rows existed does not; reconnect after the auth service runs a release that mints them (SPEC 13.21)`);
+          refusal = new EpEnvelopeError("permission-denied", `the broker refused this process's subscription to its principal-route subject "${filter}": ${err.message}. The credential holds no serve row for it, as one minted before the rows existed does not. On a space where people sign in, reconnect after the auth service runs a release that mints them; on a static space, respawn the agent, since a new incarnation's credential carries them (SPEC 13.21)`);
           markRefused(refusal);
         }
         return;
@@ -905,7 +1106,10 @@ export function servePrincipalRoute(
           return steps.context(a);
         },
       };
-      const run = runRequest(nc, timed, (parsed) => byCommand.get(parsed.command), msg).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
+      const run = runRequest(nc, timed, (parsed, env) => {
+        if (legacyNative && parsed.command === legacyNative.command && env.op.outputDigest === legacyNative.digests?.output) return legacyNative;
+        return byCommand.get(parsed.command);
+      }, msg).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
       pending.set(run, entry);
       void run.finally(() => pending.delete(run));
     },

@@ -16,9 +16,10 @@
  * or a tool result.
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, openSync, readlinkSync, readSync } from "node:fs";
-import { basename, isAbsolute, resolve } from "node:path";
+import { closeSync, lstatSync, openSync, readlinkSync, readSync, statSync } from "node:fs";
+import { basename, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
 import { createInterface } from "node:readline";
+import type { CodexThreadFacts } from "@cotal-ai/connector-core";
 import { findRollout } from "./agui-rollout.js";
 
 const RPC_MS = 15_000;
@@ -27,23 +28,65 @@ const LIST_PAGE = 100;
 const META_BYTES = 256 * 1024;
 
 /** What Codex records about the thread a call came from. */
-export interface CodexThreadFacts {
-  id: string;
-  /** The thread's rollout file, or undefined for a thread Codex does not persist. */
-  path?: string;
-  cwd: string;
-}
+export type { CodexThreadFacts } from "@cotal-ai/connector-core";
 
 interface Queued { id: string; clientUserMessageId: string }
+
+class CodexRpcRefusal extends Error {
+  constructor(readonly kind: "method-unavailable" | "internal-error" | "other") {
+    super("Codex refused the request");
+  }
+}
+
+/** Codex answered with an error: the request changed nothing. */
+export function isCodexRefusal(error: unknown): boolean {
+  return error instanceof Error && error.cause instanceof CodexRpcRefusal;
+}
+
+function hasRpcRefusal(error: unknown, kind: CodexRpcRefusal["kind"]): boolean {
+  return error instanceof Error && error.cause instanceof CodexRpcRefusal && error.cause.kind === kind;
+}
+
+/** A literal " (deleted)" filename is valid if it still names the running image. */
+function namesLinuxImage(bin: string, exe: string): boolean {
+  try {
+    const running = statSync(exe, { bigint: true });
+    const named = lstatSync(bin, { bigint: true });
+    return named.dev === running.dev && named.ino === running.ino;
+  } catch { return false; }
+}
 
 /** The executable of the Codex process that launched this server. The plugin's server is that
  *  process's direct child, so its own binary, and so its own queue semantics, answer for it. */
 export function codexParentBinary(ppid: number = process.ppid): string {
+  const linuxExe = process.platform === "linux" ? `/proc/${ppid}/exe` : undefined;
   let bin: string;
-  if (process.platform === "linux") bin = readlinkSync(`/proc/${ppid}/exe`);
+  if (linuxExe) bin = readlinkSync(linuxExe);
   else if (process.platform === "darwin") bin = execFileSync("ps", ["-o", "comm=", "-p", String(ppid)], { encoding: "utf8", timeout: 5_000 }).trim();
+  else if (process.platform === "win32") bin = windowsImage(ppid);
   else throw new Error(`Cotal cannot wake a Codex conversation on ${process.platform}`);
-  if (!isAbsolute(bin) || !/^codex/.test(basename(bin))) throw new Error("this Cotal server was not started by Codex");
+  const name = basename(bin);
+  const codex = process.platform === "win32" ? name.toLowerCase() === "codex.exe" : /^codex/.test(name);
+  if (!isAbsolute(bin) || !codex) throw new Error("this Cotal server was not started by Codex");
+  if (linuxExe && bin.endsWith(" (deleted)") && !namesLinuxImage(bin, linuxExe))
+    throw new Error("Codex was updated or moved while this conversation was open. Restart Codex and reopen this conversation.");
+  return bin;
+}
+
+/** The image path of process `pid`, from PowerShell's CIM query. Windows offers Node no other
+ *  supported way to read another process's path. It costs about 0.3 s warm and several seconds on
+ *  a cold machine, and runs once, when the conversation first connects. */
+function windowsImage(pid: number): string {
+  const powershell = join(process.env.SystemRoot || process.env.windir || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  let out: string;
+  try {
+    out = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}').ExecutablePath`],
+      { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+  } catch {
+    throw new Error("Cotal could not ask Windows which program started this server: PowerShell's Get-CimInstance Win32_Process failed");
+  }
+  const bin = out.trim();
+  if (!bin) throw new Error("Windows reports no program for the process that started this server");
   return bin;
 }
 
@@ -51,7 +94,10 @@ export function codexParentBinary(ppid: number = process.ppid): string {
  *  finds that same file and its first record is that thread's own session record. */
 function checkRollout(codexHome: string, threadId: string, reported: string): string {
   const found = findRollout(codexHome, threadId);
-  if (!found || resolve(found) !== resolve(reported)) throw new Error("Codex's record of this conversation is not in its own home");
+  // Codex on Windows may report the extended-length spelling. Derive that spelling from
+  // the file we found, not from caller input; still open only the result of the trusted walk.
+  if (!found || (resolve(found) !== resolve(reported) && toNamespacedPath(resolve(found)) !== reported))
+    throw new Error("Codex's record of this conversation is not in its own home");
   const fd = openSync(found, "r");
   let first: string;
   try {
@@ -68,7 +114,7 @@ export class CodexController {
   private child?: ChildProcess;
   private ready?: Promise<void>;
   private next = 0;
-  private readonly waiting = new Map<number, { resolve: (r: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  private readonly waiting = new Map<number, { method: string; resolve: (r: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** One queue change per thread at a time, so a read-then-add cannot race another. */
   private readonly serial = new Map<string, Promise<unknown>>();
 
@@ -78,7 +124,9 @@ export class CodexController {
     if (this.ready) return this.ready;
     const env: NodeJS.ProcessEnv = { ...this.o.env, CODEX_HOME: this.o.codexHome };
     for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
-    const child = spawn(this.o.bin, ["app-server"], { env, stdio: ["pipe", "pipe", "ignore"] });
+    // A Codex that starts with plugins on updates those of its home. That removes the version of a plugin which the
+    // person's own Codex, running on the same home, has loaded.
+    const child = spawn(this.o.bin, ["app-server", "-c", "features.plugins=false"], { cwd: this.o.codexHome, env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     this.child = child;
     const fail = (error: Error) => {
       if (this.child !== child) return;
@@ -90,18 +138,30 @@ export class CodexController {
     child.on("close", () => fail(new Error("the Codex controller exited")));
     child.stdin!.on("error", () => {});
     createInterface({ input: child.stdout! }).on("line", (line) => {
-      let m: { id?: number; result?: unknown; error?: unknown };
+      let m: { id?: number; result?: unknown; error?: { code?: unknown; message?: unknown } | null };
       try { m = JSON.parse(line); } catch { return; }
       const w = typeof m.id === "number" ? this.waiting.get(m.id) : undefined;
       if (!w) return;
       this.waiting.delete(m.id!);
       clearTimeout(w.timer);
-      if (m.error !== undefined) w.reject(new Error("Codex refused the request"));
-      else w.resolve(m.result);
+      if (m.error !== undefined) {
+        // Keep only the JSON-RPC classifications used for recovery, never the native error text.
+        const { code, message } = m.error ?? {};
+        // Codex answers -32600 and "unknown variant `<method>`" to a method that its version doesn't have.
+        const unknown = code === -32601 || (code === -32600 && typeof message === "string" && message.includes(`unknown variant \`${w.method}\``));
+        w.reject(new CodexRpcRefusal(unknown ? "method-unavailable" : code === -32603 ? "internal-error" : "other"));
+      } else w.resolve(m.result);
     });
     this.ready = this.send("initialize", { clientInfo: { name: "cotal", title: "Cotal", version: "1" }, capabilities: { experimentalApi: true } })
-      .then(() => { child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", method: "initialized" })}\n`); });
-    this.ready.catch(() => {});
+      .then(() => { child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", method: "initialized" })}\n`); })
+      .catch((error: Error) => {
+        // A failed handshake can leave the child alive. Retire this transport so the next call can initialize.
+        if (this.child === child) {
+          fail(error);
+          child.kill("SIGTERM");
+        }
+        throw error;
+      });
     return this.ready;
   }
 
@@ -111,7 +171,7 @@ export class CodexController {
     const id = ++this.next;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.waiting.delete(id); reject(new Error(`Codex did not answer ${method}`)); }, RPC_MS);
-      this.waiting.set(id, { resolve, reject, timer });
+      this.waiting.set(id, { method, resolve, reject, timer });
       child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     });
   }
@@ -119,7 +179,13 @@ export class CodexController {
   private async call(method: string, params: unknown): Promise<Record<string, unknown>> {
     await this.start();
     try { return (await this.send(method, params)) as Record<string, unknown>; }
-    catch (e) { throw new Error(`${(e as Error).message} (${method})`); }
+    catch (e) { throw new Error(`${(e as Error).message} (${method})`, { cause: e }); }
+  }
+
+  /** One native-control request for a connected conversation (native-connected.ts allows the
+   *  methods). Codex's error answer rejects with a cause {@link isCodexRefusal} recognizes. */
+  native(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.call(method, params);
   }
 
   /** The thread as Codex records it, with its rollout checked to be its own, in this home. */
@@ -152,14 +218,22 @@ export class CodexController {
   /** Refuse unless this Codex serves the queue for the thread. */
   async supported(threadId: string): Promise<void> {
     try { await this.list(threadId); }
-    catch { throw new Error("this Codex cannot queue a turn for this conversation; update Codex to a release with thread/queue/add"); }
+    catch (error) {
+      if (hasRpcRefusal(error, "method-unavailable"))
+        throw new Error("this Codex cannot queue a turn for this conversation; update Codex to a release with thread/queue/add");
+      throw new Error("Codex could not read this conversation's queue; retry cotal_connect in the same conversation");
+    }
   }
 
   /** Queue `text` under `key` unless a submission with that key is already waiting. True when this
-   *  call queued it. */
+   *  call queued it. Retry an internal error only on the read before submission. */
   offer(threadId: string, key: string, text: string): Promise<boolean> {
     return this.alone(threadId, async () => {
-      if ((await this.list(threadId)).some((q) => q.clientUserMessageId.startsWith(key))) return false;
+      const waiting = await this.list(threadId).catch((error: unknown) => {
+        if (!hasRpcRefusal(error, "internal-error")) throw error;
+        return this.list(threadId);
+      });
+      if (waiting.some((q) => q.clientUserMessageId.startsWith(key))) return false;
       await this.call("thread/queue/add", { threadId, clientUserMessageId: `${key}${Date.now().toString(36)}`, input: [{ type: "text", text }] });
       return true;
     });

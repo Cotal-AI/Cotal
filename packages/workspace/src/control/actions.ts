@@ -8,9 +8,10 @@
 // Every refusal comes back as a `{ok:false, error}` the status line can show. The THROWING resolve
 // form is used throughout (`onRefusal: "throw"`): the CLI commands' default prints a sentence and
 // exits the process, which inside a TUI would blank the screen mid-session.
-import { assertValidChannel, clearChannel, isConcreteChannel } from "@cotal-ai/core";
+import { assertValidChannel, clearChannel, isConcreteChannel, purgeFailureText } from "@cotal-ai/core";
 import { connectOrThrow, userViewAuth, type ConnectFlags } from "../connect.js";
 import { resolveControlTarget } from "../control-target.js";
+import { staticLabelPurgerCreds } from "../static-label-purger.js";
 import { askManager, scatterManager, START_TIMEOUT_MS, type ControlClient, type ManagerPin, type ManagerReply } from "./manager.js";
 import { locateSeat, seatMissRefusal, seatNotFoundMessage } from "./seat.js";
 
@@ -47,19 +48,21 @@ export type ControlOp = keyof typeof OPS;
  *  click), an open mesh connects bare. No manager involved. The name must be the one the mesh
  *  uses, concrete and valid: a wildcard is refused (it would purge channels the operator did not
  *  name) and a name the wire would rewrite is refused rather than quietly rewritten. */
-export async function deleteChannel(ctx: ControlCtx, channel: string): Promise<{ ok: true; purged: number } | { ok: false; error: string }> {
+export async function deleteChannel(ctx: ControlCtx, channel: string): Promise<{ ok: true; purged: number; displayLabels: Awaited<ReturnType<typeof clearChannel>>["displayLabels"] } | { ok: false; error: string }> {
   try {
     assertValidChannel(channel);
     if (!isConcreteChannel(channel)) return { ok: false, error: `"${channel}" is a wildcard, not a deletable channel` };
     const conn = await connectOrThrow(ctx, "channel-purger");
+    const target = { servers: conn.server, space: conn.space, tls: conn.tls, channel };
     const r = conn.bearer
       ? await userViewAuth(conn, "channel-purger").then((p) =>
-          clearChannel({ servers: conn.server, space: conn.space, channel, bearer: p.bearer, sentinelCreds: p.sentinelCreds }),
+          clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: conn.bearer }),
         )
-      : await clearChannel({ servers: conn.server, space: conn.space, channel, creds: conn.creds });
-    return { ok: true, purged: r.purged };
+      : await clearChannel({ ...target, creds: conn.creds,
+          staticLabelCreds: await staticLabelPurgerCreds(conn) });
+    return { ok: true, purged: r.purged, displayLabels: r.displayLabels };
   } catch (e) {
-    return { ok: false, error: (e as Error).message };
+    return { ok: false, error: purgeFailureText(e) };
   }
 }
 
@@ -120,10 +123,11 @@ const BEARER_INSTANCE = "owner";
  *  usable: a caller holding state across polls can replace exactly the instances that spoke and
  *  keep only what a silent one last said, which neither a merged list nor a flat rebuild allows.
  *  `cotal ps` prints a silent instance rather than dropping it, and the console must not be the
- *  one surface that quietly answers a narrower question than the one asked. */
+ *  one surface that quietly answers a narrower question than the one asked. A failure's
+ *  `noLiveManager` says the registry was read and lists no live manager, as the scatter reports it. */
 export type PsReply =
   | { ok: true; rows: ManagedRow[]; silent: string[]; gone: string[]; failed: { instanceId: string; error: string }[]; answered: { instanceId: string; rows: ManagedRow[] }[] }
-  | { ok: false; error: string };
+  | { ok: false; error: string; noLiveManager?: true };
 
 /** Fold one ps answer into the rows held per manager instance, which is the only shape that can
  *  both DROP a despawned seat and KEEP a quiet manager's seats.

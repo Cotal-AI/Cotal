@@ -1,0 +1,3 @@
+# The agent's read-back store of what its owner sent, with no broker: one whole list of at most 128
+# items, eviction of ended items oldest first, the cut detail and its marks, and the seq reserve.
+smoke:sent-store

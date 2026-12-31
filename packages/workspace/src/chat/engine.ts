@@ -173,7 +173,9 @@ export class ParticipantEngine {
         this.byId.delete(k);
         this.markHandled(k);
       }
-      p.ack();
+      // A refused ack leaves the copy unacknowledged. Its redelivery is acknowledged on arrival because
+      // the id is handled, except for an empty id, which is never a dedup key.
+      try { p.ack(); } catch { /* not acknowledged, redelivered under the broker's policy */ }
     }
   }
 

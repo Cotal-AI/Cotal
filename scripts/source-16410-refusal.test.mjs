@@ -57,6 +57,14 @@ for (const row of source16410Refusals) {
       v => { v.update.signal = 'SIGKILL'; },
       v => { v.update.timeout = !v.update.timeout; },
     ]) { const changed = structuredClone(value); change(changed); assert.throws(() => matchSource16410Refusal(changed)); }
+    const fixedBound = 'waiting up to 120s for Cotal 1.2.3 and its hosted Managers before the continuity check';
+    const progressBound = 'waiting for Cotal 1.2.3 and its hosted Managers before the continuity check (120s without progress)';
+    const renewed = structuredClone(value);
+    renewed.update.stdout = renewed.update.stdout.replace(fixedBound, progressBound);
+    assert.equal(matchSource16410Refusal(renewed).passed, true);
+    for (const stdout of [renewed.update.stdout.replace('(120s without progress)', '(121s without progress)'), renewed.update.stdout.replace(progressBound, `${progressBound}\nmachine daemon: ${fixedBound}`)]) {
+      assert.throws(() => matchSource16410Refusal({...renewed, update: {...renewed.update, stdout}}));
+    }
     if (row.trailer) {
       for (const stderr of [row.trailer + 'extra', row.trailer.replace('Next', 'Changed'), '']) {
         assert.throws(() => matchSource16410Refusal({...value, update: {...value.update, stderr}}));

@@ -75,9 +75,32 @@ const started = (...args: string[]): Started => {
   running.push(run);
   return run;
 };
+/** A join has printed that it is up. The member list can show it first: while a blocking `cotal()` runs, nothing reads its text. */
+const holding = (join: Started) => until(() => join.out.includes("holding presence"), 30_000);
 const records = (out: string) => out.split("\n").filter((line) => line.startsWith('{"schemaVersion"')).map((line) => JSON.parse(line) as StreamRecord);
 /** What a change is: whether the feed has a census, and who it observed how. */
 const shape = (data: Census) => JSON.stringify([data.asOf !== null, data.members.map(({ id, name, live, durable }) => [id, name, live, durable])]);
+
+async function checkHistoryObserver(): Promise<void> {
+  const observerCreds = join(base, "history-reader.creds");
+  const minted = cotal("auth", "mint", "history_reader", "--provision", "--allow-subscribe", "general", "--out", observerCreds, "--json");
+  check("a provisioned agent credential can read #general", minted.status === 0, minted.out);
+  if (minted.status !== 0) return;
+  const read = started("history", "general", "--creds", observerCreds, "--follow", "--json");
+  try {
+    check("history follow starts on the joined channel", await until(() => records(read.out).some((r) => r.type === "snapshot"), 30_000), read.out);
+    const openedAt = Date.now();
+    check("a post is stored while history follows", cotal("send", "-c", "general", "history follow membership probe").status === 0);
+    check("the history observer receives the new post", await until(() => records(read.out).some((r) => r.type === "event" && JSON.stringify(r.data).includes("history follow membership probe")), 30_000), read.out);
+    let observed: Census | undefined;
+    const fresh = await until(() => ((observed = census("general"))?.asOf ?? 0) >= openedAt, 30_000);
+    check("a fresh census shows the real join and no history observer", fresh && observed?.members.length === 1
+      && observed.members[0]?.name === "anna" && observed.members[0]?.live === true, observed);
+  } finally {
+    read.child.kill("SIGINT");
+    await read.exited;
+  }
+}
 
 let up = false;
 try {
@@ -119,7 +142,7 @@ try {
   check("the feed observes anna on #general and bert on #lounge", seen);
   check("a bare join establishes durable membership without replay", joinedMember("general", "anna")?.durable === true, anna.out);
   check("a bare join establishes the default durable policy on an unregistered channel", joinedMember("lounge", "bert")?.durable === true, bert.out);
-  check("bare durable joins do not retry a missing read ACL", !/no read ACL|boot durable self-join not yet established/.test(anna.out + bert.out), anna.out + bert.out);
+  check("bare durable joins do not retry a missing read ACL", await holding(anna) && await holding(bert) && !/no read ACL|boot durable self-join not yet established/.test(anna.out + bert.out), anna.out + bert.out);
 
   console.log("\nA. a name the space does not have");
   const unknown = cotal("channel", "members", "nosuch", "--json");
@@ -140,6 +163,7 @@ try {
   const general = cotal("channel", "members", "general");
   check("#general lists anna and offers to follow it in the resolved space",
     general.status === 0 && general.out.includes("anna") && general.out.includes(`cotal ch members general --space ${SPACE} --follow`), general.out.slice(-600));
+  await checkHistoryObserver();
 
   const inferredInventory = cotal("channel", "--plain");
   check("the channel inventory suggests the resolved space even when none is passed",
@@ -147,8 +171,9 @@ try {
 
   check("a leading hyphen is valid in a channel name", cotal("channel", "set", "#-audit", "--desc", "Dash-prefixed channel").status === 0);
   const dashShow = cotal("channel", "show", "#-audit", "--plain");
+  const dashHistory = process.platform === "win32" ? '"#-audit"' : "'#-audit'";
   check("channel show spells a dash-prefixed channel as a shell-safe operand",
-    dashShow.status === 0 && dashShow.out.includes("cotal ch members '#-audit' ") && dashShow.out.includes("cotal history '#-audit' "), dashShow.out);
+    dashShow.status === 0 && dashShow.out.includes("cotal ch members '#-audit' ") && dashShow.out.includes(`cotal history ${dashHistory} `), dashShow.out);
   const dashMembers = cotal("ch", "members", "#-audit", "--plain");
   check("the suggested member read succeeds and its follow command keeps the operand safe",
     dashMembers.status === 0 && dashMembers.out.includes(`cotal ch members '#-audit' --space ${SPACE} --follow`), dashMembers.out);
@@ -165,6 +190,17 @@ try {
   const removed = confirm ? cotal(...confirm.split(" ").map((word) => word.replace(/^'|'$/g, ""))) : undefined;
   check("the suggested confirmation removes the same channel with a JSON receipt",
     removed?.status === 0 && JSON.parse(removed.stdout).result?.removed === true, removed?.out);
+
+  const plainTarget = ["--space", SPACE, "--server", SERVER];
+  const plainCard = cotal("channel", "set", "plain.retry", "--desc", "Confirmation fixture", ...plainTarget, "--json");
+  const askedPlain = cotal("channel", "remove", "plain.retry", ...plainTarget, "--plain");
+  const retry = askedPlain.out.match(/confirm with `(?:pnpm )?cotal ([^`]+)`/)?.[1];
+  const confirmed = retry ? cotal(...retry.split(" ")) : undefined;
+  check("the suggested removal confirmation preserves --plain and gives a plain receipt",
+    plainCard.status === 0 && askedPlain.status === 1 && askedPlain.stdout === "" && askedPlain.out.includes("USAGE_INVALID")
+      && retry === `channel remove plain.retry ${plainTarget.join(" ")} --yes --plain`
+      && confirmed?.status === 0 && /^Channel removed - #plain\.retry$/m.test(confirmed.stdout),
+    { saved: plainCard.out, refused: askedPlain.out, confirmed: confirmed?.out });
 
   const other = join(base, "other");
   mkdirSync(other, { mode: 0o700 });
@@ -197,7 +233,8 @@ try {
         && suggestedShow?.status === 0 && suggestedShow.stdout.includes(`Mesh: ${SPACE}`)
         && /Description:\s+General talk/.test(suggestedShow.stdout), { inventory: inventory.out, show: suggestedShow?.out });
     const card = cotal("channel", "show", "archive", ...target, "--plain");
-    const history = card.stdout.includes(`cotal history '#archive' ${scope}`) ? cotal("history", "#archive", ...target, "--json") : undefined;
+    const archiveWord = process.platform === "win32" ? '"#archive"' : "'#archive'";
+    const history = card.stdout.includes(`cotal history ${archiveWord} ${scope}`) ? cotal("history", "#archive", ...target, "--json") : undefined;
     check("the suggested history read uses the inspected space, broker and credential",
       card.status === 0 && history?.status === 0 && history.stdout.includes('"text":"kept"'), { card: card.out, history: history?.out });
     const members = card.stdout.includes(`cotal ch members archive ${scope}`) ? cotal("ch", "members", "archive", ...target, "--plain") : undefined;
@@ -249,7 +286,7 @@ try {
   const dana = started("join", "--name", "dana", "--channel", "team.chat");
   const liveJoin = await until(() => joinedMember("team.chat", "dana")?.live === true, 90_000);
   check("a bare join on a live channel has no durable membership", liveJoin && joinedMember("team.chat", "dana")?.durable === false, dana.out);
-  check("a bare live join has no durable self-join warning", !/no read ACL|boot durable self-join not yet established/.test(dana.out), dana.out);
+  check("a bare live join has no durable self-join warning", await holding(dana) && !/no read ACL|boot durable self-join not yet established/.test(dana.out), dana.out);
   const fernCreds = join(base, "fern.creds");
   const minted = envelope(cotal("auth", "mint", "fern", "--provision", "--allow-subscribe", "team.>", "--allow-publish", "team.build", "--out", fernCreds, "--json").stdout) as
     { result?: { lifecycleUid?: string } } | undefined;
@@ -258,7 +295,7 @@ try {
   const fern = started("join", "--creds", fernCreds, "--lifecycle-uid", fernUid, "--space", SPACE, "--name", "fern", "--channel", "team.>");
   const member = (channel: string) => census(channel)?.members.find((m) => m.name === "fern");
   const online = await until(() => member("team.build")?.durable === true && member("team.chat")?.live === true, 90_000);
-  check("provisioned fern starts a headless join on the channel family", fern.out.includes("holding presence"), fern.out);
+  check("provisioned fern starts a headless join on the channel family", await holding(fern), fern.out);
   const build = member("team.build"), chat = member("team.chat");
   check("while connected, fern is a live and durable member of #team.build", online && build?.live === true && build.durable === true, { build, out: fern.out });
   check("while connected, fern is a live member of #team.chat with no stored copies", chat?.live === true && chat.durable === false, { chat, out: fern.out });

@@ -22,14 +22,16 @@
  * `service logs` on a log this account cannot read is refused PERMISSION_DENIED with a chmod step,
  * and `--follow` ends with that refusal as its error record.
  * A saved service with no recorded instance instead points to a read-only status command.
+ * An explicit instance miss in `status` or `logs` identifies the target and points to inventory.
  *
  * Run: pnpm smoke:service-target-hint
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { canonicalLocalProcessPath, MANAGER_PIDFILE } from "@cotal-ai/workspace";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -39,6 +41,11 @@ if (!existsSync(BIN)) {
 
 const { check, finish } = createSuite();
 const home = mkdtempSync(join(tmpdir(), "cotal-service-hint-"));
+// A service refuses a program that other accounts can write, which is what a hosted runner's own Node is.
+const bin = join(realpathSync(home), "bin"), node = join(bin, "node");
+mkdirSync(bin);
+copyFileSync(process.execPath, node);
+chmodSync(node, 0o700);
 const neutral = join(home, "neutral");
 mkdirSync(neutral);
 mkdirSync(join(home, ".cotal"), { mode: 0o700 });
@@ -46,7 +53,7 @@ process.on("exit", (code) => { if (code === 0) rmSync(home, { recursive: true, f
 
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
 // pnpm can prepend a relative bin directory, which service add refuses for bare executable names.
-const path = (process.env.PATH ?? "").split(delimiter).filter(isAbsolute).join(delimiter);
+const path = [bin, ...(process.env.PATH ?? "").split(delimiter)].filter(isAbsolute).join(delimiter);
 const env = { ...HOST_ENV, PATH: path, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
 const run = (args: string[], cwd = neutral) => {
   const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env, encoding: "utf8", timeout: 120_000 });
@@ -79,14 +86,31 @@ check("help service remove lists --instance <full-id> in its usage and options",
 {
   const definition = (space: string, cwd: string) => {
     const path = join(home, `${space}.json`);
-    writeFileSync(path, JSON.stringify({ schemaVersion: 1, space, launch: { type: "process", executable: "/bin/sleep", args: ["300"], cwd }, readiness: { type: "process", timeoutMs: 5000 } }));
+    writeFileSync(path, JSON.stringify({ schemaVersion: 1, space, launch: { type: "process", executable: node, args: ["--version"], cwd }, readiness: { type: "process", timeoutMs: 5000 } }));
     return path;
   };
   const [a, b] = [join(home, "a"), join(home, "b")];
   for (const dir of [a, b]) mkdirSync(dir);
   const [forA, forB] = [definition("sa", a), definition("sb", b)];
-  check("rig: prepare sa with a service tick, prepare sb, select sa",
-    run(["space", "create", "sa"], a).status === 0 && run(["service", "add", "tick", "--file", forA], a).status === 0 && run(["space", "create", "sb"], b).status === 0 && run(["use", "sa"], b).status === 0);
+  check("rig: prepare sa", run(["space", "create", "sa"], a).status === 0);
+  const added = run(["service", "add", "tick", "--file", forA, "--plain"], a);
+  check("add retains the implicit space on the saved service's inspection and start commands", added.status === 0 &&
+    added.stdout.includes("svc show tick --space sa") && added.stdout.includes("svc start tick --space sa"), shown(added));
+  check("rig: prepare sb and select sa", run(["space", "create", "sb"], b).status === 0 && run(["use", "sa"], b).status === 0);
+  const pidfile = canonicalLocalProcessPath(MANAGER_PIDFILE, { root: b, space: "sb" });
+  const badRecords: [string, string][] = [["", "is empty"], ["private-record-marker", "valid PID"]];
+  if (process.platform === "linux") badRecords.push([String(process.pid), "not the Manager"]);
+  for (const [content, reason] of badRecords) {
+    writeFileSync(pidfile, content, { flag: "wx", mode: 0o600 });
+    for (const mode of ["status", "start"]) {
+      const response = run(["manager", mode, "--space", "sb", "--json"], a);
+      const receipt = JSON.parse(response.stdout);
+      check(`manager ${mode} refuses an unattributed PID record (${reason})`,
+        response.status === 2 && receipt.outcome === "refused" && receipt.error?.code === "LIFECYCLE_BLOCKED" && receipt.error.message.includes(reason) &&
+        receipt.target?.space === "sb" && receipt.result === null && !response.stdout.includes("private-record-marker") && readFileSync(pidfile, "utf8") === content);
+    }
+    rmSync(pidfile);
+  }
   // From a folder that is no space's project, where the selection applies; in b, b's own space is the
   // target, and the file names it.
   const other = run(["service", "add", "tick", "--file", forB, "--json"]);
@@ -96,9 +120,18 @@ check("help service remove lists --instance <full-id> in its usage and options",
     other.status === 1 && refusal?.error?.code === "SCHEMA_INVALID" && refusal.error.message === 'service definition: the definition names space "sb", and the selected space is "sa"' && refusal.error.remedy === undefined, shown(other));
   const list = run(["service", "--space", "sa", "--json"], b);
   check("sa keeps its service tick", list.status === 0 && list.stdout.includes('"name":"tick"'), shown(list));
+  const extraName = run(["service", "list", "tick", "--space", "sa", "--json"], b);
+  const error = JSON.parse(extraName.stdout).error;
+  const retry = /^cotal (service list --space sa --json)$/.exec(error?.remedy ?? "");
+  const inventory = retry && run(retry[1]!.split(" "), b);
+  check("list with a definition name keeps the explicit space and JSON output in its inventory retry",
+    extraName.status === 1 && error?.code === "USAGE_INVALID" && inventory?.status === 0 &&
+    JSON.parse(inventory.stdout).result.definitions.some((row: { name: string }) => row.name === "tick"), shown(extraName));
   const again = run(["service", "add", "tick", "--file", forA, "--json"], a);
-  check("control: a file for sa under its existing name is still refused as already existing",
-    again.status === 2 && again.stdout.includes('"code":"CONFLICT"') && again.stdout.includes("this service definition already exists"), shown(again));
+  check("a duplicate definition is refused and its removal command keeps the space and JSON output",
+    again.status === 2 && again.stdout.includes('"code":"CONFLICT"') && again.stdout.includes("this service definition already exists") && again.stdout.includes("`cotal svc remove tick --space sa --yes --json`"), shown(again));
+  const duplicatePlain = run(["service", "add", "tick", "--file", forA, "--space", "sa", "--plain"], b);
+  check("the removal command for a duplicate keeps plain output", duplicatePlain.status === 2 && duplicatePlain.stderr.includes("svc remove tick --space sa --yes --plain`"), shown(duplicatePlain));
 
   for (const [flag, value, location] of [["--file", "", []], ["-f", "  ", ["--space", "missing-space"]]] as const) {
     const empty = run(["service", "add", "blank-file", flag, value, ...location, "--json"], a);
@@ -134,15 +167,25 @@ check("help service remove lists --instance <full-id> in its usage and options",
     check("running the printed step in another space's folder reports not started without allocating an instance",
       status?.status === 0 && /Recorded state:\s+not started/.test(status.stdout), status);
   }
-  const missingLog = run(["service", "logs", "tick", "--space", "sa", "--instance", "00000000-0000-4000-8000-000000000000", "--json"], b);
-  check("logs still refuses an explicitly named instance that does not belong to the service",
-    missingLog.status === 2 && missingLog.stdout.includes('"code":"TARGET_NOT_FOUND"') &&
-    missingLog.stdout.includes("the full instance ID does not belong") && !missingLog.stdout.includes('"remedy"'), shown(missingLog));
+  const instanceId = "00000000-0000-4000-8000-000000000000";
+  for (const verb of ["status", "logs"]) {
+    const args = ["service", verb, "tick", "--space", "sa", "--instance", instanceId];
+    const missing = run([...args, "--json"], b);
+    const receipt = JSON.parse(missing.stdout);
+    check(`${verb} --json refuses an unknown instance with its full target and scoped inventory command`,
+      missing.status === 2 && missing.stderr === "" && receipt.outcome === "refused" && receipt.error?.code === "TARGET_NOT_FOUND" &&
+      receipt.target?.space === "sa" && receipt.target.name === "tick" && receipt.target.instanceId === instanceId &&
+      receipt.error.remedy === "cotal service --space sa --json", shown(missing));
+    const plain = run([...args, "--plain"], b);
+    check(`${verb} --plain names the requested definition and instance and prints the Next command`,
+      plain.status === 2 && /Code:\s+TARGET_NOT_FOUND/.test(plain.stderr) && /Name:\s+tick/.test(plain.stderr) &&
+      new RegExp(`^\\s+Instance:\\s+${instanceId}$`, "m").test(plain.stderr) && /^Next\n\s+cotal service --space sa --json$/m.test(plain.stderr), shown(plain));
+  }
 
   const config = join(a, ".cotal", "broker.conf");
   writeFileSync(config, "", { mode: 0o600 });
   const broker = join(home, "broker.json");
-  writeFileSync(broker, JSON.stringify({ schemaVersion: 1, space: "sa", launch: { type: "adapter", adapter: "nats-broker", options: { root: a, config, binary: realpathSync("/bin/sleep"), server: "hallo welt" } }, readiness: { type: "adapter", timeoutMs: 30_000 } }));
+  writeFileSync(broker, JSON.stringify({ schemaVersion: 1, space: "sa", launch: { type: "adapter", adapter: "nats-broker", options: { root: a, config, binary: node, server: "hallo welt" } }, readiness: { type: "adapter", timeoutMs: 30_000 } }));
   const word = run(["service", "add", "word", "--file", broker, "--json"], a);
   let wordRefusal: { error?: { code?: string; message?: string; remedy?: string } } | undefined;
   try { wordRefusal = JSON.parse(word.stdout) as typeof wordRefusal; } catch { wordRefusal = undefined; }
@@ -153,7 +196,7 @@ check("help service remove lists --instance <full-id> in its usage and options",
 
   // A preset's own --server and --root describe the service. They used to pick the target too, so in
   // this prepared, unstarted space the add went to "main", and with --space it was refused as not started.
-  const presetArgs = ["--preset", "broker", "--root", a, "--config", config, "--binary", realpathSync("/bin/sleep"), "--server", "nats://127.0.0.1:4999"];
+  const presetArgs = ["--preset", "broker", "--root", a, "--config", config, "--binary", node, "--server", "nats://127.0.0.1:4999"];
   for (const [name, extra] of [["viafolder", []], ["viaspace", ["--space", "sa"]]] as const) {
     const added = run(["service", "add", name, ...presetArgs, ...extra, "--json"], a);
     check(`service add --preset broker ${extra.length ? "with --space sa" : "in sa's folder"} saves into sa`, added.status === 0 && added.stdout.includes('"target":{"space":"sa"'), shown(added));
@@ -166,21 +209,33 @@ check("help service remove lists --instance <full-id> in its usage and options",
   const retryFlags = /^cotal service add retry --exec "<command>" (--space sb --json)$/.exec(addReceipt.error?.remedy)?.[1];
   check("add without a launch source refuses before resolving space and keeps the selector and JSON in its retry",
     noSource.status === 1 && addReceipt.target === null && addReceipt.error?.code === "USAGE_INVALID" && retryFlags !== undefined, shown(noSource));
-  const retried = retryFlags === undefined ? undefined : run(["service", "add", "retry", "--exec", "/bin/sleep 300", ...retryFlags.split(" ")]);
+  const retried = retryFlags === undefined ? undefined : run(["service", "add", "retry", "--exec", "node --version", ...retryFlags.split(" ")]);
   check("following the add retry saves in sb instead of the selected sa",
     retried?.status === 0 && JSON.parse(retried.stdout).target?.space === "sb" &&
     run(["service", "show", "retry", "--json"]).status === 2, retried && shown(retried));
 
-  for (const [flags, cwd, space, saved] of [[["--space", "sb"], neutral, "sb", "retry"], [[], b, "sa", "tick"]] as const) {
-    const missing = run(["service", "show", "missing", ...flags, "--json"], cwd);
-    const receipt = JSON.parse(missing.stdout);
-    const listFlags = /^see the saved definitions with `cotal service (--space s[ab])`$/.exec(receipt.error?.remedy)?.[1];
-    check(`show with ${flags.length ? "an explicit" : "a selected"} space points to ${space}'s inventory`,
-      missing.status === 2 && receipt.error?.code === "TARGET_NOT_FOUND" && receipt.target?.space === space && listFlags === `--space ${space}`, shown(missing));
-    const inventory = listFlags === undefined ? undefined : run(["service", ...listFlags.split(" "), "--json"]);
-    const result = inventory?.status === 0 ? JSON.parse(inventory.stdout).result : undefined;
-    check(`following the show remedy lists ${space} from the neutral folder without starting the saved service`,
-      result?.definitions.some((row: { name: string }) => row.name === saved) && result.instances.length === 0, inventory && shown(inventory));
+  for (const verb of ["show", "remove"]) {
+    if (process.platform !== "win32") {
+      const noLauncher = { ...env, PATH: neutral };
+      const refused = spawnSync(process.execPath, [BIN, "service", verb, "tick", "--space", "sb", "--plain"], { cwd: a, env: noLauncher, encoding: "utf8" });
+      const command = /see the saved definitions with `([^`\n]+)`/.exec(refused.stderr)?.[1];
+      const copied = command && spawnSync("/bin/sh", ["-c", command], { cwd: neutral, env: noLauncher, encoding: "utf8", timeout: 120_000 });
+      check(`${verb} from an absolute CLI offers a runnable plain inventory even without a launcher on PATH`,
+        refused.status === 2 && Boolean(copied && copied.status === 0 && copied.stdout.includes("retry") && !copied.stdout.includes("tick")));
+    }
+    for (const [flags, cwd, space, saved, absent] of [[["--space", "sb"], neutral, "sb", "retry", "tick"], [[], b, "sa", "tick", "retry"]] as const) {
+      const missing = run(["service", verb, absent, ...flags, "--json"], cwd);
+      const receipt = JSON.parse(missing.stdout);
+      const listFlags = /^see the saved definitions with `cotal service (--space s[ab] --json)`$/.exec(receipt.error?.remedy)?.[1];
+      check(`${verb} with ${flags.length ? "an explicit" : "a selected"} space points to ${space}'s inventory`,
+        missing.status === 2 && receipt.outcome === "refused" && receipt.error?.code === "TARGET_NOT_FOUND" &&
+        receipt.target?.space === space && receipt.target.name === absent && listFlags === `--space ${space} --json`, shown(missing));
+      const inventory = listFlags === undefined ? undefined : run(["service", ...listFlags.split(" ")]);
+      const listed = inventory?.status === 0 ? JSON.parse(inventory.stdout) : undefined;
+      const names = listed?.result?.definitions.map((row: { name: string }) => row.name);
+      check(`following the ${verb} remedy lists ${space} from the neutral folder without starting the saved service`,
+        listed?.target?.space === space && names?.includes(saved) && !names.includes(absent) && listed.result.instances.length === 0, inventory && shown(inventory));
+    }
   }
 }
 
@@ -211,7 +266,7 @@ if (example) {
 if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const l = join(home, "l"), path = join(home, "printer.json");
   mkdirSync(l);
-  writeFileSync(path, JSON.stringify({ schemaVersion: 1, space: "sl", launch: { type: "process", executable: "/bin/sh", args: ["-c", "echo tick; exec sleep 300"], cwd: l }, readiness: { type: "process", timeoutMs: 5000 } }));
+  writeFileSync(path, JSON.stringify({ schemaVersion: 1, space: "sl", launch: { type: "process", executable: node, args: ["-e", "console.log('tick'); setTimeout(() => {}, 300000)"], cwd: l }, readiness: { type: "process", timeoutMs: 5000 } }));
   // sa stays selected, and a prepared folder's service commands target the selection, so each names sl.
   const started = run(["space", "create", "sl"], l).status === 0 && run(["service", "add", "printer", "--file", path, "--space", "sl"], l).status === 0 ? run(["service", "start", "printer", "--space", "sl", "--json"], l) : undefined;
   let instanceId: string | undefined;

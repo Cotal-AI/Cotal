@@ -345,12 +345,12 @@ try {
   };
   const otherBroker = targetRefusal(() => resolveNativeServiceTarget(root, "started-here", DEAD));
   check("a service broker that disagrees with the registration is refused CONFLICT, naming both addresses",
-    isCommandFailure(otherBroker) && otherBroker.code === "CONFLICT" && otherBroker.message.includes(`"started-here" is registered at ${LIVE}, not ${DEAD}`), otherBroker?.message);
+    isCommandFailure(otherBroker) && otherBroker.code === "CONFLICT" && !otherBroker.message.includes(LIVE) && (otherBroker.remedy ?? "").includes(`"started-here" is registered at ${LIVE}, not ${DEAD}`), otherBroker?.message);
   check("…with a next step", isCommandFailure(otherBroker) && (otherBroker.remedy ?? "").includes("cotal space show started-here"), isCommandFailure(otherBroker) ? otherBroker.remedy : otherBroker);
   const otherRoot = projectRoot("other-service-root");
   const elsewhere = targetRefusal(() => resolveNativeServiceTarget(otherRoot, "started-here"));
   check("a service root that disagrees with the registration is refused, naming both folders",
-    isCommandFailure(elsewhere) && elsewhere.code === "CONFLICT" && elsewhere.message.includes(`"started-here" is registered for ${root}, not ${otherRoot}`), elsewhere?.message);
+    isCommandFailure(elsewhere) && elsewhere.code === "CONFLICT" && !elsewhere.message.includes(otherRoot) && (elsewhere.remedy ?? "").includes(`"started-here" is registered for ${root}, not ${otherRoot}`), elsewhere?.message);
   removeMesh("started-here");
   recordPreparedSpace({ space: "prepared-here", root, ts: new Date(0).toISOString() });
   const overPrepared = await run(["add", "prepared-here"], { server: DEAD, root, force: true });
@@ -559,12 +559,24 @@ try {
   // A stand-in exchange: answers /health with its own issuer and /jwks with a key set.
   let policyRefreshHits = 0;
   let policyRefreshFails = false;
+  let delayRefresh = false;
+  const rollingReads: string[] = [];
   const exchange = createHttpServer((req, res) => {
     res.setHeader("content-type", "application/json");
+    if (req.url?.startsWith("/rolling/")) {
+      rollingReads.push(req.url);
+      if (req.url === "/rolling/jwks") return void res.end(JSON.stringify({ keys: [{ kty: "OKP" }] }));
+      setTimeout(() => res.end(JSON.stringify({ ok: true, issuer: EXCHANGE_ISSUER })), 5_500);
+      return;
+    }
     if (req.url === "/health") return void res.end(JSON.stringify({ ok: true, issuer: EXCHANGE_ISSUER }));
     if (req.url === "/jwks") return void res.end(JSON.stringify({ keys: [{ kty: "OKP" }] }));
     if (req.url === "/.well-known/cotal-mesh") {
       policyRefreshHits++;
+      if (delayRefresh) {
+        setTimeout(() => res.end(JSON.stringify(bundleFor())), 5_500);
+        return;
+      }
       if (policyRefreshFails) { res.statusCode = 503; return void res.end("unavailable"); }
       return void res.end(JSON.stringify(bundleFor()));
     }
@@ -698,6 +710,24 @@ try {
   check("`cotal meshes` lists a pre-policy manual entry without refreshing it, even when its exchange refuses",
     expiredList.code === 0 && expiredList.out.includes("hosted") && policyRefreshHits === hitsBeforeList,
     { code: expiredList.code, hits: policyRefreshHits - hitsBeforeList });
+
+  // Hold all four reads past the ordinary five-second budget. Only registration waits.
+  const { verifyUserExchange, assertPinnedFetchUrl, pinnedFetch } = await import("../src/commands/meshes-add.js");
+  const refreshBefore = policyRefreshHits;
+  delayRefresh = true;
+  const [registered, spawnCheck, timedOut, refreshTimedOut] = await Promise.all([
+    verifyUserExchange(`${exchangeUrl}/rolling`, EXCHANGE_ISSUER, "registration"),
+    verifyUserExchange(`${exchangeUrl}/rolling/spawn`, EXCHANGE_ISSUER, "spawn-enrollment"),
+    pinnedFetch(`${exchangeUrl}/rolling/ordinary`, "ordinary read").then(() => false, (e) => e.name === "TimeoutError"),
+    refreshHosted().then(() => false, (e) => e.name === "TimeoutError"),
+  ]);
+  delayRefresh = false;
+  check("registration waits through a restart without retrying health or skipping the key set", registered.ok &&
+    rollingReads.sort().join(",") === "/rolling/health,/rolling/jwks,/rolling/ordinary,/rolling/spawn/health", rollingReads);
+  check("the ordinary pinned read still times out", timedOut);
+  check("spawn enrollment keeps the short exchange deadline", !spawnCheck.ok && spawnCheck.code === "TARGET_UNAVAILABLE");
+  check("an expired policy refresh times out once and does not record a policy", refreshTimedOut &&
+    policyRefreshHits === refreshBefore + 1 && findMesh("hosted")?.policy === undefined);
   removeMesh("hosted");
   // A bundle missing ANY pin refuses — each of the trust fields, not just one.
   for (const strip of ["idp-url", "issuer", "audience", "endpoints", "sentinel"] as const) {
@@ -763,7 +793,6 @@ try {
   });
   const redirectorUrl = `http://127.0.0.1:${await onFreePort((port) => listenOn(redirector, port))}`;
 
-  const { verifyUserExchange, assertPinnedFetchUrl } = await import("../src/commands/meshes-add.js");
   // A non-loopback plain-http exchange base is refused outright: the pin cannot ride plaintext.
   check("a plain-http (non-loopback) exchange base is refused by the pinned-fetch policy",
     assertPinnedFetchUrl(new URL("http://exchange.example.com"), "x") !== undefined,
@@ -789,7 +818,7 @@ try {
   }
   // A 302 is REFUSED, not followed — asserted against a live redirector.
   exchangeHits = 0;
-  const redirected = await verifyUserExchange(redirectorUrl, ISSUER);
+  const redirected = await verifyUserExchange(redirectorUrl, ISSUER, "registration");
   check("the exchange probe refuses a 302 instead of following it",
     !redirected.ok && /redirect/i.test(redirected.ok ? "" : redirected.message), redirected);
   check("…and the redirect target is never contacted", exchangeHits === 0, { exchangeHits });
@@ -968,14 +997,15 @@ try {
   const catalogCalls: Array<string | undefined> = [];
   const account = (idpUrl: string, ownerKey: string) => ({ idpUrl, issuer: new URL(idpUrl).origin, sub: ownerKey, ownerKey, catalogUrl: `${new URL(idpUrl).origin}/spaces` });
   const liveResult = { account: account(liveIdp, "live-owner"), state: "not-modified" as const, fetchedAt: new Date().toISOString(), snapshot: { v: 1, account: { idpUrl: liveIdp, issuer: "https://live.example", sub: "live-owner" }, spaces: [] } };
-  const deadResult = { account: account(deadIdp, "dead-owner"), state: "failed" as const, error: `idp request to ${deadIdp}/spaces failed: fetch failed` };
+  const deadResult = { account: account(deadIdp, "dead-owner"), state: "failed" as const, snapshot: {} as unknown, error: `idp request to ${deadIdp}/spaces failed: fetch failed` };
+  let unscopedResults = [liveResult, deadResult];
   registry.register({
     kind: "auth-provider",
     name: "catalog-smoke",
     async prepareSpaceCatalogs(opts: { idpUrl?: string }) {
       catalogCalls.push(opts.idpUrl);
       if (opts.idpUrl === "https://none.example/api/auth") return [];
-      return opts.idpUrl === liveIdp ? [liveResult] : opts.idpUrl === deadIdp ? [deadResult] : [liveResult, deadResult];
+      return opts.idpUrl === liveIdp ? [liveResult] : opts.idpUrl === deadIdp ? [deadResult] : unscopedResults;
     },
     // Status reads the selected discovered space's login state: no session here.
     async userStatus() {
@@ -990,15 +1020,20 @@ try {
   catalogCalls.length = 0;
   let localRefreshError: Error | undefined;
   const localRefresh = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }).catch((e: Error) => void (localRefreshError = e)));
-  check("non-catalog selection refreshes every account and keeps the selection",
-    localRefreshError === undefined && catalogCalls.length === 1 && catalogCalls[0] === undefined && getCurrent() === "local-selected",
+  check("a non-catalog selection asks no account and keeps the selection",
+    localRefreshError === undefined && catalogCalls.length === 0 && getCurrent() === "local-selected" && localRefresh.err === "",
     { catalogCalls, current: getCurrent(), err: localRefresh.err, thrown: localRefreshError?.message });
+  const namedLocal = await capture(() => prepareCatalogCommand({ positionals: [], values: { space: "local-selected" }, raw: [] }));
+  check("--space naming a non-catalog mesh asks no account", catalogCalls.length === 0 && namedLocal.err === "", { catalogCalls, err: namedLocal.err });
+  // `use` still refreshes every account, so the outage warnings are read there.
+  const useRefresh = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, false, "use"));
+  check("use refreshes every account", catalogCalls.length === 1 && catalogCalls[0] === undefined, catalogCalls);
   check("a dead account transport error never recommends cotal login",
-    localRefresh.err.includes(deadIdp) && localRefresh.err.includes("fetch failed") && !localRefresh.err.includes("cotal login"),
-    localRefresh.err);
+    useRefresh.err.includes(deadIdp) && useRefresh.err.includes("fetch failed") && !useRefresh.err.includes("cotal login"),
+    useRefresh.err);
   // A failure that continues an outage is warned about once, and a target in that account still refuses.
   Object.assign(deadResult, { ongoing: true });
-  const quietRefresh = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }));
+  const quietRefresh = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, false, "use"));
   check("a failure that continues an outage is not warned about again", !quietRefresh.err.includes(deadIdp), quietRefresh.err);
   recordMesh({
     space: "dead-selected", server: DEAD, root: shared, mode: "user", origin: "catalog", catalogOwner: "dead-owner",
@@ -1041,6 +1076,33 @@ try {
       flat(detailed.out).includes(flat(`${liveIdp}  not-modified`)) && flat(detailed.out).includes(flat(`${deadIdp}  failed: ${deadResult.error}`)) &&
       (process.exitCode === undefined || process.exitCode === 0),
     { catalogCalls, out: diagnostic.out, verbose: detailed.out, exitCode: process.exitCode });
+  const provedWarning = `space catalog for ${deadIdp} failed: ${deadResult.error}; its last snapshot stays in use, and this warning is not repeated while it keeps failing`;
+  check("an account with a stored list keeps the existing refresh warning", flat(useRefresh.err).includes(provedWarning), useRefresh.err);
+  const provedSub = deadResult.account.sub, storedList = deadResult.snapshot;
+  try {
+    deadResult.snapshot = undefined;
+    setCurrent("local-selected");
+    const short = `space catalog for ${deadIdp} failed: ${deadResult.error}`;
+    const noList = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, false, "use"));
+    check("a proved account that never had a list names no snapshot and says that the warning is not repeated",
+      flat(noList.err).trim() === `${short}; this warning is not repeated while it keeps failing`, noList.err);
+    deadResult.account.sub = "";
+    const warning = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, false, "use"));
+    check("a sign-in without a proved account reports only its provider and error", flat(warning.err).trim() === short, warning.err);
+    await prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, true);
+    const text = await capture(() => status({ positionals: [], values: {}, raw: [] }));
+    const written: string[] = [], write = process.stdout.write;
+    process.stdout.write = ((chunk: string | Uint8Array) => (written.push(String(chunk)), true)) as typeof process.stdout.write;
+    try { await status({ positionals: [], values: { json: true }, raw: [] }); }
+    finally { process.stdout.write = write; }
+    const catalog = JSON.parse(written.join("")).result.meshes.catalogs.find((row: { idp: string }) => row.idp === deadIdp);
+    check("status uses the provider address when there is no proved account",
+      flat(text.out).includes(`Space catalog for ${deadIdp} could not be refreshed:`) && catalog && !Object.hasOwn(catalog, "account"), { out: text.out, catalog });
+  } finally {
+    deadResult.account.sub = provedSub;
+    deadResult.snapshot = storedList;
+    setCurrent("catalog-selected");
+  }
   // `cotal sync` on the envelope: each account's refresh, a failed account named in a warning with
   // the result partial, and a refusal when no account could be refreshed.
   const { sync } = await import("../src/commands/sync.js");
@@ -1076,11 +1138,34 @@ try {
     both.env?.warnings?.length === 1 && both.env.warnings[0].code === "CATALOG_UNAVAILABLE" && both.env.warnings[0].target.idp === deadIdp &&
       both.env.result.accounts.some((a: { idp: string; error: unknown }) => a.idp === deadIdp && a.error === deadResult.error),
     both.env?.warnings);
+  const syncFailure = `space catalog for ${deadIdp} failed: ${deadResult.error}`;
+  check("the sync warning of an account with a stored list says its last snapshot stays applied", both.env?.warnings?.[0]?.message === `${syncFailure}; its last snapshot stays applied`, both.env?.warnings);
+  deadResult.snapshot = undefined;
+  try {
+    const noList = await synced({});
+    check("the sync warning of a proved account that never had a list names no snapshot",
+      noList.env?.outcome === "partial" && noList.env.warnings.length === 1 && noList.env.warnings[0].target.idp === deadIdp && noList.env.warnings[0].message === syncFailure,
+      noList.env?.warnings);
+    deadResult.account.sub = "";
+    const unproved = await synced({});
+    check("the sync warning of a sign-in without a proved account names no snapshot",
+      unproved.env?.outcome === "partial" && unproved.env.warnings.length === 1 && unproved.env.warnings[0].target.idp === deadIdp && unproved.env.warnings[0].message === syncFailure,
+      unproved.env?.warnings);
+  } finally {
+    deadResult.account.sub = provedSub;
+    deadResult.snapshot = storedList;
+  }
   const one = await synced({ idp: liveIdp });
   check("sync --idp refreshes that account alone: ok, exit 0, its IdP the target",
     one.env?.outcome === "ok" && (one.exitCode ?? 0) === 0 && one.env.target?.idp === liveIdp && one.env.result.accounts.length === 1, one);
   const allFailed = await synced({ idp: deadIdp });
   check("sync with no account refreshed is refused DEPENDENCY_UNAVAILABLE", allFailed.thrown?.code === "DEPENDENCY_UNAVAILABLE" && allFailed.env === undefined, allFailed);
+  const { displayCmd } = await import("../src/lib/self-exec.js");
+  const launcher = displayCmd({ fromAnyFolder: true });
+  check("the scoped sync retry names only the selected provider", isCommandFailure(allFailed.thrown) && allFailed.thrown.remedy?.endsWith(`then run \`${launcher} sync --idp ${deadIdp} --json\` again`) === true, allFailed);
+  unscopedResults = [deadResult];
+  const unscoped = await synced({});
+  check("an unscoped sync still suggests retrying all accounts", isCommandFailure(unscoped.thrown) && unscoped.thrown.remedy?.endsWith(`then run \`${launcher} sync --json\` again`) === true, unscoped);
   const none = await synced({ idp: "https://none.example/api/auth" });
   check("sync with no signed-in account reports none: ok, an empty list", none.env?.outcome === "ok" && none.env.result.accounts.length === 0, none);
   const human = await capture(() => sync({ positionals: [], values: { idp: liveIdp }, raw: [] }));

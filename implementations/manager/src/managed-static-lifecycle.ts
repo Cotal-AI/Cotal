@@ -1,9 +1,10 @@
-import { drainAndClose } from "@cotal-ai/core";
+import { drainAndClose, removeSeatStore } from "@cotal-ai/core";
 import { rmSync } from "node:fs";
-import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialerFor, DeprovisionError, addDeprovisionAccounting, type DeprovisionResourceAccounting, mintCreds, type IssuedStore, mintLifecycleUid, managedRetirementOpId, newIdentity, principalKey, provisionAgent, grantOverreach, withIssuerSession } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, materializeSecretToFile } from "@cotal-ai/workspace";
+import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialerFor, DeprovisionError, addDeprovisionAccounting, type DeprovisionResourceAccounting, mintCreds, type IssuedStore, mintLifecycleUid, managedRetirementOpId, newIdentity, principalKey, provisionAgent, grantOverreach, withIssuerSession, issuedPermitsPattern, epPrincipalServeGrantRows, epRequestGrantRows } from "@cotal-ai/core";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, heldSeatRecordRemedies, materializeSecretToFile } from "@cotal-ai/workspace";
 import type { RuntimeReference } from "@cotal-ai/core";
 import { makeManagerEndpointEvictionEvidence } from "./endpoint-evict.js";
+import { forgetLaunchOptions } from "./kept-launch-options.js";
 import { inlineSnapshotPath, removeInlineSnapshot } from "./launch.js";
 import { rejectionText, attemptCleanup, describeCleanupFailures, type CleanupFailure } from "@cotal-ai/core";
 import { type SeatRecord } from "./resume.js";
@@ -20,6 +21,7 @@ import type { Manager, ManagedAgent } from "./manager.js";
 import type { TeardownTarget, RetirementHold } from "./retirement.js";
 import type { EvictionResult } from "@cotal-ai/core";
 import { foreignEventChannels } from "./seat-launch.js";
+import { issuedWithPluginChannels, readChannelMode } from "./plugin-channel-mode.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -32,6 +34,7 @@ import type { ManagerStartState } from "./manager-start-state.js";
 export const STATIC_RECONCILE_RETRY_DELAYS_MS = [1_000, 5_000, 30_000] as const;
 
 const STATIC_RECONCILE_MAX_ATTEMPTS = STATIC_RECONCILE_RETRY_DELAYS_MS.length + 1;
+const SEAT_RECORD_HOLDS_SLOT = "the seat record holds the durable slot";
 
 
 type StaticReconcileItem = ManagerStaticReconciliationFailure & {
@@ -63,7 +66,7 @@ export interface ManagedStaticLifecycleDeps {
   foreignEventChannels: (channels: readonly string[], owner: string, actor: string) => string[];
   withIssuer: <T>(fn: (i: { store: IssuedStore; accepted: KV }) => Promise<T>) => Promise<T>;
   deprovisionBroker: (a: { id: string; name: string; lifecycleUid: string; launch?: { allowSubscribe: readonly string[] } }) => Promise<DeprovisionResourceAccounting>;
-  reapOrphanSeat: (a: { name: string; runtime?: RuntimeReference }) => Promise<void>;
+  reapOrphanSeat: (a: { name: string; lifecycleUid?: string; runtime?: RuntimeReference }) => Promise<void>;
   withLifecycleExecutor: <T>(pin: { owner: string; actor: string; lifecycleUid: string; alias: string }, fn: (t: LifecycleStateTransport) => Promise<T>) => Promise<T>;
   readerRemedy: (owner: string, channel: string) => string;
   withProvisioner: <T>(fn: (prov: CotalEndpoint) => Promise<T>) => Promise<T>;
@@ -72,7 +75,7 @@ export interface ManagedStaticLifecycleDeps {
   withRetirementSlot: <T>(run: () => Promise<T>) => Promise<T>;
   refreshSeatRecord: (a: ManagedAgent) => void;
   dial: (opts: Parameters<ReturnType<typeof dialerFor>>[0]) => Promise<NatsConnection>;
-  seatRecordFor: (row: StaticManagedSlotRow) => SeatRecord | undefined;
+  seatRecordFor: (row: StaticManagedSlotRow, recoverLive: boolean) => SeatRecord | "asleep" | "held" | undefined;
   restartSupervisedSeat: (row: StaticManagedSlotRow, record: SeatRecord) => Promise<string | undefined>;
   adoptSeat: (row: StaticManagedSlotRow, record: SeatRecord) => Promise<string | undefined>;
   dropSeatRecord: (a: { name: string; lifecycleUid: string }) => void;
@@ -102,7 +105,7 @@ export function managedStaticLifecycleDeps(m: Manager): ManagedStaticLifecycleDe
     withRetirementSlot: (run) => m["withRetirementSlot"](run),
     refreshSeatRecord: (a) => m["refreshSeatRecord"](a),
     dial: (opts) => m["dial"](opts),
-    seatRecordFor: (row) => m["seatRecordFor"](row),
+    seatRecordFor: (row, recoverLive) => m["seatRecordFor"](row, recoverLive),
     restartSupervisedSeat: (row, record) => m["restartSupervisedSeat"](row, record),
     adoptSeat: (row, record) => m["adoptSeat"](row, record),
     dropSeatRecord: (a) => m["dropSeatRecord"](a),
@@ -141,6 +144,9 @@ export class ManagedStaticLifecycle {
     deprovision?: DeprovisionResourceAccounting;
   };
   private staticReconcileSweepsInFlight = 0;
+  /** While the startup sweep brings back the seats a crashed manager left. Resolves when each has had its turn, and
+   *  rejects when the sweep ends before that. */
+  startupRecovery: Promise<void> | undefined;
   private staticReconcileDrainWaiters: Array<() => void> = [];
   private staticReconcileStopping = false;
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: ManagedStaticLifecycleDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "brokerTransport" | "seatLaunch">) {}
@@ -202,16 +208,20 @@ export class ManagedStaticLifecycle {
       // The broker teardown mints its own credential, so a creds file that cannot be removed must not
       // skip it. The failures are thrown together, so the terminal still stops at an incomplete cleanup.
       const failed: CleanupFailure[] = [];
-      if (files.creds) {
-        const creds = files.creds;
-        await attemptCleanup(failed, `secret ${creds}`, () => secrets.delete(agentSecretKeyForFile(creds, this.config.space)));
-        await attemptCleanup(failed, `file ${creds}`, () => rmSync(creds, { force: true }));
+      const controlPath = files.control ?? agentLifecycleSecretFilePaths(this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid).control;
+      for (const secretPath of [files.creds, controlPath]) {
+        if (!secretPath) continue;
+        await attemptCleanup(failed, `secret ${secretPath}`, () => secrets.delete(agentSecretKeyForFile(secretPath, this.config.space)));
+        await attemptCleanup(failed, `file ${secretPath}`, () => rmSync(secretPath, { force: true }));
       }
       // The lifecycle's inline snapshot, when no earlier step settled it. Keyed by the uid, so a boot
       // sweep or a reconcile that knows only the slot row removes it too.
       if (!a.snapshotSettled) {
         const snapshot = inlineSnapshotPath(this.config.workspaceRoot, a.lifecycleUid);
         await attemptCleanup(failed, `file ${snapshot}`, () => removeInlineSnapshot(this.config.workspaceRoot, a.lifecycleUid));
+        // Whether its start named options isn't known here.
+        void forgetLaunchOptions(this.config, this.managerInstanceId, a.lifecycleUid, true)
+          .catch((error: unknown) => console.error(`! ${a.name}: its kept launch options could not be removed: ${rejectionText(error)}`));
       }
       await attemptCleanup(failed, "broker teardown", async () => {
         try {
@@ -227,6 +237,7 @@ export class ManagedStaticLifecycle {
     // The process goes before its footprint: reap the orphan seat by reference, then tear down.
     const reapThenCleanup = async (): Promise<void> => {
       await this.deps.reapOrphanSeat(a);
+      removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
       await cleanup();
     };
     try {
@@ -283,7 +294,10 @@ export class ManagedStaticLifecycle {
       throw new EpEnvelopeError("unimplemented", "chat-session-open admits static chat sessions only, and this manager is not a static-auth manager", undefined, "not-executed");
     const input = readChatOpenInput(raw);
     if ("error" in input) throw new EpEnvelopeError("bad-request", input.error, undefined, "not-executed");
-    const lists = chatOpenLists(input);
+    const channelMode = await readChannelMode(this.config.space, this.config.servers, this.auth);
+    if ("refusal" in channelMode)
+      throw new EpEnvelopeError("unavailable", `chat-session-open: ${channelMode.refusal}`, undefined, "not-executed");
+    const lists = chatOpenLists(input, channelMode.enabled);
     if ("error" in lists) throw new EpEnvelopeError("bad-request", lists.error, undefined, "not-executed");
     const alias = drawChatAlias();
     const identity = newIdentity();
@@ -310,7 +324,7 @@ export class ManagedStaticLifecycle {
         activateStaticLifecycle(t, { owner: DEV_OWNER, alias, actor: identity.id, lifecycleUid, managerInstance: this.config.managerLifecycleUid, ownerInstanceId: this.managerInstanceId }),
       );
       const creds = await this.deps.withProvisioner((prov) =>
-        provisionAgent(prov, this.auth!, identity, { subscribe: lists.subscribe, allowSubscribe: lists.allowSubscribe, allowPublish: lists.allowPublish, lifecycleUid, expiresAt: exp }),
+        provisionAgent(prov, this.auth!, identity, { subscribe: lists.subscribe, allowSubscribe: lists.allowSubscribe, allowPublish: lists.allowPublish, lifecycleUid, expiresAt: exp, pluginChannelsEnabled: channelMode.enabled }),
       );
       // The same credential id the issuance path derives, so a re-sent identical credential maps to
       // the same row.
@@ -515,17 +529,37 @@ export class ManagedStaticLifecycle {
     // ceiling, which `confirm` verifies against the recorded evidence before the ledger append. A
     // changed ceiling is refused there: that is a fresh issuance on a new connection, never a renewal.
     const issued = a.issued;
+    const space = this.config.space;
+    // Resolve this incarnation's original issuance, not its current spawner or a reconstructed run
+    // admission. Old seats and run helpers keep the exact ceiling they were minted with.
+    const caller = { owner: DEV_OWNER, actor: a.id, uid: a.lifecycleUid, generation: issued.generation };
+    const { evidence } = await withIssuerSession({ servers: this.config.servers ?? DEFAULT_SERVER, space, auth: this.auth!, tls: false }, (s) =>
+      s.store.resolve({ space, ...caller }, s.sourceIsLive));
+    // The generation's own shape, never the space's current mode (SPEC 13.15).
+    const pluginChannelsEnabled = issuedWithPluginChannels(space, evidence.permissions);
     const endpoints = lowerPersonaEndpoints(a.launch.endpoints);
     const reads = this.parts.seatLaunch.managedStaticInstanceReads(a.launch.capabilities);
-    if (reads.length) {
-      // Resolve this incarnation's original issuance, not its current spawner or a reconstructed
-      // run admission. Old seats and run helpers keep the exact ceiling they were minted with.
-      const caller = { owner: DEV_OWNER, actor: a.id, uid: a.lifecycleUid, generation: issued.generation };
-      const { evidence } = await withIssuerSession({ servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, auth: this.auth!, tls: false }, (s) =>
-        s.store.resolve({ space: this.config.space, ...caller }, s.sourceIsLive));
-      if (!grantOverreach(this.config.space, caller, evidence.permissions, { endpoints: reads }).length)
-        endpoints.push(...reads);
-    }
+    if (reads.length && !grantOverreach(space, caller, evidence.permissions, { endpoints: reads }, pluginChannelsEnabled).length)
+      endpoints.push(...reads);
+    // A seat issued before static seats served their `agent` endpoint holds no serve row, and its
+    // renewal adds none (SPEC 13.15).
+    const principalServe = issuedPermitsPattern(evidence.permissions.subscribe, epPrincipalServeGrantRows(space, caller).sub[0]!);
+    const selfRoute = epRequestGrantRows(space, {
+      endpoint: "manager", command: "turn-pending", target: { mode: "self" },
+      instanceId: this.managerInstanceId, instanceOnly: true,
+    }, caller)[0]!;
+    const classSelfRoute = epRequestGrantRows(space, {
+      endpoint: "manager", command: "turn-pending", target: { mode: "self" },
+    }, caller)[0]!;
+    // The Manager-controlled launch record is the affirmative proof for a new-capable seat. For
+    // retained records from before that field existed, preserve a prior pinned ceiling if one was
+    // already issued; unknown plus class-only stays class-only.
+    const managerInstanceId = a.launch.staticManagerInstanceRoutes === true ||
+      (a.launch.staticManagerInstanceRoutes === undefined &&
+        issuedPermitsPattern(evidence.permissions.publish, selfRoute) &&
+        !issuedPermitsPattern(evidence.permissions.publish, classSelfRoute))
+      ? this.managerInstanceId
+      : undefined;
     const creds = await this.deps.withIssuer((i) =>
       mintCreds(this.auth!, { id: a.id, seed: a.seed! }, "agent", {
         eventPayloads: this.config.eventPayloadsWithheld ? false : a.launch.eventPayloads,
@@ -534,9 +568,12 @@ export class ManagedStaticLifecycle {
         role: a.role,
         capabilities: a.launch.capabilities,
         ...(endpoints.length ? { endpointCapabilities: endpoints } : {}),
+        ...(managerInstanceId ? { managerInstanceId } : {}),
         lifecycleUid: a.lifecycleUid,
+        principalServe,
         expiresAt: exp,
         issued,
+        pluginChannelsEnabled,
         issuance: this.parts.brokerTransport.issuanceSeam(i, "renew", a, exp),
       }),
     );
@@ -571,15 +608,47 @@ export class ManagedStaticLifecycle {
 
   /** The static-slot reconciliation ("no active orphan"): ensure the authority stores, then sweep
    *  every durable slot row and act by the TOTAL resume table - `provisioning`/`terminalizing`
-   *  re-drive the exact-op terminal; an `active` row survives ONLY when a LIVE managed agent this
-   *  manager process owns backs it at the same uid (`adopted`), else no managed owner claimed it and
-   *  its broker authority is contained and terminalized; `retired` rows seed the retired-principal refusal index. Two call sites: the BOOT sweep
+   *  re-drive the exact-op terminal. An exact live managed agent or asleep seat record keeps its
+   *  active slot. Unsupported or contradictory records suspend reconciliation. Other unclaimed
+   *  rows are terminalized; `retired` rows seed the retired-principal refusal index. Two call sites: the BOOT sweep
    *  (`postAdoption=false`, under the lease before control serving) DEFERS active-non-adopted
    *  slots while a resume is still pending (adoption runs after it); the POST-ADOPTION sweep
    *  (`postAdoption=true`, inside finalizeResume while `resumeRequired` still fences ordinary
-   *  spawns) terminalizes any active slot the resume did not claim. */
+   *  spawns) terminalizes active slots not claimed by the resume or held by a seat record. */
   staticReconcileKey(row: Pick<StaticManagedSlotRow, "owner" | "alias" | "lifecycleUid">): string {
     return JSON.stringify([row.owner, row.alias, row.lifecycleUid]);
+  }
+
+  private holdStaticReconcileSlot(row: StaticManagedSlotRow): void {
+    const key = this.staticReconcileKey(row);
+    const item: StaticReconcileItem = this.staticReconcileItems.get(key) ?? {
+      owner: row.owner, alias: row.alias, actor: row.actor, lifecycleUid: row.lifecycleUid,
+      phase: row.phase, attempts: 0, maxAttempts: STATIC_RECONCILE_MAX_ATTEMPTS,
+      disposition: "refused",
+    };
+    if (item.timer) clearTimeout(item.timer);
+    this.staticReconcileItems.set(key, Object.assign(item, {
+      phase: row.phase, disposition: "refused" as const, lastError: SEAT_RECORD_HOLDS_SLOT,
+      remedy: heldSeatRecordRemedies, timer: undefined, nextRetryAt: undefined,
+    }));
+  }
+
+  private planSeatRecord(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "asleep" | "held" | undefined {
+    const record = this.deps.seatRecordFor(row, recoverLive);
+    if (record === "held") this.holdStaticReconcileSlot(row);
+    else {
+      const key = this.staticReconcileKey(row);
+      const item = this.staticReconcileItems.get(key);
+      if (item?.lastError === SEAT_RECORD_HOLDS_SLOT) {
+        if (item.attempts === 0) this.staticReconcileItems.delete(key);
+        else if (item.attempts >= item.maxAttempts) {
+          item.disposition = "retry-exhausted";
+          item.lastError = "the static reconciliation retry budget is exhausted";
+          item.remedy = "restart this manager for a fresh per-process retry budget";
+        } else item.lastError = undefined;
+      }
+    }
+    return record;
   }
 
   /** Read one retry coordinate from the durable slot store. The status snapshot never authorizes a
@@ -640,17 +709,15 @@ export class ManagedStaticLifecycle {
   async driveStaticReconcileRetry(key: string, item: StaticReconcileItem): Promise<void> {
     if (item.flight) await item.flight;
     if (this.staticReconcileStopping || item.disposition === "recovered") return;
-    // A retry trigger consumes one finite budget entry even if the authoritative re-read itself
-    // fails. Otherwise a broker outage before the planner could reschedule forever without ever
-    // incrementing `attempts`, violating the bounded-retry guarantee.
-    item.attempts++;
-    item.disposition = "retrying";
-    item.remedy = undefined;
-    console.error(`static reconcile retrying alias=${item.alias} phase=${item.phase} uid=${item.lifecycleUid} attempt=${item.attempts}/${item.maxAttempts}`);
+    // A retry trigger consumes one budget entry even if its broker re-read fails. An existing
+    // seat-record hold is not a terminal retry and stays reported until fresh evidence clears it.
+    const heldBeforeRead = item.lastError === SEAT_RECORD_HOLDS_SLOT;
+    if (!heldBeforeRead) this.beginStaticRetry(item);
     let row: StaticManagedSlotRow | undefined;
     try {
       row = await this.readStaticReconcileSlot(item.alias);
     } catch (error) {
+      if (heldBeforeRead) return;
       item.lastError = `durable slot re-read failed: ${rejectionText(error)}`;
       if (item.attempts >= item.maxAttempts) {
         item.disposition = "retry-exhausted";
@@ -687,7 +754,23 @@ export class ManagedStaticLifecycle {
     }
     const live = this.deps.agentFor(row.alias);
     const adopted = live !== undefined && live.lifecycleUid === row.lifecycleUid;
-    if (planStaticSlotResume(row, adopted) !== "drive-terminal") {
+    const terminal = planStaticSlotResume(row, adopted) === "drive-terminal";
+    const seatCheck = terminal ? this.deps.seatRecordFor(row, false) : undefined;
+    if (seatCheck === "held") {
+      this.holdStaticReconcileSlot(row);
+      return;
+    }
+    if (seatCheck === "asleep") {
+      item.disposition = "refused";
+      item.remedy = "wake or stop the sleeping seat";
+      item.lastError = "the durable lifecycle is held asleep by its seat record";
+      return;
+    }
+    if (heldBeforeRead) {
+      if (item.attempts >= item.maxAttempts) return;
+      this.beginStaticRetry(item);
+    }
+    if (!terminal) {
       item.disposition = "refused";
       item.remedy = adopted ? "leave the adopted live lifecycle running" : "inspect the fresh durable slot state";
       item.lastError = adopted
@@ -697,6 +780,13 @@ export class ManagedStaticLifecycle {
       return;
     }
     await this.attemptStaticReconcile(key, item, row, false);
+  }
+
+  private beginStaticRetry(item: StaticReconcileItem): void {
+    item.attempts++;
+    item.disposition = "retrying";
+    item.remedy = undefined;
+    console.error(`static reconcile retrying alias=${item.alias} phase=${item.phase} uid=${item.lifecycleUid} attempt=${item.attempts}/${item.maxAttempts}`);
   }
 
   /** Enter one exact terminal at most once per coordinate. Sweep and timer triggers join the same
@@ -789,11 +879,38 @@ export class ManagedStaticLifecycle {
     }
   }
 
+  /** Only the first call to `complete` or `cutShort` counts. Either takes the recovery away at once, but never one
+   *  that a later sweep began. */
+  private beginStartupRecovery(): { complete: () => void; cutShort: (reason: unknown) => void } {
+    let resolve!: () => void, reject!: (reason: unknown) => void;
+    const recovery = new Promise<void>((done, failed) => { resolve = done; reject = failed; });
+    // Often no stop waits for it, and then nobody hears the rejection.
+    void recovery.catch(() => {});
+    this.startupRecovery = recovery;
+    const end = () => { if (this.startupRecovery === recovery) this.startupRecovery = undefined; };
+    return { complete: () => { end(); resolve(); }, cutShort: (reason) => { end(); reject(reason); } };
+  }
+
+  /** Every static slot of the space, read with a credential minted for this one read. */
+  private async readSlotRows(): Promise<StaticManagedSlotRow[]> {
+    const creds = await mintCreds(this.auth!, newIdentity(), "provisioner");
+    const nc = await this.deps.dial({ ...standaloneConnectOpts({ creds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 });
+    try {
+      const jsm = await jetstreamManager(nc);
+      const kvm = new Kvm(nc);
+      await ensureAuthorityStores(jsm, kvm, this.config.space);
+      return (await walkStaticSlots(await kvm.open(recordsBucket(this.config.space)), DEV_OWNER)).map((slot) => slot.row);
+    } finally {
+      await drainAndClose(nc);
+    }
+  }
+
   async reconcileStaticLifecycles(postAdoption = false): Promise<void> {
     if (!this.auth || this.staticReconcileStopping) return;
     // Admission is synchronous with the shutdown fence. Once this increments, stop() must drain the
     // whole accepted sweep even if it is still minting its short-lived provisioner credential.
     this.staticReconcileSweepsInFlight++;
+    const recovery = postAdoption ? undefined : this.beginStartupRecovery();
     try {
       // Recovered is a transition report, not permanent history. The next sweep clears it before
       // deriving a fresh plan; failed coordinates keep their per-process budget and are joined.
@@ -808,22 +925,11 @@ export class ManagedStaticLifecycle {
         failed: 0,
       };
       this.staticReconcileLastSweep = sweep;
-      const slotRows: StaticManagedSlotRow[] = [];
+      let slotRows: StaticManagedSlotRow[];
       // A sweep that stops before it plans any alias records why on the sweep itself: otherwise
       // `status` cannot tell it from a sweep that collected and found nothing.
       try {
-        const identity = newIdentity();
-        const creds = await mintCreds(this.auth!, identity, "provisioner");
-        const nc = await this.deps.dial({ ...standaloneConnectOpts({ creds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 });
-        try {
-          const jsm = await jetstreamManager(nc);
-          const kvm = new Kvm(nc);
-          await ensureAuthorityStores(jsm, kvm, this.config.space);
-          const recordsKv = await kvm.open(recordsBucket(this.config.space));
-          for (const slot of await walkStaticSlots(recordsKv, DEV_OWNER)) slotRows.push(slot.row);
-        } finally {
-          await drainAndClose(nc);
-        }
+        slotRows = await this.readSlotRows();
       } catch (error) {
         sweep.completedAt = new Date().toISOString();
         sweep.error = rejectionText(error);
@@ -871,25 +977,27 @@ export class ManagedStaticLifecycle {
         if (adopted) {
           preservedAdopted++;
         }
+        if (planStaticSlotResume(row, adopted) === "none") continue;
+        const awaitingResume = !postAdoption && row.phase === "active" && this.deps.resumeRequired();
+        const record = this.planSeatRecord(row, !postAdoption && row.phase === "active" && !awaitingResume);
+        if (record === "held") continue;
+        if (record === "asleep") {
+          preservedAdopted++;
+          continue;
+        }
         // Boot sweep with a resume PENDING: an active slot may yet be adopted (the resume path runs
         // AFTER this boot sweep), so DEFER it - the post-adoption sweep terminalizes any the resume
         // did not claim. provisioning/terminalizing NEVER defer (they are crashed operations, never
         // an agent to adopt). At `postAdoption` (or a non-resume boot) nothing defers.
-        if (!postAdoption && row.phase === "active" && !adopted && this.deps.resumeRequired()) {
+        if (awaitingResume) {
           deferredSlots++;
           continue;
         }
         // A boot after this instance's manager ended without stopping its seats: a seat with a record
         // is taken back instead of retired, restarted under its policy when supervised (#4094) and
         // adopted while it still runs otherwise (#4095).
-        if (!postAdoption && row.phase === "active" && !adopted) {
-          const record = this.deps.seatRecordFor(row);
-          if (record) {
-            restartRows.push({ row, record });
-            continue;
-          }
-        }
-        if (planStaticSlotResume(row, adopted) !== "none") terminalRows.push(row);
+        if (record) restartRows.push({ row, record });
+        else terminalRows.push(row);
       }
       try {
         // Mark the complete planned set before the first terminal awaits. A timer owns only its own
@@ -905,12 +1013,14 @@ export class ManagedStaticLifecycle {
             this.reconcilingAliases.delete(row.alias);
             continue;
           }
+          if (this.staticReconcileStopping) break; // Refused for the stop: its slot and record stay for the next manager.
           console.error(record.supervise
             ? `! ${row.alias}: the supervised seat its previous manager left was not restarted (${refusal}); retiring the lifecycle`
             : `! ${row.alias}: the seat its previous manager left was not adopted (${refusal}); retiring the lifecycle`);
           this.deps.dropSeatRecord({ name: row.alias, lifecycleUid: row.lifecycleUid });
           terminalRows.push(row);
         }
+        if (!this.staticReconcileStopping) recovery?.complete();
         const sweepDeprovision: DeprovisionResourceAccounting = {
           examined: 0,
           deleted: 0,
@@ -977,7 +1087,11 @@ export class ManagedStaticLifecycle {
         for (const row of terminalRows) this.reconcilingAliases.delete(row.alias);
         for (const { row } of restartRows) this.reconcilingAliases.delete(row.alias);
       }
+    } catch (error) {
+      recovery?.cutShort(error);
+      throw error;
     } finally {
+      recovery?.cutShort(new Error("the manager is stopping"));
       this.releaseStaticReconcileSweep();
     }
   }

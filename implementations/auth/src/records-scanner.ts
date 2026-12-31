@@ -47,11 +47,11 @@
  *   drain makes an OUT-OF-FILTER delivery from a foreign re-resolution loud, while a foreign
  *   same-or-narrower filter stays covered by that composition assumption, not by the check.
  */
-import { jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
+import { jetstream, type JetStreamClient } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { EpEnvelopeError, RECORD_KINDS, assertInboxConnId, assertPrincipalOwnerToken, parseGoalIndexEntry, parseRecordKey, recordsBucket, recordsKvStreamName, type GoalIndexEntry, type PlaneConnTuple } from "@cotal-ai/core";
 import { openAuthorityClient, type AuthorityClient } from "./authority-client.js";
-import { drainLiteralConsumer, type LiteralConsumerProbe } from "./literal-consumer.js";
+import { drainLiteralConsumer, lazyScannerManager, type LiteralConsumerProbe } from "./literal-consumer.js";
 import { guardedScan, type ScanGuard } from "./plane-claim.js";
 import { serializedFor } from "./serialized.js";
 import type { ServiceKeys } from "./store.js";
@@ -138,6 +138,8 @@ export interface RecordsScannerCandidate {
   tuple: PlaneConnTuple;
   /** Resolves when the non-reconnecting connection is permanently gone (the fencing signal). */
   gone: Promise<void>;
+  /** The fixed class of the error that closed the connection. */
+  closeClass: Promise<string>;
   /** WINNER-ONLY, once: build the branded sealed scanner, its scan wrapped in the plane guard. */
   activate(guard: ScanGuard): RecordsScanner;
   close(): Promise<void>;
@@ -164,6 +166,7 @@ export async function openRecordsScannerCandidate(opts: {
   return {
     tuple: client.tuple,
     gone: client.gone,
+    closeClass: client.closeClass,
     activate: (guard: ScanGuard): RecordsScanner => {
       if (closed) throw new EpEnvelopeError("failed-precondition", "this records scanner candidate is closed (a losing plane open never activates)");
       if (activated) throw new EpEnvelopeError("failed-precondition", "this records scanner candidate is already activated (one branded scanner per candidate)");
@@ -200,9 +203,8 @@ function buildScanner(nc: NatsConnection, space: string, onClose: () => Promise<
   const bucket = recordsBucket(space);
   const stream = recordsKvStreamName(space);
   const keyPrefixLen = `$KV.${bucket}.`.length;
-  let jsmP: Promise<JetStreamManager> | undefined;
   let jsRef: JetStreamClient | undefined;
-  const jsmOf = (): Promise<JetStreamManager> => (jsmP ??= jetstreamManager(nc));
+  const jsmOf = lazyScannerManager(nc);
   const jsOf = (): JetStreamClient => (jsRef ??= jetstream(nc));
 
   const scanOnce = async (rawFilter: string): Promise<RawRecordsEntry[]> => {

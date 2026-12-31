@@ -59,7 +59,10 @@ import type {
 // the envelope and all validation stay in this file — only the identity is in core. See
 // `packages/core/src/agui-kind.ts`.
 export { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart } from "@cotal-ai/core";
-import { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart } from "@cotal-ai/core";
+import { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart, toolViewDefect, type ToolView } from "@cotal-ai/core";
+import { RUN_STARTED_EVENT, runStartedEventDefect, runStartedValueDefect } from "./run-started.js";
+export { RUN_STARTED_EVENT, RUN_ID_PATTERN, runStartedEventDefect, runStartedReference, runStartedValue } from "./run-started.js";
+import { COMPACTION_EVENT, compactionDefectPath, compactionMarkerDefect } from "./agui-compaction.js";
 
 /**
  * The AG-UI events this plane emits — the MAPPED SUBSET, not the whole protocol.
@@ -158,8 +161,24 @@ export interface CotalMeta {
    * enumeration built from a smaller sample misses, and missing it throws in production.
    */
   turnSource?: "human" | "channel" | "notification" | "sdk" | "auto-continuation" | "unknown";
+  /**
+   * How many images came with the prompt that began this run, on its `RUN_STARTED` only: an integer
+   * from 1 to `AGENT_TURN_IMAGES_MAX`, and absent when none did. A count and nothing else: no path,
+   * no reference, no media type and no bytes. A prompt typed with more images attached than a turn
+   * may carry reports that bound. It is what a viewer shows for a turn whose only content was
+   * images, which publishes no text message.
+   */
+  images?: number;
   /** What was cut to fit the wire, and how big it was. Set only by the sizing path. */
   truncated?: { field: string; originalBytes: number };
+  /**
+   * How this tool call reads to a person (SPEC 13.19), on its `TOOL_CALL_ARGS` event only, built by
+   * the connector's mapper from that call's own arguments. It travels on the payload rail with the
+   * arguments and nowhere else: the emitter drops it from every other event, from a call whose
+   * arguments are cut or withheld, from Cotal's own tools, and when it fails core's
+   * `toolViewDefect`.
+   */
+  view?: ToolView;
 }
 
 /** An event carrying Cotal metadata. Kept structural so it composes with any member of the union. */
@@ -175,17 +194,26 @@ export const TOOL_RESULT_EVENT = "cotal.toolResult";
  * member is a decision that touches this declaration, reviewed here, rather than a name invented at
  * a call site where nobody reviews the vocabulary.
  *
- * Its one member is the tool result marker, {@link TOOL_RESULT_EVENT}. The egress fence suppresses
+ * Its first member is the tool result marker, {@link TOOL_RESULT_EVENT}. The egress fence suppresses
  * `TOOL_CALL_RESULT` because its `content` is the tool output, and that leaves a viewer unable to
- * tell when a call finished. The marker carries a call id and a boolean and nothing else, and the
- * closed schema refuses one that carries more, so the reason the fence suppresses the result still
- * holds.
+ * tell when a call finished. The marker carries a call id and at most a boolean and nothing else,
+ * and the closed schema refuses one that carries more, so the reason the fence suppresses the result
+ * still holds.
+ *
+ * Its second member is the run reference, {@link RUN_STARTED_EVENT} (SPEC 13.19). Cotal's own tools
+ * publish no payload, so without it a viewer cannot tell which run a `cotal_run` call started. The
+ * emitter alone writes it, for a call it classified as `cotal_run` by tool identity, and it carries
+ * the call id and the run id and nothing else: no endpoint, no Manager instance, no result text.
+ *
+ * The context compaction marker, {@link COMPACTION_EVENT}. It says that the app compacted the agent's
+ * context inside this run, and how that ended. Its value is an attempt id, a phase and an optional
+ * reason, and the closed schema refuses a summary, instructions, error text or counts.
  *
  * Earlier revisions held `cotal.ask.opened` and `cotal.ask.settled`. Both were removed when ask
  * state left this plane, because nothing consumed them: the board answers what is owed, the plane
  * carries what is happening. They do not come back without a consumer.
  */
-export const COTAL_CUSTOM_EVENTS: readonly string[] = [TOOL_RESULT_EVENT];
+export const COTAL_CUSTOM_EVENTS: readonly string[] = [TOOL_RESULT_EVENT, RUN_STARTED_EVENT, COMPACTION_EVENT];
 
 /** The envelope version. One frame declares the AG-UI vocabulary version it was built against. */
 export const AGUI_PROTOCOL = "ag-ui/0.0.57";
@@ -236,7 +264,7 @@ export interface AguiFrame {
 
 /** Raised when a frame or an event sequence violates a structural rule of the vocabulary. */
 export class AguiVocabularyError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly bracketReason?: string) {
     super(message);
     this.name = "AguiVocabularyError";
   }
@@ -334,16 +362,16 @@ export class AguiBrackets {
     const t = e.type;
 
     if (t === AGUI_EVENT_TYPE.RUN_STARTED) {
-      if (this.run !== undefined)
-        throw new AguiVocabularyError(
-          `RUN_STARTED for "${String(e.runId)}" while run "${this.run}" is still open`,
-        );
+      if (this.run !== undefined) throw new AguiVocabularyError(
+        `RUN_STARTED for "${String(e.runId)}" while run "${this.run}" is still open`,
+        "A run started before the previous run ended.",
+      );
       this.run = String(e.runId);
       return;
     }
 
     if (this.run === undefined)
-      throw new AguiVocabularyError(`${t} emitted outside an open run`);
+      throw new AguiVocabularyError(`${t} emitted outside an open run`, "An event was emitted outside an open run.");
 
     if (t === AGUI_EVENT_TYPE.RUN_FINISHED || t === AGUI_EVENT_TYPE.RUN_ERROR) {
       // RUN_ERROR carries no runId of its own (its schema has `message` and `code`), so only
@@ -352,12 +380,13 @@ export class AguiBrackets {
       if (t === AGUI_EVENT_TYPE.RUN_FINISHED && String(e.runId) !== this.run)
         throw new AguiVocabularyError(
           `RUN_FINISHED for "${String(e.runId)}" but the open run is "${this.run}"`,
+          "A run ended with the wrong run ID.",
         );
       const dangling = [...this.text, ...this.reasoning, ...this.tools];
-      if (dangling.length > 0)
-        throw new AguiVocabularyError(
-          `${t} while still open: ${dangling.join(", ")}`,
-        );
+      if (dangling.length > 0) throw new AguiVocabularyError(
+        `${t} while still open: ${dangling.join(", ")}`,
+        "A run ended with a message part or tool call still open.",
+      );
       this.run = undefined;
       return;
     }
@@ -390,6 +419,7 @@ export class AguiBrackets {
         if (this.tools.has(String(e.toolCallId)))
           throw new AguiVocabularyError(
             `TOOL_CALL_RESULT for "${String(e.toolCallId)}" while its call is still open`,
+            "A tool result arrived before its call ended.",
           );
         return;
 
@@ -397,6 +427,7 @@ export class AguiBrackets {
         if (!COTAL_CUSTOM_EVENTS.includes(String(e.name)))
           throw new AguiVocabularyError(
             `CUSTOM "${String(e.name)}" is not declared in COTAL_CUSTOM_EVENTS, the reviewed table of cotal.* names`,
+            "An event used an unknown custom type.",
           );
         // The result marker stands in for TOOL_CALL_RESULT, so it holds the same rule: it follows
         // its call's END, and a marker for a call still open is refused. Its whole shape is checked
@@ -404,15 +435,28 @@ export class AguiBrackets {
         // would halt on must be refused as a vocabulary error, not frozen and republished forever.
         if (e.name === TOOL_RESULT_EVENT) {
           const defect = toolResultMarkerDefect(e as { value?: unknown; rawEvent?: unknown });
-          if (defect !== undefined) throw new AguiVocabularyError(`${TOOL_RESULT_EVENT} ${defect}`);
+          if (defect !== undefined) throw new AguiVocabularyError(`${TOOL_RESULT_EVENT} ${defect}`, "A tool result marker was invalid.");
           const id = (e.value as { toolCallId: string }).toolCallId;
           if (this.tools.has(id))
-            throw new AguiVocabularyError(`${TOOL_RESULT_EVENT} for "${id}" while its call is still open`);
+            throw new AguiVocabularyError(`${TOOL_RESULT_EVENT} for "${id}" while its call is still open`, "A tool result arrived before its call ended.");
+        }
+        // The run reference stands beside the marker, so it holds the marker's rules: closed shape,
+        // and never for a call still open.
+        if (e.name === RUN_STARTED_EVENT) {
+          const defect = runStartedEventDefect(e as { value?: unknown; rawEvent?: unknown });
+          if (defect !== undefined) throw new AguiVocabularyError(`${RUN_STARTED_EVENT} ${defect}`, "A run reference was invalid.");
+          const id = (e.value as { toolCallId: string }).toolCallId;
+          if (this.tools.has(id))
+            throw new AguiVocabularyError(`${RUN_STARTED_EVENT} for "${id}" while its call is still open`, "A run reference arrived before its call ended.");
+        }
+        if (e.name === COMPACTION_EVENT) {
+          const defect = compactionMarkerDefect(e as { value?: unknown; rawEvent?: unknown });
+          if (defect !== undefined) throw new AguiVocabularyError(`${COMPACTION_EVENT} ${defect}`, "A compaction marker was invalid.");
         }
         return;
 
       default:
-        throw new AguiVocabularyError(`${t} is not in the mapped subset this plane emits`);
+        throw new AguiVocabularyError(`${t} is not in the mapped subset this plane emits`, "An event used an unsupported type.");
     }
   }
 
@@ -428,16 +472,16 @@ export class AguiBrackets {
   }
 
   private openId(set: Set<string>, id: string, t: string): void {
-    if (set.has(id)) throw new AguiVocabularyError(`${t} re-opened "${id}" while already open`);
+    if (set.has(id)) throw new AguiVocabularyError(`${t} re-opened "${id}" while already open`, "An event reopened a message part or tool call.");
     set.add(id);
   }
 
   private requireOpen(set: Set<string>, id: string, t: string): void {
-    if (!set.has(id)) throw new AguiVocabularyError(`${t} for "${id}" which is not open`);
+    if (!set.has(id)) throw new AguiVocabularyError(`${t} for "${id}" which is not open`, "An event referred to a message part or tool call that was not open.");
   }
 
   private closeId(set: Set<string>, id: string, t: string): void {
-    if (!set.delete(id)) throw new AguiVocabularyError(`${t} for "${id}" which is not open`);
+    if (!set.delete(id)) throw new AguiVocabularyError(`${t} for "${id}" which is not open`, "An event tried to close a message part or tool call that was not open.");
   }
 }
 
@@ -829,18 +873,19 @@ export function toolCallResult(o: {
  *
  * A mapper emits it beside each `TOOL_CALL_RESULT`, at the result's timestamp. The fence drops the
  * result and lets the marker through, so a viewer learns that a call finished and how, and nothing
- * the tool read or returned. `isError` is always present.
+ * the tool read or returned. `isError` says whether the call failed, and is left out when the
+ * harness's record does not say: a mapper never defaults it.
  */
 export function toolResultMarker(o: {
   toolCallId: string;
-  isError: boolean;
+  isError?: boolean;
   timestamp?: number;
   cotal?: CotalMeta;
 }): WithCotal<CustomEvent> {
   return {
     type: AGUI_EVENT_TYPE.CUSTOM,
     name: TOOL_RESULT_EVENT,
-    value: { toolCallId: o.toolCallId, isError: o.isError },
+    value: { toolCallId: o.toolCallId, ...(o.isError === undefined ? {} : { isError: o.isError }) },
     ...(o.timestamp !== undefined ? { timestamp: o.timestamp } : {}),
     ...(o.cotal ? { cotal: o.cotal } : {}),
   } as WithCotal<CustomEvent>;
@@ -1166,14 +1211,14 @@ const KNOWN_EVENT_KEYS_BY_TYPE: ReadonlyMap<string, ReadonlySet<string>> = new M
   [AGUI_EVENT_TYPE.CUSTOM, new Set(["type", "timestamp", "rawEvent", "name", "value", "cotal"])],
 ]);
 
-/** The only keys a {@link TOOL_RESULT_EVENT} marker's `value` carries. */
+/** The only keys a {@link TOOL_RESULT_EVENT} marker's `value` carries. `isError` is optional. */
 const TOOL_RESULT_VALUE_KEYS: ReadonlySet<string> = new Set(["toolCallId", "isError"]);
 
 /**
  * Where a {@link TOOL_RESULT_EVENT} marker's `value` leaves its closed shape, relative to the
- * event, or `undefined` when it holds a string `toolCallId`, a boolean `isError` and nothing else.
- * An extra key is named (`value.<key>`); a value that is not a plain object, or a key that is
- * missing or of the wrong type, answers `value`.
+ * event, or `undefined` when it holds a string `toolCallId`, at most a boolean `isError`, and
+ * nothing else. An extra key is named (`value.<key>`); a value that is not a plain object, a missing
+ * `toolCallId` or a key of the wrong type answers `value`.
  */
 function toolResultValueDefect(value: unknown): string | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return "value";
@@ -1181,10 +1226,9 @@ function toolResultValueDefect(value: unknown): string | undefined {
   for (const key of keys) {
     if (!TOOL_RESULT_VALUE_KEYS.has(key)) return `value.${key}`;
   }
-  if (keys.length !== TOOL_RESULT_VALUE_KEYS.size) return "value";
   const v = value as { toolCallId?: unknown; isError?: unknown };
   if (typeof v.toolCallId !== "string") return "value";
-  if (typeof v.isError !== "boolean") return "value";
+  if ("isError" in v && typeof v.isError !== "boolean") return "value";
   return undefined;
 }
 
@@ -1200,7 +1244,7 @@ export function toolResultMarkerDefect(e: { value?: unknown; rawEvent?: unknown 
   const defect = toolResultValueDefect(e.value);
   if (defect === undefined) return undefined;
   return defect === "value"
-    ? "value is not { toolCallId: string, isError: boolean }"
+    ? "value is not { toolCallId: string, isError?: boolean }"
     : `${defect} is not a key the marker's value carries`;
 }
 
@@ -1208,10 +1252,10 @@ export function toolResultMarkerDefect(e: { value?: unknown; rawEvent?: unknown 
  * A {@link TOOL_RESULT_EVENT} marker's `value` when it has the closed shape, or `undefined`. The
  * closed schema and the text renderer both read the marker through this one rule.
  */
-export function toolResultValue(value: unknown): { toolCallId: string; isError: boolean } | undefined {
+export function toolResultValue(value: unknown): { toolCallId: string; isError?: boolean } | undefined {
   if (toolResultValueDefect(value) !== undefined) return undefined;
-  const v = value as { toolCallId: string; isError: boolean };
-  return { toolCallId: v.toolCallId, isError: v.isError };
+  const v = value as { toolCallId: string; isError?: boolean };
+  return { toolCallId: v.toolCallId, ...(v.isError === undefined ? {} : { isError: v.isError }) };
 }
 
 /**
@@ -1225,8 +1269,11 @@ export function toolResultValue(value: unknown): { toolCallId: string; isError: 
  *    by `parseAguiFrame`; if it somehow reaches here it is reported as
  *    `events[i]` with no key.
  * 3. The `value` of a `CUSTOM` named {@link TOOL_RESULT_EVENT}, which must be
- *    `{ toolCallId, isError }` and nothing more, so the marker cannot carry
- *    tool output past the fence that drops the result.
+ *    `{ toolCallId, isError? }` and nothing more, so the marker cannot carry
+ *    tool output past the fence that drops the result, and of one named
+ *    {@link RUN_STARTED_EVENT}, which must be `{ toolCallId, runId }`.
+ * 4. The `value` of a `CUSTOM` named {@link COMPACTION_EVENT}, which must be
+ *    `{ attemptId, phase, reason? }` and nothing more.
  *
  * Returns the dotted path of the first unknown property found, e.g.
  * `"recovery"` for a frame-level extra, `"events[0].leaked"` for an
@@ -1251,11 +1298,23 @@ export function extraPropertyPath(part: Record<string, unknown>): string | undef
     for (const key of Object.keys(e)) {
       if (!allowed.has(key)) return `events[${i}].${key}`;
     }
+    // A tool call view rides the payload rail only. The write path drops it from every event bound
+    // for the event channel, so one frozen there was written by something else.
+    if (typeof e.cotal === "object" && e.cotal !== null && "view" in e.cotal) return `events[${i}].cotal.view`;
     if (t === AGUI_EVENT_TYPE.CUSTOM && e.name === TOOL_RESULT_EVENT) {
       // The marker is closed on its own terms: `rawEvent` is a schema key everywhere else, and an
       // extra property here. A frozen pre-fix frame carrying one halts rather than republishing.
       if ("rawEvent" in e) return `events[${i}].rawEvent`;
       const defect = toolResultValueDefect(e.value);
+      if (defect !== undefined) return `events[${i}].${defect}`;
+    }
+    if (t === AGUI_EVENT_TYPE.CUSTOM && e.name === RUN_STARTED_EVENT) {
+      if ("rawEvent" in e) return `events[${i}].rawEvent`;
+      const defect = runStartedValueDefect(e.value);
+      if (defect !== undefined) return `events[${i}].${defect}`;
+    }
+    if (t === AGUI_EVENT_TYPE.CUSTOM && e.name === COMPACTION_EVENT) {
+      const defect = compactionDefectPath(e);
       if (defect !== undefined) return `events[${i}].${defect}`;
     }
   }
@@ -1309,13 +1368,35 @@ function egressToolResultMarker(e: WithCotal<CustomEvent>): WithCotal<CustomEven
 }
 
 /**
- * Drop forbidden kinds from a mapped unit, rebuild every `RUN_ERROR` as {@link egressRunError} and
- * strip `rawEvent` from the tool result marker. Sibling lifecycle and text events stay.
+ * Drop forbidden kinds from a mapped unit, drop every `cotal.view`, rebuild every `RUN_ERROR` as
+ * {@link egressRunError} and strip `rawEvent` from the tool result marker. Sibling lifecycle and
+ * text events stay.
  */
 export function applyAguiEgressPolicy(events: readonly AguiEvent[]): AguiEvent[] {
   return events
     .filter((e) => !isForbiddenEgressEventType((e as { type?: unknown }).type))
+    .map(withoutToolView)
     .map((e) => (e.type === AGUI_EVENT_TYPE.RUN_ERROR ? egressRunError(e as WithCotal<RunErrorEvent>) : isToolResultMarker(e) ? egressToolResultMarker(e) : e));
+}
+
+/** An event with no `cotal.view`, and with no `cotal` at all when the view was all it held. */
+export function withoutToolView(e: AguiEvent): AguiEvent {
+  const cotal = (e as WithCotal<AguiEvent>).cotal;
+  if (cotal === undefined || !("view" in cotal)) return e;
+  const { view: _view, ...meta } = cotal;
+  const { cotal: _cotal, ...event } = e as WithCotal<AguiEvent>;
+  return (Object.keys(meta).length > 0 ? { ...event, cotal: meta } : event) as AguiEvent;
+}
+
+/**
+ * A tool payload event as the payload rail carries it (SPEC 13.19): a `cotal.view` stays only on a
+ * `TOOL_CALL_ARGS` event and only when core's `toolViewDefect` finds nothing wrong with it. Any
+ * other view is dropped and the event is kept.
+ */
+export function payloadToolView(e: AguiEvent): AguiEvent {
+  const view = (e as WithCotal<AguiEvent>).cotal?.view;
+  if (view === undefined) return e;
+  return e.type === AGUI_EVENT_TYPE.TOOL_CALL_ARGS && toolViewDefect(view) === undefined ? e : withoutToolView(e);
 }
 
 /** What a frozen body is, as far as the egress policy can tell. */

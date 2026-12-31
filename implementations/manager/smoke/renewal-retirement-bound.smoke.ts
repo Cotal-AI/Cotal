@@ -7,7 +7,7 @@
  * Broker -D stderr and JSONL observations are retained under the printed evidence directory.
  * Never use -V here: protocol traces can contain credential payloads.
  */
-import assert from "node:assert/strict";
+import assertBase from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { appendFileSync, closeSync, mkdtempSync, openSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,21 +15,27 @@ import { join } from "node:path";
 import { createServer, connect as tcpConnect, type Socket } from "node:net";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
+import { once } from "node:events";
 import {
-  createSpaceAuth, credsClaims, DEV_OWNER, epAuthBucket, epCall, isReachable, jwtFromCreds,
+  createSpaceAuth, credsClaims, DEV_OWNER, discardLaunchArtifacts, epAuthBucket, epCall, isReachable, jwtFromCreds,
   mintCreds, mintLifecycleUid, newIdentity, remoteManagerActors,
   serveIssuanceGateKv, serverConfig, setupSpaceStreams, standaloneConnectOpts,
   type AgentHandle, type EpCaller, type Identity, type RemoteManagerAuthorityMaterial,
   type RemoteManagerAuthorityRequest,
 } from "@cotal-ai/core";
-import { SMOKE_BROKER_TOKEN, awaitBrokerReady, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { controlEndpoint, startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
+import { SMOKE_BROKER_TOKEN, awaitBrokerReady, countedAssert, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { authorizeRemoteManagerRenewal, issueRemoteManagerAuthority } from "../../auth/src/manager-authority.js";
 import { remoteManagerCurrentRegistrationProof } from "../../auth/src/retained-manager-validation.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { OVER_STANDING_BUDGET, REMOTE_STANDING_BUDGET_MS } from "../src/credential-renewal.js";
 import { Manager } from "../src/manager.js";
 import { MANAGER_CONTRACTS, MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { remoteManagerRenewalCredentials } from "../src/remote-authority.js";
 import { registerRemoteManagerAuthority } from "../src/remote-register.js";
+
+const counted = countedAssert(assertBase);
+const assert: typeof assertBase = counted.assert;
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const TTL = 120;
@@ -66,6 +72,7 @@ const sign = (n: Duty) => {
   return mintCreds(auth, held[n], n === "goalWriter" ? "goal-writer" : n === "sessionLedger" ? "session-ledger" : "remote-manager", {
     principal: { owner, actor }, expiresInSeconds: TTL,
     ...(n === "goalWriter" ? { goalWriter: { endpoint: "manager" } } : {}),
+    ...(n === "sessionLedger" ? { sessionLedger: { instanceId: instanceId } } : {}),
     ...(["supervisor", "executor", "serve"].includes(n) ? { remoteManager: { instanceId, owner, actor } } : {}),
   });
 };
@@ -151,6 +158,7 @@ function observeConnection(nc: NatsConnection, duty: string) {
     }
   })());
 }
+let normalRenewal: Promise<void> | undefined;
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
@@ -303,13 +311,48 @@ try {
   assert.equal((await call("ps")).ok, true, "SETUP: ps must answer before sampling");
   setupComplete = true;
   const renew = () => (manager as unknown as { renewRemoteStandingBundle(force: boolean): Promise<void> }).renewRemoteStandingBundle(true);
+  const hintArtifacts: string[] = [];
+  const control = controlEndpoint(space, "renewal-hint", hintArtifacts);
+  let hints = 0;
+  const controlServer = startControlServer({ retryAfterManagerRecovery: () => { hints++; return true; } } as MeshAgent, control, async () => ({}));
+  try {
+    await once(controlServer, "listening");
+    const seats = manager["agents"];
+    seats.set("renewal-hint", { control, handle: { status: () => "running" } } as never);
+    try {
+      const healthy = m.servePlane.serviceServe!.nc;
+      await renew();
+      assert.notEqual(m.servePlane.serviceServe!.nc, healthy, "healthy standing rotation adopted its replacement");
+      await wait(600);
+      assert.equal(hints, 0, "routine rotation does not hint local seats");
+      const down = m.servePlane.serviceServe!.nc;
+      // The native disconnect watcher records this state while the connection is not yet closed.
+      manager["transportDown"].add(down);
+      await renew();
+      assert.notEqual(m.servePlane.serviceServe!.nc, down, "standing renewal replaced the down connection");
+      for (const end = Date.now() + 2000; hints === 0 && Date.now() < end;) await wait(25);
+      await wait(600);
+      assert.equal(hints, 1, "adopting the replacement for the down connection hints once");
+      const closing = m.servePlane.serviceServe!.nc;
+      const renewal = renew();
+      await closing.close();
+      await renewal;
+      assert.notEqual(m.servePlane.serviceServe!.nc, closing, "standing renewal replaced the terminally closed connection");
+      for (const end = Date.now() + 2000; hints === 1 && Date.now() < end;) await wait(25);
+      await wait(600);
+      assert.equal(hints, 2, "the renewal and the close watcher send one hint between them");
+    } finally { seats.delete("renewal-hint"); }
+  } finally {
+    await new Promise<void>((resolve) => controlServer.close(() => resolve()));
+    discardLaunchArtifacts(hintArtifacts);
+  }
   const candidateOldNc = m.servePlane.serviceServe!.nc;
   stallCandidate = true;
   const failedCandidateStart = performance.now();
-  await assert.rejects(renew(), /standing serve flush exceeded its 10000ms aggregate budget/);
+  await assert.rejects(renew(), new RegExp(`standing serve flush ${OVER_STANDING_BUDGET}`));
   const failedCandidateMs = performance.now() - failedCandidateStart;
   assert.ok(candidateFlushAt > 0, "native replacement handshake completed and subscription flush reached the relay");
-  assert.ok(failedCandidateMs >= 9_500 && failedCandidateMs < 12_000, `failed native candidate took ${failedCandidateMs}ms`);
+  assert.ok(failedCandidateMs >= REMOTE_STANDING_BUDGET_MS - 500 && failedCandidateMs < REMOTE_STANDING_BUDGET_MS + 2_000, `failed native candidate took ${failedCandidateMs}ms`);
   assert.equal(m.servePlane.serviceServe!.nc, candidateOldNc, "failed replacement never replaces the old serving connection");
   assert.equal(candidateOldNc.isClosed(), false, "failed replacement cleanup leaves the old transport alive");
   await wait(100);
@@ -333,14 +376,19 @@ try {
   const normalDiagnostics: string[] = [];
   const originalError = console.error;
   console.error = (...args: unknown[]) => { normalDiagnostics.push(args.map(String).join(" ")); originalError(...args); };
-  const normalRenewal = renew();
-  await wait(300);
+  let normalRenewalSettled = false;
+  normalRenewal = renew();
+  normalRenewal.then(() => { normalRenewalSettled = true; }, () => { normalRenewalSettled = true; });
+  for (const deadline = Date.now() + 10_000; !normalRenewalSettled && m.servePlane.serviceServe!.nc === normalOldNc && Date.now() < deadline; ) {
+    await wait(25);
+  }
   assert.notEqual(m.servePlane.serviceServe!.nc, normalOldNc, "replacement adopted while original public ps is pending");
   assert.equal(normalOldNc.isClosed(), false, "old transport retains pending native public ps");
   resume();
   assert.equal((await slowCall).ok, true, "slow public ps retains original reply through renewal");
   slowRead = undefined;
   await normalRenewal;
+  normalRenewal = undefined;
   console.error = originalError;
   assert.equal(normalDiagnostics.some((line) => line.includes("retired serve drainage")), false, "successful drain reports no unfinished work");
   const old = m.servePlane.serviceServe! as NonNullable<Internals["servePlane"]["serviceServe"]> & { handle: { stop(): Promise<void> } };
@@ -375,11 +423,13 @@ try {
   await Promise.race([manager.stop({ withAgents: true }), wait(5000).then(() => { throw new Error("Manager stop did not complete after broker recovery"); })]);
   manager = undefined;
   console.log("PASS: bounded real serve retirement, replacement retained, Manager stop completed");
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
   broker.kill("SIGCONT");
   record("cleanup", { setupComplete, renewals });
   for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   await manager?.stop({ withAgents: true }).catch(() => {});
+  await normalRenewal?.catch(() => {});
   await Promise.all(clients.map((nc) => nc.close()));
   await Promise.allSettled(watchers);
   for (const socket of sockets) socket.destroy();

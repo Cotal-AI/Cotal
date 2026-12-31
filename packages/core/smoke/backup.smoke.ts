@@ -29,6 +29,7 @@ import {
   recordsKvStreamName,
   restoreProfilePermissions,
   spaceBackupInventory,
+  subjectMatches,
   taskDurableConfig,
   taskStream,
   validateCanonicalBackupStreamConfig,
@@ -45,6 +46,7 @@ const inventory = spaceBackupInventory(space);
 assert.equal(inventory.full.length, 12);
 assert.ok(inventory.backedUp.some((stream) => stream.name === eventPayloadStream(space) && stream.class === "messages"));
 assert.ok(!inventory.registry.includes(eventPayloadStream(space)));
+assert.deepEqual(canonicalBackupStreamConfig(space, chatStream(space)).subjects, ["cotal.backup_smoke.chat.>"]);
 assert.deepEqual(canonicalBackupStreamConfig(space, eventPayloadStream(space)), {
   ...canonicalBackupStreamConfig(space, chatStream(space)),
   name: eventPayloadStream(space),
@@ -67,8 +69,13 @@ assert.deepEqual(
 // anycast request records. The artifact object store keeps its own class because pin extends
 // lifetime, not durability; endpoint state is recreated empty after restore rather than
 // misrepresented as derived or transient data. The issued-authority stores (SPEC 13.15) stay
-// excluded and come back empty.
-assert.equal(inventory.excluded.length, 18);
+// excluded and come back empty. The three artifact index stores share the object store's class:
+// an index row without its bytes, or bytes without their rows, is not a durable record of anything.
+assert.equal(inventory.excluded.length, 21);
+assert.deepEqual(
+  inventory.excluded.filter((stream) => stream.class === "artifact").map((stream) => stream.name).sort(),
+  ["KV_cotal_artattach_backup_smoke", "KV_cotal_artpossess_backup_smoke", "KV_cotal_artreserve_backup_smoke", "OBJ_cotal_artifacts_backup_smoke"],
+);
 // Comparator mechanics ONLY: the list below is synthesized from the inventory itself, so this line
 // can never fail for a family the inventory lost or never knew. That is the #643 circularity; the claim
 // it used to carry (that the inventory agrees with a real broker) is proved by the GATED live
@@ -150,6 +157,21 @@ const infos = [
 ];
 for (const info of infos) validatePersistentConsumer(space, info.stream_name, info);
 
+const openDm = consumer(dmStream(space), dmName,
+  dmDurableConfig(space, "local", "agent_1", uid, { inactiveThresholdMs: 600_000 }), 3);
+validatePersistentConsumer(space, dmStream(space), openDm, true);
+validatePersistentConsumer(space, dmStream(space), infos[2], true);
+assert.throws(() => validatePersistentConsumer(space, dmStream(space), openDm), /active unsupported setting inactive_threshold/);
+assert.throws(() => validatePersistentConsumer(space, dmStream(space), {
+  ...openDm, config: { ...openDm.config, inactive_threshold: 599_000_000_000 },
+}, true), /active unsupported setting inactive_threshold/);
+assert.throws(() => validatePersistentConsumer(space, dlvStream(space), {
+  ...infos[3], config: { ...infos[3].config, inactive_threshold: openDm.config.inactive_threshold },
+}, true), /active unsupported setting inactive_threshold/);
+assert.throws(() => validatePersistentConsumer(space, dmStream(space), {
+  ...openDm, config: { ...openDm.config, filter_subject: "unrelated.subject" },
+}, true), /noncanonical filter/);
+
 const byStream = Object.fromEntries(inventory.full.map((stream) => [stream, [] as ConsumerInfo[]]));
 for (const info of infos) byStream[info.stream_name].push(info);
 const statesByStream = Object.fromEntries(inventory.full.map((stream) => [stream, {
@@ -162,8 +184,14 @@ const statesByStream = Object.fromEntries(inventory.full.map((stream) => [stream
 const checkpoints = validatePersistentConsumerInventory(space, byStream, statesByStream);
 assert.equal(checkpoints.length, 5);
 const dmCheckpoint = checkpoints.find((checkpoint) => checkpoint.name.startsWith("dm_"))!;
-assert.equal(consumerConfigFromCheckpoint(space, dmCheckpoint).opt_start_seq, 4);
-assert.equal(consumerConfigFromCheckpoint(space, dmCheckpoint).deliver_policy, DeliverPolicy.StartSequence);
+const authDmConfig = consumerConfigFromCheckpoint(space, dmCheckpoint);
+assert.equal(authDmConfig.opt_start_seq, 4);
+assert.equal(authDmConfig.deliver_policy, DeliverPolicy.StartSequence);
+assert.equal(authDmConfig.inactive_threshold, undefined, "an authenticated DM checkpoint does not expire");
+assert.deepEqual(consumerConfigFromCheckpoint(space, dmCheckpoint, true), {
+  ...authDmConfig,
+  inactive_threshold: 600_000_000_000,
+}, "an open DM checkpoint keeps the same replay position and gets the stock expiry");
 const taskCheckpoint = checkpoints.find((checkpoint) => checkpoint.name === "svc_worker")!;
 assert.deepEqual(consumerConfigFromCheckpoint(space, taskCheckpoint), {
   ...taskDurableConfig(space, "worker"),
@@ -245,12 +273,20 @@ assert.deepEqual(backupPerms.pub.allow, [
 ]);
 assert.ok(!backupPerms.pub.allow.some((subject) => subject.includes("RESTORE") || subject === "$JS.>"));
 
+// The whole plugin-state scope: one leader read on each of the two stores that hold a switch record.
+assert.deepEqual(backupProfilePermissions(space, connId, { operation: "plugin-state" }), {
+  pub: { allow: [`$JS.API.STREAM.MSG.GET.KV_cotal_records_${space}`, `$JS.API.STREAM.MSG.GET.KV_cotal_channels_${space}`] },
+  sub: { allow: [`_INBOX_${connId}.>`] },
+});
+
 const inspectRegistry = backupProfilePermissions(space, connId, {
   operation: "inspect",
   selection: "registry",
-}) as { pub: { allow: string[] } };
+}) as { pub: { allow: string[] }; sub: { allow: string[] } };
 assert.deepEqual(inspectRegistry.pub.allow, [
   "$JS.API.STREAM.NAMES",
+  `$JS.API.STREAM.INFO.KV_cotal_display_labels_${space}`,
+  `$JS.API.CONSUMER.LIST.KV_cotal_display_labels_${space}`,
   `$JS.API.STREAM.INFO.${inventory.registry[0]}`,
   `$JS.API.CONSUMER.LIST.${inventory.registry[0]}`,
 ]);
@@ -258,8 +294,22 @@ assert.ok(!inspectRegistry.pub.allow.some((subject) => subject.includes("MSG.GET
 const inspectFull = backupProfilePermissions(space, connId, {
   operation: "inspect",
   selection: "full",
-}) as { pub: { allow: string[] } };
-assert.equal(inspectFull.pub.allow.length, 1 + inventory.full.length * 2);
+}) as { pub: { allow: string[] }; sub: { allow: string[] } };
+assert.equal(inspectFull.pub.allow.length, 1 + (inventory.full.length + 1) * 2);
+assert.ok(inspectFull.pub.allow.includes(`$JS.API.CONSUMER.LIST.KV_cotal_display_labels_${space}`));
+const inspectCovered = [...spaceBackupInventory(space, false, true).full];
+assert.deepEqual(inspectFull.pub.allow, [
+  "$JS.API.STREAM.NAMES",
+  ...inspectCovered.flatMap((stream) => [`$JS.API.STREAM.INFO.${stream}`, `$JS.API.CONSUMER.LIST.${stream}`]),
+]);
+assert.ok(inspectCovered.includes(`KV_cotal_display_labels_${space}`));
+assert.equal(inspectCovered.length, 13);
+assert.deepEqual(inspectFull.sub, { allow: [`_INBOX_${connId}.>`] });
+assert.deepEqual(inspectRegistry.sub, { allow: [`_INBOX_${connId}.>`] });
+assert.ok(inspectFull.pub.allow.every((subject) => /^\$JS\.API\.(STREAM\.NAMES|(STREAM\.INFO|CONSUMER\.LIST)\.[A-Za-z0-9_-]+)$/.test(subject)));
+
+const restoreInventory = restoreProfilePermissions(space, connId, { operation: "inventory" });
+assert.deepEqual(restoreInventory, { pub: { allow: ["$JS.API.STREAM.NAMES"] }, sub: { allow: [`_INBOX_${connId}.>`] } });
 
 const restoreInit = restoreProfilePermissions(space, connId, {
   operation: "initiate",
@@ -296,6 +346,24 @@ assert.deepEqual(restoreCheckpoint.pub.allow, [
   `$JS.API.CONSUMER.INFO.${dmCheckpoint.stream}.${dmCheckpoint.name}`,
 ]);
 assert.ok(!restoreCheckpoint.pub.allow.some((subject) => subject.includes("MSG.NEXT") || subject.includes("MSG.GET")));
+// Of every backup and restore scope, plugin-state alone may read the channel registry by leader read.
+const clientRecordRead = `$JS.API.STREAM.MSG.GET.KV_cotal_channels_${space}`;
+const registryStream = inventory.registry[0]!;
+const otherScopes = [
+  backupProfilePermissions(space, connId, { operation: "inspect", selection: "full", pluginChannels: true }),
+  backupProfilePermissions(space, connId, { operation: "inspect", selection: "registry" }),
+  backupProfilePermissions(space, connId, { operation: "snapshot", stream: registryStream, deliverSubject: `_INBOX_${connId}.snapshot.attempt1` }),
+  restoreProfilePermissions(space, connId, { operation: "inventory" }),
+  restoreProfilePermissions(space, connId, { operation: "initiate", stream: registryStream }),
+  restoreProfilePermissions(space, connId, { operation: "upload", stream: registryStream, deliverSubject: `$JS.SNAPSHOT.RESTORE.${registryStream}.attempt1` }),
+  restoreProfilePermissions(space, connId, { operation: "validate", stream: registryStream }),
+  restoreProfilePermissions(space, connId, { operation: "checkpoint", checkpoint: dmCheckpoint }),
+  restoreProfilePermissions(space, connId, { operation: "journal" }),
+] as unknown as { pub: { allow: string[] } }[];
+assert.equal(otherScopes.length, 9);
+for (const { pub } of otherScopes) assert.ok(!pub.allow.some((subject) => subjectMatches(subject, clientRecordRead)), pub.allow.join(" "));
+console.log(`plugin-state scope: two reads and the inbox; other backup and restore scopes without the client record read=${otherScopes.length}`);
+
 // The journal read a restore over a newer cut uses names the WFJ stream alone, and only reads it.
 const restoreJournal = restoreProfilePermissions(space, connId, { operation: "journal" }) as { pub: { allow: string[] }; sub: { allow: string[] } };
 assert.deepEqual(restoreJournal.pub.allow, [`$JS.API.STREAM.INFO.${wfjStreamName(space)}`, `$JS.API.STREAM.MSG.GET.${wfjStreamName(space)}`]);

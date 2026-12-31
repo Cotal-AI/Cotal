@@ -1062,7 +1062,6 @@ let a = await sleep("1s")
 let b = await sleep("1s")
 let c = await sleep("1s")
 `;
-  let effects = 0;
   const journal = new Journal({ run: "r-stop" });
   let released: unknown;
   // Resolved once, here, because the recorded run is released rather than returned and there is no
@@ -1076,7 +1075,16 @@ let c = await sleep("1s")
       pins: stopPins,
       // Stop before the SECOND effect: the first must have run to completion, so the cell is about
       // a stop between effects rather than a run that never started.
-      shouldStop: () => (effects++ === 1 ? "work horizon reached" : undefined),
+      //
+      // RELEASE ON EFFECTS SETTLED, never on calls to this function. Counting its own invocations
+      // and releasing on the second held only while the interpreter asked once per effect. It asks
+      // twice: `perform.ts` reads `shouldStop` before anything is begun, and again after the entry
+      // is begun and before dispatch. So the second call arrived INSIDE the first effect and
+      // released there, which settles that entry `refused` rather than completing it. The three
+      // cells below then read a run that never did what their text describes, and the last of them
+      // reddened: a refused entry is re-dispatched on resume, so the resume performed all three
+      // effects and the replayed prefix this cell is about did not exist.
+      shouldStop: () => (journal.entries().filter((e) => e.state === "settled").length >= 1 ? "work horizon reached" : undefined),
     });
   } catch (e) { released = e; }
   ok("a host that stops before the next effect releases the run rather than failing it",
@@ -1097,6 +1105,20 @@ let c = await sleep("1s")
   ok("a fresh driver resumes it from there and finishes it",
     finished.journal.entries().length === 3 && finished.journal.entries().every((e) => e.state === "settled"),
     finished.journal.entries().map((e) => e.state));
+  // READS PER EFFECT, MEASURED, never assumed. The interpreter reads `shouldStop` more than once
+  // for an effect it performs, and this cell is about WHICH effects it asks for, not how often. A
+  // one-effect run gives the per-effect cost, so the claim below stays "the replayed step
+  // contributes none" whatever that cost is.
+  const perEffect = await (async () => {
+    let n = 0;
+    await run(`let a = await sleep("1s")\n`, {
+      runId: "r-rate", handler: new SimHandler({}), journal: new Journal({ run: "r-rate" }),
+      pins: resolvePins({ runId: "r-rate" }, 0, WALKER_LANGUAGE_VERSION),
+      shouldStop: () => { n += 1; return undefined; },
+    });
+    return n;
+  })();
+  ok("the per-effect rate was measured at all, so the cell below is not comparing against zero", perEffect > 0, perEffect);
   ok("replaying the recorded prefix is not itself stopped: it performs nothing to stop before",
     (await (async () => {
       let asked = 0;
@@ -1105,7 +1127,7 @@ let c = await sleep("1s")
         shouldStop: () => { asked += 1; return undefined; },
       });
       return asked;
-    })()) === 2, "the two effects that were NOT recorded");
+    })()) === 2 * perEffect, { perEffect, expected: 2 * perEffect, meaning: "the two effects that were NOT recorded, and nothing for the one that was" });
 }
 
 // ── and a release inside a CONCURRENCY SCOPE is not an outcome either ────────────────────────
@@ -1200,7 +1222,6 @@ await fanOut([1, 2], async (n) => { await sleep("1m"); return n; }, { name: "eac
   const runId = "r-stop-race";
   const journal = new Journal({ run: runId });
   const pins = resolvePins({ runId }, 0, WALKER_LANGUAGE_VERSION);
-  let stops = 0;
   let outcome: unknown;
   const P = `
 const r = await race({
@@ -1209,14 +1230,31 @@ const r = await race({
 }, { name: "either" });
 log(r.index, r.value);
 `;
+  // RELEASE ON A SLEEP ACTUALLY DISPATCHED, never on calls to `shouldStop`. The scenario needs arm
+  // `a`'s sleep to be IN FLIGHT when the driver stops, and in flight begins at the handler. An
+  // earlier version counted its own invocations and released on the second, but `perform.ts` reads
+  // `shouldStop` twice for one effect, before anything is begun and again after the entry is begun
+  // and before dispatch. So the release landed on arm `a` itself, between its begin and its
+  // dispatch: nothing was ever in flight, the entry settled refused, and the run released instead
+  // of completing. The cell below then reddened on a premise the setup had removed.
+  let dispatched = 0;
+  const counting = new Proxy(new SimHandler({}), {
+    get(t: SimHandler, k: string | symbol) {
+      const v = (t as unknown as Record<string | symbol, unknown>)[k];
+      if (typeof v !== "function") return v;
+      const f = v as (...a: unknown[]) => unknown;
+      if (k !== "sleep") return f.bind(t);
+      return (...a: unknown[]) => { dispatched += 1; return f.apply(t, a); };
+    },
+  }) as SimHandler;
   const logged: unknown[][] = [];
   try {
     await run(P, {
       runId,
-      handler: new SimHandler({}),
+      handler: counting,
       journal,
       pins,
-      shouldStop: () => (stops++ >= 1 ? "host stop" : undefined),
+      shouldStop: () => (dispatched >= 1 ? "host stop" : undefined),
       onLog: (l) => logged.push([...l.values]),
     });
   } catch (e) {

@@ -22,24 +22,22 @@
  * not establish is the record VOCABULARY a real session writes; that is the mapper suite's job,
  * and its own limits are stated there.
  *
- * THE FAKE HAD TO CHANGE, and that change is a finding rather than a convenience. It used to report
- * one constant thread id for every incarnation, so the existing crash cell restarted the app-server
- * onto the SAME thread, a fixture shaped so it could not see the defect. The cold reader on this PR
- * is who noticed. Under `FAKE_CODEX_ROLLOUT` each incarnation now mints its own id, exactly as the
- * real one does, which is what makes case 2 below a test rather than a re-run.
+ * A fresh thread gets a new ID under `FAKE_CODEX_ROLLOUT`. Separate app-server incarnations can
+ * resume the same ID only by opening its existing rollout, so an accidental fresh start is visible.
  *
  *   1. first bind: an armed seat publishes its thread's activity, and the frames carry the run.
- *   2. restart: the app-server dies, the host brings up a NEW thread, and the plane KEEPS
- *      PUBLISHING, with every run the dead thread opened closed before the swap.
- *   3. shutdown: a mid-turn exit closes the run the record stream never got to close.
+ *   2. restart: the app-server dies, the replacement resumes the same thread, and the event
+ *      sequence continues after the interrupted run closes.
+ *   1b. streaming: a reasoning summary and a reply are on the wire before Codex saves them, and each
+ *       is the saved text.
+ *   3. shutdown: a mid-turn exit closes the run the record stream never got to close, ending the
+ *      reply it was streaming first.
  *   4. late file: a seat whose rollout did not exist when the launch looked still binds later, and
  *      publishes what it had already written.
- *   5. restart INTO a late file: the successor thread's rollout misses the bind budget while a
- *      previous thread is still bound, and the plane must move to the live thread rather than
- *      pumping the dead one forever.
+ *   5. missing rollout: a replacement that cannot resume the saved thread fails without minting
+ *      another conversation.
  *
- * The late-file control uses a slow turn; the restart control includes another seat's frames.
- * Completion and thread witnesses must belong to the seat each case is grading.
+ * Completion and thread witnesses belong to the seat each case checks.
  *
  * Run: pnpm smoke:codex-events-lifecycle
  */
@@ -48,7 +46,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CotalEndpoint, eventChannel, isAguiFramePart, seedChannelRegistry, isReachable } from "@cotal-ai/core";
+import { CotalEndpoint, eventChannel, isAguiFramePart, seedChannelRegistry, isReachable, LAUNCH_MATERIAL_ENV, writeLaunchMaterial, type LaunchMaterial } from "@cotal-ai/core";
 import { eventWalLocation, JsonlFileSource, type WalDoc } from "@cotal-ai/connector-core";
 import { skipSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, awaitBrokerReady, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -91,6 +89,8 @@ interface AguiFramePart {
   events: { type: string; [k: string]: unknown }[];
 }
 const frames: AguiFramePart[] = [];
+/** When each frame in `frames` arrived, by index. */
+const frameAt: number[] = [];
 const evTypes = (): string[] => frames.flatMap((f) => f.events.map((e) => e.type));
 /** Runs whose RUN_STARTED was seen but whose terminal was not. The plane's whole promise. */
 function openRunsIn(list: AguiFramePart[]): string[] {
@@ -200,7 +200,11 @@ operator.on("presence", (e: { type: string; presence: { card: { id: string; name
   if (e.type !== "offline") online.add(e.presence.card.name);
 });
 operator.on("message", (msg: { parts: unknown[] }) => {
-  for (const part of msg.parts) if (isAguiFramePart(part)) frames.push(part as AguiFramePart);
+  for (const part of msg.parts)
+    if (isAguiFramePart(part)) {
+      frames.push(part as AguiFramePart);
+      frameAt.push(Date.now());
+    }
 });
 
 let hostA: ReturnType<typeof spawn> | undefined;
@@ -213,8 +217,7 @@ let errB = "";
 /** The first seat's own log. Read for the same reason as the others: what the bind wrote to the
  *  WAL is only visible from inside the seat, and the #705 cell below needs its thread id. */
 let errA = "";
-/** Seat C's log (the restarted seat whose successor file was late). Read from the seat's own
- *  stderr, because the state it is about is only visible from inside the seat. */
+/** Seat C's log, including a refused recovery when the rollout is missing. */
 let errC = "";
 /** Seat E's log (the seat whose emitter setup is widened so a turn can run inside it). Same reason
  *  as seat C's: the window this arm is about opens and closes inside the seat. */
@@ -247,6 +250,9 @@ function startHost(
    *  first pump open, in ms, so a caller can read the log there. Test-only, omitted here means
    *  the variable is never set and the seat runs with no hold. */
   postStartHoldMs?: number,
+  /** The launch material a launcher hands the seat, such as `reasoningEvents`. It carries the
+   *  broker URL too, since a seat refuses a material file beside COTAL_SERVERS. */
+  material?: LaunchMaterial,
 ): ReturnType<typeof spawn> {
   const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
   for (const k of Object.keys(cleanEnv)) if (k.startsWith("COTAL_")) delete cleanEnv[k];
@@ -258,7 +264,7 @@ function startHost(
       COTAL_SPACE: space,
       COTAL_NAME: name,
       COTAL_ID: name,
-      COTAL_SERVERS: servers,
+      ...(material === undefined ? { COTAL_SERVERS: servers } : { [LAUNCH_MATERIAL_ENV]: writeLaunchMaterial({ ...material, servers }) }),
       COTAL_SUBSCRIBE: "team",
       COTAL_ROLE: "coder",
       COTAL_CODEX_BIN: BIN,
@@ -327,6 +333,29 @@ let storeRemoveError: unknown;
  *  rather than every seat that ever existed. */
 const stoppedOnPurpose = new Set<number>();
 
+/** The fake's own journal of a seat, one entry per line. */
+const fakeLog = (path: string): { ev: string; turnId?: string; at?: number; pid?: number; method?: string; params?: { threadId?: string } }[] =>
+  existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+
+/** The streamed message in `list` (`TEXT` or `REASONING`): its key, its text on the wire, how often
+ *  it started and ended, and when its first content arrived. `from` is the index of `list[0]` in
+ *  `frames`. */
+function streamedMessage(list: AguiFramePart[], from: number, kind: "TEXT" | "REASONING" = "TEXT") {
+  const evs = list.flatMap((f, i) => f.events.map((e) => ({ e, at: frameAt[from + i]! })));
+  const key = evs.find(({ e }) => e.type === `${kind}_MESSAGE_START` && String(e.messageId).startsWith("stream:"))?.e.messageId as string | undefined;
+  const of = (type: string) => evs.filter(({ e }) => e.type === `${kind}_MESSAGE_${type}` && e.messageId === key);
+  const contents = of("CONTENT");
+  return {
+    key,
+    text: contents.map(({ e }) => String(e.delta)).join(""),
+    contents: contents.length,
+    firstContentAt: contents[0]?.at,
+    starts: of("START").length,
+    ends: of("END").length,
+    types: evs.map(({ e }) => (e.messageId === key ? `${e.type}*` : e.type)),
+  };
+}
+
 /** DM a peer by its ROSTER id (principal dot-form), names are not unicast recipients. */
 async function dm(peer: string, text: string): Promise<void> {
   const id = operator.getRoster().find((p) => p.card.name === peer)?.card.id;
@@ -359,7 +388,8 @@ try {
   // ---- (1) first bind ------------------------------------------------------------------------
   const A = "eventspeer";
   const homeA = join(dir, "a");
-  hostA = startHost(A, homeA, "1", join(dir, "a.log.jsonl"), (chunk) => (errA += chunk));
+  // Seat A is launched with reasoningEvents, so it publishes the model's reasoning. Seat B is not.
+  hostA = startHost(A, homeA, "1", join(dir, "a.log.jsonl"), (chunk) => (errA += chunk), undefined, undefined, undefined, { reasoningEvents: true });
   check("setup:seat A came online", await settle("online:A", () => online.has(A)), margin("online:A"));
   await joinEventsOf(A);
 
@@ -371,12 +401,19 @@ try {
       "and the run it published opened and closed",
       "and the assistant's text reached the wire",
       "every frame so far carries ONE thread",
-      "the restarted app-server really is a NEW thread",
+      "a streamed reply reaches the wire before Codex saves it",
+      "and the wire carries the saved text once, as one message",
+      "a streamed reasoning summary reaches the wire before Codex saves it",
+      "and the wire carries the saved summary once, before the reply",
+      "a plan a code-mode script sets reaches the wire as an update_plan call, and the script does not",
+      "a command a code-mode script runs reaches the wire while it runs, and only once",
+      "the restarted app-server resumes the original thread",
       "the plane KEEPS PUBLISHING after the restart",
-      "and no run the dead thread opened was left open",
-      "the emitter never refused a second adopt",
+      "and the interrupted run ends with an error before recovery publishes a new run",
+      "the original AG-UI sequence continues without replay",
       "a mid-turn exit CLOSES the run it left open",
       "and there was a run to close, so the cell is not vacuous",
+      "and the reply it was streaming ended before the run closed",
     ])
   ) {
     // Phases 2 and 3 both publish through the SAME first binding this cell just judged: a seat that
@@ -388,36 +425,83 @@ try {
     const threadA = threadsSeen()[0];
     check("every frame so far carries ONE thread", threadsSeen().length === 1, threadsSeen());
 
-  // ---- (2) restart: the defect that killed the plane ------------------------------------------
-  // `DIE now` kills the app-server mid-turn. The host's crash rail brings up a replacement, which
-  // is a NEW thread with a NEW rollout file. A holder binds one path and DIES on a second, so
-  // before the fix everything below this line was silence.
+  // ---- (1b) a streamed reply -------------------------------------------------------------------
+  // The fake streams a reasoning summary in three deltas and the reply in four, 400 ms apart, and
+  // saves each only after its deltas. The seat journals them, so each is on the wire before the
+  // record that carries it exists.
+  const streamFrom = frames.length;
+  await dm(A, "THINK then STREAM a reply");
+  const streamDone = await settle("A:the streamed run finished", () => frames.slice(streamFrom).some((f) => f.events.some((e) => e.type === "RUN_FINISHED")));
+  const sm = streamedMessage(frames.slice(streamFrom), streamFrom);
+  const n = sm.key?.match(/^stream:msg_(\d+)$/)?.[1];
+  const savedAt = fakeLog(join(dir, "a.log.jsonl")).find((r) => r.ev === "saved" && r.turnId === `turn_${n}`)?.at;
+  check("a streamed reply reaches the wire before Codex saves it", streamDone && sm.contents >= 2 && savedAt !== undefined && sm.firstContentAt! < savedAt, { ...sm, savedAt, ...margin("A:the streamed run finished") });
+  check("and the wire carries the saved text once, as one message", sm.starts === 1 && sm.ends === 1 && sm.text === `streamed:${n}:one two three` &&
+    !frames.slice(streamFrom).some((f) => f.events.some((e) => e.type === "TEXT_MESSAGE_START" && e.messageId === `msg_${n}`)), sm);
+  const rm = streamedMessage(frames.slice(streamFrom), streamFrom, "REASONING");
+  const reasoningSavedAt = fakeLog(join(dir, "a.log.jsonl")).find((r) => r.ev === "reasoningSaved" && r.turnId === `turn_${n}`)?.at;
+  check("a streamed reasoning summary reaches the wire before Codex saves it", rm.key === `stream:rs_${n}` && rm.contents >= 2 && reasoningSavedAt !== undefined && rm.firstContentAt! < reasoningSavedAt, { ...rm, reasoningSavedAt });
+  check("and the wire carries the saved summary once, before the reply", rm.starts === 1 && rm.ends === 1 && rm.text === `weighing:${n}:the rivers` &&
+    rm.types.indexOf("REASONING_MESSAGE_END*") < rm.types.indexOf("TEXT_MESSAGE_START") &&
+    !frames.slice(streamFrom).some((f) => f.events.some((e) => e.type === "REASONING_MESSAGE_START" && e.messageId === `rs_${n}`)), rm);
+
+  // ---- (1c) a plan a code-mode script sets ----------------------------------------------------
+  // Codex sends it only as turn/plan/updated. The seat journals it, and the plane publishes it as
+  // the update_plan call the script made. Arguments go to the payload plane, so the call's start
+  // is what this channel shows.
+  const planFrom = frames.length;
+  await dm(A, "PLAN from a code-mode script");
+  const planDone = await settle("A:the PLAN run finished", () => frames.slice(planFrom).some((f) => f.events.some((e) => e.type === "RUN_FINISHED")));
+  const planEvents = frames.slice(planFrom).flatMap((f) => f.events) as unknown as { type: string; toolCallId?: string; toolCallName?: string }[];
+  check("a plan a code-mode script sets reaches the wire as an update_plan call, and the script does not",
+    planDone && planEvents.some((e) => e.type === "TOOL_CALL_START" && e.toolCallName === "update_plan") && !planEvents.some((e) => e.toolCallId?.startsWith("exec_")),
+    { types: planEvents.map((e) => `${e.type}${e.toolCallName ? `(${e.toolCallName})` : ""}`), ...margin("A:the PLAN run finished") });
+
+  // ---- (1d) a command a code-mode script runs ------------------------------------------------
+  // Codex records it in the rollout only once it ends. The seat journals its item/started, so the
+  // call is on the wire while it runs. Its arguments and result go to the payload plane.
+  const nestedFrom = frames.length;
+  await dm(A, "NESTED command from a code-mode script");
+  const nestedDone = await settle("A:the NESTED run finished", () => frames.slice(nestedFrom).some((f) => f.events.some((e) => e.type === "RUN_FINISHED")));
+  const nestedEvents = frames.slice(nestedFrom).flatMap((f, i) => f.events.map((e) => ({ ...(e as unknown as { type: string; toolCallId?: string }), at: frameAt[nestedFrom + i]! })));
+  const nestedEndedAt = fakeLog(join(dir, "a.log.jsonl")).find((r) => r.ev === "nestedEnded")?.at;
+  const ofNested = nestedEvents.filter((e) => e.toolCallId?.startsWith("exec-nested-"));
+  const nestedStart = ofNested.find((e) => e.type === "TOOL_CALL_START");
+  check("a command a code-mode script runs reaches the wire while it runs, and only once",
+    nestedDone && nestedEndedAt !== undefined && nestedStart !== undefined && nestedStart.at < nestedEndedAt &&
+      JSON.stringify(ofNested.map((e) => e.type)) === JSON.stringify(["TOOL_CALL_START", "TOOL_CALL_END"]),
+    { types: ofNested.map((e) => e.type), startAt: nestedStart?.at, nestedEndedAt, ...margin("A:the NESTED run finished") });
+
+  // ---- (2) exact-thread restart --------------------------------------------------------------
+  // A crash leaves a task_started without a task_complete. The next incarnation appends to the
+  // same rollout, so the crash boundary must close the interrupted run before the next turn.
   const framesBefore = frames.length;
   await dm(A, "DIE now");
-  await sleep(1500);
-  await dm(A, "after the restart");
-  const survived = await settle("A:frames from the restarted thread", () => frames.length > framesBefore && threadsSeen().length > 1);
-  const threadB = threadsSeen().find((t) => t !== threadA);
-  check("the restarted app-server really is a NEW thread", threadB !== undefined && threadB !== threadA, threadsSeen());
-  check("the plane KEEPS PUBLISHING after the restart", survived && frames.some((f) => f.threadId === threadB), { threadB, survived, ...margin("A:frames from the restarted thread") });
-  // The drain is not decoration: an observer left holding a run that never ends cannot tell a busy
-  // agent from a dead one, and nothing later in this process will ever close it.
-  check("and no run the dead thread opened was left open", openRuns().every((r) => !frames.some((f) => f.runId === r && f.threadId === threadA)), {
-    open: openRuns(),
-  });
-  // Reachability, stated separately from correctness: the emitter must not have died on the way.
-  // A dead holder publishes nothing, so the cell above would also fail, but it would fail the same
-  // way an unreachable broker fails, and those are different faults.
-  check("the emitter never refused a second adopt", frames.filter((f) => f.threadId === threadB).length > 0, {
-    threads: threadsSeen(),
-  });
+  const survived = await settle("A:redriven run finished", () =>
+    frames.slice(framesBefore).some((f) => f.events.some((e) => e.type === "RUN_FINISHED")));
+  const recovered = frames.slice(framesBefore);
+  check("the restarted app-server resumes the original thread",
+    errA.includes(`app-server restarted — thread ${threadA}`) && threadsSeen().length === 1, { threads: threadsSeen(), threadA });
+  check("the plane KEEPS PUBLISHING after the restart", survived && recovered.length > 0, margin("A:redriven run finished"));
+  const started = recovered.filter((f) => f.events.some((e) => e.type === "RUN_STARTED"));
+  const errorAt = recovered.findIndex((f) => f.events.some((e) => e.type === "RUN_ERROR"));
+  check("and the interrupted run ends with an error before recovery publishes a new run",
+    started.length === 2 && errorAt >= 0 && recovered[errorAt]?.runId === started[0]?.runId &&
+      errorAt < recovered.indexOf(started[1]!) && openRuns().length === 0, { started: started.map((f) => f.runId), errorAt });
+  check("the original AG-UI sequence continues without replay",
+    survived && recovered.every((f, index) => f.seq === frames[framesBefore - 1]!.seq + index + 1),
+    { before: frames[framesBefore - 1]?.seq, after: recovered.map((f) => f.seq) });
 
   // ---- (3) shutdown: the run the records never closed -----------------------------------------
   // A SLOW turn holds the thread open. SIGTERM lands mid-turn, so the interrupt's own record may
   // never reach the file: `interrupt()` returns when the RPC is acknowledged, not when codex has
   // written anything. The backstop is what closes the run.
-  await dm(A, "SLOW hold this turn open");
+  const exitFrom = frames.length;
+  await dm(A, "STREAM SLOW hold this turn open");
   const opened = await settle("A:a run is open mid-turn", () => openRuns().length > 0);
+  // SIGTERM lands while the reply is streaming: the run cannot close until that message ends. The
+  // wait is bounded well inside the turn's 2.8 s, so the exit still lands mid-turn without a stream.
+  const midStream = await settle("A:the reply is streaming", () => streamedMessage(frames.slice(exitFrom), exitFrom).contents > 0, 1500);
   const openAtExit = openRuns();
   hostA.kill("SIGTERM");
   if (hostA.pid !== undefined) stoppedOnPurpose.add(hostA.pid);
@@ -429,6 +513,9 @@ try {
     closed: margin("A:the open run closes at exit"),
   });
   check("and there was a run to close, so the cell is not vacuous", openAtExit.length > 0, { openAtExit });
+  const exitMessage = streamedMessage(frames.slice(exitFrom), exitFrom);
+  const ended = exitMessage.types.indexOf("TEXT_MESSAGE_END*");
+  check("and the reply it was streaming ended before the run closed", midStream && ended !== -1 && ended < exitMessage.types.indexOf("RUN_FINISHED"), { ...exitMessage, ...margin("A:the reply is streaming") });
   }
 
   // ---- (4) the file that was not there yet ----------------------------------------------------
@@ -475,6 +562,7 @@ try {
       "late-file:the wait for the post-bind frames did not expire",
       "and from the bind onward the seat publishes normally",
       "late-file:the stream carries the turn that ran AFTER the bind and neither of the two that ran before it",
+      "a seat launched without reasoningEvents publishes its reply and none of its reasoning",
     ])
   ) {
   check("and the seat SAID it was starting from there rather than losing them quietly", errB.includes("not republished"), {
@@ -508,151 +596,45 @@ try {
     startsB === 1 && finishesB === 1 && !deltasB.includes("ok:1") && !deltasB.includes("ok:2") && deltasB.includes("ok:3"),
     { starts: startsB, finishes: finishesB, deltas: deltasB },
   );
-  }
-
-  // ---- (5) the restart INTO a file that was not there yet -------------------------------------
-  // The state neither case 2 nor case 4 reaches, and the one a lens found by building it: a plane
-  // ALREADY BOUND to a thread, and a successor thread whose rollout misses the bind budget. Every
-  // boundary asks whether anything is bound and every retry fires only when nothing is, so a
-  // binding that outlives its own thread answers yes forever: the plane pumps a dead file while
-  // every turn of the live thread goes unpublished, busy and silent at the same time. What has to
-  // happen is that giving up on the successor DROPS the binding as well as draining it.
-  const C = "restartlatepeer";
-  const homeC = join(dir, "c");
-  const cFrom = frames.length;
-  // Another live seat publishes inside C's window. A global first frame cannot identify C.
-  await dm(B, "background turn before C starts");
-  const otherPublished = await settle("C:another seat publishes in the shared window", () =>
-    frames.slice(cFrom).some((f) => publishedThreads(errB).includes(f.threadId) && f.events.some((e) => e.type === "RUN_FINISHED")),
+  // The fake streams and saves a summary whether or not the seat asked for one, as Codex does for
+  // an operator's own model_reasoning_summary.
+  const thinkFrom = frames.length;
+  await dm(B, "THINK then STREAM, launched without reasoningEvents");
+  const thinkDone = await settle("B:the THINK run finished", () =>
+    frames.slice(thinkFrom).some((f) => f.threadId === bThread && f.events.some((e) => e.type === "RUN_FINISHED")),
   );
-  check("restart-late:another seat's frames precede C in the shared window", otherPublished, margin("C:another seat publishes in the shared window"));
-  const framesOfC = (): AguiFramePart[] => {
-    const threads = publishedThreads(errC);
-    return frames.slice(cFrom).filter((f) => threads.includes(f.threadId));
-  };
-  hostC = startHost(C, homeC, "restart-late", join(dir, "c.log.jsonl"), (chunk) => (errC += chunk));
-  check("setup:seat C came online", await settle("online:C", () => online.has(C)), margin("online:C"));
-  await joinEventsOf(C);
-  await dm(C, "first turn on the thread that is about to die");
-  const cPublished = await settle("C:publishes before the crash", () => framesOfC().some((f) => f.events.some((e) => e.type === "RUN_FINISHED")));
-  check("restart-late:the first thread publishes before the crash", cPublished, {
-    ...margin("C:publishes before the crash"),
-    added: framesOfC().length,
-  });
-  const deadThread = publishedThreads(errC)[0];
-  await dm(C, "DIE now");
-  // The successor's file is withheld until its SECOND turn, so the launch bind for the new thread
-  // spends its whole budget and gives up. Synchronized on the host saying so, not on a clock.
-  if (
-    prerequisiteHeld(cPublished, "the restart-late seat's first thread publishing", [
-      "restart-late:the successor's rollout was still missing when the bind looked",
-      "restart-late:the dead thread's run was CLOSED when the plane gave up on its successor",
-      "restart-late:and the dead thread's own file leaves a turn unfinished, so that close came from the seat",
-      "restart-late:the seat ANNOUNCED the successor, so the window judged below is closed",
-      "restart-late:and nothing was published onto the DEAD thread while the successor had no file",
-      "restart-late:the successor thread PUBLISHES once its file appears",
-      "restart-late:the successor's second frame arrived, so the cells below read a full list",
-      "restart-late:and the plane is no longer pumping the dead thread",
-      "restart-late:every run the dead thread opened was CLOSED",
-      "restart-late:and the dead thread had opened one, so that cell is not vacuous",
-    ])
-  ) {
-    // Without the first thread's frames there is no dead thread to drain, announce, or move off
-    // of, and every wait below would spend its budget on a successor nothing established.
-  const cGaveUp = await settle("C:gives up on the successor file", () => errC.includes("no rollout file yet"), 60_000);
-  check("restart-late:the successor's rollout was still missing when the bind looked", cGaveUp, { tail: errC.slice(-300), ...margin("C:gives up on the successor file") });
-  // GIVING UP ON THE SUCCESSOR SAYS NOTHING ABOUT THE PREDECESSOR, whose process is dead: no record
-  // will ever be appended to its file again, and a run left open on the wire is a reader waiting
-  // forever for an end that cannot come. So the close belongs HERE, at the give-up, and not only on
-  // the happy path where a successor eventually binds. A successor that never appears is exactly
-  // the case where "the next bind will drain it" never happens.
-  const deadClosed = await settle("C:the predecessor run closes", () => openRunsIn(framesOfC()).length === 0, 20_000);
-  check("restart-late:the dead thread's run was CLOSED when the plane gave up on its successor", deadClosed, {
-    open: openRunsIn(framesOfC()),
-    ...margin("C:the predecessor run closes"),
-  });
-  // THE CONTROL, from the dead thread's own file: the crash lands mid-turn, so the file itself
-  // carries a `task_started` with no `task_complete`. The close on the wire therefore cannot have
-  // come from the record stream, which is what makes the cell above about the seat's drain.
-  const deadPath = rolloutPathOf(errC, deadThread);
-  const deadDoc =
-    deadPath !== undefined && existsSync(deadPath)
-      ? readFileSync(deadPath, "utf8")
-          .split("\n")
-          .filter(Boolean)
-          .map((l) => JSON.parse(l) as { payload?: { type?: string } })
-      : [];
-  const opensInFile = deadDoc.filter((r) => r.payload?.type === "task_started").length;
-  const closesInFile = deadDoc.filter((r) => r.payload?.type === "task_complete").length;
-  check("restart-late:and the dead thread's own file leaves a turn unfinished, so that close came from the seat", opensInFile > closesInFile, {
-    opensInFile,
-    closesInFile,
-    deadPath,
-  });
-  const afterGiveUp = frames.length;
-  const deadFramesBefore = frames.filter((f) => f.threadId === deadThread).length;
-  await dm(C, "successor turn one, before its file exists");
-  // GATED ON A POSITIVE OBSERVABLE DOWNSTREAM OF THE WINDOW, not on a clock. The window this cell
-  // judges ends when the seat announces the SUCCESSOR, because from that announcement onward the
-  // question of whether it kept feeding the dead thread in the meantime is settled. Sleeping toward
-  // it would assert that nothing arrived inside a duration nobody measured, which stays green when
-  // the plane is merely slow and stays green when the plane is dead.
-  const boundSuccessor = await settle("C:announces the successor thread", () => publishedThreads(errC).some((t) => t !== deadThread), 60_000);
-  check("restart-late:the seat ANNOUNCED the successor, so the window judged below is closed", boundSuccessor, {
-    ...margin("C:announces the successor thread"),
-    announced: publishedThreads(errC),
-    dead: deadThread,
-  });
-  if (
-    prerequisiteHeld(boundSuccessor, "the successor's announcement", [
-      "restart-late:and nothing was published onto the DEAD thread while the successor had no file",
-      "restart-late:the successor thread PUBLISHES once its file appears",
-      "restart-late:the successor's second frame arrived, so the cells below read a full list",
-      "restart-late:and the plane is no longer pumping the dead thread",
-      "restart-late:every run the dead thread opened was CLOSED",
-      "restart-late:and the dead thread had opened one, so that cell is not vacuous",
-    ])
-  ) {
-    // A successor that was never announced never publishes, so the two waits below would spend
-    // their budgets on frames from a thread the plane never adopted.
-  // COUNTED AGAINST A MEASURED BASELINE rather than asserted as emptiness. "No frame carries the
-  // dead thread" is trivially true of a list that never arrived, and this case can only fail
-  // usefully if it can tell those two apart.
-  check("restart-late:and nothing was published onto the DEAD thread while the successor had no file", frames.filter((f) => f.threadId === deadThread).length === deadFramesBefore, {
-    deadBefore: deadFramesBefore,
-    deadNow: frames.filter((f) => f.threadId === deadThread).length,
-    added: frames.slice(afterGiveUp).map((f) => f.threadId),
-  });
-  await dm(C, "successor turn two, which creates its file");
-  const moved = await settle("C:the successor publishes", () => framesOfC().some((f) => f.threadId !== deadThread), 60_000);
-  check("restart-late:the successor thread PUBLISHES once its file appears", moved, {
-    threads: [...new Set(framesOfC().map((f) => f.threadId))],
-    tail: errC.slice(-300),
-    ...margin("C:the successor publishes"),
-  });
-  await dm(C, "successor turn three");
-  // NAMED, because the three cells below all read `cFrames`, and a silent expiry leaves them
-  // reading a shorter list than the case intends: "no run left open" is trivially true of frames
-  // that never arrived.
-  const cSecond = await settle("C:a second successor frame", () => framesOfC().filter((f) => f.threadId !== deadThread).length > 1);
-  check("restart-late:the successor's second frame arrived, so the cells below read a full list", cSecond, margin("C:a second successor frame"));
-  const cFrames = framesOfC();
-  const cDead = cFrames.filter((f) => f.threadId === deadThread);
-  check("restart-late:and the plane is no longer pumping the dead thread", cFrames[cFrames.length - 1]?.threadId !== deadThread, {
-    last: cFrames[cFrames.length - 1]?.threadId,
-    dead: deadThread,
-  });
-  // A run left open on a thread whose process is gone is a reader waiting forever for an end that
-  // cannot come, so giving up on the successor has to close the predecessor rather than only the
-  // happy path doing it.
-  check("restart-late:every run the dead thread opened was CLOSED", openRunsIn(cDead).length === 0, { open: openRunsIn(cDead) });
-  check("restart-late:and the dead thread had opened one, so that cell is not vacuous", cDead.some((f) => f.events.some((e) => e.type === "RUN_STARTED")), {
-    frames: cDead.length,
-  });
-  }
+  const thinkTypes = frames.slice(thinkFrom).filter((f) => f.threadId === bThread).flatMap((f) => f.events.map((e) => e.type));
+  const thoughtSaved = fakeLog(join(dir, "b.log.jsonl")).some((r) => r.ev === "reasoningSaved");
+  check("a seat launched without reasoningEvents publishes its reply and none of its reasoning",
+    thinkDone && thoughtSaved && thinkTypes.includes("TEXT_MESSAGE_CONTENT") && !thinkTypes.some((t) => t.startsWith("REASONING")),
+    { thoughtSaved, types: thinkTypes, ...margin("B:the THINK run finished") });
   }
 
-  // ---- (5) the bind window: the thing the boundary rule is actually for -----------------------
+  // ---- (5) refuse recovery when the established rollout is missing ---------------------------
+  const C = "missingrolloutpeer";
+  const cLog = join(dir, "c.log.jsonl");
+  const seatC = startHost(C, join(dir, "c"), "1", cLog, (chunk) => (errC += chunk));
+  hostC = seatC;
+  check("setup:seat C came online", await settle("online:C", () => online.has(C)), margin("online:C"));
+  const boundC = await settle("C:rollout bound", () => rolloutPathOf(errC) !== undefined);
+  const cPath = rolloutPathOf(errC);
+  const cThread = publishedThreads(errC)[0];
+  const cApp = fakeLog(cLog).find((row) => row.ev === "argv");
+  check("missing rollout: the original rollout existed and was bound", boundC && cPath !== undefined && existsSync(cPath), { cPath, cThread });
+  if (cPath && cApp?.pid) {
+    rmSync(cPath);
+    process.kill(cApp.pid, "SIGKILL");
+  }
+  const stoppedC = await settle("C:failed exact recovery", () => seatC.exitCode !== null);
+  check("missing rollout: exact recovery fails loudly",
+    stoppedC && seatC.exitCode === 1 && /app-server restart failed:.*no rollout found/.test(errC), errC.slice(-400));
+  if (stoppedC && seatC.exitCode === 1 && seatC.pid !== undefined) stoppedOnPurpose.add(seatC.pid);
+  const cRpc = fakeLog(cLog);
+  check("missing rollout: the replacement tries the original ID without starting a new thread",
+    cRpc.some((row) => row.method === "thread/resume" && row.params?.threadId === cThread) &&
+      cRpc.filter((row) => row.method === "thread/start").length === 1, { cThread });
+
+  // ---- (6) the bind window: the thing the boundary rule is actually for -----------------------
   // THE ONLY ARM THAT GRADES THE PRIMARY FIX, and the reason it needs a widened window rather than
   // a faster fixture. Every arm above grades what happens AROUND a bind. None of them grades the
   // window INSIDE it: the bind captures where the stream starts, announces it, and the emitter's
@@ -825,7 +807,11 @@ try {
       tail: errE.slice(-400),
     },
   );
-  check("bind:the start boundary is on disk before the first pump (#705)", boundE && walEReady && walE?.frontier.sourceCursor !== undefined && walE?.frontier.sourceCursor === expectedBindCursorE, { ...margin("E:the start boundary lands on disk after the launch bind"), sourceCursor: walE?.frontier.sourceCursor, expectedBindCursorE, walPath });
+  // The log holds the merged cursor `[rollout, journal]`, whose rollout half is the bind's boundary,
+  // as the merged source reads it; a rollout cursor alone is read as that half.
+  const cursorE = walE?.frontier.sourceCursor;
+  const rolloutHalfE = cursorE?.startsWith("[") ? (JSON.parse(cursorE) as string[])[0] : cursorE;
+  check("bind:the start boundary is on disk before the first pump (#705)", boundE && walEReady && rolloutHalfE !== undefined && rolloutHalfE === expectedBindCursorE, { ...margin("E:the start boundary lands on disk after the launch bind"), sourceCursor: walE?.frontier.sourceCursor, expectedBindCursorE, walPath });
   }
 
   completed = true;
@@ -833,7 +819,7 @@ try {
   if (fail > 0 || !completed)
     for (const [who, err] of [
       ["late seat", errB],
-      ["restart-late seat", errC],
+      ["missing-rollout seat", errC],
       ["window seat", errE],
     ] as const)
       if (err !== "") console.log(`--- ${who} stderr (tail) ---\n${err.slice(-4000)}\n---`);
@@ -872,10 +858,19 @@ try {
 // A LEAK HERE IS INVISIBLE FROM INSIDE: the suite cannot assert its own exit, because the code that
 // would assert it runs before the exit. What it CAN assert is the thing whose absence causes the
 // hang, so that is the cell: after teardown, neither seat's process group still has a member.
+// A LOWER BOUND, not an equality. `alive` asks after the process GROUP, and a seat this suite
+// stopped on purpose drains its group some time after its leader exits: the leader is gone (case 3
+// asserts its exit code) while a member is still there. So the count of live groups at this moment
+// is between the seats teardown must kill and all of them, and an equality on it is a race. It read
+// 2 of 4 on one run here and 4 of 4 on the next, with the same code. What this control owes the cell
+// below is that the seats nobody stopped were running, which is the part the suite decides.
 check(
   "teardown:the seats teardown is responsible for were RUNNING before it, so the cell below is not vacuous",
-  seatPids.length >= 4 && aliveBeforeTeardown.length === seatPids.length - stoppedOnPurpose.size,
-  { started: seatPids.length, stoppedOnPurpose: stoppedOnPurpose.size, alive: aliveBeforeTeardown.length },
+  // `.every` over an empty list is true, so the set teardown owns is named before it is checked.
+  seatPids.length >= 4 &&
+    seatPids.filter((pid) => !stoppedOnPurpose.has(pid)).length > 0 &&
+    seatPids.filter((pid) => !stoppedOnPurpose.has(pid)).every((pid) => aliveBeforeTeardown.includes(pid)),
+  { started: seatPids, stoppedOnPurpose: [...stoppedOnPurpose], alive: aliveBeforeTeardown },
 );
 check("teardown:and not one of their process groups survived it", groupsGoneDuringTeardown, { still: seatPids.filter(alive), ...margin("teardown:process groups gone") });
 check("teardown:the owned broker exited before the store was touched", brokersExitedBeforeRemoval, {

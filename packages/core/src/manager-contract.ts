@@ -3,10 +3,22 @@
  * Keeping one definition makes those suites validate the commands the manager actually serves.
  */
 
+import { AGENT_COMMAND_INPUT_SCHEMA } from "./agent-endpoint.js";
+import { PERSONA_TAGS_SCHEMA } from "./display-label-contract.js";
+
 /** Optional spawn strings must be nonblank when present. Omission can inherit a value;
  *  a blank string must not silently select that value. A fresh object per field is needed because
  *  the canonical serializer refuses a shared reference as circular. */
 const nonBlank = () => ({ type: "string", pattern: "^\\s*\\S" }) as const;
+
+const STOPPED_REASONS = ["exited", "killed", "out-of-memory", "host-restarted", "requested"] as const;
+
+export interface AgentStopped {
+  at: number;
+  reason: typeof STOPPED_REASONS[number];
+  exitCode?: number;
+  signal?: string;
+}
 
 /** One managed-agent row (`ps`/`inspect`), the ctl `list()` shape plus `lifecycleUid` — the
  *  coordinate an ep caller needs to build a targeted (`despawn`/`attach`) request. The two
@@ -17,6 +29,8 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
   type: "object",
   additionalProperties: false,
   required: ["name", "id", "agent", "space", "mode", "status", "uptimeMs", "mesh", "lifecycleUid"],
+  if: { required: ["stopped"] },
+  then: { properties: { status: { const: "asleep" } } },
   properties: {
     name: { type: "string" },
     id: { type: "string" },
@@ -25,6 +39,30 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
     space: { type: "string" },
     mode: { type: "string" },
     status: { type: "string" },
+    recovery: {
+      type: "object", additionalProperties: false, required: ["boot", "state"],
+      properties: {
+        boot: { type: "string", minLength: 1, maxLength: 128 },
+        state: { enum: ["waiting", "started", "not-started", "unknown"] },
+        reason: { enum: [
+          "off", "setting-unreadable", "stop-requested", "end-not-explained", "record-missing", "one-task",
+          "conversation-not-reopenable", "former-run-not-proved-ended", "authority-ended", "authority-unreadable",
+          "deadline-passed", "permission-hold", "other-manager", "no-room", "restarted-again", "failed",
+        ] },
+      },
+      if: { properties: { state: { const: "not-started" } } },
+      then: { required: ["reason"] },
+      else: { not: { required: ["reason"] } },
+    },
+    stopped: {
+      type: "object", additionalProperties: false, required: ["at", "reason"],
+      properties: {
+        at: { type: "integer", minimum: 0 },
+        reason: { enum: STOPPED_REASONS },
+        exitCode: { type: "integer" },
+        signal: { type: "string" },
+      },
+    },
     uptimeMs: { type: "integer", minimum: 0 },
     mesh: { type: "string" },
     // A bounded launch wait elapsed without the exact incarnation joining. Process status stays
@@ -49,9 +87,20 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
         since: { type: "number" },
       },
     },
-    // The connector's clause when the seat's startup showed that mesh traffic does not wake it while
-    // idle (SPEC §13.6 item 6). Optional: absent when it does, or when the manager could not tell.
+    // A non-secret connector notice from startup, including an idle-wake caveat (SPEC §13.6 item 6).
     startupNotice: { type: "string", minLength: 1, maxLength: 1024 },
+    startupDiagnostics: {
+      type: "object", additionalProperties: false,
+      required: ["connectorVersion", "commandReaderAttached"],
+      properties: {
+        connectorVersion: { type: "string", minLength: 1, maxLength: 64 },
+        startupOutcome: { type: "string", enum: ["pending", "confirmed", "ready", "failed", "exited"] },
+        promptMatched: { type: "boolean" },
+        commandReaderAttached: { type: "boolean" },
+        harnessVersion: { type: "string", minLength: 1, maxLength: 64 },
+        commandReaderReason: { type: "string", minLength: 1, maxLength: 1024 },
+      },
+    },
     // The roster's `activeAt` (SPEC §6): epoch ms of the seat's last harness-reported work progress.
     // Optional: absent when the connector reports none, and on rows from managers that predate it.
     activeAt: { type: "number" },
@@ -108,7 +157,7 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
 /** The name-keyed input to the manager's `inspect` command. */
 export const INSPECT_INPUT_SCHEMA = deepFreeze({
   type: "object", additionalProperties: false, required: ["name"],
-  properties: { name: { type: "string", minLength: 1 } },
+  properties: { name: { type: "string", minLength: 1 }, recovery: { const: true } },
 } as const);
 
 /** A persona's `endpoints` (SPEC 13.15): `[{ endpoint, commands, instanceId? }]`, on the inline
@@ -138,6 +187,13 @@ export const SPAWN_INPUT_SCHEMA = deepFreeze({
     identity: nonBlank(),
     model: nonBlank(),
     variant: nonBlank(),
+    // Mode id to a toggle's boolean or a choice's option id. The manager refuses any the connector's
+    // catalog does not list for the launched model.
+    modes: {
+      type: "object", minProperties: 1, maxProperties: 32,
+      propertyNames: { minLength: 1, maxLength: 128 },
+      additionalProperties: { anyOf: [{ type: "boolean" }, { type: "string", minLength: 1, maxLength: 256 }] },
+    },
     launchOptions: { type: "object" },
     resume: nonBlank(),
     // #1499: the one-time claim `transcript-receive` issued for carried bytes of `resume`, and the
@@ -146,8 +202,15 @@ export const SPAWN_INPUT_SCHEMA = deepFreeze({
     resumeAgent: nonBlank(),
     events: { type: "boolean" },
     eventPayloads: { type: "boolean" },
+    askPermissions: { type: "boolean" },
+    reasoningEvents: { type: "boolean" },
     cwd: nonBlank(),
     prompt: nonBlank(),
+    // A harness command or skill the new agent runs as its first turn: the `command` input of SPEC
+    // 13.22, which the agent queues under the id the acceptance names. Never sent as a prompt.
+    firstCommand: AGENT_COMMAND_INPUT_SCHEMA,
+    // The seat labels itself from its first message: the prompt above, else its owner's first DM or mention.
+    autoName: { type: "boolean" },
     // An inline persona: the helper's definition, carried here instead of read from the catalog.
     // Its `prompt` is the persona body; the `prompt` above stays the first-turn kickoff.
     persona: {
@@ -165,6 +228,7 @@ export const SPAWN_INPUT_SCHEMA = deepFreeze({
         allowPublish: { type: "array", items: { type: "string" } },
         capabilities: { type: "array", items: { type: "string" } },
         endpoints: PERSONA_ENDPOINTS_SCHEMA,
+        tags: PERSONA_TAGS_SCHEMA,
         save: { type: "boolean" },
       },
     },
@@ -187,6 +251,11 @@ export const SPAWN_INPUT_SCHEMA = deepFreeze({
         allowPublish: { type: "array", items: { type: "string" } },
       },
     },
+    // `false` starts the agent without a file permission, whatever its persona or its starter would give it.
+    files: { type: "boolean" },
+    // The caller's own capabilities. Used only when the persona names no `capabilities`, to give its
+    // helper the caller's file permission; what the caller really holds still bounds the helper.
+    callerCapabilities: { type: "array", items: { type: "string" } },
     shareTools: { type: "array", items: { type: "string" } },
     runtime: nonBlank(),
     supervise: {
@@ -229,6 +298,12 @@ export const SPAWN_OUTPUT_SCHEMA = deepFreeze({
     goalId: { type: "string" },
     fingerprint: { type: "string" },
     readinessDeadlineMs: { type: "integer", minimum: 1 },
+    // Present when the spawn named a `firstCommand`: the id the agent queues it under, which
+    // `command-state` reads (SPEC 13.22).
+    firstCommand: {
+      type: "object", additionalProperties: false, required: ["id"],
+      properties: { id: { type: "string", pattern: "^[a-z2-7]{26}$" } },
+    },
     executor: {
       type: "object",
       additionalProperties: false,

@@ -26,12 +26,15 @@ import { drainAndClose } from "@cotal-ai/core";
  */
 import { Kvm } from "@nats-io/kv";
 import type { KV } from "@nats-io/kv";
-import type { NatsConnection } from "@nats-io/transport-node";
+import { RequestError, type NatsConnection } from "@nats-io/transport-node";
 import {
   assertSessionStateTransition,
+  encodeSessionFrame,
   EpEnvelopeError,
+  isCasLoss,
   principalKey,
-  sessionLedgerKey,
+  sessionLedgerKeyAt,
+  writeRefusal,
   type AnchorResolver,
   type AttachSession,
   type SessionCredential,
@@ -43,56 +46,80 @@ import {
 import { mintAttachOffer, staticRedemptionSeam, ManagerSessionRegistry, type SessionServing, type SessionTarget } from "./establish.js";
 import { serveSessionBridge, type SessionBridge } from "./bridge.js";
 import type { AttachEndReason } from "./bridge.js";
+import { serveDirectTerminal, type DirectTerminal } from "./direct.js";
+import type { Duplex } from "node:stream";
 
 const TERMINAL = new Set(["closed", "expired", "superseded", "retired"]);
 
-/** A manager-local {@link SessionLedger} over `session.<id>` rows in the DEDICATED sessions bucket
- *  KV (never the auth bucket — §13.9 subject-blindness confinement). Drives the SAME core row/key
- *  types as implementations/auth's ledger with the manager's own KV CAS: the
- *  one-use is `createIssuing`'s create-only CAS; finalize/terminal/revoke are revision-pinned
- *  updates (a lost CAS returns false / retries on the next sweep, never a silent overwrite). */
-export function kvManagerSessionLedger(kv: KV): SessionLedger {
+/** A manager-local {@link SessionLedger} over the serving instance's OWN session rows in the
+ *  DEDICATED sessions bucket KV (never the auth bucket — §13.9 subject-blindness confinement).
+ *  Drives the SAME core row/key types as implementations/auth's ledger with the manager's own KV
+ *  CAS: the one-use is `createIssuing`'s create-only CAS; finalize/terminal/revoke are
+ *  revision-pinned updates (a lost CAS returns false, and the auth service's §13.6 sweep retries it,
+ *  never a silent overwrite).
+ *
+ *  The key is `session.<instanceId>.<sessionId>` (§13.6), under the instance this plane serves.
+ *  Every row this manager writes therefore sits in a subtree of its own, which is what lets its
+ *  session-ledger credential be narrowed to that subtree instead of `session.*`, the whole space's
+ *  session rows. This plane only ever reads and writes sessions it established itself, so it needs
+ *  no key of another instance: a predecessor incarnation's rows belong to the predecessor, and the
+ *  auth service's sweep is what collects them. */
+export function kvManagerSessionLedger(source: KV | (() => KV), instanceId: string): SessionLedger {
+  const currentKv = typeof source === "function" ? source : () => source;
+  const keyOf = (sessionId: string): string => sessionLedgerKeyAt(instanceId, sessionId);
   const dec = (v: Uint8Array): SessionLedgerRow => JSON.parse(new TextDecoder().decode(v)) as SessionLedgerRow;
   const enc = (r: SessionLedgerRow): Uint8Array => new TextEncoder().encode(JSON.stringify(r));
   return {
     async read(id) {
-      const e = await kv.get(sessionLedgerKey(id));
+      const e = await currentKv().get(keyOf(id));
       return e && e.operation === "PUT" ? dec(e.value) : undefined;
     },
     async createIssuing(row) {
       try {
-        await kv.create(sessionLedgerKey(row.sessionId), enc(row));
+        await currentKv().create(keyOf(row.sessionId), enc(row));
         return "created";
-      } catch {
-        return "exists"; // the one-use is burned (create-only CAS lost)
+      } catch (e) {
+        // `exists` is a CLAIM, not a shrug. Core's redemption reads it as "the issuing create-CAS
+        // is the one-use" and refuses the attach with `permission-denied`, saying the session is
+        // already redeemed (endpoint-session.ts). A bare catch here made every storage failure
+        // say that: a publish the grant does not carry, a timeout, a dropped connection, a broker
+        // that is not there. Measured on a mixed-version stack, a first attach failed that way
+        // before any input, and the message gave the operator no way to tell it from a real
+        // replay. So only the ONE condition that means the row is there answers `exists`.
+        if (isCasLoss(e)) return "exists"; // the one-use is burned (create-only CAS lost)
+        throw writeRefusal(e, keyOf(row.sessionId),
+          `the issuing create for session ${row.sessionId} is ambiguous; the attach fails closed (SPEC 13.6)`);
       }
     },
     async finalizeActive(id) {
-      const e = await kv.get(sessionLedgerKey(id));
+      const kv = currentKv();
+      const e = await kv.get(keyOf(id));
       if (!e || e.operation !== "PUT") return false;
       const row = dec(e.value);
       if (row.state !== "issuing") return false;
       assertSessionStateTransition(row.state, "active");
       row.state = "active";
-      try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); return true; } catch { return false; }
+      try { await kv.update(keyOf(id), enc(row), e.revision); return true; } catch { return false; }
     },
     async transitionTerminal(id, to) {
-      const e = await kv.get(sessionLedgerKey(id));
+      const kv = currentKv();
+      const e = await kv.get(keyOf(id));
       if (!e || e.operation !== "PUT") return false;
       const row = dec(e.value);
       if (TERMINAL.has(row.state)) return false;
       assertSessionStateTransition(row.state, to);
       row.state = to;
-      try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); return true; } catch { return false; }
+      try { await kv.update(keyOf(id), enc(row), e.revision); return true; } catch { return false; }
     },
     async markRevoked(id, credId) {
-      const e = await kv.get(sessionLedgerKey(id));
+      const kv = currentKv();
+      const e = await kv.get(keyOf(id));
       if (!e || e.operation !== "PUT") return;
       const row = dec(e.value);
       if (credId === row.credCaller) row.revoked.caller = true;
       else if (credId === row.credServing) row.revoked.serving = true;
       else return;
-      try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); } catch { /* the next sweep retries */ }
+      try { await kv.update(keyOf(id), enc(row), e.revision); } catch { /* the auth service's sweep retries */ }
     },
   };
 }
@@ -112,7 +139,7 @@ export interface ManagerSessionPlaneDeps {
    *  manager self-signs and self-verifies its own offers). */
   signer: { keyId: string; keyPair: { sign(input: Uint8Array): Uint8Array } };
   resolveAnchor: AnchorResolver;
-  /** The DEDICATED sessions-bucket KV holding the `session.<id>` ledger rows (never the auth bucket). */
+  /** The current sessions-bucket KV holding the `session.<id>` ledger rows (never the auth bucket). */
   ledgerKv: KV;
   /** The per-session SERVING credential seam: mint, gate-checked stage, connection open, revoke.
    *  Injected because minting needs the space auth + the §13.1 gate, which live on the Manager. */
@@ -136,8 +163,21 @@ export interface ManagerSessionPlaneDeps {
    * needs a per-caller dimension.
    */
   maxSessions?: number;
+  /** The pause between two looks for lost viewers, for tests. Default {@link VIEWER_CHECK_MS}. */
+  viewerCheckMs?: number;
   now?(): number;
 }
+
+/** While every slot is taken, the pause between two looks at who still has a viewer. It is also the
+ *  least time a viewer has to connect at first, or to come back after its link was down. */
+const VIEWER_CHECK_MS = 30_000;
+/** How long the broker's answer about one session is waited for. */
+const VIEWER_ANSWER_MS = 2_000;
+
+/** A target incarnation's key in {@link ManagerSessionPlane.expectEnd}'s map. A name alone would
+ *  carry an expectation across a respawn that reuses it; the lifecycleUid never repeats. NUL cannot
+ *  appear in either part, so the two fields cannot run together into one ambiguous key. */
+const targetKey = (name: string, lifecycleUid: string): string => `${name}\u0000${lifecycleUid}`;
 
 /** One live session's serving side: its bridge, its own connection, and the credential id the
  *  terminal must revoke by name. */
@@ -145,20 +185,44 @@ interface LiveSession {
   bridge: SessionBridge;
   nc: NatsConnection;
   credentialId: string;
+  /** The subject its viewer listens on. */
+  out: string;
+}
+
+/** True only when the broker itself reports that nobody listens to the session. Silence, a refusal or a
+ *  link that is down is no such report. The question is a repeated credit frame, which a viewer accepts
+ *  and never answers. */
+async function hasNoViewer({ nc, out, bridge }: LiveSession): Promise<boolean> {
+  try {
+    await nc.request(out, encodeSessionFrame({ t: "credit", ack: bridge.stats().delivered }), { timeout: VIEWER_ANSWER_MS });
+    return false;
+  } catch (e) {
+    return e instanceof RequestError && e.isNoResponders();
+  }
 }
 
 export class ManagerSessionPlane {
   readonly #deps: ManagerSessionPlaneDeps;
   readonly #registry = new ManagerSessionRegistry();
   readonly #live = new Map<string, LiveSession>();
+  /** The terminals open on this computer without the mesh. They count and end like the sessions above. */
+  readonly #direct = new Map<DirectTerminal, SessionTarget>();
+  /** What a target incarnation's pty exit means, when this manager already knows it is causing it.
+   *  Written by {@link expectEnd} before the kill, read by each bridge at its exit, dropped by
+   *  {@link endForTarget} on the free-slot path. */
+  readonly #expectedEnd = new Map<string, AttachEndReason>();
   readonly #ledger: SessionLedger;
   readonly #maxSessions: number;
+  #watching = false;
+  /** Each session the broker last reported without a viewer, and what its connection had received when that
+   *  question went out. Replaced whenever a slot comes free: then every session counts from the start. */
+  #absent = new Map<LiveSession, number>();
   /** In-flight establishments that have claimed a slot but are not yet live (see {@link claimSlot}). */
   #reserved = 0;
 
   constructor(deps: ManagerSessionPlaneDeps) {
     this.#deps = deps;
-    this.#ledger = kvManagerSessionLedger(deps.ledgerKv);
+    this.#ledger = kvManagerSessionLedger(() => deps.ledgerKv, deps.serving.instanceId);
     this.#maxSessions = deps.maxSessions ?? MAX_LIVE_SESSIONS_DEFAULT;
     if (!Number.isSafeInteger(this.#maxSessions) || this.#maxSessions < 1)
       throw new Error(`maxSessions must be a positive integer; got ${JSON.stringify(deps.maxSessions)}`);
@@ -246,7 +310,7 @@ export class ManagerSessionPlane {
     } catch (e) {
       this.#registry.remove(sessionId);
       // A failure anywhere after the one-use was burned leaves a row that must not stay live: mark
-      // it terminal and revoke whatever was staged. Best-effort — the §13.6 expiry sweep is the
+      // it terminal and revoke whatever was staged. Best-effort — the auth service's §13.6 sweep is the
       // durable backstop, and the original refusal is what the caller must see.
       await this.#collect(sessionId, "closed").catch(() => {});
       throw e;
@@ -256,25 +320,55 @@ export class ManagerSessionPlane {
       grant: offer.grant,
       session,
       onEnd: () => { void this.#teardown(sessionId); },
+      // Read at exit, not now: the stop that decides this reason usually happens long after the
+      // session was established.
+      exitReason: () => this.#expectedEnd.get(targetKey(offer.target.name, offer.target.lifecycleUid)) ?? "process-exit",
       ...(this.#deps.now ? { now: this.#deps.now } : {}),
     });
     // Occupancy transfers from the reservation to the live map with no `await` between, so the slot
     // is counted exactly once throughout and a concurrent claim can never see it free twice.
-    this.#live.set(sessionId, { bridge, nc, credentialId: cred.id });
+    this.#live.set(sessionId, { bridge, nc, credentialId: cred.id, out: offer.grant.subjects.out });
     slot.release();
+    if (!this.#watching) void this.#endLostViewers();
     return { grant: offer.grant };
+  }
+
+  /**
+   * While every slot is taken, ends the sessions whose viewer is lost. A viewer whose link dies sends no
+   * `close`, and while its terminal is quiet nothing on this side fails either, so its session would hold
+   * the slot for good. Lost means: the broker reported nobody there in two looks in a row, no slot came
+   * free in between, and the session's connection received nothing but the broker's two answers. With a
+   * free slot nobody is asked and nothing ends.
+   */
+  async #endLostViewers(): Promise<void> {
+    this.#watching = true;
+    while (this.liveSessions >= this.#maxSessions) {
+      const absent = this.#absent;
+      await Promise.all([...this.#live.values()].map(async (live) => {
+        // A connection that has closed for good never reaches a viewer again: nothing to ask.
+        if (live.nc.isClosed()) return live.bridge.end("closed");
+        const before = live.nc.stats().inMsgs;
+        const nobody = await hasNoViewer(live);
+        if (absent !== this.#absent) return; // a slot came free meanwhile
+        if (!nobody) absent.delete(live);
+        else if (absent.get(live) === live.nc.stats().inMsgs - 2) live.bridge.end("closed");
+        else absent.set(live, before);
+      }));
+      await new Promise<void>((resolve) => { setTimeout(resolve, this.#deps.viewerCheckMs ?? VIEWER_CHECK_MS).unref(); });
+    }
+    this.#watching = false;
   }
 
   /**
    * Retire one session's serving side. ORDER IS LOAD-BEARING: the connection closes FIRST and
    * unconditionally, because closing it is the immediate kill and must not be contingent on a
    * durable write succeeding. The ledger transition and the credential revoke follow; if either
-   * fails the rail is already dead, the row keeps its unmarked credential id, and §13.6's sweep
+   * fails the rail is already dead, the row keeps its unmarked credential id, and the auth service's sweep
    * retries exactly that id on every later pass. Idempotent.
    */
   async #teardown(sessionId: string, state: SessionTerminalState = "closed"): Promise<void> {
     const live = this.#live.get(sessionId);
-    this.#live.delete(sessionId);
+    if (this.#live.delete(sessionId)) this.#absent = new Map();
     this.#registry.remove(sessionId);
     if (live) {
       try { await drainAndClose(live.nc); } catch { /* already gone */ }
@@ -283,7 +377,7 @@ export class ManagerSessionPlane {
   }
 
   /** Move the ledger row terminal and revoke the serving credential by name, marking the revoke
-   *  only when it SUCCEEDED (§13.6: an unmarked id is what makes the sweep's retry real). */
+   *  only when it SUCCEEDED (§13.6: an unmarked id is what makes the auth service's retry real). */
   async #collect(sessionId: string, state: SessionTerminalState): Promise<void> {
     let row: SessionLedgerRow | undefined;
     try { row = await this.#ledger.read(sessionId); } catch { /* unreadable: the sweep still collects it */ }
@@ -293,8 +387,27 @@ export class ManagerSessionPlane {
       await this.#deps.servingCredential.revoke(row.credServing);
       await this.#ledger.markRevoked(sessionId, row.credServing);
     } catch {
-      /* the mark stays unset — the §13.6 sweep retries exactly this id */
+      /* the mark stays unset — the auth service's §13.6 sweep retries exactly this id */
     }
+  }
+
+  /** Serve one terminal to a viewer on this computer, under a slot claimed with {@link claimSlot}. The caller has decided that this
+   *  viewer may have it; nothing here is minted or recorded, because no other computer takes part. */
+  serveDirect(target: SessionTarget, session: AttachSession, socket: Duplex, slot: { release(): void }): void {
+    const terminal = serveDirectTerminal({ socket, session, exitReason: () => this.#expectedEnd.get(targetKey(target.name, target.lifecycleUid)) ?? "process-exit" });
+    this.#direct.set(terminal, target);
+    slot.release();
+    void terminal.closed.then(() => { this.#direct.delete(terminal); this.#absent = new Map(); });
+    if (!this.#watching) void this.#endLostViewers();
+  }
+
+  #directOf(name: string, lifecycleUid: string): DirectTerminal[] {
+    return [...this.#direct].filter(([, target]) => target.name === name && target.lifecycleUid === lifecycleUid).map(([terminal]) => terminal);
+  }
+
+  /** How many terminals are attached to one target incarnation now. */
+  terminalsOf(name: string, lifecycleUid: string): number {
+    return this.#registry.forTarget(name, lifecycleUid).filter((id) => this.#live.has(id)).length + this.#directOf(name, lifecycleUid).length;
   }
 
   /** End every session bound to a target incarnation, with a distinct reason — the despawn/restart
@@ -303,22 +416,40 @@ export class ManagerSessionPlane {
    *  own `onEnd` drives {@link #teardown}, so the connection and credential go with it. */
   endForTarget(name: string, lifecycleUid: string, reason: AttachEndReason): void {
     for (const id of this.#registry.forTarget(name, lifecycleUid)) this.#live.get(id)?.bridge.end(reason);
+    for (const terminal of this.#directOf(name, lifecycleUid)) terminal.end(reason);
+    // The slot is freed exactly once per incarnation and this runs on that path, so it is where an
+    // expectation that was recorded but never used is dropped. A lifecycleUid never repeats, so a
+    // leftover entry could not mislead a later seat, but it would keep the incarnation's name alive
+    // in this map for the manager's whole life.
+    this.#expectedEnd.delete(targetKey(name, lifecycleUid));
+  }
+
+  /** Record what the PTY exit of one target incarnation MEANS, before the kill that causes it.
+   *
+   *  A pty exit is the same event whether the agent ended by itself or this manager stopped it, and
+   *  {@link serveSessionBridge} sees only the exit. `process-exit` alone would be wrong for a seat an
+   *  operator despawned and for a child reaped because its parent left, and it would end the session
+   *  before the free-slot path reports `target-despawn`. The manager knows the reason synchronously,
+   *  before it kills, so it says so here and the bridge reads it at the exit. */
+  expectEnd(name: string, lifecycleUid: string, reason: AttachEndReason): void {
+    this.#expectedEnd.set(targetKey(name, lifecycleUid), reason);
   }
 
   /** End all live sessions (manager stop / drain). */
   endAll(reason: AttachEndReason): void {
     for (const live of [...this.#live.values()]) live.bridge.end(reason);
+    for (const terminal of [...this.#direct.keys()]) terminal.end(reason);
   }
 
   /** Await every in-flight teardown (manager stop): the bridges' `onEnd` teardown is async, so a
    *  synchronous `endAll` alone would let the process exit with connections still draining. */
   async drain(reason: AttachEndReason): Promise<void> {
     this.endAll(reason);
-    await Promise.all([...this.#live.keys()].map((id) => this.#teardown(id, "closed").catch(() => {})));
+    await Promise.all([...[...this.#live.keys()].map((id) => this.#teardown(id, "closed").catch(() => {})), ...[...this.#direct.keys()].map((terminal) => terminal.closed)]);
   }
 
   get liveSessions(): number {
-    return this.#live.size;
+    return this.#live.size + this.#direct.size;
   }
 
   /** The configured global ceiling (surfaced so an operator-facing status can report it). */
@@ -348,10 +479,10 @@ export class ManagerSessionPlane {
    * read source to learn which knob to raise.
    */
   claimSlot(): { release(): void } {
-    if (this.#live.size + this.#reserved >= this.#maxSessions)
+    if (this.liveSessions + this.#reserved >= this.#maxSessions)
       throw new EpEnvelopeError(
         "resource-exhausted",
-        `the manager is already serving its maximum of ${this.#maxSessions} concurrent sessions (raise --max-sessions); no session was established and no credential was minted (SPEC 13.6)`,
+        `the manager is already serving its maximum of ${this.#maxSessions} concurrent sessions (raise --max-sessions, or try again in a minute: a session that has lost its viewer may have ended by then); no session was established and no credential was minted (SPEC 13.6)`,
       );
     this.#reserved++;
     let released = false;

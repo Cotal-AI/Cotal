@@ -22,6 +22,7 @@ import { join, resolve as resolvePath } from "node:path";
 import {
   CommandFailure,
   isCommandFailure,
+  isConnectRefusal,
   isMaintenanceError,
   abortMaintenanceCut,
   acquireMaintenanceLock,
@@ -32,6 +33,7 @@ import {
   loadMeshes,
   localProcessPath,
   readMaintenanceJournal,
+  parseResumeInventory,
   readMaintenanceResumeDocument,
   readPreservationCommitIntent,
   readPreservationPrepareIntent,
@@ -43,16 +45,15 @@ import {
   writePreservationPrepareIntent,
   type LocalProcess,
   type LocalProcessContext,
-  MAINTENANCE_RESUME_DOCUMENT_VERSION,
+  maintenanceResumeVersion,
   writeMaintenanceResumeDocument,
-  loadSeatWriterGeneration,
   materializeFromManifest,
   type MaintenanceResumeDescriptor,
   seatCheckpointDir,
   type SeatCheckpoint,
   type JsonValue,
-  restoreLeftOut,
   resolveControlTarget,
+  type ControlTarget,
   parsePid,
   probeLiveness,
   readPidfile,
@@ -65,15 +66,18 @@ import { cotalRoot } from "../lib/paths.js";
 import { directKvValue } from "./down-live-lease.js";
 import { listAdditiveTeamAttempts, retainedAdditiveTeamAttempts } from "../lib/team-additive-attempt.js";
 import { assertNoLiveServices } from "./down-services.js";
-import { connectOrExit, userViewAuthOrExit } from "../lib/connect.js";
+import { connectOrThrow, userViewAuthOrThrow } from "../lib/connect.js";
 import { waitForEndpointUnreachable } from "../lib/endpoint-cut.js";
 import { captureSeatCheckpoint } from "../lib/seat-capture.js";
+import { SeatCaptureRefusal } from "../lib/seat-capture-refusal.js";
+import { captureStaged, preflightSeatDestination, publishedDestinationExists, readPublishedCapture, retainedSeats, type SeatCaptureJob } from "../lib/seat-capture-publish.js";
 import { stopLocalProcess } from "../lib/local-process-stop.js";
 import { ensureDelivery } from "../lib/delivery-proc.js";
 import { restoreNextStep } from "../lib/restore.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { askManager } from "@cotal-ai/workspace/control";
 import { cliControl } from "../lib/control.js";
+import { recordTelemetryError } from "../telemetry.js";
 
 /** The fields a checkpoint reads off one retained inventory entry. The manager owns
  *  `ManagerResumeAgent`; the CLI never imports it, because implementations do not depend on each
@@ -130,6 +134,12 @@ export function retainedPrincipalKeys(inventory: unknown): Set<string> {
   }).filter((id): id is string => Boolean(id)));
 }
 
+/** Whether this row is an agent the Manager holds asleep: the Manager names it, and the row doesn't show it
+ *  running. An older Manager names none, so its sleeping agents refuse the cut. */
+export function heldAsleep(presence: Presence, plan: { asleep?: unknown }): boolean {
+  return presence.status === "asleep" && Array.isArray(plan.asleep) && plan.asleep.includes(presence.card.id);
+}
+
 /**
  * The operator's `--session-store` paths, resolved and proven to be directories.
  *
@@ -167,6 +177,29 @@ async function restartFencedDelivery(space: string, server: string, tls: boolean
   }
 }
 
+/** Undo a cut the manager has not committed, and return the failure to report. The manager releases
+ *  its fence, `forget` drops the cut's record, and the delivery daemon stopped as the Plane 3 fence
+ *  starts again, so the operator keeps a running, unfenced mesh. A fenced manager accepts only the
+ *  attempt it holds, so the record stays, and the next run repeats it, unless `holder`, the manager
+ *  instance this cut prepared, answers that it does not hold this attempt. The failure names what
+ *  could not be undone. */
+async function undoCut(target: ControlTarget, holder: string | undefined, attemptId: string, startDelivery: boolean, forget: () => void, cause: unknown): Promise<unknown> {
+  const left: string[] = [];
+  const dropped = await askManager(cliControl, target.space, target.server, "abortPreservation", { attemptId }, target.auth, "any", 30_000)
+    .then((reply) => reply.ok || (reply.answered === true && reply.managerInstanceId === holder && reply.error === `preservation attempt ${attemptId} is not the active manager attempt`), () => false);
+  if (dropped) forget();
+  else left.push(`the manager could not be told to drop preservation attempt ${attemptId}, so it may refuse new agents until \`cotal down --preserve-state\` runs again`);
+  const notRestarted = startDelivery ? await restartFencedDelivery(target.space, target.server, target.auth.tls === true) : undefined;
+  if (notRestarted !== undefined) left.push(`the delivery daemon stopped for the cut could not be started again (${notRestarted})`);
+  if (left.length === 0) return cause;
+  // A connection refusal is recorded first, so the service's reason stays out of telemetry.
+  if (isConnectRefusal(cause)) recordTelemetryError(cause);
+  const refusal = isConnectRefusal(cause) ? cause.failure() : cause;
+  const again = "address the refusal and run `cotal down --preserve-state` again";
+  return new CommandFailure("refused", isCommandFailure(refusal) ? refusal.code : "LIFECYCLE_BLOCKED", [refusal instanceof Error ? refusal.message : String(refusal), ...left].join("; "),
+    { remedy: notRestarted === undefined ? again : `start the delivery daemon with \`cotal up\`, then ${again}` });
+}
+
 function acquirePreserveLock(root: string, space: string) {
   try { return acquireMaintenanceLock(root); }
   catch (error) {
@@ -199,7 +232,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
     const existing = readMaintenanceJournal(root);
     // A completed restore keeps its journal, and a new cut begins only after that journal is retired.
     if (existing && "restore" in existing && existing.state === "active")
-      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "a completed restore still holds this root's maintenance journal; a new preserve begins only after it is retired, so nothing was stopped", { target: { root, space: mesh.space, attemptId: existing.restore.attemptId }, remedy: restoreNextStep(existing.state, existing.restore.attemptId, restoreLeftOut(existing)) });
+      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "a completed restore still holds this root's maintenance journal; a new preserve begins only after it is retired, so nothing was stopped", { target: { root, space: mesh.space, attemptId: existing.restore.attemptId }, remedy: restoreNextStep(existing.state, existing.restore.attemptId, existing) });
     if (existing && existing.state !== "cut-intent" && existing.state !== "cut-committed" && existing.state !== "ready")
       throw new Error(`cannot preserve while maintenance state is ${existing.state}`);
     if (existing && (existing.space !== mesh.space || existing.mode !== mesh.mode ||
@@ -219,6 +252,11 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
     // Set when recovery force-commits a cut whose manager died AFTER stopping children (commit-intent
     // present): the shared commit block below is then skipped — the cut is already committed.
     let managerCommitJournaled = false;
+    // The sign-in this run prepared the manager with, and the manager instance that answered.
+    let preparedWith: ControlTarget | undefined;
+    let holder: string | undefined;
+    let restartDelivery = false;
+    const signIn = (instanceId?: string) => resolveControlTarget({ space: mesh.space, server: mesh.server }, "control-caller-admin", instanceId, { onRefusal: "throw" });
     if (existing?.state === "cut-intent" || existing?.state === "cut-committed") {
       attemptId = existing.cut.attemptId;
       resume = existing.resume;
@@ -243,7 +281,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           // before finishing forward; if the broker is already gone we cannot check, but preserving the
           // cut still beats deleting it. Then journal cut-committed and finish WITHOUT the dead manager.
           if (await isReachable(mesh.server)) {
-            const retained = retainedPrincipalKeys(readMaintenanceResumeDocument(root, existing.resume).inventory);
+            const retained = retainedPrincipalKeys(parseResumeInventory(attemptId, readMaintenanceResumeDocument(root, existing.resume).inventory));
             if (retained.size) {
               const stillLive = (await readPresenceWithoutConsumer(mesh.space, mesh.server))
                 .roster.filter((presence) => retained.has(presence.card.id)).map((presence) => presence.card.id);
@@ -257,7 +295,8 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           managerCommitJournaled = true;
         }
         if (!managerCommitJournaled) {
-        const retryTarget = await resolveControlTarget({ space: mesh.space, server: mesh.server }, "control-caller-admin");
+        preflightRetriedDestination(root, mesh.space, resume, attemptId);
+        const retryTarget = preparedWith = await signIn();
         // Plane-3 fence precedes the re-prepared inventory, exactly as on the fresh path.
         const retryDelivery = all.find((component) => component.name === "delivery");
         if (retryDelivery && mayBeRunning(retryDelivery, context)) await stopLocalProcess(retryDelivery, context); // fence an uncertain delivery too (stopLocalProcess throws loud on unattributable → abort)
@@ -267,7 +306,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           throw new Error(reprepared.error ?? "manager could not re-prepare the recorded preservation attempt");
         try {
           writeMaintenanceResumeDocument(lock, {
-            version: MAINTENANCE_RESUME_DOCUMENT_VERSION,
+            version: maintenanceResumeVersion(replan.inventory),
             inventory: replan.inventory as JsonValue,
             launch: { attemptId, space: mesh.space, server: mesh.server, storeDir, ...cap, mode: mesh.mode },
           });
@@ -292,6 +331,8 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           target: { root, space: mesh.space, server: mesh.server },
           remedy: "start this stack's manager with `cotal up`, then run `cotal down --preserve-state` again",
         });
+      const target = preparedWith = await signIn();
+      holder = target.auth.managerInstanceId;
       // The attempt binding is durable BEFORE the manager is fenced: a crash between manager
       // preparation and the cut-intent journal retries with the exact attempt the manager holds.
       const intent = readPreservationPrepareIntent(root);
@@ -305,37 +346,40 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           attemptId, space: mesh.space, mode: mesh.mode, server: mesh.server, storeDir,
         });
       }
-      const target = await resolveControlTarget({ space: mesh.space, server: mesh.server }, "control-caller-admin");
       // Fence Plane 3 BEFORE any inventory work: with the delivery daemon stopped, no durable
       // join/leave can mutate MEMBERS at or after the moment the inventory is taken.
       const delivery = all.find((component) => component.name === "delivery");
       const deliveryFenced = delivery !== undefined && mayBeRunning(delivery, context);
+      // An open mesh runs no daemon, so one an earlier open boot left behind stays stopped.
+      restartDelivery = deliveryFenced && mesh.mode !== "open";
       if (delivery && deliveryFenced) await stopLocalProcess(delivery, context); // fence an uncertain delivery: no MEMBERS mutation may race the inventory
-      const prepared = await askManager(
-        cliControl,
-        target.space,
-        target.server,
-        "preparePreservation",
-        { attemptId },
-        target.auth,
-        "any",
-        60_000,
-      );
-      let plan: { inventory?: unknown; failures?: unknown[]; state?: string } | undefined;
+      let plan: { inventory?: unknown; asleep?: unknown; failures?: unknown[]; state?: string } | undefined;
       try {
+        const prepared = await askManager(
+          cliControl,
+          target.space,
+          target.server,
+          "preparePreservation",
+          { attemptId },
+          target.auth,
+          "any",
+          60_000,
+        );
+        holder ??= prepared.managerInstanceId;
         if (!prepared.ok) throw new Error(prepared.error ?? "manager preservation prepare failed");
-        plan = prepared.data as { inventory?: unknown; failures?: unknown[]; state?: string } | undefined;
+        plan = prepared.data as typeof plan;
         if (!plan?.inventory || (plan.failures?.length ?? 0) !== 0 || (plan.state !== "prepared" && plan.state !== "preserved"))
           throw new Error("manager returned an invalid or incomplete preservation plan");
         const retainedPrincipals = retainedPrincipalKeys(plan.inventory);
+        const cutOff = (presence: Presence) => !retainedPrincipals.has(presence.card.id) && !heldAsleep(presence, plan!);
         let observed = await readPresenceWithoutConsumer(mesh.space, mesh.server);
         retainedPrincipals.add(observed.managerId);
-        let unmanaged = observed.roster.filter((presence) => !retainedPrincipals.has(presence.card.id));
+        let unmanaged = observed.roster.filter(cutOff);
         if (unmanaged.length) {
           await sleep(11_000); // Let stopped predecessor presence and manager leases expire before refusing.
           observed = await readPresenceWithoutConsumer(mesh.space, mesh.server);
           retainedPrincipals.add(observed.managerId);
-          unmanaged = observed.roster.filter((presence) => !retainedPrincipals.has(presence.card.id));
+          unmanaged = observed.roster.filter(cutOff);
         }
         // A known, clean refusal, classified as one: it used to be a bare Error, reported as an
         // unknown outcome (`OPERATION_UNKNOWN`) with no next step (#4510).
@@ -348,32 +392,14 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
         // would provide, and refusing after the stack is down would cost the operator a running mesh
         // to tell them the cut was never going to complete.
         assertSeatsCheckpointable(plan.inventory);
+        preflightSeatDestination(seatCheckpointDir(root, attemptId), mesh.space, retainedSeats(root, mesh.space, plan.inventory));
       } catch (cause) {
         // A refused prepare (or a live-unmanaged / uncheckpointable refusal) must not leave the
-        // manager fenced in "preserving" mode with no running preservation to finish: abort the
-        // attempt (best effort, the same shape as the stale-inventory retry above) and clear the
-        // intent, so the operator is left with a running, unfenced mesh and the refusal reason.
-        try {
-          await askManager(cliControl, target.space, target.server, "abortPreservation", { attemptId }, target.auth, "any", 30_000);
-        } catch { /* best effort - the fence dies with the manager */ }
-        clearPreservationPrepareIntent(lock);
-        // The delivery daemon was stopped above as the Plane 3 fence, and a refusal used to leave
-        // it stopped: the operator read "running, unfenced mesh" while no spawn, retirement or join
-        // could complete until the next `cotal up` (#4510). Start it again, and when that fails say
-        // so in the refusal, so what it names is what is actually left. An open mesh runs no
-        // daemon, so one an earlier open boot left behind stays stopped.
-        if (deliveryFenced && mesh.mode !== "open") {
-          const notRestarted = await restartFencedDelivery(mesh.space, mesh.server, target.auth.tls === true);
-          if (notRestarted !== undefined) {
-            const message = `${cause instanceof Error ? cause.message : String(cause)}; the delivery daemon stopped for the cut could not be started again (${notRestarted})`;
-            throw new CommandFailure("refused", isCommandFailure(cause) ? cause.code : "LIFECYCLE_BLOCKED", message,
-              { remedy: "start the delivery daemon with `cotal up`, then address the refusal and run `cotal down --preserve-state` again" });
-          }
-        }
-        throw cause;
+        // manager fenced in "preserving" mode with no running preservation to finish.
+        throw await undoCut(target, holder, attemptId, restartDelivery, () => clearPreservationPrepareIntent(lock), cause);
       }
       resume = writeMaintenanceResumeDocument(lock, {
-        version: MAINTENANCE_RESUME_DOCUMENT_VERSION,
+        version: maintenanceResumeVersion(plan.inventory),
         inventory: plan.inventory as JsonValue,
         launch: {
           attemptId,
@@ -411,8 +437,14 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
       // Fault window: cut-intent journaled but the child-stopping RPC not yet invoked (no commit
       // intent). A crash here is genuinely pre-commit — recovery MUST still abort, not finish forward.
       if (process.env.COTAL_SMOKE_EXIT_AFTER_CUT_INTENT_BEFORE_COMMIT === "1") process.exit(93);
+      const first = preparedWith;
+      if (!first) throw new Error(`preservation attempt ${attemptId} reached its commit without a prepared manager`);
+      // Taking the inventory can outlast the first sign-in, so the commit asks for a new one to the same
+      // manager. When that is refused, the first one serves for as long as the broker accepts it.
+      let refused: unknown;
+      const target = await signIn(first.auth.managerInstanceId).catch((error: unknown) => { refused = error; return first; });
+      const askedBefore = readPreservationCommitIntent(root)?.attemptId === attemptId;
       writePreservationCommitIntent(lock, { attemptId });
-      const target = await resolveControlTarget({ space: mesh.space, server: mesh.server }, "control-caller-admin");
       const commit = await askManager(
         cliControl,
         target.space,
@@ -422,7 +454,15 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
         target.auth,
         "any",
         120_000,
-      );
+      ).catch(async (cause: unknown) => {
+        // The broker admitted no connection, so this run never asked for the stop. An earlier run may
+        // have, and then only a retry can tell.
+        if (!isConnectRefusal(cause) || askedBefore) throw cause;
+        clearPreservationCommitIntent(lock);
+        const refusal = refused ?? cause;
+        if (existing) throw refusal; // an interrupted cut is kept for the next run
+        throw await undoCut(target, holder, attemptId, restartDelivery, () => { abortMaintenanceCut(lock); }, refusal);
+      });
       if (!commit.ok) throw new Error(commit.error ?? "manager preservation commit was incomplete");
       const result = commit.data as { state?: string; failures?: unknown[] } | undefined;
       if (result?.state !== "preserved" || (result.failures?.length ?? 0) !== 0)
@@ -470,7 +510,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
     // (`commitPreservation` above returned state "preserved" with no failures) and the whole stack
     // is down, so nothing is writing to a working tree or a transcript. A capture any earlier races
     // the harness by construction.
-    const captured = await captureSeatCheckpoints(root, mesh.space, resume, seatCheckpointDir(root, attemptId), sessionStores);
+    const captured = await captureSeatCheckpoints(root, mesh.space, attemptId, resume, seatCheckpointDir(root, attemptId), sessionStores);
     completeMaintenanceCut(lock, {
       attemptId,
       observedAt: new Date().toISOString(),
@@ -486,6 +526,18 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
     console.log(c.dim("  stack remains stopped; create a backup or deliberately resume with `cotal up`"));
   } finally {
     releaseMaintenanceLock(lock);
+  }
+}
+
+/** A cut-intent retry reads the destination before it stops anything. With a commit intent for this attempt the stop may have run, so the capture's own outcome covers it. The refusal names the fence this run left in place. */
+function preflightRetriedDestination(root: string, space: string, resume: MaintenanceResumeDescriptor, attemptId: string): void {
+  const committing = readPreservationCommitIntent(root);
+  if (committing && committing.attemptId === attemptId) return;
+  try {
+    preflightSeatDestination(seatCheckpointDir(root, attemptId), space, retainedSeats(root, space, parseResumeInventory(attemptId, readMaintenanceResumeDocument(root, resume).inventory)));
+  } catch (error) {
+    if (!isCommandFailure(error) || error.code !== "LIFECYCLE_BLOCKED") throw error;
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${error.message} The stack stays fenced for preservation attempt ${attemptId}.`, { target: error.target, remedy: error.remedy });
   }
 }
 
@@ -514,45 +566,53 @@ export function assertSeatsCheckpointable(inventory: unknown): void {
 export async function captureSeatCheckpoints(
   root: string,
   space: string,
+  attemptId: string,
   resume: MaintenanceResumeDescriptor,
   destination: string,
   sessionStores: readonly string[],
 ): Promise<SeatCheckpoint[]> {
-  const document = readMaintenanceResumeDocument(root, resume);
-  const inventory = document.inventory as { agents?: ManagerResumeAgentShape[] } | undefined;
-  const agents = inventory?.agents ?? [];
-  const sealed: SeatCheckpoint[] = [];
-  for (const entry of agents) {
+  const agents = parseResumeInventory(attemptId, readMaintenanceResumeDocument(root, resume).inventory).agents;
+  const jobs: SeatCaptureJob[] = [];
+  const retained = retainedSeats(root, space, { agents });
+  for (const [index, entry] of agents.entries()) {
     // Re-asserted over the document that was actually written, not the plan read at prepare time.
     assertSeatsCheckpointable({ agents: [entry] });
-    const cwd = entry.launch.cwd as string;
+    const cwd = entry.launch.cwd;
     // The generation this cut is taken at, from what this host holds. A destination claims the
     // successor by exclusive create before it launches anything.
-    const held = loadSeatWriterGeneration(root, space, entry.name);
+    const generation = retained[index].generation;
     const connector = await connectorCapabilities(entry.launch.connector);
     // The store is applied to every CONTINUATION-CAPABLE seat and to no other. A connector that
     // does not reopen a session has nothing to reopen it from, and carrying a transcript for it
     // would put harness bytes in an artifact that can never use them.
     const carriesSession = Boolean(connector?.supportsSessionContinuation);
-    sealed.push(captureSeatCheckpoint(join(destination, entry.name), entry, {
+    jobs.push({ name: entry.name, capture: (folder) => captureSeatCheckpoint(folder, entry, {
       cwd,
       space,
       name: entry.name,
       lifecycleUid: entry.identity.lifecycleUid,
-      generation: held?.generation ?? 0,
+      generation,
       workspaceRoot: root,
       profile: {
         configSha256: entry.launch.source.configSha256,
-        ...(entry.launch.source.manifestSha256 ? { manifestSha256: entry.launch.source.manifestSha256 } : {}),
-        ...(entry.launch.source.hash ? { hash: entry.launch.source.hash } : {}),
+        ...(entry.launch.source.kind === "manifest" ? { manifestSha256: entry.launch.source.manifestSha256, hash: entry.launch.source.hash } : {}),
       },
       connector,
       ...(entry.launch.sessionId ? { sessionId: entry.launch.sessionId } : {}),
       ...(carriesSession && entry.launch.sessionStatePath ? { sessionStatePath: entry.launch.sessionStatePath } : {}),
       ...(carriesSession && sessionStores.length ? { sessionStorePaths: sessionStores } : {}),
-    }));
+    }) });
   }
-  return sealed;
+  try {
+    if (publishedDestinationExists(destination)) return readPublishedCapture(destination, space, retained);
+    return captureStaged(destination, jobs);
+  } catch (error) {
+    if (!(error instanceof SeatCaptureRefusal)) throw error;
+    throw new CommandFailure("partial", "OPERATION_PARTIAL", `the stack is stopped and the cut is committed, but no seat checkpoint was written. ${error.message}`, {
+      target: { root, space },
+      remedy: "after fixing that, repeat `cotal down --preserve-state` from this folder with the same options",
+    });
+  }
 }
 
 /** Resolve a connector's DECLARED capabilities. An unresolvable connector is `undefined`, which
@@ -571,16 +631,31 @@ function resolveStore(path: string): string {
   return resolved;
 }
 
+/** The connection the cut reads the broker with. A refusal is thrown and never ends the process,
+ *  because the caller holds the maintenance lock and may have fenced the manager and stopped the
+ *  delivery daemon, and only its own cleanup undoes those. */
+async function deployerConnection(space: string, server: string) {
+  const conn = await connectOrThrow({ space, server }, "deployer");
+  return { conn, user: conn.bearer ? await userViewAuthOrThrow(conn, "deployer") : undefined };
+}
+
 /** Wire-truth control-plane quiescence: a live manager/delivery daemon renews its lease
  *  continuously, so the cut publishes `ready` only once BOTH lease buckets hold no live value —
  *  a dead daemon's lease expires by TTL, a pidless live one keeps renewing and is refused here.
- *  Pidfiles are hints; leases are proof. */
+ *  Pidfiles are hints; leases are proof. It runs after those daemons were stopped, so a connection
+ *  refused here leaves the cut partly done, and the same command finishes it. */
 export async function assertControlPlaneQuiesced(space: string, server: string): Promise<void> {
-  const resolved = await connectOrExit({ space, server }, "deployer");
-  const user = resolved.bearer ? await userViewAuthOrExit(resolved, "deployer") : undefined;
+  const { conn, user } = await deployerConnection(space, server).catch((error: unknown) => {
+    if (!isConnectRefusal(error)) throw error;
+    recordTelemetryError(error);
+    const { message, remedy, target, native } = error.failure();
+    throw new CommandFailure("partial", "OPERATION_PARTIAL", `the cut stopped the manager, but could not check that no other manager or delivery daemon still runs: ${message}`, {
+      target, native, remedy: `${remedy === undefined ? "" : `${remedy}; then `}run \`cotal down --preserve-state\` again to finish the cut`,
+    });
+  });
   const nc = await dialerFor(server)({
     servers: server,
-    ...standaloneConnectOpts({ ...(user ?? { creds: resolved.creds }), tls: resolved.tls }),
+    ...standaloneConnectOpts({ ...(user ?? { creds: conn.creds }), tls: conn.tls }),
     maxReconnectAttempts: 0,
   });
   try {
@@ -628,11 +703,10 @@ export async function readPresenceWithoutConsumer(space: string, server: string)
 /** The roster and the principal holding the space's manager lease, or no holder when no manager
  *  serves the space. */
 async function readPresenceAndLease(space: string, server: string): Promise<{ roster: Presence[]; managerId?: string }> {
-  const resolved = await connectOrExit({ space, server }, "deployer");
-  const user = resolved.bearer ? await userViewAuthOrExit(resolved, "deployer") : undefined;
+  const { conn, user } = await deployerConnection(space, server);
   const nc = await dialerFor(server)({
     servers: server,
-    ...standaloneConnectOpts({ ...(user ?? { creds: resolved.creds }), tls: resolved.tls }),
+    ...standaloneConnectOpts({ ...(user ?? { creds: conn.creds }), tls: conn.tls }),
     maxReconnectAttempts: 0,
   });
   try {

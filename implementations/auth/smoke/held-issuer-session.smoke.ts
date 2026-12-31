@@ -25,7 +25,7 @@ import { Kvm } from "@nats-io/kv";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
   acceptedBucket, acceptedReadGrant, connectionAcceptedToken, connzRequestSubject, issuedBucket, issuedUserCaller, MEMBERSHIP_INBOX_PREFIX,
-  mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, registry, serverKickSubject, setupSpaceStreams,
+  mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, registry, serverKickSubject, setupSpaceStreams, unansweredDial,
   type AgentHandle, type Connector, type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult, type RuntimeProvider,
 } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
@@ -192,6 +192,13 @@ async function kick(acct: HostedAuthAccount, name: string): Promise<number> {
   for (const c of found) await evictor.request(serverKickSubject(serverId), enc(JSON.stringify({ cid: c.cid })), { timeout: 2000 });
   return found.length;
 }
+/** Close connection ids on `serverId`. Returns how many requests were sent. */
+async function closeIds(acct: HostedAuthAccount, serverId: string, ids: readonly number[]): Promise<number> {
+  if (ids.length === 0) return 0;
+  const { evictor } = await sys(acct);
+  for (const cid of ids) await evictor.request(serverKickSubject(serverId), enc(JSON.stringify({ cid })), { timeout: 2000 });
+  return ids.length;
+}
 async function until(cond: () => Promise<boolean>, ms = 5000): Promise<boolean> {
   for (const end = Date.now() + ms; Date.now() < end; await wait(50)) if (await cond()) return true;
   return cond();
@@ -234,10 +241,17 @@ async function storeKeys(acct: HostedAuthAccount): Promise<{ evidence: Set<strin
   return { evidence: new Set([...await keys(issuedBucket(acct.space))].filter((k) => k.startsWith("v1."))), accepted: await keys(acceptedBucket(acct.space)) };
 }
 
+const AUTH_REFUSAL = /Authorization Violation|Authentication/i;
+/** After a close nothing answers a connect, so it ends on the broker's refusal or with no answer at
+ *  all: the client's own connect timeout, or the broker's close. Any other error is not accepted. */
+const NOT_ADMITTED = (e: unknown): boolean =>
+  e instanceof Error && (AUTH_REFUSAL.test(e.message) || unansweredDial(e) !== undefined);
+
 /** `n` concurrent connects. `cut` runs once, on the first evidence row the burst writes, so it lands
  *  while the burst's issuances are between their writes. Counts the connects admitted with their
  *  accepted row, denied with or without one, and admitted without one, and the evidence and
- *  accepted rows the burst added. */
+ *  accepted rows the burst added. `other` counts the connects that failed without the broker's auth
+ *  refusal, a client timeout or a transport error. */
 async function burst(ctx: Ctx, n: number, cut: () => Promise<unknown>) {
   const all = await tokens(ctx, n);
   const before = await storeKeys(ctx.acct);
@@ -249,9 +263,9 @@ async function burst(ctx: Ctx, n: number, cut: () => Promise<unknown>) {
     const nonce = mintLifecycleUid();
     try {
       await (await dial(ctx, token, nonce)).close();
-      return { nonce, admitted: true };
-    } catch {
-      return { nonce, admitted: false };
+      return { nonce, admitted: true, authRefusal: false };
+    } catch (e) {
+      return { nonce, admitted: false, authRefusal: AUTH_REFUSAL.test((e as Error).message) };
     }
   }));
   sub.unsubscribe();
@@ -259,7 +273,7 @@ async function burst(ctx: Ctx, n: number, cut: () => Promise<unknown>) {
   const rows = await Promise.all(results.map((r) => hasAcceptedRow(ctx.acct, r.nonce)));
   const after = await storeKeys(ctx.acct);
   const counts = {
-    cut: cutting !== undefined, admitted: 0, deniedAfterWrite: 0, deniedBeforeWrite: 0, admittedWithoutRow: 0,
+    cut: cutting !== undefined, admitted: 0, deniedAfterWrite: 0, deniedBeforeWrite: 0, admittedWithoutRow: 0, other: 0,
     staged: [...after.evidence].filter((k) => !before.evidence.has(k)).length,
     accepted: [...after.accepted].filter((k) => !before.accepted.has(k)).length,
   };
@@ -267,6 +281,7 @@ async function burst(ctx: Ctx, n: number, cut: () => Promise<unknown>) {
     if (r.admitted) { if (rows[i]) counts.admitted++; else counts.admittedWithoutRow++; }
     else if (rows[i]) counts.deniedAfterWrite++;
     else counts.deniedBeforeWrite++;
+    if (!r.admitted && !r.authRefusal) counts.other++;
   });
   return counts;
 }
@@ -320,8 +335,24 @@ try {
   ok(closedA.length >= 2 && closedA.every((c) => c.reason === "Client Closed"), "every replaced issuer connection was drained by A; the broker expired none", closedA.map((c) => c.reason));
 
   // ---- 4. a lost connection is dialed again ----
-  const before = (await named(a.acct, a.issuerName)).conns.map((c) => c.cid);
-  ok(await kick(a.acct, a.issuerName) >= 1, "A's held issuer connection was kicked");
+  // Issue, wait until a connection is open, and close that connection. The kick fails when it closes nothing.
+  let kicked = 0;
+  let before: number[] = [];
+  for (let attempt = 0; attempt < 8 && kicked === 0; attempt++) {
+    await issueOnce(a);
+    let seen: { serverId: string; cid: number } | undefined;
+    await until(async () => {
+      const open = await named(a.acct, a.issuerName);
+      const cid = open.conns[0]?.cid;
+      if (cid === undefined) return false;
+      seen = { serverId: open.serverId, cid };
+      return true;
+    });
+    if (!seen) break;
+    before = [seen.cid];
+    kicked = await closeIds(a.acct, seen.serverId, before);
+  }
+  ok(kicked >= 1, "A's held issuer connection was kicked", { before, kicked });
   await until(async () => (await named(a.acct, a.issuerName)).conns.every((c) => !before.includes(c.cid)));
   await issueOnce(a);
   const after = (await named(a.acct, a.issuerName)).conns;
@@ -339,7 +370,7 @@ try {
   const fence = await burst(a, 48, () => kick(a.acct, `cotal:auth-scan:${a.acct.space}`));
   let state = await a.service.readiness();
   for (let i = 0; i < 50 && state.state !== "unavailable"; i++) { await wait(100); state = await a.service.readiness(); }
-  ok(state.state === "unavailable" && state.cause === scannerDeathCopy(a.acct.space, "auth-ledger"), "A is fenced by its scanner's death", state);
+  ok(state.state === "unavailable" && state.cause.startsWith(scannerDeathCopy(a.acct.space, "auth-ledger", "").slice(0, -1)), "A is fenced by its scanner's death", state);
   ok(await until(async () => (await named(a.acct, a.issuerName)).conns.length === 0), "the fence closed A's issuer connection");
   const fenceClosed = (await named(a.acct, a.issuerName, "closed")).conns.filter((c) => !closedBeforeFence.has(c.cid));
   ok(fenceClosed.length >= 1 && fenceClosed.every((c) => c.reason === "Client Closed"), "A drained its issuer connection on the fence", fenceClosed.map((c) => c.reason));
@@ -356,14 +387,25 @@ try {
   console.log(`  fence mid-burst: ${JSON.stringify(fence)}`);
 
   // ---- 5b. a shutdown mid-burst ----
+  // A close answers the connects its callout already accepted before it releases the plane
+  // (docs/embedding-daemons.mdx), so a burst can finish whole and the close need not catch one
+  // mid-issuance. What it promises is checked below.
+  const lateTokenB = await exchange(b);
   const shutdown = await burst(b, 48, () => b.service.close());
   ok(await until(async () => (await named(b.acct, b.issuerName)).conns.length === 0), "B's close closed its issuer connection");
   ok((await named(b.acct, b.issuerName, "closed")).conns.every((c) => c.reason === "Client Closed"), "B drained its issuer connection on close; the broker expired none");
   ok(clean(shutdown, 48), "the close admitted no connect without its accepted row and wrote nothing twice", shutdown);
-  ok(shutdown.staged > shutdown.accepted || shutdown.deniedAfterWrite > 0, "the close landed while issuances were in flight: one staged and was stopped, or finished and was refused", shutdown);
   const closedCounts = await storeCounts(b.acct);
   await wait(1500);
   ok(await storeCounts(b.acct) === closedCounts, "nothing reached B's issued or accepted store after its close", closedCounts);
+  ok(shutdown.other === 0,
+    "every connect the burst dialed ended admitted with its accepted row or with the broker's auth refusal, none on a client timeout or a transport error", shutdown);
+  const lateNonce = mintLifecycleUid();
+  await assert.rejects(dial(b, lateTokenB, lateNonce), NOT_ADMITTED);
+  count++;
+  const lateRow = await hasAcceptedRow(b.acct, lateNonce);
+  const afterLate = await storeCounts(b.acct);
+  ok(!lateRow && afterLate === closedCounts, "a connect attempted after the close resolved is not admitted and adds no row", { lateRow, afterLate, closedCounts });
   console.log(`  shutdown mid-burst: ${JSON.stringify(shutdown)}`);
 
   console.log(`held issuer session: ${count} assertions passed`);

@@ -1,6 +1,6 @@
 import {
-  EpEnvelopeError, assertCommandToken, assertDerivedOwnerToken, assertLifecycleToken, assertBoundedOwner,
-  endpointToken, isAccountNkey, isContractDigest, isEpAuthzMode, parseEndpointCapabilities, parseServiceRegistrationWitness,
+  EpEnvelopeError, SERVICE_PROPOSAL_MAX_COMMANDS, assertCommandToken, assertDerivedOwnerToken, assertLifecycleToken, assertBoundedOwner,
+  endpointToken, isAccountNkey, isContractDigest, isEpAuthzMode, parseEndpointCapabilities, parseServiceRegistrationWitness, spacePrefix,
   type EpCapability, type EpCommandAuthority, type ServicePrincipal, type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
 import { parseServiceCallerGrant } from "./service-caller-policy.js";
@@ -14,7 +14,10 @@ export interface ServiceEndpointOptions {
   allowOperatorTargets?: boolean;
 }
 
-export type ServiceHostGranter = { kind: "owner"; owner: string } | { kind: "operator"; auditId: string };
+export type ServiceHostGranter =
+  | { kind: "owner"; owner: string; delegate?: never; appointment?: never }
+  | { kind: "owner"; owner: string; delegate: string; appointment: string }
+  | { kind: "operator"; auditId: string };
 export type ServiceSelector = { endpoint: string; instanceId: string };
 export type ServiceGrantRef = { granteeUid: string; grantId: string };
 export type ServiceParentRef = { principal: ServicePrincipal; grants: ServiceGrantRef[] };
@@ -45,6 +48,8 @@ export interface ServiceNameView {
   requestDigest: string;
   revision: number;
 }
+
+export type ServiceNameBindingRef = Pick<ServiceNameView, "revision" | "requestId">;
 
 /** Native views contain no access/renewal proofs, account signer or host capability. Times are Unix seconds. */
 export interface ServiceProposalView {
@@ -167,6 +172,8 @@ export interface ServiceHostInputs {
   "decide": { proposalId: string; expectedProposalRevision: number; expectedNameRevision: number;
     decision: "approve" | "refuse"; callerCeiling: EpCapability[] };
   "name-bind": { endpoint: string; owner: string; expectedRevision: number; claimReference: string };
+  "name-claim-scope": { endpoint: string; binding: ServiceNameBindingRef; claimReference: string; scope: "space" };
+  "name-release": { accountPublicKey: string; space: string; endpoint: string; owner: string };
   "revoke": ServiceSelector & { expectedAssignmentDigest: string;
     cause: "owner-request" | "membership-removal" | "operator-request" | "restore-quarantine" | "approval-expired" };
   "caller-policy-read": { grantee: ServicePrincipal; service: ServiceSelector | null };
@@ -220,6 +227,8 @@ interface ServiceHostOutputs {
   "name-read": ReadResult<ServiceNameView>;
   "decide": DecideResult;
   "name-bind": NameBindResult;
+  "name-claim-scope": { state: "recorded"; binding: ServiceNameBindingRef };
+  "name-release": { state: "released"; binding: ServiceNameBindingRef; revision: number };
   "revoke": RevokeResult;
   "caller-policy-read": ReadResult<ServiceCallerPolicyView>;
   "caller-policy-list": PageResult<ServiceCallerPolicyView>;
@@ -284,7 +293,17 @@ export function parseServiceHostRequest(raw: unknown): ServiceHostRequest {
   if (o.v !== 1 || o.kind !== "service-endpoint-host") bad("unknown version or kind");
   id(o.requestId, "requestId");
   const g = o.granter as Record<string, unknown> | null;
-  if (g?.kind === "owner") { object(g, ["kind", "owner"]); if (typeof g.owner !== "string") bad("invalid owner"); assertDerivedOwnerToken(g.owner as string); }
+  if (g?.kind === "owner") {
+    if (Object.hasOwn(g, "delegate")) {
+      object(g, ["kind", "owner", "delegate", "appointment"]);
+      if (typeof g.delegate !== "string" || g.delegate === g.owner || typeof g.appointment !== "string" || !/^[a-f0-9]{32}$/.test(g.appointment)) bad("invalid service appointment");
+      assertDerivedOwnerToken(g.delegate);
+      if (!["instance-read", "instance-list", "proposal-read", "caller-policy-read", "caller-policy-list", "caller-grant", "caller-revoke"].includes(String(o.operation)))
+        bad("operation outside service appointment");
+    } else object(g, ["kind", "owner"]);
+    if (typeof g.owner !== "string") bad("invalid owner");
+    assertDerivedOwnerToken(g.owner);
+  }
   else if (g?.kind === "operator") { object(g, ["kind", "auditId"]); bounded(g.auditId, "auditId"); }
   else bad("invalid host granter");
   let input: Record<string, unknown>;
@@ -306,6 +325,20 @@ export function parseServiceHostRequest(raw: unknown): ServiceHostRequest {
       if (typeof input.endpoint !== "string" || typeof input.owner !== "string") bad("invalid name binding");
       endpointToken(input.endpoint as string); assertDerivedOwnerToken(input.owner as string); uint(input.expectedRevision, "expectedRevision"); bounded(input.claimReference, "claimReference", 512);
       if (g!.kind !== "operator") bad("name binding requires an operator decision"); break;
+    case "name-claim-scope": {
+      input = object(o.input, ["endpoint", "binding", "claimReference", "scope"]);
+      const b = object(input.binding, ["revision", "requestId"]);
+      if (typeof input.endpoint !== "string" || input.scope !== "space" || b.revision === 0 || g!.kind !== "operator")
+        bad("name claim scope requires a space scope, binding and operator");
+      endpointToken(input.endpoint as string); uint(b.revision, "binding revision"); id(b.requestId, "binding requestId");
+      bounded(input.claimReference, "claimReference", 512); break;
+    }
+    case "name-release":
+      input = object(o.input, ["accountPublicKey", "space", "endpoint", "owner"]);
+      if (typeof input.accountPublicKey !== "string" || !isAccountNkey(input.accountPublicKey) ||
+          typeof input.space !== "string" || typeof input.endpoint !== "string" || typeof input.owner !== "string" || g!.kind !== "owner" || Object.hasOwn(g!, "delegate"))
+        bad("name release requires an account, endpoint, bound owner and personal owner granter");
+      endpointToken(input.endpoint as string); assertDerivedOwnerToken(input.owner as string); spacePrefix(input.space as string); break;
     case "revoke":
       input = object(o.input, ["endpoint", "instanceId", "expectedAssignmentDigest", "cause"]);
       selector({ endpoint: input.endpoint, instanceId: input.instanceId }); digest(input.expectedAssignmentDigest);
@@ -386,7 +419,8 @@ function command(raw: unknown): void {
 }
 /** Commands of one proposal: well formed, at most 128, unique and sorted by name. */
 export function parseServiceProposalCommands(raw: unknown): Array<EpCommandAuthority & { name: string }> {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 128) badResult("a proposal carries 1 to 128 commands");
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > SERVICE_PROPOSAL_MAX_COMMANDS)
+    badResult(`a proposal carries 1 to ${SERVICE_PROPOSAL_MAX_COMMANDS} commands`);
   raw.forEach(command);
   const names = raw.map((c) => (c as Rec).name as string);
   if (names.some((n, i) => i > 0 && !(names[i - 1] < n))) badResult("commands must be unique and sorted by name");
@@ -493,7 +527,7 @@ export function parseServiceCallerPolicyView(raw: unknown): ServiceCallerPolicyV
   return structuredClone(o) as unknown as ServiceCallerPolicyView;
 }
 
-const SUPPORTED_RESULTS = new Set(["decide", "revoke", "name-bind", "name-read", "operation-read", "proposal-read", "instance-read", "instance-list", "caller-grant", "caller-policy-read", "caller-policy-list"]);
+const SUPPORTED_RESULTS = new Set(["decide", "revoke", "name-bind", "name-claim-scope", "name-release", "name-read", "operation-read", "proposal-read", "instance-read", "instance-list", "caller-grant", "caller-policy-read", "caller-policy-list"]);
 /** Closed parser for the results of the operations this slice serves, including instance reads and
  *  lists, and for the shared arms of every operation. A caller revoke's `revoked` arm is refused: no
  *  host emits it, because a terminal caller revocation needs a proof this slice does not build. */
@@ -520,6 +554,13 @@ export function parseServiceHostResult(raw: unknown): ServiceHostResult {
     if (o.operation === "decide" && state === "approved") { keys = closed(raw, [...env, "outcome", "approval"], ["debt"]); oneOf(o.outcome, OUTCOMES, "outcome"); parseServiceApprovalResult(o.approval); if (Object.hasOwn(o, "debt")) debtList(o.debt); }
     else if (o.operation === "decide" && state === "refused") { keys = closed(raw, [...env, "outcome", "proposal", "revision"], ["debt"]); oneOf(o.outcome, OUTCOMES, "outcome"); parseServiceProposalTombstoneView(o.proposal); nat(o.revision, "revision"); if (Object.hasOwn(o, "debt")) debtList(o.debt); }
     else if (o.operation === "name-bind" && state === "bound") { keys = closed(raw, [...env, "binding"]); nameView(o.binding); }
+    else if ((o.operation === "name-claim-scope" && state === "recorded") || (o.operation === "name-release" && state === "released")) {
+      keys = closed(raw, state === "released" ? [...env, "binding", "revision"] : [...env, "binding"]);
+      const b = closed(o.binding, ["revision", "requestId"]);
+      nat(b.revision, "binding revision"); if (b.revision === 0) badResult("binding revision must be positive");
+      hex(b.requestId, 32, "binding requestId");
+      if (state === "released") { nat(o.revision, "release revision"); if ((o.revision as number) <= (b.revision as number)) badResult("release revision must follow its binding"); }
+    }
     else if (o.operation === "revoke" && state === "retired") { keys = closed(raw, [...env, "assignmentDigest", "operationId"]); dig(o.assignmentDigest, "assignmentDigest"); hex(o.operationId, 32, "operationId"); }
     else if (o.operation === "caller-grant" && state === "granted") { keys = closed(raw, [...env, "grant", "revision"]); grantView(o.grant); nat(o.revision, "revision"); }
     else if (o.operation === "caller-policy-read" && state === "absent") keys = closed(raw, env);
@@ -551,7 +592,7 @@ export function parseServiceHostResult(raw: unknown): ServiceHostResult {
   }
   if (keys.v !== 1 || keys.kind !== "service-endpoint-host") badResult("unknown version or kind");
   hex(keys.requestId, 32, "requestId"); text(keys.space, "space"); if (typeof keys.accountPublicKey !== "string" || !isAccountNkey(keys.accountPublicKey)) badResult("invalid account public key");
-  if (!["proposal-read", "proposal-list", "instance-read", "instance-list", "operation-read", "name-read", "decide", "name-bind", "revoke",
+  if (!["proposal-read", "proposal-list", "instance-read", "instance-list", "operation-read", "name-read", "decide", "name-bind", "name-claim-scope", "name-release", "revoke",
     "caller-policy-read", "caller-policy-list", "caller-grant", "caller-revoke", "quarantine-restored", "admission-open"].includes(keys.operation as string)) badResult("unknown operation");
   return structuredClone(raw) as ServiceHostResult;
 }

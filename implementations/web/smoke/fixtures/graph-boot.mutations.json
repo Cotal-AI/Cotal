@@ -85,7 +85,7 @@
     {
       "name": "G12 a feed open stops running the bootstrap again, so a reconnect never makes up the events it missed",
       "file": "implementations/web/client/src/state/boot.ts",
-      "find": "      store.set({ connection: \"connected\" });\n      refresh();\n",
+      "find": "      store.set({ connection: \"connected\" });\n      refresh(reconnect ? \"reconnect\" : undefined);\n",
       "replace": "      store.set({ connection: \"connected\" });\n",
       "expectRed": "6.2 and runs the bootstrap again, because a reconnect may have missed events",
       "cell": "6.2 and runs the bootstrap again, because a reconnect may have missed events"
@@ -93,8 +93,8 @@
     {
       "name": "G13 the boot calls refresh() without a catch again, so a defect that rejects it is an unhandled rejection that nothing on the page reports",
       "file": "implementations/web/client/src/state/boot.ts",
-      "find": "    void controller.refresh().catch((err) => console.error(\"dashboard refresh failed:\", err));",
-      "replace": "    void controller.refresh();",
+      "find": "    void controller.refresh(reason).catch((err) => console.error(\"dashboard refresh failed:\", err));",
+      "replace": "    void controller.refresh(reason);",
       "expectRed": "8.2 a refresh that rejects reaches the console",
       "cell": "8.2 a refresh that rejects reaches the console, with the defect's own message"
     },

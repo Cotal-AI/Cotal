@@ -1,7 +1,8 @@
 /**
  * The per-instance liveness lease: acquire, release and the stop fence, driven through the
- * manager's own lease methods against a stub endpoint.
- * Run: pnpm smoke:instance-lease   (no broker)
+ * manager's own lease methods against a stub endpoint, and the acquire against a real broker for a
+ * predecessor row that is there when the create is refused and gone when it is read back.
+ * Run: pnpm smoke:instance-lease   (needs nats-server on PATH; the stub cells use no broker)
  *
  * WHAT THIS SUITE GRADES. The acquire decision for each row a failed create can find: a free key, a
  * dead predecessor on this root (waited out, then created), this process's own earlier row, a row
@@ -11,17 +12,23 @@
  * gone key back. The instance id, space and endpoint are read when a call runs, not when the manager
  * was built, because `start()` assigns the first two and smokes replace the third.
  *
- * NOT GRADED: the wire. `smoke:lease-renew`, `smoke:lease-release-reconnect` and
- * `smoke:manager-fresh-root-identity` run the same paths against a real broker. The renew verdicts
+ * THE REAL-BROKER CELLS make the order on purpose. A real endpoint's read-back is held until the
+ * predecessor's row has been deleted, and separately until it has lapsed on the bucket's limit, so
+ * the row is live when the create is refused and gone when the keeper reads it. A row a live Manager
+ * holds, on this root or another, is the control that must keep refusing.
+ *
+ * NOT GRADED: the rest of the wire. `smoke:lease-renew`, `smoke:lease-release-reconnect` and
+ * `smoke:manager-fresh-root-identity` run the other paths against a real broker. The renew verdicts
  * (`unknown`, `gone`, `taken`) are `smoke:lease-loss-keeps-serving`.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { ManagerLeaseInfo } from "@cotal-ai/core";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { CotalEndpoint, MANAGER_LEASE_TTL_MS, isReachable, type ManagerLeaseInfo } from "@cotal-ai/core";
+import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { Manager, ManagerInstanceLeaseHeld } from "../src/manager.js";
+import { pickFreePort } from "./_free-port.js";
 
 const { check, finish } = createSuite();
 
@@ -174,6 +181,28 @@ try {
     check("acquire: an unreadable row is a plain error carrying the create's cause, not a held lease", r.error instanceof Error && !(r.error instanceof ManagerInstanceLeaseHeld) && /could not acquire the manager lease/.test(r.error.message) && /wrong last sequence/.test(r.error.message), r);
   }
   {
+    const { m, calls } = managerWith({ acquire: [conflict, conflict, conflict], read: [async () => undefined, async () => undefined, async () => undefined] });
+    const r = await captured(() => m.lease.acquireInstanceLease(info()));
+    check("acquire: a key read free every time is created three times in all, then refused with the first create's cause", r.error instanceof Error && !(r.error instanceof ManagerInstanceLeaseHeld) && /could not acquire the manager lease/.test(r.error.message) && /wrong last sequence/.test(r.error.message) && calls.acquire.length === 3 && calls.read.length === 3, { r, calls });
+  }
+  {
+    const { m, calls } = managerWith({ acquire: [conflict, conflict, async () => 9], read: [async () => undefined, async () => row(deadPid, root, 5), async () => undefined] });
+    const r = await captured(() => m.lease.acquireInstanceLease(info()));
+    check("acquire: a second refusal that finds a dead predecessor's row goes down the wait path, then creates", r.value === 9 && calls.acquire.length === 3 && calls.read.length === 3 && r.lines.length === 1 && r.lines[0]!.includes(`pid ${deadPid}`), { r, calls });
+  }
+  {
+    const { m, calls } = managerWith({ acquire: [conflict, conflict], read: [async () => undefined, async () => row(livePid, root, 5)] });
+    const r = await captured(() => m.lease.acquireInstanceLease(info()));
+    check("acquire: a second refusal that finds a live Manager's row refuses with ManagerInstanceLeaseHeld and creates nothing more", r.error instanceof ManagerInstanceLeaseHeld && calls.acquire.length === 2, { r, calls });
+  }
+  {
+    const wire: Wire = { acquire: [conflict], read: [] };
+    const { m, calls } = managerWith(wire);
+    wire.read.push(async () => { m.leaseStopping = true; return undefined; });
+    const r = await captured(() => m.lease.acquireInstanceLease(info()));
+    check("acquire: a stop that begins before the key is read free ends it with the plain refusal and no second create", r.error instanceof Error && !(r.error instanceof ManagerInstanceLeaseHeld) && /could not acquire the manager lease/.test(r.error.message) && calls.acquire.length === 1, { r, calls });
+  }
+  {
     const wire: Wire = { acquire: [conflict], read: [] };
     const { m, calls } = managerWith(wire);
     wire.read.push(
@@ -248,6 +277,116 @@ try {
     const { m } = managerWith({ acquire: [conflict], read: [async () => row(livePid, root, 5)] });
     const r = await captured(() => m.lease.acquireInstanceLease(info()));
     check("binding: the refusal names this manager's space", r.error instanceof ManagerInstanceLeaseHeld && r.error.message.includes(`space "${SPACE}"`), r);
+  }
+
+  console.log("\n-- acquire against a real broker: the predecessor's row is gone when it is read back --");
+  const brokerPort = await pickFreePort();
+  const servers = `nats://127.0.0.1:${brokerPort}`;
+  const brokerDir = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}instance-lease-js-`));
+  let brokerOutput = "";
+  const broker = spawn("nats-server", ["-a", "127.0.0.1", "-p", String(brokerPort), "-js", "-sd", brokerDir], { stdio: ["ignore", "pipe", "pipe"] });
+  broker.stdout?.on("data", (chunk: Buffer) => { brokerOutput += chunk.toString(); });
+  broker.stderr?.on("data", (chunk: Buffer) => { brokerOutput += chunk.toString(); });
+  // A broker that cannot start (no binary on PATH, a taken port) is reported with its own words rather than
+  // as an unhandled error event.
+  broker.on("error", (error: Error) => { brokerOutput += `${error.message}\n`; });
+  const releaseBroker = teardownOnSignal(broker, brokerDir);
+  const endpoints: CotalEndpoint[] = [];
+  try {
+    await awaitBrokerReady(async () => broker.exitCode === null && await isReachable(servers), { servers, attempts: 60, delayMs: 120, output: () => brokerOutput });
+
+    const within = <T>(work: Promise<T>, ms: number, what: string): Promise<T> =>
+      Promise.race([work, new Promise<never>((_, reject) => { setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms).unref(); })]);
+    const endpoint = async (name: string): Promise<CotalEndpoint> => {
+      const ep = new CotalEndpoint({ space: SPACE, servers, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { name, kind: "endpoint" } });
+      ep.on("error", () => {});
+      await ep.start();
+      endpoints.push(ep);
+      return ep;
+    };
+    const infoFor = (instanceId: string): Info => ({ holder: "local.manager", instanceId, runtime: "pty", root: resolve(root), pid: process.pid });
+
+    // The predecessor: a second endpoint that writes the rows a restart finds and, where a cell asks,
+    // deletes one. It never renews, so a row it plants lapses on the bucket's limit.
+    const predecessor = await endpoint("predecessor");
+    const plant = (instanceId: string, at: string, pid: number): Promise<number> =>
+      predecessor.acquireManagerLease({ holder: predecessor.ref().id, instanceId, runtime: "pty", root: resolve(at), pid });
+
+    // A manager whose endpoint is real. The creates it makes are counted. With `held`, its first
+    // read-back waits until the cell lets it go, so the row can change between the refused create and
+    // the read. The hold is on this test's endpoint only; nothing in the keeper is replaced.
+    const keeper = async (instanceId: string, held: boolean) => {
+      const ep = await endpoint(`keeper-${instanceId}`);
+      // The lease bucket opens on an endpoint's first lease call, not when it starts. Reading its own key,
+      // which is not there yet, opens it now, so no round trip is left between a planted row and the create.
+      await ep.readOwnManagerLease(instanceId);
+      const manager = new Manager({ space: SPACE, runtime: "pty", workspaceRoot: root });
+      const m = manager as unknown as Priv;
+      m.managerInstanceId = instanceId;
+      m.ep = ep;
+      const counts = { creates: 0 };
+      const create = ep.acquireManagerLease.bind(ep);
+      ep.acquireManagerLease = async (i) => { counts.creates++; return create(i); };
+      let reached: () => void = () => {}, release: () => void = () => {};
+      const hold = { reached: new Promise<void>((r) => { reached = () => r(); }), release: () => release() };
+      if (held) {
+        const gate = new Promise<void>((r) => { release = () => r(); });
+        const read = ep.readOwnManagerLease.bind(ep);
+        let first = true;
+        ep.readOwnManagerLease = async (id) => {
+          if (first) { first = false; reached(); await gate; }
+          return read(id);
+        };
+      }
+      return { m, ep, counts, hold };
+    };
+
+    // The row is live when the create is refused and gone when the keeper reads it back: deleted by the
+    // predecessor's clean stop, or lapsed on the bucket's limit after a stop that kept it.
+    const goneAtRead = async (how: string, instanceId: string, makeGone: () => Promise<void>) => {
+      // The keeper dials and opens its bucket first: the row's 10 s limit starts when it is planted.
+      const { m, ep, counts, hold } = await keeper(instanceId, true);
+      await plant(instanceId, root, deadPid);
+      const acquiring = captured(() => m.lease.acquireInstanceLease(infoFor(instanceId)));
+      await within(hold.reached, 15_000, "the keeper's read-back after its refused create");
+      await makeGone();
+      hold.release();
+      const r = await acquiring;
+      const row = await ep.readOwnManagerLease(instanceId);
+      const why = r.error instanceof Error ? r.error.message : r.error;
+      check(`acquire: a predecessor row ${how} between the refused create and its read-back is free, so the lease is taken`,
+        r.error === undefined && typeof r.value === "number", { error: why, creates: counts.creates });
+      check(`acquire: and after a row ${how} the broker holds the lease for this process at the revision returned`,
+        row !== undefined && row.info.pid === process.pid && row.revision === r.value, { row, returned: r.value });
+      check(`acquire: and after a row ${how} the create was repeated once, and only once`, counts.creates === 2, { creates: counts.creates });
+    };
+    await goneAtRead("deleted", "inst-deleted", () => predecessor.releaseManagerLease("inst-deleted"));
+    await goneAtRead("lapsed", "inst-lapsed", async () => {
+      const deadline = Date.now() + MANAGER_LEASE_TTL_MS + 10_000;
+      while ((await predecessor.readOwnManagerLease("inst-lapsed")) !== undefined) {
+        if (Date.now() > deadline) throw new Error("the planted lease row did not lapse on the bucket's limit");
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    });
+
+    // The controls: a row a live Manager holds is never taken, on this root or another, and is not
+    // retried. The read is the real one here, so the row is still live when it is read.
+    for (const [what, at, sameRoot] of [["a live Manager's row on this root", root, true], ["a row of another root", otherRoot, false]] as const) {
+      const instanceId = sameRoot ? "inst-held-here" : "inst-held-elsewhere";
+      const { m, ep, counts } = await keeper(instanceId, false);
+      await plant(instanceId, at, livePid);
+      const r = await captured(() => m.lease.acquireInstanceLease(infoFor(instanceId)));
+      const held = r.error as ManagerInstanceLeaseHeld;
+      const row = await ep.readOwnManagerLease(instanceId);
+      check(`acquire: ${what} refuses with ManagerInstanceLeaseHeld after one create and leaves the row`,
+        held instanceof ManagerInstanceLeaseHeld && held.sameRoot === sameRoot && held.held.pid === livePid && counts.creates === 1 && row?.info.pid === livePid,
+        { error: r.error instanceof Error ? r.error.message : r.error, creates: counts.creates, row });
+    }
+  } finally {
+    for (const ep of endpoints) await ep.stop().catch(() => {});
+    await killAndAwaitExit(broker);
+    releaseBroker();
+    rmSync(brokerDir, { recursive: true, force: true });
   }
 } finally {
   // The two roots are only paths the lease rows name; nothing outside this process holds them.

@@ -1,18 +1,25 @@
+import type { ExecutionConnector } from "./execution-connector.js";
 import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
-import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, parsePersonaEndpoints, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
-import { loadLaunchPersonaFile, manifestExtensionNames, PersonaSourceError, resolveAgentType } from "@cotal-ai/workspace";
+import { agentFilePath, ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, heldFileCapability, holdsNoPresenceKey, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, mayFetchArtifacts, parsePersonaEndpoints, parsePersonaTags, parsePrincipalKey, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveAuthProvider, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type MeshLaunchAgent, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
+import { decideFullAccess, type LaunchCaller } from "./full-access.js";
+import type { ChannelMode } from "./plugin-channel-mode.js";
+import { CLI_USER_ACTOR, loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, migrateDefaultPersonaFile, PersonaSourceError, resolveAgentType, stackJournalPath, userAuthStateDir } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
+import { HarnessSessions, isSessionHandle, seatModeRefusal } from "./harness-sessions.js";
+import { SessionTransfers } from "./session-transfers.js";
 import { listDirectory } from "./list-dir.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { RunHosting } from "./run-hosting.js";
-import type { Runtime } from "./runtime/index.js";
+import type { ExecutionRuntime } from "./runtime/index.js";
+import { HostedPtyRuntime } from "./runtime/hosted-pty.js";
 import { SeatStart } from "./seat-start.js";
-import type { SpawnHooks, StartAgentOpts } from "./seat-types.js";
+import { hostedInteractiveGrant, launchCredentialRefusal } from "./starter-channel-access.js";
+import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { onceTurnNote, turnHoldToken } from "./turn-relay.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -21,17 +28,15 @@ import type { ManagerStartState } from "./manager-start-state.js";
  *  fit it, and is refused at admission when it cannot. */
 const TURN_NOTE_MAX = 65536;
 
+const LISTS = ["subscribe", "allowSubscribe", "allowPublish", "capabilities", "callerCapabilities", "shareTools"] as const;
+
 /** The caller keeps the arrays it passed, so a launch form is admitted with its own copies: a later
- *  write to the caller's array cannot change what the manager grants, shares or preserves. */
-export function ownLists<T extends { subscribe?: readonly string[]; allowSubscribe?: readonly string[]; allowPublish?: readonly string[]; capabilities?: readonly string[]; shareTools?: readonly string[] }>(form: T): T {
-  return {
-    ...form,
-    ...(form.subscribe && { subscribe: [...form.subscribe] }),
-    ...(form.allowSubscribe && { allowSubscribe: [...form.allowSubscribe] }),
-    ...(form.allowPublish && { allowPublish: [...form.allowPublish] }),
-    ...(form.capabilities && { capabilities: [...form.capabilities] }),
-    ...(form.shareTools && { shareTools: [...form.shareTools] }),
-  };
+ *  write to the caller's array cannot change what the manager grants, shares or preserves. A value that
+ *  is no array is left as it is, and refused where it is read. */
+export function ownLists<T extends { [K in (typeof LISTS)[number]]?: readonly string[] }>(form: T): T {
+  const own: { [K in (typeof LISTS)[number]]?: readonly string[] } = { ...form };
+  for (const list of LISTS) if (Array.isArray(own[list])) own[list] = [...own[list]];
+  return own as T;
 }
 
 /** The inline record is admitted the same way, one level deeper: the record itself, its lists, and
@@ -40,6 +45,7 @@ export function ownLists<T extends { subscribe?: readonly string[]; allowSubscri
 export function ownPersona(record: InlinePersona): InlinePersona {
   if (record === null || typeof record !== "object" || Array.isArray(record)) return record;
   const owned = ownLists({ ...record });
+  if (Array.isArray(record.tags)) owned.tags = [...record.tags];
   const endpoints: unknown = owned.endpoints;
   if (Array.isArray(endpoints))
     owned.endpoints = endpoints.map((e: unknown) => {
@@ -55,9 +61,10 @@ export function ownPersona(record: InlinePersona): InlinePersona {
  *  manager's own composition root, an operator instrument or a spawner holding the admin set; no
  *  grant at all for a caller whose evidence does not resolve; no spawn at all for a run that was
  *  revoked or whose revocation marker cannot be read; a run's admitted ceiling for its spawns;
- *  otherwise the caller's evidence. */
+ *  otherwise the caller's evidence. `issued` is the standing for which the caller's own issued evidence
+ *  exempts it. */
 export type StaticSpawnBound =
-  | { kind: "exempt" }
+  | { kind: "exempt"; issued?: "instrument" | "admin" }
   | { kind: "none"; reason: string }
   | { kind: "refused"; reason: string }
   | { kind: "bounded"; caller: EpCaller; ceiling: IssuedSubjectPermissions; run?: string };
@@ -73,7 +80,13 @@ function revokedRunRefusal(runId: string, revoked: RunRevocation): string {
   return `run ${runId} was revoked by ${revoked.by} (${revoked.reason}); a revoked run starts no helper (SPEC 14.8)`;
 }
 
-const INLINE_PERSONA_KEYS = ["prompt", "role", "model", "variant", "description", "subscribe", "allowSubscribe", "allowPublish", "capabilities", "endpoints", "save"];
+function personaPermissionProblem(path: string, error: unknown): string | undefined {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "EACCES" || code === "EPERM")
+    return `cannot read persona: ${path} (${code}) on the manager's host. Check that the manager's account can read the file and traverse its parent directories.`;
+}
+
+const INLINE_PERSONA_KEYS = ["prompt", "role", "model", "variant", "description", "subscribe", "allowSubscribe", "allowPublish", "capabilities", "endpoints", "tags", "save"];
 
 /** Read an inline persona into the definition a catalog file would load as, refusing what a file
  *  load refuses plus any shape the closed record does not take. The body is literal text: nothing in
@@ -110,6 +123,7 @@ function inlinePersonaDef(name: string, raw: unknown): { def: AgentDef; save: bo
     allowPublish: list("allowPublish"),
     capabilities: list("capabilities"),
     endpoints: parsePersonaEndpoints(rec.endpoints, "persona"),
+    tags: parsePersonaTags(rec.tags),
   };
   // The checks a file load makes on these fields: channel names, and the read set within the read ACL.
   try {
@@ -160,14 +174,16 @@ export function foreignEventChannels(channels: readonly string[], owner: string,
 export interface SeatLaunchDeps {
   installedExtensions: () => boolean;
   ep: () => CotalEndpoint;
+  agentFor: (name: string) => ManagedAgent | undefined;
   runHosting: () => RunHosting | undefined;
-  requiredRuntime: () => Runtime;
+  requiredRuntime: () => ExecutionRuntime;
   meshMode: () => "open" | "static" | "user";
   executionRefusal: () => string;
   nameError: (name: string) => string | undefined;
   canReadPersona: (owner: string | undefined, caller: string, admin: boolean) => boolean;
   epAdminReach: (caller: EpCaller) => Promise<boolean>;
   startAgent: (opts: StartAgentOpts) => Promise<ControlReply>;
+  awaitHandleExit: (...args: Parameters<Manager["awaitHandleExit"]>) => ReturnType<Manager["awaitHandleExit"]>;
   awaitReadiness: (...args: Parameters<Manager["awaitReadiness"]>) => ReturnType<Manager["awaitReadiness"]>;
   awaitStartupOutcome: (...args: Parameters<Manager["awaitStartupOutcome"]>) => ReturnType<Manager["awaitStartupOutcome"]>;
   capabilityRefusal: (...args: Parameters<Manager["capabilityRefusal"]>) => ReturnType<Manager["capabilityRefusal"]>;
@@ -176,6 +192,8 @@ export interface SeatLaunchDeps {
   endOnceBeforeServe: (...args: Parameters<Manager["endOnceBeforeServe"]>) => ReturnType<Manager["endOnceBeforeServe"]>;
   eventsRefusal: (...args: Parameters<Manager["eventsRefusal"]>) => ReturnType<Manager["eventsRefusal"]>;
   fileDigest: (...args: Parameters<Manager["fileDigest"]>) => ReturnType<Manager["fileDigest"]>;
+  /** {@link decideFullAccess}. */
+  fullAccess: (connector: ExecutionConnector, launch: Parameters<typeof decideFullAccess>[2], asked: LaunchCaller) => Promise<true | undefined>;
   hostLaunchFields: (...args: Parameters<Manager["hostLaunchFields"]>) => ReturnType<Manager["hostLaunchFields"]>;
   launchOwner: (...args: Parameters<Manager["launchOwner"]>) => ReturnType<Manager["launchOwner"]>;
   leaseStopping: () => Manager["leaseStopping"];
@@ -209,6 +227,7 @@ export function seatLaunchDeps(m: Manager): SeatLaunchDeps {
   return {
     installedExtensions: () => m["installedExtensions"],
     ep: () => m["ep"],
+    agentFor: (name) => m["agents"].get(name),
     runHosting: () => m["runHosting"],
     requiredRuntime: () => m["requiredRuntime"],
     meshMode: () => m["meshMode"],
@@ -218,6 +237,7 @@ export function seatLaunchDeps(m: Manager): SeatLaunchDeps {
     epAdminReach: (caller) => m["epAdminReach"](caller),
     startAgent: (opts) => m["startAgent"](opts),
 
+    awaitHandleExit: (...args) => m["awaitHandleExit"](...args),
     awaitReadiness: (...args) => m["awaitReadiness"](...args),
     awaitStartupOutcome: (...args) => m["awaitStartupOutcome"](...args),
     capabilityRefusal: (...args) => m["capabilityRefusal"](...args),
@@ -226,6 +246,7 @@ export function seatLaunchDeps(m: Manager): SeatLaunchDeps {
     endOnceBeforeServe: (...args) => m["endOnceBeforeServe"](...args),
     eventsRefusal: (...args) => m["eventsRefusal"](...args),
     fileDigest: (...args) => m["fileDigest"](...args),
+    fullAccess: (connector, launch, asked) => decideFullAccess(m, connector, launch, asked),
     hostLaunchFields: (...args) => m["hostLaunchFields"](...args),
     launchOwner: (...args) => m["launchOwner"](...args),
     leaseStopping: () => m["leaseStopping"],
@@ -259,9 +280,34 @@ export function seatLaunchDeps(m: Manager): SeatLaunchDeps {
 export class SeatLaunch {
   /** The agent-start path. Shares this component's deps, and calls back into it for its leaf steps. */
   private readonly seatStart: SeatStart;
+  /** The `harness-sessions` read and the handles a spawn's `resume` resolves. */
+  readonly harnessSessions: HarnessSessions;
+  /** Saved sessions on their way from and to other computers. */
+  readonly sessionTransfers: SessionTransfers;
 
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: SeatLaunchDeps, private readonly parts: Pick<ManagerParts, "brokerTransport" | "connectorInventory" | "harnessResolution" | "namesCapacity" | "personaCatalog" | "servePlane">, private readonly state: ManagerStartState) {
+    this.harnessSessions = new HarnessSessions(parts, {
+      // Read at use: the Manager fills its config after it builds its parts.
+      workspaceRoot: () => config.workspaceRoot,
+      // Only a Manager registered for one signed-in owner runs for that person alone.
+      owner: () => config.remoteAuthority?.owner,
+      userMode: () => state.userMode,
+      runtime: () => deps.requiredRuntime(),
+      resolveSpawnCwd: (value) => this.resolveSpawnCwd(value),
+      liveControl: (pin, owner, agent, cwd) => {
+        const seat = deps.agentFor(pin.actor);
+        if (seat?.userOwner !== owner || seat.agent !== agent || seat.lifecycleUid !== pin.uid || seat.launch.cwd !== cwd ||
+          seat.handedOff || seat.terminalizing || seat.suppressCleanup || seat.restart?.recovering || seat.handle.status() !== "running") return undefined;
+        return seat.control;
+      },
+    });
+    this.sessionTransfers = new SessionTransfers({
+      sessions: this.harnessSessions,
+      instanceId: () => this.managerInstanceId,
+      names: () => config.remoteAuthority && { space: config.space, servers: config.servers, authority: config.remoteAuthority, retirement: deps.retirement().pending },
+    });
     this.seatStart = new SeatStart(config, deps, parts, {
+      sessionChoice: (...args) => this.sessionChoice(...args),
       checkSpawnCwd: (...args) => this.checkSpawnCwd(...args),
       harnessUnavailableError: (...args) => this.harnessUnavailableError(...args),
       onceRefusal: (...args) => this.onceRefusal(...args),
@@ -271,6 +317,13 @@ export class SeatLaunch {
       staticSpawnBound: (...args) => this.staticSpawnBound(...args),
       spawnBoundRefusal: (...args) => this.spawnBoundRefusal(...args),
       managedStaticInstanceReads: (...args) => this.managedStaticInstanceReads(...args),
+      defaultCapabilities: (...args) => this.defaultCapabilities(...args),
+      runFileCapability: (...args) => this.runFileCapability(...args),
+      teamCapabilities: async (agent, ...starter) => {
+        const { capabilities, lost } = await this.teamCapabilities(agent, ...starter);
+        if (lost !== undefined) console.error(`! ${agent.name}: ${lost}`);
+        return capabilities;
+      },
     }, state);
   }
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
@@ -345,28 +398,42 @@ export class SeatLaunch {
     return this.classSpawnEnabled() ? undefined : ["spawn", "launch"];
   }
 
-  /** Named harness-unavailable refusal. On the class rail a partial inventory must not look
-   *  like the space cannot launch: name `--on` so the caller can pin a sibling. The standing
-   *  serve credential cannot enumerate sibling `svc.*.status` inventories, so the residual
-   *  is the flag, not a list of capable instance ids. Instance-pinned calls keep the local
-   *  reason only. */
-  harnessUnavailableError(reason: string, route: "one" | "all" | "inst"): string {
-    if (route !== "one") return reason;
-    return `${reason}. This manager cannot launch that harness. The space may have other managers; pin one with --on <instance> (the whole id, as ps prints it)`;
+  /** Named harness-unavailable refusal. Wire `spawn`/`launch` refusals name `--on` so a caller on
+   *  the class rail or a pinned instance can act on this host or pin another manager in the space;
+   *  the standing serve credential cannot enumerate sibling `svc.*.status` inventories, so the
+   *  residual is the flag, not a list of capable instance ids. Direct in-process `startAgent` calls
+   *  (`route` undefined) keep the local reason only. */
+  harnessUnavailableError(reason: string, route?: "one" | "all" | "inst"): string {
+    if (route === undefined) return reason;
+    const clean = reason.replace(/\.+$/, "");
+    if (route === "inst") {
+      const pathFailure = this.parts.connectorInventory.applicationPathReadFailure;
+      if (pathFailure && reason.endsWith(`; ${pathFailure}`)) return pathFailure;
+      if (clean.startsWith("Claude wake channel setup failed:"))
+        return `${clean}, or pin another manager in this space with --on <instance> (the whole id, as ps prints it)`;
+      if (clean.includes("(restart this Manager to use it)"))
+        return `${clean}. Restart this Manager to use the copy now on PATH, or pin another manager in this space with --on <instance> (the whole id, as ps prints it)`;
+      if (clean.includes(" - not found"))
+        return `${clean}. Restore the harness on this host, or pin another manager in this space with --on <instance> (the whole id, as ps prints it)`;
+    }
+    return `${clean}. This manager cannot launch that harness. The space may have other managers; pin one with --on <instance> (the whole id, as ps prints it)`;
   }
 
   /** The refusal for a `once` spawn this manager cannot run as one task: every check is made before
    *  anything is allocated, so a refused spawn leaves nothing behind. */
-  onceRefusal(connector: Connector, runtime: Runtime, launch: Pick<StartAgentOpts, "once" | "supervise" | "launchOptions" | "prompt">, spawner: string | undefined, hooks: SpawnHooks | undefined): string | undefined {
+  async onceRefusal(connector: ExecutionConnector, runtime: ExecutionRuntime, launch: Pick<StartAgentOpts, "once" | "supervise" | "launchOptions" | "prompt" | "autoName">, spawner: string | undefined, hooks: SpawnHooks | undefined): Promise<string | undefined> {
     if (!hooks?.onOnce) return "once: a once task rides the spawn action, which this launch door is not";
     if (launch.prompt === undefined || launch.prompt.trim() === "") return "once: needs a prompt, which is the task";
     if (launch.supervise !== undefined) return "once: a once seat is never restarted, so it cannot carry supervise";
+    // The task reaches the seat as a relayed turn, never as a message, so the seat would wait to be labelled forever.
+    if (launch.autoName) return "once: a once seat cannot label itself from its first message (autoName)";
     if (!connector.supportsTurnRelay)
       return `once: the ${connector.name} connector cannot take a once task${connector.turnRelayRefusal ? `: ${connector.turnRelayRefusal}` : ""}`;
-    if (connector.onceNeedsConfirmed !== undefined && !runtime.reportsStartupOutcome)
+    // A hosted runtime starts a once seat in this process, where its startup outcome is reported.
+    if (connector.onceNeedsConfirmed !== undefined && !runtime.reportsStartupOutcome && !(runtime instanceof HostedPtyRuntime))
       return `once: runtime "${runtime.kind}" does not report how a seat's startup ended, which a once seat on the ${connector.name} connector needs`;
     if (runtime.spawnDelegated) return `once: runtime "${runtime.kind}" starts seats outside this host, where this manager cannot prove the seat's exit`;
-    const operator = connector.waitsForOperator?.(launch.launchOptions);
+    const operator = await connector.waitsForOperator?.(launch.launchOptions);
     if (operator !== undefined) return `once: these launch options make the seat wait at ${operator} before it starts, so nothing could take its task`;
     // The task's relay record, measured with the widest deadline it could carry.
     const { note, payload } = onceTurnNote({
@@ -401,6 +468,7 @@ export class SeatLaunch {
     opts: Pick<StartAgentOpts, "name" | "config" | "identity" | "agent" | "defaultAgent" | "resolved" | "persona">,
     spawner: string | undefined,
     authenticatedCaller: EpCaller | undefined,
+    migrateShippedDefault = false,
   ): Promise<
     | { ref: string; configPath: string; def: AgentDef | undefined; agent: string; inline?: undefined }
     | { ref: string; configPath?: undefined; def: AgentDef; agent: string; inline: { save: boolean } }
@@ -464,6 +532,8 @@ export class SeatLaunch {
     const configPath = opts.config ? agentFilePath(this.config.workspaceRoot, opts.config) : join(personaDir(this.config.workspaceRoot), `${ref}.md`);
     try { statSync(configPath); }
     catch (error) {
+      const permission = personaPermissionProblem(configPath, error);
+      if (permission !== undefined) return { error: permission };
       const code = (error as NodeJS.ErrnoException).code;
       const link = code === "ENOENT" || code === "ENOTDIR" ? personaLinkTarget(configPath) : undefined;
       if (link !== undefined)
@@ -483,11 +553,17 @@ export class SeatLaunch {
     // file is NOT its authority, so its def (and its agent pin) is deliberately not consulted here —
     // the manifest's own `agent:` field drove the launch object already.
     let def: AgentDef | undefined;
-    if (!opts.resolved) {
+    if (opts.resolved) {
+      const refusal = manifestPersonaLaunchOptionsRefusal(opts.resolved.personaPath, opts.resolved.launchOptions);
+      if (refusal) return { error: refusal };
+    } else {
       try {
-        def = loadLaunchPersonaFile(configPath);
+        if (migrateShippedDefault && !opts.config && ref === "default") migrateDefaultPersonaFile(configPath, { keepExistingOnWriteFailure: true });
+        const checked = loadTrustCheckedPersona(configPath, "launch");
+        if (checked.refusal) return { error: checked.refusal };
+        def = checked.def;
       } catch (e) {
-        return { error: rejectionText(e), ...(e instanceof PersonaSourceError ? { code: "bad-request" as const } : {}) };
+        return { error: personaPermissionProblem(configPath, e) ?? rejectionText(e), ...(e instanceof PersonaSourceError ? { code: "bad-request" as const } : {}) };
       }
       // Shared operator files remain launchable. Owned content follows the catalog's visibility
       // decision before connector loading or any allocation. A hosted run acts for its admission;
@@ -496,7 +572,7 @@ export class SeatLaunch {
         const acting = authenticatedCaller === undefined ? undefined
           : this.deps.runHosting()?.admittedCaller(authenticatedCaller) ?? authenticatedCaller;
         const personaCaller = acting === undefined ? spawner ?? "" : principalKey(acting.owner, acting.actor).key;
-        const admin = authenticatedCaller !== undefined && await this.deps.epAdminReach(authenticatedCaller);
+        const admin = authenticatedCaller !== undefined && await this.deps.epAdminReach(authenticatedCaller).catch((error: unknown) => { throw launchCredentialRefusal(error); });
         if (!this.deps.canReadPersona(def.owner, personaCaller, admin))
           return { error: `no persona "${ref}"` };
       }
@@ -559,7 +635,7 @@ export class SeatLaunch {
    * operator named. Any other caller with no issued generation, or whose evidence does not resolve,
    * hands on no grant. The evidence's own standing decides the rest.
    */
-  async staticSpawnBound(caller: EpCaller | undefined, run: Extract<SpawnRun, { admission: RunAdmission }> | undefined): Promise<StaticSpawnBound> {
+  async staticSpawnBound(caller: EpCaller | undefined, run: Extract<SpawnRun, { admission: RunAdmission }> | undefined, mediated = false): Promise<StaticSpawnBound> {
     if (this.deps.meshMode() !== "static" || caller === undefined) return { kind: "exempt" };
     // The driver's own credential is not the run's authority, and the starter's evidence may have
     // expired or changed since: the admission recorded both the ceiling and the verdict.
@@ -593,7 +669,8 @@ export class SeatLaunch {
     try {
       const { evidence } = await withIssuerSession({ servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, auth: this.auth!, tls: false }, (s) =>
         s.store.resolve(ref, s.sourceIsLive));
-      return issuedSpawnerStanding(evidence) === "bounded" ? { kind: "bounded", caller, ceiling: evidence.permissions } : { kind: "exempt" };
+      const issued = issuedSpawnerStanding(evidence);
+      return mediated || issued === "bounded" ? { kind: "bounded", caller, ceiling: evidence.permissions } : { kind: "exempt", issued };
     } catch (e) {
       return { kind: "none", reason: `its issued evidence does not resolve: ${rejectionText(e)}` };
     }
@@ -604,15 +681,15 @@ export class SeatLaunch {
    *  the helper's own event plane will be minted: that row is keyed on a principal allocated later,
    *  so it is measured as the spawner's own, the rule the ledger applies. `door` names the command
    *  being bounded: a persona definition is bounded against its definer as a spawn is. */
-  spawnBoundRefusal(bound: StaticSpawnBound, grant: DelegatedGrant, armsEvents: boolean, door: "spawn" | "define-persona" = "spawn"): string | undefined {
+  spawnBoundRefusal(bound: StaticSpawnBound, grant: DelegatedGrant, armsEvents: boolean, channelMode: ChannelMode, door: "spawn" | "define-persona" = "spawn"): string | undefined {
     if (bound.kind === "exempt") return undefined;
     if (bound.kind === "refused") return `${door}: ${bound.reason}`;
     let over: GrantOverreach[];
     let eventsOver: boolean;
     try {
-      over = bound.kind === "none" ? grantParts(grant) : grantOverreach(this.config.space, bound.caller, bound.ceiling, grant);
+      over = bound.kind === "none" ? grantParts(grant) : grantOverreach(this.config.space, bound.caller, bound.ceiling, grant, channelMode.enabled);
       eventsOver = armsEvents && (bound.kind === "none"
-        || grantOverreach(this.config.space, bound.caller, bound.ceiling, { allowPublish: [eventChannel({ owner: bound.caller.owner, actor: bound.caller.actor })] }).length > 0);
+        || grantOverreach(this.config.space, bound.caller, bound.ceiling, { allowPublish: [eventChannel({ owner: bound.caller.owner, actor: bound.caller.actor })] }, channelMode.enabled).length > 0);
     } catch (e) {
       return `${door}: ${rejectionText(e)}`;
     }
@@ -649,6 +726,103 @@ export class SeatLaunch {
     }));
   }
 
+  /** The file permission a new agent takes from its starter, `artifacts` or `artifacts-read`. An agent that starts a
+   *  helper reports what it holds, and that report only asks. The starter's own authority decides, as for every
+   *  other part of the grant: its issued evidence on a static mesh and the local ledger on a signed-in one, read
+   *  here, and on a hosted one the host, which refuses a request the spawner's grant does not cover. A person
+   *  reports nothing: their grant is read here on every mesh, and where it cannot be read the new agent gets none.
+   *  For an agent, a ledger that cannot be read throws. */
+  async defaultCapabilities(reported: readonly string[] | undefined, bound: StaticSpawnBound, spawner: string | undefined, channelMode: ChannelMode, caller?: EpCaller): Promise<string[] | undefined> {
+    if (this.deps.meshMode() === "open") return undefined;
+    if (reported === undefined) {
+      const held = await this.personFileCapability(bound, spawner, channelMode, caller);
+      return held === undefined ? undefined : [held];
+    }
+    if (!mayFetchArtifacts(reported)) return undefined;
+    const asked = reported!.includes(ARTIFACTS_CAPABILITY) ? [ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY] : [ARTIFACTS_READ_CAPABILITY];
+    const most = (may: (token: string) => boolean) => { const token = asked.find(may); return token === undefined ? undefined : [token]; };
+    if (bound.kind === "bounded") return most((token) => grantOverreach(this.config.space, bound.caller, bound.ceiling, { capabilities: [token] }, channelMode.enabled).length === 0);
+    if (bound.kind !== "exempt") return undefined;
+    if (this.deps.meshMode() === "static") return most(() => bound.issued !== undefined);
+    if (this.config.remoteAuthority) return most(() => true);
+    const p = spawner === undefined ? null : parsePrincipalKey(spawner);
+    const { space } = this.config;
+    const held = p ? (await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: p.owner, actor: p.actor,
+      standing: { space, pluginChannelsEnabled: channelMode.enabled } }))?.scope ?? [] : [];
+    return most((token) => ["admin", ARTIFACTS_CAPABILITY, token].some((scope) => held.includes(scope)));
+  }
+
+  /** The file permission a workflow's helper takes from the run's starter: what the starter held when the run was
+   *  admitted and, where this Manager can read it, still holds. On a hosted space only the host can read an agent's
+   *  grant, and it checks both when it enrolls the helper. A person's grant that cannot be read gives none.
+   *  `asked` only narrows: the run asks for less after the host refused more. */
+  async runFileCapability(admission: RunAdmission, bound: StaticSpawnBound, channelMode: ChannelMode, asked?: readonly string[]): Promise<string | undefined> {
+    const held = await this.runStarterFiles(admission, bound, channelMode), limit = asked === undefined ? held : heldFileCapability(asked);
+    return limit === ARTIFACTS_CAPABILITY ? held : held && limit;
+  }
+
+  private async runStarterFiles({ caller, delegation, ceiling, spawnExempt }: RunAdmission, bound: StaticSpawnBound, channelMode: ChannelMode): Promise<string | undefined> {
+    const mode = this.deps.meshMode(), hosted = this.config.remoteAuthority;
+    if (mode === "static") {
+      if (bound.kind !== "exempt" && bound.kind !== "bounded") return undefined;
+      // The operator hands on both. An agent with `admin` is exempt as well, but hands on only what its own rows carry.
+      if (spawnExempt && holdsNoPresenceKey(this.config.space, caller, ceiling)) return ARTIFACTS_CAPABILITY;
+      return [ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY].find((token) =>
+        grantOverreach(this.config.space, caller, ceiling, { capabilities: [token] }, channelMode.enabled).length === 0);
+    }
+    const admitted = mode === "open" ? undefined : heldFileCapability(delegation?.scope ?? []);
+    if (admitted === undefined || (hosted && caller.actor !== CLI_USER_ACTOR)) return admitted;
+    const now = await this.currentFileCapability(caller, channelMode);
+    return now === ARTIFACTS_CAPABILITY ? admitted : now;
+  }
+
+  /** The file permission in the current grant of `starter`, a person on a hosted space and anyone on another
+   *  signed-in one. Undefined where it holds none, where the grant cannot be read, and for a managed agent that
+   *  bears the name of the person's own row. */
+  private async currentFileCapability(starter: { owner: string; actor: string }, channelMode: ChannelMode): Promise<string | undefined> {
+    try { return (await this.readFileCapability(starter, channelMode)).held; } catch { return undefined; }
+  }
+
+  /** {@link currentFileCapability} with the lifecycle of the grant it read. Throws where the grant cannot be read. */
+  private async readFileCapability(starter: { owner: string; actor: string }, channelMode: ChannelMode): Promise<{ held?: string; grant?: string }> {
+    const hosted = this.config.remoteAuthority, { space } = this.config;
+    if (hosted && starter.owner !== hosted.owner) return {};
+    if (hosted) return { held: heldFileCapability((await hostedInteractiveGrant(space, hosted))?.scope ?? []) };
+    const grant = await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: starter.owner, actor: starter.actor,
+      standing: { space, pluginChannelsEnabled: channelMode.enabled } });
+    if (!grant || (starter.actor === CLI_USER_ACTOR && grant.kind !== "interactive")) return {};
+    return { held: heldFileCapability(grant.scope), ...(grant.lifecycleUid !== undefined ? { grant: grant.lifecycleUid } : {}) };
+  }
+
+  /** The capabilities of a team's agent whose file permission came from the person who started the team (`filesFromStarter`):
+   *  the smaller of what its launch file says and what that same grant holds now. A list that names the permission itself
+   *  carries no such mark and is not read here. `lost` says why the agent starts with less. */
+  async teamCapabilities(agent: MeshLaunchAgent, owner: string | undefined, channelMode: ChannelMode): Promise<{ capabilities: string[] | undefined; lost?: string }> {
+    const { capabilities, filesFromStarter } = agent, given = heldFileCapability(capabilities ?? []);
+    if (filesFromStarter === undefined || given === undefined) return { capabilities };
+    const others = capabilities!.filter((c) => c !== given), without = (lost: string) => ({ capabilities: others.length ? others : undefined, lost });
+    let now: { held?: string; grant?: string };
+    try { now = owner === undefined ? {} : await this.readFileCapability({ owner, actor: CLI_USER_ACTOR }, channelMode); }
+    catch (e) { return without(`it starts without the file permission it had from the person who started the team: their grant could not be read (${rejectionText(e)}). A later restart reads it again`); }
+    // In a folder that holds a controller stack, as after `cotal team boot`, `cotal up -f` refuses.
+    if (now.grant !== filesFromStarter)
+      return without(`it starts without the file permission it had from the person who started the team: the grant they started it with has ended or was replaced. ${existsSync(stackJournalPath(this.config.workspaceRoot))
+        ? "Start the team again with `cotal down` and `cotal team boot` with its file to hand on what they hold now"
+        : "Start the team again with `cotal down` and `cotal up -f` to hand on what they hold now"}`);
+    if (now.held === undefined) return without("it starts without the file permission it had from the person who started the team: they hold none now");
+    if (now.held === given || now.held === ARTIFACTS_CAPABILITY) return { capabilities };
+    return { capabilities: [...new Set([...others, now.held])], lost: "it can open files and not send any: the person who started the team can only open them now" };
+  }
+
+  /** What a person who starts an agent holds: the operator of a static mesh everything, anyone else what their
+   *  current grant says. Undefined for every other starter, and where the grant cannot be read. */
+  private async personFileCapability(bound: StaticSpawnBound, spawner: string | undefined, channelMode: ChannelMode, caller: EpCaller | undefined): Promise<string | undefined> {
+    if (this.deps.meshMode() === "static") return bound.kind === "exempt" && bound.issued === "instrument" ? ARTIFACTS_CAPABILITY : undefined;
+    const p = spawner === undefined ? null : parsePrincipalKey(spawner);
+    if (bound.kind !== "exempt" || p?.actor !== CLI_USER_ACTOR || caller?.actor !== CLI_USER_ACTOR || caller.owner !== p.owner) return undefined;
+    return await this.currentFileCapability(p, channelMode);
+  }
+
   /** Spawn a teammate by persona ref (`name` loads `.cotal/agents/<name>.md`; the peer presents
    *  under that file's own `name:`), as if a peer asked via the control plane. Used to pre-spawn the
    *  demo's experts at startup so the manager owns them. */
@@ -664,7 +838,7 @@ export class SeatLaunch {
   async waitForPresence(name: string, timeoutMs = 30_000): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (this.deps.ep().getRoster().some((p) => p.card.name === name)) return true;
+      if (this.deps.ep().getRoster().some((p) => p.card.name === name && p.status !== "asleep")) return true;
       await new Promise((r) => setTimeout(r, 1_000));
     }
     return false;
@@ -672,4 +846,30 @@ export class SeatLaunch {
 
   /** {@link SeatStart.startActive}. */
   startActive(...args: Parameters<SeatStart["startActive"]>): ReturnType<SeatStart["startActive"]> { return this.seatStart.startActive(...args); }
+
+  /** Why a launch cannot run its seat mode or saved session, checked before anything is provisioned:
+   *  a `launchOptions["seat-mode"]` the connector does not offer on this runtime is refused, and a
+   *  `resume` that names an `ncs1_` handle is refused unless it resolves. A resolved handle is written
+   *  back to `opts.resume` as the session id it stands for. The host fields carry its validated
+   *  source to the connector. A plain `resume` passes through unchanged. */
+  async sessionChoice(connector: ExecutionConnector, runtime: ExecutionRuntime, opts: Pick<StartAgentOpts, "resume" | "resumeClaim" | "served">, launchOptions: Record<string, unknown> | undefined, cwd: string, harness: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath" | "envAllow" | "resumeSource">, caller: EpCaller | undefined): Promise<string | undefined> {
+    const modeRefused = await seatModeRefusal(connector, runtime, launchOptions, harness.resolvedBinaries, harness.resolvedPath);
+    if (modeRefused) return modeRefused;
+    const id = opts.resume;
+    if (!isSessionHandle(opts.resume)) {
+      if (!id || !connector.sessions?.captureResume) return undefined;
+      if (opts.resumeClaim !== undefined) return "resume: a local session ID does not take a carried transcript";
+      const source = await this.harnessSessions.resolveResume(id, { caller, connector, cwd, ...harness });
+      if ("refusal" in source) return source.refusal;
+      harness.resumeSource = source;
+      return undefined;
+    }
+    if (opts.resumeClaim !== undefined) return "resume: a saved-session handle names a session on this host, so it carries no resumeClaim";
+    if (!connector.sessions && !connector.supportsSnapshotFork) return `resume: ${connector.name} lists no saved sessions, so it takes no saved-session handle`;
+    const resolved = await this.harnessSessions.resolve(opts.resume, { caller, connector, cwd, requestId: opts.served, ...harness });
+    if ("refusal" in resolved) return resolved.refusal;
+    opts.resume = resolved.sessionId;
+    harness.resumeSource = resolved.source;
+    return undefined;
+  }
 }

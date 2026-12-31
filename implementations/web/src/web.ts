@@ -15,6 +15,7 @@ import {
   mintLifecycleUid,
   newIdentity,
   clearChannel,
+  purgeFailureText,
   hardenPrivate,
   openPrivateAppend,
   writePrivateRecord,
@@ -26,6 +27,7 @@ import {
 import {
   c,
   connectOrExit,
+  connectUserControlOrThrow,
   inputDisabledByFlag,
   localProcessPath,
   parsePid,
@@ -34,6 +36,7 @@ import {
   webBoundUrl as boundUrl,
   readPidfile,
   readWebSession,
+  staticLabelPurgerCreds,
   removePidPair,
   userViewAuth,
   userViewAuthOrExit,
@@ -89,6 +92,8 @@ import {
   agentEventsPage,
   eventsGrantFor,
   activityBackfill,
+  fixedReaderActivity,
+  sharedChannels,
 } from "./web-read.js";
 export {
   MEMBERSHIP_READ_FAILED,
@@ -390,6 +395,7 @@ async function connectWithoutSeed(
   user: UserViewAuth | undefined;
   pidPath: string | undefined;
   purgeCreds: string | undefined;
+  staticLabelCreds: string | undefined;
   post: PostCapability;
   poster: OperatorPoster | undefined;
 } | undefined> {
@@ -410,13 +416,21 @@ async function connectWithoutSeed(
     process.once("exit", () => releasePid(pidPath));
   }
   const purgeCreds = !user && auth ? await mintCreds(auth, newIdentity(), "channel-purger") : conn.creds;
+  const staticLabelCreds = user ? undefined : await staticLabelPurgerCreds({ ...conn, auth });
   const post = postCapability(values.creds, user !== undefined);
   const operator = post.mode === "participant" && auth ? await mintOperatorCred(auth) : undefined;
   // The operator the dashboard posts as. Built here so its credential never enters `web()`'s scope,
   // where the request handlers are, and so its id is fixed for the process. It starts on the first
   // post, so it is not on the roster before then.
   const poster = post.mode === "participant" ? operatorPoster({ space: conn.space, server: conn.server, tls: conn.tls }, operator) : undefined;
-  return { conn, user, pidPath, purgeCreds, post, poster };
+  return { conn, user, pidPath, purgeCreds, staticLabelCreds, post, poster };
+}
+
+/** The sign-in bearer the stored login yields now, for the mesh this dashboard was started for. */
+async function currentSignIn(conn: Omit<Connection, "auth">): Promise<string> {
+  const fresh = await connectUserControlOrThrow({ space: conn.space, server: conn.server, readOnly: true });
+  if (fresh.root !== conn.root) throw new Error(`the stored sign-in now belongs to another mesh root (${fresh.root}); restart the dashboard`);
+  return fresh.bearer!;
 }
 
 /** Trusted native service embedding. The supplied connection is explicitly scoped by its
@@ -449,10 +463,10 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
   // `cotal actor revoke` kills the dashboard live (eviction) while a scope edit bites at the next
   // refresh.
   const started = lifecycle
-    ? { conn: lifecycle.connection, user: undefined, pidPath: undefined, purgeCreds: undefined, post: (lifecycle.posting ? { mode: "participant" } : { mode: "off", reason: POST_OFF_SERVICE }) as PostCapability, poster: lifecycle.posting ? operatorPoster(lifecycle.connection, { ...lifecycle.posting, lifecycleUid: mintLifecycleUid() }) : undefined }
+    ? { conn: lifecycle.connection, user: undefined, pidPath: undefined, purgeCreds: undefined, staticLabelCreds: undefined, post: (lifecycle.posting ? { mode: "participant" } : { mode: "off", reason: POST_OFF_SERVICE }) as PostCapability, poster: lifecycle.posting ? operatorPoster(lifecycle.connection, { ...lifecycle.posting, lifecycleUid: mintLifecycleUid() }) : undefined }
     : await connectWithoutSeed(args.raw, values, host, port);
   if (!started) return;
-  const { conn, user, pidPath, purgeCreds, post, poster } = started;
+  const { conn, user, pidPath, purgeCreds, staticLabelCreds, post, poster } = started;
   const { server, space } = conn;
   const sessionPath = !lifecycle && conn.root ? localProcessPath(WEB_SESSION_FILE, { root: conn.root, space }) : undefined;
 
@@ -470,6 +484,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       ? { bearer: user.source, sentinelCreds: user.sentinelCreds, card: { owner: user.owner, actor: user.actor, name: "web", kind: "endpoint" as const } }
       : { creds: conn.creds, card: { name: "web", kind: "endpoint" as const } }),
     channels: [],
+    readChannelRoutingProjection: true,
     consume: false, // observer: reads via tap + history + presence-watch, binds no durables
     registerPresence: false,
     watchPresence: true,
@@ -477,16 +492,35 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
   const reportEndpoint = (e: Error) => console.error(c.red(lifecycle ? `! native dashboard endpoint reported an error (${errorClassForLog(e)}); diagnostic body omitted` : "! " + e.message));
   ep.on("error", reportEndpoint);
   ep.on("warning", (e: Error) => console.error(c.yellow(lifecycle ? `! native dashboard endpoint reported a warning (${errorClassForLog(e)}); diagnostic body omitted` : "! " + e.message)));
+  // EventSource reopens a finished stream. Its open handler reads recent history and watches
+  // the selected agents again. A native reconnect restores subscriptions on the same binding;
+  // a replacement socket still needs the full bind before the live taps are back.
+  const clients = new Set<ServerResponse>();
+  const waiting = new Set<() => void>();
+  let bound = false, transport = false, shuttingDown = false;
+  const updateFeeds = () => {
+    if (bound && transport) {
+      for (const resume of waiting) resume();
+    } else {
+      for (const res of clients) if (!res.writableEnded) res.end();
+    }
+  };
+  ep.on("connection", ({ connected }: { connected: boolean }) => { bound = connected; updateFeeds(); });
+  ep.on("transport", ({ connected }: { connected: boolean }) => { transport = connected; updateFeeds(); });
   await ep.start();
+  const shared = sharedChannels(() => ep.channelRoutingMode());
 
   // The dashboard does not yet have a manager/session-store observer. Carry the absence as data so
   // the client can say so honestly without deriving progress from the heartbeat.
-  const rosterSnapshot = () => ep.getRoster().map((presence) => ({
-    ...presence,
-    progress: presence.status === "working" ? { kind: "unknown" as const } : undefined,
-  }));
+  const rosterSnapshot = () => ep.getRoster().map((presence) => {
+    const modes = presence.channelModes && Object.entries(presence.channelModes).filter(([channel]) => shared.visible(channel));
+    return {
+      ...presence,
+      channelModes: modes?.length ? Object.fromEntries(modes) : undefined,
+      progress: presence.status === "working" ? { kind: "unknown" as const } : undefined,
+    };
+  });
 
-  const clients = new Set<ServerResponse>();
   const send = (res: ServerResponse, event: string, data: unknown, kind?: FeedWrite) =>
     writeFeed(res, event, data, kind);
   const broadcast = (event: string, data: unknown) => {
@@ -517,7 +551,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     // A rejected membership read clears `lastMembership` and broadcasts `MEMBERSHIP_READ_FAILED`;
     // swallowing it would leave the graph showing its last good snapshot as current.
     void ep.readMembership()
-      .then((m) => { lastMembership = m; broadcast("membership", m); })
+      .then((m) => { lastMembership = m; broadcast("membership", shared.membership(m)); })
       .catch((e) => { lastMembership = undefined; broadcast(MEMBERSHIP_READ_FAILED, { reason: (e as Error).message }); });
   }, 150);
   // The daemon rewrites the heartbeat key every poll with nothing else changed; re-reading the whole
@@ -527,7 +561,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     if (change.type === "replayed") return;
     if (change.type === "heartbeat" && change.update && lastMembership) {
       lastMembership = { ...lastMembership, asOf: change.asOf };
-      broadcast("membership", lastMembership);
+      broadcast("membership", shared.membership(lastMembership));
       return;
     }
     pushMembership();
@@ -550,9 +584,12 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       return;
     }
     const { mode, senderId, channel, msg } = verdict.data;
+    if (mode === "chat" && (channel === undefined || !shared.visible(channel))) return;
     broadcast("message", { mode, senderId, channel, msg });
   };
-  const subscriptions = conn.creds ? credsClaims(conn.creds).nats?.sub : undefined;
+  const fixedClaims = conn.creds ? credsClaims(conn.creds) : undefined;
+  const subscriptions = fixedClaims?.nats?.sub;
+  const activitySource = !user && fixedClaims ? fixedReaderActivity(ep, space, fixedClaims) : ep;
   for (const plane of ["chat", "inst", "svc"]) {
     const subject = `${spacePrefix(space)}.${plane}.>`;
     if (subscriptions?.allow?.length && !patternInAllow(subscriptions.allow, subject)) continue;
@@ -623,6 +660,20 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       return getOnly(res);
 
     if (path === "/feed") {
+      // Sending headers now would tell the browser to start its catch-up read too early.
+      // A non-200 response would stop EventSource retrying altogether.
+      while ((!bound || !transport) && !shuttingDown && !res.destroyed) {
+        await new Promise<void>((resolve) => {
+          const resume = () => {
+            waiting.delete(resume);
+            res.off("close", resume);
+            resolve();
+          };
+          waiting.add(resume);
+          res.once("close", resume);
+        });
+      }
+      if (shuttingDown || res.destroyed) return void res.destroy();
       res.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
@@ -637,7 +688,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
         feed,
         roster: rosterSnapshot(),
         presenceView: ep.presenceView(),
-        membership: () => ep.readMembership(),
+        membership: () => ep.readMembership().then(shared.membership),
       });
       // Both ends, because either can end a feed: the browser going away closes the request, and
       // an overflow ends the response while the socket may stay open. Forgetting twice is harmless.
@@ -666,7 +717,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       //
       // The refusal names its own condition and carries a non-200, so a caller that checks neither
       // still cannot mistake it for data.
-      try { return json(res, await ep.readMembership()); }
+      try { return json(res, shared.membership(await ep.readMembership())); }
       catch (e) {
         return json(res, { error: MEMBERSHIP_READ_FAILED, reason: (e as Error).message }, 503);
       }
@@ -675,7 +726,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       // Resolve defaults at the endpoint so every web client renders the same channel policy the
       // core applies; the registry's `config` holds only per-channel overrides.
       const channels = chatOnly(await ep.listChannels());
-      return json(res, channels.map(({ channel, messages, config }) => ({
+      return json(res, channels.filter(row => shared.visible(row.channel)).map(({ channel, messages, config }) => ({
         channel,
         messages,
         description: config?.description,
@@ -700,7 +751,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       // is a payload claim and the sequence is the broker's own record, so selecting on arrival is
       // the narrower of the two.
       const limit = historyLimit(query, 200);
-      const page = await activityBackfill(ep, limit);
+      const page = await activityBackfill(activitySource, limit, undefined, undefined, shared.visible);
       // A partial page is worth SAYING on the server too: the operator watching this log is the one
       // who can tell a slow link from a half of the feed that refused, and the browser's marker
       // never reaches them. What `missing` names is a source, `chat` or `direct messages`, so this
@@ -721,7 +772,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       const clock = deadline(AGGREGATION_DEADLINE_MS);
       try {
         const dms = await within(
-          ep.dmHistory({ limit, signal: clock.signal }).catch((e: unknown) => {
+          ep.dmHistory({ limit, signal: clock.signal, throwOnDenied: true }).catch((e: unknown) => {
             throw new Error(`direct messages: the read failed: ${e instanceof Error ? e.message : String(e)}`);
           }),
           clock.until,
@@ -738,6 +789,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     if (path.startsWith("/api/channels/") && path.endsWith("/history")) {
       const name = channelNameFromPath(path.slice("/api/channels/".length, -"/history".length));
       const limit = historyLimit(query, 200);
+      if (!shared.visible(name)) return json(res, []);
       // BOUNDED LIKE ITS SIBLINGS, and deliberately the SAME bound rather than a new one. This is
       // one read of one channel, so like `/api/dms` it has no subset to serve when it runs long: a
       // named 503 lets the open channel keep the messages it already has and say they are stale,
@@ -753,6 +805,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
           }),
           clock.until,
         );
+        if (!shared.visible(name)) return json(res, []);
         if (page === LATE)
           return json(res, { error: `#${name}: the read did not finish within ${AGGREGATION_DEADLINE_MS}ms` }, 503);
         return json(res, page);
@@ -798,48 +851,12 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     }
     // Delete a channel and its content. A write path, so it's POST-gated. The client reaches it
     // only through the controller's `deleteChannel`; nothing in the phase 1 shell calls that yet, and the operator's confirm
-    // arrives with the phase 2 UI. Purges with the
-    // channel-purger cred minted at startup (auth mode), the connection creds (open / --creds) or a
-    // per-delete channel-purger view (user mode), never the account seed. A wildcard / missing
-    // channel is a 400.
-    if (path === "/api/channel/delete" && req.method === "POST") {
-      if (lifecycle) return json(res, { error: "this service was explicitly configured read-only; no channel-purger authority or alternate transport was acquired", code: "PERMISSION_DENIED" }, 403);
-      const body = await readDeleteBody(req).catch((e: unknown) => {
-        // A body this server DECLINED TO READ is not a body with no channel in it. Flattening the
-        // refusal into `{}` here would answer "channel required", which tells the caller to add a
-        // field it already sent and never mentions the size, so the loud refusal has to survive
-        // this catch. A malformed body still means "channel required", unchanged.
-        if (e instanceof PayloadTooLarge || e instanceof BodyDeadlineExceeded) throw e;
-        return {} as { channel?: string };
-      });
-      const channel = typeof body.channel === "string" ? body.channel : "";
-      if (!channel) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "channel required" }));
-        return;
-      }
-      // BEFORE the purge, not after: this is the destructive route, and an aliasing name here
-      // deletes a channel the caller did not name. Throws a BadRequest, which the request frame
-      // turns into the same 400 and the same operator line every other refusal gets.
-      canonicalChannel(channel);
-      try {
-        // User mode mints a one-shot channel-purger VIEW per delete — the ledger is re-checked at
-        // this click, and a mid-session revoke becomes this handler's 400, never a dead dashboard.
-        const result = user
-          ? await userViewAuth(conn, "channel-purger").then((p: UserViewAuth) =>
-              clearChannel({ servers: server, space, channel, bearer: p.bearer, sentinelCreds: p.sentinelCreds }),
-            )
-          : await clearChannel({ servers: server, space, channel, creds: purgeCreds });
-        return json(res, { ok: true, ...result });
-      } catch (e) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: (e as Error).message }));
-        return;
-      }
-    }
+    // arrives with the phase 2 UI.
+    if (path === "/api/channel/delete" && req.method === "POST")
+      return handleChannelDelete(req, res, lifecycle, conn, user, purgeCreds, staticLabelCreds);
     // Post as the operator: a message to one channel, or a DM to one roster member.
     if (path === "/api/send" && req.method === "POST") {
-      const answer = await sendAsOperator(post, poster, (id) => ep.getRoster().some((p) => p.card.id === id), () => readBody(req));
+      const answer = await sendAsOperator(post, poster, (id) => ep.getRoster().find((p) => p.card.id === id), () => readBody(req));
       return json(res, answer.body, answer.status);
     }
 
@@ -972,10 +989,10 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     if (!values["no-open"]) openBrowser(launchUrl);
   }
 
-  let shuttingDown = false;
   const shutdown = async (code = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    for (const resume of waiting) resume();
     clearInterval(ping);
     await membershipWatch?.stop();
     for (const res of clients) res.end();
@@ -1003,6 +1020,55 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
   await new Promise<void>(() => {});
 }
 
+/** Purges with the channel-purger cred minted at startup (auth mode), the connection creds
+ *  (open / --creds) or a per-delete channel-purger view (user mode), never the account seed. A
+ *  wildcard / missing channel is a 400. */
+async function handleChannelDelete(
+  req: IncomingMessage,
+  res: ServerResponse,
+  lifecycle: WebServiceLifecycle | undefined,
+  conn: Omit<Connection, "auth">,
+  user: UserViewAuth | undefined,
+  purgeCreds: string | undefined,
+  staticLabelCreds: string | undefined,
+): Promise<void> {
+  if (lifecycle) return json(res, { error: "this service was explicitly configured read-only; no channel-purger authority or alternate transport was acquired", code: "PERMISSION_DENIED" }, 403);
+  const body = await readDeleteBody(req).catch((e: unknown) => {
+    // A body this server DECLINED TO READ is not a body with no channel in it. Flattening the
+    // refusal into `{}` here would answer "channel required", which tells the caller to add a
+    // field it already sent and never mentions the size, so the loud refusal has to survive
+    // this catch. A malformed body still means "channel required", unchanged.
+    if (e instanceof PayloadTooLarge || e instanceof BodyDeadlineExceeded) throw e;
+    return {} as { channel?: string };
+  });
+  const channel = typeof body.channel === "string" ? body.channel : "";
+  if (!channel) {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "channel required" }));
+    return;
+  }
+  // BEFORE the purge, not after: this is the destructive route, and an aliasing name here
+  // deletes a channel the caller did not name. Throws a BadRequest, which the request frame
+  // turns into the same 400 and the same operator line every other refusal gets.
+  canonicalChannel(channel);
+  try {
+    const target = { servers: conn.server, space: conn.space, tls: conn.tls, channel };
+    // User mode mints a one-shot channel-purger VIEW per delete — the ledger is re-checked at
+    // this click, and a mid-session revoke becomes this handler's 400, never a dead dashboard.
+    // The label discovery bearer is the sign-in as it stands at this click, so a re-grant is followed.
+    const result = user
+      ? await userViewAuth(conn, "channel-purger").then(async (p: UserViewAuth) =>
+          clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: await currentSignIn(conn) }),
+        )
+      : await clearChannel({ ...target, creds: purgeCreds, staticLabelCreds });
+    return json(res, { ok: true, ...result });
+  } catch (e) {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: purgeFailureText(e) }));
+    return;
+  }
+}
+
 /** Launch the dashboard through this exact Cotal entrypoint, then report success only after the
  * spawned PID proves it owns both the mesh pidfile and the HTTP listener. */
 async function launchDetachedWeb(
@@ -1026,7 +1092,7 @@ async function launchDetachedWeb(
       cwd: root,
       detached: true,
       env: { ...process.env, [DETACHED_ROOT_ENV]: root, [DETACHED_LOG_ENV]: "1" },
-      stdio: ["ignore", logFd, logFd],
+      stdio: ["ignore", logFd, logFd], windowsHide: true,
     });
   } finally {
     closeSync(logFd);
@@ -1346,7 +1412,7 @@ export function openBrowser(url: string): void {
         ? ["cmd", ["/c", "start", "", url]]
         : ["xdg-open", [url]];
   try {
-    spawn(cmd as string, args as string[], { stdio: "ignore", detached: true }).unref();
+    spawn(cmd as string, args as string[], { stdio: "ignore", detached: true, windowsHide: true }).unref();
   } catch {
     /* no opener on this platform — the printed URL is the fallback */
   }

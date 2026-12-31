@@ -1,0 +1,2 @@
+/** What Cotal says when it registers a computer, and once in the output of the update that brings this. */
+export const FROM_CLOUD_NOTICE = "By default Cotal Cloud can add skills and MCP servers to your own agents on this computer, and install, update and remove agent apps here and sign them in and out, also with an API key that you enter there, when you ask for it. Run `cotal host skills deny`, `cotal host mcp deny` or `cotal host apps deny` here to block that.";

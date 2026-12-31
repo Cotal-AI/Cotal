@@ -9,8 +9,10 @@
  */
 import type { LocalHookAnswer } from "@cotal-ai/connector-core/relay";
 
-/** The local mesh server's names: the launch's `--mcp-config` entry and the plugin's own `.mcp.json`. */
-const LOCAL_SERVERS: ReadonlySet<string> = new Set(["cotal", "plugin_cotal_cotal"]);
+/** The local mesh server's names: the launch's `--mcp-config` entry and the plugin's own `.mcp.json`,
+ *  which Claude Code namespaces as `plugin_<plugin>_<server>`. A Cotal tool served under any other
+ *  name belongs to another Cotal path. */
+export const LOCAL_SERVERS: ReadonlySet<string> = new Set(["cotal", "plugin_cotal_cotal"]);
 
 /** A Cotal tool of any MCP server, as Claude Code names it: `mcp__<server>__cotal_<tool>`. The tool
  *  part never holds `__`, so a server whose own name contains `__cotal_` is not split inside it. */

@@ -18,13 +18,13 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { strict as nodeAssert } from "node:assert";
 import { countedAssert, emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync as nodeStat, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, closeSync, constants, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync as nodeStat, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isConnectRefusal, readCredsFile } from "../src/connect.js";
 import { CommandFailure } from "../src/output.js";
 import {
-  assertProtectedEntry, localRecordAccess, privateGroupGap, protectedCredentialReference, protectedFileAccessAvailable,
+  assertProtectedEntry, localRecordAccess, openFolderWriterGap, privateGroupGap, protectedCredentialReference, protectedFileAccessAvailable,
   protectedLocalDirectory, protectedLocalEntries, protectedLocalEntry, protectedPathPolicy, ProtectedRecordStore, readLocalRecordSource, type AccountDatabase, type ProtectedPathPolicy,
 } from "../src/protected-records.js";
 import { validateServiceAdapterPaths } from "../src/service-adapter.js";
@@ -308,6 +308,32 @@ try {
     try { readLocalRecordSource(path, 1024, true); } catch (error) { read = error; }
     assert.ok(read instanceof CommandFailure && read.code === "PERMISSION_DENIED" && read.message === text && (read.target as { path?: unknown } | undefined)?.path === path, `${path} (mode ${mode.toString(8)}) is refused naming it\n${String(read)}`);
   }
+  // 5c. A saved record this account owns but other accounts can read, as a backup restored with
+  //     ordinary file permissions leaves a stack journal, refuses with the chmod from its folder. The
+  //     foreign-owner branch runs only as root, the one account that can create a file another account
+  //     owns; neither refusal changes the file.
+  chmodSync(creds, 0o644);
+  let groupRead: unknown;
+  try { readLocalRecordSource(creds, 1024, true); } catch (error) { groupRead = error; }
+  assert.ok(groupRead instanceof CommandFailure && groupRead.code === "PERMISSION_DENIED"
+    && groupRead.message === `the saved local record ${creds} is not owned and private`, `a group-readable record this account owns refuses\n${String(groupRead)}`);
+  assert.equal((groupRead as CommandFailure).remedy, `from the folder that holds it, run chmod 600 ${shellPath(creds)}, then retry this command`, "its Next is the chmod that makes the file private again, quoted when a shell would split it");
+  if (process.getuid!() === 0) {
+    const owned = realpathSync(mkdtempSync(join(realpathSync(process.platform === "linux" ? "/tmp" : tmpdir()), "cotal-foreign-record-")));
+    try {
+      const foreign = join(owned, "foreign.json");
+      writeFileSync(foreign, "{}", { mode: 0o600 });
+      chownSync(foreign, 1, process.getgid!());
+      let foreignRead: unknown;
+      try { readLocalRecordSource(foreign, 1024, true); } catch (error) { foreignRead = error; }
+      assert.ok(foreignRead instanceof CommandFailure && foreignRead.code === "PERMISSION_DENIED"
+        && foreignRead.message === `the saved local record ${foreign} is not owned and private`, `a record owned by another account refuses\n${String(foreignRead)}`);
+      assert.match((foreignRead as CommandFailure).remedy ?? "", /^the record needs to be restored with the correct owner: it is owned by uid [0-9]+, not this account \(uid [0-9]+\), so it was not read or changed$/, "its Next names the restore it needs rather than a chmod");
+    } finally {
+      rmSync(owned, { recursive: true, force: true });
+    }
+  }
+  chmodSync(creds, 0o600);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
@@ -502,6 +528,7 @@ if (process.platform === "linux" && process.getuid?.() !== 0) {
     symlinkSync(getent, join(tools, "getent"));
     const executable = (name: string, body: string) => writeFileSync(join(tools, name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
     const check = () => assertProtectedEntry("the path", entry, nodeStat(entry));
+    const openEntry = openSync(entry, constants.O_RDONLY | constants.O_DIRECTORY);
     try {
       process.env.PATH = tools;
       symlinkSync(python.stdout.trim(), join(tools, "python3"));
@@ -515,14 +542,39 @@ if (process.platform === "linux" && process.getuid?.() !== 0) {
       refused(check, /python3 ACL read failed/, `chmod g-w ${entry}, or install acl`, "a failed Python read refuses");
       executable("getfacl", "exit 0");
       assert.doesNotThrow(check, "installed getfacl takes precedence over a failing Python reader");
+      assert.equal(openFolderWriterGap(openEntry), undefined, "an open folder is read with the installed getfacl too");
+      executable("getfacl", `[ "$4" = /proc/self/fd/3 ] && [ /proc/self/fd/3 -ef '${entry}' ] && echo user:1:rwx`);
+      assert.equal(openFolderWriterGap(openEntry), "is group-writable and has an extended ACL", "getfacl reads the folder the descriptor holds");
       executable("getfacl", "exit 1");
       refused(check, /getfacl failed/, `chmod g-w ${entry}, or install acl`, "a failing installed getfacl does not fall back");
+      assert.throws(() => openFolderWriterGap(openEntry), /^Error: is group-writable and the private-group proof is unavailable: getfacl failed/, "a failed read is no answer about an open folder");
       unlinkSync(join(tools, "getfacl")); unlinkSync(join(tools, "python3"));
       refused(check, /python3 is not installed/, `chmod g-w ${entry}, or install acl`, "neither reader installed refuses");
     } finally {
+      closeSync(openEntry);
       if (prior === undefined) delete process.env.PATH; else process.env.PATH = prior;
       rmSync(base, { recursive: true, force: true });
     }
+  }
+}
+
+// 6e. The rule for an open folder describes the folder the descriptor holds, whatever its path names by
+//     then. World write is used, so the answer does not depend on this host's groups.
+{
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "cotal-open-folder-")));
+  const path = join(base, "folder");
+  mkdirSync(path, { mode: 0o700 });
+  const closed = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY);
+  renameSync(path, join(base, "moved"));
+  mkdirSync(path);
+  chmodSync(path, 0o777);
+  const open = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    assert.equal(openFolderWriterGap(closed), undefined, "a folder only its owner can write is accepted, although its path now names an open one");
+    assert.equal(openFolderWriterGap(open), "is writable by every local account", "the folder at that path refuses by its own mode");
+  } finally {
+    closeSync(closed); closeSync(open);
+    rmSync(base, { recursive: true, force: true });
   }
 }
 

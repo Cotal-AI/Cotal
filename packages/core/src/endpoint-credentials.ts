@@ -5,21 +5,31 @@ import type { LifecycleState } from "./endpoint-lifecycle-state.js";
 import type { CredentialState } from "./endpoint-credential-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
+import type { EndpointParts } from "./endpoint-parts.js";
 import { randomUUID } from "node:crypto";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { decodeBearerPrincipal, bearerExpiryMs, bearerRenewalDeadlineMs, bearerLifetimeMs, retryAfterMs, dialerFor, authOpts, probeConnect } from "./endpoint-dial.js";
+import { decodeBearerPrincipal, bearerExpiryMs, bearerRenewalDeadlineMs, bearerLifetimeMs, isAuthRejection, retryAfterMs, dialerFor, authOpts, probeConnect } from "./endpoint-dial.js";
 import { MAX_TIMER_MS, type TransportState } from "./endpoint-options.js";
-import { armRenewal, jitteredBackoffMs } from "./renewal.js";
+import { armRenewal, jitteredBackoffMs, signInRetryMs } from "./renewal.js";
 import { credsClaims, credsFingerprint, credsRenewalDelayMs, idFromCreds } from "./identity.js";
 import { withDeadline } from "./deadline.js";
 import { requestSafeReconnect } from "./request-safe-reconnect.js";
+import { pendingEndpointReplies } from "./endpoint-reply-waits.js";
+import { reconnectWithServingOverlap } from "./renewal-overlap.js";
+import { userInboxConnId } from "./subject-grammar.js";
+import { drainAndClose } from "./connection-cleanup.js";
+
+// Keep recognizing the managed exchange refusal from authorities already deployed. The suffix
+// is operator guidance and can change independently of the missing-parent diagnosis.
+const missingSpawnerRefusal = /^agent-bearer: exchange refused: (agent "[A-Za-z0-9_]+": spawner "([A-Za-z0-9_]+\.[A-Za-z0-9_]+)"(?: \(an ancestor\))? is no longer granted)(?=[. ]|$)/;
+/** What the `agent-bearer` command says when the exchange answered without a bearer. */
+const exchangeRefusal = /^agent-bearer: exchange refused: (.+)/;
 
 /** What the credentials component reads from its endpoint. State is read when it is used, never
  *  copied, a field it reassigns is written back through its setter, and every method is looked up on
  *  the endpoint at call time. */
 export interface EndpointCredentialsDeps {
   emitRecoverable: (err: Error) => void;
-  kickBackoff: () => void;
   reconnect: () => Promise<void>;
   emit: (event: string, ...args: unknown[]) => boolean;
   on: (event: "transport", listener: (state: TransportState) => void) => void;
@@ -36,12 +46,16 @@ export class EndpointCredentials {
    *  single-flight requirement. Runs `fn` after any in-flight transaction settles, whatever its
    *  outcome; the internal chain never rejects. */
   private credsTxn: Promise<unknown> = Promise.resolve();
+  private bearerTxn: Promise<unknown> = Promise.resolve();
   private credsTimer?: NodeJS.Timeout;
+  private servingSwap?: Promise<void>;
+  private missingSpawner = false;
+  /** What the exchange answered to the latest renewal, while it answers without a bearer. */
+  private renewalAnswer?: string;
 
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly lifecycle: Readonly<LifecycleState>, private readonly cred: CredentialState, private readonly deps: EndpointCredentialsDeps) {}
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly lifecycle: Readonly<LifecycleState>, private readonly cred: CredentialState, private readonly deps: EndpointCredentialsDeps, private readonly parts: Pick<EndpointParts, "reconnection" | "presence">) {}
 
   private emitRecoverable(err: Error) { void this.deps.emitRecoverable(err); }
-  private kickBackoff() { void this.deps.kickBackoff(); }
   private reconnect() { return this.deps.reconnect(); }
   private emit(event: string, ...args: unknown[]) { return this.deps.emit(event, ...args); }
   private on(event: "transport", listener: (state: TransportState) => void) { void this.deps.on(event, listener); }
@@ -50,9 +64,41 @@ export class EndpointCredentials {
   /** The floor on a bearer renewal's delay. A token whose whole lifetime sits under it is renewed at
    *  this cadence (`expiry-renewal` mints 5s bearers). */
   private static readonly BEARER_MIN_RENEWAL_MS = 5_000;
-  /** A failed bearer renewal retries after about this long, doubling per failure up to the cap. */
-  private static readonly BEARER_RETRY_MS = 5_000;
-  private static readonly BEARER_RETRY_CAP_MS = 60_000;
+  private static readonly MISSING_SPAWNER_RETRY_MS = 240_000;
+  private unansweredRenewal?: () => void;
+
+  /** A managed-seat hint may advance one sleep without overriding a credential refusal. */
+  retryAfterManagerRecovery(retryNow: () => void): boolean {
+    if (!this.canRetryAfterManagerRecovery()) return false;
+    if (this.identity.userMode && this.cred.bearerRenewalFailures > 0) return this.retryUnansweredRenewalNow();
+    if (!this.lifecycle.reestablishing || !this.parts.reconnection.claimRetryHint()) return false;
+    retryNow();
+    return true;
+  }
+
+  private canRetryAfterManagerRecovery(): boolean {
+    const bearer = this.cred.currentBearer, now = Date.now();
+    try {
+      if (this.identity.userMode) {
+        if (this.cred.bearerRenewalRefusal) return false;
+        if (this.cred.bearerRenewalFailures > 0) return true;
+        return !!bearer && bearerExpiryMs(bearer) > now && bearerRenewalDeadlineMs(bearer, this.cred.bearerAdoptedAtMs) > now;
+      }
+      const creds = this.cred.currentCreds;
+      if (creds === undefined) return !this.identity.credsSource;
+      const { exp } = credsClaims(creds);
+      return typeof exp !== "number" || (exp * 1000 > now && credsRenewalDelayMs(creds) > 0);
+    } catch {
+      return false; // A malformed cached credential cannot justify an advisory retry.
+    }
+  }
+
+  private retryUnansweredRenewalNow(): boolean {
+    const retry = this.unansweredRenewal;
+    if (!retry || (this.conn.nc && !this.conn.nc.isClosed()) || !this.parts.reconnection.claimRetryHint(true)) return false;
+    retry();
+    return true;
+  }
 
   /** Fetch a fresh bearer from the source, pin its principal to ours, arm the next renewal. On a
    *  fetch/principal failure: THROWS when `initial` (start() must fail loud before first connect);
@@ -60,8 +106,21 @@ export class EndpointCredentials {
    *  the live connection keeps working until its current JWT expiry, so a dead auth service is
    *  loud without instantly dropping the mesh, and without a line per attempt. */
   async refreshBearer(initial = false): Promise<void> {
+    await this.runBearerTxn(() => this.fetchBearer(initial));
+  }
+
+  private runBearerTxn<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.bearerTxn.then(work, work);
+    this.bearerTxn = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private async fetchBearer(initial: boolean, explicit = false): Promise<void> {
+    this.unansweredRenewal = undefined;
     try {
-      const bearer = await this.identity.bearerSource!();
+      const source = this.identity.bearerSource!();
+      const bearer = await (explicit ? withDeadline(source, EndpointCredentials.RELOAD_DEADLINE_MS, () => new Error("credential refresh timed out")) : source);
+      if (this.lifecycle.stopped) return;
       const claims = decodeBearerPrincipal(bearer);
       if (claims.owner !== this.identity.owner || claims.actor !== this.identity.actor)
         throw new Error(`bearer source returned principal ${claims.owner}.${claims.actor}, expected ${this.identity.owner}.${this.identity.actor}`);
@@ -98,23 +157,55 @@ export class EndpointCredentials {
       if (bearer !== held) this.cred.bearerAdoptedAtMs = Date.now();
       this.cred.currentBearer = bearer;
       this.cred.bearerRenewalFailures = 0;
+      this.cred.bearerRenewalRefusal = undefined;
+      this.renewalAnswer = undefined;
+      if (this.missingSpawner) {
+        this.missingSpawner = false;
+        this.parts.presence.setBearerCondition(undefined);
+      }
       // The renewal point is drawn from the middle of the token's lifetime, spaced from this
       // process's other renewals in the space: a fixed margin before `exp` kept every endpoint
       // issued in one second renewing, and rebinding through the callout, in one second for life.
       const { issuedAtMs, expiresAtMs } = bearerLifetimeMs(bearer, this.cred.bearerAdoptedAtMs);
       this.armBearerTimer(armRenewal(this.identity.space, issuedAtMs, expiresAtMs, () => void this.renewBearerOnTimer(), EndpointCredentials.BEARER_MIN_RENEWAL_MS));
     } catch (e) {
-      if (initial) throw e;
-      if (this.cred.bearerRenewalFailures === 0)
-        this.emitRecoverable(new Error(`bearer refresh failed (${e instanceof Error ? e.message : String(e)}) - retrying with backoff; this connection dies at its current token's expiry if the auth service stays down`));
-      // A wait the source named is kept as named: never retried inside it, nor stretched by the backoff.
+      if (initial || explicit) throw e;
+      const reason = e instanceof Error ? e.message : String(e);
+      this.renewalAnswer = exchangeRefusal.exec(reason)?.[1]?.slice(0, 300);
+      const missing = missingSpawnerRefusal.exec(reason);
+      if (missing) {
+        this.missingSpawner = true;
+        this.cred.bearerRenewalRefusal = `Bearer renewal was refused because spawner ${JSON.stringify(missing[2])} is no longer granted. The space operator must restore that spawner's grant with its intended permissions, or start a new agent under a granted spawner.`;
+        this.parts.presence.setBearerCondition(`${missing[1]}. Renewal requires that spawner's grant in space ${JSON.stringify(this.identity.space)}.`);
+      } else if (this.missingSpawner) {
+        this.missingSpawner = false;
+        this.cred.bearerRenewalRefusal = undefined;
+        this.cred.bearerRenewalFailures = 0;
+        this.parts.presence.setBearerCondition(undefined);
+      }
+      if (this.cred.bearerRenewalFailures === 0) this.cred.bearerRenewalFailingSinceMs = Date.now();
+      if (this.cred.bearerRenewalFailures === 0 && !this.missingSpawner)
+        this.emitRecoverable(new Error(`bearer refresh failed (${reason}) - retrying with backoff; this connection dies at its current token's expiry if the auth service stays down`));
+      // Never retry inside a wait the source named, or shorten the slow retry for a missing grant.
       const named = retryAfterMs(e);
-      const delay = named > 0 ? named : jitteredBackoffMs(this.cred.bearerRenewalFailures, EndpointCredentials.BEARER_RETRY_MS, EndpointCredentials.BEARER_RETRY_CAP_MS);
+      const slow = EndpointCredentials.MISSING_SPAWNER_RETRY_MS;
+      const delay = this.missingSpawner ? Math.max(named, jitteredBackoffMs(0, slow, slow)) : this.bearerRetryDelay(named);
       this.cred.bearerRenewalFailures++;
-      const timer = setTimeout(() => void this.renewBearerOnTimer(), delay);
+      const retry = () => {
+        this.unansweredRenewal = undefined;
+        clearTimeout(timer);
+        if (!this.lifecycle.stopped) void this.renewBearerOnTimer();
+      };
+      const timer = setTimeout(retry, delay);
       timer.unref?.();
-      this.armBearerTimer(() => clearTimeout(timer));
+      this.armBearerTimer(() => { clearTimeout(timer); this.unansweredRenewal = undefined; });
+      if (!this.lifecycle.stopped && named === 0 && !this.missingSpawner && (e as { exchangeUnanswered?: unknown })?.exchangeUnanswered === true)
+        this.unansweredRenewal = retry;
     }
+  }
+
+  private bearerRetryDelay(named: number): number {
+    return named > 0 ? named : signInRetryMs(this.cred.bearerRenewalFailures, this.cred.bearerRenewalFailingSinceMs!);
   }
 
   private armBearerTimer(cancel: () => void): void {
@@ -128,11 +219,26 @@ export class EndpointCredentials {
    *  this endpoint could renew. With no live connection, it ends the rebuild loop's wait instead:
    *  that loop refuses to dial an expired token and leaves the retries to this timer. */
   private async renewBearerOnTimer(): Promise<void> {
-    const held = this.cred.currentBearer;
-    await this.refreshBearer();
-    if (this.lifecycle.stopped || this.cred.currentBearer === held) return;
-    if (this.conn.nc && !this.conn.nc.isClosed()) await this.swapConnectionOntoFreshCreds();
-    else this.kickBackoff();
+    await this.runBearerTxn(async () => {
+      const held = this.cred.currentBearer;
+      await this.fetchBearer(false);
+      if (this.lifecycle.stopped || this.cred.currentBearer === held) return;
+      if (this.conn.nc && !this.conn.nc.isClosed()) await this.swapConnectionOntoFreshCreds();
+      else this.parts.reconnection.kickBackoff();
+    });
+  }
+
+  /** What a call says while this endpoint cannot sign in, from the error of its latest connect attempt.
+   *  Undefined when that attempt failed for another reason, such as a broker that is away. The broker
+   *  gives the client no reason, so its refusal is never read as proof of a removal. */
+  signInRefusal(error: unknown): string | undefined {
+    const { userMode } = this.identity, bearer = this.cred.currentBearer;
+    if (isAuthRejection(error))
+      return `the broker refused this sign-in - the agent or its access may have been removed${userMode ? ", or the space's auth service is busy or not answering" : ""}; still retrying`;
+    // An expired bearer is not presented, so the broker was not asked. What was known before still stands.
+    if (!userMode || bearer === undefined || bearerExpiryMs(bearer) > Date.now()) return undefined;
+    if (this.cred.bearerRenewalRefusal) return this.cred.bearerRenewalRefusal;
+    return this.renewalAnswer ? `this sign-in expired and the auth service did not renew it: ${this.renewalAnswer}` : this.lifecycle.signInRefusal;
   }
 
   /** The cached bearer, checked: every (re)connect attempt reads it, the reconnects nats.js runs
@@ -143,7 +249,7 @@ export class EndpointCredentials {
     if (bearer !== undefined && bearerExpiryMs(bearer) > Date.now()) return bearer;
     throw new Error(
       this.identity.bearerSource
-        ? "this endpoint's user bearer has expired and renewal through the auth exchange is failing - not presenting the expired token to the broker; retrying with backoff"
+        ? this.cred.bearerRenewalRefusal ?? "this endpoint's user bearer has expired and renewal through the auth exchange is failing - not presenting the expired token to the broker; retrying with backoff"
         : "this endpoint's user bearer has expired and it holds no bearer source to renew it - re-authenticate and rebuild the endpoint (construct it with a bearer FUNCTION for standing renewal)",
     );
   }
@@ -300,35 +406,56 @@ export class EndpointCredentials {
    *  waiting for the broker to close the connection at `exp`, means the wire never carries a
    *  near-dead JWT and the operator never sees a spurious "authentication expired". After the
    *  reconnect succeeds, re-arm the expiry fence for the credential now authenticated on the wire. */
-  private async swapConnectionOntoFreshCreds(): Promise<void> {
+  private swapConnectionOntoFreshCreds(): Promise<void> {
+    if (!this.identity.overlapOnConnectionRenewal || !this.identity.onConnection) return this.swapResidentConnection(false);
+    return this.servingSwap ??= this.swapResidentConnection(true).finally(() => { this.servingSwap = undefined; });
+  }
+
+  waitForServingSwap(): Promise<void> | undefined {
+    return this.servingSwap;
+  }
+
+  private async swapResidentConnection(serve: boolean): Promise<void> {
     const nc = this.conn.nc;
     if (!(nc && !this.lifecycle.stopped)) return;
-    const overlap = this.identity.overlapOnConnectionRenewal && this.identity.onConnection
-      ? await this.openRenewalOverlap().catch(() => undefined)
-      : undefined;
+    const overlap = serve ? await this.openRenewalOverlap().catch(() => undefined) : undefined;
     try {
-      // reconnect() resolves when the disconnect is requested, before subscriptions return.
-      // A flush started now is sent after those subscriptions, so it resolves only once they
-      // are on the broker. The overlap stays up until then.
+      if (this.lifecycle.stopped || this.conn.nc !== nc) return;
+      if (overlap) {
+        const clientId = nc.info?.client_id;
+        const serverId = nc.info?.server_id;
+        try {
+          await reconnectWithServingOverlap(nc, overlap, () => this.conn.requestsAwaitingReply.get(nc)?.size ?? 0);
+          return;
+        } catch {
+          // A rebound socket already has the new credential. If still on the old one,
+          // request a reconnect in place and let its status event move the expiry fence.
+          if (this.lifecycle.stopped || this.conn.nc !== nc || nc.isClosed() || clientId === undefined ||
+              nc.info?.client_id !== clientId || nc.info?.server_id !== serverId) return;
+        }
+      }
       await nc.reconnect().catch(() => {});
-      if (overlap && !nc.isClosed())
-        await withDeadline(nc.flush(), 10_000, () => new Error("resident renewal flush did not finish")).catch(() => {});
-      if (this.conn.nc === nc && !this.lifecycle.stopped) this.armAuthExpiryReconnectFence(nc);
+      if (!serve && this.conn.nc === nc && !this.lifecycle.stopped) this.armAuthExpiryReconnectFence(nc);
     } finally {
-      if (overlap && !overlap.isClosed()) await this.closeWithoutLibraryReconnect(overlap).catch(() => {});
+      if (overlap) {
+        await drainAndClose(overlap, 5_000).catch(() => {});
+        await this.closeWithoutLibraryReconnect(overlap).catch(() => {});
+      }
     }
   }
 
-  /** A second connection whose `onConnection` subscriptions are flushed before the resident
-   *  reconnect. Its inbox is not the resident connection's inbox. A flush that does not finish
-   *  closes it and leaves the caller to reconnect in place. */
+  /** Flush the temporary connection's `onConnection` subscriptions before the resident reconnect.
+   *  In user mode a fresh nonce scopes its inbox separately from the resident's. A failed flush
+   *  closes the temporary connection and leaves the caller to reconnect in place. */
   private async openRenewalOverlap(): Promise<NatsConnection> {
+    const connId = this.identity.userMode ? userInboxConnId(this.identity.owner, this.identity.actor) : `renew_${randomUUID()}`;
     const overlap = await dialerFor(this.identity.servers)({
       servers: this.identity.servers,
       noAsyncTraces: true,
-      name: `cotal:${this.identity.card.name}:renewal`,
-      inboxPrefix: `_INBOX_renew_${randomUUID()}`,
-      maxReconnectAttempts: 0,
+      name: this.identity.userMode ? connId : `cotal:${this.identity.card.name}:renewal`,
+      inboxPrefix: `_INBOX_${connId}`,
+      reconnect: false,
+      timeout: 5_000,
       ...authOpts({
         token: this.identity.token, user: this.identity.user, pass: this.identity.pass,
         creds: this.cred.currentCreds !== undefined || this.identity.credsSource ? () => this.presentCreds() : undefined,
@@ -338,6 +465,7 @@ export class EndpointCredentials {
     });
     this.conn.ownedConnections.add(overlap);
     try {
+      if (this.lifecycle.stopped) throw new Error("endpoint stopped while opening renewal overlap");
       this.identity.onConnection?.(overlap);
       await withDeadline(overlap.flush(), 5_000, () => new Error("renewal overlap flush did not finish"));
       return overlap;
@@ -401,7 +529,7 @@ export class EndpointCredentials {
    *  reconnect the live connection onto an unproven cred. */
   async refreshCreds(initial = false): Promise<void> {
     try {
-      await this.fetchFreshCreds();
+      await this.runCredsTxn(() => this.fetchFreshCreds());
     } catch (e) {
       if (initial) throw e;
       this.emitRecoverable(new Error(`creds refresh failed (${e instanceof Error ? e.message : String(e)}) - retrying; this connection dies at its current JWT's expiry if renewal keeps failing`));
@@ -507,7 +635,8 @@ export class EndpointCredentials {
    * and adopted credential. Call again to retry. This does not tear down endpoint bindings.
    * A dropped connection that is being re-established carries no request, so it redials now
    * instead of after its backoff; the rebuild re-fetches a stale credential from the source. */
-  async refreshCredsRequestSafe(): Promise<void> {
+  async refreshCredsRequestSafe(adoptChannelAccess?: { isBusy: () => boolean; stillWidening: () => Promise<boolean>; holdNewCalls: () => void }): Promise<void> {
+    if (this.identity.bearerSource) return this.refreshBearerRequestSafe(adoptChannelAccess);
     if (!this.identity.credsSource) throw new Error("credential refresh requires a creds source");
     const nc = this.conn.nc;
     if (!nc && !this.lifecycle.stopped && (this.lifecycle.reconnecting || this.lifecycle.reestablishing)) return await this.reconnect();
@@ -517,6 +646,32 @@ export class EndpointCredentials {
       await this.adoptFreshCreds({ deadline });
       if (this.conn.nc !== nc || this.lifecycle.stopped) throw new Error("endpoint connection changed during credential refresh");
       await requestSafeReconnect(nc, () => this.conn.requestsAwaitingReply.get(nc)?.size ?? 0);
+      if (this.conn.nc === nc && !this.lifecycle.stopped) this.armAuthExpiryReconnectFence(nc);
+    });
+  }
+
+  private refreshBearerRequestSafe(adoptChannelAccess?: Parameters<EndpointCredentials["refreshCredsRequestSafe"]>[0]): Promise<void> {
+    return this.runBearerTxn(async () => {
+      const nc = this.conn.nc;
+      if (!nc || nc.isClosed() || this.lifecycle.stopped) throw new Error("credential refresh requires a running endpoint");
+      if (adoptChannelAccess && (adoptChannelAccess.isBusy() || !await adoptChannelAccess.stillWidening() || adoptChannelAccess.isBusy())) return;
+      const held = this.cred.currentBearer;
+      await this.fetchBearer(false, true);
+      // The listing token includes the bearer expiry. A same-second exchange may still name the
+      // old listing for this connection name, whose permission rows are immutable.
+      if (adoptChannelAccess && held && this.cred.currentBearer &&
+          bearerExpiryMs(this.cred.currentBearer) === bearerExpiryMs(held)) return;
+      if (this.conn.nc !== nc || this.lifecycle.stopped) throw new Error("endpoint connection changed during credential refresh");
+      if (adoptChannelAccess && (adoptChannelAccess.isBusy() || !await adoptChannelAccess.stillWidening() || adoptChannelAccess.isBusy())) return;
+      if (this.conn.nc !== nc || nc.isClosed() || this.lifecycle.stopped) return;
+      adoptChannelAccess?.holdNewCalls();
+      const countPending = () => {
+        if (!adoptChannelAccess) return this.conn.requestsAwaitingReply.get(nc)?.size ?? 0;
+        const pending = pendingEndpointReplies(this.conn, nc);
+        return pending.named.size + (pending.service?.size ?? 0) + Number(adoptChannelAccess.isBusy());
+      };
+      await requestSafeReconnect(nc, countPending, { failOnAuthError: true,
+        ...(adoptChannelAccess ? { drain: true, deadline: Date.now() + 5_000 } : {}) });
       if (this.conn.nc === nc && !this.lifecycle.stopped) this.armAuthExpiryReconnectFence(nc);
     });
   }

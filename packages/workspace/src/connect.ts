@@ -13,7 +13,6 @@ import {
   inspectCredHealth,
   instancePinnedInstrumentCapabilities,
   isReachable,
-  isStreamNotFound,
   jwtFromCreds,
   managerCallerBinding,
   mintCreds,
@@ -22,6 +21,7 @@ import {
   mintAcceptedToken,
   newIdentity,
   oneLine,
+  patternInAllow,
   withIssuerSession,
   type IssuedCaller,
   probeConnect,
@@ -38,19 +38,19 @@ import {
 import { brokerAddressForDisplay } from "./broker-display.js";
 import { checkServer, tlsIntent } from "./broker-url.js";
 import { c, paintFor } from "./colors.js";
-import { findCotalRoot, getSpaceAuth, hasUserAuthState, userAuthStateDir } from "./auth-paths.js";
-import { agentGrants, grantMintFlags } from "./agent-grants.js";
+import { authDir, findCotalRoot, getSpaceAuth, hasUserAuthState, userAuthStateDir } from "./auth-paths.js";
+import { agentGrants, grantMintFlags, pluginGrantRefusal } from "./agent-grants.js";
 import { workspaceSecretStore } from "./secret-store-fs.js";
 import { brokerUrlKey, canonicalRoot, findMesh, loadMeshes, movedProject, pruneMesh, type MeshEntry, type UserAuthInfo } from "./mesh-registry.js";
 import { isWorkspaceTargetError, MeshTargetError, preparedLifecycle, recordsElsewhereError, resolveMeshTarget, resolveReadsLiveness, retainedLegacyBroker, stoppedStack, targetErrorSpace, type MeshTarget, type ResolveFlags, credsSpace } from "./mesh-target.js";
-import { findPreparedSpace } from "./prepared-spaces.js";
+import { findPreparedSpace, projectRootProblem, projectRootProblemText } from "./prepared-spaces.js";
 import { shellPath } from "./local-record-source.js";
 import { codeSpan } from "./text-wrap.js";
 import { PREFLIGHT_CONFIRM_TIMEOUT_MS, preflightTarget, pruneStaleMeshes } from "./preflight.js";
-import { renderWorkspaceError, workspaceErrorParts, type WorkspaceError, type WorkspaceErrorParts } from "./render.js";
+import { preparedRootRemedy, renderWorkspaceError, workspaceErrorParts, type WorkspaceError, type WorkspaceErrorParts } from "./render.js";
 import { CommandFailure, type NativeCause, type RefusalCode } from "./output.js";
 import { credentialFileExposure, localRecordAccess, protectedLocalDirectory } from "./protected-records.js";
-import { localStackRoot, spaceStreamsAbsent, spaceStreamsExpected } from "./space-streams.js";
+import { controlPreparationError } from "./control/preparation-error.js";
 import { stoppedLoopbackListener } from "./pid.js";
 import type { MeshTargetErrorCode } from "./mesh-target.js";
 import type { PreflightFailure } from "./preflight.js";
@@ -302,8 +302,8 @@ export async function userSessionAuth(
 /** {@link userViewAuth} with the provider's own failure classified, as {@link userConnectOrThrow}
  *  classifies the bearer's. A refused, signed-out or unanswered exchange happens before any request,
  *  so it is a {@link ConnectRefusal} under its code, not an unclassified error that a structured
- *  command must report as unknown. Only signed-out is `permanent`. `cotal attach` mints this view
- *  again on every reconnect, an exchange that did not answer may answer the next time, and the
+ *  command must report as unknown. A missing or rejected sign-in is `permanent`. `cotal attach` mints this
+ *  view again on every reconnect, an exchange that did not answer may answer the next time, and the
  *  provider reports every answered failure as refused, including a manager that is not live yet and
  *  a registry read that failed. Any other error rethrows unchanged. */
 export async function userViewAuthOrThrow(conn: Connection, view: string, opts: Parameters<typeof userViewAuth>[2] = {}): Promise<UserViewAuth> {
@@ -311,8 +311,9 @@ export async function userViewAuthOrThrow(conn: Connection, view: string, opts: 
     return await userViewAuth(conn, view, opts);
   } catch (e) {
     const code = (e as { code?: unknown } | undefined)?.code;
-    if (code !== "refused" && code !== "signed-out" && code !== "unavailable" && code !== "rate-limited") throw e;
-    throw credentialRefusal(e, code === "signed-out" ? "permanent" : "transient");
+    const needsSignIn = code === "signed-out" || code === "session-rejected";
+    if (!needsSignIn && code !== "refused" && code !== "unavailable" && code !== "rate-limited") throw e;
+    throw credentialRefusal(e, needsSignIn ? "permanent" : "transient", conn.space);
   }
 }
 
@@ -356,8 +357,19 @@ export function principalFromBearer(bearer: string): { owner: string; actor: str
 export function refuseStaticCredsForKnownUserAuth(space: string, server: string | undefined, what: string): void {
   const recorded = findMesh(space);
   const knownRecordedUser = recorded?.mode === "user" && (server === undefined || recorded.server === server);
-  const knownLocalUser = hasUserAuthState(findCotalRoot(), space);
-  if (!knownRecordedUser && !knownLocalUser) return;
+  const root = findCotalRoot();
+  try {
+    if (!hasUserAuthState(root, space) && !knownRecordedUser) return;
+  } catch (error) {
+    const native = error as NodeJS.ErrnoException | undefined;
+    const code = native?.code;
+    if (native?.syscall !== "lstat" || (code !== "EACCES" && code !== "EPERM")) throw error;
+    throw new ConnectRefusal(
+      `✗ cannot check the local authentication mode for space "${space}" (${code})`,
+      "  Check that this account can read the project's authentication settings and traverse their parent folders.",
+      { code: "PERMISSION_DENIED", cause: error, native: { code }, target: { space, root } },
+    );
+  }
   throw new ConnectRefusal(
     `✗ ${what} tried to authenticate with a static creds file, but space "${space}" is a per-user-auth mesh - old --creds files are refused here so they can't bypass user accounts.`,
     `  Sign in with \`cotal login\` and use the user-mode path instead (for agents: \`cotal spawn\`).`,
@@ -495,11 +507,11 @@ export function preflightCode(failure: PreflightFailure): RefusalCode {
   }
 }
 
-/** Why a user-auth provider could not issue credentials, when it says: no sign-in session
- *  (`signed-out`), its service did not answer (`unavailable`), it answered and refused this actor
- *  (`refused`), or it is limiting how often this actor connects (`rate-limited`). A provider sets it
- *  as the thrown error's `code`; anything else is unclassified. */
-export type CredentialFailure = "signed-out" | "unavailable" | "refused" | "rate-limited";
+/** Why a user-auth provider could not issue credentials: no sign-in (`signed-out`), a cached
+ *  sign-in rejected by the IdP (`session-rejected`), no service answer (`unavailable`), an actor
+ *  denial (`refused`), or a rate limit (`rate-limited`). A provider sets this as the thrown
+ *  error's `code`; anything else is unclassified. */
+export type CredentialFailure = "signed-out" | "session-rejected" | "unavailable" | "refused" | "rate-limited";
 
 /** The wait a `rate-limited` failure asks for, and which bucket ran out: the one actor's or its
  *  owner's, across all of that owner's actors. */
@@ -519,14 +531,15 @@ export function credentialFailure(code: CredentialFailure, message: string, reme
 /** A provider failure as a refusal: its message, and its remedy apart when it named one. A rate
  *  limit keeps its seconds and bucket in the native detail, so a structured caller knows when to try
  *  again and whether its other actors can. */
-function credentialRefusal(e: unknown, kind: ConnectRefusalKind): ConnectRefusal {
+function credentialRefusal(e: unknown, kind: ConnectRefusalKind, space: string): ConnectRefusal {
   const message = e instanceof Error ? e.message : String(e);
   const remedy = (e as { remedy?: unknown } | undefined)?.remedy;
   const rateLimit = (e as { rateLimit?: RateLimit } | undefined)?.rateLimit;
   const native = rateLimit !== undefined ? { native: { code: "RATE_LIMITED", detail: { ...rateLimit } } } : {};
+  const options = { cause: e, kind, code: credentialCode(e), target: { space }, ...native };
   return typeof remedy === "string"
-    ? new ConnectRefusal(`✗ ${message} - ${remedy}`, undefined, { cause: e, kind, code: credentialCode(e), parts: { message, remedy }, ...native })
-    : new ConnectRefusal(`✗ ${message}`, undefined, { cause: e, kind, code: credentialCode(e), ...native });
+    ? new ConnectRefusal(`✗ ${message} - ${remedy}`, undefined, { ...options, parts: { message, remedy } })
+    : new ConnectRefusal(`✗ ${message}`, undefined, options);
 }
 
 /** The provider's own sentence when it answered and refused this actor, such as the scope an elevated
@@ -538,7 +551,7 @@ export function credentialRefusalMessage(e: unknown): string | undefined {
 
 function credentialCode(e: unknown): RefusalCode {
   const code = (e as { code?: unknown } | undefined)?.code;
-  if (code === "signed-out") return "AUTH_REQUIRED";
+  if (code === "signed-out" || code === "session-rejected") return "AUTH_REQUIRED";
   if (code === "refused") return "PERMISSION_DENIED";
   // A rate limit, or a provider that cannot issue credentials for a reason it does not name, is a
   // dependency the command could not use; it is not reported as a sign-in the operator could fix.
@@ -702,28 +715,34 @@ export async function connectOrThrow(flags: ConnectFlags, role: Profile, opts: C
       );
     }
     const tls = tlsIntent(flags.server, false);
-    try {
-      await reachableOrThrow(flags.server, { tls });
-    } catch (error) {
-      if (!isConnectRefusal(error) || error.code !== "TARGET_UNAVAILABLE") throw error;
-      // Preparation can guide recovery, but it must not affect which broker we dial.
+    const failed = await probeRefusal(flags.server, { tls });
+    if (failed) {
+      const { reason, refusal: error } = failed;
+      if (reason !== "unreachable" && reason !== "timeout") throw error;
       const prepared = findPreparedSpace(flags.space);
+      const target = { space: flags.space, ...(prepared ? { root: prepared.root } : {}) };
+      if (reason === "timeout") throw new ConnectRefusal(error.rendered, error.hint, { cause: error, kind: error.kind, code: error.code, parts: error.parts, target });
+      // Only a failed dial can justify advice to start the prepared space.
       const at = checkServer(flags.server, "--server").ok && !flags.server.includes(",") ? new URL(flags.server) : undefined;
-      if (prepared && at) {
+      const rootProblem = prepared ? projectRootProblem(prepared.root) : undefined;
+      if (prepared && at && rootProblem === undefined) {
         const stopped = stoppedStack(prepared.root, flags.space, flags.server);
         if (stopped) {
           const target = new MeshTargetError("not-started", `"${flags.space}" is stopped; its last operation, ${stopped.operation}, ${stopped.outcome}`, { space: flags.space, root: prepared.root, stopped }, { cause: error });
           throw workspaceRefusal({ kind: "target", error: target }, { cause: target, kind: error.kind, code: error.code });
         }
       }
-      const local = prepared && existsSync(prepared.root) && at?.protocol === "nats:" && at.hostname === "127.0.0.1" && at.port && at.port !== "0"
-        && preparedLifecycle(prepared.root, flags.space).state === "prepared";
-      const command = local && codeSpan(`cotal up --root ${shellPath(prepared.root)} --space ${shellPath(flags.space)} --server ${shellPath(flags.server)}`);
-      const remedy = command ? `if you meant to start the prepared space here, run ${command}. Otherwise, check that address and that a broker runs there` : "check that address and that a broker runs there";
+      const local = prepared && at?.protocol === "nats:" && at.hostname === "127.0.0.1" && at.port && at.port !== "0";
+      const addressRemedy = "check that address and that a broker runs there";
+      const remedy = !local || rootProblem === "missing" ? addressRemedy
+        : rootProblem !== undefined ? `${addressRemedy}. The recorded project path ${prepared.root} ${projectRootProblemText(rootProblem)}. ${preparedRootRemedy(flags.space, rootProblem)}`
+        : preparedLifecycle(prepared.root, flags.space).state === "prepared"
+          ? `if you meant to start the prepared space here, run ${codeSpan(`cotal up --root ${shellPath(prepared.root)} --space ${shellPath(flags.space)} --server ${shellPath(flags.server)}`)}. Otherwise, ${addressRemedy}`
+          : addressRemedy;
       const message = error.failure().message;
       throw new ConnectRefusal(`✗ ${message} - ${remedy}`, undefined, {
         cause: error, kind: error.kind, code: error.code, parts: { message, remedy },
-        target: { space: flags.space, ...(prepared ? { root: prepared.root } : {}) },
+        target,
       });
     }
     return { server: flags.server, space: flags.space, tls };
@@ -806,9 +825,7 @@ export async function connectTargetOrThrow(target: MeshTarget, role: Profile, op
         // stale entry as before), not as the raw transport error the dial throws. Anything the
         // preflight does not explain is the issuer's own fault and surfaces as such.
         await preflightOrThrow(target, undefined, opts.readOnly === true);
-        // The issuer reads the space's issuance buckets, which a space delete removes.
-        if (isStreamNotFound(e) && spaceStreamsExpected(target.space, target.mode)) throw spaceStreamsAbsent(target.space, localStackRoot(target.space));
-        throw e;
+        throw controlPreparationError(e, target);
       }
     } else {
       // Keep each connection's nkey and lifetime fresh. Only its signed sender principal is stable.
@@ -835,11 +852,11 @@ export async function connectTargetOrThrow(target: MeshTarget, role: Profile, op
       const parts = { message: `mesh "${target.space}" is registered for ${target.root}, which no longer exists`, remedy: `if that folder was moved or renamed, move it back to ${target.root} and run the command again; otherwise forget the space with \`cotal space forget ${target.space}\`` };
       throw new ConnectRefusal(`✗ ${parts.message} - ${parts.remedy}`, undefined, { code: "TARGET_UNAVAILABLE", parts, target: { space: target.space, root: target.root } });
     }
-    throw new ConnectRefusal(
-      `✗ mesh "${target.space}" is a static-auth mesh but the seed under ${target.root} is missing. Restore the seed at that checkout. This mesh is not open.`,
-      undefined,
-      { code: "DEPENDENCY_UNAVAILABLE", target: { space: target.space, root: target.root } },
-    );
+    const parts = {
+      message: `mesh "${target.space}" is a static-auth mesh but the seed under ${target.root} is missing. This mesh is not open.`,
+      remedy: `restore the missing trust material for this space from its matching backup under ${shellPath(authDir(target.root))}, then retry`,
+    };
+    throw new ConnectRefusal(`✗ ${parts.message}`, `  ${parts.remedy}`, { code: "DEPENDENCY_UNAVAILABLE", parts, target: { space: target.space, root: target.root } });
   }
   await preflightOrThrow(target, creds, opts.readOnly === true);
   // THE REGISTRY-RESOLVED PATH, and the one that must inherit the recorded decision: if the mesh
@@ -913,7 +930,7 @@ async function userConnectOrThrow(target: MeshTarget): Promise<Connection> {
   } catch (e) {
     const code = (e as { code?: unknown } | undefined)?.code;
     const kind = code === "unavailable" || code === "rate-limited" ? "transient" : "permanent";
-    throw credentialRefusal(e, kind);
+    throw credentialRefusal(e, kind, target.space);
   }
 }
 
@@ -1043,12 +1060,13 @@ interface CredentialContext {
   path: string;
   named: boolean;
   addressFlags?: "--server" | "--link" | "--server and --link";
-  provision?: boolean;
+  landingChannel?: string;
 }
 
 /** Classify a broker-rejected file from its declared space and recorded local trust. */
 async function rejectCredential(e: ConnectRefusal, server: string, creds: string, context: CredentialContext): Promise<never> {
-  const { space, path, named, addressFlags, provision } = context;
+  const { space, path, named, addressFlags, landingChannel } = context;
+  const provision = landingChannel !== undefined;
   const owner = spaceInCreds(creds);
   if (owner === undefined) throw e;
   const at = brokerAddressForDisplay(server) ?? "an invalid broker address";
@@ -1067,8 +1085,10 @@ async function rejectCredential(e: ConnectRefusal, server: string, creds: string
     const rejection = await recordedCredentialRejection(space, creds);
     if (rejection === undefined) throw e;
     const claims = credsClaims(creds);
+    const decoded = claims.name === "agent" ? agentGrants(claims.nats ?? {}, space) : undefined;
+    const grantRefusal = decoded && pluginGrantRefusal(decoded);
     const mint = claims.name === "agent"
-      ? `mint a new key with the grants it held: ${codeSpan(`cotal auth mint <label>${provision ? ` --space ${shellPath(space)}` : ""}${provisionFlags}${grantMintFlags(agentGrants(claims.nats ?? {}, space))} --out <new file>`)}${pairing}`
+      ? grantRefusal ?? `mint a new key with the grants it held: ${codeSpan(`cotal auth mint <label>${provision ? ` --space ${shellPath(space)}` : ""}${provisionFlags}${grantMintFlags(decoded!)} --out <new file>`)}${pairing}`
       : `mint a new key: \`cotal auth mint <label>${typeof claims.name === "string" ? ` --profile ${claims.name}` : ""} --out <new file>\``;
     if (rejection.kind === "other-account") {
       // A local account says nothing about an unrelated broker with the same space name.
@@ -1083,15 +1103,38 @@ async function rejectCredential(e: ConnectRefusal, server: string, creds: string
   }
   const message = `credentials rejected at ${at}: ${path} is a credential for space "${owner}"${named ? `, not "${space}"` : ""}`;
   const use = elsewhere !== undefined ? `use it with --space ${owner} and without ${addressFlags}, which dials ${owner}'s broker at ${elsewhere}` : ownerMesh ? `use it with --space ${owner}` : `use it with --space ${owner} --server <url of its broker>`;
-  const claims = provision && named ? credsClaims(creds) : undefined;
-  const grants = claims?.name === "agent" ? grantMintFlags(agentGrants(claims.nats ?? {}, owner)) : "";
+  let grants = "";
+  if (named && landingChannel !== undefined) {
+    const claims = credsClaims(creds);
+    const held = agentGrants(claims.name === "agent" ? claims.nats ?? {} : {}, owner);
+    const refusal = pluginGrantRefusal(held);
+    if (refusal) {
+      const remedy = `${use}; ${refusal}, so no replacement mint flags were inferred`;
+      throw new ConnectRefusal(`✗ ${message}`, `  ${remedy}`, { cause: e, code: "PERMISSION_DENIED", parts: { message, remedy }, target: { space, credentialSpace: owner, path } });
+    }
+    if (!patternInAllow(held.read, landingChannel)) held.read.push(landingChannel);
+    grants = grantMintFlags(held);
+  }
   const mint = codeSpan(`cotal auth mint <label> --space ${provision ? shellPath(space) : space}${provisionFlags}${grants} --out <file>`);
-  const remedy = `${use}${named ? `, or mint one for "${space}" with ${mint}${pairing}` : ""}`;
+  const replacement = provision ? `ask the owner of "${space}" to mint a replacement with read access to the landing channel using ${mint}${pairing}` : `mint one for "${space}" with ${mint}`;
+  const remedy = named ? `${use}, or ${replacement}` : use;
   throw new ConnectRefusal(`✗ ${message}`, `  ${remedy}`, { cause: e, code: "PERMISSION_DENIED", parts: { message, remedy }, target: { ...(named ? { space } : {}), credentialSpace: owner, path } });
 }
 
 /** Check reachability without pruning. With credential context, diagnose a broker-rejected file. */
 export async function reachableOrThrow(server: string, auth: RawAuth = {}, credential?: CredentialContext): Promise<void> {
+  const failed = await probeRefusal(server, auth);
+  if (!failed) return;
+  if (failed.reason === "unreachable" && credential?.named && credential.addressFlags) {
+    const e = failed.refusal;
+    throw new ConnectRefusal(e.rendered, e.hint, { cause: e, kind: e.kind, code: e.code, parts: e.parts, target: { space: credential.space } });
+  }
+  if (credential && auth.creds !== undefined && failed.refusal.code === "PERMISSION_DENIED")
+    return rejectCredential(failed.refusal, server, auth.creds, credential);
+  throw failed.refusal;
+}
+
+async function probeRefusal(server: string, auth: RawAuth) {
   // A credential past its own expiry is dead, and no endpoint presents it, but the broker still
   // accepts it until its last second ends. So it is refused without a dial.
   let probe: ProbeResult = auth.creds !== undefined && inspectCredHealth(auth.creds).state === "expired" ? { ok: false, reason: "stale-auth" } : await probeConnect(server, auth);
@@ -1110,9 +1153,7 @@ export async function reachableOrThrow(server: string, auth: RawAuth = {}, crede
   const code: RefusalCode =
     kind === "transient" ? "TARGET_UNAVAILABLE" : probe.reason === "tls-unsupported" ? "DEPENDENCY_UNAVAILABLE" : probe.reason === "auth-required" && hasAuth ? "PERMISSION_DENIED" : "AUTH_REQUIRED";
   const refusal = workspaceRefusal({ kind: "reachable", reason: probe.reason, server, hasAuth }, { kind, code, ...(probe.reason === "auth-required" && !hasAuth ? { native: { code: "CREDENTIALS_MISSING" } } : {}) });
-  if (credential && auth.creds !== undefined && code === "PERMISSION_DENIED")
-    return rejectCredential(refusal, server, auth.creds, credential);
-  throw refusal;
+  return { reason: probe.reason, refusal };
 }
 
 /** {@link reachableOrThrow} with the exiting disposition. */
@@ -1169,7 +1210,21 @@ export async function preflightOrThrow(target: MeshTarget, probeCreds?: string, 
     // Liveness only. The refusal is the shared unreachable one, which branches on origin.
     throw workspaceRefusal({ kind: "preflight", failure: "unreachable", target, pruned: false }, { kind: "transient", code: "TARGET_UNAVAILABLE" });
   }
-  const r = await preflightTarget(target, probeCreds);
+  const r = await preflightTarget(target, probeCreds, (path, error, code) => {
+    const parts = code === "EISDIR" ? {
+      message: `the local broker PID file path is a directory: ${path}`,
+      remedy: "inspect the directory at that path before retrying; no broker process state was inferred",
+    } : code === "ELOOP" ? {
+      message: `too many symbolic links while resolving the local broker PID file at ${path}`,
+      remedy: "inspect the links along that path before retrying; no broker process state was inferred",
+    } : {
+      message: `cannot read the local broker PID file at ${path}`,
+      remedy: "check that this account can read the PID file and enter its parent directories, then retry",
+    };
+    throw new ConnectRefusal(`✗ ${parts.message}`, `  ${parts.remedy}`, {
+      code: code === "EISDIR" || code === "ELOOP" ? "CONFLICT" : "PERMISSION_DENIED", cause: error, native: { code }, parts, target: { space: target.space, root: target.root },
+    });
+  });
   if (r.ok) return;
   // The classifier says whether this failure is a stale-entry signal; `pruneMesh` says whether the
   // record is one an automatic sweep may delete. Liveness (`unreachable`) keeps an `up` record as

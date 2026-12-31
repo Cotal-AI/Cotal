@@ -12,13 +12,44 @@ The reference implementation calls this durable channel path Plane-3.
 
 The daemon provides the [at-least-once guarantee](../SPEC.md#4-delivery-modes) for current members
 within the space's chat history limit and the limit of its own streams, which
-[`cotal history limit`](cli-messaging.mdx#history) sets. Its storage layout and internal processes are implementation choices.
+[`cotal history limit`](cli-messaging-reference.mdx#history) sets. Its storage layout and internal processes are implementation choices.
 Other deployments can provide the same guarantee with a different backstop, subject to the
 [delivery and authorization contract](../SPEC.md#8-nats--jetstream-binding).
 
 ## The three pieces
 
 The daemon separates the work of retaining messages, checking access, and recording membership.
+
+```mermaid
+flowchart LR
+  accTitle: Delivery daemon Plane-3 durable backstop pipeline
+  accDescr: A channel post travels over live NATS and CHAT JetStream into the delivery daemon fan-out writer, the agent-unreadable INBOX store, ACL and cursor re-checks in the trusted reader, and the recipient's bind-only DLV durable.
+
+  Pub["Sender<br/>(chat.&lt;owner&gt;.&lt;actor&gt;.&lt;ch&gt;)"]
+  Live["Plane 1: Live NATS<br/>(at-most-once if online)"]
+  Chat["Plane 2: CHAT_&lt;space&gt;<br/>(JetStream log)"]
+
+  subgraph daemon["Delivery Daemon (single-flight lease: cotal_delivery_&lt;space&gt;)"]
+    direction LR
+    Fan["1. Fan-out writer<br/>(durable members and<br/>authorized @mentions)"]
+    Inbox["INBOX_&lt;space&gt; (dinbox.&gt;)<br/>mixed store, agent unreadable"]
+    Reader["2. Trusted reader<br/>(re-checks current read ACL<br/>and join/leave cursor interval)"]
+    AuthKV["3. Membership and ACL registry"]
+    Fan --> Inbox
+    Inbox --> Reader
+    AuthKV -. "current ACL and<br/>membership cursors" .-> Reader
+  end
+
+  Dlv["DLV_&lt;space&gt;<br/>(dlv.&lt;owner&gt;.&lt;actor&gt;.&lt;uid&gt;<br/>2h Nats-Msg-Id dedup)"]
+  Recv["Recipient agent<br/>(bind-only dlv_* consumer<br/>and native JetStream ack)"]
+
+  Pub --> Live
+  Live -. "fast path" .-> Recv
+  Pub --> Chat
+  Chat --> Fan
+  Reader -- "re-authorized copy" --> Dlv
+  Dlv -- "at-least-once backstop" --> Recv
+```
 
 - The fan-out writer copies each `durable` channel post into the private store of each eligible
   member. On a `live` channel, it also retains a copy for each mentioned peer whose read ACL covers
@@ -64,7 +95,7 @@ rejoin starts a new interval. [SPEC §8](../SPEC.md#8-nats--jetstream-binding) m
 explicit. Leaving does not revoke the read ACL, so the peer can still subscribe live or read
 authorized history, including posts from a gap between memberships.
 
-See [Identity and auth](identity-and-auth.mdx) for read ACLs and
+See [Credential authority](identity-authority.mdx) for read ACLs and
 [Message flow](presence-and-delivery.mdx#channel-delivery) for channel delivery classes.
 
 ## Where it runs
@@ -79,7 +110,7 @@ arms workflow pause schedules. A timer-writer fault does not stop message delive
 
 The [daemon lifecycle reference](embedding-daemons.mdx#delivery) describes its authority,
 readiness, transport checks, credential renewal, and timer writer. The CLI references cover
-[startup and recovery](cli-startup.mdx#delivery-readiness),
+[startup and recovery](cli-startup-reference.mdx#delivery-readiness),
 [logs and process records](cli-services.mdx#delivery-process-records), and
 [shutdown](cli-shutdown.mdx#delivery-shutdown).
 
@@ -87,6 +118,12 @@ Open development mode has no delivery daemon or durable channel backstop. Durabl
 delivery requires an authenticated mesh with a running delivery service.
 
 A daemon process can host one isolated lane per space from a manifest. Each lane has its own account credentials, lease, watchdog, timer writer, and membership feed. A failed lane closes and reopens independently.
+
+Unless the space was started with `cotal up --serve none`, the daemon also serves the [artifacts endpoint](artifacts.mdx),
+which stores and serves bytes too large for a message. It serves it on a credential of its own,
+minted for that endpoint's registration, and reads and writes the artifact store on two more:
+one for requests and one, used only while it holds the lease, for removing expired bytes. None of
+them is the `delivery` credential, and a daemon that serves no files holds none of them.
 
 The reference still serves agent membership operations on `ctl.delivery` and administration on `ctl.delivery-admin`. These are implementation residue despite the hard cut in [SPEC §13.11](../SPEC.md#1311-the-hard-cut). The [delivery service reference](delivery-service-reference.mdx) retains the native retry, retirement, cleanup, shutdown, and credential-adoption contracts.
 

@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import strictAssert from "node:assert/strict";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 const counted = countedAssert(strictAssert);
@@ -33,7 +34,7 @@ function recoveryDuringStartup(): void {
     v: 1, previous: "1.0.0", target: "2.0.0", installed: "2.0.0", phase: "paused", reason: "test interruption", recordedAt: new Date().toISOString(),
   };
   const recoveryFile = join(recoveryHome, "update-recovery.json");
-  writeFileSync(recoveryFile, JSON.stringify(record));
+  writeFileSync(recoveryFile, JSON.stringify(record), { mode: 0o600 });
   const hook = join(root, "fail-surface.mjs");
   writeFileSync(hook, `export async function resolve(specifier, context, next) {
   if (specifier === "@cotal-ai/cli" && context.parentURL?.endsWith("/bin/dist/run.js")) throw new Error("test surface import failed");
@@ -54,7 +55,7 @@ function recoveryDuringStartup(): void {
 
   const start = recoveryProcessStartToken(process.pid);
   assert.ok(start, "the smoke process must have a start token");
-  writeFileSync(recoveryFile, JSON.stringify({ ...record, phase: "replacing", owner: { pid: process.pid, start, nonce: "smoke" } }));
+  writeFileSync(recoveryFile, JSON.stringify({ ...record, phase: "replacing", owner: { pid: process.pid, start, nonce: "smoke" } }), { mode: 0o600 });
   const active = new RegExp(`An update is in progress in pid ${process.pid}\\. Wait for it to finish\\.`, "g");
   const activeFailed = run(["--no-color", "docs"], true, failedImportEnv, 1);
   assert.match(activeFailed, /test surface import failed/);
@@ -65,16 +66,20 @@ assert.match(run(["update", "--auto", "off"]), /Automatic updates: off/);
 assert.match(run(["update", "--auto"]), /Automatic updates: off/);
 if (process.platform === "win32") assert.doesNotMatch(run(["update", "--auto"]), /Automatic installation is unavailable on Windows/);
 assert.match(run(["--version"], true), /Cotal update available: .* -> 99\.0\.0/);
-for (const args of [["--no-color", "--help"], ["-h"], ["help"], ["--no-color", "help", "docs"], ["docs", "--help"], ["--", "service", "status", "-h"]]) {
-  assert.doesNotMatch(run(args, true), /Cotal update available:/, args.join(" "));
+for (const args of [[], ["--no-color"], ["--no-color", "--help"], ["-h"], ["help"], ["--no-color", "help", "docs"], ["docs", "--help"], ["--", "service", "status", "-h"]]) {
+  assert.doesNotMatch(run(args, true), /Cotal update available:/, args.join(" ") || "bare entry");
 }
 const literal = run(["--no-color", "docs", "--", "--help"], true, {}, 1);
 assert.match(literal, /no docs page "--help"/);
 assert.match(literal, /Cotal update available: .* -> 99\.0\.0/);
 const coldHome = join(root, "cold-home");
 assert.match(run(["--no-color", "--help"], true, { COTAL_HOME: coldHome }), /cotal - lateral agent coordination over NATS/);
+const bareHome = join(root, "bare-home");
+mkdirSync(bareHome, { mode: 0o700 });
+assert.match(run([], true, { COTAL_HOME: bareHome }), /Start here/);
 await delay(1500);
 assert.equal(existsSync(coldHome), false, "interactive help must not create update state");
+assert.equal(existsSync(join(bareHome, "update-check.json")), false, "the interactive entry screen must not create an update cache");
 assert.doesNotMatch(run(["--version"]), /Cotal update available:/);
 assert.doesNotMatch(run(["version", "--json"], true), /Cotal update available:/);
 assert.doesNotMatch(run(["config", "--plain"], true), /Cotal update available:/);
@@ -84,5 +89,6 @@ assert.match(run(["update", "--notify", "off"]), /Update notices: off/);
 assert.doesNotMatch(run(["--version"], true), /Cotal update available:/);
 assert.match(run(["update", "--notify", "on"]), /Update notices: on/);
 assert.equal((run(["--version"], true).match(/Cotal update available:/g) ?? []).length, 1);
+assert.match(run(["--version"], true), /Cotal update available: \S+ -> \S+\. Run `cotal update --self`\./);
 recoveryDuringStartup();
 emitSentinel({ passed: counted.cells(), failed: 0 });

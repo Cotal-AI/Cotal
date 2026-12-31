@@ -2,8 +2,8 @@ import { writeSync } from "node:fs";
 import { userInfo } from "node:os";
 import { createElement } from "react";
 import { chatWildcard, type ParsedArgs } from "@cotal-ai/core";
-import { colorEnabled, inputDisabledByFlag } from "@cotal-ai/workspace";
-import { connectOrExit, userViewAuthOrExit } from "../lib/connect.js";
+import { colorEnabled, inputDisabledByFlag, isConnectRefusal } from "@cotal-ai/workspace";
+import { connectOrExit, userViewAuthOrThrow, type UserViewAuth } from "../lib/connect.js";
 import { runLog } from "../render.js";
 import { openObserver, type ObserverAuth } from "@cotal-ai/workspace/view";
 import type { ControlCtx } from "@cotal-ai/workspace/control";
@@ -35,7 +35,15 @@ export async function console_(args: ParsedArgs): Promise<void> {
   // Resolve WHICH running mesh (server + trust material) from any directory — same as `spawn`/`web`.
   // Admin authentication does not widen the console's chat-only tap.
   const conn = await connectOrExit(values, "admin");
-  const user = conn.bearer ? await userViewAuthOrExit(conn, "admin") : undefined;
+  // A command without structured output: the kernel reports a bare ConnectRefusal as one line with
+  // exit 1, so the refusal becomes its classified failure, and the report keeps the refusal's own
+  // words. The console is hidden, and hidden commands arm no telemetry, so nothing is recorded.
+  let user: UserViewAuth | undefined;
+  try { user = conn.bearer ? await userViewAuthOrThrow(conn, "admin") : undefined; }
+  catch (e) {
+    if (!isConnectRefusal(e)) throw e;
+    throw e.failure();
+  }
   const { server, space: resolvedSpace, creds, auth } = conn;
   // Auth/user mode pins its one space; open mode keeps --space (undefined → the overview picker).
   const space = auth || user ? resolvedSpace : values.space;
@@ -53,7 +61,7 @@ export async function console_(args: ParsedArgs): Promise<void> {
   // The line stream cannot host the overview picker, so use the resolved mesh's space.
   if (values.plain || inputDisabledByFlag() || process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
     const s = space ?? resolvedSpace;
-    await runLog(openObserver({ space: s, server, auth: observerAuth, name: operator, operator: true }), s, creds || user ? chatWildcard(s) : undefined, values.plain === true, conn);
+    await runLog(openObserver({ space: s, server, tls: conn.tls, auth: observerAuth, name: operator, operator: true }), s, creds || user ? chatWildcard(s) : undefined, values.plain === true, conn);
     return;
   }
 
@@ -101,7 +109,7 @@ export async function console_(args: ParsedArgs): Promise<void> {
     process.exit(143);
   });
 
-  const { waitUntilExit } = render(createElement(Root, { server, auth: observerAuth, space, canWrite, canControl, controlCtx, name: operator }), {
+  const { waitUntilExit } = render(createElement(Root, { server, mesh: resolvedSpace, tls: conn.tls, auth: observerAuth, space, canWrite, canControl, controlCtx, name: operator }), {
     exitOnCtrlC: true,
     maxFps: 30,
     incrementalRendering: true,

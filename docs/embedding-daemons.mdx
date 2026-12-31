@@ -41,6 +41,19 @@ await runAuthService(
 
 ### Delivery administration
 
+For `artifacts`, the space signer can set or explicitly clear a serving deadline with
+`remintDaemonEndpointServeWithDeadline`. Pass `serveUntil` as a whole Unix second, or `"none"`,
+and the observed deadline revision. Ordinary renewals and registrations inherit the existing value.
+Check the adopting daemon's exact instance, epoch, adoption ID, credential fingerprint and `expiresAt`
+in `serveState`; minting alone does not establish that it is serving. Until the daemon adopts the new
+credential, the earlier generation keeps serving, at the latest until its own credential ends. Service ends
+5 seconds before the deadline you set. When a deadline has passed, set a later one the same way: a daemon
+that serves nothing accepts it. `bootstrapDaemonEndpoint` and `renewDaemonEndpoint` take a `serveUntil`
+second too and set it with the credential they hand over, so a space that is registered this way never serves without an end,
+and a registration that was cut off before the deadline passed can be completed after it. Old Managers refuse to remint at a marked gate. Stop older registering
+processes before first using the policy, since they do not know about the space-wide record. On direct storage, qualify both upload and download deadline support
+and let any links from an older unbounded generation expire before relying on the bound.
+
 `runDelivery(args, store?, onStarted?)` runs from a **pre-minted scoped `delivery` cred** and never loads the
 signer. Provide the cred either through the injected store (under
 `deliveryCredsKey(space, { injected: true })`) or with a
@@ -56,11 +69,12 @@ await runDelivery({ values: { space, server: brokerUrl }, positionals: [], raw: 
 ```
 
 That renewal is a **signer** operation, not the delivery daemon's:
-`remintDaemonCreds(root, space, store?, { preflight? })` (`@cotal-ai/workspace`) reads the `SpaceAuth`
+`remintDaemonCreds(root, space, store, record, { preflight? })` (`@cotal-ai/workspace`) reads the `SpaceAuth`
 signer **through the same resolved `store`** (`getSpaceAuth(store ?? workspaceSecretStore(root), space)`,
 keys `auth/broker.json` + `auth/account.<key>.json`; the pre-split `auth/auth.json` monolith is
 migration input and the container signer mount only) and re-signs the daemon creds (`delivery.creds` and the membership feed's
-`membership-rw.creds`) back into that store. The injected `store` is both the signer source and the
+`membership-rw.creds`) back into that store. `store` may be `undefined` for the workstation store. `record` is required:
+`{ servers, tls }` or `{ recordUnread: true }`, as [Delivery credential shape](#delivery-credential-shape) describes. The injected `store` is both the signer source and the
 credential destination, never a split. `space` is **required** and validated against the store's signer, so a
 store swapped to a different space cannot re-sign over the wrong broker's creds. `preflight` is a
 caller-supplied proof that the broker accepts the credential. The reference `Manager` passes a
@@ -159,7 +173,9 @@ the authority plane, the callout subscription and the loopback listener are boun
 attempts to close its connections and release its plane claim. If closing the plane fails, it logs
 that failure through the context's diagnostic sink (stderr by default) and throws the original
 start error. A claim left held requires liveness adjudication before a later start can reclaim it.
-A fenced plane or
+Closing it stops HTTP admission and withdraws the callout from its queue group. Broker connects the
+callout already accepted still get their replies before the plane claim is released, bounded by the
+broker auth timeout. A fenced plane or
 a lost broker connection makes that context `unavailable` and closes it without exiting the process.
 The host writes no discovery file for it.
 
@@ -202,6 +218,31 @@ verification, so keep it in the authority process. `publicFace` takes the CLI's 
 and a face without a port refuses to start.
 
 
+### Removed agents
+
+An agent whose grant was removed gets the same refusal as a caller with a wrong secret. Pass
+`removedAgentAnswers: true` to `startAuthService`, or in the third argument of `runAuthService`, to let
+that agent learn that it was removed. The option is off by default and no CLI flag sets it.
+
+With the option on, removing a managed agent's grant writes a record to `removed-agents` in the space's
+state folder. The record names the owner, the actor, the lifecycle ID and the time. Its file name is the
+SHA-256 of the agent's secret, and the secret is not kept. An `/exchange` with that secret answers 401
+with the code `AGENT_REMOVED`, the lifecycle ID and the time. When the record can't be read, the answer
+is 503 with the code `AGENT_STATE_UNAVAILABLE`. Every other caller gets the refusal it gets without the
+option. A record that can't be written never keeps a grant.
+
+A running service deletes each record at the latest 30 days after the removal. That is an upper bound.
+Where a shorter limit applies to such data, delete it sooner with the function below. A stopped service
+deletes nothing until it starts again, and a record that is due counts as absent from then on. A start
+without the option deletes all records. Where one can't be deleted, nothing new is recorded all the same,
+and the service tries again every 12 hours. Give every service on one state folder the same choice, or one
+of them deletes the records of another.
+
+`eraseRemovedAgents(stateDir, { owner })` from `@cotal-ai/auth` deletes the records of one owner. A host
+that erases a person must call it after it removed that person's grants. With `"space"` in place of the
+owner it deletes the records of the whole space. Call that only when you delete the space, after its
+service has stopped. It throws when a record may be left.
+
 ### Platform control
 
 Two optional inputs serve a platform composition. `platformControl: { observeAssignment }` adds
@@ -233,10 +274,18 @@ connection. Both use the same incarnation's queue groups, so overlap does not ex
 twice. The old connection has five seconds to drain in-flight handlers and flush replies before
 closing. If that deadline expires, the manager reports the unfinished drain and closes only the
 retired transport. An unfinished request's outcome is unknown and must not be retried blindly.
-An endpoint that serves on its resident connection can ask for the same overlap with `overlapOnConnectionRenewal`. A planned credential swap dials a second connection, calls `onConnection`, and flushes before it reconnects the resident connection. It closes the second connection after the resident connection has flushed the subscriptions it restored. `onConnection` must accept a connection that exists only for the swap. The daemon's machine-status serve sets this. An endpoint that does not set it still reconnects in place.
+An endpoint that serves on its resident connection can request overlap with `overlapOnConnectionRenewal`.
+A planned credential swap dials a temporary connection, calls `onConnection`, and flushes it.
+Matching queue subscriptions hand off to the temporary connection before the resident connection
+reconnects. Once the resident subscriptions are restored and flushed, the temporary connection has
+up to five seconds to drain before it closes. `onConnection` must accept a connection that exists
+only for the swap. The daemon enables overlap for `machine-status`. Endpoints without this option
+reconnect in place.
 The supervisor, goal writer and session ledger retain their connections during planned renewal.
 They wait up to five seconds for outgoing requests to finish before requesting a native reconnect.
 If requests stay busy, the manager reports the deferred refresh and retries after one second.
+On the goal writer and session ledger, that retry holds new requests until those in flight finish.
+A held request keeps its own timeout, and fails unsent if that runs out first.
 Credential adoption releases scoped maintenance before the retired serve connection drains, so an
 admitted session handler does not wait for its own completion. Broker failures and credential
 expiry can still interrupt requests. The manager never replays a mutation after a lost reply.
@@ -256,11 +305,11 @@ bounded by the JetStream request timeout. A watch that finishes binding to a ret
 connection is deleted instead of installed. A connection that already closed cannot
 carry the delete, so the broker reclaims its consumer after five minutes of inactivity.
 A failed delete emits a warning and also leaves reclamation to the broker.
-[`watchDeliveryLease` in endpoint.ts](../packages/core/src/endpoint.ts) owns this behavior.
+[`watchDeliveryLease` in endpoint-delivery-lease.ts](../packages/core/src/endpoint-delivery-lease.ts) owns this behavior.
 
 ## Daemon credential renewal
 
-`remintDaemonCreds(root, space, store?, { preflight? })` is exported by `@cotal-ai/workspace`.
+`remintDaemonCreds(root, space, store, record, { preflight? })` is exported by `@cotal-ai/workspace`.
 It reads the `SpaceAuth` signer and writes renewed `delivery.creds` and `membership-rw.creds` through the same resolved store.
 The injected store is both signer source and credential destination.
 Without injection, the source is `workspaceSecretStore(root)`.
@@ -269,6 +318,39 @@ The older `auth/auth.json` bundle is migration input and the container signer mo
 
 The required `space` is checked against the signer.
 A store holding another space cannot overwrite this space's credentials.
+
+### Delivery credential shape
+
+The rows a delivery credential carries on the plugin channel stream follow the space's plugin channel record, read immediately before the mint.
+No shipped path switches plugin channels on.
+A change that adds one must first fence credential issuance and renewal, including a mint already in progress, and must make every other change of that record, a restore included, take the same fence or be refused.
+`record` is required and says whether the call reads that record.
+
+| `record` | Delivery credential |
+|---|---|
+| `{ servers, tls }` | Follows the record, read from that broker's leader immediately before the mint. |
+| `{ recordUnread: true }` | Carries no plugin channel rows. On a switched-on space the daemon then cannot deliver plugin channel posts. |
+
+The object must have the keys of one row as its own keys and no others, each holding a plain value.
+A Proxy, a getter or a setter is refused.
+`recordUnread` must be the boolean `true`, `servers` a string and `tls` a boolean.
+The `{ servers, tls }` form must not inherit a `recordUnread` either.
+For any other value, or an object that throws when it is read, the call reads nothing from the store, and every returned entry has `ok: false`.
+The call reads the object once, when it is made, so a later change to it has no effect.
+
+With `{ servers, tls }`, the call first mints a copy of the delivery credential for the same nkey, without the plugin channel rows.
+It makes one read with that copy, on a connection that is closed before the call returns the delivery credential.
+The copy is held in memory, is never written to a store, and lives at most 60 seconds.
+For that time it holds the rights of a delivery credential for a space without plugin channels.
+
+A read that fails leaves the stored delivery credential as it was.
+The delivery entry of the returned results then has `ok: false` and the error `delivery credential not issued: the plugin channel record of space "<space>" could not be read (<reason>)`.
+The read never connects with the stored credential, so an expired one is still replaced.
+
+The Manager passes its own `servers`.
+`cotal up` reads the record the same way before it writes a delivery credential. When that read fails it writes no credential, starts no delivery daemon and reports the reason.
+`cotal doctor auth --fix` passes its broker when one answers and `{ recordUnread: true }` when none does.
+`cotal deliver --dev-mint` signs without reading the record.
 
 ### Candidate validation
 

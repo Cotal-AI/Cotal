@@ -1,6 +1,8 @@
-/** The types every Cotal tool spec is written against, and the two result constructors the spec
- *  modules share. It imports nothing from the spec modules. */
+/** The types every Cotal tool spec is written against, and the two result constructors and the
+ *  recipient notice the spec modules share. It imports nothing from the spec modules. */
+import { sleepingDmNotice, type PresenceStatus } from "@cotal-ai/core";
 import type { z } from "zod";
+import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 
@@ -11,10 +13,25 @@ export interface ToolResult {
   text: string;
   isError?: boolean;
   structured?: Record<string, unknown>;
+  /** Images to show the model beside the text, base64 with their media type. A host that takes no
+   *  tool images shows the text only, so the text must say where the image is. */
+  images?: { data: string; mimeType: string }[];
 }
 
 export const ok = (text: string): ToolResult => ({ text });
 export const err = (text: string): ToolResult => ({ text, isError: true });
+
+/** What the reply to a stored direct message adds when its recipient may not get it now: a sentence with a
+ *  space before it, or nothing for a recipient that is there. */
+export function awayNotice(who: string, status: PresenceStatus | "unrostered" | "unobserved"): string {
+  if (status === "unrostered")
+    return ` ${who} has no roster row: it messaged you from a connection that never joined the roster or has left it, so the space's DM history keeps this DM under its id and it may never reach an inbox.`;
+  if (status === "offline")
+    return ` ${who} is offline. The message is stored, but delivery is not confirmed. Only the same lifecycle can receive it, and only if its inbox still exists. A new session with the same name does not receive it.`;
+  if (status === "unobserved") return " The message is stored; delivery is not confirmed.";
+  const asleep = sleepingDmNotice(status);
+  return asleep ? ` ${asleep}` : "";
+}
 
 /** A tool's input contract: a **CLOSED** Zod object. Closed is the whole point — an unknown
  *  top-level key is REFUSED, never stripped.
@@ -31,6 +48,7 @@ export interface CotalToolSpec {
   name: string;
   title: string;
   description: string;
+  annotations?: ToolAnnotations;
   /** The CLOSED input object — see {@link CotalToolInput}. **Always present**, empty for a
    *  no-argument tool: a tool that takes nothing still takes nothing *closed*, or `{owner, actor}`
    *  on `cotal_roster` is swallowed by the very hole this type exists to shut. Adapters render from

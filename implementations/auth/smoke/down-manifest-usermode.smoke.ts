@@ -35,8 +35,8 @@ import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonicalLocalProcessPath, MANAGER_PIDFILE } from "@cotal-ai/workspace";
-import { assertSmokeSandboxDown, recordSmokeSandbox, createSuite } from "@cotal-ai/smoke-kit";
+import { canonicalLocalProcessPath, MANAGER_PIDFILE, seatRecordPath } from "@cotal-ai/workspace";
+import { assertSmokeSandboxDown, recordSmokeSandbox, createSuite, privateUserHome } from "@cotal-ai/smoke-kit";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { jwt } from "better-auth/plugins/jwt";
@@ -45,6 +45,14 @@ import { bearer } from "better-auth/plugins/bearer";
 import { toNodeHandler } from "better-auth/node";
 import { pickFreePort } from "./_free-port.js";
 import { approveDevice } from "./_device-approval.js";
+const claudeHome = privateUserHome().dir;
+// The Claude profile a user has after a first `claude` start and `cotal setup`. Without it the connector refuses
+// the launch, or Claude stops on a screen only its user may answer.
+writeFileSync(join(claudeHome, ".claude.json"), JSON.stringify({
+  hasCompletedOnboarding: true, theme: "dark", bypassPermissionsModeAccepted: true, mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } },
+}));
+mkdirSync(join(claudeHome, ".claude"));
+writeFileSync(join(claudeHome, ".claude", "settings.json"), JSON.stringify({ skipDangerousModePermissionPrompt: true }));
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
 
 const home = mkdtempSync(join(tmpdir(), "cotal-downf-home-"));
@@ -204,6 +212,11 @@ agents:
   check("manager is dead", (() => { try { process.kill(mgrPid, 0); return false; } catch { return true; } })());
   check("secrets still standing after the crash",
     existsSync(incFile("worker", "actor-token")) && existsSync(incFile("worker", "sentinel.creds")));
+  // A replacement manager keeps a crashed manager's agent by its seat record, and stopping it there
+  // removes the secrets. The release that wrote such a ledger left no seat record.
+  const seatRecord = seatRecordPath(root, SPACE, "worker");
+  check("the worker's seat record is taken away, as the older release left none", existsSync(seatRecord));
+  rmSync(seatRecord, { force: true });
 
   console.log("5) fresh supervisor (empty roster) answers control");
   // The crashed holder's lease key lingers until the bucket TTL (MANAGER_LEASE_TTL_MS = 10s) and

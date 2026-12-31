@@ -1,0 +1,2 @@
+# What a connected agent's calls say after it is removed: real broker and sign-in service.
+smoke:removed-agent-answer:auth

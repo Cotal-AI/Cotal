@@ -68,6 +68,10 @@ const TSX = fileURLToPath(new URL("../node_modules/.bin/tsx", import.meta.url));
 interface LogEntry {
   ev: string;
   argv?: string[];
+  /** On `argv`, the process the fake started as. On `exit`, the process that is ending. */
+  pid?: number;
+  /** `exit` only: the code it is ending with. An `argv` with no `exit` beside it did not end itself. */
+  code?: number;
   method?: string;
   params?: Record<string, unknown>;
   result?: unknown;
@@ -94,6 +98,8 @@ function turnStarts(): string[] {
     .filter((e) => e.ev === "recv" && e.method === "turn/start")
     .map((e) => ((e.params?.input as { text?: string }[] | undefined) ?? []).map((i) => i.text ?? "").join("\n"));
 }
+/** How many turns told the agent to go on with a message the thread holds. */
+const goOns = (): number => turnStarts().filter((t) => t.includes("already in this conversation")).length;
 async function waitFor<T>(name: string, get: () => T | undefined, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -122,12 +128,12 @@ let online = false;
 // entirely. Recording every push as it lands, the way `logEntries()` does for the fake's own
 // journal, means a condition that was genuinely published is never missed just because nothing
 // polled while it was live.
-const presenceLog: { at: number; status?: string; condition?: PresenceCondition }[] = [];
-operator.on("presence", (e: { type: string; presence: { card: { id: string; name: string }; status?: string; condition?: PresenceCondition } }) => {
+const presenceLog: { at: number; status?: string; activity?: string; condition?: PresenceCondition }[] = [];
+operator.on("presence", (e: { type: string; presence: { card: { id: string; name: string }; status?: string; activity?: string; condition?: PresenceCondition } }) => {
   const c = e.presence.card;
   if ((c.id === PEER || c.name === PEER) && e.type !== "offline") {
     online = true;
-    presenceLog.push({ at: Date.now(), status: e.presence.status, condition: e.presence.condition });
+    presenceLog.push({ at: Date.now(), status: e.presence.status, activity: e.presence.activity, condition: e.presence.condition });
   }
 });
 
@@ -243,11 +249,13 @@ try {
     argvStr.includes('mcp_servers.cotal.bearer_token_env_var="COTAL_MCP_TOKEN"'),
     argv,
   );
+  check("child argv: MCP sign-ins go to the seat's own Codex home, through a launch override", argvStr.includes('mcp_oauth_credentials_store="file"'), argv);
   check(
     "child argv: cotal's own tools are pre-approved (no unanswerable elicitation)",
     argvStr.includes('mcp_servers.cotal.default_tools_approval_mode="approve"'),
     argv,
   );
+  check("child argv: a Cotal tool does not wait for a shell command of the same response", argvStr.includes("mcp_servers.cotal.supports_parallel_tool_calls=true"), argv);
   check("thread/start no longer carries dynamicTools", threadStart.dynamicTools === undefined, threadStart.dynamicTools);
   const childEnv = await waitFor("fake env", () => logEntries().find((e) => e.ev === "env"));
   check("child receives the MCP token and no secret or connector-internal COTAL_* vars", childEnv.mcpTokenPresent === true && (childEnv.cotalLeak as string[]).length === 0, childEnv);
@@ -446,12 +454,14 @@ try {
   // so that redelivery completes normally. The wait is caught rather than left to throw, so a
   // mutant that acks it instead reddens a named check rather than an uncaught timeout.
   await sleep(300);
+  const goOnsBeforeUnknown = goOns();
   await dm("UNKNOWNSTATUS now");
   await waitFor("unknown-status turn", () => turnStarts().find((t) => t.includes("UNKNOWNSTATUS now")));
   const unknownRedelivered = await waitFor("unknown-status redelivery", () =>
-    turnStarts().filter((t) => t.includes("UNKNOWNSTATUS now")).length >= 2 ? true : undefined,
+    goOns() > goOnsBeforeUnknown ? true : undefined,
   ).catch(() => false);
-  check("unknown terminal status leaves the batch un-acked", unknownRedelivered === true);
+  check("unknown terminal status leaves the batch un-acked, and the next turn does not repeat it",
+    unknownRedelivered === true && turnStarts().filter((t) => t.includes("UNKNOWNSTATUS now")).length === 1);
   await dm("after-unknown");
   await waitFor("after-unknown turn", () => turnStarts().find((t) => t.includes("after-unknown")));
 
@@ -459,13 +469,15 @@ try {
   // one-shot, so the retry completes and acks), and the loop is not wedged afterwards.
   await sleep(300);
   const failSentAt = Date.now();
+  const goOnsBeforeFail = goOns();
   await dm("FAIL this");
   await waitFor("FAIL turn", () => turnStarts().find((t) => t.includes("FAIL this")));
   const failSeenAt = Date.now();
   const retried = await waitFor("failed-turn retry", () =>
-    turnStarts().filter((t) => t.includes("FAIL this")).length >= 2 ? true : undefined,
+    goOns() > goOnsBeforeFail ? true : undefined,
   );
-  check("failed turn's batch retries with backoff (never acked-dropped)", retried === true);
+  check("failed turn's batch retries with backoff (never acked-dropped), and the retry does not repeat it",
+    retried === true && turnStarts().filter((t) => t.includes("FAIL this")).length === 1);
   // The fake fails this turn in the same frame it starts it, so the host handles the start and
   // the failure in one tick. Its start clears the condition and its failure sets one; the record
   // that STANDS after the boundary is whichever write went out last. Grade that standing record,
@@ -476,10 +488,12 @@ try {
   const boundary = presenceLog.filter((e) => e.at >= failSentAt && e.at < failSeenAt + 600);
   const standing = boundary.at(-1)?.condition;
   check(
-    "failed turn relays Codex's native error as a rate-limit condition",
-    standing?.code === "rate_limit" && standing.source === "rateLimitExceeded" && standing.message === "fake rate limit",
+    "failed turn relays Codex's kind of error as a rate-limit condition",
+    standing?.code === "rate_limit" && standing.source === "rateLimitExceeded" && standing.message === "The model provider limits the number of requests.",
     boundary,
   );
+  check("and nothing the host published holds a word of the provider's answer",
+    ["sk-made-up", "ada@example.com", "gateway.example", "8443"].every((word) => !JSON.stringify(presenceLog).includes(word)), boundary);
   await dm("after-fail");
   const t6 = await waitFor("post-fail turn", () => turnStarts().find((t) => t.includes("after-fail")));
   check("loop released after the failed batch settled", !t6.includes("FAIL this"), t6);
@@ -500,20 +514,30 @@ try {
   const noAuth = await waitFor("unauthenticated tool call", () => logEntries().find((e) => e.ev === "toolReplyNoAuth"));
   check("MCP endpoint refuses a call with no bearer token", noAuth.httpStatus === 401, noAuth);
 
+  // Everyone in the space reads the roster, so the activity names the kind of work alone.
+  const kindsFrom = presenceLog.length;
+  await dm("KINDS of work");
+  await waitFor("items of each kind", () => logEntries().find((e) => e.ev === "kindsEnded"));
+  const activities = presenceLog.slice(kindsFrom).map((e) => e.activity);
+  check("a running command reads as a shell command", activities.includes("shell command"), activities);
+  check("a tool call reads as its tool's name", activities.includes("read_file"), activities);
+  check("no activity carries a command, a path, a query or an argument",
+    activities.length > 0 && !presenceLog.some((e) => JSON.stringify(e).includes("private-canary")), activities);
+
   await dm("APPROVAL probe");
-  await waitFor("approval request", () => logEntries().find((e) => e.ev === "serverRequest" && e.method === "item/commandExecution/requestApproval"));
+  await waitFor("approval request", () => logEntries().find((e) => e.ev === "serverRequest" && e.method === "execCommandApproval"));
   const approvalCondition = await waitFor("approval presence condition", () =>
     // Same race as the failed-turn condition above: the approval `waiting` condition and a
     // later turn's `working` (which clears it) can both land before anything polls the live
     // roster. Read the recorded push log instead of `operator.getRoster()`.
-    presenceLog.find((e) => e.condition?.source === "item/commandExecution/requestApproval")?.condition,
+    presenceLog.find((e) => e.condition?.source === "execCommandApproval")?.condition,
   );
   check("Codex approval requests relay the approval condition", approvalCondition.code === "approval", approvalCondition);
   // #3840: the request is declined in the same call that announces it, so the wait is over at
   // once. The seat must go back to `working` (clearing the condition) before the turn ends, or
   // the turn ends waiting→idle and the working→idle boundary never fires.
   const afterWait = await waitFor("presence after the approval wait", () => {
-    const i = presenceLog.findIndex((e) => e.condition?.source === "item/commandExecution/requestApproval");
+    const i = presenceLog.findIndex((e) => e.condition?.source === "execCommandApproval");
     return i < 0 ? undefined : presenceLog.slice(i + 1).find((e) => e.status !== "waiting");
   });
   check("an auto-declined request returns the seat to working before the turn ends", afterWait.status === "working", afterWait);
@@ -561,12 +585,6 @@ try {
     toolText(soloPeek).includes("stranded-during-tui") && toolText(soloPeek).includes("peek: nothing cleared"),
     soloPeek,
   );
-  const soloPull = logEntries().find((e) => e.ev === "soloPull");
-  check(
-    "a clearing read after the peek leaves that DM queued for the turn loop",
-    toolText(soloPull).includes("1 connector-managed automatic message is still queued; peek to read it now."),
-    soloPull,
-  );
   check(
     "automatic DM delivery does not steer an externally started turn",
     !logEntries().some(
@@ -582,6 +600,30 @@ try {
   await dm("after-solo");
   const tSolo = await waitFor("post-solo turn", () => turnStarts().find((t) => t.includes("after-solo")));
   check("the pumped batch was acked with its own turn", !tSolo.includes("stranded-during-tui"), tSolo);
+
+  // The agent asks for them itself: a plain read in a turn the connector did not start returns the
+  // waiting posts and clears them, so the connector's next turn carries only what came after the read.
+  await sleep(500);
+  await dm("SOLOREAD hold");
+  await waitFor("the turn that reads", () => logEntries().find((e) => e.ev === "soloReadTurn"));
+  const posts = Array.from({ length: 16 }, (_, i) => `handled-post-${i + 1}.`);
+  for (const post of posts) await operator.multicast(post, { channel: "team" });
+  await waitFor("the second read", () => logEntries().find((e) => e.ev === "soloReadAgain"));
+  await dm("after-the-read");
+  const afterRead = await waitFor("the message sent after the read", () => turnStarts().find((t) => t.includes("after-the-read")));
+  const [firstRead, secondRead] = ["soloRead", "soloReadAgain"].map((ev) => toolText(logEntries().find((e) => e.ev === ev)));
+  check("a plain read in an externally started turn returns the 16 waiting posts", posts.every((post) => firstRead!.includes(post)), firstRead);
+  check("and a second read finds none of them", !secondRead!.includes("handled-post-") && !secondRead!.includes("queued"), secondRead);
+  await sleep(500);
+  check("no later turn brings a post that was read, and the message sent after the read comes", !turnStarts().some((t) => t.includes("handled-post-")), afterRead);
+
+  // In a turn the connector started, its own end commits what it carries, so a plain read leaves that and the post.
+  await dm("OWNREAD hold");
+  await waitFor("the connector's turn that reads", () => logEntries().find((e) => e.ev === "ownReadTurn"));
+  await operator.multicast("post-in-own-turn", { channel: "team" });
+  const ownRead = toolText(await waitFor("the read in the connector's turn", () => logEntries().find((e) => e.ev === "ownRead")));
+  check("a plain read in the connector's own turn leaves the waiting post", ownRead.includes("2 connector-managed automatic messages are still queued; peek to read them now."), ownRead);
+  check("and the next turn brings it", await waitFor("the post after the connector's turn", () => turnStarts().find((t) => t.includes("post-in-own-turn"))) !== undefined);
 
   // (7d) a turn we CLAIMED but never saw start. The claim comes from the turn/start response;
   // if closing the ledger also required a `turn/started` we never got, the host would wait for a
@@ -815,25 +857,25 @@ try {
   // (freeSlot → deprovision) rather than restarting it, and a same-name successor gets a fresh
   // delivery frontier — so a host that exited here would STRAND the un-acked in-flight batch.
   // The host must instead restart the CHILD on the same mesh lifecycle and re-drive that batch.
-  // Proof: the host stays alive, a SECOND app-server process boots, and the same message text
-  // starts a new turn that completes — end to end, not just "the host exited nonzero".
+  // Proof: the host stays alive, a SECOND app-server process boots, and a new turn about the same
+  // message completes — end to end, not just "the host exited nonzero".
   await sleep(300);
   const boots = () => logEntries().filter((e) => e.ev === "argv").length;
   const bootsBefore = boots();
-  const startsBefore = turnStarts().filter((t) => t.includes("DIE now")).length;
+  const goOnsBeforeDeath = goOns();
   let hostExited: number | null | "alive" = "alive";
   host!.on("exit", (code) => (hostExited = code));
   await dm("DIE now");
   await waitFor("app-server death recorded", () => logEntries().find((e) => e.ev === "died"));
   await waitFor("app-server respawned (second boot)", () => (boots() > bootsBefore ? true : undefined));
   check("host SURVIVES the app-server crash (lifecycle preserved)", hostExited === "alive", hostExited);
-  // The un-acked batch re-drives into the NEW thread — this is the redelivery the docs promise.
+  // The un-acked batch re-drives after the app-server resumes the thread.
   await waitFor(
     "crashed batch re-driven on the restarted thread",
-    () => (turnStarts().filter((t) => t.includes("DIE now")).length > startsBefore ? true : undefined),
+    () => (goOns() > goOnsBeforeDeath ? true : undefined),
   );
-  check("un-acked crashed batch redelivers to the SAME incarnation", true);
-  // ...and the loop is healthy afterwards: a fresh DM still drives a turn on the new thread.
+  check("un-acked crashed batch goes on in the SAME incarnation, without a second copy", turnStarts().filter((t) => t.includes("DIE now")).length === 1);
+  // A fresh DM still drives a turn after recovery.
   await dm("post-crash");
   const t8 = await waitFor("post-crash turn", () => turnStarts().find((t) => t.includes("post-crash")));
   check("turn loop healthy after the restart", t8 !== undefined);
@@ -860,11 +902,14 @@ try {
   // UI must be retired as EXPECTED synchronously, before the replacement is awaited.
   const tcLog = join(dir, "tuicrash.log.jsonl");
   const tcEntries = (): LogEntry[] => readJsonLines<LogEntry>(tcLog);
-  const tuiCrash = spawn(TSX, [HOST_ENTRY], {
+  const tuiCrash = (tuiHostRef = spawn(TSX, [HOST_ENTRY], {
     env: {
       ...cleanEnv,
       COTAL_SPACE: space,
       COTAL_NAME: "tuicrashpeer",
+      COTAL_ID: "tuicrashpeer",
+      COTAL_LIFECYCLE_UID: "v".repeat(30),
+      COTAL_MANAGER_INSTANCE: "k".repeat(30),
       COTAL_SERVERS: servers,
       COTAL_SUBSCRIBE: "team",
       COTAL_CODEX_BIN: BIN,
@@ -874,10 +919,23 @@ try {
       FAKE_CODEX_TUI_ATTACH: "1",
     },
     stdio: ["ignore", "ignore", "pipe"],
-  });
+  }));
   let tcExited: number | null | "alive" = "alive";
+  let tcStderr = "";
+  tuiCrash.stderr!.setEncoding("utf8").on("data", (chunk: string) => { tcStderr += chunk; });
   tuiCrash.on("exit", (code) => (tcExited = code));
   await waitFor("tuicrash: TUI attached to the listener", () => tcEntries().find((e) => e.ev === "tuiAttached"));
+  const hostLog = await waitFor("Codex host log announcement", () => /host log continues in ([^\n]+)\n/.exec(tcStderr)?.[1]);
+  const handoff = tcStderr.indexOf("handing the terminal to Codex");
+  check("Codex startup still reports readiness on stderr before the TUI handoff", handoff >= 0 && tcStderr.slice(0, handoff).includes("[cotal-codex] ready"));
+  // The fixture has no Manager on the pinned turn rail. The real relay emits a diagnostic when
+  // the unanswered pull ends, after the terminal was handed to the attached TUI.
+  const diagnostic = "[cotal-connector] the run-turn pull is not answering";
+  const inHostLog = () => existsSync(hostLog) && readFileSync(hostLog, "utf8").includes(diagnostic);
+  const onTerminal = () => tcStderr.slice(handoff).includes(diagnostic);
+  await waitFor("the unanswered turn-pull diagnostic", () => inHostLog() || onTerminal() ? true : undefined);
+  check("shared connector diagnostics stay in the private host log while the Codex TUI owns stderr",
+    tcExited === "alive" && inHostLog() && !onTerminal());
   const tcOnline = await waitFor("tuicrash peer online", () =>
     operator.getRoster().find((p) => p.card.name === "tuicrashpeer")?.card.id,
   );
@@ -1133,40 +1191,61 @@ try {
     shutLaunchErr.slice(-300),
   );
 
-  // (10b-4) MESH READINESS. A live app-server and MCP tool surface do not make a Cotal peer ready:
-  // its endpoint must have completed every NATS bind and published initial presence too. The old
-  // fire-and-forget `agent.start()` printed ready and opened the interactive TUI immediately, so
-  // the person landed in a healthy-looking Codex whose first cotal_orientation said it was offline.
-  const meshFailLog = join(dir, "meshfail.log.jsonl");
-  const meshFail = spawn(TSX, [HOST_ENTRY], {
-    env: {
-      ...cleanEnv,
-      COTAL_SPACE: space,
-      COTAL_NAME: "meshfailpeer",
-      COTAL_SERVERS: deadServers,
-      COTAL_SUBSCRIBE: "team",
-      COTAL_CODEX_BIN: BIN,
-      COTAL_CODEX_HOME: dir,
-      COTAL_CODEX_TUI: "1",
-      FAKE_CODEX_LOG: meshFailLog,
-    },
-    stdio: ["ignore", "ignore", "pipe"],
-  });
-  let meshFailErr = "";
-  meshFail.stderr!.setEncoding("utf8");
-  meshFail.stderr!.on("data", (d: string) => (meshFailErr += d));
-  const meshFailExit = await Promise.race([
-    new Promise<number | null>((r) => meshFail.on("exit", (code) => r(code))),
-    sleep(30_000).then(() => "timeout" as const),
-  ]);
-  const meshFailEntries = readJsonLines<LogEntry>(meshFailLog);
-  check("the startup failure names mesh readiness and the unreachable broker", /mesh did not become ready/.test(meshFailErr) && meshFailErr.includes(deadServers), meshFailErr.slice(-500));
-  check("a Codex host with no mesh fails within the bounded readiness window", typeof meshFailExit === "number" && meshFailExit !== 0, {
-    meshFailExit,
-    err: meshFailErr.slice(-300),
-  });
-  check("an offline Codex host never announces ready", !/^\[cotal-codex\] ready —/m.test(meshFailErr), meshFailErr.slice(-500));
-  check("an offline Codex host never hands the terminal to a TUI", !meshFailEntries.some((entry) => entry.ev === "tui"));
+  // (10b-4) MESH READINESS. The initial app-server or its replacement can own startup. Neither
+  // may announce ready, open a TUI, or leave a listening child when the broker is unreachable.
+  for (const restart of [false, true]) {
+    const label = restart ? "Codex replacement" : "initial Codex host";
+    const meshFailLog = join(dir, restart ? "meshfail-restart.log.jsonl" : "meshfail.log.jsonl");
+    const meshFail = spawn(TSX, [HOST_ENTRY], {
+      env: {
+        ...cleanEnv,
+        COTAL_SPACE: space,
+        COTAL_NAME: restart ? "meshfailrestart" : "meshfailpeer",
+        COTAL_SERVERS: deadServers,
+        COTAL_SUBSCRIBE: "team",
+        COTAL_CODEX_BIN: BIN,
+        COTAL_CODEX_HOME: dir,
+        COTAL_CODEX_TUI: "1",
+        FAKE_CODEX_LOG: meshFailLog,
+        ...(restart ? { FAKE_CODEX_DIE_BEFORE_MCP: "1" } : {}),
+      },
+      detached: true,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let meshFailErr = "";
+    meshFail.stderr!.setEncoding("utf8").on("data", (d: string) => (meshFailErr += d));
+    let reaped = false;
+    try {
+      const [code] = await once(meshFail, "close", { signal: AbortSignal.timeout(30_000) });
+      const entries = readJsonLines<LogEntry>(meshFailLog);
+      const launches = entries.filter((entry) => entry.ev === "argv" && entry.argv?.[0] === "app-server").length;
+      // What a wrong count came from: the journal the entries were read from, as the fake wrote it, and the host's own stderr.
+      const journalExists = existsSync(meshFailLog);
+      const explained = {
+        launches, code, journal: { path: meshFailLog, exists: journalExists, bytes: journalExists ? statSync(meshFailLog).size : undefined, counted: entries.length,
+          // `pid` and `code` too: a wrong launch count is a question about WHICH process did what,
+          // and the mapped view answered neither. The journal now carries one `exit` line per
+          // process, so an `argv` with no `exit` beside it is a child that did not exit on its own.
+          entries: entries.map((entry) => ({ ev: entry.ev, argv0: entry.argv?.[0], method: entry.method, pid: entry.pid, code: entry.code })),
+          tail: journalExists ? readFileSync(meshFailLog, "utf8").slice(-600) : undefined },
+        stderrTail: meshFailErr.slice(-1500),
+      };
+      check(`${label} exercised the expected startup path`, launches === (restart ? 2 : 1) && (!restart || meshFailErr.includes("restarting it")), explained);
+      check(`${label} fails with a handled mesh readiness diagnostic`, code === 1 && /^\[cotal-codex\] fatal: .*mesh did not become ready/m.test(meshFailErr) && meshFailErr.includes(deadServers), explained);
+      check(`${label} never announces ready or opens a TUI`, !/^\[cotal-codex\] ready —/m.test(meshFailErr) && !entries.some((entry) => entry.ev === "tui"));
+      reaped = await waitFor(`${label} process group to be reaped`, () => {
+        try { process.kill(-meshFail.pid!, 0); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") return true; throw e; }
+        return undefined;
+      }, 3_000);
+      check(`${label} leaves no app-server listening`, reaped);
+    } finally {
+      if (!reaped && meshFail.pid !== undefined) {
+        try { process.kill(-meshFail.pid, "SIGKILL"); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e; }
+      }
+    }
+  }
 
   // (10c) the app-server capability token is written FAIL-CLOSED. The agent's home sits under
   // agent-writable workspace, so a sibling (or this agent's own command) can pre-plant
@@ -1216,6 +1295,39 @@ try {
   );
   symPeer.kill("SIGTERM");
   await Promise.race([once(symPeer, "exit"), sleep(8_000)]);
+
+  // (10d) an MCP sign-in token another lifecycle left in the seat home that cannot be removed
+  // refuses the launch: Codex runs with the file store, so it would load that token. A folder in
+  // the token file's place stands for a file the host cannot remove.
+  const tokName = "tokenpeer";
+  const tokSlug = `${space}-${tokName}`.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+  const tokKey = createHash("sha256").update(`${space}\u0000${tokName}`).digest("hex").slice(0, 12);
+  const tokHome = join(dir, ".cotal", "codex", `${tokSlug}-${tokKey}`);
+  mkdirSync(join(tokHome, ".credentials.json"), { recursive: true });
+  writeFileSync(join(tokHome, ".credentials.json", "entry"), "foreign");
+  const tokLog = join(dir, "token.log.jsonl");
+  const tokPeer = spawn(TSX, [HOST_ENTRY], {
+    env: {
+      ...cleanEnv,
+      COTAL_SPACE: space,
+      COTAL_NAME: tokName,
+      COTAL_LIFECYCLE_UID: "t".repeat(30),
+      COTAL_SERVERS: servers,
+      COTAL_SUBSCRIBE: "team",
+      COTAL_CODEX_BIN: BIN,
+      COTAL_CODEX_HOME: dir,
+      FAKE_CODEX_LOG: tokLog,
+    },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let tokErr = "";
+  tokPeer.stderr!.setEncoding("utf8");
+  tokPeer.stderr!.on("data", (d: string) => (tokErr += d));
+  const [tokCode] = (await Promise.race([once(tokPeer, "exit"), sleep(30_000).then(() => ["timeout"])])) as [number | null | "timeout"];
+  check("an unremovable foreign MCP token refuses the launch with the file named",
+    tokCode === 1 && tokErr.includes(`cannot remove ${join(tokHome, ".credentials.json")} left by another seat; refusing to start Codex`), [tokCode, tokErr.slice(-400)]);
+  check("no Codex process started for it", readJsonLines<LogEntry>(tokLog).every((e) => e.ev !== "argv"), readJsonLines<LogEntry>(tokLog).length);
+  if (tokCode === "timeout") tokPeer.kill("SIGKILL");
 
   // (10) auth honesty: a codex reporting NO credentials (and no OPENAI_API_KEY) must refuse to
   // join the mesh at startup — never advertise online and fail only at the first model turn.
@@ -1310,6 +1422,47 @@ try {
     noauthBoots.every((e) => e.pid === undefined || !alive(e.pid)),
     noauthBoots.map((e) => e.pid),
   );
+
+  // (10b) Codex's app-server does not read OPENAI_API_KEY from the environment: a seat with the
+  // variable set and no saved login sends no key, so every turn fails 401. The variable must not
+  // pass the auth check.
+  const envKeyLog = join(dir, "envkey.log.jsonl");
+  const envKey = spawn(TSX, [HOST_ENTRY], {
+    env: {
+      ...noauthEnv,
+      OPENAI_API_KEY: "sk-test-env-only",
+      COTAL_SPACE: space,
+      COTAL_NAME: "envkeypeer",
+      COTAL_SERVERS: servers,
+      COTAL_SUBSCRIBE: "team",
+      COTAL_CODEX_BIN: BIN,
+      COTAL_CODEX_HOME: dir,
+      FAKE_CODEX_LOG: envKeyLog,
+      FAKE_CODEX_NOAUTH: "1",
+    },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let envKeyErr = "";
+  envKey.stderr!.setEncoding("utf8");
+  envKey.stderr!.on("data", (d: string) => (envKeyErr += d));
+  let envKeyEverOnline = false;
+  const onEnvKeyPresence = (e: { type: string; presence: { card: { name: string } } }): void => {
+    if (e.presence.card.name === "envkeypeer" && e.type !== "offline") envKeyEverOnline = true;
+  };
+  operator.on("presence", onEnvKeyPresence);
+  const envKeyExit = await Promise.race([
+    new Promise<number | null>((r) => envKey.on("exit", (code) => r(code))),
+    sleep(20_000).then(() => "timeout" as const),
+  ]);
+  await sleep(500);
+  operator.off("presence", onEnvKeyPresence);
+  if (envKeyExit === "timeout") envKey.kill("SIGTERM");
+  check(
+    "OPENAI_API_KEY in the environment is not a Codex login (fatal at startup)",
+    typeof envKeyExit === "number" && envKeyExit !== 0 && /no credentials/.test(envKeyErr),
+    { envKeyExit, err: envKeyErr.slice(-200) },
+  );
+  check("a seat with only OPENAI_API_KEY NEVER advertised online", !envKeyEverOnline);
 
   // (12) the Codex TUI. `cotal spawn --agent codex` must land the operator in Codex proper,
   // attached to the SAME thread the mesh drives — not a private session of its own, which would

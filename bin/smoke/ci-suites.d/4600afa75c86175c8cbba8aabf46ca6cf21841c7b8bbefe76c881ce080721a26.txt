@@ -1,0 +1,5 @@
+# Triaged 2026-12-01, when the UNGATED entry reading "full live stack" hit its recheckBy date.
+# Ran it alone in a private home on current main: MANAGER-SINGLETON LIVE SMOKE OK (13 checks), 82 s.
+# Gated rather than re-explained, which is the exit the gate asks for and the one that takes the
+# untriaged count down instead of resetting its clock.
+smoke:manager-singleton:live

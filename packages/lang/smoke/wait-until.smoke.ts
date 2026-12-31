@@ -23,6 +23,24 @@ import type { EffectContext, ObserveRequest } from "../src/effects.js";
 import { runInWorker } from "../src/engine/worker.js";
 import { transform } from "../src/transform/index.js";
 
+/**
+ * How many `shouldStop` calls a mid-wait section lets through before it releases the run. The
+ * sections that measure a release use it as `dispatches++ > MID_WAIT_STOP_AFTER`.
+ *
+ * THIS COUNTS CALLS, NOT STEPS, AND A STEP IS NOT ONE CALL. `enterStep` asks twice: once before
+ * `begin` (`perform.ts:167`) and once after it (`:258`, added by #13076 so a handler is not
+ * dispatched after the host has already decided to stop). The number was 3 when each step asked
+ * once, and the second call site halved how far the run got: the release landed on the probe's
+ * first `ask` before `observeUntil` ever journalled an observation, so four cells read an empty
+ * `observations` array and failed on it.
+ *
+ * It is bounded on both sides, which is why the value is not arbitrary and why a wrong one is
+ * visible rather than quietly green. Measured on this file: 5 releases too early and one cell
+ * fails; 7 is `42 passed, 0 failed`; 50 never releases mid-wait, the waits run to completion and
+ * seven cells fail. If a later change moves the call count again, move this number and check both
+ * directions the same way rather than raising it until the red goes away.
+ */
+const MID_WAIT_STOP_AFTER = 7;
 let pass = 0;
 /**
  * NOT FAIL-FAST, and deliberately. A suite that throws at its first red grades only one cell per
@@ -209,7 +227,7 @@ await section(async () => {
     handler: new H({}),
     journal: new Journal({ run: "sub", store: rec.store }),
     onLog: () => {},
-    shouldStop: () => (dispatches++ > 3 ? "host stopping mid-wait" : undefined),
+    shouldStop: () => (dispatches++ > MID_WAIT_STOP_AFTER ? "host stopping mid-wait" : undefined),
   }).catch((e: unknown) => e);
 
   ok("the live activation was released mid-wait, so this is a real resume and not a second run",
@@ -273,7 +291,7 @@ await section(async () => {
     handler: new H({}),
     journal: new Journal({ run: "ns", store: rec.store }),
     onLog: () => {},
-    shouldStop: () => (dispatches++ > 3 ? "stop" : undefined),
+    shouldStop: () => (dispatches++ > MID_WAIT_STOP_AFTER ? "stop" : undefined),
   }).catch(() => undefined);
 
   // THE RAW APPEND LOG, not the folded map. `fold` keeps the last write per key, so counting
@@ -400,7 +418,7 @@ try {
     handler: new H({}),
     journal: new Journal({ run: "abs", store: rec.store }),
     onLog: () => {},
-    shouldStop: () => (dispatches++ > 3 ? "stop" : undefined),
+    shouldStop: () => (dispatches++ > MID_WAIT_STOP_AFTER ? "stop" : undefined),
   }).catch(() => undefined);
 
   const folded = fold(rec.rows);
@@ -657,7 +675,7 @@ await section(async () => {
     handler: new H({}),
     journal: new Journal({ run: "ext", store: rec.store }),
     onLog: () => {},
-    shouldStop: () => (dispatches++ > 3 ? "host stopping mid-wait" : undefined),
+    shouldStop: () => (dispatches++ > MID_WAIT_STOP_AFTER ? "host stopping mid-wait" : undefined),
   }).catch((e: unknown) => e);
   ok(
     "EXTERNAL: the activation was released mid-wait with the world still pending",

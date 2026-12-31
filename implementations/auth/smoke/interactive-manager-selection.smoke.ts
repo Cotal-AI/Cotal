@@ -17,11 +17,12 @@ import { authDir, assertUserAuthInfo, isCommandFailure, isConnectRefusal, loadMa
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, grantManagedActor, loadAuthServiceInfo,
   loadOwnerSecret, newActorToken, runAuthService, saveIdpSession } from "@cotal-ai/auth";
 import { Manager } from "@cotal-ai/manager";
-import { formatSentinel, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { formatSentinel, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, privateUserHome } from "@cotal-ai/smoke-kit";
 import { noLiveManager } from "../../cli/src/lib/manager-choice.js";
 import { pickFreePort } from "./_free-port.js";
 import { askManager } from "@cotal-ai/workspace/control";
 import { cliControl } from "../../cli/src/lib/control.js";
+privateUserHome();
 
 if (process.argv[2] === "auth-service") {
   const primary = process.argv[3] === "primary";

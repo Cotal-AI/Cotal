@@ -46,12 +46,24 @@ import {
   recordsBucket,
   bindGoal,
   createGoal,
+  createRecordEntry,
   digestIdToken,
+  RECORD_KINDS,
+  recordSpecKey,
   recordGoalIndex,
+  readCheckpointSettle,
+  readCheckpointSpec,
+  readCheckpointStatus,
+  readGoalIndex,
   readGoalResult,
+  readGoalStatus,
+  resumeCheckpoint,
   clearGoalIndex,
+  type CheckpointSpecValue,
   type GoalRef,
   epAuthBucket,
+  epfStreamName,
+  goalResultSubject,
   epCall,
   registry,
   type AgentHandle,
@@ -63,6 +75,7 @@ import {
 import { authDir, createManagerInstanceIdentity, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { MANAGER_ENDPOINT, MANAGER_CONTRACTS } from "../src/manager-service-contract.js";
+import { onceTurnNote, TURN_ANSWER_RETENTION_MS } from "../src/turn-relay.js";
 import { activateStaticLifecycle, casStaticSlot, readStaticSlot, staticLifecycleTransport } from "../src/static-lifecycle.js";
 import { bootBroker } from "./_boot-broker.js";
 
@@ -191,7 +204,7 @@ try {
       return {
         ok: true,
         data: await evictDeniedPrincipalsWithCreds({
-          servers: broker.servers,
+          servers: broker.servers, tls: false,
           observerCreds,
           evictorCreds,
           accountId: auth.account.pub,
@@ -204,7 +217,7 @@ try {
     return {
       ok: true,
       data: await evictDeniedPrincipalWithCreds({
-        servers: broker.servers,
+        servers: broker.servers, tls: false,
         observerCreds,
         evictorCreds,
         accountId: auth.account.pub,
@@ -410,6 +423,24 @@ try {
     check("and stops itself once the prune leaves it nothing to do: no pending turn, no answer to serve",
       turnRelayOf(sweepDoors).turnSweepTimer === undefined && turnRelayOf(retryDoors).turnAcceptances.size === 0,
       { timer: turnRelayOf(sweepDoors).turnSweepTimer !== undefined, answers: turnRelayOf(retryDoors).turnAcceptances.size });
+    // AND ONE PASS SETTLES AT A TIME. Each elapsed turn costs reads over the goal-writer connection,
+    // so over a slow link a pass outlasts the sweep interval. Overlapping passes repeated each
+    // other's reads, and the connection was never idle long enough to take a renewed credential.
+    const slowDoors = seeded as unknown as { turnRelay: { expireTurnHold: () => Promise<undefined>; sweepTurnDeadlines: () => Promise<void> } };
+    const expireTurnHold = turnRelayOf(slowDoors).expireTurnHold;
+    let reading = 0, most = 0, reads = 0;
+    turnRelayOf(slowDoors).expireTurnHold = async () => {
+      reads++;
+      most = Math.max(most, ++reading);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      reading--;
+      return undefined;
+    };
+    for (const id of ["slow-a", "slow-b"]) turnRelayOf(seeded).pendingTurns.set(id, turnRow(id, t0 - 60_000, t0 - 1_000));
+    await Promise.all([turnRelayOf(slowDoors).sweepTurnDeadlines(), turnRelayOf(slowDoors).sweepTurnDeadlines()]);
+    check("a sweep that starts during another joins its pass instead of reading the same turns beside it", most === 1 && reads === 2, { most, reads });
+    turnRelayOf(slowDoors).expireTurnHold = expireTurnHold;
+    for (const id of ["slow-a", "slow-b"]) turnRelayOf(seeded).pendingTurns.delete(id);
   }
 
   await starting;
@@ -604,8 +635,6 @@ try {
     // perturbation: the hold is minted already-due so expireCheckpoint is the shipped owner
     // expiry, and commitTurnDeadline is the shipped deny. Two goal ids, because the index
     // entry is create-only and cannot be restored after a clear.
-    const LATE_ACCEPTED = Date.now() - 5_000;
-    const LATE_DEADLINE = Date.now() - 1_000;
     const lateDoors = adopting as unknown as {
       turnRelay: {
         pendingTurns: Map<string, {
@@ -620,14 +649,15 @@ try {
       };
       serveTurnYield: (c: { owner: string; actor: string; uid: string }, raw: Record<string, unknown>) => Promise<{ goalId: string; state: string }>;
     };
-    const armLate = async (goalId: string, fingerprint: string) => {
+    const armLate = async (goalId: string, fingerprint: string, deadlineAt = Date.now() - 1_000) => {
+      const acceptedAt = deadlineAt - 4_000;
       const ref: GoalRef = { endpoint: MANAGER_ENDPOINT, caller: runner, goalId };
-      const lateNote = JSON.stringify({ payload: "too late", deadlineAt: LATE_DEADLINE, holdEpoch: serveEpoch });
+      const lateNote = JSON.stringify({ payload: "too late", deadlineAt, holdEpoch: serveEpoch });
       await bindGoal(actx, ref, fingerprint);
       await createGoal(actx, ref, {
         fingerprint, command: "turn",
         caller: { id: `${runner.owner}.${runner.actor}`, lifecycleUid: runner.uid },
-        acceptedEpoch: 0, requestId: goalId, sourceSeq: 0, acceptedAt: LATE_ACCEPTED, readinessDeadlineMs: 1_000,
+        acceptedEpoch: 0, requestId: goalId, sourceSeq: 0, acceptedAt, readinessDeadlineMs: 1_000,
         target: { owner: "local", actor: allocated.actor, lifecycleUid: seatUid, mappingRevision: 0 },
       });
       await recordGoalIndex(actx, ref, doors.managerInstanceId, allocated, lateNote);
@@ -637,19 +667,19 @@ try {
         instanceId: doors.managerInstanceId, epoch: serveEpoch,
         goal: { caller: runner, goalId },
         holder: { id: MANAGER_ENDPOINT, lifecycleUid: doors.managerInstanceId },
-        deadline: LATE_DEADLINE, now: LATE_ACCEPTED,
+        deadline: deadlineAt, now: acceptedAt,
       });
       const pending = {
         ref, goalId,
         seat: { name: allocated.name, owner: "local" as const, actor: allocated.actor, uid: seatUid },
-        payload: "too late", acceptedAt: LATE_ACCEPTED, deadlineAt: LATE_DEADLINE,
+        payload: "too late", acceptedAt, deadlineAt,
         holdToken, holdEpoch: serveEpoch,
       };
       turnRelayOf(lateDoors).pendingTurns.set(relayKey(goalId), pending);
       turnRelayOf(lateDoors).turnAcceptances.set(relayKey(goalId), {
         acceptance: {
           name: allocated.name, owner: "local", actor: allocated.actor, uid: seatUid, goalId,
-          fingerprint, deadlineAt: LATE_DEADLINE,
+          fingerprint, deadlineAt,
           executor: { lifecycleUid: doors.managerInstanceId, epoch: serveEpoch },
         },
         ref,
@@ -670,7 +700,7 @@ try {
         deniedLate);
       const stamped = turnRelayOf(lateDoors).turnAcceptances.get(relayKey(lateId));
       check("commitTurnDeadline stamps leftoverSince when the pending latch drops, not the original deadline",
-        typeof stamped?.leftoverSince === "number" && stamped.leftoverSince > LATE_DEADLINE,
+        typeof stamped?.leftoverSince === "number" && stamped.leftoverSince > pending.deadlineAt,
         stamped);
       // Ordering 1: terminal committed, index still present (we skip the clear), settled
       // answer not remembered. This is the window between pendingTurns.delete and
@@ -708,7 +738,160 @@ try {
         (await readGoalResult(actx, ref))?.state === "failed", await readGoalResult(actx, ref));
     }
 
+    // AN ANSWER THAT CLAIMED THE HOLD AND WAS NEVER SAVED. The manager died, or its save was
+    // refused, between the claim and the terminal. A claimed hold never expires, so the deadline
+    // deny can never end this turn; without an ending of its own it is pending for good, under this
+    // manager and every later one that adopts it.
+    {
+      const sweeper = adopting as unknown as { turnRelay: { sweepTurnDeadlines: () => Promise<void> } };
+      const claim = (p: { holdToken: string; deadlineAt: number }) => resumeCheckpoint(actx.kv, actx.js, actx.jsm, space, {
+        ref: { endpoint: MANAGER_ENDPOINT, token: p.holdToken },
+        presenter: { id: MANAGER_ENDPOINT, lifecycleUid: doors.managerInstanceId }, now: p.deadlineAt - 2_000,
+      });
+      const oldId = "u".repeat(43), freshId = "v".repeat(43);
+      const old = await armLate(oldId, "fp-unsaved-1", Date.now() - TURN_ANSWER_RETENTION_MS - 1_000);
+      const fresh = await armLate(freshId, "fp-unsaved-2");
+      await claim(old.pending);
+      await claim(fresh.pending);
+      const relay = turnRelayOf(lateDoors);
+      const expireTurnHold = relay.expireTurnHold;
+      const reads: string[] = [];
+      relay.expireTurnHold = function (p) { reads.push(p.goalId); return expireTurnHold.call(this, p); };
+      await turnRelayOf(sweeper).sweepTurnDeadlines();
+      await turnRelayOf(sweeper).sweepTurnDeadlines();
+      relay.expireTurnHold = expireTurnHold;
+      const ended = await readGoalResult(actx, old.ref);
+      check("a turn whose answer was claimed but never saved ends `uncertain` once a retry can no longer save it",
+        ended?.state === "uncertain" && String((ended.data as { reason?: string } | undefined)?.reason).includes("not saved")
+          && !relay.pendingTurns.has(relayKey(oldId)) && (await readGoalIndex(actx, old.ref)) === undefined, ended);
+      const lateRetry = await lateDoors.serveTurnYield(adoptedSeat, { goalId: oldId, status: "done" }).then((r) => r, asValue);
+      check("and a yield after that is told the turn ended uncertain", (lateRetry as { state?: string }).state === "uncertain", lateRetry);
+      check("inside that window the turn stays pending, and its claimed hold is read only once",
+        relay.pendingTurns.has(relayKey(freshId)) && (await readGoalResult(actx, fresh.ref)) === undefined
+          && reads.filter((id) => id === freshId).length === 1, reads);
+      const saved = await lateDoors.serveTurnYield(adoptedSeat, { goalId: freshId, status: "done" }).then((r) => r, asValue);
+      check("so the seat's retried yield still saves its answer",
+        (saved as { state?: string }).state === "succeeded" && (await readGoalResult(actx, fresh.ref))?.state === "succeeded", saved);
+    }
+
+    // AN ANSWER THAT WAS SAVED, AND THEN THE MANAGER FAILED. The seat hears a fault, not a result,
+    // and yields again.
+    {
+      const goalId = "w".repeat(43);
+      const { ref } = await armLate(goalId, "fp-saved-then-failed", Date.now() + 60_000);
+      const written = async () => (await actx.jsm.streams.getMessage(epfStreamName(space), { last_by_subj: goalResultSubject(space, ref) }))?.seq;
+      const drop = actx.kv.delete;
+      actx.kv.delete = async () => { actx.kv.delete = drop; throw new Error("the index entry was not dropped"); };
+      const first = await lateDoors.serveTurnYield(adoptedSeat, { goalId, status: "blocked", note: "no key" }).then((r) => r, asValue);
+      const kept = await readGoalResult(actx, ref), keptSeq = await written();
+      const again = await lateDoors.serveTurnYield(adoptedSeat, { goalId, status: "blocked", note: "no key" }).then((r) => r, asValue);
+      check("a yield whose result was saved before the manager failed is told so when it is sent again, and the result is written once",
+        (first as { message?: string }).message === "the index entry was not dropped" && (first as { code?: string }).code === undefined
+          && (kept?.data as { status?: string } | undefined)?.status === "blocked" && (again as { state?: string }).state === "succeeded"
+          && keptSeq !== undefined && (await written()) === keptSeq && (await readGoalIndex(actx, ref)) === undefined, { first, again, kept, keptSeq });
+    }
+
+    // Stage both sides of the checkpoint mint's spec/status write boundary before a real restart.
+    const stageDeadline = async (label: string, deadlineAt: number, checkpoint: "minted" | "spec-only" | "once-spec-only" = "minted") => {
+      const spawn = checkpoint === "once-spec-only" ? digestIdToken(`${label}:spawn`) : undefined;
+      const id = digestIdToken(spawn === undefined ? label : `${spawn}:once`);
+      const ref: GoalRef = { endpoint: MANAGER_ENDPOINT, caller: runner, goalId: id };
+      const holdRef = { endpoint: MANAGER_ENDPOINT, token: holdTokenOf(id) };
+      const acceptedAt = deadlineAt - 600_000;
+      const seat = spawn === undefined ? allocated : { ...allocated, name: "unserved-once", uid: mintLifecycleUid() };
+      const deadline = { deadlineAt, holdEpoch: serveEpoch, holdToken: holdRef.token };
+      const note = spawn === undefined ? JSON.stringify({ payload: label, ...deadline })
+        : onceTurnNote({ prompt: label, spawner: runner.actor, spawn, ...deadline }).note;
+      await recordGoalIndex(actx, ref, doors.managerInstanceId, seat, note);
+      await bindGoal(actx, ref, label);
+      await createGoal(actx, ref, {
+        fingerprint: label, command: spawn === undefined ? "turn" : "spawn", caller: { id: `${runner.owner}.${runner.actor}`, lifecycleUid: runner.uid },
+        acceptedEpoch: serveEpoch, requestId: id, sourceSeq: 0, acceptedAt, readinessDeadlineMs: deadlineAt - acceptedAt,
+        target: { owner: seat.owner, actor: seat.actor, lifecycleUid: seat.uid, mappingRevision: 0 },
+      });
+      const goal = { caller: runner, goalId: id };
+      const holder = { id: MANAGER_ENDPOINT, lifecycleUid: doors.managerInstanceId };
+      if (checkpoint !== "minted") {
+        await createRecordEntry(actx.kv, recordSpecKey(RECORD_KINDS.cp, [holdRef.endpoint, holdRef.token]), {
+          v: 1, token: holdRef.token, goal, holder, mintedAt: acceptedAt, initialDeadline: deadlineAt,
+        } satisfies CheckpointSpecValue);
+      } else {
+        await mintCheckpoint(actx.kv, serveJs, space, {
+          ref: holdRef, instanceId: doors.managerInstanceId, epoch: serveEpoch, goal, holder, deadline: deadlineAt, now: acceptedAt,
+        });
+      }
+      return { ref, holdRef, key: relayKey(id) };
+    };
+    const now = Date.now();
+    const partial = await stageDeadline("checkpoint spec without status", now - 1_000, "spec-only");
+    const overdue = await stageDeadline("minted overdue checkpoint", now - 1_000);
+    const future = await stageDeadline("minted future checkpoint", now + 300_000);
+    const once = await stageDeadline("once checkpoint spec without status", now - 1_000, "once-spec-only");
     await adopting.stop({ withAgents: true }).catch(() => {});
+    await manager.stop({ withAgents: true });
+
+    const restarted = new Manager({ space, servers: broker.servers, runtime: "pty", workspaceRoot });
+    const restartDoors = restarted as unknown as typeof live & { turnRelay: {
+      pendingTurns: Map<string, unknown>;
+      sweepTurnDeadlines: () => Promise<void>;
+      stopTurnSweep: () => void;
+      expireTurnHold: (p: { goalId: string }) => Promise<unknown>;
+    } };
+    const relay = turnRelayOf(restartDoors);
+    const sweep = relay.sweepTurnDeadlines.bind(relay);
+    const expire = relay.expireTurnHold.bind(relay);
+    let sweeps = 0;
+    const expiryAttempts: string[] = [];
+    relay.sweepTurnDeadlines = async () => { await sweep(); sweeps++; };
+    relay.expireTurnHold = (p) => { expiryAttempts.push(p.goalId); return expire(p); };
+    const log: string[] = [];
+    const printError = console.error;
+    console.error = (...parts: unknown[]) => { log.push(parts.map(String).join(" ")); printError(...parts); };
+    try {
+      await restarted.start();
+      if (!await until(async () => sweeps >= 2, 20_000)) throw new Error(`expected two completed deadline sweeps, saw ${sweeps}`);
+      const ctx = restartDoors.goalWriterComponent.goalWriter!.ctx;
+      const partialId = partial.ref.goalId;
+      const partialAttempts = expiryAttempts.filter((id) => id === partialId).length;
+      const partialState = (await readGoalStatus(ctx, partial.ref))?.value.state;
+      const partialPending = relay.pendingTurns.has(partial.key);
+      const partialIndexed = (await readGoalIndex(ctx, partial.ref)) !== undefined;
+      check("restart leaves a turn with an incomplete checkpoint unsettled without retrying expiry",
+        (await readCheckpointSpec(ctx.kv, partial.holdRef)) !== undefined && (await readCheckpointStatus(ctx.kv, partial.holdRef)) === undefined
+          && partialState === "accepted" && (await readGoalResult(ctx, partial.ref)) === undefined
+          && partialIndexed && !partialPending && partialAttempts === 0,
+        { sweeps, expiryAttempts: partialAttempts, pending: partialPending, indexed: partialIndexed, goalState: partialState });
+
+      const expired = await readCheckpointSettle(ctx.jsm, space, overdue.holdRef);
+      const terminal = await readGoalResult(ctx, overdue.ref);
+      check("restart still expires a minted overdue hold and records the turn-deadline terminal",
+        expired?.settle === "expired" && terminal?.state === "failed" && (terminal.data as { reason?: string } | undefined)?.reason === "turn-deadline"
+          && !relay.pendingTurns.has(overdue.key) && (await readGoalIndex(ctx, overdue.ref)) === undefined,
+        { expired, terminal });
+
+      const futureStatus = await readCheckpointStatus(ctx.kv, future.holdRef);
+      check("deadline sweeps leave an adopted future turn and its waiting hold untouched",
+        relay.pendingTurns.has(future.key) && futureStatus?.value.state === "waiting" && futureStatus.value.deadlineGeneration === 1
+          && !expiryAttempts.includes(future.ref.goalId) && (await readGoalResult(ctx, future.ref)) === undefined,
+        { sweeps, pending: relay.pendingTurns.has(future.key), futureStatus });
+
+      const warnings = log.filter((line) => line.startsWith(`! turn deadline sweep for ${partialId}:`)
+        || (line.startsWith(`turn reconcile ${partialId}:`) && line.includes("left unsettled")));
+      check("restart warns once about an incomplete checkpoint across repeated deadline sweeps",
+        warnings.length === 1 && warnings[0]?.includes("no checkpoint status; left unsettled"), { sweeps, warnings });
+
+      const onceResult = await readGoalResult(ctx, once.ref);
+      const onceIndexCleared = onceResult?.state === "cancelled" && await until(async () => (await readGoalIndex(ctx, once.ref)) === undefined, 5_000);
+      check("restart cancels a once task with a checkpoint spec but no status as never served and clears its index",
+        (await readCheckpointSpec(ctx.kv, once.holdRef)) !== undefined && (await readCheckpointStatus(ctx.kv, once.holdRef)) === undefined
+          && (onceResult?.data as { reason?: string } | undefined)?.reason === "never served: the manager restarted before the spawn's readiness verdict"
+          && onceIndexCleared && !relay.pendingTurns.has(once.key),
+        { onceResult, onceIndexCleared, pending: relay.pendingTurns.has(once.key) });
+    } finally {
+      console.error = printError;
+      relay.stopTurnSweep();
+      await restarted.stop({ withAgents: true });
+    }
   }
 
   // ── SR1 (#1694): a queue-grouped NON-HOLDER answering the store-identity challenge ──
@@ -747,7 +930,7 @@ try {
         return {
           ok: true,
           data: await evictDeniedPrincipalsWithCreds({
-            servers: broker.servers, observerCreds, evictorCreds, accountId: auth.account.pub, principals,
+            servers: broker.servers, tls: false, observerCreds, evictorCreds, accountId: auth.account.pub, principals,
           }),
         };
       }
@@ -756,7 +939,7 @@ try {
       return {
         ok: true,
         data: await evictDeniedPrincipalWithCreds({
-          servers: broker.servers, observerCreds, evictorCreds, accountId: auth.account.pub, principal,
+          servers: broker.servers, tls: false, observerCreds, evictorCreds, accountId: auth.account.pub, principal,
         }),
       };
     };
@@ -938,7 +1121,7 @@ try {
   await broker.stop().catch(() => {});
 }
 
-const EXPECTED_CELLS = 33;
+const EXPECTED_CELLS = 44;
 console.log(`\n${fail === 0 ? "MANAGER RECONCILE STARTUP SMOKE OK ✅" : "MANAGER RECONCILE STARTUP SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

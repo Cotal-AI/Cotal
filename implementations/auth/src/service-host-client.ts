@@ -92,7 +92,7 @@ const describeRecorded = (r: RecordedHostRequest): string =>
  *  recorded under its id before it is sent, and `--request-id` sends that recorded request again
  *  verbatim, never one rebuilt from a fresh read, so the host replays its answer; an id this root
  *  never recorded, or one recorded for another command, is refused with nothing sent. */
-export async function serviceEndpointHostCall(dir: string, space: string, positionals: readonly string[], values: ServiceEndpointValues): Promise<ServiceEndpointCall> {
+export async function serviceEndpointHostCall(dir: string, space: string, positionals: readonly string[], values: ServiceEndpointValues, showDiagnosis?: (lines: string[]) => void): Promise<ServiceEndpointCall> {
   const [sub, subject, ...extra] = positionals;
   const usage = () => new CommandFailure("refused", "USAGE_INVALID", SERVICE_ENDPOINT_USAGE);
   if (!sub || !subject || extra.length) throw usage();
@@ -139,7 +139,20 @@ export async function serviceEndpointHostCall(dir: string, space: string, positi
       recordHostRequest(dir, request);
       return send(request);
     }
-    case "proposal": return read("proposal-read", { proposalId: subject });
+    case "proposal": {
+      const result = await read("proposal-read", { proposalId: subject });
+      const answer = result.answer;
+      if (showDiagnosis && answer.operation === "proposal-read" && answer.state === "present" && answer.record.value.state === "approved") {
+        const { endpoint, instanceId } = answer.record.value;
+        const instance = await post(fresh("instance-read", { endpoint, instanceId })).catch(() => undefined);
+        if (instance?.operation === "instance-read" && instance.state === "present") {
+          const view = instance.record.value;
+          if (view.endpoint === endpoint && view.instanceId === instanceId && view.approvalDigest === ("approvalDigest" in answer.record.value ? answer.record.value.approvalDigest : null))
+            showDiagnosis(serviceInstanceDiagnosis(view));
+        }
+      }
+      return result;
+    }
     case "operation": return read("operation-read", { operationId: subject });
     case "name": return read("name-read", { endpoint: subject });
     case "name-bind": {
@@ -215,6 +228,18 @@ export async function serviceEndpointHostCall(dir: string, space: string, positi
 
 type ServiceHostTarget = { endpoint: string; idpUrl: string; authorization?: string };
 
+function serviceInstanceDiagnosis(view: import("./service-host-contract.js").ServiceInstanceView): string[] {
+  if (view.state === "revoking" || view.state === "retired") return ["The service approval is revoked or being revoked."];
+  const lines: string[] = [];
+  // This read carries deadlines, not the host's admission verdict. A client's clock cannot infer it.
+  for (const [label, timestamp] of [["Root credential expiry", view.rootExpiresAt], ["Service approval expiry", view.approvalExpiresAt]] as const) {
+    if (timestamp === null) continue;
+    const utc = new Date(timestamp * 1000).toJSON();
+    if (utc !== null) lines.push(`${label}: ${utc} (UTC).`);
+  }
+  return lines;
+}
+
 /** The refusal for a space this root knows no service endpoint host for. Only the auth service of a
  *  user-auth space started with `--service-endpoints` hosts one, so a static or open space is told
  *  that, as grants are; a remote user-auth registration without one is re-registered. */
@@ -244,13 +269,15 @@ function serviceHostEndpoint(dir: string, space: string, what: string): ServiceH
 }
 
 /** POST one host request to the resolved host with a fresh IdP proof and return the engine's parsed answer. */
-async function postServiceEndpointHost(target: ServiceHostTarget, request: ServiceHostRouteRequest): Promise<ServiceHostResult> {
-  const idpToken = await fetchIdpJwt(target.idpUrl, requireIdpSession(homeCotalDir(), target.idpUrl).token);
+export async function postServiceEndpointHost(target: ServiceHostTarget, request: ServiceHostRouteRequest, home = homeCotalDir(), signal?: AbortSignal): Promise<ServiceHostResult> {
+  const budget = AbortSignal.timeout(30_000);
+  const bounded = signal ? AbortSignal.any([signal, budget]) : budget;
+  const idpToken = await fetchIdpJwt(target.idpUrl, requireIdpSession(home, target.idpUrl).token, bounded);
   const res = await fetch(target.endpoint, {
     method: "POST", redirect: "manual",
     headers: { "content-type": "application/json", ...(target.authorization !== undefined ? { authorization: target.authorization } : {}) },
     body: JSON.stringify({ idpToken, request }),
-    signal: AbortSignal.timeout(30_000),
+    signal: bounded,
   });
   if (res.status >= 300 && res.status < 400) throw new Error(`the service endpoint host answered ${res.status} with a redirect - redirects are refused`);
   const body = (await res.json().catch(() => ({}))) as { error?: unknown };

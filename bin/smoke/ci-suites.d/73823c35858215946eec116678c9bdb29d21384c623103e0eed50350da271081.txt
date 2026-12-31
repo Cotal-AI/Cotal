@@ -1,0 +1,6 @@
+# Triaged 2026-12-01, when the UNGATED entry reading "BROKEN: never executed" hit its recheckBy date.
+# Ran it alone in a private home on current main: backup conservation live smoke ok (2 scenarios), 460 s.
+# The suite now ends with the cell-count line the shard runner requires.
+# Gated rather than re-explained, which is the exit the gate asks for and the one that takes the
+# untriaged count down instead of resetting its clock.
+smoke:backup-conservation:live

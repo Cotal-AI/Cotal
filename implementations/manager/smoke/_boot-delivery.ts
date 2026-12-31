@@ -85,17 +85,18 @@ export async function bootDeliveryDaemon(opts: {
   await ep.start();
   const dlvRevision = await ep.acquireDeliveryLease(0);
   await ep.startPlane3((owner, lifecycleUid) => ep.aclForOwner(owner, lifecycleUid), {
-    evictPrincipal: async (principal) => {
+    evictPrincipal: async (principal, connections) => {
       await opts.onEvict?.([principal]);
-      return evictDeniedPrincipalWithCreds({
-        servers, observerCreds, evictorCreds, accountId: auth.account.pub, principal,
-        options: { maxVerifyRounds: 12 },
+      const result = await evictDeniedPrincipalWithCreds({
+        servers, tls: false, observerCreds, evictorCreds, accountId: auth.account.pub, principal,
+        options: { maxVerifyRounds: 12, ...(connections !== undefined ? { connections } : {}) },
       });
+      return { ...result, ...(connections !== undefined ? { connections: connections.map((target) => ({ ...target })) } : {}) };
     },
     evictPrincipals: async (principals) => {
       await opts.onEvict?.(principals);
       return evictDeniedPrincipalsWithCreds({
-        servers, observerCreds, evictorCreds, accountId: auth.account.pub, principals,
+        servers, tls: false, observerCreds, evictorCreds, accountId: auth.account.pub, principals,
         options: { maxVerifyRounds: 12 },
       });
     },

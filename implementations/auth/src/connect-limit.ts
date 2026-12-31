@@ -7,6 +7,8 @@
  * refuse a bearer whose connects would be refused.
  */
 
+import { IssuanceFenced } from "./release-policy.js";
+
 /** Connects per minute each bucket allows, as a burst and as a sustained rate. */
 export interface ConnectLimits {
   /** One actor of one owner (`owner.actor`). */
@@ -40,6 +42,7 @@ const SWEEP_FLOOR = 4096;
 export class ConnectLimiter {
   readonly limits: ConnectLimits;
   private readonly buckets = new Map<string, { tokens: number; at: number }>();
+  private readonly fences = new Map<string, number>();
   private sweepAt = SWEEP_FLOOR;
 
   constructor(limits: Partial<ConnectLimits> = {}) {
@@ -56,9 +59,50 @@ export class ConnectLimiter {
     if (this.buckets.size > this.sweepAt) this.sweep(now);
   }
 
+  /** Return one connect to each bucket this source draws from, never above its allowance. */
+  giveBack(source: ConnectSource, now = Date.now()): void {
+    for (const { key, perMinute } of this.draws(source)) {
+      const current = this.buckets.get(key);
+      if (current !== undefined) this.buckets.set(key, { tokens: Math.min(perMinute, refilled(current, perMinute, now) + 1), at: now });
+    }
+  }
+
   /** Refuse as {@link take} would, spending nothing. */
   check(source: ConnectSource, now = Date.now()): void {
     this.refuseIfShort(this.draws(source), now);
+  }
+
+  /** Cool down only the actor whose issuance was fenced. The wait runs on a clock that cannot step back. */
+  fence(source: ConnectSource, seconds: number, now = performance.now()): void {
+    if ("host" in source) return;
+    const key = `${source.owner}.${source.actor}`;
+    const until = now + seconds * 1000;
+    if ((this.fences.get(key) ?? 0) >= until) return;
+    this.fences.delete(key);
+    if (this.fences.size >= SWEEP_FLOOR) for (const [other, end] of this.fences) if (end <= now) this.fences.delete(other);
+    // An evicted client reads the policy again and is fenced there if the change is still open.
+    if (this.fences.size >= SWEEP_FLOOR) this.fences.delete(this.fences.keys().next().value!);
+    this.fences.set(key, until);
+  }
+
+  /** Remember a fresh issuance fence; propagate the original refusal to the caller. */
+  rememberFence(source: ConnectSource, error: unknown): never {
+    if (error instanceof IssuanceFenced) this.fence(source, error.retryAfterSeconds);
+    throw error;
+  }
+
+  /** Check only after the caller has verified the principal's bearer or secret. */
+  checkFence(source: Exclude<ConnectSource, { host: string }>, now = performance.now()): void {
+    const key = `${source.owner}.${source.actor}`, until = this.fences.get(key);
+    if (until === undefined) return;
+    if (now < until) throw new IssuanceFenced();
+    this.fences.delete(key);
+  }
+
+  /** {@link checkFence}, then {@link check}. */
+  checkVerified(source: Exclude<ConnectSource, { host: string }>): void {
+    this.checkFence(source);
+    this.check(source);
   }
 
   private draws(source: ConnectSource): Draw[] {

@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import { spawnSync, existsSync, mkdtempSync, symlinkSync, tmpdir, join, REPO, BIN, bootArgs, check, cotal, HOST_ENV, freshCfg, seedDir, readJson, track, finishScenario } from "./harness.js";
 
 try {

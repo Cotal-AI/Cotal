@@ -17,7 +17,17 @@ export function subscribeFrame(token: string, version = CONTROL_PROTOCOL_VERSION
   return JSON.stringify({ t: "subscribe", token: derived }) + "\n";
 }
 
-/** Send the subscribe for control key `token` on a connected socket; resolves once it is written. */
+/** Send the subscribe for control key `token` on a connected socket; resolves once it is written. From then on
+ *  the connection answers, as the adapter of an idle gateway does, that there is room for each message. */
 export function openBridge(sock: Socket, token: string): Promise<void> {
+  let rest = "";
+  sock.on("data", (chunk: Buffer | string) => {
+    const lines = (rest + String(chunk)).split("\n");
+    rest = lines.pop()!;
+    for (const line of lines) {
+      const frame = JSON.parse(line) as { t: string; id: string };
+      if (frame.t === "room") sock.write(JSON.stringify({ t: "answer", id: frame.id, ok: true, data: { chat: "", turn: false, next: false } }) + "\n");
+    }
+  });
   return new Promise((resolve) => sock.write(subscribeFrame(token), () => resolve()));
 }

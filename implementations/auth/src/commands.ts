@@ -11,7 +11,7 @@ import { SERVICE_ENDPOINT_USAGE, serviceEndpointHostCall, type ServiceEndpointVa
  */
 import * as prompts from "@clack/prompts";
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidChannel, assertValidOwnerToken, assertValidRole, registry, resolveAuthProvider, resolveSpaceCatalogConsumer, type Command, type FlagSpec, type ParsedArgs, type SecretStore, type Subcommand } from "@cotal-ai/core";
-import { CommandFailure, resolvePreference, STORE_CONTENTS, storeContentsText, credentialMintFlags, validateCredentialMintArguments, validateCredentialRevokeArguments, exportSpaceSigner, signerExportFlags, validateSignerExportInput, inputDisabledByFlag, isWorkspaceTargetError, resolveMeshTarget, targetErrorCode, spaceFlag, isCommandFailure, oneLine, boundedValue, SHOWN_VALUE_MAX, jsonFlag, plainFlag, presentationOf, renderReport, writeResult, findCotalRoot, getSpaceAuth, homeCotalDir, keptCatalogCredentials, loadMeshes, removeCatalogAccount, untilInputEnds, userAuthStateDir, deprecatedDaemonEntry, workspaceErrorParts, workspaceSecretStore, type CredentialAction, type MeshEntry, type MeshTarget, type RefusalCode } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, computerRecordNotice, resolvePreference, STORE_CONTENTS, storeContentsText, credentialMintFlags, validateCredentialMintArguments, validateCredentialRevokeArguments, exportSpaceSigner, signerExportFlags, validateSignerExportInput, inputDisabledByFlag, isWorkspaceTargetError, resolveMeshTarget, targetErrorCode, spaceFlag, isCommandFailure, oneLine, boundedValue, SHOWN_VALUE_MAX, jsonFlag, plainFlag, presentationOf, renderReport, writeResult, findCotalRoot, getSpaceAuth, homeCotalDir, keptCatalogCredentials, loadMeshes, removeCatalogAccount, untilInputEnds, userAuthStateDir, deprecatedDaemonEntry, workspaceErrorParts, workspaceSecretStore, type ComputerRecordOutcome, type CredentialAction, type MeshEntry, type MeshTarget, type RefusalCode } from "@cotal-ai/workspace";
 import {
   type DeviceLoginPrompt,
   stageIdpSession,
@@ -20,22 +20,29 @@ import {
   signedInMachineAccounts,
   deleteIdpSpaceCatalog,
   establishIdpSession,
+  IdpDeviceApprovalDeniedError,
+  IdpDeviceAuthorizationRefusedError,
+  IdpDeviceCodeExpiredError,
+  IdpSessionRejectedError,
   IdpUnreachableError,
   listIdpAccounts,
   normalizeIdpUrl,
 } from "./login.js";
+import { mcpAfterSignIn } from "./kept-sign-ins.js";
 import { refreshServiceSessions } from "./service-sessions.js";
-import { signOutIdpSession } from "./logout.js";
+import { conversationLogoutWarnings, previousAccountConversationsNotice, retryConversationCleanup, signOutIdpSession } from "./logout.js";
 import { inspectHandleFile } from "./handle-inspect.js";
+import { inspectHandleFileOnline } from "./handle-verification.js";
 import { checkedEviction } from "./barrier-evict.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { withDeliveryAdminEndpoint } from "./delivery-admin.js";
 import { findInteractiveActor, findManagedActor, loadActorLedger, withManagedGrantTransaction, type ActorRow } from "./ledger.js";
+import { unsupportedEventReads } from "./managed-event-reads.js";
 import { INTERACTIVE_RETIRE_PATH } from "./service.js";
 import { runAuthService } from "./service-host.js";
 import { loadAuthServiceInfo, loadOwnerSecret, loadPinnedIdp } from "./store.js";
 
-import { isDiscoveryName, resolveDiscoveryLogin, resolveNativeMigration, COTAL_CLOUD_IDP, cloudAuthUrl, openLoginBrowser, readCurrent, setAdoptedCurrent } from "@cotal-ai/workspace";
+import { isDiscoveryName, resolveDiscoveryLogin, resolveNativeMigration, COTAL_CLOUD_IDP, cloudAuthUrl, openLoginBrowser, readCurrent, recordOperationContext, recordOperationWarning, setAdoptedCurrent } from "@cotal-ai/workspace";
 
 const DEFAULT_CLIENT_ID = "cotal-cli";
 
@@ -49,6 +56,17 @@ async function legibly(fn: () => Promise<void>, failure?: () => CommandFailure):
     if (isCommandFailure(e)) throw e;
     if (failure) throw failure();
     console.error(e instanceof Error ? e.message : String(e));
+    const denied = e instanceof IdpDeviceApprovalDeniedError;
+    const authorizationRefused = e instanceof IdpDeviceAuthorizationRefusedError;
+    if (authorizationRefused || denied || e instanceof IdpDeviceCodeExpiredError) {
+      recordOperationContext({ reportedFailure: authorizationRefused
+        ? { outcome: "failed", code: "OPERATION_FAILED", diagnostic: "the provider refused to start device authorization" }
+        : { outcome: "refused", code: denied ? "PERMISSION_DENIED" : "AUTH_REQUIRED",
+            diagnostic: denied ? "the device approval was denied" : "the device code expired before approval" },
+      });
+      process.exitCode = 1;
+      return;
+    }
     process.exit(1);
   }
 }
@@ -84,6 +102,7 @@ async function retireInteractiveActorLifecycle(
   try {
     response = await fetch(`${service.url}${INTERACTIVE_RETIRE_PATH}`, {
       method: "POST",
+      redirect: "manual",
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${service.cap}`,
@@ -98,6 +117,8 @@ async function retireInteractiveActorLifecycle(
       throw notRun("DEPENDENCY_UNAVAILABLE", `the auth service at ${service.url} refused the connection`, "restart the stack with `cotal up`, then retry");
     throw mayHaveRun(`its lifecycle retirement request failed (${error instanceof Error ? error.message : String(error)})`);
   }
+  if (response.status >= 300 && response.status < 400)
+    throw mayHaveRun(`the auth service's lifecycle retirement endpoint answered ${response.status} with redirect Location ${JSON.stringify(response.headers.get("location") ?? "")} - redirects are refused`);
   const body = await readAuthResponseJson(response, `the auth service's lifecycle retirement endpoint at ${service.url}${INTERACTIVE_RETIRE_PATH}`)
     .catch((error: unknown) => { throw mayHaveRun(error instanceof Error ? error.message : String(error)); }) as { error?: string; outcome?: unknown; retired?: unknown; lifecycleUid?: unknown; alreadyRetired?: unknown };
   if (!response.ok) {
@@ -113,8 +134,9 @@ async function retireInteractiveActorLifecycle(
   return body.retired && body.alreadyRetired !== true;
 }
 
-function canChooseAccount(): boolean {
-  return Boolean(process.stdin.isTTY && process.stdout.isTTY) && !inputDisabledByFlag() && process.env.COTAL_NO_PROMPT !== "1";
+function canChooseAccount(allowJson = false): boolean {
+  const tty = Boolean(process.stdin.isTTY && (process.stdout.isTTY || (allowJson && process.stderr.isTTY)));
+  return tty && !inputDisabledByFlag() && process.env.COTAL_NO_PROMPT !== "1";
 }
 
 function validateAccountArguments(args: ParsedArgs, mode: "login" | "logout"): void {
@@ -232,6 +254,14 @@ async function runNativeMigration(args: ParsedArgs, from: string): Promise<void>
   console.log(`Migrated ${entries.length} registered spaces to ${idp}. Legacy sessions and authority records were retained. No manager service sessions were refreshed.`);
 }
 
+/** A refresh of the account's spaces that failed after the sign-in was saved, with its own reason and remedy.
+ *  An unclassified reason can name processes and files, so it is a detail, which telemetry doesn't send. */
+function refreshFailed(error: unknown, idp: string): CommandFailure {
+  const saved = "the sign-in was saved, and then the refresh of your spaces failed";
+  if (isCommandFailure(error)) return new CommandFailure("partial", "OPERATION_PARTIAL", `${saved}: ${error.message}`, { target: error.target ?? { idp }, remedy: error.remedy, native: error.native });
+  return new CommandFailure("partial", "OPERATION_PARTIAL", saved, { target: { idp }, remedy: `run ${codeSpan("cotal sync")} to try the refresh again`, native: { detail: error instanceof Error ? error.message : String(error) } });
+}
+
 async function runLogin(args: ParsedArgs): Promise<void> {
   const values = args.values as { idp?: string; "client-id"?: string };
   validateAccountArguments(args, "login");
@@ -266,7 +296,9 @@ async function runLogin(args: ParsedArgs): Promise<void> {
       throw error;
     });
     const skippedServices: string[] = [];
+    await retryConversationCleanup(homeCotalDir(), idp, session);
     const refreshedServices = refreshServiceSessions(homeCotalDir(), idp, session, skippedServices);
+    const mcpNote = mcpAfterSignIn(previousSub !== undefined);
     const provider = resolveAuthProvider();
     let credentialsKept: ReturnType<typeof removeCatalogAccount>["credentialsKept"] = [];
     if (previousSub) {
@@ -274,11 +306,23 @@ async function runLogin(args: ParsedArgs): Promise<void> {
       credentialsKept = switched.credentialsKept;
       if (switched.removed.length)
         console.log(`Removed the previous account's discovered spaces: ${switched.removed.join(", ")}. No replacement was selected automatically.`);
+      const remainingConversations = previousAccountConversationsNotice(homeCotalDir(), idp, previousSub);
+      if (remainingConversations) console.log(remainingConversations);
     }
     let discovered: MeshEntry[] = [];
     if (provider.hasSpaceCatalog?.({ dir: homeCotalDir(), idpUrl: idp, sub })) {
       const consumer = resolveSpaceCatalogConsumer();
-      const results = await provider.syncSpaceCatalogAfterLogin?.({ dir: homeCotalDir(), idpUrl: idp, validate: consumer.validate, apply: consumer.apply }) ?? [];
+      const results = await provider.syncSpaceCatalogAfterLogin?.({ dir: homeCotalDir(), idpUrl: idp, validate: consumer.validate, apply: consumer.apply }).catch((error: unknown) => {
+        // This failure ends the login, so what the report below would have said is named beside it.
+        if (mcpNote) recordOperationWarning({ code: "OPERATION_PARTIAL", target: { idp }, message: mcpNote });
+        if (credentialsKept.length) {
+          const { message, remedy } = keptCatalogCredentials(credentialsKept);
+          recordOperationWarning({ code: "OPERATION_PARTIAL", target: { idp }, message: oneLine(`${message}; ${remedy}`) });
+        }
+        // A session the provider rejects, or one that was signed out meanwhile, needs another sign-in.
+        if (error instanceof IdpSessionRejectedError || (isCommandFailure(error) && error.code === "AUTH_REQUIRED")) throw error;
+        throw refreshFailed(error, idp);
+      }) ?? [];
       const owners = new Set(results.map((r) => r.account.ownerKey));
       discovered = loadMeshes().filter((m) => m.origin === "catalog" && owners.has(m.catalogOwner ?? "")).sort((a, b) => a.space.localeCompare(b.space));
     }
@@ -307,6 +351,7 @@ async function runLogin(args: ParsedArgs): Promise<void> {
       ] },
       ...(refreshedServices.length ? [{ title: "Manager services signed in", blocks: [{ kind: "lines" as const, lines: refreshedServices.map(service => `Signed in ${oneLine(service)} with the same approval.`) }] }] : []),
       ...(skippedServices.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: skippedServices }] }] : []),
+      ...(mcpNote ? [{ title: "MCP servers from Cloud", blocks: [{ kind: "lines" as const, lines: [mcpNote] }] }] : []),
       ...(discovered.length ? [{ title: "Your spaces", blocks: [{ kind: "fields" as const, rows: discovered.map((m): [string, string] => [m.space, [m.catalogName ?? m.space, m.catalogRole].filter(Boolean).join(" · ")]) }] }] : []),
       ...(selected ? [{ title: "Selected space", blocks: [{ kind: "lines" as const, lines: [`Selected ${oneLine(selected)}. Change it with \`cotal use <name>\`.`] }] }] : []),
       { title: "Next", blocks: [{ kind: "commands", items: selected
@@ -323,7 +368,83 @@ async function runLogin(args: ParsedArgs): Promise<void> {
   });
 }
 
-const DAEMON_SIGN_OUT_NOTICE = "A connected daemon stays connected on the computer's own service proof, not the human session. To end it, run `cotal daemon service-disconnect --space <space>` on this computer, or remove the computer in the dashboard.";
+type DaemonLogoutAgent = { readonly space: string; readonly name: string; readonly application: string };
+type LogoutMode = "ordinary" | "local" | "local-only";
+type LogoutAccount = { kind: "signed-in"; owner: string } | { kind: "absent" };
+interface LogoutReview {
+  kind: "logout-review";
+  idp: string;
+  mode: LogoutMode;
+  account: LogoutAccount;
+  spaces: { space: string; agents: { id: string; name: string; application: string }[] | null }[];
+}
+type ReviewedLogout = Pick<LogoutReview, "idp" | "mode" | "account"> & {
+  spaces: { space: string; agents: string[] | null }[];
+};
+type DaemonLogoutOutcome =
+  | { readonly handled: false }
+  | { readonly handled: true; readonly result: Awaited<ReturnType<typeof signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[]; readonly computerRecord?: ComputerRecordOutcome } }
+  | { readonly handled: true; readonly needsConfirm: true; readonly agents: readonly DaemonLogoutAgent[] };
+
+export interface DaemonLogoutCoordinator {
+  readonly kind: "daemon-logout";
+  readonly name: "default";
+  review(opts: { idp: string; local: boolean }): Promise<LogoutReview | undefined>;
+  logout(opts: { idp: string; local: boolean; stopAgents: boolean; reviewed?: ReviewedLogout }): Promise<DaemonLogoutOutcome>;
+}
+
+function showLogoutReview(review: LogoutReview): string {
+  const sections: string[] = [];
+  for (const { space, agents } of review.spaces) {
+    if (agents === null) sections.push(`  ${oneLine(space)}: running agents could not be listed and may stop`);
+    else for (const agent of agents) sections.push(`  ${oneLine(space)}: ${oneLine(agent.name)} (${oneLine(agent.application)}, lifecycle ${oneLine(agent.id)})`);
+  }
+  return sections.length ? ["Signing out will stop these agents:", ...sections].join("\n") : "No running agents will stop.";
+}
+
+function reviewedLogout({ idp, mode, account, spaces }: LogoutReview): ReviewedLogout {
+  return { idp, mode, account, spaces: spaces.map(({ space, agents }) => ({ space, agents: agents?.map(agent => agent.id) ?? null })) };
+}
+
+async function submitReviewedLogout(coordinator: DaemonLogoutCoordinator, target: { idp: string; local: boolean }, review: LogoutReview) {
+  try {
+    return await coordinator.logout({ ...target, stopAgents: true, reviewed: reviewedLogout(review) });
+  } catch (error) {
+    if (!(error instanceof CommandFailure) || error.native?.code !== "REVIEW_REQUIRED") throw error;
+    const fresh = (error.native.detail as { review?: LogoutReview } | undefined)?.review;
+    throw new CommandFailure("refused", error.code, [error.message, ...(fresh ? [showLogoutReview(fresh)] : []), "Run it again to review the current list."].join("\n"), {
+      target: { idp: target.idp }, native: error.native,
+    });
+  }
+}
+
+export function renderLogoutResult(
+  presentation: ReturnType<typeof presentationOf>,
+  idp: string,
+  local: boolean,
+  result: Awaited<ReturnType<typeof signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[]; readonly skippedServices?: readonly string[]; readonly computerRecord?: ComputerRecordOutcome },
+): void {
+  if ("localLogin" in result) {
+    writeResult(presentation, { command: "logout", target: { idp }, result, noOp: !result.disconnectedSpaces?.length && !result.skippedServices?.length }, () => ({ sections: [{ title: "No cached sign-in", blocks: [{ kind: "fields", rows: [["Provider", idp], ...(result.disconnectedSpaces?.length ? [["Spaces disconnected", result.disconnectedSpaces.join(", ")] as [string, string]] : [])] }, { kind: "lines", lines: [{ text: "No local session was found. Other server sessions were not checked or revoked.", tone: "hint" }] }] }, ...(result.skippedServices?.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: [...result.skippedServices] }] }] : [])] }));
+    return;
+  }
+  const { localLoginCleared } = result;
+  const title = localLoginCleared ? (local ? "Signed out on this computer" : "Signed out") : "Newer sign-in kept";
+  const conversationWarnings = conversationLogoutWarnings(result), recordNotice = computerRecordNotice(result.computerRecord);
+  writeResult(presentation, { command: "logout", target: { idp }, result }, (data) => ({ sections: [
+    { title, blocks: [{ kind: "fields", rows: [
+      ["Provider", idp],
+      ["Provider session", local ? { text: "not contacted; it stays valid until it expires or is revoked at the provider", tone: "waiting" } : { text: localLoginCleared ? "revoked" : "previous session revoked", tone: "ok" }],
+      ["Local login", localLoginCleared ? "cleared" : "kept"],
+      ...(data.disconnectedSpaces?.length ? [["Spaces disconnected", data.disconnectedSpaces.join(", ")] as [string, string]] : []),
+      ["Spaces removed from this computer", String(data.removedRegistrations.length)],
+    ] }, ...(localLoginCleared ? [{ kind: "lines" as const, lines: [{ text: "Sign in again to use this computer from your spaces.", tone: "hint" as const }] }] : [])] },
+    ...(data.skippedServices.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: data.skippedServices }] }] : []),
+    ...(conversationWarnings.length ? [{ title: "Conversation retirements not confirmed", blocks: [{ kind: "lines" as const, lines: conversationWarnings }] }] : []),
+    ...(recordNotice ? [{ title: "This computer's record", blocks: [{ kind: "lines" as const, lines: [recordNotice] }] }] : []),
+    ...(localLoginCleared ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: "cotal login", description: "Sign in deliberately when needed" }] }] }] : []),
+  ] }));
+}
 
 async function runLogout(args: ParsedArgs): Promise<void> {
   validateAccountArguments(args, "logout");
@@ -334,16 +455,53 @@ async function runLogout(args: ParsedArgs): Promise<void> {
     return;
   }
   const local = args.values.local === true;
-  const result = await signOutIdpSession({ dir: homeCotalDir(), idp, local });
-  if ("localLogin" in result) {
-    writeResult(presentation, { command: "logout", target: { idp }, result: { kind: "logout", localLogin: "absent", serverRevoked: null, daemonNotice: DAEMON_SIGN_OUT_NOTICE }, noOp: true }, () => ({ sections: [{ title: "No cached sign-in", blocks: [{ kind: "fields", rows: [["Provider", idp]] }, { kind: "lines", lines: [{ text: "No local session was found. Other server sessions were not checked or revoked.", tone: "hint" }, { text: DAEMON_SIGN_OUT_NOTICE, tone: "hint" }] }] }] }));
-    return;
+  if (registry.has("daemon-logout", "default")) {
+    const coordinator = registry.resolve<DaemonLogoutCoordinator>("daemon-logout", "default");
+    const target = { idp, local };
+    const flagged = args.values["stop-agents"] === true;
+    const review = flagged ? await coordinator.review(target) : undefined;
+    if (review) (presentation === "json" ? console.error : console.log)(showLogoutReview(review));
+    let outcome: DaemonLogoutOutcome = flagged
+      ? review ? await submitReviewedLogout(coordinator, target, review) : { handled: false }
+      : await coordinator.logout({ ...target, stopAgents: false });
+    if (outcome.handled && "needsConfirm" in outcome) {
+      const runningAgents = outcome.agents;
+      const names = runningAgents.map(a => `${oneLine(a.name)} (${oneLine(a.space)})`).join(", ");
+      const flagCmd = idp === COTAL_CLOUD_IDP ? `cotal logout${local ? " --local" : ""} --stop-agents` : `cotal logout --idp ${idp}${local ? " --local" : ""} --stop-agents`;
+      if (!canChooseAccount(presentation === "json")) {
+        throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${runningAgents.length === 1 ? "1 agent is" : `${runningAgents.length} agents are`} running on this computer (${names}). Sign-out stopped before changing anything`, {
+          target: { idp },
+          native: { code: "AGENTS_RUNNING", detail: { agents: runningAgents } },
+          remedy: `stop ${runningAgents.length === 1 ? "it" : "them"} first, or run \`${flagCmd}\` to stop ${runningAgents.length === 1 ? "it" : "them"} and sign out`,
+        });
+      }
+      const current = await coordinator.review(target);
+      if (!current) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Cotal couldn't review the agents on this computer. Run it again.", { target: { idp } });
+      console.log(showLogoutReview(current));
+      const confirmed = await untilInputEnds(signal => prompts.confirm({
+        message: "Sign out this computer?",
+        initialValue: false,
+        output: presentation === "json" ? process.stderr : process.stdout,
+        signal,
+      }));
+      if (prompts.isCancel(confirmed) || confirmed !== true) {
+        writeResult(presentation, { command: "logout", target: { idp }, result: { kind: "logout", cancelled: true, serverRevoked: null }, noOp: true }, () => ({ sections: [{ title: "Sign-out cancelled", blocks: [{ kind: "lines", lines: ["Sign-out cancelled. Running agents, space connections and your sign-in were not changed."] }] }] }));
+        return;
+      }
+      outcome = await submitReviewedLogout(coordinator, target, current);
+    }
+    if (outcome.handled && "result" in outcome) {
+      renderLogoutResult(presentation, idp, local, outcome.result);
+      return;
+    }
   }
-  writeResult(presentation, { command: "logout", target: { idp }, result: { ...result, daemonNotice: DAEMON_SIGN_OUT_NOTICE } }, (result) => ({ sections: [
-    { title: local ? "Signed out on this machine" : "Signed out", blocks: [{ kind: "fields", rows: [["Provider", idp], ["Provider session", local ? { text: "not contacted; it stays valid until it expires or is revoked at the provider", tone: "waiting" } : { text: "revoked", tone: "ok" }], ["Local login", "cleared"], ["Discovered spaces removed", String(result.removedRegistrations.length)]] }, { kind: "lines", lines: [{ text: "This does not claim that independently running agents or other provider sessions were stopped.", tone: "hint" }, { text: result.daemonNotice, tone: "hint" }] }] },
-    ...(result.skippedServices.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: result.skippedServices }] }] : []),
-    { title: "Next", blocks: [{ kind: "commands", items: [{ command: "cotal login", description: "Sign in deliberately when needed" }] }] },
-  ] }));
+  const result = await signOutIdpSession({
+    dir: homeCotalDir(), idp, local,
+    onCredentialKept: ({ path, reason }) => recordOperationWarning({
+      code: "OPERATION_PARTIAL", target: { idp }, message: `Signed out, but could not delete the sentinel credential at ${oneLine(String(path))}: ${oneLine(reason)}.`,
+    }, { echo: presentation !== "json" }),
+  });
+  renderLogoutResult(presentation, idp, local, result);
 }
 
 /** The space-scoped provider state the `actor` commands operate on, at the target
@@ -386,7 +544,7 @@ async function resolveGrantOwner(
 
 /** The two explicit shapes of a grant in either spelling, printed by its usage refusal. */
 const grantForms = (command: "auth" | "actor"): string =>
-  `cotal ${command} grant <actor> --sub <IdP subject> --full   (all channels, scope spawn,run,role:default; a named flag still overrides its field), or cotal ${command} grant <actor> --sub <IdP subject> --scope a,b --allow-subscribe a,b --allow-publish a,b   ('' = none, e.g. --scope '' --allow-subscribe general --allow-publish ''). [--role r] [--label l]`;
+  `cotal ${command} grant <actor> --sub <IdP subject> --full   (all channels, scope spawn,run,tags,artifacts,role:default; a named flag still overrides its field), or cotal ${command} grant <actor> --sub <IdP subject> --scope a,b --allow-subscribe a,b --allow-publish a,b   ('' = none, e.g. --scope '' --allow-subscribe general --allow-publish ''). [--role r] [--label l]`;
 
 /** The grant verbs of each spelling. */
 const grantUsage = (command: "auth" | "actor"): string =>
@@ -423,8 +581,18 @@ async function evictRevokedPrincipal(space: string, principal: string, rootOverr
   }
 }
 
-function publicActor(row: ActorRow & { kind?: string }) {
-  return { owner: row.owner, actor: row.actor, kind: row.kind, role: row.role ?? null, label: row.label ?? null, parent: row.parent ?? null, scope: row.scope, allowSubscribe: row.allowSubscribe, allowPublish: row.allowPublish };
+function publicActor(row: ActorRow & { kind?: string }, activityOnlySubscribe: string[] = []) {
+  return { owner: row.owner, actor: row.actor, kind: row.kind, role: row.role ?? null, label: row.label ?? null, parent: row.parent ?? null, scope: row.scope, allowSubscribe: row.allowSubscribe, allowPublish: row.allowPublish,
+    ...(row.channelProfile === "service-checked" ? { channelProfile: row.channelProfile } : {}),
+    ...(activityOnlySubscribe.length ? { activityOnlySubscribe } : {}) };
+}
+
+function listedActors(dir: string, owner?: string) {
+  const rows = loadActorLedger(dir, { includeUnconfirmedServiceChecked: true });
+  const byPrincipal = new Map<string, ActorRow>(rows.map(row => [`${row.owner}.${row.actor}`, row] as const));
+  return rows.filter(row => owner === undefined || row.owner === owner)
+    .sort((a, b) => (a.owner + a.actor).localeCompare(b.owner + b.actor))
+    .map(row => publicActor(row, row.kind === "managed-agent" ? unsupportedEventReads((owner, actor) => byPrincipal.get(`${owner}.${actor}`), row) : []));
 }
 
 /** The ledger rows of one IdP subject, as `--sub` names them: the ledger keeps no subject, so the
@@ -433,10 +601,14 @@ type SubjectRows = { subject: string; owner: string };
 
 function grantView(space: string, rows: readonly ReturnType<typeof publicActor>[], only?: SubjectRows) {
   const title = only ? `Rows for ${oneLine(boundedValue(only.subject, SHOWN_VALUE_MAX))} (owner ${only.owner})` : "Recorded actor grants";
+  const serviceChecked = rows.filter(row => row.channelProfile === "service-checked");
+  const reads = (row: ReturnType<typeof publicActor>) => row.allowSubscribe
+    .map(channel => row.activityOnlySubscribe?.includes(channel) ? `${channel} (activity only)` : channel).join(", ") || "none";
   return { sections: [{ title, blocks: [
     { kind: "fields" as const, rows: [["Space", space], ["Source", "local authoritative actor ledger"]] as [string, string][] },
+    { kind: "lines" as const, lines: [`Service-checked grants: ${serviceChecked.length}`, ...serviceChecked.map(row => `${row.owner}.${row.actor}`)] },
     // A re-grant replaces the whole row, so every field it must spell again is shown.
-    rows.length ? { kind: "table" as const, columns: [{ key: "principal", label: "Principal" }, { key: "kind", label: "Kind" }, { key: "scope", label: "Capabilities" }, { key: "read", label: "May read" }, { key: "post", label: "May post" }, { key: "role", label: "Role" }, { key: "label", label: "Label" }, { key: "parent", label: "Parent" }], rows: rows.map((row) => ({ principal: `${row.owner}.${row.actor}`, kind: row.kind ?? "not recorded", scope: row.scope.join(", ") || "none", read: row.allowSubscribe.join(", ") || "none", post: row.allowPublish.join(", ") || "none", role: row.role ?? "none", label: row.label ?? "none", parent: row.parent ?? "none" })) } : { kind: "lines" as const, lines: [only ? "No rows for this owner in this authoritative ledger snapshot." : "No rows in this authoritative ledger snapshot."] },
+    rows.length ? { kind: "table" as const, columns: [{ key: "principal", label: "Principal" }, { key: "kind", label: "Kind" }, { key: "scope", label: "Capabilities" }, { key: "read", label: "May read" }, { key: "post", label: "May post" }, { key: "role", label: "Role" }, { key: "label", label: "Label" }, { key: "parent", label: "Parent" }], rows: rows.map((row) => ({ principal: `${row.owner}.${row.actor}`, kind: row.kind ?? "not recorded", scope: row.scope.join(", ") || "none", read: reads(row), post: row.allowPublish.join(", ") || "none", role: row.role ?? "none", label: row.label ?? "none", parent: row.parent ?? "none" })) } : { kind: "lines" as const, lines: [only ? "No rows for this owner in this authoritative ledger snapshot." : "No rows in this authoritative ledger snapshot."] },
     { kind: "lines" as const, lines: [{ text: "Recorded grants are not proof of current connections, task progress or the authority of a cached account session.", tone: "hint" as const }] },
   ] }] };
 }
@@ -482,22 +654,33 @@ function validateServiceEndpointArguments(args: ParsedArgs): void {
   }
 }
 
-/** `cotal service-endpoint`: one host request ({@link serviceEndpointHostCall}) at the resolved
- *  local authority root, and its answer rendered. */
+/** Render the host answer and any supplemental diagnostics for human output. */
 async function runServiceEndpoint(args: ParsedArgs, target: AuthTarget): Promise<void> {
   const { dir, space } = actorState(target);
   const presentation = presentationOf(args.values);
   await legibly(async () => {
-    const call = await serviceEndpointHostCall(dir, space, args.positionals, args.values as ServiceEndpointValues);
+    let diagnosis: string[] = [];
+    const call = await serviceEndpointHostCall(dir, space, args.positionals, args.values as ServiceEndpointValues, presentation === "json" ? undefined : (lines) => { diagnosis = lines; });
     writeResult(presentation, { command: "service-endpoint", target: { space }, result: { kind: "service-endpoint-host", ...call } }, (result) => ({
       space,
       sections: [{ title: `Service endpoint ${result.request}`, blocks: [
         { kind: "fields" as const, rows: [["Space", space], ["Subject", result.subject], ["State", String((result.answer as { state: string }).state)],
+          ...(result.answer.state === "approved" ? [["Root credential expiry at approval", new Date(result.answer.approval.rootExpiresAt * 1000).toJSON() ?? "not displayable"]] : []),
           ...(result.requestId !== undefined ? [["Request id", result.requestId]] : [])] as [string, string][] },
-        { kind: "lines" as const, lines: [...(result.note !== undefined ? [result.note] : []), { text: JSON.stringify(result.answer), tone: "hint" as const }] },
+        { kind: "lines" as const, lines: [...diagnosis, ...(result.note !== undefined ? [result.note] : []), { text: JSON.stringify(result.answer), tone: "hint" as const }] },
       ] }],
     }));
   });
+}
+
+function managedRevokeRemedy(row: ActorRow, space: string): string {
+  const spaceArg = `--space${space.startsWith("-") ? "=" : " "}'${space.replaceAll("'", "'\\''")}'`;
+  switch (row.custody?.kind) {
+    case "local-manager": return codeSpan(`cotal stop ${row.actor} ${spaceArg}`);
+    case "remote-manager": return codeSpan(`cotal stop ${row.actor} --on ${row.custody.instanceId} ${spaceArg}`);
+    case "foreground": return "If this foreground launch is still running, exit it normally. No command revokes a grant left by a killed foreground launch, and the grant does not expire.";
+    default: return "Ask the space operator to identify the launch that owns this grant.";
+  }
 }
 
 /** A grant read or change, `auth grants|grant|revoke` or its `actor list|grant|revoke` spelling, at
@@ -527,8 +710,9 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
       if (!(await loadOwnerSecret(st.store, space)) || !loadPinnedIdp(dir)) throw noLedger(st, "an empty grant list was not inferred");
       // `--sub` derives its owner as a grant does, so a subject's rows are found with no subject stored.
       const only = values.sub === undefined ? undefined : { subject: values.sub, owner: await resolveGrantOwner(st, { sub: values.sub }, "an empty grant list was not inferred") };
-      const items = loadActorLedger(dir).filter((row) => !only || row.owner === only.owner).sort((a, b) => (a.owner + a.actor).localeCompare(b.owner + b.actor)).map(publicActor);
-      writeResult(presentationOf(args.values), { command, target: only ? { space, owner: only.owner } : { space }, result: { kind: "actor-grants", ...only, items } }, (result) => grantView(space, result.items, only));
+      const items = listedActors(dir, only?.owner);
+      const serviceCheckedCount = items.filter(row => row.channelProfile === "service-checked").length;
+      writeResult(presentationOf(args.values), { command, target: only ? { space, owner: only.owner } : { space }, result: { kind: "actor-grants", ...only, items, serviceCheckedCount } }, (result) => grantView(space, result.items, only));
       return;
     }
     if (sub === "grant") {
@@ -546,22 +730,28 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
         retired = await retireInteractiveActorLifecycle(dir, space, current, "re-grant");
       }
       mutationAttempted = true;
+      const managed = current === undefined ? findManagedActor(dir, owner, actor) : undefined;
       const grantRow = {
         owner,
         actor,
-        scope: csv(values.scope, ["spawn", "run", "role:default"]),
+        scope: csv(values.scope, ["spawn", "run", "tags", "artifacts", "role:default"]),
         allowSubscribe: csv(values["allow-subscribe"], [">"]),
         allowPublish: csv(values["allow-publish"], [">"]),
         ...(values.role ? { role: values.role } : {}),
         ...(values.label ? { label: values.label } : {}),
         ...(values.parent ? { parent: values.parent } : {}),
       };
-      // The re-read, the decision and the write are one transaction. The row read before the lock
-      // must still be there: the one whose lifecycle just retired, or no row at all. A grant that
-      // landed while this one waited for the lock is never overwritten.
+      // The re-read, the decision and the write are one transaction. A first grant needs an empty
+      // name, and a re-grant needs the interactive row whose lifecycle just retired. Neither can
+      // overwrite a grant that landed while it waited for the lock.
       const row = withManagedGrantTransaction(dir, (tx) => {
         const read = tx.read(owner, actor);
         if (current === undefined) {
+          if (managed && read?.kind === "managed-agent" && read.lifecycleUid === managed.lifecycleUid
+            && read.tokenHash === managed.tokenHash && read.grantedAt === managed.grantedAt)
+            throw new CommandFailure("refused", "CONFLICT", `"${owner}/${actor}" is a managed agent, and its grant belongs to its spawn lifecycle. Nothing was written.`, {
+              target: { space, owner, actor }, remedy: "Choose an unused actor name for the interactive grant.",
+            });
           if (read !== undefined)
             throw new CommandFailure("refused", "CONFLICT", `cannot grant "${owner}/${actor}": another grant for this actor landed while this one waited; nothing was written`, { target: { space, owner, actor }, remedy: "re-read `cotal actor list`, then retry" });
         } else {
@@ -607,8 +797,13 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
       const owner = await resolveGrantOwner(st, values, "nothing was revoked");
       const current = findInteractiveActor(dir, owner, actor);
       if (!current) {
-        if (findManagedActor(dir, owner, actor))
-          throw new Error(`${owner}.${actor} is a managed agent - its grant lives with its process: stop it if manager-owned (\`cotal stop --name ${actor}\`), or if it was a killed foreground spawn, respawn the same name (\`cotal spawn\`) to rotate the grant`);
+        const managed = findManagedActor(dir, owner, actor);
+        if (managed) {
+          throw new CommandFailure("failed", "OPERATION_FAILED", `"${owner}/${actor}" is a managed agent, and its row belongs to its spawn lifecycle. Nothing was revoked.`, {
+            target: { space, actor },
+            remedy: managedRevokeRemedy(managed, space),
+          });
+        }
         writeResult(presentationOf(args.values), { command, target: { space, owner, actor }, result: { kind: "actor-revoke", revoked: false, liveConnections: "not-checked" }, noOp: true }, () => ({ sections: [{ title: "No grant to revoke", blocks: [{ kind: "fields", rows: [["Principal", `${owner}.${actor}`], ["Space", space]] }, { kind: "lines", lines: ["No interactive grant was found. No live-connection result is implied."] }] }] }));
         return;
       }
@@ -670,8 +865,8 @@ const authCommands: Command[] = [
       { name: "space", type: "string", value: "<s>", description: "space whose ledger to manage (default: the resolved mesh, as for auth grants)" },
       { name: "sub", type: "string", value: "<subject>", description: "the IdP subject (shown by `cotal login`) the actor belongs to; with list, only that subject's rows" },
       { name: "owner", type: "string", value: "<u_…>", description: "the derived owner token (alternative to --sub)" },
-      { name: "full", type: "boolean", description: "grant: the full row - every ACL flag left off takes its wide default (all channels; scope spawn,run,role:default). Without it, grant needs --scope, --allow-subscribe and --allow-publish" },
-      { name: "scope", type: "string", value: "<a,b>", description: "capability scope for the bearer, from admin, run, spawn, supervise and role:<r> (with --full: default spawn,run,role:default; '' = none; spawn = may run agents, role:<r> = may delegate role r)" },
+      { name: "full", type: "boolean", description: "grant: the full row - every ACL flag left off takes its wide default (all channels; scope spawn,run,tags,artifacts,role:default). Without it, grant needs --scope, --allow-subscribe and --allow-publish" },
+      { name: "scope", type: "string", value: "<a,b>", description: "capability scope for the bearer, from admin, agent-apps, agent-apps-account, agent-apps-manage, agent-skills, artifacts, artifacts-read, run, spawn, supervise, tags and role:<r> (with --full: default spawn,run,tags,artifacts,role:default; '' = none; spawn = may run agents, artifacts-read = may open files and not send them, role:<r> = may delegate role r)" },
       { name: "allow-subscribe", type: "string", value: "<a,b>", description: "channel read ACL (with --full: default > = all channels) - the user's envelope: their agents can never read beyond it" },
       { name: "allow-publish", type: "string", value: "<a,b>", description: "channel post ACL (with --full: default > = all channels) - also the envelope for their agents' posting" },
       { name: "role", type: "string", value: "<r>", description: "role (scopes the task-queue consumer)" },
@@ -739,16 +934,17 @@ const authCommands: Command[] = [
     kind: "command",
     name: "logout",
     group: "Identity",
-    summary: "revoke the IdP session and clear the cached login --idp <auth base URL> [--local]",
-    examples: [{ command: "cotal logout --idp <url>", note: "sign out and revoke the session" }, { command: "cotal logout --idp <url> --local", note: "forget the login on this machine only" }],
-    usage: "cotal logout [--idp <auth base URL>] [--local] [--json|--plain]",
+    summary: "disconnect this computer's spaces, revoke the IdP session and clear the cached login",
+    examples: [{ command: "cotal logout", note: "disconnect spaces, sign out and revoke the session" }, { command: "cotal logout --idp <url> --stop-agents", note: "stop running agents on this computer and sign out" }, { command: "cotal logout --idp <url> --local", note: "disconnect spaces and forget the login on this machine only" }],
+    usage: "cotal logout [--idp <auth base URL>] [--stop-agents] [--local] [--json|--plain]",
     prepareMeshTarget: false,
     outputs: ["json", "plain"],
     validate: (args) => validateAccountArguments(args, "logout"),
     flags: [
       jsonFlag, plainFlag,
       { name: "idp", type: "string", value: "<auth base URL>", description: "Auth base URL, e.g. <origin>/api/auth" },
-      { name: "local", type: "boolean", description: "forget this machine's cached login without contacting the provider; its session stays valid until it expires or is revoked there" },
+      { name: "stop-agents", type: "boolean", description: "Stop running agents on this computer for this account's spaces without prompting" },
+      { name: "local", type: "boolean", description: "disconnect this computer's spaces locally and forget its cached login without contacting the provider; the provider session and remote Manager registrations stay until they expire or are removed there" },
     ],
     run: runLogout,
   },
@@ -830,7 +1026,7 @@ function validateGrantUsage(command: "auth" | "actor", mode: string | undefined,
   const values = flags as { owner?: string; sub?: string; role?: string; parent?: string; scope?: string; full?: boolean; "allow-subscribe"?: string; "allow-publish"?: string };
   const problems: string[] = [];
   const omitted = mode === "grant" && !values.full ? (["scope", "allow-subscribe", "allow-publish"] as const).filter((flag) => values[flag] === undefined) : [];
-  if (omitted.length) problems.push(`with ${omitted.map((flag) => `--${flag}`).join(", ")} left off: an omitted flag would be the WIDE default (scope spawn,run,role:default, read '>', post '>')`);
+  if (omitted.length) problems.push(`with ${omitted.map((flag) => `--${flag}`).join(", ")} left off: an omitted flag would be the WIDE default (scope spawn,run,tags,artifacts,role:default, read '>', post '>')`);
   if (values.owner === undefined && values.sub === undefined) problems.push("with no --sub <IdP subject> (shown by `cotal login`) or --owner <u_…> to say whose actor it is");
   else if (values.owner !== undefined && values.sub !== undefined) problems.push("with both --sub and --owner: choose one explicit authority target");
   else if (values.owner === "" || values.sub === "") problems.push("with an empty --sub or --owner");
@@ -864,7 +1060,7 @@ function validateGrantUsage(command: "auth" | "actor", mode: string | undefined,
 
 /** The ledger capabilities a grant's `--scope` may name, besides `role:<role>`: what the auth
  *  service, the manager and the views check a row's scope for. */
-const GRANT_CAPABILITIES = ["admin", "run", "spawn", "supervise"] as const;
+const GRANT_CAPABILITIES = ["admin", "agent-apps", "agent-apps-account", "agent-apps-manage", "agent-skills", "artifacts", "artifacts-read", "run", "spawn", "supervise", "tags"] as const;
 
 function isGrantCapability(scope: string): boolean {
   if ((GRANT_CAPABILITIES as readonly string[]).includes(scope)) return true;
@@ -949,7 +1145,7 @@ async function authGroup(args: ParsedArgs): Promise<void> {
   }
   if (mode === "handle") {
     const online = args.values.space === undefined ? undefined
-      : await (await import("./handle-verification.js")).inspectHandleFileOnline(args.positionals[2]!, String(args.values.space));
+      : await inspectHandleFileOnline(args.positionals[2]!, String(args.values.space));
     const result = online ?? inspectHandleFile(args.positionals[2]!);
     const readerCloseUnconfirmed = online !== undefined && !online.verification.readerClosed;
     writeResult(presentationOf(args.values), { command: "auth handle inspect", target: { path: result.path, ...("space" in result ? { space: result.space } : {}) }, result,

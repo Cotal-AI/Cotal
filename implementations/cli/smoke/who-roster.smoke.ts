@@ -14,30 +14,40 @@
  * Run: pnpm smoke:who-roster
  */
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
+import { encodeUser } from "@nats-io/jwt";
+import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
   CotalEndpoint,
+  channelBucket,
+  PLUGIN_CHANNEL_ROOT,
   createSpaceAuth,
+  credsClaims,
+  credsFromJwt,
+  isPublishPermissionDenied,
   isReachable,
   mintCreds,
   mintLifecycleUid,
   newIdentity,
+  presenceBucket,
   provisionAgent,
   probeConnect,
+  readChannelRegistry,
   registry,
   seedChannelRegistry,
   serverConfig,
   setupSpaceStreams,
 } from "@cotal-ai/core";
 import { createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
-import { authDir, recordMesh, recordPreparedSpace, saveSpaceAuth, setCurrent, userAuthStateDir } from "@cotal-ai/workspace";
+import { agentGrants, authDir, recordMesh, recordPreparedSpace, saveSpaceAuth, setCurrent, userAuthStateDir } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -90,9 +100,15 @@ const redactUrlMarkers = (text: string): string => [urlUser, urlPassword, urlTok
   .reduce((value, marker) => value.replaceAll(marker, "<redacted-synthetic-marker>"), text)
   .replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/gu, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
+// Every scratch root below holds a creds file, and a creds path that crosses a symlink is refused:
+// another local writer could repoint the link. On macOS `tmpdir()` is under `/var/folders` and
+// `/var` is a symlink to `/private/var`, so the suite resolves the physical root once, which is the
+// remedy the refusal itself names. No effect where `tmpdir()` is already physical.
+const tmpRoot = realpathSync(tmpdir());
+
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
-const storeDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+const storeDir = mkdtempSync(join(tmpRoot, SMOKE_BROKER_TOKEN));
 writeFileSync(join(storeDir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port, storeDir: join(storeDir, "js") }));
 const broker = spawn("nats-server", ["-c", join(storeDir, "server.conf")], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(broker, storeDir);
@@ -101,12 +117,12 @@ const releaseBroker = teardownOnSignal(broker, storeDir);
 // Sharing the roster broker instead exercises the resolver's valid address-conflict refusal.
 const recoveryPort = await pickFreePort();
 const recoveryServers = `nats://127.0.0.1:${recoveryPort}`;
-const recoveryStoreDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+const recoveryStoreDir = mkdtempSync(join(tmpRoot, SMOKE_BROKER_TOKEN));
 writeFileSync(join(recoveryStoreDir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port: recoveryPort, storeDir: join(recoveryStoreDir, "js") }));
 const recoveryBroker = spawn("nats-server", ["-c", join(recoveryStoreDir, "server.conf")], { stdio: "ignore" });
 const releaseRecoveryBroker = teardownOnSignal(recoveryBroker, recoveryStoreDir);
 
-const home = mkdtempSync(join(tmpdir(), "cotal-who-home-"));
+const home = mkdtempSync(join(tmpRoot, "cotal-who-home-"));
 const releaseHome = teardownPathOnSignal(home);
 mkdirSync(join(home, ".cotal"), { recursive: true });
 const xdg = join(home, "xdg");
@@ -120,7 +136,7 @@ mkdirSync(join(shell, ".cotal"), { recursive: true });
 
 const cleanEnv: NodeJS.ProcessEnv = { ...process.env, DO_NOT_TRACK: "1" };
 for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_") || key === "FORCE_COLOR" || key === "NO_COLOR") delete cleanEnv[key];
-const isolatedEnv: NodeJS.ProcessEnv = { ...cleanEnv, HOME: home, USERPROFILE: home, TMPDIR: home, COTAL_HOME: join(home, ".cotal"), XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1" };
+const isolatedEnv: NodeJS.ProcessEnv = { ...cleanEnv, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, TMPDIR: home, COTAL_HOME: join(home, ".cotal"), XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1" };
 
 const run = (args: string[], extra: NodeJS.ProcessEnv = {}, preload?: string, timeoutMs = 120_000, cwd = shell): Promise<{ status: number; stdout: string; stderr: string; envelope?: Envelope }> =>
   new Promise((resolve) => {
@@ -236,7 +252,20 @@ try {
       observed?.fault === fault && observed.events.some((e) => e.startsWith("observed ")) && read.status === 4 &&
       read.envelope?.outcome === "partial" && read.envelope.completeness === "partial" &&
       read.envelope.warnings.some((w) => w.code === code), { observed, ...shown(read) });
+    const rows = Object.values(rowsOf(read));
+    check(`a ${fault} roster cannot rule out managers for the seats it saw`,
+      read.envelope?.result?.managers === "unread" && (fault === "unpopulated" ? rows.length === 0 : rows.length > 0 && rows.every((row) => row.managed === null)), shown(read));
   }
+  const presenceIntake = await openTelemetryIntake();
+  const partialPlain = await run(["who", "--space", space, "--plain"], { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: presenceIntake.url, SMOKE_WHO_WATCH_FAULT: "unpopulated", SMOKE_WHO_WATCH_TRACE: join(home, "partial-plain.json") }, faultPreload)
+    .finally(async () => {
+      await presenceIntake.waitForCommand();
+      await new Promise<void>(resolve => presenceIntake.server.close(() => resolve()));
+    });
+  const presenceEvents = presenceIntake.received.filter(row => row.event === "command");
+  check("an incomplete presence read records a fixed diagnostic without local details", presenceEvents.length === 1 && presenceEvents[0]?.errorCode === "OPERATION_PARTIAL" &&
+    presenceEvents[0].errorMessage === "the presence roster could not be read completely" && presenceEvents[0].errorStack === null && !JSON.stringify(presenceIntake.received).includes(space));
+  check("a partial roster with no rows does not declare the space empty", partialPlain.status === 4 && partialPlain.stdout.includes("partial roster has no agent rows") && !partialPlain.stdout.includes("no agents present"), shown(partialPlain));
 
   const diagnosticMarker = "fixture: probe module failed";
   const diagnosticFailure = join(home, "probe-error.mjs");
@@ -267,8 +296,10 @@ try {
     (liveRows.carol?.condition as { code?: string } | null)?.code === "auth" && liveRows.bob?.activity === "reviewing the change" && stamp(liveRows.bob?.activitySince) && liveRows.alice?.activitySince === null,
     { status: live.status, bob: liveRows.bob, carol: liveRows.carol });
   const livePlain = await run(["endpoints", "--plain"]);
+  // The live fixture may outlast the seconds display on a busy host.
   check("the endpoints report words the condition and the ages from those values",
-    livePlain.status === 0 && /carol\s.*idle \(auth for \d+s\) - unchanged for \d+s/.test(livePlain.stdout) && /reviewing the change \(set \d+s ago\)/.test(livePlain.stdout), shown(livePlain));
+    livePlain.status === 0 && /carol\s.*idle \(auth for \d+[smhd]\) - unchanged for \d+[smhd]\b/.test(livePlain.stdout) &&
+    /reviewing the change \(set \d+[smhd] ago\)/.test(livePlain.stdout), shown(livePlain));
   const targetedPresence = await run(["endpoints", "--space", space, "--server", servers, "--plain"]);
   const rosterCommand = /^  (cotal who[^\r\n]*?)(?: {2,}Read the agent roster|$)/m.exec(targetedPresence.stdout)?.[1];
   const rosterRetry = rosterCommand && await run(rosterCommand.split(" ").slice(1));
@@ -276,6 +307,64 @@ try {
     targetedPresence.status === 0 && rosterCommand === `cotal who --plain --space ${space} --server ${servers}` &&
     !!rosterRetry && rosterRetry.status === 0 && rosterRetry.stdout.startsWith(`Mesh: ${space}\n`) && rosterRetry.stdout.includes("bob/reviewer"),
     { presence: shown(targetedPresence), rosterCommand, rosterRetry: rosterRetry && shown(rosterRetry) });
+
+  // Force the watch-backed presence read, and deny the unrelated channel registry at the broker.
+  const watcher = join(home, "endpoint-watcher.creds");
+  const watchIdentity = newIdentity();
+  const { pub, sub } = credsClaims(await mintCreds(auth, watchIdentity, "observer")).nats!;
+  const channelStream = `KV_${channelBucket(space)}`;
+  const signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
+  try {
+    const jwt = await encodeUser("observer", fromPublic(watchIdentity.id), fromPublic(auth.account.pub), {
+      pub: { ...pub, deny: [...(pub?.deny ?? []), `$JS.API.DIRECT.GET.KV_${presenceBucket(space)}`,
+        `$JS.API.STREAM.INFO.${channelStream}`, `$JS.API.CONSUMER.CREATE.${channelStream}.>`] }, sub,
+    }, { signer, exp: Math.floor(Date.now() / 1000) + 600 });
+    writeFileSync(watcher, credsFromJwt(jwt, watchIdentity), { mode: 0o600 });
+  } finally { signer.clear(); }
+  let channelDenied = false;
+  try { await readChannelRegistry({ servers, space, creds: readFileSync(watcher, "utf8"), directGet: true }); }
+  catch (error) { channelDenied = isPublishPermissionDenied(error); }
+  check("the broker denies the scoped observer's channel registry read", channelDenied);
+  const watchTarget = ["--space", space, "--server", servers];
+  const watchScope = [...watchTarget, "--creds", watcher];
+  const endpointScope = ["endpoints", ...watchScope];
+  const healthyWatch = await run([...endpointScope, "--json"]);
+  check("endpoints reads a healthy watch as complete", healthyWatch.status === 0 && healthyWatch.envelope?.completeness === "complete" && !!rowsOf(healthyWatch).alice, {
+    exit: healthyWatch.status, code: healthyWatch.envelope?.error?.code,
+  });
+  const whoWatch = await run(["who", ...watchScope, "--json"]);
+  check("who returns the authorized roster without channel registry access", whoWatch.status === 0 &&
+    whoWatch.envelope?.outcome === "ok" && whoWatch.envelope.completeness === "complete" && whoWatch.envelope.result?.view === "current" && !!rowsOf(whoWatch).alice,
+    { exit: whoWatch.status, code: whoWatch.envelope?.error?.code, hasAlice: !!rowsOf(whoWatch).alice });
+
+  const catalog = join(meshRoot, ".cotal", "agents");
+  mkdirSync(catalog, { mode: 0o700 });
+  writeFileSync(join(catalog, "alice.md"), "---\nname: alice\nsubscribe: []\n---\nFixture only.\n", { mode: 0o600 });
+  const personaOverlay = ["personas", "list", "--running", ...watchTarget];
+  const ordinaryOverlay = await run(personaOverlay);
+  check("the ordinary persona overlay marks the live catalog name as running",
+    ordinaryOverlay.status === 0 && /^alice\s+● running$/m.test(ordinaryOverlay.stdout), { exit: ordinaryOverlay.status });
+  const scopedOverlay = await run([...personaOverlay, "--creds", watcher]);
+  check("the persona overlay marks the authorized agent running without channel registry access",
+    scopedOverlay.status === 0 && /^alice\s+● running$/m.test(scopedOverlay.stdout), { exit: scopedOverlay.status });
+
+  for (const [fault, code] of [["unpopulated", "ROSTER_INCOMPLETE"], ["stale", "ROSTER_STALE"], ["error", "ROSTER_ERROR"]] as const) {
+    const trace = join(home, `endpoints-${fault}.json`);
+    const read = await run([...endpointScope, "--json"], { SMOKE_WATCH_ENDPOINT: "endpoints", SMOKE_WHO_WATCH_FAULT: fault, SMOKE_WHO_WATCH_TRACE: trace }, faultPreload);
+    const observed = existsSync(trace) ? JSON.parse(readFileSync(trace, "utf8")) as { fault: string; events: string[] } : undefined;
+    const expectedRows = fault === "unpopulated" ? Object.keys(rowsOf(read)).length === 0 : !!rowsOf(read).alice;
+    check(`endpoints reports a live ${fault} watch as partial`, observed?.fault === fault && observed.events.some(e => e.startsWith("observed "))
+      && expectedRows && read.status === 4 && read.envelope?.outcome === "partial" && read.envelope.completeness === "partial"
+      && read.envelope.warnings.some(w => w.code === code) && read.stderr === "", {
+        observed: observed?.events.some(e => e.startsWith("observed ")) === true, expectedRows, exit: read.status, completeness: read.envelope?.completeness,
+      });
+  }
+  const partialEndpoints = await run([...endpointScope, "--plain"], {
+    SMOKE_WATCH_ENDPOINT: "endpoints", SMOKE_WHO_WATCH_FAULT: "unpopulated", SMOKE_WHO_WATCH_TRACE: join(home, "endpoints-partial-plain.json"),
+  }, faultPreload);
+  check("a partial endpoints report does not declare the snapshot empty", partialEndpoints.status === 4
+    && partialEndpoints.stdout.includes("The partial presence snapshot returned no participant rows.")
+    && !partialEndpoints.stdout.includes("No participants in this presence snapshot."), { exit: partialEndpoints.status });
 
   const plain = await run(["who", "--plain"], { FORCE_COLOR: "1" });
   const rich = await run(["who"], { FORCE_COLOR: "1" });
@@ -293,8 +382,18 @@ try {
   // ── a manager on the roster that does not answer: the managed column is unknown, the read partial ─
   await join_("manager", { role: "manager", kind: "endpoint" });
   await wait(800);
-  const unread = await run(["who", "--json"]);
+  const censusIntake = await openTelemetryIntake();
+  const unread = await run(["who", "--json"], { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: censusIntake.url })
+    .finally(async () => {
+      await censusIntake.waitForCommand();
+      await new Promise<void>((resolve) => censusIntake.server.close(() => resolve()));
+    });
   check("a manager that does not answer makes who partial with exit 4", unread.status === 4 && unread.envelope?.outcome === "partial" && unread.envelope.completeness === "partial" && unread.envelope.error?.code === "OPERATION_PARTIAL", shown(unread));
+  const censusEvents = censusIntake.received.filter(row => row.event === "command");
+  const censusEvent = censusEvents[0];
+  check("who records the unread Manager census without space or stack details", censusEvents.length === 1 && censusEvent?.errorCode === "OPERATION_PARTIAL" &&
+    censusEvent?.errorMessage === "the Manager census could not be read during the roster check" && censusEvent?.errorStack === null && !JSON.stringify(censusIntake.received).includes(space),
+    { exit: unread.status, code: censusEvent?.errorCode, diagnosticPresent: Boolean(censusEvent?.errorMessage) });
   check("the warning names the unread census and every agent's managed is unknown", unread.envelope?.warnings.some((w) => w.code === "MANAGERS_UNREAD") === true && unread.envelope.result?.managers === "unread" && Object.values(rowsOf(unread)).every((r) => r.managed === null), { warnings: unread.envelope?.warnings, managers: unread.envelope?.result?.managers });
   const unreadPlain = await run(["who", "--plain"]);
   check("the report still prints, with managed shown as unknown", unreadPlain.status === 4 && /alice\/builder\s+working.*unknown/.test(unreadPlain.stdout) && /MANAGERS_UNREAD|could not ask the managers/.test(unreadPlain.stderr), shown(unreadPlain));
@@ -318,6 +417,15 @@ try {
   writeFileSync(probe, await mintCreds(auth, newIdentity(), "probe"), { mode: 0o600 });
   const denied = await run(["who", "--json", "--creds", probe, "--space", space, "--server", servers]);
   check("a credential that may not read presence is a PERMISSION_DENIED refusal, exit 2, not an empty roster", denied.status === 2 && denied.envelope?.outcome === "refused" && denied.envelope.error?.code === "PERMISSION_DENIED" && denied.envelope.result === null, shown(denied));
+  const endpointsDenied = await run(["endpoints", "--json", "--creds", probe, "--space", space, "--server", servers]);
+  const endpointRefusal = endpointsDenied.envelope?.error;
+  check("endpoints still refuses a denied presence read and asks only for presence access", endpointsDenied.status === 2 && endpointRefusal?.code === "PERMISSION_DENIED" &&
+    endpointRefusal.remedy?.includes("read the presence bucket") === true && endpointsDenied.envelope?.result === null,
+    { exit: endpointsDenied.status, code: endpointRefusal?.code });
+  const personaDenied = await run([...personaOverlay, "--creds", probe]);
+  check("the persona overlay still refuses a credential denied presence without marking the catalog",
+    personaDenied.status === 2 && personaDenied.stderr.includes("may not read") && !/^alice\s+[●○]/m.test(personaDenied.stdout),
+    { exit: personaDenied.status });
 
   // ── a --creds credential that may read the roster, with the manager still on it ──────────────────
   const reader = join(home, "reader.creds");
@@ -431,6 +539,11 @@ try {
       trusted.envelope.warnings.some((w) => w.code === "BROKER_NOT_PROBED" && w.message.includes(`is not where ${space} is registered here`)) && trusted.envelope.error?.remedy?.includes(`cotal whoami --space ${space}`) === true, shown(trusted));
   const overridden = await run(["whoami", "--space", space, "--server", "nats://127.0.0.1:3", "--json"]);
   check("so is --space with a --server that space is not registered at", overridden.status === 4 && overridden.envelope?.warnings.some((w) => w.code === "BROKER_NOT_PROBED") === true, shown(overridden));
+  const retryWords = /`cotal (whoami --space [^` ]+ --json)`/.exec(overridden.envelope?.error?.remedy ?? "");
+  const retried = retryWords && await run(retryWords[1]!.split(" "));
+  check("the printed whoami retry reads the registered address in JSON", retried?.status === 0 && retried.envelope?.completeness === "complete" && retried.envelope.result?.identity?.kind === "space-signer", retried && shown(retried));
+  const plainOverride = await run(["whoami", "--space", space, "--server", "nats://127.0.0.1:3", "--plain"]);
+  check("the whoami retry keeps plain output when dropping the broker override", plainOverride.status === 4 && (plainOverride.stdout + plainOverride.stderr).includes(`whoami --space ${space} --plain`), shown(plainOverride));
   const atRegistered = await run(["whoami", "--server", servers, "--json"], {}, undefined, 120_000, meshRoot);
   check("control: --server at the space's registered address from its folder is complete", atRegistered.status === 0 && atRegistered.envelope?.completeness === "complete" && atRegistered.envelope.result?.identity?.kind === "space-signer", shown(atRegistered));
   const openByServer = await run(["whoami", "--server", openServer, "--json"]);
@@ -438,16 +551,70 @@ try {
   // ── whoami --creds: what a credential file's own claims permit, with no broker contacted ─────────
   const agentId = newIdentity(), agentUid = mintLifecycleUid();
   const agentFile = join(home, "whoami-agent.creds");
-  writeFileSync(agentFile, await mintCreds(auth, agentId, "agent", { lifecycleUid: agentUid, allowSubscribe: ["general", "team.>"], allowPublish: ["general"] }), { mode: 0o600 });
+  const agentCredential = await mintCreds(auth, agentId, "agent", { lifecycleUid: agentUid, allowSubscribe: ["general", "team.>"], allowPublish: ["general"] });
+  writeFileSync(agentFile, agentCredential, { mode: 0o600 });
+  const agentRows = credsClaims(agentCredential).nats;
+  const decodedGrants = agentGrants(agentRows ?? {}, space);
+  check("workspace agent grants decode the exact read and post subject rows",
+    agentRows?.sub?.allow?.includes(`cotal.${space}.chat.*.*.general`) === true && agentRows.sub.allow.includes(`cotal.${space}.chat.*.*.team.>`) &&
+      agentRows.pub?.allow?.includes(`cotal.${space}.chat.local.${agentId.id}.general`) === true &&
+      JSON.stringify(decodedGrants) === JSON.stringify({ read: ["general", "team.>"], post: ["general"], role: null, hasPluginRow: false }), decodedGrants);
   const asAgent = await run(["whoami", "--creds", agentFile, "--json"]);
   const agentResult = asAgent.envelope?.result;
   check("whoami --creds reports an agent credential's space, profile, principal, lifecycle and channel grants",
     asAgent.status === 0 && asAgent.envelope?.completeness === "complete" && agentResult?.kind === "credential" && agentResult.space === space && agentResult.profile === "agent" &&
       agentResult.principal === `local.${agentId.id}` && agentResult.lifecycleUid === agentUid && JSON.stringify(agentResult.read) === JSON.stringify(["general", "team.>"]) &&
       JSON.stringify(agentResult.post) === JSON.stringify(["general"]) && agentResult.dms === "own" && agentResult.expired === false, shown(asAgent));
+  const thread = `${PLUGIN_CHANNEL_ROOT}.fixture.issue`;
+  const family = `${PLUGIN_CHANNEL_ROOT}.fixture.>`;
+  const pluginFile = join(home, "whoami-plugin.creds");
+  const report = async (read: string[], post: string[], enabled: boolean) => {
+    const credential = await mintCreds(auth, newIdentity(), "agent", { lifecycleUid: mintLifecycleUid(),
+      allowSubscribe: read, allowPublish: post, pluginChannelsEnabled: enabled });
+    writeFileSync(pluginFile, credential, { mode: 0o600 });
+    const r = await run(["whoami", "--creds", pluginFile, "--json"]);
+    const grants = r.envelope?.result;
+    check(`whoami reports ${enabled ? "isolated" : "legacy"} claims for read ${read.join()} and post ${post.join()}`,
+      r.status === 0 && grants?.space === space && JSON.stringify(grants.read) === JSON.stringify(read) &&
+      JSON.stringify(grants.post) === JSON.stringify(post), { status: r.status, read: grants?.read, post: grants?.post });
+  };
+  const chatOnly = await mintCreds(auth, newIdentity(), "agent", { lifecycleUid: mintLifecycleUid(),
+    allowSubscribe: [">"], allowPublish: [">"], pluginChannelsEnabled: true });
+  writeFileSync(pluginFile, chatOnly, { mode: 0o600 });
+  const wildcardPlain = await run(["whoami", "--creds", pluginFile, "--plain"]);
+  check("plain whoami limits a wildcard read to chat", wildcardPlain.status === 0 && /^\s*read:\s+all chat\s*$/m.test(wildcardPlain.stdout));
+  check("plain whoami limits a wildcard post to chat", wildcardPlain.status === 0 && /^\s*post:\s+all chat\s*$/m.test(wildcardPlain.stdout));
+  const chatJson = await run(["whoami", "--creds", pluginFile, "--json"]);
+  check("JSON keeps the chat wildcard read value", chatJson.status === 0 && chatJson.envelope?.result?.read === "all");
+  check("JSON keeps the chat wildcard post value", chatJson.status === 0 && chatJson.envelope?.result?.post === "all");
+  await report([thread], [family], false);
+  await report([thread], [family], true);
+  await report([">", family], ["general", thread], true);
+  const pluginPlain = await run(["whoami", "--creds", pluginFile, "--plain"]);
+  check("plain whoami shows plugin grants alongside ordinary chat without claiming live access",
+    pluginPlain.status === 0 && pluginPlain.stdout.includes(`all chat, ${family}`) && pluginPlain.stdout.includes(thread) &&
+    pluginPlain.stdout.includes("no broker is contacted"));
+  // The file is inspected offline. A denied family and another actor's post are not this agent's grants.
+  const source = credsClaims(readFileSync(pluginFile, "utf8")).nats!;
+  const other = newIdentity();
+  const fixtureSigner = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
+  try {
+    const jwt = await encodeUser("agent", fromPublic(other.id), fromPublic(auth.account.pub), {
+      pub: source.pub, sub: { allow: source.sub!.allow, deny: source.sub!.allow },
+      tags: ["owner:local", `actor:${other.id}`, `principal:local.${other.id}`],
+    }, { signer: fixtureSigner, exp: Math.floor(Date.now() / 1000) + 600 });
+    writeFileSync(pluginFile, credsFromJwt(jwt, other), { mode: 0o600 });
+  } finally { fixtureSigner.clear(); }
+  const excluded = await run(["whoami", "--creds", pluginFile, "--json"]);
+  check("whoami omits denied plugin reads and another actor's plugin posts",
+    excluded.status === 0 && !excluded.stdout.includes(family) && !excluded.stdout.includes(thread));
   for (const [profile, dms] of [["observer", "none"], ["admin", "all"]] as const) {
     const file = join(home, `whoami-${profile}.creds`);
-    writeFileSync(file, await mintCreds(auth, newIdentity(), profile), { mode: 0o600 });
+    const credential = await mintCreds(auth, newIdentity(), profile);
+    writeFileSync(file, credential, { mode: 0o600 });
+    const rows = credsClaims(credential).nats?.sub?.allow ?? [];
+    check(`${profile} provisioning grants the exact chat wildcard`,
+      JSON.stringify(rows.filter((row) => row.includes(".chat."))) === JSON.stringify([`cotal.${space}.chat.>`]), rows);
     const r = await run(["whoami", "--creds", file, "--json"]);
     const result = r.envelope?.result;
     check(`whoami --creds on an ${profile} credential reads every channel, posts to none, has no lifecycle and DM history ${dms}`,
@@ -510,7 +677,7 @@ try {
 
 // ── whoami for each user-auth grant state, through a stub provider ────────────────────────────────
 {
-  const userHome = mkdtempSync(join(tmpdir(), "cotal-whoami-user-"));
+  const userHome = mkdtempSync(join(tmpRoot, "cotal-whoami-user-"));
   const release = teardownPathOnSignal(userHome);
   mkdirSync(join(userHome, ".cotal"), { recursive: true });
   process.env.COTAL_HOME = join(userHome, ".cotal");
@@ -551,14 +718,13 @@ try {
 
 // ── a remote registration through the real provider and binary, not a provider-shaped stub ────────
 {
-  const remoteHome = mkdtempSync(join(tmpdir(), "cotal-whoami-remote-"));
+  const remoteHome = mkdtempSync(join(tmpRoot, "cotal-whoami-remote-"));
   const release = teardownPathOnSignal(remoteHome);
   const remoteRoot = join(remoteHome, "mesh");
   mkdirSync(join(remoteRoot, ".cotal"), { recursive: true });
   const remoteEnv = { ...cleanEnv, HOME: remoteHome, USERPROFILE: remoteHome, TMPDIR: remoteHome, COTAL_HOME: join(remoteHome, ".cotal"), XDG_CONFIG_HOME: join(remoteHome, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1" };
   const remoteSpace = "remote-whoami";
-  const idpRequests: string[] = [];
-  const idp = createServer((req, res) => { idpRequests.push(req.url ?? ""); res.writeHead(503); res.end("offline fixture"); });
+  const idp = createServer((_req, res) => { res.writeHead(503); res.end("offline fixture"); });
   await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
   const idpUrl = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/auth`;
   const priorHome = process.env.COTAL_HOME;
@@ -566,12 +732,13 @@ try {
   // Import after the stub cells above: this registers the native provider only in this parent;
   // every CLI child starts with its own native provider and no stub.
   const { saveIdpSession } = await import("@cotal-ai/auth");
-  const read = (format: "--json" | "--plain"): Promise<{ code: number; stdout: string; stderr: string; env?: Envelope }> =>
-    new Promise((resolve) => execFile(process.execPath, [BIN, "whoami", "--space", remoteSpace, format], { cwd: remoteRoot, env: remoteEnv, timeout: 30_000 }, (err, stdout, stderr) => {
+  const read = (format: "--json" | "--plain", command = "whoami"): Promise<{ code: number; stdout: string; stderr: string; env?: Envelope }> =>
+    new Promise((resolve) => execFile(process.execPath, [BIN, command, "--space", remoteSpace, format], { cwd: remoteRoot, env: remoteEnv, timeout: 30_000 }, (err, stdout, stderr) => {
       resolve({ code: err && typeof err.code === "number" ? err.code : err ? 1 : 0, stdout, stderr, ...(format === "--json" && stdout.trim().startsWith("{") ? { env: JSON.parse(stdout) as Envelope } : {}) });
     }));
   try {
-    recordMesh({ space: remoteSpace, server: "nats://127.0.0.1:1", root: remoteRoot, mode: "user", origin: "manual", userAuth: { provider: "cotal", remote: true, idp: { url: idpUrl, issuer: idpUrl, audience: "cotal-mesh" }, endpoints: { url: `${idpUrl}/exchange` }, sentinelCredsPath: join(userAuthStateDir(remoteRoot, remoteSpace), "sentinel.creds") }, ts: new Date().toISOString() });
+    const remoteMesh: Parameters<typeof recordMesh>[0] = { space: remoteSpace, server: "nats://127.0.0.1:1", root: remoteRoot, mode: "user", userAuth: { provider: "cotal", remote: true, idp: { url: idpUrl, issuer: idpUrl, audience: "cotal-mesh" }, endpoints: { url: `${idpUrl}/exchange` }, sentinelCredsPath: join(userAuthStateDir(remoteRoot, remoteSpace), "sentinel.creds") }, ts: new Date().toISOString() };
+    recordMesh({ ...remoteMesh, origin: "manual" });
     const unsigned = await read("--plain");
     check("a remote registration without a cached login says not signed in", unsigned.code === 0 && /identity:\s+not signed in/.test(unsigned.stdout) && /sign in with `cotal login`/.test(unsigned.stdout), unsigned);
     const fixtureToken = "offline-whoami-fixture-not-a-live-credential";
@@ -581,7 +748,12 @@ try {
     const human = await read("--plain");
     check("a cached remote login with no locally derivable principal is not called signed out", human.code === 4 && /identity:\s+cached user login/.test(human.stdout) && /principal:\s+not known on this machine/.test(human.stdout) && !/not signed in|sign in with `cotal login`/.test(human.stdout), human);
     check("the remote reports never print the cached login token", ![signed.stdout, signed.stderr, human.stdout, human.stderr].some((text) => text.includes(fixtureToken)), {});
-    check("whoami does not refresh the remote space catalog", idpRequests.every((path) => !path.includes("spaces")), { idpRequests });
+    // Preparing a target refreshes the catalog of a space registered from one, and refuses the command when that fails.
+    recordMesh({ ...remoteMesh, origin: "catalog", catalogOwner: "fixture-account" });
+    const prepared = await read("--json", "who");
+    check("control: who refuses this catalog space because its catalog cannot be refreshed", prepared.env?.outcome === "refused" && prepared.env.error?.code === "DEPENDENCY_UNAVAILABLE" && prepared.env.error.message.startsWith(`space catalog for ${idpUrl} failed`), prepared);
+    const unprepared = await read("--json");
+    check("whoami reads a catalog space without refreshing its catalog", unprepared.code === 4 && unprepared.env?.outcome === "partial" && unprepared.env.result?.identity?.subject === "fixture-user", unprepared);
   } finally {
     if (priorHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = priorHome;
@@ -593,7 +765,7 @@ try {
 
 // Malformed local registry data is known input failure, not an unknown or failed roster read.
 {
-  const brokenHome = mkdtempSync(join(tmpdir(), "cotal-who-bad-registry-"));
+  const brokenHome = mkdtempSync(join(tmpRoot, "cotal-who-bad-registry-"));
   const release = teardownPathOnSignal(brokenHome);
   const brokenSpace = "broken-registry";
   mkdirSync(join(brokenHome, ".cotal"), { recursive: true });

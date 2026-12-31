@@ -64,26 +64,31 @@
  *     --yes` and `up` bring back every message stored before the failure.
  * 14. A moved folder. With a stack running, its folder is renamed. `down --space --yes` from another
  *     folder stops it, and its Next names `cotal space create <space> --adopt --root <folder>` before
- *     `cotal space create <space>`. Adopting the renamed folder keeps its history, and `up` starts it there.
+ *     `cotal space create <space>`. Adopting the renamed folder keeps its history, and the receipt's
+ *     restart command starts it without a manager at its saved payload limit.
  * 15. A forgotten stack that ran a manager, started again in its own folder without one. While the
  *     manager runs, `up --no-manager` refuses LIFECYCLE_BLOCKED. After `down --yes`, `space forget`
  *     removes the three stack definitions, and the journal names none of their instances. `space
  *     create` there and `up --no-manager` start a new broker and delivery with no manager instance,
  *     and `down --yes` stops them. Each down leaves no member process.
- *  16. A forgotten open stack starts in its original mode at the recorded address and store,
+ *  16. Forgetting a running open stack refuses and names a stop that works without a terminal.
+ *      Once forgotten, it starts in its original mode at the recorded address and store,
  *      without delivery, and can read its retained history.
  *
  * Sandboxes COTAL_HOME and every project root. Run: pnpm smoke:space-teardown:live
  */
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { connect as tcpConnect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect } from "@nats-io/transport-node";
-import { jetstreamManager } from "@nats-io/jetstream";
-import { deliveryBucket, mintCreds, mintLifecycleUid, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
+import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { canonicalBackupStreamConfig, deliveryBucket, displayLabelStream, displayLabelStreamConfig, ensureTransferStore, isStreamNotFound, mintCreds, mintLifecycleUid, newIdentity, objectStoreStream, pluginChannelStream, pluginFanoutDurableConfig, PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, standaloneConnectOpts, transferBucket } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
+import { openSigned } from "../../../packages/core/smoke/_snapshot-ack.js";
+import { pluginChannelSubject } from "../../../packages/core/src/plugin-channel-route.js";
 import { clean, cotalPty, wait } from "./_console-pty.js";
 
 const WT = resolve(import.meta.dirname, "..", "..", "..");
@@ -99,8 +104,9 @@ const env = { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTA
 const { deliveryCredsKey, findMesh, findPreparedSpace, getSpaceAuth, recordMesh, removeMesh, workspaceSecretStore } = await import("@cotal-ai/workspace");
 const { observeServiceProcess, serviceInstances, serviceInstanceStore } = await import("../src/lib/service-instances.js");
 const { shellWord } = await import("../src/lib/endpoint-errors.js");
+const { readStackJournal } = await import("../src/lib/stack-journal.js");
 
-const { check, finish } = createSuite();
+const { check, finish, passed, failed } = createSuite();
 const anchors = new Map<string, SmokeSandboxAnchor>();
 const roots: string[] = [];
 
@@ -112,16 +118,156 @@ type Envelope = {
   result?: Record<string, unknown> & { applyVerdict?: { offered: boolean; code?: string; remedy?: string | null } };
 };
 type Run = { status: number | null; stdout: string; stderr: string; env?: Envelope };
-const cli = (cwd: string, ...args: string[]): Run => {
+const cliWithEnv = (cwd: string, args: string[], childEnv: NodeJS.ProcessEnv): Run => {
   // Room for a history that holds messages near the broker's payload limit.
-  const options = { cwd, env, encoding: "utf8" as const, timeout: 180_000, maxBuffer: 64 * 1024 * 1024 };
+  const options = { cwd, env: childEnv, encoding: "utf8" as const, timeout: 180_000, maxBuffer: 64 * 1024 * 1024 };
   assertSmokeSandboxDown(anchors.get(cwd), args, options);
   const run = spawnSync(process.execPath, [CLI, ...args], options);
   let parsed: Envelope | undefined;
   try { parsed = JSON.parse(run.stdout) as Envelope; } catch { parsed = undefined; }
   return { status: run.status, stdout: run.stdout, stderr: run.stderr, env: parsed };
 };
+const cli = (cwd: string, ...args: string[]) => cliWithEnv(cwd, args, env);
 const shown = (run: Run) => ({ status: run.status, error: run.env?.error, out: run.stdout.slice(-1000), err: run.stderr.slice(-1500) });
+
+async function checkPluginInspectionDisconnect(space: string, stream: string, manager: Awaited<ReturnType<typeof jetstreamManager>>): Promise<void> {
+  const entry = findMesh(space)!;
+  const upstreamPort = Number(new URL(entry.server).port);
+  const subject = `$JS.API.STREAM.INFO.${stream} `;
+  const sockets = new Set<Socket>();
+  let interrupted = false;
+  const relay = createServer((client) => {
+    const upstream = tcpConnect(upstreamPort, "127.0.0.1");
+    for (const socket of [client, upstream]) {
+      sockets.add(socket);
+      socket.once("close", () => { sockets.delete(socket); client.destroy(); upstream.destroy(); });
+      socket.on("error", () => { client.destroy(); upstream.destroy(); });
+    }
+    upstream.pipe(client);
+    let tail = "";
+    client.on("data", (chunk) => {
+      const text = tail + chunk.toString("latin1");
+      if (text.includes(subject)) {
+        interrupted = true;
+        client.destroy();
+        upstream.destroy();
+        return;
+      }
+      tail = text.slice(1 - subject.length);
+      upstream.write(chunk);
+    });
+  });
+  await new Promise<void>((ready, reject) => {
+    relay.once("error", reject);
+    relay.listen(0, "127.0.0.1", ready);
+  });
+  try {
+    const address = relay.address();
+    if (!address || typeof address === "string") throw new Error("the inspection relay did not bind a TCP port");
+    recordMesh({ ...entry, server: `nats://127.0.0.1:${address.port}` });
+    const result = await new Promise<Run>((done) => {
+      execFile(process.execPath, [CLI, "space", "delete", space, "--dry-run", "--json"], { cwd: home, env, timeout: 30_000 }, (error, stdout, stderr) => {
+        let envelope: Envelope | undefined;
+        try { envelope = JSON.parse(stdout) as Envelope; } catch { envelope = undefined; }
+        done({ status: error ? typeof error.code === "number" ? error.code : null : 0, stdout, stderr, env: envelope });
+      });
+    });
+    const remaining = await manager.streams.info(stream);
+    check("a plugin stream inspection disconnect keeps OPERATION_FAILED and exit 5 without deleting history",
+      interrupted && result.status === 5 && result.env?.outcome === "failed" && result.env.error?.code === "OPERATION_FAILED"
+        && remaining.state.messages === 1, { interrupted, run: shown(result), messages: remaining.state.messages });
+  } finally {
+    try { recordMesh(entry); }
+    finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((done) => relay.close(() => done()));
+    }
+  }
+}
+
+async function deleteWithPluginHistory(root: string, space: string): Promise<Run> {
+  const server = findMesh(space)!.server;
+  const auth = (await getSpaceAuth(workspaceSecretStore(root), space))!;
+  const decoy = `${space}_decoy`;
+  const spaces = [space, decoy];
+  const names = spaces.map(pluginChannelStream);
+  const labels = spaces.map(displayLabelStream);
+  const transferInstances = [mintLifecycleUid(), mintLifecycleUid()];
+  const transferBuckets = transferInstances.map(id => transferBucket(space, id));
+  const transferStreams = transferBuckets.map(objectStoreStream);
+  const actor = newIdentity().id;
+  const subjects = spaces.map((name) => pluginChannelSubject(name, actor, actor, `${PLUGIN_CHANNEL_ROOT}.fixture.post`));
+  const nc = await openSigned(server, auth, "space_delete_fixture", {
+    pub: { allow: ["$JS.API.INFO", ...subjects, ...names.flatMap((name) => [
+      `$JS.API.STREAM.CREATE.${name}`, `$JS.API.STREAM.INFO.${name}`, `$JS.API.STREAM.MSG.GET.${name}`,
+      `$JS.API.CONSUMER.CREATE.${name}.>`, `$JS.API.CONSUMER.INFO.${name}.${PLUGIN_FANOUT_DURABLE}`,
+    ]), ...labels.flatMap((name) => ["CREATE", "INFO", "UPDATE"].map((verb) => `$JS.API.STREAM.${verb}.${name}`)),
+    ...[names[1], labels[1]].map((name) => `$JS.API.STREAM.DELETE.${name}`),
+    ...transferStreams.flatMap(name => [`$JS.API.STREAM.CREATE.${name}`, `$JS.API.STREAM.INFO.${name}`, `$JS.API.STREAM.UPDATE.${name}`]),
+    ...transferBuckets.map(bucket => `$O.${bucket}.M.fixture`)] },
+    sub: { allow: ["_INBOX_space_delete_fixture.>", "$JS.API.STREAM.DELETE.>", "$JS.API.STREAM.PURGE.>"] },
+  });
+  try {
+    const manager = await jetstreamManager(nc);
+    for (const [index, name] of spaces.entries()) {
+      await manager.streams.add(canonicalBackupStreamConfig(name, names[index]));
+      await manager.consumers.add(names[index], pluginFanoutDurableConfig(name));
+      await jetstream(nc).publish(subjects[index], new Uint8Array([42 + index]));
+      const config = displayLabelStreamConfig(name);
+      await manager.streams.add(config);
+      const sealed = { ...config, sealed: true };
+      await manager.streams.update(config.name, sealed);
+    }
+    for (const id of transferInstances) {
+      const bucket = await ensureTransferStore(nc, space, id);
+      await jetstream(nc).publish(`$O.${bucket}.M.fixture`, new Uint8Array([19]));
+    }
+    const sealed = { ...(await manager.streams.info(transferStreams[0]!)).config, sealed: true };
+    await manager.streams.update(transferStreams[0]!, sealed);
+    const preview = cli(home, "space", "delete", space, "--dry-run", "--json");
+    const streams = preview.env?.result?.streams as { name: string; messages: number }[] | undefined;
+    check("authenticated plugin teardown preview names the exact history and omits the decoy", preview.status === 0 && streams !== undefined && streams.some((entry) => entry.name === names[0] && entry.messages === 1) && !streams.some((entry) => entry.name === names[1]), shown(preview));
+    check("teardown preview includes the exact sealed label bucket and omits the decoy", streams?.some((entry) => entry.name === labels[0] && entry.messages === 0) === true && !streams.some((entry) => entry.name === labels[1]));
+    const scoped = await connect({ servers: server, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "teardown", { lifecycleUid: mintLifecycleUid(), transferStreams: [names[0], labels[0]] }), tls: false }) });
+    let labelProbes = 0;
+    try {
+      const observer = await jetstreamManager(scoped, { timeout: 1_000 });
+      for (const probe of [() => observer.streams.info(labels[1]), () => observer.streams.delete(labels[1])]) {
+        try { await probe(); } catch (error) { if (/permissions violation/i.test(String(error))) labelProbes++; }
+      }
+      check("a teardown credential scoped to this space refuses to inspect or delete the decoy space's label bucket", labelProbes === 2, { labelProbes });
+    } finally { await scoped.close(); }
+    check("the decoy label bucket is still sealed after the refused deletions", (await manager.streams.info(labels[1])).config.sealed === true);
+    await checkPluginInspectionDisconnect(space, names[0], manager);
+    const deletes: string[] = [];
+    const watch = ["DELETE", "PURGE"].map(verb => nc.subscribe(`$JS.API.STREAM.${verb}.>`, { callback: (error, msg) => {
+      if (!error) deletes.push(msg.subject.slice("$JS.API.STREAM.".length));
+    } }));
+    await nc.flush();
+    const deleted = cli(home, "space", "delete", space, "--yes");
+    await nc.flush();
+    watch.forEach(sub => sub.unsubscribe());
+    check("space teardown attempts both transfer purges before deleting the sealed and unsealed stores", deletes.includes(`DELETE.${names[0]}`) && deletes.includes(`DELETE.${labels[0]}`)
+      && deletes.slice(-4, -2).sort().join() === transferStreams.map(name => `PURGE.${name}`).sort().join()
+      && deletes.slice(-2).sort().join() === transferStreams.map(name => `DELETE.${name}`).sort().join(), { deletes, run: shown(deleted) });
+    const gone = await manager.streams.info(names[0]).then(() => false, isStreamNotFound);
+    const durableGone = await manager.consumers.info(names[0], PLUGIN_FANOUT_DURABLE).then(() => false, isStreamNotFound);
+    check("authenticated plugin teardown removes the exact stream and its fan-out", deleted.status === 0 && gone && durableGone, shown(deleted));
+    check("authenticated teardown removed only the selected sealed label bucket", await manager.streams.info(labels[0]).then(() => false, isStreamNotFound) && (await manager.streams.info(labels[1])).config.sealed === true);
+    const kept = await manager.streams.getMessage(names[1], { last_by_subj: subjects[1] });
+    const durable = await manager.consumers.info(names[1], PLUGIN_FANOUT_DURABLE);
+    check("authenticated plugin teardown leaves the decoy post and fan-out intact", kept?.data[0] === 43 && durable.num_pending === 1);
+    const repeated = cli(home, "space", "delete", space, "--yes");
+    check("repeated authenticated plugin teardown succeeds after records deletion", repeated.status === 0, shown(repeated));
+    return deleted;
+  } finally {
+    try {
+      const manager = await jetstreamManager(nc);
+      for (const stream of [names[1], labels[1]]) await manager.streams.delete(stream).catch((error: unknown) => { if (!isStreamNotFound(error)) throw error; });
+    }
+    finally { await nc.close(); }
+  }
+}
 
 function checkStoppedDeliveryLog(root: string, space: string, instanceId: string | null | undefined): void {
   const credential = join(root, ".cotal", deliveryCredsKey(space, { injected: false, root }));
@@ -246,6 +392,18 @@ try {
         deletePreview.env.error.remedy === `preview the impact of resetting its store with \`cotal reset store ${space} --dry-run\`. A stream inventory requires a running broker.`, shown(deletePreview));
 
     // 4. Reset after a normal down (B4-02).
+    const forcedColor: NodeJS.ProcessEnv = { ...env, FORCE_COLOR: "1" };
+    delete forcedColor.NO_COLOR;
+    const storeConfirmation = cliWithEnv(root, ["reset", "store", space, "--plain"], forcedColor);
+    const [previewWords, confirmWords] = Array.from(storeConfirmation.stderr.matchAll(/`(?:pnpm )?cotal (reset store [^`]+)`/g), ([, words]) => words);
+    check("the noninteractive plain store reset refusal keeps --plain on both commands",
+      storeConfirmation.status === 1 && storeConfirmation.stdout === "" && storeConfirmation.stderr.includes("USAGE_INVALID")
+      && previewWords === `reset store ${space} --dry-run --plain` && confirmWords === `reset store ${space} --yes --plain`, shown(storeConfirmation));
+    const suggestedPreview = previewWords === `reset store ${space} --dry-run` || previewWords === `reset store ${space} --dry-run --plain`
+      ? cliWithEnv(root, previewWords.split(" "), forcedColor) : undefined;
+    check("the printed store preview succeeds without ANSI even with FORCE_COLOR",
+      suggestedPreview?.status === 0 && suggestedPreview.stdout.includes(`reset store ${space} is offered`)
+      && !`${suggestedPreview.stdout}${suggestedPreview.stderr}`.includes("\x1b"), suggestedPreview && shown(suggestedPreview));
     const storeStopped = cli(root, "reset", "store", space, "--dry-run", "--json");
     // This stack runs with --no-manager, so its down recorded why it could not read the runs.
     const contents = storeStopped.env?.result?.storeContents as { removed?: string[]; listed?: boolean; runsAtLastDown?: { read?: boolean; reason?: string } | null } | undefined;
@@ -377,7 +535,7 @@ try {
       runPreview.stdout.slice(0, 600));
     // A service the user added still uses the streams, and `down` refuses beside it, so the refusal
     // names that service's own stop and then the delete again.
-    writeFileSync(join(root, "idle.json"), JSON.stringify({ schemaVersion: 1, space, launch: { type: "process", executable: process.execPath, args: ["-e", "setTimeout(() => {}, 600000)"], cwd: root }, readiness: { type: "process", timeoutMs: 10000 } }));
+    writeFileSync(join(root, "idle.json"), JSON.stringify({ schemaVersion: 1, space, launch: { type: "process", executable: "/bin/sleep", args: ["600"], cwd: root }, readiness: { type: "process", timeoutMs: 10000 } }));
     const added = cli(root, "service", "add", "idle", "--file", "idle.json", "--space", space, "--json");
     const idleStart = cli(root, "service", "start", "idle", "--space", space, "--json");
     const idle = idleStart.env?.result?.instanceId;
@@ -406,7 +564,7 @@ try {
       first.status === 0 && asked && during.status === 0 && typedExit === 2 && clean(typedOut).includes(`CHAT_${space} holds 2 messages, 1 message when reviewed`) && /CONFLICT/.test(typedOut),
       { first: shown(first), during: shown(during), exit: typedExit, out: clean(typedOut).slice(-1500) });
 
-    const deleted = cli(home, "space", "delete", space, "--yes");
+    const deleted = await deleteWithPluginHistory(root, space);
     check("space delete applies with only the broker running", deleted.status === 0 && /Space streams deleted/.test(deleted.stdout), shown(deleted));
     check("its receipt lists the waiting run it removed", /Workflow runs removed/.test(deleted.stdout) && deleted.stdout.includes(runId ?? "-"), shown(deleted));
     check("its receipt names the route back: cotal up there, or cotal down --yes and cotal space forget",
@@ -416,6 +574,10 @@ try {
     check("before the up, history and send refuse TARGET_UNAVAILABLE: the streams are not on the broker, and cotal up there creates them",
       [readGone, sendGone].every((r) => r.status === 2 && r.env?.error?.code === "TARGET_UNAVAILABLE" && r.env.error.message?.startsWith(`the streams of ${space} are not on its broker; a space delete removes them`) === true
         && r.env.error.remedy === `run \`cotal up\` in ${root} to create them again, empty`), { history: shown(readGone), send: shown(sendGone) });
+    // These open a watch on the space's buckets, and used to answer the broker's own "stream not found".
+    const watched = [["history", "--dms"], ["who"], ["channel", "members", "general"]].map((args) => cli(root, ...args, "--space", space, "--json"));
+    check("before the up, history --dms, who and channel members refuse the same way",
+      watched.every((r) => r.status === 2 && r.env?.error?.code === "TARGET_UNAVAILABLE" && r.env.error.remedy === `run \`cotal up\` in ${root} to create them again, empty`), watched.map(shown));
     const statusGone = cli(root, "status", "--json");
     const streamsGone = (statusGone.env?.result?.selected as { spaceStreams?: { state: string; stack: string | null } } | undefined)?.spaceStreams;
     check("status says the streams are not on the broker while the stack's other members are stopped", statusGone.status === 0 && streamsGone?.state === "absent" && streamsGone.stack === "stopped", shown(statusGone));
@@ -486,8 +648,9 @@ try {
     removeMesh(space);
     writeFileSync(receipt, original.replace(server, "nats://127.0.0.1:1"), { mode: 0o600 });
     const mismatched = cli(root, "down", "--yes", "--json");
-    check("with no registration and a broker receipt for another address, down refuses CONFLICT, exit 2",
-      mismatched.status === 2 && mismatched.env?.error?.code === "CONFLICT" && Boolean(mismatched.env.error.message.includes("is not the launch its journal records")), shown(mismatched));
+    check("with no registration and a broker receipt for another address, down refuses and points to the journal that names the broker",
+      mismatched.status === 2 && mismatched.env?.error?.code === "CONFLICT" && Boolean(mismatched.env.error.message.includes("is not the launch its journal records")) &&
+      mismatched.env.error.remedy?.includes(journalOf(root)) === true && readStackJournal(root)?.journal.members.some((row) => row.role === "broker" && row.instanceId === broker.instanceId) === true, shown(mismatched));
     check("...stopping nothing and writing no registration", live() === running && running > 0 && findMesh(space) === undefined, { running, now: live() });
     const noStop = cli(home, "space", "forget", space, "--json");
     check("forget tells the user to restore the registration when the broker receipt does not match",
@@ -560,7 +723,8 @@ try {
       const reset = cli(root, "reset", kind, space, mode, "--json");
       check(`reset ${kind} ${mode} refuses a dangling store link`, reset.status === 2 && reset.env?.error?.code === "CONFLICT"
         && reset.env.error.message.includes(`the recorded store path ${store} is a link to ${missing}`)
-        && reset.env.error.message.includes("nothing was removed"), shown(reset));
+        && reset.env.error.message.includes("nothing was removed") && reset.env.error.remedy?.includes("restore this space's original store directory at the recorded path") === true
+        && reset.env.error.remedy.includes(`cotal reset ${kind} ${space} --dry-run`), shown(reset));
     }
     check("the dangling link and parked store remain", readlinkSync(store) === missing
       && !existsSync(missing) && existsSync(join(moved, "jetstream")));
@@ -683,9 +847,9 @@ try {
       statusShown.stdout.includes("not on the broker · the space was deleted under its running stack") && /cotal down --yes +Stop the stack its space was deleted under/.test(next[0] ?? "") && /cotal up +Then start it again; up creates the space's streams, empty/.test(next[1] ?? ""), shown(statusShown));
     const message = `the streams of ${space} are not on its broker while its stack runs, so the space was deleted under it; nothing can be read or stored until they are created again`;
     const remedy = `stop the stack with \`cotal down --yes\` in ${root}, then run \`cotal up\` there to create them again, empty`;
-    const [readGone, sendGone] = [cli(root, "history", "general", "--json"), cli(root, "send", "-c", "general", "after the delete", "--json")];
-    check("history and send refuse TARGET_UNAVAILABLE naming the deletion and down --yes, then up, where they read 0 messages and exited 3",
-      [readGone, sendGone].every((r) => r.status === 2 && r.env?.error?.code === "TARGET_UNAVAILABLE" && r.env.error.message === message && r.env.error.remedy === remedy), { history: shown(readGone), send: shown(sendGone) });
+    const goneReads = [["history", "general"], ["who"], ["send", "-c", "general", "after the delete"]].map((args) => cli(root, ...args, "--json"));
+    check("history, who and send refuse TARGET_UNAVAILABLE naming the deletion and down --yes, then up, where they read 0 messages and an empty roster and exited 3",
+      goneReads.every((r) => r.status === 2 && r.env?.error?.code === "TARGET_UNAVAILABLE" && r.env.error.message === message && r.env.error.remedy === remedy), goneReads.map(shown));
     const runsGone = cli(root, "run", "ps");
     check("run ps refuses TARGET_UNAVAILABLE naming the same cause, not the contract-store read", runsGone.status === 2 && runsGone.stderr.includes(`the streams of ${space} are not on its broker`) && !runsGone.stderr.includes("contract-store"), shown(runsGone));
     const stopped = cli(root, "down", "--yes", "--json");
@@ -788,13 +952,13 @@ try {
       }
       check("the send whose block the broker cannot create exits 3 naming the logged permission failure, and its Next makes the store writable, not free disk",
         failed?.status === 3 && failed.env?.error?.code === "OPERATION_UNKNOWN" && /broker logged a store write failure at .*: permission denied/.test(failed.env.error.message) &&
-          failed.env.error.remedy === `Make ${store} writable by this account again, as chmod -R u+w ${store} does, then restart the broker with \`cotal down\` and \`cotal up\` before sending again. The broker disabled JetStream, so if \`cotal down\` refuses because the manager's stop cannot be recorded, it names the manager process to end on this host first.`, failed && shown(failed));
+          failed.env.error.remedy === `Make ${store} writable by this account again, as chmod -R u+w ${store} does, then restart the broker with \`cotal down\` and \`cotal up --no-manager\` before sending again. The broker disabled JetStream, so if \`cotal down\` refuses because the manager's stop cannot be recorded, it names the manager process to end on this host first.`, failed && shown(failed));
       const after = cli(root, "send", "-c", "general", "after the failure", "--json");
       const message = after.env?.error?.message ?? "";
       check("a later send refuses DEPENDENCY_UNAVAILABLE naming the write failure, and does not say the space was deleted",
         after.status === 2 && after.env?.error?.code === "DEPENDENCY_UNAVAILABLE" && message.startsWith(`the broker of ${space} has answered no JetStream request since it logged a store write failure at `) && message.includes(": permission denied") && !/deleted/.test(message), shown(after));
-      check("its Next makes the store writable and restarts the broker, which keeps the history, and creates nothing again empty",
-        after.env?.error?.remedy === `make ${store} writable by this account again, as chmod -R u+w ${store} does, then restart the broker with \`cotal down --yes\` and \`cotal up\` in ${root}, which keeps the history` && !/empty/.test(after.env.error.remedy), shown(after));
+      check("its Next makes the store writable and restarts the broker without a manager, keeping history",
+        after.env?.error?.remedy === `make ${store} writable by this account again, as chmod -R u+w ${store} does, then restart the broker with \`cotal down --yes\` and \`cotal up --no-manager\` in ${root}, which keeps the history`, shown(after));
       const status = cli(root, "status", "--json");
       const selected = status.env?.result?.selected as { spaceStreams?: { state: string } } | undefined;
       check("status names the write failure and does not report the streams absent", (status.env?.result?.store as { state?: string; cause?: string } | undefined)?.state === "write-failed" && selected?.spaceStreams?.state !== "absent", shown(status));
@@ -806,10 +970,12 @@ try {
         statusText.stdout.split("\n").some((line) => /cotal down +First make /.test(line) && line.includes(`${store} writable by this account again`)) && !statusText.stdout.includes("deleted under"), shown(statusText));
       spawnSync("chmod", ["-R", "u+w", join(store, "jetstream")]);
       const stopped = cli(root, "down", "--yes", "--json");
-      const restarted = cli(root, "up", "--json");
+      const restarted = cli(root, "up", "--no-manager", "--json");
+      const manager = readStackJournal(root)?.journal.members.find((member) => member.role === "manager");
+      check("the suggested restart leaves the manager unattempted", restarted.status === 0 && manager?.state === "not-attempted", shown(restarted));
       const kept = cli(root, "history", "general", "--limit", "100", "--json");
       const held = ((kept.env?.result?.items ?? []) as { text?: string }[]).map((m) => m.text);
-      check("with the store writable, down --yes and up bring back every message stored before the failure",
+      check("the broker-only restart brings back every message stored before the failure",
         stopped.status === 0 && restarted.status === 0 && kept.status === 0 && texts.every((text) => held.includes(text)) && held.length === texts.length + stored, { down: shown(stopped), up: shown(restarted), held: held.map((text) => text?.slice(0, 12)), stored });
     } finally {
       spawnSync("chmod", ["-R", "u+w", join(store, "jetstream")]);
@@ -819,7 +985,7 @@ try {
   }
 
   // 14. An open stack whose folder is renamed while it runs stops from another folder. Adopting it
-  // keeps its mode, saved channel metadata and history.
+  // keeps its mode, saved payload limit, channel metadata and history.
   {
     const space = "tear14";
     const root = folder(space);
@@ -827,7 +993,7 @@ try {
     check("space create prepares a root that is then renamed", created.status === 0, shown(created));
     anchor(root);
     const server = `nats://127.0.0.1:${await freePort()}`;
-    const started = cli(root, "up", "--open", "--server", server, "--no-manager", "--json");
+    const started = cli(root, "up", "--open", "--server", server, "--no-manager", "--max-payload", "16384", "--json");
     const channel = "moved.notes", description = "Notes kept across the move";
     const saved = cli(root, "channel", "set", channel, "--desc", description);
     const messages = ["first post across the move", "second post across the move"];
@@ -843,14 +1009,24 @@ try {
     const stopped = cli(other, "down", "--space", space, "--yes");
     anchors.delete(other);
     const text = stopped.stdout.replace(/\x1b\[[0-9;]*m/g, "");
-    const next = text.slice(text.indexOf("\nNext\n")).split("\n").map((line) => line.trim().split(/\s{2,}/)[0]).filter((command) => command.startsWith("cotal "));
+    const next = text.slice(text.indexOf("\nNext\n")).split("\n").map((line) => line.trim().split(/\s{2,}/)[0]).filter((command) => /^(?:pnpm )?cotal /.test(command)).map((command) => command.replace(/^pnpm /, ""));
     check("down --space from another folder stops it, and its Next names the adopt route before another folder",
       stopped.status === 0 && text.includes("Stack stopped; its folder was gone") && JSON.stringify(next) === JSON.stringify([`cotal space create ${space} --adopt --root <folder>`, `cotal space create ${space}`]), shown(stopped));
+    const restart = /--adopt --root <folder>[^\n]* then run `(?:pnpm )?cotal (up[^`\n]*)` there/.exec(text)?.[1];
+    check("the adoption advice preserves --no-manager without changing the fresh-start advice",
+      restart === "up --no-manager" && /Otherwise prepare the space in another folder, then run `(?:pnpm )?cotal up` there/.test(text), shown(stopped));
     const adopted = cli(other, "space", "create", space, "--adopt", "--root", moved, "--json");
     anchor(moved);
-    const restarted = cli(moved, "up", "--json");
-    check("bare up starts the adopted stack in open mode on its original address",
-      adopted.status === 0 && restarted.status === 0 && restarted.env?.result?.mode === "open" && restarted.env.result.server === server, { adopt: shown(adopted), up: shown(restarted) });
+    const restarted = cli(moved, ...(restart ?? "up").split(" "), "--json");
+    const members = restarted.env?.result?.members as { role: string; state: string }[] | undefined;
+    check("the printed restart starts the adopted stack at its original address without a manager",
+      adopted.status === 0 && restarted.status === 0 && restarted.env?.result?.mode === "open" && restarted.env.result.server === server
+      && members?.some((member) => member.role === "manager" && member.state === "not-attempted") === true, { adopt: shown(adopted), up: shown(restarted) });
+    if (restarted.status === 0) {
+      const nc = await connect({ servers: server, reconnect: false, timeout: 2_000 });
+      try { check("the restarted broker serves at the saved 16384-byte payload limit", nc.info?.max_payload === 16384, nc.info?.max_payload); }
+      finally { await nc.close(); }
+    }
     const channels = cli(moved, "channel", "--plain");
     check("the adopted open stack lists the saved channel metadata",
       channels.status === 0 && channels.stdout.includes(channel) && channels.stdout.includes(description), shown(channels));
@@ -885,17 +1061,27 @@ try {
     const stopped = cli(root, "down", "--yes", "--json");
     check("down --yes stops every member, and no member process is left", stopped.status === 0 && JSON.stringify(ids(rows(stopped))) === JSON.stringify(ids(first)) && gone(firstPids), shown(stopped));
     checkStoppedDeliveryLog(root, space, first.find((row) => row.role === "delivery")?.instanceId);
-    const cycledUp = cli(root, "up", "--json"), cycledRows = rows(cycledUp), cycledPids = pidsOf();
+    const brokerLaunchId = () => serviceInstances(space, "stack-broker")[0]?.record.value.launchRequestId;
+    const firstBrokerLaunch = brokerLaunchId();
+    // Change the saved manager definition so this restart retires its instance rather than reusing it.
+    const cycledUp = cli(root, "up", "--max-sessions", "2", "--json"), cycledRows = rows(cycledUp), cycledPids = pidsOf();
+    const cycledManager = cycledRows.find((row) => row.role === "manager")?.instanceId;
+    const cycledBrokerLaunch = brokerLaunchId();
     const cycledDown = cli(root, "down", "--yes", "--json");
     const spaceServiceDir = join(home, "services", Buffer.from(space, "utf8").toString("hex"));
     const instanceEntries = existsSync(join(spaceServiceDir, "instances")) ? readdirSync(join(spaceServiceDir, "instances")).sort() : [];
     check("restarting and stopping the stack replaces retired manager logs and prior broker launch scratch without leaking retired files",
       cycledUp.status === 0 && cycledDown.status === 0 && gone(cycledPids)
+        && typeof manager === "string" && typeof cycledManager === "string" && cycledManager !== manager
+        && instanceEntries.includes(`${Buffer.from(cycledManager, "utf8").toString("hex")}.log`)
+        && !instanceEntries.some((f) => f.includes(Buffer.from(manager, "utf8").toString("hex")) || f.includes(manager))
         && instanceEntries.filter((f) => f.endsWith(".log")).length === 3
+        && firstBrokerLaunch !== undefined && cycledBrokerLaunch !== undefined && cycledBrokerLaunch !== firstBrokerLaunch
         && instanceEntries.filter((f) => f.startsWith(".broker-ports-")).length === 1
+        && instanceEntries.includes(`.broker-ports-${cycledBrokerLaunch}`)
         && instanceEntries.filter((f) => f.startsWith(".broker-launch-")).length === 1
-        && !instanceEntries.some((f) => f.includes(Buffer.from(manager!, "utf8").toString("hex"))),
-      { cycledRows, instanceEntries });
+        && instanceEntries.includes(`.broker-launch-${cycledBrokerLaunch}.json`),
+      { manager, cycledRows, firstBrokerLaunch, cycledBrokerLaunch, spaceServiceDir, instanceEntries });
     const forgot = cli(home, "space", "forget", space, "--json");
     check("space forget removes the three stack definitions, the journal names none of their instances, and the space's services directory is gone",
       forgot.status === 0 && JSON.stringify(forgot.env?.result?.releasedDefinitions) === JSON.stringify(["stack-broker", "stack-delivery", "stack-manager"]) && ids(journalRows()).length === 0 && !existsSync(spaceServiceDir), { forget: shown(forgot), journal: journalRows(), exists: existsSync(spaceServiceDir) });
@@ -919,13 +1105,18 @@ try {
     anchor(root);
     const started = cli(root, "up", "--open", "--no-manager", "--server", server, "--store-dir", store, "--json");
     const sent = cli(root, "send", "-c", "audit", text, "--json");
-    const stopped = cli(root, "down", "--yes", "--json");
+    const blocked = cli(root, "space", "forget", space, "--plain");
+    const stop = /stop it with `(?:pnpm )?cotal (down --yes)`/.exec(blocked.stderr)?.[1];
+    check("forget of a running stack keeps the registration and names how to confirm its stop without a terminal",
+      blocked.status === 2 && blocked.stderr.includes("LIFECYCLE_BLOCKED") && stop !== undefined
+        && blocked.stderr.includes(`in ${root} to explicitly confirm the stop`) && findMesh(space)?.root === root, shown(blocked));
+    const stopped = stop === undefined ? undefined : cli(root, ...stop.split(" "));
     const forgot = cli(root, "space", "forget", space, "--json");
     const recreated = cli(root, "space", "create", space, "--json");
     check("the open stack stored a message and was stopped, forgotten and prepared again",
-      created.status === 0 && started.env?.result?.mode === "open" && sent.status === 0 && stopped.status === 0
+      created.status === 0 && started.env?.result?.mode === "open" && sent.status === 0 && stopped?.status === 0
         && forgot.status === 0 && JSON.stringify(forgot.env?.result?.releasedDefinitions) === '["stack-broker"]' && recreated.status === 0,
-      { created: shown(created), started: shown(started), sent: shown(sent), stopped: shown(stopped), forgot: shown(forgot), recreated: shown(recreated) });
+      { created: shown(created), started: shown(started), sent: shown(sent), stopped: stopped && shown(stopped), forgot: shown(forgot), recreated: shown(recreated) });
     const restarted = cli(root, "up", "--no-manager", "--json");
     const delivery = (restarted.env?.result?.members as { role: string; instanceId: string | null }[] | undefined)?.find((row) => row.role === "delivery");
     const history = cli(root, "history", "audit", "--limit", "10", "--json");
@@ -936,7 +1127,37 @@ try {
     const last = cli(root, "down", "--yes", "--json");
     check("the reopened open stack stops cleanly", last.status === 0, shown(last));
   }
+
+  // A stopped project's original path can be occupied by a file after the folder is moved.
+  {
+    const space = "root-obstructed";
+    const root = folder(space), outside = folder(`${space}-caller`);
+    const created = cli(root, "space", "create", space, "--json");
+    anchor(root);
+    const started = cli(root, "up", "--open", "--server", `nats://127.0.0.1:${await freePort()}`, "--json");
+    const stopped = cli(root, "down", "--yes", "--json");
+    check("the open stack starts and stops before the project moves",
+      created.status === 0 && started.status === 0 && stopped.status === 0, [created, started, stopped].map(shown));
+
+    const moved = join(outside, "original-project");
+    renameSync(root, moved);
+    anchors.delete(root);
+    const contents = "must remain intact\n";
+    writeFileSync(root, contents, { flag: "wx" });
+    anchor(outside);
+    const released = cli(outside, "down", "--space", space, "--yes", "--plain");
+    anchors.delete(outside);
+    check("named down releases the stopped stack and explains how to restore the occupied project path",
+      released.status === 0 && released.stdout.includes(`${root} - occupied by a file`)
+        && released.stdout.includes("already stopped") && released.stdout.includes("Removed the saved definitions stack-broker, stack-manager")
+        && released.stdout.includes("It was left untouched.") && !released.stdout.includes("The broker wrote")
+        && released.stdout.includes("move the file aside and restore the original project folder"), shown(released));
+    check("named down preserves the file and the moved project's journal",
+      lstatSync(root).isFile() && readFileSync(root, "utf8") === contents && existsSync(journalOf(moved)));
+  }
 } finally {
   for (const root of roots) if (anchors.has(root)) cli(root, "down", "--yes", "--json");
 }
+const EXPECTED_CHECKS = 215;
+if (passed() + failed() !== EXPECTED_CHECKS) check(`the suite ran ${EXPECTED_CHECKS} checks`, false, { ran: passed() + failed() });
 finish();

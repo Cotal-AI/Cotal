@@ -85,7 +85,7 @@
     {
       "name": "the diagnosis stops discriminating, so a transport failure is reported as a grant refusal",
       "file": "packages/core/src/endpoint-goal-follow.ts",
-      "find": "    if (!terminal && subError) return subError instanceof PermissionViolationError",
+      "find": "    if (!terminal && subError) return isPermissionViolation(subError)",
       "replace": "    if (!terminal && subError) return Boolean(subError)",
       "expectRed": "is not mislabelled a grant refusal",
       "cell": "...and is not mislabelled a grant refusal",
@@ -98,7 +98,7 @@
       "name": "the SURFACE narrows to the permission class, so every other subscription error becomes a timeout again",
       "file": "packages/core/src/endpoint-goal-follow.ts",
       "find": "        if (err) { subError ??= err; wake?.(); return; }",
-      "replace": "        if (err) { if (!(err instanceof PermissionViolationError)) return; subError ??= err; wake?.(); return; }",
+      "replace": "        if (err) { if (!isPermissionViolation(err)) return; subError ??= err; wake?.(); return; }",
       "expectRed": "a non-permission subscription failure is NOT swallowed into a deadline",
       "cell": "a non-permission subscription failure is NOT swallowed into a deadline",
       "note": "THE TEMPTING WRONG FIX, graded so it cannot be made quietly. Narrowing the surface rather than the diagnosis looks like precision and is this whole defect again in miniature: a non-permission subscription error stops being surfaced, falls through to the wait, and is reported as a deadline about a goal that may have settled on time. Whether the subscription failed is knowable from `err` being present; only the CAUSE and the REMEDY may key on its class.",

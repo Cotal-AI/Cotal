@@ -41,7 +41,7 @@
  */
 import { spawn as spawnProc, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, teardownPathOnSignal, privateUserHome } from "@cotal-ai/smoke-kit";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { createServer as createHttpServer } from "node:http";
@@ -49,6 +49,7 @@ import { hostname, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { clean, cotalPty } from "../../implementations/cli/smoke/_console-pty.js";
 import { approveDevice } from "../../implementations/auth/smoke/_device-approval.js";
+privateUserHome();
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const awaitExit = (child: ChildProcess, ms = 5_000): Promise<void> =>
@@ -169,6 +170,12 @@ let releaseBrokerStoreTrust: (() => void) | undefined;
 let idpServer: ReturnType<typeof createHttpServer> | undefined;
 let authServiceKid: ChildProcess | undefined;
 const releaseRoots: string[] = [];
+const rootRoles = new Map<string, string>();
+const keepRoot = (path: string, role: string): string => {
+  releaseRoots.push(path);
+  rootRoles.set(path, role);
+  return path;
+};
 /** Kill the broker and remove every artifact this suite made. Idempotent: cell D asserts on it
  *  where the banner can still count the verdict, and the `finally` repeats it for the paths that
  *  never reach the cell. */
@@ -277,9 +284,9 @@ try {
     return env;
   };
   const trustHome = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}supervise-signin-${fixtureId}-`));
-  releaseRoots.push(trustHome);
+  keepRoot(trustHome, "signed-in home the trust cells copy");
   const hostRoot = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}supervise-hostroot-${fixtureId}-`));
-  releaseRoots.push(hostRoot);
+  keepRoot(hostRoot, "trust rig host root");
   const trustJsStore = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}supervise-trustjs-${fixtureId}-`));
   releaseBrokerStoreTrust = teardownPathOnSignal(trustJsStore);
   const hostDir = userAuthStateDir(hostRoot, space);
@@ -391,9 +398,9 @@ try {
   const trustOutcomes = new Map<string, string>();
   const trustCell = async (label: string, prepare: (cellRoot: string) => Promise<void>): Promise<void> => {
     const cellRoot = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}supervise-trust-${fixtureId}-`));
-    releaseRoots.push(cellRoot);
+    keepRoot(cellRoot, `trust cell ${label} project root`);
     const cellHome = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}supervise-home-${fixtureId}-`));
-    releaseRoots.push(cellHome);
+    keepRoot(cellHome, `trust cell ${label} home`);
     mkdirSync(join(cellRoot, ".cotal", "auth"), { recursive: true });
     await prepare(cellRoot);
     recordMesh({ space, server: trustServer, root: cellRoot, mode: "user", userAuth: trustUserAuth, policy: { events: "required" }, origin: "manual", ts: new Date().toISOString() });
@@ -484,8 +491,7 @@ try {
   const jGrant = grantActor(hostDir, { owner, actor: "cli", scope: ["spawn", "supervise", "admin"], allowSubscribe: ["general"], allowPublish: ["general"] });
   const scratch = (label: string): string => {
     const path = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}supervise-${label}-${fixtureId}-`));
-    releaseRoots.push(path);
-    return path;
+    return keepRoot(path, `scratch ${label}`);
   };
   const twoManagers: ChildProcess[] = [];
   const twoIds: string[] = [];
@@ -852,8 +858,13 @@ try {
     none.code === 0 && /No manager answered/.test(none.out) && none.out.includes("cotal manager start") && !/PERMISSION_DENIED|Authorization Violation|timeout/i.test(none.out + none.err), none);
 
   await teardown();
-  const remainingArtifacts = [brokerStore, root, home, xdg, ...releaseRoots].filter((path) => existsSync(path)).length;
-  ok("D: broker store, project root, COTAL_HOME, and XDG artifacts remaining after teardown = 0", remainingArtifacts === 0, remainingArtifacts);
+  const artifacts: Array<[string, string]> = [
+    ["brokerStore", brokerStore], ["root", root], ["home", home], ["xdg", xdg],
+    ...releaseRoots.map((path, index): [string, string] => [`releaseRoots[${index}] (${rootRoles.get(path)})`, path]),
+  ];
+  const surviving = artifacts.filter(([, path]) => existsSync(path)).map(([role]) => role);
+  const remainingArtifacts = surviving.length;
+  ok("D: broker store, project root, COTAL_HOME, and XDG artifacts remaining after teardown = 0", remainingArtifacts === 0, surviving);
   console.log(`\nsupervise remote dial: ${pass} passed, ${fail} failed`);
   // The trust cells' supervise children hold runtime handles past their kills; the suite exits
   // DETERMINISTICALLY here, after the teardown cell has verified the disk.

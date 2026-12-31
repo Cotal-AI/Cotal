@@ -8,6 +8,9 @@ import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
+import { localManagerGrantReader } from "./current-grant.js";
+import { interruptedRunRecoveryDir } from "./interrupted-run-recovery.js";
+import { forgetLeftLaunchOptions } from "./kept-launch-options.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
@@ -15,6 +18,8 @@ import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { GateReconcileRefused, reconcileEndpointGate } from "./reconcile-gate.js";
 import { RunHosting } from "./run-hosting.js";
+import { managedRunParticipant } from "./managed-run-participant.js";
+import { hostMachine } from "./status-and-models.js";
 import { TranscriptReceiver } from "./transcript-receive.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -37,11 +42,13 @@ export interface ManagerBootDeps {
   ep: () => Manager["ep"];
   setEp: (value: Manager["ep"]) => void;
   leaseStopping: () => Manager["leaseStopping"];
+  maintenanceState: () => Manager["maintenanceState"];
   managerServeIdentity: () => Manager["managerServeIdentity"];
   setManagerServeIdentity: (value: Manager["managerServeIdentity"]) => void;
   resumeCredRenewal: () => Manager["resumeCredRenewal"];
   setResumeCredRenewal: (value: Manager["resumeCredRenewal"]) => void;
   runHosting: () => Manager["runHosting"];
+  managedParticipant: (admission: import("@cotal-ai/core").RunAdmission) => import("@cotal-ai/core").RunHostDriveRequest["managedParticipant"];
   setRunHosting: (value: Manager["runHosting"]) => void;
   runtimeKind: () => Manager["runtimeKind"];
   staticLifecycle: () => Manager["staticLifecycle"];
@@ -55,6 +62,8 @@ export interface ManagerBootDeps {
   logSeatMeshTransitions: (...args: Parameters<Manager["logSeatMeshTransitions"]>) => ReturnType<Manager["logSeatMeshTransitions"]>;
   reconcileGoalIndex: (...args: Parameters<Manager["reconcileGoalIndex"]>) => ReturnType<Manager["reconcileGoalIndex"]>;
   reconcileStaticLifecycles: (...args: Parameters<Manager["reconcileStaticLifecycles"]>) => ReturnType<Manager["reconcileStaticLifecycles"]>;
+  pendingRetirements: () => Manager["retirement"]["pending"];
+  recoverBootSleepers: () => Promise<void>;
   registerManagerService: (...args: Parameters<Manager["registerManagerService"]>) => ReturnType<Manager["registerManagerService"]>;
   renewDaemonCreds: (...args: Parameters<Manager["renewDaemonCreds"]>) => ReturnType<Manager["renewDaemonCreds"]>;
   renewRemoteExecutor: (...args: Parameters<Manager["renewRemoteExecutor"]>) => ReturnType<Manager["renewRemoteExecutor"]>;
@@ -76,11 +85,13 @@ export function bootDeps(m: Manager): ManagerBootDeps {
     ep: () => m["ep"],
     setEp: (value) => { m["ep"] = value; },
     leaseStopping: () => m["leaseStopping"],
+    maintenanceState: () => m["maintenanceState"],
     managerServeIdentity: () => m["managerServeIdentity"],
     setManagerServeIdentity: (value) => { m["managerServeIdentity"] = value; },
     resumeCredRenewal: () => m["resumeCredRenewal"],
     setResumeCredRenewal: (value) => { m["resumeCredRenewal"] = value; },
     runHosting: () => m["runHosting"],
+    managedParticipant: (admission) => managedRunParticipant(m, admission),
     setRunHosting: (value) => { m["runHosting"] = value; },
     runtimeKind: () => m["runtimeKind"],
     staticLifecycle: () => m["staticLifecycle"],
@@ -94,6 +105,8 @@ export function bootDeps(m: Manager): ManagerBootDeps {
     logSeatMeshTransitions: (...args) => m["logSeatMeshTransitions"](...args),
     reconcileGoalIndex: (...args) => m["reconcileGoalIndex"](...args),
     reconcileStaticLifecycles: (...args) => m["reconcileStaticLifecycles"](...args),
+    pendingRetirements: () => m["retirement"].pending,
+    recoverBootSleepers: () => m["sleepComponent"].recoverBootSleepers(),
     registerManagerService: (...args) => m["registerManagerService"](...args),
     renewDaemonCreds: (...args) => m["renewDaemonCreds"](...args),
     renewRemoteExecutor: (...args) => m["renewRemoteExecutor"](...args),
@@ -121,6 +134,12 @@ export class ManagerBoot {
   private get ep() { return this.deps.ep(); }
   private set ep(value: Manager["ep"]) { this.deps.setEp(value); }
   private get leaseStopping() { return this.deps.leaseStopping(); }
+  /** Whether this instance's rails are served on a connected serve transport: the manager plane's
+   *  peer-readable liveness grade, also read by the owning machine daemon. */
+  serveBound(): boolean {
+    const s = this.parts.servePlane.serviceServe;
+    return Boolean(s?.handle) && !s!.nc.isClosed() && !this.transportDown.has(s!.nc);
+  }
   private get managerInstanceId() { return this.state.managerInstanceId!; }
   private set managerInstanceId(value: ManagerStartState["managerInstanceId"]) { this.state.managerInstanceId = value; }
   private get managerServeIdentity() { return this.deps.managerServeIdentity(); }
@@ -216,11 +235,22 @@ export class ManagerBoot {
     }
   }
 
-  async runStart(): Promise<void> {
-    await this.admitExecutionState();
-    this.staticLifecycle.start();
-    await this.parts.connectorInventory.inspectConnectorsAtBoot();
-    await this.attach.start();
+  private connectorHostScope(): { owner?: string } | undefined {
+    if (this.runtimeKind !== "pty" || this.config.pooled) return undefined;
+    if (!this.userMode) return this.auth ? {} : undefined;
+    const owner = this.remoteAuthority?.owner;
+    return owner ? { owner } : undefined;
+  }
+
+  /** Take up what the last stop left in user mode. The retirements it owes hold their names first. A default stop
+   *  also records a seat it released while the seat was still running: this start adopts that seat, or retires
+   *  it when the runtime proves it gone. Static seats stay on the startup sweep. */
+  private resumeStopped(): void {
+    this.deps.pendingRetirements().load();
+    void this.parts.preservation.adoptReleasedSeats().catch((e) => console.error(`! a released seat was not adopted: ${rejectionText(e)}`));
+  }
+
+  private async loadStartAuthority(): Promise<void> {
     // In auth mode the manager is just another user in the space's account — it mints
     // itself creds from the same signing key it uses for the agents it spawns. The signer comes
     // through the SecretStore seam (`this.config.secrets` — the injected `ManagerOptions.secretStore`, or
@@ -266,6 +296,18 @@ export class ManagerBoot {
       throw new Error(
         `space "${this.config.space}" has user-auth state but no auth.json under ${authDir(this.config.workspaceRoot)} - the pre-flip manager still needs the space trust bundle; re-run \`cotal up --user-auth\` here`,
       );
+    if (!this.remoteAuthority && this.userMode && this.auth)
+      this.state.readCurrentGrant = localManagerGrantReader(this.config, this.auth);
+    else if (this.remoteAuthority)
+      this.state.readCurrentGrant = this.remoteAuthority.readCurrentGrant;
+  }
+
+  async runStart(): Promise<void> {
+    await this.admitExecutionState();
+    this.staticLifecycle.start();
+    await this.parts.connectorInventory.inspectConnectorsAtBoot();
+    await this.attach.start();
+    await this.loadStartAuthority();
     // SPEC 13.6 item 7: the LOGICAL instance id + serve identity PERSIST across restart
     // (a space-scoped manager identity file under .cotal). A restart re-registers the SAME id with an
     // ADVANCED epoch (the successor fences the predecessor); a fresh mint over a malformed file is
@@ -315,6 +357,7 @@ export class ManagerBoot {
       // cred is broker-dead within the matrix TTL.
       creds = () => mintCreds(auth, identity, "supervisor");
     }
+    const machine = hostMachine();
     this.ep = new CotalEndpoint({
       space: this.config.space,
       servers: this.config.servers,
@@ -336,8 +379,10 @@ export class ManagerBoot {
       // holds no channel-KV read grant. Presence (the roster) is still watched.
       watchChannels: false,
       // `host` says which machine runs this manager, as an agent's card does: an owner with several
-      // managers tells them apart by it. Advisory display metadata, never a routing input.
-      card: { id, ...(this.remoteAuthority ? { owner: this.remoteAuthority.owner, actor: this.remoteAuthority.actors.supervisor } : {}), name: this.config.name, role: "manager", kind: "endpoint", meta: { host: hostname(), terminal: this.streamsTerminal ? "stream" : "none" } },
+      // managers tells them apart by it. Advisory display metadata, never a routing input. The card
+      // is built once, so `host` keeps the name the machine had at boot; `machine` does not change
+      // with it, and a caller on this machine recognises its own manager by it.
+      card: { id, ...(this.remoteAuthority ? { owner: this.remoteAuthority.owner, actor: this.remoteAuthority.actors.supervisor } : {}), name: this.config.name, role: "manager", kind: "endpoint", meta: { host: hostname(), ...(machine ? { machine } : {}), terminal: this.streamsTerminal ? "stream" : "none" } },
     });
     // Raw failures ride error; conditions the endpoint is already surviving ride warning. Both
     // matter to a supervisor operator, especially a failed standing-credential renewal.
@@ -349,8 +394,9 @@ export class ManagerBoot {
     this.ep.on("roster", () => this.logSeatMeshTransitions());
     this.ep.on("presence-view", () => this.logSeatMeshTransitions());
     console.error("manager startup: connecting the supervisor endpoint");
-    await this.ep.start();
+    // Before connecting: the first roster record carries it, so no second write can time out and end the start.
     await this.ep.setActivity(`supervisor (${this.runtimeKind})`);
+    await this.ep.start();
     // Per-instance liveness lease (the old per-space singleton is DEMOTED). Acquire
     // THIS logical instance's own key (atomic CAS create). A DIFFERENT instance (a second manager in a
     // second workspace root) has a distinct id ⇒ a distinct key ⇒ it coexists; the create THROWS only
@@ -362,6 +408,7 @@ export class ManagerBoot {
     const lease = this.parts.lease;
     lease.leaseInfo = { holder: this.ep.ref().id, instanceId: this.managerInstanceId, runtime: this.runtimeKind, root: resolve(this.config.workspaceRoot), pid: process.pid };
     try {
+      await this.parts.connectorInventory.startConfiguredHost(this.config.workspaceRoot, this.config.space, this.connectorHostScope());
       console.error("manager startup: acquiring the instance liveness lease");
       lease.leaseRevision = await lease.acquireInstanceLease(lease.leaseInfo);
     } catch (e) {
@@ -392,10 +439,7 @@ export class ManagerBoot {
     //
     // The lease row is never consulted and never sent: presence is the whole ask, and the row
     // carries the operator's workspace root and pid.
-    this.ep.serveLiveness("manager", () => {
-      const s = this.parts.servePlane.serviceServe;
-      return s?.handle && !s.nc.isClosed() && !this.transportDown.has(s.nc) ? "bound" : "unbound";
-    });
+    this.ep.serveLiveness("manager", () => this.serveBound() ? "bound" : "unbound");
     // Static §13.1: after this instance holds its lease, collect the durable static rows
     // now, but do not let their exact-op terminals make the whole space unreachable. The service
     // comes up below, then the sweep overlaps the remaining registration work. Two-window
@@ -405,11 +449,7 @@ export class ManagerBoot {
     const startupReconcile = this.auth && !this.userMode ? this.reconcileStaticLifecycles() : undefined;
     if (startupReconcile)
       void startupReconcile.catch((e) => console.error(`! ${STARTUP_RECONCILING}: ${rejectionText(e)} - no per-alias retry could be planned; a later manager start re-reads unfinished durable terminals`));
-    // A default stop records a user-mode seat it released while the seat was still running. This
-    // start adopts that seat, or retires it when the runtime proves it gone. Static seats stay on
-    // the sweep above.
-    if (this.userMode)
-      void this.parts.preservation.adoptReleasedSeats().catch((e) => console.error(`! a released seat was not adopted: ${rejectionText(e)}`));
+    if (this.userMode) this.resumeStopped();
     // The manager serves NO ctl tiers - its whole control surface is the v0.4
     // service endpoint registered below. The old three-tier rail (self/manager/admin) is deleted;
     // `ctl.delivery`/`ctl.delivery-admin` (the delivery daemon) and `ctl.auth-admin` (the auth
@@ -433,8 +473,8 @@ export class ManagerBoot {
       this.daemonRenewalLeaseTimer = setInterval(() => { void this.parts.credentialRenewal.keepDaemonRenewalLease(); }, MANAGER_LEASE_RENEW_MS);
       this.daemonRenewalLeaseTimer.unref?.();
       await this.renewDaemonCreds();
-      this.credRenewTimer = setInterval(() => { void this.renewDaemonCreds(); }, credRenewIntervalMs(STANDING_RENEWABLE_TTL_SEC));
-      this.credRenewTimer.unref?.();
+      this.credRenewTimer = setInterval(() => { void this.renewDaemonCreds(); }, credRenewIntervalMs(STANDING_RENEWABLE_TTL_SEC)).unref();
+      this.parts.credentialRenewal.startEndpointCheck();
     } else if (this.remoteAuthority) {
       if (this.remoteAuthority.renewStandingBundle) await this.renewRemoteStandingBundle();
       else await this.renewRemoteExecutor();
@@ -481,6 +521,10 @@ export class ManagerBoot {
     console.error("manager startup: binding the service endpoint");
     await this.registerManagerService();
     if (this.staticLifecycle.stopping) return;
+    this.deps.pendingRetirements().start();
+    await this.deps.recoverBootSleepers();
+    void forgetLeftLaunchOptions(this.config, this.managerInstanceId).catch((error: unknown) => console.error(`manager startup: left launch options could not be removed: ${rejectionText(error)}`));
+    if (this.staticLifecycle.stopping) return;
     // Stand up the standing goal-writer connection for spawn-as-action — AFTER
     // registration (it writes this endpoint's goal facts/records), disjoint from the serve cred.
     await this.parts.goalWriter.startGoalWriter();
@@ -494,12 +538,11 @@ export class ManagerBoot {
     console.error("manager startup: reconciling predecessor goals");
     await this.reconcileGoalIndex();
     // SPEC 14.3: the manager hosts workflow runs. Stood up AFTER registration (it names this
-    // instance's coordinates) and reconciled AFTER the goal index, for the same reason: a fresh
-    // incarnation takes back every run a dead predecessor was driving before it accepts new ones.
-    // The serve surface is already live by here, so the family itself holds the gate: `runHost()`
-    // refuses `run-start`/`run-resume` as `unavailable` until the host exists and `RunHosting`
-    // refuses them until its reconcile has returned. A remote user-auth manager uses its four
-    // registered issuer callbacks instead of holding a signer; a local user mesh stands none up.
+    // instance's coordinates) and AFTER the goal index. The run reconcile runs in the background
+    // without delaying Manager readiness. `runHost()` refuses `run-start`/`run-resume` until the
+    // host exists, and `RunHosting` refuses them as `unavailable` until the first reconcile returns.
+    // A remote user-auth manager uses its four registered issuer callbacks instead of holding a
+    // signer; a local user mesh stands none up.
     const remoteRuns = this.remoteAuthority?.runHosting;
     if (this.config.execution !== "none" && this.remoteAuthority && remoteRuns) {
       this.runHosting = new RunHosting({
@@ -509,7 +552,10 @@ export class ManagerBoot {
         instanceId: this.managerInstanceId,
         holder: { id: this.remoteAuthority.identities.supervisor.id, lifecycleUid: this.config.managerLifecycleUid },
         auth: undefined,
+        shutdownSignal: this.config.shutdownReadiness.signal,
+        canClaimInternally: () => this.deps.maintenanceState() === "active" && !this.leaseStopping,
         log: (line) => console.error(line),
+        stateDir: interruptedRunRecoveryDir(this.config.workspaceRoot, this.config.space),
         admitRun: remoteRuns.admitRun,
         submitRun: remoteRuns.submitRun,
         revokeRun: remoteRuns.revokeRun,
@@ -517,8 +563,9 @@ export class ManagerBoot {
         issueAttempt: remoteRuns.issueAttempt,
         issueOperator: remoteRuns.issueOperator,
         renewRun: remoteRuns.renewRun,
+        managedParticipant: this.deps.managedParticipant,
       });
-      await this.runHosting.reconcile();
+      void this.runHosting.reconcile().catch((e) => console.error(`! workflow-run boot reconcile failed: ${rejectionText(e)}`));
     } else if (!this.remoteAuthority && !this.userMode) {
       this.runHosting = new RunHosting({
         space: this.config.space,
@@ -527,9 +574,13 @@ export class ManagerBoot {
         instanceId: this.managerInstanceId,
         holder: { id: this.ep.ref().id, lifecycleUid: this.config.managerLifecycleUid },
         auth: this.auth,
+        liveManagers: () => this.ep.readManagerLeases(),
+        shutdownSignal: this.config.shutdownReadiness.signal,
+        canClaimInternally: () => this.deps.maintenanceState() === "active" && !this.leaseStopping,
         log: (line) => console.error(line),
+        stateDir: interruptedRunRecoveryDir(this.config.workspaceRoot, this.config.space),
       });
-      await this.runHosting.reconcile();
+      void this.runHosting.reconcile().catch((e) => console.error(`! workflow-run boot reconcile failed: ${rejectionText(e)}`));
     }
     // A carried resume (#1499) needs this instance's transfer reader: minted from the space's signing
     // seed, issued by the host to a remote manager, or none on an open mesh.
@@ -539,6 +590,7 @@ export class ManagerBoot {
         instanceId: this.managerInstanceId,
         workspaceRoot: this.config.workspaceRoot,
         withReader: (fn) => this.parts.brokerTransport.withTransferReader(fn),
+        remoteReader: this.remoteAuthority !== undefined,
         log: (line) => console.error(line),
       });
       await this.transcripts.start();

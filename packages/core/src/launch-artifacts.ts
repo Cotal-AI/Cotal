@@ -105,17 +105,30 @@ export function discardLaunchArtifacts(artifacts: readonly string[] | undefined)
 function assertArtifactDirs(artifacts: readonly string[]): void {
   const root = resolve(tmpdir());
   for (const dir of artifacts) {
-    if (dirname(resolve(dir)) !== root || !basename(dir).startsWith(DIR_PREFIX))
+    if (!isLaunchArtifactDir(dir, root))
       throw new Error(`refusing to remove launch artifact ${dir}: not a ${DIR_PREFIX}* directory directly under ${root}`);
   }
+}
+
+/** Use this filter when a refused launch supplied a malformed list and only valid entries may be discarded. */
+export function ownedLaunchArtifactDirs(artifacts: readonly string[] | undefined): string[] {
+  const root = resolve(tmpdir());
+  return (artifacts ?? []).filter((dir) => isLaunchArtifactDir(dir, root)).map((dir) => resolve(dir));
+}
+
+function isLaunchArtifactDir(dir: string, root: string): boolean {
+  return typeof dir === "string" && dirname(resolve(dir)) === root && basename(dir).startsWith(DIR_PREFIX);
 }
 
 /** Run by `/bin/sh -c` as `<script> cotal-launch <n> <n dirs> <command> <args...>`. The watcher
  *  ignores the hangup, interrupt and terminate signals a closing terminal or a stop sends to the
  *  child's process group, holds no terminal, and polls the shell's pid, which `exec` hands to the
- *  command. A reused pid only delays the removal. The watcher resolves its utilities once using the
- *  POSIX default path, without changing the child's PATH. It retries failed removal every five
- *  seconds, but stops if it cannot run a utility or sleep. */
+ *  command. An ended command stays listed until its parent collects it, and signal 0 still reaches it
+ *  then. tmux 3.4 sometimes collects one only when another of its programs ends, so on Linux the
+ *  watcher reads the state too. That state also shows when only the main thread has ended, so the
+ *  command counts as running while it has another thread. A reused pid only delays the removal. The
+ *  watcher resolves its utilities once using the POSIX default path, without changing the child's PATH.
+ *  It retries failed removal every five seconds, but stops if it cannot run a utility or sleep. */
 const RECLAIM_SCRIPT = `p=$$ n=$1
 shift
 (
@@ -123,7 +136,12 @@ shift
   sleeper=$(command -p -v sleep) && remover=$(command -p -v rm) || exit 1
   case "$sleeper" in /*) ;; *) exit 1 ;; esac
   case "$remover" in /*) ;; *) exit 1 ;; esac
-  while kill -0 "$p" 2>/dev/null; do
+  runs() {
+    kill -0 "$p" 2>/dev/null || return 1
+    [ -r "/proc/$p/stat" ] && read -r stat <"/proc/$p/stat" || return 0
+    case "\${stat##*) }" in [ZX]*) set -- "/proc/$p/task"/*; [ $# -gt 1 ] ;; esac
+  }
+  while runs; do
     "$sleeper" 1 || exit 1
   done
   while :; do
@@ -169,6 +187,8 @@ export interface LauncherPayload {
   command: string;
   args: string[];
   env: Record<string, string>;
+  /** Where the script writes the pid of the command it started (core launch-process). */
+  pidFile?: string;
 }
 
 /**
@@ -176,13 +196,14 @@ export interface LauncherPayload {
  * (`@cotal-ai/orca`, `@cotal-ai/herdr`) write through {@link writeSecretFile}. The script removes
  * its own directory on load, changes to `payload.cwd`, spawns `payload.command` with `payload.args`
  * and `payload.env`, forwards `SIGINT` and `SIGTERM`, prints `<label> <command>: <message>` with
- * exit 127 on a spawn error, and exits 128 on a signalled child or the child's exit code.
+ * exit 127 on a spawn error, and exits 128 on a signalled child or the child's exit code. With a
+ * `payload.pidFile` it writes the child's pid there, and ends the child when it cannot.
  */
 export function launcherSource(label: string, payload: LauncherPayload): string {
   if (!label || label !== label.trim() || /[\r\n]/.test(label))
     throw new Error("launcherSource requires a single-line diagnostic label");
   return `import { spawn } from "node:child_process";\n` +
-    `import { rmSync } from "node:fs";\n` +
+    `import { rmSync${payload.pidFile === undefined ? "" : ", writeFileSync"} } from "node:fs";\n` +
     `const launch = ${JSON.stringify(payload)};\n` +
     `try { rmSync(new URL(".", import.meta.url), { recursive: true, force: true }); } catch {}\n` +
     `process.chdir(launch.cwd);\n` +
@@ -191,6 +212,9 @@ export function launcherSource(label: string, payload: LauncherPayload): string 
     `const forward = (signal) => { if (!exiting && child.pid) child.kill(signal); };\n` +
     `process.on("SIGINT", () => forward("SIGINT"));\n` +
     `process.on("SIGTERM", () => forward("SIGTERM"));\n` +
+    (payload.pidFile === undefined ? "" :
+      `if (child.pid) try { writeFileSync(launch.pidFile, child.pid + "\\n", { flag: "wx", mode: 0o600 }); }\n` +
+      `catch (err) { console.error(${JSON.stringify(`${label} `)} + "could not record the process it started: " + err.message); child.kill("SIGKILL"); }\n`) +
     `child.on("error", (err) => { console.error(${JSON.stringify(`${label} `)} + launch.command + ": " + err.message); process.exit(127); });\n` +
     `child.on("exit", (code, signal) => { exiting = true; if (signal) process.exit(128); process.exit(code ?? 0); });\n`;
 }

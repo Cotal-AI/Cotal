@@ -32,7 +32,7 @@ const root = mkdtempSync(join(tmpdir(), "cotal-upf-root-"));
 mkdirSync(join(root, ".cotal"), { mode: 0o700 });
 const configDir = join(home, "xdg");
 const sandbox = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: configDir });
-const env = { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1" };
+const env = { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
 
 let pass = 0;
 const ok = (name: string, cond: boolean, extra?: unknown) => {
@@ -91,6 +91,13 @@ channels:
 
 let mgrPid = NaN;
 try {
+  for (const flags of [[], ["--dry-run"]]) {
+    const refused = cli("up", "-f", manifest, "--server", SERVER, "--tls-cert", "", "--tls-key", "", ...flags);
+    ok(`empty TLS paths refuse ${flags.length ? "preview" : "startup"} before any listener or records`,
+      refused.status === 1 && refused.stdout === "" && refused.stderr.includes("--tls-cert is empty")
+      && !await portOpen(PORT) && !await portOpen(DECOY_PORT) && readdirSync(join(root, ".cotal")).length === 0, refused);
+  }
+
   const agents = join(manifestDir, "agents.yaml");
   writeFileSync(agents, `${readFileSync(manifest, "utf8")}agents:\n  planner: { instructions: Plan. }\n  builder: { instructions: Build. }\n`);
   const refused = cli("up", "-f", agents, "--dry-run", "--no-manager", "--server", SERVER);

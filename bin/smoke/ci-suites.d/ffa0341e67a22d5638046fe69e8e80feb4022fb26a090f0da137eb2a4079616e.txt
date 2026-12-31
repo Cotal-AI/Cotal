@@ -1,0 +1,3 @@
+# The auth callout's response-size bound on a real broker: a sealed response over the bound gets a
+# prompt signed denial instead of a connect timeout, and a normal response under the default connects.
+smoke:callout-response-size:auth

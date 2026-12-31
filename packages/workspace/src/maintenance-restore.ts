@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { wfjStreamName } from "@cotal-ai/core";
+import { displayLabelStream, wfjStreamName } from "@cotal-ai/core";
 import { foreignStoreEntries, STORE_ENTRY_NAMES, storeAccounts } from "./store-entries.js";
 import {
   ATTEMPT_ID,
@@ -376,9 +376,11 @@ export function writeRestoreCommitIntent(
         paths: [previous.path, record.restore.target.path],
       });
   }
+  const recorded = jsonObject(launch);
+  const { sure, maybe } = restoreLeftOutParts({ space: record.space, mode: record.mode, restore: record.restore, launch: recorded });
   return writeJournal(lock, record, {
     ...readyFrom(record), state: "commit-intent", restore: record.restore as RestoreContext & { target: StoreIdentity },
-    launch: jsonObject(launch),
+    launch: maybe && sure === undefined ? { ...recorded, labelsOnlyReason: true } : recorded,
   }) as CommitIntentRecord;
 }
 
@@ -483,25 +485,34 @@ export function replaceDeadRestoreListener(
 }
 
 /**
- * Return a degraded restore that has no bound listener to commit intent, so its next listener can
- * start and bind (#7127). A bound listener is retired through {@link replaceDeadRestoreListener}, and
- * a restore past manager commitment never returns here. The caller first proves that no listener
- * this attempt spawned still runs. A commit intent with no bound listener is returned unchanged.
+ * Return an unbound degraded restore to commit intent after the caller proves its listener is gone.
+ * A bound listener is retired through {@link replaceDeadRestoreListener}. At the spawn boundary,
+ * sync the current listener name and spawn mark before the caller starts the process. A caller
+ * that proves its spawn created no live listener can reset the mark without changing the name.
  */
-export function rearmUnboundRestoreCommitIntent(lock: MaintenanceLock): CommitIntentRecord {
+export function rearmUnboundRestoreCommitIntent(
+  lock: MaintenanceLock,
+  spawn?: { readonly serverNonce: string } | "not-started",
+): CommitIntentRecord {
   const record = currentJournal(lock);
-  if (record.state === "commit-intent" && !record.listenerProof) return record;
-  if (record.state !== "degraded" || record.listenerProof)
+  if ((record.state !== "commit-intent" && record.state !== "degraded") || record.listenerProof)
     maintenanceError("invalid-transition", "restore commit intent is re-armed only from a degraded restore with no bound listener", {
       root: lock.root,
     });
-  if (record.managerCommittedAt !== undefined || record.managerCommit !== undefined || record.activeAt !== undefined)
+  if (record.state === "degraded" &&
+      (record.managerCommittedAt !== undefined || record.managerCommit !== undefined || record.activeAt !== undefined))
     maintenanceError("invalid-transition", "manager-committed restore cannot return to commit intent", {
       root: lock.root, attemptId: record.restore.attemptId,
     });
+  if (record.state === "commit-intent" && !spawn) return record;
   assertStoreIdentity(record.restore.target);
+  const launch = spawn === "not-started"
+    ? { ...record.launch, listenerSpawn: spawn }
+    : spawn
+      ? { ...record.launch, listenerSpawn: "started", serverNonce: spawn.serverNonce, serverName: `${record.restore.attemptId}-${spawn.serverNonce}` }
+      : record.launch;
   return writeJournal(lock, record, {
-    ...readyFrom(record), state: "commit-intent", restore: record.restore, launch: record.launch,
+    ...readyFrom(record), state: "commit-intent", restore: record.restore, launch,
     ...(record.listenerReplacements ? { listenerReplacements: record.listenerReplacements } : {}),
     ...carriedTokenHandoff(record),
   }) as CommitIntentRecord;
@@ -949,15 +960,16 @@ export function rollbackRestore(lock: MaintenanceLock, options: RollbackRestoreO
 
 type LeftOutRecord = { readonly space: string; readonly mode: MaintenanceAuthMode; readonly restore: Pick<RestoreContext, "selection" | "previousSource">; readonly launch?: { readonly [key: string]: JsonValue } };
 
-/** Whether a restore's launch records that the cut it replaced was preserved after its artifact was
- *  made, so the store it set aside holds history newer than the artifact. */
+/** Whether a restore replaced a newer cut, or a store its artifact was not made from
+ *  ({@link artifactOfAnotherStore}), and did not rule out additional backed-up state. */
 export function restoreReplacedNewerCut(record: LeftOutRecord): boolean {
   return record.launch?.previousCutNewer === true;
 }
 
-/** Whether the full backup came from a different store generation than the retained fallback. */
-export function restoreReplacedDifferentStore(record: LeftOutRecord): boolean {
-  return record.launch?.differentStoreGeneration === true;
+/** Whether the restored artifact was made from another store than the one it replaced. Its date then
+ *  says nothing about what the replaced store holds. */
+function artifactOfAnotherStore(record: LeftOutRecord): boolean {
+  return record.launch?.artifactOfAnotherStore === true;
 }
 
 /** The other JetStream accounts whose streams a restore left in the store it set aside, such as an
@@ -981,19 +993,44 @@ export function restoreOtherAccounts(record: LeftOutRecord): string[] {
 /** What a restore left only in the store it set aside. A registry restore left out every other
  *  stream, and a full restore whose launch names no workflow journal, of a user-mode artifact or one
  *  made before full backups held runs, left out the workflow runs. A full restore that replaced a
- *  newer cut ({@link restoreReplacedNewerCut}) also left out what was written after its artifact.
- *  A backup from a different store generation cannot establish which of the fallback's data it holds.
+ *  newer cut ({@link restoreReplacedNewerCut}) also left out what was written after its artifact, and
+ *  one that replaced another store left out what that store held.
  *  Any restore left out the streams of the other accounts in that store ({@link restoreOtherAccounts}).
  *  Undefined when it left out nothing. */
 export function restoreLeftOut(record: LeftOutRecord): string | undefined {
+  const { sure, maybe, known } = restoreLeftOutParts(record);
+  return maybe ? [sure, known ? "display label history" : "possible display label history"].filter(Boolean).join(" and ") : sure;
+}
+
+/** {@link restoreLeftOut} in two parts: `sure` is what the journal records the restore left out, and
+ *  `maybe` says the previous store may also hold display label history that was not proved absent, and `known`
+ *  that an inspection found rows there while the restore brought no label history back. */
+export function restoreLeftOutParts(record: LeftOutRecord): { sure: string | undefined; maybe: boolean; known: boolean } {
   const accounts = restoreOtherAccounts(record);
   const theirs = accounts.length ? `streams of ${accounts.length === 1 ? "account" : "accounts"} ${accounts.join(", ")}` : undefined;
   const restored = record.launch?.restoredStreams;
   const runs = Array.isArray(restored) && restored.includes(wfjStreamName(record.space));
-  const own = record.restore.selection === "registry" || restoreReplacedDifferentStore(record) ? "chat and DM history and workflow runs"
-    : restoreReplacedNewerCut(record) ? (runs ? "newer chat and DM history and workflow runs" : "workflow runs and newer chat and DM history")
+  const maybe = Boolean(record.restore.previousSource) && record.launch?.displayLabelCut !== undefined && record.launch.previousLabelsEmpty !== true && record.launch.beganInEarlierRelease !== true;
+  const known = maybe && record.launch?.previousLabelsEmpty === false && record.launch.previousLabelsUnreadable !== true && !(Array.isArray(restored) && restored.includes(displayLabelStream(record.space)));
+  const history = record.restore.selection === "registry" ? "chat and DM history and workflow runs"
+    : restoreReplacedNewerCut(record) ? `${runs ? "" : "workflow runs and "}${artifactOfAnotherStore(record) ? "earlier" : "newer"} space state`
     : runs ? undefined : "workflow runs";
-  return own && theirs ? `${own} and the ${theirs}` : own ?? theirs;
+  return { sure: history && theirs ? `${history} and the ${theirs}` : history ?? theirs, maybe, known };
+}
+
+/** What the store a restore set aside does with what the restore left out, as a clause that follows
+ *  "the previous store": it holds (or, for a deletion, removes) the only copy of what the journal records,
+ *  and only MAY hold the only copy of display label history. When an inspection found the label stream written to
+ *  (`known`, which rests on a last sequence above 0 or a consumer, not on rows) the clause says what was seen:
+ *  the stream was written to and may hold the only copy. `what` replaces
+ *  the recorded words when a sentence before has named them, `tail` follows them, and `unreadable` says the
+ *  labels could not be inspected. */
+export function restoreOnlyCopyClause(parts: { sure: string | undefined; maybe: boolean; known: boolean }, verb: "hold" | "remove", { what, tail = "", unreadable = false }: { what?: string; tail?: string; unreadable?: boolean } = {}): string {
+  return [
+    ...(parts.sure ? [`${verb === "hold" ? "holds" : "removes"} the only copy of ${what ?? `the ${parts.sure}`}${tail}`] : []),
+    ...(parts.known ? [`${verb === "hold" ? "has" : "removes"} a display label stream that was written to and may hold the only copy of its display label history`]
+      : parts.maybe ? [`${unreadable ? "could not be inspected for display label history and " : ""}may ${verb} the only copy of any display label history`] : []),
+  ].join(", and ");
 }
 
 /** A run a restore over a newer cut rolled back: its journal in the store the restore set aside goes
@@ -1022,11 +1059,23 @@ export function restoreRolledBackRuns(record: LeftOutRecord): { readonly runs: r
 export function restoreLeftOutReason(record: LeftOutRecord): string | undefined {
   const leftOut = restoreLeftOut(record);
   if (!leftOut) return undefined;
+  const uninspected = record.launch?.previousLabelsUnreadable === true && record.restore.previousSource !== undefined;
   const accounts = restoreOtherAccounts(record).length ? ["held only one of the accounts in the store it replaced"] : [];
-  if (record.restore.selection === "registry") return `this restore was registry-only${accounts.length ? ` and its artifact ${accounts[0]}` : ""}`;
-  const why = [...(restoreReplacedDifferentStore(record) ? ["came from a different store generation"] : restoreReplacedNewerCut(record) ? ["was made before the state it replaced was preserved"] : []), ...(leftOut.startsWith("workflow runs") ? ["held no workflow runs"] : []), ...accounts];
+  if (record.restore.selection === "registry") return `this restore was registry-only${accounts.length ? ` and its artifact ${accounts[0]}` : ""}${uninspected ? " and the previous store could not be inspected for display label history" : ""}`;
+  const why = [...(restoreReplacedNewerCut(record) ? [artifactOfAnotherStore(record) ? "was made from another store" : "was made before the state it replaced was preserved"] : []), ...(leftOut.startsWith("workflow runs") ? ["held no workflow runs"] : []), ...accounts];
+  const parts = restoreLeftOutParts(record);
+  if (parts.maybe) {
+    const restored = record.launch?.restoredStreams;
+    const label = uninspected ? "the previous store could not be inspected for display label history" : "the previous store was not proved to have no additional display label history";
+    if (Array.isArray(restored) && restored.includes(displayLabelStream(record.space)))
+      return [...(why.length ? [`this restore's artifact ${why.join(" and ")}`] : []), label].join(" and ");
+    why.push(uninspected ? "did not restore display labels and the previous store could not be inspected for display label history" : parts.known ? "did not restore display labels and the previous store's display label stream was written to" : "did not restore display labels and the previous store was not proved empty of them");
+  }
   return `this restore's artifact ${why.join(" and ")}`;
 }
+
+/** Why cleanup waits while the journal records that the restore's display label store still owes its seal. */
+export const DISPLAY_LABEL_SEAL_OWED_REFUSAL = "the display label store of this restore is not sealed yet. Start this space once with `cotal up`; if it is running, stop it first with `cotal down`. Then run this cleanup again. Nothing was deleted.";
 
 /** Delete the old store a healthy active restore set aside, then retire its journal. When the
  *  restore left something out ({@link restoreLeftOut}), that store holds its only copy and is
@@ -1039,6 +1088,8 @@ export function cleanupRestoreFallback(lock: MaintenanceLock, attemptId: string,
       root: lock.root, attemptId,
       recourse: [{ action: "repair", description: "Recover the restore to healthy active state before cleanup." }],
     });
+  if (record.launch.displayLabelSealOwed === true)
+    maintenanceError("cleanup-forbidden", DISPLAY_LABEL_SEAL_OWED_REFUSAL, { root: lock.root, attemptId });
   assertStoreIdentity(record.restore.target);
   const previous = record.restore.previousSource;
   // A disaster restore replaced a missing source, so it retains no old store: retiring its journal is
@@ -1059,7 +1110,7 @@ export function cleanupRestoreFallback(lock: MaintenanceLock, attemptId: string,
   // A cleanup already under way had this consent when it started.
   const leftOut = restoreLeftOut(record);
   if (!record.restore.cleanup && leftOut && !options.discardHistory)
-    maintenanceError("cleanup-forbidden", `the restore's old source ${restoreReplacedDifferentStore(record) ? "may hold" : "holds"} the only copy of the ${leftOut} it left out`, {
+    maintenanceError("cleanup-forbidden", `the restore's old source holds the only copy of the ${leftOut} it left out`, {
       root: lock.root, attemptId, paths: [previous.identity.path],
       recourse: [{ action: "cleanup", description: "Keep the old source, or repeat the cleanup with explicit consent to discard that history.", paths: [previous.identity.path] }],
     });

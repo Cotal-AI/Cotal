@@ -9,7 +9,8 @@ import {
   eptStreamName, eptReqStreamName, epwStreamName,
   channelBucket, presenceBucket, membershipBucket, deliveryBucket, managerBucket,
   membersBucket, aclBucket, epAuthBucket, recordsBucket, sessionsBucket, anycastBucket, transferBucket, objectStoreStream,
-  type Profile, type MintOpts, type MintPrincipal, type EpCapability,
+  artifactBucket, artifactIndexBuckets, displayLabelStream, displayLabelBucket,
+  type Profile, type MintOpts, type MintPrincipal, type EpCapability, sessionTransferActor,
 } from "@cotal-ai/core";
 import { calloutPermissions } from "../../src/permissions.js";
 import { USER_TOKEN_VER, USER_TOKEN_VIEWS, VIEW_REQUIRED_SCOPE } from "../../src/token.js";
@@ -51,7 +52,9 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     },
     provisioner: () => one("provisioner"),
     deprovisioner: () => one("deprovisioner", { deprovisionTarget: { principal: "local.worker", lifecycleUid: uid } }),
+    "boundary-pauser": () => one("boundary-pauser", { boundaryTarget: { principal: "local.worker", lifecycleUid: uid } }),
     "retirement-requester": () => one("retirement-requester", { retirementRequester: { owner: "local", actor: "census", uid, target: { owner: "local", actor: "worker", lifecycleUid: uid } } }),
+    "presence-keeper": () => one("presence-keeper", { presenceKeeper: { owner: "local", actor: "worker", lifecycleUid: uid } }),
     "lifecycle-executor": () => one("lifecycle-executor", { lifecycleExecutor: { owner: "local", actor: "worker", lifecycleUid: uid, alias: "worker" } }),
     "endpoint-serve-executor": () => one("endpoint-serve-executor", { endpointServeExecutor: { endpoint: "manager", instanceId: instance } }),
     operator: () => one("operator"), purger: () => one("purger"),
@@ -60,11 +63,16 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     delivery: () => one("delivery"), "membership-rw": () => one("membership-rw"),
     "space-quiescence-reader": () => one("space-quiescence-reader"),
     probe: () => one("probe"), "channel-writer": () => one("channel-writer"), "channel-purger": () => one("channel-purger"),
+    "static-label-purger": () => one("static-label-purger"),
+    "display-label-history-reader": () => one("display-label-history-reader"),
     teardown: () => one("teardown"), "issued-store-recreate": () => one("issued-store-recreate"),
     "membership-store-recreate": () => one("membership-store-recreate"),
     "control-caller-privileged": () => one("control-caller-privileged"),
     "control-caller-admin": () => one("control-caller-admin"),
     deployer() { one("deployer"); one("deployer", { controlTier: "privileged" }, "privileged-tier"); },
+    "agent-caller": () => one("agent-caller"),
+    "file-sharer": () => one("file-sharer"),
+    "session-transfer"() { for (const side of ["in", "out"] as const) one("session-transfer", {}, side, { ...principal, actor: sessionTransferActor("0".repeat(32), side) }); },
     "endpoint-serve"() {
       const grant = epServeGrantRows(space, { endpoint: "manager", instanceId: instance, epoch: 1, ephemeralCommands: ["ps", "run-start", "run-resume"] });
       rows.push({ profile: "endpoint-serve", variant: "raw-serve-rows", permissions: { pub: { allow: grant.pub }, sub: { allow: grant.sub } }, producer: "epServeGrantRows" });
@@ -81,7 +89,7 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     "session-caller": () => one("session-caller", { sessionCaller: { endpoint: "manager", sessionId: session, epoch: 1 } }),
     "dm-reader": () => one("dm-reader"),
     "session-serving": () => one("session-serving", { sessionServing: { endpoint: "manager", sessionId: session, epoch: 1 } }),
-    "session-ledger": () => one("session-ledger"),
+    "session-ledger": () => one("session-ledger", { sessionLedger: { instanceId: instance } }),
     "run-driver": () => one("run-driver", { runDriver: run }),
     "run-mediator": () => one("run-mediator", { runMediator: run }),
     "run-operator": () => one("run-operator", { runOperator: { endpoint: "manager", takeoverId: "take0001" } }),
@@ -91,6 +99,8 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     "run-admitter": () => one("run-admitter", { runAdmitter: { endpoint: "manager", runId: "census-run" } }),
     "transfer-writer": () => one("transfer-writer", { transferWriter: { instanceId: instance, hex: "0".repeat(64) } }),
     "transfer-reader": () => one("transfer-reader", { transferReader: { instanceId: instance } }),
+    "artifact-data": () => one("artifact-data"),
+    "artifact-sweeper": () => one("artifact-sweeper"),
     "remote-manager"() {
       for (const actor of [`manager_${instance}`, `manager_exec_${instance}`]) {
         one("remote-manager", { remoteManager: { owner: "local", instanceId: instance, actor } }, actor.startsWith("manager_exec") ? "executor" : "server", { ...principal, actor });
@@ -190,6 +200,7 @@ export function streamSubjects(space: string): Record<string, string> {
     [`KV_${aclBucket(space)}`]: kv(aclBucket(space)),
     [`KV_${epAuthBucket(space)}`]: kv(epAuthBucket(space)),
     [`KV_${recordsBucket(space)}`]: kv(recordsBucket(space)),
+    [displayLabelStream(space)]: kv(displayLabelBucket(space)),
     // The issued-authority stores (SPEC 13.15) and the run admission store (SPEC 14.8): the
     // `issuer` and `run-admitter` profiles write them, so a ceiling carrying those grants is
     // checked for the write-plus-raw-read overlap like any other.
@@ -201,6 +212,10 @@ export function streamSubjects(space: string): Record<string, string> {
     [`KV_${anycastBucket(space)}`]: kv(anycastBucket(space)),
     // The census instance's transfer bucket (SPEC 8): its writer and reader read it raw.
     [objectStoreStream(transferBucket(space, CENSUS_INSTANCE))]: `$O.${transferBucket(space, CENSUS_INSTANCE)}.>`,
+    // The artifact object store and its three index buckets: the daemon's artifact-data credential
+    // writes and reads them, the named trusted overlap the census must see.
+    [objectStoreStream(artifactBucket(space))]: `$O.${artifactBucket(space)}.>`,
+    ...Object.fromEntries(artifactIndexBuckets(space).map((bucket) => [`KV_${bucket}`, kv(bucket)])),
   };
 }
 
@@ -248,7 +263,7 @@ function subjectCoveredBy(streamPattern: string, grantRow: string): boolean {
  * pairing is expected in the trusted infrastructure profiles (they ARE the trusted plane), and is the
  * condition the issued rail's origin assumption cannot survive in a peer-held credential.
  */
-export const PEER_HELD_PROFILES: readonly Profile[] = Object.freeze(["agent", "observer", "session-caller", "run-driver", "manager-caller", "dm-reader"]);
+export const PEER_HELD_PROFILES: readonly Profile[] = Object.freeze(["agent", "observer", "session-caller", "run-driver", "manager-caller", "dm-reader", "agent-caller", "file-sharer", "session-transfer"]);
 
 /**
  * The rest, classified as trusted infrastructure or operator credentials. Peer-heldness is a
@@ -258,11 +273,21 @@ export const PEER_HELD_PROFILES: readonly Profile[] = Object.freeze(["agent", "o
  */
 export const TRUSTED_PROFILES: readonly Profile[] = Object.freeze([
   "supervisor", "operator", "provisioner", "deprovisioner", "admin", "purger", "probe", "delivery",
-  "teardown", "issued-store-recreate", "channel-writer", "channel-purger", "membership-rw", "deployer", "goal-writer",
+  // The delivery daemon's artifacts store and sweep credentials: a write plus a body-selected read
+  // on the index buckets, so never a peer's.
+  "artifact-data", "artifact-sweeper",
+  "teardown", "issued-store-recreate", "channel-writer", "channel-purger", "static-label-purger", "membership-rw", "deployer", "goal-writer",
+  "display-label-history-reader",
   "session-ledger", "session-serving", "run-mediator", "run-operator", "remote-manager",
   "lifecycle-executor", "endpoint-serve-executor", "endpoint-serve", "control-caller-privileged",
   "control-caller-admin", "backup", "restore", "endpoint-evictor", "retirement-requester",
   "issuer", "run-admitter", "transfer-writer", "transfer-reader",
+  // The sleeping agent's presence heartbeat: one exact key, minted by the holding manager, so
+  // never a peer's credential.
+  "presence-keeper",
+  // Target-pinned ephemeral pause credential for one lifecycle's dm_ and dlv_ durables, minted by
+  // the holding host/authority, never a peer's credential.
+  "boundary-pauser",
   // The registry's reads: the evidence store stream-wide, so never a peer's.
   "registry-reader", "space-quiescence-reader",
   // The operator/embedding host holds this one-shot credential only for a stopped-space
@@ -320,7 +345,13 @@ export function issuedRailSourceCensus(root: string): { files: string[]; unexpec
     "packages/core/src/endpoint-serve.ts", "packages/core/src/issued-authority.ts",
     // The registry's coverage projection labels the issued rail but builds its requests through
     // epRequestSubject; its output schema names the same rail in an enum. Neither builds a grant.
-    "packages/core/src/endpoint-coverage.ts", "packages/core/src/registry-contract.ts"]);
+    "packages/core/src/endpoint-coverage.ts", "packages/core/src/registry-contract.ts",
+    // Projected-call checks pick the registry form whose rail matches the caller's kind. The
+    // selection only narrows which forms a call may use and refuses locally when none covers it;
+    // it never reaches a grant. endpoint-discovery's one epRequestGrantRows call computes the
+    // registry resolve row to compare with the caller's own presented permissions, and is
+    // independent of that rail selection.
+    "packages/core/src/endpoint-call.ts", "packages/core/src/endpoint-discovery.ts"]);
   const files = shippedSources(root);
   const unexpected = files.filter((file) => relative(root, file).split("\\").join("/") !== "extensions/connector-core/src/docs-bundle.generated.ts"
     && hasIssuedRailLiteral(readFileSync(file, "utf8")))

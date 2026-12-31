@@ -1,7 +1,7 @@
 /** The service host's caller policy: caller grants (G1-G6), caller revocation (K0-K3) and the policy
  *  reads. openServiceHostOperations builds them once over its closure. */
 import { EpEnvelopeError, canonicalJson, contractDigest, endpointCapabilitiesWithin, parseEndpointCapabilities, serviceGateApprovalLive, type EpCapability, type ServicePrincipal } from "@cotal-ai/core";
-import { callerParentRefs } from "./service-caller-ancestry.js";
+import { callerParentRefs, planCallerParentRefs } from "./service-caller-ancestry.js";
 import { findActorUnified } from "./ledger.js";
 import { registryMaxPayload, registryServerId, registryStores } from "./lifecycle-registry.js";
 import { genuinePlaneHold, readPlaneClaim } from "./plane-claim.js";
@@ -29,6 +29,35 @@ export interface ServiceHostCallerDeps {
   discoveryCtx: ServiceHostDecisionsDeps["discoveryCtx"];
   discoveryHeld: ServiceHostDecisionsDeps["discoveryHeld"];
   authorityCtx: ServiceHostDecisionsDeps["authorityCtx"];
+}
+
+async function currentGrantBinding(ctx: Ctx, grant: GrantBody): Promise<boolean> {
+  if (grant.source.kind !== "service-owner") return false;
+  const name = await nameOf(ctx, grant.endpoint);
+  return name !== undefined && name.owner === grant.source.owner && name.revision === grant.source.nameAuthorityRevision;
+}
+
+/** Caller operations without a proposal can prove their binding from the grant they recorded. */
+export async function callerOperationInCurrentBinding(ctx: Ctx, operation: Op): Promise<boolean> {
+  const plan = operation.kind === "service-host-operation" ? operation.plan : undefined;
+  const outcome = outcomeOf(operation);
+  const grant = plan?.kind === "caller-grant" || plan?.kind === "caller-revoke" ? plan.grant
+    : operation.operation === "grant" && outcome?.state === "complete" && "grant" in outcome.result ? outcome.result.grant : undefined;
+  if (!grant || grant.source.kind !== "service-owner" || grant.source.owner !== operation.projection.subjectOwner ||
+      grant.endpoint !== operation.projection.endpoint || grant.instanceId !== operation.projection.instanceId ||
+      operation.account.space !== ctx.h.space || operation.account.accountPublicKey !== ctx.h.accountPublicKey) return false;
+  return currentGrantBinding(ctx, grant);
+}
+
+/** A filtered view still carries the whole row's revision, never stale binding grants. */
+async function policyView(ctx: Ctx, row: NativeServiceCallerPolicy, service: ServiceSelector | null, releaseSupported: boolean): Promise<ServiceCallerPolicyView> {
+  let grants = service === null ? row.grants : row.grants.filter((g) => g.endpoint === service.endpoint && g.instanceId === service.instanceId);
+  if (releaseSupported) {
+    const current: ServiceCallerGrant[] = [];
+    for (const grant of grants) if (await currentGrantBinding(ctx, grant)) current.push(grant);
+    grants = current;
+  }
+  return { grantee: { ...row.grantee }, service: service === null ? null : { endpoint: service.endpoint, instanceId: service.instanceId }, grants: structuredClone(grants) };
 }
 
 /** The caller policy over one service host's closure. Bodies read their deps by the closure's names. */
@@ -168,7 +197,7 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
       if (!withinCeiling(gate.row.serviceAuthority.callerCeiling, capabilities, grantee, service)) return out(denied("permission-denied"));
       let parentRefs: ServiceCallerGrant["parentRefs"];
       try {
-        parentRefs = await callerParentRefs({ space, ledgerDir: opts.ledgerDir, grantee, capabilities, service,
+        parentRefs = await planCallerParentRefs({ space, ledgerDir: opts.ledgerDir, grantee, capabilities, service,
           readPolicy: async (p) => { const read = await readPolicy(ctx, p.lifecycleUid); if (read.state === "absent") return undefined;
             if (!boundTo(read.row, p)) throw new EpEnvelopeError("permission-denied", "parent policy has another exact principal"); return read.row; } });
       } catch (e) { if (e instanceof EpEnvelopeError) return out(denied("permission-denied")); throw e; }
@@ -198,6 +227,8 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
     async function advanceGrant(inv: Inv, first: Op): Promise<GrantOut> {
       const ctx = readCtx(inv, "G-replay");
       const stored = outcomeOf(first);
+      if (opts.nameRelease?.releaseSupported === true && stored?.state === "complete" && !(await currentGrantBinding(ctx, (stored.result as GrantResult).grant)))
+        return denied("conflict");
       if (stored !== undefined) return stored.state === "complete" ? grantedArm(stored.result) : finalArm(operationId, stored, debtOf(first));
       let op = first as OpLive;
       const p = op.plan as CallerGrantPlan, uid = p.grantee.lifecycleUid, candidate = withStatus(p.grant, { state: "active" });
@@ -357,7 +388,8 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
             // owner who is the witness's source owner or grantee owner.
             if (req.granter.kind === "owner" && op.row.kind === "service-host-operation" && op.row.plan.kind === "caller-revoke") {
               const w = op.row.plan;
-              if (!((w.grant.source.kind === "service-owner" && w.grant.source.owner === req.granter.owner) || w.grantee.owner === req.granter.owner))
+              if (!((w.grant.source.kind === "service-owner" && w.grant.source.owner === req.granter.owner) ||
+                  (req.granter.delegate === undefined && w.grantee.owner === req.granter.owner)))
                 return { state: "held", operationId, reason: "permission-denied", phase: "authorize" };
             }
             return await advanceCallerRevoke(inv, op.row, cutoff);
@@ -370,7 +402,8 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
           if (g === undefined) return denied("not-found");
           // A delegated source is never written here, and only a source or grantee owner may revoke as an owner.
           if (g.source.kind !== "service-owner") return denied("unsupported");
-          if (req.granter.kind === "owner" && req.granter.owner !== g.source.owner && req.granter.owner !== grantee.owner) return denied("not-found");
+          if (req.granter.kind === "owner" && req.granter.owner !== g.source.owner &&
+              (req.granter.delegate !== undefined || req.granter.owner !== grantee.owner)) return denied("not-found");
           if (g.status.state === "revoked") return denied("conflict");
           if (g.status.state === "active" && (pol as Live<NativeServiceCallerPolicy>).revision !== expectedPolicyRevision) return denied("conflict");
           const adm = await readAdmission(ctx), now = Date.now();
@@ -452,10 +485,6 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
 
   type PolicyOut = { state: "present"; record: { value: ServiceCallerPolicyView; revision: number } } | { state: "absent" } | Arms;
   type PolicyPage = { state: "page"; records: Array<{ value: ServiceCallerPolicyView; revision: number }>; nextCursor: string | null } | Arms;
-  /** A view of one row; a filtered view carries only that service's grants, and the revision is always the whole row's. */
-  const policyView = (row: NativeServiceCallerPolicy, service: ServiceSelector | null): ServiceCallerPolicyView => ({
-    grantee: { ...row.grantee }, service: service === null ? null : { endpoint: service.endpoint, instanceId: service.instanceId },
-    grants: structuredClone(service === null ? row.grants : row.grants.filter((g) => g.endpoint === service.endpoint && g.instanceId === service.instanceId)) });
 
   /** caller-policy-read: an operator reads any grantee; an owner reads its own grantees in full or
    *  filtered, and another owner's grantee only filtered to a service the owner holds. */
@@ -463,7 +492,7 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
     try {
       const ctx = discoveryCtx("caller-policy-read");
       const { grantee, service } = req.input, g = req.granter;
-      if (g.kind === "owner" && grantee.owner !== g.owner) {
+      if (g.kind === "owner" && (g.delegate !== undefined || grantee.owner !== g.owner)) {
         if (service === null) return { state: "absent" };
         const asg = await readAssignment(ctx, service.endpoint, service.instanceId);
         if (asg.state === "absent" || asg.row.owner !== g.owner) return { state: "absent" };
@@ -471,7 +500,9 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
       const pol = await readPolicy(ctx, grantee.lifecycleUid);
       if (pol.state === "absent") return { state: "absent" };
       if (!boundTo(pol.row, grantee)) return denied("conflict");
-      return { state: "present", record: { value: policyView(pol.row, service), revision: pol.revision } };
+      const value = await policyView(ctx, pol.row, service, opts.nameRelease?.releaseSupported === true);
+      if (opts.nameRelease?.releaseSupported === true && service !== null && value.grants.length === 0) return { state: "absent" };
+      return { state: "present", record: { value, revision: pol.revision } };
     } catch (err) { if (err instanceof Held) return denied("unavailable"); throw err; }
   }
 
@@ -504,7 +535,7 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
         const pol = await readPolicy(ctx, uid);
         if (pol.state === "absent") continue;
         if (pol.row.grantee.lifecycleUid !== uid || pol.row.accountPublicKey !== accountPublicKey || pol.row.space !== space) return denied("unavailable");
-        const value = policyView(pol.row, sel);
+        const value = await policyView(ctx, pol.row, sel, opts.nameRelease?.releaseSupported === true);
         if (value.grants.length === 0 || (ownerFilter !== null && pol.row.grantee.owner !== ownerFilter)) continue;
         if (records.length === limit) { more = true; break; }
         records.push({ value, revision: pol.revision }); last = uid;

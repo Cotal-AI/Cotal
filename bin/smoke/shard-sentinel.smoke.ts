@@ -35,9 +35,14 @@ const fixtureFiles: Record<string, string> = {
   "stack.mjs": `cotal([${UP_VERB}, "--detach"]);\n`,
   "live.mjs": `throw new Error("OFFLINE CONTROL RAN THE LIVE FIXTURE");\n`,
   "green.mjs": `console.log(${JSON.stringify(SENTINEL)});\n`,
+  // Writes the user folder the shard watches, with HOME unchanged: the fixture's stand-in for a suite
+  // that signs in under COTAL_HOME alone.
+  "user-folder.mjs": `import { mkdirSync, writeFileSync } from "node:fs";\nimport { dirname } from "node:path";\n` +
+    `mkdirSync(dirname(process.env.FIXTURE_USER_FILE), { recursive: true });\n` +
+    `writeFileSync(process.env.FIXTURE_USER_FILE, process.env.FIXTURE_USER_TEXT);\nconsole.log(${JSON.stringify(SENTINEL)});\n`,
 };
 
-function runShippedShard(scripts: Record<string, string>, extraArgs: string[] = []) {
+function runShippedShard(scripts: Record<string, string>, extraArgs: string[] = [], extraEnv: NodeJS.ProcessEnv = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cotal-shard-sentinel-"));
   try {
     const names = Object.keys(scripts);
@@ -49,7 +54,7 @@ function runShippedShard(scripts: Record<string, string>, extraArgs: string[] = 
     for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
     const r = spawnSync(process.execPath, [SHARD, "0", "1", ...extraArgs], {
       cwd: dir,
-      env: { ...env, COTAL_CI_SUITES: listPath },
+      env: { ...env, ...extraEnv, COTAL_CI_SUITES: listPath },
       encoding: "utf8",
       timeout: 60_000,
       maxBuffer: 2 * 1024 * 1024,
@@ -74,6 +79,29 @@ check("the helper parses the canonical sentinel it prints", parsed?.kind === "ca
 check("the smoke-kit helper prints the same canonical line the shard parses", kitFormat({ passed: 3, failed: 0 }) === SENTINEL && kitParse(SENTINEL)?.cells === 3);
 check("a missing sentinel is not invented", parseSentinel("SMOKE OK\n") === null);
 check("a zero-cell canonical sentinel is still a sentinel (the shard, not the parser, refuses it)", parseSentinel(formatSentinel({ passed: 0, failed: 0 }))?.cells === 0);
+
+// The runner, not only the parser. `smoke:seat-hold` was green on every assertion and recorded as
+// having no sentinel, because its banner carries a third count the parser did not admit. These two
+// cells pin both sides through the shipped shard: a stated zero is the green it is, and a stated
+// non-zero still fails, by its own name rather than as an unreadable banner.
+const reachedAll = runShippedShard({
+  "smoke:reached-all": 'node -e "console.log(\'seat hold: 7 passed, 0 failed, 0 not reached\')"',
+});
+check(
+  "a suite whose banner states zero cells not reached passes the shard",
+  !reachedAll.timedOut && reachedAll.status === 0 && /7 cells/.test(reachedAll.out),
+  reachedAll.out.slice(-500),
+);
+const someUnreachedRun = runShippedShard({
+  "smoke:left-cells": 'node -e "console.log(\'seat hold: 5 passed, 0 failed, 2 not reached\')"',
+});
+check(
+  "a suite that left cells unreached still fails, and the shard says so instead of blaming the banner",
+  !someUnreachedRun.timedOut && someUnreachedRun.status !== 0
+    && /FAILED at: pnpm smoke:left-cells \(2 not reached\)/.test(someUnreachedRun.out)
+    && !/no sentinel/.test(someUnreachedRun.out),
+  someUnreachedRun.out.slice(-500),
+);
 
 const noop = runShippedShard({
   "smoke:zero-assert": 'node -e "process.exit(0)"',
@@ -105,6 +133,37 @@ check(
   green.out.slice(-400),
 );
 check("the green banner names cells, not only suites", /3 cells/.test(green.out), green.out.slice(-300));
+
+// The user-folder guard, through the shipped runner. A suite that writes the OS user's Cotal folder
+// fails by name; the control leaves an existing entry as it found it and passes. The runner watches
+// a temp home here, so the fixture never writes the real folder of the machine running it.
+const guardHome = mkdtempSync(join(tmpdir(), "cotal-shard-user-folder-"));
+try {
+  const userFile = join(guardHome, ...(process.platform === "win32" ? ["AppData", "Local", "Cotal"] : [".cotal"]), "telemetry.json");
+  const guardEnv = { SMOKE_USER_FOLDER_GUARD_HOME: guardHome, FIXTURE_USER_FILE: userFile, FIXTURE_USER_TEXT: "{}" };
+  const added = runShippedShard({ "smoke:user-folder-write": "node user-folder.mjs" }, [], guardEnv);
+  check(
+    "a suite that adds an entry to the user folder fails by name, naming the entry",
+    !added.timedOut && added.status !== 0
+      && added.out.includes(`FAILED at: pnpm smoke:user-folder-write (wrote the real user folder: new ${userFile})`),
+    added.out.slice(-500),
+  );
+  const kept = runShippedShard({ "smoke:user-folder-same": "node user-folder.mjs" }, [], guardEnv);
+  check(
+    "a suite that leaves an existing user-folder entry as it found it passes",
+    !kept.timedOut && kept.status === 0 && /passed \(1 smokes, 3 cells\)/.test(kept.out),
+    kept.out.slice(-500),
+  );
+  const changed = runShippedShard({ "smoke:user-folder-change": "node user-folder.mjs" }, [], { ...guardEnv, FIXTURE_USER_TEXT: "{\"changed\":true}" });
+  check(
+    "a suite that changes an existing user-folder entry fails by name",
+    !changed.timedOut && changed.status !== 0
+      && changed.out.includes(`FAILED at: pnpm smoke:user-folder-change (wrote the real user folder: changed ${userFile})`),
+    changed.out.slice(-500),
+  );
+} finally {
+  rmSync(guardHome, { recursive: true, force: true });
+}
 
 // #1410: --offline excludes the live-shaped suites by behaviour, names each exclusion, and can
 // never be mistaken for the gate. The live fixture throws if executed, so absence of its text is
@@ -178,6 +237,32 @@ check(
 check(
   "a single-space clause after failed is not a tally",
   parseSentinel("note: 1 passed, 0 failed files remaining\n") === null,
+);
+// `, N not reached` is a third count. Measured on `smoke:seat-hold`, which was green on every
+// assertion and recorded by the runner as having no sentinel, because the comma then single space
+// matched nothing and the line minted no tally.
+const zeroUnreached = parseSentinel("seat hold: 7 passed, 0 failed, 0 not reached\n");
+check(
+  "a banner stating zero not reached is the green tally it is",
+  zeroUnreached?.kind === "legacy" && zeroUnreached.cells === 7 && zeroUnreached.passed === 7
+    && zeroUnreached.failed === 0 && zeroUnreached.notReached === 0,
+  zeroUnreached,
+);
+const someUnreached = parseSentinel("seat hold: 5 passed, 0 failed, 2 not reached\n");
+check(
+  "a banner stating cells not reached carries the count, and does not launder them into passes",
+  someUnreached?.kind === "legacy" && someUnreached.passed === 5 && someUnreached.failed === 0
+    && someUnreached.notReached === 2 && someUnreached.cells === 7,
+  someUnreached,
+);
+check(
+  "a banner with no such clause states no count, which is not the same as stating zero",
+  parseSentinel("plain: 4 passed, 0 failed\n")?.notReached === undefined,
+);
+// The clause is admitted by NAME, so widening it did not open the line to prose.
+check(
+  "prose after failed is still not a tally, with the clause in place",
+  parseSentinel("note: 1 passed, 0 failed, 3 more suites to go\n") === null,
 );
 const cellsPassed = parseSentinel("transform.smoke: 40 cells passed\n");
 check("an N cells passed banner is a tally", cellsPassed?.kind === "legacy" && cellsPassed.cells === 40 && cellsPassed.passed === 40);
@@ -329,7 +414,7 @@ try {
 }
 check("serial and pooled runners refuse a deferred post-tally assertion and certify its awaited control", finalityHeld, finality);
 
-const EXPECTED = 69;
+const EXPECTED = 78;
   check(
     `every cell ran - ${EXPECTED} before this sentinel cell, so a cell that stops existing is not mistaken for one that passed`,
     passed() + failed() === EXPECTED,

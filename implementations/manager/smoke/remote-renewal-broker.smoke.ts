@@ -79,6 +79,7 @@ try {
     const creds = await mintCreds(signer, id, name === "goalWriter" ? "goal-writer" : name === "sessionLedger" ? "session-ledger" : "remote-manager", {
       principal: { owner, actor },
       ...(name === "goalWriter" ? { goalWriter: { endpoint: "manager" } } : {}),
+    ...(name === "sessionLedger" ? { sessionLedger: { instanceId: instanceId } } : {}),
       ...(name === "supervisor" || name === "executor" || name === "serve" ? { remoteManager: { instanceId, owner, actor } } : {}),
     });
     return { jwt: jwtFromCreds(creds)!, exp: credsClaims(creds).exp! };

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { CotalEndpoint, isReachable, seedChannelRegistry } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { BRIDGE_RECOVERY_WINDOW_MS } from "../src/host.js";
+import { hostSession } from "./_host-session.js";
 
 // #781: a provider stream can make Jcode close the Harness API connection while a seat is in an
 // inbox-driven turn. That failed turn must not take the mesh seat down with it. This uses the real
@@ -19,10 +20,10 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // A wait on a step of a bridge recovery passes the host's own BRIDGE_RECOVERY_WINDOW_MS. On a loaded
 // runner, teardown, relaunch and attach can outlast the 20 s default while the host is still inside
 // its window, and a shorter budget reds a recovery the host is entitled to finish (#1219).
-async function waitFor<T>(name: string, read: () => T | undefined, timeoutMs = 20_000): Promise<T> {
+async function waitFor<T>(name: string, read: () => T | undefined | Promise<T | undefined>, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const value = read();
+    const value = await read();
     if (value !== undefined) return value;
     if (Date.now() > deadline) {
       throw new Error(`timed out waiting for ${name}`);
@@ -59,9 +60,10 @@ const safetyCloseOnce = join(root, "safety-first-bridge-closed");
 const safetyFailAttachOnce = join(root, "safety-recovery-attach-failed");
 const safetySessionState = join(root, "safety-session.json");
 const safetyLaunchCount = join(root, "safety-launch-count");
+const safetyProbeLog = join(root, "safety-version-probes");
 const kickoffLog = join(root, "kickoff.jsonl");
 const kickoffSessionState = join(root, "kickoff-session.json");
-const kickoffNoticeClosed = join(root, "kickoff-notice-closed");
+const kickoffBridgeClose = join(root, "kickoff-bridge-close");
 const guardLog = join(root, "guard-kickoff.jsonl");
 const guardIdle = join(root, "guard-native-idle");
 const guardSteerAck = join(root, "guard-steer-ack");
@@ -135,8 +137,8 @@ try {
   writeFileSync(join(inheritedJcodeHome, "auth.json"), "provider-disconnect-smoke-token", { mode: 0o600 });
 
   if (!steadyOnly) {
-    // A close after the refused notice but before drive() dispatches the busy startup kickoff leaves
-    // that kickoff provably unsent. Recovery must reattach and drive it without any inbox wake.
+    // A close after the start has finished but while the first turn is still open leaves the kickoff
+    // provably unsent. Recovery must reattach and drive it without any inbox wake.
     kickoffChild = spawn(tsx, [host], {
       cwd: root,
       env: {
@@ -145,9 +147,8 @@ try {
         FAKE_JCODE_LOG: kickoffLog,
         FAKE_JCODE_BUSY_MODEL: "1",
         FAKE_JCODE_BUSY_AFTER_READINESS: "1",
-        FAKE_JCODE_BUSY_AFTER_READINESS_STATUS: "1",
-        FAKE_JCODE_BUSY_HOLD_MS: "500",
-        FAKE_JCODE_CLOSE_AFTER_BUSY_NOTICE_FILE: kickoffNoticeClosed,
+        FAKE_JCODE_BUSY_HOLD_MS: "60000",
+        FAKE_JCODE_BUSY_CLOSE_FILE: kickoffBridgeClose,
         FAKE_JCODE_SESSION_STATE: kickoffSessionState,
         JCODE_HOME: inheritedJcodeHome,
         COTAL_SPACE: "jcodeclose",
@@ -167,7 +168,8 @@ try {
     });
     let kickoffStderr = "";
     kickoffChild.stderr?.on("data", (chunk: Buffer) => (kickoffStderr += chunk.toString()));
-    await waitFor("pending-kickoff notice close", () => existsSync(kickoffNoticeClosed) ? true : undefined);
+    await waitFor("pending-kickoff start finishes", () => hostSession(join(sockRoot, "kickoff-control.sock"), "jcode-kickoff-recovery-token"));
+    writeFileSync(kickoffBridgeClose, "close");
     await waitFor("pending-kickoff recovery reattachment", () => {
       const attaches = entriesOf(kickoffLog).filter((entry) => entry.ev === "session_path" && entry.req === "attach_session");
       return attaches.length ? attaches : undefined;
@@ -201,7 +203,6 @@ try {
         FAKE_JCODE_LOG: guardLog,
         FAKE_JCODE_BUSY_MODEL: "1",
         FAKE_JCODE_BUSY_AFTER_READINESS: "1",
-        FAKE_JCODE_BUSY_AFTER_READINESS_STATUS: "1",
         FAKE_JCODE_BUSY_RELEASE_FILE: guardIdle,
         FAKE_JCODE_STEER_RELEASE_FILE: guardSteerAck,
         FAKE_JCODE_STEER_IDLE_FILE: guardSteerIdle,
@@ -224,7 +225,7 @@ try {
     let guardStderr = "";
     guardChild.stderr?.on("data", (chunk: Buffer) => (guardStderr += chunk.toString()));
     await waitFor("guard peer joins", () => guardPeerId);
-    await waitFor("guard peer has an external busy turn", () =>
+    await waitFor("guard peer has its first turn open", () =>
       entriesOf(guardLog).find((entry) => entry.ev === "busy_after_readiness_status" && entry.status === "working"));
     await operator.unicast(guardPeerId!, "STEER-HELD-BEFORE-KICKOFF");
     await waitFor("first steer reply is held", () => entriesOf(guardLog).find((entry) => entry.ev === "steer_held"));
@@ -333,11 +334,16 @@ try {
     await waitFor("mesh presence", () => peerId);
     check("Jcode host joins before the provider stall", Boolean(peerId));
 
-    // Presence can precede the post-join kickoff's turn boundary. A DM arriving during that
-    // turn takes the soft-interrupt path, which does not exercise this fixture's send-message
-    // disconnect trigger. Observe the real boundary before starting the provider-stall case.
+    // This fixture's disconnect triggers fire on a `send_message`, so every message that must start
+    // its own turn here is an ambient post on the seat's channel, not a DM. The host steers only
+    // directed traffic into a turn that is still open, and it holds dispatch until its idle write
+    // returns, a moment after the fake logs `turn_done_emitted`. A DM sent in that gap takes the
+    // soft-interrupt path, which these triggers cannot see. An ambient post is never steered. With
+    // the seat's attention open, the default here, it is sent as its own turn: at once if the host
+    // is idle, otherwise when the open turn releases. The waits on the fake's turn ends keep each
+    // case in its own turn.
     await waitFor("post-join kickoff turn boundary", () => entries().find((entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("You are now connected to the Cotal mesh as")));
-    await operator.unicast(peerId!, "SIMULATE_PROVIDER_STALL");
+    await operator.multicast("SIMULATE_PROVIDER_STALL", { channel: "team" });
     await waitFor("simulated provider disconnect", () => existsSync(closeOnce) ? closeOnce : undefined);
     await waitFor("synthetic transient recovery attach failure", () => existsSync(failAttachOnce) ? failAttachOnce : undefined, BRIDGE_RECOVERY_WINDOW_MS).catch(() => undefined);
     check("the recovery attempt deterministically loses its first attach race (#971)", entries().some((entry) => entry.ev === "attach_failed_once"), entries());
@@ -382,16 +388,16 @@ try {
     }).catch(() => []);
     check("recovered seat redrives the unacknowledged stalled turn (#781)", retriedTurn.length >= 2, retriedTurn);
 
-    // The redriven turn owns the session until its boundary, so the post-recovery work is only sent
-    // once that turn is done. A directed DM arriving while it is still live is delivered through
-    // Jcode's soft-interrupt queue instead, which is the documented mid-turn path and commits at the
-    // containing turn's boundary — a correct delivery that never opens the new turn this cell reads.
+    // The redriven turn owns the session until its boundary. The post-recovery work is an ambient
+    // post, so it opens the new turn this cell reads once that turn has released. A directed DM
+    // could still be steered into the redriven turn's tail through Jcode's soft-interrupt queue: a
+    // correct delivery, but one that never opens that turn.
     await waitFor("redriven stalled turn boundary", () =>
       entries().find(
         (entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("SIMULATE_PROVIDER_STALL"),
       ),
     );
-    await operator.unicast(peerId!, "RECOVERED_MESH_WORK");
+    await operator.multicast("RECOVERED_MESH_WORK", { channel: "team" });
     const recoveredTurn = await waitFor("post-recovery turn", () =>
       entries().find(
         (entry) =>
@@ -409,7 +415,7 @@ try {
     );
 
     const secondCloseStarted = Date.now();
-    await operator.unicast(peerId!, "SIMULATE_SECOND_PROVIDER_STALL");
+    await operator.multicast("SIMULATE_SECOND_PROVIDER_STALL", { channel: "team" });
     await waitFor("second provider disconnect remains terminal", () =>
       stderr.includes("private Harness connection closed after its one recovery attempt") ? stderr : undefined,
     );
@@ -420,9 +426,13 @@ try {
     // launch identity from replacement 2 so stopPrivateTree takes its documented fail-loud path; the
     // host must exit while that identity is still current, rather than launch replacement 3 and lose
     // the only safe handle for the unproven tree.
+    // The shim counts launches, so it must not count the host's one-argument `jcode --version` release
+    // probe (host.ts launchPrivateJcode, host-support.ts probeJcodeRelease). That call starts no bridge,
+    // session or private tree. The probe is logged on its own so a change in how often the host probes is
+    // reported instead of shifting which launch loses its identity. Any other invocation is a launch.
     writeFileSync(
       shim,
-      `#!/bin/sh\nn=0\n[ ! -f "${safetyLaunchCount}" ] || n=$(cat "${safetyLaunchCount}")\nn=$((n+1))\nprintf '%s' "$n" > "${safetyLaunchCount}"\nif [ "$n" -eq 2 ]; then exec env -u JCODE_COTAL_LAUNCH_IDENTITY "${process.execPath}" "${fake}" "$@"; fi\nexec "${process.execPath}" "${fake}" "$@"\n`,
+      `#!/bin/sh\nif [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then echo probe >> "${safetyProbeLog}"; exec "${process.execPath}" "${fake}" "$@"; fi\nn=0\n[ ! -f "${safetyLaunchCount}" ] || n=$(cat "${safetyLaunchCount}")\nn=$((n+1))\nprintf '%s' "$n" > "${safetyLaunchCount}"\nif [ "$n" -eq 2 ]; then exec env -u JCODE_COTAL_LAUNCH_IDENTITY "${process.execPath}" "${fake}" "$@"; fi\nexec "${process.execPath}" "${fake}" "$@"\n`,
     );
     safetyChild = spawn(tsx, [host], {
       cwd: root,
@@ -454,7 +464,8 @@ try {
     await waitFor("safety initial bridge", () => entriesOf(safetyLog).find((entry) => entry.ev === "listening"));
     await waitFor("safety mesh presence", () => safetyPeerId);
     await waitFor("safety post-join kickoff turn boundary", () => entriesOf(safetyLog).find((entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("You are now connected to the Cotal mesh as")));
-    await operator.unicast(safetyPeerId!, "SIMULATE_UNPROVEN_TEARDOWN");
+    // An ambient post, for the reason given at the first provider stall.
+    await operator.multicast("SIMULATE_UNPROVEN_TEARDOWN", { channel: "team" });
     await waitFor("safety replacement attach failure", () => existsSync(safetyFailAttachOnce) ? true : undefined, BRIDGE_RECOVERY_WINDOW_MS);
     const safetyDeadline = Date.now() + 10_000;
     while (
@@ -473,6 +484,8 @@ try {
         safetyStderr.includes("does not carry its launch-bound identity — refusing unsafe teardown"),
       { code: safetyChild.exitCode, launches: safetyLaunches, bridges: safetyBridges, stderr: safetyStderr },
     );
+    const safetyProbes = existsSync(safetyProbeLog) ? readFileSync(safetyProbeLog, "utf8").split("\n").filter(Boolean).length : 0;
+    check("the host makes one version probe per launch, so the launch count excludes probes", safetyProbes === safetyLaunches, { probes: safetyProbes, launches: safetyLaunches });
     check(
       "the ownership-refused replacement stays live until exact harness cleanup (instrument control)",
       safetyBridges.length === 2 && alive(safetyBridges[1]!.pid),
@@ -497,7 +510,11 @@ try {
   await operator?.stop().catch(() => {});
   nats.kill("SIGKILL");
   await sleep(100);
-  rmSync(root, { recursive: true, force: true });
+  // EVERY FIXTURE LOG THIS SUITE READS IS UNDER `root`, and a timed-out wait says which wait it was
+  // and nothing about what the fake saw. The logs are the only record of that, and they were being
+  // removed here on the way out, which is the run a reader most needs them from.
+  if (process.env.JCODE_PROVIDER_DISCONNECT_KEEP === "1") console.log(`KEEP ${root}`);
+  else rmSync(root, { recursive: true, force: true });
   rmSync(sockRoot, { recursive: true, force: true });
   releaseSockRoot();
 }

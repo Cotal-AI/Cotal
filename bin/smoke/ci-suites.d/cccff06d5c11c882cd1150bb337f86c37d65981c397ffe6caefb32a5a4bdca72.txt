@@ -1,0 +1,1 @@
+smoke:chat-install-lock-wait

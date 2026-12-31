@@ -3,51 +3,39 @@
 // them. Not re-exported by the index.
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
-import { jetstream, jetstreamManager, JetStreamApiCodes, type JetStreamManager, type ConsumerInfo, type JetStreamPublishOptions } from "@nats-io/jetstream";
+import type { EndpointParts } from "./endpoint-parts.js";
+import { jetstream, jetstreamManager, JetStreamApiCodes, type JetStreamPublishOptions } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
-import { openAclRegistry, readAcl, readAclForAlias, AmbiguousAclAlias, commitAcl as writeAclRecord, reissueAcl as writeAclReissue } from "./acls.js";
+import { aclRetired, openAclRegistry, readAcl, readAclForAlias, AmbiguousAclAlias, commitAcl as writeAclRecord, narrowGrantedReads, restoreGrantedReads, reissueAcl as writeAclReissue, type ReadGrant } from "./acls.js";
 import { effectiveDeliveryClass, readChannelConfig, readChannelDefaults } from "./channels.js";
-import type { EndpointDeliveryPlane } from "./endpoint-delivery-plane.js";
-import type { EndpointPresence } from "./endpoint-presence.js";
+import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isCasLoss } from "./endpoint-records.js";
 import type { ManagerLeaseInfo } from "./lease.js";
 import { openMembersRegistry, commitMemberRevision, tombstoneMember, activateMember, readMember, deleteMember, listMembers } from "./members.js";
 import { MANAGER_LEASE_TTL_MS, MANAGER_LEASE_ATTEMPT_MS } from "./streams.js";
+import { ReadRulesUnavailable, type ReadRuleOptions } from "./read-rules.js";
 import { chatStream, dinboxSubject, FANOUT_DURABLE, isConcreteChannel, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, managerLeaseKey, memberKey, parsePrincipalKey } from "./subjects.js";
 import type { DeliveryClass, MembershipRecord, Plane3Entry } from "./types.js";
 
+const leaseOf = (row: Uint8Array): ManagerLeaseInfo => JSON.parse(new TextDecoder().decode(row)) as ManagerLeaseInfo;
+
 /** What the durable backstop reads from its endpoint. State is read when it is used, never copied,
  *  and every method is looked up on the endpoint at call time. The connection-scoped handles stay
- *  fields of the endpoint, which drops them on reconnect; the component reads and sets them there. */
+ *  fields of the endpoint, which drops them on reconnect; the component reads and sets them there. A peer
+ *  part is read from the parts record at call time. */
 export interface EndpointDurableBackstopDeps {
   authed: () => boolean;
-  presence: () => EndpointPresence;
-  deliveryPlane: () => EndpointDeliveryPlane;
   notLiveMsg: () => string;
-  consumerInfo: (stream: string, durable: string) => Promise<ConsumerInfo | null>;
-  manager: () => Promise<JetStreamManager>;
-  chatFrontier: () => Promise<number>;
-  aclAllows: (owner: string, lifecycleUid: string, channel: string) => Promise<boolean>;
-  catchupCopy: (owner: string, lifecycleUid: string, channel: string, fromSeqExcl: number, toSeqIncl: number, generation: number) => Promise<number>;
 }
 
 /** The Plane-3 durable backstop's state outside the delivery loops: the members and read-ACL
  *  registries, the manager and daemon-renewal leases, and the durable join and leave writes the
  *  delivery daemon serves. Internal: `CotalEndpoint` keeps the public methods and forwards to it. */
 export class EndpointDurableBackstop {
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly deps: EndpointDurableBackstopDeps) {}
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly deps: EndpointDurableBackstopDeps, private readonly parts: Pick<EndpointParts, "consumers" | "deliveryPlane" | "durable" | "presence">) {}
 
   private get authed() { return this.deps.authed(); }
-  private get presence() { return this.deps.presence(); }
-  private get deliveryPlane() { return this.deps.deliveryPlane(); }
   private notLiveMsg() { return this.deps.notLiveMsg(); }
-  private consumerInfo(stream: string, durable: string) { return this.deps.consumerInfo(stream, durable); }
-  private manager() { return this.deps.manager(); }
-  private chatFrontier() { return this.deps.chatFrontier(); }
-  private aclAllows(owner: string, lifecycleUid: string, channel: string) { return this.deps.aclAllows(owner, lifecycleUid, channel); }
-  private catchupCopy(owner: string, lifecycleUid: string, channel: string, fromSeqExcl: number, toSeqIncl: number, generation: number) {
-    return this.deps.catchupCopy(owner, lifecycleUid, channel, fromSeqExcl, toSeqIncl, generation);
-  }
 
   /** Lazily open the privileged members registry KV (delivery daemon / open-mode self). */
   async membersRegistry(): Promise<KV> {
@@ -78,34 +66,79 @@ export class EndpointDurableBackstop {
    * Process discipline: call only in the same act that bakes `allowSubscribe` into the JWT; the
    * write is not crypto-bound to credential bytes.
    */
-  async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[]): Promise<void> {
-    await writeAclReissue(await this.aclRegistry(), targetId, lifecycleUid, allowSubscribe);
+  async reissueAcl(targetId: string, lifecycleUid: string, allowSubscribe: string[], currentReads?: () => Promise<readonly string[]>, pluginChannelsEnabled?: boolean): Promise<string[]> {
+    return (await writeAclReissue(await this.aclRegistry(), targetId, lifecycleUid, allowSubscribe, pluginChannelsEnabled, currentReads)).allowSubscribe;
+  }
+
+  /** Privileged: cut an agent's read record down to its edited grant (see {@link narrowGrantedReads}). */
+  async narrowGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>, opts?: { pluginChannelsEnabled?: boolean }): Promise<"narrowed" | "absent"> {
+    return narrowGrantedReads(await this.aclRegistry(), target, readGrant, opts);
+  }
+
+  /** Privileged: restore reads within the mint-time ceiling. See {@link restoreGrantedReads}. */
+  async restoreGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>, opts?: { pluginChannelsEnabled?: boolean }): Promise<"restored" | "absent" | "retiring"> {
+    return restoreGrantedReads(await this.aclRegistry(), target, readGrant, opts);
   }
 
   /** The server-side delivery daemon's fresh-per-entry ACL read: one LIFECYCLE's current read ACL
    *  (`allowSubscribe`) from the durable registry (exact key `<owner>.<actor>.<uid>`), or `undefined`
    *  if no record (an unknown lifecycle — the reader DEFERS, never drops). A present `[]` (known
    *  no-read) returns `[]` (the reader DROPS). */
-  async aclForOwner(owner: string, lifecycleUid: string): Promise<string[] | undefined> {
-    return (await readAcl(await this.aclRegistry(), owner, lifecycleUid))?.record.allowSubscribe;
+  async aclForOwner(owner: string, lifecycleUid: string, opts?: ReadRuleOptions): Promise<string[] | undefined> {
+    const row = (await readAcl(await this.aclRegistry(), owner, lifecycleUid))?.record;
+    if (row === undefined) return undefined;
+    return !opts?.withoutRules && await this.rulesDeny(owner, lifecycleUid) ? [] : row.allowSubscribe;
+  }
+
+  async exactReadAcl(owner: string, lifecycleUid: string, mode?: "pointer") {
+    const row = (await readAcl(await this.aclRegistry(), owner, lifecycleUid))?.record;
+    if (await this.rulesDeny(owner, lifecycleUid, mode === "pointer") && row)
+      return { revision: row.revision, updatedAt: row.updatedAt, allowSubscribe: [], issuedAllowSubscribe: [] };
+    return row;
+  }
+
+  private async rulesDeny(principal: string, lifecycleUid: string, pointer = false): Promise<boolean> {
+    const rules = this.parts.deliveryPlane.plane3?.readRules;
+    if (!rules) return false;
+    const subject = parsePrincipalKey(principal);
+    if (!subject) return false; // The registry has already validated the key.
+    let decision: Awaited<ReturnType<typeof rules.decide>>;
+    try { decision = await rules.decide({ ...subject, lifecycleUid }); }
+    catch (error) {
+      if (pointer) return false;
+      throw new ReadRulesUnavailable("all", error);
+    }
+    if (decision === "undecided" && !pointer) throw new ReadRulesUnavailable("one");
+    return decision === "denied";
+  }
+
+  /** Whether retirement removed the row of this lifecycle, so that it has ended for good (`aclRetired`). A row that
+   *  is missing, that can't be read or that stands says no. */
+  async lifecycleRetired(owner: string, lifecycleUid: string): Promise<boolean> {
+    return aclRetired(await this.aclRegistry(), owner, lifecycleUid);
   }
 
   /** Resolve an ALIAS to its single live lifecycle-keyed ACL row (`readAclForAlias`): the daemon's
    *  authz seam for callers that arrive with alias identity only (a `ctl.delivery` durable-join).
    *  THROWS {@link AmbiguousAclAlias} on two live rows — first-match would let a stale lifecycle
    *  authorize the successor (SPEC 13.1: at most one live lifecycle per alias). */
-  async aclForAlias(principal: string): Promise<{
+  async aclForAlias(principal: string, opts?: ReadRuleOptions): Promise<{
     allowSubscribe: string[];
     issuedAllowSubscribe: string[];
     lifecycleUid: string;
+    fileSharer?: true;
+    denied?: true;
   } | undefined> {
     const row = await readAclForAlias(await this.aclRegistry(), principal);
     if (row === undefined) return undefined;
+    if (!opts?.withoutRules && await this.rulesDeny(principal, row.lifecycleUid))
+      return { allowSubscribe: [], issuedAllowSubscribe: [], lifecycleUid: row.lifecycleUid, denied: true };
     const allow = row.record.allowSubscribe;
     // Legacy rows predate the ceiling field: treat missing as equal to allowSubscribe so behaviour
     // matches what that row already exposed. New rows always carry an explicit ceiling.
     const issued = row.record.issuedAllowSubscribe ?? allow;
-    return { allowSubscribe: allow, issuedAllowSubscribe: issued, lifecycleUid: row.lifecycleUid };
+    return { allowSubscribe: allow, issuedAllowSubscribe: issued, lifecycleUid: row.lifecycleUid,
+      ...(row.record.fileSharer === true ? { fileSharer: true } : {}) };
   }
 
   /** Ensure + bind the manager singleton-lease bucket. Mirrors the presence-bucket pattern (connectAndBind):
@@ -251,7 +284,18 @@ export class EndpointDurableBackstop {
    *  revision PER KEY and drops keys whose final state is a marker, so a peer's DEL can only retire that
    *  peer's own key and can never mask a live one. */
   async readManagerLease(): Promise<ManagerLeaseInfo | undefined> {
-    if (!this.conn.nc) return undefined;
+    // The newest row alone is decoded, so a damaged one of another manager does not fail the probe.
+    const [newest] = await this.managerLeaseRows();
+    return newest === undefined ? undefined : leaseOf(newest);
+  }
+  /** Every live manager liveness lease of the space, the newest write first. A damaged row throws, as a failed
+   *  read does: without it nobody can say who is live. */
+  async readManagerLeases(): Promise<ManagerLeaseInfo[]> {
+    return (await this.managerLeaseRows()).map(leaseOf);
+  }
+  /** The live rows of {@link readManagerLeases}, not decoded. Absence and a failed read are told apart. */
+  private async managerLeaseRows(): Promise<Uint8Array[]> {
+    if (!this.conn.nc) return [];
     try {
       const jsm = this.conn.jsm ?? (this.conn.jsm = await jetstreamManager(this.conn.nc));
       const stream = `KV_${managerBucket(this.identity.space)}`;
@@ -262,7 +306,7 @@ export class EndpointDurableBackstop {
       // consumer here is a permissions violation for the very callers this probe serves, and no
       // open-mesh test can see that, because an open mesh has no permissions to violate.
       const info = await jsm.streams.info(stream, { subjects_filter: `${prefix}*` });
-      let newest: { data: Uint8Array; seq: number } | undefined;
+      const live: { data: Uint8Array; seq: number }[] = [];
       for (const subject of Object.keys(info.state.subjects ?? {})) {
         // `last_by_subj` is CORRECT PER KEY and wrong across keys. Scoped to one instance's subject
         // it returns that instance's latest state, so a DEL here retires only its own key. The
@@ -280,10 +324,9 @@ export class EndpointDurableBackstop {
         // denial or failed read is not absence and is rethrown.
         const op = m.header?.get("KV-Operation");
         if (op === "DEL" || op === "PURGE" || m.data.length === 0) continue;
-        if (newest === undefined || m.seq > newest.seq) newest = { data: m.data, seq: m.seq };
+        live.push({ data: m.data, seq: m.seq });
       }
-      if (newest === undefined) return undefined;
-      return JSON.parse(new TextDecoder().decode(newest.data)) as ManagerLeaseInfo;
+      return live.sort((a, b) => b.seq - a.seq).map((row) => row.data);
     } catch (e) {
       // ABSENCE MUST BE PROVEN, NOT INFERRED FROM A FAILED READ. Exactly two outcomes mean "genuinely
       // no manager": 10037, no message on the subtree, and a missing bucket — this probe is open-only
@@ -296,8 +339,8 @@ export class EndpointDurableBackstop {
       // degrade (AGENTS.md: no fallbacks). This is the wider of the two doors the point-get fix closes:
       // it needs only a transient error, where the tombstone path needed a peer to stop.
       const code = (e as { code?: unknown }).code;
-      if (code === 10037) return undefined;
-      if (code === 404 || /stream not found/i.test((e as Error)?.message ?? "")) return undefined;
+      if (code === 10037) return [];
+      if (code === 404 || /stream not found/i.test((e as Error)?.message ?? "")) return [];
       throw e;
     }
   }
@@ -326,7 +369,8 @@ export class EndpointDurableBackstop {
   async deliveryClassFresh(channel: string): Promise<DeliveryClass> {
     if (!this.conn.channelKv) return effectiveDeliveryClass(undefined, undefined);
     const [cfg, defaults] = await Promise.all([
-      isConcreteChannel(channel) ? readChannelConfig(this.conn.channelKv, channel) : Promise.resolve(undefined),
+      isConcreteChannel(channel) && !isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel)
+        ? readChannelConfig(this.conn.channelKv, channel) : Promise.resolve(undefined),
       readChannelDefaults(this.conn.channelKv),
     ]);
     return effectiveDeliveryClass(cfg, defaults);
@@ -336,7 +380,7 @@ export class EndpointDurableBackstop {
    *  peer wins; 0 or >1 matches drop (never fan a directed durable copy to an unrelated same-named
    *  bystander — red-team LOW; SPEC §4 unique instance id). */
   resolveOwnerByName(name: string): string | undefined {
-    const matches = [...this.presence.values()].filter((p) => p.card.name.toLowerCase() === name.toLowerCase());
+    const matches = [...this.parts.presence.values()].filter((p) => p.card.name.toLowerCase() === name.toLowerCase());
     return matches.length === 1 ? matches[0].card.id : undefined;
   }
 
@@ -357,6 +401,7 @@ export class EndpointDurableBackstop {
    *  and a racing fan-out copy collapse, from the same row or from two rows that both cover the post.
    *  The `principal` is the member's owner+actor dot-form. */
   async publishDinbox(principal: string, lifecycleUid: string, entry: Plane3Entry): Promise<void> {
+    if (isRoutedPluginChannel(this.conn.pluginChannelsEnabled, entry.channel)) return;
     if (!this.conn.js) return;
     const p = parsePrincipalKey(principal);
     if (!p) throw new Error(`publishDinbox: "${principal}" is not a valid member principal <owner>.<actor>`);
@@ -372,7 +417,7 @@ export class EndpointDurableBackstop {
   /** The fan-out consumer's delivered stream-seq — the activation-fence upper bound (red-team
    *  BLOCKER-1: the shared fan-out cursor advances independently of the stream frontier). */
   private async fanoutDeliveredSeq(): Promise<number> {
-    const info = await this.consumerInfo(chatStream(this.identity.space), FANOUT_DURABLE);
+    const info = await this.parts.consumers.consumerInfo(chatStream(this.identity.space), FANOUT_DURABLE);
     return info?.delivered?.stream_seq ?? 0;
   }
 
@@ -404,7 +449,8 @@ export class EndpointDurableBackstop {
     opts: { aclFence?: boolean } = {},
   ): Promise<{ durable: boolean; reason?: string; generation?: number }> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
-    await this.manager(); // ensure jsm — a non-consuming provisioner inits it lazily; catch-up + fence need it
+    if (isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel)) return { durable: false };
+    await this.parts.consumers.manager(); // ensure jsm — a non-consuming provisioner inits it lazily; catch-up + fence need it
     const kv = await this.membersRegistry();
     const existing = await readMember(kv, channel, owner, lifecycleUid);
     const open = existing?.record.state === "durable-active" && existing.record.leaveCursor === undefined;
@@ -418,20 +464,20 @@ export class EndpointDurableBackstop {
     // gates only the REPORT — durableJoin returns true / channelMembers lists the owner only after the
     // catch-up confirms. A join that never completes catch-up still routes live (harmless: the agent is
     // live-subscribed and DLV is id-deduped) but honestly reports durable:false and stays hidden.
-    const joinCursor = open ? existing!.record.joinCursor : await this.chatFrontier();
+    const joinCursor = open ? existing!.record.joinCursor : await this.parts.consumers.chatFrontier();
     const generation = open ? existing!.record.generation : (existing?.record.generation ?? 0) + 1;
     const base: MembershipRecord = {
       channel, owner, lifecycleUid, state: "durable-active", joinCursor, generation,
       activated: false, writerIdentity: this.identity.card.id, updatedAt: Date.now(),
     };
     if (!open) {
-      if (opts.aclFence && !(await this.aclAllows(owner, lifecycleUid, channel)))
+      if (opts.aclFence && !(await this.parts.durable.aclAllows(owner, lifecycleUid, channel)))
         throw new Error(`durableJoin: "${channel}" is no longer within the read ACL of lifecycle ${lifecycleUid} (narrowed or retired); no membership row was written`);
       const written = await commitMemberRevision(kv, base);
       if (opts.aclFence) await this.keepRowIfAclAllows(kv, owner, lifecycleUid, channel, written.revision);
     }
-    const fence = Math.max(await this.chatFrontier(), await this.fanoutDeliveredSeq());
-    await this.catchupCopy(owner, lifecycleUid, channel, joinCursor, fence, generation);
+    const fence = Math.max(await this.parts.consumers.chatFrontier(), await this.fanoutDeliveredSeq());
+    await this.parts.durable.catchupCopy(owner, lifecycleUid, channel, joinCursor, fence, generation);
     // Flip → reported durable, ATOMICALLY: refuse if a concurrent SAME-generation leave (tombstone) or a
     // rejoin superseded this pending join while catch-up ran. A blind same-gen commit would clobber the
     // tombstone (clear leaveCursor) and resurrect the membership, reopening §7 (review-general-2 BLOCKER).
@@ -450,15 +496,17 @@ export class EndpointDurableBackstop {
   private async keepRowIfAclAllows(kv: KV, owner: string, lifecycleUid: string, channel: string, revision: number): Promise<void> {
     let disallowed = false;
     let why: string;
+    let unavailable: ReadRulesUnavailable | undefined;
     try {
-      if (await this.aclAllows(owner, lifecycleUid, channel)) return;
+      if (await this.parts.durable.aclAllows(owner, lifecycleUid, channel)) return;
       disallowed = true;
       why = "was narrowed or retired while the row was written";
     } catch (e) {
+      if (e instanceof ReadRulesUnavailable) unavailable = e;
       why = `could not be re-read after the row was written (${(e as Error).message})`;
     }
     const fail = (outcome: string, cause?: unknown) =>
-      new Error(`durableJoin: the read ACL of lifecycle ${lifecycleUid} ${why}; ${outcome}`, cause === undefined ? undefined : { cause });
+      unavailable ?? new Error(`durableJoin: the read ACL of lifecycle ${lifecycleUid} ${why}; ${outcome}`, cause === undefined ? undefined : { cause });
     try {
       if (disallowed) await deleteMember(kv, channel, owner, lifecycleUid);
       else await kv.purge(memberKey(channel, owner, lifecycleUid), { previousSeq: revision });
@@ -473,10 +521,11 @@ export class EndpointDurableBackstop {
   /** Privileged durable-LEAVE write: tombstone the membership at `leaveCursor = frontier` so the
    *  backstop denies `seq > leaveCursor` while a pre-leave entry stays deliverable (SPEC §7 interval). */
   async durableLeaveFor(owner: string, channel: string, lifecycleUid: string, expectedGeneration?: number): Promise<void> {
-    if (!this.deliveryPlane.plane3) return; // not a Plane-3 host — no membership to tombstone
+    if (isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel)) return;
+    if (!this.parts.deliveryPlane.plane3) return; // not a Plane-3 host — no membership to tombstone
     const kv = await this.membersRegistry();
     // expectedGeneration (captured by the agent at durableJoin) refuses a stale leave from tombstoning
     // a newer rejoin (StaleMembershipWrite) — a durable-disable primitive otherwise.
-    await tombstoneMember(kv, channel, owner, lifecycleUid, await this.chatFrontier(), this.identity.card.id, expectedGeneration);
+    await tombstoneMember(kv, channel, owner, lifecycleUid, await this.parts.consumers.chatFrontier(), this.identity.card.id, expectedGeneration);
   }
 }

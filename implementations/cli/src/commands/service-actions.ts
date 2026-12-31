@@ -1,38 +1,42 @@
 import { spawn } from "node:child_process";
 import { codeSpan, serviceWebSessionPath, readLocalRecordSource, WEB_SERVICE_ADAPTER, webBoundUrl } from "@cotal-ai/workspace";
 import * as prompts from "../lib/prompts.js";
-import { lstatSync, readlinkSync } from "node:fs";
+import { accessSync, constants, lstatSync, readlinkSync, statSync } from "node:fs";
 import type { ParsedArgs } from "@cotal-ai/core";
-import { ConfirmationRequired, CommandFailure, canonicalRoot, commandFailureReport, isCommandFailure, oneLine, presentationOf, processGroupMembers, processGroupOf, protectedLocalDirectory, renderReport, writeResult, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan } from "@cotal-ai/workspace";
+import { ConfirmationRequired, CommandFailure, canonicalRoot, homeCotalDir, isCommandFailure, oneLine, presentationOf, processGroupMembers, processGroupOf, protectedLocalDirectory, renderReport, writeResult, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan } from "@cotal-ai/workspace";
 import { reportOnInterrupt } from "../lib/interrupt-report.js";
-import { observeRecordedSupervisor, systemdUserUnitDirectory } from "../lib/service-systemd.js";
+import { observeRecordedSupervisor, systemdServiceExit, systemdUserUnitDirectory } from "../lib/service-systemd.js";
 import { observeSystemdAttempt } from "../lib/service-systemd-attempt-read.js";
 import { inspectSystemdInstall } from "../lib/service-systemd-plan.js";
+import { assertSystemdUnitSources } from "../lib/service-systemd-unit.js";
 import { inspectLaunchdInstall } from "../lib/service-launchd-plan.js";
 import { installSystemdService } from "../lib/service-systemd-install.js";
 import { uninstallSystemdService } from "../lib/service-systemd-uninstall.js";
 import { controlSystemdService } from "../lib/service-systemd-control.js";
+import { recoverableReseed } from "../lib/service-systemd-reseed.js";
 import { reserveStoppedServiceInstance } from "../lib/service-stopped-allocation.js";
 import { displayCmd, selfArgv } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { seedWriterKind } from "../seed/paths.js";
-import { serviceInstallIntentFor, serviceInstallIntentProjection } from "../lib/service-install-intent.js";
-import { serviceUninstallIntentFor, serviceUninstallIntentProjection } from "../lib/service-uninstall-intent.js";
-import { serviceUnitActionFor } from "../lib/service-unit-action.js";
+import { serviceInstallIntentFor, serviceInstallIntentProjection, serviceInstallIntents } from "../lib/service-install-intent.js";
+import { serviceUninstallIntentFor, serviceUninstallIntentProjection, serviceUninstallIntents } from "../lib/service-uninstall-intent.js";
+import { serviceUnitActionFor, serviceUnitActionStore } from "../lib/service-unit-action.js";
 import { followServiceJournal, readServiceJournal } from "../lib/service-journal.js";
+import { abandonServiceStop } from "./service-abandon-stop.js";
+import { foregroundSignals, superviseForegroundService } from "./service-foreground.js";
 import { followServiceLog } from "./service-log-follow.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { serviceConfirmCommand, yesRequired } from "../lib/confirmation-required.js";
-import { fullStoreStopRefusal, jetStreamDisabled, jetStreamDisabledRefusal, recordedStore, storeRefusedWrite } from "../lib/broker-store-health.js";
+import { fullStoreStopRefusal, jetStreamDisabled, jetStreamDisabledRefusal, preparationTimeout, recordedStore, storeRefusedWrite } from "../lib/broker-store-health.js";
 import { brokerStopBlocked } from "../lib/broker-service.js";
 import { controlsRecordedAdapter, resolveServiceAdapter } from "../lib/service-adapters.js";
 import { assertDefinitionRoot, serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
 import { addedDefinitionStep, stackMemberFor, STACK_ADAPTER } from "../lib/stack-journal.js";
-import { assertManagerStartOptions } from "../lib/service-presets.js";
-import { adapterInstallRefusal, type PresetServiceTarget } from "../lib/service-preset-target.js";
+import { assertManagerStartOptions, checkManagerStartRoster } from "../lib/service-presets.js";
+import { adapterInstallRefusal, serviceListStep, stopPreviewStep, type PresetServiceTarget } from "../lib/service-preset-target.js";
 import { definitionListeners, exposedPlaintext, listenerRow } from "../lib/stack-listeners.js";
 import { instanceProjection, observeServiceProcess, serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
-import { assertNoServiceUnitAttempts, assertRestartAdmitted, PROCESS_STOP_GRACE_MS, prepareKernelServiceStop, prepareNativeServiceStop, prepareProcessService, readinessAddressSurvivors, readServiceLog, retainedStopRequest, selectServiceInstance, startProcessService, stopProcessService } from "../lib/service-process.js";
+import { assertNoServiceUnitAttempts, assertRestartAdmitted, PROCESS_STOP_GRACE_MS, prepareKernelServiceStop, prepareNativeServiceStop, prepareProcessService, processServiceIdleExitRefusal, readinessAddressSurvivors, readServiceLog, selectServiceInstance, settlePublishedStop, startProcessService, stopProcessService } from "../lib/service-process.js";
 
 /** The file a running instance's process executes, as the kernel reports it, or null when the
  *  process is not running here or this platform has no `/proc`. */
@@ -46,7 +50,7 @@ function runningExecutable(row: ReturnType<typeof instanceProjection>): string |
 }
 
 function instanceView(row: ReturnType<typeof instanceProjection> & { executable?: string | null }, title: string): Report {
-  return { sections: [{ title, blocks: [{ kind: "fields", rows: [["Definition", row.definition], ["Space", row.space], ["Instance", row.instanceId], ["Execution host", row.executionHost], ["Recorded state", row.startInterrupted ? "start interrupted: the command that started it ended before readiness was established" : row.recordedState],["Process observation", row.observedProcess], ["PID", row.pid === null ? "not established" : String(row.pid)], ...(row.executable !== undefined ? [["Executable", row.executable ?? (row.observedProcess === "running" ? "not readable on this host" : "no running process")]] as const : []), ["Readiness observation", row.readinessObservation], ["Readiness as of", row.readinessAsOf], ["Stop policy", row.stopPolicy], ["Serving endpoint", !row.nativeEndpoint ? "not checked" : row.nativeEvidence === "local-process-receipt" ? "child-reported local receipt; not an attributed endpoint response" : "adapter-checked observation; not a fresh status query"], ["Adapter", row.adapter ? `${row.adapter.name} · ${row.adapter.package ?? "composition root"}@${row.adapter.version}` : "generic process"], ...(row.nativeEndpoint ? [["Endpoint class", row.nativeEndpoint.endpoint], ["Native instance", row.nativeEndpoint.instanceId], ["Native principal", `${row.nativeEndpoint.owner}.${row.nativeEndpoint.actor}`], ["Native lifecycle", row.nativeEndpoint.lifecycleUid], ["Native epoch", String(row.nativeEndpoint.epoch)], ["Adapter observed at", row.adapterObservedAt ?? "not recorded"]] as const : []), ...(row.nativeStop ? [["Native stop", "returned for the original request"], ["Native stop request", row.nativeStop.requestId], ["Native cleanup", row.nativeStop.cleanup]] as const : []), ...(row.stopPolicy === "process" ? row.processStop ? [["Process stop evidence", "recorded signal and original process exit"], ["Recorded stop signal", row.processStop.signal], ["Recorded stop request", row.processStop.requestId], ["Exit observed at", row.processStop.observedAt]] as const : [["Process stop evidence", "not recorded"]] as const : []), ...(row.reportedListener ? [["Reported listener", row.reportedListener.nats.join(", ")], ["Listener evidence", "the pinned child's own launch-bound ports file; not JetStream, trust or endpoint readiness"]] as const : []), ...(row.kernelStop ? [["Broker stop", "exact process exit observed"], ["Broker stop request", row.kernelStop.requestId], ["Broker shutdown trace", row.kernelStop.brokerShutdownTrace], ["Broker cleanup", row.kernelStop.cleanup]] as const : []), ["Recorded supervisor", row.supervisor], ["Supervisor discovery", row.supervisorObservation], ["Recorded unit", row.supervisorRecord.unit ?? "none recorded"], ["Unit file", row.supervisorRecord.fileObservation], ["OS unit state", row.supervisorRecord.osState], ["Autostart", row.supervisorRecord.autostart], ...(row.supervisorRecord.seededGeneration ? [["Private store generation", row.supervisorRecord.seededGeneration]] as const : []), ["Request", row.requestId], ["Original launch", row.launchRequestId]] }, { kind: "lines", lines: ["A process proof is not a serving endpoint. HTTP readiness proves reachability, not listener ownership. An adapter observation names only its checked native lifecycle as of the recorded time. Only the creation-pinned direct process is controlled; this is not a process sandbox or a claim that arbitrary descendants are gone. No recorded supervisor means none assigned by this controller, not a verified absence of external OS supervision. Matching recorded unit bytes prove neither active supervision nor enabled autostart; missing or modified files do not authorize direct-process fallback."] }] }] };
+  return { sections: [{ title, blocks: [{ kind: "fields", rows: [["Definition", row.definition], ["Space", row.space], ["Instance", row.instanceId], ["Execution host", row.executionHost], ["Recorded state", row.startInterrupted ? "start interrupted: the command that started it ended before readiness was established" : row.recordedState],["Process observation", row.observedProcess], ...(row.idleExited ? [["Stopped", `by itself at ${row.idleExited.observedAt}, after ${row.idleExited.idleSeconds} s with no agents`]] as const : row.managerIdleExit !== null && row.observedProcess === "running" ? [["Idle exit", `after ${row.managerIdleExit} s with no agents or pending work; \`cotal status --components\` shows pending work`]] as const : []), ["PID", row.pid === null ? "not established" : String(row.pid)], ...(row.executable !== undefined ? [["Executable", row.executable ?? (row.observedProcess === "running" ? "not readable on this host" : "no running process")]] as const : []), ["Readiness observation", row.readinessObservation], ["Readiness as of", row.readinessAsOf], ["Stop policy", row.stopPolicy], ["Serving endpoint", !row.nativeEndpoint ? "not checked" : row.nativeEvidence === "local-process-receipt" ? "child-reported local receipt; not an attributed endpoint response" : "adapter-checked observation; not a fresh status query"], ["Adapter", row.adapter ? `${row.adapter.name} · ${row.adapter.package ?? "composition root"}@${row.adapter.version}` : "generic process"], ...(row.nativeEndpoint ? [["Endpoint class", row.nativeEndpoint.endpoint], ["Native instance", row.nativeEndpoint.instanceId], ["Native principal", `${row.nativeEndpoint.owner}.${row.nativeEndpoint.actor}`], ["Native lifecycle", row.nativeEndpoint.lifecycleUid], ["Native epoch", String(row.nativeEndpoint.epoch)], ["Adapter observed at", row.adapterObservedAt ?? "not recorded"]] as const : []), ...(row.nativeStop ? [["Native stop", "returned for the original request"], ["Native stop request", row.nativeStop.requestId], ["Native cleanup", row.nativeStop.cleanup]] as const : []), ...(row.stopPolicy === "process" ? row.processStop ? [["Process stop evidence", "recorded signal and original process exit"], ["Recorded stop signal", row.processStop.signal], ["Recorded stop request", row.processStop.requestId], ["Exit observed at", row.processStop.observedAt]] as const : [["Process stop evidence", "not recorded"]] as const : []), ...(row.reportedListener ? [["Reported listener", row.reportedListener.nats.join(", ")], ["Listener evidence", "the pinned child's own launch-bound ports file; not JetStream, trust or endpoint readiness"]] as const : []), ...(row.kernelStop ? [["Broker stop", "exact process exit observed"], ["Broker stop request", row.kernelStop.requestId], ["Broker shutdown trace", row.kernelStop.brokerShutdownTrace], ["Broker cleanup", row.kernelStop.cleanup]] as const : []), ["Recorded supervisor", row.supervisor], ["Supervisor discovery", row.supervisorObservation], ["Recorded unit", row.supervisorRecord.unit ?? "none recorded"], ["Unit file", row.supervisorRecord.fileObservation], ["OS unit state", row.supervisorRecord.osState], ["Autostart", row.supervisorRecord.autostart], ...(row.supervisorRecord.seededGeneration ? [["Private store generation", row.supervisorRecord.seededGeneration]] as const : []), ["Request", row.requestId], ["Original launch", row.launchRequestId]] }, { kind: "lines", lines: ["A process proof is not a serving endpoint. HTTP readiness proves reachability, not listener ownership. An adapter observation names only its checked native lifecycle as of the recorded time. Only the creation-pinned direct process is controlled; this is not a process sandbox or a claim that arbitrary descendants are gone. No recorded supervisor means none assigned by this controller, not a verified absence of external OS supervision. Matching recorded unit bytes prove neither active supervision nor enabled autostart; missing or modified files do not authorize direct-process fallback."] }] }] };
 }
 
 export function nativeImpactView(plan: ServiceAdapterStopPlan): Report {
@@ -70,6 +74,19 @@ function stopSignalText(signal: { scope: "process-group" | "process"; pid: numbe
   return signal.scope === "process-group"
     ? `SIGTERM to process group ${signal.pid} (${signal.processes} ${signal.processes === 1 ? "process" : "processes"}), then SIGKILL to any still in it after ${grace}`
     : `SIGTERM to PID ${signal.pid} alone, then SIGKILL after ${grace} if it still runs`;
+}
+
+/** The install's own unit-path inspection fails for every instance ID when `directory` exists but cannot hold or show a
+ *  child: it is not a folder, or this user cannot search it. Checked through the same path resolution before an instance
+ *  is allocated, so the install's inspection refusal arrives without one. A missing folder is created later. */
+function assertUnitDirectoryInspectable(directory: string, target: object): void {
+  try {
+    if (!statSync(directory).isDirectory()) throw Object.assign(new Error("not a folder"), { code: "ENOTDIR" });
+    accessSync(directory, constants.X_OK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the proposed unit path could not be inspected; no absent unit was inferred", { target });
+  }
 }
 
 function previewNativeInstall(definition: ServiceDefinitionSnapshot, selected: ServiceInstanceSnapshot | undefined, presentation: ReturnType<typeof presentationOf>, commandName: string): void {
@@ -157,13 +174,16 @@ export function unsavedServiceStep(name: string, mode: string, space: string): s
   return name === "web" ? "the web dashboard is an extension: add it with `cotal ext add @cotal-ai/web`, then start it with `cotal service start web`" : mode === "stop" ? `list this space's saved definitions with \`cotal service --space ${shellWord(space)}\`` : "add a supported service definition explicitly before starting it";
 }
 
-function missingServiceDefinition(space: string, name: string, mode: string, commandName: string): CommandFailure {
+function missingServiceDefinition(space: string, name: string, mode: string, commandName: string, values: ParsedArgs["values"]): CommandFailure {
   const stackName = stackMemberFor(space, name);
   const reading = mode === "logs" || mode === "status";
   const effect = reading ? "nothing was read" : `no process or extension was ${mode === "stop" ? "stopped" : "started"}`;
-  const remedy = stackName
-    ? `this space's controller stack names it ${stackName}: use \`cotal ${commandName === "down" ? "down" : `${commandName} ${mode}`} ${stackName} --space ${space}\`${mode === "stop" ? ", or bare `cotal down` to stop the whole stack" : ""}`
-    : reading ? `list this space's saved definitions with \`cotal service --space ${shellWord(space)}\`` : unsavedServiceStep(name, mode, space);
+  const verb = commandName === "down" ? "down" : `${commandName} ${mode}`;
+  const remedy = mode === "stop" && values["dry-run"]
+    ? stopPreviewStep(space, values, stackName ? { name: stackName, verb } : undefined)
+    : values["dry-run"] || (reading && !stackName) ? serviceListStep(values, space)
+    : stackName ? `this space's controller stack names it ${stackName}: use \`cotal ${verb} ${stackName} --space ${space}\`${mode === "stop" ? ", or bare `cotal down` to stop the whole stack" : ""}`
+    : unsavedServiceStep(name, mode, space);
   return new CommandFailure("refused", "TARGET_NOT_FOUND", `no saved service definition resolves this name in the selected space; ${effect}`, { target: { space, name }, remedy });
 }
 
@@ -191,7 +211,7 @@ async function handoffDashboardBrowser(space: string, name: string, instance: Se
         if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) noBrowser();
         else {
           const executable = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
-          const child = spawn(executable, process.platform === "win32" ? ["/c", "start", "", launchUrl] : [launchUrl], { stdio: "ignore", detached: true });
+          const child = spawn(executable, process.platform === "win32" ? ["/c", "start", "", launchUrl] : [launchUrl], { stdio: "ignore", detached: true, windowsHide: true });
           await new Promise<void>((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
           child.unref();
         }
@@ -212,29 +232,40 @@ async function handoffDashboardBrowser(space: string, name: string, instance: Se
 /** `root` is the selected space's root, where a definition must have been added to launch. */
 export async function serviceAction(args: ParsedArgs, space: string, root: string, commandName = "service", resolved?: PresetServiceTarget): Promise<void> {
   const [mode, name] = args.positionals as [string, string];
-  const values = args.values as { instance?: string; "new-instance"?: boolean; foreground?: boolean; "with-agents"?: boolean; "dry-run"?: boolean; yes?: boolean; tail?: string; follow?: boolean; json?: boolean };
+  const values = args.values as { instance?: string; "new-instance"?: boolean; foreground?: boolean; "idle-exit"?: string; "with-agents"?: boolean; "dry-run"?: boolean; yes?: boolean; tail?: string; follow?: boolean; json?: boolean };
   const presentation = presentationOf(args.values);
   const store = serviceDefinitionStore(space, addedDefinitionStep), definition = store.read(name);
-  if (!definition) throw missingServiceDefinition(space, name, mode, commandName);
+  if (!definition) throw missingServiceDefinition(space, name, mode, commandName, args.values);
   if (mode === "start" || mode === "restart" || mode === "install") assertDefinitionRoot(definition, space, root, mode);
   const rows = serviceInstances(space, name);
   let id = values.instance;
-  if (mode === "restart" && id === undefined && rows.length === 0)
-    throw new CommandFailure("refused", "TARGET_NOT_FOUND", "no instance is recorded for this service definition", { target: { space, name }, remedy: `cotal service start ${shellWord(name)} --space ${shellWord(space)}`, remedyIsCommand: true });
+  if (mode === "restart" && id === undefined && rows.length === 0) {
+    const cli = presentation === "json" ? "cotal" : displayCmd();
+    const output = presentation === "json" ? " --json" : presentation === "plain" ? " --plain" : "";
+    const preview = values["dry-run"] ? ` --dry-run${output}` : "";
+    throw new CommandFailure("refused", "TARGET_NOT_FOUND", "no instance is recorded for this service definition", { target: { space, name }, remedy: `${cli} service start ${shellWord(name)} --space ${shellWord(space)}${preview}`, remedyIsCommand: true });
+  }
   if (!id && rows.length > 1 && !values["new-instance"] && canPrompt() && presentation !== "json") {
     const selected = await prompts.select({ message: `Choose the full owned instance of ${oneLine(name)}`, options: rows.map((row) => ({ value: row.name, label: row.name, hint: `${row.record.value.host.name} · ${observeServiceProcess(row.record.value)}` })) });
     if (prompts.isCancel(selected)) return cancelled();
     id = selected;
   }
-  const selected = values["new-instance"] ? undefined : selectServiceInstance(rows, id, mode === "start" || mode === "stop" || mode === "install" || mode === "status" || mode === "logs");
   // A preset name resolved to another saved name keeps the name the person typed beside it.
-  const target = { space, name, instanceId: selected?.name ?? null, ...(resolved && resolved.requested !== name ? { requested: resolved.requested } : {}) };
-  if (["start", "stop", "restart"].includes(mode)) assertNoServiceUnitAttempts(space, name);
+  const scope = { space, name, ...(resolved && resolved.requested !== name ? { requested: resolved.requested } : {}) };
+  let selected = values["new-instance"] ? undefined : selectServiceInstance(rows, scope, id, mode === "start" || mode === "stop" || mode === "install" || mode === "status" || mode === "logs");
+  const target = { ...scope, instanceId: selected?.name ?? null };
+  // A reseed this CLI may finish is the start's own work. It passes this gate only when it is the one retained attempt
+  // naming the definition; any other attempt still refuses here.
+  const recovering = mode === "start" && selected !== undefined && recoverableReseed(space, selected.name, definition) !== undefined &&
+    ![...serviceInstallIntents(space), ...serviceUninstallIntents(space)].some(row => row.record.value.definition === name) &&
+    serviceUnitActionStore(space).list().every(row => row.record.value.definition !== name || row.name === selected?.name);
+  if (["start", "stop", "restart"].includes(mode) && !recovering) assertNoServiceUnitAttempts(space, name);
+  if (args.values["abandon-stop"] !== undefined) return abandonServiceStop(args, commandName, definition, selected, target);
   // The owned unit entry runs only a direct process, so an adapter definition's install refuses
   // before anything is allocated.
   if (mode === "install" && definition.record.value.launch.type === "adapter") {
     const launch = definition.record.value.launch;
-    throw adapterInstallRefusal(space, name, launch.adapter, launch.options, commandName === "manager" || resolved?.preset === "manager" ? "manager" : undefined, target);
+    throw adapterInstallRefusal(space, name, launch.adapter, launch.options, commandName === "manager" || resolved?.preset === "manager" ? "manager" : undefined, target, args.values);
   }
   if (mode === "install" && values["dry-run"]) return previewNativeInstall(definition, selected, presentation, commandName);
   if (mode === "uninstall" && values["dry-run"]) return previewSystemdUninstall(definition, selected!, presentation, commandName);
@@ -242,11 +273,13 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     if (process.platform !== "linux") throw new CommandFailure("refused", "UNSUPPORTED", "native service installation currently needs the supported Linux user manager; no detached process was substituted", { target });
     const allocated = selected === undefined;
     if (allocated) {
-      systemdUserUnitDirectory();
+      assertUnitDirectoryInspectable(systemdUserUnitDirectory(), target);
       let cli: string[];
       try { cli = selfArgv(); }
       catch { throw new CommandFailure("refused", "UNSUPPORTED", "the native user unit requires a durable installed Cotal executable before allocating an instance"); }
       if (cli.length !== 2) throw new CommandFailure("refused", "UNSUPPORTED", "the native user unit cannot allocate from a transient loader or extra Node launch flags");
+      const launch = definition.record.value.launch;
+      if (launch.type === "process") assertSystemdUnitSources({ controlHome: homeCotalDir(), workingDirectory: launch.cwd, searchPath: process.env.PATH ?? "", cli });
     }
     const owned = selected ?? reserveStoppedServiceInstance(definition);
     let installed: ReturnType<typeof installSystemdService>;
@@ -292,10 +325,14 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     const installObservation = pending ? observeSystemdAttempt(pending) : null;
     const uninstallObservation = removal ? observeSystemdAttempt(removal) : null;
     const actionObservation = action ? observeSystemdAttempt(action) : null;
-    const nativeSupervisor = observeRecordedSupervisor(selected.record.value, result.supervisorRecord);
+    const main = {};
+    const nativeSupervisor = observeRecordedSupervisor(selected.record.value, result.supervisorRecord, main);
+    const exit = systemdServiceExit(selected.record.value, nativeSupervisor, main)?.exit;
+    if (exit) result.exit = exit;
     const incomplete = installIntent !== null || uninstallIntent !== null || unitAction !== null || result.supervisorRecord.mechanism !== "none-recorded" && (nativeSupervisor.state !== "observed" || nativeSupervisor.daemonReloadRequired || nativeSupervisor.dropInsReported || nativeSupervisor.mainProcessAttribution === "different-or-unattributed" || nativeSupervisor.mainProcessAttribution === "not-reported" && result.observedProcess === "running");
     writeResult(presentation, { command: commandName, target, result: { kind: "service-status", ...result, listeners: result.observedProcess === "running" ? definitionListeners(definition) ?? null : [], executable: runningExecutable(result), nativeSupervisor, installIntent, uninstallIntent, unitAction, installObservation, uninstallObservation, actionObservation }, warnings: await readinessAddressSurvivors(space, [name]), ...(incomplete ? { completeness: "partial" as const, partial: { message: installIntent ? "A service installation attempt is retained; its submitted or acknowledged effects are not a completed owned supervisor. Inspect its private store and native unit before any retry." : uninstallIntent ? "A native removal attempt is retained; a disabled or missing unit is not proof its private store and receipt were cleaned. Inspect each named step before reconciliation." : unitAction ? "A native service action is retained; its submission and unit state require reconciliation before a new control request." : "The recorded supervisor could not be established as the unchanged complete loaded configuration with an attributed main process. No direct-process fallback or readiness was inferred." } } : {}) }, (row): Report => ({ sections: [
       ...instanceView(row, "Service instance").sections,
+      ...(row.supervisorRecord.mechanism === "systemd-user" && row.exit ? [{ title: "Process exit", blocks: [{ kind: "fields" as const, rows: [["Exit code", row.exit.code === null ? "not reported" : String(row.exit.code)], ["Signal", row.exit.signal ?? "not reported"]] as const }] }] : []),
       ...(row.listeners === null || row.listeners.length ? [{ title: "Listeners", blocks: [
         row.listeners ? { kind: "fields" as const, rows: row.listeners.map(listenerRow) } : { kind: "lines" as const, lines: ["The broker's configuration could not be read, so its listeners are not listed."] },
         ...(row.listeners && exposedPlaintext(row.listeners) ? [{ kind: "lines" as const, lines: [{ text: exposedPlaintext(row.listeners)!, tone: "waiting" as const }] }] : []),
@@ -308,7 +345,8 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
       ...(row.actionObservation ? [{ title: "Action unit observation", blocks: [{ kind: "fields" as const, rows: [["Unit source", row.actionObservation.file], ["Private directory", row.actionObservation.privateStore], ["User manager", row.actionObservation.native], ["Load state", row.actionObservation.loadState ?? "not checked"], ["Active state", row.actionObservation.activeState ?? "not checked"], ["Unit-file state", row.actionObservation.unitFileState ?? "not checked"], ["Fragment", row.actionObservation.fragment], ["Reload needed", row.actionObservation.daemonReloadRequired === null ? "not checked" : row.actionObservation.daemonReloadRequired ? "reported yes" : "reported no"], ["Observed", row.actionObservation.observedAt]] as const }, { kind: "lines" as const, lines: [row.actionObservation.reason ?? "This read does not establish whether a submitted start, stop or reseed committed its own terminal result."] }] }] : []),
       ...(row.supervisorRecord.mechanism === "none-recorded" ? [] : [{ title: "Native supervisor observation", blocks: [{ kind: "fields" as const, rows: [["Observation", row.nativeSupervisor.state], ["Observed at", row.nativeSupervisor.observedAt], ["Unit", row.nativeSupervisor.unit ?? "not established"], ["Load state", row.nativeSupervisor.loadState ?? "not established"], ["Active state", row.nativeSupervisor.activeState ?? "not established"], ["Substate", row.nativeSupervisor.subState ?? "not established"], ["Unit-file state", row.nativeSupervisor.unitFileState ?? "not established"], ["Main PID", row.nativeSupervisor.mainPid === null ? "not reported or not established" : String(row.nativeSupervisor.mainPid)], ["Main process attribution", row.nativeSupervisor.mainProcessAttribution], ["Invocation", row.nativeSupervisor.invocationId ?? "not reported"], ["Reload required", row.nativeSupervisor.daemonReloadRequired === null ? "not checked" : row.nativeSupervisor.daemonReloadRequired ? "reported yes" : "reported no"], ["Drop-ins", row.nativeSupervisor.dropInsReported === null ? "not checked" : row.nativeSupervisor.dropInsReported ? "reported; contents not verified" : "none reported"]] as const }, { kind: "lines" as const, lines: [row.nativeSupervisor.reason ?? "This is one native user-manager observation, not a process/endpoint readiness response or a reservation. Unit-file state is reported as received; it is not independently proved login/reboot autostart. No reload, unit action or process signal was performed."] }] }]),
       // A process that ended after readiness has no observed exit code or signal; name its log.
-      ...(row.recordedState === "running" && row.observedProcess === "gone" && row.supervisorRecord.mechanism === "none-recorded" && !row.foreground ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: `cotal service logs ${row.definition} --space ${oneLine(row.space)} --instance ${row.instanceId}`, description: "Its process ended with no recorded stop, exit code or signal; read what it logged" }] }] }] : []),
+      ...(row.idleExited ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: row.definition === "manager" ? `cotal manager start --space ${shellWord(row.space)}` : `cotal service start ${shellWord(row.definition)} --space ${shellWord(row.space)}`, description: "Start it again" }] }] }] : []),
+      ...(row.recordedState === "running" && row.observedProcess === "gone" && row.supervisorRecord.mechanism === "none-recorded" && !row.foreground && !row.idleExited ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: `cotal service logs ${row.definition} --space ${oneLine(row.space)} --instance ${row.instanceId}`, description: "Its process ended with no recorded stop, exit code or signal; read what it logged" }] }] }] : []),
     ] }));
     return;
   }
@@ -389,9 +427,14 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     return;
   }
   const launch = definition.record.value.launch;
-  if (launch.type === "adapter" && launch.adapter === STACK_ADAPTER.manager && (mode === "restart" || mode === "start" && (!selected || observeServiceProcess(selected.record.value) !== "running")))
+  let rosterValid = true;
+  if (launch.type === "adapter" && launch.adapter === STACK_ADAPTER.manager && (mode === "restart" || mode === "start" && (!selected || observeServiceProcess(selected.record.value) !== "running"))) {
     assertManagerStartOptions(space, launch.options);
+    if (mode === "start" && !resolved?.saved) rosterValid = checkManagerStartRoster(values["dry-run"] ? args.values.roster ?? launch.options.roster : launch.options.roster, target, values["dry-run"] === true);
+  }
   if (values["dry-run"]) {
+    const idleExitRefusal = mode === "start" && values["idle-exit"] !== undefined ? processServiceIdleExitRefusal(launch) : undefined;
+    const canAllocate = rosterValid && !idleExitRefusal;
     const row = selected ? instanceProjection(selected) : null;
     if (row && !["running", "gone", "previous-boot", "foreign-pid"].includes(row.observedProcess)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the selected instance is unresolved or foreign; a safe process effect cannot be previewed", { target });
     // A generic stop signals the process group a background start made the process lead, and only the
@@ -404,21 +447,24 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     // A broker's stop refuses while it would cut off another service of the space. The preview reads
     // the same records and names that refusal as a warning, as bare `down --dry-run` names its own.
     const blocked = mode !== "start" && row?.observedProcess === "running" && launch.type === "adapter" && launch.adapter === "nats-broker" ? brokerStopBlocked(canonicalRoot(String(launch.options.root)), space, selected!.name) : undefined;
-    const warnings = blocked ? [{ code: blocked.code, target: blocked.target, message: `the real ${mode} would refuse: ${blocked.message}; ${blocked.remedy}` }] : [];
-    writeResult(presentation, { command: commandName, target, result: { kind: "service-operation-preview", operation: mode, dryRun: true, instance: row, newInstanceWouldBeAllocated: mode === "start" && !selected, allocated: false, signalled: false, launch: definition.record.value.launch.type, readiness: definition.record.value.readiness.type, osSupervisor: "not-checked", recordedSupervisor: row?.supervisor ?? null, adapter: prepared?.adapter?.pin ?? selected?.record.value.adapter ?? null, providerCodeLoaded: false, stopSignal }, ...(warnings.length ? { warnings } : {}) }, (result): Report => ({ sections: [{ title: "Service operation preview", blocks: [{ kind: "fields", rows: [["Action", result.operation], ["Definition", name], ["Space", space], ["Instance", row?.instanceId ?? "would be assigned; not allocated"], ["Process observation", row?.observedProcess ?? "no instance selected"], ["Readiness policy", result.readiness], ["Recorded supervisor", result.recordedSupervisor ?? "no instance selected"], ["Supervisor discovery", result.osSupervisor], ...(stopSignal ? [["Stop signal", stopSignalText(stopSignal)] as [string, string]] : [])] }, { kind: "lines", lines: [...(stopSignal?.scope === "process-group" ? ["The stop signals the whole process group, so a descendant still in it, such as a server its shell backgrounded, stops too. One that left the group, such as with setsid, is not signalled."] : []), "No provider code was imported, no process was launched or signalled and no instance record was created. Cached adapter metadata is not a resolved executable launch plan. No native endpoint readiness, manager-impact query or descendant cleanup was inferred. A native stop still requires its live caller-scoped preflight and confirmation."] }] }] }));
+    const warnings = blocked ? [{ code: blocked.code, target: blocked.target, message: `the real ${mode} would refuse: ${blocked.message}; ${blocked.remedy}` }]
+      : idleExitRefusal ? [{ code: "USAGE_INVALID" as const, target, message: `The real start would refuse: ${idleExitRefusal}. Remove \`--idle-exit\` and its value.` }] : [];
+    writeResult(presentation, { command: commandName, target, result: { kind: "service-operation-preview", operation: mode, dryRun: true, instance: row, newInstanceWouldBeAllocated: mode === "start" && !selected && canAllocate, allocated: false, signalled: false, launch: definition.record.value.launch.type, readiness: definition.record.value.readiness.type, osSupervisor: "not-checked", recordedSupervisor: row?.supervisor ?? null, adapter: prepared?.adapter?.pin ?? selected?.record.value.adapter ?? null, providerCodeLoaded: false, stopSignal }, ...(warnings.length ? { warnings } : {}) }, (result): Report => ({ sections: [{ title: "Service operation preview", blocks: [{ kind: "fields", rows: [["Action", result.operation], ["Definition", name], ["Space", space], ["Instance", row?.instanceId ?? (canAllocate ? "would be assigned; not allocated" : "would not be allocated")], ["Process observation", row?.observedProcess ?? "no instance selected"], ["Readiness policy", result.readiness], ["Recorded supervisor", result.recordedSupervisor ?? "no instance selected"], ["Supervisor discovery", result.osSupervisor], ...(stopSignal ? [["Stop signal", stopSignalText(stopSignal)] as [string, string]] : [])] }, { kind: "lines", lines: [...(stopSignal?.scope === "process-group" ? ["The stop signals the whole process group, so a descendant still in it, such as a server its shell backgrounded, stops too. One that left the group, such as with setsid, is not signalled."] : []), "No provider code was imported, no process was launched or signalled and no instance record was created. Cached adapter metadata is not a resolved executable launch plan. No native endpoint readiness, manager-impact query or descendant cleanup was inferred. A native stop still requires its live caller-scoped preflight and confirmation."] }] }] }));
     return;
   }
   // A restart whose original process is already gone stops nothing, so it asks for nothing.
   const confirmStop = mode === "stop" || mode === "restart" && !["gone", "previous-boot", "foreign-pid"].includes(observeServiceProcess(selected!.record.value));
-  if (confirmStop && !values.yes && (!canPrompt() || presentation === "json")) throw new ConfirmationRequired(yesRequired(mode, presentation === "json"), { target, remedy: `confirm with \`${serviceConfirmCommand(mode, name, space, values, presentation === "json")}\`, or preview it with --dry-run` });
+  if (confirmStop && !values.yes && (!canPrompt() || presentation === "json")) throw new ConfirmationRequired(yesRequired(mode, presentation === "json"), { target, remedy: `confirm with \`${serviceConfirmCommand(mode, name, space, values, presentation)}\`, or preview it with --dry-run` });
   if (mode === "restart") assertRestartAdmitted(definition);
+  if (mode === "stop" || mode === "restart") selected = await settlePublishedStop(definition, selected!);
   let nativePlan: Awaited<ReturnType<typeof prepareNativeServiceStop>> | undefined;
   try { nativePlan = mode === "stop" || mode === "restart" ? await prepareNativeServiceStop(definition, selected!, values["with-agents"] === true) : undefined; }
   catch (error) {
     // The stop's credential could not be recorded, so nothing was submitted, as `down` refuses it.
     if (!storeRefusedWrite(error)) {
       const disabled = jetStreamDisabled(root, space);
-      if (!disabled || isCommandFailure(error) && error.outcome !== "unknown") throw error;
+      const issuance = preparationTimeout(error) ?? error;
+      if (!disabled || isCommandFailure(issuance) && issuance.outcome !== "unknown") throw error;
       throw jetStreamDisabledRefusal(disabled, root, space, `stopping ${oneLine(name)} needs a credential whose issuance record the broker cannot store`, "nothing was stopped", target, selected!.record.value.process?.pid);
     }
     let store: { path: string; cap?: number } | undefined;
@@ -443,8 +489,9 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
   // A progress notice, on stderr with the child's own failure line and the refusal, so that stream reads in order.
   if (values.foreground) console.error(renderReport({ space, sections: [{ title: "Foreground service lifetime", blocks: [
     { kind: "fields", rows: [["Definition", name], ["Space", space], ["Instance", selected?.name ?? "assigned once at launch"], ["Execution", "owned terminal-bound process; not a detachable view"], ["Output", "this terminal; not captured in the background log"]] },
-    { kind: "lines", lines: ["Ctrl-C or terminal loss may end this process and its native in-process work. Controlled shutdown uses the selected process identity and declared stop policy. An external kill or interrupted startup is not a confirmed stop or proof of descendant, registration or authority cleanup."] },
+    { kind: "lines", lines: ["Ctrl-C or terminal loss may end this process and its native in-process work. Controlled shutdown uses the selected process identity and declared stop policy. An external kill is not a confirmed stop or proof of descendant, registration or authority cleanup."] },
   ] }] }, presentation === "plain" ? "plain" : "rich", process.stderr));
+  const signals = values.foreground ? foregroundSignals() : undefined;
   let started: Awaited<ReturnType<typeof startProcessService>>;
   if (mode === "restart") {
     const hold = store.pin(definition);
@@ -463,7 +510,8 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     } finally { hold.release(); }
   } else {
     const release = values.foreground ? undefined : reportOnInterrupt(presentation, commandName, () => interruptedStart(name, space, selected?.name));
-    try { started = await startProcessService(definition, { ...(id ? { instance: id } : {}), newInstance: values["new-instance"] === true, foreground: values.foreground === true }); }
+    try { started = await startProcessService(definition, { ...(id ? { instance: id } : {}), newInstance: values["new-instance"] === true, foreground: signals, ...(values["idle-exit"] !== undefined ? { managerIdleExit: Number(values["idle-exit"]) } : {}) }); }
+    catch (error) { signals?.release(); throw error; }
     finally { release?.(); }
   }
   const result = instanceProjection(started.instance);
@@ -471,7 +519,7 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
   const { refreshedSessionPath, browserWarnings } = mode === "start" && prepared?.adapter?.pin.name === WEB_SERVICE_ADAPTER && !values.foreground && (!noOpen || started.noOp)
     ? await handoffDashboardBrowser(space, name, started.instance, result.foreground, noOpen)
     : { refreshedSessionPath: undefined, browserWarnings: [] };
-  writeResult(presentation, { command: commandName, target: { ...target, instanceId: result.instanceId }, result: { kind: mode === "restart" ? "service-restart" : "service-start", ...result, ...(mode === "restart" ? { originalStopImpact: nativePlan ?? kernelPlan ?? null } : {}), ...(resolved ? { presetDefinition: resolved.saved } : {}) }, noOp: started.noOp && !refreshedSessionPath, warnings: browserWarnings }, (row) => {
+  if (!signals?.received()) writeResult(presentation, { command: commandName, target: { ...target, instanceId: result.instanceId }, result: { kind: mode === "restart" ? "service-restart" : "service-start", ...result, ...(mode === "restart" ? { originalStopImpact: nativePlan ?? kernelPlan ?? null } : {}), ...(resolved ? { presetDefinition: resolved.saved } : {}) }, noOp: started.noOp && !refreshedSessionPath, warnings: browserWarnings }, (row) => {
     const view = instanceView(row, started.noOp ? "Already running; nothing was started" : row.nativeEndpoint ? "Owned process running; native adapter readiness recorded" : row.reportedListener ? "Owned broker process reported its listener" : row.readinessObservation === "http-reachable" ? "Owned process running; HTTP reachable" : "Owned service process running");
     // A background child reports how to reach it, such as the dashboard's bootstrap file, in its own log.
     if (values.foreground) return view;
@@ -485,47 +533,6 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     if (row.foreground) return { sections: [...view.sections, { title: "Next", blocks: [{ kind: "lines", lines: [refreshedSessionPath ? `Private browser bootstrap file: ${oneLine(refreshedSessionPath)}` : "Read the service's startup output in the original foreground terminal."] }, { kind: "commands", items: [{ command: stop, description: "Stop it" }] }] }] };
     return { sections: [...view.sections, { title: "Next", blocks: [{ kind: "commands", items: [{ command: logs, description: "Read the service's own startup output, including how to reach it when it reports that" }, { command: stop, description: "Stop it" }] }] }] };
   });
-  if (values.foreground && started.child && started.exit) {
-    let signal: "SIGINT" | "SIGTERM" | undefined;
-    let finishShutdown!: () => void;
-    const shutdownDone = new Promise<void>((resolve) => { finishShutdown = resolve; });
-    let shutdown: Promise<void> | undefined;
-    const close = (received: "SIGINT" | "SIGTERM") => {
-      signal = received;
-      shutdown ??= (async () => {
-        try {
-          const current = serviceInstanceStore(space).read(started.instance.name);
-          if (!current || current.record.value.launchRequestId !== started.instance.record.value.launchRequestId) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the foreground incarnation changed; its successor was not signalled");
-          // A native adapter stops only through its request-bound handoff with the sparing default. The
-          // signal this terminal-bound process received is the confirmation, as for a foreground stack.
-          await stopProcessService(definition, current, undefined, { plan: await prepareNativeServiceStop(definition, current), withAgents: false });
-        } catch (error) {
-          const failure = isCommandFailure(error) ? error : new CommandFailure("unknown", "OPERATION_UNKNOWN", "foreground shutdown did not confirm the owned process exit; its record was retained");
-          process.stderr.write(`${renderReport(commandFailureReport(failure), presentation === "plain" ? "plain" : "rich", process.stderr)}\n`);
-        } finally { finishShutdown(); }
-      })();
-    };
-    const interrupt = () => close("SIGINT");
-    const terminate = () => close("SIGTERM");
-    process.on("SIGINT", interrupt); process.on("SIGTERM", terminate);
-    try {
-      await Promise.race([started.exit.done, shutdownDone]);
-      if (shutdown) await shutdown;
-      if (signal && !started.exit.observed()) { process.exitCode = signal === "SIGINT" ? 130 : 143; return; }
-      const exit = started.exit.result();
-      // Wait for a concurrent stop to record its receipt before adding the child's exit status.
-      const hold = store.pin(definition);
-      try {
-        const instances = serviceInstanceStore(space), current = instances.read(started.instance.name);
-        const value = current?.record.value, startedValue = started.instance.record.value;
-        // A stop still unsettled after releasing the hold keeps its record.
-        if (current && value && value.launchRequestId === startedValue.launchRequestId && value.process?.pid === startedValue.process?.pid && value.process?.token === startedValue.process?.token && value.state !== "stopping" && !retainedStopRequest(value)) instances.commit(current.name, current, { ...value, state: "stopped", readiness: "not-checked", adapterReadiness: undefined, exit, updatedAt: new Date().toISOString() });
-      } finally { hold.release(); }
-      process.exitCode = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : exit.code === 0 ? 0 : 5;
-    } catch (error) {
-      if (isCommandFailure(error)) process.stderr.write(`${renderReport(commandFailureReport(error), presentation === "plain" ? "plain" : "rich", process.stderr)}\n`);
-      throw error;
-    } finally { process.off("SIGINT", interrupt); process.off("SIGTERM", terminate); }
-  }
+  if (signals && started.child && started.exit) await superviseForegroundService(definition, { instance: started.instance, child: started.child, exit: started.exit }, signals, presentation);
   function cancelled(): void { writeResult(presentation, { command: commandName, target: { space, name }, result: { kind: "service-operation", changed: false }, noOp: true }, (): Report => ({ sections: [{ title: "Service unchanged", blocks: [{ kind: "lines", lines: ["No service process or record was changed by this operation."] }] }] })); }
 }

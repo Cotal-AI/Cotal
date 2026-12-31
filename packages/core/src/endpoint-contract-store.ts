@@ -226,7 +226,8 @@ export async function fetchContractArtifact(
       return stored === null ? "absent" : stored.data;
     } catch (e) {
       if ((e as { code?: unknown })?.code === 10037) return "absent"; // the ONLY "genuinely absent" result
-      throw new EpEnvelopeError("unavailable", `the contract-store read for ${digestHex} failed (a failed observation is never absence, SPEC 13.7): ${(e as Error)?.message ?? String(e)}`);
+      // The cause tells a caller a read that got no answer from one that was refused.
+      throw Object.assign(new EpEnvelopeError("unavailable", `the contract-store read for ${digestHex} failed (a failed observation is never absence, SPEC 13.7): ${(e as Error)?.message ?? String(e)}`), { cause: e });
     }
   };
   // Fast path: the last message at the subject. Verifies whenever nobody shadowed (the common case).

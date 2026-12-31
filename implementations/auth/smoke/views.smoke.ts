@@ -25,7 +25,7 @@ import { SignJWT, decodeJwt, generateKeyPair } from "jose";
 import type { CryptoKey } from "jose";
 import {
   chatStream,
-  spacePrefix, mintLifecycleUid, mintSessionId } from "@cotal-ai/core";
+  spacePrefix, mintLifecycleUid, mintSessionId, mintGeneration, permissionsFor, type MintOpts, type Profile } from "@cotal-ai/core";
 // One lifecycle for the smoke's minted agent grants (SPEC 13.1: grants are lifecycle-keyed).
 const smokeUid = mintLifecycleUid();
 import {
@@ -91,6 +91,18 @@ await rejects("managerInstanceId refuses to mint without manager-caller",
   () => issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "admin", scope: ["admin"], lifecycleUid: smokeUid, managerInstanceId: "m".repeat(26) }), "valid only with view");
 await rejects("session-caller refuses to mint without a session claim",
   () => issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "session-caller", lifecycleUid: smokeUid }), "come together or not at all");
+{
+  // The serving instance is optional on the claim: a bearer minted before the field existed carries
+  // none, and one that carries it round-trips with the same instance.
+  const scoped = { ...SESSION, sessionId: mintSessionId(), instanceId: "i".repeat(26) };
+  const token = await issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "session-caller", scope: [], lifecycleUid: smokeUid, session: scoped });
+  const v = await validateUserToken(token, { key: issuer.localKeySet(), issuer: "https://views.test", audience: SPACE });
+  check("a session claim that names the serving instance round-trips mint → validate",
+    v.act.session?.instanceId === scoped.instanceId && v.act.session.sessionId === scoped.sessionId, v.act.session);
+  await rejects("a session claim whose instance is not a lifecycle token refuses to mint",
+    () => issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "session-caller", scope: [], lifecycleUid: smokeUid, session: { ...SESSION, instanceId: "Not-A-Token" } }),
+    "serving instance");
+}
 await rejects("a session claim refuses to mint with another view",
   () => issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "admin", scope: ["admin"], lifecycleUid: smokeUid, session: SESSION }), "come together or not at all");
 await rejects(
@@ -172,6 +184,28 @@ const forManagerView = calloutPermissions(
 );
 type Perms = { sub?: { allow?: string[] }; pub?: { allow?: string[] } };
 {
+  const listing = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 600), acceptedToken: "a".repeat(32) };
+  const principal = { owner: OWNER, actor: "cli", connId: CONN, readerId: READER, lifecycleUid: smokeUid };
+  const project = calloutPermissions(
+    () => ({ allowPublish: ["general"], allowSubscribe: ["general"], lifecycleUid: smokeUid, scope: rowScope }),
+    async () => {}, undefined, undefined, undefined,
+    async ({ mint, seeActivation }) => {
+      if (seeActivation !== "not-activated") throw new Error("production callout must be dormant");
+      return mint(listing);
+    },
+  );
+  const cases: Array<[UserTokenView | undefined, string[], Profile, MintOpts]> = [
+    [undefined, ["spawn"], "agent", { allowPublish: ["general"], allowSubscribe: ["general"], capabilities: ["spawn"], listing }],
+    ["deployer", ["spawn"], "deployer", { controlTier: "privileged" }],
+    ["manager-caller", ["spawn"], "manager-caller", { capabilities: ["spawn"], lifecycleUid: smokeUid, managerInstanceId: MANAGER_IID, listing }],
+    ["channel-purger", ["admin"], "channel-purger", { listing }],
+  ];
+  for (const [view, scope, profile, opts] of cases) {
+    const bytes = JSON.stringify(await project(tok(view, scope), CONN, READER));
+    check(`${profile} callout retains the incumbent permission bytes`, bytes === JSON.stringify(permissionsFor(profile, SPACE, principal, opts)));
+  }
+}
+{
   const manager = await forManagerView(tok("manager-caller", ["spawn"]), CONN, READER) as Perms;
   const pub = manager.pub?.allow ?? [];
   const sub = manager.sub?.allow ?? [];
@@ -188,6 +222,18 @@ type Perms = { sub?: { allow?: string[] }; pub?: { allow?: string[] } };
   const widened = await forManagerView(tok("manager-caller", ["spawn"]), CONN, READER) as Perms;
   check("widening the row after exchange adds no run or admin rows to the bearer",
     !(widened.pub?.allow ?? []).some((s) => s.includes(".run-start.") || s.includes(".purge.")), widened.pub);
+  rowScope = ["agent-skills"];
+  const skillsOnly = await forManagerView(tok("manager-caller", ["agent-skills"]), CONN, READER) as Perms;
+  const requests = (skillsOnly.pub?.allow ?? []).filter((s) => /\.ep\./.test(s));
+  check("a skills-only row carries no person or baseline command", requests.length > 0 && requests.every((s) => s.includes(`.ep.inst.manager.${MANAGER_IID}.describe.`)), requests);
+  for (const view of [undefined, "deployer", "admin", "dm-reader"] as const)
+    await rejects(`a skills-only row refuses the ${view ?? "agent"} sign-in`, async () => forView(tok(view, ["agent-skills"]), CONN, READER), 'whole scope is "agent-skills"');
+  for (const signed of [[], ["spawn"]])
+    await rejects(`a row narrowed to skills refuses a view signed before with ${JSON.stringify(signed)}`,
+      () => forManagerView(tok("manager-caller", signed), CONN, READER), "re-exchange for a fresh bearer");
+  rowScope = ["agent-skills", "spawn"];
+  check("a wider row that also holds agent-skills keeps its ordinary commands",
+    ((await forManagerView(tok("manager-caller", ["agent-skills", "spawn"]), CONN, READER) as Perms).pub?.allow ?? []).some((s) => s.includes(".ps.")));
   rowScope = ["spawn", "admin", "role:default"];
   managerGate = "closed";
   await rejects("manager-caller refuses when the gate is not open at the permission mint",
@@ -198,8 +244,9 @@ type Perms = { sub?: { allow?: string[] }; pub?: { allow?: string[] } };
   managerGate = "open";
 }
 {
+  const before = aclConsulted;
   const agent = forView(tok(undefined, ["spawn"]), CONN, READER) as Perms;
-  check("no view → agent profile (channel ACL resolver consulted)", aclConsulted === 1 && (agent.sub?.allow ?? []).length > 0);
+  check("no view → agent profile (channel ACL resolver consulted)", aclConsulted === before + 1 && (agent.sub?.allow ?? []).length > 0);
 }
 {
   // On a user mesh the token is delegation authority only; the bearer binds its row's own role.
@@ -392,16 +439,17 @@ console.log("E. connect-boundary lifecycle equality for views (real ledger dir)"
   const { tmpdir } = await import("node:os");
   const { join: pathJoin } = await import("node:path");
   const { grantActor, ledgerAuthorizeConnect } = await import("../src/ledger.js");
+  const { NO_AGENT_LINKS } = await import("../src/agent-link-reader.js");
   const dir = mkdtempSync(pathJoin(tmpdir(), "views-lc-"));
   try {
-    const authorize = ledgerAuthorizeConnect(dir);
+    const authorize = ledgerAuthorizeConnect(dir, NO_AGENT_LINKS);
     // Incarnation A: grant the interactive row, mint an ADMIN VIEW bearer stamped with A's uid
     // (exactly what the bridge mints), and validate it — the connect gate must PASS it.
     const rowA = grantActor(dir, { owner: OWNER, actor: "cli", scope: ["spawn", "admin"], allowSubscribe: ["general"], allowPublish: ["general"] });
     const bearerA = await issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", scope: ["spawn", "admin"], view: "admin", lifecycleUid: rowA.lifecycleUid });
     const vA = await validateUserToken(bearerA, { key: issuer.localKeySet(), issuer: "https://views.test", audience: SPACE });
     let okA = true;
-    try { authorize(vA); } catch { okA = false; }
+    try { await authorize(vA); } catch { okA = false; }
     check("incarnation A's admin-view bearer connects while A IS the current row", okA);
     // Re-grant (upsert) rotates the row's lifecycle uid to incarnation B. A's STILL-UNEXPIRED
     // view bearer must now be DENIED at connect — the elevated stale-lifecycle crossover: row
@@ -426,7 +474,7 @@ console.log("E. connect-boundary lifecycle equality for views (real ledger dir)"
     const bearerB = await issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", scope: ["spawn", "admin"], view: "admin", lifecycleUid: rowB.lifecycleUid });
     const vB = await validateUserToken(bearerB, { key: issuer.localKeySet(), issuer: "https://views.test", audience: SPACE });
     let okB = true;
-    try { authorize(vB); } catch { okB = false; }
+    try { await authorize(vB); } catch { okB = false; }
     check("incarnation B's own admin-view bearer connects (the gate denies STALENESS, not views)", okB);
 
     // Revocation of the actor record denies subsequent connect authorization at the ledger:

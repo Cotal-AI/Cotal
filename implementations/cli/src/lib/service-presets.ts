@@ -1,7 +1,9 @@
 import { brokerUrlHasUserinfo, registry, type Command, type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { assertManagerName, brokerUrlCredentialRefusal, cacheServicePreset, codeSpan, CommandFailure, extensionProvides, findMesh, hasUserAuthState, installedExtensionPackage, isCommandFailure, loadExtensionsManifest, oneLine, resolveNativeServiceTarget, runtimeInstallHint, segmentedKey, serviceMetadataDigest, spaceMaterialKey, validateServiceAdapterOptions, validateServiceAdapterPaths, verifiedExtensionServicePresets, WEB_SERVICE_ADAPTER, type ServiceDefinitionInput, type ServicePreset, type ServicePresetDefault } from "@cotal-ai/workspace";
+import { assertManagerName, brokerUrlCredentialRefusal, cacheServicePreset, codeSpan, CommandFailure, extensionProvides, findMesh, hasUserAuthState, installedExtensionPackage, isCommandFailure, loadExtensionsManifest, loadRoster, oneLine, presentationOf, recordOperationWarning, resolveNativeServiceTarget, runtimeInstallHint, segmentedKey, serviceMetadataDigest, spaceMaterialKey, validateServiceAdapterOptions, validateServiceAdapterPaths, verifiedExtensionServicePresets, WEB_SERVICE_ADAPTER, type ServiceDefinitionInput, type ServicePreset, type ServicePresetDefault } from "@cotal-ai/workspace";
+import { localDiagnostic } from "../telemetry.js";
+import { showSpaceCommand } from "./space-show-command.js";
 import { installedExtensionsEnabled } from "../ext-loader.js";
 import { metadataPositionals } from "./command-path.js";
 import { shellWord } from "./endpoint-errors.js";
@@ -25,7 +27,20 @@ export function assertManagerStartOptions(space: string, options: Record<string,
     throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installed package for runtime ${JSON.stringify(runtime)} is missing or does not match the required version`, { target, remedy: `check it with \`cotal runtimes\`` });
 }
 
-const reserved = new Set(["help", "no-color", "no-input", "space", "json", "plain", "file", "preset", "exec", "cwd", "yes", "instance", "new-instance", "foreground", "no-open", "with-agents", "dry-run", "tail", "follow"]);
+/** Check the contents of a roster whose path the adapter has already validated. */
+export function checkManagerStartRoster(roster: unknown, target: { space: string; name: string }, preview: boolean): boolean {
+  if (typeof roster !== "string") return true;
+  try { loadRoster(roster); }
+  catch (error) {
+    const message = `the manager roster was not loaded: ${(error as Error).message}`;
+    if (!preview) throw new CommandFailure("failed", "OPERATION_FAILED", message, { target, remedy: "correct the roster and rerun the command" });
+    recordOperationWarning({ code: "SCHEMA_INVALID", target, message: `the real start would fail: ${message}` });
+    return false;
+  }
+  return true;
+}
+
+const reserved = new Set(["help", "no-color", "no-input", "space", "json", "plain", "file", "preset", "exec", "cwd", "yes", "instance", "new-instance", "foreground", "no-open", "with-agents", "abandon-stop", "dry-run", "tail", "follow"]);
 
 export function servicePresets(): { preset: ServicePreset; package: string | null; version: string; validation: "not-checked" }[] {
   const rows = registry.all<ServicePreset>("service-preset").map((preset) => ({ preset: cacheServicePreset(preset), package: null as string | null, version: cliVersion(), validation: "not-checked" as const }));
@@ -87,6 +102,19 @@ function placeholder(kind: string | undefined, type: unknown): string {
   return kind === "directory" ? "<dir>" : kind === "file" || kind === "private-file" ? "<file>" : `<${type === "object" || type === "array" ? "json" : String(type)}>`;
 }
 
+/** The limits a numeric option declares, as help shows them after its description. A maximum of the
+ *  largest safe integer is not shown, because nobody reaches it. */
+function declaredRange(schema: Record<string, unknown>): string {
+  if (schema.type !== "integer" && schema.type !== "number") return "";
+  const { minimum, maximum, exclusiveMinimum, exclusiveMaximum } = schema, capped = maximum !== undefined && Number(maximum) < Number.MAX_SAFE_INTEGER;
+  if (minimum !== undefined && capped) return ` (${minimum} to ${maximum})`;
+  const limits = [
+    ...(minimum !== undefined ? [`at least ${minimum}`] : []), ...(exclusiveMinimum !== undefined ? [`more than ${exclusiveMinimum}`] : []),
+    ...(capped ? [`at most ${maximum}`] : []), ...(exclusiveMaximum !== undefined ? [`less than ${exclusiveMaximum}`] : []),
+  ];
+  return limits.length ? ` (${limits.join(", ")})` : "";
+}
+
 /** One source for parsing, help, completion and option collection. Complex options use bounded
  *  JSON strings; scalar fields are parsed according to their declared type, without coercion. */
 export function servicePresetFlags(preset: ServicePreset, registeredOnly = false): FlagSpec[] {
@@ -96,7 +124,7 @@ export function servicePresetFlags(preset: ServicePreset, registeredOnly = false
   for (const [option, schema] of Object.entries(properties)) {
     const name = presetFlagName(option);
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(name) || reserved.has(name) || schema.type === "boolean" && (reserved.has(`no-${name}`) || names.has(`no-${name}`))) throw new CommandFailure("refused", "UNSUPPORTED", "the preset option names cannot be represented without shadowing CLI flags; use a validated --file definition instead");
-    const description = typeof schema.description === "string" ? schema.description : `add --preset ${preset.name}: declared ${option} option`;
+    const description = `${typeof schema.description === "string" ? schema.description : `add --preset ${preset.name}: declared ${option} option`}${declaredRange(schema)}`;
     const fallback = preset.defaults?.[option];
     const marked = fallback ? `${description} (default: ${describeDefault(fallback)})` : required.has(option) && !description.includes("(required)") ? `${description} (required)` : description;
     const value = resolvedPaths[preset.adapter]?.includes(option) ? "<path>" : urlOptions[preset.adapter]?.includes(option) ? "<url>" : placeholder(adapter.declaration.paths?.[option], schema.type);
@@ -162,6 +190,9 @@ export function presetRequiredInputs(preset: ServicePreset, space: string, root:
  *  A default that cannot be resolved refuses with the flag that replaces it; nothing is invented. */
 export function presetDefaultOptions(preset: ServicePreset, space: string, root: string, values: ParsedArgs["values"], migrate = true): Record<string, string | boolean> {
   const filled: Record<string, string | boolean> = {};
+  const supply = (flag: string) => values["new-instance"]
+    ? `to configure a first start instead, remove ${codeSpan("--new-instance")} and pass ${flag}, keeping the other options unchanged`
+    : `pass ${flag} on the original command, keeping the other options unchanged`;
   for (const [option, fallback] of Object.entries(preset.defaults ?? {})) {
     const name = presetFlagName(option);
     if (values[name] !== undefined || values[`no-${name}`] !== undefined) continue;
@@ -170,12 +201,19 @@ export function presetDefaultOptions(preset: ServicePreset, space: string, root:
     if (fallback.space === "root") { filled[name] = root; continue; }
     if (fallback.space !== "material") {
       const server = findMesh(space)?.server;
-      if (!server) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `space ${oneLine(space)} has no registered broker for the ${preset.name} preset's --${name}`, { target: { space }, remedy: `pass --${name} <url>, or register the space with \`cotal up\` or \`cotal space add\`` });
+      if (!server) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `space ${oneLine(space)} has no registered broker for the ${preset.name} preset's --${name}`, { target: { space }, remedy: supply(`--${name} <url> for the intended broker`) });
       filled[name] = server;
       continue;
     }
     const path = presetMaterialPath(fallback.kind, space, root, migrate);
-    if (!existsSync(path)) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the ${preset.name} preset uses this space's ${fallback.kind} for --${name}, and ${path} does not exist yet; nothing was saved or started`, { target: { space, path }, remedy: `cotal up writes it for this space; or pass --${name} <file>` });
+    if (!existsSync(path)) {
+      if (preset.adapter === WEB_SERVICE_ADAPTER && fallback.kind === "web.creds" && findMesh(space)?.mode === "open") {
+        throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the web dashboard requires a registered static-auth space, and the selected space is open; nothing was saved or started", { target: { space, path }, remedy: "select or create a registered static-auth space, then rerun the command for that space" });
+      }
+      throw localDiagnostic(new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the ${preset.name} preset uses this space's ${fallback.kind} for --${name}, and ${path} does not exist yet; nothing was saved or started`, {
+        target: { space, path }, remedy: `inspect the intended project with ${showSpaceCommand(space, presentationOf(values))}; ${supply(`--${name} <file> for that space`)}`,
+      }));
+    }
     filled[name] = path;
   }
   return filled;
@@ -240,7 +278,10 @@ export function servicePresetDefinition(preset: ServicePreset, space: string, gi
     const additions = [...missing.map((name) => `--${name} ${flags.find((flag) => flag.name === name)?.value ?? ""}`.trimEnd()), ...unfilled.map((row) => `--${row.name} ${row.value}`)].join(" ");
     const onSpace = given.space === undefined ? "" : ` --space ${shellWord(space)}`;
     const showCommand = !fromCommand || Object.keys(given).every((name) => name === "space" || name === "preset");
-    throw new CommandFailure("refused", "USAGE_INVALID", `the ${preset.name} preset needs ${missing.map((name) => `--${name}`).join(", ")}, which ${missing.length === 1 ? "has" : "have"} no default${unfilled.map((row) => `, and --${row.name}, since ${row.reason}`).join("")}; nothing was saved or started`, { remedy: showCommand ? `${line} ${additions}${onSpace}` : retryWith(additions), selfContained: true, ...(showCommand ? { remedyIsCommand: true } : {}) });
+    const retry = verb === "start" && given["new-instance"]
+      ? `remove ${codeSpan("--new-instance")} and add ${codeSpan(additions)}, keeping the rest of the command unchanged`
+      : retryWith(additions);
+    throw new CommandFailure("refused", "USAGE_INVALID", `the ${preset.name} preset needs ${missing.map((name) => `--${name}`).join(", ")}, which ${missing.length === 1 ? "has" : "have"} no default${unfilled.map((row) => `, and --${row.name}, since ${row.reason}`).join("")}; nothing was saved or started`, { remedy: showCommand ? `${line} ${additions}${onSpace}` : retry, selfContained: true, ...(showCommand ? { remedyIsCommand: true } : {}) });
   }
   const values: ParsedArgs["values"] = { ...presetDefaultOptions(preset, space, root, given, migrate), ...given };
   const options = parsedPresetOptions(preset, values);

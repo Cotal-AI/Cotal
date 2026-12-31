@@ -15,7 +15,7 @@ privilege attaches to the signer, and a space can run without a manager.
 When join, foreground spawn, fixed-profile minting, or application identity issuance opens a
 short-lived CLI provisioner, it attempts to stop that endpoint even if startup or provisioning fails.
 A failed stop does not replace the provisioning result or its error. Endpoint-caller issuance has
-its own [close receipt](cli-auth.mdx#issuance-records), which can report a partial result.
+its own [close receipt](cli-auth-reference.mdx#issuance-records), which can report a partial result.
 
 User-credential and auth-callout JWT signing uses Node's native Ed25519 implementation. NATS
 libraries still encode keys and JWTs. The signer produces the same signature bytes for the same key
@@ -65,6 +65,13 @@ normative shapes are [SPEC Appendix B](../SPEC.md#appendix-b-profile-acls); in b
 | **issuer** | One issuance window: the party holding the space signer mints it for a few minutes to stage and release a credential's evidence, retire the issuances a lifecycle terminal leaves behind, or resolve the evidence a request rides. The auth service, and each callout replica, holds one of its own for the issuance its callout makes on a user-auth connect. It retires that connection before its five-minute credential expires, opens a fresh one only for a later issuance, and closes it with the service. An idle issuer connection can disappear while the space's store, reader and callout connections keep serving. |
 | **run-admitter** | One run's admission record or revocation marker, minted per run for a minute: two exact keys in the admission store and nothing else. |
 
+If plugin channel routing changes while a user connection is being admitted, the auth callout refuses it. A retry under an accepted connection name is admitted without listing authority when its recorded generation no longer matches. A connection name with no accepted row receives a new listing generation.
+
+The channel registry key `=plugin-channel-space` tells clients whether plugin channels are on.
+The `channel-writer`, `channel-purger`, `teardown`, `provisioner` and `run-mediator` profiles can
+publish other registry keys, and a direct publish to that one is refused for them. The record is
+still not safe from them. Two other paths to this key remain open for these profiles and are tracked.
+
 **An agent's channel scope is three verbs**: `subscribe` (reads at boot),
 `allowSubscribe` (read ACL), `allowPublish` (post ACL, default-deny), declared in its
 [agent file](agent-files.mdx) or [manifest](manifest.mdx), minted into its cred. One card
@@ -89,6 +96,28 @@ rail, `cotal.<space>.ep.v1.…`, with that generation pinned beside the caller t
 broker binds every request to the ceiling the issuer accepted. The legacy `ep.` rail and the
 `ep.v1.` rail are disjoint subject spaces; a credential holds rows on one of them, and every
 endpoint serves both.
+
+```mermaid
+flowchart LR
+  accTitle: Identity exchange, auth callout, and issued authority rail
+  accDescr: A client exchanges an IdP token or receives a minted credential, connects through the space's auth account and xkey-sealed callout, reads its accepted generation, and sends broker-pinned ep.v1 requests.
+
+  Client["Client / Agent<br/>(IdP JWT, bearer, or static cred)"]
+  AuthSvc["Auth Service / Issuer<br/>(/exchange, ledger, issuer cred)"]
+  Issued["cotal_issued_&lt;space&gt;<br/>(append-only ceiling + horizon TTL)"]
+  Accepted["cotal_accepted_&lt;space&gt;<br/>(per-key generation lookup)"]
+  Broker["NATS Broker + Callout<br/>($SYS.REQ.USER.AUTH, xkey-sealed)"]
+  EpRail["cotal.&lt;space&gt;.ep.v1.…<br/>(owner · actor · uid · generation)"]
+
+  Client -- "1. /exchange or mint" --> AuthSvc
+  AuthSvc -- "2. record ceiling" --> Issued
+  AuthSvc -- "3. record lookup row" --> Accepted
+  Client -- "4. connect via<br/>auth account" --> Broker
+  Broker -- "5. short-lived<br/>data-account JWT" --> Client
+  Client -- "6. read own generation" --> Accepted
+  Client -- "7. broker-pinned requests" --> EpRail
+  EpRail -. "host resolves ceiling<br/>before horizon" .-> Issued
+```
 
 A connected client learns its generation by reading one row in `cotal_accepted_<space>` under a
 token the launching party chose at mint time, through a per-key read grant its own ceiling carries. It never trusts
@@ -140,16 +169,42 @@ missing either `run` input keeps ordinary legacy commands. Without signed `run`,
 `run-start`; with signed `run` but no eligible parent, the manager refuses with
 `ai.cotal.ep.unbound-caller-authority`. A failed issuance never retries on that rail.
 
+Credentials dedicated to serving a registered instance, including native service callout
+credentials, carry no permission to write presence. A manager's roster card comes from its
+separate supervisor credential.
+
 The registry's `endpoints` question ([control surface](control-discovery.mdx#listing-what-a-space-offers))
 also needs a generation, because the registry reads the caller's recorded ceiling. A credential on
 the legacy rail can carry a **listing generation** for it: one `ep.v1` request row that reaches
 only `registry` `endpoints`, its reply row, and the read of its own accepted row. At the auth
 callout an `agent` connection and an unissued `manager-caller` view get one, with the bearer's
-expiry as its horizon. The evidence records the credential's complete ceiling. The accepted row's
-token is derived from the connection's inbox nonce and that expiry, so the client finds the row
+expiry as its horizon. In a space where `see` is activated, an `agent` connection's generation also
+carries the registry's `resolve` form, and the `manager-caller` view is unchanged
+([SPEC §13.7](../SPEC.md#137-contracts-and-discovery)). The `resolve` grant replaces the wildcard
+class `describe` grant alongside five reserved class `describe` grants on the credential's original
+caller rail. The user-mode deployer gets only the reserved `describe` grants in place of its
+wildcard. Current mints keep the existing grants because no production path selects activation.
+The evidence records the credential's complete ceiling. The accepted row's
+token is derived from the connection's inbox name and that expiry, so the client finds the row
 without being handed a token. If a row already exists under that token, the callout reuses its
 generation only for the same caller, a generation that is still live and an identical ceiling;
-otherwise it connects the credential without the listing rows. An issued credential asks on its own generation instead: an agent a
+otherwise it connects the credential without the listing rows. In a space where `see` is
+activated, an `agent` connection is refused instead, and the client reconnects under a new inbox
+name ([SPEC §13.15](../SPEC.md#1315-issued-authority)). In user mode, `CotalEndpoint.reconnect()`
+and a retry of a failed initial bind choose a fresh inbox name so the new connection can list its
+current grants even when it uses the same bearer. The owner, actor and lifecycle stay the same.
+
+The registry's `resolve` engine starts with the same disclosure read. It checks the current
+publish permissions from the space authority separately. The two sets must permit the same
+request subject for a command to count as callable. For a reserved name, the recorded ceiling alone
+decides which instances are covered. The answer does not authorize an invocation.
+
+The discovery decision reader uses receipts for the current creation of the space. The latest
+revision decides, including a legacy Stop at revision zero. An empty, readable receipt history
+means On. An unreadable history or a legacy receipt whose birth cannot be proved makes the
+decision unknown. Reading it writes no policy, receipt or grant.
+
+An issued credential asks on its own generation instead: an agent a
 manager spawns on a static mesh, and an interactive `manager-caller` view, carry the `endpoints`
 row from their first issuance. A credential issued before this release has no listing rows, and
 `cotal_endpoints` reports that it has no listing binding until the agent connects again or is
@@ -190,4 +245,4 @@ permission-builder and principal-tag checks. Broker admission remains a separate
 The intent selects coordinates; it is no wire grant, accepted-generation proof or live lifecycle
 check. Arbitrary raw files, different profiles and issued-generation files are not reinterpreted.
 This standalone caller-file path does not support user-auth issuance or managed launch. Hosted user-auth caller issuance is separately supported through [service caller policy](embedding-service-callers.mdx). See
-[the CLI limits](cli.mdx#endpoint-caller-credentials).
+[the CLI limits](cli-reference.mdx#endpoint-caller-credentials).

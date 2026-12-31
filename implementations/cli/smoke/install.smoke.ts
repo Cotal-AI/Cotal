@@ -1,17 +1,19 @@
 /**
  * Global-install offer smoke (no real install, no network) — run with: pnpm smoke:install
  *
- * Drives the real `offerGlobalInstall` from setup.ts in isolation: an unreachable npm registry +
- * a throwaway prefix so any `npm i -g` fails fast and can never touch the real global install. It
+ * Drives the real `offerGlobalInstall` from setup.ts in isolation with a stand-in npm launcher and
+ * a throwaway prefix so an install cannot touch the real global installation. It
  * proves the gate (npx + no global `cotal`) and that a failed install is handled gracefully (the
  * feature is best-effort and must never throw / abort setup).
  */
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { isCommandFailure, retainConnectorConfig } from "@cotal-ai/workspace";
 import { daemonArgv, displayCmd, isNpx, isPnpmDlx, cotalOnPath, selfArgv, verifiedCotalExecutables } from "../src/lib/self-exec.js";
 import { renderSystemdServiceUnit } from "../src/lib/service-systemd-unit.js";
 import { renderLaunchdServiceUnit } from "../src/lib/service-launchd-unit.js";
+import { assertPrivateSystemdGeneration } from "../src/lib/service-private-seed.js";
 import { offerGlobalInstall } from "../src/commands/setup.js";
 
 let failures = 0;
@@ -49,13 +51,35 @@ try {
 check("not-npx ⇒ offerGlobalInstall returns without throwing", !threw);
 
 // 2) Gate open: an npx invocation with no global `cotal`, non-TTY (takes the default = install).
-//    The install must fail fast (dead registry) and be handled gracefully — never throw.
-setArgv("/Users/x/.npm/_npx/abc123/node_modules/cotal-ai/dist/cotal.js");
+//    The npm fixture prints the exact install request then fails. Setup must report it and continue.
+const npxPackage = join(prefix, "_npx", "abc123", "node_modules", "cotal-ai");
+mkdirSync(npxPackage, { recursive: true });
+writeFileSync(join(npxPackage, "package.json"), JSON.stringify({ version: "9.8.7" }));
+setArgv(join(npxPackage, "dist", "cotal.js"));
 check("npx ⇒ isNpx() true (gate open)", isNpx() === true);
 check("cotal not resolvable on (temp) PATH ⇒ gate proceeds", cotalOnPath() === false);
 threw = false;
 try {
-  await offerGlobalInstall(false); // non-TTY here ⇒ takes default ⇒ attempts npm i -g
+  const windows = process.platform === "win32";
+  const npm = windows ? "npm.cmd" : "npm";
+  const npmBin = join(prefix, "npm launcher");
+  mkdirSync(npmBin);
+  writeFileSync(join(npmBin, npm), windows
+    ? "@echo off\r\necho npm fixture: %* 1>&2\r\nexit /b 23\r\n"
+    : "#!/bin/sh\nprintf 'npm fixture: %s\\n' \"$*\" >&2\nexit 23\n", { mode: 0o755 });
+  process.env.PATH = npmBin;
+  const write = process.stdout.write;
+  let output = "";
+  process.stdout.write = ((chunk: string | Uint8Array) => { output += String(chunk); return true; }) as typeof write;
+  try {
+    await offerGlobalInstall(true);
+  } finally {
+    process.stdout.write = write;
+    process.env.PATH = prefix;
+  }
+  check("npx setup launches npm with the versioned install and shows the failure and runnable retries",
+    output.includes("npm fixture: install -g cotal-ai@9.8.7") && output.includes(`\`${npm} i -g cotal-ai\``) &&
+    output.includes(windows ? "`npx.cmd -y cotal-ai`" : "`npx cotal-ai`"));
 } catch (e) {
   threw = true;
   console.log(`  unexpected throw: ${(e as Error).message}`);
@@ -93,7 +117,7 @@ check("npx display keeps its durable invocation when only the ephemeral shim is 
 
 process.env.PATH = [npxBin, realBin].join(delimiter); // ephemeral shim + a durable install
 check("a durable `cotal` alongside the npx shim ⇒ cotalOnPath() true", cotalOnPath() === true);
-check("a durable PATH executable keeps concise command suggestions", displayCmd() === "cotal");
+check("a durable PATH executable keeps concise command suggestions", displayCmd() === cotalExe());
 
 const recoveryHome = mkdtempSync(join(tmpdir(), "cotal-install-recovery-home-"));
 const ephemeralRecovery = verifiedCotalExecutables({ ...cleanEnv, HOME: recoveryHome, PATH: npxBin });
@@ -124,7 +148,7 @@ try {
 check("pnpm dlx install path: failed install handled gracefully (no throw)", !threw);
 process.env.PATH = [dlxBin, realBin].join(delimiter);
 check("a durable `cotal` alongside the pnpm dlx shim ⇒ cotalOnPath() true", cotalOnPath() === true);
-check("a durable PATH executable alongside pnpm dlx keeps concise command suggestions", displayCmd() === "cotal");
+check("a durable PATH executable alongside pnpm dlx keeps concise command suggestions", displayCmd() === cotalExe());
 check("recovery probe: ignores an ephemeral pnpm dlx executable", verifiedCotalExecutables({ ...cleanEnv, HOME: recoveryHome, PATH: dlxBin }).length === 0);
 
 process.env.PATH = prefix; // restore the deterministic no-cotal PATH
@@ -257,9 +281,80 @@ if (process.platform !== "win32") {
   const systemd = renderSystemdServiceUnit({ ...unit, environmentFile: "/home/u/.config/systemd/user/cotal-service/x/environment" });
   check("the systemd unit runs its entry under node --max-semi-space-size=1",
     /^ExecStart="\/usr\/bin\/node" "--max-semi-space-size=1" "\/opt\/cotal\/dist\/cotal\.js" "__service-unit" /m.test(systemd.bytes.toString()));
+  const spaced = renderSystemdServiceUnit({ ...unit, workingDirectory: "/home/u/work %data ", environmentFile: "/home/u/config %unit/environment", cli: ["/usr/bin/node", "/home/u/My CLI $data%/dist/cotal.js"] });
+  const lines = spaced.bytes.split("\n");
+  check("systemd path directives keep spaces and escape specifiers without shell quoting",
+    lines.includes("WorkingDirectory=/home/u/work %%data /.") && lines.includes("EnvironmentFile=/home/u/config %%unit/environment"));
+  check("systemd ExecStart keeps each argument quoted and escapes variables and specifiers",
+    lines.some((line) => line.startsWith('ExecStart="/usr/bin/node" "--max-semi-space-size=1" "/home/u/My CLI $$data%%/dist/cotal.js" "__service-unit" ')));
+  const trailing = renderSystemdServiceUnit({ ...unit, workingDirectory: "/srv/app\\", environmentFile: "/home/u/environment" });
+  check("systemd WorkingDirectory avoids trailing backslash continuation", trailing.bytes.includes("WorkingDirectory=/srv/app\\/.\n"));
+  function refusedPath(workingDirectory: string, environmentFile: string): boolean {
+    try { renderSystemdServiceUnit({ ...unit, workingDirectory, environmentFile }); }
+    catch (error) { return isCommandFailure(error) && error.code === "USAGE_INVALID"; }
+    return false;
+  }
+  for (const [character, rendered] of [["*", "\\*"], ["?", "\\?"], ["[", "\\["], ["]", "\\]"], ["{", "{"], ["}", "}"], ["\\", "\\\\"]]) {
+    const literal = renderSystemdServiceUnit({ ...unit, environmentFile: `/home/u/set-${character}%/environment` });
+    check(`systemd preserves ${JSON.stringify(character)} in a literal environment-file path`, literal.bytes.split("\n").includes(`EnvironmentFile=/home/u/set-${rendered}%%/environment`));
+  }
+  const literal = renderSystemdServiceUnit({ ...unit, environmentFile: "/home/u/set-[x]*?\\{literal}%/environment" });
+  check("systemd combines glob escaping and specifier escaping", literal.bytes.split("\n").includes("EnvironmentFile=/home/u/set-\\[x\\]\\*\\?\\\\{literal}%%/environment"));
+  check("systemd rejects a trailing space or backslash in EnvironmentFile", refusedPath("/srv/app", "/home/u/environment ") && refusedPath("/srv/app", "/home/u/environment\\"));
+  check("systemd rejects a control character and a relative unit path", refusedPath("/srv/app", "/home/u/line\nbreak") && refusedPath("srv/app", "/home/u/environment"));
+  check("systemd bounds the rewritten WorkingDirectory", refusedPath(`/${"x".repeat(4094)}\\`, "/home/u/environment"));
   const launchd = renderLaunchdServiceUnit({ ...unit, privateHome: "/home/u/.cotal/service-launchd/x", searchPath: "/usr/bin:/bin" });
   check("the LaunchAgent preview runs its entry under node --max-semi-space-size=1",
     launchd.bytes.includes("<array><string>/usr/bin/node</string><string>--max-semi-space-size=1</string><string>/opt/cotal/dist/cotal.js</string><string>__service-unit</string>"));
+}
+
+if (process.platform === "linux") {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-service-seed-")));
+  const privateHome = join(root, "unit");
+  const configHome = join(privateHome, "config");
+  const installed = join(root, "node_modules", "cotal-ai");
+  const entry = join(installed, "dist", "cotal.js");
+  const generation = "0.191.0";
+  const identity = Symbol.for("cotal.execution.identity");
+  const originalConfig = process.env.XDG_CONFIG_HOME;
+  const originalIdentity = Object.getOwnPropertyDescriptor(globalThis, identity);
+  try {
+    mkdirSync(dirname(entry), { recursive: true, mode: 0o700 });
+    writeFileSync(join(installed, "package.json"), JSON.stringify({ name: "cotal-ai", version: generation, bin: { cotal: "./dist/cotal.js" } }));
+    writeFileSync(entry, "");
+    Object.defineProperty(globalThis, identity, { configurable: true, value: Object.freeze({ logicalEntry: entry, loadedEntry: entry }) });
+    process.env.XDG_CONFIG_HOME = configHome;
+    const seed = join(retainConnectorConfig(), "seed");
+    mkdirSync(seed, { recursive: true, mode: 0o700 });
+    writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation, writtenBy: entry }), { mode: 0o600 });
+
+    process.env.XDG_CONFIG_HOME = join(root, "caller-config");
+    let accepted = false;
+    try { assertPrivateSystemdGeneration(privateHome, generation, entry); accepted = true; }
+    catch { /* The assertion below reports a refused stamp. */ }
+    check("a native unit accepts the seed stamp in its selected install-scoped connector set", accepted);
+    check("a native unit seed check preserves the caller's config home", process.env.XDG_CONFIG_HOME === join(root, "caller-config"));
+    writeFileSync(join(seed, "reconcile.cursor.json"), "{}", { mode: 0o600 });
+    let blocked = false;
+    try { assertPrivateSystemdGeneration(privateHome, generation, entry); }
+    catch (error) { blocked = isCommandFailure(error) && error.code === "LIFECYCLE_BLOCKED"; }
+    check("a marker in the selected connector set blocks a native unit seed", blocked);
+    check("a refused native unit seed check also preserves the caller's config home", process.env.XDG_CONFIG_HOME === join(root, "caller-config"));
+
+    const legacyHome = join(root, "legacy-unit"), legacySeed = join(legacyHome, "config", "cotal", "seed");
+    mkdirSync(legacySeed, { recursive: true, mode: 0o700 });
+    writeFileSync(join(legacySeed, "stamp.json"), JSON.stringify({ generation, writtenBy: entry }), { mode: 0o600 });
+    let legacyAccepted = false;
+    try { assertPrivateSystemdGeneration(legacyHome, generation, entry); legacyAccepted = true; }
+    catch { /* The assertion below reports a refused stamp. */ }
+    check("a native unit accepts a legacy seed stamp with no selected connector set", legacyAccepted);
+  } finally {
+    if (originalIdentity) Object.defineProperty(globalThis, identity, originalIdentity);
+    else Reflect.deleteProperty(globalThis, identity);
+    if (originalConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = originalConfig;
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 process.argv[1] = realArgv1;

@@ -11,7 +11,11 @@
  *  - Zed: a custom agent per space, written into a settings file with comments and trailing commas
  *    that keeps them; a hand-added agent without a `type` is adopted and keeps the keys Zed wrote; a
  *    settings file reached through a symbolic link stays linked.
- *  - Thread links read back per space in the order they were stored, and a broken line is refused.
+ *  - The command survives an upgrade: under the get.cotal.ai launcher it names the launcher's Node
+ *    link rather than the version folder Node runs from, and it names the install's own entry rather
+ *    than the generation this process loaded; status counts a link to this Node as this Node.
+ *  - Thread links read back per space in the order they were stored, with the title stored beside a
+ *    link, and a broken line is refused.
  *  - The launcher finds `cotal` on PATH or in `~/.local/bin`, runs `cotal acp <args>` and passes its
  *    exit status on; with no Cotal, or a Cotal without its ACP extension, it serves a stub agent that
  *    offers the terminal sign-in and asks for it on `session/new`.
@@ -39,6 +43,7 @@ const { t3Provider, t3SettingsPath, t3InstanceId } = await import("../src/setup/
 const { zedProvider, zedSettingsPath } = await import("../src/setup/zed.js");
 const { threadStore } = await import("../src/cli.js");
 const { findCotal, serveStub } = await import("../src/launcher.js");
+const { acpCommand, staleCommand } = await import("../src/setup/command.js");
 
 // A Node and an entry that exist, as the CLI's own argv names them.
 const node = process.execPath;
@@ -127,6 +132,14 @@ check("rerunning setup uses the newly added provider", t3Run("acp-audit").includ
 check("refresh does not rewrite unrelated ACP providers", t3Provider.refresh!.run({ cotal }) === "providers for acp-audit are current" && readFileSync(t3, "utf8") === audit);
 writeFileSync(t3, "{ not json");
 check("a file that does not parse is refused and left as it was", throws(() => t3Run("demo"))?.includes("is not valid T3 Code settings") === true && readFileSync(t3, "utf8") === "{ not json");
+for (const [cause, text] of [["invalid JSON", "{ not json"], ["non-object settings", "[]"], ["non-object providers", '{"providerInstances":false}']] as const) {
+  writeFileSync(t3, text);
+  const error = throws(() => t3Provider.refresh!.run({ cotal }));
+  check(`after ${cause}, refresh directs the operator back to the original command`, !!error && error.includes("retry the original command") &&
+    !error.includes("cotal setup") && readFileSync(t3, "utf8") === text);
+}
+writeFileSync(t3, audit);
+check("refresh succeeds after repairing the settings without another setup", t3Provider.refresh!.run({ cotal }) === "providers for acp-audit are current" && readFileSync(t3, "utf8") === audit);
 const long = "s".repeat(64);
 check("a long space name still makes a valid T3 id", /^[a-zA-Z][a-zA-Z0-9_-]*$/.test(t3InstanceId(long)) && t3InstanceId(long).length === 64 && t3InstanceId(long) !== t3InstanceId(`${long.slice(0, 63)}t`));
 rmSync(t3);
@@ -161,6 +174,40 @@ zedRun("demo");
 const both = parse(readFileSync(zed, "utf8"), [], { allowTrailingComma: true }) as typeof zedValue;
 check("another space gets its own agent, named for the space, with the config home the shell set", JSON.stringify(both.agent_servers["Cotal (demo)"]) === JSON.stringify({ type: "custom", command: node, args: [entry, "acp", "--space", "demo"], env: { XDG_CONFIG_HOME: join(home, ".config") } }), both.agent_servers);
 check("Zed status names the spaces it reaches", zedProvider.status!({ version: "0", skillsRemedy: "" })[0]?.text === "Cotal for cotal_cloud, demo");
+const otherZedAgents = {
+  "Other ACP bridge": { type: "custom", command: "/usr/bin/printf", args: ["acp", "--space", "project"], env: { KEEP_ME: "yes" } },
+  "Other Node agent": { type: "custom", command: node, args: [join(home, "other.js"), "acp", "--space=project"] },
+};
+writeFileSync(zed, JSON.stringify({ agent_servers: {
+  ...otherZedAgents,
+  "Cotal (project)": { type: "custom", command: join(home, "old-prefix", "bin", "cotal"), args: ["acp", "--space", "project"] },
+  "Cotal (demo)": { type: "custom", command: node, args: [moved[1], "acp", "--space=demo"] },
+} }, null, 2));
+const zedRefresh = () => zedProvider.refresh!.run({ cotal });
+const refreshed = zedRefresh();
+const zedRefreshed = readFileSync(zed, "utf8");
+const refreshedAgents = (JSON.parse(zedRefreshed) as typeof zedValue).agent_servers;
+check("Zed refresh preserves other agents with the same ACP space arguments",
+  Object.entries(otherZedAgents).every(([name, agent]) => JSON.stringify(refreshedAgents[name]) === JSON.stringify(agent)), refreshedAgents);
+check("Zed refresh repairs missing direct and Node Cotal launchers",
+  refreshed === "agents for project, demo now run this Cotal" && refreshedAgents["Cotal (project)"]?.command === node &&
+  JSON.stringify(refreshedAgents["Cotal (project)"]?.args) === JSON.stringify([entry, "acp", "--space", "project"]) &&
+  JSON.stringify(refreshedAgents["Cotal (demo)"]?.args) === JSON.stringify([entry, "acp", "--space=demo"]), refreshedAgents);
+check("a second Zed refresh writes nothing", zedRefresh() === "agents for project, demo are current" && readFileSync(zed, "utf8") === zedRefreshed);
+// An unrelated JSON string may contain a valid replacement character, or a byte a lossy read would replace with it.
+const { readSettings, writeSettings } = await import("../src/setup/settings-file.js");
+const valid = '{"label":"�"}';
+writeFileSync(zed, valid);
+const observed = readSettings(zed, "Zed");
+const invalid = Buffer.concat([Buffer.from('{"label":"'), Buffer.from([0xff]), Buffer.from('"}')]);
+writeFileSync(zed, invalid);
+const beforeBackups = backups(zed).length;
+check("Zed setup refuses invalid UTF-8 without rewriting or backing up the file", throws(() => zedRun("demo"))?.includes("not valid UTF-8") === true &&
+  readFileSync(zed).equals(invalid) && backups(zed).length === beforeBackups);
+check("settings changed to invalid bytes since the read are not replaced", throws(() => writeSettings(observed, [{ path: ["new"], value: true }]))?.includes("not valid UTF-8") === true && readFileSync(zed).equals(invalid));
+writeFileSync(zed, valid);
+zedRun("demo");
+check("a valid replacement character survives the settings edit", JSON.parse(readFileSync(zed, "utf8")).label === "�");
 // A settings file kept in a dotfiles folder and linked into place.
 const dotfiles = join(home, "dotfiles");
 mkdirSync(dotfiles);
@@ -181,8 +228,14 @@ links.add("b", { thread: "t1", lifecycleUid: "u9" });
 links.add("a", { thread: "t1", lifecycleUid: "u2" });
 check("links read back per space, in the order they were stored", JSON.stringify(links.read("a")) === JSON.stringify([{ thread: "t1", lifecycleUid: "u1" }, { thread: "t1", lifecycleUid: "u2" }]), links.read("a"));
 check("the link file is private", (statSync(join(linksDir, "threads")).mode & 0o077) === 0, statSync(join(linksDir, "threads")).mode.toString(8));
+links.add("a", { thread: "t1", lifecycleUid: "u2", title: "Login work" });
+check("a link stores the title the client's thread carried, and reads it back", JSON.stringify(links.read("a").at(-1)) === JSON.stringify({ thread: "t1", lifecycleUid: "u2", title: "Login work" }), links.read("a"));
 writeFileSync(join(linksDir, "threads"), "{\"space\":\"a\"}\n", { flag: "a" });
-check("a line that is not a link is refused, naming the file", throws(() => links.read("a"))?.includes("line 4 is not a thread link") === true);
+check("a line that is not a link is refused, naming the file", throws(() => links.read("a"))?.includes("line 5 is not a thread link") === true);
+const titled = join(home, "links-titled");
+mkdirSync(titled, { recursive: true });
+writeFileSync(join(titled, "threads"), "{\"space\":\"a\",\"thread\":\"t1\",\"lifecycleUid\":\"u2\",\"title\":7}\n");
+check("a link whose title is not a string is refused too", throws(() => threadStore(titled).read("a"))?.includes("line 1 is not a thread link") === true);
 
 // ── The launcher ──────────────────────────────────────────────────────────────────────────────────
 if (process.platform !== "win32") {
@@ -266,6 +319,40 @@ if (process.platform !== "win32") {
   const e = await conn.agent.request(methods.agent.session.new, { cwd: home, mcpServers: [] }).then(() => undefined, (err: { code?: number }) => err);
   check("its session/new fails with -32000", e?.code === -32000, e);
   conn.close();
+}
+
+// ── Paths that survive an upgrade ────────────────────────────────────────────────────────────────
+{
+  const root = join(home, "launcher-root");
+  mkdirSync(join(root, "nodebin"), { recursive: true });
+  const link = join(root, "nodebin", "node");
+  symlinkSync(node, link);
+  process.env.COTAL_LAUNCHER = "1";
+  process.env.npm_config_prefix = root;
+  check("under the get.cotal.ai launcher the command is its Node link, not the folder Node runs from", acpCommand(cotal, "demo").command === link, acpCommand(cotal, "demo"));
+  check("status counts the launcher's Node link as this Cotal's Node", staleCommand(link, [entry, "acp", "--space", "demo"], node) === undefined, staleCommand(link, [entry, "acp", "--space", "demo"], node));
+  rmSync(link);
+  symlinkSync("/bin/sh", link);
+  check("a launcher link to another Node is not used", acpCommand(cotal, "demo").command === node, acpCommand(cotal, "demo"));
+  delete process.env.COTAL_LAUNCHER;
+  delete process.env.npm_config_prefix;
+  check("without the launcher the command is this Cotal's Node", acpCommand(cotal, "demo").command === node);
+
+  // An install whose entry is loaded from a generation, as `cotal update` leaves it.
+  const lib = join(home, "lib");
+  const pkg = JSON.stringify({ name: "cotal-ai", bin: { cotal: "./dist/cotal.js" } });
+  const logical = join(lib, "node_modules", "cotal-ai", "dist", "cotal.js");
+  const loaded = join(lib, ".cotal-generations", "0123456789abcdef0123456789abcdef", "cotal-ai", "dist", "cotal.js");
+  for (const file of [logical, loaded]) {
+    mkdirSync(join(file, ".."), { recursive: true });
+    writeFileSync(file, "");
+    writeFileSync(join(file, "..", "..", "package.json"), pkg);
+  }
+  const identity = Symbol.for("cotal.execution.identity");
+  Reflect.set(globalThis, identity, Object.freeze({ logicalEntry: logical, loadedEntry: loaded }));
+  check("the command runs the install's own entry, not the generation this process loaded", acpCommand([node, loaded], "demo").args[0] === logical, acpCommand([node, loaded], "demo"));
+  check("an entry that is not the loaded generation is kept", acpCommand(cotal, "demo").args[0] === entry, acpCommand(cotal, "demo"));
+  Reflect.deleteProperty(globalThis, identity);
 }
 
 rmSync(home, { recursive: true, force: true });

@@ -3,15 +3,17 @@
  *  live, superseded or lapsed. The mesh handler composes it; every input, the handler's own
  *  members included, is read through the handler at its use. */
 import {
-  EpEnvelopeError, IncompleteKvScan, isPresenceRow, liveKvEntries, readGoalIndex, readGoalResult, readGoalSpec, readGoalStatus,
+  AGENT_ASLEEP_CODE, EpEnvelopeError, IncompleteKvScan, isPresenceRow, isStreamNotFound, liveKvEntries, principalKey, readGoalIndex, readGoalResult, readGoalSpec, readGoalStatus,
   replyRefusedBeforeEffect, unansweredRequest,
   type ActionContext, type EpAttributedReply, type EpErrorCode, type EpVerbTarget, type GoalRef, type Presence, type ResolvedService,
 } from "@cotal-ai/core";
-import { EffectError, stepKeyString, type CheckpointRequest, type EffectContext } from "@cotal-ai/lang";
+import { Cancelled, EffectError, stepKeyString, type CancelSignal, type CheckpointRequest, type EffectContext } from "@cotal-ai/lang";
 import type { KV } from "@nats-io/kv";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { delay } from "./delay.js";
+import { StepDue, whenServed } from "./when-served.js";
 import {
-  MANAGER_ROUTE_ATTEMPTS, TURN_ACCEPT_DEADLINE_MS, WAIT_POLL_MS, seatDownReading,
+  MANAGER_ROUTE_ATTEMPTS, TURN_ACCEPT_DEADLINE_MS, WAIT_POLL_MS, isAsleepRefusal, seatDownReading,
 } from "./mesh-handler-shared.js";
 import type { MeshHandlerBinding, SeatAddress } from "./mesh-handler.js";
 import { renderRunContext } from "./run-context.js";
@@ -43,7 +45,7 @@ export interface DeathWatch { lapsedSince?: number; lastReadAt?: number }
 /** The handler members the moved code calls on itself, so a patched handler member is the one used. */
 interface SeatWatchHandler {
   relayEscalation(req: CheckpointRequest, ctx: EffectContext, token: string, deadlineAt: number): Promise<void>;
-  relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask" | "checkpoint", step: string): Promise<void>;
+  relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask" | "checkpoint", step: string, signal?: CancelSignal): Promise<void>;
   withdrawRelay(goalId: string): Promise<void>;
   withdrawCancelledRelay(goalId: string, deadlineAt?: number): Promise<void>;
   presenceRows(): Promise<Presence[]>;
@@ -54,15 +56,17 @@ interface SeatWatchHandler {
 export interface SeatWatchDeps {
   self(): unknown;
   binding(): MeshHandlerBinding;
-  roster(): ReadonlyMap<string, { uid: string; owner?: string; actor?: string; goalId?: string; host?: string }>;
   managerServices(): Map<string, Promise<ResolvedService>>;
   now(): number;
+  nc(): NatsConnection;
   actionCtx(): Promise<ActionContext>;
   presenceRegistry(): Promise<KV>;
   seatAddress(name: string, uid?: string): { address: SeatAddress; why?: undefined } | { address?: undefined; why: "not-in-roster" | "no-floor" };
+  allocatorOf(uid: string): Promise<string | undefined>;
+  checkParticipantAdmission(): Promise<void>;
   manager(command: string, instanceId?: string): Promise<ResolvedService>;
-  invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }): Promise<EpAttributedReply>;
-  relayManagerBeforeSubmit(host: string | undefined, command: string, ref: GoalRef, kind: "turn" | "ask" | "checkpoint", label: string): Promise<ResolvedService>;
+  invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; participant?: boolean }): Promise<EpAttributedReply>;
+  relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "ask" | "checkpoint", label: string, signal: CancelSignal | undefined, deadlineAt: number): Promise<ResolvedService>;
 }
 
 /** The checkpoint relay and presence watch members of a mesh handler, over the handler's own inputs. */
@@ -71,18 +75,14 @@ export class SeatWatch {
 
   private get handler(): SeatWatchHandler { return this.deps.self() as SeatWatchHandler; }
   private get binding(): MeshHandlerBinding { return this.deps.binding(); }
-  private get roster() { return this.deps.roster(); }
   private get managerServices() { return this.deps.managerServices(); }
   private now(): number { return this.deps.now(); }
   private actionCtx(): Promise<ActionContext> { return this.deps.actionCtx(); }
   private presenceRegistry(): Promise<KV> { return this.deps.presenceRegistry(); }
   private seatAddress(name: string, uid?: string) { return this.deps.seatAddress(name, uid); }
   private manager(command: string, instanceId?: string) { return this.deps.manager(command, instanceId); }
-  private invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }) {
+  private invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; participant?: boolean }) {
     return this.deps.invokeManager(service, command, args, opts);
-  }
-  private relayManagerBeforeSubmit(host: string | undefined, command: string, ref: GoalRef, kind: "turn" | "ask" | "checkpoint", label: string) {
-    return this.deps.relayManagerBeforeSubmit(host, command, ref, kind, label);
   }
 
   /**
@@ -113,15 +113,14 @@ export class SeatWatch {
       checkpoint: { token, prompt: req.prompt, schema: req.schema ?? null, deadlineAt, escalatedTo: to },
     });
     try {
-      await this.handler.relayToSeat(seat.address, token, payload, deadlineAt, "checkpoint", step);
+      await this.handler.relayToSeat(seat.address, token, payload, deadlineAt, "checkpoint", step, ctx.signal);
     } catch (e) {
       // THE PAUSE OUTLIVES ITS ADDRESSEE. The reference defines no failure for an escalation whose
       // addressee cannot be reached: it "mints exactly one further checkpoint addressed to `to`",
       // and a checkpoint is "a durable pause a human or an agent resolves from anywhere". A seat
-      // the endpoint reports gone is therefore the same case as a `to` that names a person: nobody
-      // is told, the addressee is on the entry, and anyone may still answer. L4002 is the turn's
-      // vocabulary, and this is not a turn the program asked for. Said once, not swallowed.
-      if (!(e instanceof EffectError && e.code === "L4002")) throw e;
+      // that is down or asleep is the same case as a `to` that names a person: nobody is told,
+      // the addressee is on the entry, and anyone may still answer.
+      if (!(e instanceof EffectError && (e.code === "L4002" || e.code === AGENT_ASLEEP_CODE))) throw e;
       console.error(`run ${this.binding.runId}: the escalation at ${step} could not be told to ${to} (${e.message}); the pause stands, answerable from anywhere`);
     }
   }
@@ -132,7 +131,8 @@ export class SeatWatch {
    * IDEMPOTENT BY THE GOAL RECORD, which is also the arbiter when the invoke does not come back:
    * a relay that landed and lost its reply is a relay that landed, and re-submitting it would put
    * a second turn on the seat for one request. A seat the serve boundary reports gone is the
-   * agent-down failure (L4002); every other refusal is this endpoint's and is uncatchable.
+   * agent-down failure (L4002), and one that fell asleep since its presence was read is L4030;
+   * every other refusal is this endpoint's and is uncatchable.
    *
    * The relay carries the pause's own `deadlineAt` and the manager holds it to that instant: a
    * duration counted from the manager's acceptance would outlive the pause by the submit's trip
@@ -148,21 +148,28 @@ export class SeatWatch {
     deadlineAt: number,
     kind: "ask" | "checkpoint",
     step: string,
+    signal?: CancelSignal,
   ): Promise<void> {
     const { name, uid } = seat;
     const ref: GoalRef = { endpoint: this.binding.endpoint, caller: this.binding.caller, goalId };
     const actx = await this.actionCtx();
     if ((await readGoalStatus(actx, ref)) !== undefined) return;
-    const service = await this.relayManagerBeforeSubmit(seat.host, "turn", ref, kind, `${kind}(${step})`);
     let reply: EpAttributedReply;
     try {
-      reply = await this.invokeManager(service, "turn",
-        { payload, deadlineAt }, {
+      const service = await this.deps.relayManagerBeforeSubmit(seat, ref, kind, `${kind}(${step})`, signal, deadlineAt);
+      reply = await whenServed(async (limitMs) => {
+        if (seat.participant) await this.deps.checkParticipantAdmission();
+        return this.invokeManager(service, "turn", { payload, deadlineAt }, {
           id: goalId,
-          deadlineMs: TURN_ACCEPT_DEADLINE_MS,
+          deadlineMs: Math.min(TURN_ACCEPT_DEADLINE_MS, limitMs ?? TURN_ACCEPT_DEADLINE_MS),
           target: { mode: "owner", owner: seat.owner, actor: seat.actor, lifecycleUid: uid },
+          ...(seat.participant ? { participant: true } : {}),
         });
+      }, { nc: this.deps.nc(), own: this.binding.instanceId, host: seat.host, accepted: () => readGoalStatus(actx, ref), signal, until: deadlineAt, now: () => this.now(), ...(seat.participant ? { retryUnavailable: true } : {}) });
     } catch (err) {
+      // Nobody is left to tell, and the pause ends by its deadline.
+      if (err instanceof StepDue) return;
+      if (err instanceof Cancelled || err instanceof EffectError) throw err;
       // The invoke did not come back — the goal record is the arbiter, exactly as in `turn`.
       if ((await readGoalStatus(actx, ref)) === undefined) throw err;
       return;
@@ -170,7 +177,12 @@ export class SeatWatch {
     if (reply.reply.ok === false) {
       const err = reply.reply.error;
       if (err.code === "expired")
-        throw new EffectError("L4002", kind, `${kind}(${step}): ${name}#${uid} ${seatDownReading(err, seat.host)} before its relay began: ${err.message}`);
+        throw new EffectError("L4002", kind, `${kind}(${step}): ${name}#${uid} ${seatDownReading(reply, seat.host, await this.deps.allocatorOf(uid))} before its relay began: ${err.message}`);
+      if (isAsleepRefusal(err)) {
+        // A relay on record landed, also when the seat has fallen asleep since.
+        if ((await readGoalStatus(actx, ref)) !== undefined) return;
+        throw new EffectError(AGENT_ASLEEP_CODE, kind, err.message);
+      }
       if (err.code === "deadline-exceeded" && this.now() >= deadlineAt) return;
       throw new Error(`${kind}(${step}) was refused by the ${this.binding.endpoint} endpoint: ${err.message}`);
     }
@@ -258,11 +270,24 @@ export class SeatWatch {
     return rows;
   }
 
+  /** A fresh row for the exact relay target; an unavailable advisory read decides nothing. */
+  async relayTargetPresence({ owner, actor, uid }: SeatAddress): Promise<Presence | undefined> {
+    const key = principalKey(owner, actor).key;
+    try {
+      const [entry] = await liveKvEntries(await this.presenceRegistry(), key);
+      const row: unknown = entry?.json();
+      if (isPresenceRow(row, key) && row.lifecycleUid === uid && this.now() - row.ts <= PRESENCE_GAP_MS) return row;
+    } catch {
+      // The Manager still answers the relay.
+    }
+  }
+
   /** One poll of the presence death watch `wait(down)` and `turn` share. `undefined` means this
-   *  incarnation is still live, or a lapse has not yet stood for {@link LAPSE_CONFIRM_MS}. A missing
-   *  incarnation is `"superseded"` when a live row holds the name and `"lapsed"` when nothing does.
+   *  incarnation is still present, including when asleep, or a lapse has not yet stood for
+   *  {@link LAPSE_CONFIRM_MS}. A missing incarnation is `"superseded"` when another row holds the
+   *  name and `"lapsed"` when nothing does.
    *  `watch` is the caller's own window, written here and read on the next poll. An incomplete scan
-   *  decides nothing and returns `undefined`; every other read failure is raised. */
+   *  and a missing bucket decide nothing and return `undefined`; every other read failure is raised. */
   async presenceDeath(
     name: string,
     uid: string,
@@ -279,7 +304,12 @@ export class SeatWatch {
       // so the next poll is the retry; a link that stays down keeps surfacing here rather than
       // as a false DOWN, and the caller's deadline still ends the wait.
       if (e instanceof IncompleteKvScan) return undefined;
-      throw e;
+      if (!isStreamNotFound(e)) throw e;
+      // The broker keeps presence in memory only, so after its restart the bucket is missing until the
+      // space's setup makes it again. That says nothing about the seat, and a heartbeat written before
+      // the restart is gone with the bucket, so the lapse window starts over.
+      watch.lapsedSince = undefined;
+      return undefined;
     }
     if (!rows.some((p) => p.card.name === name && p.lifecycleUid === uid)) {
       const reason = rows.some((p) => p.card.name === name) ? "superseded" : "lapsed";
@@ -308,11 +338,7 @@ export class SeatWatch {
    *  cancellation, deadline or terminal, so once `decided` holds nothing stands and no refusal is
    *  raised: that authority decides at the caller's next check. */
   private async lapseStands(name: string, uid: string, decided: () => Promise<boolean>): Promise<boolean> {
-    const entry = this.roster.get(name);
-    const spawned = entry?.uid === uid && entry.goalId !== undefined
-      ? await readGoalResult(await this.actionCtx(), { endpoint: this.binding.endpoint, caller: this.binding.caller, goalId: entry.goalId })
-      : undefined;
-    const allocator = spawned?.committer?.instanceId;
+    const allocator = await this.deps.allocatorOf(uid);
     for (let attempt = 0; attempt <= MANAGER_ROUTE_ATTEMPTS; attempt += 1) {
       if (await decided()) return false;
       let answer: EpAttributedReply;

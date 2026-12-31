@@ -372,6 +372,53 @@ else { process.stderr.write("Orca runtime unavailable"); process.exit(2); }
     }
     ok("non-envelope failures preserve stderr diagnostics", diagnostic.includes("useful Orca diagnostic"), diagnostic);
 
+    // A later manager has only the handle's reference. It takes the agent back by its process, whatever Orca says of the tab.
+    const tabFile = join(stubDir, "tab-open");
+    writeFileSync(
+      stub,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const sub = args.slice(0, 2).join(" ");
+const terminal = { handle: "term_kept", ptyId: null, connected: true };
+let result = {};
+if (args[0] === "status") result = { runtime: { reachable: true } };
+else if (sub === "worktree current") result = { worktree: { id: "wt_smoke", path: ${JSON.stringify(fakeWorktree)} } };
+else if (sub === "terminal create") {
+  fs.writeFileSync(${JSON.stringify(tabFile)}, "");
+  require("node:child_process").spawn("sh", ["-c", args[args.indexOf("--command") + 1]], { detached: true, stdio: "ignore" }).unref();
+  result = { terminal };
+} else if (sub === "terminal list") result = { terminals: fs.existsSync(${JSON.stringify(tabFile)}) ? [terminal] : [] };
+else if (!fs.existsSync(${JSON.stringify(tabFile)})) { process.stdout.write(JSON.stringify({ ok: false, error: { code: "terminal_not_found" } })); process.exit(1); }
+else if (sub === "terminal close") fs.rmSync(${JSON.stringify(tabFile)});
+process.stdout.write(JSON.stringify({ ok: true, result }));
+`,
+      { mode: 0o700 },
+    );
+    // An ended program stays listed until its parent collects it, and signal 0 still reaches it then. So its state is read.
+    const lives = (pid: number): boolean => /^[^ZX]/.test(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim());
+    const keptSeat = async (): Promise<{ handle: ReturnType<OrcaRuntime["spawn"]>; pid: number }> => {
+      orca.closeTerminal("term_kept");
+      const handle = new OrcaRuntime().spawn("seat_kept", { command: "sleep", args: ["300"], env: { PATH: process.env.PATH ?? "" } }, fakeWorktree);
+      await handle.referenceReady!();
+      return { handle, pid: Number(handle.reference!.id.split(".").at(-4)) };
+    };
+    const closing = await keptSeat();
+    ok("the reference names the terminal and the agent's own process",
+      closing.handle.reference!.id.startsWith(`term_kept.${closing.pid}.`) && spawnSync("ps", ["-o", "args=", "-p", String(closing.pid)], { encoding: "utf8" }).stdout.trim() === "sleep 300", closing.handle.reference!.id);
+    const taken = new OrcaRuntime().adopt(closing.handle.reference!);
+    taken.stop({ graceful: false });
+    await taken.waitForExit!();
+    ok("another runtime takes the agent back by it, and a stop there ends the agent and closes its tab", !lives(closing.pid) && !existsSync(tabFile) && closing.handle.status() === "exited",
+      JSON.stringify({ lives: lives(closing.pid), tab: existsSync(tabFile), status: closing.handle.status() }));
+    const moved = await keptSeat();
+    rmSync(tabFile);
+    orca.closeTerminal("term_kept");
+    ok("an agent whose handle Orca no longer knows is taken back while its process runs", new OrcaRuntime().adopt(moved.handle.reference!).status() === "running");
+    writeFileSync(stub, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const ended = await new OrcaRuntime().reap(moved.handle.reference!);
+    ok("and it is ended by its reference when Orca does not answer", ended.outcome === "reaped" && ended.detail.includes("its tab could not be closed") && !lives(moved.pid), JSON.stringify(ended));
+
     const payloadFile = join(stubDir, "read-payload.json");
     const callLog = join(stubDir, "read-calls.log");
     writeFileSync(
@@ -525,6 +572,13 @@ ok("orcaRuntimeProvider registered as 'runtime/orca'", resolved === orcaRuntimeP
 // seat and stops there instead of failing on an attach that cannot open. Graded above the live
 // gate, because what a backend declares does not depend on whether its CLI is installed here.
 ok("the runtime declares that it streams no terminal", new OrcaRuntime().streamsTerminal === false);
+// Name validation runs before the runtime checks whether Orca is reachable.
+for (const dashed of ["-reviewer", "--reviewer"]) {
+  let refusal = "";
+  try { new OrcaRuntime().spawn(dashed, { command: "true", args: [], env: {} }, "/tmp"); }
+  catch (error) { refusal = (error as Error).message; }
+  ok(`spawn refuses an agent name that begins with - (${dashed})`, refusal.includes("not starting with -"), refusal);
+}
 
 if (!orca.available()) {
   const message = `SKIPPED (${LIVE_CHECK_COUNT} live checks not run) — Orca CLI/runtime is not reachable`;

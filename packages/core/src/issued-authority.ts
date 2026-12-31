@@ -36,8 +36,11 @@ import { isCasLoss, decodeRecordJson } from "./endpoint-records.js";
 import { assertGeneration, callerTokens, type EpCaller } from "./endpoint-subjects.js";
 export { assertGeneration, isIssuedCaller, EP_RAIL_V1, type IssuedCaller } from "./endpoint-subjects.js";
 import type { IssuedCaller } from "./endpoint-subjects.js";
+import { spaceResourceCreationConfig } from "./space-resource-creation.js";
+import { readStream } from "./stream-read.js";
 import { subjectMatches, token } from "./subjects.js";
-import { acceptedBucket, acceptedKey, assertIssuedSpace, closed, issuedCallerOfToken, refSnapshot, type IssuedAuthorityRef } from "./issued-accepted.js";
+import { acceptedBucket, acceptedKey, assertIssuedSpace, closed, issuedCallerOfToken, listingAcceptedMaterial, refSnapshot, type IssuedAuthorityRef } from "./issued-accepted.js";
+import type { SeeActivation } from "./provision-permissions.js";
 export { acceptedBucket, acceptedKey, assertIssuedSpace, issuedCallerOfToken, readAcceptedRow } from "./issued-accepted.js";
 export type { IssuedAuthorityRef } from "./issued-accepted.js";
 
@@ -70,6 +73,16 @@ export const ISSUED_RETAIN_MARGIN_SEC = 60;
 export const STATIC_GENERATION_HORIZON_SEC = 30 * 24 * 60 * 60;
 
 const nowSec = (): number => Math.floor(Date.now() / 1000);
+
+/** The refusal of {@link IssuedStore.stage}'s entry check: the generation reached its horizon before
+ *  the stage read or wrote anything, so this stage recorded nothing. It is the same refusal on the wire
+ *  as every other horizon refusal; only an in-process caller can tell it apart, by its type. */
+export class GenerationExpiredBeforeStage extends EpEnvelopeError {
+  constructor(generation: string, horizon: number) {
+    super("permission-denied", `generation ${generation} expired at ${horizon} (SPEC 13.15)`);
+    this.name = "GenerationExpiredBeforeStage";
+  }
+}
 
 /** Refuse a generation at or past its horizon, before anything of it is read or written: its rows
  *  may already be gone, and a key re-created after that is never its evidence. */
@@ -215,14 +228,13 @@ function patternsOverlap(a: string, b: string): boolean {
   return true;
 }
 
-/** Does the ceiling permit a SUBSCRIPTION whose filter is `pattern` (which may carry wildcards)?
- *  Every subject the filter could deliver must sit inside one allow entry, and no deny entry may
- *  overlap it: a subscription is a claim over a set of subjects, so a partial cover is a refusal,
- *  never a narrower grant invented on the caller's behalf. */
-export function issuedPermitsPattern(value: IssuedSubjectPermission, pattern: string): boolean {
+/** Does the ceiling permit the granted subjects named by `pattern`? Exclusions must be deny
+ *  rows in the same candidate credential, never a caller's requested filter. A native filter
+ *  passes no exclusions and must fit on its own. */
+export function issuedPermitsPattern(value: IssuedSubjectPermission, pattern: string, excluded: readonly string[] = []): boolean {
   const parsed = readIssuedSubjectPermission(value);
   subjectToken(pattern, true);
-  if (parsed.deny.some((d) => patternsOverlap(d, pattern))) return false;
+  if (parsed.deny.some((d) => patternsOverlap(d, pattern) && !excluded.some((e) => patternCovers(e, d)))) return false;
   if (parsed.allow.mode === "none") return false;
   return parsed.allow.mode === "all" || parsed.allow.patterns.some((a) => patternCovers(a, pattern));
 }
@@ -373,7 +385,7 @@ export interface IssuedStore {
    *  `permissions`. A generation is reused only when its immutable ceiling still matches (SPEC
    *  13.15); a changed ceiling is a fresh issuance on a fresh generation and a new connection,
    *  never an update of this one. */
-  confirm(ref: IssuedAuthorityRef, permissions: IssuedSubjectPermissions): Promise<void>;
+  confirm(ref: IssuedAuthorityRef, permissions: IssuedSubjectPermissions, sources?: readonly IssuedSourceRef[]): Promise<void>;
 }
 
 /** What an issuing mint hands {@link mintCreds}: the store and accepted-row handles of an
@@ -501,8 +513,9 @@ export function openIssuedStore(kv: KV, jsm: JetStreamManager, space: string): I
       const evidence = evidenceSnapshot(input);
       const key = own(evidence.ref);
       // A fresh generation only, before its horizon: an explicit read refuses first, the create-only
-      // CAS is the second line.
-      liveHorizon(evidence.ref.generation, nowSec());
+      // CAS is the second line. Nothing has been read or written yet, which the refusal's type says.
+      const horizon = issuedHorizon(evidence.ref.generation);
+      if (nowSec() >= horizon) throw new GenerationExpiredBeforeStage(evidence.ref.generation, horizon);
       if (await read(key, "first") !== undefined) throw new EpEnvelopeError("conflict", `generation ${evidence.ref.generation} already has issued evidence; a generation is never reused (SPEC 13.15)`);
       const digest = rawDigest(canonicalJson(evidence));
       await create(key, evidence.ref, evidence);
@@ -562,7 +575,7 @@ export function openIssuedStore(kv: KV, jsm: JetStreamManager, space: string): I
       liveHorizon(ref.generation, now());
       return Object.freeze({ evidence, revision: after.revision });
     },
-    async confirm(ref: IssuedAuthorityRef, permissions: IssuedSubjectPermissions): Promise<void> {
+    async confirm(ref: IssuedAuthorityRef, permissions: IssuedSubjectPermissions, sources?: readonly IssuedSourceRef[]): Promise<void> {
       liveHorizon(ref.generation, nowSec());
       const { evidence, digest } = await readEvidence(ref);
       const row = await readAttempt(ref, digest);
@@ -570,6 +583,8 @@ export function openIssuedStore(kv: KV, jsm: JetStreamManager, space: string): I
         throw new EpEnvelopeError("permission-denied", `generation ${ref.generation} is ${row.state}; a renewal rides an active issuance only (SPEC 13.15)`);
       if (canonicalJson(evidence.permissions) !== canonicalJson(readIssuedSubjectPermissions(permissions)))
         throw new EpEnvelopeError("failed-precondition", `generation ${ref.generation} was issued for a different ceiling; a permission change is a fresh generation on a new connection, never a renewal (SPEC 13.15)`);
+      if (sources && canonicalJson(evidence.sources) !== canonicalJson(sources))
+        throw new EpEnvelopeError("failed-precondition", `generation ${ref.generation} was issued for different sources; reconnect under a fresh connection name`);
       liveHorizon(ref.generation, nowSec());
     },
     async retireSource(source: IssuedSourceRef): Promise<number> {
@@ -607,10 +622,11 @@ export function issuedStoreDefinitions(space: string) {
   }));
 }
 
-/** Create-or-verify the two issued-authority stores. Evidence: `allow_direct=false`, file,
- *  no eviction but each row's TTL. Accepted: `allow_direct=true`, file, likewise. A drifted
- *  store, or one created before bounded retention, fails loud. */
-export async function ensureIssuedStores(jsm: JetStreamManager, kvm: Kvm, space: string): Promise<void> {
+/** Create-or-verify the two issued-authority stores, each with its whole shape in one request.
+ *  Evidence: `allow_direct=false`, file, no eviction but each row's TTL. Accepted:
+ *  `allow_direct=true`, file, likewise. A drifted store, or one created before bounded retention,
+ *  fails loud. The KV argument is retained for existing callers. */
+export async function ensureIssuedStores(jsm: JetStreamManager, _kvm: Kvm, space: string): Promise<void> {
   // IMMUTABLE AT THE BROKER, not by CAS discipline alone. The `issuer` holds a bucket-wide publish
   // row on the evidence store, and that row carries a plain replacement of a row, a `Nats-Rollup`
   // header, a deletion marker and a per-key purge; none is a CAS write, so the create-only CAS
@@ -630,15 +646,12 @@ export async function ensureIssuedStores(jsm: JetStreamManager, kvm: Kvm, space:
   // horizon plus the retention margin, and every reader refuses a generation at its horizon
   // before reading anything, so a key the broker removed, and anything written on it since, is
   // never read as that generation's row.
-  for (const { bucket, createOptions, hardenAfterCreate: shape } of issuedStoreDefinitions(space)) {
-    const stream = `KV_${bucket}`;
-    if (await jsm.streams.info(stream).catch(() => undefined) === undefined) {
-      await kvm.create(bucket, createOptions);
-      const created = (await jsm.streams.info(stream)).config;
-      await jsm.streams.update(stream, { ...created, ...shape });
-    }
-    const cfg = (await jsm.streams.info(stream)).config;
-    assertIssuedStoreConfig(cfg, space, bucket);
+  for (const definition of issuedStoreDefinitions(space)) {
+    const stream = `KV_${definition.bucket}`;
+    const found = await readStream(jsm, stream);
+    if (found === undefined) await jsm.streams.add(spaceResourceCreationConfig({ kind: "kv", stream, ...definition, verification: "issued" }));
+    const cfg = (found ?? await jsm.streams.info(stream)).config;
+    assertIssuedStoreConfig(cfg, space, definition.bucket);
   }
 }
 
@@ -710,9 +723,7 @@ export function connectionAcceptedToken(connId: string): string {
  *  client both compute it; it needs no secrecy, because the broker admits the row read only under
  *  the per-key grant and the listing publish only with the generation the credential carries. */
 export function listingAcceptedToken(connId: string, horizon: number): string {
-  if (typeof connId !== "string" || connId.length === 0) throw new Error("listingAcceptedToken: a connection id is required");
-  if (!Number.isSafeInteger(horizon) || horizon <= 0) throw new Error("listingAcceptedToken: the horizon must be a positive unix-seconds integer");
-  return createHash("sha256").update(`cotal.listing.v1\0${connId}\0${horizon}`).digest("hex").slice(0, 32);
+  return createHash("sha256").update(listingAcceptedMaterial(connId, horizon)).digest("hex").slice(0, 32);
 }
 
 /** The issuer-side handles a listing issuance needs: the connection it reads the accepted row on
@@ -741,18 +752,25 @@ export interface PreparedListing {
  * Decide one credential's listing generation (SPEC 13.15, "Listing issuance"). With no accepted row
  * under the token, a fresh generation binds and `commit` persists it. A row naming this space and
  * triple is reused only when its generation is still live and the recorded ceiling equals the
- * complete permission set being minted; any other row leaves the credential without the listing
- * rows. That is the one refusal a listing issuance absorbs: no row is ever replaced, and the
- * connection is not refused for it. A failed read still throws.
+ * complete permission set being minted. An activated agent requires the binding. Other callers
+ * can mint without listing rows if the binding cannot be reused. No accepted row is replaced.
  */
 export async function prepareListing(
   seam: ListingSeam,
-  args: { space: string; owner: string; actor: string; uid: string; connId: string; horizon: number; sources: readonly IssuedSourceRef[]; expiresAt?: number },
+  args: { space: string; owner: string; actor: string; uid: string; connId: string; horizon: number; sources: readonly IssuedSourceRef[]; expiresAt?: number; beforeRelease?: () => Promise<void>; seeActivation: SeeActivation },
   mint: (listing?: ListingBinding) => Record<string, unknown>,
+  extension?: { mint: (listing: ListingBinding) => Record<string, unknown>; sources: readonly IssuedSourceRef[] },
 ): Promise<PreparedListing> {
-  const { space, owner, actor, uid, horizon } = args;
+  const { space, owner, actor, uid, horizon, seeActivation } = args;
+  if (seeActivation !== "activated" && seeActivation !== "not-activated")
+    throw new Error("listing issuance: explicit seeActivation is required");
+  const bindingRequired = seeActivation === "activated";
   const acceptedToken = listingAcceptedToken(args.connId, horizon);
-  const unbound = (): PreparedListing => ({ permissions: mint(), commit: async () => {} });
+  const unbound = (cause?: EpEnvelopeError): PreparedListing => {
+    if (bindingRequired)
+      throw new EpEnvelopeError("permission-denied", `listing issuance: cannot reuse a live listing generation; reconnect under a fresh connection name${cause ? ` (${cause.message})` : ""}`);
+    return { permissions: mint(), commit: async () => {} };
+  };
   const existing = await seam.nc.request(acceptedReadGrant(space, acceptedToken), new Uint8Array(0), { timeout: 3000 });
   const code = existing.headers?.code ?? 0;
   const status = existing.headers?.get("Status") ?? "";
@@ -760,16 +778,17 @@ export async function prepareListing(
   if (!missing && (code >= 400 || status !== "")) throw new Error(`listing issuance: the accepted-row read failed (${code || status})`);
   if (missing) {
     const binding = { generation: mintGeneration(horizon), acceptedToken };
-    const permissions = mint(binding);
+    if (bindingRequired) liveHorizon(binding.generation, nowSec());
+    const permissions = extension ? extension.mint(binding) : mint(binding);
     const ref: IssuedAuthorityRef = { space, owner, actor, uid, generation: binding.generation };
     return {
       permissions,
       commit: async () => {
         const prepared = await seam.store.stage({
-          version: 1, ref, sources: args.sources, permissions: importNativeSubjectPermissions(permissions),
+          version: 1, ref, sources: extension?.sources ?? args.sources, permissions: importNativeSubjectPermissions(permissions),
           ...(args.expiresAt !== undefined ? { expiresAt: args.expiresAt } : {}),
         });
-        await seam.store.release(prepared, async () => {});
+        await seam.store.release(prepared, args.beforeRelease ?? (async () => {}));
         await writeAcceptedRow(seam.accepted, acceptedToken, ref);
       },
     };
@@ -778,15 +797,32 @@ export async function prepareListing(
   if (row.version !== 1) throw new Error("listing issuance: unsupported accepted-row version");
   const ref = refSnapshot(row.ref as IssuedAuthorityRef);
   if (ref.space !== space || ref.owner !== owner || ref.actor !== actor || ref.uid !== uid) return unbound();
-  const permissions = mint({ generation: ref.generation, acceptedToken });
+  if (bindingRequired && issuedHorizon(ref.generation) <= nowSec()) return unbound();
+  const binding = { generation: ref.generation, acceptedToken };
+  let permissions = extension ? extension.mint(binding) : mint(binding);
+  let sources = extension?.sources ?? args.sources;
+  const confirm = () => seam.store.confirm(ref, importNativeSubjectPermissions(permissions), sources);
   try {
-    await seam.store.confirm(ref, importNativeSubjectPermissions(permissions));
+    try { await confirm(); }
+    catch (e) {
+      // Older accepted rows renew only the ceiling they already recorded.
+      if (!extension || !(e instanceof EpEnvelopeError) || e.code !== "failed-precondition") throw e;
+      permissions = mint(binding);
+      sources = args.sources;
+      await confirm();
+    }
   } catch (e) {
     // A different ceiling, or a generation that no longer authorizes: retired, past its horizon, or its rows gone.
-    if (e instanceof EpEnvelopeError && (e.code === "failed-precondition" || e.code === "permission-denied")) return unbound();
+    if (e instanceof EpEnvelopeError && (e.code === "failed-precondition" || e.code === "permission-denied")) return unbound(e);
     throw e;
   }
-  return { permissions, commit: async () => {} };
+  return {
+    permissions,
+    commit: bindingRequired ? async () => {
+      await args.beforeRelease?.();
+      await confirm();
+    } : args.beforeRelease ?? (async () => {}),
+  };
 }
 
 /** Written by the issuer at release, create-only: a token is redeemed once. The row lives as long

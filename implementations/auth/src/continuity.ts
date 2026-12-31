@@ -5,8 +5,12 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { decode, type Account } from "@nats-io/jwt";
 import { fromCurveSeed, fromSeed } from "@nats-io/nkeys";
-import type { AuthTrustFingerprint, RetainedAgentAuthority, SecretStore } from "@cotal-ai/core";
-import { ledgerAuthorizeAgentExchange, loadActorLedger } from "./ledger.js";
+import { EpEnvelopeError, parseOptionalRootExpiresAt, type AuthTrustFingerprint, type RetainedAgentAuthority, type SecretStore } from "@cotal-ai/core";
+import { credRowKey, parseLedgerRow } from "./credential-ledger.js";
+import { readLifecycleHeadForOperation, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
+import { chatSessionAliasPresent } from "./chat-session-row.js";
+import { findManagedActor, ledgerAuthorizeAgentExchange, loadActorLedger } from "./ledger.js";
+import { readRevocationTombstone } from "./managed-revocations.js";
 import {
   loadCalloutAuth,
   loadIssuer,
@@ -133,6 +137,19 @@ function sameSecret(a: string, b: string): boolean {
   return timingSafeEqual(ah, bh);
 }
 
+/** Why this lifecycle is over, when its ledger says so without a contradiction. A chat alias, a row
+ *  that still names the lifecycle and an unreadable entry leave it unanswered. */
+function retainedAgentEnd(dir: string, owner: string, actor: string, lifecycleUid: string): "replaced" | "revoked" | undefined {
+  try {
+    if (chatSessionAliasPresent(dir, owner, actor)) return undefined;
+    const row = findManagedActor(dir, owner, actor);
+    if (row) return row.lifecycleUid && row.lifecycleUid !== lifecycleUid ? "replaced" : undefined;
+    return readRevocationTombstone(dir, owner, actor, lifecycleUid) ? "revoked" : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Validate retained managed-agent material without writing or minting anything. */
 export async function validateRetainedManagedAgent(input: {
   store: SecretStore;
@@ -142,6 +159,12 @@ export async function validateRetainedManagedAgent(input: {
   actor: string;
   actorToken: string;
   sentinelCreds: string;
+  /** The incarnation the caller holds. One that is over refuses as `expired`, before its token is compared. */
+  lifecycleUid?: string;
+  /** When set, the answer carries that incarnation's current root expiry. No root row leaves it absent. */
+  registry?: LifecycleRegistry;
+  /** A root expiry the caller already read. Ignored when `registry` is set. */
+  rootExpiresAt?: number;
 }): Promise<RetainedAgentAuthority> {
   const issuer = requireState(await loadIssuer(input.store, input.space), `for space "${input.space}"`, "the bearer issuer");
   if (issuer.issuer !== spaceIssuer(input.space))
@@ -150,18 +173,59 @@ export async function validateRetainedManagedAgent(input: {
   if (!sameSecret(input.sentinelCreds, callout.sentinelCreds))
     throw new Error(`retained sentinel credential for ${input.owner}.${input.actor} does not match space "${input.space}"`);
 
+  const end = input.lifecycleUid === undefined ? undefined : retainedAgentEnd(input.dir, input.owner, input.actor, input.lifecycleUid);
+  if (end) throw new EpEnvelopeError("expired", `the retained agent grant was ${end}`, undefined, "not-executed");
+
   // This checks the token hash in constant time and re-walks the current delegation envelope.
   const row = ledgerAuthorizeAgentExchange(input.dir, input.owner, input.actor, input.actorToken);
   if (!row.lifecycleUid)
     throw new Error(`retained agent ${input.owner}.${input.actor} has no lifecycleUid on its current ledger row; re-grant it (bearers are lifecycle-bound from v0.4)`);
+  // A live row paired with a revoke tombstone (or an unreadable tombstone) is a contradiction and refuses untyped rather than
+  // admitting the revoked lifecycle. The caller's token matched the live row, so it may hear which records are at odds.
+  let removal: string | undefined;
+  try {
+    if (readRevocationTombstone(input.dir, row.owner, row.actor, row.lifecycleUid) !== undefined) removal = "also has a removal record for that lifecycle";
+  } catch {
+    removal = "can't read its removal record for that lifecycle";
+  }
+  if (removal)
+    throw new Error(`retained agent ${row.owner}.${row.actor} is refused: the space has a live grant for it and ${removal} - respawn it (\`cotal spawn\`) to give it a new lifecycle`);
+  const rootExpiresAt = input.registry !== undefined
+    ? await readRetainedRootExpiresAt(input.registry, { owner: row.owner, actor: row.actor, lifecycleUid: row.lifecycleUid })
+    : parseOptionalRootExpiresAt(input.rootExpiresAt, "retained agent authority");
   return {
     owner: row.owner,
     actor: row.actor,
     lifecycleUid: row.lifecycleUid,
+    ...(row.channelProfile === undefined ? {} : { channelProfile: row.channelProfile }),
     scope: [...row.scope],
     allowSubscribe: [...row.allowSubscribe],
     allowPublish: [...row.allowPublish],
     ...(row.role ? { role: row.role } : {}),
     ...(row.parent ? { parent: row.parent } : {}),
+    ...(rootExpiresAt !== undefined ? { rootExpiresAt } : {}),
   };
+}
+
+/** Read the expiry of this incarnation's stamped root without minting a credential. */
+export async function readRetainedRootExpiresAt(
+  registry: LifecycleRegistry,
+  args: { owner: string; actor: string; lifecycleUid: string },
+): Promise<number | undefined> {
+  const head = await readLifecycleHeadForOperation(registry, args.owner, args.actor);
+  const credentialId = head?.mapping.state === "active" && head.mapping.lifecycleUid === args.lifecycleUid
+    ? head.mapping.currentCredentialId
+    : undefined;
+  if (credentialId === undefined) return undefined;
+  const { authKv } = registryStores(registry);
+  const key = credRowKey(args.lifecycleUid, credentialId);
+  const entry = await authKv.get(key);
+  if (entry?.operation !== "PUT")
+    throw new EpEnvelopeError("internal", `the retained lifecycle head names root credential ${key}, but its row is unavailable`);
+  const row = parseLedgerRow(entry.value, key);
+  if (row.holderPrincipal !== `${args.owner}.${args.actor}` || row.sourceChain.length !== 1 || row.sourceChain[0] !== "root")
+    throw new EpEnvelopeError("internal", `retained root credential ${key} does not match the lifecycle head`);
+  if (row.state !== "active")
+    throw new EpEnvelopeError("permission-denied", `retained root credential ${key} is ${row.state}`);
+  return parseOptionalRootExpiresAt(row.exp, "retained root credential");
 }

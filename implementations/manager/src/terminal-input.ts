@@ -1,5 +1,8 @@
-import { DEV_OWNER, EpEnvelopeError, mintCreds, newIdentity, rejectionText } from "@cotal-ai/core";
+import { CLAUDE_FIRST_RUN_NOTICE } from "@cotal-ai/core";
+import { AGENT_ASLEEP_DETAIL, DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, mintCreds, newIdentity, rejectionText } from "@cotal-ai/core";
 import type { ControlReply } from "@cotal-ai/core";
+import type { Duplex } from "node:stream";
+import type { DirectTerminalRequest, TerminalRun } from "@cotal-ai/workspace/attach";
 import Headless from "@xterm/headless";
 import type { SessionEstablishment } from "./attach-endpoint.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
@@ -34,6 +37,8 @@ export const RUNTIME_NO_TERMINAL_DETAIL = "ai.cotal.manager.runtime-no-terminal"
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface TerminalInputDeps {
   agents: () => Manager["agents"];
+  sleep: () => Manager["sleepComponent"];
+  roster: () => ReturnType<Manager["ep"]["getRoster"]>;
   runtimeFor: (...args: Parameters<Manager["runtimeFor"]>) => ReturnType<Manager["runtimeFor"]>;
   resolveConnector: (...args: Parameters<Manager["resolveConnector"]>) => ReturnType<Manager["resolveConnector"]>;
 }
@@ -43,6 +48,8 @@ export interface TerminalInputDeps {
 export function terminalInputDeps(m: Manager): TerminalInputDeps {
   return {
     agents: () => m["agents"],
+    sleep: () => m["sleepComponent"],
+    roster: () => m["ep"].getRoster(),
     runtimeFor: (...args) => m["runtimeFor"](...args),
     resolveConnector: (...args) => m["resolveConnector"](...args),
   };
@@ -50,7 +57,7 @@ export function terminalInputDeps(m: Manager): TerminalInputDeps {
 
 /** Typing into a seat's terminal and opening an attach or console session on it, after authorization. */
 export class TerminalInput {
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: TerminalInputDeps, private readonly parts: Pick<ManagerParts, "servePlane">, private readonly state: ManagerStartState) {}
+  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: TerminalInputDeps, private readonly parts: Pick<ManagerParts, "servePlane" | "seatStop">, private readonly state: ManagerStartState) {}
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
   // use, so a field the Manager assigns later is current and a method a test replaces on the Manager
@@ -70,11 +77,12 @@ export class TerminalInput {
    *  path of an operation that has no capacity cost. {@link AgentHandle.write} is the one-shot
    *  sibling of `interrupt()`, which already writes into the same pty.
    *
-   *  Three refusals, each for a different reason and each with its own code, so a caller can tell
+   *  The refusals distinguish why nothing was typed, so a caller can tell
    *  "never going to work" from "not right now":
    *   - the name was refilled while authorization awaited: act on the incarnation the caller was
    *     authorized for or on nothing at all (the same guard {@link attachAuthorized} carries, for
    *     the same reason: a name is a reusable slot and `authorizeNamed` can await a ledger read);
+   *   - the exact authorized incarnation is asleep;
    *   - the agent is not running: there is no terminal to type into;
    *   - the runtime cannot write (tmux/cmux/orca/herdr attach to an externally-owned process, so
    *     they own no input stream for it): `unimplemented`, named by runtime kind. NOT a fallback
@@ -84,11 +92,14 @@ export class TerminalInput {
    *  `enter` defaults to true: a harness command typed but not submitted has not been delivered.
    *  Nothing is echoed back; the caller reads the resulting turns from the event plane. */
   async inputAuthorized(a: ManagedAgent, args: Record<string, unknown>): Promise<{ name: string; bytes: number }> {
-    // These three refuse before the first write, so nothing was typed (SPEC 13.3). A write the
+    // These refuse before the first write, so nothing was typed (SPEC 13.3). A write the
     // runtime rejects below states no outcome: the runtime contract does not say a rejected write
     // delivered nothing, and an earlier slice may already have reached the seat.
+    this.refuseSleepingSeat(a);
     if (this.agents.get(a.name) !== a)
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" was replaced during authorization - retry`, undefined, "not-executed");
+    requireTerminal(a);
+    this.refuseSleepingInput(a);
     if (a.handle.status() !== "running")
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" is not running (${a.handle.status()}); nothing to type into`, undefined, "not-executed");
     const write = a.handle.write?.bind(a.handle);
@@ -121,6 +132,7 @@ export class TerminalInput {
       // Snapshot parsing awaits I/O. Keep this write bound to the authorized incarnation and handle.
       if (this.agents.get(a.name) !== a || a.handle !== handle || handle.status() !== "running")
         throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" changed while inspecting its terminal; nothing was typed`, undefined, "not-executed");
+      this.refuseSleepingInput(a);
     }
     // The contract validated `text` (non-empty, <= 64KiB) and `enter` (boolean) before this ran, so
     // the only decision left is the carriage return. `!== false` and not `?? true`: an ABSENT enter
@@ -186,6 +198,20 @@ export class TerminalInput {
     return { name: a.name, bytes };
   }
 
+  private refuseSleepingSeat(a: ManagedAgent): void {
+    const sleeping = this.deps.sleep().asleepEntry(a.name);
+    if (sleeping && sleeping.record.agent.identity.lifecycleUid === a.lifecycleUid) {
+      const refusal = freshRelaySleepRefusal({ status: "asleep", sleep: { at: sleeping.record.sleep.at } }, a.name)!;
+      throw new EpEnvelopeError("failed-precondition", refusal.message, [{ kind: AGENT_ASLEEP_DETAIL, code: refusal.code }], "not-executed");
+    }
+  }
+
+  private refuseSleepingInput(a: ManagedAgent): void {
+    const row = this.deps.roster().find((peer) => this.parts.seatStop.isOwnPresence(a, peer));
+    const refusal = freshRelaySleepRefusal(row, a.name);
+    if (refusal) throw new EpEnvelopeError("failed-precondition", refusal.message, [{ kind: AGENT_ASLEEP_DETAIL, code: refusal.code }], "not-executed");
+  }
+
   /** The post-authorization `interrupt` effect: write the seat's connector-declared interrupt key
    *  into its terminal, as one keypress. `input` cannot send it, because it delivers text as a
    *  bracketed paste, and a harness reads a pasted Escape as text.
@@ -195,8 +221,10 @@ export class TerminalInput {
    *  the key states nothing about the turn: a seat with no live turn takes it as a stray keypress,
    *  and the run's end, if any, rides the event plane. */
   async interruptAuthorized(a: ManagedAgent): Promise<{ name: string }> {
+    this.refuseSleepingSeat(a);
     if (this.agents.get(a.name) !== a)
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" was replaced during authorization - retry`, undefined, "not-executed");
+    requireTerminal(a);
     if (a.handle.status() !== "running")
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" is not running (${a.handle.status()}); nothing to interrupt`, undefined, "not-executed");
     const key = (await this.resolveConnector(a.agent)).interruptKey;
@@ -221,6 +249,7 @@ export class TerminalInput {
    *  backends (pty/host) attach; an external runtime's attach() throws with per-runtime guidance. */
   async attachAuthorized(a: ManagedAgent, caller: { owner: string; actor: string; uid: string }): Promise<ControlReply> {
     // Every refusal before establishAttach below has opened no session, so it states that (SPEC 13.3).
+    this.refuseSleepingSeat(a);
     if (!this.parts.servePlane.sessionPlane) throw new EpEnvelopeError("failed-precondition", "the manager session plane is not available (the manager is not fully started)", undefined, "not-executed");
     // A name is a reusable slot and the authorization above can await (user mode reads the ledger).
     // The ep target is incarnation-pinned, so `a` cannot BE a successor — but the slot it names can
@@ -228,6 +257,7 @@ export class TerminalInput {
     // incarnation this caller was actually authorized for, never on whoever holds the name now.
     if (this.agents.get(a.name) !== a)
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" was replaced during authorization - retry`, undefined, "not-executed");
+    requireTerminal(a);
     // Never establish a session over a dead agent — a doomed session (the caller would get an
     // immediate process-exit at best, a confusing empty terminal at worst). Refuse honestly.
     if (a.handle.status() !== "running") throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" is not running (${a.handle.status()}); nothing to attach`, undefined, "not-executed");
@@ -266,6 +296,33 @@ export class TerminalInput {
     return { ok: true, data: { grant, ...(carried ? { resumedFrom: { host: carried, source: a.launch.resumed!.source } } : {}) } };
   }
 
+  /** A terminal for the person at this computer, over the Manager's private socket instead of the mesh. It reaches only the agents of the
+   *  account this computer is registered under. For anybody else's agent, another instance or a name that isn't here it answers a plain no,
+   *  and the caller asks the mesh. A yes names the run it opened, and after it the socket carries the session's frames. */
+  openDirect({ instance, agent, lifecycle }: Omit<DirectTerminalRequest, "space">, socket: Duplex): void {
+    if (socket.destroyed) return;
+    const answer = (reply: { ok: boolean; run?: TerminalRun; refusal?: string }) => `${JSON.stringify({ kind: "machine-terminal-result", ...reply })}\n`;
+    const own = this.config.remoteAuthority, plane = this.parts.servePlane.sessionPlane, a = this.agents.get(agent);
+    if (!own || !plane || own.instanceId !== instance || !a || a.userOwner !== own.owner || (lifecycle !== undefined && a.lifecycleUid !== lifecycle)) {
+      socket.end(answer({ ok: false }));
+      return;
+    }
+    let slot: { release(): void } | undefined;
+    try {
+      this.refuseSleepingSeat(a);
+      requireTerminal(a);
+      if (a.handle.status() !== "running") throw new Error(`agent "${a.name}" is not running (${a.handle.status()}); nothing to attach`);
+      slot = plane.claimSlot();
+      const session = a.handle.attach();
+      socket.write(answer({ ok: true, run: { id: a.id, lifecycleUid: a.lifecycleUid } }));
+      plane.serveDirect({ name: a.name, lifecycleUid: a.lifecycleUid }, session, socket, slot);
+      console.error(`terminal of ${a.name} opened on this computer`);
+    } catch (e) {
+      slot?.release();
+      socket.end(answer({ ok: false, refusal: rejectionText(e) }));
+    }
+  }
+
   /** The console's mesh §13.6 session establisher (backing `POST /session/<name>` on the
    *  loopback face). Drives THE ONE plane — same establishAttach as the ep `attach` command — with
    *  the loopback OPERATOR as holder (same-host trust boundary), then hands the browser everything it
@@ -285,6 +342,7 @@ export class TerminalInput {
     try {
       const a = this.agents.get(name);
       if (!a) throw new Error(`no managed agent "${name}"`);
+      requireTerminal(a);
       if (a.handle.status() !== "running") throw new Error(`agent "${name}" is not running (${a.handle.status()}); nothing to attach`);
       const session = a.handle.attach(); // throws for non-streamable runtimes — surfaced to the browser as a 500
       // The loopback operator is the console's holder (same-host trust boundary).
@@ -307,4 +365,9 @@ export class TerminalInput {
       throw e;
     }
   }
+}
+
+function requireTerminal(a: ManagedAgent): void {
+  if (a.handle.headless) throw new EpEnvelopeError("unimplemented", a.launch.seatMode === "first-run-structured" ? CLAUDE_FIRST_RUN_NOTICE : "This structured seat has no terminal. Use its agent endpoint to work in the session.",
+    [{ kind: RUNTIME_NO_TERMINAL_DETAIL, runtime: a.handle.kind }], "not-executed");
 }

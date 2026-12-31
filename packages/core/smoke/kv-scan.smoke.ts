@@ -24,13 +24,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, connect as tcpConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect } from "@nats-io/transport-node";
-import { jetstreamManager, type ConsumerAPI, type ConsumerMessages, type PushConsumer } from "@nats-io/jetstream";
+import { connect, headers, PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
+import { jetstream, jetstreamManager, type ConsumerAPI, type ConsumerMessages, type PushConsumer } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import type { Bucket } from "@nats-io/kv/internal";
-import { IncompleteKvScan, isReachable, liveKvEntries, liveKvValues, walkKvEntries } from "../src/index.js";
+import { IncompleteKvScan, isReachable, lastKvEntries, liveKvEntries, liveKvValues, walkKvEntries } from "../src/index.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
+import { scanKvEntries } from "../src/kv-scan.js";
 
 const PORT = await pickFreePort();
 const SERVER = `nats://127.0.0.1:${PORT}`;
@@ -105,6 +106,65 @@ try {
   const backing = await (await jetstreamManager(nc)).streams.info("KV_shape_small");
   check("scan keeps its backing KV stream file-backed", backing.config.storage === "file", backing.config.storage);
   check("temporary scan consumer uses native memory-backed state", scanMemory === true, { mem_storage: scanMemory ?? false });
+
+  {
+    const tail = await kvm.create("revision_tail", { history: 1 });
+    await tail.put("family.delete", enc("delete"));
+    await tail.put("family.purge", enc("purge"));
+    const cut = await tail.put("family.witness", enc("keep"));
+    await tail.delete("family.delete");
+    await tail.purge("family.purge");
+    const { entries } = await scanKvEntries(tail, "family.>", undefined, cut + 1);
+    check("a sequence-bounded scan sees both deletion markers and does not read the witness",
+      entries.map(({ key, operation }) => `${key}:${operation}`).join() === "family.delete:DEL,family.purge:PURGE");
+  }
+
+  // ── 1b. AN ENTRY THAT EXPIRES DURING THE PASS ──────────────────────────────────────────────────
+  // The broker counts what is stored when the consumer is made. An entry with a lifetime of its own can be gone before
+  // it is delivered, and then no message ever says that nothing is left behind it.
+  {
+    const jsm = await jetstreamManager(nc), js = jetstream(nc);
+    const block = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+    const expiring = async (name: string, rows: number) => {
+      const kv = await kvm.create(name, { history: 1 });
+      await jsm.streams.update(`KV_${name}`, { ...(await jsm.streams.info(`KV_${name}`)).config, allow_msg_ttl: true });
+      for (let i = 0; i < rows; i++) await kv.put(`row${i}`, enc(String(i)));
+      const h = headers();
+      h.set("KV-Operation", "DEL");
+      h.set("Nats-TTL", "1s");
+      await js.publish(`$KV.${name}.gone`, new Uint8Array(0), { headers: h });
+      return kv;
+    };
+    const scanned = async (kv: KV) => {
+      const started = Date.now();
+      const keys = await Promise.race([
+        liveKvEntries(kv, { onConsumer: () => block(2500) }).then((es) => es.map((e) => e.key).sort().join(), (e: Error) => `threw ${e.message}`),
+        wait(20_000).then(() => "still waiting"),
+      ]);
+      return { keys, ms: Date.now() - started };
+    };
+    const alone = await scanned(await expiring("expires_alone", 0)), last = await scanned(await expiring("expires_last", 2));
+    check("a pass whose only entry expires before it is delivered ends, and finds nothing", alone.keys === "", alone);
+    check("a pass whose last entry expires before it is delivered ends with every other entry", last.keys === "row0,row1", last);
+    // The broker is asked whether anything is left, and the first question fails, or it refuses every one.
+    const asking = (kv: KV, answer: (asked: number) => Error | undefined) => {
+      let asked = 0;
+      const victim = withPushConsumer(kv, (oc) => {
+        const info = oc.info.bind(oc);
+        oc.info = async (cached?: boolean) => {
+          const failure = cached ? undefined : answer(++asked);
+          if (failure) throw failure;
+          return info(cached);
+        };
+        return oc;
+      });
+      return { victim, asked: () => asked };
+    };
+    const once = asking(await expiring("expires_asked_twice", 0), (n) => n === 1 ? new Error("the request timed out") : undefined), recovered = await scanned(once.victim);
+    check("when the question whether anything is left fails, it is asked again, and the pass ends", recovered.keys === "" && once.asked() === 2, { ...recovered, asked: once.asked() });
+    const never = asking(await expiring("expires_refused", 0), () => new PermissionViolationError("denied", "publish", "$JS.API.CONSUMER.INFO")), refused = await scanned(never.victim);
+    check("when the broker refuses the question, the pass ends as incomplete, and never as a whole one", /^threw .*without reaching the end of the bucket/.test(refused.keys) && never.asked() === 1, { ...refused, asked: never.asked() });
+  }
 
   // ── 2. COLLAPSE WITH TOMBSTONES ────────────────────────────────────────────────────────────────
   const tomb = await kvm.create("tombstones", { history: 1 });
@@ -687,6 +747,75 @@ try {
       valuesErr instanceof TypeError && hValues.counts.deleteOwnConsumer === 0 && hValues.counts.onConsumer === 0,
       { err: String(valuesErr), counts: hValues.counts },
     );
+  }
+
+  // A filtered batched Direct Get. `Nats-Num-Pending` counts messages that still match the batch's
+  // `next_by_subj` (ADR-31, Response headers: "the number of messages left in the stream matching
+  // the batch parameters"), not every later stream message. The last message here does not match,
+  // so reading the header as "stream messages left" would start another page. More than one page of
+  // matching keys, with non-matching keys between them and after the last match, costs one request
+  // per page of matches and no more.
+  {
+    const jsmb = await jetstreamManager(nc);
+    const batch = await kvm.create("batch_filter", { history: 1 });
+    const matching = 1025;
+    for (let i = 0; i < matching; i++) {
+      await batch.put(`skip.${i}`, enc("x"));
+      await batch.put(`keep.${i}`, enc(`v${i}`));
+    }
+    await batch.put("keep.0", enc("rewritten"));
+    await batch.delete("keep.gone");
+    await batch.put("skip.tail", enc("after"));
+    const before = (await jsmb.streams.info("KV_batch_filter")).state.consumer_count;
+    const outBefore = nc.stats().outMsgs;
+    const read = await lastKvEntries(batch, "keep.>");
+    const requests = nc.stats().outMsgs - outBefore;
+    const after = (await jsmb.streams.info("KV_batch_filter")).state.consumer_count;
+    const byKey = new Map(read.map((e) => [e.key, e]));
+    const once = read.length === byKey.size && [...byKey.keys()].every((key) => key.startsWith("keep."));
+    check("the filtered batch returns each matching key once, including a rewrite and a delete marker",
+      once && read.length === matching + 1 && byKey.get("keep.0")?.string() === "rewritten" && byKey.get("keep.gone")?.operation === "DEL"
+      && byKey.get("keep.1")?.string() === "v1" && !byKey.has("skip.tail"), { keys: read.length, distinct: byKey.size });
+    check("the filtered batch costs one request per page of matching keys", requests === Math.ceil((matching + 1) / 1024), requests);
+    check("the filtered batch creates no consumer", after === before, { before, after });
+    check("a filter matching nothing is one request in a bucket past one page",
+      (await lastKvEntries(batch, "zzz.>")).length === 0);
+  }
+
+  // A connection that ends as the pass starts. nats.js ends its subscriptions first and closes only when its status
+  // listeners have ended, and every endpoint has one. A subscription made in between is accepted and never ended.
+  // Once the connection is closed or draining, starting to listen throws and leaves a heartbeat timer behind.
+  for (const [when, end] of [
+    ["is closing", (conn: NatsConnection) => { void conn.close(); }],
+    ["is closed", (conn: NatsConnection) => conn.close()],
+    ["is draining", (conn: NatsConnection) => { void conn.drain(); }],
+  ] as const) {
+    const conn = await connect({ servers: SERVER });
+    void (async () => { for await (const _ of conn.status()); })();
+    const listening: ConsumerMessages[] = [];
+    let starts = 0;
+    const cut = withPushConsumer(await new Kvm(conn).open("shape_big"), (oc) => {
+      const info = oc.info.bind(oc), consume = oc.consume.bind(oc);
+      if (when !== "is closing") oc.info = async (cached) => { const known = await info(cached); await end(conn); return known; };
+      oc.consume = async (options) => {
+        starts++; // counted before the call: a start that throws still leaves its timer
+        if (when === "is closing") void end(conn);
+        const iter = await consume(options);
+        listening.push(iter);
+        return iter;
+      };
+      return oc;
+    });
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      liveKvEntries(cut).then((rows) => `returned ${rows.length} rows`, (e: unknown) => e),
+      new Promise((r) => { timer = setTimeout(() => r("still reading"), 10_000); }),
+    ]);
+    clearTimeout(timer);
+    check(`a pass that starts while its connection ${when} ends as an incomplete one`, outcome instanceof IncompleteKvScan, String(outcome));
+    check(`while its connection ${when}, ${when === "is closing" ? "it stops what it started" : "it starts nothing"}`,
+      starts === (when === "is closing" ? 1 : 0) && listening.length === starts && (await Promise.race([Promise.all(listening.map((iter) => iter.closed())), wait(1_000).then(() => "still listening")])) !== "still listening",
+      { starts, listening: listening.length });
   }
 
   await nc.close();

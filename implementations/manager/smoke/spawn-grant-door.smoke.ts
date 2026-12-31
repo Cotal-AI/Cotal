@@ -147,6 +147,7 @@ try {
   const wide = await spawn("reader");
   check("a served spawn wider than the spawner is refused at the door, naming the part", !wide.ok && /more than the spawner holds: allowSubscribe general/.test(wide.message), wide);
   check("the refusal says it did not run", wide.outcome === "not-executed", wide);
+  check("and it is a permission refusal, not a lifecycle block", wide.code === "permission-denied", wide);
   check("and allocates no seat", !seats().some((a) => a.name === "reader"), seats().map((a) => a.name));
   const inside = await spawn("inside");
   check("control: a served spawn inside the spawner's grant is accepted", inside.ok, inside);
@@ -160,6 +161,8 @@ try {
   const over = await spawn("overreach", { persona: { prompt: "x", allowSubscribe: ["general"] } });
   check("an inline record wider than the spawner is refused at the door, naming the part", !over.ok && /more than the spawner holds: allowSubscribe general/.test(over.message), over);
   check("the refusal says it did not run, and wrote no snapshot", over.outcome === "not-executed" && snapshots().length === 0, { over, snapshots: snapshots() });
+  const roleOver = await spawn("role_over", { persona: { prompt: "x", subscribe: [], role: "reviewer" } });
+  check("an inline role the spawner was not given is refused as a permission refusal", !roleOver.ok && roleOver.code === "permission-denied" && roleOver.outcome === "not-executed" && /more than the spawner holds: role reviewer/.test(roleOver.message), roleOver);
   const withConfig = await spawn("confused", { persona: record, config: join(root, ".cotal", "agents", "inside.md") });
   check("an inline record with config is refused at the door", !withConfig.ok && /takes no config, identity or manifest launch/.test(withConfig.message), withConfig);
   const withIdentity = await spawn("confused", { persona: record, identity: "someone" });

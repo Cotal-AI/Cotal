@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { executionBinding, executionLaunchBinding, executionDescriptorPath, executionLocation, executionRecord, executionSha256, executionShared, executionStore, protectedExecutionEntry, selectExecutionProgram, type ExecutionBinding, type ExecutionDescriptor } from "./cotal.js";
+import { executionBinding, executionLaunchBinding, executionDescriptorPath, executionLocation, executionRecord, executionSha256, executionShared, executionStore, leftGeneration, protectedExecutionEntry, replacedGeneration, selectExecutionProgram, type ExecutionBinding, type ExecutionDescriptor } from "./cotal.js";
 import { assertWritableExecutionDirectory, retainExecutionGeneration, type RetainedExecutionGeneration, writableExecutionStore, writeExecutionDescriptor } from "./execution-store.js";
 
 interface ExecutionTransaction {
@@ -78,9 +78,12 @@ export function publishExecutionTransaction(installed: string, path: string, res
   const meta = JSON.parse(manifest) as { name?: unknown; version?: unknown };
   if (meta.name !== "cotal-ai" || typeof meta.version !== "string") throw new Error("invalid execution publication manifest");
   const finalBinding: ExecutionBinding = { name: "cotal-ai", version: meta.version, bootstrapSha256: executionSha256(bootstrap) };
-  const descriptor: ExecutionDescriptor | null = restore ? record.previous.descriptor : {
-    v: 1, binding: finalBinding, ...(record.launchEntry ? { launch: executionLaunchBinding(installed, record.launchEntry) } : {}), generation: { id: record.target.id, version: record.target.version, inventorySha256: record.target.inventorySha256 },
+  const replaced = replacedGeneration(installed, record.previous.descriptor);
+  let descriptor: ExecutionDescriptor | null = restore ? record.previous.descriptor : {
+    v: 1, binding: finalBinding, ...(record.launchEntry ? { launch: executionLaunchBinding(installed, record.launchEntry) } : {}), generation: { id: record.target.id, version: record.target.version, inventorySha256: record.target.inventorySha256, platform: process.platform, arch: process.arch, abi: process.versions.modules },
+    ...(replaced ? { previous: { id: replaced.id, version: replaced.version, inventorySha256: replaced.inventorySha256 } } : {}),
   };
+  if (restore && descriptor) descriptor = refreshRestoredDescriptor(installed, descriptor, manifest, finalBinding);
   if (descriptor) {
     const transitional: ExecutionDescriptor = { ...descriptor, binding: current, bindings: [
       { ...current, bootstrapSha256: finalBinding.bootstrapSha256 }, finalBinding,
@@ -91,6 +94,25 @@ export function publishExecutionTransaction(installed: string, path: string, res
   if (descriptor) writeExecutionDescriptor(installed, descriptor);
   else rmSync(executionDescriptorPath(installed), { force: true });
   selectExecutionProgram(installed);
+}
+
+/** A package manager replacement between the journal and its restore changes the manifest the
+ *  restored descriptor names. Keep selecting the restored generation under the new package. */
+function refreshRestoredDescriptor(installed: string, descriptor: ExecutionDescriptor, manifest: string, restored: ExecutionBinding): ExecutionDescriptor {
+  const root = realpathSync.native(installed), manifestPath = join(root, "package.json");
+  const currentManifest = readFileSync(manifestPath, "utf8");
+  const launch = descriptor.launch, info = lstatSync(manifestPath, { bigint: true });
+  const replaced = currentManifest !== manifest || (launch !== undefined && (
+    String(info.dev) !== launch.dev || String(info.ino) !== launch.ino));
+  if (!replaced) return descriptor;
+  const meta = JSON.parse(currentManifest) as { name?: unknown; version?: unknown };
+  if (meta.name !== "cotal-ai" || typeof meta.version !== "string" || !meta.version) throw new Error("invalid installed execution manifest");
+  const { bindings: _, ...rest } = descriptor;
+  return {
+    ...rest,
+    binding: { name: "cotal-ai", version: meta.version, bootstrapSha256: restored.bootstrapSha256 },
+    ...(launch ? { launch: executionLaunchBinding(installed, launch.entry) } : {}),
+  };
 }
 
 export function completeExecutionTransaction(installed: string, path: string): void {
@@ -111,16 +133,19 @@ export function executionStagingPrefix(installed: string): string {
 export function repairExecutionInstallModes(installed: string, repair: () => number): number {
   const selected = selectExecutionProgram(installed);
   const descriptor = selected.retained ? executionRecord(executionDescriptorPath(installed)) as ExecutionDescriptor : undefined;
-  const before = descriptor?.launch && (descriptor.launch.path === join(realpathSync.native(installed), "package.json")
-    ? executionLaunchBinding(installed, descriptor.launch.entry).ctime : descriptor.launch.ctime);
+  const canonicalManifest = join(realpathSync.native(installed), "package.json");
+  const beforeBinding = descriptor?.launch ? executionLaunchBinding(installed, descriptor.launch.entry) : undefined;
+  const before = beforeBinding && (beforeBinding.path === canonicalManifest ? beforeBinding.ctime : descriptor!.launch!.ctime);
   const changed = repair();
-  if (descriptor?.launch) {
+  if (descriptor?.launch && beforeBinding) {
     const launch = executionLaunchBinding(installed, descriptor.launch.entry);
-    const { ctime: _, ...previous } = descriptor.launch;
+    const { ctime: _, ...previous } = beforeBinding;
     const { ctime: after, ...current } = launch;
     if (JSON.stringify(previous) !== JSON.stringify(current)) throw new Error("execution launch route changed during permission repair");
-    if (before !== after) {
-      if (!changed) throw new Error("execution launch route changed without a permission repair");
+    const migrated = descriptor.launch.entry !== launch.entry || descriptor.launch.path !== launch.path;
+    if (migrated || before !== after) {
+      if (!migrated && !changed) throw new Error("execution launch route changed without a permission repair");
+      if (selectExecutionProgram(installed).root !== selected.root) throw new Error("selected execution changed during permission repair");
       writeExecutionDescriptor(installed, { ...descriptor, launch });
     }
     if (selectExecutionProgram(installed).root !== selected.root) throw new Error("selected execution changed during permission repair");
@@ -140,6 +165,10 @@ export function retireSupersededExecutionDescriptor(installed: string): boolean 
   }
   const selected = selectExecutionProgram(installed);
   if (selected.retained) return false;
+  // A generation the start guard left also selects the installed tree. Its descriptor stays: a published
+  // bootstrap with no descriptor is refused, and the descriptor is what names the generation to ignore.
+  const descriptor = executionRecord(descriptorPath) as ExecutionDescriptor;
+  if (leftGeneration(installed, descriptor.generation.id)) return false;
   rmSync(descriptorPath, { force: true });
   return true;
 }

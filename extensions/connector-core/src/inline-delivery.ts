@@ -1,6 +1,8 @@
+import type { AttentionMode } from "@cotal-ai/core";
+import { wakesForAttention } from "./agent-inbox-model.js";
 import type { InboxItem, MeshAgent } from "./agent.js";
 import { formatInjection } from "./control.js";
-import { fmtDeliveryItem } from "./framing.js";
+import { fmtDeliveryItem, injectedItem } from "./framing.js";
 
 /** Whole messages for a host that can confirm native admission. No receive keys cross the host API. */
 export interface InlineDeliveryPayload {
@@ -11,7 +13,8 @@ export interface InlineDeliveryPayload {
 
 export interface InlineDeliveryBatch {
   payload: InlineDeliveryPayload;
-  /** Recheck before admission: an explicit inbox read or attention change may have superseded it. */
+  /** Recheck before admission: a read may have cleared the held deliveries, or the agent may be stopping.
+   *  Attention changes do not withdraw a handoff already in progress. */
   current(): boolean;
   /** Release every hold; only a successful native admission commits the exact offered deliveries. */
   settle(delivered: boolean): void;
@@ -28,6 +31,8 @@ export function prepareInlineDelivery(agent: Source, options: {
   fits(payload: InlineDeliveryPayload): boolean;
   maxItemCodePoints?: number;
   maxItems?: number;
+  /** Limit new offers to items that can wake the session under this attention mode. */
+  wakeAttention?: AttentionMode;
 }): InlineDeliveryBatch | undefined {
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(options.connectionId)) throw new Error("invalid inline connection identity");
   const maxItem = options.maxItemCodePoints ?? 1_024;
@@ -51,7 +56,8 @@ export function prepareInlineDelivery(agent: Source, options: {
   };
   for (const item of pending) {
     if (selected.length >= maxItems) break;
-    if (agent.isInFlight(item.recvKey) || Array.from(fmtDeliveryItem(item)).length > maxItem) continue;
+    if (options.wakeAttention !== undefined && !wakesForAttention(item, options.wakeAttention)) continue;
+    if (agent.isInFlight(item.recvKey) || Array.from(fmtDeliveryItem(injectedItem(item))).length > maxItem) continue;
     const candidate = [...selected, { ...item }];
     if (options.fits(render(candidate))) selected.push(candidate[candidate.length - 1]!);
   }

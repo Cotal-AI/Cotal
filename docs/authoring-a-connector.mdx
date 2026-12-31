@@ -41,6 +41,10 @@ Set `supportsLaunchValidation: true` if `buildLaunch` can validate arguments wit
 When `opts.validateOnly` is true, run the same argument checks but create no launch files or session state.
 Return `{ command: "", args: [] }` after validation. The CLI uses this mode before provisioning
 and when previewing a direct launch. The returned spec is not executed.
+For preparation that can block the Manager, such as copying a transcript, provide an optional
+`buildManagedLaunch(opts)` that awaits the work outside the Manager's event loop. It takes the same
+input, honors `validateOnly`, and returns a `LaunchSpec` or a promise for it. Direct launchers still
+call `buildLaunch`.
 The resulting process must connect to the broker with the supplied identity and expose the mesh integration inside the agent application.
 Starting an ordinary application process alone does not join it to the mesh.
 
@@ -49,7 +53,7 @@ It carries the space, identity, credentials, channel access, persona path, model
 Forward the required identity and access fields without widening them.
 Read the complete field contracts in [`connector.ts`](../packages/core/src/connector.ts).
 
-Render `model` and `variant` as supplied.
+Render `model`, `variant` and `modes` as supplied.
 The launcher has already applied explicit flags over the persona's fields and refused whitespace-only values.
 Do not read those values again from the persona file, which may have changed.
 Read that file only for the persona text.
@@ -57,15 +61,26 @@ Read that file only for the persona text.
 Throw when the application cannot honor a launch option.
 The caller reports the thrown value's `message`, or its text representation when no message exists.
 
+### Apply an agent's skill selection
+
+Use the selection supplied in `LaunchOpts.skills`. Keep managed skills in the agent's own folders and leave personal skills alone. The shared `SkillSync` watches the selection and reads the application's list back. Supply an idle check, an apply function and a list function. Wait for `settle()` before starting a turn. If the application cannot apply the change while it runs, throw `SkillsNeedRestart`, and the report asks for a restart of the agent. See [Skills and Operating Models](skills-and-operating-models.mdx).
+
 ### Declare supported features
 
 Declare only the features your connector implements:
 
-- Set `supportsPrompt`, `supportsModelVariant`, or `supportsResume` only when the application can honor that request.
+- Set `supportsPrompt`, `supportsModelVariant`, `supportsModes`, or `supportsResume` only when the application can honor that request.
   Unsupported requests are refused before provisioning.
   Resume creates a new session from the source transcript and leaves the source unchanged.
+- Set `supportsAskPermissions` when the connector can launch the application in its mode that asks before it uses a tool.
+  The launch then carries `askPermissions: true`, and the session reads `config.askPermissions` from its launch material.
+  Serve the application's prompts on the agent endpoint and declare `prompts` as well, so a client can answer them.
+- Set `supportsReasoningEvents` when the connector's event mapper can publish the model's reasoning as `REASONING_*` events.
+  The session reads `config.reasoningEvents` and publishes reasoning only when it is true.
 - Set `interruptKey` to the bytes of the key that stops the application's live turn, such as `"\x1b"` for Escape.
   The manager's `interrupt` command writes it into the seat's terminal. Declare it only after a live check shows the key ending a turn.
+- Declare nothing for the agent endpoint's `interrupt`, `turn`, images and `usage`.
+  Each seat's presence says which of them it serves now, derived from the dispatcher its session hands `MeshAgent` ([agent commands](connector-runtime-reference.mdx#agent-commands)).
 - Use `supportsSessionContinuation` for recovery of the same meshed session after a process restart.
   Use `supportsSessionReopen` only when an existing named session can be reopened without creating a replacement.
   Set `supportsFreshStart` when a launch without a session handle creates a new session.
@@ -73,8 +88,32 @@ Declare only the features your connector implements:
   Connection changes are refused when the connector cannot announce the resulting list.
 - Implement `resumeTranscript` if the CLI can locate and carry a source transcript from another host.
 - List external executables in `requires` so preflight can report a missing command before launch.
+- Implement `launchUnavailable(opts)` to return a host-specific refusal, or `undefined` when the launch is supported.
+  Take no action and write nothing. A defined `opts.cwd` means a supervised Manager launch.
+  `buildLaunch` must refuse the same conditions even if the caller skips preflight.
+- Implement `launchObstacle(found)` when something on the computer can keep agents of this type from starting with the options that Cotal uses by itself. It may answer with a promise. `found` names the programs that Cotal found.
+  The desktop app shows its `reason` before the person starts an agent. It asks only a connector that declares `setup`, once Cotal has set up its connectors. Name the `setting` only when the system itself said that it is in the way. Without it, the app shows the `reason` alone. A `command` for an administrator is shown only from Cotal's own connectors, and the app never runs it.
+  It reads for the current account and changes nothing. No answer is no permission, so `launchUnavailable` and `buildLaunch` still decide.
+- Declare `install` so the desktop app can install what `requires` names for the person.
+  It is data: the application's `title` and `maker`, and for each of `darwin`, `linux` and `win32` the maker's https installer `script`, the `shell` a POSIX script is piped to, documented `env` for a run without a terminal, the `binDir` it installs into (`~/…` with folder names made of letters, digits, `.`, `_` and `-`, or `%LOCALAPPDATA%\…`, `%APPDATA%\…`, `%USERPROFILE%\…`) and any executables it `needs` first.
+  Add `signIn` with a `status` command that exits 0 when signed in and a `login` command that signs in through the browser, each starting with an executable from `requires`.
+  The app builds every command from these fields, and `ext add` refuses a declaration that does not check out.
 - Implement `listModels` if the application provides a model catalog.
   If an installation cannot provide one, return a catalog with `models: []` and an `unavailable` reason.
+  The Manager passes the boot `resolvedBinaries` and the `spawn.env` names a launch would receive as `envAllow`.
+  A read that runs the application builds its environment from them as `buildLaunch` does, so it lists the models a seat reaches.
+  List on each model only the `variants` and `modes` the application offers for the logged-in account.
+  Set `defaultVariant` to the variant it runs when a launch names none, and `isDefault` on the one model it runs when a launch names no model.
+  A mode is a `toggle` with a boolean `default`, or a `choice` with `options` and the default option's id.
+  When the model offers a mode that the account cannot use, list it with `unavailable` set to the application's own reason, so a launcher can show it disabled.
+  The manager refuses a variant or mode a launch names that the model's row does not list, and a launch that turns an unavailable mode on, with its reason. Setting such a mode off, `false` or the choice's default, launches.
+  It also refuses a model the catalog lists neither as a row's `id` nor among its `aliases`, so list in `aliases` the other values the application takes for that row.
+  Set `incomplete` with a reason when the application also runs models the list does not show, such as whatever a custom endpoint serves; a launch that names only such a model is then left to the application.
+- Implement `resolveModel` if the application takes model values that no list can hold, such as aliases or other spellings.
+  Ask the application which model it runs for the value, and answer with that model's id, or with the value as given when it does not know it.
+  The manager asks only for a value the catalog does not list as named, passes the same options as `listModels`, and checks the launch against the row of the answer.
+  It keeps the last catalog it read, from a `models` read or an earlier launch, and checks each launch against it, so only a launch that finds none kept waits on `listModels`.
+  A catalog with two default models, a default that is not among its own values, or an empty `unavailable` reason is reported as unreadable.
 - Use `setup` and `pluginRoot` for connector-owned installation support when needed.
   Use `launchHint` to describe what an operator sees after a direct foreground launch.
 - Set a positive safe-integer `readinessTimeoutMs` if bootstrap needs a different bound from the manager's default.
@@ -89,6 +128,41 @@ See the [connector interface](../packages/core/src/connector.ts) for every optio
 
 Implement `waitsForOperator(launchOptions)` when a launch option opens an operator screen before the session can join.
 Return its screen name. The manager then reports readiness once the process runs, so the operator can attach and answer.
+
+Implement `seatModes()` when the connector runs its harness in more than one way, chosen by `launchOptions["seat-mode"]`.
+Return `{ id, label }` rows, the default first, with ids of `[a-z0-9-]`.
+The manager refuses a value the list does not hold before anything is provisioned, and any value but the first on a runtime other than the local `pty` child.
+`buildLaunch` receives the value unchanged, consumes it and must refuse one it does not take.
+
+Implement `sessions.list({ cwd, resolvedBinaries, envAllow })` when the connector sets `supportsResume` or `supportsSnapshotFork` and its harness keeps saved sessions a launch can fork.
+Without it, `harness-sessions` cannot list the connector's saved store.
+Return `{ supported: true, store, sessions }` with only the sessions saved for that directory, newest first, as `{ id, title, updatedAt?, revision, state }`, or `{ supported: false, reason }`.
+`store` names the native store the listing read: the same string each time the same store is read, and a different one for another profile, home or configuration directory.
+`revision` changes on any write to that saved record.
+Neither leaves the Manager's host.
+A title is shown to callers, so it must not carry the session id, a path or transcript text; the manager replaces one that shows the id, the directory, the store or the home directory.
+A rejection's text and the `reason` go to the manager's log, never to a caller.
+Start no model and change no saved state.
+The manager hands callers an opaque handle for each `id` and calls `list` again before it forks one, so another store, a changed `revision` or a changed `updatedAt` refuses the launch.
+For a redeemed handle, `buildLaunch` receives the native session ID as `resume`, the host-only flag `resumeFromHandle: true`, and the approved `resumeSource` with `cwd`, `store` and `revision`.
+If `buildLaunch` cannot read the store itself, also implement `sessions.capture({ cwd, id, store, revision })`. It returns the listed session's bytes at that store and revision, up to 2 MiB, and rejects when either changed. The manager calls it when it redeems the handle and passes the bytes to `buildLaunch` as `resumeSource.snapshot`. The launch checks them against `revision` and stages them as it stages a live source. After it does, the seat's record keeps no source ID.
+Use the flag to reject options that would change the selected session or store or avoid forking. Use `resumeSource` to check the source in the read that copies the transcript when the harness supports that check.
+Do not accept the flag or source from a caller or persist them in launch state. If the connector declares `supportsLaunchValidation`, the manager checks launch options with `validateOnly` before provisioning the seat.
+A connector that can recover its own fork can return an opaque `resumeRecordSource`. The fork record uses that reference as its `source`. The Manager shows and preserves the reference in place of the original session ID. When it passes the reference back as `resume`, open only the retained copy and refuse if it is gone.
+For a live source, declare `supportsSnapshotFork` and serve `fork-source` on the per-launch authenticated local control socket. Report the exact runtime and native session with the export digest. Return bytes only for a matching digest, and never expose the digest or bytes on the mesh. The destination must check the snapshot and fork it independently. Keep `supportsResume` unset if the connector still refuses raw-ID resumes. Such a connector can still declare `sessions`: the Manager then lists its saved rows, and a launch receives a listed row only through its handle.
+
+To let a saved session move to another computer, implement `sessions.exportFile` and `sessions.readReceived`, and declare `supportsFileSnapshotFork`.
+`exportFile({ cwd, id, store, revision, fd, begin, signal })` writes the listed session byte for byte to `fd` and answers its size and SHA-256. Call `begin(size)` before the first byte. Reject when the session changed. Give each listed session its `size` in bytes. The target is told that size and refuses a file of another one. The size stays on the Manager's host until its person asks for it.
+`readReceived({ fd, size, signal })` reads a file that another computer sent. Reject one that is not a whole session of your harness, and never shorten it. Answer its session ID, a `revision` to check the file against at launch, and the folder it was recorded in.
+The launch then receives that open file as `resumeSource.snapshotFile`, with a `store` that starts with `received:`. Take the folder, permission mode, tools and settings from the launch, not from a line of the file.
+See [a saved session from another computer](control-discovery.mdx#session-transfer).
+
+A connector supporting the local file form declares `supportsFileSnapshotFork`. With `file: true`
+the seat offers the revision and byte count. With a matching revision and the Manager's local
+capture name it publishes the complete snapshot privately and returns the same proof, without
+inline bytes. The Manager passes the verified open descriptor as `resumeSource.snapshotFile` and
+closes it when the launch finishes. Older peers keep the bounded 2 MiB inline form.
+See [saved sessions before launch](control-discovery.mdx#harness-sessions).
 
 ## Keep launch files private [#private-launch-files]
 
@@ -170,6 +244,15 @@ reaches the child in `COTAL_CONTROL_SOCKET`. The key and version reach it in the
 (`controlKey` and `controlVersion`), never in command arguments. A connector's `buildLaunch` returns
 the endpoint as `LaunchSpec.control`, and the Manager keeps it in memory for its stop and session
 calls. The Hermes launcher mints its own endpoint for its sidecar and gateway and returns none.
+
+A connector that reports `retryAfterManagerRecovery: true` in its local `version` reply accepts
+`{"op":"retry-after-manager-recovery"}` on that same endpoint. The Manager sends this hint to its
+own local launches when its broker connection returns. The request carries no other fields and
+gives no access. The agent may then try once before its wait is over: its next broker connection, or
+a token renewal that got no answer at all. The waits before later tries stay as long as they were.
+The agent ignores the hint when it is stopped, when its run has ended, after a refused credential,
+and while the exchange has asked it to wait. A connector that does not report the operation keeps
+its own retry schedule.
 
 Off Windows each launch's socket sits in a directory of its own, `cotal-ctl-<id>` under the temp
 directory, where `<id>` is derived from the key. The launcher creates the directory with mode `0700`
@@ -287,6 +370,9 @@ A package manifest can have this shape:
 ```
 
 Replace `<compatible-core-range>` with the version range your connector supports.
+For local and third-party packages, `cotal ext add` refuses an invalid range or one that excludes the
+bundled core before it imports your connector. Marking the peer optional does not skip the check.
+`*` allows any core version.
 Ship every file needed to import and run it.
 
 The installer links `@cotal-ai/*` peers to the binary's copies.
@@ -319,7 +405,7 @@ cotal ext remove @you/cotal-connector-myagent
 
 To choose it by default, set `COTAL_DEFAULT_AGENT=myagent`.
 An explicit launch option or persona pin still takes precedence.
-See [connector selection](connectors.mdx#choose-the-connector-for-a-launch) for caller and manager defaults.
+See [connector selection](connector-runtime-reference.mdx) for caller and manager defaults.
 Custom connectors use the same lazy materialization path as first-party connectors in CLI and manager launches.
 
 For a runtime that hosts processes, such as tmux, implement the separate `Runtime` contract.

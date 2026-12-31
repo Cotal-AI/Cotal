@@ -7,12 +7,6 @@
 .dark { --color-fd-primary: #fff383; }
 body { font-family: Arial, Helvetica, sans-serif; }
 
-.cotal-layout-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
 :is(#nd-sidebar, #nd-sidebar-mobile) [data-radix-scroll-area-viewport] p {
   color: var(--color-fd-foreground);
   font-size: 13px;

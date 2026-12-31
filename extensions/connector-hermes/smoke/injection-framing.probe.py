@@ -57,6 +57,9 @@ _base.BasePlatformAdapter = BasePlatformAdapter
 _base.MessageEvent = MessageEvent
 _base.MessageType = MessageType
 _base.SendResult = SendResult
+_base.cache_image_from_bytes = lambda data, ext=".jpg": ""
+_session = types.ModuleType("gateway.session")
+_session.build_session_key = lambda source, **kw: ""
 
 _cfg = types.ModuleType("gateway.config")
 
@@ -79,6 +82,7 @@ sys.modules.update(
         "gateway.platforms": types.ModuleType("gateway.platforms"),
         "gateway.platforms.base": _base,
         "gateway.config": _cfg,
+        "gateway.session": _session,
     }
 )
 
@@ -135,6 +139,8 @@ CASES = {
                    "historical": True, "text": "@hermes old request"},
     # The honest baseline: whatever the rule costs, it must not cost this.
     "honest": {"kind": "dm", "fromId": "m", "fromName": "Ada", "fromRole": "agent", "text": "just a normal message"},
+    "reply_excerpt": {"kind": "dm", "fromId": "m", "fromName": "Ada", "text": "It passed.",
+                      "replyExcerpt": '(your message at 2026-12-01T15:00:00.000Z: "Which deployment passed?")'},
     # A name that is only whitespace is not a name. The id is the participant.
     "blank_space": {"kind": "dm", "fromId": "local.blank", "fromName": " ", "text": "hello"},
     "blank_newline": {"kind": "dm", "fromId": "local.blank", "fromName": "\n", "text": "hello"},

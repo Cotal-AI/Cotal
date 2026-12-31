@@ -88,11 +88,21 @@ export function parseSentinel(text, { rows = true } = {}) {
       last = { cells: passed + failed, passed, failed, kind: "legacy" };
       continue;
     }
-    const suiteComplete = line.match(/^(?:SUITE COMPLETE:\s*)?(?:.*?:\s*)?(\d+) passed, (\d+) failed(?:(?:;|\s{2}).*)?$/);
+    // `, N not reached` is a THIRD COUNT, not prose, and it is admitted by name rather than by
+    // widening the trailing group. A suite that ends `7 passed, 0 failed, 0 not reached` used to
+    // match nothing here, mint no tally, and be recorded by the runner as having no sentinel at
+    // all, which reads as a failure and names no cause. Measured on `smoke:seat-hold`, green on
+    // every assertion. The count is carried rather than folded into `failed`, because an unreached
+    // cell is not a failed one and the runner says which it saw.
+    const suiteComplete = line.match(/^(?:SUITE COMPLETE:\s*)?(?:.*?:\s*)?(\d+) passed, (\d+) failed(?:, (\d+) not reached)?(?:(?:;|\s{2}).*)?$/);
     if (suiteComplete) {
       const passed = Number(suiteComplete[1]);
       const failed = Number(suiteComplete[2]);
-      last = { cells: passed + failed, passed, failed, kind: "legacy" };
+      // Absent when the banner states no such count, which is not the same as a banner stating
+      // zero: only the second one promises the suite reached every cell it has.
+      const notReached = suiteComplete[3] === undefined ? undefined : Number(suiteComplete[3]);
+      last = { cells: passed + failed + (notReached ?? 0), passed, failed, kind: "legacy",
+        ...(notReached === undefined ? {} : { notReached }) };
       continue;
     }
     const cellsGreen = line.match(/^(\d+) cells green$/);

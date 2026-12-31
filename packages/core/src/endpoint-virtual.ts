@@ -80,6 +80,7 @@ import {
   SERVICE_EXITED,
   SERVICE_RESTART_HISTORY_FIELD,
   SERVICE_RETIRED_MARK_FIELD,
+  SERVICE_SESSION_ANCHORS_FIELD,
   type ServiceStatus,
   type VirtualActivationPolicy,
 } from "./endpoint-service.js";
@@ -583,6 +584,11 @@ export async function noteInstanceRestart(
     state: escalated ? SERVICE_ESCALATED : SERVICE_EXITED,
     observedSpecRevision: prior?.observedSpecRevision ?? 0,
     [RESTART_HISTORY_FIELD]: pruned,
+    // The instance's session anchors are not this writer's to drop. writeServiceStatus copies the
+    // stored ones itself; they are named here so the retirement mark below, which rewrites this
+    // row directly, keeps them too.
+    ...(prior?.[SERVICE_SESSION_ANCHORS_FIELD] !== undefined && prior.epoch === args.epoch
+      ? { [SERVICE_SESSION_ANCHORS_FIELD]: prior[SERVICE_SESSION_ANCHORS_FIELD] } : {}),
   };
   const committedRevision = await writeServiceStatus(kv, {
     endpoint: args.endpoint,

@@ -18,8 +18,9 @@ cotal service show <name>
 cotal service add <name> --exec "<command>" [--cwd <dir>]
 cotal service add <name> --preset <preset> <preset-options>
 cotal service add <name> --file <definition.json>
-cotal service start <name> [<preset-options>] [--instance <id>|--new-instance] [--foreground] [--dry-run]
+cotal service start <name> [<preset-options>] [--instance <id>|--new-instance] [--idle-exit <seconds>] [--foreground] [--dry-run]
 cotal service stop <name> [--instance <id>] [--with-agents] [--yes|--dry-run]
+cotal service stop <name> [--instance <id>] --abandon-stop <request-id> --yes
 cotal service restart <name> [--instance <id>] [--with-agents] [--yes|--dry-run]
 cotal service status <name> [--instance <id>]
 cotal service logs <name> [--instance <id>] [--tail <n>] [--follow]
@@ -41,19 +42,28 @@ Every form takes `--json` except `start --foreground` without `--dry-run`.
 | `--instance <full-id>` | Select one instance by its full ID, not a prefix |
 | `--new-instance` | start: allocate another instance of a process definition |
 | `--foreground` | start: keep the process in this terminal |
+| `--idle-exit <seconds>` | start of the manager: stop it once it has held no agents for that long; this start only (see [manager](cli-maintenance.mdx#manager)) |
 | `--with-agents` | stop, restart: request the manager's native agent-stop policy |
+| `--abandon-stop <request-id>` | stop, with `--yes`: give up a stop the service never confirmed, once its process has exited (see [below](#service-abandon-stop)) |
 | `--dry-run` | start, stop, restart: preview the effect. install, uninstall: inspect the unit |
 | `-y, --yes` | stop, restart, remove, uninstall: confirm in a script |
 | `--tail <1..1000>` | logs: how many records to read (default 100) |
 | `--follow` | logs: keep reading |
+
+`service list` takes no definition name. If you supply one, the suggested list command keeps your space and output format.
+`service status` and `service logs` need a name. If you omit it or the name is unknown, the CLI suggests a listing in the same space and output format.
 
 A service is a saved definition in one space plus the instances started from it. Bare `service`
 lists every service you can name here with its state and the one command that moves it on: the
 built-in services (the presets), whether started or not, and the ones you added. For saved services,
 State shows the instance's recorded state, as `service status` does. If several instances have
 different recorded states, it lists each distinct state. An HTTP readiness deadline leaves `unknown`,
-even when the process is still running, and an exit before readiness leaves `failed`. These are recorded
-outcomes, not fresh readiness checks. The instance table shows the separate process observation.
+even when the process is still running, and an exit before readiness leaves `failed`. A foreground
+instance with a native stop, such as the manager, whose process exits without that stop also leaves
+`failed` with its exit code or signal. That happens after a crash, or after a SIGTERM sent to its
+whole process group, which the process acts on itself. The next `start` relaunches it, as it does
+after a background instance crashes. These are recorded outcomes, not fresh readiness checks. The instance table shows the separate process observation.
+For a stopped stack member, the suggested start command names the stack’s project folder and space so it works from another project.
 Next still names `status` while any instance's process is running, so a failed start that left a
 process does not suggest starting another. Nothing starts a
 dependency for you: starting the manager does not start its broker. A member of a controller stack,
@@ -64,6 +74,11 @@ stopped member refuses `LIFECYCLE_BLOCKED` before anything launches and names
 would leave its process running and the space unregistered. This restriction checks the saved
 adapter and the stack journal's membership. A process service you added with one of those names
 still uses its own `service start` and `service restart` commands.
+
+`service restart stack-broker --dry-run` refuses to restart a running controller broker on its own.
+It points to `cotal down --dry-run` in the stack's project folder and keeps `--json` or `--plain`
+if you requested it. That command previews only the stop part of a restart and changes nothing.
+
 When you pass `--space`, the service and manager commands that `service`, `service add` and
 `manager start` suggest name that space too, since a bare one run from another folder can act on
 another space.
@@ -73,14 +88,17 @@ from the preset's defaults and starts it; stderr says what it saved. A start pre
 adapter's foreground and multi-instance capabilities even before the definition is saved.
 The manager preset does not support `--new-instance`, so `cotal service start manager --help`
 omits it. Generic `cotal service start --help` lists it for services that support it.
+Named start help lists `--idle-exit` only for `manager` or a saved manager definition.
+When a preset option has the wrong numeric type or falls outside its range, the error gives the required type or bound without printing the supplied value.
+`cotal service start <preset> --help` shows the range each numeric option takes.
 A preset that needs something only you can give, such as the intake's keys, refuses with those flags
-named, and takes them on the start line. A default the space cannot fill yet, such as the `web`
-dashboard's `web.creds` on a space
-`cotal up` has not run on since it was added, refuses the same way: `cotal service start web --creds <file>`
-replaces it. A start refused before anything launched forgets the definition it saved. A preset name acts on the
+named, and takes them on the start line. If you gave `--new-instance`, the retry tells you to remove
+it before adding the missing flags. If the space lacks a preset file such as the dashboard's `web.creds`, the refusal names the file locally and shows how to inspect the intended project. To supply its file, add the named option to the original command and keep flags such as `--dry-run`. Preset options cannot accompany `--new-instance`; omit it only if you intend to configure a first start. A start refused before anything launched forgets the definition it saved. A preset name acts on the
 space's one service built on that preset, so after `cotal up` the name `delivery` reaches
 `stack-delivery`. The manager has its own [`manager`](cli-maintenance.mdx#manager) commands.
 A foreground start with `--dry-run --json` writes one preview envelope without launching a process.
+A process service start preview with `--idle-exit` exits 0, predicts no new instance, and warns you
+to remove `--idle-exit` and its value. The real start refuses with `USAGE_INVALID`.
 Other commands that take `--json` write one envelope, except `logs --follow --json`, which writes
 one record per line once it selects an instance. Without `--json`, a follow's last line says why
 it ended. If a saved service has no recorded instance, `logs` refuses
@@ -100,7 +118,7 @@ Keep the source and its options, including any `--space`, `--json` or `--plain` 
 
 In a new project, prepare the space first, then pass `--space` to save the definition there. A
 prepared project folder does not override the current space selection. Neither command starts a
-broker or the service.
+broker or the service. The suggested `svc show` and `svc start` commands name the space where the definition was saved, even when you omitted `--space`.
 
 ```bash
 cotal space create reviews-dev --root .
@@ -108,11 +126,12 @@ cotal service add reviews --space reviews-dev --exec "node /srv/reviews/server.m
 ```
 
 `--exec` splits its text into the program and its arguments as a shell quotes words, but runs no
-shell. Single and double quotes and backslashes work as in a terminal. A pipe, a redirection, a
-`;` or `&`, a variable, a glob or a `~` outside quotes refuses `USAGE_INVALID` (exit 1), because it
-would not mean here what it means in a terminal; for those, run a shell yourself with
-`--exec "sh -c '<command line>'"`. A bare program name is looked up on `PATH` as `add` saves it, and
-a relative path is saved as the absolute path it names in `--cwd`, which defaults to the folder you
+shell. It refuses an unquoted pipe, redirection, `;`, `&`, variable, glob or `~` with
+`USAGE_INVALID` (exit 1). It also refuses an unescaped dollar sign or backtick inside double quotes.
+To pass either character as text, put the argument in single quotes within the `--exec` value, or
+put a backslash before the character inside double quotes. To use shell operators or expansion, run
+a shell yourself with `--exec "sh -c '<command line>'"`. A bare program name is looked up on `PATH`
+as `add` saves it, and a relative path is saved as the absolute path it names in `--cwd`, which defaults to the folder you
 run `add` in. An explicit empty or whitespace-only `--cwd` refuses `USAGE_INVALID` (exit 1)
 before a definition is saved. Omit `--cwd` to use the directory you run `add` in, or pass
 `--cwd <dir>` to use another directory. The service is ready once its process runs. `--file` keeps the full definition shape
@@ -123,16 +142,17 @@ The presets built into the CLI are `auth-service`, `broker`, `delivery`, `exec-e
 and `@cotal-ai/web` extensions, which `cotal ext add <package>` installs. Bare `service` lists the
 presets this machine has, and a name it does not have is refused as `DEPENDENCY_UNAVAILABLE`.
 
-`cotal service add <name> --preset <preset> --help` lists a preset's options. An option the preset
-fills itself shows `(default: ...)`, such as the space's root for `--root` and `pty` for the
-manager's `--runtime`. A required option with no default is marked `(required)`, and an option that
+`cotal service add <name> --preset <preset> --help` lists a preset's options. So does
+`cotal help -- service add <name> --preset <preset>`. The `--` passes the preset flag to service help.
+An option the preset fills itself shows `(default: ...)`, such as the space's root for `--root` and
+`pty` for the manager's `--runtime`. A required option with no default is marked `(required)`, and an option that
 takes a path shows `<dir>`, `<file>` or `<path>`, and the broker's `--server` shows `<url>`. A `<dir>` or `<file>` option takes the absolute path
 of one that exists, and a relative one is refused. An option the service names in camelCase takes a
 dashed flag, so the broker's `logFile` is `--log-file <path>`, as `cotal up` spells it, and `add`
 takes it as `cotal up --log-file` does: a relative path is made absolute against the folder `add`
 runs in, and the file need not exist yet. When a preset refuses because required options are missing,
 it names them and any defaults the space cannot fill, such as the broker's `--server <url>` in a
-space with no registered broker. If you supplied other options, add just the missing flags to your
+space with no registered broker. For a broker preview, supply the intended broker address without starting a stack. If you supplied other options, add just the missing flags to your
 original command. Keep your supplied values, the selected `--space`, and flags such as `--json` or
 `--dry-run`. The refusal does not repeat the option values you entered.
 
@@ -196,6 +216,8 @@ points, every folder above that, and the folder a link is in must be writable on
 before anything launches or stops. An unsafe path refuses `PERMISSION_DENIED` (exit 2), and the
 refusal names each unsafe path and one remedy such as `chmod g-w <paths>`.
 
+If `add` cannot find a declared path, correct the program in `--exec` or the directory in `--cwd`. For `--file`, edit `launch.executable` or `launch.cwd` in the input file.
+
 `add` looks a bare executable name up on its own `PATH` once and saves the absolute path it finds,
 which its receipt shows as `Executable` and `--json` as `result.executable`. Every later `start`
 runs that file, whatever its own `PATH` is. A `PATH` with a relative or empty entry refuses that
@@ -211,6 +233,8 @@ remove it and add it again.
 before its process exists records the instance as failed. Its refusal names the cause, such as a
 space that is prepared but not started. `start` can then try again on the same instance, and
 `stop`, `remove` and `cotal down` find nothing to stop.
+
+Changing a running preset service's start options requires stopping it first. If you asked for a dry run, the refusal suggests a read-only preview of the stop. The suggested stop keeps the service's space and your `--plain` or `--json` output format.
 
 A definition starts only in the root it was added in. One a forgotten space of the same name left in
 another folder refuses `start`, `restart` and `install` `CONFLICT` (exit 2) before anything launches.
@@ -239,8 +263,8 @@ to correct.
 Ctrl-D or closed input at that question leaves the service unchanged and exits 0. When `stop`,
 `restart`, `remove` or `uninstall` cannot ask, it refuses and prints the command that confirms it,
 with `--space` and the `--instance` and `--with-agents` you gave, so that command acts on the same
-service. The `remove` confirmation and the `stop` and `restart` confirmations for a service without
-an installed unit also keep `--json` when requested. Without an
+service. The `remove` confirmation also keeps `--plain` or `--json` when requested. The `stop` and
+`restart` confirmations for a service without an installed unit keep `--plain` or `--json` when requested. Without an
 installed unit, a `restart` whose process is already gone stops nothing, so it does not ask. A
 start or stop that finds nothing to do says so and reports `no-op`. For a saved definition with no
 recorded instances, `stop` and `stop --dry-run` report `no-op` without asking for confirmation or
@@ -248,14 +272,18 @@ allocating an instance. An explicit `--instance` that does not belong to the ser
 with `TARGET_NOT_FOUND` (exit 2).
 With no recorded instance, `restart` without `--instance` also refuses with `TARGET_NOT_FOUND`.
 Its Next names `cotal service start <name> --space <space>` to create the first instance.
+For `restart --dry-run`, Next adds `--dry-run` and keeps `--json` or `--plain` when requested.
+Following that command previews the first start without allocating an instance or signalling a process.
 
 If a custom service name has no saved definition in the requested space, `service logs` and
 `service status` exit 2 and show how to list the saved definitions in that space.
 
 `service status <name>` reports `not started` and exits 0 for a saved definition with no recorded
 instances. It does not allocate an instance or start a process. With `--json`, the result has
-`recordedState: "not started"` and `instanceId: null`. If `--instance <id>` names an instance that
-does not belong to that service, `status` refuses with `TARGET_NOT_FOUND` (exit 2).
+`recordedState: "not started"` and `instanceId: null`. For a saved definition, `status` and `logs`
+refuse an explicit instance ID that does not belong to it with `TARGET_NOT_FOUND` (exit 2).
+The refusal names the definition and requested ID and points to `cotal service --space <space> --json`
+for the full IDs in that space.
 
 `status` names the file a running instance's process executes, as the kernel reports it, so the
 `stack-broker` row shows which `nats-server` serves the stack. `--json` carries it as `executable`.
@@ -269,29 +297,50 @@ output is kept.
 those instances' logs and sidecar receipts, lists each log file it deleted, and removes the
 space's service folder when no definitions or instance records remain.
 With `--instance <id>` it forgets only that stopped instance record and its sidecar receipts, and keeps the definition,
-its other instances and its logs. A command that names no instance while several records exist refuses
-`TARGET_AMBIGUOUS`; its Next lists each instance with its state and the `remove --instance` command
-for each stopped one, so a finished record stops blocking the bare form. A `start` that selects a
+its other instances and its logs.
+
+A command that names no instance while several records exist refuses
+`TARGET_AMBIGUOUS`. Pass the ID of the instance you want. To forget a stopped record instead,
+choose its `remove --instance` command. Each command applies to one record. A `start` that selects a
 record of an earlier revision of its definition, as a definition moved aside and added again leaves,
 refuses `CONFLICT` (exit 2) and launches nothing. Its Next names
 `cotal service remove <name> --instance <id> --space <space> --yes` and then `start` again, after a
 `cotal service stop` of that instance when it still runs. A controller stack's
 member definitions and records are not removed this way, since its `up` and `down` read them:
-`remove` refuses `UNSUPPORTED`, exit 2, and names `cotal down --yes`, then `cotal space forget <space>`,
-which removes them with the space.
+`remove` refuses `UNSUPPORTED`, exit 2. Its Next gives a `service show` command that reads the
+definition in the selected space without changing it. If you intend to retire the whole stack,
+run `cotal down --space <space> --yes` from its owning folder, then `cotal space forget <space>`
+to remove the stopped definitions and records with the space.
 
 `install` writes an owned systemd user unit for a saved direct-process definition with no
 `envRefs` or `credentialRef`, and enables it without starting it. It is Linux only. `uninstall`
 removes that unit. A preset is not installed as a unit in this release, the manager included:
 `install` of one refuses `UNSUPPORTED`, allocates nothing, and for a preset that runs in the
 foreground names the `ExecStart=` line, `cotal service start <name> --foreground`, for a unit of
-your own.
+your own. With `--dry-run`, the refusal points to the saved definitions in the requested space and keeps the output format. Following that advice starts nothing.
 
 The sections [Local service definitions](#local-service-definitions),
 [Service presets](#service-presets) and
 [Owned process services](cli-processes.mdx#owned-process-services)
 describe each preset and the process driver in detail.
 
+
+### Give up a manager stop that never finished [#service-abandon-stop]
+
+A manager started on its own that is killed before it confirms its stop leaves that stop
+unconfirmed. `start`, `stop`, `restart` and `remove` then refuse that instance. The refusal names the stop's
+request ID and the command that gives it up:
+
+```bash
+cotal service stop manager --instance <id> --space <space> --abandon-stop <request-id> --yes
+```
+
+The command refuses `LIFECYCLE_BLOCKED` while the manager or the command that sent the stop still runs, and
+`TARGET_NOT_FOUND` for an ID the instance does not retain. Otherwise it removes the request, records the
+instance `failed` and warns `STOP_ABANDONED`, and the next `start` launches the manager again. It does not
+confirm that the manager stopped or released its agents' seats, and a seat that runs outside the manager
+process may still run. To give up a stack member's stop, use
+[`cotal down --abandon-stop`](cli-startup-reference.mdx#up).
 
 ## Local service definitions [#local-service-definitions]
 
@@ -303,8 +352,9 @@ process observations and each recorded supervisor; a record count is not a count
 Retained native install, uninstall and unit-action attempts appear with their full instance ID,
 step, position and whether an instance record still exists. They mark the inventory partial:
 a submitted or unknown step may have changed the original unit even if its instance record
-is absent. A legacy PID record is not adopted into the new instance controller. Unreadable
-component records make the inventory partial. Reads do not start, repair or install a service.
+is absent. A legacy PID record is not adopted into the new instance controller. When `manager start` or `manager status` checks that record, an empty or malformed PID does not establish a running Manager. If the PID identifies a different live program, the command refuses instead of reporting that program as the Manager. Leave the record and process in place until you establish ownership.
+A saved Manager service also refuses to launch if its PID record cannot be checked. It reports `PERMISSION_DENIED` when the account cannot read the record, and `SCHEMA_INVALID` when a directory occupies the PID file location. No child is launched in either case.
+Unreadable component records make the inventory partial. Reads do not start, repair or install a service. The inventory's suggested commands name the space you inspected, even if you selected it without `--space`.
 
 `service add <name> --file <definition.json>` imports the version-1 service object described under
 [Adding a service](#adding-a-service). A declared preset uses
@@ -327,9 +377,12 @@ are not publisher signatures or a proof of every executable file. No remote sche
 `service show <name>` reads declared policy, not live state. Public reports omit argument bodies,
 adapter option values and credential contents. Missing launch paths do not prevent reading the
 saved declaration. Records live under the workstation store's case-safe per-space service path.
-If no definition has that name, `show` refuses with `TARGET_NOT_FOUND` (exit 2) and suggests
-`cotal service --space <space>` for the space it checked.
+If no definition has that name, `show` and `remove` refuse with `TARGET_NOT_FOUND` (exit 2) and suggest
+an inventory command for the same space. You can run the terminal suggestion from another folder even if `cotal` is not on PATH. The command keeps the requested output format.
 
+If the space itself is unknown, the suggested command lists local spaces in the requested output format. It runs from another folder without a global CLI installation and does not change any service.
+
+Adding a definition with an existing name refuses to overwrite it. The suggested removal command keeps the space and the requested output format.
 `service remove <name> --yes` removes the unchanged definition and its stopped instances' records
 and sidecar receipts, and deletes each removed instance's log file and rotated `<log>.1` file.
 Interactive removal defaults to keeping them. Unknown or foreign instance custody makes removal refuse.
@@ -352,10 +405,13 @@ Use `service add <name> --preset <preset> --help` for that preset's option flags
 help and completion derive those flags from the adapter's closed schema. Boolean options have
 positive and negative forms; a pair refuses. A boolean whose schema admits only true, such as an
 explicit intent, has only the positive form. Numeric and complex options use JSON syntax.
-Use `cotal service start <preset> --help` for start options. Use `--no-open` with
-`cotal service start web` or when starting a dashboard saved under a custom name.
+Use `cotal service start <preset> --help` for start options. To keep flags from an existing
+start command, pass its words after `cotal help --`. Flags can precede the verb or the preset,
+as in `cotal help -- service --space reviews-dev start broker --config ./nats.conf`.
+Use `--no-open` with `cotal service start web` or when starting a dashboard saved under a custom name.
+Start help lists `--no-open` for either name. For a saved dashboard in another space, pass `--space <s>` to select it.
 A preset no registered or installed provider declares refuses by name; for `web` the refusal
-names `cotal ext add @cotal-ai/web`.
+names `cotal ext add @cotal-ai/web`. If a start preview cannot find the service definition, its next step lists saved definitions in the same space and output format. It does not ask you to install or start anything.
 Options that collide with service/global flags require the file form. No preset is installed or
 provider code imported by help, completion, a guided question or definition creation.
 
@@ -453,6 +509,15 @@ A component needing the invoking caller must supply its supported native handoff
 operator identity. In particular, the web service does not receive the invoking caller's
 authority.
 
+The manager service also receives the [`spawn.env`](config-reference.mdx#launcher-variables) names that are
+set where it starts, read from the config the manager reads. No value is printed. A manager gives
+its seats their provider keys and `spawn.env` names from its own environment. So when
+`cotal manager start`, `cotal acp` or a controller stack's `cotal up` starts the manager, its seats
+get a provider key or harness folder from the environment only when `spawn.env` lists it. A name
+added to `spawn.env` later reaches seats once the manager starts again. A manager that `cotal up`
+starts on the [legacy launcher](cli-startup-reference.mdx#controller-startup) inherits the whole environment
+of `up`.
+
 
 ## Native auth service [#native-auth-service]
 
@@ -521,7 +586,7 @@ capability-gated local exchange and JWKS, and, when `--exchange-public-port` is 
 exchange/discovery face forwarded by an HTTPS reverse proxy. `--exchange-public-url` is the proxy URL
 advertised to clients; `--exchange-trusted-proxy` opts into last-hop `X-Forwarded-For` attribution.
 `--advertised-server` and `--agent-provisioning-url` set the broker address and agent-provisioning
-endpoint the public bundle advertises, as on [`up`](cli-startup.mdx#up). `--auth-timeout` is the broker's
+endpoint the public bundle advertises, as on [`up`](cli-startup-reference.mdx#up). `--auth-timeout` is the broker's
 `authorization { timeout }` in whole seconds, which the callout answers inside; give it the value the
 broker config renders, which `cotal up` passes from `--auth-timeout`.
 `cotal up --user-auth` starts and supervises the service for you, so you run it directly only to
@@ -531,8 +596,9 @@ and serves no HTTP, so it refuses `--port`, the public-face flags and `--service
 refuses to start in a space that admits service endpoints: one whose full service has ever run with
 them. It never writes `auth-service.json`, and
 it exits non-zero when it loses a store connection or the broker. Give it the same `--auth-timeout`
-as the full service, the value the broker config renders.
-See [callout replicas](identity-and-auth.mdx#per-user-authentication).
+as the full service, the value the broker config renders. The replica continues evicting ended
+terminal connections through delivery when the full service is down.
+See [callout replicas](identity-user-auth.mdx).
 
 `--callout-only --spaces` serves several spaces from one callout process, one lane each, and stands
 in for `--space`. The two are alternatives: naming both refuses. The manifest is a JSON file holding
@@ -559,7 +625,7 @@ and lists the ones it answers and the ones it retries, in manifest order:
 A refused space gets no lane in this process, so its connects are answered by its other members
 only. Open service-endpoint admission does not close, so keep such a space off this host's manifest:
 `admitsServiceEndpoints` from `@cotal-ai/auth` answers the check the lane makes
-([embedding](embedding.mdx#native-service-custody-guards)).
+([embedding](embedding-reference.mdx#native-service-custody-guards)).
 
 The host rereads the manifest when it changes on disk, on `SIGHUP`, and on a slow backstop interval,
 and opens or closes the difference. Write a replacement and rename it into place: a manifest that
@@ -567,10 +633,12 @@ does not read or parse whole is reported and the lanes already open are kept. A 
 store connection or the broker closes on its own and the other lanes keep answering; the host
 reopens it, retrying every 5 seconds while it fails.
 
-Multi-space hosts admit at most four lane opens at once. The ready line distinguishes `queued`
-spaces from failed spaces being retried and opens still running past their deadline. A queued
+Multi-space hosts admit at most four lane opens at once, and the next space starts as soon as one of
+the four settles. The ready line waits for the first four only, until each has settled or its
+30-second deadline has passed. It names the spaces whose open is running then as `still opening`, the
+ones waiting for a slot as `queued`, and the failed ones as `retrying`. A queued
 space's 30-second opening deadline starts only when its open begins. An overdue open keeps its
-slot until it settles; if all four are stuck, queued spaces wait. Each batch rereads the manifest,
+slot until it settles; if all four are stuck, queued spaces wait. Every admission rereads the manifest,
 so a queued removal never opens and a changed entry uses its current settings. Failed attempts
 return behind spaces still waiting for a first turn, after the existing 5-second retry wait.
 Authentication and connection budgets are unchanged.
@@ -583,7 +651,7 @@ from every manifest that names it and wait until each host's `<manifest>.applied
 you wrote; from then on no lane for that space is left in those processes. A lane that does not
 confirm its close holds the acknowledgment back, and the host retries that close every 5 seconds
 without opening the space again until it does. So does a space the manifest no longer names whose
-open is still running past its deadline: that open would come up as a lane after you were told
+open is still running: that open would come up as a lane after you were told
 there was none, so the host names the space and acknowledges nothing until the open has settled and
 any lane it brought up is closed. Other spaces keep serving, and queued spaces open as slots become
 available. A host writes
@@ -642,7 +710,7 @@ authority. It is auth-mode-only and single-instance (`--shard`/`--shards` accept
 daemon serves. `--creds` can start a daemon that already looks healthy, but production renewal is
 not that file alone: the manager and the daemon must address one credential store. On a stock split host with two project roots, a
 direct `deliver` is not an independent repair; keep the daemon under `cotal up` on the broker
-host, or inject the same store into both processes ([embedding](embedding.mdx#supervisor-signing-authority)).
+host, or inject the same store into both processes ([embedding](embedding-reference.mdx#supervisor-signing-authority)).
 Typed by hand on the workstation, `deliver` dials the broker recorded for `--space` in the mesh
 registry (a mismatching `--server` is refused before any dial, and a record for a different
 workspace root is refused outright); with no record for the space it falls back to the local mesh.
@@ -653,15 +721,25 @@ See the [delivery daemon](delivery-daemon.mdx).
 
 `deliver --spaces` serves several spaces from one delivery process, one lane each, and stands in for
 `--space`. It reads the same manifest file `auth-service --callout-only --spaces` reads, with the
-same refusals. Naming both `--space` and `--spaces` refuses, and so does `--spaces` without
-`--server`, because every lane dials that one broker. `--creds`, `--dev-mint`, `--shard`, `--shards`
-and `deliver pending` refuse with `--spaces`: each lane reads its own space's credential from the
-root, at the location `cotal up` writes it, and runs one shard. The root is `--root <dir>`, or the
+same refusals, and also its version 2 form: one object per space, `{"space": "<s>", "serve":
+["artifacts"]}`, where `serve` is that lane's `--serve`. A version 1 manifest serves no endpoint on any
+lane. Both are read by one parser, so a running host can be moved from one version to the other by
+rewriting the file. A version 2 entry in a version 1 file is refused by name. A lane whose `serve`
+changes is reopened alone; a `serve` that names an endpoint the daemon does not serve refuses that lane
+alone, at its open, as does an artifact store that refuses. A lane that serves `artifacts` resolves its
+store at its open and starts with the endpoint unbound. The host registers nothing itself: the
+endpoint binds once the space's signer holder registers it and asks the lane to adopt its credential,
+and renewals reach the lane the same way, as for `deliver --space --serve artifacts`. Naming both
+`--space` and `--spaces` refuses, and so does `--spaces` without `--server`, because every lane dials
+that one broker. `--creds`, `--dev-mint`, `--shard`, `--shards`, `--serve` and `deliver pending`
+refuse with `--spaces`: each lane reads its own space's credential from the root, at the location
+`cotal up` writes it, runs one shard, and serves what its manifest entry names. The root is `--root <dir>`, or the
 nearest `.cotal/` above the working directory, chosen once at start for every lane.
 
 A lane is the daemon `deliver --space` runs, with the same refusals, credential renewal, lease,
 broker watchdog, timer writer and membership feed, on its own connections. Its lines carry a
-`[<space>]` prefix. A lane writes no `.cotal/delivery.<key>.pid`, because that record is what
+`[<space>]` prefix except for the hourly connection report. The host writes one unprefixed report
+line per space per hour. A lane writes no `.cotal/delivery.<key>.pid`, because that record is what
 `cotal down` signals for one space, and signalling the host would stop every space it serves. The
 host is stopped by its supervisor: on SIGTERM or SIGINT it closes every lane, releasing each lease,
 and exits 0, or exits after 10 seconds when a lane cannot finish.
@@ -726,7 +804,7 @@ The label is the sender's claim and can name another agent; control characters a
 print as spaces. A name that is only whitespace is left out. When that card still has a role, the
 label uses the subject principal in its place. A card with neither a name nor a role adds no label.
 
-With `--json`, this spelling uses the [`cotal pending`](cli-messaging.mdx#pending) reader and
+With `--json`, this spelling uses the [`cotal pending`](cli-messaging-reference.mdx#pending) reader and
 returns one versioned receipt, with facts and candidate IDs in `result`. No plain candidate
 heading or lines follow it. A missing name or lifecycle durable returns a `refused` receipt with
 `TARGET_NOT_FOUND` (exit 2). The reader accepts `--limit` from 1 to 100 and a lifecycle-keyed
@@ -749,3 +827,49 @@ presence watch on `<name>` entirely, so `<name>` is required but only echoed in 
 ### Delivery process records [#delivery-process-records]
 
 See the [current command contract](cli-services.mdx#server-daemons) for this behavior.
+
+## artifacts store [#artifacts-store]
+
+```bash
+cotal artifacts store [show] [--space <name>] [--json|--plain]
+cotal artifacts store unbind [--space <name>] [-y|--yes] [--json|--plain]
+```
+
+Show where a space's [artifacts](artifacts.mdx#where-the-bytes-are-stored) are stored, or move the
+space back to the default store. Run it from the space's root on the broker host: it reads and writes
+the entries the delivery daemon reads there. A direct store is bound by whatever provisions the space,
+which writes its material and a record of the store's bind proof; this command writes no store
+material. A space that was prepared and never started has no artifacts yet, so `unbind` works there
+before its first `up`. An open space runs no delivery daemon and is refused `UNSUPPORTED`.
+
+| Subcommand | Description |
+|---|---|
+| `show` (default) | The binding (or `jetstream`, the default). For a direct store installed here, its settings as the store reads them, without a key. The last bind proof, its material kinds and whether the stored material is still the one it proved. A store's material kept from an earlier binding, an old generation left to remove, and what the delivery daemon reports when the mesh runs. Writes nothing. |
+| `unbind` | Remove the binding, so the space is on `jetstream` again. The direct store's material stays stored, unused, and `show` names whose it is. |
+
+No output, error or log carries a key, a key id, or any part of a store's material.
+
+`unbind` asks the delivery daemon what the space's artifact index holds, before the confirmation and
+again after it, and refuses while the store being left holds anything live (`CONFLICT`, exit 2). Only a
+daemon that is set to serve `artifacts` can answer: with the mesh down, or a daemon not set to, `unbind`
+refuses `LIFECYCLE_BLOCKED` (exit 2), except for a space that never started. An unanswered question
+is never taken as an empty index. It asks in a terminal and needs `--yes` otherwise. It holds the
+root's operation lock only while it writes.
+
+Nothing is restarted. `unbind` prints the command that applies the change: for a
+controller stack, `cotal service stop stack-delivery --space <space> --yes`, then
+`cotal up --root <root> --space <space>`; for an older single-folder root, `cotal down --yes`, then
+`cotal up --serve artifacts`; for a stopped space, the next `cotal up`.
+
+| Refusal | Code | Exit |
+|---|---|---|
+| No trust material at the root (a space registered from elsewhere) | `PERMISSION_DENIED` | 2 |
+| An open space | `UNSUPPORTED` | 2 |
+| The space's root does not exist | `TARGET_NOT_FOUND` | 2 |
+| A bad flag or subcommand | `USAGE_INVALID` | 1 |
+| The store being left holds live artifacts, or the index holds rows of two stores or lost its generation marker | `CONFLICT` | 2 |
+| The delivery daemon cannot say what the index holds | `LIFECYCLE_BLOCKED` | 2 |
+| Another operation holds the root | `LIFECYCLE_BLOCKED` | 2 |
+| No terminal to ask in and no `--yes` | `USAGE_INVALID` | 1 |
+
+`unbind` with no binding reports `outcome: "no-op"`.

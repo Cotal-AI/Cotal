@@ -1,0 +1,2 @@
+# No provisioned login of an authenticated space may create, update or publish to its display label stream; a real broker decides.
+smoke:display-label-census

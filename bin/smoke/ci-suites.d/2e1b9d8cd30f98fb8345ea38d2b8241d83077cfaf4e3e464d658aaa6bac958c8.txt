@@ -1,0 +1,3 @@
+# Claude Code agents holding one role: a turn keeps its role request until it ends, and a turn that fails, an agent
+# that goes away or one that is cut off leaves the request to the next agent.
+smoke:claude-role-hold

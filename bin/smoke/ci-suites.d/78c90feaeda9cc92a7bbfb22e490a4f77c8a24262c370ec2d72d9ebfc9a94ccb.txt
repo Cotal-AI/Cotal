@@ -1,0 +1,2 @@
+# Two processes that need the same new Cotal folder at the same moment: both get it, and a link or a file that appeared there is still refused.
+smoke:new-folder-at-once

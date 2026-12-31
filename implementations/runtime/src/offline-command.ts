@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, statSync, writeSync, type Stats } from "node:fs";
 import { hasDuplicateNames } from "@cotal-ai/core";
 import { dryRunOutcome, DurationError, Journal, journalEntryKeyString, LangErrors, parseDuration, validate, type SimScript } from "@cotal-ai/lang";
-import { codeSpan, CommandFailure, envelopeLine, exitCode, failureEnvelope, isCommandFailure, oneLine, presentationOf, recordOperationWarning, renderReport, shellPath, writeResult, type Report } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, envelopeLine, exitCode, failureEnvelope, isCommandFailure, oneLine, presentationOf, recordOperationContext, recordOperationWarning, renderReport, shellPath, writeResult, type Presentation, type Report } from "@cotal-ai/workspace";
 import { logLineText } from "./log-line.js";
 
 interface OfflineValues {
@@ -76,11 +76,24 @@ function scriptOf(file: string | undefined): SimScript {
   if (duplicate.duplicate) throw new CommandFailure("refused", "SCHEMA_INVALID", `the simulation results script ${file} names ${JSON.stringify(duplicate.name)} twice in one object`, {
     target: { file }, remedy: "keep each key once. To give a step multiple sequential results, put them in an array under its key",
   });
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new CommandFailure("refused", "SCHEMA_INVALID", "the simulation results script must be an object");
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    const actual = value === null ? "null" : Array.isArray(value) ? "an array" : `a ${typeof value}`;
+    throw new CommandFailure("refused", "SCHEMA_INVALID", `the simulation results script ${file} must be a top-level JSON object, not ${actual}`, {
+      target: { file }, remedy: `save a JSON results object in ${file} and rerun the simulation. Use {} if no scripted results are needed`,
+    });
+  }
   const script = value as Record<string, unknown>;
   const fields = new Set(["turns", "asks", "checkpoints", "events", "clock", "faults"]);
   for (const [key, item] of Object.entries(script)) {
-    if (!fields.has(key)) throw new CommandFailure("refused", "SCHEMA_INVALID", `unknown simulation script field '${key}'`);
+    if (!fields.has(key)) {
+      const plural = `${key}s`;
+      const name = JSON.stringify(key);
+      throw new CommandFailure("refused", "SCHEMA_INVALID", `unknown simulation script field ${name} in the simulation results script ${file}`, {
+        target: { file }, remedy: fields.has(plural)
+          ? `replace ${name} in ${file} with "${plural}", then rerun the simulation`
+          : `remove ${name} from ${file} or use a supported top-level key: ${[...fields].join(", ")}`,
+      });
+    }
     if (key === "faults" ? !Array.isArray(item) : !item || typeof item !== "object" || Array.isArray(item)) {
       const shape = key === "faults" ? "an array of fault objects" : key === "clock" ? "an object of clock settings"
         : `an object keyed by ${key === "checkpoints" ? "checkpoint" : "step"} name`;
@@ -93,7 +106,9 @@ function scriptOf(file: string | undefined): SimScript {
   const clock = script.clock as Record<string, unknown> | undefined;
   const start = clock?.start;
   if (start !== undefined && (typeof start !== "number" || !Number.isFinite(start)))
-    throw new CommandFailure("refused", "SCHEMA_INVALID", "clock.start must be a finite number in milliseconds", { target: { file } });
+    throw new CommandFailure("refused", "SCHEMA_INVALID", `clock.start in the simulation results script ${file} must be a finite number in milliseconds`, {
+      target: { file }, remedy: `set clock.start in ${file} to a JSON integer such as 0 (without quotes), then rerun the simulation`,
+    });
   // A start the clock cannot step from by whole milliseconds reports a successful simulation
   // with the delay lost: 9007199254740992 + 1ms rounds back to the start, so elapsedMs is 0.
   // Refuse it before simulation, naming the supported range.
@@ -119,7 +134,9 @@ function scriptOf(file: string | undefined): SimScript {
     } catch (error) {
       if (!(error instanceof DurationError)) throw error;
     }
-    throw new CommandFailure("refused", "SCHEMA_INVALID", `clock.${key} in the simulation results script ${file} must be a duration string such as "5m"`, { target: { file } });
+    throw new CommandFailure("refused", "SCHEMA_INVALID", `clock.${key} in the simulation results script ${file} must be a duration string such as "5m"`, {
+      target: { file }, remedy: `replace clock.${key} in ${file} with a quoted duration such as "5m", then rerun the simulation`,
+    });
   }
   for (const [index, fault] of ((script.faults ?? []) as unknown[]).entries()) {
     const problem = faultProblem(fault);
@@ -237,6 +254,53 @@ function callSites(ast: ReturnType<typeof validate>["ast"]): { call: string; lin
   return sites.sort((a, b) => a.offset - b.offset).map(({ call, line }) => ({ call, line }));
 }
 
+type AstNode = Record<string, unknown>;
+
+/** The lines on which a program itself asks that an agent may edit channel tags: a `spawn` whose
+ *  persona is written in the program, in the call or in a constant, and lists `tags` in its
+ *  `capabilities`. A saved persona's permissions are in its own file, which this does not read. A
+ *  program this version cannot parse has no lines; whether it may start is the Manager's answer. */
+export function channelTagRequests(source: string): number[] {
+  let ast: ReturnType<typeof validate>["ast"];
+  try { ast = validate(source).ast; }
+  catch (error) {
+    if (error instanceof LangErrors) return [];
+    throw error;
+  }
+  const nodes: AstNode[] = [];
+  const pending: unknown[] = [ast];
+  while (pending.length) {
+    const value = pending.pop();
+    if (!value || typeof value !== "object") continue;
+    if (!Array.isArray(value) && typeof (value as AstNode).type === "string") nodes.push(value as AstNode);
+    pending.push(...Object.values(value));
+  }
+  const named = (node: unknown, name: string): boolean => {
+    const { type, name: own, value } = node as AstNode;
+    return type === "Identifier" ? own === name : type === "Literal" && value === name;
+  };
+  const asks = (persona: unknown): boolean => {
+    const { type, properties } = persona as AstNode;
+    return type === "ObjectExpression" && (properties as AstNode[]).some((property) => {
+      const list = property.value as AstNode | undefined;
+      return property.type === "Property" && property.computed === false && named(property.key, "capabilities")
+        && list?.type === "ArrayExpression" && (list.elements as (AstNode | null)[]).some((item) => item?.type === "Literal" && item.value === "tags");
+    });
+  };
+  const constants = nodes.filter((node) => node.type === "VariableDeclarator" && node.init && asks(node.init)).map((node) => node.id as AstNode);
+  const lines = nodes.filter((node) => {
+    if (node.type !== "CallExpression" || !named(node.callee, "spawn")) return false;
+    const persona = (node.arguments as AstNode[])[0];
+    return persona !== undefined && (asks(persona) || (persona.type === "Identifier" && constants.some((id) => named(id, persona.name as string))));
+  }).map((node) => (node as unknown as { loc: { start: { line: number } } }).loc.start.line);
+  return [...new Set(lines)].sort((a, b) => a - b);
+}
+
+/** What a person reads before or after they start such a program. */
+export function channelTagRequestText(lines: readonly number[]): string {
+  return `Asks for channel tag edits for an agent, on line${lines.length === 1 ? "" : "s"} ${lines.join(", ")}. The agent gets them only if you can edit channel tags yourself.`;
+}
+
 /** A language error's message as its paragraphs: the first is its code and title, the second its
  *  cause, and a later one may start with "Fix: ". */
 function faultParts(error: unknown): { title: string; cause?: string; fix?: string } {
@@ -247,7 +311,7 @@ function faultParts(error: unknown): { title: string; cause?: string; fix?: stri
 
 /** Why a simulation did not complete. An L6xxx code is the simulator's: the script does not cover
  *  the program, and `target.step` names the step it stopped at. */
-function simulationFailure(error: unknown, file: string, journal: Journal, handler?: string): CommandFailure {
+function simulationFailure(error: unknown, file: string, journal: Journal, presentation: Presentation, handler?: string): CommandFailure {
   const code = (error as { code?: unknown }).code;
   const native = typeof code === "string" && /^L[0-9]+$/.test(code) ? code : undefined;
   const failed = journal.entries().findLast((e) => e.state === "settled" && e.status === "failed" && e.error?.code === native);
@@ -259,7 +323,7 @@ function simulationFailure(error: unknown, file: string, journal: Journal, handl
   // only showing the result object. When a results file was passed, it names that file.
   const sourceWord = shellPath(file.startsWith("-") ? `./${file}` : file);
   const handlerArg = `${handler?.startsWith("-") ? "=" : " "}${shellPath(handler ?? "results.json")}`;
-  const command = codeSpan(`cotal run simulate ${sourceWord} --handler${handlerArg}`);
+  const command = codeSpan(`cotal run simulate ${sourceWord} --handler${handlerArg}${presentation === "rich" ? "" : ` --${presentation}`}`);
   const rerun = handler !== undefined
     ? `add it to ${oneLine(handler)} and rerun with ${command}`
     : `save it in a results file, for example results.json, and rerun with ${command}`;
@@ -311,6 +375,7 @@ export async function offlineWorkflow(mode: "validate" | "plan" | "simulate", fi
       ] },
     ] });
     if (presentation === "json") {
+      recordOperationContext({ reportedFailure: { outcome: failure.outcome, code: failure.code } });
       process.exitCode = exitCode(failure.outcome, failure.code);
       process.stdout.write(envelopeLine({ ...failureEnvelope("run", failure), completeness: "complete", result }), (error) => {
         if (!error || (error as NodeJS.ErrnoException).code === "EPIPE") return;
@@ -332,8 +397,9 @@ export async function offlineWorkflow(mode: "validate" | "plan" | "simulate", fi
   }
   if (mode === "plan") {
     const calls = callSites(checked.ast);
-    writeResult(presentation, { command: "run", target: { file }, result: { kind: "workflow-plan", scope: "validated static call sites", calls }, warnings }, (result): Report => ({ sections: [
-      { title: "Workflow plan", blocks: [{ kind: "fields", rows: [["File", file], ["Scope", result.scope]] }, result.calls.length ? { kind: "table", columns: [{ key: "line", label: "Line" }, { key: "call", label: "Call" }], rows: result.calls.map((item) => ({ line: String(item.line), call: { text: item.call, tone: "command" } })) } : { kind: "lines", lines: ["No call sites in this program."] }, { kind: "lines", lines: [{ text: "Source order, not an execution schedule. Branches, loop counts and runtime outcomes were not evaluated. No broker was contacted.", tone: "hint" }] }] },
+    const channelTagEdits = channelTagRequests(source);
+    writeResult(presentation, { command: "run", target: { file }, result: { kind: "workflow-plan", scope: "validated static call sites", calls, channelTagEdits }, warnings }, (result): Report => ({ sections: [
+      { title: "Workflow plan", blocks: [{ kind: "fields", rows: [["File", file], ["Scope", result.scope]] }, result.calls.length ? { kind: "table", columns: [{ key: "line", label: "Line" }, { key: "call", label: "Call" }], rows: result.calls.map((item) => ({ line: String(item.line), call: { text: item.call, tone: "command" } })) } : { kind: "lines", lines: ["No call sites in this program."] }, ...(channelTagEdits.length ? [{ kind: "lines" as const, lines: [channelTagRequestText(channelTagEdits)] }] : []), { kind: "lines", lines: [{ text: "Source order, not an execution schedule. Branches, loop counts and runtime outcomes were not evaluated. No broker was contacted.", tone: "hint" }] }] },
     ] }));
     return;
   }
@@ -344,7 +410,7 @@ export async function offlineWorkflow(mode: "validate" | "plan" | "simulate", fi
   catch (error) {
     for (const warning of warnings) recordOperationWarning(warning, { echo: presentation !== "json" });
     if (isCommandFailure(error)) throw error;
-    throw simulationFailure(error, file, journal, values.handler);
+    throw simulationFailure(error, file, journal, presentation, values.handler);
   }
   // A program that fails under its script is a completed simulation, and the failure is its outcome.
   const failure = "fault" in report ? programFailure(report.fault, journal) : null;

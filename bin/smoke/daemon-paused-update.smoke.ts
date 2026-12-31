@@ -7,12 +7,13 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, existsSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
+import { smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "dpu-"));
 const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
   HOME: join(root, "home"), XDG_CONFIG_HOME: join(root, "config"), COTAL_HOME: join(root, "cotal"), XDG_RUNTIME_DIR: join(root, "rt"),
-  DO_NOT_TRACK: "1", COTAL_NO_UPDATE_CHECK: "1" };
+  COTAL_NO_UPDATE_CHECK: "1", ...smokeTelemetryOff };
 for (const dir of [env.HOME, env.XDG_CONFIG_HOME, env.COTAL_HOME, env.XDG_RUNTIME_DIR]) mkdirSync(dir, { recursive: true, mode: 0o700 });
 const machineHome = join(root, "machine"); mkdirSync(machineHome, { mode: 0o700 });
 const journal = join(env.COTAL_HOME, "update-recovery.json");
@@ -42,12 +43,17 @@ const check = (value: unknown, label: string) => counted.assert.ok(value, label)
 let running: ReturnType<typeof serve> | undefined;
 try {
   const bytes = JSON.stringify(record("replacing"));
+  const attemptPath = join(env.COTAL_HOME, "update-attempt.json");
+  const attemptBytes = JSON.stringify({ version: "99.0.0", failures: 2, result: "failed twice", next: Date.now() + 3_600_000 });
+  writeFileSync(attemptPath, attemptBytes, { mode: 0o600 });
   writeFileSync(journal, bytes, { mode: 0o600 });
   running = serve();
   check(await running.ready === true, `an unusable dead-owner record retires and the daemon serves: ${running.output().slice(-400)}`);
   check(!existsSync(journal), "retirement removes the active recovery record");
   const retained = readdirSync(env.COTAL_HOME).filter(name => name.startsWith("update-recovery-retained-"));
   check(retained.length === 1 && readFileSync(join(env.COTAL_HOME, retained[0]!, "update-recovery.json"), "utf8") === bytes, "retirement retains the original recovery bytes");
+  check(readFileSync(join(env.COTAL_HOME, retained[0]!, "update-attempt.json"), "utf8") === attemptBytes, "retirement archives the exact attempt record");
+  check(JSON.parse(readFileSync(attemptPath, "utf8")).failures === 2, "startup retirement preserves the live failure count");
   check(running.output().includes("Retained unusable interrupted-update records in"), "startup reports the retained folder");
   running.child.kill("SIGTERM"); await running.exited;
 

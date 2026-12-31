@@ -9,6 +9,11 @@
  * program, while the status of an unrelated run still answers with its unchanged hash, and the
  * garbled run's own status reports `programUnreadable` with its journal intact.
  *
+ * A fourth run has steps, a branch and a choice, and is read while it waits in them. Its status carries the program's outline only when
+ * the read asks for it, and that outline lists what the recorded source writes. A
+ * run with no readable program has none, and a recorded program this Manager's validator refuses is
+ * reported as `outlineUnreadable` beside its hash.
+ *
  * Lives under bin/smoke because it composes the manager AND the runtime.
  * Needs nats-server on PATH. Run: pnpm smoke:run-status-program-identity
  */
@@ -53,6 +58,15 @@ console.error = (...a: unknown[]) => {
 
 const program = (tag: string) => `const r = run();\nlog("program", r.programHash);\nlog("tag", "${tag}");\n`;
 const SOURCES = { a: program("a"), b: program("b"), c: program("c") };
+const STEPS = `${program("d")}const first = await race({
+  quick: () => sleep("1s", { name: "quick" }),
+  slow: () => sleep("1h", { name: "slow" }),
+}, { name: "first" });
+if (first.index === "slow") {
+  await sleep("1s", { name: "never" });
+}
+`;
+const REFUSED = `await turn(nobody, { name: "x" });\n`;
 
 const space = `runidentity${core.mintLifecycleUid().slice(0, 8)}`;
 const auth = await core.createSpaceAuth(space);
@@ -133,6 +147,38 @@ try {
   c("a journal page carries the same programHash beside journalTotal",
     paged.programHash === before.a.programHash && paged.journalTotal === before.a.journal.length, { programHash: paged.programHash, journalTotal: paged.journalTotal });
 
+  console.log("3. a run's status carries its program's outline when the read asks, and only then");
+  const startedSteps = await call("run-start", { source: STEPS, file: "d.cotal.js" });
+  if (!startedSteps.ok) throw new Error(`run-start d: ${JSON.stringify(startedSteps.error)}`);
+  const stepsRun = (startedSteps.data as { runId: string }).runId;
+  // The run stays inside its race for this suite's life: an outline is of the program, not of a
+  // finished run. It is read once the race and both branches are journalled and nothing moves.
+  const reached = async (): Promise<RunStatusView> => {
+    for (let i = 0; i < 100; i++) {
+      const view = await status(stepsRun);
+      if (view.journal.filter((row) => row.kind === "step").length === 3) return view;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error(`run ${stepsRun} did not journal its race and both branches`);
+  };
+  const plain = await reached();
+  const asked = await status(stepsRun, { outline: true });
+  c("a read that does not ask has no outline", !("outline" in plain) && !("outlineUnreadable" in plain) && !("outline" in before.a), Object.keys(plain));
+  c("a read that asks has an outline and no outlineUnreadable", Array.isArray(asked.outline) && asked.outline.length === 2 && asked.outlineUnreadable === undefined, asked.outline);
+  const written = JSON.stringify((asked.outline ?? []).map(function shape(step: object): unknown {
+    const { kind, name, branches } = step as { kind: string; name: string; branches?: { key: string | null; steps: object[] }[] };
+    return branches === undefined ? `${kind}:${name}` : { [`${kind}:${name}`]: branches.map((b) => ({ [String(b.key)]: b.steps.map(shape) })) };
+  }));
+  c("it lists the race with both branches and the arm of the choice the run did not take",
+    written === JSON.stringify([{ "race:first": [{ quick: ["sleep:quick"] }, { slow: ["sleep:slow"] }] }, { 'choice:first.index === "slow"': [{ then: ["sleep:never"] }] }]), written);
+  c("every step the run journalled is a step the outline lists",
+    asked.journal.length > 0 && asked.journal.every((row) => row.kind !== "step" || written.includes(`"${row.effect}:${row.name}"`)), asked.journal.map((row) => (row.kind === "step" ? row.step : row.kind)));
+  c("the rest of the view is the view without it", JSON.stringify((({ outline: _o, ...rest }) => rest)(asked)) === JSON.stringify(plain));
+  const askedPage = await status(stepsRun, { outline: true, journal: { offset: 0 } });
+  c("a journal page that asks carries it beside journalTotal",
+    JSON.stringify(askedPage.outline) === JSON.stringify(asked.outline) && askedPage.journalTotal === plain.journal.length, askedPage.journalTotal);
+  c("a program with no step has an empty outline, not an absent one", JSON.stringify((await status(runs.a, { outline: true })).outline) === "[]");
+
   // Each record is rewritten through that run's own driver row, the narrowest credential that can
   // write it; the manager's instance id pins it as it pins a real drive.
   const asDriver = async <T>(runId: string, view: RunStatusView, fn: (kv: Awaited<ReturnType<typeof core.openRecordsBucket>>, key: string) => Promise<T>): Promise<T> => {
@@ -146,7 +192,7 @@ try {
     } finally { await dnc.close(); }
   };
 
-  console.log("3. a run whose program record is gone has no programHash, in the list or the status");
+  console.log("4. a run whose program record is gone has no programHash, in the list or the status");
   await asDriver(runs.c, before.c, (kv, key) => kv.delete(key));
   const missing = await status(runs.c);
   const rowsAfterDelete = await list();
@@ -155,7 +201,7 @@ try {
     { status: missing.programHash, unreadable: missing.programUnreadable, row: rowsAfterDelete.get(runs.c) });
   c("run c: the rest of its view is unchanged", JSON.stringify({ ...missing }) === JSON.stringify((({ programHash: _h, ...rest }) => rest)(before.c)), { missing, before: before.c });
 
-  console.log("4. a garbled program record breaks the full list, but no other run's status reads it");
+  console.log("5. a garbled program record breaks the full list, but no other run's status reads it");
   await asDriver(runs.b, before.b, (kv, key) => kv.put(key, new TextEncoder().encode(JSON.stringify({ v: 1, run: runs.b, source: SOURCES.b, at: 1, extra: true }))));
   const ps = await call("run-ps", {});
   c("run-ps, which parses every run's program, now refuses internal on run b's record",
@@ -169,6 +215,18 @@ try {
   c("run b: endpoint, spec, status, revocation and journal are unchanged",
     garbled.endpoint === "manager" && JSON.stringify(garbled.spec) === JSON.stringify(before.b.spec) && JSON.stringify(garbled.status) === JSON.stringify(before.b.status)
       && garbled.revoked === undefined && garbled.revocationUnreadable === undefined && JSON.stringify(garbled.journal) === JSON.stringify(before.b.journal));
+
+  console.log("6. no readable program, no outline; a program this Manager refuses is reported as such");
+  const missingAsked = await status(runs.c, { outline: true });
+  c("run c, whose program record is gone: neither outline nor outlineUnreadable", !("outline" in missingAsked) && !("outlineUnreadable" in missingAsked), Object.keys(missingAsked));
+  const garbledAsked = await status(runs.b, { outline: true });
+  c("run b, whose program record is garbled: programUnreadable, and neither outline nor outlineUnreadable",
+    typeof garbledAsked.programUnreadable === "string" && !("outline" in garbledAsked) && !("outlineUnreadable" in garbledAsked), Object.keys(garbledAsked));
+  await asDriver(stepsRun, plain, (kv, key) => kv.put(key, new TextEncoder().encode(JSON.stringify({ v: 1, run: stepsRun, source: REFUSED, at: 1 }))));
+  const refused = await status(stepsRun, { outline: true });
+  c("run d, rewritten to a program the validator refuses: its hash, outlineUnreadable naming the refusal, and no outline",
+    /^sha256:/.test(refused.programHash ?? "") && refused.programHash !== plain.programHash && !("outline" in refused) && typeof refused.outlineUnreadable === "string" && refused.outlineUnreadable.length > 0
+      && refused.programUnreadable === undefined && JSON.stringify(refused.journal) === JSON.stringify(plain.journal), { hash: refused.programHash, unreadable: refused.outlineUnreadable });
 } catch (e) {
   failed++;
   console.log("  ✗ FAIL: the suite threw", (e as Error).stack ?? String(e));

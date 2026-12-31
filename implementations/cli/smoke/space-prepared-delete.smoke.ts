@@ -17,11 +17,11 @@
  * Run: pnpm smoke:space-prepared-delete
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { spaceSegment } from "@cotal-ai/workspace";
+import { shellPath, spaceSegment } from "@cotal-ai/workspace";
 import { ptySpawn, screen } from "./_console-pty.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
@@ -38,7 +38,7 @@ const root = mkdtempSync(join(home, "project-"));
 process.on("exit", () => rmSync(home, { recursive: true, force: true }));
 
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
-const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, "registry"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, DO_NOT_TRACK: "1", XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, "registry"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
 const run = (args: string[], cwd = root) => {
   const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env, encoding: "utf8", timeout: 120_000 });
   let envelope: Envelope | undefined;
@@ -93,6 +93,22 @@ for (const verb of ["describe", "invoke"]) {
 }
 
 const server = "nats://127.0.0.1:43842";
+const roster = run(["ps", "--space", "b4b", "--server", server, "--json"], home);
+const firstStart = /^start it with `(.+)`$/.exec(roster.envelope?.error?.remedy ?? "")?.[1];
+check("a prepared roster lookup keeps the root, space and loopback port on the first start",
+  roster.status === 2 && roster.envelope?.error?.code === "TARGET_UNAVAILABLE" &&
+  firstStart?.endsWith(` up --root ${shellPath(realpathSync(root))} --space b4b --server ${shellPath(server)}`) === true, shown(roster));
+if (process.platform !== "win32") {
+  const help = firstStart && spawnSync("/bin/sh", ["-c", `${firstStart} --help`], { cwd: home, env, encoding: "utf8", timeout: 30_000 });
+  check("the printed first-start launcher opens startup help outside the checkout", !!help && help.status === 0 && help.stdout.includes("--root") && help.stdout.includes("--server"));
+  const who = run(["who", "--space", "b4b", "--server", server, "--json"], home);
+  const suggested = /if you meant to start the prepared space here, run `(.+?)`/.exec(who.envelope?.error?.remedy ?? "")?.[1];
+  check("who offers the same runnable project startup as ps after a failed loopback read",
+    who.status === 2 && who.envelope?.error?.code === "TARGET_UNAVAILABLE" && !!firstStart && suggested === firstStart, shown(who));
+}
+const remoteRoster = run(["ps", "--space", "b4b", "--server", "nats://broker.example.test:43842", "--json"], home);
+check("a remote dial address is not a first local start command",
+  remoteRoster.status === 2 && remoteRoster.envelope?.error?.remedy?.includes("no recorded broker") === true && !remoteRoster.stdout.includes("cotal up"), shown(remoteRoster));
 const beforeMint = readdirSync(join(root, ".cotal")).sort();
 const out = join(home, "alice.creds");
 const mint = run(["auth", "mint", "alice", "--server", server, "--out", out, "--json"]);
@@ -210,6 +226,27 @@ check("bare doctor auth --fix there still refuses AUTH_REQUIRED, exit 2, naming 
     repaired.status === 2 && repaired.envelope?.error?.remedy === DOCTOR_HERE, shown(repaired));
 }
 
+if (typeof process.getuid === "function" && process.getuid() !== 0) {
+  const store = join(realpathSync(root), ".cotal", "nats");
+  mkdirSync(store, { mode: 0o500 });
+  try {
+    const diagnosis = run(["doctor", "auth", "--plain"]);
+    const fix = run(["doctor", "auth", "--fix", "--space", "b4b", "--json"]);
+    const repair = `chmod -R u+w ${store}`;
+    const diagnosisText = diagnosis.stdout + diagnosis.stderr;
+    check("bare doctor auth stays partial and names the store repair before the first start",
+      diagnosis.status === 4 && diagnosisText.includes(`the broker store ${store} is not writable`) &&
+      ["cotal", "pnpm cotal"].some((launcher) => diagnosisText.includes(`${repair}, then start it with \`${launcher} up\``)), shown(diagnosis));
+    check("doctor auth --fix keeps AUTH_REQUIRED, names the store repair, and leaves its mode unchanged",
+      fix.status === 2 && fix.envelope?.error?.code === "AUTH_REQUIRED" &&
+      fix.envelope.error.remedy?.includes(`${repair}, then start it with \`cotal up\``) === true &&
+      (statSync(store).mode & 0o777) === 0o500, shown(fix));
+  } finally {
+    chmodSync(store, 0o700);
+    rmSync(store, { recursive: true });
+  }
+}
+
 // From another folder the step names the prepared root with --root, quoted so a shell reads it back
 // as that folder.
 const special = join(home, "it's $HOME d");
@@ -227,6 +264,78 @@ const shellRead = elsewhereStep ? spawnSync("/bin/sh", ["-c", `printf %s ${elsew
 check("doctor auth --space from another folder refuses AUTH_REQUIRED and names cotal up --root for the prepared root",
   doctorElsewhere.status === 2 && doctorElsewhere.envelope?.error?.code === "AUTH_REQUIRED" && elsewhereStep !== null, shown(doctorElsewhere));
 check("a shell reads that --root back as the prepared folder", shellRead !== undefined && existsSync(shellRead) && realpathSync(shellRead) === realpathSync(special), { remedy: doctorElsewhere.envelope?.error?.remedy, shellRead });
+
+if (process.platform !== "win32" && process.getuid?.() !== 0) {
+  const control = join(realpathSync(special), ".cotal");
+  const before = readdirSync(control).sort();
+  const mode = statSync(control).mode & 0o777;
+  chmodSync(control, 0o500);
+  try {
+    const verdict = '"b4d" is prepared but not started';
+    const up = run(["up", "--open", "--space", "b4d", "--server", server, "--json"], special);
+    const problem = up.envelope?.error?.message?.replace("; nothing was started or written", "") ?? "";
+    const remedy = up.envelope?.error?.remedy ?? "";
+    check("up refuses a prepared root whose control directory cannot be written",
+      up.status === 2 && up.envelope?.error?.code === "PERMISSION_DENIED" && problem.includes(`${control} does not grant this account both write and search access`) && remedy.includes("chmod u+wx "), shown(up));
+    const status = run(["status", "--space", "b4d", "--plain"], special);
+    check("status keeps the prepared verdict and names the permission repair before startup",
+      status.status === 0 && status.stdout.includes(verdict) && status.stdout.includes(`First start blocked: ${problem}. ${remedy}`) && !status.stdout.includes("start it with"), shown(status));
+    const ps = run(["ps", "--space", "b4d", "--json"], special);
+    check("ps keeps TARGET_UNAVAILABLE and gives the same repair as up",
+      ps.status === 2 && ps.envelope?.error?.code === "TARGET_UNAVAILABLE" && ps.envelope.error.message === `${verdict}. First start blocked: ${problem}` && ps.envelope.error.remedy === remedy, shown(ps));
+    const doctor = run(["doctor", "auth", "--plain"], special);
+    check("bare doctor stays partial and puts the permission repair before startup",
+      doctor.status === 4 && doctor.stderr.includes(`${verdict}; ${problem}. First ${remedy}, then start it with`), shown(doctor));
+    const namedDoctor = run(["doctor", "auth", "--space", "b4d", "--json"]);
+    check("named doctor keeps AUTH_REQUIRED and diagnoses the prepared root from elsewhere",
+      namedDoctor.status === 2 && namedDoctor.envelope?.error?.code === "AUTH_REQUIRED" && namedDoctor.envelope.error.remedy?.startsWith(`${verdict}; ${problem}. First ${remedy}, then start it with`) === true, shown(namedDoctor));
+    check("diagnostics do not change the control directory mode or add entries",
+      (statSync(control).mode & 0o777) === 0o500 && JSON.stringify(readdirSync(control).sort()) === JSON.stringify(before));
+  } finally {
+    chmodSync(control, mode);
+  }
+}
+
+{
+  const control = join(realpathSync(special), ".cotal");
+  const saved = `${control}.saved`;
+  const before = readdirSync(control).sort();
+  renameSync(control, saved);
+  writeFileSync(control, "sentinel\n", { mode: 0o600 });
+  const verdict = '"b4d" is prepared but not started';
+  const problem = `\`${control}\` is a regular file, not a directory`;
+  const repair = "move the file aside and restore the original .cotal directory";
+  const target = ["--space", "b4d", "--plain"];
+  try {
+    const blocked = run(["doctor", "auth", ...target]);
+    const next = blocked.stderr.split("Next\n")[1] ?? "";
+    check("doctor auth from another folder names the regular file and puts restoration before startup",
+      blocked.status === 2 && /Code:\s+AUTH_REQUIRED/.test(blocked.stderr) &&
+      ["cotal", "pnpm cotal"].some((launcher) => next.includes(`${problem}. First ${repair}, then start it with \`${launcher} up --root `)), shown(blocked));
+    const status = run(["status", ...target]);
+    check("status keeps the prepared verdict and gives the file repair in Next",
+      status.status === 0 && status.stdout.includes(verdict) && (status.stdout.split("Next\n")[1] ?? "").includes(`${problem}. ${repair}`) && !status.stdout.includes("start it with"), shown(status));
+    const ps = run(["ps", ...target]);
+    check("ps names the regular file and gives the repair without blaming permissions",
+      ps.status === 2 && /Code:\s+TARGET_UNAVAILABLE/.test(ps.stderr) && ps.stderr.includes(problem) && (ps.stderr.split("Next\n")[1] ?? "").includes(repair), shown(ps));
+    const components = run(["status", "--components", "--space", "b4d"]);
+    const health = components.stdout.split("Component Health")[1] ?? "";
+    check("component health still refuses and names the file and repair",
+      components.status === 3 && /target\s+refused/.test(health) && health.includes(problem) && health.includes(repair), shown(components));
+    check("diagnostics leave both the obstructing file and the saved directory intact",
+      lstatSync(control, { throwIfNoEntry: false })?.isFile() === true && readFileSync(control, "utf8") === "sentinel\n" &&
+      lstatSync(saved, { throwIfNoEntry: false })?.isDirectory() === true && JSON.stringify(readdirSync(saved).sort()) === JSON.stringify(before));
+  } finally {
+    rmSync(control);
+    renameSync(saved, control);
+  }
+  for (const [command, code] of [["status", 0], ["ps", 2]] as const) {
+    const restored = run([command, ...target]);
+    const text = restored.stdout + restored.stderr;
+    check(`${command} returns to first-start guidance after the directory is restored`,
+      restored.status === code && text.includes(verdict) && ["cotal", "pnpm cotal"].some((launcher) => text.includes(`start it with \`${launcher} up\` in ${special}`)), shown(restored));
+  }
+}
 
 // Bare doctor auth names only the space its own root prepared: not another prepared space, not the
 // selection, and none from a folder that holds no space.
@@ -272,6 +381,12 @@ check("the recovery command removes the damaged record", forgetDamaged.status ==
 const unknown = run(["space", "delete", "nosuch", "--dry-run", "--json"]);
 check("control: a name nothing records is still not found, exit 2", unknown.status === 2 && unknown.envelope?.error?.code === "TARGET_NOT_FOUND", shown(unknown));
 const addedOffline = run(["space", "add", "offline", "--server", server, "--root", noSpace, "--force"]);
+const manualConflict = run(["space", "create", "new-local", "--plain"], noSpace);
+check("space create at a manual registration's root points to its broker host and exact registration",
+  addedOffline.status === 0 && manualConflict.status === 2 && /Code: +CONFLICT/.test(manualConflict.stderr) &&
+    manualConflict.stderr.includes('to create "new-local", choose another folder with --root <dir>') &&
+    manualConflict.stderr.includes("space show offline --plain`") && !manualConflict.stderr.includes("space forget") &&
+    !/`(?:pnpm )?cotal up`/.test(manualConflict.stderr), shown(manualConflict));
 const offline = run(["space", "delete", "offline", "--dry-run", "--json"]);
 check("a failed deletion preview names the recorded broker and how to inspect its registration",
   addedOffline.status === 0 && offline.status === 2 && offline.envelope?.error?.code === "TARGET_UNAVAILABLE" &&
@@ -296,8 +411,7 @@ check("delete help describes -y without the add text first", help.status === 0 &
 const second = run(["space", "create", "b4c", "--root", root, "--json"]);
 check("space create in a folder another space holds is CONFLICT, exit 2, naming the steps for that space",
   second.status === 2 && second.envelope?.error?.code === "CONFLICT"
-    && Boolean(second.envelope.error.remedy?.startsWith('create "b4c" in another folder with --root <dir>; for "b4b", which uses this folder, start it with `cotal up` from '))
-    && Boolean(second.envelope.error.remedy?.endsWith(", select it with `cotal use b4b`, or forget it with `cotal space forget b4b`")), second.envelope?.error);
+    && second.envelope.error.remedy === 'inspect what uses this folder with `cotal space show b4b --json`; to create "b4c", choose another folder with --root <dir>', second.envelope?.error);
 
 // --yes belongs to space delete too; the refusal named space add alone.
 const forgetYes = run(["space", "forget", "b4b", "--yes"]);
@@ -314,6 +428,12 @@ for (const [i, space] of workshops.entries()) {
   const added = run(["space", "add", space, "--mode", "open", "--server", `nats://127.0.0.1:${43026 + i}`, "--root", ".", "--force", "--yes"], workshop);
   check(`rig: ${space} is registered open at the shared root`, added.status === 0, shown(added));
 }
+const sharedConflict = run(["space", "create", "new-local", "--json"], workshop);
+const sharedRemedy = sharedConflict.envelope?.error?.remedy ?? "";
+check("a shared manual root names each registration in the JSON remedy without suggesting local startup",
+  sharedConflict.status === 2 && sharedConflict.envelope?.error?.code === "CONFLICT" &&
+    workshops.every((space) => sharedRemedy.includes(`\`cotal space show ${space} --json\``)) &&
+    !sharedRemedy.includes("`cotal up`") && !sharedRemedy.includes("space forget"), shown(sharedConflict));
 const unchecked = run(["doctor", "auth", "--space", "workshop-a", "--json"], workshop);
 check("doctor keeps the local open-space no-op and warns that the mode was not checked",
   unchecked.status === 0 && unchecked.envelope?.outcome === "no-op" && unchecked.envelope.result?.credentialScope === "open-space" &&
@@ -338,8 +458,23 @@ for (const fix of [[], ["--fix"]]) {
     const explicit = run([...command, "--space", space, "--plain"], workshop);
     check(`${command.join(" ")} --space ${space} reports the unchecked mode without claiming what the broker enforces`,
       explicit.status === 0 && explicit.stdout.includes("Credential check skipped") && explicit.stdout.replace(/\s+/g, " ").includes(`Space: ${space}`) &&
-      !explicit.stdout.includes("authenticates no one") && explicit.stderr.includes(`cotal space show ${space}`), shown(explicit));
+      !explicit.stdout.includes("authenticates no one") && explicit.stderr.includes(`space show ${space} --plain`), shown(explicit));
   }
+}
+
+{
+  const shared = mkdtempSync(join(home, "dash-open-"));
+  for (const [i, space] of ["-open-a", "-open-b"].entries()) {
+    // A current add refuses this spelling; doctor must still diagnose an existing registration.
+    const server = `nats://127.0.0.1:${43028 + i}`;
+    const added = run(["space", "add", "--mode", "open", "--server", server, "--root", ".", "--force", "--yes", "--", space], shared);
+    check(`space add still refuses a new registration named ${space}`, added.status === 1 && added.stderr.includes('starts with "-"'), shown(added));
+    writeFileSync(join(env.COTAL_HOME, "meshes", `${spaceSegment(space)}.json`), JSON.stringify({ space, root: shared, server, origin: "manual", mode: "open", unchecked: true, ts: new Date().toISOString() }), { flag: "wx", mode: 0o600 });
+  }
+  const ambiguous = run(["doctor", "auth", "--json"], shared);
+  const command = /`cotal (doctor auth --space=(-open-[ab]) --json)`/.exec(ambiguous.envelope?.error?.remedy ?? "");
+  const retry = command ? run(command[1]!.split(" "), shared) : undefined;
+  check("following the JSON retry for a dash-prefixed open space reads its local diagnostic", ambiguous.envelope?.error?.code === "TARGET_AMBIGUOUS" && retry?.status === 0 && retry.envelope?.target?.space === command?.[2] && retry.envelope?.result?.credentialScope === "open-space");
 }
 
 {
@@ -359,5 +494,6 @@ for (const fix of [[], ["--fix"]]) {
     namedJson.envelope.error.message?.includes(record) === true && namedJson.envelope.error.remedy === recovery, [bareJson, namedJson].map(shown));
 }
 
+check("prepared-space checks create no telemetry identity", !existsSync(join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json")));
 finish();
 process.exit(process.exitCode ?? 0);

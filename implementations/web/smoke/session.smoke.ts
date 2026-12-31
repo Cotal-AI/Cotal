@@ -453,6 +453,18 @@ const toolsOf = (items: readonly WorkItem[]): (WorkStep & { kind: "tools" })[] =
     labels.join("|") === 'tools|Custom event "cotal.toolResult"' && allCalls(w.items)[0].failed === undefined, labels);
 }
 {
+  const RUN = "run-0123456789abcdef0123456789abcdef";
+  const reference = (id: string, value: Record<string, unknown> = { toolCallId: id, runId: RUN }) => ({ type: "CUSTOM", name: "cotal.runStarted", value });
+  const w = foldWork([frame("f1", [started("human"), ...call("c1", "cotal_run"), reference("c1"), marker("c1", false), ...call("c2", "Bash"), reference("gone")])], []);
+  const [run, bash] = allCalls(w.items);
+  ok("work: a run reference names its call's run and adds no step; one for an id the window does not hold adds nothing",
+    work(w.items) === "turn(open)[tools(2)]" && run.run === RUN && run.failed === false && bash.run === undefined, w);
+  const bad = foldWork([frame("f1", [...call("c1", "cotal_run"), reference("c1", { toolCallId: "c1", runId: RUN, instanceId: "m" }), reference("c1", { toolCallId: "c1", runId: "run-1" })])], []);
+  const labels = bad.items.map((i) => (i.kind === "unknown" ? i.label : i.kind));
+  ok("work: 2 malformed run references are named Custom event \"cotal.runStarted\" and set nothing",
+    labels.join("|") === 'tools|Custom event "cotal.runStarted"|Custom event "cotal.runStarted"' && allCalls(bad.items)[0].run === undefined, labels);
+}
+{
   const marked = foldWork([frame("f1", [started(), ...call("c1", "Bash"), marker("c1", false), finished()])], []);
   ok("toolStatus: true when a well-formed marker is held", marked.toolStatus === true, marked.toolStatus);
   const legacy = foldWork([frame("f1", [started(), ...call("c1", "Bash"), finished()])], []);
@@ -707,6 +719,22 @@ ok("call state: idle and offline give no result", state(one(), { status: "idle" 
   const [c1, c2] = allCalls(w.items);
   ok("work: an item is live only when every frame it came from arrived live",
     t?.live === false && c1.live === true && c2.live === false && toolsOf(w.items)[0]?.live === false, { turn: t?.live, c1: c1.live, c2: c2.live });
+}
+
+// ── 13. foldWork: a compaction marker ────────────────────────────────────────────────────────────
+{
+  const marker = (attemptId: string, phase: string) => ({ type: "CUSTOM", name: "cotal.context.compaction", value: { attemptId, phase, reason: "auto" } });
+  const w = foldWork([frame("f1", [started(), marker("a", "started"), marker("a", "skipped")]), frame("f2", [marker("a", "completed"), finished()])], []);
+  const labels = work(w.items);
+  const unknown = w.items.flatMap((i) => (i.kind === "turn" ? i.steps : [i])).filter((x) => x.kind === "unknown").map((x) => (x as { label: string }).label);
+  ok("work: a compaction is its start and one end across frames, and a completed takes over an earlier skipped in place",
+    unknown.join("|") === "context compaction started|context compacted", { unknown, labels });
+  const twice = foldWork([frame("f1", [started(), marker("b", "completed")]), frame("f2", [marker("b", "failed"), marker("b", "skipped"), finished()])], []);
+  const ends = twice.items.flatMap((i) => (i.kind === "turn" ? i.steps : [i])).filter((x) => x.kind === "unknown").map((x) => (x as { label: string }).label);
+  ok("work: a second end for one attempt draws nothing, and the first completed or failed stays", ends.join("|") === "context compacted", ends);
+  const malformed = foldWork([frame("f1", [started(), { type: "CUSTOM", name: "cotal.context.compaction", value: { attemptId: "c", phase: "completed" }, rawEvent: { x: 1 } }, finished()])], []);
+  ok("work: a marker that fails the closed shape stays the unknown custom event",
+    malformed.items.flatMap((i) => (i.kind === "turn" ? i.steps : [i])).filter((x) => x.kind === "unknown").map((x) => (x as { label: string }).label).join("|") === 'Custom event "cotal.context.compaction"');
 }
 
 console.log(`\nsession: ${cells - failed} of ${cells} cells green`);

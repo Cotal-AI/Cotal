@@ -62,18 +62,18 @@
     },
     {
       "name": "bearer CLI refusal fabricates an empty object for unreadable JSON",
-      "file": "implementations/auth/src/agent-bearer.ts",
-      "find": "      const body = (await readAuthResponseJson(res, `agent-bearer: the exchange at ${exchangeUrl}`)) as { error?: string };",
-      "replace": "      const body = (await res.json().catch(() => ({}))) as { error?: string };",
+      "file": "implementations/auth/src/agent-exchange.ts",
+      "find": "    const refused = (await readAuthResponseJson(res, `agent-bearer: the exchange at ${exchangeUrl}`)) as { error?: string };",
+      "replace": "    const refused = (await res.json().catch(() => ({}))) as { error?: string };",
       "expectRed": "local bearer CLI reports unreadable JSON with face and status",
       "cell": "local bearer CLI reports unreadable JSON with face and status",
       "afterRestore": "pnpm --filter @cotal-ai/auth build"
     },
     {
       "name": "bearer CLI success fabricates an empty object for unreadable JSON",
-      "file": "implementations/auth/src/agent-bearer.ts",
-      "find": "    const out = (await readAuthResponseJson(res, `agent-bearer: the exchange at ${exchangeUrl}`)) as { token?: string };",
-      "replace": "    const out = (await res.json().catch(() => ({}))) as { token?: string };",
+      "file": "implementations/auth/src/agent-exchange.ts",
+      "find": "  const out = (await readAuthResponseJson(res, `agent-bearer: the exchange at ${exchangeUrl}`)) as { token?: string };",
+      "replace": "  const out = (await res.json().catch(() => ({}))) as { token?: string };",
       "expectRed": "local bearer CLI reports unreadable JSON with face and status",
       "cell": "local bearer CLI reports unreadable JSON with face and status",
       "afterRestore": "pnpm --filter @cotal-ai/auth build"

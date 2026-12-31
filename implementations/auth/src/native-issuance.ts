@@ -42,6 +42,12 @@ export interface NativeIssuance {
   connId: string;
   iat: number;
   exp: number;
+  connection?: { serverId: string; cid: number };
+  mediatedChannels?: true;
+  mediatedManagerIngress?: true;
+  mediatedArtifactIngress?: true;
+  checkedEndpointIngress?: true;
+  generation?: string;
   service?: { credentialId: string; connection: ServiceConnectionBinding };
 }
 
@@ -162,6 +168,54 @@ export async function readNativeIssuance(kv: KV, userNkey: string): Promise<Nati
  *  one must not be retried as if the store had only been unreachable. */
 export class CorruptNativeIssuanceEvidence extends Error {}
 
+const hasExpired = (exp: number, nowSec: number): boolean => exp + CLOCK_TOLERANCE_SEC < nowSec;
+
+/** One serial cleanup walk per plane. A stream sequence is immutable: a checked receipt needs
+ * another visit only once it has expired, and a replacement always appears at the tail. Keep no
+ * receipt data except the expiry of each live one. */
+export class NativeIssuanceWalk {
+  private created?: string;
+  private tail = 1;
+  /** The expiry of each checked receipt that was still live, by sequence. */
+  private readonly live = new Map<number, number>();
+  /** The sequences this walk revisits, in order. */
+  private due: number[] = [];
+  private index = 0;
+  private starting = true;
+
+  async begin(registry: LifecycleRegistry, nowSec: number): Promise<void> {
+    if (!this.starting) return;
+    const { jsm, space } = registryStores(registry);
+    const info = await jsm.streams.info(`KV_${epAuthBucket(space)}`);
+    if (this.created !== info.created || info.state.last_seq < this.tail - 1) {
+      this.live.clear();
+      this.tail = 1;
+    }
+    this.created = info.created;
+    this.due = [...this.live].filter(([, exp]) => hasExpired(exp, nowSec)).map(([seq]) => seq).sort((a, b) => a - b);
+    this.index = 0;
+    this.starting = false;
+  }
+
+  get seq(): number { return this.due[this.index] ?? this.tail; }
+
+  // Commit only after validation and any pinned purge. A filtered read can pass several
+  // prior revisions when their keys have since been replaced or removed. `exp` is set for a
+  // receipt that is still live.
+  checked(seq: number, exp?: number): void {
+    while (this.index < this.due.length && this.due[this.index]! <= seq) this.live.delete(this.due[this.index++]!);
+    if (exp !== undefined) this.live.set(seq, exp);
+    this.tail = Math.max(this.tail, seq + 1);
+  }
+
+  // The read at `seq` found nothing there or later, so any receipt remembered from there on is gone.
+  finish(): void {
+    const { seq } = this;
+    for (const remembered of this.live.keys()) if (remembered >= seq) this.live.delete(remembered);
+    this.starting = true;
+  }
+}
+
 /**
  * Remove the rows whose minted JWT expired more than the clock tolerance ago (a session-caller's
  * row carries its grant's expiry, so it lives as long as that grant). The walk is the leader-served
@@ -172,11 +226,12 @@ export class CorruptNativeIssuanceEvidence extends Error {}
  * the rows as they were, because a purge is pinned to the sequence read. The purge marker carries
  * the bucket's own marker TTL, so it expires too. Expired service evidence is
  * retained: elapsed JWT time alone is not topology-qualified absence or terminal retirement.
- * A bounded pass counts markers too and returns `nextSeq` for its continuation. Cancellation
+ * A bounded pass counts markers too and returns `nextSeq` for its continuation. With a `walk`, the
+ * counts cover only the receipts this pass read, not the live ones the walk skipped. Cancellation
  * stops between store operations, never abandoning an in-flight purge.
  */
 export async function pruneNativeIssuance(registry: LifecycleRegistry, nowSec: number,
-  opts: { seq?: number; maxRows?: number; signal?: AbortSignal } = {},
+  opts: { maxRows?: number; signal?: AbortSignal } & ({ seq?: number; walk?: never } | { walk: NativeIssuanceWalk; seq?: never }) = {},
 ): Promise<{ live: number; pruned: number; retainedService: number; nextSeq?: number }> {
   const { authKv, jsm, space } = registryStores(registry);
   const bucket = epAuthBucket(space);
@@ -185,13 +240,19 @@ export async function pruneNativeIssuance(registry: LifecycleRegistry, nowSec: n
   const maxRows = opts.maxRows ?? Number.MAX_SAFE_INTEGER;
   if (!Number.isSafeInteger(seq) || seq < 1 || !Number.isSafeInteger(maxRows) || maxRows < 1)
     throw new Error("natkey: cleanup sequence and row limit must be positive safe integers");
+  const { walk } = opts;
+  opts.signal?.throwIfAborted();
+  if (walk) await walk.begin(registry, nowSec);
   for (let visited = 0; visited < maxRows; visited++) {
     opts.signal?.throwIfAborted();
-    const m = await jsm.streams.getMessage(`KV_${bucket}`, { seq, next_by_subj: `${prefix}natkey.>` } as unknown as MsgRequest);
-    if (!m) return { live, pruned, retainedService };
+    const m = await jsm.streams.getMessage(`KV_${bucket}`, { seq: walk?.seq ?? seq, next_by_subj: `${prefix}natkey.>` } as unknown as MsgRequest);
+    if (!m) {
+      walk?.finish();
+      return { live, pruned, retainedService };
+    }
     seq = m.seq + 1;
     const op = m.header?.get("KV-Operation");
-    if (op === "DEL" || op === "PURGE") continue;
+    if (op === "DEL" || op === "PURGE") { walk?.checked(m.seq); continue; }
     const key = m.subject.slice(prefix.length);
     let record: NativeIssuanceRecord;
     try {
@@ -205,12 +266,14 @@ export async function pruneNativeIssuance(registry: LifecycleRegistry, nowSec: n
     // Validate a read already in flight even during close: corrupt evidence must still trip a
     // draining service-host operation. Cancellation may stop new IO, never hide that evidence.
     opts.signal?.throwIfAborted();
-    if (record.exp + CLOCK_TOLERANCE_SEC < nowSec && record.service) {
-      retainedService++;
-    } else if (record.exp + CLOCK_TOLERANCE_SEC < nowSec) {
+    const expired = hasExpired(record.exp, nowSec);
+    if (!expired) live++;
+    else if (record.service) retainedService++;
+    else {
       await authKv.purge(key, { previousSeq: m.seq, ttl: `${EP_AUTH_MARKER_TTL_MS / 1000}s` });
       pruned++;
-    } else live++;
+    }
+    walk?.checked(m.seq, expired ? undefined : record.exp);
   }
-  return { live, pruned, retainedService, nextSeq: seq };
+  return { live, pruned, retainedService, nextSeq: walk?.seq ?? seq };
 }

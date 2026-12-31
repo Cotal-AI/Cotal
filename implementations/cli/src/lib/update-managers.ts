@@ -1,18 +1,37 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { endianness } from "node:os";
 import { assertLifecycleToken } from "@cotal-ai/core";
 import {
-  assertRecordIdentity, brokerAddressKey, commandIsCotalSupervisor, identityRecord,
+  assertRecordIdentity, brokerAddressKey, commandIsCotalSupervisor, daemonManagerRoot, identityRecord,
   MANAGER_PIDFILE, readMeshRegistry, readProcessCommand, recordedLocalProcessPaths,
   probeLiveness, readProcessRecord, spaceKey, spaceSegment, type ProcessIdentityRecord,
-  localProcessPathCandidates, verifyIdentityPin, homeCotalDir,
+  localProcessPathCandidates, verifyIdentityPin, homeCotalDir, loadMeshes, stackJournalPath,
 } from "@cotal-ai/workspace";
-import { goneStackRoot } from "./stack-journal.js";
+import { STACK_ADAPTER, STACK_DEFINITION } from "./stack-journal.js";
 import { entryScript } from "../seed/paths.js";
 import { observeServiceProcess, serviceInstances } from "./service-instances.js";
 import { isCliEntry, supervisorInstallScope, supervisorProcessUid } from "./manager-proc.js";
+import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
+import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
+import { foreignServiceManagerExclusion } from "./update-manager-service-linux.js";
+import { admitGoneDaemon } from "./update-manager-daemon-linux.js";
+import { UpdateCensusRefusal } from "./update-census-refusal.js";
+import { processStartTime } from "./update-manager-age-linux.js";
 import { serviceDefinitionStore } from "./service-definitions.js";
+
+/** Read-only update admission: skip roots that do not stat, or saved broker definitions
+ * whose journal and config both do not stat. This does not authorize shutdown or record removal. */
+export function skipUpdateStack(root: string, space: string): boolean {
+  if (!existsSync(root)) return true;
+  try {
+    const native = loadMeshes().find(entry => entry.space === space && entry.origin === "up");
+    if (native && !existsSync(native.root)) return true;
+    const launch = serviceDefinitionStore(space).read(STACK_DEFINITION.broker)?.record.value.launch;
+    return launch?.type === "adapter" && launch.adapter === STACK_ADAPTER.broker &&
+      typeof launch.options.root === "string" && typeof launch.options.config === "string" &&
+      !existsSync(stackJournalPath(launch.options.root)) && !existsSync(launch.options.config);
+  } catch { return false; }
+}
 
 export interface OwnUpdateManager {
   readonly ownership?: "own";
@@ -36,8 +55,68 @@ export interface ForeignUpdateManager {
 
 export type UpdateManager = OwnUpdateManager | ForeignUpdateManager;
 
-function blocked(detail: string): never {
-  throw new Error(`local Manager continuity cannot be established: ${detail}; inspect the named local process and restore its identity record before retrying; no Manager instance was guessed`);
+function isOwnManager(manager: UpdateManager): manager is OwnUpdateManager {
+  return manager.ownership !== "foreign";
+}
+
+/** What one local-root selection observed. `unreadable` means the census did not complete, so the
+ *  empty list is not evidence that this installation runs no local Manager. */
+export interface OwnManagerSelection {
+  readonly managers: OwnUpdateManager[];
+  readonly census: "read" | "unreadable";
+  readonly reason?: string;
+}
+
+/**
+ * The local Managers of this installation that `target` names, by space, broker address and
+ * instance. A census this update cannot complete selects none and says so: the update's own steps
+ * over local roots are additions to it, and neither starts by failing the command.
+ *
+ * A raw credential target selects none. `--creds` names one off-registry mesh by its file, and
+ * `localUpdateManagers` reads no such flag, so every locally owned Manager would come back for a
+ * target that named none of them.
+ *
+ * `on` is the instance id the caller resolved from `--on`, which takes a manager's name or host on
+ * a user-auth mesh. The raw selector matches no `instanceId`, so comparing it directly returned
+ * nothing for a selector the command supports. The resolver lives in the command layer and is
+ * passed in: importing it here closed a module cycle through `manager-choice` to `transient`,
+ * `broker-store-health`, `down` and `service-set-stop`, which imports this file's neighbour
+ * `stack-journal` at its top level.
+ */
+export function selectOwnManagers(target: Record<string, unknown>, on: string | undefined): OwnManagerSelection {
+  if (typeof target.creds === "string") return { managers: [], census: "read" };
+  let observed: UpdateManager[];
+  try {
+    observed = localUpdateManagers(on === undefined ? target : { ...target, on });
+  } catch (error) {
+    return { managers: [], census: "unreadable", reason: error instanceof Error ? error.message : String(error) };
+  }
+  // An address `brokerAddressKey` cannot take apart has no key, and two of those compared directly
+  // matched each other, so an asked-for address that cannot be compared selects no Manager.
+  const asked = typeof target.server === "string" ? brokerAddressKey(target.server) : undefined;
+  return {
+    census: "read",
+    managers: observed.filter((m): m is OwnUpdateManager => {
+      if (!isOwnManager(m)) return false;
+      if (typeof target.space === "string" && m.space !== target.space) return false;
+      if (typeof target.server === "string" && (asked === undefined || brokerAddressKey(m.server) !== asked)) return false;
+      if (on !== undefined && m.instanceId !== on) return false;
+      return true;
+    }),
+  };
+}
+
+const mappedInstallManagers = new WeakSet<UpdateManager>();
+
+/** Whether the install census proved custody through the native mapping alone. */
+export function isMappedInstallManager(manager: UpdateManager): boolean {
+  return mappedInstallManagers.has(manager);
+}
+
+function blocked(detail: string, detailAdvice?: string): never {
+  const what = `local Manager continuity cannot be established: ${detail}`;
+  const advice = "inspect the named local process and restore its identity record before retrying; no Manager instance was guessed";
+  throw new UpdateCensusRefusal(what, `${what}; ${detailAdvice === undefined ? "" : `${detailAdvice}; `}${advice}`);
 }
 
 /** Read identity coordinates only. Unlike startup readers this never migrates or creates state. */
@@ -79,25 +158,16 @@ function option(argv: readonly string[], key: string): string | undefined {
 function managerStarted(token: string | undefined): string {
   if (token === undefined) return "unavailable (no process creation pin)";
   try {
-    const aux = readFileSync("/proc/self/auxv");
-    const width = process.arch === "ia32" || process.arch === "arm" ? 4 : 8;
-    const word = (offset: number): number => width === 8
-      ? Number(endianness() === "LE" ? aux.readBigUInt64LE(offset) : aux.readBigUInt64BE(offset))
-      : endianness() === "LE" ? aux.readUInt32LE(offset) : aux.readUInt32BE(offset);
-    let ticksPerSecond: number | undefined;
-    for (let offset = 0; offset + 2 * width <= aux.length; offset += 2 * width) {
-      if (word(offset) === 17) { ticksPerSecond = word(offset + width); break; } // AT_CLKTCK
-    }
-    const boot = /^btime (\d+)$/m.exec(readFileSync("/proc/stat", "utf8"))?.[1];
-    if (!boot || !ticksPerSecond || !Number.isSafeInteger(ticksPerSecond) || !/^\d+$/.test(token)) throw new Error("unreadable kernel clock");
-    return `${new Date((Number(boot) + Number(token) / ticksPerSecond) * 1000).toISOString()} (approximate, start token ${token})`;
+    return `${processStartTime(token).toISOString()} (approximate, start token ${token})`;
   } catch {
     return `unavailable (start token ${token} clock ticks since boot)`;
   }
 }
 
-function unprovenManagerEntry(pid: number, uid: number, pin: ProcessIdentityRecord | { pid: number }): never {
-  throw new Error(`local Manager continuity cannot be established: Manager pid ${pid}, user ${uid}, verb supervise has no proven CLI entry for this installation; started ${managerStarted("token" in pin ? pin.token : undefined)}; stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} before retrying; a missing path does not prove another installation because it may have been a symlink into this one; no Manager instance was guessed`);
+function unprovenManagerEntry(pid: number, uid: number, pin: ProcessIdentityRecord | { pid: number }, argv: string[]): never {
+  const verb = argv.find(arg => ["supervise", "__daemon-manager", "__service-manager", "__machine-manager"].includes(arg));
+  const what = `local Manager continuity cannot be established: Manager pid ${pid}, user ${uid}, verb ${verb} has no proven CLI entry and may hold this installation's state; started ${managerStarted("token" in pin ? pin.token : undefined)}`;
+  throw new UpdateCensusRefusal(what, `${what}; confirm this is still the named process, then stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} and retry once it exits; stopping it can end its running seats; no Manager instance was guessed`);
 }
 
 /** Local records pin a Manager before an exchange, including hosts without a process-table census. */
@@ -126,7 +196,7 @@ export function recordedUpdateManagers(
     result.set(key, { pid: process.pid, root, space, server, instanceId, process });
   };
   for (const entry of registry.entries) {
-    if (!existsSync(entry.root) || goneStackRoot(entry.space) !== undefined) {
+    if (skipUpdateStack(entry.root, entry.space)) {
       console.log(`  ${entry.space}: folder is gone; leaving its processes untouched, continuity not checked`);
       continue;
     }
@@ -162,10 +232,32 @@ export function recordedUpdateManagers(
   return [...result.values()];
 }
 
+function addProcessTableSupervisors(pids: Set<number>): void {
+  // `ps` is missing from slim images and narrow PATHs; /proc is always there.
+  let entries: string[];
+  try { entries = readdirSync("/proc"); }
+  catch { blocked("the process table could not be listed"); }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    let command: string;
+    try { command = readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0").filter(Boolean).join(" "); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ESRCH") continue;
+      try { if (supervisorProcessUid(Number(entry)) !== process.getuid?.()) continue; }
+      catch { blocked(`cannot read process owner for pid ${entry}, user unavailable`); }
+      blocked(`cannot read the command of pid ${entry}`);
+    }
+    if (commandIsCotalSupervisor(command) || /(?:^|\s)__machine-manager(?:\s|$)/.test(command)) pids.add(Number(entry));
+  }
+}
+
 /** Install-wide candidates, independent of the selected mesh. Records supply roots, not liveness. */
 export function localUpdateManagers(
   flags: { space?: unknown; server?: unknown; on?: unknown } = {},
   installedEntry: string = entryScript(),
+  onSkippedLiveManager?: () => void,
+  daemonOwnsHostedManagers = false,
 ): UpdateManager[] {
   if (process.platform !== "linux") return recordedUpdateManagers(flags, installedEntry);
   const registry = readMeshRegistry();
@@ -176,7 +268,7 @@ export function localUpdateManagers(
     (typeof flags.server !== "string" || brokerAddressKey(flags.server) === brokerAddressKey(server));
   const known = new Map<number, { root: string; space: string; server: string }>();
   for (const entry of entries) {
-    if (!existsSync(entry.root) || goneStackRoot(entry.space) !== undefined) {
+    if (skipUpdateStack(entry.root, entry.space)) {
       console.log(`  ${entry.space}: folder is gone; leaving its processes untouched, continuity not checked`);
       continue;
     }
@@ -206,25 +298,7 @@ export function localUpdateManagers(
     }
   }
   const pids = new Set(known.keys());
-  {
-    // `ps` is missing from slim images and narrow PATHs; /proc is always there.
-    let entries: string[];
-    try { entries = readdirSync("/proc"); }
-    catch { blocked("the process table could not be listed"); }
-    for (const entry of entries) {
-      if (!/^\d+$/.test(entry)) continue;
-      let command: string;
-      try { command = readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0").filter(Boolean).join(" "); }
-      catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ESRCH") continue;
-        try { if (supervisorProcessUid(Number(entry)) !== process.getuid?.()) continue; }
-        catch { blocked(`cannot read process owner for pid ${entry}, user unavailable`); }
-        blocked(`cannot read the command of pid ${entry}`);
-      }
-      if (commandIsCotalSupervisor(command) || /(?:^|\s)__machine-manager(?:\s|$)/.test(command)) pids.add(Number(entry));
-    }
-  }
+  addProcessTableSupervisors(pids);
   const ownEntry = realpathSync(installedEntry);
   const result = new Map<string, UpdateManager>();
   for (const pid of pids) {
@@ -247,15 +321,15 @@ export function localUpdateManagers(
     try { uid = supervisorProcessUid(pid); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      blocked(`cannot inspect process owner for Manager pid ${pid}, user unavailable; stop it through its original host before retrying`);
+      blocked(`cannot inspect process owner for Manager pid ${pid}, user unavailable`, "stop it through its original host before retrying");
     }
     let argv = command.command.split(/\s+/), cwd: string | undefined;
-    let env: Record<string, string> = {};
+    let env: NodeJS.ProcessEnv = {};
     if (process.platform === "linux") {
       try {
         argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean);
         cwd = readlinkSync(`/proc/${pid}/cwd`);
-        env = Object.fromEntries(readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(value => value.includes("=")).map(value => { const split = value.indexOf("="); return [value.slice(0, split), value.slice(split + 1)]; }));
+        env = readSupervisorEnvironment(pid);
       } catch {
         try {
           const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -264,10 +338,16 @@ export function localUpdateManagers(
           const code = (error as NodeJS.ErrnoException).code;
           if (code === "ENOENT" || code === "ESRCH" || probeLiveness(pid) === "dead") continue;
         }
-        blocked(`cannot read launch coordinates for Manager pid ${pid}, user ${uid}, verb supervise; stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} before retrying`);
+        blocked(`cannot read launch coordinates for Manager pid ${pid}, user ${uid}, verb supervise`, `stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} before retrying`);
       }
     }
     if (process.platform === "linux" && !argv.some(arg => ["supervise", "__daemon-manager", "__service-manager", "__machine-manager"].includes(arg))) continue;
+    const hostedHome = argv.includes("__machine-manager") ? option(argv, "session-directory") : undefined;
+    // The verified daemon selects its child, including while its process and registration change.
+    if (daemonOwnsHostedManagers && hostedHome && uid === process.getuid?.()) {
+      try { if (realpathSync(hostedHome) === realpathSync(homeCotalDir())) continue; }
+      catch { /* Without proof, keep checking installation and process ownership below. */ }
+    }
     let loaded = false;
     for (const arg of argv) {
       if (!isAbsolute(arg) && !cwd) continue;
@@ -282,12 +362,17 @@ export function localUpdateManagers(
         catch { return false; }
       });
       if (other) continue;
-      unprovenManagerEntry(pid, uid, pin);
+      const mapped = process.platform === "linux" ? mappedManagerInstallScope(pin, argv, ownEntry) : "unknown";
+      if (mapped === "foreign") continue;
+      if (mapped !== "local" && !known.has(pid) && supervisorStateIsSeparate(pin, uid, argv, cwd, env, ownEntry, entries.map(entry => entry.root))) continue;
+      if (mapped !== "local" && !known.has(pid) && admitGoneDaemon(pin, uid, argv, cwd, env, ownEntry)) continue;
+      if (mapped !== "local" && argv.includes("__service-manager") &&
+        foreignServiceManagerExclusion(pin, uid, argv, cwd, env, ownEntry, entries, known.has(pid)).kind === "excluded") continue;
+      if (mapped !== "local") unprovenManagerEntry(pid, uid, pin, argv);
     }
     const recorded = known.get(pid);
-    const hostedHome = argv.includes("__machine-manager") ? option(argv, "session-directory") : undefined;
     const hostedSpace = option(argv, "space");
-    const launchedRoot = hostedHome && hostedSpace ? join(hostedHome, "daemon", spaceSegment(hostedSpace), "manager") : option(argv, "root") ?? recorded?.root ?? cwd;
+    const launchedRoot = hostedHome && hostedSpace ? daemonManagerRoot(hostedSpace, hostedHome) : option(argv, "root") ?? recorded?.root ?? cwd;
     const root = launchedRoot && (isAbsolute(launchedRoot) ? launchedRoot : cwd ? resolve(cwd, launchedRoot) : undefined);
     const space = option(argv, "space") ?? env.COTAL_SPACE ?? recorded?.space;
     if (space && typeof flags.space === "string" && flags.space !== space) continue;
@@ -322,7 +407,7 @@ export function localUpdateManagers(
       result.set(JSON.stringify([pid, pin.token]), { ownership: "foreign", pid, root: canonicalRoot, space, process: pin });
       continue;
     }
-    if (!existsSync(root) || goneStackRoot(space) !== undefined) continue;
+    if (skipUpdateStack(root, space)) { onSkippedLiveManager?.(); continue; }
     const entry = entries.find(value => value.space === space);
     const server = option(argv, "server") ?? env.COTAL_SERVER ?? recorded?.server ?? entry?.server;
     if (!server) blocked(`Manager pid ${pid}, root ${root}, space ${space} has no broker address`);
@@ -331,7 +416,8 @@ export function localUpdateManagers(
     if (!("token" in pin) || assertRecordIdentity(pin).kind !== "match") blocked(`Manager pid ${pid} changed or has no process creation identity`);
     const instanceId = readUpdateManagerIdentity(root, space);
     if (typeof flags.on === "string" && instanceId !== flags.on) continue;
-    const candidate = { pid, root, space, server, instanceId, process: pin };
+    const candidate: OwnUpdateManager = { pid, root, space, server, instanceId, process: pin };
+    if (!loaded) mappedInstallManagers.add(candidate);
     result.set(JSON.stringify([pid, pin.token]), candidate);
   }
   return [...result.values()];
