@@ -105,7 +105,7 @@ function baseAuthorityWriterGrants(space: string, connId: string): { publish: st
 }
 
 /** Only the auth mint writer records consents. Derived host writers use the shared base without it. */
-export function authorityWriterGrants(space: string, connId: string): { publish: string[]; subscribe: string[] } {
+export function authorityWriterGrants(space: string, connId: string, checkedEndpointIngress = false): { publish: string[]; subscribe: string[] } {
   const base = baseAuthorityWriterGrants(space, connId);
   // Chat admission and the chat sweep run on this writer: the holder index, the owner quota and
   // the sweep cursor, each an exact-arity family (SPEC 13.9). Derived host writers do not get them.
@@ -117,6 +117,7 @@ export function authorityWriterGrants(space: string, connId: string): { publish:
   // that store: the rows it transitions and marks. It creates no consumer on that stream in any
   // form, and holds no delete.
   return { publish: [...base.publish, `$KV.${epAuthBucket(space)}.sessionconn.*`, `$KV.${epAuthBucket(space)}.consent.*`, `$KV.${epAuthBucket(space)}.conn.>`,
+    ...(checkedEndpointIngress ? [`$KV.${epAuthBucket(space)}.checked-ingress.>`] : []),
     `$JS.API.STREAM.INFO.KV_${sessionsBucket(space)}`,
     `$JS.API.STREAM.MSG.GET.KV_${sessionsBucket(space)}`,
     `$KV.${sessionsBucket(space)}.session.>`,

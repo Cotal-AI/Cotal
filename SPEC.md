@@ -4335,6 +4335,34 @@ facts.
   liveness fact, and a refusal licenses nothing (a caller that swallowed it into `unknown`
   would read a permission problem as "no verdict" and pay the full budget for it).
 
+#### Checked endpoint calls
+
+Checked discovery
+
+On the same checked ingress, describe MUST take one endpoint and instance and return only currently granted, visible checked commands on that registration, with its revision and epoch and the verified schemas and digests needed to call them. No direct describe or artifact grant is required. A withdrawal MUST remove the command from the next checked description. If no command remains, return the same refusal as for an absent target. A description is not an authorization to invoke. The ordinary registry list is unchanged.
+
+Request target and deadline
+
+The request target MUST be the closed tuple { endpoint, instanceId, registrationRevision, processEpoch, command } in the space and account of the admitted ingress. The first profile accepts only an advertised, untargeted ephemeral command. The envelope carries a request ID, deadline, contract digests and typed arguments. A checked request has a maximum lifetime of 30 seconds from the issuance time encoded in its request ID; the allowed clock difference is 5 seconds. The issue time is part of the ID and cannot be renewed on a repeat. The host rejects a future issue time beyond 5 seconds, an expired request, or a deadline past the 30-second limit. A handoff MUST NOT outlive that deadline. The body supplies no caller identity, broker subject or reply address. A request pins the current registration revision and process epoch. A grant binds to the service's owner, identity and endpoint instance under its current approval and caller ceilings. A restart of the same approved service does not remove a grant; a different service under the same name does not inherit it.
+
+Handoff
+
+The checker MUST send a single-use handoff on a checked-only path authenticated between the checker and receiving service. It MUST bind the original broker-attributed caller, connection and accepted generation, space and account, exact target, contract and argument digests, request ID and expiry. The receiver MUST verify the binding and live registration, use the original caller for authorization, and recheck the caller's current exact grant after dequeue and immediately before each effect. The checker itself holds no right to execute the target command. No allow may be cached, and replies are confined to the original caller. A withdrawal committed before the effect check prevents queued work; it does not undo an effect already admitted.
+
+Claim and receipt
+
+The checker MUST create a reservation in the host's per-space authority KV before sending the handoff. The authenticated receiver MUST obtain one successful atomic transition from reserved to consumed in that KV before dispatch; an already-consumed, expired, missing or uncertain reservation does not authorize dispatch. The claim key is confined to the stable endpoint instance, original caller lifecycle and request ID, independent of receiver restart, epoch, caller reconnect or handoff nonce. The claim records the bound request digest and state. A result receipt MAY record the outcome without retaining arguments or transcript. Keep the claim and any receipt through at least issue time + 35 seconds (30-second maximum plus 5-second clock difference, measured against the host authority clock); a clock observation that cannot establish expiry MUST NOT authorize deletion. Reject IDs past that horizon even after their claims are removed. A repeat MUST NOT dispatch even after receiver restart. Return a known recorded outcome, refuse a changed digest, or return unavailable / unknown if no outcome can be established. On quota exhaustion or untrustworthy claim history, fail closed.
+
+Refusals
+
+A receiver MUST advertise support for this checked handoff before the checker can send it. If the receiver does not support it, the checker refuses unimplemented / not-executed before forwarding, and MUST use the uniform refusal below if the target is absent, hidden or ungranted. A checked request MUST NOT be sent to a legacy direct handler or retried as a direct call.
+
+An absent, hidden or ungranted target gives the same refusal form and roughly the same timing. A checker outage leaves checked calls unavailable, with “try again later” when nothing ran; direct calls keep their existing admission rules. For an unknown outcome, tell the caller: “The call may have run. Do not send it again yourself. No outcome lookup is available on this path; keep request ID <id> for diagnosis.” There is no automatic retry.
+
+Connection admission
+
+The issuer MUST record checked ingress admission separately from the connection record, in the same space and account and keyed by the same caller lifecycle, credential, broker server and connection ID. The record MUST carry the issued generation and MUST be written only when the checked ingress rows were admitted. Missing or unreadable evidence gives no checked ingress authority. The connection record and every operation that ends the connection MUST remain independent of this record.
+
 ### 13.6 Composites
 
 Patterns over the verbs and contracts; zero new transport.
@@ -10106,11 +10134,21 @@ subscribes to these subjects; the caller MUST NOT fall back to a native write or
 
 A live channel restriction MUST be refused if a native login of the lifecycle or an affected helper could retain
 the restricted channel. A new login MUST honor recorded restrictions, including restrictions of the caller's starters.
+A host that offers mediated channels MUST choose the channel profile of a new managed agent lifecycle before it issues any credential for that lifecycle. A connection for a mediated lifecycle MUST be refused if the issuer cannot verify that profile or the host cannot serve it.
 An existing mediated lifecycle MUST keep that profile. A host that cannot serve it MUST refuse activation.
 A retained launch uses the current standing grant with those restrictions applied. A temporary live addition
 remains available only through the mediated checks and does not become a standing launch permission.
 Scoped Manager, session and DM-reader views carry no native channel rows and do not select a channel profile.
 After removal or expiry of a channel read grant, a fresh grant does not restore the old follow cursor.
+
+**Waiting channel reads.** The `follow` command of the `delivery` endpoint lets a mediated lifecycle wait for messages across its joined channels on one connection. Only a credential with the mediated channel profile holds its request row. A request names the memberships and the last acknowledged cursor of each. A request names at most 32 memberships. A client with more joined channels reads with `list`. The reply returns bounded batches, each in channel order, with a cursor for each membership it covers. Every wait is bounded and can end without messages. A lifecycle holds at most one wait. A newer request of the same lifecycle replaces the older one, which then returns an empty result. A request of another lifecycle MUST NOT replace it. Waiting reads have their own bounded admission and do not count against the caller's other calls. A service that stops serving ends its waits with an answer that permits a retry. A client of a Delivery revision without `follow` reads with `list`.
+
+Immediately before it replies, the service MUST verify the caller and the current read authority of each membership whose messages it returns. A membership whose authority ended releases no messages and is reported as ended. One whose authority cannot be verified at that moment releases no messages and is reported as unavailable, and its cursor stays valid. A newly joined channel can be included in the next request on the same connection. A busy channel MUST NOT prevent delivery from other ready channels. A message too large for a batch is returned alone if it fits the transport. Otherwise the service names that message and the refusal, and the receiver MAY continue after it explicitly.
+
+The receiver advances a cursor only after it accepted the messages the cursor covers. The service MUST accept a cursor only if it issued that cursor for the same stored membership and no cut intervened. If the stored membership cannot be read, the request is refused as `unavailable`. If it is absent or was cut, reading starts at a fresh frontier and the reply says that messages in between may have been missed.
+
+Delivery revision 6 adds `follow`. Existing commands and their digests are unchanged.
+
 The `ask-right` command of the `delivery` endpoint is off unless the host turns it on. A host that
 serves requests for more rights itself MUST leave it off in that space, so that one service decides them.
 When live restrictions are enabled, a Manager that cannot read the current grant MUST refuse covered native commands
@@ -13896,6 +13934,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-12-29 | **A download link of a direct store lasts 30 seconds (§13.23).** It was 5 minutes. This holds on a store that can end a link then and tells its time. A link handed out before its caller lost the right to the artifact still works until it is over. Upload links keep their 5 minutes. |
 | 2026-12-29 | **A shared file opens by its digest alone (§13.23), additive, draft names.** The `artifacts` cluster advances to revision 6. `fetch-begin` takes a `digest` with neither `channel` nor `ref` and opens, for the recipient's lifecycle and the sharing one only, the share of that digest that lapses last. The answer names its `ref`, which `fetch-chunk` takes as before. A file that a client from before revision 5 showed without its `ref` can so be opened after an update. No command and no capability is added, and the two earlier forms are unchanged. |
 | 2026-12-29 | **The chunks of an upload that never became a file have a latest end (§13.22), clarification.** In the reference it is an hour after the upload began and one second for every 256 KiB of its declared size, also when the service was started again in between. A chunk that lands after its upload was removed goes within about four days, or later when the service was down in that time. |
+| 2026-12-29 | **Waiting channel reads (§13.23), additive, draft name.** The `delivery` endpoint (cluster `ai.cotal.delivery`, revision 6) adds `follow` for mediated channel credentials. One bounded wait covers the lifecycle's joined channels. Replies check current read authority, and only a cursor of the same uncut membership can be resumed. An unreadable membership or right releases no messages and does not discard the cursor. Existing commands and their digests are unchanged. |
 | 2026-12-28 | **A person can stop an agent and receive a saved-chat offer (§9, §13.21), additive.** Manager revision 76 adds `stop-keep-chat` for a confirmed terminal stop, with a short-lived saved-chat offer where verified. Earlier Managers do not advertise the command; a caller MUST NOT substitute `sleep` or `despawn` automatically. |
 | 2026-12-28 | **Deleting an unknown channel in a space without Auth writes no label row (§13.24).** When the purge removed nothing and the name has no label row, no row is written. A space with Auth is unchanged. |
 | 2026-12-28 | **A saved session moves to another computer of the same person (§13.6, §13.22, §13.23), additive.** The Manager cluster advances to revision 74 with `chat-receive` and `chat-send`, capability `manager.sessions.transfer`, minted where `manager.sessions.read` is. The session travels as one shared file of the `artifacts` endpoint, between two names that the space's host gives out for this transfer only and ends after 2 hours at the latest. What a name holds in the file service ends with it. The host refuses such a name for every other enrollment. The other commands and their digests are unchanged. |

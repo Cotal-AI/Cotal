@@ -89,6 +89,8 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
   const { space, spaces, server, port, publicFace, serviceEndpoints, admitServiceRequests, registry: registryEnabled, calloutOnly, calloutLimits: limits } = authServiceConfiguration(args);
   if (lifecycle?.localPolicy !== undefined && (store !== undefined || spaces !== undefined || calloutOnly))
     throw new Error("local policy requires the primary self-hosted auth service");
+  if (calloutOnly && options.liveChannelAdmission !== undefined)
+    throw new Error("Service-checked enrollment requires one issuer; a callout-only replica cannot enforce its channel admission record.");
   if (calloutOnly && (options.registry !== undefined || options.registryCredentialTtlSeconds !== undefined))
     throw new Error("auth-service: a callout-only replica cannot host a registry");
   const registry = options.registry ?? (registryEnabled ? await extensionRegistry.load<RegistryService>("registry-service", "builtin") : undefined);
@@ -146,6 +148,7 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
     ...(options.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: options.liveRightsChannelPolicy } : {}),
     ...(options.liveChannelAdmission !== undefined ? { liveChannelAdmission: options.liveChannelAdmission } : {}),
     ...(options.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: options.liveManagerAdmissionSource } : {}),
+    ...(options.checkedEndpointIngress !== undefined ? { checkedEndpointIngress: options.checkedEndpointIngress } : {}),
     ...(registry !== undefined ? { registry } : {}),
     ...(options.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: options.registryCredentialTtlSeconds } : {}),
     ...(limits !== undefined ? { calloutLimits: limits } : {}),
@@ -248,6 +251,7 @@ async function openAuthServiceLane(o: {
     ...(o.runtime.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: o.runtime.liveRightsChannelPolicy } : {}),
     ...(o.runtime.liveChannelAdmission !== undefined ? { liveChannelAdmission: o.runtime.liveChannelAdmission } : {}),
     ...(o.runtime.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: o.runtime.liveManagerAdmissionSource } : {}),
+    ...(o.runtime.checkedEndpointIngress !== undefined ? { checkedEndpointIngress: o.runtime.checkedEndpointIngress } : {}),
     ...(registry !== undefined ? { registry, ...(o.runtime.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: o.runtime.registryCredentialTtlSeconds } : {}) } : {}),
     ...(o.limits !== undefined ? { calloutLimits: o.limits } : {}),
     log,
@@ -446,6 +450,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
   liveRightsChannelPolicy?: AuthServiceRuntimeOptions["liveRightsChannelPolicy"];
   liveChannelAdmission?: AuthServiceRuntimeOptions["liveChannelAdmission"];
   liveManagerAdmissionSource?: AuthServiceRuntimeOptions["liveManagerAdmissionSource"];
+  checkedEndpointIngress?: AuthServiceRuntimeOptions["checkedEndpointIngress"];
   /** Enables the Manager v1 freshness handshake for this account and space. */
   managerCapabilityAuthority?: OpenAuthAuthorityPlaneOptions["managerCapabilityAuthority"];
   /** Default off. Auth hosts this registry using this context's own assigned secret store. */
@@ -514,6 +519,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
     ...(inputs.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: inputs.liveRightsChannelPolicy } : {}),
     ...(inputs.liveChannelAdmission !== undefined ? { liveChannelAdmission: inputs.liveChannelAdmission } : {}),
     ...(inputs.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: inputs.liveManagerAdmissionSource } : {}),
+    ...(inputs.checkedEndpointIngress !== undefined ? { checkedEndpointIngress: inputs.checkedEndpointIngress } : {}),
     ...(inputs.managerCapabilityAuthority !== undefined ? { managerCapabilityAuthority: inputs.managerCapabilityAuthority } : {}),
     ...(inputs.registry !== undefined ? { registry: inputs.registry } : {}),
     ...(inputs.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: inputs.registryCredentialTtlSeconds } : {}),
@@ -597,9 +603,8 @@ async function openLocalPolicy(o: AuthContextOptions, account: string, nc: NatsC
   }
 }
 
-async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<AuthServiceHandle, "readiness">; status(): AuthContextStatus; ended: Promise<AuthContextEnd>; abandon(): Promise<void> }> {
-  const { space, server, dir, secrets, port } = o;
-  const log = o.log ?? ((l: string) => console.error(l));
+async function loadContextMaterial(o: AuthContextOptions) {
+  const { space, dir, secrets } = o;
   const keys = await loadServiceKeys(secrets, space);
   const callout = await loadCalloutAuth(secrets, space);
   const issuer = await loadIssuer(secrets, space);
@@ -621,6 +626,13 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     throw new Error(`auth-service: issuer pin ${issuer.issuer} does not match space "${space}"`);
   if (o.context !== undefined && keys.dataAccount.pub !== o.context.accountPublicKey)
     throw new Error("auth-service: the store's data account does not match the assigned hosted context");
+  return { keys, callout, issuer, ownerSecret, idp };
+}
+
+async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<AuthServiceHandle, "readiness">; status(): AuthContextStatus; ended: Promise<AuthContextEnd>; abandon(): Promise<void> }> {
+  const { space, server, dir, secrets, port } = o;
+  const log = o.log ?? ((l: string) => console.error(l));
+  const { keys, callout, issuer, ownerSecret, idp } = await loadContextMaterial(o);
 
   if (!(await isReachable(server, { creds: callout.calloutCreds })))
     throw new Error(`auth-service: can't reach the broker at ${server} with the callout creds - is the mesh up (with the callout account preloaded)?`);
@@ -647,6 +659,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     ...(o.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: o.liveRightsChannelPolicy } : {}),
     ...(o.liveChannelAdmission !== undefined ? { liveChannelAdmission: o.liveChannelAdmission } : {}),
     ...(o.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: o.liveManagerAdmissionSource } : {}),
+    ...(o.checkedEndpointIngress !== undefined ? { checkedEndpointIngress: o.checkedEndpointIngress } : {}),
     ...(o.managerCapabilityAuthority !== undefined ? { managerCapabilityAuthority: o.managerCapabilityAuthority } : {}),
     sessionCalloutTimeoutMs: o.calloutLimits?.authTimeoutMs ?? 2000,
     ...(o.sessionSweepMs !== undefined ? { sessionSweepMs: o.sessionSweepMs } : {}),
@@ -679,7 +692,9 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       dataAccount: { pub: keys.dataAccount.pub, signingSeed: keys.dataAccount.signingSeed },
       issuer,
       hooks: plane,
-      liveChannelAdmission: o.liveChannelAdmission,
+      liveChannelAdmission: o.liveChannelAdmission?.checkedEndpointReady ? { ...o.liveChannelAdmission,
+        checkedEndpointReady: async target => plane.checkedEndpointReady?.() === true && await o.liveChannelAdmission?.checkedEndpointReady?.(target) === true,
+      } : o.liveChannelAdmission,
       ...(serviceCallout !== undefined ? { serviceAuthority: serviceCallout } : {}),
       connectLimiter,
       ...(o.calloutLimits !== undefined ? { limits: o.calloutLimits } : {}),
@@ -716,10 +731,12 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     const serviceEngine = plane.serviceEndpointHost !== undefined ? serviceHostEngineOf(plane.serviceEndpointHost) : undefined;
     const ctx: HandlerCtx = {
       connectLimiter,
+      ...(o.liveChannelAdmission === undefined ? {} : { liveChannelAdmission: o.liveChannelAdmission }),
       ...(plane.liveRights !== undefined ? { liveRights: plane.liveRights } : {}),
       ...(issueToolResultConsent ? { issueToolResultConsent } : {}),
       ...(serviceEngine !== undefined ? { serviceAuthority: { space, accountPublicKey: keys.dataAccount.pub, engine: serviceEngine, material: issuer,
-        ...(plane.admitServiceRequest ? { admitRequest: plane.admitServiceRequest } : {}) } } : {}),
+        ...(plane.admitServiceRequest ? { admitRequest: plane.admitServiceRequest } : {}),
+        ...(plane.checkedEndpoint ? { checkedEndpoint: plane.checkedEndpoint } : {}) } } : {}),
       ...(plane.serviceEndpointHost !== undefined ? { serviceHost: plane.serviceEndpointHost } : {}),
       issuer,
       bridge,

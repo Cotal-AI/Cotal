@@ -4,6 +4,7 @@ import { type NativeConnectionBinding } from "./native-connection.js";
 import { EventEmitter } from "node:events";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { publishMediatedChannelPost } from "./mediated-channel-post.js";
+import { eventChannel } from "./event-channel.js";
 import {
   responderFromLease,
   responderFromProbe,
@@ -25,7 +26,6 @@ import type { RegistryEndpointsInput, RegistryEndpointsOutput } from "./registry
 import { listRegistryEndpoints } from "./registry-client.js";
 import type { EpVerbTarget, EpAttributedReply } from "./endpoint-verbs.js";
 import { assertValidName } from "./resolve.js";
-import type { JetStreamManager } from "@nats-io/jetstream";
 
 import type {
   AgentCard,
@@ -66,7 +66,7 @@ import { EndpointDurable } from "./endpoint-durable.js";
 import { EndpointAnycast } from "./endpoint-anycast.js";
 import { EndpointConsumers } from "./endpoint-consumers.js";
 import { EndpointPrincipalServe } from "./endpoint-principal-serve.js";
-import { EndpointSubscriptions, membershipConsumerReleased } from "./endpoint-subscriptions.js";
+import { EndpointSubscriptions, deleteMembershipConsumer } from "./endpoint-subscriptions.js";
 import { EndpointChannelDiscovery } from "./endpoint-channel-discovery.js";
 import { EndpointChannelPositions, type PluginChannelPosition } from "./endpoint-channel-positions.js";
 import { EndpointLiveness } from "./endpoint-liveness.js";
@@ -801,6 +801,8 @@ export class CotalEndpoint extends EventEmitter {
   }
   invokeLiveManager = this.controlPlane.invokeLiveManager.bind(this.controlPlane);
 
+  checkedEndpoints = this.controlPlane.checkedEndpoints.bind(this.controlPlane);
+
   /** Call only on the dedicated file rail chosen by this endpoint's trusted admission. */
   invokeLiveArtifact(command: string, args: Record<string, unknown>, opts?: { fitArgs?: EpArgsFit; signal?: AbortSignal }): Promise<EpAttributedReply> {
     if (!this.mediatedArtifacts) throw new EpEnvelopeError("unimplemented", "this connection has no dedicated file ingress", undefined, "not-executed");
@@ -999,6 +1001,9 @@ export class CotalEndpoint extends EventEmitter {
     return this.subscriptions.joinedChannels();
   }
 
+  /** Explicitly continue after a reported oversized mediated message. */
+  skipOversizedChannelMessage(channel: string, sequence: number): void { this.liveChannels?.skipOversized(channel, sequence); }
+
   /**
    * Join a channel mid-session: open a native core subscription (manager-free live read, broker-
    * confirmed against `sub.allow`), capture the stream frontier as the join watermark, backfill its
@@ -1096,14 +1101,7 @@ export class CotalEndpoint extends EventEmitter {
     return this.subscriptions.watchMembership(onChange, onClosed);
   }
 
-  /** Delete one membership-watch consumer, swallowing ONLY already-gone and a refused delete. */
-  private async deleteMembershipConsumer(jsm: JetStreamManager, stream: string, name: string): Promise<boolean> {
-    try { return await jsm.consumers.delete(stream, name); }
-    catch (err) {
-      if (membershipConsumerReleased(err)) return true;
-      throw err;
-    }
-  }
+  private readonly deleteMembershipConsumer = deleteMembershipConsumer;
 
   /** Fetch recent messages from a channel's JetStream backlog. `signal` cancels the active pull and
    *  reclaims its ephemeral consumer before the promise rejects. Returns `HistoryMessage[]`
@@ -1121,6 +1119,7 @@ export class CotalEndpoint extends EventEmitter {
     opts?: { limit?: number; signal?: AbortSignal; publisher?: { owner: string; actor: string } },
   ): Promise<HistoryMessage[]> {
     if (this.liveChannels) {
+      if (channel === eventChannel(this.principal)) return (await this.channelHistoryPage(channel, opts)).items;
       if (opts?.publisher) throw new EpEnvelopeError("unimplemented", "publisher-filtered live channel history is not available");
       return (await readLiveChannelHistory(this, channel, opts?.limit, opts?.signal)).items;
     }
@@ -1143,6 +1142,7 @@ export class CotalEndpoint extends EventEmitter {
     opts?: ChannelHistoryPageOptions,
   ): Promise<HistoryPage> {
     if (this.liveChannels) {
+      if (channel === eventChannel(this.principal)) return this.history.channelHistoryPage(channel, { ...opts, publisher: opts?.publisher ?? this.principal });
       if (opts?.publisher) throw new EpEnvelopeError("unimplemented", "publisher-filtered live channel history is not available");
       return readLiveChannelHistory(this, channel, opts?.limit, opts?.signal);
     }
@@ -1212,7 +1212,7 @@ export class CotalEndpoint extends EventEmitter {
    *  different authorization model, and one handler with two authz paths is the wrong shape on the
    *  surface where a mistake exposes private messages). */
   async readHistory(channel: string, opts?: { limit?: number }): Promise<HistoryPage> {
-    if (this.liveChannels) return readLiveChannelHistory(this, channel, opts?.limit);
+    if (this.liveChannels) return this.channelHistoryPage(channel, opts);
     return this.history.readHistory(channel, opts);
   }
 

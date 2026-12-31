@@ -1,9 +1,11 @@
 import { spaceQuiescenceReaderGrants } from "./space-quiescence-resources.js";
 import { eventPayloadStream, eventPayloadSubject } from "./event-payloads.js";
+import { eventChannel } from "./event-channel.js";
 import { channelPolicy, routesClearOf, routesNotCovered } from "./channel-policy.js";
-import { LIVE_CHANNEL_ENDPOINT } from "./live-channel-contract.js";
+import { LIVE_CHANNEL_ENDPOINT, LIVE_CHANNEL_FOLLOW } from "./live-channel-contract.js";
 import { LIVE_RIGHTS_ASK_COMMAND, LIVE_RIGHTS_ASK_MINT_ENABLED } from "./live-rights-wire.js";
 import { ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT } from "./artifacts-contract.js";
+import { CHECKED_ENDPOINT_INGRESS } from "./checked-endpoint-contract.js";
 import { lowerCallForbids } from "./call-forbid.js";
 import { observerPermissions } from "./provision-observer-permissions.js";
 import { spacePrefix, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
@@ -283,6 +285,15 @@ function loweredPermissions(profile: Profile, space: string, pr: MintPrincipal, 
   refuseRemovedMintOptions(opts);
   if (opts.mediatedChannels !== undefined && (opts.mediatedChannels !== true || profile !== "agent" || opts.ledgerKind === "interactive"))
     throw new Error("mediatedChannels requires a non-interactive agent credential");
+  if (opts.mediatedOwnEvents !== undefined && (opts.mediatedOwnEvents !== true || profile !== "agent" ||
+      opts.mediatedChannels !== true || opts.ledgerKind !== "managed-agent"))
+    throw new Error("mediatedOwnEvents requires a mediated managed-agent credential");
+  if (opts.mediatedChannelFollow !== undefined && (opts.mediatedChannelFollow !== true || profile !== "agent" ||
+      opts.mediatedChannels !== true || opts.ledgerKind !== "managed-agent"))
+    throw new Error("mediatedChannelFollow requires a mediated managed-agent credential");
+  if (opts.endpointCapabilities?.some(cap => cap.endpoint === LIVE_CHANNEL_ENDPOINT &&
+      (cap.command === LIVE_CHANNEL_FOLLOW || cap.command === "*")) && !opts.mediatedChannelFollow)
+    throw new Error("follow requires the mediated channel profile");
   if (opts.mediatedChannelPost !== undefined && (opts.mediatedChannelPost !== true ||
       (profile !== "delivery" && (profile !== "agent" || opts.mediatedChannels !== true))))
     throw new Error("mediatedChannelPost requires the delivery or mediated agent credential");
@@ -290,6 +301,9 @@ function loweredPermissions(profile: Profile, space: string, pr: MintPrincipal, 
     throw new Error("mediatedManagerIngress requires a mediated agent credential");
   if (opts.mediatedArtifactIngress !== undefined && (opts.mediatedArtifactIngress !== true || profile !== "agent" || opts.mediatedChannels !== true))
     throw new Error("mediatedArtifactIngress requires a mediated agent credential");
+  if (opts.checkedEndpointIngress !== undefined && (opts.checkedEndpointIngress !== true || profile !== "agent" ||
+      opts.ledgerKind !== "managed-agent" || opts.mediatedChannels !== true || !opts.issued))
+    throw new Error("checkedEndpointIngress requires an issued service-checked managed agent credential");
   if (!LIVE_RIGHTS_ASK_MINT_ENABLED && opts.endpointCapabilities?.some(cap =>
     cap.endpoint === LIVE_CHANNEL_ENDPOINT && (cap.command === LIVE_RIGHTS_ASK_COMMAND || cap.command === "*")))
     throw new Error("the delivery right request is not enabled for credential minting");
@@ -583,10 +597,12 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   const DLV = dlvStream(space), dlvD = dlvDurable(pr.owner, pr.actor, uid); // Plane-3 per-member delivery (bind-only when channel-readable)
   const roles = taskRoles(opts.role, opts.capabilities);
   const readRoutes = allowSubscribe.map(channel => channelRoute(space, "*", "*", channel, mode));
+  const ownEventRoute = opts.mediatedOwnEvents === true ? channelRoute(space, pr.owner, pr.actor, eventChannel(pr), mode) : undefined;
   const pubAllow = [
     // peer publish — owner+actor identity + channel scope, built from the real builders. Default-deny:
     // ONLY the declared allowPublish channels (none by default) get a chat-publish grant.
     ...allowPublish.map((ch) => channelRoute(space, pr.owner, pr.actor, ch, mode).subject),
+    ...(ownEventRoute ? [ownEventRoute.subject] : []),
     unicastSubject(space, "*", "*", pr.owner, pr.actor), // inst.*.*.<o>.<a> — DM any instance, as me
     anycastSubject(space, "*", pr.owner, pr.actor), //  svc.*.<o>.<a>   — anycast any role, as me
     // Self stop/despawn rides the v0.4 ep baseline (`stop` self-mode) — the manager `ctl` rail is
@@ -632,8 +648,8 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     // CONSUMER.CREATE.<CHAT> / .> deny here: NATS deny beats allow, which would also kill these.
     // A create whose filter overlaps a read deny is omitted: the allowed part of a wider filter is not a finite set of
     // filters, and a consumer holds every message its filter matches (SPEC 15.4). The names go to the trusted reader.
-    ...(nativeChannels ? [
-      ...channelHistoryRows(chatHistD, routesClearOf(readRoutes, policy.subscribeDeny)),
+    ...(nativeChannels || ownEventRoute ? [
+      ...channelHistoryRows(chatHistD, routesClearOf(ownEventRoute ? [ownEventRoute] : readRoutes, policy.subscribeDeny)),
       `$JS.API.CONSUMER.INFO.${CHAT}.${chatHistD}`,
       `$JS.API.CONSUMER.MSG.NEXT.${CHAT}.${chatHistD}`,
       `$JS.API.CONSUMER.DELETE.${CHAT}.${chatHistD}`,
@@ -793,7 +809,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // with NO manager: join = nc.subscribe, broker-enforced per-subscribe, no consumer name to confine,
   // so an open ACL needs no enumeration. This sub.allow grant IS the live read path — there is no
   // per-instance chat durable; the durable backstop is Plane-3 (delivery-daemon fan-out → per-member DELIVER).
-  const subChat = readRoutes.map(({ subject }) => subject);
+  const subChat = [...readRoutes.map(({ subject }) => subject), ...(ownEventRoute ? [ownEventRoute.subject] : [])];
   const payloadReads = policy.payloadReads;
   if (opts.eventPayloads !== false) pubAllow.push(eventPayloadSubject(space, pr.owner, pr.actor));
   const payloadReaders = Array.from({ length: HISTORY_READERS }, (_, i) => historyReaderConsumer(pr.readerId ?? pr.connId, i));
@@ -833,6 +849,8 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
 }
 
 function addMediatedCallerRows(space: string, opts: MintOpts, caller: EpCaller, publish: string[]): void {
+  if (opts.mediatedChannelFollow) publish.push(...epRequestGrantRows(space, { endpoint: LIVE_CHANNEL_ENDPOINT, command: LIVE_CHANNEL_FOLLOW }, caller));
+  if (opts.checkedEndpointIngress) publish.push(...epRequestGrantRows(space, CHECKED_ENDPOINT_INGRESS, caller));
   if (opts.mediatedChannelPost) publish.push(...epRequestGrantRows(space, { endpoint: LIVE_CHANNEL_ENDPOINT, command: "post" }, caller));
   if (LIVE_RIGHTS_ASK_MINT_ENABLED && opts.mediatedChannels)
     publish.push(...epRequestGrantRows(space, { endpoint: LIVE_CHANNEL_ENDPOINT, command: LIVE_RIGHTS_ASK_COMMAND }, caller));

@@ -7,6 +7,7 @@ import { PLUGIN_CHANNEL_ROOT } from "./plugin-channel-route.js";
 import type { StatedPublisherConnection } from "./request-account.js";
 import { assertValidChannel, isConcreteChannel, parsePrincipalKey, principalKey } from "./subjects.js";
 import type { LiveRight, LiveRightsAskStatus, LiveRightsWireView } from "./live-rights-wire.js";
+import type { ControlReply } from "./types.js";
 
 export interface LiveRightsTarget {
   space: string;
@@ -106,6 +107,9 @@ export async function requireLiveChannelRight(authority: LiveChannelAuthority, t
   if (result?.decision === "denied") throw denied();
   throw unavailable();
 }
+
+export const deliveryProfileRefusal = (operation: string): ControlReply => ({ ok: false, code: "unavailable",
+  error: `${operation}: native channel delivery is not available for this admission` });
 
 export async function readChannelAdmissionProfile(read: LiveChannelAuthority["channelProfile"] | undefined, space: string,
   principal: string, lifecycleUid: string): Promise<"native" | "mediated" | "unavailable"> {

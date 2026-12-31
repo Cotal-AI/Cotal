@@ -13,7 +13,7 @@ import { ANYCAST_CANCEL_OP, ANYCAST_STATUS_OP, ANYCAST_TAKES_OP } from "./anycas
 import { DELIVERY_LIMIT_HEADER, HISTORY_NO_COUNT } from "./backup-config.js";
 import { isRestoredConsumer, validatePersistentConsumer } from "./backup.js";
 import { deliveryHistoryLimit, deliveryHistoryPage } from "./delivery-history.js";
-import { readChannelAdmissionProfile, type LiveChannelAuthority } from "./live-channel-authority.js";
+import { deliveryProfileRefusal, readChannelAdmissionProfile, type LiveChannelAuthority } from "./live-channel-authority.js";
 import { ackWaitOf, authenticatedChannelMessage, durableDelivery, isRecord, recordBound, type BoundConsumer } from "./endpoint-inbound.js";
 import { isPlane3DeliveryFrame, type Plane3DeliveryFrame } from "./endpoint-delivery-frame.js";
 import { removeRetiredEntry, READER_MAX_REDELIVERIES } from "./endpoint-retired-reader.js";
@@ -43,8 +43,6 @@ import { headers, type NatsConnection } from "@nats-io/transport-node";
 const PLANE3_FRAME_HEADER = "Cotal-Delivery-Frame";
 const aclError = (error: unknown, detail?: string): ControlReply => ({ ok: false,
   ...(error instanceof ReadRulesUnavailable ? { code: "unavailable" as const } : {}), error: detail ?? (error as Error).message });
-const deliveryProfileRefusal = (operation: string): ControlReply => ({ ok: false, code: "unavailable",
-  error: `${operation}: native channel delivery is not available for this admission` });
 
 /** The `ctl.delivery` ops a sender calls about one of its own anycast requests (SPEC §8.1). */
 const ANYCAST_CONTROL_OPS: ReadonlySet<string> = new Set([ANYCAST_STATUS_OP, ANYCAST_CANCEL_OP, ANYCAST_TAKES_OP]);
@@ -133,6 +131,7 @@ export class EndpointDeliveryPlane {
     readRules?: ReadRules;
     readRulesWork?: ReadRulesWork;
     confirmReadRules?: (position: unknown) => Promise<{ confirmed: ReadRulesPosition }>;
+    onRetainedChat?: (channel: string, sequence: number) => void;
     channelProfile?: LiveChannelAuthority["channelProfile"];
     /** The delivery composition authenticates with the scoped leader-read credential. */
     readPluginChannelAuthority?: boolean;
@@ -1106,6 +1105,7 @@ export class EndpointDeliveryPlane {
     let msg: CotalMessage;
     try { msg = m.json<CotalMessage>(); } catch { m.ack(); return; }
     if (!isFromSubjectSender(msg, parsed)) { m.ack(); return; } // authenticity (SPEC §5)
+    if (kind === "chat") this.plane3?.onRetainedChat?.(channel, m.seq);
     if (kind !== "chat" && msg.mentions?.length && this.parts.presence.presenceView().state === "unpopulated") {
       // A first bind can begin pulling before its roster's initial snapshot has arrived.
       m.nak(500);

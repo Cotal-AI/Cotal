@@ -642,7 +642,8 @@ export function retainedAgentValidationAnswer(
     throw new Error("manager retained-agent validation returned different lifecycle or target coordinates");
   const authority = result.authority;
   if (!authority || typeof authority !== "object" || Array.isArray(authority) ||
-      Object.keys(authority).some((key) => !["owner", "actor", "lifecycleUid", "scope", "allowSubscribe", "allowPublish", "role", "parent", "rootExpiresAt"].includes(key)) ||
+      Object.keys(authority).some((key) => !["owner", "actor", "lifecycleUid", "scope", "allowSubscribe", "allowPublish", "role", "parent", "rootExpiresAt", "channelProfile"].includes(key)) ||
+      (Object.hasOwn(authority, "channelProfile") && authority.channelProfile !== "service-checked") ||
       authority.owner !== request.target.owner || authority.actor !== request.target.actor ||
       authority.lifecycleUid !== request.target.lifecycleUid || !Array.isArray(authority.scope) ||
       !authority.scope.every((value) => typeof value === "string") ||
@@ -880,9 +881,11 @@ export function remoteManagedAgentEnrollmentMaterial(
   const materialKeys = ["owner", "actor", "lifecycleUid", "sentinelCreds", "subscribe", "allowSubscribe", "allowPublish", "agentBearerExchangeUrl"];
   if (!m || typeof m !== "object" || Array.isArray(m))
     throw new Error("managed agent enrollment material returned a non-closed result");
-  const { rootExpiresAt, receiver, ...rest } = m;
+  const { rootExpiresAt, channelProfile, receiver, ...rest } = m;
   exactKeys(rest, materialKeys, "managed agent enrollment material");
   parseOptionalRootExpiresAt(rootExpiresAt, "managed agent enrollment material");
+  if (Object.hasOwn(m, "channelProfile") && channelProfile !== "service-checked")
+    throw new Error("Managed agent enrollment returned an unsupported channel profile. Update the issuer and Manager before starting this agent.");
   // The receiver the host recorded comes with the source's name of a session transfer and with no other (SPEC 13.22).
   const source = sessionTransferOf(request.target.actor)?.side === "out";
   if (source ? !receiver : receiver !== undefined)

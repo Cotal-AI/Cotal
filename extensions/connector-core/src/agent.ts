@@ -13,29 +13,17 @@ import {
   EpEnvelopeError,
   EP_UNANSWERED,
   unansweredRequest,
-  type EpAttributedReply,
-  type RegistryEndpointsInput,
-  type RegistryEndpointsOutput,
-  type EpVerbTarget,
-  type ControlReply,
-  type Delivery,
-  type AnycastStatus,
-  type MessageMeta,
-  type Presence,
-  type PresenceCondition,
-  type PresenceStatus,
-  type TransportState,
-  type AttentionMode,
-  type ChannelMode,
-  type CotalMessage,
-  type Part,
-  type InlinePersona,
+  type EpAttributedReply, type RegistryEndpointsInput, type RegistryEndpointsOutput,
+  type EpVerbTarget, type ControlReply, type Delivery, type AnycastStatus, type MessageMeta,
+  type Presence, type PresenceCondition, type PresenceStatus, type TransportState,
+  type AttentionMode, type ChannelMode, type CotalMessage, type Part, type InlinePersona,
   type SentRun,
 } from "@cotal-ai/core";
 import { eventPlaneArmed, isAuthed, type AgentConfig } from "./config.js";
 import { checkEventStartup, EventStateConflictError } from "./event-startup.js";
 import { claimOnceHandoff } from "./once.js";
 import { AgentManagerCalls, invokeUserManager } from "./manager-call.js";
+import { invokeCheckedEndpoint } from "./checked-endpoint-call.js";
 import { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";
 import { AutoNaming } from "./agent-naming.js";
 import { takeFirstCommand } from "./first-command.js";
@@ -181,7 +169,8 @@ export class MeshAgent extends EventEmitter {
     super();
     this.config = config;
     const mediatedArtifacts = options.mediatedArtifacts ?? config.mediatedArtifacts;
-    this.options = mediatedArtifacts || config.mediatedManagerIngress ? { ...options, mediatedChannels: true, mediatedArtifacts } : options;
+    this.options = mediatedArtifacts || config.mediatedManagerIngress || config.channelProfile === "service-checked"
+      ? { ...options, mediatedChannels: true, mediatedArtifacts } : options;
     this.launchEnv = env === undefined ? undefined : { ...env };
     this.managerCalls = new AgentManagerCalls(
       () => this.config,
@@ -216,7 +205,7 @@ export class MeshAgent extends EventEmitter {
       channels: [...config.subscribe], // boot intent; endpoint joins and leaves edit the live set
       mediatedChannels: this.options.mediatedChannels,
       mediatedArtifacts,
-      issuedUserAuthority: mediatedArtifacts ?? config.mediatedManagerIngress,
+      issuedUserAuthority: mediatedArtifacts || config.mediatedManagerIngress || config.checkedEndpointIngress,
       allowSubscribe: config.allowSubscribe,
       allowPublish: config.allowPublish,
       channelModes: this.channelModeEntries(), // seed presence so file defaults are visible at boot
@@ -1116,8 +1105,12 @@ export class MeshAgent extends EventEmitter {
   async invokeEndpoint(
     endpoint: string, command: string,
     args?: Record<string, unknown>,
-    opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
-  ): Promise<EpAttributedReply> { return this.managerCalls.invokeStaticRoute(endpoint, command, args, opts); }
+    opts: NonNullable<Parameters<CotalEndpoint["invokeService"]>[3]> & { checked?: boolean } = {},
+  ): Promise<EpAttributedReply> {
+    const { checked, ...direct } = opts;
+    if (checked === true) return invokeCheckedEndpoint(this.config.checkedEndpointIngress, () => this.logicPort.call, endpoint, command, args, opts);
+    return this.managerCalls.invokeStaticRoute(endpoint, command, args, direct);
+  }
 
   private async invokeEndpointRaw(
     endpoint: string, command: string, args?: Record<string, unknown>,

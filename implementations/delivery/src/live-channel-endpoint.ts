@@ -1,11 +1,12 @@
 import {
   assertMediatedPostContent, authorizeLiveChannel, EpEnvelopeError, LIVE_CHANNEL_ENDPOINT, liveChannelContracts, MEDIATED_POST_MAX_PAYLOAD, mediatedPostMessage, principalKey,
   LIVE_RIGHTS_ASK_COMMAND, requireLiveChannelRight, type CotalEndpoint, type EpServeContext, type LiveChannelAdmission, type LiveRightsTarget,
-  type LiveRightsWireAsk, type LiveRightsWireQuery, type LiveRightsWireAuthority, type ReadRulesWork,
+  LIVE_CHANNEL_FOLLOW, type LiveRightsWireAsk, type LiveRightsWireQuery, type LiveRightsWireAuthority, type ReadRules, type ReadRulesWork,
 } from "@cotal-ai/core";
 import type { DaemonServedEndpoint, ServeScope } from "./endpoint-bind.js";
 import { LiveRightsRequests } from "./live-rights-requests.js";
 import { LiveChannelMemberships } from "./live-channel-memberships.js";
+import type { LiveFollow } from "./live-follow.js";
 
 type Delivery = Pick<CotalEndpoint, "chatFrontier" | "channelHistory" | "retainedChannelAfter" | "publishMediatedPost" | "maxPayload" | "getRoster">;
 type ChannelArgs = { channel: string; generation?: string; after?: number; limit?: number };
@@ -13,11 +14,29 @@ type PostArgs = { channel: string; id: string; content: string };
 
 const key = (target: LiveRightsTarget) => `${principalKey(target.owner, target.actor).key}.${target.lifecycleUid}`;
 
+/** Use the delivery host's rules alongside the channel authority on every read, including reply checks. */
+export function withLiveChannelReadRules(admission: LiveChannelAdmission, rules?: ReadRules): LiveChannelAdmission {
+  if (!rules) return admission;
+  const { authority } = admission;
+  return { ...admission, authority: {
+    resolveLiveRightsCaller: connection => authority.resolveLiveRightsCaller(connection),
+    channelProfile: target => authority.channelProfile(target),
+    async readLiveChannel(target, action, channel) {
+      const right = await authority.readLiveChannel(target, action, channel);
+      if (action !== "read" || right.decision !== "allowed") return right;
+      const decision = await rules.decide(target).catch(() => "undecided" as const);
+      if (decision === "by-list") return right;
+      return { decision: decision === "denied" ? "denied" : "unavailable" };
+    },
+  } };
+}
+
 export function liveChannelEndpoint(
-  delivery: Delivery, admission: LiveChannelAdmission, options: { post?: true; rights?: LiveRightsWireAuthority; ask?: true; readWork?: ReadRulesWork } = {},
+  delivery: Delivery, admission: LiveChannelAdmission,
+  options: { post?: true; rights?: LiveRightsWireAuthority; ask?: true; readWork?: ReadRulesWork; follow?: LiveFollow } = {},
 ): DaemonServedEndpoint {
   if (options.ask && !options.rights?.ask) throw new Error("right requests require a trusted ask authority");
-  const { cluster, contracts } = liveChannelContracts(options.post === true, options.ask === true);
+  const { cluster, contracts } = liveChannelContracts(options.post === true, options.ask === true, options.follow !== undefined);
   const rights = options.rights && new LiveRightsRequests(admission, options.rights);
   const memberships = new LiveChannelMemberships();
   const authorize = (ctx: EpServeContext, channel: string, action?: "read" | "post") => authorizeLiveChannel(admission, ctx, action, channel);
@@ -33,26 +52,32 @@ export function liveChannelEndpoint(
     if (previous.cutRevision !== decision.cutRevision || previous.expiredGrants !== decision.expiredGrants)
       throw new EpEnvelopeError("unavailable", "the channel right changed during join; retry the join", undefined, "not-executed");
     guard(scope);
-    const membership = memberships.join(key(target), channel, cursor, decision);
+    const membership = options.follow ? await options.follow.memberships.join(key(target), channel, cursor, decision)
+      : memberships.join(key(target), channel, cursor, decision);
     ctx.beforeReply?.(async () => {
       try {
         const current = await authorize(ctx, channel);
+        const row = options.follow && await options.follow.memberships.read(key(current), channel);
         const right = await requireLiveChannelRight(admission.authority, current, "read", channel);
-        memberships.require(key(current), channel, membership.generation, membership.cursor, right);
+        if (options.follow) {
+          if (!row || !options.follow.memberships.sameRight(row, right)) throw new EpEnvelopeError("unavailable", "the channel membership changed");
+          options.follow.memberships.verify(row, { ...membership, channel });
+        } else memberships.require(key(current), channel, membership.generation, membership.cursor, right);
       } catch (error) {
-        memberships.leave(key(target), channel, membership.generation);
+        if (!options.follow) memberships.leave(key(target), channel, membership.generation);
         throw error;
       }
-      return () => { guard(scope); memberships.requireOpen(key(target), channel, membership.generation); };
+      return () => { guard(scope); if (!options.follow) memberships.requireOpen(key(target), channel, membership.generation); };
     });
-    return membership;
+    return { generation: membership.generation, cursor: membership.cursor };
   };
 
   const leave = async (ctx: EpServeContext, scope: ServeScope) => {
     const { channel, generation } = ctx.request.args as ChannelArgs;
     const target = await authorize(ctx, channel);
     guard(scope);
-    memberships.leave(key(target), channel, generation);
+    if (options.follow) await options.follow.memberships.leave(key(target), channel, generation);
+    else memberships.leave(key(target), channel, generation);
     return {};
   };
 
@@ -63,11 +88,18 @@ export function liveChannelEndpoint(
     const target = await authorize(ctx, channel);
     const check = async (target: LiveRightsTarget) => {
       try {
+        const row = after !== undefined && options.follow && await options.follow.memberships.read(key(target), channel);
         const decision = await requireLiveChannelRight(admission.authority, target, "read", channel);
-        if (after !== undefined) memberships.require(key(target), channel, generation, after, decision);
+        if (after !== undefined && options.follow) {
+          if (!row || !generation || !options.follow.memberships.sameRight(row, decision))
+            throw new EpEnvelopeError("failed-precondition", "join the channel again before reading its live delivery cursor", undefined, "not-executed");
+          options.follow.memberships.verify(row, { channel, generation, cursor: after });
+        } else if (after !== undefined) memberships.require(key(target), channel, generation, after, decision);
       } catch (error) {
-        if (after !== undefined && error instanceof EpEnvelopeError && error.code === "permission-denied")
-          memberships.leave(key(target), channel, generation);
+        if (after !== undefined && error instanceof EpEnvelopeError && error.code === "permission-denied") {
+          if (options.follow) await options.follow.memberships.leave(key(target), channel, generation);
+          else memberships.leave(key(target), channel, generation);
+        }
         throw error;
       }
     };
@@ -76,14 +108,17 @@ export function liveChannelEndpoint(
     ctx.beforeReply?.(async () => {
       const current = await authorize(ctx, channel);
       await check(current);
-      return () => { guard(scope); if (after !== undefined) memberships.requireOpen(key(target), channel, generation); };
+      return () => { guard(scope); if (after !== undefined && !options.follow) memberships.requireOpen(key(target), channel, generation); };
     });
     if (after === undefined) {
       const history = await delivery.channelHistory(channel, { limit: limit + 1 });
       return limitPage(ctx, history.slice(-limit).map(message => ({ sequence: 0, message: JSON.stringify(message) })), 0, history.length <= limit, true);
     }
     const page = await delivery.retainedChannelAfter(channel, after, limit);
-    return limitPage(ctx, page.entries.map(entry => ({ ...entry, message: JSON.stringify(entry.message) })), page.cursor, page.complete, false);
+    const result = limitPage(ctx, page.entries.map(entry => ({ ...entry, message: JSON.stringify(entry.message) })), page.cursor, page.complete, false);
+    if (options.follow && generation) await options.follow.memberships.issue(key(target), { channel, generation, cursor: after },
+      [...result.entries.map(item => item.sequence), ...(result.cursor === undefined ? [] : [result.cursor])], () => guard(scope));
+    return result;
   };
 
   const post = async (ctx: EpServeContext, scope: ServeScope) => {
@@ -116,10 +151,13 @@ export function liveChannelEndpoint(
   };
 
   const { readWork } = options;
-  return { endpoint: LIVE_CHANNEL_ENDPOINT, cluster, ...(readWork ? { beginWork: () => readWork.begin() } : {}), close: async () => { rights?.close(); }, defs: (scope) => [
+  return { endpoint: LIVE_CHANNEL_ENDPOINT, cluster, ...(readWork ? { beginWork: () => readWork.begin() } : {}), close: async () => { rights?.close(); },
+    stopWaiting: generation => options.follow?.stop(generation), defs: (scope) => [
     { command: "join", contract: contracts.join!, handler: ctx => join(ctx, scope) },
     { command: "leave", contract: contracts.leave!, handler: ctx => leave(ctx, scope) },
     { command: "list", contract: contracts.list!, handler: ctx => list(ctx, scope) },
+    ...(options.follow ? [{ command: LIVE_CHANNEL_FOLLOW, contract: contracts[LIVE_CHANNEL_FOLLOW]!,
+      handler: (ctx: EpServeContext) => options.follow!.read(ctx, scope) }] : []),
     ...(options.post ? [{ command: "post", contract: contracts.post!, handler: (ctx: EpServeContext) => post(ctx, scope) }] : []),
     ...(options.ask && rights ? [{ command: LIVE_RIGHTS_ASK_COMMAND, contract: contracts[LIVE_RIGHTS_ASK_COMMAND]!,
       handler: (ctx: EpServeContext) => rights.ask(ctx, ctx.request.args as unknown as LiveRightsWireAsk, () => guard(scope)) }] : []),

@@ -92,7 +92,7 @@ async function common(f: EnforcementFixture, hook: boolean) {
       const chat = { ...await openChat(f), space: f.registry.space };
       const rights = serviceLiveRights({ space: chat.space, registry: f.registry, dir: f.world.account.stateDir,
         reader: () => { throw new Error("connection attribution is outside this check"); }, assertServing: () => {},
-        channelPolicy: async () => ({ permits: () => true, isCurrent: () => true, governs: () => true, mediatedChannels: true }),
+        liveRightsChannelPolicy: async () => ({ permits: () => true, isCurrent: () => true, governs: () => true, mediatedChannels: true }),
         channelAdmission: async () => true,
       }, rules);
       assert.equal((await rights.readLiveChannel(chat, "read", "general")).decision, "allowed");

@@ -42,6 +42,7 @@
     "smoke:auth-stock-rotation-continuity:live": "tsx smoke/auth-stock-rotation-continuity.smoke.ts",
     "smoke:callout-multi-tenant": "tsx smoke/callout-multi-tenant.smoke.ts",
     "smoke:auth-service-multi-space": "tsx smoke/auth-service-multi-space.smoke.ts",
+    "smoke:live-follow-broker": "tsx smoke/live-follow-broker.smoke.ts",
     "prepublishOnly": "pnpm run build",
     "smoke:service-custody": "tsx smoke/service-custody.smoke.ts",
     "smoke:service-custody-writer": "tsx smoke/service-custody-writer.smoke.ts",

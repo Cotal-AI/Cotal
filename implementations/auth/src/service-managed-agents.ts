@@ -22,6 +22,7 @@ import { authorizeChildHandoff, childHandoffWasConsumed, consumeChildHandoff } f
 import { assertRetriedStart, enrolledEdge } from "./managed-repeated-start.js";
 import type { KV } from "@nats-io/kv";
 import { assertManagedReleaseAdmission, type ReleasePolicy } from "./release-policy.js";
+import { chooseServiceCheckedEnrollment, recordServiceCheckedEnrollment } from "./live-channel-admission.js";
 
 /** What managedAgentAuthority reads from the authority-plane closure. Each is a closure constant
  *  or parameter bound once before the plane's operations are built, never reassigned. */
@@ -164,6 +165,7 @@ async function commitManagedAgentEnrollment(deps: ManagedAgentDeps, args: Parame
     server: deps.server, issuerAuth: deps.issuerAuth, composedSourceIsLive: deps.composedSourceIsLive, resolvePluginChannelState: deps.resolvePluginChannelState,
     claimUid: deps.claimUid, serializedForAlias: deps.serializedForAlias, refuseIfFenced: deps.refuseIfFenced,
     releasePolicy: deps.releasePolicy,
+    liveChannelAdmission: deps.opts.liveChannelAdmission,
     ...(deps.opts.eventPayloadsWithheld !== undefined ? { eventPayloadsWithheld: deps.opts.eventPayloadsWithheld } : {}),
   }, args);
 }
@@ -214,6 +216,8 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
         const handoffChild = { grant, instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid,
           enrollmentDigest: t.tokenHash, runId: r.spawn?.runId ?? null };
         const heldRetry = existing?.tokenHash === t.tokenHash ? existing : undefined;
+        const target = { space, owner, actor: t.actor, lifecycleUid: heldRetry?.lifecycleUid ?? mintLifecycleUid() };
+        const channelProfile = heldRetry ? heldRetry.channelProfile : await chooseServiceCheckedEnrollment(opts.liveChannelAdmission, target);
         if (heldRetry && !(new Set(heldRetry.allowSubscribe).size === new Set(allowSubscribe).size &&
             heldRetry.allowSubscribe.every(channel => allowSubscribe.includes(channel)))) {
           throw new EpEnvelopeError("conflict", `managed agent "${t.actor}" is enrolled at lifecycle ${heldRetry.lifecycleUid} to read [${heldRetry.allowSubscribe.join(", ")}], and this retry reads [${allowSubscribe.join(", ")}]; prepare that lifecycle's retirement and enroll it again`);
@@ -227,6 +231,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
         // ONE synchronous transaction for the read, the decision and the write, so an
         // enrollment in another process (or a provider grant) cannot land between them.
         const decided = withManagedGrantTransaction(opts.dir, (tx) => {
+           refuseIfFenced();
           const current = tx.read(owner, t.actor);
           const held = current?.kind === "managed-agent" ? current : undefined;
           // The token digest names one enrollment. A held row with this request's digest is that
@@ -262,9 +267,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
               owner, actor: t.actor, scope: t.capabilities ?? [], allowSubscribe, allowPublish: t.allowPublish ?? [], role: t.role,
             }, enabled);
           }
-          // A fresh uid is never one a retirement tombstoned, and only the host can make that
-          // promise. The grant's envelope walk refuses an over-wide request before any durable exists.
-          const lifecycleUid = mintLifecycleUid();
+           const { lifecycleUid } = target;
           const child = {
             ...grant,
             ...(t.eventPayloads === false || opts.eventPayloadsWithheld === true ? { eventPayloads: false as const } : {}),
@@ -277,28 +280,27 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
           };
            const edge = proof && captureManagedParent(tx.read, space, child, proof, enabled, assertWithinRunDelegation, opts.dir);
            if (spawner.live && !edge) throw new EpEnvelopeError("permission-denied", "The dedicated spawn could not bind the helper to its verified parent chain.", undefined, "not-executed");
-           const row = tx.grantManaged(child, enabled, edge);
-          return { lifecycleUid, row, wrote: true };
-        });
-        const { lifecycleUid, row } = decided;
-        let recorded: string[];
-        try {
-          recorded = await provisionManagedAgent(deps, { owner, actor: t.actor, lifecycleUid },
-            { subscribe, allowSubscribe, role: row.role, pluginChannelsEnabled: enabled, currentReads: committedReads(opts.dir, owner, t.actor, lifecycleUid) });
-        } catch (e) {
-          // A retried enrollment's first answer may already have reached the participant, so its
-          // grant stays. A grant this call wrote gave the participant no uid, so it can never be
-          // retired: it and any durable it got must go now. The revoke removes only the row this
-          // call wrote: same uid AND same custody, read under the grant lock.
-          if (decided.wrote) {
+           const row = tx.grantManaged(child, enabled, edge, channelProfile);
+           return { lifecycleUid, row, wrote: true };
+         });
+         const { lifecycleUid, row } = decided;
+         let recorded: string[];
+         try {
+           recorded = await provisionManagedAgent(deps, { owner, actor: t.actor, lifecycleUid },
+             { subscribe, allowSubscribe, role: row.role, pluginChannelsEnabled: enabled, currentReads: committedReads(opts.dir, owner, t.actor, lifecycleUid) });
+           if (row.channelProfile === "service-checked") await finishChannelEnrollment(deps, { space, owner, actor: t.actor, lifecycleUid });
+         } catch (e) {
+           // A retry may have already released the lifecycle. A failed first enrollment removes
+           // only the row it wrote, by UID and custody. The checked admission publishes last.
+           if (decided.wrote) {
             rollbackManagedActorIf(opts.dir, owner, t.actor, { lifecycleUid, custody });
             await deprovisionManagedFootprint(owner, t.actor, lifecycleUid, []).catch((err) =>
               opts.log(`auth-service: refused enrollment of ${owner}/${t.actor} left durables at ${lifecycleUid}: ${err instanceof Error ? err.message : String(err)}`));
           }
           throw e;
-        }
-        // The answer keeps the request's own spelling unless an edit took something from it.
-        return { lifecycleUid, row, receiver, allowSubscribe: allowSubscribe.every((channel) => patternInAllow(recorded, channel, enabled)) ? allowSubscribe : recorded };
+         }
+         // The answer keeps the request's own spelling unless an edit took something from it.
+         return { lifecycleUid, row, receiver, allowSubscribe: allowSubscribe.every((channel) => patternInAllow(recorded, channel, enabled)) ? allowSubscribe : recorded };
   });
   return {
     v: 1,
@@ -320,9 +322,21 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
       allowSubscribe,
       allowPublish: row.allowPublish,
       agentBearerExchangeUrl,
+      ...(row.channelProfile === undefined ? {} : { channelProfile: row.channelProfile }),
       ...(receiver && { receiver }),
     },
   };
+}
+
+async function finishChannelEnrollment({ opts, refuseIfFenced }: ManagedAgentDeps, target: import("./live-rights-records.js").LiveRightsTarget): Promise<void> {
+  if (await opts.liveChannelAdmission?.ready(target) !== true)
+    throw new EpEnvelopeError("unavailable", "The service-checked channel service is not ready. Update or restore it before starting this agent.");
+  withManagedGrantTransaction(opts.dir, tx => {
+    refuseIfFenced();
+    if (tx.read(target.owner, target.actor)?.lifecycleUid !== target.lifecycleUid)
+      throw new EpEnvelopeError("conflict", "The service-checked enrollment does not name the current lifecycle.");
+    recordServiceCheckedEnrollment(opts.dir, target);
+  });
 }
 
 /** Admit the observed spawn as a parent proof: the one-time handoff is prepared, admitted and released, never consumed here. */

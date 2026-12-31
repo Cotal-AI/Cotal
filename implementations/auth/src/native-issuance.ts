@@ -46,6 +46,7 @@ export interface NativeIssuance {
   mediatedChannels?: true;
   mediatedManagerIngress?: true;
   mediatedArtifactIngress?: true;
+  checkedEndpointIngress?: true;
   generation?: string;
   service?: { credentialId: string; connection: ServiceConnectionBinding };
 }

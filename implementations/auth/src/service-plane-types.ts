@@ -150,6 +150,8 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
    *  caller must authenticate the granter it passes. */
   serviceEndpointHost?: ServiceEndpointHost;
   admitServiceRequest?: import("./service-request-admission.js").ServiceRequestAdmission;
+  checkedEndpoint?: ReturnType<typeof import("./checked-endpoint-authority.js").checkedEndpointAuthority>;
+  checkedEndpointReady?(): boolean;
   /** Clean close (SPEC 13.13). Rejects when the plane did not release its claim; the barrier and
    *  the remaining clients still close. */
   close(): Promise<void>;

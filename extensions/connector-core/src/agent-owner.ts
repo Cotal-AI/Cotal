@@ -341,6 +341,8 @@ export class AgentOwner {
         tap: (handler, subject) => ep().tap(handler, { subject }),
         listEndpoints: (input) => ep().listEndpoints(input),
         describeService: (endpoint, opts) => ep().discoverService(endpoint, opts),
+        describeCheckedService: (endpoint, instanceId) => ep().checkedEndpoints().describe({ endpoint, instanceId }),
+        invokeCheckedService: (endpoint, instanceId, command, args, opts) => ep().checkedEndpoints().invoke({ endpoint, instanceId }, command, args, opts),
       },
     };
   }
@@ -359,6 +361,6 @@ const ASYNC_MEMBERS = new Set([
   "read.readRoster", "read.refreshChannels", "read.listChannels", "read.memberships", "read.deliveryLease",
   "read.deliveryLeaseHolder", "read.chatFrontier", "read.channelFrontier", "read.recallChannel", "read.channelPosts",
   "call.readPluginMentionHistory", "call.joinChannel", "call.leaveChannel", "call.invokeService", "call.followServiceGoal",
-  "call.listEndpoints", "call.describeService", "call.displayLabels",
+  "call.listEndpoints", "call.describeService", "call.describeCheckedService", "call.invokeCheckedService", "call.displayLabels",
   "call.askLiveRight", "call.invokeLiveArtifact",
 ]);

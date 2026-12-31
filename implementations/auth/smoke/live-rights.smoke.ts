@@ -6,10 +6,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { epRequestSubject, mintLifecycleUid, refusesFilePermission, SPAWN_VIEW_READS } from "@cotal-ai/core";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { decideCurrentCapabilityGrant } from "../src/current-capability-grant.js";
-import { grantActor, grantManagedActor, ledgerAuthorizeAgentExchange, ledgerRowFilename, managedActorLedgerDir, newActorToken, revokeActor, revokeManagedActor, withManagedGrantTransaction } from "../src/ledger.js";
+import { grantActor, grantManagedActor, ledgerAuthorizeAgentExchange, ledgerRowFilename, loadActorLedger, managedActorLedgerDir, newActorToken, revokeActor, revokeManagedActor, withManagedGrantTransaction } from "../src/ledger.js";
 import { captureGrantOccurrence, recordGrantOccurrence } from "../src/managed-parent-admission.js";
 import { advanceChatSessionRow, createPendingChatSessionRow } from "../src/chat-session-row.js";
-import { assertMediatedProfilesServed, liveChannelProfileIsMediated, selectLiveChannelProfile } from "../src/live-channel-admission.js";
+import { assertLiveChannelAdmissionPolicy, assertMediatedProfilesServed, chooseServiceCheckedEnrollment, liveChannelProfileIsMediated,
+  recordServiceCheckedEnrollment, requireServiceCheckedEnrollment, type LiveChannelAdmissionPolicy } from "../src/live-channel-admission.js";
 import type { LiveRightsAuthority, LiveRightsPerson } from "../src/live-rights-policy.js";
 import type { LiveRight } from "../src/live-rights-records.js";
 import { askLiveRights, editLiveRights, readLiveCapability, readLiveChannel, readLiveRights, readLiveRightsAsk, readLiveRightsRestrictions, reviewLiveRights, type LiveRightsEdit } from "../src/live-rights.js";
@@ -218,7 +219,7 @@ async function exerciseStarterRestriction(dir: string) {
   const parent = { space, owner, actor: "starter", lifecycleUid: mintLifecycleUid() };
   const custody = { kind: "foreground" as const };
   grantManagedActor(dir, { ...parent, parent: `${owner}.${starter.actor}`, tokenHash: "a".repeat(64), custody,
-    scope: ["artifacts"], allowSubscribe: ["base", "review"], allowPublish: [] });
+    scope: ["artifacts"], allowSubscribe: ["base", "review"], allowPublish: ["review"] });
   const parentPath = join(managedActorLedgerDir(dir), ledgerRowFilename(owner, parent.actor));
   const occurrence = captureGrantOccurrence(dir, { ...parent, uid: parent.lifecycleUid })!;
   writeFileSync(parentPath, JSON.stringify({ ...JSON.parse(readFileSync(parentPath, "utf8")), ver: 2,
@@ -228,9 +229,10 @@ async function exerciseStarterRestriction(dir: string) {
   const { actorToken, tokenHash } = newActorToken();
   const childGrant = { ...child, parent: `${owner}.${parent.actor}`, tokenHash, custody,
     scope: ["artifacts"], allowSubscribe: ["base", "review"], allowPublish: [] };
-  grantManagedActor(dir, childGrant);
-  const profile = { mayStartMediated: async () => true, ready: async () => true };
-  await selectLiveChannelProfile(dir, child, profile);
+  withManagedGrantTransaction(dir, tx => {
+    tx.grantManaged(childGrant, false, undefined, "service-checked");
+    recordServiceCheckedEnrollment(dir, child);
+  });
   assert.equal((await readLiveChannel(authority, child, "read", "review")).decision, "allowed");
   assert.deepEqual(ledgerAuthorizeAgentExchange(dir, owner, child.actor, actorToken).allowSubscribe, ["base", "review"]);
   const artifacts = { kind: "capability", capability: "artifacts" } as const;
@@ -239,6 +241,50 @@ async function exerciseStarterRestriction(dir: string) {
   assert.equal((await readLiveChannel(authority, child, "read", "review")).decision, "denied");
   assert.equal((await readLiveChannel(authority, child, "read", "base")).decision, "allowed");
   assert.equal((await readLiveCapability(authority, child, "artifacts")).decision, "denied");
+  const attested = { owner, actor: "checked_attested_helper", lifecycleUid: mintLifecycleUid() };
+  const ceiling = { scope: [], allowSubscribe: ["base"], allowPublish: [] };
+  const enrollHelper = (helper: typeof attested, spawner: typeof parent) => {
+    const edge = captureGrantOccurrence(dir, { owner, actor: spawner.actor, uid: spawner.lifecycleUid })!;
+    withManagedGrantTransaction(dir, tx => {
+      tx.grantManaged({ ...helper, ...ceiling, parent: `${owner}.${spawner.actor}`, tokenHash: "0".repeat(64),
+        custody: { kind: "remote-manager", instanceId: mintLifecycleUid() } }, false,
+        { v: 1, space, child: helper, grantOccurrence: "a".repeat(32), parent: { ...edge, generation: "a".repeat(32) },
+          occurrence: { kind: "issued-spawn", subject: "fixture" }, ceiling }, "service-checked");
+      recordServiceCheckedEnrollment(dir, { space, ...helper });
+    });
+    return { space, ...helper };
+  };
+  const unattestedTarget = enrollHelper(attested, parent);
+  const unattestedBefore = await readLiveRights(authority, unattestedTarget);
+  await assert.rejects(editLiveRights(authority, unattestedTarget, approver, { ...op(0), kind: "add", rights: [post], expiresAt: expiry() }),
+    { code: "permission-denied", outcome: "not-executed" });
+  const unattestedAfter = await readLiveRights(authority, unattestedTarget);
+  assert.deepEqual({ revision: unattestedAfter.revision, grants: unattestedAfter.grants },
+    { revision: unattestedBefore.revision, grants: [] });
+
+  const postStarter = { ...parent, actor: "post_starter", lifecycleUid: mintLifecycleUid() };
+  const starterChild = { owner: postStarter.owner, actor: postStarter.actor, lifecycleUid: postStarter.lifecycleUid };
+  const starterCeiling = { scope: [], allowSubscribe: ["base"], allowPublish: ["review"] };
+  const starterEdge = captureGrantOccurrence(dir, { owner, actor: starter.actor, uid: starter.lifecycleUid })!;
+  withManagedGrantTransaction(dir, tx => {
+    tx.grantManaged({ ...postStarter, ...starterCeiling, parent: `${owner}.${starter.actor}`, tokenHash: "1".repeat(64),
+      custody: { kind: "remote-manager", instanceId: mintLifecycleUid() } }, false,
+      { v: 1, space, child: starterChild, grantOccurrence: "b".repeat(32), parent: { ...starterEdge, generation: "b".repeat(32) },
+        occurrence: { kind: "issued-spawn", subject: "fixture" }, ceiling: starterCeiling });
+  });
+  const postStarterPath = join(managedActorLedgerDir(dir), ledgerRowFilename(owner, postStarter.actor));
+  const postStarterOccurrence = captureGrantOccurrence(dir, { ...postStarter, uid: postStarter.lifecycleUid })!;
+  // The helper's start chain names its managed starter by permanent agent ID; an interactive starter needs no link.
+  writeFileSync(postStarterPath, JSON.stringify({ ...JSON.parse(readFileSync(postStarterPath, "utf8")), ver: 2,
+    agentUid: `ag_${"e".repeat(26)}`, linkOperationId: "d".repeat(32) }));
+  recordGrantOccurrence(dir, postStarterOccurrence, postStarterPath);
+  const attestedTarget = enrollHelper({ ...attested, actor: "checked_post_helper", lifecycleUid: mintLifecycleUid() }, postStarter);
+  const grant = await editLiveRights(authority, attestedTarget, approver, { ...op(0), kind: "add", rights: [post], expiresAt: expiry() });
+  assert.ok(grant.grantId);
+  assert.equal((await readLiveChannel(authority, attestedTarget, "post", "review")).decision, "allowed");
+  const parentView = await readLiveRights(authority, postStarter);
+  await editLiveRights(authority, postStarter, approver, { ...op(parentView.revision), kind: "restrict", rights: [post] });
+  assert.equal((await readLiveChannel(authority, attestedTarget, "post", "review")).decision, "denied");
   const relaunched = ledgerAuthorizeAgentExchange(dir, owner, child.actor, actorToken);
   assert.equal(relaunched.lifecycleUid, child.lifecycleUid);
   assert.deepEqual(relaunched.allowSubscribe, ["base"], "retained validation and new bearer exchange inherit the starter's channel restriction");
@@ -250,6 +296,42 @@ async function exerciseStarterRestriction(dir: string) {
       (error: unknown) => error instanceof Error && refusesFilePermission(error.message));
   }
   assert.doesNotThrow(() => grantManagedActor(dir, { ...next, scope: [], allowSubscribe: ["base"] }));
+}
+
+async function exerciseStarterPostRestriction(dir: string) {
+  const { authority, approver, starter: root } = fixture(dir);
+  const rootPin = captureGrantOccurrence(dir, { owner, actor: root.actor, uid: root.lifecycleUid })!;
+  const enroll = (actor: string, withEdge: boolean) => {
+    const starter = { owner, actor: `${actor}_starter`, lifecycleUid: mintLifecycleUid() };
+    const ceiling = { scope: [], allowSubscribe: ["base"], allowPublish: ["review"] };
+    const custody = { kind: "remote-manager" as const, instanceId: mintLifecycleUid() };
+    const occurrence = { kind: "issued-spawn" as const, subject: "fixture" };
+    withManagedGrantTransaction(dir, tx => tx.grantManaged({ ...starter, ...ceiling, parent: `${owner}.${root.actor}`, tokenHash: "a".repeat(64), custody }, false,
+      withEdge ? { v: 1, space, child: starter, grantOccurrence: "b".repeat(32), parent: { ...rootPin, generation: "a".repeat(32) }, occurrence, ceiling } : undefined));
+    const starterPin = captureGrantOccurrence(dir, { ...starter, uid: starter.lifecycleUid })!;
+    // The fixture supplies the link identity. The ledger writer above constructs the delegation edge.
+    const path = join(managedActorLedgerDir(dir), ledgerRowFilename(owner, starter.actor));
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), ver: 2,
+      agentUid: `ag_${(withEdge ? "f" : "g").repeat(26)}`, linkOperationId: "c".repeat(32) }));
+    recordGrantOccurrence(dir, starterPin, path);
+    const child = { owner, actor, lifecycleUid: mintLifecycleUid() };
+    const childCeiling = { ...ceiling, allowPublish: [] };
+    withManagedGrantTransaction(dir, tx => {
+      tx.grantManaged({ ...child, ...childCeiling, parent: `${owner}.${starter.actor}`, tokenHash: "0".repeat(64), custody }, false,
+        { v: 1, space, child, grantOccurrence: "a".repeat(32), parent: { ...starterPin, generation: "a".repeat(32) }, occurrence, ceiling: childCeiling }, "service-checked");
+      recordServiceCheckedEnrollment(dir, { space, ...child });
+    });
+    return { target: { space, ...child }, starter: { space, ...starter } };
+  };
+  const give = (target: ReturnType<typeof enroll>["target"]) => editLiveRights(authority, target, approver,
+    { ...op(0), kind: "add", rights: [post], expiresAt: expiry() });
+  const unpinned = enroll("checked_unpinned_helper", false);
+  await assert.rejects(give(unpinned.target), /The live right exceeds the target's current delegation or policy ceiling/);
+  const { target, starter } = enroll("checked_attested_helper", true);
+  assert.ok((await give(target)).grantId);
+  assert.equal((await readLiveChannel(authority, target, "post", "review")).decision, "allowed");
+  await editLiveRights(authority, starter, approver, { ...op(0), kind: "restrict", rights: [post] });
+  assert.equal((await readLiveChannel(authority, target, "post", "review")).decision, "denied");
 }
 
 async function exerciseChat(dir: string) {
@@ -298,22 +380,27 @@ async function exerciseNativeRestriction(dir: string) {
 async function exerciseChannelAdmission(dir: string) {
   const { authority, target } = fixture(dir);
   let ready = true;
-  const policy = { mayStartMediated: async () => true, ready: async () => ready };
-  assert.equal(await selectLiveChannelProfile(dir, target, undefined), "native");
-  assert.equal(await selectLiveChannelProfile(dir, target, policy), "native", "a native lifecycle cannot change profiles");
-  const newLife = { ...target, lifecycleUid: mintLifecycleUid() };
-  assert.equal(await selectLiveChannelProfile(dir, newLife, policy), "mediated");
-  assert.equal(await liveChannelProfileIsMediated(dir, newLife, policy), true);
-  const hosted = { ...newLife, actor: "hosted" };
-  grantManagedActor(dir, { ...hosted, tokenHash: "a".repeat(64), custody: { kind: "foreground" }, scope: [], allowSubscribe: [], allowPublish: [] });
-  await selectLiveChannelProfile(dir, hosted, policy);
+  const policy = { issuerTopology: "single" as const, mayStartMediated: async () => true, ready: async () => ready };
+  assert.throws(() => assertLiveChannelAdmissionPolicy({ ...policy, issuerTopology: "multiple" } as unknown as LiveChannelAdmissionPolicy), /several issuers cannot enforce/);
+  assert.equal(await liveChannelProfileIsMediated(dir, target, policy), false, "CONNECT never upgrades a native lifecycle");
+  const hosted = { ...target, actor: "hosted", lifecycleUid: mintLifecycleUid() };
+  const profile = await chooseServiceCheckedEnrollment(policy, hosted);
+  assert.equal(profile, "service-checked");
+  const input = { ...hosted, tokenHash: "a".repeat(64), custody: { kind: "foreground" as const }, scope: [], allowSubscribe: [], allowPublish: [] };
+  withManagedGrantTransaction(dir, tx => tx.grantManaged(input, false, undefined, profile));
+  assert.throws(() => requireServiceCheckedEnrollment(dir, hosted), /enrollment is missing/);
+  withManagedGrantTransaction(dir, () => recordServiceCheckedEnrollment(dir, hosted));
+  assert.equal(await liveChannelProfileIsMediated(dir, hosted, policy, profile), true);
   const channelPolicy = async () => ({ ...await authority.observe(target) as Exclude<Awaited<ReturnType<typeof authority.observe>>, "ended">, mediatedChannels: true });
-  await assertMediatedProfilesServed(dir, space, policy, channelPolicy);
-  await assert.rejects(assertMediatedProfilesServed(dir, space, undefined, channelPolicy), /cannot serve an existing mediated channel lifecycle/);
-  await assert.rejects(selectLiveChannelProfile(dir, newLife, undefined), /profile is unavailable/);
+  await assertMediatedProfilesServed(dir, space, () => loadActorLedger(dir), policy, channelPolicy);
+  await assert.rejects(assertMediatedProfilesServed(dir, space, () => loadActorLedger(dir), undefined, channelPolicy), /cannot serve an existing mediated channel lifecycle/);
+  await assert.rejects(liveChannelProfileIsMediated(dir, hosted, undefined, profile), /profile is unavailable/);
   ready = false;
-  await assert.rejects(selectLiveChannelProfile(dir, newLife, policy), /profile is unavailable/);
-  await assert.rejects(liveChannelProfileIsMediated(dir, newLife, policy), /profile is unavailable/);
+  await assert.rejects(chooseServiceCheckedEnrollment(policy, { ...hosted, lifecycleUid: mintLifecycleUid() }), /Update or restore/);
+  await assert.rejects(liveChannelProfileIsMediated(dir, hosted, policy, profile), /profile is unavailable/);
+  writeFileSync(join(dir, "channel-admissions", `${hosted.lifecycleUid}.${ledgerRowFilename(owner, hosted.actor)}`), "{");
+  assert.equal(revokeManagedActor(dir, owner, hosted.actor), true);
+  assert(!loadActorLedger(dir).some(row => row.channelProfile === "service-checked"));
 }
 
 async function exerciseUnattestedOwnerRestriction(dir: string) {
@@ -427,7 +514,7 @@ async function exerciseTakeAwayAfterOwnerNarrowing(dir: string) {
   await assert.rejects(editLiveRights(authority, target, starter, { ...op(cut.revision), kind: "remove", grantId: cut.grantId! }), hasCode("permission-denied"));
 }
 
-for (const exercise of [exerciseDecisions, exerciseExpiryAndFences, exercisePending, exerciseCapabilities, exerciseStarterIncrement, exerciseStarterRestriction,
+for (const exercise of [exerciseDecisions, exerciseExpiryAndFences, exercisePending, exerciseCapabilities, exerciseStarterIncrement, exerciseStarterRestriction, exerciseStarterPostRestriction,
   exerciseChat, exerciseNativeRestriction, exerciseChannelAdmission, exerciseUnattestedOwnerRestriction, exerciseRestrictedFamilyReview,
   exerciseTakeAwayAuthority, exerciseTakeAwayAfterOwnerNarrowing]) {
   const dir = mkdtempSync(join(tmpdir(), "live-rights-"));

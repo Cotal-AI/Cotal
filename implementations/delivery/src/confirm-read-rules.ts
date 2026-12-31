@@ -11,6 +11,7 @@ export function confirmReadRules(deps: {
   work: ReadRulesWork;
   holder(): Promise<Holder | undefined>;
   closePredecessors(): Promise<boolean>;
+  retryWaitingFollows?(): void;
   predecessorLinkLifetimeMs: number;
   now?: () => number;
 }) {
@@ -56,6 +57,7 @@ export function confirmReadRules(deps: {
     try { read = await deps.rules.readAt(position); }
     catch (error) { throw new Error(`confirmReadRules: policy position could not be read: ${(error as Error).message}`, { cause: error }); }
     if (!read) throw new Error("confirmReadRules: policy position was not proved");
+    deps.retryWaitingFollows?.();
     if (!await deps.work.waitForRunning()) throw new Error("confirmReadRules: older delivery work did not finish in ten seconds");
     const current = await holderNow();
     if (!current || !sameHolder(holder, current) || proof !== proved)

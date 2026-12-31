@@ -445,6 +445,7 @@ export interface RemoteManagedAgentEnrollmentResult {
     allowPublish: string[];
     /** Pinned public auth-service base URL for agent bearer exchange. */
     agentBearerExchangeUrl: string;
+    channelProfile?: "service-checked";
     /** Epoch milliseconds. A lower bound on the incarnation root expiry. An older host omits it. */
     rootExpiresAt?: number;
     /** With the source's name of a session transfer only: the receiver the host recorded (SPEC 13.22). */
@@ -1425,13 +1426,13 @@ export function parseRemoteDelegatedUserIntentExecutionResult(
   if (r.runtimeIntent !== undefined && JSON.stringify(r.runtimeIntent) !== '{"state":"reserved"}')
     throw new Error(`${what} returned a runtimeIntent other than { state: "reserved" }`);
   const m = r.material as Record<string, unknown> | null | undefined;
-  const materialKeys = m !== null && typeof m === "object" && !Array.isArray(m) ? Object.keys(m).sort().join(",") : "";
-  const materialClosed = materialKeys === "actor,agentBearerExchangeUrl,allowPublish,allowSubscribe,lifecycleUid,owner,sentinelCreds,subscribe"
-    || materialKeys === "actor,agentBearerExchangeUrl,allowPublish,allowSubscribe,lifecycleUid,owner,rootExpiresAt,sentinelCreds,subscribe";
+  const materialKeys = m !== null && typeof m === "object" && !Array.isArray(m) ? Object.keys(m).filter(key => key !== "rootExpiresAt" && key !== "channelProfile").sort().join(",") : "";
+  const materialClosed = materialKeys === "actor,agentBearerExchangeUrl,allowPublish,allowSubscribe,lifecycleUid,owner,sentinelCreds,subscribe";
   if (m === null || typeof m !== "object" || Array.isArray(m) || !materialClosed)
     throw new Error(`${what} returned non-closed material`);
-  if (materialKeys.includes("rootExpiresAt"))
-    parseOptionalRootExpiresAt(m.rootExpiresAt, "managed agent enrollment material");
+  parseOptionalRootExpiresAt(m.rootExpiresAt, "managed agent enrollment material");
+  if (Object.hasOwn(m, "channelProfile") && m.channelProfile !== "service-checked")
+    throw new Error(`${what} returned an unsupported channel profile. Update the issuer and Manager before starting this agent.`);
   if (m.actor !== request.execute.target.actor)
     throw new Error(`${what} returned actor "${String(m.actor)}", not the requested "${request.execute.target.actor}"`);
   if (typeof m.owner !== "string") throw new Error(`${what} material requires an owner`);

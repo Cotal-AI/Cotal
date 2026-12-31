@@ -41,7 +41,8 @@ import { acquireShardLease, ownLeaseReader, requireReachableBroker } from "./del
 import { checkServeNames, parseServeFlag, resolveArtifactStore, SERVED_ENDPOINT_NAMES, ServedEndpoints } from "./served-endpoints.js";
 import { artifactsServedEndpoint } from "./artifacts-endpoint.js";
 import { confirmReadRules } from "./confirm-read-rules.js";
-import { liveChannelEndpoint } from "./live-channel-endpoint.js";
+import { liveChannelEndpoint, withLiveChannelReadRules } from "./live-channel-endpoint.js";
+import { LiveFollow } from "./live-follow.js";
 import type { LiveArtifactIngress } from "./live-artifact-ingress.js";
 import { authorizeArtifactChannel, channelAdmission } from "./live-channel-broker.js";
 // The default artifact store registers itself when this module loads, so every entry into the daemon
@@ -162,6 +163,7 @@ interface DeliveryLiveChannelInputs {
   post?: true;
   rights?: LiveRightsWireAuthority;
   ask?: true;
+  follow?: true;
 }
 
 type DeliveryHostedInputs = HostedContextInputs & DeliveryArtifactAuthority & { liveChannels?: DeliveryLiveChannelInputs; readRules?: import("@cotal-ai/core").ReadRules };
@@ -321,6 +323,7 @@ async function runStartedDelivery(
   if (serveNames.includes(LIVE_CHANNEL_ENDPOINT) && (!liveChannels || expectedServerIds.size === 0 ||
       expectedServerIds.size !== liveChannels.expectedServerIds.length || [...expectedServerIds].some(id => !/^N[A-Z2-7]{55}$/.test(id))))
     throw new Error("delivery: live channels require trusted authority and the expected broker server IDs");
+  if (liveChannels?.follow === true && !store) throw new Error("delivery: waiting reads require the hosted membership store");
   // The artifact store, resolved from the space's binding before anything is dialed; a bad binding stops the daemon here.
   const artifactStore = serveNames.includes("artifacts") ? await resolveArtifactStore(store ?? workspaceSecretStore(root), space, (line) => log.err(line), { installed: store === undefined }) : undefined;
   const readWork = hosted?.readRules && new ReadRulesWork();
@@ -760,12 +763,14 @@ async function runStartedDelivery(
   const readFileGrant = hosted?.authorizeArtifacts ??
     (localUserAuth && registered?.userAuth?.remote !== true ? localArtifactGrantReader(root, space)
       : hosted?.userAuthArtifacts || registered?.mode === "user" ? async () => "unavailable" as const : undefined);
-  const liveAdmission = liveChannels && channelAdmission(server, scanTarget, liveChannels.authority, expectedServerIds);
+  const liveAdmission = liveChannels && withLiveChannelReadRules(
+    channelAdmission(server, scanTarget, liveChannels.authority, expectedServerIds), hosted?.readRules);
+  const follow = liveChannels?.follow === true && liveAdmission && store ? new LiveFollow(ep, liveAdmission, store) : undefined;
   served = serveNames.length === 0 ? undefined : new ServedEndpoints({
     space, servers: server, tls, names: serveNames, catalog: {
       ...(artifactStore && { artifacts: (ctx) => artifactsServedEndpoint(ctx, artifactStore, hosted?.liveArtifacts, readWork) }),
       ...(liveChannels && liveAdmission && { [LIVE_CHANNEL_ENDPOINT]: () => liveChannelEndpoint(ep, liveAdmission, {
-          post: liveChannels.post, rights: liveChannels.rights, ask: liveChannels.ask, readWork,
+          post: liveChannels.post, rights: liveChannels.rights, ask: liveChannels.ask, readWork, follow,
         }) }),
     },
     store: store ?? workspaceSecretStore(root),
@@ -793,6 +798,7 @@ async function runStartedDelivery(
       const [result] = await executeEvictions(server, scanTarget, [`${owner}.${actor}`], "confirmReadRules", kickAuthority, undefined, [ownId], own);
       return result?.verifiedGone === true && result.scanComplete && result.remaining === 0;
     },
+    retryWaitingFollows: () => follow?.retryWaiting(),
     predecessorLinkLifetimeMs: artifactStore?.direct === true ? ARTIFACT_LINK_MAX_TTL_SECONDS * 1000 : 0,
   });
 
@@ -804,6 +810,7 @@ async function runStartedDelivery(
     readRules: hosted?.readRules,
     readRulesWork: readWork,
     confirmReadRules: confirm,
+    ...(follow ? { onRetainedChat: (channel: string, sequence: number) => follow.wake(channel, sequence) } : {}),
     channelProfile: liveChannels?.authority.channelProfile,
     readPluginChannelAuthority: true,
     reloadMembershipCreds: async (expected?: string) => {

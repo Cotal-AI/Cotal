@@ -434,11 +434,16 @@ export interface IssuedBinding {
 export interface MintOpts {
   /** Omit native channel access for agents served by a trusted channel mediator. */
   mediatedChannels?: true;
+  /** A service-checked managed lifecycle keeps its own forge-locked session event rail. */
+  mediatedOwnEvents?: true;
+  /** Enable bounded waiting reads on the mediated Delivery route. */
+  mediatedChannelFollow?: true;
   /** Enable the reviewed post request or its delivery-only publish subject on the respective profile. */
   mediatedChannelPost?: true;
   /** Exact dedicated Manager asks, enabled only by a trusted hosted admission. */
   mediatedManagerIngress?: true;
   mediatedArtifactIngress?: true;
+  checkedEndpointIngress?: true;
   /** Opt-in issuance or teardown write to one offline-address lifecycle marker. */
   dmAddressFence?: { owner: string; actor: string; lifecycleUid: string };
   /** Routing decision from trusted space state. Omission preserves legacy channel grants. */

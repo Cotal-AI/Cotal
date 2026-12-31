@@ -24,7 +24,7 @@ interface LiveRightsServiceOptions {
   registry: LifecycleRegistry;
   reader(): ConnectReader;
   assertServing(): void;
-  channelPolicy: LiveRightsChannelPolicy;
+  liveRightsChannelPolicy: LiveRightsChannelPolicy;
   /** Issuer-owned proof of one immutable, exclusive channel profile for the lifecycle. */
   channelAdmission?: (target: LiveRightsTarget) => Promise<boolean>;
   claimManagerNonce?: (target: LiveRightsTarget, nonce: string) => Promise<"claimed" | "used" | "unavailable">;
@@ -37,7 +37,7 @@ export function liveFileCapability(endpoint: string, command: string): LiveCapab
 }
 
 export function serviceLiveRights(options: LiveRightsServiceOptions, readRules?: ReadRules) {
-  const { dir, space, registry, channelPolicy, assertServing } = options;
+  const { dir, space, registry, liveRightsChannelPolicy, assertServing } = options;
   const { jsm } = registryStores(registry);
   const chat = chatConnectChecks({ dir, space, registry, now: Date.now });
   const links = registryLinkReader(registry);
@@ -65,7 +65,7 @@ export function serviceLiveRights(options: LiveRightsServiceOptions, readRules?:
           });
         const managed = findManagedActor(dir, target.owner, target.actor);
         if (managed?.agentUid !== undefined && (await links.linkedAgent(target))?.agentUid !== managed.agentUid) return "ended";
-        const [policy, pluginChannelsEnabled] = await Promise.all([channelPolicy(target), chat.pluginChannelsEnabled()]);
+        const [policy, pluginChannelsEnabled] = await Promise.all([liveRightsChannelPolicy(target), chat.pluginChannelsEnabled()]);
         const [head, gate] = await Promise.all([
           readLifecycleHeadForOperation(registry, target.owner, target.actor), observeGate(registry, target.lifecycleUid),
         ]);
@@ -83,7 +83,10 @@ export function serviceLiveRights(options: LiveRightsServiceOptions, readRules?:
     channelProfile: async (target: LiveRightsTarget): Promise<"native" | "mediated" | "unavailable"> => {
       try {
         if (target.space !== space) return "unavailable";
-        return isMediatedChannelProfile(dir, target) ? "mediated" : "native";
+        const row = findManagedActor(dir, target.owner, target.actor);
+        const admitted = isMediatedChannelProfile(dir, target);
+        if (row?.lifecycleUid === target.lifecycleUid && row.channelProfile === "service-checked" && !admitted) return "unavailable";
+        return admitted ? "mediated" : "native";
       } catch { return "unavailable"; }
     },
     ...(options.claimManagerNonce ? { claimManagerNonce: (target: LiveRightsTarget, nonce: string) => {

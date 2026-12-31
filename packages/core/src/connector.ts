@@ -16,10 +16,12 @@ export interface UserAuthLaunch {
   actor: string;
   sentinelCredsPath: string;
   bearerCmd: string[];
+  channelProfile?: "service-checked";
   /** Private Manager attestation that this seat and its hosted Manager have the same owner. */
   managerOwnerMatch?: boolean;
   /** The issuer and host have admitted this lifecycle to the dedicated Manager start profile. */
   mediatedManagerIngress?: true;
+  checkedEndpointIngress?: true;
   /** The issuer and host have admitted this lifecycle to the dedicated file profile. */
   mediatedArtifacts?: true;
 }
@@ -684,6 +686,8 @@ export interface HarnessInstaller {
  * and core stays ignorant of which ones exist.
  */
 export interface Connector extends Extension {
+  /** This connector honors service-checked channel launch material before performing channel operations. */
+  serviceCheckedChannels?: true;
   /** `buildLaunch` accepts `validateOnly` and does not write files or change state in that mode. */
   supportsLaunchValidation?: true;
   readonly kind: "connector";

@@ -7,6 +7,7 @@ import type { CredentialState } from "./endpoint-credential-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
+import { checkedEndpointClient } from "./checked-endpoint-client.js";
 import { randomUUID } from "node:crypto";
 import { ClosedConnectionError, type Msg, type NatsConnection } from "@nats-io/transport-node";
 import { CONNECTION_RECOVERY_MS, withDeadline } from "./deadline.js";
@@ -313,6 +314,13 @@ export class EndpointControlPlane {
   invokeLiveManager(command: LiveManagerStart, args: Record<string, unknown>, opts: Parameters<typeof callLiveManager>[5]): Promise<EpAttributedReply> {
     const { nc, assertCurrent } = this.liveIngressConnection("start");
     return callLiveManager(nc, this.identity.space, this.serviceCaller(), command, args, opts, assertCurrent);
+  }
+
+  checkedEndpoints() {
+    const { nc, assertCurrent } = this.liveIngressConnection("checked endpoint");
+    const caller = this.serviceCaller();
+    if (!isIssuedCaller(caller)) throw new EpEnvelopeError("permission-denied", "The connection was not admitted to checked endpoint ingress.", undefined, "not-executed");
+    return checkedEndpointClient(nc, this.identity.space, caller, assertCurrent);
   }
 
   private liveIngressConnection(operation: string) {

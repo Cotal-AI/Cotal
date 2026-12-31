@@ -28,6 +28,7 @@ import { assertRetriedStart, enrolledEdge } from "./managed-repeated-start.js";
 import { matchesHostedStart, readAttestedRunAdmission, type AdmitAndConsume, type HostedParentDeps, type HostedProof } from "./managed-hosted-admission.js";
 import { assertManagedReleaseAdmission, type ReleasePolicy } from "./release-policy.js";
 import type { ManagedAgentDeps } from "./service-managed-agents.js";
+import { chooseServiceCheckedEnrollment, recordServiceCheckedEnrollment, type LiveChannelAdmissionPolicy } from "./live-channel-admission.js";
 
 /** Why the name of a held row can't be taken, when that row is not of the Manager that asks. Undefined when it is. */
 export function heldElsewhere(held: Pick<ActorRow, "actor" | "custody">, custody: ManagedGrantCustody): string | undefined {
@@ -126,6 +127,7 @@ export interface AttestedWriteDeps {
   serializedForAlias<T>(dir: string, owner: string, actor: string, fn: () => Promise<T>): Promise<T>;
   refuseIfFenced?: () => void;
   eventPayloadsWithheld?: boolean;
+  liveChannelAdmission?: LiveChannelAdmissionPolicy;
 }
 
 /** The top-level arguments the caller may name, so an edge, parent, custody or token hash cannot ride in. */
@@ -146,6 +148,7 @@ interface Plan {
   run: Awaited<ReturnType<typeof resolveRemoteSpawner>>["run"];
   enabled: boolean;
   uid: string;
+  channelProfile?: ActorRow["channelProfile"];
 }
 
 /** The state before this invocation has done or read anything. */
@@ -270,6 +273,7 @@ async function reconcile(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: Re
       refuse("conflict", `the row for "${t.actor}" at lifecycle ${uid} had no occurrence pin (${removed}): the row of this occurrence was removed, the uid ${uid} stays burned and the handoff stays consumed, so this start is held and a new start needs a new spawn`);
     }
     assertManagedParentContinuity(tx.read, deps.space, edge, enabled, assertWithinRunDelegation, deps.dir);
+    if (current.channelProfile === "service-checked") recordServiceCheckedEnrollment(deps.dir, { space: deps.space, owner: args.owner, actor: t.actor, lifecycleUid: uid });
     const { scope, allowSubscribe, allowPublish, role, eventPayloads } = current;
     const persisted: FinalGrant = { scope, allowSubscribe, allowPublish,
       subscribe: final.subscribe.filter(channel => patternInAllow(allowSubscribe, channel, enabled)),
@@ -323,7 +327,8 @@ async function attempt(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: Remo
   assertWithinSpawnerGrant(deps.dir, { ...grant, parent: spawner.parent }, "spawn", enabled);
   const handoffChild = { grant: { owner, actor: t.actor, scope: base.scope, allowSubscribe: base.allowSubscribe, allowPublish: base.allowPublish, ...(t.role !== undefined ? { role: t.role } : {}) },
     instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid, enrollmentDigest: t.tokenHash, runId: r.spawn.runId ?? null };
-  const plan: Plan = { custody: { kind: "remote-manager", instanceId: r.instanceId }, final, grant, parent: spawner.parent, run: spawner.run, enabled, uid };
+  const channelProfile = await chooseServiceCheckedEnrollment(deps.liveChannelAdmission, { space: deps.space, owner, actor: t.actor, lifecycleUid: uid });
+  const plan: Plan = { custody: { kind: "remote-manager", instanceId: r.instanceId }, final, grant, parent: spawner.parent, run: spawner.run, enabled, uid, channelProfile };
   const proof = await admitProbeClaimConsume(deps, r, plan, { handoffChild, spawner, served }, state);
   await spawner.live?.recheck();
   return write(deps, args, r, plan, proof, state);
@@ -377,6 +382,7 @@ function write(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: RemoteManage
   const refuse: (code: EpErrorCode, message: string) => never = (code, message) => { throw new AttestedWriteRefusal(code, message, snapshot(state)); };
   try {
     return withManagedGrantTransaction(deps.dir, tx => {
+      deps.refuseIfFenced?.();
       const current = tx.read(args.owner, t.actor);
       if (current !== undefined) {
         const held = current.kind === "interactive" ? `the alias "${t.actor}" is already held by an interactive grant`
@@ -402,8 +408,9 @@ function write(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: RemoteManage
       const edge = captureManagedParent(tx.read, deps.space, child, proof, plan.enabled, assertWithinRunDelegation, deps.dir);
       if (r.spawn === undefined || edge === undefined || !matchesHostedStart(r.spawn, edge.occurrence))
         refuse("failed-precondition", `no verified parent edge through an eligible chain: ${claimed}, and no row was written`);
-      const row = tx.grantManaged(child, plan.enabled, edge);
+      const row = tx.grantManaged(child, plan.enabled, edge, plan.channelProfile);
       state.rowWritten = true;
+      if (plan.channelProfile === "service-checked") recordServiceCheckedEnrollment(deps.dir, { ...child, space: deps.space });
       state.pinWritten = "unknown";
       const pin = captureGrantOccurrence(deps.dir, { owner: args.owner, actor: t.actor, uid: plan.uid });
       if (pin?.grantOccurrence !== edge.grantOccurrence)

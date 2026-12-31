@@ -80,6 +80,19 @@ cutoff marker. It never answers `revoked`, and the result parser refuses that ar
 `caller-policy-read` gives an owner its own grantees, and another owner's grantee only filtered to a
 service it holds; `caller-policy-list` needs a service selector.
 
+## Checked requests
+
+Hosts can opt into checked calls for a managed agent admitted to the dedicated request account.
+The host must prove the connection was issued that route. Opening a route does not grant any
+endpoint command. With a known service instance, `cotal_describe` reads its current visible checked
+commands and `cotal_invoke` calls one untargeted, ephemeral command. Pass `checked: true` and the instance to select the checked route on the agent's existing connection; omission selects the direct route.
+The service must opt in to checked handoffs and check current authority just
+before each effect. The host keeps a durable one-use dispatch claim.
+
+A checked call has a maximum deadline of 30 seconds. If the result is unknown, the call may have
+run. Keep its request ID for diagnosis; there is no outcome lookup or automatic retry. Checked
+requests are off by default. Existing direct calls keep their existing admission rules.
+
 ## Broker payload limits [#broker-payload-limits]
 
 Caller grants need `max_payload >= 2098176` (`SERVICE_CALLER_PAYLOAD_FLOOR`: 2 MiB plus 1 KiB),

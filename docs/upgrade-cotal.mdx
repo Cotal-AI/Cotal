@@ -27,6 +27,12 @@ Stop components in the release's stated order. For a local stack, follow [Stop t
 
 Before downgrading, finish any interrupted full restore with the version that started it. Run `cotal up` from the same folder. An older version can refuse an unfinished restore. A completed restore has a journal the older version can read.
 
+### Before downgrading a space with service-checked agents
+
+If the space admitted agents whose channel access is checked by the service, use the newer installation for the downgrade preparation. Stop new enrollments and run `cotal actor list --space <space>`. The authoritative listing shows the count and names of the service-checked grants, including any started enrollment that still has a managed grant. If the listing cannot read the ledger, its count is unknown.
+
+Retire each listed managed lifecycle through its Manager on the newer installation. The Manager can retire it even if the separate channel admission record is missing or damaged. Run the listing again and confirm that the count is zero before starting older Auth. One such grant can stop an older Auth version from reading the space's actor ledger. Do not edit the grant file to change its profile.
+
 ## Install the target version
 
 Use the installation route and prefix that currently supply `cotal`. Substitute the exact release for `<target-version>`. If the release notes call for a downgrade, follow their recovery instructions before [removing an installation](installation.mdx#remove-cotal).

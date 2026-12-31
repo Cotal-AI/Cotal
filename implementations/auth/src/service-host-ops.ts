@@ -299,6 +299,7 @@ export interface ServiceHostOperations {
   serveStatus(query: ServiceStatusQuery): Promise<ServiceStatusAnswer>;
   /** The current bound assignment a service witness names, for the native service callout; throws otherwise. */
   serviceBinding(witness: ServiceRegistrationWitness): Promise<ServiceAssignmentBinding>;
+  checkedServiceWitness(endpoint: string, instanceId: string): Promise<ServiceRegistrationWitness | undefined>;
   /** The engine-level fatal latch: refuses new invocations and trips every live invocation host. */
   trip(reason: string): void;
   /** From the moment it is called, refuses every later call with the latch's answers. */
@@ -1082,6 +1083,18 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     return { ...b.binding };
   }
 
+  async function checkedServiceWitness(endpoint: string, instanceId: string): Promise<ServiceRegistrationWitness | undefined> {
+    if (tripped !== undefined || closed) throw new EpEnvelopeError("unavailable", "the service host is fenced or closing");
+    const ctx = discoveryCtx("checked-witness"), a = await readAssignment(ctx, endpoint, instanceId);
+    if (a.state === "absent" || a.row.state !== "bound" || a.row.cancel !== null) return;
+    const bound = await bindingOf(ctx, a.row.owner, endpoint, instanceId);
+    if (bound.state !== "bound" || bound.row.cancel !== null || bound.row.assignmentDigest !== a.row.assignmentDigest) return;
+    const gate = await servedGate(ctx, bound), authority = gate.row.serviceAuthority;
+    if (gate.kind !== "approved" || gate.row.state !== "open" || !authority.activationIssued || authority.pendingRegistration !== undefined ||
+        !serviceGateApprovalLive(authority, Math.floor(Date.now() / 1000))) return;
+    return stampWitness(ctx, bound.binding, gate.row);
+  }
+
   // ---- one owner's assignment state (read only) ---------------------------------------------------
 
   async function serviceState(o: string, e: string, i: string): Promise<ServiceAssignmentState> {
@@ -1147,6 +1160,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     serve: (request: ServiceServeRequest) => tracked(serve(request)),
     serveStatus: (query: ServiceStatusQuery) => tracked(serveStatus(query)),
     serviceBinding: (witness: ServiceRegistrationWitness) => tracked(serviceBinding(witness)),
+    checkedServiceWitness: (endpoint: string, instanceId: string) => tracked(checkedServiceWitness(endpoint, instanceId)),
     refuse() { closed = true; },
     async close() {
       closed = true;

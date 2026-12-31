@@ -230,7 +230,8 @@ function validate(raw: Record<string, unknown>, path: string): LaunchMaterial {
     const u = raw.userAuth;
     if (typeof u !== "object" || u === null || Array.isArray(u))
       throw new Error(`launch material: ${path} has a userAuth that is not an object`);
-    const { owner, actor, sentinelCredsPath, bearerCmd, managerOwnerMatch, mediatedManagerIngress, mediatedArtifacts } = u as Record<string, unknown>;
+    const { owner, actor, sentinelCredsPath, bearerCmd, managerOwnerMatch, mediatedManagerIngress, mediatedArtifacts,
+      channelProfile, checkedEndpointIngress } = u as Record<string, unknown>;
     const named = { owner, actor, sentinelCredsPath };
     for (const [k, v] of Object.entries(named))
       if (typeof v !== "string" || !v.trim())
@@ -243,6 +244,10 @@ function validate(raw: Record<string, unknown>, path: string): LaunchMaterial {
       throw new Error(`launch material: ${path} has a userAuth.mediatedManagerIngress that is not true`);
     if (mediatedArtifacts !== undefined && mediatedArtifacts !== true)
       throw new Error(`launch material: ${path} has a userAuth.mediatedArtifacts that is not true`);
+    if (channelProfile !== undefined && channelProfile !== "service-checked")
+      throw new Error(`launch material: ${path} has an unsupported channel profile. Update the connector before launching this agent.`);
+    if (checkedEndpointIngress !== undefined && (checkedEndpointIngress !== true || channelProfile !== "service-checked"))
+      throw new Error(`launch material: ${path} requires a service-checked profile for checked endpoint ingress`);
     material.userAuth = {
       owner: owner as string,
       actor: actor as string,
@@ -251,6 +256,8 @@ function validate(raw: Record<string, unknown>, path: string): LaunchMaterial {
       ...(managerOwnerMatch === undefined ? {} : { managerOwnerMatch }),
       ...(mediatedManagerIngress === true ? { mediatedManagerIngress } : {}),
       ...(mediatedArtifacts === true ? { mediatedArtifacts } : {}),
+      ...(checkedEndpointIngress === true ? { checkedEndpointIngress } : {}),
+      ...(channelProfile === "service-checked" ? { channelProfile } : {}),
     } satisfies UserAuthLaunch;
   }
   if (Object.keys(material).length === 0)
