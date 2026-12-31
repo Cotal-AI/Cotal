@@ -32,6 +32,7 @@ import {
   invokeCommand,
   invokeRepairingSplit,
   replyRefusedBeforeEffect,
+  replyTargetUnmapped,
   readGoalResult,
   readGoalStatus,
   resolveService,
@@ -234,9 +235,15 @@ export class MeshHandler {
       return invokeCommand(this.nc, this.binding.space, service, command, args, opts);
     }
     if (command === "turn" && service.pinnedInstanceId === undefined && opts.target !== undefined && opts.target.mode !== "self") {
+      const first = await invokeCommand(this.nc, this.binding.space, service, command, args, opts);
+      const unmapped = replyTargetUnmapped(first.reply.error);
+      if (!unmapped && !replyRefusedBeforeEffect(first.reply.error)) return first;
+      // Nothing ran. Another member's word says nothing about the seat, so the manager that started it is asked.
       const allocator = await this.allocatorOf(opts.target.lifecycleUid);
-      const reply = allocator === undefined ? undefined : await this.invokeAllocator(allocator, command, args, opts);
+      const reply = allocator === undefined || unmapped && first.responder.instanceId === allocator
+        ? undefined : await this.invokeAllocator(allocator, command, args, opts);
       if (reply !== undefined) return reply;
+      if (unmapped) return first;
     }
     return invokeRepairingSplit(this.nc, this.binding.space, service, command, args, opts, () => {
       this.managerServices.delete(command);
