@@ -3,7 +3,10 @@
  * {@link keepPtyRest}. The event loop is held until the child has exited, so every read comes after that.
  * Run: tsx packages/seat/smoke/pty-rest.smoke.ts
  */
-import { closeSync, openSync, readFileSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
 import pty from "@lydell/node-pty";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { keepPtyRest } from "../src/pty-rest.js";
@@ -39,12 +42,29 @@ async function run(prepare: (proc: pty.IPty) => void): Promise<{ output: string;
 
 const alone = await run(() => {});
 // The 4095 bytes of the first read end in three bytes of a character, which the decoder may show as U+FFFD.
-const firstRead = alone.output.replace(/\ufffd+$/, "");
-check(early ? `libuv ${process.versions.uv}: node-pty alone delivers the first read and loses the rest` : `libuv ${process.versions.uv}: node-pty alone delivers everything`,
-  alone.code === 3 && (early ? firstRead === "\u{1f642}".repeat(1023) : alone.output === text), { length: alone.output.length, of: text.length });
+const firstRead = alone.output.replace(/\ufffd$/, "");
+const complete = alone.output === text;
+check(`libuv ${process.versions.uv}: node-pty alone delivered ${complete ? "the whole output" : "only the first read"}`,
+  alone.code === 3 && (complete || (early && firstRead === "\u{1f642}".repeat(1023))), { length: alone.output.length, of: text.length });
 const notes: string[] = [];
 const kept = await run((proc) => keepPtyRest(proc, (line) => notes.push(line)));
 check("the whole output arrives before the exit", kept.code === 3 && kept.output === text && notes.length === 0, { length: kept.output.length, of: text.length, notes });
+
+// Even when the raw pty delivered everything, exercise EOF with a split character and two reads left.
+const dir = mkdtempSync(join(tmpdir(), "pty-rest-"));
+try {
+  const bytes = Buffer.from(text);
+  const rest = join(dir, "rest");
+  writeFileSync(rest, bytes.subarray(4095));
+  const fd = openSync(rest, "r");
+  try {
+    const stream = new Readable({ encoding: "utf8", read() {} });
+    keepPtyRest({ fd, _socket: stream } as unknown as pty.IPty, line => notes.push(line));
+    stream.push(bytes.subarray(0, 4095));
+    stream.push(null);
+    check("the drain completes the split character before EOF", stream.read() === text && notes.length === 0, notes);
+  } finally { closeSync(fd); }
+} finally { rmSync(dir, { recursive: true, force: true }); }
 
 // A descriptor that cannot be read says nothing about the output, so it is reported.
 const unreadable = openSync("/dev/null", "w");
