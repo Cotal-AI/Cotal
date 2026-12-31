@@ -13,10 +13,13 @@
  * `_released-seat-retries.ts` run first, through a real Manager; one of them starts two seats that end at once.
  * Those of `_ended-access-row.ts` follow: what the list says about an agent that this Manager runs.
  *
- * Lines (T1 to T3 one per final reason, S1, S2, W1, P1, U1 to U3 guards):
+ * Lines (T1 to T3 one per final reason, S1 to S4, W1, P1, U1 to U3 guards):
  *  - Tn a final refusal: the seat is claimed, stopped, deprovisioned, and its record and reference removed;
- *  - S1 a seat with a recorded stop request is deprovisioned, and its record and reference removed;
+ *  - S1 a seat with a recorded stop request is retired: its retirement is written down after its exit, it is
+ *    deprovisioned, and its record, reference, token and credential file are removed;
  *  - S2 so is one whose program still runs, after it was stopped;
+ *  - S3 so is one whose access was revoked as well, once;
+ *  - S4 guard: one that the service does not know stays held, as in U3;
  *  - W1 a refused seat whose pending retirement cannot be written down is still cleaned up, once;
  *  - P1 a typed refusal of a seat with a live retained control endpoint sends that endpoint no request;
  *  - U1 guard: an untyped refusal leaves the seat unclaimed, running, and its record and reference on disk;
@@ -24,7 +27,7 @@
  *  - U3 guard: so does the typed answer that the service does not know the lifecycle.
  */
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONTROL_PROTOCOL_VERSION, REMOTE_RETAINED_AGENT_REFUSAL_REASONS, type AgentHandle, type ControlEndpoint, type RemoteRetainedAgentRefusalResult } from "@cotal-ai/core";
@@ -91,13 +94,14 @@ function refusalOf(name: string, lifecycleUid: string, reason: (typeof REMOTE_RE
     managerLifecycleUid: uidOf(99), requestId: "r", registrationProof: "p", serveEpoch: 1, target: { owner, actor: name, lifecycleUid }, reason } as RemoteRetainedAgentRefusalResult);
 }
 
-/** One Manager start and a second check over one released seat, whose authority read fails with `failure`, or answers when
- *  its stop was `asked` for. Its pending retirement can be written down only when `written`. */
-async function start(name: string, lifecycleUid: string, failure: Error | { asked: true; running: boolean }, written = true): Promise<{ seat: Seat; deprovisions: number; adopted: boolean; authorityChecks: number }> {
+/** One Manager start and a second check over one released seat, whose authority read fails with `failure`, if any. Its stop
+ *  was `asked` for, or not. Its pending retirement can be written down only when `written`. The program ends a moment
+ *  after its stop, and `retirements` says for each retirement written down whether it had ended by then. */
+async function start(name: string, lifecycleUid: string, failure: Error | undefined, { written = true, asked = false, running = true } = {}): Promise<{ seat: Seat; retirements: boolean[]; deprovisions: number; adopted: boolean; authorityChecks: number }> {
   const id = `${"c".repeat(31)}${lifecycleUid.slice(-1)}`;
   seed(name, lifecycleUid, id);
-  const seat: Seat = { claims: 0, stops: 0, running: failure instanceof Error || failure.running };
-  if (!(failure instanceof Error)) {
+  const seat: Seat = { claims: 0, stops: 0, running };
+  if (asked) {
     const ending = beginSeatEnding(root, space, INSTANCE, lifecycleUid, false);
     if (!ending) throw new Error("the stop note could not be written");
     bindSeatEnding(ending, root, space, name, lifecycleUid);
@@ -107,13 +111,14 @@ async function start(name: string, lifecycleUid: string, failure: Error | { aske
   const handle = (): AgentHandle => ({
     name, kind: "pty", reference: { kind: "pty", id },
     status: () => (seat.running ? "running" : "exited"),
-    stop: () => { seat.stops++; seat.running = false; for (const fn of exits) fn(); },
+    stop: () => { seat.stops++; setTimeout(() => { seat.running = false; for (const fn of exits) fn(); }, 25); },
     waitForExit: () => seat.running ? new Promise<void>((resolve) => exits.add(resolve)) : Promise.resolve(),
     release: () => {},
     interrupt: () => {},
     attach: () => { throw new Error("no attach"); },
   });
   const agents = new Map<string, ManagedAgent>();
+  const retirements: boolean[] = [];
   let deprovisions = 0;
   let authorityChecks = 0;
   let pending = false;
@@ -124,7 +129,7 @@ async function start(name: string, lifecycleUid: string, failure: Error | { aske
     fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
     validateRetainedAuthority: async (entry: { name: string; identity: { lifecycleUid: string } }) => {
       if (entry.name === name && entry.identity.lifecycleUid === lifecycleUid) authorityChecks++;
-      if (failure instanceof Error) throw failure;
+      if (failure) throw failure;
       return { access: {} };
     },
     watchExit: () => {},
@@ -134,11 +139,13 @@ async function start(name: string, lifecycleUid: string, failure: Error | { aske
       removeSeatRecord(root, space, a.name, a.lifecycleUid);
       removeReleasedSeatReference(root, space, a.name, a.lifecycleUid);
     },
-    recordPendingRetirement: () => { pending = true; return written; },
+    recordPendingRetirement: () => { pending = true; retirements.push(!seat.running); return written; },
     retirementPending: () => pending,
     logSeatReaped: () => {},
     serveBound: () => true,
-    shredUserSecrets: async () => {},
+    shredUserSecrets: async (_failures: unknown, paths: { actorToken?: string; sentinelCreds?: string }) => {
+      for (const path of [paths.actorToken, paths.sentinelCreds]) if (path) rmSync(path);
+    },
     dropInlineSnapshot: () => true,
     deprovision: async () => { deprovisions++; },
   } as unknown as PreservationDeps;
@@ -151,9 +158,10 @@ async function start(name: string, lifecycleUid: string, failure: Error | { aske
     await preservation.adoptReleasedSeats();
     if (!written) await preservation.adoptReleasedSeats();
   } finally { console.error = quiet; }
-  return { seat, deprovisions, adopted: agents.has(name), authorityChecks };
+  return { seat, retirements, deprovisions, adopted: agents.has(name), authorityChecks };
 }
 
+const secretsLeft = (name: string) => ["actor-token", "sentinel.creds"].filter((file) => existsSync(join(root, `${name}.${file}`))).length;
 const onDisk = (name: string) => ({ record: readSeatRecord(root, space, name) !== undefined, reference: readReleasedSeatReference(root, space, name) !== undefined });
 
 let fatal = false;
@@ -168,20 +176,31 @@ try {
     grade(line, seat.claims === 1 && seat.stops === 1 && !seat.running && deprovisions === 1 && !disk.record && !disk.reference && !adopted,
       { claims: seat.claims, stops: seat.stops, deprovisions, ...disk, adopted });
   }
-  for (const [n, running] of [[1, false], [2, true]] as const) {
-    const line = `S${n} a seat with a recorded stop request whose program ${running ? "still runs" : "ended"} is deprovisioned, and its record and reference removed`;
+  for (const [n, running, revoked] of [[1, false, false], [2, true, false], [3, true, true]] as const) {
+    const line = `S${n} a seat with a recorded stop request whose program ${running ? "still runs" : "ended"}${revoked ? " and whose access was revoked" : ""} is retired once, after its exit, and its record, reference and secret files are removed`;
     lines.push(line);
     const name = `asked_${n}`, uid = uidOf(i++);
-    const { seat, deprovisions, adopted } = await start(name, uid, { asked: true, running });
-    const disk = onDisk(name);
-    grade(line, !seat.running && deprovisions === 1 && !disk.record && !disk.reference && !adopted,
-      { claims: seat.claims, stops: seat.stops, running: seat.running, deprovisions, ...disk, adopted });
+    const { seat, retirements, deprovisions, adopted } = await start(name, uid, revoked ? refusalOf(name, uid, "revoked") : undefined, { asked: true, running });
+    const disk = onDisk(name), secrets = secretsLeft(name);
+    grade(line, !seat.running && retirements.length === 1 && retirements[0] === true && deprovisions === 1 && !disk.record && !disk.reference && secrets === 0 && !adopted,
+      { claims: seat.claims, stops: seat.stops, running: seat.running, exitedBeforeRetirement: retirements, deprovisions, ...disk, secrets, adopted });
+  }
+  {
+    const line = "S4 guard: a seat with a recorded stop request that the service does not know stays held, with its record, reference and secret files";
+    lines.push(line);
+    const name = "asked_4", uid = uidOf(i++);
+    const { seat, retirements, deprovisions, adopted } = await start(name, uid, refusalOf(name, uid, "unknown-lifecycle"), { asked: true });
+    const disk = onDisk(name), secrets = secretsLeft(name);
+    grade(line, seat.claims === 0 && seat.stops === 0 && seat.running && retirements.length === 0 && deprovisions === 0 && disk.record && disk.reference && secrets === 2 && !adopted,
+      { claims: seat.claims, stops: seat.stops, retirements: retirements.length, deprovisions, ...disk, secrets, adopted });
+    removeSeatRecord(root, space, name, uid);
+    removeReleasedSeatReference(root, space, name, uid);
   }
   {
     const line = "W1 a refused seat whose retirement cannot be written down is cleaned up once and keeps its record, and the next check leaves it to that retirement";
     lines.push(line);
     const name = `unwritten_${i}`, uid = uidOf(i++);
-    const { seat, deprovisions, authorityChecks } = await start(name, uid, refusalOf(name, uid, "revoked"), false);
+    const { seat, deprovisions, authorityChecks } = await start(name, uid, refusalOf(name, uid, "revoked"), { written: false });
     const disk = onDisk(name);
     grade(line, authorityChecks === 1 && seat.claims === 1 && seat.stops === 1 && deprovisions === 1 && disk.record && disk.reference,
       { authorityChecks, claims: seat.claims, stops: seat.stops, deprovisions, ...disk });
@@ -229,4 +248,4 @@ try {
 let passed = 0, failed = 0;
 for (const line of lines) { if (graded.get(line)) passed++; else failed++; }
 console.log(`adopt typed refusal: ${passed} passed, ${failed} failed`);
-process.exitCode = failed === 0 && !fatal && lines.length === REMOTE_RETAINED_AGENT_REFUSAL_REASONS.length + 5 + (process.platform === "linux" ? 1 : 0) ? 0 : 1;
+process.exitCode = failed === 0 && !fatal && lines.length === REMOTE_RETAINED_AGENT_REFUSAL_REASONS.length + 7 + (process.platform === "linux" ? 1 : 0) ? 0 : 1;
