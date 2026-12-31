@@ -8,7 +8,7 @@ import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { randomUUID } from "node:crypto";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { decodeBearerPrincipal, bearerExpiryMs, bearerRenewalDeadlineMs, bearerLifetimeMs, retryAfterMs, dialerFor, authOpts, probeConnect } from "./endpoint-dial.js";
+import { decodeBearerPrincipal, bearerExpiryMs, bearerRenewalDeadlineMs, bearerLifetimeMs, isAuthRejection, retryAfterMs, dialerFor, authOpts, probeConnect } from "./endpoint-dial.js";
 import { MAX_TIMER_MS, type TransportState } from "./endpoint-options.js";
 import { armRenewal, jitteredBackoffMs, signInRetryMs } from "./renewal.js";
 import { credsClaims, credsFingerprint, credsRenewalDelayMs, idFromCreds } from "./identity.js";
@@ -22,6 +22,8 @@ import { drainAndClose } from "./connection-cleanup.js";
 // Keep recognizing the managed exchange refusal from authorities already deployed. The suffix
 // is operator guidance and can change independently of the missing-parent diagnosis.
 const missingSpawnerRefusal = /^agent-bearer: exchange refused: (agent "[A-Za-z0-9_]+": spawner "([A-Za-z0-9_]+\.[A-Za-z0-9_]+)"(?: \(an ancestor\))? is no longer granted)(?=[. ]|$)/;
+/** What the `agent-bearer` command says when the exchange answered without a bearer. */
+const exchangeRefusal = /^agent-bearer: exchange refused: (.+)/;
 
 /** What the credentials component reads from its endpoint. State is read when it is used, never
  *  copied, a field it reassigns is written back through its setter, and every method is looked up on
@@ -48,6 +50,8 @@ export class EndpointCredentials {
   private credsTimer?: NodeJS.Timeout;
   private servingSwap?: Promise<void>;
   private missingSpawner = false;
+  /** What the exchange answered to the latest renewal, while it answers without a bearer. */
+  private renewalAnswer?: string;
 
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly lifecycle: Readonly<LifecycleState>, private readonly cred: CredentialState, private readonly deps: EndpointCredentialsDeps, private readonly parts: Pick<EndpointParts, "reconnection" | "presence">) {}
 
@@ -154,6 +158,7 @@ export class EndpointCredentials {
       this.cred.currentBearer = bearer;
       this.cred.bearerRenewalFailures = 0;
       this.cred.bearerRenewalRefusal = undefined;
+      this.renewalAnswer = undefined;
       if (this.missingSpawner) {
         this.missingSpawner = false;
         this.parts.presence.setBearerCondition(undefined);
@@ -166,6 +171,7 @@ export class EndpointCredentials {
     } catch (e) {
       if (initial || explicit) throw e;
       const reason = e instanceof Error ? e.message : String(e);
+      this.renewalAnswer = exchangeRefusal.exec(reason)?.[1]?.slice(0, 300);
       const missing = missingSpawnerRefusal.exec(reason);
       if (missing) {
         this.missingSpawner = true;
@@ -220,6 +226,19 @@ export class EndpointCredentials {
       if (this.conn.nc && !this.conn.nc.isClosed()) await this.swapConnectionOntoFreshCreds();
       else this.parts.reconnection.kickBackoff();
     });
+  }
+
+  /** What a call says while this endpoint cannot sign in, from the error of its latest connect attempt.
+   *  Undefined when that attempt failed for another reason, such as a broker that is away. The broker
+   *  gives the client no reason, so its refusal is never read as proof of a removal. */
+  signInRefusal(error: unknown): string | undefined {
+    const { userMode } = this.identity, bearer = this.cred.currentBearer;
+    if (isAuthRejection(error))
+      return `the broker refused this sign-in - the agent or its access may have been removed${userMode ? ", or the space's auth service is busy or not answering" : ""}; still retrying`;
+    // An expired bearer is not presented, so the broker was not asked. What was known before still stands.
+    if (!userMode || bearer === undefined || bearerExpiryMs(bearer) > Date.now()) return undefined;
+    if (this.cred.bearerRenewalRefusal) return this.cred.bearerRenewalRefusal;
+    return this.renewalAnswer ? `this sign-in expired and the auth service did not renew it: ${this.renewalAnswer}` : this.lifecycle.signInRefusal;
   }
 
   /** The cached bearer, checked: every (re)connect attempt reads it, the reconnects nats.js runs
