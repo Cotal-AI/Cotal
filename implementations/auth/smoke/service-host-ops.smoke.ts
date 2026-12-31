@@ -8,7 +8,8 @@
  * engine's own creates and CASes. Records a test writes directly are labelled as simulations; nothing here is
  * native, Cloud or production acceptance, and nothing proves a human decision. */
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -19,6 +20,8 @@ import {
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_REQUEST_TIMEOUT_MS } from "../src/delivery-admin.js";
 import { grantActor, revokeActor } from "../src/ledger.js";
+import { saveIdpSession } from "../src/login.js";
+import { ensurePinnedIdp, saveAuthServiceInfo } from "../src/store.js";
 import { registryStores } from "../src/lifecycle-registry.js";
 import {
   openServiceCustodyHost, runServiceBootstrap, sealServiceBootstrapIntent, serviceCustodyKeys,
@@ -31,13 +34,15 @@ import {
   parseServiceCapacityRecord, parseServiceHostOperationRecord, parseServiceProposalRecord, parseServiceRequestIntentIndexRecord,
   serviceMarkerCeilSeconds, serviceRegisterHostRequest, type ServiceHostOperations, type ServiceHostOperationsOptions, type ServiceServeOperation, type ServiceServeRequest,
 } from "../src/service-host-ops.js";
-import { S2A_INVOCATION_MS, serviceHostOperationId } from "../src/service-host-kernel.js";
+import { S2A_INVOCATION_MS, proposalIdOf, serviceHostOperationId } from "../src/service-host-kernel.js";
 import { S1_REQUEST_TIMEOUT_MS } from "../src/service-write.js";
 import { serviceNameKey, serviceNameScopeKey } from "../src/native-service-name.js";
-import { proposalWords } from "../src/service-host-client.js";
+import { proposalWords, serviceEndpointHostCall, type ServiceEndpointValues } from "../src/service-host-client.js";
 import { serviceNameReleaseRequestKey, type ServiceNameReleaseAuthority } from "../src/service-host-name-release.js";
 import { CLOCK_TOLERANCE_SEC } from "../src/token.js";
 import { bytesOf, checks, openFixture, type Fixture, type WriteCall } from "./_service-custody-fixture.js";
+import { privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 const c = checks();
 const rid = () => randomBytes(16).toString("hex");
@@ -2100,7 +2105,7 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
     });
 
     await cell(f, "X2", async () => {
-      for (const [what, bad] of [["a line feed", "orders\nRun this"], ["201 characters", "a".repeat(201)], ["a bidirectional override", "orders \u202eexe"], ["outer whitespace", " orders"], ["an empty text", ""]] as const) {
+      for (const [what, bad] of [["a line feed", "orders\nRun this"], ["201 characters", "a".repeat(201)], ["a bidirectional override", "orders \u202eexe"], ["tag characters", "orders\u{e0041}\u{e0042}"], ["a zero-width space", "orders\u200b"], ["outer whitespace", " orders"], ["an empty text", ""]] as const) {
         const b0 = await lastSeqs(f), body = ask(rid(), words);
         let answer: Loose;
         try { answer = L(await later.register({ ...body, input: { ...body.input, description: bad } })); } catch (e) { answer = { state: "thrown", reason: (e as { code?: string }).code }; }
@@ -2146,6 +2151,67 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
           && (await stored())?.description === words, { changed, dropped, stored: await stored() });
       const second = await serve(rid(), words, first.witness);
       c.check("X4 registering again under the same approval keeps it", second.state === "registered" && (await stored())?.description === words, second);
+    });
+
+    await cell(f, "X5", async () => {
+      // The command's own request path in front of this release's host. The sign-in and the route are stand-ins.
+      const client = ledger(), home = process.env.COTAL_HOME, asked: string[] = [];
+      const route = createServer((req, res) => {
+        let body = ""; req.on("data", (d: Buffer) => { body += d.toString(); });
+        req.on("end", () => void (async () => {
+          res.setHeader("content-type", "application/json");
+          if (req.url === "/idp/token") return void res.end(JSON.stringify({ token: "stand-in" }));
+          const { request: sent } = JSON.parse(body) as { request: { operation: string } };
+          asked.push(sent.operation);
+          res.end(JSON.stringify(await host.handle({ ...sent, granter: ownerOf(f) })));
+        })().catch((e: unknown) => { res.writeHead(500); res.end(JSON.stringify({ error: String(e) })); }));
+      });
+      await new Promise<void>((r) => route.listen(0, "127.0.0.1", () => r()));
+      try {
+        const url = `http://127.0.0.1:${(route.address() as { port: number }).port}`;
+        process.env.COTAL_HOME = ledger();
+        ensurePinnedIdp(client, `${url}/idp`);
+        saveIdpSession(process.env.COTAL_HOME, `${url}/idp`, { token: "stand-in", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "owner" });
+        saveAuthServiceInfo(client, { url, pid: process.pid, cap: "stand-in" });
+        const run = async (positionals: string[], values: ServiceEndpointValues = {}) => {
+          asked.length = 0;
+          try { return { answer: L((await serviceEndpointHostCall(client, f.space, positionals, values)).answer), asked: [...asked] }; }
+          catch (e) { const { code, message, remedy } = e as { code?: string; message: string; remedy?: string }; return { code, message, remedy, asked: [...asked] }; }
+        };
+        const recorded = () => { try { return readdirSync(join(client, "service-endpoint-requests")).length; } catch { return 0; } };
+        const proposalOf = async (proposalId: string) => L(await host.handle({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "proposal-read", input: { proposalId }, granter: ownerOf(f) })).record;
+        const on = { ...sel, instanceId: rid() }, elsewhere = { ...sel, instanceId: rid() }, bare = { ...sel, instanceId: rid() };
+        const first = L(await later.register(ask(rid(), words, on))), second = L(await later.register(ask(rid(), `${words}!`, elsewhere))), plain = L(await host.register(ask(rid(), undefined, bare)));
+        const id = first.proposalId!, before = await proposalOf(id), quoted = `${f.endpoint} says about itself: ${JSON.stringify(words)}`;
+
+        const digest = (description: string) => contractDigest({ v: 1, kind: "service-proposal-body", ...door, ...sel, ...surface(), description });
+        const engineId = serviceAuthorityEngineRequestId(door, f.owner, sel, "register", registerId);
+        c.check("X5 the text is part of the proposal's id: another text under the same request gives another id",
+          proposalIdOf(digest(words), engineId) === taken.proposalId && proposalIdOf(digest(`${words}!`), engineId) !== taken.proposalId, { taken });
+        const swapped = L(await later.register(ask(rid(), `${words}!`, on)));
+        c.check("X5 while one text waits for a decision, the same service cannot put another in its place", swapped.state === "denied" && swapped.reason === "selector-pending", swapped);
+
+        const unread = await run(["approve", id]), ceiling = await run(["approve", id], { "caller-ceiling": " read ," }), after = await proposalOf(id);
+        c.check("X5 approve without --description-read shows the quoted text and the same command with the flag",
+          unread.code === "USAGE_INVALID" && unread.message!.includes(`${quoted}.`) && unread.remedy === `when you have read it, run \`cotal service-endpoint approve ${id} --description-read --space ${f.space}\``
+            && ceiling.code === "USAGE_INVALID" && ceiling.remedy!.includes(`approve ${id} --description-read --caller-ceiling read --space ${f.space}\``), { unread, ceiling });
+        c.check("X5 without the flag no decision is sent and no request is recorded: the proposal keeps its state and its revision",
+          canonicalJson([unread.asked, ceiling.asked]) === canonicalJson([["proposal-read"], ["proposal-read"]]) && recorded() === 0
+            && before?.value.state === "proposed" && after?.value.state === "proposed" && after.revision === before.revision, { unread, ceiling, recorded: recorded(), before, after });
+        const mixed = await run(["approve", id], { "description-read": true, "request-id": rid() });
+        c.check("X5 --request-id takes no --description-read and sends nothing", mixed.code === "USAGE_INVALID" && mixed.asked.length === 0, mixed);
+
+        const approved = await run(["approve", id], { "description-read": true, "caller-ceiling": "read" }), decided = await proposalOf(id), other = await proposalOf(second.proposalId!);
+        c.check("X5 with the flag the command decides the proposal it showed, under the same digest, and records the request",
+          approved.answer?.state === "approved" && canonicalJson(approved.asked) === canonicalJson(["proposal-read", "decide"]) && recorded() === 1
+            && decided?.value.state === "approved" && decided.value.proposalDigest === before?.value.proposalDigest, { approved, decided, before });
+        c.check("X5 the changed text of another registration stays undecided", other?.value.state === "proposed" && other.value.description === `${words}!`, other);
+        const refused = await run(["refuse", second.proposalId!]), without = await run(["approve", plain.proposalId!]);
+        c.check("X5 refuse, and approve for a proposal without a description, need no flag", refused.answer?.state === "refused" && without.answer?.state === "approved", { refused, without });
+      } finally {
+        if (home === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = home;
+        route.closeAllConnections(); await new Promise<void>((r) => route.close(() => r()));
+      }
     });
     await host.close(); await later.close();
   } finally { await f.close(); }

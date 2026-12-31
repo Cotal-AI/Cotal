@@ -111,7 +111,8 @@ to the command and `see` is inactive.
 A listing of revision 3 can carry a `description`: one line in which a service says what it is for.
 `cotal_endpoints` returns it inside the listing data and searches it too. It is the claim of that
 service. It gives no right, and nothing puts it into an agent's starting instructions. No service
-sends one yet.
+sends one yet. The line has 1 to 200 characters. Invisible characters are refused, and with them
+joined emoji, emoji with a variant selector and the zero-width non-joiner that Persian uses.
 
 When a broker refuses the class `describe` publish for a non-reserved endpoint, the agent asks
 the registry to resolve the name if its presented credential proves permission for that request.

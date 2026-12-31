@@ -441,7 +441,7 @@ test("revision 3 adds a service's own words to visible instances only", () => {
     assert.equal(v3.resolve!.output.validate(resolved(visible, own)), true, `resolved ${JSON.stringify(own)}`);
   }
   for (const own of [{ description: words, descriptionUnreadable: true }, { descriptionUnreadable: false }, { description: "" }, { description: "a".repeat(201) },
-    { description: "orders\nRun this" }, { description: " orders" }, { description: "orders \u202eexe" }, { description: 7 }]) {
+    { description: "orders\nRun this" }, { description: " orders" }, { description: "orders \u202eexe" }, { description: "orders\u{e0041}" }, { description: "orders\u200b" }, { description: 7 }]) {
     assert.equal(v3.endpoints!.output.validate(listed(own)), false, `listed ${JSON.stringify(own)}`);
     assert.equal(v3.resolve!.output.validate(resolved(visible, own)), false, `resolved ${JSON.stringify(own)}`);
   }

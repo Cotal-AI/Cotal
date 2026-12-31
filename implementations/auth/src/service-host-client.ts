@@ -10,7 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJson, mkSecretDir, quotedServiceDescription, writeSecretFileCreateOnly, type EpCapability, type ServicePrincipal } from "@cotal-ai/core";
-import { CommandFailure, findMesh, homeCotalDir, probeLiveness } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, ConfirmationRequired, findMesh, homeCotalDir, probeLiveness } from "@cotal-ai/workspace";
 import { parseServiceHostResult, type ServiceCallerGrant, type ServiceHostInputs, type ServiceHostOperation, type ServiceHostResult } from "./service-host-contract.js";
 import { SERVICE_ENDPOINT_HOST_PATH } from "./service-endpoint-authority.js";
 import { fetchIdpJwt, requireIdpSession } from "./login.js";
@@ -23,7 +23,7 @@ type ServiceHostRouteRequest<K extends ServiceHostOperation = ServiceHostOperati
 
 export const SERVICE_ENDPOINT_USAGE = "service-endpoint <approve <proposalId> | refuse <proposalId> | proposal <proposalId> | operation <operationId> | name <endpoint> | name-bind <endpoint> --owner <u_…> --claim <ref> | callers <proposalId> | grant <proposalId> --to <owner.actor> --lifecycle <uid> --commands <a,b> | revoke <grantId> --to <owner.actor> --lifecycle <uid>>";
 
-export type ServiceEndpointValues = { owner?: string; claim?: string; "caller-ceiling"?: string; "request-id"?: string;
+export type ServiceEndpointValues = { owner?: string; claim?: string; "caller-ceiling"?: string; "description-read"?: boolean; "request-id"?: string;
   to?: string; lifecycle?: string; commands?: string; cursor?: string };
 
 /** One `cotal service-endpoint` run: the subcommand, its subject, the id an effectful request went
@@ -89,6 +89,17 @@ function callerCeilingFor(flag: string | undefined, proposal: ProposalCommands, 
   return picked.map((c) => ({ endpoint: proposal.endpoint!, command: c.name, instanceId: proposal.instanceId!, instanceOnly: true }));
 }
 
+/** What `approve` answers for a proposal with a description until `--description-read` says that the person has read it:
+ *  the service's words, and this command with the flag. The words are part of the proposal's body and so of its id, so
+ *  that command decides this text or nothing. */
+function unreadDescription(words: string, proposalId: string, callerCeiling: string | undefined, space: string): ConfirmationRequired {
+  const word = (value: string) => /^[\w.][\w.,:-]*$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+  const ceiling = (callerCeiling ?? "").split(",").map((name) => name.trim()).filter(Boolean).join(",");
+  const again = `cotal service-endpoint approve ${proposalId} --description-read${ceiling ? ` --caller-ceiling ${word(ceiling)}` : ""} --space${space.startsWith("-") ? "=" : " "}${word(space)}`;
+  return new ConfirmationRequired(`read this text before you approve it, because the approval covers it. ${words}. Nothing was decided and no request was recorded`,
+    { target: { space, proposalId }, remedy: `when you have read it, run ${codeSpan(again)}` });
+}
+
 const describeRecorded = (r: RecordedHostRequest): string =>
   r.operation === "decide" ? `${r.input.decision} ${r.input.proposalId}` : `name-bind ${r.input.endpoint}`;
 
@@ -123,8 +134,8 @@ export async function serviceEndpointHostCall(dir: string, space: string, positi
   if (replayId !== undefined) {
     if (!/^[0-9a-f]{32}$/.test(replayId)) throw new CommandFailure("refused", "USAGE_INVALID", "--request-id is the 32 lowercase hex characters an earlier run printed");
     if (sub !== "approve" && sub !== "refuse" && sub !== "name-bind") throw new CommandFailure("refused", "USAGE_INVALID", "--request-id sends an approve, refuse or name-bind again; a read is always a new request");
-    if (values["caller-ceiling"] !== undefined || values.owner !== undefined || values.claim !== undefined)
-      throw new CommandFailure("refused", "USAGE_INVALID", "--request-id sends the recorded request as it was; it takes no --caller-ceiling, --owner or --claim");
+    if (values["caller-ceiling"] !== undefined || values["description-read"] !== undefined || values.owner !== undefined || values.claim !== undefined)
+      throw new CommandFailure("refused", "USAGE_INVALID", "--request-id sends the recorded request as it was; it takes no --caller-ceiling, --description-read, --owner or --claim");
     const recorded = recordedHostRequest(dir, replayId);
     if (recorded === undefined)
       throw new CommandFailure("refused", "TARGET_NOT_FOUND", `no request ${replayId} was sent from this root for space "${space}"; --request-id sends again only a request a run here recorded, and nothing was sent`);
@@ -138,6 +149,8 @@ export async function serviceEndpointHostCall(dir: string, space: string, positi
       if (proposal.state !== "present" || proposal.record === undefined)
         throw new CommandFailure("refused", "TARGET_NOT_FOUND", `no proposal ${subject} is yours to decide on space "${space}"; nothing was decided`);
       const callerCeiling = callerCeilingFor(values["caller-ceiling"], proposal.record.value, subject);
+      const [words] = proposalWords(proposal);
+      if (sub === "approve" && words !== undefined && values["description-read"] !== true) throw unreadDescription(words, subject, values["caller-ceiling"], space);
       const request = fresh("decide", {
         proposalId: subject, expectedProposalRevision: proposal.record.revision,
         expectedNameRevision: proposal.record.value.nameBinding?.revision ?? 0,

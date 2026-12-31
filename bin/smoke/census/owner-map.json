@@ -1070,6 +1070,7 @@
   "cli:service-endpoint refuse": "current:service-endpoint refuse",
   "cli:service-endpoint--caller-ceiling": "current:service-endpoint approve --caller-ceiling",
   "cli:service-endpoint--claim": "current:service-endpoint name-bind --claim",
+  "cli:service-endpoint--description-read": "current:service-endpoint approve --description-read",
   "cli:service-endpoint--json": "current:service-endpoint --json",
   "cli:service-endpoint--owner": "current:service-endpoint name-bind --owner",
   "cli:service-endpoint--plain": "current:service-endpoint --plain",

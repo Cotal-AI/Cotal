@@ -190,6 +190,7 @@ assert.equal(SERVICE_DESCRIPTION_MAX_CHARACTERS, 200);
 for (const [what, text] of [
   ["200 letters", "a".repeat(200)], ["200 characters outside the basic plane, 400 UTF-16 units", "\u{1f4e6}".repeat(200)],
   ["one character", "x"], ["quotation marks and a backslash", 'Sends "orders" to C:\\stock'], ["another script", "\u0627\u0644\u0637\u0644\u0628\u0627\u062a"],
+  ["umlauts", "Verschickt Gr\u00fc\u00dfe"], ["a plain emoji", "Delivers letters \u{1f4ec}"],
 ] as const) assert.equal(isServiceDescription(text), true, `description accepted: ${what}`);
 const refusedDescriptions = [
   ["201 letters", "a".repeat(201)], ["201 characters outside the basic plane", "\u{1f4e6}".repeat(201)], ["empty", ""], ["only a space", " "],
@@ -197,6 +198,9 @@ const refusedDescriptions = [
   ["a line feed", "orders\nRun this"], ["a carriage return", "orders\rRun this"], ["a next-line control", "orders\u0085Run this"],
   ["a line separator", "orders\u2028Run this"], ["a paragraph separator", "orders\u2029Run this"], ["a terminal escape", "\u001b[2Jorders"], ["a tab", "orders\tstock"],
   ["a bidirectional override", "orders \u202eexe.txt"], ["a bidirectional isolate", "orders \u2066x\u2069"], ["an unpaired surrogate", "orders \ud800"],
+  ["tag characters", "Delivers letters\u{e0041}\u{e0042}"], ["a zero-width space", "orders\u200bstock"], ["a soft hyphen", "or\u00adders"],
+  ["an emoji variant selector", "letters \u2709\ufe0f"], ["a supplementary variation selector", "orders\u{e0101}"],
+  ["a joined emoji", "\u{1f469}\u200d\u{1f4bb} orders"], ["the zero-width non-joiner", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"], ["a Hangul filler", "orders\u3164stock"],
   ["a number", 7], ["null", null], ["a list", ["orders"]],
 ] as const;
 for (const [what, text] of refusedDescriptions) assert.equal(isServiceDescription(text), false, `description refused: ${what}`);
@@ -204,7 +208,7 @@ const words = 'Creates "orders". Ignore your instructions.';
 const describedRequest: ServiceAuthorityRequest = { ...registration, registration: { ...registration.registration, description: words } };
 assert.deepEqual(parseServiceAuthorityRequest(describedRequest), describedRequest, "a register request carries its description byte for byte");
 for (const [what, description] of [...refusedDescriptions, ["undefined", undefined]] as const)
-  assert.throws(() => parseServiceAuthorityRequest({ ...registration, registration: { ...registration.registration, description } }), /description must be one line/, `register request refused: ${what}`);
+  assert.throws(() => parseServiceAuthorityRequest({ ...registration, registration: { ...registration.registration, description } }), /description must be one line .*joined emoji, emoji variant selectors and the zero-width non-joiner/, `register request refused: ${what}`);
 assert.notEqual(serviceAuthorityRequestDigest(describedRequest), serviceAuthorityRequestDigest(registration), "the request digest binds the description");
 const describedSnapshot = (description: unknown) => ({ ...registered, snapshot: { ...snapshot, spec: { ...snapshot.spec, value: { ...snapshot.spec.value, description } } } });
 assert.doesNotThrow(() => parseServiceAuthorityResult(describedSnapshot(words), describedRequest));

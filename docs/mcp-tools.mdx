@@ -515,13 +515,13 @@ List the endpoints registered in this space that this session can call, and for 
 * **Available:** always; a credential with no listing binding is told so, and where no registry answers the tool says so and lists nothing.
 * The answer's `source` says where its rows came from: `recorded-ceiling` (the grants recorded at issuance, source liveness not checked) or `no-permission-system` (an open mesh, every registered endpoint).
 
-| Argument   | Type                   | Required | Meaning                                                                                                                                                           |
-| ---------- | ---------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Argument   | Type                   | Required | Meaning                                                                                                                                                                                    |
+| ---------- | ---------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `query`    | string                 | no       | Show only the endpoints where every word of this text occurs in the endpoint's name, in a command's name or in a listed description. The answer says when not all pages could be searched. |
-| `after`    | string                 | no       | The `next` value from the previous page or search.                                                                                                                |
-| `limit`    | number                 | no       | Endpoints per page, or matches with `query` (default 100).                                                                                                        |
-| `view`     | `session` \| `manager` | no       | `session` (default): this session's own credential. `manager`: its manager-call credential.                                                                       |
-| `instance` | string                 | no       | Manager view only: the manager instance whose call credential to use.                                                                                             |
+| `after`    | string                 | no       | The `next` value from the previous page or search.                                                                                                                                         |
+| `limit`    | number                 | no       | Endpoints per page, or matches with `query` (default 100).                                                                                                                                 |
+| `view`     | `session` \| `manager` | no       | `session` (default): this session's own credential. `manager`: its manager-call credential.                                                                                                |
+| `instance` | string                 | no       | Manager view only: the manager instance whose call credential to use.                                                                                                                      |
 
 ## `cotal_describe`
 

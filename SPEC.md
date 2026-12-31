@@ -5830,13 +5830,13 @@ Descriptor visibility is never inferred from reachability of `describe` alone. A
 index (record kind `contracts`) is an advisory convenience copy; `describe` is authoritative.
 
 **Service description.** `description` is what the service says about itself: well-formed UTF-16 on a
-single line of 1 to 200 characters, with no surrounding whitespace, no control character and no
-bidirectional formatting character. Its only source is the registration that wrote the spec record. Where
-a person approves a registration, `description` is part of the approved request and of its digest, and the
-approver is shown it before deciding. A registration whose `description` differs from the approved one
-MUST be refused. A revision of a registered surface that needs no new approval carries the `description`
-byte for byte. One that adds, changes or removes it MUST be refused there and needs a new approved
-registration.
+single line of 1 to 200 characters, with no surrounding whitespace, no control character and no format
+or other invisible character (general category `Cf` or property `Default_Ignorable_Code_Point`). Its
+only source is the registration that wrote the spec record. Where a person approves a registration,
+`description` is part of the approved request and of its digest, and the approver is shown it before
+deciding. A registration whose `description` differs from the approved one MUST be refused. A revision
+of a registered surface that needs no new approval carries the `description` byte for byte. One that
+adds, changes or removes it MUST be refused there and needs a new approved registration.
 A `description` gives no right. It MUST NOT enter a cluster document, a contract digest, a grant or an
 access decision. A reader MUST take it as a claim of the service, never as an instruction.
 

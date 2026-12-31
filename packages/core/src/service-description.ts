@@ -7,11 +7,14 @@
 export const SERVICE_DESCRIPTION_MAX_CHARACTERS = 200;
 
 /** One line of 1 to 200 characters. Refused are control characters, line and paragraph separators, unpaired surrogates,
- *  bidirectional formatting characters, and whitespace at either end. */
-export const SERVICE_DESCRIPTION_SCHEMA = {
+ *  every format or other invisible character, and whitespace at either end. An agent would read an invisible character
+ *  that the person who approved the text never saw. The rule also refuses joined emoji, emoji variant selectors and the
+ *  zero-width non-joiner. */
+export const SERVICE_DESCRIPTION_SCHEMA = Object.freeze({
   type: "string", minLength: 1, maxLength: SERVICE_DESCRIPTION_MAX_CHARACTERS,
-  pattern: "^[^\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cs}\\p{Bidi_Control}]+$", not: { pattern: "^(?:\\s|.*\\s$)" },
-} as const;
+  pattern: "^[^\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\\p{Cs}\\p{Default_Ignorable_Code_Point}]+$",
+  not: Object.freeze({ pattern: "^(?:\\s|.*\\s$)" } as const),
+} as const);
 const ONE_LINE = new RegExp(SERVICE_DESCRIPTION_SCHEMA.pattern, "u");
 const OUTER_SPACE = new RegExp(SERVICE_DESCRIPTION_SCHEMA.not.pattern, "u");
 

@@ -354,7 +354,7 @@ export function parseServiceAuthorityRequest(raw: unknown): ServiceAuthorityRequ
       const registration = record(o.registration, "registration");
       closed(registration, ["clusterDigests", "contractArtifacts"], ["description"]);
       if (Object.hasOwn(registration, "description") && !isServiceDescription(registration.description))
-        invalid(`description must be one line of 1 to ${SERVICE_DESCRIPTION_MAX_CHARACTERS} characters without control or bidirectional characters and without outer whitespace`);
+        invalid(`description must be one line of 1 to ${SERVICE_DESCRIPTION_MAX_CHARACTERS} characters with no outer whitespace and no control, format or other invisible character; joined emoji, emoji variant selectors and the zero-width non-joiner are invisible characters too`);
       const digests = registration.clusterDigests;
       if (!Array.isArray(digests) || digests.length === 0 || digests.length > CONTRACT_CLOSURE_MAX_ARTIFACTS)
         invalid("clusterDigests must be a bounded nonempty array");
