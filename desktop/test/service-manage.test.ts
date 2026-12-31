@@ -25,6 +25,18 @@ test("a question names what it stops, and says that conversation history can be 
   ]);
 });
 
+test("before a restart the agents that keep running are named as such, and only the others are warned about", () => {
+  const warning = "Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:", keeps: ServiceLine = { id: "k", label: "reviewer in Acme", kind: "agent", keepsRunning: true };
+  assert.deepEqual(said("restart", { lines: [keeps] }), [["These agents keep running:", keeps.label]]);
+  assert.deepEqual(said("restart", { lines: [keeps, writer, host] }), [[warning, writer.label], ["These spaces are still connecting. They start over with the background service:", "Acme"], ["These agents keep running:", keeps.label]]);
+  assert.deepEqual(said("stop", { lines: [keeps] }), [["Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:", keeps.label]], "a stop ends them all");
+  assert.deepEqual(said("remove", { lines: [keeps] }).at(-1), ["Running now:", keeps.label]);
+  assert.deepEqual(serviceRuns(own({ lines: [keeps] })), [{ text: "Running now:", items: [keeps.label] }]);
+  const read = (mark: unknown) => readPortrait({ availability: "running", identityKnown: true, own: true, kind: "app", version: "0.255.1", agents: [keeps.label], lines: [{ id: "k", label: keeps.label, kind: "agent", keepsRunning: mark }] }).lines;
+  assert.deepEqual(read(true), [keeps]);
+  assert.deepEqual(read("yes"), [{ id: "k", label: keeps.label, kind: "agent" }], "anything but a plain yes warns as before");
+});
+
 test("agents that could not be read are said for Stop, Restart and Remove alike, and never as none", () => {
   for (const what of ["stop", "restart", "remove"] as const) {
     assert.deepEqual(said(what, undefined).at(-1), [UNREAD], what);

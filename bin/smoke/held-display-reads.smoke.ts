@@ -1,6 +1,8 @@
 /**
  * The held-agents read of a stopped service, in this process, with no daemon, no service manager and no signal (`bin/daemon/held-display.ts`, `bin/daemon/held-agents.ts`).
  *
+ * And which agents go on while the service restarts (`bin/daemon/agents-outside-service.ts`). That part starts one `sleep` in a systemd scope of its own, where a user manager answers.
+ *
  * Off Linux: `heldAgentsForDisplay` answers known 0 with no read. The cell sets the platform in its own process and sets `COTAL_SEAT_ROOT`, a home a real read refuses
  * (held-agents.ts:79 answers unknown for it). So known 0 can only come from the guard at held-display.ts:11, and an unknown there would show the guard missing. The same
  * environment on the real platform reads unknown, which shows the home is one a read refuses.
@@ -16,11 +18,14 @@
  *
  * Run: pnpm smoke:held-display-reads
  */
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { bootToken, processStartToken, seatId } from "@cotal-ai/seat";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { agentsOutsideService } from "../daemon/agents-outside-service.js";
 import { readHeldAgents, type HeldAgents } from "../daemon/held-agents.js";
 import { heldAgentsForDisplay } from "../daemon/held-display.js";
 
@@ -95,6 +100,35 @@ try {
   const holdWord = await probe(hold);
   console.log(`COUNT probe hold-instance-id-not-a-string ${holdWord}`);
   check("a hold file whose instance id is not a string reads unknown and does not throw", holdWord === "resolved-unknown", { word: holdWord });
+
+  // Which agents go on while the service restarts. Only a live custodian in the scope named after its own seat proves it.
+  const outside = home("outside-service"), uid = "outsideservicelifecycleuid1", kept = () => [...agentsOutsideService({ HOME: outside.account })];
+  const record = (custodian: number, over: object = {}): string => {
+    const seat = "id" in over ? String(over.id) : seatId(), at = join(outside.seats, seat);
+    ready(at);
+    writeFileSync(join(at, "record.json"), JSON.stringify({ version: 1, id: seat, name: "synthetic-seat", socket: join(at, "seat.sock"), token: "synthetic-token", custodianPid: custodian, childPid: process.pid,
+      custodianStart: processStartToken(custodian), childStart: own, bootId: bootToken(), space: "synthetic-space", managerInstanceId: "outsideserviceinstancea000", lifecycleUid: uid, ...over }), { mode: 0o600 });
+    return seat;
+  };
+  check("a computer without custody records names no agent that goes on", kept().length === 0, { kept: kept().length });
+  ready(outside.seats); writeFileSync(join(outside.seats, "not-a-seat"), "", { mode: 0o600 });
+  record(process.pid);
+  check("a custodian that is not in a scope of its own is not named", kept().length === 0, { kept: kept().length });
+  if (spawnSync("systemctl", ["--user", "show", "--property=Version", "--value"], { encoding: "utf8", timeout: 5_000 }).stdout?.trim()) {
+    const seat = seatId(), scope = `cotal-seat-${uid}-${seat}.scope`, custodian = spawn("systemd-run", ["--user", "--scope", "--quiet", "--collect", `--unit=${scope}`, "--", "sleep", "300"], { stdio: "ignore" });
+    try {
+      for (let i = 0; i < 100 && spawnSync("systemctl", ["--user", "is-active", scope], { encoding: "utf8" }).stdout.trim() !== "active"; i++) await delay(100);
+      record(custodian.pid!, { id: seat });
+      check("a live custodian in the scope of its own seat is named", kept().join() === uid, { kept: kept().length });
+      check("nothing is named for another place of the records or without a home", agentsOutsideService({ HOME: outside.account, COTAL_SEAT_ROOT: outside.seats }).size + agentsOutsideService({}).size === 0, {});
+      record(custodian.pid!, { id: seat, childStart: "1" });
+      check("an agent whose own process is another one is not named", kept().length === 0, { kept: kept().length });
+      record(custodian.pid!, { id: seat, bootId: "another-boot" });
+      check("a record of an earlier start of the computer is not named", kept().length === 0, { kept: kept().length });
+      record(custodian.pid!, { id: seat, lifecycleUid: "outsideservicelifecycleuid2" });
+      check("a scope of another agent is not proof", kept().length === 0, { kept: kept().length });
+    } finally { custodian.kill("SIGKILL"); }
+  } else console.log("GATED no systemd user manager answers, so no custodian could be started in a scope of its own");
 } finally {
   rmSync(scratch, { recursive: true, force: true });
   finish();
