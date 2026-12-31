@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { daemonManagerRoot, homeCotalDir, localProcessPath, stackJournalPath } from "@cotal-ai/workspace";
+import { daemonManagerRoot, homeCotalDir, localProcessPath, recordMesh, shellPath, stackJournalPath } from "@cotal-ai/workspace";
 import type { ManagerReply } from "@cotal-ai/workspace/control";
 import { readRestRecord, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestDeps, type RestHost } from "../src/commands/update-rest.js";
 import { updateServices } from "../src/commands/update-services.js";
@@ -390,7 +390,7 @@ try {
     const later = await restAgents(at, deps(manager, undefined, false));
     assert.equal(later.kind, "cannot");
     const lines = restStayLines(staying(at), later as Extract<typeof later, { kind: "cannot" }>, readRestRecord(at));
-    assert.match(lines.join("\n"), /put task and child to sleep .+\n  Waiting since .+: first was handed to another program and cannot sleep\nThe update can't go on while that agent runs\. To restart the agent host, which ends the agents that still run: `cd .+ && cotal down --with-agents --yes`/);
+    assert.match(lines.join("\n"), /put task and child to sleep .+\n  Waiting since .+: first was handed to another program and cannot sleep\nThe update can't go on while that agent runs\. To restart the agent host, which ends the agents that still run: `cd .+ && cotal down`, then start it again the way you started it and run `cotal update`\./);
     assert.ok(!lines.some((line) => line.includes("--now")));
     check("an agent that can't sleep any more ends the update also after others went to sleep, and names all of them");
   }
@@ -437,11 +437,21 @@ try {
     assert.deepEqual(new Set(asked), new Set(["abortPreservation"]));
     check("a request that got no answer from the Manager is not taken for a yes");
     const staying: StayingManager = { ...at, oldVersion: "0.253.0", stack: "recorded", localKey: false, packaged: false };
-    const denied = noMoveLines(staying, "denied", false);
+    const denied = noMoveLines(staying, "denied", false, false);
     assert.match(denied[0]!, /^The agent host for lab stays on 0\.253\.0\. Moving it needs the `admin` scope in this space, which your grant does not have\./);
     assert.match(denied[1]!, /`admin` added to its `--scope`\. That replaces the whole grant, .* Then run `cotal update` again\.$/);
-    assert.deepEqual(noMoveLines(staying, "unknown", false), ["The agent host for lab stays on 0.253.0. It did not answer when the update asked whether it may move it, so the update changed nothing there. Run `cotal update` again."]);
+    assert.deepEqual(noMoveLines(staying, "unknown", false, false), ["The agent host for lab stays on 0.253.0. It did not answer when the update asked whether it may move it, so the update changed nothing there. Run `cotal update` again."]);
     check("a missing scope and a check without an answer read differently");
+    const folderStep = `cd ${shellPath(at.root)} && cotal down`, wakes = "That wakes the agents an update had put to sleep. `cotal down` ends an agent that is not asleep.";
+    assert.equal(denied[2], `To restart it instead, which ends its agents: \`${folderStep} --with-agents --yes --space lab && cotal up --space lab\``);
+    assert.equal(noMoveLines(staying, "denied", false, true)[2], `To restart it instead: \`${folderStep} --space lab && cotal up --space lab\`. ${wakes}`);
+    assert.equal(noMoveLines({ ...staying, stack: "unrecorded" }, "denied", false, true)[2], `To restart it instead: \`${folderStep}\`, then start it again the way you started it and run \`cotal update\`. ${wakes}`);
+    assert.deepEqual([noMoveLines(staying, "denied", true, false), denied, noMoveLines(staying, "denied", false, true), noMoveLines(staying, "denied", true, true)].map(([first]) => first!.split("does not have.")[1]), [
+      " Its agents keep working.", " Its agents keep working, but no new agent can start there until it restarts.", " No new agent can start there until it restarts.", "",
+    ]);
+    check("where an update left agents asleep, the restart it names keeps them");
+    const elsewhere = `\`cd ${shellPath(at.root)} && cotal manager restart --with-agents --yes --space lab\``;
+    assert.equal(noMoveLines({ ...staying, stack: "remote" }, "denied", false, true)[2], `To restart it instead, which ends its agents, the sleeping ones too: ${elsewhere}`);
   }
   {
     process.env.COTAL_HOME = join(folder, "home");
@@ -452,6 +462,13 @@ try {
     assert.equal(serviceMovesLine(hosted), "The background service is moving the agent host for lab to Cotal 9.9.9 and has put its agents to sleep for that. It wakes them by itself. `cotal daemon status` shows how it goes.");
     assert.equal(serviceMovesLine(stack), undefined, "the record of a stack is the update's own");
     check("agents that the background service has asleep for a move are left to it");
+    recordMesh({
+      space: "lab", server: "nats://127.0.0.1:9", mode: "user", root: stack.root, origin: "manual", ts: new Date(0).toISOString(),
+      userAuth: { provider: "cotal", idp: { url: "https://idp.example.test", issuer: "https://idp.example.test", audience: "cotal-mesh" }, remote: true, sentinelCredsPath: join(folder, "sentinel.creds") },
+    });
+    const lines = restingLines({ v: 1, space: "lab", targetVersion: "9.9.9", agents: [{ name: "first", lifecycleUid: "uid-first", round: 0, askedAt: 1 }], waitingFor: [{ agent: "second", reason: "second cannot sleep", never: true, since: 1 }] }, stack.root);
+    assert.ok(lines.includes(`The update can't go on while that agent runs. To restart the agent host, which ends its agents, the sleeping ones too: \`cd ${shellPath(stack.root)} && cotal manager restart --with-agents --yes --space lab\``), lines.join("\n"));
+    check("in a space that signs in elsewhere, the restart it names is said to end the sleeping agents too");
   }
 } finally { rmSync(folder, { recursive: true, force: true }); }
 emitSentinel({ passed: counted.cells(), failed: 0 });

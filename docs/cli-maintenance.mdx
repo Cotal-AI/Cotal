@@ -118,7 +118,9 @@ In a space with sign-in the move needs the `admin` scope in your
 [grant](cli-auth-reference.mdx). `cotal auth grant --full` alone does not give it. A new grant
 replaces the old one, so name its other fields too. Without that scope the update puts no agent to sleep,
 leaves the manager as it is, says which scope is missing and exits 1. When it gets no answer to that
-question, it changes nothing either and says so.
+question, it changes nothing either and says so. Agents that an earlier update left asleep there also wake
+without that scope: run `cotal down` and start the stack again. `cotal down` ends an agent that is not
+asleep.
 
 An agent can start a turn after others went to sleep. The update then waits for that agent, also without
 a terminal. If it waits for an answer from one of the sleeping agents, only its `--now` command ends that

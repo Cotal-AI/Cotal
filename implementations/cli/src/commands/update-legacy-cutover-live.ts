@@ -684,7 +684,7 @@ export async function cutoverLocalLegacyManagers(
     const right = agents && (rest || agents.running.length === 0) ? await moveRight(ask) : "may";
     // The Manager is asked to prepare its move only when no agent runs on it any more.
     let left: string[] | undefined;
-    if (right !== "may") left = [...noMoveLines(staying, right, !rest), ...restingLines(readRestRecord(manager), manager.root)];
+    if (right !== "may") left = [...noMoveLines(staying, right, !rest, readRestRecord(manager) !== undefined), ...restingLines(readRestRecord(manager), manager.root, right === "unknown")];
     else if (agents && !rest && agents.running.length > 0) left = [...finishLaterLines(staying, agents.running), ...restingLines(readRestRecord(manager), manager.root)];
     else if (agents && (agents.running.length > 0 || readRestRecord(manager))) {
       left = await restForMove(cut(agents.ended), staying, agents, askerOver(manager, controlTarget), out);

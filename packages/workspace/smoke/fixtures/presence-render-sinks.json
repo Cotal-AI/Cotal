@@ -9331,7 +9331,7 @@
     {
       "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
       "kind": "derived-output",
-      "anchor": "noMoveLines(staying, right, !rest)",
+      "anchor": "noMoveLines(staying, right, !rest, readRestRecord(manager) !== undefined)",
       "class": "non-render/control",
       "rationale": "Says why a Manager stays on its version: the sign-in may not move it, or the Manager did not answer. No agent and no peer status is named."
     },
