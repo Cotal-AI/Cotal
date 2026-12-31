@@ -1098,11 +1098,11 @@ async function startIdlePi(manager: Manager, peer: CotalEndpoint, workspace: str
   return manager["agents"].get(name)!;
 }
 
-/** Ask whether an agent could sleep: one whose connector can't tell what runs outside a turn, a parent with a running
+/** Ask whether an agent could sleep: one with nothing running outside a turn, a parent with a running
  *  child, and one on a Manager whose contract has no `check`. */
 async function checkSleepCheck(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, servers: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>, olderRoot: string): Promise<void> {
   const name = "sleep-asked", child = "sleep-asked-child", older = "sleep-asked-older", starter = principalKey(DEV_OWNER, "starter").key;
-  const answer = (agent: { name: string; lifecycleUid: string }, more: object = {}) => ({ name: agent.name, lifecycleUid: agent.lifecycleUid, check: { background: "unknown", terminals: 0, ...more } });
+  const answer = (agent: { name: string; lifecycleUid: string }, more: object = {}) => ({ name: agent.name, lifecycleUid: agent.lifecycleUid, check: { background: "none", terminals: 0, ...more } });
   const stateOf = (holder: Manager, root: string, agent: { name: string; id: string; handle: AgentHandle }) => () => {
     const record = seatRecordPath(root, space, agent.name), row = peer.getRoster().find((p) => p.card.name === agent.name);
     return JSON.stringify([holder["agents"].get(agent.name) === agent, agent.handle.pid, agent.handle.status(), row?.card.id, row?.status, existsSync(record) ? readFileSync(record, "utf8") : null]);
@@ -1113,7 +1113,7 @@ async function checkSleepCheck(manager: Manager, peer: CotalEndpoint, workspace:
   try {
     const before = state();
     const free = await caller.sleep(agent, { check: true });
-    check("a check answers for an agent whose connector can't tell what runs outside a turn", free.ok && isDeepStrictEqual(free.data, answer(agent)), free);
+    check("a check answers for an agent with nothing running outside a turn", free.ok && isDeepStrictEqual(free.data, answer(agent)), free);
     const both = await caller.sleep(agent, { now: true, check: true }, true);
     check("the Manager refuses a check combined with now", !both.ok && both.error?.code === "bad-request" && both.error.outcome === "not-executed", both);
     check("a check leaves the process, the seat record and the presence row as they were", state() === before, { before, after: state() });

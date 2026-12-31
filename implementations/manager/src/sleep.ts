@@ -1473,9 +1473,9 @@ class NotStartableAgain extends Error {
 
 const withCause = (error: unknown): unknown[] => [error, error instanceof Error ? error.cause : undefined];
 
-/** The authority service says that this lifecycle is over: replaced, revoked, retired or unknown there. */
+/** The authority service says that this lifecycle is over. One that it does not know isn't: a restored service has no record of younger agents. */
 function retainedAuthorityEnded(error: unknown): boolean {
-  return withCause(error).some((value) => value instanceof RetainedAgentRefusalError ||
+  return withCause(error).some((value) => (value instanceof RetainedAgentRefusalError && value.reason !== "unknown-lifecycle") ||
     (value instanceof EpEnvelopeError && value.code === "expired" && value.outcome === "not-executed"));
 }
 

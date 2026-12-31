@@ -48,6 +48,7 @@ import { authorizeNamedControl } from "./authorize.js";
 import { controlSessionBy } from "./control-session.js";
 import { decideFullAccess } from "./full-access.js";
 import { otherPerson } from "./other-person.js";
+import { RetainedAgentRefusalError } from "./remote-authority.js";
 import { SESSION_PROOF_MS } from "./session-recovery.js";
 import { MANAGER_VERSION, replacedByVersion } from "./status-and-models.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
@@ -306,6 +307,9 @@ export async function preValidateWakeAuthority(
       }
       return { ok: true, record };
     } catch (error) {
+      const answer = error instanceof Error ? error.cause : undefined;
+      if (answer instanceof RetainedAgentRefusalError && answer.reason === "unknown-lifecycle")
+        return { ok: false, reply: wakeDidNotStart(name, "the space does not know this agent. Its record and sign-in files stay here. Try again later, or stop it and start a new agent") };
       const text = hideWakeFile(error, record.sleep.sessionFile).replaceAll(record.sleep.sessionId, "the recorded conversation");
       const grantChanged = /is incarnation |no longer matches the inventory|changed its role|replacement principal|revoked|retired|superseded|replaced|expired|no longer granted|CURRENT grant|not active|no managed actor/.test(text);
       if (grantChanged) {
