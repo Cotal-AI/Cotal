@@ -19,7 +19,7 @@ import { skillsEnv, aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEv
 import { listOpenCode2Models } from "./catalog2.js";
 import { runCatalogCommand } from "./catalog-command.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
-import { applyOpenCodeConfig } from "./launch-config.js";
+import { applyOpenCodeConfig, openCodeLaunchNotice, validateOpenCodeLaunchOptions } from "./launch-config.js";
 import { withoutSeatOwnEnv } from "./seat-own-env.js";
 import { opencodeLine } from "./opencode-line.js";
 import { assertContinuationLaunch, mintSessionStatePath } from "./session-continuation.js";
@@ -238,6 +238,7 @@ export const opencodeConnector: Connector = {
   sessions: { list: listOpenCodeSavedSessions, capture: captureOpenCodeSavedSession,
     ...(process.platform === "linux" && { captureResume: captureOpenCodeResume }) },
   launchUnavailable: (opts) => opts?.resume && !opts.cwd ? "OpenCode --resume requires an owner-managed launch" : undefined,
+  validateLaunchOptions: validateOpenCodeLaunchOptions,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     const host = opts.workspaceRoot && hosts.get(opts.workspaceRoot);
     if (host) return host(opts);
@@ -356,6 +357,7 @@ export async function withSharedOpenCode<T>(options: SharedOpenCodeOptions, run:
 }
 
 export function buildLaunch(opts: LaunchOpts): LaunchSpec {
+    const startupNotice = openCodeLaunchNotice(opts);
     // Exact-session continuation: `assertContinuationLaunch` (session-continuation.ts)
     // holds the one definition of a legal continued/reopened launch.
     assertContinuationLaunch(opts);
@@ -482,6 +484,7 @@ export function buildLaunch(opts: LaunchOpts): LaunchSpec {
       args: [SERVE_SHIM],
       env,
       control,
+      ...(startupNotice ? { startupNotice } : {}),
       ...(sessionStatePath ? { sessionStatePath } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
     };

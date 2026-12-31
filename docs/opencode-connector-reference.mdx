@@ -429,6 +429,18 @@ stand in this order:
 3. The launch's `launchOptions.tools` and `launchOptions.permission`, in that order.
 4. Rules on a specific OpenCode agent, including the launch options on the agent Cotal starts.
 
+A new Cotal start refuses a persona with `launchOptions.permissions`, even if the list is empty.
+Use the singular `launchOptions.permission` map. To deny the shell, write `permission: {shell: deny}`
+under `launchOptions` on OpenCode 2.x or `permission: {bash: deny}` on OpenCode 1.x.
+The same restriction applies to launch options supplied in a manifest or on a spawn request.
+A foreground `cotal spawn` reports this as `SCHEMA_INVALID` and shows `bad-request` and
+`not-executed` as the native code and outcome.
+
+An existing agent can still wake, resume or recover under its recorded launch. If that launch
+has `launchOptions.permissions`, the Manager logs that the rule has no effect and shows the
+notice in `cotal ps --wide`. Start a new agent from the corrected persona to apply the rule.
+Choose a different name if the old agent still holds a name you requested explicitly or is asleep.
+
 Cotal adds no rule that allows every tool. In the first two groups it counts an `ask` as an `allow`,
 because nobody may be there to answer. It leaves the last two as they are. A `deny` in your config
 or the project's holds unless a later rule matches. A launch that allows every tool also lets

@@ -10,7 +10,7 @@ import { opencodeConnector } from "@cotal-ai/connector-opencode";
 import { createSpaceAuth, discardLaunchArtifacts, EpEnvelopeError, mintCreds, mintLifecycleUid, newIdentity, registry, setupSpaceStreams, type AgentHandle, type Connector, type LaunchSpec, type Runtime, type RuntimeProvider } from "@cotal-ai/core";
 import { controlEndpoint } from "@cotal-ai/connector-core";
 import { GRACE_MS, identityVerdict, lockExclusiveNb, probeWorkScopes, processStartToken, processStatFields, readRecord, readRecordedSeatExit, reapSeat, stopHeldSeat, updateRunEnding, recordPath as custodyRecordPath, type SeatHandle } from "@cotal-ai/seat";
-import { authDir, bootIdentity, defaultStartToken, isBootIdentity, probeLiveness, processGroupMembers, saveSpaceAuth, spaceSegment, workspaceSecretStore } from "@cotal-ai/workspace";
+import { authDir, bootIdentity, defaultStartToken, isBootIdentity, probeLiveness, processGroupMembers, saveSpaceAuth, spaceSegment, trustProject, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { CustodialPtyRuntime, observedCustodyExit } from "../src/runtime/custodial-pty.js";
 import { preValidateWakeAuthority } from "../src/sleep-relaunch.js";
@@ -33,6 +33,7 @@ import type { RecoveryHost } from "../src/restart-recovery.js";
 import { restartEnding } from "../src/restart-ending.js";
 import { readRestartSetting } from "../src/restart-setting.js";
 import { lockWake } from "../src/wake-claim.js";
+import { childlessRuntime } from "./_childless-runtime.js";
 
 // A run may start inside a managed agent, whose connection must not reach the fixtures.
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
@@ -96,7 +97,7 @@ writeFileSync(o.state + ".pid", String(process.pid));
 writeFileSync(o.state, JSON.stringify({ version: 1, sessionId: o.session, status: "running" }));
 const control = startControlServer({}, o.control, async () => ({}), {
   onSession: () => o.badSession ?? o.session,
-  onQuiesce: () => o.name.startsWith("ending-quiesced") ? { ok: true, sessionId: o.session } : { ok: false, reason: "busy" },
+  onQuiesce: () => (o.name.startsWith("ending-quiesced") || o.name === "recorded-opencode-denial") ? { ok: true, sessionId: o.session } : { ok: false, reason: "busy" },
   onUnquiesce: () => ({ ok: true }),
 });
 if (o.name === "native-terminal") {
@@ -160,15 +161,15 @@ const fixture: Connector = {
 registry.register(fixture);
 registry.unregister("connector", "opencode");
 // Render the real OpenCode config, then run only the fixture's session process.
-const openCodeFixture: Connector = { ...fixture, name: "opencode", buildLaunch(opts) {
+const openCodeFixture: Connector = { ...fixture, name: "opencode", validateLaunchOptions: opencodeConnector.validateLaunchOptions, buildLaunch(opts) {
   const fixtureSpec = fixture.buildLaunch(opts);
-  if (opts.validateOnly || opts.name !== "boot-inline-permission") return fixtureSpec;
+  if (opts.validateOnly || (opts.name !== "boot-inline-permission" && !opts.fromRetainedRecord)) return fixtureSpec;
   const nativeSpec = opencodeConnector.buildLaunch(opts);
   try {
-    const config = JSON.parse(nativeSpec.env!.OPENCODE_CONFIG_CONTENT!) as { agent: { cotal: { permission: unknown } } };
-    Object.assign(launches.at(-1)!, { renderedPermission: JSON.stringify(config.agent.cotal.permission), cwd: opts.cwd });
+    const config = JSON.parse(nativeSpec.env!.OPENCODE_CONFIG_CONTENT!) as { agent?: { cotal?: { permission: unknown } } };
+    Object.assign(launches.at(-1)!, { renderedPermission: JSON.stringify(config.agent?.cotal?.permission), cwd: opts.cwd });
   } finally { discardLaunchArtifacts(nativeSpec.artifacts); }
-  return fixtureSpec;
+  return { ...fixtureSpec, startupNotice: nativeSpec.startupNotice };
 } };
 registry.register(openCodeFixture);
 /** Claude Code as the Manager knows it: its launch names the session before the program starts. */
@@ -1006,6 +1007,81 @@ async function checkClaudePermissionMode(manager: TestManager, root: string, spa
     for (const name of ["mode-crashed", "mode-stopped", "mode-rebooted", "mode-adopted"]) if (manager.row(name)) await manager.despawn(name);
     useRuntime(manager, own);
     registry.unregister("connector", "claude");
+  }
+}
+
+async function checkRecordedOpenCodePermissionList(manager: TestManager, root: string, space: string): Promise<void> {
+  const name = "recorded-opencode-denial";
+  const configPath = join(root, ".cotal", "agents", `${name}.md`);
+  const options = { permissions: [{ action: "shell", resource: "*", effect: "deny" }] };
+  const runtime = manager["requiredRuntime"];
+  const savedConfigHome = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = join(root, "recorded-denial-config");
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  const notice = `\`${name}\` was started with \`launchOptions.permissions\`, which OpenCode ignores. The rule in it isn't in force. To apply it, write it as a map under \`launchOptions.permission\` and start a new agent from the corrected persona.`;
+  try {
+    trustProject(root);
+    const first = await start(manager, root, name, "opencode");
+    const legacy = `---\nname: ${name}\nrole: worker\nagent: opencode\nlaunchOptions: ${JSON.stringify(options)}\n---\nWork.\n`;
+    writeFileSync(configPath, legacy);
+    const savedSource = { kind: "persona" as const, ref: name, configPath, configSha256: createHash("sha256").update(legacy).digest("hex") };
+    const live = manager.agent(name);
+    // Seed this lifecycle's original inputs as a record from a release that accepted the list.
+    live.launch.source = savedSource;
+    live.restart!.opts.launchOptions = options;
+    manager["refreshSeatRecord"](live);
+    assert.ok((await manager.sleep(name)).ok, "the fixture wrote a regular sleeping record");
+    const asleep = readSeatRecord(root, space, name);
+    assert.equal(asleep?.state, "asleep");
+    assert.deepEqual(asleep?.agent.launch.source, savedSource);
+
+    console.warn = (...args) => { warnings.push(args.join(" ")); originalWarn(...args); };
+    const woke = await manager.wake(name);
+    assert.ok(woke.ok, JSON.stringify(woke));
+    assert.equal((woke.data as { sessionId: string }).sessionId, first.session);
+    assert.equal(manager.row(name)?.lifecycleUid, first.uid);
+    const wakeRow = manager.row(name);
+    assert.ok(wakeRow && "startupNotice" in wakeRow, "the wake lists a startup notice");
+    assert.equal(wakeRow.startupNotice, notice);
+    assert.deepEqual(warnings, [notice]);
+    assert.deepEqual(readSeatRecord(root, space, name)?.agent.launch.source, savedSource);
+    console.log("opencode-permissions wake: same conversation and record; notice logged and listed");
+
+    const current = manager.agent(name);
+    const pid = agentPid(current.restart!.sessionStatePath!);
+    const candidate = new LegacyPtyRuntime(process.env, new PtyWorkScopes({ ...process.env, DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(root, "missing-bus")}` }));
+    const recoveryRuntime = childlessRuntime(candidate, join(root, "recorded-denial-runs"),
+      (spec) => spec.command === process.execPath && spec.args[0] === "--input-type=module" && spec.args[1] === "-e" && spec.args[2] === child);
+    useRuntime(manager, recoveryRuntime);
+    const previousHandle = current.handle;
+    previousHandle.waitForWorkExit = () => previousHandle.waitForExit!();
+    process.kill(pid, "SIGKILL");
+    await until(() => manager.agentRunning(name) && current.handle !== previousHandle && !current.restart?.recovering ? true : undefined);
+    assert.equal(manager.agent(name).lifecycleUid, first.uid);
+    assert.equal(launches.at(-1)?.continue, first.session);
+    assert.deepEqual(readSeatRecord(root, space, name)?.agent.launch.source, savedSource);
+    const recoveryRow = manager.row(name);
+    assert.ok(recoveryRow && "startupNotice" in recoveryRow, "crash recovery lists a startup notice");
+    assert.equal(recoveryRow.startupNotice, notice);
+    assert.deepEqual(warnings, [notice, notice]);
+    console.log("opencode-permissions crash recovery: same conversation and record; notice logged and listed");
+
+    const count = launches.length;
+    const fresh = await manager.startAgent({ name, agent: "opencode", events: false });
+    assert.deepEqual([fresh.ok, fresh.code, fresh.outcome], [false, "bad-request", "not-executed"]);
+    assert.match(fresh.error ?? "", /OpenCode does not support `launchOptions\.permissions`/);
+    assert.equal(launches.length, count);
+    assert.equal(manager.row(name)?.lifecycleUid, first.uid);
+    console.log("opencode-permissions fresh start of recorded persona: bad-request not-executed; old record kept");
+  } finally {
+    console.warn = originalWarn;
+    try { if (manager.row(name)) assert.ok((await manager.despawn(name)).ok); }
+    finally {
+      useRuntime(manager, runtime);
+      if (savedConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = savedConfigHome;
+    }
   }
 }
 
@@ -2457,6 +2533,7 @@ async function main(): Promise<void> {
     if (process.platform === "linux") await cell(checkCustodiedHostRestart(manager, root, space, restart));
     if (process.platform === "linux") await cell(checkInlinePermissionAfterHostRestart(manager, root, space, restart));
     if (process.platform === "linux") await cell(checkClaudePermissionMode(manager, root, space, restart));
+    if (process.platform === "linux") await cell(checkRecordedOpenCodePermissionList(manager, root, space));
     if (process.platform !== "win32") {
       await cell(checkInterruptedWakeOnBoot(manager, root, restart));
       await cell(checkRenewedAdoptedExit(manager, root, space));

@@ -187,6 +187,9 @@ export interface LaunchOpts {
   /** Manager-only evidence for this one launch after a committed preservation cut.
    * Never accepted from a request or retained for subsequent restarts. */
   preservedExit?: true;
+  /** This build comes from an existing managed lifecycle, even if it has no session ID to reopen.
+   * Set by the Manager for the build only. Never accepted from a request or written to a record. */
+  fromRetainedRecord?: true;
   /** Publish this session's AG-UI event plane to the agent's own event channel (see
    *  {@link Connector.eventChannel}), so an external observer or UI can read what the agent actually
    *  did as structured events rather than as prose (sets `COTAL_EVENTS`). Defaults to ON for a
@@ -281,6 +284,8 @@ export interface LaunchSpec {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  /** Non-secret notice the Manager logs and shows on the managed row after starting the process. */
+  startupNotice?: string;
   /** Run a connector-owned controller on pipes, without an attachable terminal. */
   headless?: true;
   /** The Claude seat mode selected for this launch, retained for this same agent. */
@@ -723,6 +728,9 @@ export interface Connector extends Extension {
    *  names the programs it found. It speaks only of this process's own account and environment, and reads without changing anything. No
    *  answer says only that nothing is known to be in the way. It is no permission, and the launch still decides. */
   launchObstacle?(found?: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath">): LaunchObstacle | undefined | Promise<LaunchObstacle | undefined>;
+  /** Refuse invalid launch options without inspecting the execution host or changing state. A
+   *  Manager checks before accepting even a delegated launch. The builder checks direct launches. */
+  validateLaunchOptions?(opts: Pick<LaunchOpts, "name" | "configPath" | "launchOptions">): void;
   buildLaunch(opts: LaunchOpts): LaunchSpec;
   /** Optional nonblocking builder for a Manager. It receives the same trusted input and honors
    *  `validateOnly`; direct launchers still use {@link buildLaunch}. */

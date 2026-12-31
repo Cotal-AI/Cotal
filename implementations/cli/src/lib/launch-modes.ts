@@ -1,6 +1,6 @@
-import { catalogChoiceRefusal, readModelCatalog, rejectionText, type Connector, type LaunchModes, type LaunchOpts } from "@cotal-ai/core";
+import { catalogChoiceRefusal, EpEnvelopeError, readModelCatalog, rejectionText, type Connector, type LaunchModes, type LaunchOpts } from "@cotal-ai/core";
 import { CommandFailure, parseLaunchModes } from "@cotal-ai/workspace";
-import { recordTelemetryError } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryError } from "../telemetry.js";
 
 /** The modes a spawn in this terminal launches with, refused when the connector takes none. */
 export function launchModes(connector: Connector, flags: string[] | undefined, target: { space: string; path: string }): LaunchModes | undefined {
@@ -8,6 +8,16 @@ export function launchModes(connector: Connector, flags: string[] | undefined, t
   if (modes && !connector.supportsModes)
     throw new CommandFailure("refused", "USAGE_INVALID", `${connector.name} connector does not support modes (modes)`, { target, remedy: "omit `--mode`" });
   return modes;
+}
+
+export function checkLaunchOptions(connector: Connector, launch: Pick<LaunchOpts, "name" | "configPath" | "launchOptions">, target: { space: string; path: string }): void {
+  try {
+    connector.validateLaunchOptions?.(launch);
+  } catch (error) {
+    throw localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID", rejectionText(error), {
+      target, ...(error instanceof EpEnvelopeError ? { native: { code: error.code, outcome: error.outcome } } : {}),
+    }));
+  }
 }
 
 /** Check a spawn in this terminal before anything is provisioned: the connector's own launch check,

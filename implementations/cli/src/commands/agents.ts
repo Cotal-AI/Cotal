@@ -458,8 +458,9 @@ export function meshCell(r: Pick<AgentRow, "mesh" | "meshView" | "condition" | "
   // active 40m ago`, not a bare `waiting`, and a turn that stopped advancing shows the age of its
   // last event.
   const { condition, ages } = presenceFacts(r, now);
-  // The manager's word that nothing wakes this seat while idle; `--wide` and `--json` carry the clause.
-  const detail = condition + ages + (r.startupNotice ? " · no idle wake" : "");
+  // The full notice is on `--wide` and `--json`.
+  const notice = r.startupNotice ? " · startup notice" : "";
+  const detail = condition + ages + notice;
   if (r.mesh === "absent") return { text: `not in roster${detail}`, tone: "waiting" };
   if (r.mesh === "offline")
     return { text: `${r.offlineSince === undefined ? "mesh offline" : `mesh offline for ${fmtUptime(now - r.offlineSince)}`}${detail}`, tone: "hint" };
@@ -504,7 +505,7 @@ const authTone = (r: AgentRow): Tone => (r.authHealth === "auth-renewal-failed" 
  *  row. */
 function wideFields(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "lifecycleUid" | "instanceId" | "host" | "resume" | "startupNotice" | "startupDiagnostics">): [string, string][] {
   const fields: [string, string][] = [];
-  if (r.startupNotice) fields.push(["idle wake", `off: ${r.startupNotice}`]);
+  if (r.startupNotice) fields.push(["startup notice", r.startupNotice]);
   if (r.startupDiagnostics) {
     const d = r.startupDiagnostics;
     fields.push(["startup", [d.startupOutcome ? `outcome ${d.startupOutcome}` : undefined, `connector ${d.connectorVersion}`, d.harnessVersion ? `Claude ${d.harnessVersion}` : undefined,
@@ -526,7 +527,7 @@ function wideFields(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "
 }
 
 /** {@link wideFields} as one line of facts. */
-export function agentWideFacts(r: Pick<AgentRow, "provider" | "cwd" | "pid" | "spawner" | "lifecycleUid" | "instanceId" | "host" | "resume" | "startupNotice" | "startupDiagnostics">): string[] {
+export function agentWideFacts(r: Parameters<typeof wideFields>[0]): string[] {
   return wideFields(r).map(([label, value]) => `${label} ${value}`);
 }
 

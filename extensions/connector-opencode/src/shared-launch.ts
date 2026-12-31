@@ -11,6 +11,7 @@ import { sharedDirectory, sharedSeatMarker } from './shared-store.js';
 import { routePath } from './shared-route-path.js';
 import type { ServeRead } from './private-serve.js';
 import { SHARED_SKILLS_UNAVAILABLE } from './skills.js';
+import { validateOpenCodeLaunchOptions } from './launch-config.js';
 
 /** The Manager attests the account. Neither a persona nor a caller may select it. */
 export function hostPrincipal(opts: LaunchOpts, owner?: string): string | undefined {
@@ -28,6 +29,7 @@ export function sharedLaunch(build: Connector['buildLaunch'], host: ServeRead & 
   const directory = sharedDirectory(host);
   if (host.retainedDirectory !== directory) throw Error('shared OpenCode requires its own retained store');
   return (opts: LaunchOpts) => {
+    if (opts.fromRetainedRecord !== true) validateOpenCodeLaunchOptions(opts);
     if (opts.validateOnly) return build(opts);
     const uid = opts.lifecycleUid;
     if (!uid || opts.workspaceRoot !== host.workspace || opts.space !== host.space)

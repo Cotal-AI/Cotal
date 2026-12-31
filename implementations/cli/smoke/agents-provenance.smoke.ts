@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { agentIdentity, agentWideFacts } from "../src/commands/agents.js";
+import { agentIdentity, agentWideFacts, meshCell } from "../src/commands/agents.js";
 import { modelVariants } from "../src/commands/models.js";
 
 let pass = 0;
@@ -59,6 +59,16 @@ check(
     host: "host",
   }).join(" | "),
   "provider gateway-b | cwd /workspace | pid 42 | spawner owner | uid life | instance instance | host host",
+);
+check(
+  "a permission-list notice uses the shared startup label",
+  `${meshCell({ mesh: "idle", startupNotice: "Permission list ignored." }).text} | ${agentWideFacts({ lifecycleUid: "fixture", startupNotice: "Permission list ignored." })[0]}`,
+  "idle · startup notice | startup notice Permission list ignored.",
+);
+check(
+  "an idle-wake notice uses the shared startup label and keeps its wording",
+  `${meshCell({ mesh: "idle", startupNotice: "no proven idle wake: distinct live wake failure" }).text} | ${agentWideFacts({ lifecycleUid: "fixture", startupNotice: "no proven idle wake: distinct live wake failure" })[0]}`,
+  "idle · startup notice | startup notice no proven idle wake: distinct live wake failure",
 );
 check(
   "declared Jcode caveat appears where variants print",

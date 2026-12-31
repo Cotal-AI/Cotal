@@ -2,10 +2,12 @@
 // A registered custody runtime refuses before acceptance. No agent process is launched.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
+import "@cotal-ai/connector-opencode";
+import { trustProject } from "@cotal-ai/workspace";
 import {
   DEV_OWNER, EP_LAUNCH_DEPENDENCY, EpEnvelopeError, invokeCommand, lifecycleBlocked, mintLifecycleUid, newIdentity,
   registry, renderLifecycleBlocked, resolveService, type Connector, type ControlReply, type EpErrorCode, type RuntimeProvider,
@@ -14,9 +16,11 @@ import {
 import {
   SMOKE_BROKER_TOKEN, awaitBrokerReady, emitSentinel, freePort, killAndAwaitExit, teardownOnSignal,
 } from "@cotal-ai/smoke-kit";
+import { installUnlaunchableOpenCode } from "./_unlaunchable-opencode.js";
 
 const root = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}refusal-code-`));
 process.env.COTAL_HOME = join(root, "home");
+process.env.XDG_CONFIG_HOME = join(root, "config");
 // Import the built public package after isolating its machine-local state.
 const { Manager } = await import("../dist/index.js");
 const workspaceRoot = join(root, "workspace");
@@ -73,6 +77,7 @@ const servers = `nats://127.0.0.1:${port}`;
 const space = "refusal-code";
 const broker = spawn("nats-server", ["-a", "127.0.0.1", "-p", String(port), "-js", "-sd", join(root, "js")], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(broker);
+const opencode = installUnlaunchableOpenCode(root);
 const manager = new Manager({ space, servers, workspaceRoot, runtime: "refusal-code" });
 let nc: Awaited<ReturnType<typeof connect>> | undefined;
 let passed = 0;
@@ -90,6 +95,67 @@ try {
   const service = await resolveService(nc, space, "manager", caller);
   const wire = async (command: string, args?: Record<string, unknown>) =>
     (await invokeCommand(nc!, space, service, command, args, {})).reply;
+  const rows = async () => {
+    const reply = await wire("ps");
+    assert.ok(reply.ok);
+    return reply.data as { name: string }[];
+  };
+  const persona = join(workspaceRoot, ".cotal", "agents", "opencode-denial.md");
+  trustProject(workspaceRoot);
+  writeFileSync(persona, '---\nname: opencode-denial\nagent: opencode\nlaunchOptions: {permissions: []}\n---\n');
+  const namedRefusal = (reply: Awaited<ReturnType<typeof wire>>, path: string) => {
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error?.code, "bad-request");
+    assert.equal(reply.error?.outcome, "not-executed");
+    assert.ok(reply.error?.message.startsWith(`Persona file ${JSON.stringify(path)}: OpenCode does not support \`launchOptions.permissions\`.`), reply.error?.message);
+  };
+  await cell("opencode-permissions managed: bad-request not-executed; no row or runtime call", async () => {
+    const before = [reservations, launches, (await rows()).length];
+    namedRefusal(await wire("spawn", { name: "opencode-denial", events: false }), persona);
+    namedRefusal(await wire("spawn", { name: "worker", agent: "opencode", events: false, launchOptions: { permissions: null } }),
+      join(workspaceRoot, ".cotal", "agents", "worker.md"));
+    assert.deepEqual([reservations, launches, (await rows()).length], before);
+    if (opencode.launched()) assert.fail(`OpenCode harness was launched during managed refusal; arguments:\n${opencode.recordedArgs()}`);
+  });
+  await cell("opencode-permissions manifest: bad-request not-executed; no row or runtime call", async () => {
+    const before = [reservations, launches, (await rows()).length];
+    const reply = await wire("launch", { runId: "opencode-refusal", name: "manifest-denial", spec: {
+      apiVersion: "cotal-launch/v1", space, runId: "opencode-refusal",
+      agents: [{ name: "manifest-denial", agent: "opencode", events: false, subscribe: [], allowSubscribe: [], allowPublish: [],
+        launchOptions: { permissions: false }, hash: "opencoderefusal" }],
+    } });
+    assert.deepEqual([reply.ok, reply.error?.code, reply.error?.outcome], [false, "bad-request", "not-executed"]);
+    assert.ok(reply.error?.message.startsWith('Persona "manifest-denial": OpenCode does not support `launchOptions.permissions`.'), reply.error?.message);
+    assert.deepEqual([reservations, launches, (await rows()).length], before);
+  });
+  await cell("an inline manifest refused for its owner leaves the existing run file byte for byte", async () => {
+    const owner = `u_${"a".repeat(26)}`;
+    const otherOwner = `u_${"b".repeat(26)}`;
+    const runId = "owner-refusal";
+    const name = "owner-refusal-seat";
+    const runDir = join(workspaceRoot, ".cotal", "run");
+    const runFile = join(runDir, `${runId}.json`);
+    const spec = { apiVersion: "cotal-launch/v1", space, owner, runId,
+      agents: [{ name, agent: "opencode", events: false, subscribe: [], allowSubscribe: [], allowPublish: [], hash: "original" }] };
+    const original = Buffer.from(`${JSON.stringify(spec)}\n`);
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(runFile, original, { flag: "wx", mode: 0o600 });
+
+    // Exercise the real inline launch door with a subject from another owner in the open-broker fixture.
+    const state = manager as unknown as { userMode: boolean };
+    const wasUserMode = state.userMode;
+    state.userMode = true;
+    try {
+      const userService = { ...service, caller: { ...caller, owner: otherOwner } };
+      const reply = (await invokeCommand(nc!, space, userService, "launch", { runId, name,
+        spec: { ...spec, agents: [{ ...spec.agents[0]!, hash: "replacement" }] } }, {})).reply;
+      assert.equal(reply.ok, false);
+      assert.equal(reply.error?.outcome, "not-executed");
+      assert.match(reply.error?.message ?? "", /not authorized: run owner-refusal was applied under another owner/);
+      assert.deepEqual(readFileSync(runFile), original);
+      assert.equal(existsSync(join(runDir, runId, "agents", `${name}.md`)), false);
+    } finally { state.userMode = wasUserMode; }
+  });
   const blocked = lifecycleBlocked("permission-denied", "the issuance gate is retired", {
     blockedOp: "activation", gateState: "retired", opId: "refusal-op", remedy: "retry",
   });
@@ -317,7 +383,7 @@ try {
 } finally {
   await nc?.drain();
   try { await manager.stop(); }
-  finally { await killAndAwaitExit(broker); releaseBroker(); }
+  finally { opencode.dispose(); await killAndAwaitExit(broker); releaseBroker(); }
 }
 
 emitSentinel({ passed, failed });

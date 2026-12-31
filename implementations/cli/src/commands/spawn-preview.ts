@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { connectorServers, loadCotalConfig, modelPolicyRefusal, parseAgentFileSource, parseShareSelection, ProjectConfigTrustError, spawnEnvAllow, token, type AgentDef, type Connector, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import { CommandFailure, findMesh, isCommandFailure, recordOperationSpace, brokerAddressForDisplay, cachedPreferences, isWorkspaceTargetError, previewPersonaReader, projectTrustForPreview, personaDir, PersonaSourceError, presentationOf, pruneStaleMeshes, resolveAgentType, resolveMeshTarget, resolvePreference, resolveReadsLiveness, personaSkillChoice, previewSeatSkills, targetErrorCode, workspaceErrorParts, writeResult, type MeshTarget, type OutputWarning, type Report } from "@cotal-ai/workspace";
 import { DEFAULT_AGENT, mergeLaunchOptions, parseLaunchOptions } from "@cotal-ai/workspace";
-import { launchModes } from "../lib/launch-modes.js";
+import { checkLaunchOptions, launchModes } from "../lib/launch-modes.js";
 import { extensionNames, materializeExtension, preflightRuntime } from "../ext-loader.js";
 import { brokenPersonaLink, callerHarness, checkSpawnExpiryTarget, directPersonaPath, directSpawnCwd, missingConnector, missingPersonaFailure, nonDirectoryPersonaPath, spawnPersona, spawnUsesManager, type PersonaSite } from "../lib/spawn-defaults.js";
 import { checkStarterReadOverride, spawnReadAcl } from "../lib/channel-flags.js";
@@ -165,6 +165,7 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
     let connector: Connector;
     try { connector = await materializeExtension<Connector>({ kind: "connector", name: harness }); }
     catch (error) { throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error instanceof Error ? error.message : String(error), { target: { ...target, path } }); }
+    checkLaunchOptions(connector, { name: ref, configPath: path, launchOptions }, { space, path });
     const unavailable = connector.launchUnavailable?.({ resume: values.resume });
     if (unavailable) throw new CommandFailure("refused", "UNSUPPORTED", unavailable, { target: { ...target, path } });
     if (connector.supportsLaunchValidation) {

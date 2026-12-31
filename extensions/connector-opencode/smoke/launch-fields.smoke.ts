@@ -18,7 +18,7 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LAUNCH_MATERIAL_ENV, discardLaunchMaterial, readLaunchMaterial } from "@cotal-ai/core";
+import { LAUNCH_MATERIAL_ENV, discardLaunchArtifacts, discardLaunchMaterial, parseAgentFileSource, readLaunchMaterial } from "@cotal-ai/core";
 import { opencodeConnector } from "../src/extension.js";
 import { RULES_END } from "../src/permission-rules.js";
 
@@ -34,10 +34,19 @@ const check = (name: string, cond: boolean, extra?: unknown) => {
 };
 
 const WS = "/tmp/cotal-opencode-launch-fields-workspace";
-type Config = { permission?: unknown; agent?: { cotal?: Record<string, unknown> } };
+type Config = {
+  permission?: unknown;
+  permissions?: unknown;
+  agent?: { cotal?: Record<string, unknown> };
+  agents?: { cotal?: { permissions?: unknown } };
+};
 const config = (extra: Record<string, unknown>): Config => {
-  const env = opencodeConnector.buildLaunch({ space: "s", name: "seat", workspaceRoot: WS, ...extra } as never).env as Record<string, string>;
-  return JSON.parse(env.OPENCODE_CONFIG_CONTENT!) as Config;
+  const spec = opencodeConnector.buildLaunch({ space: "s", name: "seat", workspaceRoot: WS, ...extra } as never);
+  try {
+    return JSON.parse(spec.env!.OPENCODE_CONFIG_CONTENT!) as Config;
+  } finally {
+    discardLaunchArtifacts(spec.artifacts);
+  }
 };
 const refusalFor = (extra: Record<string, unknown>): string | null => {
   try {
@@ -126,6 +135,65 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
     JSON.stringify(config({ launchOptions: { temperature: 0.2 } }).permission) === mark);
 }
 
+type Rule = { action?: string; resource?: string; effect?: string };
+
+function shellDenied(c: Config): boolean {
+  const mapEffect = (rules: unknown): unknown => {
+    if (typeof rules === "string") return rules;
+    if (!rules || typeof rules !== "object") return undefined;
+    return Object.entries(rules).findLast(([action]) => action === "shell" || action === "*")?.[1];
+  };
+  const listEffect = (rules: Rule[]): unknown => rules.findLast((rule) =>
+    (rule?.action === "shell" || rule?.action === "*") && rule.resource === "*")?.effect;
+  const shared = Array.isArray(c.permissions) ? listEffect(c.permissions) : mapEffect(c.permission);
+  const native = c.agents?.cotal?.permissions;
+  const own = Array.isArray(native) ? listEffect(native) : mapEffect(c.agent?.cotal?.permission);
+  return (own ?? shared) === "deny";
+}
+
+for (const form of ["list", "map"] as const) {
+  const rule = form === "list" ? 'permissions: [{action: shell, resource: "*", effect: deny}]' : "permission: {shell: deny}";
+  const persona = parseAgentFileSource(`---\nname: seat\nagent: opencode\nlaunchOptions:\n  ${rule}\n---\n`, "seat.md");
+  let agentConfig: Config | undefined;
+  let refusal: unknown;
+  try {
+    agentConfig = config({ name: persona.name, launchOptions: persona.launchOptions, events: false });
+  } catch (error) {
+    refusal = error;
+  }
+  const refused = refusal instanceof Error && /\blaunchOptions\.permissions\b/.test(refusal.message)
+    && /\blaunchOptions\.permission\b/.test(refusal.message);
+  if (refusal !== undefined && !refused) throw refusal;
+  const helperConfig = agentConfig && config({ name: "seat-helper", launchOptions: persona.launchOptions, events: false });
+  const agentShellDenied = agentConfig !== undefined && shellDenied(agentConfig);
+  const helperShellDenied = helperConfig !== undefined && shellDenied(helperConfig);
+  console.log(`opencode-persona-shell ${form}: refused=${refused} agentShellDenied=${agentShellDenied} helperShellDenied=${helperShellDenied}`);
+  check(form === "list" ? "options:list persona refuses or denies shell for both seats" : "control:map persona denies shell for both seats",
+    (form === "list" && refused) || (agentShellDenied && helperShellDenied));
+}
+
+{
+  const c = config({ launchOptions: { tools: { shell: false }, providerTuning: "still forwarded" } });
+  check("control:OpenCode still carries the tools denial and other launch options",
+    (c.agent?.cotal?.tools as { shell?: unknown } | undefined)?.shell === false && c.agent?.cotal?.providerTuning === "still forwarded", c);
+}
+
+{
+  const launchOptions = { permissions: [{ action: "edit", resource: "*", effect: "deny" }], tools: { shell: false } };
+  const missingRecord = refusalFor({ continueSession: "saved", launchOptions });
+  check("opencode-permissions: a session ID alone does not make a launch retained", missingRecord?.includes("launchOptions.permissions") === true, missingRecord);
+  const spec = opencodeConnector.buildLaunch({ space: "s", name: "seat", workspaceRoot: WS, fromRetainedRecord: true, launchOptions });
+  try {
+    const c = JSON.parse(spec.env!.OPENCODE_CONFIG_CONTENT!) as Config;
+    check("opencode-permissions: a retained build without a session ID carries a notice and preserves its launch options",
+      spec.startupNotice === "`seat` was started with `launchOptions.permissions`, which OpenCode ignores. The rule in it isn't in force. To apply it, write it as a map under `launchOptions.permission` and start a new agent from the corrected persona."
+      && JSON.stringify(c.agent?.cotal?.permissions) === JSON.stringify(launchOptions.permissions)
+      && c.permissions === undefined
+      && JSON.stringify(c.permission) === JSON.stringify({ [RULES_END]: "allow", shell: "deny" })
+      && (c.agent?.cotal?.tools as { shell?: boolean } | undefined)?.shell === false, c);
+  } finally { discardLaunchArtifacts(spec.artifacts); }
+}
+
 {
   const material = (extra: Record<string, unknown>) => {
     const env = opencodeConnector.buildLaunch({ space: "s", name: "seat", workspaceRoot: WS, creds: "creds", ...extra } as never).env as Record<string, string>;
@@ -157,7 +225,7 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
     { config: bare.config, model: bare.env.COTAL_MODEL });
 }
 
-const EXPECTED = process.platform === "win32" ? 27 : 28;
+const EXPECTED = process.platform === "win32" ? 32 : 33;
 check(`meta:every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 console.log(`opencode-launch-fields smoke: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

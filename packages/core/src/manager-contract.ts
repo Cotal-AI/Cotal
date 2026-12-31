@@ -87,8 +87,7 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
         since: { type: "number" },
       },
     },
-    // The connector's clause when the seat's startup showed that mesh traffic does not wake it while
-    // idle (SPEC §13.6 item 6). Optional: absent when it does, or when the manager could not tell.
+    // A non-secret connector notice from startup, including an idle-wake caveat (SPEC §13.6 item 6).
     startupNotice: { type: "string", minLength: 1, maxLength: 1024 },
     startupDiagnostics: {
       type: "object", additionalProperties: false,

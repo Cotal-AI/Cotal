@@ -1,6 +1,8 @@
 // Public-door containment of explicit persona config paths on delegated execution.
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
+import "@cotal-ai/connector-opencode";
+import { installUnlaunchableOpenCode } from "./_unlaunchable-opencode.js";
 // Issued spawn-only views exercise every public persona-config door through a real broker.
 // Observers delegate filesystem calls unchanged and count only the caller-selected paths.
 const assert: typeof import("node:assert/strict") = (await import("node:assert/strict")).default;
@@ -17,6 +19,7 @@ const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
 const { nativeRemoteManager } = await import("./_native-remote-manager.js");
 const { remoteManagerClient } = await import("../dist/index.js");
 const { emitSentinel } = await import("@cotal-ai/smoke-kit");
+const { recordMesh } = await import("@cotal-ai/workspace");
 
 let passed = 0, failed = 0;
 const cell = (name: string, ok: boolean, seen?: unknown) => {
@@ -64,6 +67,7 @@ let participant: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let control: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let delegated: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 const callers: Awaited<ReturnType<typeof connect>>[] = [];
+const opencode = installUnlaunchableOpenCode(fx.dir);
 try {
   await setupSpaceStreams({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
   delivery = await bootDeliveryDaemon({ space: a.space, servers: fx.servers, auth: a.auth, reloadStoreIdentity: a.store.identity });
@@ -139,6 +143,26 @@ try {
   try {
     const delegatedCaller = await open("launcher", delegated.state.instanceId, otherToken, otherOwner);
     const localCaller = await open("launcher");
+    const before = runtimeSpawnCalls;
+    const home = process.env.COTAL_HOME;
+    let invalid: Outcome;
+    try {
+      process.env.COTAL_HOME = join(fx.dir, "opencode-refusal-home");
+      assert.ok(service.publicUrl, "the delegated fixture has a bearer exchange URL");
+      recordMesh({ space: a.space, server: fx.servers, root: delegatedRoot, mode: "user", ts: new Date().toISOString(),
+        userAuth: { provider: "cotal", idp: { url: `${origin}/api/auth`, issuer: origin, audience: origin }, endpoints: { url: service.publicUrl } } });
+      invalid = await call(delegatedCaller, "spawn", { name: "probe", agent: "opencode", events: false, launchOptions: { permissions: [] } });
+    } finally {
+      if (home === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = home;
+    }
+    const invalidError = invalid.kind === "manager-refused" ? invalid.error as { message?: string; outcome?: string } : undefined;
+    const launched = opencode.launched();
+    if (launched) console.error(`OpenCode harness was launched during delegated refusal; arguments:\n${opencode.recordedArgs()}`);
+    cell("opencode-permissions delegated: bad-request not-executed; no row or runtime call",
+      invalid.kind === "manager-refused" && invalid.code === "bad-request" && invalidError?.outcome === "not-executed"
+      && invalidError?.message?.startsWith(`Persona file ${JSON.stringify(join(delegatedRoot, ".cotal", "agents", "probe.md"))}: OpenCode does not support \`launchOptions.permissions\`.`) === true
+      && runtimeSpawnCalls === before && !delegated.manager["list"]().some(({ name }) => name === "probe")
+      && !launched, invalid);
     const expectedMessage = "delegated execution cannot use a manager-host persona config path; select a named persona";
     const refused = (o: Outcome) => o.kind === "manager-refused" && o.code === "failed-precondition"
       && (o.error as { message?: unknown }).message === expectedMessage;
@@ -220,7 +244,7 @@ try {
   for (const nc of callers) await nc.close().catch(() => {});
   await participant?.manager.stop({ withAgents: true }); await control?.manager.stop();
   await delegated?.manager.stop({ withAgents: true });
-  try { await service?.close(); } finally { await delivery?.stop(); await fx.close(); await new Promise<void>((r) => idp.close(() => r())); }
+  try { await service?.close(); } finally { opencode.dispose(); await delivery?.stop(); await fx.close(); await new Promise<void>((r) => idp.close(() => r())); }
 }
 console.log(`delegated config: ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });

@@ -1116,7 +1116,7 @@ export class PreservedResume {
           launchOpts.skills = previewSeatSkills(entry.name, skillChoice, { workspaceRoot: this.config.workspaceRoot, lifecycleUid: entry.identity.lifecycleUid });
           launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, true);
           if (connector.supportsLaunchValidation) {
-            const preflightSpec = await buildManagedLaunch(connector, { ...launchOpts, validateOnly: true });
+            const preflightSpec = await buildManagedLaunch(connector, { ...launchOpts, fromRetainedRecord: true, validateOnly: true });
             discardLaunchArtifacts(preflightSpec.artifacts);
             this.deps.assertPlacementAllowed(entry.name, preflightSpec);
           }
@@ -1210,6 +1210,7 @@ export class PreservedResume {
       };
       if (supervised) supervised.attempt = { unconfirmed: true };
       const handle = await this.spawnCustodied(runtime, entry.name, spec, entry.launch.cwd, custody, entry.launch.connector);
+      if (spec.startupNotice) console.warn(spec.startupNotice);
       const managed: ManagedAgent = {
         name: entry.name,
         ...(entry.displayName !== undefined ? { displayName: entry.displayName } : {}),
@@ -1236,6 +1237,7 @@ export class PreservedResume {
         ...(keep ? { keepAfterHostRestart: true as const } : {}),
         handle,
         control: prepared.spec.control,
+        ...(spec.startupNotice ? { startupNotice: spec.startupNotice } : {}),
         launch: {
           runtime: entry.launch.runtime,
           ...(entry.launch.staticManagerInstanceRoutes === true ? { staticManagerInstanceRoutes: true as const } : {}),

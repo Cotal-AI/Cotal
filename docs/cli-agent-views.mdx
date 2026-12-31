@@ -132,7 +132,9 @@ route inside its startup bound. Otherwise the launch is refused with the connect
 runtime that cannot report startup outcome skips this proof and records no diagnostics from it.
 Current identity-verified presence can still add live wake diagnostics to `ps` and `inspect`.
 If both routes later disappear, the seat's current identity-verified `ps` row carries
-`startupNotice`, shown as `no idle wake` beside its mesh status.
+`startupNotice`.
+Both idle-wake and retained OpenCode permission notices appear as `startup notice` beside the mesh
+status, with the full text in `ps --wide` and `ps --json`.
 
 A supported managed agent that stops unexpectedly can keep its identity and conversation. Its row
 reports `stopped` with the observed time and reason. Starting it again requires an explicit request
