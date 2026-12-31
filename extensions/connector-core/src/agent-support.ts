@@ -195,6 +195,11 @@ export type ConnectionState = "ready" | "stalled" | "degraded" | "connecting" | 
  */
 export const AUTOMATIC_QUEUE_STALL_MS = 600_000;
 
+/** Why a queue stands still when a turn of this session holds its oldest delivery. */
+export const STALLED_BY_TURN =
+  "A turn of this session that has not ended already holds the oldest waiting message. It leaves the queue when that turn ends, " +
+  "so nothing is lost and a reconnect changes nothing. `cotal_inbox` with `peek: true` shows what waits.";
+
 /** One {@link MeshAgent.readRoster}: the roster, and why it is last-known when the read failed. */
 export interface RosterRead {
   roster: Presence[];

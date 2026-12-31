@@ -1180,8 +1180,12 @@ export class AgentInbox {
   }
 
   /** Local receive time of the oldest still-buffered automatic delivery, if any. */
-  oldestAutomaticReceivedAt(): number | undefined {
-    return oldestAutomatic([...this.inbox, ...this.gated])?.receivedAt;
+  oldestAutomaticReceivedAt(): number | undefined { return oldestAutomatic([...this.inbox, ...this.gated])?.receivedAt; }
+
+  /** Whether a turn that has not ended holds that delivery ({@link holdInFlight}). It leaves the queue when the turn ends. */
+  turnHoldsOldestAutomatic(): boolean {
+    const oldest = oldestAutomatic([...this.inbox, ...this.gated]);
+    return oldest !== undefined && this.isInFlight(oldest.item.recvKey);
   }
 
   /** Buffered receive-time lane for one delivery, addressed by its receive key. Undefined means it

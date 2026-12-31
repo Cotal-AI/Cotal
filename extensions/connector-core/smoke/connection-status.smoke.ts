@@ -491,6 +491,23 @@ check(
     wedged,
   );
 
+  // The most reported case: the seat works in one long turn, and that turn holds the head until it ends.
+  check("a stalled queue whose head no turn holds gives no reason", !("stallReason" in wedged), wedged);
+  const hold = (key: string): void => { if (!wedgedAgent.holdInFlight([key])) throw new Error(`${key} was not held`); };
+  hold("wedged-next");
+  const second = await wedgedStatus();
+  check("a turn that holds only a later delivery is not named as the reason", second.state === "stalled" && !("stallReason" in second), second);
+  hold("wedged-head");
+  const inTurn = await wedgedStatus();
+  check(
+    "a turn that holds the head is named as the reason, and the state stays stalled",
+    inTurn.state === "stalled" && String(inTurn.stallReason).startsWith("A turn of this session that has not ended already holds the oldest waiting message."),
+    inTurn,
+  );
+  wedgedAgent.releaseInFlight(["wedged-head", "wedged-next"]);
+  const released = await wedgedStatus();
+  check("a head the turn gave back is no longer explained by it", released.state === "stalled" && !("stallReason" in released), released);
+
   // THE REFUSING CELL. The seat keeps working: fresh traffic arrives and IS committed, turn after
   // turn, over a head it never delivers. Committing that fresh entry is real work and it moves
   // `lastAutomaticDrainedAt`, which is why a progress measure keyed on any automatic commit reports
@@ -531,7 +548,7 @@ check(
 
 await Promise.all([client.close(), server.close()]);
 
-const EXPECTED_CELLS = 40;
+const EXPECTED_CELLS = 44;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);
