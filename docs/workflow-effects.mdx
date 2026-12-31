@@ -272,9 +272,10 @@ If that attempt of the run ends before it records the failure, the next attempt 
 withdrawn and fails the step with L4000. The program can catch it.
 
 When the broker goes away under a step of any kind, the step stays where it is. The request that got no
-answer waits until the broker answers again and is made once more. A record that was written before
-the answer got lost is not written a second time. A turn, a question, an escalation or a spawn is submitted again under
-the same goal id with the same content. A manager that had accepted it answers from its record, so
+answer waits until the broker answers again and is made once more. The run says once per outage in the
+Manager's log that it waits. A record that was written before the answer got lost is not written a second
+time. A turn, a question, an escalation or a spawn is submitted again under the same goal id with the same
+content. A manager that had accepted it answers from its record, so
 the agent gets one turn. A manager that refuses because it could not do its own work, as when it had
 not reached the broker again, is asked again too. The step fails on such an error only if the failures
 go on 30 seconds after the broker is back. Deadlines go on in the meantime. A pause, a question, a

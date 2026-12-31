@@ -44,6 +44,9 @@ function lastBreak(nc: NatsConnection, broken = false): number {
   return brokeAt;
 }
 
+/** Who is told that the requests on a connection wait for the broker, and when one of them last found it out of reach. */
+const onWait = new WeakMap<NatsConnection, { say: () => void; at: number }>();
+
 /** Take note of the connection a request begins on, so that `outlasted` can tell whether it broke since. */
 export function watchBreaks(nc: NatsConnection): void { lastBreak(nc); }
 
@@ -55,6 +58,9 @@ export async function outlasted(nc: NatsConnection, over: () => boolean = () => 
   // A broker that stops says so on its streams before it ends the connection.
   await delay(AGAIN_MS);
   while (await brokerAway(nc)) {
+    // Every request that waits finds the outage. The first one tells it.
+    const told = onWait.get(nc), now = performance.now();
+    if (told) { if (now - told.at >= SETTLE_MS) told.say(); told.at = now; }
     lastBreak(nc, true);
     if (over()) break;
     await delay(AGAIN_MS);
@@ -81,8 +87,12 @@ export async function throughOutages<T>(nc: NatsConnection, request: () => Promi
  * write says which revision it replaces. One that landed without its answer is refused the second time, and its
  * writer reads what is there, as it does after any lost race. The one write that names no revision asks for a
  * pause's schedule, and asking twice arms it once. Pulls and calls to a Manager are not requests of this kind.
+ *
+ * `waiting` is told once per outage, when the first request on `nc` finds the broker out of reach. One within
+ * {@link SETTLE_MS} of the last counts as the same.
  */
-export function outlastOutages(nc: NatsConnection, over?: () => boolean): void {
+export function outlastOutages(nc: NatsConnection, over?: () => boolean, waiting?: () => void): void {
+  if (waiting) onWait.set(nc, { say: waiting, at: Number.NEGATIVE_INFINITY });
   const request = nc.request.bind(nc);
   nc.request = (...args) => throughOutages(nc, () => request(...args), over);
 }

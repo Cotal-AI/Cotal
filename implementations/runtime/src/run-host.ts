@@ -381,7 +381,7 @@ export const cotalLangRunHost: RunHost = {
     const cancellationObserved = () => req.cancellationObserved?.() ?? cancellation.reason;
     if (mediator === undefined || mediator.nc === planes.nc || mediator.space !== planes.space)
       throw new Error("a hosted run requires a separate trusted mediator connection in the same space");
-    outlastOutages(mediator.nc);
+    outlastOutages(mediator.nc, undefined, () => console.error(`run ${req.runId}: the broker is out of reach; the run waits for it and then goes on`));
     const authority = createRunScopeAuthority(mediator, req.runId, req.lease, req.restorationCloseSignal);
     // The admission the HOST loaded is pinned to this drive's coordinates; every channel effect
     // then re-reads it leader-served over the mediator (SPEC 14.8), so a revocation marker lands
