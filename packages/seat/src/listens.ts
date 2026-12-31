@@ -31,10 +31,15 @@ export async function mayListen(path: string): Promise<boolean> {
  *  or is gone. Containers on one computer share the boot identity but number their processes separately, so a pid
  *  that is free or taken here proves nothing about a record from another container. The seat's socket does: only a
  *  living custodian answers on it. */
-export async function custodianElsewhere(root: string, rec: SeatRecord): Promise<string | undefined> {
+export async function elsewhereReason(root: string, rec: SeatRecord): Promise<string | undefined> {
   if (rec.custodianStart === undefined || identityVerdict(rec.custodianPid, rec.custodianStart) !== "gone") return undefined;
   const listens = await listener(socketPath(root, rec.id));
   if (listens === "nobody") return undefined;
   return listens === "somebody" ? "its custodian runs in another container on this computer"
     : "its socket gives no clear answer, so its custodian may run in another container on this computer";
+}
+
+/** Whether the custodian of `rec` runs or may run where this process can't see it. {@link elsewhereReason} says why. */
+export async function custodianElsewhere(root: string, rec: SeatRecord): Promise<boolean> {
+  return await elsewhereReason(root, rec) !== undefined;
 }

@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { discardSeatArtifacts } from "./artifacts.js";
 import { bootToken, exitPath, isSeatId, processStartToken, processStatFields, readRecord, recordPath, type SeatRecord } from "./record.js";
 import { readHoldDisplay } from "./hold.js";
-import { custodianElsewhere } from "./listens.js";
+import { elsewhereReason } from "./listens.js";
 import { RUN_MARKER_FLAG } from "./launcher.js";
 import { unsupportedTransport, type SeatExit } from "./protocol.js";
 
@@ -210,7 +210,7 @@ export async function reapSeat(root: string, id: string, opts: { graceMs?: numbe
   // A pinned record without a child identity means the child was gone before custody began.
   const childLive = (): boolean => !earlierBoot && rec.childStart !== undefined && identityVerdict(rec.childPid, rec.childStart) === "live";
   const custodianLive = (): boolean => !earlierBoot && identityVerdict(rec.custodianPid, custodianStart) === "live";
-  const elsewhere = earlierBoot ? undefined : await custodianElsewhere(root, rec);
+  const elsewhere = earlierBoot ? undefined : await elsewhereReason(root, rec);
   if (elsewhere) throw new Error(`seat ${id}: ${elsewhere}; nothing was signalled and its custody record is kept`);
 
   // The child first: node-pty made it a session and process-group leader, so signalling the group
@@ -342,7 +342,7 @@ export async function drainSeats(root: string, opts: { drain?: boolean; graceMs?
     }
     const earlierBoot = fromEarlierBoot(rec, boot!);
     const visible = rec.childStart !== undefined && identityVerdict(rec.childPid, rec.childStart) === "live";
-    const elsewhere = earlierBoot || visible ? undefined : await custodianElsewhere(root, rec);
+    const elsewhere = earlierBoot || visible ? undefined : await elsewhereReason(root, rec);
     if (!earlierBoot && (visible || elsewhere)) {
       const hold = readHoldDisplay(recordPath(root, id));
       out.push(hold && !hold.ended
