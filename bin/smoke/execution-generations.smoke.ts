@@ -616,10 +616,11 @@ try {
     packageAt(home, "0.1.0", "initial generation");
     packageAt(from, "0.2.0", "");
     const files: Record<string, string> = {
-      "dist/cotal-program.js": `import { createRequire } from "node:module"; import { used } from "./used.js"; const require = createRequire(import.meta.url);
+      "dist/cotal-program.js": `import { createRequire } from "node:module"; import { used } from "./used.js"; import imported from "imported"; const require = createRequire(import.meta.url);
 let addon = "none"; try { addon = require("../build/planted.node"); } catch (error) { addon = error.code; }
-console.log(process.argv[2], used, require("pkg").name, require("../data.json").name, addon);`,
+console.log(process.argv[2], used, imported.name, require("pkg").name, require("../data.json").name, addon);`,
       "dist/used.js": 'export const used = "used";', "dist/unused.js": 'export const unused = "unused";',
+      "node_modules/imported/package.json": '{"name":"imported","main":"index.js"}', "node_modules/imported/index.js": 'exports.name = "imported";',
       "node_modules/pkg/package.json": '{"name":"pkg","main":"index.js"}', "node_modules/pkg/index.js": 'exports.name = "pkg";', "node_modules/pkg/other.js": 'exports.name = "other";',
       "data.json": '{"name":"data"}', "native/addon.node": "addon", "docs.bin": "docs",
     };
@@ -632,7 +633,7 @@ console.log(process.argv[2], used, require("pkg").name, require("../data.json").
       return { status: result.status, out: result.stdout.trim(), err: result.stderr.trim() };
     };
     const bearer = (...node: string[]) => start("agent-bearer", ...node);
-    const runs = { status: 0, out: "agent-bearer used pkg data MODULE_NOT_FOUND", err: "" };
+    const runs = { status: 0, out: "agent-bearer used imported pkg data MODULE_NOT_FOUND", err: "" };
     const refuses = (name: string) => ({ status: 1, out: "", err: `retained execution inventory differs: ${name}; reinstall with npm install -g cotal-ai@latest` });
     const changed = (name: string, text: string, then: () => void): void => {
       const path = join(kept.root, name), before = existsSync(path) ? readFileSync(path) : undefined;
@@ -643,7 +644,7 @@ console.log(process.argv[2], used, require("pkg").name, require("../data.json").
     check("agent-bearer runs from an unchanged generation", () => assert.deepEqual(bearer(), runs));
     check("agent-bearer refuses a changed module that it loads", () => {
       changed("dist/used.js", 'console.log("changed"); export const used = "changed";', () => assert.deepEqual(bearer(), refuses("dist/used.js")));
-      changed("node_modules/pkg/index.js", 'console.log("changed"); exports.name = "changed";', () => assert.deepEqual(bearer(), refuses("node_modules/pkg/index.js")));
+      for (const name of ["node_modules/imported/index.js", "node_modules/pkg/index.js"]) changed(name, 'console.log("changed"); exports.name = "changed";', () => assert.deepEqual(bearer(), refuses(name)));
       changed("dist/cotal-program.js", 'console.log("changed");', () => assert.deepEqual(bearer(), refuses("dist/cotal-program.js")));
     });
     check("a changed module that agent-bearer never loads stops every other command", () => changed("dist/unused.js", "changed", () => {
@@ -673,15 +674,27 @@ console.log(process.argv[2], used, require("pkg").name, require("../data.json").
       try { const result = bearer(); assert.equal(result.status, 1); assert.equal(result.out, ""); assert.match(result.err, /unprotected execution entry/); } finally { chmodSync(path, 0o644); }
     });
     check("agent-bearer runs the bytes that were verified, when a file changes right after", () => {
+      const swapped = ["dist/used.js", "node_modules/imported/index.js", "node_modules/pkg/index.js"];
       writeFileSync(swap, `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
 const read = fs.readFileSync, swapped = new Set();
 fs.readFileSync = (path, ...rest) => { const bytes = read(path, ...rest);
-  const name = ["dist/used.js", "node_modules/pkg/index.js"].find(name => String(path).endsWith(name));
+  const name = ${JSON.stringify(swapped)}.find(name => String(path).endsWith(name));
   if (name && !swapped.has(name)) { swapped.add(name); fs.writeFileSync(path, name === "dist/used.js" ? 'export const used = "swapped";' : 'exports.name = "swapped";'); console.error("swapped", name); }
   return bytes; };
 syncBuiltinESMExports();`);
-      try { assert.deepEqual(bearer("--import", pathToFileURL(swap).href), { ...runs, err: "swapped dist/used.js\nswapped node_modules/pkg/index.js" }); }
-      finally { for (const name of ["dist/used.js", "node_modules/pkg/index.js"]) writeFileSync(join(kept.root, name), files[name]!); }
+      try { assert.deepEqual(bearer("--import", pathToFileURL(swap).href), { ...runs, err: swapped.map(name => `swapped ${name}`).join("\n") }); }
+      finally { for (const name of swapped) writeFileSync(join(kept.root, name), files[name]!); }
+    });
+    check("agent-bearer passes over a damaged earlier version for the selected one", () => {
+      const later = join(scratch, "bearer-later/cotal-ai"); packageAt(later, "0.3.0", "selected version");
+      const selected = retainExecutionGeneration(home, later), left = join(executionStore(home), `.left-${selected.id}.json`);
+      const { id, version, inventorySha256 } = kept;
+      writeExecutionDescriptor(home, { ...describeExecutionGeneration(home, selected), previous: { id, version, inventorySha256 } });
+      writeFileSync(left, JSON.stringify({ v: 1, generation: selected.id }));
+      try {
+        assert.deepEqual(bearer(), runs);
+        changed("dist/used.js", 'export const used = "changed";', () => assert.deepEqual(bearer(), { status: 0, out: "selected version", err: "" }));
+      } finally { rmSync(left); writeExecutionDescriptor(home, describeExecutionGeneration(home, kept)); }
     });
     check("agent-bearer verifies every file under a Node that can't verify what it loads", () => {
       writeFileSync(old, 'import module, { syncBuiltinESMExports } from "node:module"; module.registerHooks = undefined; syncBuiltinESMExports();');

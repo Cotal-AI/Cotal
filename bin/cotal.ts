@@ -330,8 +330,9 @@ function executionProgram(root: string, verifyInventory: InventoryCheck, warn?: 
   for (const path of [installed, dirname(installed), dirname(dirname(installed)), dirname(dirname(dirname(installed)))]) executionLocation(path);
   if (leftGeneration(installed, generation.id)) {
     // The fallback was verified when it was decided. A selection never throws because the store changed since,
-    // such as the next release being staged beside it.
-    try { return previousProgram(installed, descriptor, verifyInventory, false); }
+    // such as the next release being staged beside it. All its files are verified here, because a damaged one
+    // can't be passed over any more once it runs.
+    try { return previousProgram(installed, descriptor, Boolean(verifyInventory), false); }
     catch { /* the generation that did not start is selected, as it was before the fallback */ }
   }
   return retainedProgram(installed, { id: generation.id, version: generation.version, inventorySha256: generation.inventorySha256 }, verifyInventory);
@@ -392,7 +393,8 @@ function verifyWhatLoads(root: string, inventory: ExecutionInventoryEntry[]): vo
         process.exit(1);
       }
       const loaded = next(url, context);
-      return loaded.source === null || loaded.source === undefined ? loaded : { ...loaded, source };
+      // Only a native addon comes without a source. Node opens that file itself, and it was verified above.
+      return loaded.source || MODULE_FILE.test(path) ? { ...loaded, source } : loaded;
     },
   });
 }
@@ -440,7 +442,7 @@ export function replacedGeneration(installed: string, descriptor: ExecutionDescr
  *  generation, or on the first retained update the installed tree, which publication leaves in place.
  *  Without a recorded one, `counted` requires that no other generation exists, so that the installed
  *  tree is not mistaken for the release before an earlier retained one. */
-function previousProgram(installed: string, descriptor: Record<string, unknown>, verifyInventory: InventoryCheck, counted: boolean): ExecutionProgram {
+function previousProgram(installed: string, descriptor: Record<string, unknown>, verifyInventory: boolean, counted: boolean): ExecutionProgram {
   const generation = object(descriptor.generation);
   if (descriptor.previous !== undefined) {
     const previous = object(descriptor.previous);
