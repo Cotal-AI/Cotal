@@ -2026,6 +2026,108 @@ compacted 24 hours after its expiry, once the UID's footprint is removed again. 
 faces, with the same IdP proof check and the same capability rule as `/exchange`. Every refusal on
 them carries its effect outcome: `not-executed`, `executed` or `unknown`.
 
+### Adding channel access to a connected managed agent
+
+When a person's authorized edit only adds channel read or post access to a managed agent, its running session can take up the addition through an automatic transport refresh. The connector closes its broker connection and opens a new one with a fresh credential for the same lifecycle. The person does not reconnect, sign in or approve again. This procedure never changes the permissions of an open connection. An implementation MUST NOT tell a person that the addition takes effect without a reconnect, and MUST NOT present this procedure as live editing of a connection's rights.
+
+The authority applies the same checks as at issuance, including the starter's current authority,
+the agent's applicable ceiling, and the space's policy. A refused edit commits nothing and produces
+no notice. A no-op produces no notice.
+This procedure applies only in a space where policy (§15) is not enabled. A policy-enabled space
+follows §15.5, and its host answers the first probe as unsupported. This procedure does not apply
+to a removal, a mixed edit, or a change to another kind of access. It does not depend on the space
+enabling mediated live rights.
+
+The host makes a committed addition visible as a higher channel access revision for the agent's
+current lifecycle. The connector learns the revision through `POST /exchange/access`, on the same
+pinned origin as the agent's `/exchange`. The request uses the same content type, transport and
+agent proof as an agent exchange. The bearer command supplies the address, headers and proof at
+connector start through a private pipe. If the address cannot be reached or answers `401` or `403`,
+the connector may read the material again, at most once per minute. The connector keeps it in memory only,
+does not pass it in an environment or record it in logs or error text, and makes the requests to
+the pinned address without following redirects. The wait's closed JSON body is
+`{ owner, actor, actorToken, lifecycleUid, allowSubscribe, allowPublish }`. The two channel lists
+describe the access the connector last observed on its connection. They are bounded, untrusted
+comparison hints. They MUST NOT authorize anything or serve as evidence that an edit was applied.
+The host MUST check the proof, the current lifecycle, the active grant, and any permanent link
+before the request can take a waiting place. The host MUST repeat those checks immediately before
+it answers. An agent whose lifecycle
+ends during the wait is refused and receives no revision. The request cannot name a scope, view,
+credential or channel right to issue.
+
+The host compares the hints with the current effective channel access. It returns `200` with the
+closed body `{ revision }` only if that access is a strict widening of what the connector reports.
+Otherwise it may wait up to 25 seconds, then returns `204` with no body. Both responses use
+`Cache-Control: no-store`. The answer MUST NOT carry a credential or channel name. The public
+listener bounds arrival and first checks. An authenticated wait moves out of that pool. The host
+allows at most one waiting request per lifecycle and bounds waits per space and across the host,
+independently of ordinary exchange capacity. While waiting it checks the stored row once per second
+for a revision change, and repeats the full check when it changes and before replying.
+It releases a place when the wait ends. A wait that cannot be admitted answers `503` with
+`Retry-After: 30`; the connector waits at least 30 seconds with jitter. A wait grants no access,
+issues no credential, and never starts a sleeping agent.
+
+When a widening is available, the connector uses its normal transport reconnect once the
+connection is quiet. Before reconnecting it checks that the widening still holds. It MUST NOT
+initiate two addition-driven reconnects for the same lifecycle less than five seconds apart. For
+this refresh it obtains a fresh credential from `/exchange` for the same lifecycle and MUST NOT
+reuse the credential it already holds. It MUST NOT reconnect for an addition
+while a file upload or download is running, from its start through the final receipt or cleanup,
+including gaps between chunk requests. Other outstanding replies may run to their own deadlines.
+For `cotal_invoke` the deadline is at most 120 seconds. The connector MUST NOT end those calls to
+apply an addition.
+
+If the reconnect yields no readable admission, or the host still reports the same widening after
+it, the connector waits 30 seconds before another attempt. Repeated failures double that wait up to
+ten minutes. Reading a later admission resets the retry delay. Until the first admission can be
+read, the connector does not use launch-time channel lists to ask for a refresh.
+
+When no long call or transfer is running, the connector may hold new calls before their first send
+for at most **five seconds**. It lets outstanding short calls finish and reconnects only when no
+reply or transfer remains open. If the connection does not become quiet within that time, the
+connector releases the held calls and tries again at the next quiet moment. Held calls keep their
+original deadline and are sent at most once. The refresh does not change the delivery and
+deduplication rules of §4. A message whose acknowledgement was lost can still be delivered again.
+The connector MUST NOT repeat a dispatched command to recover its reply, and MUST NOT open a second
+connection beside the first. The same process,
+lifecycle, chat, subscription intent and durable inboxes stay in use. The person needs no new
+sign-in, approval or reconnect command. If a connection breaks on its own, a reply still open can be lost.
+
+After the bind, the connector replaces its local channel access lists with the read and post sets
+the authority admitted on the new connection. The notice itself carries neither list. Admission
+evidence binds the minted permissions to the space, principal, lifecycle, credential, and broker
+connection. A notice revision alone does not bind those permissions to a connection. A stale
+response or a response for another connection cannot update the lists. The agent receives one
+sentence naming the newly available read or post access. It does not join any channel solely
+because an edit gave it access.
+
+For a connection with an accepted listing generation, the connector can read its admission
+evidence through `POST /exchange/access/admitted` on the same origin. The closed request body is
+`{ owner, actor, actorToken, lifecycleUid, serverId, cid, generation }`. The host checks the same
+agent proof, current lifecycle and root credential. It returns the admitted publish and subscribe
+permission rows only when the generation and broker-assigned coordinates match the existing
+admission and the current grant still covers those channel rights. It refuses unavailable or
+unmatched evidence. This read does not amend the stored connection record or issue a permission.
+
+The authorized access reader reports a pending addition as **waiting for the agent** throughout the
+wait. A normal reconnect for another reason, such as renewal, can take up the addition from the
+current grant. The reader MUST NOT report **applied** without a matching admission the host saw for
+the new broker connection. An exchange that issued a credential, a delivered notice, or a report
+from the agent alone does not establish admission. An earlier connection cannot confirm a later edit.
+
+If the person removes a right again before the agent reconnects, that edit supersedes the pending
+addition. The reader no longer reports the superseded addition as waiting or applied. A notice
+already received cannot carry the right into a later admission: exchange and CONNECT use the
+current grant, the local lists come from that admission, and the connector MUST NOT announce the
+withdrawn right as newly available. This rule settles the status of the waiting addition. It does
+not alter how removal itself is enforced.
+
+An older connector does not use this notice. An older host does not serve it. An explicit absence
+of either route means the host does not support it. The connector can probe again after a later
+reconnect, at most once every ten minutes. Other failures leave the edit waiting. If either peer
+lacks support, the access surface keeps the message that the agent needs a reconnect. This procedure
+adds no NATS subject or broker permission.
+
 ---
 
 ## 11. Versioning and extensibility

@@ -12,6 +12,7 @@ import type { ServiceEndpointHost } from "./service-host-contract.js";
 import type { PlatformControlInput } from "./service-host.js";
 import type { ManagerCaller, ManagerInstanceCatalog } from "./service.js";
 import type { ServiceLiveRights } from "./service-live-rights.js";
+import type { ReadAdmittedChannelAccess, ReadManagedChannelAccess } from "./service-channel-access.js";
 
 /** The service's AUTHORITY PLANE (R1, SPEC 13.1): the two self-minted data-account connections
  *  behind (a) the composed connect authorizer — the file-ledger arm PLUS the credential deny-new
@@ -21,6 +22,8 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
   /** The policy this plane was opened with, for the routes whose requests the plane doesn't bind to a
    *  person itself. Whoever serves them with a context of their own passes it on. */
   releasePolicy?: import("./release-policy.js").ReleasePolicy;
+  readManagedChannelAccess?: ReadManagedChannelAccess;
+  readAdmittedChannelAccess?: ReadAdmittedChannelAccess;
   liveRights?: ServiceLiveRights;
   deregisterEndpoint: (request: unknown, granter: EndpointDeregisterGranter) => Promise<import("@cotal-ai/core").RemoteEndpointDeregisterResult>;
   recordToolResultConsent: ToolResultConsentRecorder;

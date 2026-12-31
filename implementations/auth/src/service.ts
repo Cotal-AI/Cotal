@@ -1,5 +1,6 @@
 import { handleExchange, LOOPBACK_POLICY, ManagerSelectionRefusal } from "./service-exchange-routes.js";
 import type { ExchangePolicy } from "./service-exchange-routes.js";
+import { CHANNEL_ACCESS_ADMITTED_PATH, CHANNEL_ACCESS_PATH, CHANNEL_ACCESS_RETRY, channelAccessReaders, handleAdmittedChannelAccess, handleChannelAccess, type ReadAdmittedChannelAccess, type ReadManagedChannelAccess } from "./service-channel-access.js";
 export type { ExchangePolicy } from "./service-exchange-routes.js";
 import { handleInteractiveLifecycleRetirement, handleManagedLifecycleRetirement, handleManagedLifecycleActivation, handleVerifyManagedAgentEnrollment, handleManagerInstances, handleManagerServiceAuthority, handleLocalRetainedExpiry } from "./service-manager-routes.js";
 import { LOCAL_RETAINED_EXPIRY_PATH, LOCAL_RETAINED_STATUS_PATH } from "./retained-manager-validation.js";
@@ -240,6 +241,8 @@ export interface ManagerInstanceCatalog {
 /** Trusted composition policy for unpinned interactive manager-caller requests. No request or CLI
  *  flag sets it. The local-primary policy refuses an unavailable local Manager without substitution. */
 export interface AuthServiceRuntimeOptions {
+  /** Confirm that this space uses standing channel grants rather than §15 policy. */
+  standingChannelAccess?: () => Promise<boolean>;
   /** Enable live rights with the space's trusted channel policy reader. */
   liveRightsChannelPolicy?: LiveRightsChannelPolicy;
   liveChannelAdmission?: LiveChannelAdmissionPolicy;
@@ -266,6 +269,8 @@ export function runtimeSelection(options: AuthServiceRuntimeOptions): AuthServic
   if (!options || typeof options !== "object" || Array.isArray(options))
     throw new Error("auth-service runtime options must be an object");
   const selection = options.interactiveManagerSelection;
+  if (options.standingChannelAccess !== undefined && typeof options.standingChannelAccess !== "function")
+    throw new Error("Channel access notices require a trusted standing-channel policy reader.");
   if (options.eventPayloadsWithheld !== undefined && typeof options.eventPayloadsWithheld !== "boolean")
     throw new Error("eventPayloadsWithheld must be a boolean when present");
   if (options.liveRightsChannelPolicy !== undefined && typeof options.liveRightsChannelPolicy !== "function")
@@ -1067,6 +1072,8 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   return {
     ...callout,
     ...checkedIngress,
+    ...(opts.standingChannelAccess && channelAccessReaders({ space, dir: opts.dir, registry: barrierReg, reader: () => reader.current(), issuer,
+      callout, assertServing: refuseIfFenced, standingChannelAccess: opts.standingChannelAccess })),
     ...(liveRights ? { liveRights } : {}),
     openChatSession: async (args) => {
       refuseIfFenced();
@@ -1238,6 +1245,8 @@ type HumanHolder = Extract<ManagerAuthorityHolder, { scope: string[] }>;
 export interface HandlerCtx {
   releasePolicy?: AuthAuthorityPlane["releasePolicy"];
   liveChannelAdmission?: LiveChannelAdmissionPolicy;
+  readManagedChannelAccess?: ReadManagedChannelAccess;
+  readAdmittedChannelAccess?: ReadAdmittedChannelAccess;
   liveRights?: AuthAuthorityPlane["liveRights"];
   deregisterEndpoint: AuthAuthorityPlane["deregisterEndpoint"];
   /** The callout's connect limits, which the exchange checks before it mints. */
@@ -1305,7 +1314,7 @@ function notExecuted(e: unknown, code: EpErrorCode): EpEnvelopeError {
     : new EpEnvelopeError(code, e instanceof Error ? e.message : String(e), undefined, "not-executed");
 }
 
-type RouteHandler = (req: IncomingMessage, res: ServerResponse, ctx: HandlerCtx) => void | Promise<void>;
+type RouteHandler = (req: IncomingMessage, res: ServerResponse, ctx: HandlerCtx, releaseArrival?: () => void) => void | Promise<void>;
 
 /** The loopback route table: /health, /jwks (public keys, cacheable), /exchange (IdP JWT →
  *  bearer; capability-gated). Anything else 404s. A `Map` (not an object literal) so a hostile
@@ -1322,6 +1331,8 @@ const ROUTES = new Map<string, RouteHandler>([
     },
   ],
   ["/exchange", (req, res, ctx) => handleExchange(req, res, ctx, LOOPBACK_POLICY)],
+  [CHANNEL_ACCESS_PATH, (req, res, ctx) => handleChannelAccess(req, res, ctx, LOOPBACK_POLICY)],
+  [CHANNEL_ACCESS_ADMITTED_PATH, (req, res, ctx) => handleAdmittedChannelAccess(req, res, ctx, LOOPBACK_POLICY)],
   ["/manager-service-authority", (req, res, ctx) => handleManagerServiceAuthority(req, res, ctx, LOOPBACK_POLICY)],
   ["/endpoint-deregister", (req, res, ctx) => handleEndpointDeregister(req, res, ctx, LOOPBACK_POLICY)],
   ["/manager-instances", (req, res, ctx) => handleManagerInstances(req, res, ctx, LOOPBACK_POLICY)],
@@ -1380,6 +1391,8 @@ export function makePublicHandler(
       },
     ],
     ["/exchange", (req, res, c) => handleExchange(req, res, c, policy)],
+    [CHANNEL_ACCESS_PATH, (req, res, c, release) => handleChannelAccess(req, res, c, policy, release)],
+    [CHANNEL_ACCESS_ADMITTED_PATH, (req, res, c) => handleAdmittedChannelAccess(req, res, c, policy)],
     ["/manager-service-authority", (req, res, c) => handleManagerServiceAuthority(req, res, c, policy)],
     ["/endpoint-deregister", (req, res, c) => handleEndpointDeregister(req, res, c, policy)],
     ["/manager-instances", (req, res, c) => handleManagerInstances(req, res, c, policy)],
@@ -1400,7 +1413,23 @@ export function makePublicHandler(
   ]);
   // Oldest first.
   const admitted = new Set<{ req: IncomingMessage; cut(error: string): void }>();
+  const accessRequests = new Set<ServerResponse>();
   return (req, res) => {
+    if (req.url === CHANNEL_ACCESS_PATH) {
+      // Bound body reads and checks separately; only a proven caller can take a waiting place.
+      if (accessRequests.size >= PUBLIC_MAX_IN_FLIGHT) return send(res, 503, { error: "busy - retry shortly" }, CHANNEL_ACCESS_RETRY);
+      accessRequests.add(res);
+      const deadline = setTimeout(() => {
+        if (!res.headersSent) send(res, 503, { error: "request deadline exceeded" }, CHANNEL_ACCESS_RETRY);
+        req.destroy();
+      }, PUBLIC_DEADLINE_MS);
+      const releaseArrival = () => { clearTimeout(deadline); accessRequests.delete(res); res.off("close", releaseArrival); };
+      res.once("close", releaseArrival);
+      void Promise.resolve(routes.get(CHANNEL_ACCESS_PATH)!(req, res, ctx, releaseArrival))
+        .catch(error => { if (!res.headersSent && !res.destroyed) sendRequestError(res, error); })
+        .finally(releaseArrival);
+      return;
+    }
     // Global concurrent-admission cap: total public work is bounded regardless of source — and
     // (its own set) can never consume the loopback face's capacity. At the cap, the request that has
     // been arriving longest gives its place: only a request that is here whole is work to protect.

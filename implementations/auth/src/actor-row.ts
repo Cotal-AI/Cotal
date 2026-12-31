@@ -46,7 +46,7 @@ export interface ActorRow {
    *  row written before it was recorded and on a child of a starter with no recorded chain: never a
    *  partial chain. */
   startChain?: StartEntry[];
-  /** Starts at the first restriction and advances on later writes to this lifecycle. */
+  /** Starts with a channel access edit or a restriction and advances on later writes to this lifecycle. */
   restrictionRevision?: number;
   channelProfile?: "service-checked";
   /** Operator-chosen display label for `list` legibility (e.g. "david laptop"). NEVER the IdP

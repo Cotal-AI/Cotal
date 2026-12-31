@@ -29,6 +29,7 @@ import { gatewayReadParent, inboxPeekToolSpec } from "./tool-specs-gateway-reads
 import { anycastStatusToolSpec, anycastToolSpec, getStatusToolSpec, statusToolSpec } from "./tool-specs-status.js";
 import { artifactFetchSpec, artifactSendSpec, artifactUnshareSpec, artifactsOffered, type AttachmentFolders } from "./tool-specs-artifacts.js";
 import { currentToolConfig, guardSessionTool, managerToolOffered, sessionLiveRights } from "./session-capabilities.js";
+import { takeChannelAccessNotice, withChannelAccessCall } from "./channel-access-refresh.js";
 import { liveRightAskSpec } from "./tool-specs-rights.js";
 import { tagsOffered, tagsToolSpec } from "./tool-specs-tags.js";
 import { turnImagesSpec } from "./tool-specs-turn-images.js";
@@ -1052,5 +1053,10 @@ export function cotalToolSpecs(
     // that names no tool set offers nothing here.
     .filter((spec) => spec.name !== TURN_IMAGES_TOOL || offered?.has(TURN_IMAGES_TOOL) === true)
     .filter((spec) => (listAhead || artifactsOffered(config, spec.name)) && tagsOffered(config, spec.name) && (!offered || offered.has(spec.name)))
-    .map((spec) => guardSessionTool({ ...spec, schema: z.strictObject(spec.schema ?? {}) }, listAhead));
+    .map((spec) => guardSessionTool({ ...spec, schema: z.strictObject(spec.schema ?? {}),
+      run: (agent, config, args, call) => withChannelAccessCall(agent, async () => {
+        const result = await spec.run(agent, config, args, call);
+        const notice = !call?.signal?.aborted && takeChannelAccessNotice(agent);
+        return notice ? { ...result, text: `${result.text}\n\n${notice}` } : result;
+      }, call?.signal) }, listAhead));
 }

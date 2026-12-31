@@ -1,7 +1,7 @@
 import { ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY, mayFetchArtifacts, TAGS_CAPABILITY, type CotalEndpoint } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
-import { rightsQuestionPace, watchOwnLiveRights, type LiveRightsResult } from "./live-rights-client.js";
+import { readOwnLiveRights, rightsQuestionPace, watchOwnLiveRights, type LiveRightsResult } from "./live-rights-client.js";
 import { err, type CotalToolSpec } from "./tool-specs-shared.js";
 
 // Supervisor and worker bundles can load separate connector copies for a running seat.
@@ -14,11 +14,13 @@ const runTools = new Set(["cotal_run", "cotal_run_status", "cotal_run_list"]);
 const isStartCapability = (capability: string) => capability === "spawn" || capability === "run";
 const isFileCapability = (capability: string) => capability === ARTIFACTS_CAPABILITY || capability === ARTIFACTS_READ_CAPABILITY;
 
-export function trackSessionCapabilities(agent: MeshAgent, endpoint: CotalEndpoint, onChange: () => void): void {
+export function trackSessionCapabilities(agent: MeshAgent, endpoint: CotalEndpoint, onChange: () => void): (() => Promise<() => void>) | undefined {
   const session: Session = agent;
   const state: SessionState = session[sessionCapabilities] = { mediatedArtifacts: endpoint.mediatedArtifacts };
   let watch: AbortController | undefined;
   let watching = false;
+  let pendingRead: Promise<LiveRightsResult> | undefined;
+  let paused = false;
   let renewedFor: readonly string[] | undefined;
   let renewing = false;
   let answered = false;
@@ -39,12 +41,16 @@ export function trackSessionCapabilities(agent: MeshAgent, endpoint: CotalEndpoi
   if (!agent.config.userAuth) return;
   if (agent.config.mediatedManagerIngress) state.rights = "unavailable";
   const start = () => {
-    if (watch || watching || !agent.connected || !agent.transportConnected || agent.stopping) return;
+    if (watch || watching || paused || !agent.connected || !agent.transportConnected || agent.stopping) return;
     const active = watch = new AbortController();
     watching = true;
     const { signal } = active;
     let askRevision: number | undefined;
-    void watchOwnLiveRights(endpoint, signal, checkedLive ? rightsQuestionPace(5_000) : idlePace, async (rights) => {
+    void watchOwnLiveRights(async (revision, signal) => {
+      pendingRead = readOwnLiveRights(endpoint, revision, signal);
+      try { return await pendingRead; }
+      finally { pendingRead = undefined; }
+    }, signal, checkedLive ? rightsQuestionPace(5_000) : idlePace, async (rights) => {
       if (signal.aborted) return;
       const before = currentCapabilities(agent);
       const wasUnavailable = state.rights === "unavailable";
@@ -83,18 +89,33 @@ export function trackSessionCapabilities(agent: MeshAgent, endpoint: CotalEndpoi
     });
   };
   agent.on("connection", start);
+  const markTransportUnavailable = (preserveRenewal = false) => {
+    const lostAsk = state.ask === true;
+    const lostRights = !preserveRenewal && state.rights !== undefined && state.rights !== "unavailable";
+    if (lostAsk) state.ask = false;
+    if (lostRights) state.rights = "unavailable";
+    if (lostAsk || lostRights) change();
+  };
   agent.on("transport", ({ connected }: { connected: boolean }) => {
     if (connected) start();
     else {
       watch?.abort();
       watch = undefined;
-      if (state.ask) { state.ask = false; change(); }
-      if (!renewing && state.rights !== undefined && state.rights !== "unavailable") {
-        state.rights = "unavailable";
-        change();
-      }
+      if (!paused) markTransportUnavailable(renewing);
     }
   });
+  return async () => {
+    paused = true;
+    watch?.abort();
+    watch = undefined;
+    // The watch's update can itself be awaiting credential renewal. Only its read owns a reply.
+    await pendingRead?.catch(() => undefined);
+    return () => {
+      paused = false;
+      if (agent.transportConnected) start();
+      else markTransportUnavailable();
+    };
+  };
 }
 
 function sameCapabilities(prior: readonly string[] | undefined, current: readonly string[] | undefined): boolean {

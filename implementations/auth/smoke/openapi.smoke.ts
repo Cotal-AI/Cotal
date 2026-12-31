@@ -30,10 +30,10 @@ const spec = JSON.parse(readFileSync(new URL('../openapi.json', import.meta.url)
   components: { schemas: Record<string, Schema>; responses: Record<string, ResponseEntry> };
 };
 assert.equal(spec.openapi, '3.1.0');
-assert.equal(Object.keys(spec.paths).length, 12);
+assert.equal(Object.keys(spec.paths).length, 14);
 const operations = Object.values(spec.paths).flatMap(Object.values);
-assert.equal(operations.length, 13);
-assert.equal(new Set(operations.map(op => op.operationId)).size, 13);
+assert.equal(operations.length, 15);
+assert.equal(new Set(operations.map(op => op.operationId)).size, 15);
 for (const op of operations) assert.match(op.operationId, /^[a-z][a-z0-9-]*$/);
 // @exodus/schemasafe uses draft-07; this contract uses its shared JSON Schema
 // subset. No OpenAPI-specific nullable keyword or remote schema loading is used.
@@ -190,6 +190,12 @@ try {
     return base;
   }
   let base = await start(false);
+  // The daemon started by up has no standing-channel policy. It must not even parse a proof.
+  for (const [path, message] of [['/exchange/access', 'Channel access notice is unsupported.'],
+    ['/exchange/access/admitted', 'Admitted channel access is unsupported.']] as const) {
+    const reply = await request(base, path, 'POST', 404, '{}', {}, true);
+    assert.equal(reply.error, message);
+  }
   await request(base, '/health', 'GET', 200);
   const keys = await request(base, '/jwks', 'GET', 200);
   const keyResponse = await fetch(base + '/jwks');
@@ -329,9 +335,11 @@ try {
   }
   assert(nativeThrottles > 0, 'Native dispatch failures after a valid proof must consume the public refusal budget');
   await request(base, '/exchange', 'POST', 200, { idpToken, actor: 'cli' });
-  assert.equal(coverage.size, 13, 'Every documented operation must receive an actual HTTP request');
-  assert.equal(success.size, 13, 'Every documented operation must produce a schema-valid HTTP 200 response');
-  console.log(`auth openapi smoke: ${checks} schema checks; ${coverage.size}/13 operations exercised; ${success.size}/13 success shapes exercised`);
+  assert.equal(coverage.size, 15, 'Every documented operation must receive an actual HTTP request');
+  // Only an embedding host can enable these two. Their 200 responses are checked by the signed-in fixture.
+  assert.deepEqual(operations.filter(op => !success.has(op.operationId)).map(op => op.operationId).sort(),
+    ['auth-channel-access', 'auth-channel-access-admitted']);
+  console.log(`auth openapi smoke: ${checks} schema checks; ${coverage.size}/15 operations exercised; ${success.size}/13 stock successes`);
   console.log('Not exercised: complete chat retirement; service authority approved registration/activation/renewal/ready and their native effect states; manager phases after prepare; admission saturation; deadline cutoff. Dedicated native suites own those paths.');
 } finally {
   if (daemon) await killAndAwaitExit(daemon, 'SIGTERM');

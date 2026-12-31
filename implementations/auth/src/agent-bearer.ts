@@ -29,6 +29,7 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
     dir?: string; space?: string; owner?: string; actor?: string;
     "token-file"?: string; "health-file"?: string; "exchange-url"?: string;
     "manager-call"?: boolean; "manager-instance"?: string; "service-checked-channels"?: boolean;
+    "channel-access-material"?: boolean;
   };
   const { dir, space, owner, actor } = v;
   const tokenFile = v["token-file"];
@@ -38,13 +39,15 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
   // the `ps` window into a detached agent's bearer life. Best-effort: health reporting must never
   // turn a successful exchange into a failure.
   const managerCall = v["manager-call"] === true;
+  const accessMaterial = v["channel-access-material"] === true;
+  if (accessMaterial && managerCall) throw new Error("agent-bearer: choose channel access material or a manager bearer");
   if (v["manager-instance"] !== undefined && !managerCall)
     throw new Error("agent-bearer: --manager-instance requires --manager-call");
   const managerInstance = v["manager-instance"] === undefined
     ? undefined
     : assertLifecycleToken(v["manager-instance"], "manager instance");
   const health = (state: "ok" | "failed", reason?: string) => {
-    if (managerCall) return;
+    if (managerCall || accessMaterial) return;
     const path = v["health-file"];
     if (!path) return;
     try {
@@ -59,6 +62,7 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
       throw new Error(`agent-bearer: can't read the actor token file at ${tokenFile} (${e instanceof Error ? e.message : String(e)}) - respawn this agent to re-provision it`);
     }
     if (actorToken.startsWith(CONVERSATION_RESUME_PREFIX)) {
+      if (accessMaterial) { process.stdout.write("unsupported\n"); return; }
       try { actorToken = conversationResumeToken(JSON.parse(actorToken.slice(CONVERSATION_RESUME_PREFIX.length))); }
       catch { throw new Error(`The conversation proof could not be used with the device key at ${JSON.stringify(conversationDeviceKeyPath())}. Reconnect with \`cotal_connect\`.`); }
     }
@@ -83,6 +87,11 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
         throw new Error(`agent-bearer: the user-auth service for space "${space}" is not running - restart it with \`cotal up\``);
       exchangeUrl = `${info.url}/exchange`;
       headers = { authorization: `Bearer ${info.cap}` };
+    }
+    if (accessMaterial) {
+      // This output is read from the connector's private child-process pipe, not an operator log.
+      process.stdout.write(`${JSON.stringify({ url: `${exchangeUrl}/access`, headers: { "content-type": "application/json", ...headers }, proof: { owner, actor, actorToken } })}\n`);
+      return;
     }
     const exchange = v["service-checked-channels"] === true ? exchangeServiceCheckedAgentToken : exchangeAgentToken;
     const token = await exchange({
@@ -124,6 +133,7 @@ export const agentBearerCommand: Command = {
     { name: "manager-call", type: "boolean", description: "mint a token bound to one manager instance" },
     { name: "manager-instance", type: "string", value: "<id>", description: "select the manager instance for --manager-call" },
     { name: "service-checked-channels", type: "boolean", description: "require issuer confirmation of the enrolled channel profile" },
+    { name: "channel-access-material", type: "boolean", description: "return private channel access request material to the connector" },
   ],
   // Every failure is one stderr sentence, never a stack: the seat surfaces the sentence. It exits 1,
   // or 2 for a rate limit.

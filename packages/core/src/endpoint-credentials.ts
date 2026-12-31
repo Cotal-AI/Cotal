@@ -14,6 +14,7 @@ import { armRenewal, jitteredBackoffMs, signInRetryMs } from "./renewal.js";
 import { credsClaims, credsFingerprint, credsRenewalDelayMs, idFromCreds } from "./identity.js";
 import { withDeadline } from "./deadline.js";
 import { requestSafeReconnect } from "./request-safe-reconnect.js";
+import { pendingEndpointReplies } from "./endpoint-reply-waits.js";
 import { reconnectWithServingOverlap } from "./renewal-overlap.js";
 import { userInboxConnId } from "./subject-grammar.js";
 import { drainAndClose } from "./connection-cleanup.js";
@@ -615,8 +616,8 @@ export class EndpointCredentials {
    * and adopted credential. Call again to retry. This does not tear down endpoint bindings.
    * A dropped connection that is being re-established carries no request, so it redials now
    * instead of after its backoff; the rebuild re-fetches a stale credential from the source. */
-  async refreshCredsRequestSafe(): Promise<void> {
-    if (this.identity.bearerSource) return this.refreshBearerRequestSafe();
+  async refreshCredsRequestSafe(adoptChannelAccess?: { isBusy: () => boolean; stillWidening: () => Promise<boolean>; holdNewCalls: () => void }): Promise<void> {
+    if (this.identity.bearerSource) return this.refreshBearerRequestSafe(adoptChannelAccess);
     if (!this.identity.credsSource) throw new Error("credential refresh requires a creds source");
     const nc = this.conn.nc;
     if (!nc && !this.lifecycle.stopped && (this.lifecycle.reconnecting || this.lifecycle.reestablishing)) return await this.reconnect();
@@ -630,13 +631,28 @@ export class EndpointCredentials {
     });
   }
 
-  private refreshBearerRequestSafe(): Promise<void> {
+  private refreshBearerRequestSafe(adoptChannelAccess?: Parameters<EndpointCredentials["refreshCredsRequestSafe"]>[0]): Promise<void> {
     return this.runBearerTxn(async () => {
       const nc = this.conn.nc;
       if (!nc || nc.isClosed() || this.lifecycle.stopped) throw new Error("credential refresh requires a running endpoint");
+      if (adoptChannelAccess && (adoptChannelAccess.isBusy() || !await adoptChannelAccess.stillWidening() || adoptChannelAccess.isBusy())) return;
+      const held = this.cred.currentBearer;
       await this.fetchBearer(false, true);
+      // The listing token includes the bearer expiry. A same-second exchange may still name the
+      // old listing for this connection name, whose permission rows are immutable.
+      if (adoptChannelAccess && held && this.cred.currentBearer &&
+          bearerExpiryMs(this.cred.currentBearer) === bearerExpiryMs(held)) return;
       if (this.conn.nc !== nc || this.lifecycle.stopped) throw new Error("endpoint connection changed during credential refresh");
-      await requestSafeReconnect(nc, () => this.conn.requestsAwaitingReply.get(nc)?.size ?? 0, { failOnAuthError: true });
+      if (adoptChannelAccess && (adoptChannelAccess.isBusy() || !await adoptChannelAccess.stillWidening() || adoptChannelAccess.isBusy())) return;
+      if (this.conn.nc !== nc || nc.isClosed() || this.lifecycle.stopped) return;
+      adoptChannelAccess?.holdNewCalls();
+      const countPending = () => {
+        if (!adoptChannelAccess) return this.conn.requestsAwaitingReply.get(nc)?.size ?? 0;
+        const pending = pendingEndpointReplies(this.conn, nc);
+        return pending.named.size + (pending.service?.size ?? 0) + Number(adoptChannelAccess.isBusy());
+      };
+      await requestSafeReconnect(nc, countPending, { failOnAuthError: true,
+        ...(adoptChannelAccess ? { drain: true, deadline: Date.now() + 5_000 } : {}) });
       if (this.conn.nc === nc && !this.lifecycle.stopped) this.armAuthExpiryReconnectFence(nc);
     });
   }

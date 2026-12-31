@@ -9,6 +9,7 @@ export { runningTimer, WaitBudget, type RunningTimer } from "./wait-budget.js";
 export { slowConnectWithin } from "./slow-connects.js";
 export * from "./local-consumer-custody.js";
 export * from "./subjects.js";
+export { decodeChannelGrantClaims } from "./channel-grants.js";
 export * from "./dm-address-fence.js";
 export * from "./endpoint-subjects.js";
 export * from "./digest-id.js";

@@ -45,6 +45,7 @@ import { AgentOwner } from "./agent-owner.js";
 import { receiveThrough, type LogicPort, type ManagerReply } from "./agent-port.js";
 import { holdLogicPort } from "./agent-port-held.js";
 import { canSessionAsk, sessionLiveRights, trackSessionCapabilities } from "./session-capabilities.js";
+import { trackChannelAccess } from "./channel-access-refresh.js";
 import type { EventPlanePort } from "./agent-owner-events.js";
 import {
   AUTOMATIC_QUEUE_STALL_MS,
@@ -288,7 +289,11 @@ export class MeshAgent extends EventEmitter {
 
   private watchEndpointConnection(): void {
     this.ep.on("error", (e: Error) => this.handleEndpointError(e));
-    trackSessionCapabilities(this, this.ep, () => this.managerCalls.clear());
+    const pauseRightsWatch = trackSessionCapabilities(this, this.ep, () => this.managerCalls.clear());
+    const argv = this.config.userAuth?.bearerCmd;
+    if (argv && pauseRightsWatch) {
+      trackChannelAccess(this, signal => this.execBearerCmd([...argv, "--channel-access-material"], signal, 12_000), pauseRightsWatch);
+    }
     this.ep.on("warning", (e: Error) => this.handleEndpointWarning(e));
     this.ep.on("stored-copies-full", (full: { limit: number }) => { this._storedCopiesFull++; this._storedCopiesLimit = full.limit; });
     // Neither a late bind after stop nor a duplicate edge may wake consumers.
