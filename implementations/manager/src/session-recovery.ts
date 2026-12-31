@@ -13,6 +13,7 @@ import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-sco
 import { EndingNote } from "@cotal-ai/seat";
 import { beginSeatEnding, bindSeatEnding, observedSeatEndAt, runEnding, seatEndingOf, stopSeatRun, type EndingLaunch } from "./seat-ending.js";
 import { launchEvidence } from "./runtime/stopped-processes.js";
+import { confirmReadyRun, type SessionObservation } from "./confirmed-run.js";
 import { writeSeatRecord } from "./resume.js";
 import { writeContinuityAssignment } from "./launch.js";
 import { formatRecoveryOutcome, recoverPreContinuationSession, type LegacyRecoveryContext, type RetainedSessionResult } from "./legacy-session-recovery.js";
@@ -46,6 +47,7 @@ export interface SessionRecoveryDeps {
   fullAccess: (connector: ExecutionConnector, launch: LaunchOpts) => Promise<true | undefined>;
   inlineSnapshotChange: (agent: ManagedAgent) => string | undefined;
   agentFor: (name: string) => ManagedAgent | undefined;
+  recoveryHost: () => Manager["sleepComponent"]["recoveryHost"];
   maintenanceState: () => "active" | "preserving" | "preserved";
   resolveConnector: (name: string) => Promise<ExecutionConnector>;
   runtimeFor: (kind?: string) => ExecutionRuntime;
@@ -74,6 +76,7 @@ export function sessionRecoveryDeps(m: Manager): SessionRecoveryDeps {
     fullAccess: (connector, launch) => decideFullAccess(m, connector, launch),
     inlineSnapshotChange: (agent) => m["inlineSnapshotChange"](agent),
     agentFor: (name) => m["agents"].get(name),
+    recoveryHost: () => m["sleepComponent"]["recoveryHost"],
     maintenanceState: () => m["maintenanceState"],
     resolveConnector: (name) => m["resolveConnector"](name),
     runtimeFor: (kind) => m["runtimeFor"](kind),
@@ -339,6 +342,19 @@ export class SessionRecovery {
     }
   }
 
+  private readonly sessionProofs = new WeakMap<AgentHandle, SessionObservation>();
+
+  /** A proof is consumed once, after the matching live record has been written. */
+  confirmRecordedRun(agent: ManagedAgent): void {
+    const proof = this.sessionProofs.get(agent.handle);
+    if (!proof) return;
+    this.sessionProofs.delete(agent.handle);
+    try {
+      if (this.deps.agentFor(agent.name) !== agent || this.deps.recoveryHost()?.soleManager(this.managerInstanceId) !== true) return;
+      confirmReadyRun(this.config.workspaceRoot, this.config.space, this.managerInstanceId, agent, proof);
+    } catch { /* The running seat stays usable. An uncertain observation gives no restart evidence. */ }
+  }
+
   async awaitRecoveredSession(
     a: ManagedAgent,
     expected: string,
@@ -350,12 +366,14 @@ export class SessionRecovery {
     // when a new query may start, as it always has.
     const deadline = budget ?? performance.now() + SESSION_PROOF_MS;
     let last = "control endpoint not ready";
+    const execution = this.deps.recoveryHost?.() && handle.workReference ? launchEvidence(handle) : undefined;
     while (performance.now() < deadline) {
       if (handle.status() === "exited") throw new Error("replacement process exited before reporting its session");
       if (control) {
         try {
           const reported = budget === undefined ? await controlSession(control) : await controlSessionBy(control, budget);
           if (reported !== expected) throw new Error(`replacement reported session ${reported}, expected ${expected}`);
+          if (execution) this.sessionProofs.set(handle, { sessionId: expected, execution });
           return;
         } catch (error) {
           last = rejectionText(error);
@@ -509,6 +527,7 @@ export class SessionRecovery {
         Object.assign(a.launch, authority?.access);
         restart.recovering = false;
         this.deps.refreshSeatRecord(a);
+        this.confirmRecordedRun(a);
         if (continueSession !== undefined)
           console.error(`! ${a.name}: recovered session ${continueSession} after crash (${restart.crashes.length}/${limit})`);
         else

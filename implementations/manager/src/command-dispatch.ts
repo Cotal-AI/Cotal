@@ -838,6 +838,8 @@ export class CommandDispatch {
     const target = [...this.agents.values()].find((a) => this.managedPrincipal(a) === callerId);
     if (!target) return { ok: false, error: `self-stop: caller ${callerId} is not a managed agent` };
     const graceful = args.graceful !== false;
+    const proved = this.parts.seatStop.stopSelfWithProof(target, graceful);
+    if (proved) return proved;
     const cause = { kind: "stopped-self" } as const;
     // A start this stop cut short has no other terminal.
     const endStart = (): void => { void this.parts.seatStop.cancelAgentGoal(target.name, graceful ? "graceful" : "terminate", cause); };

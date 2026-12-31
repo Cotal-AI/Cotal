@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { mock } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { opencodeConnector } from "@cotal-ai/connector-opencode";
@@ -28,7 +28,8 @@ import { createSuite, emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { endingState, printEndingEvidence, type EndingEvidence } from "./_restart-ending-evidence.js";
-import { bindSeatEnding, matchingSeatEnding, seatEndingOf } from "../src/seat-ending.js";
+import { bindSeatEnding, matchingSeatEnding, runEnding, seatEndingOf, type EndingLaunch } from "../src/seat-ending.js";
+import { endingBytes, readRunEnding } from "@cotal-ai/seat";
 import type { RecoveryHost } from "../src/restart-recovery.js";
 import { restartEnding } from "../src/restart-ending.js";
 import { readRestartSetting } from "../src/restart-setting.js";
@@ -76,7 +77,7 @@ const child = `
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 const o = JSON.parse(process.env.FIXTURE_LAUNCH);
-if (o.name.startsWith("restart-")) writeFileSync(o.state + ".starts", process.pid + "\\n", { flag: "a" });
+if (o.name.startsWith("restart-") || o.name === "ending-confirmed-run") writeFileSync(o.state + ".starts", process.pid + "\\n", { flag: "a" });
 const { CotalEndpoint } = await import(o.core);
 const { startControlServer } = await import(o.connectorCore);
 if (o.helper) {
@@ -112,7 +113,7 @@ const ep = new CotalEndpoint({space: o.space, servers: o.servers, creds: readFil
   card: {id: o.id, name: o.name, kind: "agent", meta: {"ai.cotal.manager.instance": process.env.COTAL_MANAGER_INSTANCE}}});
 ep.on("error", () => {});
 process.on("SIGTERM", async () => {
-  if (["ending-named-stop-cuts", "ending-unattended-keeper", "ending-held-keeper", "ending-locked-keeper", "ending-busy-keeper"].includes(o.name)) {
+  if (["ending-named-stop-cuts", "ending-unattended-keeper", "ending-held-keeper", "ending-locked-keeper", "ending-busy-keeper", "ending-slow-child"].includes(o.name)) {
     writeFileSync(o.state + ".signal", String(Date.now()));
     while (!existsSync(o.state + ".finish")) await delay(10);
   }
@@ -226,6 +227,12 @@ const recording: RuntimeProvider = { kind: "runtime", name: recordingRuntime, av
       const id = `work-${String(++recordedRuns).padStart(32, "0")}`;
       const record = (pid?: number) => (spec as ScopedLaunchSpec)[beforeWorkScopeLaunch]?.({ kind: recordingRuntime, id }, pid);
       record();
+      if (name === "ending-confirmed-run") {
+        const reservation = (spec as EndingLaunch)[runEnding];
+        assert.ok(reservation);
+        const row = readRunEnding(reservation.path);
+        assert.ok(row.recordDigest && !row.confirmed, "even a bound reservation precedes execution");
+      }
       startRecords.set(name, existsSync(recordPath(name)));
       if (failedStarts.delete(name)) throw new Error("the fixture could not start the process");
       const handle = pty.spawn(name, spec, cwd);
@@ -440,7 +447,7 @@ async function checkHeadlessHandover(manager: TestManager, root: string, tracked
   }
 }
 
-type RestartManager = (whileAway?: () => Promise<unknown>, runtime?: Runtime, host?: RecoveryHost) => Promise<TestManager>;
+type RestartManager = (whileAway?: () => Promise<unknown>, runtime?: Runtime, host?: RecoveryHost | "before-scan") => Promise<TestManager>;
 
 async function observeBoot<T>(startManager: () => Promise<T>): Promise<{ result: T; logs: string[] }> {
   const logs: string[] = [];
@@ -1746,7 +1753,7 @@ async function endingForcedSleepUnrecordable(fixture: EndingFixture): Promise<bo
 /** Real Manager restart and connector, with the boot change and the host observations modeled. */
 async function restartPlacement(fixture: EndingFixture,
   name: "restart-held" | "restart-same" | "restart-revoked" | "restart-off" | "restart-waiting" | "restart-unsaved" |
-    "restart-no-evidence" | "restart-interrupted" | "restart-waiting-stop",
+    "restart-no-evidence" | "restart-interrupted" | "restart-waiting-stop" | "restart-early-stop",
 ): Promise<boolean> {
   const { manager, root, space } = fixture;
   const first = await start(manager, root, name);
@@ -1763,7 +1770,7 @@ async function restartPlacement(fixture: EndingFixture,
   const starts = () => readFileSync(`${first.statePath}.starts`, "utf8").trim().split("\n").map(Number);
   assert.deepEqual(starts(), [first.agentPid]);
   let checks = 0, authorityChecks = 0, evidenceReads = 0;
-  let waitingForAuthority = name === "restart-waiting-stop";
+  let waitingForAuthority = name === "restart-waiting-stop" || name === "restart-early-stop";
   const home = join(root, `preferences-${uid}`);
   const setting = join(home, "daemon", "restart-recovery.json");
   if (name === "restart-off") {
@@ -1821,6 +1828,25 @@ async function restartPlacement(fixture: EndingFixture,
     await until(() => authorityChecks > 0 && saved()?.state === "waiting" ? true : undefined);
     assert.deepEqual(saved(), { state: "waiting", boot: bootIdentity(), claimed: false, childStarted: false });
     assert.deepEqual(starts(), [first.agentPid], "unreadable authority cannot start an agent");
+    if (name === "restart-early-stop") {
+      // A replacement Manager can answer for the sleeper before it has made any recovery decision.
+      const early = await fixture.restart(undefined, undefined, "before-scan");
+      assert.equal(early.row(name)?.status, "asleep");
+      assert.equal(early["sleepComponent"]["recoveryResults"].has(uid), false);
+      assert.equal(saved()?.state, "waiting");
+      const path = ending.target.path;
+      renameSync(path, `${path}.held`);
+      const stop = await early.sleep(name, undefined, { now: true }).finally(() => renameSync(`${path}.held`, path));
+      assert.ok(!stop.ok && stop.code === "unavailable", "Stop acknowledged before the first scan without a readable ending");
+      assert.equal(saved()?.state, "waiting");
+      const retry = await early.sleep(name, undefined, { now: true });
+      assert.ok(retry.ok, JSON.stringify(retry));
+      assert.equal(matchingSeatEnding(root, space, name, live.instanceId, uid)?.row.state, "requested");
+      const later = await nextManager();
+      await until(() => later["sleepComponent"]["recoveryResults"].get(uid)?.state === "not-started" ? true : undefined);
+      assert.deepEqual(starts(), [first.agentPid], "the accepted retry must prevent a later automatic start");
+      return later.row(name)?.status === "asleep";
+    }
     if (waitingForAuthority) {
       const state = () => matchingSeatEnding(root, space, name, live.instanceId, uid)?.row.state;
       const check = await successor.sleep(name, undefined, { check: true });
@@ -2416,6 +2442,112 @@ async function endingAsleepProcessStop(fixture: EndingFixture): Promise<boolean>
   } finally { signal.close(); }
 }
 
+async function confirmedExecution(fixture: EndingFixture): Promise<boolean> {
+  const { root, space } = fixture;
+  const manager = await fixture.restart(undefined, undefined, {
+    setting: () => "on", shutdownEvidence: async () => undefined, soleManager: () => true,
+    authorityStatus: async () => "available", permissionClear: () => true,
+    supportsRecoveryDelivery: () => true, waitUninterrupted: () => false,
+  });
+  const name = "ending-confirmed-run";
+  const { agent, statePath } = await endingAgent(fixture, name);
+  const live = readSeatRecord(root, space, name);
+  assert.ok(live?.state === "live" && live.launchProcess && live.launchWorkReference);
+  const match = matchingSeatEnding(root, space, name, live.instanceId, agent.lifecycleUid);
+  assert.ok(match?.row.confirmed && match.row.recordDigest);
+  assert.equal(match.row.confirmed.liveDigest, createHash("sha256").update(readFileSync(recordPath(name))).digest("hex"));
+  assert.equal(live.agent.launch.sessionId, agent.launch.sessionId);
+  assert.equal(live.launchProcess.start, defaultStartToken(live.launchProcess.pid));
+  const previous = { ...match.row, boot: differentBoot(match.row.boot) };
+  assert.equal(restartEnding(previous, previous), "end-not-explained", "a confirmed start does not prove a shutdown");
+  // Hold a real second observation across Stop, then deliver it too late.
+  assert.ok(agent.launch.sessionId);
+  await manager.endingSessionRecovery().awaitRecoveredSession(agent, agent.launch.sessionId);
+  const stopped = await manager.sleep(name, undefined, { now: true });
+  assert.ok(stopped.ok, JSON.stringify(stopped));
+  manager.endingSessionRecovery().confirmRecordedRun(agent);
+  const saved = readRunEnding(match.target.path);
+  assert.equal(saved.state, "requested");
+  assert.equal(saved.confirmed, undefined);
+  return readFileSync(`${statePath}.starts`, "utf8").trim() === String(live.launchProcess.pid);
+}
+
+async function stopWithAmbiguousAdoptedEnding({ manager, root, space, restart }: EndingFixture): Promise<boolean> {
+  const name = "adopted-ambiguous-ending", instanceId = manager["managerInstanceId"];
+  const hosted = createRuntime("pty", name, { space, managerInstanceId: instanceId });
+  useRuntime(manager, hosted);
+  const first = await start(manager, root, name);
+  const ending = seatEndingOf(manager.agent(name).handle), occurrence = processStartToken(first.agentPid);
+  assert.ok(ending && occurrence);
+  const next = await restart(async () => {
+    // The custodian needs its own file to accept the claim. Two matching files leave the Manager no unique target.
+    const match = matchingSeatEnding(root, space, name, instanceId, first.uid);
+    assert.equal(match?.target.runId, ending.runId);
+    const runId = mintLifecycleUid(), second = join(dirname(ending.path), `${runId}.json`);
+    const row = { ...readRunEnding(ending.path), runId };
+    writeFileSync(second, endingBytes(row), { mode: 0o600, flag: "wx" });
+    assert.deepEqual(readRunEnding(second), row);
+    assert.equal(matchingSeatEnding(root, space, name, instanceId, first.uid), undefined);
+  }, hosted, "before-scan");
+  const agent = next.agent(name);
+  assert.equal((await (agent.handle as Partial<SeatHandle>).custody?.())?.protocol, 2);
+  assert.equal(agent.handle.pid, first.pid);
+  assert.equal(agent.lifecycleUid, first.uid);
+  assert.equal(seatEndingOf(agent.handle), undefined);
+  const reply = await next.despawn(name, false);
+  assert.ok(!reply.ok && reply.code === "unavailable" && reply.outcome === "unknown" && /could not be saved/.test(reply.error ?? ""), JSON.stringify(reply));
+  await until(() => identityVerdict(first.agentPid, occurrence) === "gone" ? true : undefined);
+  return !next.agentRunning(name);
+}
+
+async function unconfirmedChildStop(fixture: EndingFixture): Promise<boolean> {
+  const manager = await fixture.restart(undefined, undefined, "before-scan");
+  const parent = await endingAgent(fixture, "ending-tree-parent");
+  const principal = manager.endingParent(parent.agent.name);
+  const child = await endingAgent(fixture, "ending-tree-child", principal);
+  const run = child.disk().endings.find(row => row.recordDigestMatches && row.state === "running");
+  const parentStart = processStartToken(parent.pid), childStart = processStartToken(child.pid);
+  assert.ok(run && parentStart && childStart);
+  const fd = openSync(join(fixture.root, run.file), "r+");
+  try {
+    assert.ok(lockExclusiveNb(fd));
+    const reply = await manager.opStopSelf(principal, { graceful: false });
+    assert.equal(identityVerdict(parent.pid, parentStart), "gone");
+    assert.equal(identityVerdict(child.pid, childStart), "gone");
+    assert.ok(!reply.ok && reply.outcome === "unknown", JSON.stringify(reply));
+    return /could not be saved/.test(reply.error ?? "");
+  } finally { closeSync(fd); }
+}
+
+async function stoppingChildEscalates(fixture: EndingFixture): Promise<boolean> {
+  const manager = await fixture.restart(undefined, undefined, "before-scan");
+  const parent = await endingAgent(fixture, "ending-slow-parent");
+  const principal = manager.endingParent(parent.agent.name);
+  const child = await endingAgent(fixture, "ending-slow-child", principal);
+  const occurrence = processStartToken(child.pid);
+  assert.ok(occurrence);
+  const graceful = manager.despawn(child.agent.name, true);
+  try {
+    await until(() => existsSync(`${child.statePath}.signal`) ? true : undefined);
+    assert.ok(child.agent.terminalizing && identityVerdict(child.pid, occurrence) === "live");
+    const signal = observeEndingSignal(child.disk, pid => Math.abs(pid) === child.pid);
+    const stop = mock.method(child.agent.handle, "stop");
+    try {
+      const reply = await manager.opStopSelf(principal, { graceful: false });
+      assert.equal(stop.mock.calls[0]?.arguments[0]?.graceful, false, "the parent must request a forced child stop before answering");
+      assert.ok(!reply.ok && reply.outcome === "unknown", JSON.stringify(reply));
+      // Linux joins the pending stop. Keep the child blocked and observe the signal through the runtime's grace period.
+      await graceful;
+      assert.equal(signal.first()?.signal, "SIGKILL");
+      assert.equal(existsSync(`${child.statePath}.finish`), false);
+      return identityVerdict(child.pid, occurrence) === "gone";
+    } finally { stop.mock.restore(); signal.close(); }
+  } finally {
+    writeFileSync(`${child.statePath}.finish`, "finish\n");
+    await graceful;
+  }
+}
+
 async function endingWriterCells(fixture: EndingFixture): Promise<void> {
   if (process.platform !== "linux") skipSuite("ending writer cells require the isolated Linux fixture");
   const suite = createSuite();
@@ -2435,6 +2567,7 @@ async function endingWriterCells(fixture: EndingFixture): Promise<void> {
     ["restart-held", "a permission hold arriving at placement wins over recovery", (f: EndingFixture) => restartPlacement(f, "restart-held")],
     ["restart-revoked", "a revocation arriving at placement wins over recovery", (f: EndingFixture) => restartPlacement(f, "restart-revoked")],
     ["restart-off", "turning recovery off during custody preparation prevents launch until explicit wake", (f: EndingFixture) => restartPlacement(f, "restart-off")],
+    ["restart-early-stop", "before the first scan an unreadable ending cannot confirm Stop", (f: EndingFixture) => restartPlacement(f, "restart-early-stop")],
     ["restart-waiting-stop", "a Stop while awaiting authority holds until explicit wake", (f: EndingFixture) => restartPlacement(f, "restart-waiting-stop")],
     ["restart-waiting", "a later boot continues an unclaimed wait after authority returns", (f: EndingFixture) => restartPlacement(f, "restart-waiting")],
     ["restart-no-evidence", "an unexplained end stays asleep when system evidence fails", (f: EndingFixture) => restartPlacement(f, "restart-no-evidence")],
@@ -2451,6 +2584,10 @@ async function endingWriterCells(fixture: EndingFixture): Promise<void> {
     ["same-boot", "a same-boot successor records the end it finds", endingSameBoot],
     ["retained-manager-stop", "a retained Manager stop saves requested before signalling", endingRetainedManagerStop],
     ["asleep-process-stop", "stopping a remaining asleep process saves requested before signalling", endingAsleepProcessStop],
+    ["confirmed-run", "only a proved conversation and current process confirm a run", confirmedExecution],
+    ["tree-unsaved", "a parent Stop cannot confirm an unsaved child Stop", unconfirmedChildStop],
+    ["tree-escalation", "a parent Stop escalates a slow child Stop without claiming confirmation", stoppingChildEscalates],
+    ["adopted-unsaved", "an adopted process stops but ambiguous endings cannot prove cancellation", stopWithAmbiguousAdoptedEnding],
   ] as const;
   const selected = process.argv.find((arg) => arg.startsWith("--cell="))?.slice("--cell=".length);
   assert.ok(selected === undefined || cells.some(([name]) => name === selected), `unknown Manager ending cell: ${selected}`);
@@ -2479,7 +2616,7 @@ async function main(): Promise<void> {
     await whileAway?.();
     manager = new TestManager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
     if (runtime) useRuntime(manager, runtime);
-    if (host) Object.assign(manager["sleepComponent"], { claimWake: lockWake, recoveryHost: host });
+    if (host) Object.assign(manager["sleepComponent"], { claimWake: lockWake, recoveryHost: host === "before-scan" ? undefined : host });
     await manager.start();
     return manager;
   };

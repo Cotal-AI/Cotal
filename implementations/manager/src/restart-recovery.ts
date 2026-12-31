@@ -25,12 +25,14 @@ export type RecoveryResult = { state: "started" | "unknown" } | { state: "not-st
 const refusal = (reason: Reason): RecoveryResult => ({ state: "not-started", reason });
 
 /** Called under seat serialization, including before the first recovery round starts. */
-export function stopWaitingRecovery(root: string, record: AsleepSeatRecord, result?: RecoveryResult | { state: "waiting" }): boolean {
+export function stopWaitingRecovery(root: string, record: AsleepSeatRecord, verifiesStops: boolean): boolean {
   if (record.stopped?.reason !== "host-restarted") return true;
   const { space, name, identity } = record.agent;
   const match = matchingSeatEnding(root, space, name, record.instanceId, identity.lifecycleUid);
-  if (!match) return result?.state !== "waiting";
-  return match.row.recovery?.state !== "waiting" || EndingNote.requested(match.target, "sleep").confirmed;
+  // Before the scan there is no in-memory result, even if an earlier Manager saved a wait.
+  if (!match) return !verifiesStops;
+  if (!verifiesStops && match.row.recovery?.state !== "waiting") return true;
+  return EndingNote.requested(match.target, "sleep").confirmed;
 }
 
 function hostRefusal(host: RecoveryHost, record: AsleepSeatRecord): Reason | undefined {

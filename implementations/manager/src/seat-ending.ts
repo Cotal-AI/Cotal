@@ -23,9 +23,11 @@ export function trackSeatEnding(handle: AgentHandle, target: RunEndingTarget | u
   handleEndings.set(handle, target);
   try {
     const start = defaultStartToken(process.pid);
-    if (start) updateRunEnding(target, (row) => ({ ...row, manager: {
-      pid: process.pid, start, processBound: hasProcessBoundEnding(handle) || (handle.kind === "pty" && !handle.release),
-    } }));
+    if (start) updateRunEnding(target, (row) => ({ ...row,
+      // Taking custody does not prove that the earlier Manager saw this execution.
+      confirmed: undefined,
+      manager: { pid: process.pid, start, processBound: hasProcessBoundEnding(handle) || (handle.kind === "pty" && !handle.release) },
+    }));
   } catch { /* An observer without a current process occurrence leaves the run alone. */ }
 }
 
@@ -147,7 +149,7 @@ export function bindSeatEnding(
           seat.stopped?.reason === "host-restarted") {
         return { ...row, recordDigest, recovery: { state: "waiting", boot: initialRecoveryBoot, claimed: false, childStarted: false } };
       }
-      return { ...row, recordDigest };
+      return { ...row, recordDigest, confirmed: row.recordDigest === recordDigest ? row.confirmed : undefined };
     });
   } catch { /* A missing or mismatched digest cannot permit automatic recovery. */ }
 }
@@ -170,7 +172,7 @@ export function matchingSeatEnding(root: string, space: string, name: string, in
         if (row.recordDigest === recordDigest && row.host === host && row.instanceId === instanceId &&
             row.lifecycleUid === lifecycleUid && entry === `${row.runId}.json`)
           matches.push({ target: { path, runId: row.runId }, row });
-      } catch { /* An unreadable or damaged file grants no recovery. */ }
+      } catch { return; } // A second matching run cannot be ruled out.
     }
     if (matches.length === 1) return matches[0];
   } catch { /* No readable ending state for this run. */ }
