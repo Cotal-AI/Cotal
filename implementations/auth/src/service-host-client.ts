@@ -9,7 +9,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { canonicalJson, mkSecretDir, writeSecretFileCreateOnly, type EpCapability, type ServicePrincipal } from "@cotal-ai/core";
+import { canonicalJson, mkSecretDir, quotedServiceDescription, writeSecretFileCreateOnly, type EpCapability, type ServicePrincipal } from "@cotal-ai/core";
 import { CommandFailure, findMesh, homeCotalDir, probeLiveness } from "@cotal-ai/workspace";
 import { parseServiceHostResult, type ServiceCallerGrant, type ServiceHostInputs, type ServiceHostOperation, type ServiceHostResult } from "./service-host-contract.js";
 import { SERVICE_ENDPOINT_HOST_PATH } from "./service-endpoint-authority.js";
@@ -30,6 +30,13 @@ export type ServiceEndpointValues = { owner?: string; claim?: string; "caller-ce
  *  under, the host's answer, and why nothing was sent when the answer is a read that made the
  *  request unnecessary. */
 interface ServiceEndpointCall { request: string; subject: string; requestId?: string; answer: ServiceHostResult; note?: string }
+
+/** What a proposed service says about itself, as the person who decides reads it: its name, then its words in quotation marks. */
+export function proposalWords(answer: ServiceHostResult): string[] {
+  const proposal = answer.operation === "proposal-read" && answer.state === "present" ? answer.record.value : undefined;
+  const words = proposal && "commands" in proposal ? quotedServiceDescription(proposal.endpoint, proposal) : undefined;
+  return words === undefined ? [] : [words];
+}
 
 /** An effectful host request as this root sent it, kept so a later run can send the same bytes
  *  under the same id. The host replays an identical request and answers `conflict` to a different
