@@ -17,11 +17,12 @@
  *  R10 a failed record write on the service-endpoint arm is a signed deny and nothing is admitted;
  *  R11 the bind check refuses a broker below NATS 2.12 and accepts 2.12.0 (per-key TTL needs 2.12);
  *  R12 the key's TTL follows the JWT's own exp, for a user credential and for a service one;
- *  M1 what the sealed scan returns for an expired, a purged and a deleted conn. row (printed as M1 lines);
+ *  M1 what the sealed scan returns for an expired, a purged and a deleted conn. row (printed as M1 lines), and that
+ *     a purge marker written with a TTL of its own, as the natkey and session walks write it, expires to nothing;
  *  R13 the service callout writer's own credential writes the four-token record and is refused outside it;
  *  R14 listing one credential: an expired row is skipped; a DEL or a PURGE marker, a one-segment tail and
- *      a long tail whose last pair is no serverId.cid throw; a MaxAge reason on a non-empty body and an
- *      unknown marker reason throw; a longer dotted credential is skipped; a foreign-space scanner is refused;
+ *      a long tail whose last pair is no serverId.cid throw; a MaxAge reason on a non-empty body or
+ *      beside a KV operation and an unknown marker reason throw; a longer dotted credential is skipped; a foreign-space scanner is refused;
  *  R15 a callout replica's store bind is refused on an auth stream whose allow_msg_ttl is off; the broker never reports it absent.
  *
  * The `hook` around plane.recordIssuance is instrumentation: it observes or pre-seeds around the
@@ -319,13 +320,16 @@ try {
     try { return { targets: await listConnectionRecords(scanner, f.uid, f.credid, space), error: undefined }; }
     catch (e) { return { targets: undefined, error: e instanceof Error ? e.message : String(e) }; }
   };
-  const fe = family(), fd = family(), fp = family();
+  const fe = family(), fd = family(), fp = family(), ft = family();
   const expKey = connectionRecordKey(fe.uid, fe.credid, z.serverId, 7001), liveKey = connectionRecordKey(fe.uid, fe.credid, z.serverId, 7002);
   const delKey = connectionRecordKey(fd.uid, fd.credid, z.serverId, 7003), purKey = connectionRecordKey(fp.uid, fp.credid, z.serverId, 7004);
   await kv.create(expKey, BODY1, "1s");
   await kv.create(liveKey, BODY1, "600s");
   await kv.create(delKey, BODY1); await kv.delete(delKey);
   await kv.create(purKey, BODY1); await kv.purge(purKey);
+  const ttlPurKey = connectionRecordKey(ft.uid, ft.credid, z.serverId, 7005);
+  await kv.create(ttlPurKey, BODY1); await kv.purge(ttlPurKey, { ttl: "2s" });
+  const ttlPurged = await headersOf(ttlPurKey);
   let expHeaders: HeaderRows | undefined;
   for (let i = 0; i < 30; i++) {
     expHeaders = await headersOf(expKey);
@@ -343,6 +347,15 @@ try {
   check("M1 the expiry marker names its cause in Nats-Marker-Reason", header(expHeaders, "Nats-Marker-Reason") === "MaxAge", expHeaders);
   check("M1 a kv.purge marker is KV-Operation PURGE and its reason is not MaxAge", header(purHeaders, "KV-Operation") === "PURGE" && header(purHeaders, "Nats-Marker-Reason") !== "MaxAge", purHeaders);
   check("M1 a kv.delete marker is KV-Operation DEL and its reason is not MaxAge", header(delHeaders, "KV-Operation") === "DEL" && header(delHeaders, "Nats-Marker-Reason") !== "MaxAge", delHeaders);
+
+  let ttlPurgedLater = ttlPurged;
+  for (let i = 0; i < 30 && ttlPurgedLater !== undefined && header(ttlPurgedLater, "KV-Operation"); i++) {
+    await wait(500);
+    ttlPurgedLater = await headersOf(ttlPurKey);
+  }
+  const ttlPurScan = await printScan("purge marker with a TTL, after it", ft);
+  check("M1 a purge marker written with a TTL is there first and expires to nothing, with no MaxAge entry",
+    header(ttlPurged, "KV-Operation") === "PURGE" && ttlPurgedLater === undefined && ttlPurScan.length === 0, { ttlPurged, ttlPurgedLater, ttlPurScan });
 
   const expired = await listing(fe);
   check("R14 listing skips an expired row and returns the live one", JSON.stringify(expired.targets) === JSON.stringify([{ serverId: z.serverId, cid: 7002 }]), expired);
@@ -366,16 +379,20 @@ try {
   check("R14 a one-segment tail throws", oneSegment.error !== undefined, oneSegment);
   check("R14 a three-segment tail whose last pair is not a serverId.cid throws", badPair.error !== undefined, badPair);
   const setupJs = jetstream(setup.nc);
-  const forgedRow = async (cid: number, reason: string): Promise<Family> => {
+  const forgedRow = async (cid: number, reason: string, body = BODY1, op?: string): Promise<Family> => {
     const f = family(), hdr = headers();
     hdr.set("Nats-Marker-Reason", reason);
-    await setupJs.publish(`$KV.${epAuthBucket(space)}.${connectionRecordKey(f.uid, f.credid, z.serverId, cid)}`, BODY1, { headers: hdr });
+    if (op) hdr.set("KV-Operation", op);
+    await setupJs.publish(`$KV.${epAuthBucket(space)}.${connectionRecordKey(f.uid, f.credid, z.serverId, cid)}`, body, { headers: hdr });
     return f;
   };
   const fm = await forgedRow(7301, "MaxAge"), fo = await forgedRow(7302, "Bogus");
   const forgedMaxAge = await listing(fm), forgedOther = await listing(fo);
   await printListing("forged MaxAge row", fm, forgedMaxAge); await printListing("forged unknown reason row", fo, forgedOther);
   check("R14 a MaxAge marker reason on a non-empty body throws, naming the empty marker it is not", forgedMaxAge.error?.includes("not an empty marker") === true, forgedMaxAge);
+  const fk = await forgedRow(7303, "MaxAge", new Uint8Array(), "PURGE"), forgedOp = await listing(fk);
+  await printListing("forged MaxAge row with an operation", fk, forgedOp);
+  check("R14 an empty MaxAge marker that also names a KV operation throws", forgedOp.error?.includes("not an empty marker") === true, forgedOp);
   check("R14 an unknown marker reason throws, naming it", forgedOther.error?.includes("marker reason \"Bogus\"") === true, forgedOther);
 
   // ---- R11: the bind check refuses a broker below NATS 2.12 and accepts 2.12.0 ----
