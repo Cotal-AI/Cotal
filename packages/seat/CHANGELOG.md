@@ -1,5 +1,13 @@
 # @cotal-ai/seat
 
+## 0.256.0
+
+### Patch Changes
+
+- d23ab25: The restart recovery code distinguishes a launch reservation from a running agent that proved its conversation. A confirmed Stop must stay in effect after a restart. Automatic recovery remains off.
+- c110988: On Linux, `journalctl --user --unit cotal-daemon.service` shows what the background service writes for as long as it runs. The service moves to its own copy of the program when it starts, and its lines stopped there. The journal gets the same text as the service's own log, with the time in front and sign-in tokens replaced.
+- bfb3a68: `cotal manager seats` no longer says that a seat runs in another container when the seat's socket gave no clear answer. It says that the seat may run there, and keeps it as before.
+
 ## 0.255.1
 
 ### Patch Changes

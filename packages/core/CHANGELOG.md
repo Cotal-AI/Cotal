@@ -1,5 +1,15 @@
 # @cotal-ai/core
 
+## 0.256.0
+
+### Minor Changes
+
+- 6c545ae: OpenCode refuses a new agent whose persona or launch options carry `launchOptions.permissions`, on every way of starting one, and names the `launchOptions.permission` map to use instead. OpenCode ignored that list, so the rule in it was never in force. An agent that already has a record still wakes, resumes and recovers. The Manager then says in its log and on the agent's row that the rule is not in force. `cotal ps` shows every startup notice as `startup notice`, the idle-wake notice included, which it showed as `no idle wake` before. An inline manifest launch that is refused for its owner leaves the saved launch file of that run as it was.
+
+### Patch Changes
+
+- e467639: An agent that starts while its connection keeps breaking can miss the posts its channels already had. The next `cotal_inbox` reply now names those channels and points to `cotal_history`. Before, only the connector's log said it. `@cotal-ai/core` exports `EarlierPostsUnreadError`, which the endpoint emits as `error` in that case.
+
 ## 0.255.1
 
 No changes in this release.

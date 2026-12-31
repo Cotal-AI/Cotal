@@ -1,5 +1,43 @@
 # cotal-ai
 
+## 0.256.0
+
+### Patch Changes
+
+- b7568ae: Cotal Desktop says on Windows why agents can't run the Codex inside the ChatGPT desktop app: Windows doesn't let other programs start it. Install Codex in Agent apps instead.
+- 71dd86c: Every `cotal` command starts a little faster when Cotal was installed with npm on Linux or macOS. The check of its files before each start reads them with less work. It covers the same files as before.
+- c110988: On Linux, `journalctl --user --unit cotal-daemon.service` shows what the background service writes for as long as it runs. The service moves to its own copy of the program when it starts, and its lines stopped there. The journal gets the same text as the service's own log, with the time in front and sign-in tokens replaced.
+- ce071ee: Linux app: while an automatic update finished, an open window could say for up to a minute that Cotal couldn't confirm the new version, although it already ran. The window now looks at the update as soon as the background service has switched, and then asks you to quit and open the app again.
+- acb5015: On Windows, the `.msi` installer can be built for versions from 0.256.0 on. Windows Installer can't hold these versions, so the list of installed apps shows its own number for an `.msi` installation: 0.255.100 for 0.256.0. The app and the `cotal` command still show the real version. The `.exe` installer is unchanged.
+- e57143d: On Linux, Cotal removes its private copies of older versions once nothing uses them any more. The background service keeps a full copy of every version that it runs, about 200 to 300 MB each, and none of them was ever removed. Now the service looks at them once a day. A copy goes when its version was replaced more than seven days ago and no program, agent, open chat, start line or setup of an agent app uses it. The version that an update can go back to always stays. The service's log says what was removed, and what stays and why.
+- 0e32072: An agent's sign-in renewal needs about half the computing time after an update. `cotal agent-bearer` read and checked every file of the installed version at each start. It now compares the names of all files, checks each file that is no module, and checks a module when Node loads it. With Node older than 22.15 it still checks every file at the start, as every other command does.
+- f537a7a: On Linux, Cotal Desktop names the agents that keep running before you restart the background service, and warns only about the others.
+- 9a8970b: A Manager can still start agents after Cotal was updated more than once while it ran. The files of its version were removed after the second update when it had not started an agent yet, and `cotal spawn` then failed with "no such file or directory". They now stay until the Manager ends. A Manager that was started by an earlier version of Cotal needs one restart: `cotal down`, then `cotal up`.
+- Updated dependencies [a63b09c]
+- Updated dependencies [cf07aed]
+- Updated dependencies [d23ab25]
+- Updated dependencies [c110988]
+- Updated dependencies [6c545ae]
+- Updated dependencies [d755553]
+- Updated dependencies [9a8970b]
+- Updated dependencies [3c93081]
+- Updated dependencies [e467639]
+- Updated dependencies [8322e52]
+- Updated dependencies [bfb3a68]
+- Updated dependencies [0e477c1]
+- Updated dependencies [5f516a9]
+  - @cotal-ai/manager@0.256.0
+  - @cotal-ai/workspace@0.256.0
+  - @cotal-ai/seat@0.256.0
+  - @cotal-ai/core@0.256.0
+  - @cotal-ai/connector-core@0.256.0
+  - @cotal-ai/cli@0.256.0
+  - @cotal-ai/auth@0.256.0
+  - @cotal-ai/delivery@0.256.0
+  - @cotal-ai/runtime@0.256.0
+  - @cotal-ai/registry@0.256.0
+  - @cotal-ai/owner-session@0.256.0
+
 ## 0.255.1
 
 ### Patch Changes

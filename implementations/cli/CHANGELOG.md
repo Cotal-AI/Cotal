@@ -1,5 +1,25 @@
 # @cotal-ai/cli
 
+## 0.256.0
+
+### Minor Changes
+
+- 6c545ae: OpenCode refuses a new agent whose persona or launch options carry `launchOptions.permissions`, on every way of starting one, and names the `launchOptions.permission` map to use instead. OpenCode ignored that list, so the rule in it was never in force. An agent that already has a record still wakes, resumes and recovers. The Manager then says in its log and on the agent's row that the rule is not in force. `cotal ps` shows every startup notice as `startup notice`, the idle-wake notice included, which it showed as `no idle wake` before. An inline manifest launch that is refused for its owner leaves the saved launch file of that run as it was.
+
+### Patch Changes
+
+- Updated dependencies [cf07aed]
+- Updated dependencies [d23ab25]
+- Updated dependencies [c110988]
+- Updated dependencies [6c545ae]
+- Updated dependencies [9a8970b]
+- Updated dependencies [e467639]
+- Updated dependencies [bfb3a68]
+  - @cotal-ai/workspace@0.256.0
+  - @cotal-ai/seat@0.256.0
+  - @cotal-ai/core@0.256.0
+  - @cotal-ai/owner-session@0.256.0
+
 ## 0.255.1
 
 ### Patch Changes
