@@ -81,6 +81,8 @@ export interface RepairStep {
   readonly disconnected?: true;
   readonly finishDisconnect?: true;
   readonly damagedServiceIdentity?: true;
+  /** The registration is the one of this computer's agent host in `space`, which the space refused without a reason. */
+  readonly refusedHost?: true;
   /** The connectors step, narrowed to one account: one of that account's own spaces stopped on connector setup,
    *  so a request from it may run the step. Present only in a plan narrowed by `scopePlan`. */
   readonly ownFailure?: true;
@@ -443,6 +445,15 @@ function spacesStep(status: DaemonStatus | undefined): RepairStep[] {
   return waiting.length ? waiting : [{ step: "spaces", outcome: "ok", found: "Every space on this computer is running." }];
 }
 
+/** One step for each space that refused this computer's agent host without a reason. It asks with the registration there is first, so it does
+ *  what a start does too, and it comes before the starts. A space of `others` has a registration to repair before that. */
+const refusedHostSteps = (status: DaemonStatus | undefined, others: ReadonlySet<string>): RepairStep[] => (status?.managers ?? [])
+  .filter(manager => manager.state === "refused" && manager.refusedInstance !== undefined && manager.registrationCleanup === undefined && !others.has(manager.space)
+    && (manager.hostingIntent === true || wantedByAccount(manager, status!.account)))
+  .map(({ space }) => ({ step: "service-registration", outcome: "fix", consent: "replace-service-registration", refusedHost: true, space,
+    found: `${space} refused this computer's registration.`,
+    change: "Register this computer again. If the space accepts it, agents that still run from the old registration stop." }));
+
 /** Disconnect's refusal when the cleanup record names an older instance than the current one. */
 const staleCleanup = (manager: HostedManager): boolean => manager.startupFailure === "manager-cleanup-repair-required"
   || /Manager cleanup identity differs from its recorded instance/.test(`${manager.reason ?? ""} ${manager.lastRefusal ?? ""}`);
@@ -509,8 +520,8 @@ function digestRows(steps: readonly RepairStep[]): readonly RepairStep[] {
 
 function digestOf(steps: readonly RepairStep[], recordDigest?: string): string {
   return createHash("sha256").update(JSON.stringify(digestRows(steps).map(row => {
-    const { step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, access } = row;
-    return { step, outcome, consent, owner, removed: row.removed, agents, agentsUnknown, keepsAgents: row.keepsAgents, resumesMove: row.resumesMove, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, access, accessIdentity: cleanupAccess.get(row)?.planned.identity };
+    const { step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, refusedHost, access } = row;
+    return { step, outcome, consent, owner, removed: row.removed, agents, agentsUnknown, keepsAgents: row.keepsAgents, resumesMove: row.resumesMove, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, refusedHost, access, accessIdentity: cleanupAccess.get(row)?.planned.identity };
   }))).update(recordDigest ?? "").digest("hex");
 }
 
@@ -566,8 +577,9 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
     step: "space-reconnect", outcome: "fix", space,
     found: "This space won't reconnect by itself after a restart, because Cotal couldn't save that.", change: "Make this space reconnect after a restart.",
   }));
-  const steps = [owner, runningStep(status, version, owner, probe.brokenNode), appsStep(status), connectorsStep(status), ...spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
-  for (const { space, damaged } of owner.consent === "takeover" ? [] : status?.serviceIdentityRepair ?? []) {
+  const services = owner.consent === "takeover" ? [] : status?.serviceIdentityRepair ?? [];
+  const steps = [owner, runningStep(status, version, owner, probe.brokenNode), appsStep(status), connectorsStep(status), ...owner.consent === "takeover" ? [] : refusedHostSteps(status, new Set(services.map(({ space }) => space))), ...spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
+  for (const { space, damaged } of services) {
     if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;
     steps.push({ step: "service-registration", outcome: "fix", consent: "replace-service-registration", space,
       ...(damaged ? { damagedServiceIdentity: true as const } : {}),
@@ -707,6 +719,7 @@ export async function runSteps(steps: readonly RepairStep[], fix: (step: RepairS
   return done;
 }
 
+const listed = (items: readonly string[]): string => new Intl.ListFormat("en", { type: "conjunction" }).format(items);
 /** The spaces fix: start the spaces the plan named that still need it, and report each one's real result.
  *  A space that stays stopped fails the step, naming what the agent host said. */
 export async function startSpaces(step: RepairStep, read: () => Promise<DaemonStatus | undefined>, start: (space: string) => Promise<HostedManager | DaemonStatus>): Promise<string> {
@@ -717,17 +730,19 @@ export async function startSpaces(step: RepairStep, read: () => Promise<DaemonSt
     const view = await start(manager.space) as HostedManager;
     if (view.state === "answering") started.push(manager.space);
     else if (view.state === "starting") starting.push(manager.space);
-    else stopped.push({ space: manager.space, reason: view.reason ?? view.lastRefusal ?? "it did not answer" });
+    else stopped.push({ space: manager.space, reason: whyStopped(view) });
   }
-  const list = (items: readonly string[]) => new Intl.ListFormat("en", { type: "conjunction" }).format(items);
   const done = [
-    started.length ? `${list(started)} ${started.length === 1 ? "was" : "were"} started again.` : "",
-    starting.length ? `${list(starting)} ${starting.length === 1 ? "is" : "are"} starting again.` : "",
+    started.length ? `${listed(started)} ${started.length === 1 ? "was" : "were"} started again.` : "",
+    starting.length ? `${listed(starting)} ${starting.length === 1 ? "is" : "are"} starting again.` : "",
   ].filter(Boolean).join(" ");
   if (!stopped.length) return done || "Nothing needed to start.";
-  const failure = new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${done ? `${done} ` : ""}${list(stopped.map(item => item.space))} did not start: ${stopped.map(item => item.reason).join("; ")}`.slice(0, 1500), { native: { code: "SPACE_NOT_STARTED", detail: { spaces: stopped.map(item => item.space) } } });
-  throw failure;
+  throw notStarted(stopped, done);
 }
+
+const notStarted = (stopped: readonly { space: string; reason: string }[], done = ""): CommandFailure => new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE",
+  `${done ? `${done} ` : ""}${listed(stopped.map(item => item.space))} did not start: ${stopped.map(item => item.reason).join("; ")}`.slice(0, 1500), { native: { code: "SPACE_NOT_STARTED", detail: { spaces: stopped.map(item => item.space) } } });
+const whyStopped = (manager: HostedManager): string => manager.reason ?? manager.lastRefusal ?? "it did not answer";
 
 /** Run the plan the person approved. Refuses when the computer changed since that plan. */
 export async function applyRepair(opts: RepairOptions & { readonly digest: string; readonly consent: readonly RepairConsent[]; readonly throwOnFailure?: boolean; readonly onFailure?: (error: unknown) => void; readonly scope?: RepairScope }): Promise<RepairResult> {
@@ -879,6 +894,12 @@ async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, sc
     if (repair.state === "removed-unfinished") throw new StaleCleanupRefusal("unfinished", repair.detail, repair.left);
     if ("reason" in repair && repair.reason) throw new StaleCleanupRefusal(repair.reason, repair.message);
     return step.finishDisconnect && repair.state === "removed" ? `${step.space} is removed from this computer.` : repair.message;
+  }
+  if (step.refusedHost) {
+    const host = await managerViaDaemon(opts, { op: "register", space: step.space!, repair: true }) as HostedManager;
+    if (host.state === "answering") return `This computer is connected to ${step.space} again.`;
+    if (host.state === "starting" || host.state === "restarting") return `This computer is still connecting to ${step.space}.`;
+    throw notStarted([{ space: step.space!, reason: whyStopped(host) }]);
   }
   if (step.step === "service-registration") {
     const reply = await registerViaDaemon({ ...opts, space: step.space!, repair: true });

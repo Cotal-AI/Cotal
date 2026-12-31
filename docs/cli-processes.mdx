@@ -892,7 +892,8 @@ Five kinds of step ask first, and `--apply` refuses `LIFECYCLE_BLOCKED` with cau
 `CONSENT_REQUIRED` until they are approved: `takeover` (moving the service from another
 installation), `start-stopped` (starting a service that is not running, which the person may have
 stopped), `remove-old-registration`, `replace-service-registration` (closing this computer's old
-registration request and sending a new one, which the space owner approves again) and
+registration request and sending a new one, which the space owner approves again, or asking a space
+for a new registration when it refused this computer's Manager without a reason) and
 `fix-file-access` (giving your account access again to a file or folder of Cotal's that finishing an
 earlier sign-out needs). For `fix-file-access` the plan names the item and its access before and
 after, for example `0200 becomes 0600`. `--yes` approves every one of them in the plan. The spaces step starts only the
@@ -1018,6 +1019,14 @@ saying the old registration was removed and what is left. Any other answer keeps
 current instance. The daemon request is `manager-repair-cleanup {space}`.
 
 A cleanup record can name no instance when its Manager never reached its first request. Disconnect then takes the instance from the Manager identity file, or from the instance the background service holds for that Manager, and asks the space to remove that registration under the same guard.
+
+When a space refuses this computer's Manager with 403 and gives no reason, the plan offers to register the
+computer again. It asks with the registration this computer has first. If the space refuses that again, a
+new Manager identity asks once, and the space decides as for any first registration. If it accepts, agents
+that still run from the old registration stop, the new identity is saved and the old registration is
+removed. If it refuses, nothing on this computer changes and the space owner has to help. No agent, chat or
+key of the old registration comes back. Without this step no start replaces a refused registration, unless
+the space says that the instance was ended.
 
 The desktop app asks for the same plan when the service reports a problem, a change of it fails or a space's row
 needs it, and asking changes nothing. It shows what was found and one button that names the change, such as
@@ -1560,8 +1569,10 @@ first attempt or `--wait 0` stops at pending approval. When approval arrives dur
 state follows the waiting line. A refusal before connect emits no connect line.
 When the space refuses the Manager with HTTP 403, setup and status show its reason and a next step.
 A missing `supervise` scope says to ask the space owner for it. A Manager registered to another
-member of the space says to sign in with the account that registered it. Any other 403, and any 403
-from a host too old to say why, says to ask the space owner to help with the refusal.
+member of the space says to sign in with the account that registered it. A 403 without a reason, as from
+a host too old to say why, offers to register this computer again, and status carries the refused instance
+as `refusedInstance`. Any other 403, and one that refused the new registration too, says to ask the space
+owner to help with the refusal.
 
 The daemon supervises each Manager as a separate child, restarts it with bounded backoff after a
 crash, and resumes recorded hosting intents after its own restart. A child that exits while a

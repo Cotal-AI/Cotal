@@ -421,8 +421,10 @@ export interface MachineManagerControl {
   readonly beforeIdentityCreate?: () => void;
   /** The space ended this Manager's instance with the person's access. Runs while the identity file still names it. */
   readonly identityEnded?: () => Promise<void>;
-  /** The identity file names the new instance, which hasn't asked for anything yet. */
+  /** The identity file names the new instance. */
   readonly identityReplaced?: () => Promise<void>;
+  /** Whether a new instance asks after this refusal, because the person chose to register this computer again. */
+  readonly identityAsksAnew?: (error: unknown) => boolean;
 }
 
 /** The machine daemon's private composition path can supply its same-user PATH reader. */
@@ -521,10 +523,10 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
           return provider.managerServiceAuthority!({ ...startCall, request: remoteManagerAuthorityRequest(identity, "cli", "prepare"), signedInAs: (keys, server) => { account = keys; accountServer = server; } });
         },
         ended: async () => {
-          console.error("Your access to this space was renewed. This computer registers as a new Manager.");
+          console.error("This space doesn't take this computer's earlier registration. The computer registers as a new Manager.");
           await control?.identityEnded?.();
         },
-        replaced: control?.identityReplaced,
+        replaced: control?.identityReplaced, asksAnew: control?.identityAsksAnew,
       });
       const { state } = started;
       let { material } = started;

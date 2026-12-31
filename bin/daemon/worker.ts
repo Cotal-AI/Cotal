@@ -18,7 +18,7 @@ import { HostedWorkflowsActive } from "./manager-children.js";
 import { daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
 import { updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { writeDirectory } from "./write-observation.js";
-import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest, startInTurn, takeBackSpace } from "./service-request.js";
+import { registerHostAgain, serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest, startInTurn, takeBackSpace } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
 import { SwitchUnknown } from "./space-switch.js";
 import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
@@ -294,10 +294,12 @@ function identityRequests({ machineHome, services, counters, notifyStatusWatcher
   };
 }
 
-function serviceRequests({ machineHome, services, diskFull, counters, notifyStatusWatchers, managers, reconciler, account, observeRequest }: WorkerRequestDependencies) {
+function serviceRequests({ machineHome, services, diskFull, counters, notifyStatusWatchers, managers, reconciler, account, status, observeRequest }: WorkerRequestDependencies) {
   const observeDiskFull = diskFull.observe;
   const serviceDeps = { home: machineHome, services, managers, account, reconciler, observeDiskFull };
-  return (req: ServiceRequest, write: WorkerConnection["write"], replyTask: WorkerConnection["replyTask"], managerResult: RunManagerResult): void => {
+  const staysRemoved = (space: string) => reconciler.view().some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && account.status().mode === "account")));
+  return (req: ServiceRequest, connection: WorkerConnection, managerResult: RunManagerResult): void => {
+    const { write, replyTask } = connection;
     if (req.op === "connect-check") {
       const check: Promise<ConnectCheckResult | HostingCheckResult> = req.hosting ? hostingCheck(req.space, machineHome) : connectCheck(req.space, machineHome, undefined, undefined, observeDiskFull);
       replyTask(check.catch((error: unknown): ConnectCheckResult => {
@@ -310,10 +312,16 @@ function serviceRequests({ machineHome, services, diskFull, counters, notifyStat
         }));
       return;
     }
+    // One kind of repair for each space: its service's own registration first, then its agent host's.
+    const refused = req.op === "register" && req.repair && !status().serviceIdentityRepair?.some(({ space }) => space === req.space) ? managers.status(req.space).refusedInstance : undefined;
+    if (refused !== undefined) {
+      managerResult(async () => staysRemoved(req.space) ? managers.status(req.space) : registerHostAgain(req, refused, () => !connection.disconnect?.closed(), serviceDeps));
+      return;
+    }
     if (req.op === "register" || req.op === "register-again") {
       const register = () => withIdpSessionDir(machineHome, () => {
         if (req.op === "register-again") return reconciler.askAgain(req.space);
-        if (req.repair && reconciler.view().some(row => row.space === req.space && (row.observed === "removed on this computer" || (!row.desired && account.status().mode === "account"))))
+        if (req.repair && staysRemoved(req.space))
           return Promise.resolve<RegisterResult>({ outcome: "refused", space: req.space, message: "This space stays disconnected from this computer." });
         return services.register(req.space, req.repair);
       });
@@ -470,7 +478,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
       return;
     }
     if (req.op === "connect-check" || req.op === "register" || req.op === "register-again" || req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-disconnect-review" || req.op === "service-status") {
-      handleService(req, write, replyTask, managerResult);
+      handleService(req, connection, managerResult);
       return;
     }
     handleIdentity(req, connection, refuse);

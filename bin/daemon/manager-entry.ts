@@ -32,6 +32,12 @@ const supervisorPins = (values: Record<string, unknown>): SupervisorPins | undef
   return typeof unit === "string" && typeof invocation === "string" ? { unit, invocation } : undefined;
 };
 
+/** The space's own answer that refuses an instance and names no reason in `refusal`. One that names a reason this build doesn't know isn't one. */
+const refusedWithoutReason = (error: unknown): boolean => {
+  const { status, body } = error as { status?: unknown; body?: unknown };
+  return status === 403 && body !== null && typeof body === "object" && !Object.hasOwn(body, "refusal");
+};
+
 const stock = registry.resolve<Command>("command", "__daemon-manager");
 const command: Command = {
   ...stock,
@@ -39,7 +45,7 @@ const command: Command = {
   // The daemon supplies a registered, pinned space. Start against its own authority so a catalog
   // outage does not prevent the child from reporting the cause through its parent channel.
   prepareMeshTarget: false,
-  flags: [...stock.flags ?? [], { name: "session-directory", type: "string", description: "the owning machine daemon's private sign-in directory" }, { name: "expected-connector-generation", type: "string", description: "the generation captured by the owning daemon" }, { name: "supervised-linux-manager", type: "string", description: "run under the named independent Linux Manager unit" }, { name: "supervised-launchd-manager", type: "string", description: "run under the named independent Manager LaunchAgent" }, { name: "supervised-windows-manager", type: "string", description: "run under the named independent Windows Manager task" }, { name: "explicit-daemon-home", type: "boolean", description: "use the explicit daemon home endpoint" }, { name: "supervisor-unit", type: "string", description: "the daemon service this hosted Manager is launched under" }, { name: "supervisor-invocation", type: "string", description: "that service's invocation at launch" }],
+  flags: [...stock.flags ?? [], { name: "session-directory", type: "string", description: "the owning machine daemon's private sign-in directory" }, { name: "expected-connector-generation", type: "string", description: "the generation captured by the owning daemon" }, { name: "supervised-linux-manager", type: "string", description: "run under the named independent Linux Manager unit" }, { name: "supervised-launchd-manager", type: "string", description: "run under the named independent Manager LaunchAgent" }, { name: "supervised-windows-manager", type: "string", description: "run under the named independent Windows Manager task" }, { name: "explicit-daemon-home", type: "boolean", description: "use the explicit daemon home endpoint" }, { name: "supervisor-unit", type: "string", description: "the daemon service this hosted Manager is launched under" }, { name: "supervisor-invocation", type: "string", description: "that service's invocation at launch" }, { name: "register-again", type: "string", description: "the refused instance that a person chose to replace on this computer" }],
   async run(args) {
     const home = args.values["session-directory"];
     const supervised = process.platform === "linux" ? args.values["supervised-linux-manager"]
@@ -71,6 +77,8 @@ const command: Command = {
     // Process-local evidence only. A restarted Manager must obtain its own authority.
     let bound: { account: string; owner: string; instanceId: string } | undefined;
     let renewed = false;
+    // The person chose to register this computer again in place of this instance. It counts once, at a refusal of that instance.
+    let replaces = args.values["register-again"], asksAnew = false;
     const control = { ...channel, ...(typeof space === "string" ? managerRenewal(home, space) : {}),
       ownsLocalStop: (owner: string, instanceId: string) => !!bound && bound.owner === owner &&
         bound.instanceId === instanceId && login(false)?.owner === bound.account,
@@ -79,20 +87,25 @@ const command: Command = {
         if (typeof space !== "string" || !readManagerCleanup(home, space)?.instanceId) return;
         channel.send({ kind: "manager-refusal", reason: STALE_MANAGER_CLEANUP, terminal: true, code: "manager-cleanup-repair-required" });
         throw new Error(STALE_MANAGER_CLEANUP);
-      }, withdrawal: () => {
+      }, identityAsksAnew: () => asksAnew, withdrawal: () => {
         const target = unit?.withdrawalTarget();
         return target && typeof space === "string" ? withdrawalFor(home, space, target) : undefined;
       },
     };
     provider.managerServiceAuthority = async (request) => {
-      bindManagerCleanup(home, request.request.space, request.request.instanceId);
-      control.send({ kind: "manager-instance", instanceId: request.request.instanceId });
+      const { instanceId, operation } = request.request, anew = asksAnew;
+      asksAnew = false;
+      // A new instance that only asks isn't this computer's yet: its files go on naming the recorded one.
+      if (!anew) {
+        bindManagerCleanup(home, request.request.space, instanceId);
+        control.send({ kind: "manager-instance", instanceId });
+      }
       try {
         const before = login(true);
         const answer = await authority.call(provider, request);
         const after = login(true);
         if (before && after?.owner === before.owner && after.session === before.session &&
-            answer.space === space && answer.instanceId === request.request.instanceId && answer.owner)
+            answer.space === space && answer.instanceId === instanceId && answer.owner)
           bound = { account: before.owner, owner: answer.owner, instanceId: answer.instanceId };
         return answer;
       }
@@ -103,11 +116,18 @@ const command: Command = {
           renewed = true;
           throw error;
         }
+        const replaceable = operation === "prepare" && !anew && refusedWithoutReason(error);
+        if (replaceable && instanceId === replaces) {
+          // A new instance asks next, and its answer is this start's outcome.
+          replaces = undefined;
+          asksAnew = true;
+          throw error;
+        }
         const message = error instanceof Error ? error.message : "Manager authority preparation failed";
         const rejected = error instanceof IdpSessionRejectedError;
         const code = rejected || status === 401 ? "sign-in-required" : status === 403 ? "permission-denied" :
           error instanceof IdpUnreachableError || error instanceof ManagerAuthorityTransportError ? "space-unavailable" : managerStartupCode(error);
-        control.send({ kind: "manager-refusal", reason: message, terminal: rejected || status === 400 || status === 401 || status === 403 || status === 404, status, code, refusal });
+        control.send({ kind: "manager-refusal", reason: message, terminal: rejected || status === 400 || status === 401 || status === 403 || status === 404, status, code, refusal, ...(replaceable ? { instanceId } : {}) });
         throw error;
       }
     };

@@ -87,6 +87,7 @@ const HOSTS: HostCase[] = [
   { name: "the system never started it", host: ended({ startupFailure: "service-manager-silent" }), word: "Needs you", text: "This computer took too long to start it.", label: "Try again" },
   { name: "what this computer saved about it can't be used", host: ended({ startupFailure: "local-state-error" }), word: "Needs you", text: "Cotal can't use what this computer saved about this space.", label: "Try again" },
   { name: "an old registration is in its way", host: ended({ startupFailure: "manager-cleanup-repair-required" }), word: "Needs you", text: "This space can't connect while an old registration of this computer is in the way.", label: "Remove old registration" },
+  { name: "the space refused its registration and gave no reason", host: ended({ startupFailure: "permission-denied", refusedInstance: "old-instance", lastRefusal: "the space refused this Manager" }), word: "Needs you", text: "This space refused this computer's registration. Choose Register again to ask for a new one.", label: "Register again" },
   { name: "its space is another one now", host: ended({ startupFailure: "space-unavailable", lastRefusal: otherSpaceMessage("account-mismatch") }), word: "Needs you", text: "This space isn't the one that this computer knew before. If its owner set it up again, turn it off, then on again.", label: "Turn off" },
   { name: "its space doesn't say which it is", host: ended({ startupFailure: "space-unavailable", lastRefusal: otherSpaceMessage("unsupported-by-space") }), word: "Needs you", text: "This space doesn't say whether it is still the one that this computer knew before. To use it as it is now, turn it off, then on again.", label: "Turn off" },
   { name: "it stopped", host: ended({ lastRefusal: "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine`" }), word: "Needs you", text: "Stopped. Choose Try again to connect it.", label: "Try again" },
@@ -126,7 +127,7 @@ test("every way an agent host can stand has its word, its sentence, its button a
     const { word: is, text: says, fix, since: from, retryAt: next } = view(seen("starting"), host);
     assert.deepEqual([is, says, fix?.label, from, next], [word, text, label, since === undefined ? undefined : NOW + since, retryAt === undefined ? undefined : NOW + retryAt], name);
   }
-  assert.equal(HOSTS.length, 37);
+  assert.equal(HOSTS.length, 38);
 });
 
 test("the agent host decides, and what the space's row says of its own registration changes nothing", () => {
@@ -150,7 +151,7 @@ for (const lastRefusal of ["account-mismatch", "unsupported-by-space"]) test(`a 
     assert.deepEqual(view(other({ windowsActivationDeferred: true }), host), expected, `an update waits, ${JSON.stringify(host)}`);
     assert.equal(view(other({ observed: "removed on this computer" }), host).fix, undefined, `it is off, ${JSON.stringify(host)}`);
   }
-  assert.equal(hosts.length, 44);
+  assert.equal(hosts.length, 45);
 });
 
 test("every part of a start that the service names has a sentence here", () => {
@@ -164,7 +165,7 @@ test("every part of a start that the service names has a sentence here", () => {
 test("a button on a row names what it does and never says only Repair", () => {
   const labels = EVERY.flatMap(({ name, fix }) => fix ? [[name, fix.label]] : []);
   for (const [name, label] of labels) assert.doesNotMatch(label!, /repair/i, name);
-  assert.equal(labels.length, 38);
+  assert.equal(labels.length, 39);
 });
 
 test("each saved refusal has its row word and its one button", () => {

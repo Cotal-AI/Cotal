@@ -77,7 +77,7 @@ export async function takeBackSpace(space: string, request: string, { home, mana
 /** Start the space's agent host when its turn in the queue comes. The turn ends once the start is under way. One that only waits for its next
  *  try has its place already. Where what turned the space on was cancelled since, or the request that this start belongs
  *  to, it starts nothing and says how the space stands. Where the Cancel leaves the space on, the account's next list starts it. */
-export function startInTurn<T>({ space, id }: { readonly space: string; readonly id: string }, admitted: (start: () => HostedManager | Promise<HostedManager>) => Promise<T>, { home, managers, reconciler }: Pick<Dependencies, "home" | "managers" | "reconciler">): Promise<T> {
+export function startInTurn<T>({ space, id, again }: { readonly space: string; readonly id: string; readonly again?: string }, admitted: (start: () => HostedManager | Promise<HostedManager>) => Promise<T>, { home, managers, reconciler }: Pick<Dependencies, "home" | "managers" | "reconciler">): Promise<T> {
   const asked = reconciler.switches.signal(space, id), at = performance.now();
   const unlessCancelled = (start: () => Promise<HostedManager>) => admitted(async () => {
     const cancelled = asked?.aborted ? asked : reconciler.switches.signal(space, id);
@@ -88,7 +88,19 @@ export function startInTurn<T>({ space, id }: { readonly space: string; readonly
   });
   // The space can be turned off before this one is admitted. Then it starts nothing either.
   if (managers.status(space).nextTryAt !== undefined) return unlessCancelled(async () => await managers.startWaiting(space) ?? managers.status(space));
-  return reconciler.queue.start(begun => unlessCancelled(() => { clearWithdrawal(home, space); return managers.start(space, begun, at); }));
+  return reconciler.queue.start(begun => unlessCancelled(() => { clearWithdrawal(home, space); return managers.start(space, begun, at, again); }));
+}
+
+/** The background service passes an answer on for 90 seconds. A start that takes longer goes on, and the space's own row says how. */
+const REGISTERS_AGAIN_MS = 60_000;
+
+/** Register this computer again in a space that refused the instance of its agent host without a reason. The space decides, as for any first
+ *  registration, and unless it accepts, this computer keeps the registration it had. */
+export async function registerHostAgain({ space, id }: { readonly space: string; readonly id: string }, again: string, open: () => boolean, deps: Pick<Dependencies, "home" | "managers" | "reconciler">): Promise<HostedManager> {
+  const status = () => deps.managers.status(space), answered = new AbortController();
+  try {
+    return await Promise.race([startInTurn({ space, id, again }, async start => open() ? start() : status(), deps), pause(REGISTERS_AGAIN_MS, answered.signal).then(status)]);
+  } finally { answered.abort(); }
 }
 
 export async function serviceRequest(request: Request, { home, services, managers, account, reconciler, observeDiskFull }: Dependencies): Promise<ServiceConnectionResult> {

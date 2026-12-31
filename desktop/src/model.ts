@@ -135,6 +135,7 @@ export function hostView(host: Host, now: number): SpaceView {
   const other = state === "refused" ? otherSpaceFix(host.lastRefusal) : undefined;
   if (other) return needs(other.action, other.label, other.text);
   if (host.lastRefusal === SPAWN_SCOPE_REFUSAL) return needs("start", "Check again", ROW_COPY.spaceOwnerMustAllow);
+  if (state === "refused" && typeof host.refusedInstance === "string") return needs("fix", "Register again", ROW_COPY.registrationRefused);
   switch (startupFailure) {
     case "sign-in-required": return needs("sign-in", "Sign in", ROW_COPY.signIn);
     case "connector-setup-failed": case "connector-generation-mismatch": return needs("connectors", "Set up agent apps again", "Cotal couldn't set up the connections to your agent apps.");

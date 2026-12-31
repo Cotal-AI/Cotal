@@ -583,6 +583,8 @@ let catalogUnavailable = false;
 let repairCatalogGate: (() => Promise<void>) | undefined;
 let catalogAuthorityDown = false;
 let refuseReplacementManager = false;
+/** What the space answers with 403 when this Manager instance asks for a registration. Undefined: the real answer. */
+let refusePrepare: ((instanceId: string) => object | undefined) | undefined;
 let standingRenewals = 0;
 let shutdownLatency = false;
 let catalogAuthorityRequests = 0;
@@ -729,6 +731,10 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (refuseReplacementManager && req.url.endsWith("/manager-service-authority")) {
       res.writeHead(400).end(JSON.stringify({ error: "fixture temporarily refuses Manager startup" }));
       return;
+    }
+    if (refusePrepare && req.method === "POST" && req.url.endsWith("/manager-service-authority")) {
+      const { operation, instanceId } = JSON.parse(Buffer.concat(chunks).toString()).request ?? {}, refusal = operation === "prepare" ? refusePrepare(instanceId) : undefined;
+      if (refusal) return void res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify(refusal));
     }
     if (startupFailureRepro && req.url.endsWith("/manager-service-authority") && ["permission-denied", "start-failed"].includes(startupCause)) {
       res.writeHead(startupCause === "permission-denied" ? 403 : 400);
@@ -6082,6 +6088,89 @@ process.stdin.once('data', () => {
           const returned = resultOf(await ask(paths.socket, { op: "manager-start", space: ON }, 100_000));
           assert.equal(returned.state, "answering", "signing in with the account that registered the Manager starts it again");
           assert.equal(returned.instanceId, manager.instanceId);
+
+          // The space refuses this computer's registration and names no reason. Only the person's own choice replaces it.
+          const first = manager.instanceId as string, asked: string[] = [], noReason = () => ({ error: "fixture refusal without a reason" });
+          const space403 = (answer: (instanceId: string) => object | undefined) => { asked.length = 0; refusePrepare = instanceId => { asked.push(instanceId); return answer(instanceId); }; };
+          const recorded = (): string => {
+            const dir = join(daemonManagerRoot(ON, home), ".cotal"), files = readdirSync(dir).filter(name => /^remote-manager\..+\.json$/.test(name));
+            assert.equal(files.length, 1, "one identity is recorded");
+            return JSON.parse(readFileSync(join(dir, files[0]!), "utf8")).instanceId;
+          };
+          const hostRow = async () => resultOf(await ask(paths.socket, { op: "manager-status", space: ON }, 25_000));
+          const startsAgain = async () => resultOf(await ask(paths.socket, { op: "manager-start", space: ON }, 100_000));
+          const settles = async (state: string) => {
+            let row = await hostRow();
+            for (const until = Date.now() + 100_000; row.state !== state && Date.now() < until; row = await hostRow()) await sleep(250);
+            assert.equal(row.state, state, JSON.stringify(row));
+            return row;
+          };
+          const app = async (request: Record<string, unknown>) => {
+            const bridge = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], timeout: 120_000 });
+            let output = "", diagnostics = "";
+            bridge.stdout.on("data", bytes => { output += String(bytes); });
+            bridge.stderr.on("data", bytes => { diagnostics += String(bytes); });
+            bridge.stdin.end(JSON.stringify(request) + "\n");
+            const code = await new Promise<number | null>((resolve, reject) => { bridge.once("error", reject); bridge.once("close", resolve); });
+            assert.equal(code, 0, diagnostics + output);
+            return JSON.parse(output.trim().split("\n").at(-1)!) as { ok: boolean; result?: any; error?: unknown };
+          };
+          const planned = async () => {
+            const plan = await app({ op: "repair-plan", space: ON });
+            assert.equal(plan.ok, true, JSON.stringify(plan));
+            return plan.result as import("../daemon/repair.js").RepairPlan;
+          };
+          const chooses = async (digest: string, consent = ["replace-service-registration"]) => app({ op: "repair-apply", space: ON, digest, consent });
+
+          space403(noReason);
+          await killAndAwaitExit(child, "SIGTERM");
+          child = await startDaemon();
+          const refusedRow = await settles("refused");
+          console.log("HOSTED_REFUSAL without a reason", JSON.stringify(refusedRow));
+          assert.equal(refusedRow.refusedInstance, first);
+          assert.match(refusedRow.next, /^choose Register again on this space in the app, or run `cotal daemon repair`/);
+          assert.equal((await startsAgain()).refusedInstance, first);
+          assert.deepEqual([[...new Set(asked)], recorded()], [[first], first], "a start by itself replaces nothing");
+
+          const offer = await planned();
+          assert.deepEqual(offer.steps.map(({ step, outcome, consent, refusedHost }) => ({ step, outcome, consent, refusedHost })), [{ step: "service-registration", outcome: "fix", consent: "replace-service-registration", refusedHost: true }]);
+          space403(noReason);
+          assert.equal((await chooses(offer.digest, [])).ok, false, "the person is asked first");
+          assert.deepEqual([asked, recorded()], [[], first]);
+
+          // The space refuses the new one too.
+          const denied = await chooses(offer.digest);
+          console.log("HOSTED_REFUSAL new registration refused", JSON.stringify(denied));
+          assert.deepEqual([denied.ok, denied.result?.repaired], [true, false]);
+          assert.deepEqual([asked.length, asked[0], asked[1] !== first, recorded()], [2, first, true, first], "a new registration asks once and isn't kept");
+          const deniedRow = await settles("refused");
+          assert.equal(deniedRow.refusedInstance, undefined);
+          assert.match(deniedRow.next, /^ask the space owner to help with this refusal/);
+          assert.deepEqual((await planned()).steps, []);
+
+          // Every refusal that names a reason keeps its own next step, also one that this version doesn't know.
+          for (const refusal of ["scope-missing", "instance-owned-by-another", "a-later-kind"]) {
+            space403(() => ({ error: `fixture refusal: ${refusal}`, refusal }));
+            const named = await startsAgain();
+            assert.deepEqual([named.state, named.refusedInstance, (await planned()).steps, [...new Set(asked)], recorded()], ["refused", undefined, [], [first], first], refusal);
+          }
+
+          // The space accepts the new one.
+          space403(instanceId => instanceId === first ? noReason() : undefined);
+          assert.equal((await startsAgain()).refusedInstance, first);
+          const second = await planned(), removalsBefore = deregisterRequests;
+          asked.length = 0;
+          const accepted = await chooses(second.digest);
+          console.log("HOSTED_REFUSAL new registration accepted", JSON.stringify(accepted));
+          assert.deepEqual([accepted.ok, accepted.result?.repaired], [true, true]);
+          const registered = await settles("answering");
+          assert.notEqual(registered.instanceId, first);
+          assert.deepEqual([asked[0], new Set(asked).size, recorded(), registered.refusedInstance, registered.lastRefusal], [first, 2, registered.instanceId, undefined, undefined]);
+          assert.ok(deregisterRequests > removalsBefore, "the old registration is removed");
+          assert.equal(JSON.parse(readFileSync(managerCleanupFile(home, ON), "utf8")).instanceId, registered.instanceId);
+          refusePrepare = undefined;
+          assert.deepEqual((await planned()).steps, []);
+          console.log("HOSTED_REFUSAL a refused registration was replaced once, by the person's own choice");
           return;
         }
         if (retiredAppRuntime) {

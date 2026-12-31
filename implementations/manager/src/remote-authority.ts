@@ -403,6 +403,10 @@ function newRemoteManagerIdentity(space: string): RemoteManagerIdentityState {
  * ever issued to that instance again, so the recorded identity is replaced by a new one, once, and the
  * new one asks. Everything after that is an ordinary first registration. `ended` runs before the new
  * identity is recorded, `replaced` after it and before the new one asks.
+ *
+ * `asksAnew` answers whether a person chose to register this computer again and this refusal is one that a
+ * new identity may settle. The new identity asks first then. Unless the space accepts it, the recorded one
+ * stays, and the space's answer to the new one is the refusal.
  */
 export async function prepareRemoteManager<T>(args: {
   root: string;
@@ -410,18 +414,29 @@ export async function prepareRemoteManager<T>(args: {
   beforeCreate?: () => void;
   ended?: () => Promise<void>;
   replaced?: () => Promise<void>;
+  asksAnew?: (error: unknown) => boolean;
   prepare: (state: RemoteManagerIdentityState) => Promise<T>;
 }): Promise<{ state: RemoteManagerIdentityState; material: T }> {
   const { root, space, prepare } = args;
   const state = loadOrCreateRemoteManagerIdentity(root, space, args.beforeCreate);
+  const replace = async (next: RemoteManagerIdentityState) => {
+    await args.ended?.();
+    if (loadRemoteManagerInstanceId(root, space) !== state.instanceId)
+      throw new Error("the recorded remote Manager identity changed while it was being replaced");
+    writeSecretFileAtomic(stateFile(root, space), JSON.stringify(next, null, 2));
+    await args.replaced?.();
+  };
   try { return { state, material: await prepare(state) }; }
-  catch (error) { if ((error as { refusal?: unknown } | null)?.refusal !== "instance-retired") throw error; }
-  await args.ended?.();
-  if (loadRemoteManagerInstanceId(root, space) !== state.instanceId)
-    throw new Error("the recorded remote Manager identity changed while it was being replaced");
+  catch (error) {
+    if ((error as { refusal?: unknown } | null)?.refusal !== "instance-retired") {
+      if (!args.asksAnew?.(error)) throw error;
+      const next = newRemoteManagerIdentity(space), material = await prepare(next);
+      await replace(next);
+      return { state: next, material };
+    }
+  }
   const next = newRemoteManagerIdentity(space);
-  writeSecretFileAtomic(stateFile(root, space), JSON.stringify(next, null, 2));
-  await args.replaced?.();
+  await replace(next);
   return { state: next, material: await prepare(next) };
 }
 

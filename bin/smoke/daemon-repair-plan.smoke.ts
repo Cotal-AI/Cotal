@@ -821,5 +821,23 @@ await cell("N13 (built by hand, not live): the account's ack carries state rows 
   assert.equal(stateRowsCapped(rows.slice(0, 3)).length, rows.slice(0, 3).length, "a few rows are all kept");
 });
 
-const CELLS = 40;
+await cell("a space that refused this computer's registration without a reason is offered a new one, asks first and leaves an account's own plan as it was", () => {
+  const refusing = (space: string, instance?: string, more: Partial<HostedManager> = {}): HostedManager => ({ ...refused(space, "the space refused this Manager"), startupFailure: "permission-denied", ...(instance ? { refusedInstance: instance } : {}), ...more }) as HostedManager;
+  const plan = here([refusing("alpha", "old-instance"), answering("beta")]), offers = (from: typeof plan) => from.steps.filter(item => item.step === "service-registration");
+  assert.deepEqual(offers(plan).map(({ space, outcome, consent, refusedHost }) => ({ space, outcome, consent, refusedHost })), [{ space: "alpha", outcome: "fix", consent: "replace-service-registration", refusedHost: true }]);
+  assert.match(offers(plan)[0]!.change ?? "", /^Register this computer again\. If the space accepts it, agents that still run from the old registration stop\.$/);
+  assert.ok(plan.steps.findIndex(item => item.refusedHost) < plan.steps.findIndex(item => item.step === "spaces" && item.outcome === "fix"), "it stands before the start");
+  // Nothing to replace: a named reason or another failure, a Manager that runs, a space this computer doesn't host or is leaving.
+  for (const managers of [[refusing("alpha")], [{ ...answering("alpha"), refusedInstance: "old-instance" }], [refusing("alpha", "old-instance", { hostingIntent: false })], [refusing("alpha", "old-instance", { registrationCleanup: "pending" })]]) assert.deepEqual(offers(here(managers)), [], JSON.stringify(managers));
+  assert.notEqual(plan.digest, here([refusing("alpha"), answering("beta")]).digest);
+  // The space's service has a registration of its own to repair first.
+  const both = planOf(probeOf([refusing("alpha", "old-instance")], { serviceIdentityRepair: [{ space: "alpha" }] }));
+  assert.deepEqual(offers(both).map(item => item.refusedHost), [undefined]);
+  // Another installation holds the service: nothing of its registrations is offered.
+  assert.deepEqual(offers(planFrom({ status: status({ managers: [refusing("alpha", "old-instance")] }), statusUnknown: false, service: other(VERSION) }, VERSION)), []);
+  const own = scopePlan(plan, { spaces: new Set(["alpha"]) });
+  assert.deepEqual([offers(own), own.steps.filter(item => item.step === "spaces" && item.outcome === "fix").map(item => item.spaces)], [[], [["alpha"]]], "a repair from the account starts the space and replaces nothing");
+});
+
+const CELLS = 41;
 if (failed.length) { console.log(`${failed.length} of ${CELLS} cells failed`); process.exit(1); }
