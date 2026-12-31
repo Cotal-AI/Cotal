@@ -48,6 +48,7 @@ import {
   restoreOtherAccounts,
   restoreReplacedNewerCut,
   restoreRolledBackRuns,
+  sameStoreIdentity,
   storeAccounts,
   parseResumeInventory,
   readMaintenanceResumeDocument,
@@ -776,6 +777,8 @@ interface RestoreOnlyCopy {
   leftOut: string;
   parts: ReturnType<typeof restoreLeftOutParts>;
   newer: boolean;
+  /** Whether the backup was made from another store than the one it replaced. */
+  otherStore: boolean;
   otherAccounts: string[];
   rolledBack: ReturnType<typeof restoreRolledBackRuns>;
   previousStore?: string;
@@ -789,7 +792,7 @@ export function restoreHistory(root: string, attemptId: string): { onlyCopy?: Re
     if (!journal || !("restore" in journal) || journal.restore.attemptId !== attemptId) throw new Error("the restore journal does not hold this attempt");
     const leftOut = restoreLeftOut(journal);
     const previousStore = journal.restore.previousSource?.identity.path;
-    const onlyCopy = leftOut ? { leftOut, parts: restoreLeftOutParts(journal), newer: restoreReplacedNewerCut(journal), otherAccounts: restoreOtherAccounts(journal), rolledBack: restoreRolledBackRuns(journal), previousStore, previousLabelsUnreadable: "launch" in journal && journal.launch.previousLabelsUnreadable === true } : undefined;
+    const onlyCopy = leftOut ? { leftOut, parts: restoreLeftOutParts(journal), newer: restoreReplacedNewerCut(journal), otherStore: "launch" in journal && journal.launch.artifactOfAnotherStore === true, otherAccounts: restoreOtherAccounts(journal), rolledBack: restoreRolledBackRuns(journal), previousStore, previousLabelsUnreadable: "launch" in journal && journal.launch.previousLabelsUnreadable === true } : undefined;
     const emptyNote = "launch" in journal && journal.launch.previousCutNewer === false ? "The previous store held no additional backed-up state for the restored space." : undefined;
     return { onlyCopy, emptyNote, previousStore };
   } catch {
@@ -815,7 +818,8 @@ export function rolledBackNotes(rolledBack: ReturnType<typeof restoreRolledBackR
 /** What a restore's receipt says about what it left out. A registry-only restore brings back channel
  *  settings only, and every other stream starts empty; a full restore of an artifact with no runs has
  *  a composition note that says why, and one of an artifact older than the state it replaced says
- *  that what was written after the artifact is not restored. One whose replaced store also held
+ *  that what was written after the artifact is not restored. One of an artifact made from another store
+ *  says that what only the replaced store held is not restored. One whose replaced store also held
  *  another account's streams says those are not restored. The store it set aside holds the only
  *  copy, which cleanup-fallback deletes only with `--discard-history`. */
 export function leftOutNotes(attemptId: string, selection: string, onlyCopy: RestoreOnlyCopy | undefined, cleanupRoot?: string, cmd = "cotal"): string[] {
@@ -825,7 +829,7 @@ export function leftOutNotes(attemptId: string, selection: string, onlyCopy: Res
   const what = selection === "registry" && !accounts.length ? "them" : undefined;
   const kept = onlyCopy.previousStore ? `The previous store at ${onlyCopy.previousStore} ${restoreOnlyCopyClause(onlyCopy.parts, "hold", { ...(what ? { what } : {}), unreadable: onlyCopy.previousLabelsUnreadable })}. ${cleanup} deletes it only with --discard-history.` : undefined;
   const other = accounts.length ? [`The store this restore replaced also held streams of ${accounts.length === 1 ? "account" : "accounts"} ${accounts.join(", ")}, which this backup does not hold, so they are not restored.`] : [];
-  if (selection !== "registry") return [...(onlyCopy.newer ? ["This backup was made before the state it replaced was preserved. Later changes to channel settings, display labels, access grants, membership, history limits, message history, and workflow runs are not restored.", ...rolledBackNotes(onlyCopy.rolledBack)] : []), ...other, ...(kept ? [kept] : [])];
+  if (selection !== "registry") return [...(onlyCopy.newer && onlyCopy.otherStore ? ["This backup was made from another store. Channel settings, display labels, access grants, membership, history limits, message history, and workflow runs that only the replaced store held are not restored."] : onlyCopy.newer ? ["This backup was made before the state it replaced was preserved. Later changes to channel settings, display labels, access grants, membership, history limits, message history, and workflow runs are not restored.", ...rolledBackNotes(onlyCopy.rolledBack)] : []), ...other, ...(kept ? [kept] : [])];
   return ["A registry-only restore brings back channel settings only, so chat and DM history and workflow runs start empty.", ...other, kept ?? "No previous store was retained."];
 }
 
@@ -1154,13 +1158,15 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     await restoreAndValidate(broker, journal.space, artifact, sanitized!.path, "target", onlyRegistry, checkpoints, true, false);
     const gateHistory = await inspectRestoredGateHistory(broker, root, journal, onlyRegistry);
     await restoredPluginState(broker, journal.space, "restored");
-    // A newer cut can hold state the artifact lacks. Inspect the set-aside store on a private
-    // clone before waiving consent, and use both brokers' journals to name rolled-back runs.
-    const previousCutNewer = sourceExists && Date.parse(journal.cut.intentAt) > Date.parse(artifact.manifest.createdAt);
-    const restoredRuns = previousCutNewer && wanted.includes(wfjStreamName(journal.space)) ? await readRunJournals(broker, journal.space) : undefined;
+    // A newer cut, or a cut of another store than the artifact's, can hold state the artifact lacks. Inspect the
+    // set-aside store on a private clone before waiving consent, and use both brokers' journals to name rolled-back runs.
+    const newer = sourceExists && Date.parse(journal.cut.intentAt) > Date.parse(artifact.manifest.createdAt);
+    const otherStore = sourceExists && !newer && !sameStoreIdentity({ ...artifact.manifest.source, path: journal.source.path }, journal.source);
+    const previousCutNewer = newer || otherStore, compareNewer = previousCutNewer && wanted.includes(wfjStreamName(journal.space));
+    const restoredRuns = compareNewer && newer ? await readRunJournals(broker, journal.space) : undefined;
     for (const record of artifact.manifest.streams)
       if (wanted.includes(record.stream)) await applyRecordedAge(broker, journal.space, record);
-    const restoredDefault = restoredRuns ? await readRegistryDefault(broker, journal.space) : undefined;
+    const restoredDefault = compareNewer ? await readRegistryDefault(broker, journal.space) : undefined;
     await assertPreactivationInventory(broker, journal.space, wanted);
     await broker.stop();
     broker = undefined;
@@ -1177,7 +1183,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     broker = undefined;
     const previousStore = (readMaintenanceJournal(root) as RestoreReadyRecord | undefined)?.restore.previousSource?.identity.path;
     const previous = previousStore
-      ? await inspectPreviousStore({ root, previousStore, attemptId, space: journal.space, mode: journal.mode, auth, restoredDefault, recordedStreams: artifact.manifest.streams, compareNewer: Boolean(restoredRuns), deadline, record: (input) => recordInspectionResources(root, input), gateIdentities: gateHistory?.identities })
+      ? await inspectPreviousStore({ root, previousStore, attemptId, space: journal.space, mode: journal.mode, auth, restoredDefault, recordedStreams: artifact.manifest.streams, compareNewer, deadline, record: (input) => recordInspectionResources(root, input), gateIdentities: gateHistory?.identities })
       : undefined;
     const restoreGates = gateHistory && chooseRestoreGateProofs(gateHistory.identities, gateHistory.evidence, previous?.gateEvidence,
       [artifact.manifest.createdAt, journal.cut.intentAt, journal.cutCompletion.observedAt]);
@@ -1222,7 +1228,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       ...(previousStore && previous?.labelsEmpty === undefined ? { previousLabelsUnreadable: true } : {}),
       acceptMissingSource: Boolean(flags["accept-missing-source"]),
       // On a newer cut, only a proof that no backed-up state is unique to it clears the warning.
-      ...(previousCutNewer ? { previousCutNewer: previous?.noUniqueState !== true } : {}),
+      ...(previousCutNewer ? { previousCutNewer: previous?.noUniqueState !== true, ...(otherStore ? { artifactOfAnotherStore: true } : {}) } : {}),
       ...(otherAccounts.length ? { otherAccounts } : {}),
       ...(rolledBack?.runs.length ? { rolledBackRuns: rolledBack.runs as unknown as JsonValue, ...(rolledBack.more ? { rolledBackRunsMore: rolledBack.more } : {}) } : {}),
       serverName,

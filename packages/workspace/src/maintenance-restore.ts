@@ -960,9 +960,16 @@ export function rollbackRestore(lock: MaintenanceLock, options: RollbackRestoreO
 
 type LeftOutRecord = { readonly space: string; readonly mode: MaintenanceAuthMode; readonly restore: Pick<RestoreContext, "selection" | "previousSource">; readonly launch?: { readonly [key: string]: JsonValue } };
 
-/** Whether a restore replaced a newer cut and did not rule out additional backed-up state. */
+/** Whether a restore replaced a newer cut, or a store its artifact was not made from
+ *  ({@link artifactOfAnotherStore}), and did not rule out additional backed-up state. */
 export function restoreReplacedNewerCut(record: LeftOutRecord): boolean {
   return record.launch?.previousCutNewer === true;
+}
+
+/** Whether the restored artifact was made from another store than the one it replaced. Its date then
+ *  says nothing about what the replaced store holds. */
+function artifactOfAnotherStore(record: LeftOutRecord): boolean {
+  return record.launch?.artifactOfAnotherStore === true;
 }
 
 /** The other JetStream accounts whose streams a restore left in the store it set aside, such as an
@@ -986,7 +993,8 @@ export function restoreOtherAccounts(record: LeftOutRecord): string[] {
 /** What a restore left only in the store it set aside. A registry restore left out every other
  *  stream, and a full restore whose launch names no workflow journal, of a user-mode artifact or one
  *  made before full backups held runs, left out the workflow runs. A full restore that replaced a
- *  newer cut ({@link restoreReplacedNewerCut}) also left out what was written after its artifact.
+ *  newer cut ({@link restoreReplacedNewerCut}) also left out what was written after its artifact, and
+ *  one that replaced another store left out what that store held.
  *  Any restore left out the streams of the other accounts in that store ({@link restoreOtherAccounts}).
  *  Undefined when it left out nothing. */
 export function restoreLeftOut(record: LeftOutRecord): string | undefined {
@@ -1005,7 +1013,7 @@ export function restoreLeftOutParts(record: LeftOutRecord): { sure: string | und
   const maybe = Boolean(record.restore.previousSource) && record.launch?.displayLabelCut !== undefined && record.launch.previousLabelsEmpty !== true && record.launch.beganInEarlierRelease !== true;
   const known = maybe && record.launch?.previousLabelsEmpty === false && record.launch.previousLabelsUnreadable !== true && !(Array.isArray(restored) && restored.includes(displayLabelStream(record.space)));
   const history = record.restore.selection === "registry" ? "chat and DM history and workflow runs"
-    : restoreReplacedNewerCut(record) ? (runs ? "newer space state" : "workflow runs and newer space state")
+    : restoreReplacedNewerCut(record) ? `${runs ? "" : "workflow runs and "}${artifactOfAnotherStore(record) ? "earlier" : "newer"} space state`
     : runs ? undefined : "workflow runs";
   return { sure: history && theirs ? `${history} and the ${theirs}` : history ?? theirs, maybe, known };
 }
@@ -1054,7 +1062,7 @@ export function restoreLeftOutReason(record: LeftOutRecord): string | undefined 
   const uninspected = record.launch?.previousLabelsUnreadable === true && record.restore.previousSource !== undefined;
   const accounts = restoreOtherAccounts(record).length ? ["held only one of the accounts in the store it replaced"] : [];
   if (record.restore.selection === "registry") return `this restore was registry-only${accounts.length ? ` and its artifact ${accounts[0]}` : ""}${uninspected ? " and the previous store could not be inspected for display label history" : ""}`;
-  const why = [...(restoreReplacedNewerCut(record) ? ["was made before the state it replaced was preserved"] : []), ...(leftOut.startsWith("workflow runs") ? ["held no workflow runs"] : []), ...accounts];
+  const why = [...(restoreReplacedNewerCut(record) ? [artifactOfAnotherStore(record) ? "was made from another store" : "was made before the state it replaced was preserved"] : []), ...(leftOut.startsWith("workflow runs") ? ["held no workflow runs"] : []), ...accounts];
   const parts = restoreLeftOutParts(record);
   if (parts.maybe) {
     const restored = record.launch?.restoredStreams;

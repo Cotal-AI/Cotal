@@ -37,14 +37,14 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
   }
   // A registry restore leaves chat and DM history and workflow runs empty, a full restore of an
   // artifact with no runs leaves the runs empty. Warn about history that may be missing from an
-  // older artifact and about other accounts' streams left in the store the restore replaced.
+  // older artifact or one of another store, and about other accounts' streams left in the store the restore replaced.
   const registryOnly = result.selection === "registry";
   const { onlyCopy, emptyNote, previousStore, warning: historyWarning } = restoreHistory(result.root, result.attemptId);
   const leftOutLines = leftOutNotes(result.attemptId, result.selection, onlyCopy);
   const { displayLabels, warning: displayLabelWarning } = restoreDisplayLabelReceipt(result.root, result.attemptId, result.selection);
   const labelHistoryLeftOut = leftOutLines.length > 0 && onlyCopy?.parts.maybe === true;
   // The code main picks for what the journal records the restore left out; none when only label history was.
-  const mainCode = registryOnly ? "HISTORY_NOT_RESTORED" : onlyCopy?.newer ? "NEWER_HISTORY_NOT_RESTORED" : onlyCopy?.parts.sure?.startsWith("workflow runs") ? "RUNS_NOT_RESTORED" : onlyCopy?.parts.sure ? "OTHER_ACCOUNTS_NOT_RESTORED" : undefined;
+  const mainCode = registryOnly || (onlyCopy?.newer && onlyCopy.otherStore) ? "HISTORY_NOT_RESTORED" : onlyCopy?.newer ? "NEWER_HISTORY_NOT_RESTORED" : onlyCopy?.parts.sure?.startsWith("workflow runs") ? "RUNS_NOT_RESTORED" : onlyCopy?.parts.sure ? "OTHER_ACCOUNTS_NOT_RESTORED" : undefined;
   const composition = restoreComposition(result.space, result.restoredStreams, result.mode, displayLabels !== undefined);
   // The native activation throws on a degraded control plane or auth service before this point, so
   // a returned result is a healthy one. A static or open mesh has no auth service to report.

@@ -221,7 +221,9 @@ A later `down --preserve-state` then
 starts a new backup cycle. A registry restore leaves every other stream out, chat and DM history
 and workflow runs included. A full restore of an artifact with no workflow runs leaves the runs out,
 and a full restore of an older artifact can leave out newer messages, workflow runs, channel
-settings, access grants, members, or history limits. A backup holds one account, so any restore also
+settings, access grants, members, or history limits. A full restore of an artifact made from another
+store, such as an independent mesh with the same space name, can leave out all of these, however new
+the artifact is. A backup holds one account, so any restore also
 leaves out the streams of another account in the store it replaced, such as an open mesh's account
 beside a static space's after both ran in one folder. When the restore retained an old store, that store holds the
 only copy of what it left out. In that case, `--dry-run` warns with
@@ -230,8 +232,8 @@ only copy of what it left out. In that case, `--dry-run` warns with
 That refusal names the flag and does not print the command help.
 If the restore cannot rule out additional display label history in the retained store, the review
 names possible display label history and cleanup requires `--discard-history`.
-The age difference alone does not require consent if restore verifies that the newer cut held no
-additional backed-up state.
+The age difference or the other store alone does not require consent if restore verifies that the
+replaced cut held no additional backed-up state.
 Both review full paths and default to Cancel. Scripts need `--yes`; `--dry-run` reads the plan
 without taking a maintenance lock or writing. Passing both flags refuses `USAGE_INVALID` (exit 1)
 before looking up the attempt. Use `--dry-run` to review or `--yes` to apply.
@@ -293,6 +295,10 @@ user mode have consumers and do not qualify for cleanup without consent based on
 the cut qualifies, the plain receipt says so, and cleanup does not require `--discard-history` for
 the age difference alone. If the check finds additional state or cannot rule it out, the receipt warns with
 `NEWER_HISTORY_NOT_RESTORED` and cleanup still requires `--discard-history`.
+The same check runs for an artifact made from another store than the one it replaces. Its date says
+nothing about what that store held. If the check finds state there or cannot rule it out, the receipt
+warns with `HISTORY_NOT_RESTORED`, and cleanup requires `--discard-history`. A restore made by an
+earlier release did not record this, so its cleanup does not ask.
 When the store a restore replaced also held another account's streams, the receipt says they are not
 restored and names the accounts in `otherAccounts`. That is an `OTHER_ACCOUNTS_NOT_RESTORED` warning,
 or the warning above when the restore also left out history or workflow runs. A restore that left out

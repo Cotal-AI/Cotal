@@ -1275,6 +1275,10 @@ if (process.platform !== "win32") {
   // written since.
   const newer = { ...active, launch: { restoredStreams: [wfjStreamName("space-cleanup-runs")], previousCutNewer: true } };
   check("a full restore that replaced a newer cut left out newer state", restoreLeftOut(newer) === "newer space state");
+  const other = { ...newer, launch: { ...newer.launch, artifactOfAnotherStore: true } };
+  check("a full restore of another store's backup left out what this store held, and says why", restoreLeftOut(other) === "earlier space state"
+    && restoreLeftOutReason(other) === "this restore's artifact was made from another store");
+  check("a verified empty store needs no consent either", restoreLeftOut({ ...other, launch: { ...other.launch, previousCutNewer: false } }) === undefined);
   const newerEmpty = { ...newer, launch: { ...newer.launch, previousCutNewer: false } };
   check("verified empty newer history needs no consent", restoreLeftOut(newerEmpty) === undefined);
   check("empty newer history does not waive consent for a different account", restoreLeftOut({ ...newerEmpty, launch: { ...newerEmpty.launch, otherAccounts: ["$G"] } }) === "streams of account $G");

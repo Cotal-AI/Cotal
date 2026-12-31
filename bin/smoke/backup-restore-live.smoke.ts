@@ -1969,6 +1969,65 @@ async function backupRestoreCycleScenario(): Promise<void> {
   }
 }
 
+/** The backup of an independent mesh with the same space name says nothing about this mesh's history,
+ *  however new it is, so its fallback is deleted only with consent. */
+async function otherStoreScenario(): Promise<void> {
+  const fixture = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-backup-other-store-")));
+  const place = (name: string) => {
+    mkdirSync(join(fixture, name));
+    return sandboxRun(join(fixture, name), join(fixture, `${name}-home`)).run;
+  };
+  const recipient = place("recipient"), donor = place("donor"), root = join(fixture, "recipient");
+  const space = "backup_other_store", post = "keep this post", artifact = join(fixture, "backup"), alternate = join(fixture, "alternate");
+  const must = (run: typeof recipient, ...args: string[]): string => {
+    const result = run(...args);
+    assert.equal(result.status, 0, `${args.join(" ")}\n${result.stdout}${result.stderr}`);
+    return result.stdout;
+  };
+  const posts = () => must(recipient, "history", "recipient-only", "--limit", "10", "--plain");
+  try {
+    must(recipient, "up", "--detach", "--open", "--server", `nats://127.0.0.1:${await freePort()}`, "--space", space);
+    must(recipient, "send", "-c", "recipient-only", post);
+    assert.ok(posts().includes(post));
+    must(recipient, "down", "--preserve-state", "--yes");
+    must(donor, "up", "--detach", "--open", "--server", `nats://127.0.0.1:${await freePort()}`, "--space", space);
+    must(donor, "send", "-c", "general", "a post of the other mesh");
+    must(donor, "down", "--preserve-state", "--yes");
+    must(donor, "backup", "create", artifact);
+    const cut = readMaintenanceJournal(root);
+    assert.ok(cut?.state === "ready");
+    const manifest = JSON.parse(readFileSync(join(artifact, "manifest.json"), "utf8")) as BackupManifest;
+    assert.ok(Date.parse(manifest.createdAt) > Date.parse(cut.cut.intentAt) && manifest.source.generation !== cut.source.generation, "the backup is newer and of another store");
+
+    const restored = JSON.parse(must(recipient, "backup", "restore", artifact, "--store-dir", alternate, "--json")) as { result: { attemptId: string; previousStore: string }; warnings: { code: string; message: string }[] };
+    const previous = restored.result.previousStore, warning = restored.warnings.find(({ code }) => code === "HISTORY_NOT_RESTORED");
+    assert.equal(previous, cut.source.path);
+    assert.match(warning?.message ?? "", /made from another store[\s\S]*holds the only copy of the earlier space state[\s\S]*--discard-history/);
+    assert.ok(!posts().includes(post), "the restored mesh does not hold the post");
+
+    const cleanup = ["backup", "cleanup-fallback", restored.result.attemptId];
+    assert.match(must(recipient, ...cleanup, "--dry-run", "--json"), /HISTORY_ONLY_IN_PREVIOUS_STORE/);
+    const refused = recipient(...cleanup, "--yes", "--json");
+    assert.equal(refused.status, 1, refused.stdout + refused.stderr);
+    assert.equal((JSON.parse(refused.stdout) as { error: { code: string } }).error.code, "USAGE_INVALID");
+    assert.ok(existsSync(join(previous, "jetstream", "$G", "streams", chatStream(space))) && readMaintenanceJournal(root)?.state === "active", "the refusal keeps the old store and the journal");
+    assert.match(must(recipient, ...cleanup, "--yes", "--discard-history", "--json"), /"historyDiscarded":\s*true/);
+    assert.ok(!existsSync(previous) && existsSync(join(alternate, "jetstream")), "consent removes only the old store");
+
+    // The same store's own backup, made from the very cut it replaces, still needs no consent.
+    must(recipient, "down", "--preserve-state", "--yes");
+    must(recipient, "backup", "create", join(fixture, "own"));
+    const own = JSON.parse(must(recipient, "backup", "restore", join(fixture, "own"), "--store-dir", join(fixture, "again"), "--json")) as typeof restored;
+    assert.ok(!own.warnings.some(({ code }) => code === "HISTORY_NOT_RESTORED" || code === "NEWER_HISTORY_NOT_RESTORED"), JSON.stringify(own.warnings));
+    must(recipient, "backup", "cleanup-fallback", own.result.attemptId, "--yes");
+    assert.ok(!existsSync(own.result.previousStore) && existsSync(join(fixture, "again", "jetstream")), "cleanup removes the old store");
+  } finally {
+    recipient("down", "--yes");
+    donor("down", "--yes");
+    rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
 async function emptyNewerCutScenario(): Promise<void> {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-backup-empty-cut-root-")));
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-backup-empty-cut-home-")));
@@ -3757,6 +3816,10 @@ if (process.argv.includes("--enabled-plugin-only")) {
   await enabledPluginCells();
   process.exit(0);
 }
+if (process.argv.includes("--other-store-only")) {
+  await timed("otherStoreScenario()", () => otherStoreScenario());
+  process.exit(0);
+}
 if (!process.argv.includes("--restore-resource-parity-only") && !process.argv.includes("--plugin-history-only")) {
   const failures: unknown[] = [];
   await timed("restartedStaticBackupScenario()", () => restartedStaticBackupScenario()).catch((error: unknown) => { failures.push(error); });
@@ -3771,6 +3834,7 @@ if (!process.argv.includes("--restore-resource-parity-only") && !process.argv.in
 }
 await timed("authenticatedRestoreResourceParity()", () => authenticatedRestoreResourceParity());
 if (process.argv.includes("--restore-resource-parity-only")) process.exit(0);
+await timed("otherStoreScenario()", () => otherStoreScenario());
 await timed("pluginHistoryScenario()", () => pluginHistoryScenario());
 await enabledPluginCells();
 await timed("legacyMissingRecordsScenario()", () => legacyMissingRecordsScenario());
