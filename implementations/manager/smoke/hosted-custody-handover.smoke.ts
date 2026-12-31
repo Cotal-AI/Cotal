@@ -8,7 +8,7 @@
  * a census and one direct message goes to the seat. The second Manager starts on the same root, adopts the
  * seat by a protocol 2 claim, and a despawn through it ends the seat.
  *
- * Three forms:
+ * Four forms:
  *  - live, with `--real-user-manager`: runs only in a unit of this login's user service manager and refuses
  *    to start otherwise. The seat is held by a custodian in a `cotal-seat-*` scope.
  *  - stand-in, without it: the user bus variables are removed before any Manager starts, so the seat runs in
@@ -17,6 +17,10 @@
  *    in a separate process and checks that its live seat is taken over without a second launch. With `--sleep-cut` the
  *    seat's note names a sleep that did not complete, and it is taken over all the same; with `--requested-cut` the note
  *    names a stop that a person asked for, and the seat is ended.
+ *  - workflow, with `--real-user-manager --workflow-agents`: a real run starts one agent and hands it a step, and the
+ *    Manager starts another by itself. The next Manager must take both over, and the run must end by itself. With
+ *    `--old-records` the first Manager records the starters as 0.255.1 does, and a Manager that compares as 0.255.1
+ *    does runs in between and takes neither.
  *
  * Lines, live form:
  *  - L0 control: this process runs in a unit of this login's user service manager;
@@ -52,11 +56,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { fork, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import {
-  CotalEndpoint, invokeCommand, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, registry, resolveService, setupSpaceStreams, standaloneConnectOpts, submitAndFollowGoal,
+  CotalEndpoint, invokeCommand, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, principalKey, registry, resolveService, runDriverCaller, setupSpaceStreams, standaloneConnectOpts, submitAndFollowGoal,
   type AgentHandle, type Connector, type Presence,
 } from "@cotal-ai/core";
 import { bootToken, drainSeats, EndingNote, GRACE_MS, identityVerdict, processStartToken, processStatFields, readRecord, readRecordedSeatExit, recordPath } from "@cotal-ai/seat";
@@ -65,6 +70,7 @@ import { piConnector } from "../../../extensions/pi/dist/index.js";
 import * as authPkg from "../../auth/dist/index.js";
 import { startHostedAuthFixture } from "../../auth/smoke/_hosted-auth-fixture.js";
 import { nativeRemoteManager } from "./_native-remote-manager.js";
+import { Manager } from "../dist/index.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { readReleasedSeatReference, readSeatRecord, seatRecordPath } from "../src/resume.js";
 import { matchingSeatEnding } from "../src/seat-ending.js";
@@ -76,6 +82,26 @@ const agentsOf = (m: Hosted) => (m.manager as unknown as { agents: Map<string, H
 const name = "handover_seat";
 const crashCell = "manager-crash-takes-back-running-seat";
 
+/** What 0.255.1 records as an agent's starter: the caller of its spawn, which is a run for a run's agent, and nobody
+ *  for a start of the Manager's own. */
+class RecordsTheCaller extends Manager {
+  protected override async provisionUserAgent(...args: Parameters<Manager["provisionUserAgent"]>): ReturnType<Manager["provisionUserAgent"]> {
+    const made = await super.provisionUserAgent(...args);
+    if (!("error" in made) && made.enrolled) made.enrolled.starter = args[1].spawner;
+    return made;
+  }
+}
+/** How 0.241.0 to 0.255.1 compare the recorded starter with the service's. */
+class ComparesTheText extends Manager {
+  refusals = new Map<string, number>();
+  protected override async validateRetainedAuthority(...args: Parameters<Manager["validateRetainedAuthority"]>): ReturnType<Manager["validateRetainedAuthority"]> {
+    const found = await super.validateRetainedAuthority(...args);
+    if (found.starter === args[0].authorityParent) return found;
+    this.refusals.set(args[0].name, (this.refusals.get(args[0].name) ?? 0) + 1);
+    throw new Error("fixture: the record names another starter");
+  }
+}
+
 type HostedStart = { space: string; servers: string; root: string; exchangeUrl: string; idpToken: string };
 
 const humanAuthority = ({ exchangeUrl, idpToken }: Pick<HostedStart, "exchangeUrl" | "idpToken">) => async (request: { kind: string }) => {
@@ -84,14 +110,14 @@ const humanAuthority = ({ exchangeUrl, idpToken }: Pick<HostedStart, "exchangeUr
   return res.json();
 };
 
-async function startHosted(args: HostedStart, beforeAuthority?: (kind: string) => void): Promise<Hosted> {
+async function startHosted(args: HostedStart, beforeAuthority?: (kind: string) => void, ManagerClass?: typeof Manager): Promise<Hosted> {
   const { idpToken, ...start } = args;
   const ask = humanAuthority({ exchangeUrl: start.exchangeUrl, idpToken });
   const call = (request: { kind: string }) => {
     beforeAuthority?.(request.kind);
     return ask(request);
   };
-  const manager = await nativeRemoteManager({ ...start, execution: "runtime", hostedCustody: true, call });
+  const manager = await nativeRemoteManager({ ...start, execution: "runtime", hostedCustody: true, call, ManagerClass });
   const { remotePresenceKeeperAuthority } = await import("../src/remote-authority.js");
   Object.assign(manager.remote, remotePresenceKeeperAuthority({ state: manager.state, owner: manager.owner, call, maintain: call }));
   return manager;
@@ -202,6 +228,9 @@ const stopCell = stopCase === undefined ? crashCell : `manager-stop-${stopCase}`
 const stopCut = process.argv.includes("--requested-cut");
 const noteCut = stopCut ? "stopped-requested" : process.argv.includes("--sleep-cut") ? "sleep" : undefined;
 const unreadable = process.argv.includes("--unreadable-sign-in");
+const workflowCase = process.argv.includes("--workflow-agents"), oldRecords = process.argv.includes("--old-records");
+assert.ok((!workflowCase || (live && !workerCase)) && (!oldRecords || workflowCase),
+  "--workflow-agents requires --real-user-manager on an isolated Linux test machine");
 assert.ok(!crash || live, "--manager-crash requires --real-user-manager on an isolated Linux test machine");
 assert.ok(!(noteCut && unreadable) && (crash || (!noteCut && !unreadable)));
 const repoRoot = resolve(import.meta.dirname, "../../..");
@@ -284,6 +313,10 @@ if (crash || stopCase === "resume-pending") delete process.env.COTAL_SEAT_UNATTE
 else if (stopCase) process.env.COTAL_SEAT_UNATTENDED_MS = String(stopUnattendedMs);
 process.env.PATH = [piBinDir, saved.PATH ?? ""].join(delimiter);
 
+/** The run's step in the workflow form. The model holds its answer until `go`, then ends the step as blocked. */
+const runStep = { asked: false, answered: false, go: () => {}, open: Promise.resolve() };
+if (workflowCase) runStep.open = new Promise<void>((resolve) => { runStep.go = resolve; });
+
 /** A model that answers every request with one short reply, and records the last user text of each. */
 async function startMockModel(): Promise<{ url: string; userTexts: string[]; close(): Promise<void> }> {
   const userTexts: string[] = [];
@@ -291,7 +324,7 @@ async function startMockModel(): Promise<{ url: string; userTexts: string[]; clo
     let raw = "";
     req.setEncoding("utf8");
     req.on("data", (chunk: string) => { raw += chunk; });
-    req.on("end", () => {
+    req.on("end", async () => {
       const path = (req.url ?? "").replace(/\?.*$/, "");
       if (req.method === "GET" && path.endsWith("/models")) {
         res.writeHead(200, { "content-type": "application/json" });
@@ -303,10 +336,17 @@ async function startMockModel(): Promise<{ url: string; userTexts: string[]; clo
       const text = (content: unknown): string => typeof content === "string" ? content
         : Array.isArray(content) ? content.map((part) => typeof (part as { text?: unknown })?.text === "string" ? (part as { text: string }).text : "").join("\n") : "";
       userTexts.push(text(messages.filter((m) => m.role === "user").at(-1)?.content));
+      let answer: Record<string, unknown> = { content: "ack" };
+      if (workflowCase && !runStep.answered && JSON.stringify(messages).includes("a run handed you")) {
+        runStep.asked = true;
+        await runStep.open;
+        if (!runStep.answered) answer = { tool_calls: [{ index: 0, id: "call_step", type: "function", function: { name: "cotal_yield", arguments: JSON.stringify({ status: "blocked", note: "needs a key" }) } }] };
+        runStep.answered = true;
+      }
       const base = { id: `chatcmpl_${Date.now()}`, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: "gpt-6.2-sol" };
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "ack" }, finish_reason: null }] })}\n\n`);
-      res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", ...answer }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" in answer ? "tool_calls" : "stop" }] })}\n\n`);
       res.end("data: [DONE]\n\n");
     });
   });
@@ -561,17 +601,60 @@ async function checkCrashTakeover(args: HostedStart, initial: { instanceId: stri
     claim?.protocol === 2 && claim.gen !== undefined && claim.gen > initialClaim;
 }
 
-try {
+/** The workflow form. Returns its lines, each with whether it held. */
+async function checkWorkflowAgents(args: HostedStart, owner: string, m1: Hosted, call: (command: string, input: Record<string, unknown>) => Promise<any>): Promise<Array<[string, boolean]>> {
+  const names = [name, "own_seat"], lines: Array<[string, boolean]> = [];
+  const line = (text: string, ok: boolean, facts: unknown) => { lines.push([text, ok]); console.log(`${ok ? "PASS" : "FAIL"} ${text} ${JSON.stringify(facts)}`); };
+  const held = (m: Hosted) => names.map((n) => agentsOf(m).get(n)).map((seat) => seat && { lifecycleUid: seat.lifecycleUid, pid: seat.handle.pid! });
+  const starters = () => names.map((n) => readSeatRecord(args.root, args.space, n)?.agent.authorityParent ?? null);
+  const source = `const a = await spawn("${name}", { placement: { endpoint: "manager", instanceId: "${m1.state.instanceId}" }, events: false });\nconst r = await turn(a, { name: "check", deadline: "4m" });\nif (r.status !== "blocked") { throw "the step ended as " + r.status; }\n`;
+  const begun = await call("run-start", { source, file: "restart.cotal.js" }), { data } = begun;
+  assert.ok(data?.runId, `the run must start: ${JSON.stringify(begun).slice(0, 300)}`);
+  const alone = await m1.manager.startAgent({ name: "own_seat", events: false });
+  assert.ok(alone.ok, `the Manager must start its own agent: ${JSON.stringify(alone).slice(0, 300)}`);
+  assert.ok(await until(() => runStep.asked && held(m1).every(Boolean), 90_000), "the step must reach the run's agent");
+  const before = held(m1), starts = before.map((seat) => processStartToken(seat!.pid));
+  for (const n of names) { const seat = agentsOf(m1).get(n)!; recordedUnits.add(`cotal-seat-${seat.lifecycleUid}-${seat.handle.reference?.id}.scope`); }
+  const running = () => before.every((seat, i) => processStartToken(seat!.pid) === starts[i]);
+  const stored = [`${owner}.launcher`, `${owner}.cli`];
+  const written = oldRecords ? [principalKey(owner, runDriverCaller(data.runId, owner).actor).key, null] : stored;
+  line("W1 the first Manager records the starters of a run's agent and of its own", isDeepStrictEqual(starters(), written), { recorded: starters() });
+  await m1.manager.stop();
+  firstStopped = true;
+  if (oldRecords) {
+    const between = second = await startHosted(args, undefined, ComparesTheText);
+    const { refusals } = between.manager as ComparesTheText;
+    await until(() => names.every((n) => (refusals.get(n) ?? 0) > 1), 30_000);
+    line("W2 a Manager that compares as 0.255.1 does takes neither, and both keep running", held(between).every((seat) => seat === undefined) && running(),
+      { refusals: Object.fromEntries(refusals), running: running() });
+    await between.manager.stop();
+  }
+  const next = second = await startHosted(args);
+  await until(() => held(next).every(Boolean), 30_000);
+  line("W3 the next Manager holds both agents with their lifecycle and process", isDeepStrictEqual(held(next), before) && running(), { held: held(next).map(Boolean), running: running() });
+  line("W4 each record names the starter the service stores", isDeepStrictEqual(starters(), stored), { recorded: starters() });
+  runStep.go();
+  let run: any;
+  for (let i = 0; i < 90 && !["completed", "failed", "cancelled"].includes(run?.status?.state); i++) { await wait(1_000); run = (await call("run-status", { runId: data.runId }).catch(() => undefined))?.data; }
+  // The program throws on any other answer than the "blocked" the agent gave.
+  line("W5 the run reads the agent's own answer to its step and ends by itself", run?.status?.state === "completed", { state: run?.status?.state ?? null });
+  return lines;
+}
+let workflowLines: Array<[string, boolean]> = [];
+
+form: try {
   writeFileSync(join(acc.stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${origin}/api/auth`, issuer: origin, audience: origin, jwksUri: `${origin}/api/auth/jwks` }), { mode: 0o600 });
   const userRoot = realpathSync(mkdtempSync(join(scratch, "ws-user-")));
   const controlRoot = realpathSync(mkdtempSync(join(scratch, "ws-ctl-")));
   mkdirSync(join(userRoot, ".cotal", "agents"), { recursive: true });
   writeFileSync(join(userRoot, ".cotal", "agents", `${name}.md`),
     `---\nname: ${name}\nmodel: mock/gpt-6.2-sol\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nYou are ${name}. Reply concisely.\n`);
+  if (workflowCase) for (const n of [name, "own_seat"]) writeFileSync(join(userRoot, ".cotal", "agents", `${n}.md`),
+    `---\nname: ${n}\nagent: pi\nmodel: mock/gpt-6.2-sol\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nYou are ${n}. Reply concisely.\n`);
   const ownerSecret = (await authPkg.loadOwnerSecret(acc.store, acc.space))!;
   const owner = authPkg.deriveOwnerForIdpSubject(ownerSecret, origin, "owner");
-  authPkg.grantActor(acc.stateDir, { owner, actor: "cli", lifecycleUid: mintLifecycleUid(), scope: ["supervise"], allowSubscribe: ["general"], allowPublish: ["general"] });
-  authPkg.grantActor(acc.stateDir, { owner, actor: "launcher", lifecycleUid: mintLifecycleUid(), scope: ["spawn"], allowSubscribe: ["general"], allowPublish: ["general"] });
+  authPkg.grantActor(acc.stateDir, { owner, actor: "cli", lifecycleUid: mintLifecycleUid(), scope: ["supervise", ...(workflowCase ? ["spawn"] : [])], allowSubscribe: ["general"], allowPublish: ["general"] });
+  authPkg.grantActor(acc.stateDir, { owner, actor: "launcher", lifecycleUid: mintLifecycleUid(), scope: ["spawn", ...(workflowCase ? ["run"] : [])], allowSubscribe: ["general"], allowPublish: ["general"] });
   const idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setIssuer(origin).setAudience(origin).setSubject("owner").setIssuedAt().setExpirationTime("10m").sign(pair.privateKey);
   const remoteAuthority = await import("../src/remote-authority.js");
   const controlState = remoteAuthority.loadOrCreateRemoteManagerIdentity(controlRoot, acc.space);
@@ -604,7 +687,7 @@ try {
     firstWorker.send({ ...start, trace });
     firstIdentity = await ready;
   } else {
-    first = await hosted();
+    first = await startHosted(start, undefined, oldRecords ? RecordsTheCaller : undefined);
     firstIdentity = { instanceId: first.state.instanceId, epoch: first.epoch };
   }
 
@@ -624,6 +707,12 @@ try {
     await sender.start();
   }
 
+  if (workflowCase) {
+    await import("../../runtime/dist/index.js");
+    workflowLines = await checkWorkflowAgents(start, owner, first!, async (command, input) =>
+      (await invokeCommand(nc, acc.space, await resolveService(nc, acc.space, "manager", epCaller, { instanceId: firstIdentity.instanceId }), command, input, { deadlineMs: 25_000 })).reply);
+    break form;
+  }
   // Idle presence can precede the launch record. The Manager writes it before settling the spawn goal.
   const spawned = await submitAndFollowGoal(nc, acc.space, "manager", epCaller, 45_000,
     (signal) => invokeCommand(nc, acc.space, svc, "spawn", { name, agent: "pi", model: "mock/gpt-6.2-sol", events: false }, { deadlineMs: 30_000, signal }));
@@ -719,6 +808,7 @@ try {
   const code = (error as { code?: unknown } | undefined)?.code;
   console.log(`FATAL ${error instanceof Error ? error.name : "error"} code=${typeof code === "string" && /^[A-Z][A-Z0-9_]{1,40}$/.test(code) ? code : "none"}`);
   if (workerCase) console.log(`FAIL ${stopCell} (fixture or action failed)`);
+  if (workflowCase) console.log(error);
 } finally {
   if (firstWorker) await killAndAwaitExit(firstWorker, "SIGKILL");
   await sender?.stop().catch(() => {});
@@ -751,6 +841,12 @@ if (workerCase) {
   else if (!fatal) console.log(`${ok ? "PASS" : "FAIL"} ${stopCell}`);
   emitSentinel({ passed: ok ? 1 : 0, failed: ok ? 0 : 1 });
   process.exitCode = ok ? 0 : 1;
+} else if (workflowCase) {
+  const left = (seatUnits() ?? [...recordedUnits]).filter((unit) => recordedUnits.has(unit));
+  const wanted = oldRecords ? 5 : 4, good = workflowLines.filter(([, ok]) => ok).length;
+  if (left.length) console.log(`FAIL ${left.length} seat scopes are still listed after the run`);
+  emitSentinel({ passed: good, failed: Math.max(wanted, workflowLines.length) - good });
+  process.exit(good === wanted && !fatal && !left.length ? 0 : 1);
 } else {
   if (unitsBefore !== undefined) {
     const unitsAfter = seatUnits();

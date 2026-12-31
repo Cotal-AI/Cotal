@@ -1,6 +1,7 @@
 /** Participant-side construction and result-binding cells for remote retained validation. */
 import assert from "node:assert/strict";
-import { EpEnvelopeError, mintLifecycleUid, newIdentity, type RemoteRetainedAgentRefusalResult, type RemoteRetainedAgentValidationResult } from "@cotal-ai/core";
+import { EpEnvelopeError, mintLifecycleUid, newIdentity, runDriverCaller, type RemoteRetainedAgentRefusalResult, type RemoteRetainedAgentValidationResult } from "@cotal-ai/core";
+import { enrolledStarter, sameStarter } from "../src/recorded-starter.js";
 import { retainedRetry } from "../src/released-adoption-retry.js";
 import {
   currentRegistrationProof,
@@ -147,7 +148,36 @@ await cell("confirmed expiry uses the refusal retry schedule", () => {
   }
 });
 
-const expected = 31;
+const person = { owner, actor: "alice", uid: mintLifecycleUid() };
+const run = runDriverCaller("run-1", owner), runKey = `${owner}.${run.actor}`;
+const signIn = { owner, signInActor: "desk" };
+await cell("the recorded starter is the one the service stores: who started the run, the caller, or the Manager's own sign-in", () => {
+  assert.equal(enrolledStarter(signIn, { caller: run, runStarter: person }), `${owner}.alice`);
+  assert.equal(enrolledStarter(signIn, { caller: person }), `${owner}.alice`);
+  assert.equal(enrolledStarter(signIn, undefined), `${owner}.desk`);
+  assert.equal(enrolledStarter({ owner }, undefined), undefined);
+});
+await cell("a record that names the run, or no starter, matches only under a hosted authority and within the owner", () => {
+  const stranger = `u_${"b".repeat(26)}`, otherRun = `${owner}.${runDriverCaller("run-2", owner).actor}`;
+  for (const [recorded, current, manager, same] of [
+    [`${owner}.alice`, `${owner}.alice`, signIn, true],
+    [undefined, undefined, undefined, true],
+    [runKey, `${owner}.alice`, signIn, true],
+    [undefined, `${owner}.desk`, signIn, true],
+    [`${owner}.bob`, `${owner}.alice`, signIn, false],
+    [runKey, `${stranger}.alice`, signIn, false],
+    [runKey, otherRun, signIn, false],
+    [`${owner}.wf_notarun`, `${owner}.alice`, signIn, false],
+    [undefined, `${owner}.alice`, signIn, false],
+    [undefined, `${stranger}.desk`, signIn, false],
+    [undefined, `${owner}.desk`, { owner }, false],
+    [`${owner}.alice`, undefined, signIn, false],
+    [runKey, `${owner}.alice`, undefined, false],
+    [undefined, `${owner}.desk`, undefined, false],
+  ] as const) assert.equal(sameStarter(recorded, current, manager), same, `${recorded} against ${current}`);
+});
+
+const expected = 33;
 if (pass !== expected || fail !== 0) {
   console.error(`remote retained authority smoke failed: ${pass}/${expected} passed, ${fail} failed`);
   process.exit(1);
