@@ -1,7 +1,7 @@
 import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { retainExecutionGeneration } from "../execution-store.js";
@@ -18,7 +18,7 @@ if (process.platform !== "linux" && process.platform !== "darwin") {
 const repo = join(import.meta.dirname, "../..");
 const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
 const { engines } = JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8"));
-const scratch = mkdtempSync(join(tmpdir(), "execution-start-guard-"));
+const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "execution-start-guard-")));
 let checks = 0;
 const check = (label: string, run: () => void): void => { run(); checks++; console.log(`✓ ${label}`); };
 

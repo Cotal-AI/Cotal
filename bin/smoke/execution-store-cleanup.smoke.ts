@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { beginGlobalUpdateChild, claimUpdateClosureAccess, clearUpdateRecovery, writeUpdateRecovery } from "@cotal-ai/workspace";
@@ -10,7 +10,7 @@ import { completeExecutionTransaction, journalExecutionTransaction, publishExecu
 
 if (["linux", "darwin"].includes(process.platform)) {
   process.umask(0o022);
-  const scratch = mkdtempSync(join(tmpdir(), "execution-cleanup-"));
+  const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "execution-cleanup-")));
   // The recovery record, the closure lock and cleanup's recovery check all read the Cotal home, so
   // the suite runs under a home of its own and never reads or writes the caller's.
   const ownHome = join(scratch, "home");

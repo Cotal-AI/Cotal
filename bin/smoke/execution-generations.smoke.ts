@@ -1,7 +1,7 @@
 import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -15,7 +15,7 @@ process.umask(0o022);
 const repo = join(import.meta.dirname, "../..");
 const { engines, scripts } = JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8"));
 const postinstallScript = scripts.postinstall.replace(/^node /, "");
-const scratch = mkdtempSync(join(tmpdir(), "execution-generation-"));
+const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "execution-generation-")));
 const root = join(scratch, "prefix/lib/node_modules/cotal-ai"), source = join(scratch, "source/cotal-ai");
 let checks = 0;
 const check = (label: string, run: () => void): void => { run(); checks++; console.log(`✓ ${label}`); };
@@ -717,9 +717,6 @@ try {
     assert.throws(() => selectExecutionProgram(pair), /inventory differs/);
     assert.deepEqual(state(first), before, "a write to the newer release does not reach the older one");
     select(first);
-    let clones = true;
-    try { copyFileSync(join(first.root, "package.json"), join(scratch, "clone"), constants.COPYFILE_FICLONE_FORCE); } catch { clones = false; }
-    console.log(`  this filesystem ${clones ? "clones" : "does not clone"} files`);
   });
   check("an account that cannot read another account's store runs the package its package manager installed", () => {
     if (typeof process.getuid !== "function" || process.getuid() === 0) return;
