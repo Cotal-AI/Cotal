@@ -12,6 +12,14 @@ test("sign-out identifies one or several unconfirmed conversations and an unavai
   assert.equal(conversationLogoutNotice({}), "");
 });
 
+test("signed in again, only the conversations that no check follows are left of what a sign-out said", () => {
+  const back = (result: Record<string, unknown>) => conversationLogoutNotice({ serverRevoked: false, unconfirmedSpaces: ["acme"], computerRecord: "set-aside", ...result }, "127.0.0.1:4780", undefined, { address: "http://127.0.0.1:4780", back: true });
+  assert.equal(back({}), "");
+  assert.equal(back({ unconfirmedConversationCount: 1 }), "Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space.");
+  assert.equal(back({ unconfirmedConversationCount: 1, conversationCleanupRetried: true }), "");
+  assert.equal(back({ conversationCheck: "unavailable" }), "Cotal couldn't check all saved conversations, so some may still be able to use their spaces.");
+});
+
 test("a sign-out that the account's server didn't confirm says so first, and what else is left", () => {
   const said = "You're signed out on this computer. 127.0.0.1:4780 didn't confirm it, so this sign-in may stay valid there until it expires.";
   assert.equal(conversationLogoutNotice({ serverRevoked: false }, "127.0.0.1:4780"), said);

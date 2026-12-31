@@ -152,7 +152,11 @@ export class App implements Context {
     this.window.set({ notices: [...others, { id: ++this.notices, text, problem, ...(command ? { command } : {}) }] });
     return this.notices;
   }
-  untell(id: number): void { this.window.set({ notices: this.window.get().notices.filter(notice => notice.id !== id) }); }
+  untell(id: number): boolean {
+    const { notices } = this.window.get(), others = notices.filter(notice => notice.id !== id);
+    this.window.set({ notices: others });
+    return others.length < notices.length;
+  }
 
   /** `moved` counts the openings that did not come from the sidebar. */
   open(page: Page, moved = true): void {

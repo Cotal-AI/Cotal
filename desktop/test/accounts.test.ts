@@ -487,6 +487,36 @@ test("a server that didn't confirm the sign-out leaves the list, so the message 
   assert.equal(it.app.window.get().notices.at(-1)?.text, "You're signed out on this computer. cotal.example.com didn't confirm it, so this sign-in may stay valid there until it expires. To sign in there again, choose Add account in Settings and enter cotal.example.com.");
 });
 
+test("what a sign-out said goes once the person signs in there again, and only what still holds stays", async context => {
+  const it = await started(context, working()), { accounts } = it.app, said = () => it.app.window.get().notices.map(({ text }) => text), out = "You're signed out. ";
+  const signOut = async (more: Record<string, unknown>) => {
+    it.replies["logout-review"] = { ...review(), spaces: [] };
+    await accounts.askSignOut(CLOUD);
+    it.replies.logout = () => { it.status = working({ account: account([], { mode: "signed-out" }) }); return { localLoginCleared: true, serverRevoked: true, ...more }; };
+    await accounts.confirm(CLOUD);
+  };
+  const signIn = async (idp: string) => { it.replies.login = () => { it.status = working(); return { outcome: "signed-in" }; }; assert.equal(await accounts.signIn(idp), true); };
+  it.app.tell("Something else.");
+  await signOut({ computerRecord: "set-aside" });
+  assert.equal(said().length, 2);
+  assert.ok(said()[1]!.startsWith(out), said()[1]);
+  await signIn(SELF);
+  assert.equal(said().length, 2, "a sign-in to another account leaves it");
+  await signIn(CLOUD);
+  assert.deepEqual(said(), ["Something else."]);
+
+  const open = "Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space.";
+  await signOut({ computerRecord: "set-aside", unconfirmedConversationCount: 1 });
+  assert.ok(said()[1]!.startsWith(`${out}${open}`), said()[1]);
+  await signIn(CLOUD);
+  assert.deepEqual(said(), ["Something else.", open]);
+
+  await signOut({ computerRecord: "set-aside", unconfirmedConversationCount: 1 });
+  for (const { id } of it.app.window.get().notices) it.app.untell(id);
+  await signIn(CLOUD);
+  assert.deepEqual(said(), [], "what the person closed doesn't come back");
+});
+
 test("a signed-out account can be taken off the list", async context => {
   const left = working({ account: { idpUrl: SELF, mode: "signed-out", hostSupport: "unknown", spaces: [] }, managers: [], agents: [] }), empty = working({ account: { mode: "signed-out", hostSupport: "unknown", spaces: [] }, managers: [], agents: [] });
   const it = await started(context, left), { accounts, operations } = it.app, key = `account:${SELF}`, listed = () => accountsHere(it.app.service.get()).map(({ idpUrl }) => idpUrl);

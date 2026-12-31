@@ -259,8 +259,8 @@ export function localOnlyLogoutNotice(result: Record<string, unknown>): string {
 
 /** What a sign-out left open: where the account's server or a space didn't confirm it, conversations nobody saw the end of, and this computer's
  *  record where Cotal couldn't read it. A server that didn't confirm it leaves the list of accounts, so `address` is what brings it back. With
- *  `unfinished`, something is left on this computer. */
-export function conversationLogoutNotice(result: Record<string, unknown>, provider?: string, label: (space: string) => string = space => space, { address, unfinished = false }: { address?: string; unfinished?: boolean } = {}): string {
+ *  `unfinished`, something is left on this computer. With `back`, it is what still holds once the person is signed in there again. */
+export function conversationLogoutNotice(result: Record<string, unknown>, provider?: string, label: (space: string) => string = space => space, { address, unfinished = false, back = false }: { address?: string; unfinished?: boolean; back?: boolean } = {}): string {
   const away = result.serverRevoked === false && provider !== undefined;
   const names = Array.isArray(result.unconfirmedSpaces) ? result.unconfirmedSpaces.map(space => label(String(space))) : [];
   const spaces = names.length
@@ -282,6 +282,8 @@ export function conversationLogoutNotice(result: Record<string, unknown>, provid
   const unavailable = result.conversationCheck === "unavailable"
     ? "Cotal couldn't check all saved conversations, so some may still be able to use their spaces."
     : "";
+  // That sign-in checked the saved conversations again where the sign-out said that it would.
+  if (back) return [result.conversationCleanupRetried === true ? "" : left, unavailable].filter(Boolean).join(" ");
   const record = computerRecordNotice(result.computerRecord), again = away && address ? `To sign in there again, choose Add account in Settings and enter ${address}.` : "";
   return [unconfirmed || (record && "You're signed out."), left, unavailable, record, again].filter(Boolean).join(" ");
 }
