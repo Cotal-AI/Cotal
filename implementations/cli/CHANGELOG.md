@@ -1,5 +1,18 @@
 # @cotal-ai/cli
 
+## 0.255.1
+
+### Patch Changes
+
+- ffb4e79: A running agent keeps its connection after later updates. On Linux and macOS it renewed its sign-in with the version it was started under, and Cotal removes that version after a later update. The agent then kept running, but nobody could reach it. It now renews with the Cotal that is installed. An agent that already runs changes to this when it is started again, so an agent started before this version can still lose its connection.
+- Updated dependencies [c23b18b]
+- Updated dependencies [ffb4e79]
+- Updated dependencies [78439c8]
+  - @cotal-ai/seat@0.255.1
+  - @cotal-ai/workspace@0.255.1
+  - @cotal-ai/core@0.255.1
+  - @cotal-ai/owner-session@0.255.1
+
 ## 0.255.0
 
 ### Patch Changes

@@ -1,5 +1,16 @@
 # @cotal-ai/workspace
 
+## 0.255.1
+
+### Patch Changes
+
+- ffb4e79: A running agent keeps its connection after later updates. On Linux and macOS it renewed its sign-in with the version it was started under, and Cotal removes that version after a later update. The agent then kept running, but nobody could reach it. It now renews with the Cotal that is installed. An agent that already runs changes to this when it is started again, so an agent started before this version can still lose its connection.
+- 78439c8: Cotal keeps an older version while an agent or a Manager that was started under it still runs. On Linux and macOS the background service removes older versions a minute after it starts. An agent started under one of them could then no longer renew its sign-in, and nobody could reach it. Such a version now stays until its last agent has ended and the service starts again. The service's log names the version that it keeps and why.
+  
+  This also helps agents that already run when you update to this version. A chat in the Cotal app that was opened before the sign-in repair is not covered: open it again.
+- @cotal-ai/core@0.255.1
+  - @cotal-ai/owner-session@0.255.1
+
 ## 0.255.0
 
 ### Patch Changes
