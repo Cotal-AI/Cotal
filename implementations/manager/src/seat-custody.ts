@@ -15,7 +15,7 @@ import type { FailedReplacement } from "./sleep.js";
 import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeAsleepSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
 import { recordedKeptLaunch } from "./kept-launch-options.js";
 import { optInLaunchFields } from "./harness-resolution.js";
-import { bindSeatEnding, matchingSeatEnding, retireSeatEndings, runEnding, seatEndingOf, stopSeatRun, trackSeatEnding, type EndingLaunch } from "./seat-ending.js";
+import { beforeRecoverySpawn, bindSeatEnding, matchingSeatEnding, retireSeatEndings, runEnding, seatEndingOf, stopSeatRun, trackSeatEnding, type EndingLaunch } from "./seat-ending.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
 import { pinsSession, recordLaunchPin } from "./launch-pin.js";
@@ -202,7 +202,11 @@ export class SeatCustody {
     try {
       assertStartAllowed();
       holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
+      const recovery = spec[beforeRecoverySpawn];
+      if (recovery) delete spec[beforeRecoverySpawn];
+      const commit = recovery && await recovery();
       assertStartAllowed();
+      commit?.();
     } catch (error) {
       holder?.ended();
       removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));

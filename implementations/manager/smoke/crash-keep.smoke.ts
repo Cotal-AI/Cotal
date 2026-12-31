@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
@@ -9,8 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { opencodeConnector } from "@cotal-ai/connector-opencode";
 import { createSpaceAuth, discardLaunchArtifacts, EpEnvelopeError, mintCreds, mintLifecycleUid, newIdentity, registry, setupSpaceStreams, type AgentHandle, type Connector, type LaunchSpec, type Runtime, type RuntimeProvider } from "@cotal-ai/core";
 import { controlEndpoint } from "@cotal-ai/connector-core";
-import { GRACE_MS, identityVerdict, lockExclusiveNb, probeWorkScopes, processStartToken, processStatFields, readRecord, readRecordedSeatExit, reapSeat, stopHeldSeat, recordPath as custodyRecordPath, type SeatHandle } from "@cotal-ai/seat";
-import { authDir, bootIdentity, defaultStartToken, isBootIdentity, probeLiveness, processGroupMembers, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
+import { GRACE_MS, identityVerdict, lockExclusiveNb, probeWorkScopes, processStartToken, processStatFields, readRecord, readRecordedSeatExit, reapSeat, stopHeldSeat, updateRunEnding, recordPath as custodyRecordPath, type SeatHandle } from "@cotal-ai/seat";
+import { authDir, bootIdentity, defaultStartToken, isBootIdentity, probeLiveness, processGroupMembers, saveSpaceAuth, spaceSegment, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { CustodialPtyRuntime, observedCustodyExit } from "../src/runtime/custodial-pty.js";
 import { preValidateWakeAuthority } from "../src/sleep-relaunch.js";
@@ -27,6 +27,11 @@ import { createSuite, emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { endingState, printEndingEvidence, type EndingEvidence } from "./_restart-ending-evidence.js";
+import { bindSeatEnding, matchingSeatEnding } from "../src/seat-ending.js";
+import type { RecoveryHost } from "../src/restart-recovery.js";
+import { restartEnding } from "../src/restart-ending.js";
+import { readRestartSetting } from "../src/restart-setting.js";
+import { lockWake } from "../src/wake-claim.js";
 
 // A run may start inside a managed agent, whose connection must not reach the fixtures.
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
@@ -69,6 +74,7 @@ const child = `
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 const o = JSON.parse(process.env.FIXTURE_LAUNCH);
+if (o.name.startsWith("restart-")) writeFileSync(o.state + ".starts", process.pid + "\\n", { flag: "a" });
 const { CotalEndpoint } = await import(o.core);
 const { startControlServer } = await import(o.connectorCore);
 if (o.helper) {
@@ -104,7 +110,7 @@ const ep = new CotalEndpoint({space: o.space, servers: o.servers, creds: readFil
   card: {id: o.id, name: o.name, kind: "agent", meta: {"ai.cotal.manager.instance": process.env.COTAL_MANAGER_INSTANCE}}});
 ep.on("error", () => {});
 process.on("SIGTERM", async () => {
-  if (["ending-named-stop-cuts", "ending-unattended-keeper", "ending-held-keeper", "ending-locked-keeper"].includes(o.name)) {
+  if (["ending-named-stop-cuts", "ending-unattended-keeper", "ending-held-keeper", "ending-locked-keeper", "ending-busy-keeper"].includes(o.name)) {
     writeFileSync(o.state + ".signal", String(Date.now()));
     while (!existsSync(o.state + ".finish")) await delay(10);
   }
@@ -237,7 +243,12 @@ registry.register(recording);
 let recordPath = (_name: string): string => { throw new Error("the fixture has no space yet"); };
 
 class TestManager extends Manager {
-  row(name: string) { return this.list().find((row) => row.name === name); }
+  readonly enteringCustody = new Set<string>();
+  protected override spawnCustodied(...args: Parameters<Manager["spawnCustodied"]>) {
+    this.enteringCustody.add(args[1]);
+    return super.spawnCustodied(...args);
+  }
+  row(name: string, recovery = false) { return this.list(undefined, recovery).find((row) => row.name === name); }
   agentRunning(name: string) { return this.agents.get(name)?.handle.status() === "running"; }
   despawn(name: string, graceful = true) { return this["opStop"]({ name, graceful }, "owner", true); }
   forget(name: string) { this.agents.delete(name); }
@@ -427,7 +438,7 @@ async function checkHeadlessHandover(manager: TestManager, root: string, tracked
   }
 }
 
-type RestartManager = (whileAway?: () => Promise<unknown>, runtime?: Runtime) => Promise<TestManager>;
+type RestartManager = (whileAway?: () => Promise<unknown>, runtime?: Runtime, host?: RecoveryHost) => Promise<TestManager>;
 
 async function observeBoot<T>(startManager: () => Promise<T>): Promise<{ result: T; logs: string[] }> {
   const logs: string[] = [];
@@ -1616,6 +1627,249 @@ async function endingForcedSleepUnrecordable(fixture: EndingFixture): Promise<bo
   } finally { runtime.closeWorkScope = closeWorkScope; closeSync(fd); }
 }
 
+/** Real Manager restart and connector, with the boot change and the host observations modeled. */
+async function restartPlacement(fixture: EndingFixture,
+  name: "restart-held" | "restart-same" | "restart-revoked" | "restart-off" | "restart-waiting" | "restart-unsaved" |
+    "restart-no-evidence" | "restart-interrupted" | "restart-waiting-stop",
+): Promise<boolean> {
+  const { manager, root, space } = fixture;
+  const first = await start(manager, root, name);
+  const live = readSeatRecord(root, space, name);
+  assert.ok(live?.state === "live" && live.launchBoot && live.launchHost);
+  const uid = live.agent.identity.lifecycleUid;
+  const ending = matchingSeatEnding(root, space, name, live.instanceId, uid);
+  assert.ok(ending && ending.row.state === "running");
+  manager.forget(name);
+  process.kill(first.agentPid, "SIGKILL");
+  await until(() => probeLiveness(first.pid) === "dead" && probeLiveness(first.agentPid) === "dead" ? true : undefined);
+  const previous = differentBoot(live.launchBoot);
+  // Building the connector spec precedes the final authority checks. Count child entries, not specs.
+  const starts = () => readFileSync(`${first.statePath}.starts`, "utf8").trim().split("\n").map(Number);
+  assert.deepEqual(starts(), [first.agentPid]);
+  let checks = 0, authorityChecks = 0, evidenceReads = 0;
+  let waitingForAuthority = name === "restart-waiting-stop";
+  const home = join(root, `preferences-${uid}`);
+  const setting = join(home, "daemon", "restart-recovery.json");
+  if (name === "restart-off") {
+    assert.equal(readRestartSetting(home), "on");
+    mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
+    for (const invalid of ["", '{"v":1,"enabled":false,"enabled":true}', '{"v":2,"enabled":true}']) {
+      writeFileSync(setting, invalid, { mode: 0o600 });
+      assert.equal(readRestartSetting(home), "setting-unreadable");
+    }
+    writeFileSync(setting, JSON.stringify({ v: 1, enabled: true }));
+    assert.equal(readRestartSetting(home), "on");
+  }
+  const saved = () => matchingSeatEnding(root, space, name, live.instanceId, uid)?.row.recovery;
+  const nextManager = () => fixture.restart(async () => {
+    // Only the fixture's observation boot changes. The interrupted run keeps its original boot and digest.
+    if (saved()) updateRunEnding(ending.target, row => ({ ...row, recovery: { ...row.recovery!, boot: differentBoot(previous) } }));
+  }, undefined, {
+    setting: () => "on", shutdownEvidence: async () => undefined, soleManager: id => id === live.instanceId,
+    authorityStatus: async () => "available", permissionClear: () => true, supportsRecoveryDelivery: () => true,
+    waitUninterrupted: () => name !== "restart-interrupted",
+  });
+  const successor = await fixture.restart(async () => {
+    writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId: live.instanceId, agent: live.agent,
+      crashes: live.crashes, launchBoot: previous, launchHost: live.launchHost });
+    updateRunEnding(ending.target, row => {
+      assert.notEqual(row.state, "requested");
+      return { ...row, boot: previous, state: name === "restart-no-evidence" ? "unexplained" : "shutdown",
+        cause: "manager-observed-exit", at: Date.now() };
+    });
+    bindSeatEnding(ending.target, root, space, name, uid);
+  }, undefined, {
+    shutdownEvidence: async () => {
+      evidenceReads++;
+      throw new Error("fixture has no system evidence");
+    },
+    soleManager: id => id === live.instanceId,
+    setting: () => {
+      if (name === "restart-unsaved") {
+        chmodSync(ending.target.path, 0o400);
+        return "off";
+      }
+      if (name === "restart-off" && fixture.manager.enteringCustody.has(name))
+        writeFileSync(setting, JSON.stringify({ v: 1, enabled: false }));
+      return readRestartSetting(home);
+    },
+    supportsRecoveryDelivery: () => true, waitUninterrupted: () => true,
+    authorityStatus: async () => {
+      authorityChecks++;
+      if (waitingForAuthority || name === "restart-waiting" || name === "restart-interrupted") return "authority-unreadable";
+      return authorityChecks > 1 && name === "restart-revoked" ? "authority-ended" : "available";
+    },
+    permissionClear: () => ++checks === 1 || name !== "restart-held",
+  });
+  if (waitingForAuthority || name === "restart-waiting" || name === "restart-interrupted") {
+    await until(() => authorityChecks > 0 && saved()?.state === "waiting" ? true : undefined);
+    assert.deepEqual(saved(), { state: "waiting", boot: bootIdentity(), claimed: false, childStarted: false });
+    assert.deepEqual(starts(), [first.agentPid], "unreadable authority cannot start an agent");
+    if (waitingForAuthority) {
+      const state = () => matchingSeatEnding(root, space, name, live.instanceId, uid)?.row.state;
+      const check = await successor.sleep(name, undefined, { check: true });
+      assert.ok(!check.ok && check.code === "LIFECYCLE_BLOCKED");
+      assert.equal(state(), "shutdown", "a check must not cancel recovery");
+      const fd = openSync(ending.target.path, "r+");
+      try {
+        assert.ok(lockExclusiveNb(fd));
+        const busy = await successor.sleep(name, undefined, { now: true });
+        assert.ok(!busy.ok && busy.code === "unavailable", JSON.stringify(busy));
+      } finally { closeSync(fd); }
+      assert.equal(state(), "shutdown", "the busy Stop did not take effect");
+      const stopped = await successor.sleep(name, undefined, { now: true });
+      assert.ok(stopped.ok, JSON.stringify(stopped));
+      assert.equal(state(), "requested", "Stop must be durable before success");
+      waitingForAuthority = false;
+      const outcome = await until(() => {
+        const row = successor["sleepComponent"]["recoveryResults"].get(uid);
+        return row?.state === "waiting" ? undefined : row;
+      });
+      assert.deepEqual(starts(), [first.agentPid], "an accepted Stop must win when authority returns");
+      assert.deepEqual(outcome, { state: "not-started", reason: "stop-requested" });
+      const ordinary = successor.row(name), detailed = successor.row(name, true);
+      assert.ok(ordinary?.status === "asleep" && !("recovery" in ordinary));
+      assert.ok(detailed && "recovery" in detailed && detailed.recovery);
+      const { boot } = detailed.recovery;
+      assert.ok(boot && boot !== bootIdentity());
+      assert.deepEqual(detailed.recovery, { boot, ...outcome });
+      const wake = await successor.wake(name);
+      assert.ok(wake.ok, JSON.stringify(wake));
+      assert.equal(starts().length, 2);
+      return successor.agent(name).launch.sessionId === first.session;
+    }
+    const later = await nextManager();
+    if (name === "restart-interrupted") {
+      await until(() => saved()?.state === "not-started" ? true : undefined);
+      assert.deepEqual(starts(), [first.agentPid]);
+      return later.row(name)?.status === "asleep";
+    }
+    await until(() => later["sleepComponent"]["recoveryResults"].get(uid)?.state === "started" ? true : undefined);
+    assert.equal(starts().length, 2);
+    return later.agent(name).launch.sessionId === first.session;
+  }
+  const result = await until(() => {
+    const row = successor["sleepComponent"]["recoveryResults"].get(uid);
+    return row?.state === "waiting" ? undefined : row;
+  });
+  if (name === "restart-no-evidence") {
+    assert.equal(evidenceReads, 1);
+    assert.equal(authorityChecks, 0);
+    assert.deepEqual(result, { state: "not-started", reason: "end-not-explained" });
+    assert.deepEqual(saved(), { state: "not-started", boot: bootIdentity(), reason: "end-not-explained" });
+    assert.deepEqual(starts(), [first.agentPid]);
+    return successor.row(name)?.status === "asleep";
+  }
+  assert.equal(evidenceReads, 0, "a recorded shutdown does not require system evidence");
+  assert.equal(authorityChecks, name === "restart-unsaved" ? 0 : 2, JSON.stringify(result));
+  if (name === "restart-off" || name === "restart-unsaved") {
+    if (name === "restart-off") {
+      assert.ok(successor.enteringCustody.has(name));
+      const stopped = matchingSeatEnding(root, space, name, live.instanceId, uid)?.row;
+      assert.equal(restartEnding(stopped, stopped), "off");
+      assert.deepEqual(saved(), { state: "not-started", boot: bootIdentity(), reason: "off" });
+    } else assert.equal(existsSync(ending.target.path), false, "the unwritable outcome must retire the original shutdown");
+    assert.deepEqual(result, { state: "not-started", reason: "off" });
+    assert.deepEqual(starts(), [first.agentPid]);
+    assert.equal(successor.row(name)?.status, "asleep");
+    const later = await nextManager();
+    assert.equal(later["sleepComponent"]["recoveryResults"].has(uid), false, "a later Manager must not reconsider a terminal refusal");
+    assert.deepEqual(starts(), [first.agentPid]);
+    assert.equal(later.row(name)?.status, "asleep");
+    const wake = await later.wake(name);
+    assert.ok(wake.ok, JSON.stringify(wake));
+    assert.equal(starts().length, 2);
+    return later.agent(name).launch.sessionId === first.session;
+  }
+  if (name !== "restart-revoked") assert.ok(checks >= 2, "the placement must recheck the permission hold");
+  if (name !== "restart-same") {
+    assert.deepEqual(result, { state: "not-started", reason: name === "restart-held" ? "permission-hold" : "authority-ended" });
+    assert.deepEqual(starts(), [first.agentPid]);
+    return successor.row(name)?.status === "asleep";
+  }
+  assert.equal(result.state, "started");
+  assert.equal(starts().length, 2);
+  assert.equal(successor.agent(name).launch.sessionId, first.session);
+  return successor.row(name)?.lifecycleUid === uid;
+}
+
+async function exclusiveWake(fixture: EndingFixture): Promise<boolean> {
+  const { manager, root } = fixture;
+  const name = "ending-quiesced-exclusive-wake";
+  const putToSleep = async () => {
+    const reply = await manager.sleep(name);
+    assert.ok(reply.ok, JSON.stringify(reply));
+  };
+  await endingAgent(fixture, name);
+  await putToSleep();
+  const sleep = manager["sleepComponent"];
+  const entry = sleep.asleepEntry(name);
+  assert.ok(entry);
+  const count = launches.length;
+  const original = sleep["claimWake"];
+  sleep["claimWake"] = lockWake;
+  try {
+    const competing = lockWake(root, entry.record);
+    try {
+      const denied = await manager.wake(name);
+      assert.ok(!denied.ok && denied.outcome === "not-executed");
+      assert.equal(launches.length, count);
+      competing.start(entry.record);
+      assert.throws(() => competing.finish(true), /outcome not recorded/);
+      competing.finish(false);
+      assert.throws(() => competing.start(entry.record), /not available/);
+    } finally { competing.release(); }
+    const resumed = await manager.wake(name);
+    assert.ok(resumed.ok, JSON.stringify(resumed));
+    assert.equal(launches.length, count + 1);
+    await putToSleep();
+    const next = sleep.asleepEntry(name);
+    assert.ok(next);
+    const abandoned = lockWake(root, next.record);
+    try { abandoned.start(next.record); } finally { abandoned.release(); }
+    const takeover = await manager.wake(name);
+    assert.ok(takeover.ok, JSON.stringify(takeover));
+    assert.equal(launches.length, count + 2, "an abandoned claim with no placement can be taken over explicitly");
+    await putToSleep();
+    const damaged = sleep.asleepEntry(name);
+    assert.ok(damaged);
+    const { lifecycleUid } = damaged.record.agent.identity;
+    writeFileSync(join(root, ".cotal", "wake-claims", spaceSegment(fixture.space), `${lifecycleUid}.json`), "{");
+    const automatic = lockWake(root, damaged.record, {
+      runId: "unconfirmed", refused: () => assert.fail("unexpected refusal"),
+      confirmAuthority: async () => assert.fail("unexpected authority check"), checkPlacement: () => assert.fail("unexpected placement"),
+    });
+    try { assert.throws(() => automatic.start(damaged.record), /no confirmed outcome/); }
+    finally { automatic.release(); }
+    assert.ok((await manager.wake(name)).ok);
+    assert.equal(launches.length, count + 3);
+    await putToSleep();
+    const held = sleep.asleepEntry(name);
+    assert.ok(held);
+    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
+    const exited = new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", () => resolve());
+    });
+    try {
+      assert.ok(child.pid);
+      const start = processStartToken(child.pid);
+      assert.ok(start);
+      const interrupted = lockWake(root, held.record);
+      try {
+        interrupted.start(held.record);
+        sleep["recordWakePlacement"](held, { pid: child.pid, start, boot: bootIdentity(), host: processHost() });
+      } finally { interrupted.release(); }
+      const blocked = await manager.wake(name);
+      assert.ok(!blocked.ok && blocked.code === "OPERATION_UNKNOWN");
+      assert.equal(launches.length, count + 3, "the former process still runs");
+    } finally { child.stdin.end(); await exited; }
+    const afterExit = await manager.wake(name);
+    assert.ok(afterExit.ok, JSON.stringify(afterExit));
+    return launches.length === count + 4;
+  } finally { sleep["claimWake"] = original; }
+}
+
 async function endingFailedWake(fixture: EndingFixture): Promise<boolean> {
   const name = "ending-quiesced-wake";
   const seat = await endingAgent(fixture, name);
@@ -1757,6 +2011,28 @@ async function endingStarterFirst(fixture: EndingFixture, shutdown = true): Prom
     const after = { parent: parent.disk(), helper: helper.disk(), helperRunning: helper.agent.handle.status() === "running" };
     assert.equal(pending.running, "running");
     assert.ok(!first || first.signal === "SIGKILL", "the helper was reaped by the hard-stop path");
+    if (shutdown) {
+      const instance = fixture.manager["managerInstanceId"];
+      assert.ok(instance);
+      const row = matchingSeatEnding(fixture.root, fixture.space, parent.agent.name, instance, parent.agent.lifecycleUid)?.row;
+      assert.ok(row && row.state === "shutdown");
+      assert.equal(restartEnding(row, row), "record-missing", "the current boot cannot prove a restart");
+      const previous = { ...row, boot: differentBoot(row.boot) };
+      assert.equal(restartEnding(previous, previous), "shutdown");
+      const observed = { ...previous, state: "unexplained" as const };
+      const proof = { ...observed, nextBoot: row.boot, shutdownBeganAt: row.at - 1, sessionEndedFirst: false };
+      assert.equal(restartEnding(observed, previous), "end-not-explained");
+      assert.equal(restartEnding(observed, previous, proof), "shutdown");
+      assert.equal(restartEnding(undefined, previous, proof), "record-missing");
+      assert.equal(restartEnding(observed, previous, { ...proof, shutdownBeganAt: row.at }), "end-not-explained");
+      assert.equal(restartEnding(observed, previous, { ...proof, runId: mintLifecycleUid() }), "end-not-explained");
+      assert.equal(restartEnding(previous, previous, { ...proof, sessionEndedFirst: true }), "end-not-explained");
+      assert.equal(restartEnding({ ...observed, cause: "manager-idle" }, previous, proof), "end-not-explained");
+      assert.equal(restartEnding({ ...observed, cause: "manager-lost-service" }, previous, proof), "end-not-explained");
+      assert.equal(restartEnding({ ...previous, state: "running" }, previous, proof), "end-not-explained");
+      assert.equal(restartEnding({ ...previous, state: "requested" }, previous, proof), "stop-requested");
+      assert.equal(restartEnding({ ...previous, once: true }, previous, proof), "one-task");
+    }
     printEndingEvidence(`starter-ended-first-${suffix}`, { shutdownIndicated: shutdown, live, pending, first: first ?? null, after });
     return shutdown ? first === undefined && hasEnding(after.parent, "shutdown") && after.helperRunning
       : first !== undefined && hasEnding(first.disk, "requested");
@@ -1790,8 +2066,8 @@ async function endingLostLease(fixture: EndingFixture): Promise<boolean> {
   }
 }
 
-async function endingKeeper({ manager, root, space }: EndingFixture, held: boolean, lockAtStop = false): Promise<boolean> {
-  const name = lockAtStop ? "ending-locked-keeper" : held ? "ending-held-keeper" : "ending-unattended-keeper";
+async function endingKeeper({ manager, root, space }: EndingFixture, held: boolean, lockAtStop?: "signal" | "exit"): Promise<boolean> {
+  const name = lockAtStop === "exit" ? "ending-busy-keeper" : lockAtStop ? "ending-locked-keeper" : held ? "ending-held-keeper" : "ending-unattended-keeper";
   const own = manager["runtime"];
   const instance = manager["managerInstanceId"];
   const seatRoot = join(root, "seats");
@@ -1840,8 +2116,10 @@ async function endingKeeper({ manager, root, space }: EndingFixture, held: boole
     assert.equal(identityVerdict(custody.childPid, custody.childStart), "live");
     if (lock !== undefined) {
       assert.ok(first.endings.some((e) => e.recordDigestMatches && e.runId === run?.runId && e.state === "running"));
-      closeSync(lock);
-      lock = undefined;
+      if (lockAtStop === "signal") {
+        closeSync(lock);
+        lock = undefined;
+      }
     }
     writeFileSync(finish, "finish\n");
     if (requested) assert.equal((await requested).state, "ended");
@@ -1850,6 +2128,20 @@ async function endingKeeper({ manager, root, space }: EndingFixture, held: boole
     if (!held) {
       assert.ok(signalAt >= controllerGoneAt + 2_000, "the program did not observe the keeper's SIGTERM after release");
       assert.match(readFileSync(join(seatRoot, custodyId, "custodian.log"), "utf8"), /"unattended":true/);
+    }
+    if (lockAtStop === "exit") {
+      assert.equal(receipt.requested, true);
+      assert.ok(instance && lock !== undefined);
+      closeSync(lock);
+      lock = undefined;
+      const saved = matchingSeatEnding(root, space, name, instance, seat.uid)?.row;
+      assert.ok(saved && saved.runId === run?.runId && saved.state === "running");
+      // Both writes encountered the real lock. Model only the subsequent boot change.
+      const previous = { boot: differentBoot(saved.boot), host: saved.host };
+      const reason = restartEnding({ ...saved, ...previous }, previous);
+      printEndingEvidence("keeper-busy-through-exit", { first, after, modeledBoot: true, reason });
+      assert.equal(reason, "end-not-explained");
+      return true;
     }
     printEndingEvidence(lockAtStop ? "keeper-locked-stop" : held ? "keeper-held-stop" : "keeper-unattended-limit", { live, signalAt, first, after,
       custodyExit: { code: receipt.code, signal: receipt.signal, requested: receipt.requested ?? null } });
@@ -2022,9 +2314,20 @@ async function endingWriterCells(fixture: EndingFixture): Promise<void> {
     ["named-stop-cuts", "named stop persists across both modeled signal cuts", endingNamedStopCuts],
     ["self-stop-unsaved", "self-stop reports an unknown outcome when the ending cannot be saved", endingSelfStopUnrecordable],
     ["forced-sleep-unsaved", "forced sleep keeps the seat asleep across a modeled boot when its ending cannot be saved", endingForcedSleepUnrecordable],
+    ["exclusive-wake", "explicit takeover needs the former process to have ended", exclusiveWake],
+    ["restart-same", "recovery starts the same conversation once on a modeled changed boot", (f: EndingFixture) => restartPlacement(f, "restart-same")],
+    ["restart-held", "a permission hold arriving at placement wins over recovery", (f: EndingFixture) => restartPlacement(f, "restart-held")],
+    ["restart-revoked", "a revocation arriving at placement wins over recovery", (f: EndingFixture) => restartPlacement(f, "restart-revoked")],
+    ["restart-off", "turning recovery off during custody preparation prevents launch until explicit wake", (f: EndingFixture) => restartPlacement(f, "restart-off")],
+    ["restart-waiting-stop", "a Stop while awaiting authority holds until explicit wake", (f: EndingFixture) => restartPlacement(f, "restart-waiting-stop")],
+    ["restart-waiting", "a later boot continues an unclaimed wait after authority returns", (f: EndingFixture) => restartPlacement(f, "restart-waiting")],
+    ["restart-no-evidence", "an unexplained end stays asleep when system evidence fails", (f: EndingFixture) => restartPlacement(f, "restart-no-evidence")],
+    ["restart-interrupted", "an interrupted wait cannot recover on a later boot", (f: EndingFixture) => restartPlacement(f, "restart-interrupted")],
+    ["restart-unsaved", "an unwritable refusal cannot leave a shutdown available to a later boot", (f: EndingFixture) => restartPlacement(f, "restart-unsaved")],
     ["failed-wake", "a failed explicit wake keeps the prior ending state", endingFailedWake],
     ["custody-reap", "a live custody reap saves requested before signalling", endingCustodyReap],
-    ["keeper-locked", "a held Stop stays requested when its note unlocks before exit", (f: EndingFixture) => endingKeeper(f, true, true)],
+    ["keeper-locked", "a held Stop stays requested when its note unlocks before exit", (f: EndingFixture) => endingKeeper(f, true, "signal")],
+    ["keeper-busy", "a held Stop with both writes blocked cannot prove a shutdown on the next boot", (f: EndingFixture) => endingKeeper(f, true, "exit")],
     ["keeper-held", "a held custodian saves requested before signalling", (f: EndingFixture) => endingKeeper(f, true)],
     ["confirmation-gate", "the runtime confirmation gate saves requested before its own signal", endingConfirmationGate],
     ["scope-close", "scope closure sees the state of the request", endingScopeClose],
@@ -2055,11 +2358,12 @@ async function main(): Promise<void> {
   const broker = await bootBroker(auth);
   let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
   let manager = new TestManager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
-  const restart: RestartManager = async (whileAway, runtime) => {
+  const restart: RestartManager = async (whileAway, runtime, host) => {
     await manager.stop();
     await whileAway?.();
     manager = new TestManager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
     if (runtime) useRuntime(manager, runtime);
+    if (host) Object.assign(manager["sleepComponent"], { claimWake: lockWake, recoveryHost: host });
     await manager.start();
     return manager;
   };

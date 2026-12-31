@@ -39,6 +39,21 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
     space: { type: "string" },
     mode: { type: "string" },
     status: { type: "string" },
+    recovery: {
+      type: "object", additionalProperties: false, required: ["boot", "state"],
+      properties: {
+        boot: { type: "string", minLength: 1, maxLength: 128 },
+        state: { enum: ["waiting", "started", "not-started", "unknown"] },
+        reason: { enum: [
+          "off", "setting-unreadable", "stop-requested", "end-not-explained", "record-missing", "one-task",
+          "conversation-not-reopenable", "former-run-not-proved-ended", "authority-ended", "authority-unreadable",
+          "deadline-passed", "permission-hold", "other-manager", "no-room", "restarted-again", "failed",
+        ] },
+      },
+      if: { properties: { state: { const: "not-started" } } },
+      then: { required: ["reason"] },
+      else: { not: { required: ["reason"] } },
+    },
     stopped: {
       type: "object", additionalProperties: false, required: ["at", "reason"],
       properties: {
@@ -143,7 +158,7 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
 /** The name-keyed input to the manager's `inspect` command. */
 export const INSPECT_INPUT_SCHEMA = deepFreeze({
   type: "object", additionalProperties: false, required: ["name"],
-  properties: { name: { type: "string", minLength: 1 } },
+  properties: { name: { type: "string", minLength: 1 }, recovery: { const: true } },
 } as const);
 
 /** A persona's `endpoints` (SPEC 13.15): `[{ endpoint, commands, instanceId? }]`, on the inline

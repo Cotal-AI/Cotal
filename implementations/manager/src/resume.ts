@@ -9,6 +9,8 @@ import { z } from "zod";
 import type { ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
 import { clearSupersededHostRestartDrop } from "./host-restart-drops.js";
 import { readOwnedPrivateFile } from "./owned-private-file.js";
+import { bindSeatEnding, matchingSeatEnding } from "./seat-ending.js";
+import { createHash } from "node:crypto";
 
 export { MAX_RESUME_COMMIT_BYTES, MAX_RESUME_CONTROL_BYTES, parseResumeCommitArgs, parseResumeFinalizeArgs } from "@cotal-ai/workspace";
 export { readOwnedPrivateFile, readOwnedPrivateFileBytes } from "./owned-private-file.js";
@@ -157,7 +159,7 @@ function seatRecordHold(record: SeatRecord): string | undefined {
     heldSeatRecordRemedies;
 }
 
-function sameSeatIdentity(left: SeatRecord["agent"]["identity"], right: SeatRecord["agent"]["identity"]): boolean {
+export function sameSeatIdentity(left: SeatRecord["agent"]["identity"], right: SeatRecord["agent"]["identity"]): boolean {
   if (left.lifecycleUid !== right.lifecycleUid || left.mode !== right.mode) return false;
   return left.mode === "user"
     ? right.mode === "user" && left.owner === right.owner && left.actor === right.actor
@@ -347,8 +349,24 @@ export function writeEndedSeatRecord(root: string, instanceId: string, agent: Ma
   writeSecretFileAtomic(path, `${JSON.stringify(record)}\n`);
 }
 
+/** Only a keeper update or a credential renewal can carry the same shutdown forward.
+ * Never attach an old ending to a changed conversation, placement or lifecycle. */
+function refreshEnding(root: string, before: AsleepSeatRecord, next: AsleepSeatRecord) {
+  if (before.state !== "asleep" || before.stopped?.reason !== "host-restarted") return;
+  const expected = seatRecordV2.parse(before);
+  expected.sleep!.keepers = next.sleep.keepers;
+  if (expected.agent.identity.mode === "static" && next.agent.identity.mode === "static")
+    expected.agent.identity.credential.sha256 = next.agent.identity.credential.sha256;
+  if (JSON.stringify(expected) !== JSON.stringify(seatRecordV2.parse(next))) return;
+  const { space, name, identity } = before.agent;
+  const match = matchingSeatEnding(root, space, name, before.instanceId, identity.lifecycleUid);
+  if (!match) return;
+  const previousDigest = createHash("sha256").update(`${JSON.stringify(seatRecordV2.parse(before))}\n`).digest("hex");
+  return match.row.recordDigest === previousDigest ? { target: match.target, previousDigest } : undefined;
+}
+
 /** Write or update an asleep v2 seat record atomically for the same instance and lifecycle. */
-export function writeAsleepSeatRecord(root: string, record: AsleepSeatRecord): void {
+export function writeAsleepSeatRecord(root: string, record: AsleepSeatRecord, refreshFrom?: AsleepSeatRecord): void {
   const path = seatRecordPath(root, record.agent.space, record.agent.name);
   const current = readSeatRecordIgnoringDamagedV1(root, record.agent.space, record.agent.name);
   if (current?.version === "cotal-seat-record/v2") {
@@ -365,7 +383,11 @@ export function writeAsleepSeatRecord(root: string, record: AsleepSeatRecord): v
   if (!parsed.success)
     throw new Error(`asleep seat record ${path}: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`).join("; ")}`);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeSecretFileAtomic(path, `${JSON.stringify(parsed.data)}\n`);
+  const refresh = refreshFrom && refreshEnding(root, refreshFrom, record);
+  const written = `${JSON.stringify(parsed.data)}\n`;
+  writeSecretFileAtomic(path, written);
+  if (refresh) bindSeatEnding(refresh.target, root, record.agent.space, record.agent.name, record.agent.identity.lifecycleUid,
+    { previousDigest: refresh.previousDigest, written });
   clearRestartDropForRecord(root, record);
 }
 

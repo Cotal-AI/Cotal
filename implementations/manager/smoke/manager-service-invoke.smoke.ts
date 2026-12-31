@@ -160,6 +160,8 @@ try {
     lifecycleUid: uid, capabilities: ["spawn"],
     endpointCapabilities: [
       { endpoint: MANAGER_ENDPOINT, command: "status" },
+      { endpoint: MANAGER_ENDPOINT, command: "ps" },
+      { endpoint: MANAGER_ENDPOINT, command: "inspect" },
       { endpoint: MANAGER_ENDPOINT, command: "goal-result" },
       { endpoint: MANAGER_ENDPOINT, command: "spawn" },
       { endpoint: MANAGER_ENDPOINT, command: "despawn", target: { mode: "owner", tOwner: DEV_OWNER } },
@@ -177,7 +179,7 @@ try {
   connections.push(adminNc);
   const catalogService = await resolveService(adminNc, space, MANAGER_ENDPOINT, admin, { commands: ["define-persona", "show-persona", "list-personas"], deadlineMs: 10_000 });
   await checkPersonaTags(adminNc, catalogService);
-  check("revision 82 keeps the saved-session read and the existing commands", shipped.revision === 82 && service.commands.has("harness-sessions") && service.commands.has("harness-commands") && service.commands.has("interrupt") && service.commands.has("list-dir") && service.commands.has("turn-unconfirmed") && service.commands.has("turn-participate") && service.commands.has("remove-persona") && service.commands.has("vitals") && service.commands.has("run-cancel") && service.commands.has("run-start-keyed") && service.commands.has("run-submission-status") && service.commands.has("chat-session-open") && service.commands.has("chat-session-retire") && service.commands.has("cancel") && service.commands.has("transcript-receive") && service.commands.has("goal-result") && service.commands.has("resolve-cwd"), shipped);
+  check("revision 83 keeps the saved-session read and the existing commands", shipped.revision === 83 && service.commands.has("harness-sessions") && service.commands.has("harness-commands") && service.commands.has("interrupt") && service.commands.has("list-dir") && service.commands.has("turn-unconfirmed") && service.commands.has("turn-participate") && service.commands.has("remove-persona") && service.commands.has("vitals") && service.commands.has("run-cancel") && service.commands.has("run-start-keyed") && service.commands.has("run-submission-status") && service.commands.has("chat-session-open") && service.commands.has("chat-session-retire") && service.commands.has("cancel") && service.commands.has("transcript-receive") && service.commands.has("goal-result") && service.commands.has("resolve-cwd"), shipped);
   const spawnInput = service.commands.get("spawn")!.contract.input;
   check("resolved spawn contract accepts both payload policies and omission", [undefined, true, false].every((eventPayloads) => spawnInput.validate({ name: "payload-probe", ...(eventPayloads === undefined ? {} : { eventPayloads }) })));
   check("resolved spawn contract refuses a nonboolean payload policy", !spawnInput.validate({ name: "payload-probe", eventPayloads: "false" }));
@@ -201,7 +203,19 @@ try {
     !sleepContract.output.validate({ ...sleptReceipt, sessionId: "saved" }) &&
     !wakeContract.output.validate({ ...receipt, conversation: "same", sessionId: "saved" }));
   const asleep = { name: "worker", id: "worker", lifecycleUid: receipt.lifecycleUid, agent: "fixture", space, mode: "local", status: "asleep", uptimeMs: 1, mesh: "asleep" };
-  const inspectOutput = service.commands.get("inspect")!.contract.output;
+  const { input: inspectInput, output: inspectOutput } = service.commands.get("inspect")!.contract;
+  const psContract = service.commands.get("ps")!.contract;
+  check("ps and inspect accept their original inputs and an explicit recovery request", psContract.input.validate(null) &&
+    psContract.input.validate({ recovery: true }) && !psContract.input.validate({ recovery: false }) &&
+    inspectInput.validate({ name: "worker" }) && inspectInput.validate({ name: "worker", recovery: true }) &&
+    !inspectInput.validate({ name: "worker", recovery: false }));
+  const recovery = { boot: "fixture", state: "not-started", reason: "stop-requested" };
+  check("only a recovery refusal carries a closed reason", inspectOutput.validate({ ...asleep, recovery }) &&
+    psContract.output.validate([{ ...asleep, recovery: { boot: "fixture", state: "waiting" } }]) &&
+    !inspectOutput.validate({ ...asleep, recovery: { boot: "fixture", state: "not-started" } }) &&
+    !inspectOutput.validate({ ...asleep, recovery: { ...recovery, state: "started" } }) &&
+    !inspectOutput.validate({ ...asleep, recovery: { ...recovery, reason: "unexpected" } }) &&
+    !inspectOutput.validate({ ...asleep, recovery: { ...recovery, path: "private" } }));
   const stopped = { at: 1, reason: "requested" };
   check("only an asleep row admits closed stopped metadata", inspectOutput.validate(asleep) && inspectOutput.validate({ ...asleep, stopped }) &&
     !inspectOutput.validate({ ...asleep, stopped: { ...stopped, extra: true } }) && !inspectOutput.validate({ ...asleep, stopped, status: "running" }));
@@ -295,6 +309,12 @@ try {
   for (let i = 0; i < 80 && !live; i++) { live = M.agents.get("w1"); if (!live) await wait(250); }
   const w1 = live!;
   check("invoke spawn boots a REAL agent that joins + is managed", !!w1 && w1.lifecycleUid.length >= 26, w1);
+  const listed = await invokeCommand(nc, space, service, "ps", { recovery: true }, { currentEpoch });
+  const inspected = await invokeCommand(nc, space, service, "inspect", { name: "w1", recovery: true }, { currentEpoch });
+  const ordinary = (row: unknown) => !!row && typeof row === "object" && "lifecycleUid" in row &&
+    row.lifecycleUid === w1.lifecycleUid && !("recovery" in row);
+  check("neither command invents recovery for an ordinary launch", listed.reply.ok && Array.isArray(listed.reply.data) &&
+    listed.reply.data.some(ordinary) && inspected.reply.ok && ordinary(inspected.reply.data));
 
   console.log("3b. mediated canonical goal results stay on the caller's own rail");
   const goalId = acc.goalId!;
@@ -431,7 +451,7 @@ try {
   }
 }
 
-const EXPECTED = 54;
+const EXPECTED = 57;
 const totalWithCountCheck = pass + fail + 1;
 check("every declared manager service invoke cell ran", totalWithCountCheck === EXPECTED, { ran: totalWithCountCheck, expected: EXPECTED });
 console.log(`\n${fail === 0 ? "MANAGER SERVICE INVOKE SMOKE OK ✅" : "MANAGER SERVICE INVOKE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);

@@ -442,11 +442,11 @@ export class CommandDispatch {
       vitals: (ctx) => this.serveGated(ctx, () => measureManagerVitals()),
       setLimits: (ctx) => this.serveSetLimits(ctx, args(ctx).maxAgents),
       status: (ctx) => this.serveStatus(ctx),
-      ps: (ctx) => this.serveGated(ctx, async () => this.list(await this.psOwnerFilter(ctx.subject.caller, false))),
+      ps: (ctx) => this.serveGated(ctx, async () => this.list(await this.psOwnerFilter(ctx.subject.caller, false), args(ctx).recovery === true)),
       inspect: (ctx) => this.serveGated(ctx, async () => {
         const name = String(args(ctx).name ?? "").trim();
         const ownerFilter = await this.psOwnerFilter(ctx.subject.caller, false);
-        const rows = this.list(ownerFilter);
+        const rows = this.list(ownerFilter, args(ctx).recovery === true);
         const row = rows.find((x) => x.name === name) ?? this.rowShownAs(rows, name);
         if (!row) {
           await this.refuseRestartDrop(name, ctx, ownerFilter);

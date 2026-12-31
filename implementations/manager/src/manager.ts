@@ -1028,7 +1028,10 @@ export class Manager {
 
   start(): Promise<void> {
     if (this.startTask) return this.startTask;
-    const task = this.bootComponent.runStart().then(() => this.idleExit?.arm()).catch(async error => {
+    const task = this.bootComponent.runStart().then(() => {
+      this.idleExit?.arm();
+      this.sleepComponent.recoverAfterBoot();
+    }).catch(async error => {
       await this.connectorInventory.stopConfiguredHost();
       throw error;
     });

@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 82. 61 commands.
+Cluster `ai.cotal.manager`, revision 83. 61 commands.
 
 | Command                                                   | Capability                   | Class     | Target modes |
 | --------------------------------------------------------- | ---------------------------- | --------- | ------------ |
@@ -2460,8 +2460,8 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.read",
-  "inputDigest": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
-  "outputDigest": "sha256:9409720f22f1193ee21900b9f6dc52edc5e0a25f4921aedffb7cce02722706ce"
+  "inputDigest": "sha256:fd57958b914a8cad2c1e8106893e40097a0180e7e9df0696d012cade58307a72",
+  "outputDigest": "sha256:cf303f47f53cb8f1b435a12634ff5cf150ac7e9df1e3d7c4afe05efd4f330334"
 }
 ```
 
@@ -2469,7 +2469,23 @@ Input schema:
 
 ```json
 {
-  "type": "null"
+  "anyOf": [
+    {
+      "type": "null"
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "recovery"
+      ],
+      "properties": {
+        "recovery": {
+          "const": true
+        }
+      }
+    }
+  ]
 }
 ```
 
@@ -2525,6 +2541,68 @@ Output schema:
       },
       "status": {
         "type": "string"
+      },
+      "recovery": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "boot",
+          "state"
+        ],
+        "properties": {
+          "boot": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "state": {
+            "enum": [
+              "waiting",
+              "started",
+              "not-started",
+              "unknown"
+            ]
+          },
+          "reason": {
+            "enum": [
+              "off",
+              "setting-unreadable",
+              "stop-requested",
+              "end-not-explained",
+              "record-missing",
+              "one-task",
+              "conversation-not-reopenable",
+              "former-run-not-proved-ended",
+              "authority-ended",
+              "authority-unreadable",
+              "deadline-passed",
+              "permission-hold",
+              "other-manager",
+              "no-room",
+              "restarted-again",
+              "failed"
+            ]
+          }
+        },
+        "if": {
+          "properties": {
+            "state": {
+              "const": "not-started"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "reason"
+          ]
+        },
+        "else": {
+          "not": {
+            "required": [
+              "reason"
+            ]
+          }
+        }
       },
       "stopped": {
         "type": "object",
@@ -2741,8 +2819,8 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.read",
-  "inputDigest": "sha256:c74bfe6c0426cf31f56796a48992639eb08a46c36f7dd7205b497cf2c83a8382",
-  "outputDigest": "sha256:d5d28296ec8624019fa70f743f7e2a3a863131c9ca3e236c03c52b9d931ce29a"
+  "inputDigest": "sha256:3a6f0c88c345ac046029e5ea26dae10416092c5f49e9c83a2a3694482c326f70",
+  "outputDigest": "sha256:4dac3a48556b2b9963cb3c599ba39ff94ba4a9369e77d4da7d63bf9f1997cd97"
 }
 ```
 
@@ -2759,6 +2837,9 @@ Input schema:
     "name": {
       "type": "string",
       "minLength": 1
+    },
+    "recovery": {
+      "const": true
     }
   }
 }
@@ -2814,6 +2895,68 @@ Output schema:
     },
     "status": {
       "type": "string"
+    },
+    "recovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "boot",
+        "state"
+      ],
+      "properties": {
+        "boot": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "state": {
+          "enum": [
+            "waiting",
+            "started",
+            "not-started",
+            "unknown"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "off",
+            "setting-unreadable",
+            "stop-requested",
+            "end-not-explained",
+            "record-missing",
+            "one-task",
+            "conversation-not-reopenable",
+            "former-run-not-proved-ended",
+            "authority-ended",
+            "authority-unreadable",
+            "deadline-passed",
+            "permission-hold",
+            "other-manager",
+            "no-room",
+            "restarted-again",
+            "failed"
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "state": {
+            "const": "not-started"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "reason"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "reason"
+          ]
+        }
+      }
     },
     "stopped": {
       "type": "object",

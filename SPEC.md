@@ -1462,7 +1462,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 82. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 83. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1592,8 +1592,8 @@ raw diagnostic text about the stop. `at` is a non-negative integer Unix millisec
 After a confirmed unexpected process exit, the Manager MAY keep an otherwise sleep-eligible agent on
 its existing lifecycle. It MUST NOT do so after an intentional quit, terminal stop or revocation.
 Absence of presence alone proves no exit. A kept agent's `ps` and `inspect` rows MUST carry
-`stopped`. After this exit or `sleep` with `now: true`, the Manager MUST NOT start the kept agent
-automatically or replay interrupted work. Only an explicit `wake` starts it.
+`stopped`. After this exit or `sleep` with `now: true`, the Manager MUST NOT replay interrupted work, and MUST NOT start the kept
+agent automatically except as automatic recovery below allows. In every other case only an explicit `wake` starts it.
 
 For an agent whose row carries `stopped`, `wake` MUST reopen the same verified conversation or
 refuse. It MUST NOT substitute a fresh one, so `conversation` is always `same`. Wake MUST respect the
@@ -1634,6 +1634,131 @@ another service of the host, a scheduled task, a program that the desktop opened
 computer. After a later boot a service may have resumed such work. In both cases that work can still
 be running, and an interface that offers this start to a person MUST say so before the start. No
 proof, and no failed turn, establishes that external effects did not occur.
+
+**Automatic recovery after a computer restart.** From revision 83, a Manager starts an
+agent again by itself after the computer went down under it. The computer's operator can turn this off for the
+computer. Without a setting it is on. As long as a setting exists and cannot be read, the Manager MUST start no
+agent automatically.
+
+Recovery is a `wake` that the Manager makes itself. Every rule of `wake` for an agent whose row carries `stopped`
+applies: the same verified conversation or a refusal, the proof that each former execution ended, the recorded
+deadline, the current authority and any unresolved permission hold. It gives the agent no right that an explicit
+`wake` at that moment would not give.
+
+The Manager keeps, outside the agent's record, one durable state of each run of an agent: `running`, `requested`,
+`shutdown` or `unexplained`. It MUST write `running` with the boot, and whether the agent was started for one task
+only, before any part of the agent can run and when it takes over a running agent that has no `requested`. This
+replaces the state of any earlier run. If it cannot be written, the agent starts as before and is not recoverable.
+At a takeover the state then stays as it is.
+
+Before the Manager signals an agent to end because a person, a command or a rule of this specification asked for it,
+it MUST write `requested`. The same holds for every agent that ends because the Manager carries out a request to
+stop itself, also when the request did not name the agents. Whoever ends a Manager by force while such a request is
+open MUST first write `requested` for each agent that ends with it. The stop counts from that moment. Before that
+nobody has been told that it was accepted. Only the next start replaces `requested`. Whoever records an agent's end
+after a stop of that run was requested MUST record `requested`, also when an earlier attempt to write it failed. A Manager that finds an agent
+still running with `requested` carries the stop out. An agent that goes on running when its Manager stops or hands
+it over keeps `running`.
+
+Every other end is `unexplained`, written with its time and what was seen: an agent ends because the Manager was
+told to stop with no request, or its exit was observed. If the operating system says at that moment that it is
+shutting down, it is `shutdown` instead. A Manager that starts in the same boot MUST write `unexplained` for each of
+its agents that it finds ended while the state says `running`, before it does anything else with them. Whoever
+supervises a Manager and sees it end with no request open MUST write `unexplained` for each agent that ended with
+it. A service that was itself told to stop without a request of a person or a command MUST NOT pass a request on to
+its Managers. It tells them to stop with no request.
+
+The Manager MUST reserve the space for `requested` when it creates the state, and it MUST flush `requested` and read
+it back before the signal. If that fails, it MUST remove the state instead, flush that and check that the state is
+gone. A state that is gone recovers nothing.
+
+If neither works, `sleep` without `now: true` MUST be refused with `unavailable` before the agent gets a signal, and
+the agent goes on running. Any other requested stop, `sleep` with `now: true` included, MUST be carried out all the
+same. Where it ends the lifecycle for good, the authority's record of that end is a further record, and recovery reads
+it. Where it keeps the agent, the kept agent's record is a further record once it is durably saved and names the
+requested stop: recovery starts no agent whose record names one. The reply MUST report the stop as done
+only when one of these records is confirmed. Otherwise it MUST report a failure that says the agent has ended, that
+this could not be saved and that the agent may start again after a computer restart. Whoever carries out the stop
+keeps trying to save it as long as it runs.
+
+After a change of boot the Manager judges an `unexplained` end by the operating system's own record of the earlier
+boot. It counts as a shutdown only if that record shows that an orderly shutdown had begun before the end and led to
+this boot. A record that holds only the end of a shutdown, or from which the order cannot be told, does not count.
+The time between the two events alone proves nothing. An end that a Manager caused because it had lost its service
+or was idle never counts as a shutdown. If the record shows that the login session in which the agent ran had ended
+before the shutdown began or the computer went down, and an agent of this kind cannot outlive its session, the agent
+had ended with it, whatever its state says.
+
+After a change of boot the Manager MUST recover an agent only if all of these hold:
+
+1. Its record and its state belong to this computer, to the durable identity of this Manager (not to its process)
+   and to exactly this run of this lifecycle, and are from the earlier boot. The state is `shutdown`, or it is
+   `unexplained` and that end was judged to be a shutdown. If the computer's boot cannot be identified, no
+   agent is recovered.
+2. The agent was not started for one task only (`once`).
+3. The connector can reopen the exact conversation. A fresh conversation is never a substitute.
+
+A state that still says `running` after a change of boot recovers nothing: nobody recorded that end, as after a loss of
+power. The agent stays asleep with the reason `end-not-explained`. A state that is missing or cannot be read recovers
+nothing. The state names the agent's record by a digest of its
+content. If the record has changed since without the state, as when a Manager without this rule has held the agent,
+the state counts as missing.
+
+After a change of boot, an agent that was started with a restart policy of its own MUST be started automatically
+only under the rules of this part. Within one boot its policy applies unchanged.
+
+Every start of a kept agent, by recovery or by an explicit `wake`, MUST hold one exclusive claim for that lifecycle,
+made by an exclusive create, from before any part of the agent can run until the outcome is recorded. Whoever does
+not get the claim starts nothing. An explicit `wake` takes over a claim whose holder has ended only with the proof
+that what it started has ended. A Manager of an earlier revision knows no claim. While any other process of the same
+Manager identity runs, recovery starts nothing, with the reason `other-manager`.
+
+The Manager makes at most one automatic start for an agent in one boot. It counts as made from the moment the claim
+is durable. A Manager that starts later in the same boot does not repeat it: it takes over the agent if it runs, and
+otherwise leaves it asleep with `failed`. Only two answers are asked for again: a setting or an authority that
+cannot be read yet, for example because the network is not up, and missing room. Until then nothing is started and
+nothing is claimed. The Manager asks again for fifteen minutes with increasing pauses and then leaves the agent
+asleep with the last reason. Any other refusal ends the attempt at once.
+An attempt that ended without a start stays ended after a further change of boot; only an explicit `wake` starts
+that agent. An attempt that was still waiting when the computer went down is made again.
+
+If the computer goes down again before a recovered agent had been running for ten minutes, the Manager MUST NOT
+recover that agent automatically until an explicit `wake` has started it. The same holds if that time cannot be
+established.
+
+Recovery takes ordinary capacity. The Manager starts a bounded number of agents at the same time and refuses under
+the same limits as an ordinary start.
+
+Immediately before it starts the agent, the Manager MUST read the setting, the lifecycle, the recorded end and the
+current authority again. A stop, a removal, a revocation or the operator's change of the setting that arrives before
+the start wins. An unreadable answer starts nothing.
+
+The interrupted turn, call or workflow step stays ended. Recovery itself MUST NOT send the agent a prompt, start a
+workflow step, repeat an action or report an unknown effect as done or as not done. Whether a workflow run
+continues, and what it asks of a helper, is decided by its own journal exactly as after any restart of its Manager.
+Recovery of the helper changes nothing in that. The agent gets the same notice about possibly unfinished work as
+after an explicit `wake`.
+
+A message counts as handed to the agent from the moment the connector has recorded that durably, and it MUST record
+it before the message can reach the conversation. Where an agent's connector keeps no such record, every message
+that the broker had already delivered to the former run counts as handed.
+
+Messages that waited for the agent and were never handed to it are delivered after the start as after `wake`, each
+under its own message id. Such a message may start a turn: it is new work, not a repeat. A message that was settled
+before the restart MUST NOT be delivered again. A message that was handed to the agent, and whose settlement is
+unknown, is kept under its id and marked as a possible repeat. It MUST NOT start a turn by itself. The agent finds
+it with that mark, and the notice says how many there are. None is dropped silently.
+
+An agent that is not recovered is never deleted for that reason. It stays as `stopped` describes, and an explicit
+`wake` can still start it within the rules of `wake`. For a caller who may see the agent, `ps` and `inspect` take
+the optional input `recovery: true` and then add `recovery: { boot, state, reason? }` to the row of an agent that
+this boot's recovery considered. `state` is `waiting`, `started`, `not-started` or `unknown`. `reason` is present
+exactly for `not-started` and is one of `off`, `setting-unreadable`, `stop-requested`, `end-not-explained`,
+`record-missing`, `one-task`, `conversation-not-reopenable`, `former-run-not-proved-ended`, `authority-ended`,
+`authority-unreadable`, `deadline-passed`, `permission-hold`, `other-manager`, `no-room`, `restarted-again` or
+`failed`. The value carries no path, conversation id or error text. `boot` is an opaque token of this boot. An
+earlier revision refuses the input `recovery`; a client sends it only to a Manager of this revision or later.
+Without the input both outputs stay as they were.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
@@ -14178,6 +14303,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-12-30 | **The end of a person's own Managers (§13.1, §15.5), additive.** A person's membership end also covers the Manager instances the person runs in the space: their gates are retired, every credential issued to them is revoked at the broker and their connections are evicted, whether or not the computer answers. The Manager's own route asks for the membership like every other issuance path, except for a request that only ends something. `prepare` answers the owner of an instance that ended this way with the reason `instance-retired`, so that the computer can register once more under a new identity. The authority plane decides that by an owner row of its own for each instance. |
 | 2026-12-30 | **Agents of a Manager beside the Auth service can use channel display labels (§13.24), additive.** Such a Manager records the issued spawn that its agent's grant answers. The same chain check authorizes `label-add`, `label-remove`, `label-set`, `label-claim`, `label-list` and `label-list-many` for that agent. No command, subject, schema or service revision changes. An agent started before this has no such record and stays refused. |
 | 2026-12-30 | **A channel display label can be claimed (§13.15, §13.24, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `label-claim`, with the capability, checks and audit of `label-add`. It stores a `name:value` label only while the channel holds no other value of that name, and otherwise answers `taken` with the labels that are there. An earlier service does not offer the command, and a credential minted before carries no request row for it. The commands of §15.8 and §15.9, which no release has served, move from Revision 6 to Revision 7. |
+| 2026-12-31 | **Recovery after a computer restart (§9), additive.** Manager revision 83 adds automatic recovery after a computer restart and the optional `recovery` input and output of `ps` and `inspect`. It changes no grant. The reference Manager does not yet start agents automatically after a computer restart, so its replies omit `recovery`. |
 | 2026-12-30 | **The owner of a computer gives an agent app an API key through its Manager (§13.22), additive.** Manager revision 82 adds `set-key` and `seal` to `agent-app-account`. The person's own client seals the key for one operation, and the computer hands it to the application's own sign-in. Cotal keeps no copy. A sign-out question says whether the application uses an account or a key, where the application tells. Earlier Managers refuse the new requests before they act. |
 | 2026-12-30 | **The owner of a computer signs an agent app in and out on it through its Manager (§13.22), additive.** Manager revision 81 adds `agent-app-account`, minted only from an explicit `agent-apps-account` scope on a person's own `manager-caller` view. A sign-in shows the provider's own approval address and code to the caller that started it, and to nobody else. A sign-out first stops the agents that use the application, after the owner confirmed them. `cotal host apps deny` on that computer switches both off. Earlier Managers do not advertise the command. |
 | 2026-12-30 | **The owner of a computer installs, updates and removes agent apps on it through its Manager (§13.22), additive.** Manager revision 80 adds `agent-app-manage`, minted only from an explicit `agent-apps-manage` scope on a person's own `manager-caller` view. It is on from the start for a computer registered for oneself, and `cotal host apps deny` on that computer switches it off. Earlier Managers do not advertise the command. |
