@@ -515,17 +515,19 @@ try {
   // ---- the person loses the right to start agents while a transfer runs ----
   const full = (loadActorLedger(a.stateDir) as { owner: string; actor: string; lifecycleUid: string; scope: string[] }[]).find((row) => row.owner === owner && row.actor === "launcher")!;
   const regrant = (scope: string[]) => grantActor(a.stateDir, { owner, actor: "launcher", lifecycleUid: full.lifecycleUid, scope, allowSubscribe: [], allowPublish: [] });
+  // The source was stopped above and keeps its own record of a name, so only the target is asked.
+  const retired = () => until(() => names().length === 0 && records(roots.target).length === 0, 600);
   const running = await begin(small.size);
   regrant(full.scope.filter((right) => right !== "spawn"));
   const endedLate = await call(atTarget, "chat-receive", { transfer: running.id, end: true });
-  cell("a person who may no longer start agents: the transfer that runs can still be ended, and its name goes", endedLate.ok && endedLate.data.state === "ended" && await quiet(), endedLate);
+  cell("a person who may no longer start agents: the transfer that runs can still be ended, and its name goes", endedLate.ok && endedLate.data.state === "ended" && await retired(), { endedLate, names: names(), records: records(roots.target) });
   const signedIn = await open("launcher", targetId).then((c) => call(c, "chat-receive", { ...ask, size: small.size }), (e: Error): Outcome => ({ ok: false, code: "sign-in", message: e.message }));
   cell("a person who may no longer start agents: a new sign-in opens no transfer", !signedIn.ok && names().length === 0, signedIn);
   const further = await call(atTarget, "chat-receive", { ...ask, size: small.size }), seconds = atTarget.until - Math.floor(Date.now() / 1000);
   cell("a person who may no longer start agents: the connection they still hold opens one more, and its sign-in ends within 15 minutes", further.ok && seconds > 0 && seconds <= 900, { further, seconds });
   console.log(`INFO that sign-in ends in ${seconds} seconds`);
   if (further.ok) await call(atTarget, "chat-receive", { transfer: further.data.transfer, end: true });
-  assert.ok(await quiet());
+  assert.ok(await retired());
   regrant(full.scope);
   // The next cell opens one over this sign-in, so the refusal above came from the lost right.
   atTarget = await open("launcher", targetId);
