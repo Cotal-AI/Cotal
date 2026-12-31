@@ -1,5 +1,105 @@
 # cotal-ai
 
+## 0.254.0
+
+### Minor Changes
+
+- fd9890b: A signed-in person can give Codex an API key on their own computer from a client such as Cotal Cloud, while Codex is signed out there. The client seals the key for that one computer, Codex takes it as its own sign-in, and Cotal keeps no copy. Signing out removes the key again and says first whether Codex uses an account or a key.
+- fd9890b: A signed-in person can sign an agent app in and out on their own computer from a client such as Cotal Cloud. For Codex the client shows a link and a code, and you approve it in your own browser. Signing out first says how many running agents use the app and stops them after your yes; if one of them can't be seen to end, the app stays signed in. Until the sign-out is done, no agent that uses the app starts on that computer, also not with `cotal spawn` in a terminal. `cotal host apps deny` on the computer switches it off, and `cotal host apps` lists what was done.
+- fd9890b: A signed-in person can install, update and remove agent apps on their own computer from a client such as Cotal Cloud. It is on from the start for a computer that you registered for yourself, and nobody else can do it: no other member, no space administrator and no agent. Removing an app, or replacing a copy that is already there, needs a second yes. `cotal host apps deny` on the computer switches it off, and `cotal host apps` shows the last changes that were made this way.
+- 15e48a8: Agents started on a stack that you run yourself with sign-in can now use channel tags, when a signed-in person or another such agent started them. Before, only agents of a Manager that runs under your own sign-in could. Start an agent again if it was already running.
+- e60ae4a: A host can list and end the Managers a person runs in a space, even when their computers are offline. When the person rejoins, their computer registers a new Manager the next time it starts.
+
+### Patch Changes
+
+- bbf585b: After an automatic update, Claude Code could keep loading the old Cotal plugin when the update did not find Claude Code, for example
+  because only your login shell knows its folder. The background service now looks again about a minute after it starts and once a day, and
+  brings an old copy up to date. The same goes for Hermes, OpenCode and Pi. Start a new conversation to use the new copy.
+- 08b02f1: An agent can now read the posts a channel already has. The new tool `cotal_history` shows up to 50 posts of one channel, the newest page first, and gives the number for the page before. It needs no new permission: it reads channels the agent may already read, as far back as the channel replays its posts. It leaves the inbox as it is. When a full inbox drops channel posts, the notice now names this tool.
+- a8554e6: When an update left agents asleep in a local space and can't go on, `cotal update` and `cotal status` now name a restart that keeps them: `cotal down`, then `cotal up`, which wakes them. Before, they named `cotal down --with-agents`, which ends sleeping agents too. In a space that signs in elsewhere, where the restart they name does end them, they say so.
+- ae76d61: When a Claude Code conversation can't be sent to a manager because that manager has no sign-in for it, the message now also names the `spawn.env` setting. Without that setting, a manager started by `cotal up` never gets the variable the message asks for.
+- 9f43254: On filesystems that support copy-on-write cloning, such as APFS, Btrfs or XFS, an update of a Cotal installed with npm or the shell installer can use less disk space. Files that did not change since the version in use are cloned from it, so the disk holds their content once. Other filesystems get full copies as before.
+- 8ad07d6: Cotal's plugin for your own Codex conversations now follows an automatic update of Cotal also when the update couldn't find Codex. The background service brings it to the new version about a minute after it starts and looks again once a day.
+- 12795d2: Codex, OpenCode, Pi, Hermes and Jcode agents now report work that goes on after a turn, as Claude Code agents did. `cotal sleep` refuses while a background command or subagent runs, and `--now` still puts the agent to sleep and ends that work. Codex, OpenCode, Pi and Hermes agents with nothing in the background no longer keep a Manager of the background service on its old version.
+- 9498df4: Desktop asks the local Manager to stop an agent without waiting for the broker.
+- 37cd17c: A full backup taken after a second start now restores to a ready stack instead of stopping in degraded recovery.
+- 34f2378: The background service now moves a Manager with running agents to the installed version on macOS and Windows too. Once every agent has been idle for a minute, they go to sleep, the Manager moves, and they wake in their conversations. An agent that works, or that cannot sleep without losing work, keeps the Manager as it is, and `cotal daemon status` names it.
+- 46f5d52: During an update on Linux, the app no longer says for some seconds that it couldn't confirm the new version when the new version already runs.
+- bbf585b: On Windows, the background service now finds a new version of Cotal at its first check. npm needs up to 8 seconds there when it starts for the first time, and the service used to give up after 4 and try again an hour later.
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+- 59d95a6: A refused registration can be replaced. When a space refuses this computer's registration without giving a reason, the app offers **Register again** on that space, and `cotal daemon repair` offers the same step. The computer keeps its old registration unless the space accepts the new one.
+- d5a1247: When a Manager drops an agent's record after a host restart, an authorized `cotal wake` caller can see why the agent could not be kept.
+- ae76d61: A Claude Code conversation sent to a manager on a Windows computer starts there now. It runs without Claude Code's terminal, as other managed agents on Windows do. Before, it stopped at Claude Code's question whether to trust the folder, which nobody could answer.
+- ba054c2: A picture or text file that an agent sends with `cotal_artifact_send` without naming its type now arrives with the type its name ending stands for, such as `image/png` for `chart.png`. Until now it arrived as a plain file, so a connected chat did not show the picture and an agent that fetched it got no image.
+- dd3b7fe: A Claude Code agent started with `--share-tools none`, or with named servers only, no longer gets the Claude in Chrome tools when you turned those on by default in Claude Code. For an agent with a terminal, `--opt chrome=` gives them back.
+- 7c89d73: In the desktop app, the message that you're signed out goes away once you sign in to that account again. What it says about saved conversations stays if it is still true.
+- 2658280: A space that is turned off while its agent host moves to a new version stays off. Until now the
+  background service started the agent host again and turned the space back on.
+- 0b0f8ec: A space that is turned off while the background service refreshes its agent apps stays off. Until now
+  the refresh started the space's agent host again. An agent host that ends during such a refresh is
+  started again.
+- fb8a1a1: `cotal update` works again in a local space with sign-in. Its own checks no longer use up the space's connect limit, which kept eight idle agents from going to sleep. It no longer fails with "the user-auth service … did not answer … (fetch failed)" while that service runs. When your grant has no `admin` scope, which the move of the agent host needs, it says so before it puts any agent to sleep. Before, it left them asleep.
+- dca12b5: `cotal update` says every 15 seconds that it is still installing the new version. Before, it printed nothing until npm was done, which takes minutes on some Windows computers.
+- Updated dependencies [664d6fe]
+- Updated dependencies [922f300]
+- Updated dependencies [bbf585b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [75c4341]
+- Updated dependencies [08b02f1]
+- Updated dependencies [0466065]
+- Updated dependencies [a8554e6]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [e944238]
+- Updated dependencies [12795d2]
+- Updated dependencies [93ceb03]
+- Updated dependencies [9498df4]
+- Updated dependencies [a69a82a]
+- Updated dependencies [37cd17c]
+- Updated dependencies [34f2378]
+- Updated dependencies [d5a1247]
+- Updated dependencies [e91edf0]
+- Updated dependencies [f97cd4f]
+- Updated dependencies [15e48a8]
+- Updated dependencies [a0f27b3]
+- Updated dependencies [df9ade1]
+- Updated dependencies [e60ae4a]
+- Updated dependencies [d4fcc32]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [bbf585b]
+- Updated dependencies [a10c867]
+- Updated dependencies [9615fe2]
+- Updated dependencies [56c04e5]
+- Updated dependencies [59d95a6]
+- Updated dependencies [842b49b]
+- Updated dependencies [d5a1247]
+- Updated dependencies [ca38b8a]
+- Updated dependencies [54fe6f9]
+- Updated dependencies [6b2099b]
+- Updated dependencies [160c4bd]
+- Updated dependencies [8ea2553]
+- Updated dependencies [ba054c2]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [37032d6]
+- Updated dependencies [89a3669]
+- Updated dependencies [ea18c59]
+- Updated dependencies [fb8a1a1]
+- Updated dependencies [dca12b5]
+- Updated dependencies [57f6af3]
+- Updated dependencies [0a1bffd]
+  - @cotal-ai/core@0.254.0
+  - @cotal-ai/runtime@0.254.0
+  - @cotal-ai/manager@0.254.0
+  - @cotal-ai/cli@0.254.0
+  - @cotal-ai/workspace@0.254.0
+  - @cotal-ai/auth@0.254.0
+  - @cotal-ai/connector-core@0.254.0
+  - @cotal-ai/seat@0.254.0
+  - @cotal-ai/delivery@0.254.0
+  - @cotal-ai/owner-session@0.254.0
+  - @cotal-ai/registry@0.254.0
+
 ## 0.253.0
 
 ### Minor Changes

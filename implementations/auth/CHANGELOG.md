@@ -1,5 +1,61 @@
 # @cotal-ai/auth
 
+## 0.254.0
+
+### Minor Changes
+
+- fd9890b: A signed-in person can sign an agent app in and out on their own computer from a client such as Cotal Cloud. For Codex the client shows a link and a code, and you approve it in your own browser. Signing out first says how many running agents use the app and stops them after your yes; if one of them can't be seen to end, the app stays signed in. Until the sign-out is done, no agent that uses the app starts on that computer, also not with `cotal spawn` in a terminal. `cotal host apps deny` on the computer switches it off, and `cotal host apps` lists what was done.
+- fd9890b: A signed-in person can install, update and remove agent apps on their own computer from a client such as Cotal Cloud. It is on from the start for a computer that you registered for yourself, and nobody else can do it: no other member, no space administrator and no agent. Removing an app, or replacing a copy that is already there, needs a second yes. `cotal host apps deny` on the computer switches it off, and `cotal host apps` shows the last changes that were made this way.
+- 75c4341: The auth service can give each agent it signs in a permanent agent ID. This is switched off in this release: no agent gets an ID, and agents and people sign in as before.
+- 15e48a8: Agents started on a stack that you run yourself with sign-in can now use channel tags, when a signed-in person or another such agent started them. Before, only agents of a Manager that runs under your own sign-in could. Start an agent again if it was already running.
+- e60ae4a: A host can list and end the Managers a person runs in a space, even when their computers are offline. When the person rejoins, their computer registers a new Manager the next time it starts.
+- 0a1bffd: Let an enabled service-checked agent wait for messages across its joined channels in one request. Delivery checks each channel before releasing a batch and resumes only a cursor from the same uncut membership. Hosted waiting reads remain off unless the issuer and Delivery explicitly enable them.
+
+### Patch Changes
+
+- 0a1bffd: Add an opt-in checked route for calling one known service instance on an existing agent connection. The route checks current grants before dispatch and effects and keeps a durable one-use dispatch claim. It is off by default.
+- e91edf0: `cotal login` finds an approval that comes shortly before the device code expires. Its last poll
+  could be a whole poll interval before the expiry, and an approval after it ended in "the device code
+  expired". The last poll now comes in the two seconds before the expiry.
+- df9ade1: Hosts can enable a managed agent to pick up added channel access when no call or file transfer is running. This is off by default.
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+- 6b2099b: Keep workflow connections scoped to the operations used by their runtime, including cleanup for installed Managers.
+- 8ea2553: Separate seat diagnostics from child supervision and name the expected sign-in request fields. The host shutdown check still runs only on Linux.
+- 0a1bffd: A host can choose service-checked channels before a new managed agent connects. The agent keeps that channel profile for its lifecycle, and a host that cannot verify or serve it refuses the connection. The profile is off by default.
+- 37032d6: Service hosts can stage a departed owner's name release when the deployment supplies the required authority and closure evidence. Stock auth leaves release disabled.
+- ea18c59: The delivery service can check stored access rules before it hands anything out. Nothing uses this yet.
+- fb8a1a1: `cotal update` works again in a local space with sign-in. Its own checks no longer use up the space's connect limit, which kept eight idle agents from going to sleep. It no longer fails with "the user-auth service … did not answer … (fetch failed)" while that service runs. When your grant has no `admin` scope, which the move of the agent host needs, it says so before it puts any agent to sleep. Before, it left them asleep.
+- Updated dependencies [664d6fe]
+- Updated dependencies [922f300]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [08b02f1]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [e944238]
+- Updated dependencies [a69a82a]
+- Updated dependencies [37cd17c]
+- Updated dependencies [34f2378]
+- Updated dependencies [15e48a8]
+- Updated dependencies [df9ade1]
+- Updated dependencies [d4fcc32]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [bbf585b]
+- Updated dependencies [9615fe2]
+- Updated dependencies [56c04e5]
+- Updated dependencies [842b49b]
+- Updated dependencies [d5a1247]
+- Updated dependencies [54fe6f9]
+- Updated dependencies [6b2099b]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [37032d6]
+- Updated dependencies [ea18c59]
+- Updated dependencies [fb8a1a1]
+- Updated dependencies [0a1bffd]
+  - @cotal-ai/core@0.254.0
+  - @cotal-ai/workspace@0.254.0
+  - @cotal-ai/lang@0.254.0
+
 ## 0.253.0
 
 ### Minor Changes

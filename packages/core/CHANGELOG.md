@@ -1,5 +1,52 @@
 # @cotal-ai/core
 
+## 0.254.0
+
+### Minor Changes
+
+- fd9890b: A signed-in person can give Codex an API key on their own computer from a client such as Cotal Cloud, while Codex is signed out there. The client seals the key for that one computer, Codex takes it as its own sign-in, and Cotal keeps no copy. Signing out removes the key again and says first whether Codex uses an account or a key.
+- fd9890b: A signed-in person can sign an agent app in and out on their own computer from a client such as Cotal Cloud. For Codex the client shows a link and a code, and you approve it in your own browser. Signing out first says how many running agents use the app and stops them after your yes; if one of them can't be seen to end, the app stays signed in. Until the sign-out is done, no agent that uses the app starts on that computer, also not with `cotal spawn` in a terminal. `cotal host apps deny` on the computer switches it off, and `cotal host apps` lists what was done.
+- fd9890b: A signed-in person can install, update and remove agent apps on their own computer from a client such as Cotal Cloud. It is on from the start for a computer that you registered for yourself, and nobody else can do it: no other member, no space administrator and no agent. Removing an app, or replacing a copy that is already there, needs a second yes. `cotal host apps deny` on the computer switches it off, and `cotal host apps` shows the last changes that were made this way.
+- 15e48a8: Agents started on a stack that you run yourself with sign-in can now use channel tags, when a signed-in person or another such agent started them. Before, only agents of a Manager that runs under your own sign-in could. Start an agent again if it was already running.
+- d4fcc32: Manager revision 83 lets callers request the restart decision for agents they can see with `ps` and `inspect`. The reference Manager does not yet start agents automatically after a computer restart, so its replies omit `recovery`.
+- 0a1bffd: Let an enabled service-checked agent wait for messages across its joined channels in one request. Delivery checks each channel before releasing a batch and resumes only a cursor from the same uncut membership. Hosted waiting reads remain off unless the issuer and Delivery explicitly enable them.
+
+### Patch Changes
+
+- 664d6fe: A workflow run that waits for the broker says so in the Manager's log, once per outage and with its run
+  id. Since 0.242.0 it waited without a word until the broker was back.
+- 922f300: A Manager that starts no longer takes over workflow runs that another live Manager drives. In a space with a static
+  key and several Managers, every start or restart of one Manager took all running workflows of the others. The starting
+  Manager now leaves those runs alone. A run that no live Manager drives is still taken over, one minute after the
+  start.
+  
+  A workflow step no longer stays open for ever when an earlier attempt of the run had withdrawn its turn. The step now
+  fails, so the program can catch it and go on. Before, a race with such a turn waited for its other branch.
+- 08b02f1: An agent can now read the posts a channel already has. The new tool `cotal_history` shows up to 50 posts of one channel, the newest page first, and gives the number for the page before. It needs no new permission: it reads channels the agent may already read, as far back as the channel replays its posts. It leaves the inbox as it is. When a full inbox drops channel posts, the notice now names this tool.
+- 0a1bffd: Add an opt-in checked route for calling one known service instance on an existing agent connection. The route checks current grants before dispatch and effects and keeps a durable one-use dispatch claim. It is off by default.
+- e944238: `CONNECTION_BUCKET_MAX`, the list of bucket limits for the connection report, is now frozen at runtime like the package's other exported lists.
+- a69a82a: Keep the destination for service-checked calls fixed even when JavaScript callers try to change the exported object.
+- 37cd17c: A full backup taken after a second start now restores to a ready stack instead of stopping in degraded recovery.
+- df9ade1: Hosts can enable a managed agent to pick up added channel access when no call or file transfer is running. This is off by default.
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+- 56c04e5: An agent whose first sign-in is refused no longer asks again every three seconds without end. It keeps that pace for 15 seconds, then
+  slows down as a running agent does: at most ten seconds apart for five minutes, then up to a minute. It also keeps a wait that the
+  sign-in service names. A manual reconnect that succeeds between two tries now completes the start, so the agent receives workflow turns
+  and answers on its own endpoint. Before, it was connected without them.
+- 842b49b: An agent that can no longer sign in is told so. Once the broker has refused its sign-in, or the auth
+  service has answered its renewal without a new one, each call says that, and that the agent or its
+  access may have been removed. Until now every call said "reconnecting - try again shortly", also for an
+  agent that was removed for good. A broker that is away is still answered that way.
+- 54fe6f9: A workflow's turn or question reaches its agent in a space with several Managers. When the program named no
+  placement for the agent, the run looked for the agent's Manager by chance and gave up after 17 tries, so with four
+  Managers about one question in three failed as "down or unreachable" while the agent was alive. The run now keeps to
+  the Manager that started the agent, and an error names that Manager.
+- 6b2099b: Keep workflow connections scoped to the operations used by their runtime, including cleanup for installed Managers.
+- 0a1bffd: A host can choose service-checked channels before a new managed agent connects. The agent keeps that channel profile for its lifecycle, and a host that cannot verify or serve it refuses the connection. The profile is off by default.
+- 37032d6: Service hosts can stage a departed owner's name release when the deployment supplies the required authority and closure evidence. Stock auth leaves release disabled.
+- ea18c59: The delivery service can check stored access rules before it hands anything out. Nothing uses this yet.
+- 0a1bffd: Waiting channel reads on service-checked connections are off by default.
+
 ## 0.253.0
 
 ### Minor Changes

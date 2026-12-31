@@ -1,5 +1,28 @@
 # @cotal-ai/connector-core
 
+## 0.254.0
+
+### Minor Changes
+
+- d4fcc32: Manager revision 83 lets callers request the restart decision for agents they can see with `ps` and `inspect`. The reference Manager does not yet start agents automatically after a computer restart, so its replies omit `recovery`.
+- 160c4bd: `cotal_endpoints` takes a `query`. It reads the pages of the listing and shows the endpoints where every
+  word occurs in the endpoint's name or in a command's name. It searches only what the listing shows the
+  session, and says when it did not reach the last page.
+
+### Patch Changes
+
+- 08b02f1: An agent can now read the posts a channel already has. The new tool `cotal_history` shows up to 50 posts of one channel, the newest page first, and gives the number for the page before. It needs no new permission: it reads channels the agent may already read, as far back as the channel replays its posts. It leaves the inbox as it is. When a full inbox drops channel posts, the notice now names this tool.
+- 0a1bffd: Add an opt-in checked route for calling one known service instance on an existing agent connection. The route checks current grants before dispatch and effects and keeps a durable one-use dispatch claim. It is off by default.
+- 12795d2: Codex, OpenCode, Pi, Hermes and Jcode agents now report work that goes on after a turn, as Claude Code agents did. `cotal sleep` refuses while a background command or subagent runs, and `--now` still puts the agent to sleep and ends that work. Codex, OpenCode, Pi and Hermes agents with nothing in the background no longer keep a Manager of the background service on its old version.
+- df9ade1: Hosts can enable a managed agent to pick up added channel access when no call or file transfer is running. This is off by default.
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+- 56c04e5: An agent whose first sign-in is refused no longer asks again every three seconds without end. It keeps that pace for 15 seconds, then
+  slows down as a running agent does: at most ten seconds apart for five minutes, then up to a minute. It also keeps a wait that the
+  sign-in service names. A manual reconnect that succeeds between two tries now completes the start, so the agent receives workflow turns
+  and answers on its own endpoint. Before, it was connected without them.
+- ba054c2: A picture or text file that an agent sends with `cotal_artifact_send` without naming its type now arrives with the type its name ending stands for, such as `image/png` for `chart.png`. Until now it arrived as a plain file, so a connected chat did not show the picture and an agent that fetched it got no image.
+- 0a1bffd: A host can choose service-checked channels before a new managed agent connects. The agent keeps that channel profile for its lifecycle, and a host that cannot verify or serve it refuses the connection. The profile is off by default.
+
 ## 0.253.0
 
 ### Minor Changes

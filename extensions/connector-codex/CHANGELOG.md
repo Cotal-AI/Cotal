@@ -1,5 +1,16 @@
 # @cotal-ai/connector-codex
 
+## 0.254.0
+
+### Minor Changes
+
+- fd9890b: A signed-in person can give Codex an API key on their own computer from a client such as Cotal Cloud, while Codex is signed out there. The client seals the key for that one computer, Codex takes it as its own sign-in, and Cotal keeps no copy. Signing out removes the key again and says first whether Codex uses an account or a key.
+
+### Patch Changes
+
+- 8ad07d6: Cotal's plugin for your own Codex conversations now follows an automatic update of Cotal also when the update couldn't find Codex. The background service brings it to the new version about a minute after it starts and looks again once a day.
+- 12795d2: Codex, OpenCode, Pi, Hermes and Jcode agents now report work that goes on after a turn, as Claude Code agents did. `cotal sleep` refuses while a background command or subagent runs, and `--now` still puts the agent to sleep and ends that work. Codex, OpenCode, Pi and Hermes agents with nothing in the background no longer keep a Manager of the background service on its old version.
+
 ## 0.253.0
 
 No changes in this release.

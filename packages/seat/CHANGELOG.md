@@ -1,5 +1,18 @@
 # @cotal-ai/seat
 
+## 0.254.0
+
+### Minor Changes
+
+- d4fcc32: Manager revision 83 lets callers request the restart decision for agents they can see with `ps` and `inspect`. The reference Manager does not yet start agents automatically after a computer restart, so its replies omit `recovery`.
+
+### Patch Changes
+
+- 93ceb03: A custodian that stopped a seat retries the stop record at exit if the record was locked before the signal. It no longer classifies that stop as an unexpected exit.
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+- d5a1247: When a Manager drops an agent's record after a host restart, an authorized `cotal wake` caller can see why the agent could not be kept.
+- 8ea2553: Separate seat diagnostics from child supervision and name the expected sign-in request fields. The host shutdown check still runs only on Linux.
+
 ## 0.253.0
 
 No changes in this release.

@@ -1,5 +1,86 @@
 # @cotal-ai/manager
 
+## 0.254.0
+
+### Minor Changes
+
+- fd9890b: A signed-in person can give Codex an API key on their own computer from a client such as Cotal Cloud, while Codex is signed out there. The client seals the key for that one computer, Codex takes it as its own sign-in, and Cotal keeps no copy. Signing out removes the key again and says first whether Codex uses an account or a key.
+- fd9890b: A signed-in person can sign an agent app in and out on their own computer from a client such as Cotal Cloud. For Codex the client shows a link and a code, and you approve it in your own browser. Signing out first says how many running agents use the app and stops them after your yes; if one of them can't be seen to end, the app stays signed in. Until the sign-out is done, no agent that uses the app starts on that computer, also not with `cotal spawn` in a terminal. `cotal host apps deny` on the computer switches it off, and `cotal host apps` lists what was done.
+- fd9890b: A signed-in person can install, update and remove agent apps on their own computer from a client such as Cotal Cloud. It is on from the start for a computer that you registered for yourself, and nobody else can do it: no other member, no space administrator and no agent. Removing an app, or replacing a copy that is already there, needs a second yes. `cotal host apps deny` on the computer switches it off, and `cotal host apps` shows the last changes that were made this way.
+- 15e48a8: Agents started on a stack that you run yourself with sign-in can now use channel tags, when a signed-in person or another such agent started them. Before, only agents of a Manager that runs under your own sign-in could. Start an agent again if it was already running.
+- e60ae4a: A host can list and end the Managers a person runs in a space, even when their computers are offline. When the person rejoins, their computer registers a new Manager the next time it starts.
+- d4fcc32: Manager revision 83 lets callers request the restart decision for agents they can see with `ps` and `inspect`. The reference Manager does not yet start agents automatically after a computer restart, so its replies omit `recovery`.
+
+### Patch Changes
+
+- 922f300: A Manager that starts no longer takes over workflow runs that another live Manager drives. In a space with a static
+  key and several Managers, every start or restart of one Manager took all running workflows of the others. The starting
+  Manager now leaves those runs alone. A run that no live Manager drives is still taken over, one minute after the
+  start.
+  
+  A workflow step no longer stays open for ever when an earlier attempt of the run had withdrawn its turn. The step now
+  fails, so the program can catch it and go on. Before, a race with such a turn waited for its other branch.
+- 0466065: An agent that stopped with its computer stays asleep when the space's sign-in service has no record of it,
+  for example after the service was restored from a backup. Its Manager used to delete the agent's record, and
+  nothing could wake it again. `cotal wake` now says that the space does not know the agent.
+- 12795d2: Codex, OpenCode, Pi, Hermes and Jcode agents now report work that goes on after a turn, as Claude Code agents did. `cotal sleep` refuses while a background command or subagent runs, and `--now` still puts the agent to sleep and ends that work. Codex, OpenCode, Pi and Hermes agents with nothing in the background no longer keep a Manager of the background service on its old version.
+- 9498df4: Desktop asks the local Manager to stop an agent without waiting for the broker.
+- 37cd17c: A full backup taken after a second start now restores to a ready stack instead of stopping in degraded recovery.
+- d5a1247: An OpenCode agent that was started with its own permission rules, without a saved persona, can be reopened with `cotal wake` after its computer restarted. Until now it was dropped.
+- f97cd4f: `cotal ps` says when an agent's access was taken away. Such an agent leaves the mesh, but its program keeps running on
+  the computer. The Manager now asks the space about an agent that has been off the mesh for two minutes and cannot renew
+  its sign-in, and the list gives the answer with the command that stops the program. The Manager stops nothing by itself.
+  
+  Keep an agent running when the service has no record of it. Before, a Manager that started again stopped such an agent
+  and deleted its sign-in files, for example when the service had been restored from a backup older than the agent.
+- a0f27b3: An operator whose admin right was removed gets a clear refusal for a command on another owner's agent.
+  The Manager now says that the command did not run. Until now that refusal left it open, so a caller read
+  it as an unknown outcome.
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+- 59d95a6: A refused registration can be replaced. When a space refuses this computer's registration without giving a reason, the app offers **Register again** on that space, and `cotal daemon repair` offers the same step. The computer keeps its old registration unless the space accepts the new one.
+- d5a1247: When a Manager drops an agent's record after a host restart, an authorized `cotal wake` caller can see why the agent could not be kept.
+- ca38b8a: A workflow run keeps its `--timeout` when its Manager restarts. Before, a checkpoint, `ask` or turn first reached after
+  the restart waited up to an hour, whatever the run was started with. A Manager in another project folder that takes the
+  run over still applies the default of 1h.
+  
+  A run whose record cannot be read no longer keeps a restarting Manager from taking back its other runs. It stays parked,
+  and the log names it with the reason.
+- 8ea2553: Separate seat diagnostics from child supervision and name the expected sign-in request fields. The host shutdown check still runs only on Linux.
+- 0a1bffd: A host can choose service-checked channels before a new managed agent connects. The agent keeps that channel profile for its lifecycle, and a host that cannot verify or serve it refuses the connection. The profile is off by default.
+- 89a3669: Manager shutdown again identifies a refused stop with `stop failed:` and the runtime's reason. A stop that was sent but could not be recorded still reports the recording failure separately.
+- Updated dependencies [664d6fe]
+- Updated dependencies [922f300]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [fd9890b]
+- Updated dependencies [08b02f1]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [e944238]
+- Updated dependencies [93ceb03]
+- Updated dependencies [a69a82a]
+- Updated dependencies [37cd17c]
+- Updated dependencies [34f2378]
+- Updated dependencies [15e48a8]
+- Updated dependencies [df9ade1]
+- Updated dependencies [d4fcc32]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [bbf585b]
+- Updated dependencies [9615fe2]
+- Updated dependencies [56c04e5]
+- Updated dependencies [842b49b]
+- Updated dependencies [d5a1247]
+- Updated dependencies [54fe6f9]
+- Updated dependencies [6b2099b]
+- Updated dependencies [8ea2553]
+- Updated dependencies [0a1bffd]
+- Updated dependencies [37032d6]
+- Updated dependencies [ea18c59]
+- Updated dependencies [fb8a1a1]
+- Updated dependencies [0a1bffd]
+  - @cotal-ai/core@0.254.0
+  - @cotal-ai/workspace@0.254.0
+  - @cotal-ai/seat@0.254.0
+
 ## 0.253.0
 
 ### Minor Changes
