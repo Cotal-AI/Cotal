@@ -26,7 +26,11 @@ class FakeAgent extends EventEmitter {
     return this.items.filter((item) => scope === "all" || (scope === "pull-only") === this.pullOnly.has(item.id));
   }
 
-  // No role request is held here, so the preview is the inbox and a take changes nothing.
+  // No role request is held here, so pending and preview both show the buffered items.
+  inboxPending(scope: InboxScope = "all"): InboxItem[] {
+    return this.peekInbox(scope);
+  }
+
   inboxPreview(scope: InboxScope = "all"): InboxItem[] {
     return this.peekInbox(scope);
   }
@@ -152,6 +156,7 @@ try {
 
   client.write(JSON.stringify({ t: "tool", id: "peek", name: "cotal_inbox", args: { peek: true } }) + "\n");
   const peeked = await waitFrame((frame) => frame.t === "tool_result" && frame.id === "peek");
+  assert.equal(peeked.ok, true, `inbox peek failed: ${String(peeked.error)}`);
   assert.match(String(peeked.text), /quiet body[\s\S]*dm body|dm body[\s\S]*quiet body/, "a peek must show the queued automatic message too");
   assert.deepEqual(agent.items.map((item) => item.id), ["quiet", "dm"], "a peek must clear nothing");
 
