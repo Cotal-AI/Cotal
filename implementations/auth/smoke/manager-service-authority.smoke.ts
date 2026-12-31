@@ -441,7 +441,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
   let canSign = true;
   const { issueManagerServiceAuthority } = managerIssuanceAuthority({
     server: "", space, dataAccount, log: unreachable, standingTtl: 600, remoteIssuer: {} as never, scanner: {} as never,
-    authKv: kv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate: observeManagerGate,
+    authKv: kv, recordManagerKeys: async () => {}, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate: observeManagerGate,
     registeredManagerCluster: unreachable, refuseIfFenced: () => {}, issuerAuth: () => {
       assert.equal(canSign, true, "refused requests must not reach signing");
       return auth;

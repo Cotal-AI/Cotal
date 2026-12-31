@@ -19,6 +19,7 @@ import { policyDocumentLocator, policyDocumentName, type PolicyEntity } from "..
 import { readPolicy, writePolicyHead, type PolicyWriteBuild } from "../src/policy-head-write.js";
 import type { ReleasePolicy, ReleaseSubject } from "../src/release-policy.js";
 import { handleExchange, LOOPBACK_POLICY, makePublicPolicy } from "../src/service-exchange-routes.js";
+import { handleManagerServiceAuthority, handleVerifyManagedAgentEnrollment } from "../src/service-manager-routes.js";
 import { handleChatSession } from "../src/service-routes.js";
 import { openAuthAuthorityPlaneWithCustody, type HandlerCtx } from "../src/service.js";
 import { fixture } from "./_channel-tag-decision-fixture.js";
@@ -45,9 +46,14 @@ async function openReleaseWorld(broker: HostedAuthFixture, account: HostedAuthAc
   const registry = await openLifecycleRegistry(tagged.inspector.nc, account.space);
   let documentReads = 0;
   const hold: { beforeRelease?: (subject: ReleaseSubject) => Promise<void>; afterRelease?: (subject: ReleaseSubject) => Promise<void>;
-    afterAdmit?: (subject: ReleaseSubject) => Promise<void> } = {};
+    afterAdmit?: (subject: ReleaseSubject) => Promise<void>;
+    /** Runs when a request of a Manager was let in and before its work begins. */
+    beforeWork?: () => Promise<void>;
+    /** While it is set, the store answers no read of a policy document. */
+    unreadable?: boolean } = {};
   const counted = { ...world.observer, policy: { ...world.observer.policy, readDocuments: (names: readonly string[]) => {
     documentReads++;
+    if (hold.unreadable) return Promise.resolve({ status: "unavailable" as const });
     return world.observer.policy.readDocuments(names);
   } } };
   const live = policyRelease({ store: counted, registry, dir: account.stateDir });
@@ -165,7 +171,7 @@ async function httpRoutes(world: ReleaseWorld) {
   const connectLimiter = new ConnectLimiter();
   const bridge = createIdpBridge({ idp, space, spaceSecret: ownerSecret, issuer, authorizeActor, mintConnectCredential, dmReaderAudience: dmAudience, connectLimiter });
   const instanceId = mintLifecycleUid();
-  const ctx = { ...world.plane, bridge, bridgeIdp: idp, ownerSecret, authorizeActor, issuer, dir, space, mintConnectCredential,
+  const ctx = { ...world.plane, managerServiceAuthority: async (args: Parameters<typeof world.plane.issueManagerServiceAuthority>[0]) => { await world.hold.beforeWork?.(); return world.plane.issueManagerServiceAuthority(args); }, secrets: world.account.store, bridge, bridgeIdp: idp, ownerSecret, authorizeActor, issuer, dir, space, mintConnectCredential,
     failures: [], badCaps: [], cap: capability, connectLimiter,
     selectManagerInstance: async () => instanceId,
     verifySession: async () => ({ endpoint: "smoke", sessionId: "s".repeat(22), epoch: 1, instanceId, exp: Math.floor(Date.now() / 1000) + 60 }),
@@ -174,7 +180,9 @@ async function httpRoutes(world: ReleaseWorld) {
   const server = createServer((req, res) => {
     const policy = req.url?.startsWith("/public/") ? publicFace : LOOPBACK_POLICY;
     const op = req.url?.split("/").at(-1);
-    const answer = op === "open" || op === "bearer" ? handleChatSession(req, res, ctx, policy, op) : handleExchange(req, res, ctx, policy);
+    const answer = op === "open" || op === "bearer" ? handleChatSession(req, res, ctx, policy, op)
+      : op === "manager-service-authority" ? handleManagerServiceAuthority(req, res, ctx, policy)
+        : op === "verify-enrollment" ? handleVerifyManagedAgentEnrollment(req, res, ctx) : handleExchange(req, res, ctx, policy);
     void answer.catch(error => res.destroy(error instanceof Error ? error : new Error(String(error))));
   });
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
@@ -183,5 +191,5 @@ async function httpRoutes(world: ReleaseWorld) {
   const proof = (name: string, dm?: { actor: string; lifecycleUid: string }) => new SignJWT(dm ? { purpose: "dm-reader", actor: dm.actor, lifecycle: dm.lifecycleUid, space } : {})
     .setProtectedHeader({ alg: "EdDSA", kid: signing.kid }).setSubject(name).setIssuer(idpIssuer).setAudience(dm ? dmAudience : audience)
     .setIssuedAt().setExpirationTime("5m").sign(signing.privateKey);
-  return { issuer, proof, post, instanceId, close: () => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) };
+  return { issuer, proof, post, instanceId, failures: ctx.failures, close: () => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) };
 }

@@ -171,6 +171,9 @@ export function remoteManagerIssuerGrants(space: string, connId: string): { publ
       // issuance family is reachable through this server-side connection.
       `$KV.${epAuthBucket(space)}.epgate.manager.>`,
       `$KV.${epAuthBucket(space)}.epcred.manager.>`,
+      // The key of every credential signed for a Manager instance, and since when they are recorded.
+      `$KV.${epAuthBucket(space)}.epkey.manager.*.*`,
+      `$KV.${epAuthBucket(space)}.epkey.since`,
       `$KV.${epAuthBucket(space)}.agentlinkchildprepared.*`,
       `$KV.${epAuthBucket(space)}.agentlinkchildadmitted.*`,
       `$KV.${epAuthBucket(space)}.agentlinkchildreleased.*`,

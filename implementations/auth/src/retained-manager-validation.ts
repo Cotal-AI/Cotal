@@ -19,7 +19,7 @@ import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { findManagedActor } from "./ledger.js";
 import { readRevocationTombstone } from "./managed-revocations.js";
 import type { ObserveManagerGate } from "./managed-agent-enrollment.js";
-import { ManagerAuthorityDenied } from "./manager-authority-denial.js";
+import { ManagerAuthorityDenied, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
 import { requireManagerAuthorityHolder, type ManagerAuthorityHolder } from "./platform-control.js";
 
 /** Host-authenticated, stateless proof for one activated manager registration. The account signing
@@ -53,10 +53,12 @@ export function assertManagerGatePrincipal(gate: Pick<EpGateState, "principal">,
     throw new ManagerAuthorityDenied("instance-owned-by-another", `${what} gate belongs to ${gate.principal}, not serve principal ${servePrincipal}`);
 }
 
-/** A retired manager gate is terminal: nothing is issued against it again. */
-export function assertManagerGateNotRetired(gate: Pick<EpGateState, "state">, instanceId: string, what: string): void {
-  if (gate.state === "retired")
-    throw new EpEnvelopeError("failed-precondition", `${what} found the manager gate for instance ${instanceId} retired; a retired instance is never issued again`);
+/** A retired manager gate is terminal: nothing is issued against it again. A `refusal` names the
+ *  caller's own next step beside the same sentence. */
+export function assertManagerGateNotRetired(gate: Pick<EpGateState, "state">, instanceId: string, what: string, refusal?: ManagerAuthorityDenialKind): void {
+  if (gate.state !== "retired") return;
+  const reason = `${what} found the manager gate for instance ${instanceId} retired; a retired instance is never issued again`;
+  throw refusal !== undefined ? new ManagerAuthorityDenied(refusal, reason) : new EpEnvelopeError("failed-precondition", reason);
 }
 
 /**

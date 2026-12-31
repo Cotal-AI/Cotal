@@ -7,7 +7,9 @@
  */
 import { EpEnvelopeError } from "@cotal-ai/core";
 
-const MANAGER_AUTHORITY_DENIALS = ["scope-missing", "instance-owned-by-another"] as const;
+/** `instance-retired` answers `prepare` and nothing else, and only the owner of an instance that
+ *  `endOwnManagers` ended: the computer may register once more, under a new identity. */
+const MANAGER_AUTHORITY_DENIALS = ["scope-missing", "instance-owned-by-another", "instance-retired"] as const;
 export type ManagerAuthorityDenialKind = (typeof MANAGER_AUTHORITY_DENIALS)[number];
 
 /** A `permission-denied` refusal whose {@link ManagerAuthorityDenialKind} the route answers. */

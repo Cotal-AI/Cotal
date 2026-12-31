@@ -18,6 +18,7 @@ import { liveCapabilityRestricted } from "./live-native-restriction.js";
 import { recordIssuedParentAdmission, runParentAdmissionKey } from "./managed-parent-admission.js";
 import { readCancellationAdmission, readRunIssuanceAdmission, type RunDelegation } from "@cotal-ai/core";
 import type { managerGateReads } from "./callout-authority.js";
+import type { ManagerKeyRecorder } from "./manager-keys.js";
 import type { AuthorityClient, AuthorityClientOpts } from "./authority-client.js";
 import type { RecordsScanner } from "./records-scanner.js";
 import type { ManagerCluster } from "./manager-contract.js";
@@ -33,6 +34,7 @@ export interface ManagerRunDeps {
   cancelObservations: RunCancelObservations;
   standingTtl: number;
   remoteIssuer: AuthorityClient;
+  recordManagerKeys: ManagerKeyRecorder;
   recordsScanner: RecordsScanner;
   barrierReg: LifecycleRegistry;
   recordsJsm: Awaited<ReturnType<typeof jetstreamManager>>;
@@ -294,12 +296,14 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
           return status?.state === "resumed" && status.settledAnswerId !== undefined;
         },
       });
+      const record = async (credentials: { jwt: string }[]) => { if (holder.holder !== "platform") await deps.recordManagerKeys(owner, req.instanceId, credentials); };
       // A served resume or answer resolves its caller's issuance, which needs one issuer window.
       const grant = req.attempt?.served !== undefined || req.operator?.served !== undefined
         ? await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, (session) => authorize(session))
         : await authorize();
       if (grant.kind === "attempt") {
         const credentials = await issueRunAttemptCredentials(deps, req, owner, grant);
+        await record(Object.values(credentials));
         return {
           v: 1 as const,
           kind: "manager-run-attempt" as const,
@@ -323,6 +327,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
         runOperator: grant.operator.runOperator,
         expiresInSeconds: 60,
       });
+      await record([operator]);
       return {
         v: 1 as const,
         kind: "manager-run-attempt" as const,

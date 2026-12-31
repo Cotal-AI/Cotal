@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { actorLedgerSource, epAuthBucket, epgateKey, epRequestSubject, importNativeSubjectPermissions, mintGeneration, mintLifecycleUid, newIdentity,
-  remoteManagerActors, withIssuerSession, type RemoteManagedAgentEnrollmentRequest } from "@cotal-ai/core";
+import { actorLedgerSource, epAuthBucket, epgateKey, epRequestSubject, importNativeSubjectPermissions, managedRetirementOpId, mintGeneration, mintLifecycleUid, newIdentity,
+  remoteManagerActors, withIssuerSession, type RemoteManagedAgentEnrollmentRequest, type RemoteManagerAuthorityRequest } from "@cotal-ai/core";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import { SignJWT } from "jose";
 import { userAuthStateDir } from "@cotal-ai/workspace";
+import { remoteManagerClient } from "../../manager/dist/index.js";
 import { readPolicy } from "../src/policy-head-write.js";
-import { changeKey, closeKey, dropAttempt, endKey, extendEnd, extendEndDocuments, installIntent, installIntentDocuments, ownerKey, policyOf, reserveChange } from "../src/channel-tag-policy-head.js";
+import { admitMember, admitMemberDocuments, changeKey, closeKey, dropAttempt, endKey, extendEnd, extendEndDocuments, installIntent, installIntentDocuments, ownerKey, policyOf, reserveChange } from "../src/channel-tag-policy-head.js";
 import { logTime } from "../src/channel-tag-log-broker.js";
 import { policyDocumentName } from "../src/policy-change-document.js";
 import { chatHolderHash } from "../src/chat-session-authority.js";
@@ -21,9 +22,11 @@ import { openCalloutLaneInternal } from "../src/callout-lane.js";
 import { AttestedWriteRefusal } from "../src/managed-attested-write.js";
 import { recordedParentProof } from "../src/managed-hosted-admission.js";
 import { captureGrantOccurrence, generationKey, readParentAdmission, recordParentAdmission } from "../src/managed-parent-admission.js";
-import { findManagedActor, grantActor, ledgerAuthorizeConnect, narrowManagedActor, newActorToken, revokeManagedActor } from "../src/ledger.js";
+import { findManagedActor, grantActor, ledgerAuthorizeConnect, narrowManagedActor, newActorToken, revokeActor, revokeManagedActor } from "../src/ledger.js";
 import { createUserTokenIssuer, generateSigningKey } from "../src/issuer.js";
 import { readLifecycleHeadForOperation, registryStores } from "../src/lifecycle-registry.js";
+import { platformControlOwner } from "../src/derive.js";
+import { endOwnManagers } from "../src/manager-end.js";
 import { IssuanceFenced, NotAMember, StartersUnknown } from "../src/release-policy.js";
 import { remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
 import { readRenewalAudit } from "../src/root-renewal-audit.js";
@@ -628,24 +631,187 @@ const brokerCallout = withWorld(async world => {
   });
 }, { retires: true });
 
+/** An enrollment that a registered Manager of `grant` asks for, over a gate written for it. */
+async function managerEnrollment(world: ReleaseWorld, grant: Human, child: string) {
+  const { space, auth } = world.account, kv = await new Kvm(world.tagged.writer.nc).open(epAuthBucket(space));
+  const instanceId = mintLifecycleUid(), managerLifecycleUid = mintLifecycleUid();
+  const identities = { supervisor: { id: newIdentity().id }, executor: { id: newIdentity().id }, serve: { id: newIdentity().id },
+    goalWriter: { id: newIdentity().id }, sessionLedger: { id: newIdentity().id } };
+  const current = { registrationRevision: 9, processEpoch: 4 };
+  await kv.put(epgateKey("manager", instanceId), new TextEncoder().encode(JSON.stringify({ ...current, state: "open", generation: 1,
+    nameAuthorityRevision: 0, principal: `${grant.owner}.${remoteManagerActors(instanceId).serve}` })));
+  const binding = { space, actor: grant.actor, instanceId, managerLifecycleUid, identities };
+  const request: RemoteManagedAgentEnrollmentRequest = { v: 1, kind: "manager-managed-agent-enrollment", ...binding,
+    requestId: `enroll${mintLifecycleUid()}`, registrationProof: remoteManagerCurrentRegistrationProof(auth.account.signingSeed!, grant.owner, binding, current),
+    serveEpoch: current.processEpoch, target: { actor: child, tokenHash: newActorToken().tokenHash, subscribe: [], allowSubscribe: [], allowPublish: [] } };
+  return { owner: grant.owner, scope: ["supervise"], request };
+}
+
+const managerRoute = withWorld(async world => {
+  const member = human(world, "runs-manager"), ended = human(world, "ran-manager"), late = human(world, "ends-meanwhile"), held = human(world, "changes-now");
+  await begin(world, [member, ended, late, held].map(({ owner }) => owner));
+  const { space, accountPublicKey } = world.account;
+  const denied = await managerEnrollment(world, ended, "deniedroute"), allowed = await managerEnrollment(world, member, "allowedroute"), fenced = await managerEnrollment(world, held, "fencedroute");
+  const prepare = (actor: string): RemoteManagerAuthorityRequest => remoteManagerClient.remoteManagerAuthorityRequest({ v: 1, space, instanceId: mintLifecycleUid(), lifecycleUid: mintLifecycleUid(),
+    identities: { supervisor: newIdentity(), executor: newIdentity(), serve: newIdentity(), goalWriter: newIdentity(), sessionLedger: newIdentity() } }, actor, "prepare");
+  const gate = async ({ instanceId }: RemoteManagerAuthorityRequest) => (await registryStores(world.registry).authKv.get(epgateKey("manager", instanceId)))?.operation;
+  await (await openEnd(world, ended.owner, 940)).commit();
+  const change = await openEnd(world, held.owner, 941);
+  await withHttp(world, async routes => {
+    /** One request, what it answered and which looks at the policy it made. */
+    const answered = async (response: Promise<Response>) => {
+      world.checks.length = 0;
+      const reply = await response, body = await reply.json() as Record<string, unknown>;
+      return { status: reply.status, body, retryAfter: reply.headers.get("retry-after"), looks: world.checks.map(([phase, subject]) => `${phase} ${subject.kind} ${subject.owner}`) };
+    };
+    const ask = async (grant: Human, request: object) => answered(routes.post({ idpToken: await routes.proof(grant.name), request }, "/manager-service-authority"));
+    const verify = (owner: string, request: object, more: object = {}) => answered(routes.post({ owner, request, ...more }, "/verify-enrollment"));
+    const admit = ({ owner }: Human) => `admit person ${owner}`, release = ({ owner }: Human) => `release person ${owner}`;
+    const fence = { error: "An access change is in progress. Try again in 2 seconds.", code: "unavailable", retryAfterSeconds: 2 };
+
+    // A member's Manager is let through, and both looks name the person.
+    const first = prepare(member.actor), through = await ask(member, first);
+    assert.deepEqual([through.status, Object.keys(through.body.credentials as object), through.looks], [200, ["supervisor", "executor"], [admit(member), release(member)]]);
+    assert.equal(await gate(first), "PUT");
+    const checked = await verify(member.owner, allowed.request);
+    assert.deepEqual([checked.status, checked.body.authorized, checked.looks[0], checked.looks.at(-1)], [200, true, admit(member), release(member)]);
+
+    // An ended membership stops every request that can hand something out before anything is read for it or written.
+    const source = readFileSync(new URL("../src/service-manager-routes.ts", import.meta.url), "utf8");
+    const dispatcher = source.slice(source.indexOf("async function dispatchForPerson("), source.indexOf("const INTERACTIVE_RETIRE_KEYS"));
+    const kinds = [...new Set([...dispatcher.matchAll(/request\.kind === "([^"]+)"/g)].map(([, kind]) => kind!))];
+    assert.equal(kinds.length, 18);
+    const ending = ["manager-run-cancel", "manager-run-revoke", "manager-managed-agent-prepare-retirement"], others = kinds.filter(kind => !ending.includes(kind));
+    assert.equal(others.length, 15);
+    const before = await authImage(world);
+    for (const request of [prepare(ended.actor), ...others.map(kind => ({ kind, actor: ended.actor })), { kind: "no-such-kind", actor: ended.actor },
+      ...["reconcile-registration", "no-such-operation"].map(operation => ({ kind: "manager-service-maintenance", operation, actor: ended.actor }))])
+      assert.deepEqual(await ask(ended, request), { status: 403, body: { error: "This account isn't a member of this space." }, retryAfter: null, looks: [admit(ended)] });
+    for (const kind of ["manager-managed-agent-enrollment", "manager-managed-agent-runtime-create", "manager-managed-agent-runtime-status"])
+      assert.deepEqual(await verify(ended.owner, { ...denied.request, kind }), { status: 403, body: { error: "This account isn't a member of this space." }, retryAfter: null, looks: [admit(ended)] });
+    const commit = await verify(ended.owner, denied.request, { commit: { lifecycleUid: mintLifecycleUid() } });
+    assert.deepEqual([commit.status, commit.body.code, (commit.body.state as { rowWritten: boolean }).rowWritten], [403, "permission-denied", false]);
+    assert.equal(routes.failures.length, 19);
+
+    // An open change answers "try again" before the work and spends no refusal budget.
+    const waiting = await ask(held, prepare(held.actor));
+    assert.deepEqual(waiting, { status: 503, body: { ...fence, outcome: "not-executed" }, retryAfter: "2", looks: [admit(held)] });
+    assert.deepEqual(await verify(held.owner, fenced.request), { status: 503, body: { error: fence.error }, retryAfter: null, looks: [admit(held)] });
+    assert.equal(routes.failures.length, 19);
+
+    // A request that only ends something waits neither for that change nor for a readable policy: each one reaches its own handler.
+    const uid = mintLifecycleUid(), { actor, instanceId } = fenced.request;
+    const retirement = { ...fenced.request, kind: "manager-managed-agent-prepare-retirement", target: { owner: held.owner, actor: "fencedroute", lifecycleUid: uid }, opId: managedRetirementOpId(uid) };
+    const reached: [object, RegExp][] = [
+      [{ kind: "manager-run-cancel", actor, instanceId }, /^manager run cancel request must carry/],
+      [{ kind: "manager-run-revoke", actor, instanceId }, /^manager run revoke request must carry/],
+      [{ kind: "manager-managed-agent-prepare-retirement", actor, instanceId }, /^managed agent prepare-retirement request must carry/],
+      [{ kind: "manager-service-maintenance", operation: "evict-family-principal", actor, instanceId }, /^manager-service maintenance request must carry/],
+    ];
+    for (const unreadable of [false, true]) {
+      world.hold.unreadable = unreadable;
+      if (unreadable) await change.drop();
+      for (const [request, own] of reached) {
+        const { status, body, looks } = await ask(held, request);
+        assert.deepEqual([status, looks], [403, []]);
+        assert.match(String(body.error), own);
+      }
+      const prepared = await verify(held.owner, retirement);
+      assert.deepEqual([prepared.status, prepared.body.authorized, prepared.body.actor, prepared.looks], [200, true, "fencedroute", []]);
+      assert.deepEqual(await ask(held, prepare(held.actor)), waiting);
+    }
+    world.hold.unreadable = undefined;
+    assert.equal(routes.failures.length, 27);
+    assert.deepEqual(await authImage(world), before);
+    assert.equal((await ask(held, prepare(held.actor))).status, 200);
+
+    // What changes while the work runs keeps the answer back.
+    const during = prepare(member.actor);
+    let open: Awaited<ReturnType<typeof openEnd>> | undefined;
+    world.hold.beforeRelease = async () => { open = await openEnd(world, member.owner, 942); };
+    assert.deepEqual(await ask(member, during), { status: 503, body: { ...fence, outcome: "unknown" }, retryAfter: "2", looks: [admit(member), release(member)] });
+    assert.equal(await gate(during), "PUT");
+    world.hold.beforeRelease = undefined;
+    assert(open);
+    await open.drop();
+    assert.equal((await ask(member, during)).status, 200);
+    const last = prepare(late.actor);
+    world.hold.beforeRelease = async () => { await (await openEnd(world, late.owner, 943)).commit(); };
+    assert.deepEqual(await ask(late, last), { status: 403, body: { error: "This account isn't a member of this space." }, retryAfter: null, looks: [admit(late), release(late)] });
+    world.hold.beforeRelease = undefined;
+    assert.equal(await gate(last), "PUT");
+  });
+
+  // The platform's own Manager has no person: it doesn't come through this route, and nothing is asked for it.
+  const owner = platformControlOwner("fixture-account-secret".padEnd(32, "s"), space, accountPublicKey), request = prepare("cli");
+  world.checks.length = 0;
+  const material = await world.plane.issueManagerServiceAuthority({ holder: "platform", owner, request, assignment: { v: 1, space, accountPublicKey, instanceId: request.instanceId,
+    lifecycleUid: request.managerLifecycleUid, assignmentRevision: 1, state: "assigned" } });
+  assert.deepEqual([material.owner, Object.keys(material.credentials), world.checks], [owner, ["supervisor", "executor"], []]);
+});
+
+const crossedByEnd = withWorld(async world => {
+  const leaver = human(world, "leaves-meanwhile"), space = world.account.space, { auth } = world.account;
+  const dataAccount = { pub: world.account.accountPublicKey, signingSeed: auth.account.signingSeed! };
+  const state = { v: 1 as const, space, instanceId: mintLifecycleUid(), lifecycleUid: mintLifecycleUid(),
+    identities: { supervisor: newIdentity(), executor: newIdentity(), serve: newIdentity(), goalWriter: newIdentity(), sessionLedger: newIdentity() } };
+  const { name: _name, interactive: _interactive, ...row } = leaver;
+  const refused: string[] = [];
+  const end = () => endOwnManagers({ space, server: world.broker.servers, dataAccount, log: () => {}, owner: leaver.owner,
+    revokeAtBroker: async keys => { refused.push(...keys.map(({ key }) => key)); } });
+  await withHttp(world, async routes => {
+    const ask = async () => {
+      const reply = await routes.post({ idpToken: await routes.proof(leaver.name), request: remoteManagerClient.remoteManagerAuthorityRequest(state, leaver.actor, "prepare") }, "/manager-service-authority");
+      return { status: reply.status, body: await reply.json() as { error?: string; credentials?: object } };
+    };
+    // The person loses the grant and the whole end runs after the request was let in and before its first write.
+    world.hold.beforeWork = async () => {
+      assert(revokeActor(world.account.stateDir, leaver.owner, leaver.actor));
+      assert.deepEqual([(await end()).instances, refused], [[], []]);
+    };
+    const crossed = await ask();
+    world.hold.beforeWork = undefined;
+    assert.deepEqual([crossed.status, crossed.body.credentials], [403, undefined]);
+    assert.match(crossed.body.error ?? "", /not.*granted/);
+    // What that request wrote belongs to the person: the repeat retires it and refuses its keys.
+    assert.deepEqual((await end()).instances, [state.instanceId]);
+    assert.deepEqual([...refused].sort(), [state.identities.supervisor.id, state.identities.executor.id].sort());
+
+    // A grant that was taken away and given again meanwhile isn't the one the request was let in with.
+    grantActor(world.account.stateDir, row);
+    Object.assign(state, { instanceId: mintLifecycleUid(), lifecycleUid: mintLifecycleUid() });
+    world.hold.beforeWork = async () => {
+      assert(revokeActor(world.account.stateDir, leaver.owner, leaver.actor));
+      grantActor(world.account.stateDir, { ...row, lifecycleUid: mintLifecycleUid() });
+    };
+    const replaced = await ask();
+    world.hold.beforeWork = undefined;
+    assert.deepEqual([replaced.status, replaced.body.credentials], [403, undefined]);
+    assert.match(replaced.body.error ?? "", /was replaced while this request ran/);
+    const through = await ask();
+    assert.deepEqual([through.status, Object.keys(through.body.credentials ?? {})], [200, ["supervisor", "executor"]]);
+  });
+}, { inject: false, retires: true });
+
 const managedAdmission = withWorld(async world => {
   const member = human(world, "manager-owner"), ended = human(world, "manager-ended");
   await begin(world, [member.owner, ended.owner]);
   const space = world.account.space, { stateDir, auth } = world.account;
-  const kv = await new Kvm(world.tagged.writer.nc).open(epAuthBucket(space));
-  const enroll = async (grant: Human, child: string) => {
-    const instanceId = mintLifecycleUid(), managerLifecycleUid = mintLifecycleUid();
-    const identities = { supervisor: { id: newIdentity().id }, executor: { id: newIdentity().id }, serve: { id: newIdentity().id },
-      goalWriter: { id: newIdentity().id }, sessionLedger: { id: newIdentity().id } };
-    const current = { registrationRevision: 9, processEpoch: 4 };
-    await kv.put(epgateKey("manager", instanceId), new TextEncoder().encode(JSON.stringify({ ...current, state: "open", generation: 1,
-      nameAuthorityRevision: 0, principal: `${grant.owner}.${remoteManagerActors(instanceId).serve}` })));
-    const binding = { space, actor: grant.actor, instanceId, managerLifecycleUid, identities };
-    const request: RemoteManagedAgentEnrollmentRequest = { v: 1, kind: "manager-managed-agent-enrollment", ...binding,
-      requestId: `enroll${mintLifecycleUid()}`, registrationProof: remoteManagerCurrentRegistrationProof(auth.account.signingSeed!, grant.owner, binding, current),
-      serveEpoch: current.processEpoch, target: { actor: child, tokenHash: newActorToken().tokenHash, subscribe: [], allowSubscribe: [], allowPublish: [] } };
-    return { owner: grant.owner, scope: ["supervise"], request };
+  const enroll = (grant: Human, child: string) => managerEnrollment(world, grant, child);
+  // An end that is committed after the last look and before the write: the row stands, and its agent gets nothing.
+  const crossing = human(world, "manager-crossed");
+  await write(world, (head, docs) => admitMember(head, docs, { person: crossing.owner, fresh: hex(420) }, new Map()), admitMemberDocuments);
+  const crossed = await enroll(crossing, "crossedhelper");
+  world.hold.afterAdmit = async subject => {
+    if (subject.kind !== "new-agent") return;
+    world.hold.afterAdmit = undefined;
+    await (await openEnd(world, crossing.owner, 929)).commit();
   };
+  const { material } = await world.plane.enrollManagedAgent({ ...crossed, sentinelCreds: world.account.sentinelCreds, agentBearerExchangeUrl: "http://127.0.0.1/exchange" });
+  assert.equal(world.hold.afterAdmit, undefined);
+  assert.equal(findManagedActor(stateDir, crossing.owner, "crossedhelper")?.lifecycleUid, material.lifecycleUid);
+  await assert.rejects(world.plane.mintConnectCredential({ owner: crossing.owner, actor: "crossedhelper", lifecycleUid: material.lifecycleUid }), NotAMember);
+  assert(revokeManagedActor(stateDir, crossing.owner, "crossedhelper"));
   const denied = await enroll(ended, "denied"), allowed = await enroll(member, "allowed");
   await (await openEnd(world, ended.owner, 930)).commit();
   const before = await authImage(world);
@@ -825,4 +991,6 @@ export const policyReleaseCells: readonly [string, ReleaseCell][] = [
   ["replica: the same policy seam fences one owner and leaves another connecting", replica],
   ["17: native service custody skips the ordinary policy even when it refuses everyone", withWorld(checkServiceCustody)],
   ["18: managed-admission refusals add nothing to the observed note; a stale note grants no access", managedAdmission],
+  ["19: the Manager's route asks about its person before the work and before the answer; a request that only ends something waits for nothing, and the platform's own Manager is outside", managerRoute],
+  ["20: a Manager's request that an end of its person overtakes hands nothing out, and the repeat retires what it wrote", crossedByEnd],
 ];

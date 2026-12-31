@@ -726,6 +726,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       bridgeIdp,
       ownerSecret,
       authorizeActor,
+      releasePolicy: plane.releasePolicy,
       managerServiceAuthority: plane.issueManagerServiceAuthority,
       deregisterEndpoint: plane.deregisterEndpoint,
       maintainRemoteManager: plane.maintainRemoteManager,

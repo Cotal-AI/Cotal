@@ -18,6 +18,8 @@ import { authConnectReaderGrants } from "../src/connect-reader.js";
 import { displayLabelStoreGrants } from "../src/display-label-service.js";
 import { drainApplierGrants, drainCancellerGrants, drainReconcilerGrants } from "../src/drain-repair.js";
 import { authorityScannerGrants } from "../src/ledger-scanner.js";
+import { managerEndGrants } from "../src/manager-end.js";
+import { managerKeysSinceGrants } from "../src/manager-keys.js";
 import { managerTransferStoreGrants } from "../src/manager-transfer-store.js";
 import { readRemovalGrants } from "../src/policy-read-steps.js";
 import { recordsScannerGrants } from "../src/records-scanner.js";
@@ -113,6 +115,8 @@ function hostLogins(): [string, Permissions][] {
     "tool result snapshot reader": toolResultSnapshotReaderGrants(space, connId),
     "tool result revocation writer": toolResultRevocationWriterGrants(space, connId),
     "tool result store creation": toolResultStoreCreationGrants(space, connId),
+    "manager end": managerEndGrants(space, connId),
+    "manager keys after a restore": managerKeysSinceGrants(space, connId),
     "manager transfer store": managerTransferStoreGrants(space, iid, connId, true),
     "policy read removal": readRemovalGrants(space, connId, { ...FOREIGN, lifecycleUid: SWEEP_UID }),
     "manager transfer store check": managerTransferStoreGrants(space, iid, connId, false),
@@ -192,6 +196,8 @@ const AUTHORITY_CALLERS: readonly string[] = [
   "openAuthorityClient @ implementations/auth/src/drain-repair.ts in function makeDrainRepairers: drainReconcilerGrants",
   "openAuthorityClient @ implementations/auth/src/drain-repair.ts in function makeDrainRepairers: drainCancellerGrants",
   "openAuthorityClient @ implementations/auth/src/ledger-scanner.ts in function openAuthLedgerScannerCandidate: authorityScannerGrants",
+  "openAuthorityClient @ implementations/auth/src/manager-end.ts in function endOwnManagers: managerEndGrants",
+  "openAuthorityClient @ implementations/auth/src/manager-keys.ts in function forgetManagerKeysSince: managerKeysSinceGrants",
   "openAuthorityClient @ implementations/auth/src/manager-transfer-store.ts in function provisionManagerTransferStore: Boolean, managerTransferStoreGrants",
   "openAuthorityClient @ implementations/auth/src/policy-read-steps.ts in function withClient: readRemovalGrants",
   "openAuthorityClient @ implementations/auth/src/records-scanner.ts in function openRecordsScannerCandidate: recordsScannerGrants",

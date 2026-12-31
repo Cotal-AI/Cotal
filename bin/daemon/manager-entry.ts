@@ -8,6 +8,7 @@ import { checkDir, daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { accountApplicationPath } from "./desktop-path.js";
 import { bindManagerCleanup, readManagerCleanup, STALE_MANAGER_CLEANUP } from "./manager-cleanup.js";
 import { daemonCommandCopy } from "./guidance.js";
+import { managerRenewal } from "./manager-renewal.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import { serveManagerUnit } from "./manager-unit.js";
 import type { SupervisorPins } from "./manager-supervisor.js";
@@ -69,7 +70,8 @@ const command: Command = {
     };
     // Process-local evidence only. A restarted Manager must obtain its own authority.
     let bound: { account: string; owner: string; instanceId: string } | undefined;
-    const control = { ...channel,
+    let renewed = false;
+    const control = { ...channel, ...(typeof space === "string" ? managerRenewal(home, space) : {}),
       ownsLocalStop: (owner: string, instanceId: string) => !!bound && bound.owner === owner &&
         bound.instanceId === instanceId && login(false)?.owner === bound.account,
       readAgentApps: (space: string, instance: string) => agentAppVersionsViaDaemon(paths, space, instance),
@@ -96,6 +98,11 @@ const command: Command = {
       }
       catch (error) {
         const { status, refusal } = error as { status?: unknown; refusal?: unknown };
+        if (refusal === "instance-retired" && !renewed) {
+          // Not this start's outcome: it goes on under a new identity, once.
+          renewed = true;
+          throw error;
+        }
         const message = error instanceof Error ? error.message : "Manager authority preparation failed";
         const rejected = error instanceof IdpSessionRejectedError;
         const code = rejected || status === 401 ? "sign-in-required" : status === 403 ? "permission-denied" :

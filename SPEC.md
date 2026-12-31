@@ -3215,6 +3215,28 @@ stream/KV authority, or authority over another instance's gate, records, contrac
 credentials. A manager-service credential is ledgered and gated exactly as this section requires;
 its `holderPrincipal` is the derived-owner/fixed-actor principal, never the endpoint name.
 
+The authority plane records the user key of every credential that it signs for a Manager instance of
+a person, in `epkey.manager.<instanceId>.<userKey>`: a closed row `{ v: 1, principal, exp }` with
+the latest expiry signed on that key. It writes the row before the credential leaves the plane and
+then reads the instance's gate again; on a retired gate it releases nothing. The row authorizes
+nothing. The broker removes it one hour after `exp`. The end of a person's Manager instances reads
+these rows, revokes the keys at the broker and verifies eviction of their holders. `epkey.since`
+names the time from which these rows were written. Until the longest lifetime of such a credential
+has passed since then, no instance of that person that existed before is proven ended. A store that
+is restored, or that was served in between by a plane that does not write these rows, loses
+`epkey.since`.
+
+The plane also records whose an instance is, in `epkey.manager.<instanceId>.owner`: a closed row
+`{ v: 1, owner }` with the derived owner that it authenticated when it first signed for the
+instance. The row has no expiry and authorizes nothing, and the plane signs nothing for an instance
+whose row names another owner. This row, never the owner that a gate names, decides who the owner of
+an ended instance is when `prepare` is refused. Without a valid row the refusal names no reason.
+
+The end retires each gate under an operation of its own. For such a gate, and for no other
+retirement, the refusal of `prepare` names `instance-retired`, and only to the owner of the
+instance. A Manager that is starting MAY then replace its recorded identity once and prepare the new
+instance, under every check of a first registration. Nothing is issued to the ended instance again.
+
 The typed protocol includes two host-owned registration-maintenance operations. An
 `evict-family-principal` request names `principals`, 1 to 256 distinct holders, so a restart's
 family eviction costs one request and one family scan per 256 holders. The host MUST enumerate the
@@ -12473,16 +12495,21 @@ decision-only results follow the rules above. Release always uses current commit
 the comparison cannot be completed, the end stays pending and is never reported as in force.
 
 In a space that is policy-enabled or has written the started mark of step 1 (§15.3), while a
-person's membership is not active, every issuance and connect path refuses the person,
-the agents filed under its key and its chat sessions before any other step. The paths are the
-exchange on the human and agent arms, a view bearer included; chat session open; the chat
-session's own root mint; the chat bearer route; and the callout, view profiles included. An owner
-key with no recorded membership is refused the same way. Each refusal is the path's ordinary one,
-and nothing is minted, rotated or stamped. Managed admission and link commit refuse the same
-agents. A root held in native service custody (§13.1) is outside this rule. A space that has
-never started step 1 is not bound by this rule and exchanges as before. The consistent read
-before release repeats the test. A path refused there, or at a link commit after its stamp,
-revokes every root row it staged in that request, whether or not its stamp landed.
+person's membership is not active, every issuance and connect path refuses the person, the agents
+filed under its key and its chat sessions before any other step. The paths are the exchange on the
+human and agent arms, a view bearer included; chat session open; the chat session's own root mint;
+the chat bearer route; every request of the manager-service authority route and the verification of
+a managed agent's enrollment beside it (§13.1), when the holder is a person; and the callout, view
+profiles included. An owner key with no recorded membership is refused the same way. Each refusal is
+the path's ordinary one, and nothing is minted, rotated or stamped. Managed admission and link
+commit refuse the same agents. A root held in native service custody (§13.1) is outside this rule. A
+space that has never started step 1 is not bound by this rule and exchanges as before. The
+consistent read before release repeats the test. A path refused there, or at a link commit after its
+stamp, revokes every root row it staged in that request, whether or not its stamp landed. A request
+of the manager-service authority route that only ends something hands nobody a credential and is
+outside this rule, and so is its verification: the cancel or the revocation of a run, the
+preparation of a managed agent's retirement, and the eviction of connections of the Manager's own
+family.
 
 After its commit the end sweeps the root credential rows themselves, because an issuance can stage
 a root after the end's last read. Each pass reads every active root row whose holder's owner is
@@ -12506,6 +12533,26 @@ is swept, and no end opens a record below a later readmission's revision. The en
 only once none of its principals is unresolved, every enforcement record and decision-only change
 of the end is confirmed, including those from a resolution, and the end is marked swept. Nothing
 removed returns on readmission (§15.1).
+
+**The person's own Manager.** An end covers every Manager instance of the person in the space (§13.1),
+and never an instance of the platform or of another person.
+The end records each such instance, at its commit and in each pass of the sweep above. It asks for
+the stops of the person's agents first, so that the Manager can still carry them out, and goes on to
+the recorded instances after 30 seconds at the latest. A stop that failed, or whose outcome is not
+known, delays neither the end of the membership nor any step on an instance: access at the server is
+removed whether or not a process on the person's computer has ended. The end reports a process as
+ended only with proof of that end, and otherwise as not known. For each recorded instance it retires
+the gate, revokes at the broker every unexpired credential issued to that instance, one issued while
+the gate was being retired included, and verifies eviction of their connections. It waits for no
+answer from the Manager: an instance that cannot be reached is retired all the same. A gate, or a
+list of gates or credentials, that cannot be read completely keeps the end open with that reason
+recorded, and is never read as no Manager. Every step can be repeated, and a resume starts from a
+fresh reading. The end is not marked as swept while a Manager instance of the person (§13.1) is not
+retired, or while a credential issued to that instance can still be used at the broker. A readmission
+gives no old instance back. An instance recorded before it is retired all the
+same, a pass that reads the person with an active membership records no further one, and from then
+on the mark waits for the recorded instances only. The person registers a Manager anew, as after any
+retirement.
 
 ### 15.6 Audit trail
 
@@ -13840,6 +13887,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-30 | **The end of a person's own Managers (§13.1, §15.5), additive.** A person's membership end also covers the Manager instances the person runs in the space: their gates are retired, every credential issued to them is revoked at the broker and their connections are evicted, whether or not the computer answers. The Manager's own route asks for the membership like every other issuance path, except for a request that only ends something. `prepare` answers the owner of an instance that ended this way with the reason `instance-retired`, so that the computer can register once more under a new identity. The authority plane decides that by an owner row of its own for each instance. |
 | 2026-12-30 | **Agents of a Manager beside the Auth service can use channel display labels (§13.24), additive.** Such a Manager records the issued spawn that its agent's grant answers. The same chain check authorizes `label-add`, `label-remove`, `label-set`, `label-claim`, `label-list` and `label-list-many` for that agent. No command, subject, schema or service revision changes. An agent started before this has no such record and stays refused. |
 | 2026-12-30 | **A channel display label can be claimed (§13.15, §13.24, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `label-claim`, with the capability, checks and audit of `label-add`. It stores a `name:value` label only while the channel holds no other value of that name, and otherwise answers `taken` with the labels that are there. An earlier service does not offer the command, and a credential minted before carries no request row for it. The commands of §15.8 and §15.9, which no release has served, move from Revision 6 to Revision 7. |
 | 2026-12-30 | **A person can read which conversation an agent holds (§9, §13.21), additive.** Manager revision 79 adds `agent-session`, which gives the harness's own session ID of one agent to a person who may stop that agent. `ps`, `inspect` and presence are unchanged. A connector that cannot observe every change of conversation confirms no ID. Earlier Managers do not advertise the command; a caller then shows no ID. |

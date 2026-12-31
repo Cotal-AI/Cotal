@@ -51,3 +51,19 @@ export async function assertManagedReleaseAdmission(policy: ReleasePolicy, subje
     throw error;
   }
 }
+
+/** An answer that hands a person's access to a host, or decides about it: the policy is asked before the
+ *  work and again before the answer goes out. A fence raised by the second look says that the effect is
+ *  unknown, because the work ran. */
+export async function releasedToPerson<T>(policy: ReleasePolicy | undefined, owner: string, work: () => Promise<T>): Promise<T> {
+  if (policy === undefined) return work();
+  const subject = { kind: "person", owner } as const;
+  const asked = async (look: Promise<void>, outcome: EpEffectOutcome) => {
+    try { await look; }
+    catch (error) { throw error instanceof IssuanceFenced ? new IssuanceFenced(outcome) : error; }
+  };
+  await asked(policy.admit(subject), "not-executed");
+  const answer = await work();
+  await asked(policy.release(subject), "unknown");
+  return answer;
+}

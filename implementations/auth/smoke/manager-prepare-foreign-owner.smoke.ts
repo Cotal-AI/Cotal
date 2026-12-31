@@ -63,7 +63,7 @@ async function run(dir: string): Promise<void> {
   let signings = 0;
   const { issueManagerServiceAuthority } = managerIssuanceAuthority({
     server: "", space, dataAccount, log: unreachable, standingTtl: 600, remoteIssuer: {} as never, scanner: {} as never,
-    authKv: kv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate: observeManagerGate,
+    authKv: kv, recordManagerKeys: async () => {}, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate: observeManagerGate,
     registeredManagerCluster: unreachable, refuseIfFenced: () => {}, issuerAuth: () => { signings++; return auth; },
     composedSourceIsLive: unreachable, readRunCredentialAdmission: unreachable, recordRunCaller: unreachable, onConnection: undefined,
   });

@@ -794,7 +794,7 @@ function dormancy() {
   assert.deepEqual(shipped.filter(path => /\bpolicyRelease\s*\(/.test(readFileSync(path, "utf8"))).map(relative),
     ["implementations/auth/src/channel-tag-release.ts"], "no shipped caller constructs the release policy");
   const policyWiring = ["callout-authority.ts", "callout-lane.ts", "chat-session-authority.ts", "managed-attested-write.ts",
-    "root-credential-plane.ts", "service-managed-agents.ts", "service.ts"].map(file => `implementations/auth/src/${file}`);
+    "root-credential-plane.ts", "service-host.ts", "service-managed-agents.ts", "service-manager-routes.ts", "service-plane-types.ts", "service.ts"].map(file => `implementations/auth/src/${file}`);
   assert.deepEqual(shipped.filter(path => /\breleasePolicy\b/.test(readFileSync(path, "utf8"))).map(relative).sort(), policyWiring);
   const policyEntry = /\b(?:provisionPolicyStores|openPolicyStores|writePolicyHead)\s*\(/;
   const policyDefinitions = new Set(["implementations/auth/src/access-rule-policy.ts", "implementations/auth/src/channel-tag-enforcement.ts", "implementations/auth/src/local-policy-service.ts",
