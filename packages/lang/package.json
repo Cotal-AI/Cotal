@@ -34,7 +34,8 @@
   },
   "files": [
     "conformance",
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "devDependencies": {
     "@cotal-ai/smoke-kit": "workspace:*",

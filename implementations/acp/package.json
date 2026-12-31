@@ -54,7 +54,8 @@
     "@cotal-ai/workspace": "workspace:*"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "publishConfig": {
     "access": "public"

@@ -134,6 +134,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "cotal-skills"
   ],
   "publishConfig": {

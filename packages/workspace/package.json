@@ -90,6 +90,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "skill-packages",
     "stacks",
     "build/Release",

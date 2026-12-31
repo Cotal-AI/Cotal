@@ -32,7 +32,8 @@
     "tsx": "^4.22.4"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "publishConfig": {
     "access": "public"
