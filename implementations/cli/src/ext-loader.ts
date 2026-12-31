@@ -23,6 +23,7 @@ import {
   installedProviderPackage,
   installedExtensionPackage,
   isBundledDesktopRuntime,
+  isSeededCommand,
   isReleaseExtension,
   loadExtensionsManifest,
   materializeFromManifest,
@@ -32,6 +33,7 @@ import {
   type LocalProcess,
 } from "@cotal-ai/workspace";
 import { c } from "./ui.js";
+import { completeSurface } from "./lib/surface-completion.js";
 import { cliVersion } from "./lib/version.js";
 
 /** The official runtimes and the name list live in workspace, beside the connector table, so the
@@ -175,12 +177,18 @@ export function isExtensionStub(cmd: Command): boolean {
 }
 
 /** Overlay the manifest's cached commands onto the registered surface. Returns the combined
- *  command list for help/complete/dispatch. Loud on builtin collisions; never imports. */
-export function overlayExtensions(reg: Registry, warn = (message: string) => console.error(c.red(message))): Command[] {
+ *  command list for help/complete/dispatch. Loud on builtin collisions; never imports an extension.
+ *  An extension's command may have the name of a built-in command that this process has not loaded, so
+ *  one that no built-in extension ships completes the surface first. The same read of the manifest
+ *  decides that and is overlaid. */
+export async function overlayExtensions(reg: Registry, warn = (message: string) => console.error(c.red(message))): Promise<Command[]> {
+  const { extensions } = loadExtensionsManifest();
+  const words = extensions.flatMap((ext) => ext.commands.flatMap((command) => [command.name, ...(command.aliases ?? [])]));
+  if (!words.every(isSeededCommand)) await completeSurface();
   const commands = [...reg.all<Command>("command")];
   const owner = new Map<string, string>(); // command name or alias → "" for a builtin, else the owning ext pkg
   for (const cm of commands) for (const word of [cm.name, ...(cm.aliases ?? [])]) owner.set(word, installedProviderPackage(cm) ?? "");
-  for (const ext of loadExtensionsManifest().extensions) {
+  for (const ext of extensions) {
     for (const cached of ext.commands) {
       const words = [cached.name, ...(cached.aliases ?? [])];
       const clash = words.find((word) => owner.has(word));

@@ -367,7 +367,7 @@ console.log("a settled active restore: manager launch facts, team boot and prese
   await check("a manager restart under the settled restore of its own stack is admitted", admitted(() => assertRestartAdmitted(managerDefinition(a.space, a.root))));
   await check("so is a broker restart", admitted(() => assertRestartAdmitted(serviceDefinitionStore(a.space).read("stack-broker")!)));
   let boot: unknown;
-  try { stackResumeEligibility(a.root, a.space, { server, mode: "auth" }); } catch (error) { boot = error; }
+  try { stackResumeEligibility(a.root, a.space, { server, mode: "auth", manifestPath: join(a.root, "team.yaml") }); } catch (error) { boot = error; }
   await check("team boot refuses the restored stack and names the restore", isCommandFailure(boot) && boot.code === "LIFECYCLE_BLOCKED" && (boot.target as { admittedRestore?: string }).admittedRestore === a.attemptId);
   let preserve: unknown;
   try { await preserveControllerStack(a.root, undefined, []); } catch (error) { preserve = error; }

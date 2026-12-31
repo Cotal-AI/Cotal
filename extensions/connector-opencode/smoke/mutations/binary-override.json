@@ -10,8 +10,8 @@
     {
       "name": "manager boot fallback overwrites the operator OpenCode binary pin",
       "file": "extensions/connector-opencode/src/extension.ts",
-      "find": "    if (opts.resolvedBinaries?.opencode) env.COTAL_OPENCODE_RESOLVED_BIN = opts.resolvedBinaries.opencode;",
-      "replace": "    if (opts.resolvedBinaries?.opencode) env.COTAL_OPENCODE_BIN = opts.resolvedBinaries.opencode;",
+      "find": "    if (found) env.COTAL_OPENCODE_RESOLVED_BIN = npmProgram(found, env);",
+      "replace": "    if (found) env.COTAL_OPENCODE_BIN = npmProgram(found, env);",
       "expectRed": "operator COTAL_OPENCODE_BIN wins over the manager boot fallback",
       "cell": "operator COTAL_OPENCODE_BIN wins over the manager boot fallback"
     },

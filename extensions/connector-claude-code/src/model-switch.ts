@@ -1,6 +1,6 @@
 /**
  * A Claude Code seat's model switch on its `agent` endpoint (SPEC 13.22). The command mod
- * (`hooks/commands.js`) sends each step of every later main turn on the switched model and effort,
+ * (`hooks/commands.js`) sends the next and later main requests on the switched model and effort,
  * in the session alone, because Claude Code's own /model and /effort save the person's settings.
  * A switch is checked against the models `claude` lists for the seat's login before the mod takes it.
  */
@@ -39,7 +39,7 @@ async function listed(o: ClaudeModelSwitch, model: string | undefined, effort: s
 
 /**
  * Switch the seat to `model` and `effort` through `take`, which sends the mod its request. Resolves
- * with what each later main turn runs: a switch that names no effort leaves the launch effort, where
+ * with what the next main request runs: a switch that names no effort leaves the launch effort, where
  * the model takes it.
  */
 export async function switchClaudeModel(

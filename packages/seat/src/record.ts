@@ -37,6 +37,8 @@ export interface SeatRecord {
    *  them refuses a protocol v2 `hello`. */
   space?: string;
   managerInstanceId?: string;
+  /** The managed lifecycle passed to this custodian at launch. Older records have no lifecycle pin. */
+  lifecycleUid?: string;
 }
 
 export function seatId(): string {
@@ -91,12 +93,26 @@ export function bootToken(): string | undefined {
   }
 }
 
+/** Whether a failed read below Linux `/proc/<pid>` says that the process or thread has ended: its
+ *  folder is gone, or it ended after the file was opened. */
+export function processEnded(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ESRCH";
+}
+
 /** Read one Linux `/proc/<pid>/stat` snapshot. The returned fields start at field 3 (`state`)
  *  after the final `) `, because `comm` may contain spaces and parentheses. Undefined when the
  *  entry is absent, unreadable, or malformed. */
 export function processStatFields(pid: number): string[] | undefined {
   const read = readStat(pid);
   return read.kind === "fields" ? read.fields : undefined;
+}
+
+/** Whether a process with these {@link processStatFields} still runs. Linux lists one as a zombie as soon as its main
+ *  thread has ended, also while another of its threads goes on. With one thread left, or none, it only waits for its
+ *  parent to collect it. */
+export function statRuns(fields: readonly string[]): boolean {
+  return !/^[ZX]$/.test(fields[0] ?? "") || Number(fields[17]) > 1;
 }
 
 /** The one read of `/proc/<pid>/stat`: its parsed fields, a read that failed, or an entry that does not parse. */
@@ -155,8 +171,9 @@ export function observeProcessStart(pid: number): ProcessStart | undefined {
 
 /** Whether the process recorded as `pid` with `recorded` start is the same living occurrence, is gone, or cannot be
  *  told. "gone" only on positive evidence: the kernel answering that no such process exists when its entry cannot be
- *  read, or, through this process's own view held before and after the read, a zombie or a start token that differs
- *  from a comparable recorded one. "same" only when a comparable recorded token equals one read the same way.
+ *  read, or, through this process's own view held before and after the read, a zombie with no thread left running or a
+ *  start token that differs from a comparable recorded one. "same" only when a comparable recorded token equals one
+ *  read the same way.
  *  Everything else is "unknown". */
 export function processIdentity(pid: number, recorded: ProcessStart): "same" | "gone" | "unknown" {
   if (!Number.isSafeInteger(pid) || pid <= 0) return "unknown";
@@ -167,7 +184,7 @@ export function processIdentity(pid: number, recorded: ProcessStart): "same" | "
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? "gone" : "unknown"; }
   }
   if (read.kind !== "fields" || !ownProcView()) return "unknown";
-  if (read.fields[0] === "Z") return "gone";
+  if (!statRuns(read.fields)) return "gone";
   if (!recorded.comparable) return "unknown";
   return read.fields[19] === recorded.token ? "same" : "gone";
 }
@@ -267,6 +284,8 @@ export function parseSeatRecord(text: string): SeatRecord {
   if (raw.space !== undefined && (typeof raw.space !== "string" || raw.space.length === 0)) throw new Error("seat record space is not a name");
   if (raw.managerInstanceId !== undefined && (typeof raw.managerInstanceId !== "string" || raw.managerInstanceId.length === 0))
     throw new Error("seat record managerInstanceId is not an instance id");
+  if (raw.lifecycleUid !== undefined && (raw.managerInstanceId === undefined || typeof raw.lifecycleUid !== "string" || !/^[a-z0-9]{26,32}$/.test(raw.lifecycleUid)))
+    throw new Error("seat record lifecycleUid is not a lifecycle of an assigned seat");
   return {
     version: RECORD_VERSION,
     id: raw.id,
@@ -283,5 +302,6 @@ export function parseSeatRecord(text: string): SeatRecord {
     ...(raw.artifacts !== undefined ? { artifacts: raw.artifacts } : {}),
     ...(raw.artifactRoot !== undefined ? { artifactRoot: raw.artifactRoot } : {}),
     ...(raw.space !== undefined && raw.managerInstanceId !== undefined ? { space: raw.space, managerInstanceId: raw.managerInstanceId } : {}),
+    ...(raw.lifecycleUid === undefined ? {} : { lifecycleUid: raw.lifecycleUid }),
   };
 }

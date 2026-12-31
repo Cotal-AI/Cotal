@@ -100,6 +100,14 @@ console.log("Hermes clarify questions on the prompt desk");
   await flush();
   check("Hermes taking it confirms the answer", closedAs(stateOf(w, id!), "answered"), stateOf(w, id!));
 
+  const emoji = `${"x".repeat(198)}\u{1F600} or not?`;
+  const long = ask(w, { question: emoji });
+  const cut = asking(w)[0] ? read(w, asking(w)[0]!).content : undefined;
+  check("a question with an emoji where a title ends opens a prompt, its title cut before the emoji and its text whole in the form",
+    cut?.title === `${"x".repeat(198)}…` && (cut.form as { schema: { properties: { answer: { description?: string } } } }).schema.properties.answer.description === emoji, { cut, warned: w.warned });
+  ended(w, long, false);
+  await flush();
+
   const own = ask(w);
   await answer(w, asking(w)[0]!, "submit", { answer__other: "  green  " });
   check("an answer of one's own goes as typed", w.sent.at(-1)?.id === own && w.sent.at(-1)?.response === "green", w.sent.at(-1));

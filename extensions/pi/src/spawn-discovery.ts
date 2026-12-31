@@ -1,7 +1,8 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import * as nodeModule from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isAbsolute } from "node:path";
+import { installPiSkillSession } from "./skill-session.js";
 
 const MARKER = "/* @cotal-ai/pi standalone */";
 const LEGACY_HEADER = "import { createRequire as __cotalCreateRequire } from 'node:module';";
@@ -114,4 +115,16 @@ if (nodeOptions === ownOption || nodeOptions?.startsWith(`${ownOption} `)) {
   if (remaining) process.env.NODE_OPTIONS = remaining;
   else delete process.env.NODE_OPTIONS;
   installDiscoveryFilter();
+}
+
+let skillHost: Promise<void> | undefined;
+export function bindSpawnSkillHost(): Promise<void> | undefined {
+  if (!process.env.COTAL_SKILLS_DIR || !process.argv[1]) return undefined;
+  return skillHost ??= (async () => {
+    const cli = pathToFileURL(realpathSync(process.argv[1]!));
+    const api = new URL("./index.js", cli);
+    if (!existsSync(api)) return;
+    const { AgentSession } = await import(api.href);
+    installPiSkillSession(AgentSession);
+  })();
 }

@@ -6,13 +6,14 @@ import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { jetstream, jetstreamManager, JetStreamApiCodes, type JetStreamPublishOptions } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
-import { openAclRegistry, readAcl, readAclForAlias, AmbiguousAclAlias, commitAcl as writeAclRecord, narrowGrantedReads, reissueAcl as writeAclReissue, type ReadGrant } from "./acls.js";
+import { aclRetired, openAclRegistry, readAcl, readAclForAlias, AmbiguousAclAlias, commitAcl as writeAclRecord, narrowGrantedReads, restoreGrantedReads, reissueAcl as writeAclReissue, type ReadGrant } from "./acls.js";
 import { effectiveDeliveryClass, readChannelConfig, readChannelDefaults } from "./channels.js";
 import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isCasLoss } from "./endpoint-records.js";
 import type { ManagerLeaseInfo } from "./lease.js";
 import { openMembersRegistry, commitMemberRevision, tombstoneMember, activateMember, readMember, deleteMember, listMembers } from "./members.js";
 import { MANAGER_LEASE_TTL_MS, MANAGER_LEASE_ATTEMPT_MS } from "./streams.js";
+import { ReadRulesUnavailable, type ReadRuleOptions } from "./read-rules.js";
 import { chatStream, dinboxSubject, FANOUT_DURABLE, isConcreteChannel, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, managerLeaseKey, memberKey, parsePrincipalKey } from "./subjects.js";
 import type { DeliveryClass, MembershipRecord, Plane3Entry } from "./types.js";
 
@@ -72,30 +73,70 @@ export class EndpointDurableBackstop {
     return narrowGrantedReads(await this.aclRegistry(), target, readGrant, opts);
   }
 
+  /** Privileged: restore reads within the mint-time ceiling. See {@link restoreGrantedReads}. */
+  async restoreGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>, opts?: { pluginChannelsEnabled?: boolean }): Promise<"restored" | "absent" | "retiring"> {
+    return restoreGrantedReads(await this.aclRegistry(), target, readGrant, opts);
+  }
+
   /** The server-side delivery daemon's fresh-per-entry ACL read: one LIFECYCLE's current read ACL
    *  (`allowSubscribe`) from the durable registry (exact key `<owner>.<actor>.<uid>`), or `undefined`
    *  if no record (an unknown lifecycle — the reader DEFERS, never drops). A present `[]` (known
    *  no-read) returns `[]` (the reader DROPS). */
-  async aclForOwner(owner: string, lifecycleUid: string): Promise<string[] | undefined> {
-    return (await readAcl(await this.aclRegistry(), owner, lifecycleUid))?.record.allowSubscribe;
+  async aclForOwner(owner: string, lifecycleUid: string, opts?: ReadRuleOptions): Promise<string[] | undefined> {
+    const row = (await readAcl(await this.aclRegistry(), owner, lifecycleUid))?.record;
+    if (row === undefined) return undefined;
+    return !opts?.withoutRules && await this.rulesDeny(owner, lifecycleUid) ? [] : row.allowSubscribe;
+  }
+
+  async exactReadAcl(owner: string, lifecycleUid: string, mode?: "pointer") {
+    const row = (await readAcl(await this.aclRegistry(), owner, lifecycleUid))?.record;
+    if (await this.rulesDeny(owner, lifecycleUid, mode === "pointer") && row)
+      return { revision: row.revision, updatedAt: row.updatedAt, allowSubscribe: [], issuedAllowSubscribe: [] };
+    return row;
+  }
+
+  private async rulesDeny(principal: string, lifecycleUid: string, pointer = false): Promise<boolean> {
+    const rules = this.parts.deliveryPlane.plane3?.readRules;
+    if (!rules) return false;
+    const subject = parsePrincipalKey(principal);
+    if (!subject) return false; // The registry has already validated the key.
+    let decision: Awaited<ReturnType<typeof rules.decide>>;
+    try { decision = await rules.decide({ ...subject, lifecycleUid }); }
+    catch (error) {
+      if (pointer) return false;
+      throw new ReadRulesUnavailable("all", error);
+    }
+    if (decision === "undecided" && !pointer) throw new ReadRulesUnavailable("one");
+    return decision === "denied";
+  }
+
+  /** Whether retirement removed the row of this lifecycle, so that it has ended for good (`aclRetired`). A row that
+   *  is missing, that can't be read or that stands says no. */
+  async lifecycleRetired(owner: string, lifecycleUid: string): Promise<boolean> {
+    return aclRetired(await this.aclRegistry(), owner, lifecycleUid);
   }
 
   /** Resolve an ALIAS to its single live lifecycle-keyed ACL row (`readAclForAlias`): the daemon's
    *  authz seam for callers that arrive with alias identity only (a `ctl.delivery` durable-join).
    *  THROWS {@link AmbiguousAclAlias} on two live rows — first-match would let a stale lifecycle
    *  authorize the successor (SPEC 13.1: at most one live lifecycle per alias). */
-  async aclForAlias(principal: string): Promise<{
+  async aclForAlias(principal: string, opts?: ReadRuleOptions): Promise<{
     allowSubscribe: string[];
     issuedAllowSubscribe: string[];
     lifecycleUid: string;
+    fileSharer?: true;
+    denied?: true;
   } | undefined> {
     const row = await readAclForAlias(await this.aclRegistry(), principal);
     if (row === undefined) return undefined;
+    if (!opts?.withoutRules && await this.rulesDeny(principal, row.lifecycleUid))
+      return { allowSubscribe: [], issuedAllowSubscribe: [], lifecycleUid: row.lifecycleUid, denied: true };
     const allow = row.record.allowSubscribe;
     // Legacy rows predate the ceiling field: treat missing as equal to allowSubscribe so behaviour
     // matches what that row already exposed. New rows always carry an explicit ceiling.
     const issued = row.record.issuedAllowSubscribe ?? allow;
-    return { allowSubscribe: allow, issuedAllowSubscribe: issued, lifecycleUid: row.lifecycleUid };
+    return { allowSubscribe: allow, issuedAllowSubscribe: issued, lifecycleUid: row.lifecycleUid,
+      ...(row.record.fileSharer === true ? { fileSharer: true } : {}) };
   }
 
   /** Ensure + bind the manager singleton-lease bucket. Mirrors the presence-bucket pattern (connectAndBind):
@@ -443,15 +484,17 @@ export class EndpointDurableBackstop {
   private async keepRowIfAclAllows(kv: KV, owner: string, lifecycleUid: string, channel: string, revision: number): Promise<void> {
     let disallowed = false;
     let why: string;
+    let unavailable: ReadRulesUnavailable | undefined;
     try {
       if (await this.parts.durable.aclAllows(owner, lifecycleUid, channel)) return;
       disallowed = true;
       why = "was narrowed or retired while the row was written";
     } catch (e) {
+      if (e instanceof ReadRulesUnavailable) unavailable = e;
       why = `could not be re-read after the row was written (${(e as Error).message})`;
     }
     const fail = (outcome: string, cause?: unknown) =>
-      new Error(`durableJoin: the read ACL of lifecycle ${lifecycleUid} ${why}; ${outcome}`, cause === undefined ? undefined : { cause });
+      unavailable ?? new Error(`durableJoin: the read ACL of lifecycle ${lifecycleUid} ${why}; ${outcome}`, cause === undefined ? undefined : { cause });
     try {
       if (disallowed) await deleteMember(kv, channel, owner, lifecycleUid);
       else await kv.purge(memberKey(channel, owner, lifecycleUid), { previousSeq: revision });

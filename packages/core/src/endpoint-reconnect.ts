@@ -25,6 +25,8 @@ export class EndpointReconnect {
   private readonly retryMs = 3000;
   /** Consecutive failed rebuilds, driving {@link nextRetryDelayMs}. Reset on every success. */
   private retryAttempt = 0;
+  private hinted = false;
+  private hintBlocked = false;
   /** Interruptible backoff for reestablishLoop — reconnect()/stop() resolves this to retry
    *  now instead of awaiting the full retryMs. */
   private backoffResolve?: () => void;
@@ -33,6 +35,12 @@ export class EndpointReconnect {
   constructor(private readonly conn: ConnectionState, private readonly lifecycle: LifecycleState, private readonly deps: EndpointReconnectDeps, private readonly parts: Pick<EndpointParts, "connection" | "credentials" | "deliveryLease">) {}
 
   private emit(event: string, ...args: unknown[]) { return this.deps.emit(event, ...args); }
+
+  rotateUserInbox(): void {
+    // A new broker connection has its own history reader grants. Reusing the inbox can ask
+    // the issuer to reuse an accepted generation under a different ceiling (SPEC §13.15).
+    this.deps.rotateUserInbox();
+  }
 
   async reconnect(): Promise<void> {
     if (this.lifecycle.stopped) throw new Error("endpoint stopped - cannot reconnect");
@@ -128,11 +136,9 @@ export class EndpointReconnect {
       // handshake after it: a terminal credential may already have expired in that window.
       // Keep old-epoch and late-epoch close failures outside this dial-only catch.
       if (this.lifecycle.stopped) return;
-      // A new broker connection has its own history reader grants. Reusing the inbox and
-      // bearer expiry would ask for the old listing generation under a different ceiling (§13.15).
-      this.deps.rotateUserInbox();
+      this.rotateUserInbox();
       try {
-        await this.parts.connection.connectAndBind();
+        await this.parts.connection.connectAndBind(drainRequests);
       } catch (error) {
         if (!this.lifecycle.stopped) throw error;
       }
@@ -167,24 +173,37 @@ export class EndpointReconnect {
   /** Wait out one rebuild backoff of `delay` ms; {@link kickBackoff} ends it early. */
   backoff(delay: number): Promise<void> {
     return new Promise<void>((resolve) => {
-      this.backoffResolve = resolve;
-      this.backoffTimer = setTimeout(resolve, delay);
+      const finish = (): void => {
+        clearTimeout(this.backoffTimer);
+        this.backoffTimer = undefined;
+        this.backoffResolve = undefined;
+        resolve();
+      };
+      this.backoffResolve = finish;
+      this.backoffTimer = setTimeout(finish, delay);
     });
   }
 
   /** A rebuild succeeded: the next drop starts from {@link retryMs} again. */
   resetRetryDelay(): void {
     this.retryAttempt = 0;
+    this.hinted = false;
+    this.hintBlocked = false;
+  }
+
+  blockRetryHint(): void { this.hintBlocked = true; }
+
+  /** A local hint may advance one attempt in a failure streak. Repeated hints cannot flatten the backoff. */
+  claimRetryHint(renewal = false): boolean {
+    if (this.hinted || this.hintBlocked || (!renewal && !this.backoffTimer) || this.lifecycle.stopped || this.lifecycle.rebuildPromise) return false;
+    this.hinted = true;
+    return true;
   }
 
   /** Cut an in-flight reestablish backoff short so the next attempt runs immediately, and
    *  clear its timer so it can't fire later on a stopped/restarted loop. */
   kickBackoff(): void {
     this.backoffResolve?.();
-    if (this.backoffTimer) {
-      clearTimeout(this.backoffTimer);
-      this.backoffTimer = undefined;
-    }
   }
 
   /** Capped exponential pause between membership retries, or `ms` when given. stop() ends it early, as does `signal`, so a loop waiting

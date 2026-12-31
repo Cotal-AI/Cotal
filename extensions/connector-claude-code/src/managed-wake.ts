@@ -13,6 +13,7 @@ export function managedWake(
   claudePid: number | undefined,
   channelActive: () => boolean,
   feed: () => CommandFeed | undefined,
+  settleSkills?: () => Promise<void> | undefined,
 ): {
   commandWake(): ((text: string) => Promise<void>) | undefined;
   report(): void;
@@ -24,6 +25,7 @@ export function managedWake(
     const current = feed();
     if (!current || current.unsupported() !== undefined) return undefined;
     return async (text: string): Promise<void> => {
+      await settleSkills?.();
       const answer = await current.request({ op: "wake", text });
       if (answer.op === "error") throw new Error(answer.reason);
       if (answer.op !== "wake") throw new Error(`the command mod answered a wake request with ${answer.op}`);

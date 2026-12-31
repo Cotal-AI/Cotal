@@ -26,6 +26,7 @@ import { spawn as spawnProc, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import type { ActionContext, Connector, EpCaller, GoalRef, LaunchOpts, LaunchSpec } from "@cotal-ai/core";
@@ -36,7 +37,7 @@ const workspaceRoot = mkdtempSync(join(tmpdir(), "cotal-spawnact-ws-"));
 process.env.COTAL_HOME = join(workspaceRoot, "home");
 const {
   probeConnect, newIdentity, mintLifecycleUid, DEV_OWNER, epCall,
-  actionContext, readGoalResult, listGoalIndex, recordsBucket, registry, firstFreeName, GOAL_TERMINAL_DETAIL_KIND,
+  actionContext, readGoalResult, listGoalIndex, recordsBucket, registry, firstFreeName, EpEnvelopeError, GOAL_TERMINAL_DETAIL_KIND,
 } = await import("@cotal-ai/core");
 const { recordMesh } = await import("@cotal-ai/workspace");
 const { Manager } = await import("../src/manager.js");
@@ -60,6 +61,13 @@ const SPACE = "spawnact-open";
 const kids: ChildProcess[] = [];
 const conns: NatsConnection[] = [];
 
+const NOTE = { kind: "com.example.note", note: "kept" };
+const REFUSED: Record<string, Error> = {
+  refdetails: new EpEnvelopeError("unavailable", "refused with details", [{ kind: "ai.cotal.manager.start-failed", cause: "foreign" }, NOTE]),
+  reftext: new Error("refused with a text"),
+  reffits: new Error("set below"),
+  reflong: new Error("set below"),
+};
 mkdirSync(join(workspaceRoot, ".cotal", "agents"), { recursive: true });
 // A DISPOSABLE custody root for this run's seats (the pty runtime reads COTAL_SEAT_ROOT at
 // construction, so it must be set before the first `new Manager`). The M5 crash stop below
@@ -69,7 +77,7 @@ mkdirSync(join(workspaceRoot, ".cotal", "agents"), { recursive: true });
 // run has no business claiming wholesale (#1791).
 const seatRoot = makeSeatRoot("spawnact-seats-");
 process.env.COTAL_SEAT_ROOT = seatRoot;
-for (const n of ["a1", "a2", "j1", "x1", "w1", "m4", "dup", "peer", "recon", "boom1", "race", "r1", "r2", "r3", "window400", "window1499", "window2000"])
+for (const n of ["a1", "a2", "j1", "x1", "x2", "w1", "m4", "dup", "peer", "recon", "boom1", ...Object.keys(REFUSED), "race", "r1", "r2", "r3", "window400", "window1499", "window2000"])
   writeFileSync(join(workspaceRoot, ".cotal", "agents", `${n}.md`), `---\nname: ${n}\nrole: worker\n---\n`);
 // A ROLE-LESS persona: its succeeded terminal data carries no `role`, which the strict
 // canonicalJson would reject if the manager left `role: undefined` on the payload (surfaced live
@@ -97,13 +105,15 @@ const envJoin = (o: LaunchOpts): Record<string, string> => ({
 });
 const joinCon: Connector = { kind: "connector", name: "join", requires: ["node"], buildLaunch: (o): LaunchSpec => ({ command: process.execPath, args: ["-e", JOIN_CHILD], env: envJoin(o) }) };
 const PATH_ENV = launchEnv(); // same reason as envJoin above
-const exitCon: Connector = { kind: "connector", name: "exit", requires: ["node"], buildLaunch: (): LaunchSpec => ({ command: process.execPath, args: ["-e", "process.exit(3)"], env: PATH_ENV }) };
+const exitCon: Connector = { kind: "connector", name: "exit", requires: ["node"], buildLaunch: (): LaunchSpec => ({ command: process.execPath, args: ["-e", "console.log('[cotal-exit] the child ran');process.exit(3)"], env: PATH_ENV }) };
 const stuckCon: Connector = { kind: "connector", name: "stuck", requires: ["node"], buildLaunch: (): LaunchSpec => ({ command: process.execPath, args: ["-e", "setInterval(()=>{},1<<30)"], env: PATH_ENV }) };
 // `boom` fails where a real connector fails: buildLaunch, which the manager runs AFTER the goal is
 // bound and the acceptance served. No fault injection into manager internals — this is the shape of
 // "the agent's CLI is not installed on this host".
 const boomCon: Connector = { kind: "connector", name: "boom", requires: ["node"], buildLaunch: (): LaunchSpec => { throw new Error("boom: no launch spec"); } };
-for (const c of [joinCon, exitCon, stuckCon, boomCon]) registry.register(c);
+// Launches that fail with an error of the extension's own making, by agent name.
+const refuseCon: Connector = { kind: "connector", name: "refuse", requires: ["node"], buildLaunch: (o): LaunchSpec => { throw REFUSED[o.name]!; } };
+for (const c of [joinCon, exitCon, stuckCon, boomCon, refuseCon]) registry.register(c);
 for (const readinessTimeoutMs of [400, 1499, 2000]) {
   const connector: Connector = { ...stuckCon, name: `stuck-${readinessTimeoutMs}`, readinessTimeoutMs };
   registry.register(connector);
@@ -149,6 +159,8 @@ async function followGoal(goalId: string, timeoutMs: number): Promise<{ phases: 
 }
 
 const acc = (r: Awaited<ReturnType<typeof epCall>>) => (r.reply.data ?? {}) as Record<string, unknown>;
+/** Every cause a failed start's result names, joined, so that a second entry shows. */
+const causesOf = (t: { data?: unknown } | undefined) => (((t?.data as { details?: { kind: string; cause?: string }[] } | undefined)?.details) ?? []).filter((d) => d.kind === "ai.cotal.manager.start-failed").map((d) => d.cause).join();
 let mgr: InstanceType<typeof Manager> | undefined;
 
 try {
@@ -218,6 +230,10 @@ try {
     const rx = await callSpawn({ name: "x1", agent: "exit" });
     const fx = await followGoal(acc(rx).goalId as string, 12_000);
     check("M3 process exit -> failed", fx.terminal?.state === "failed", fx.terminal);
+    check("M3 ...and its sentence shows that the program itself ran", ((fx.terminal?.data as { error?: string } | undefined)?.error ?? "").includes("[cotal-exit] the child ran"), fx.terminal?.data);
+    const dx = await readGoalResult(rctx, goalRef(acc(rx).goalId as string));
+    check("M3 ...and the event and the durable result name one cause, that it ended in the start",
+      causesOf(fx.terminal) === "ended-in-start" && causesOf(dx) === "ended-in-start", { event: fx.terminal?.data, durable: dx?.data });
 
     const rw = await callSpawn({ name: "w1", agent: "stuck" });
     const fw = await followGoal(acc(rw).goalId as string, 12_000);
@@ -318,6 +334,37 @@ try {
     // able to read the outcome. Reading through the goal-writer proves it landed on the one subject.
     const durable = await readGoalResult(rctx, goalRef(acc(r).goalId as string));
     check("M7 the failed terminal is DURABLE, not only an epe event", durable?.state === "failed", durable);
+    check("M7 the event and the durable result name one cause, that an error ended the start",
+      causesOf(f.terminal) === "launch-error" && causesOf(durable) === "launch-error", { event: f.terminal?.data, durable: durable?.data });
+
+    const CAUSE = { kind: "ai.cotal.manager.start-failed", cause: "launch-error" };
+    const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
+    const failedStart = async (name: string, what: string, agent: string, details?: unknown[]) => {
+      const rr = await callSpawn({ name, agent });
+      await followGoal(acc(rr).goalId as string, 12_000);
+      const dr = await readGoalResult(rctx, goalRef(acc(rr).goalId as string));
+      const data = dr?.data as { error?: string; details?: unknown } | undefined;
+      check(`M7 ${what}`, dr?.state === "failed" && isDeepStrictEqual(data?.details, details) && (agent !== "refuse" || data?.error === REFUSED[name]!.message),
+        { state: dr?.state, error: data?.error?.slice(0, 200), bytes: bytes(dr), details: data?.details });
+      return bytes(dr);
+    };
+    const short = await failedStart("refdetails", "a cause the error brings along is replaced, and its other details are kept", "refuse", [NOTE, CAUSE]);
+    // The longest sentence that still fits beside the note and the cause, and one character more.
+    const room = 64 * 1024 - short + REFUSED.refdetails!.message.length;
+    REFUSED.reffits = new EpEnvelopeError("unavailable", "x".repeat(room), [NOTE]);
+    REFUSED.reflong = new EpEnvelopeError("unavailable", "x".repeat(room + 1), [NOTE]);
+    const fits = await failedStart("reffits", "a result of 64 KiB with its cause keeps it", "refuse", [NOTE, CAUSE]);
+    const long = await failedStart("reflong", "a result one byte longer lands without its cause", "refuse", [NOTE]);
+    check("M7 ...and only the cause takes the longer one over the limit", fits === 64 * 1024 && long === fits + 1 - bytes(CAUSE) - 1, { fits, long });
+
+    // What a wrapper around the public startAgent can hand on: details that are no list, and an outcome that names no cause.
+    const manager = mgr as unknown as { startAgent: InstanceType<typeof Manager>["startAgent"] };
+    const startAgent = manager.startAgent.bind(mgr);
+    manager.startAgent = async (...given) => ({ ...await startAgent(...given), details: "ok" as never });
+    await failedStart("reftext", "details that are no list are left out", "refuse", [CAUSE]);
+    manager.startAgent = (opts, spawner, hooks, ...rest) => startAgent(opts, spawner, { ...hooks, onOutcome: (o) => hooks?.onOutcome?.(o.kind === "failed" ? { kind: o.kind, data: o.data } : o) }, ...rest);
+    await failedStart("x2", "a failed outcome without a cause lands as it is", "exit");
+    manager.startAgent = startAgent;
   }
 
   // ── M8: DUPLICATE-GOAL RACE: the LOSER of the bind CAS must not commit the terminal (#357) ──

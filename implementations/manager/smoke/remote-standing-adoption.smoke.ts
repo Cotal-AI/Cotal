@@ -335,7 +335,7 @@ try {
     // The step right after the join. Ending the stop there keeps this fixture's connections, which no Manager start opened.
     drain.awaitLifecycleDrain = async () => { drained = performance.now(); throw new Error("fixture ends the stop here"); };
     const started = performance.now();
-    await assert.rejects(manager.stop({ local: true }), /fixture ends the stop here/);
+    await assert.rejects(manager.stop({ local: true, withAgents: true }), /fixture ends the stop here/);
     assert.ok(drained !== undefined, "the stop passed the join");
     const waited = drained - started;
     assert.ok(waited >= REMOTE_STANDING_STOP_WAIT_MS - 500 && waited < REMOTE_STANDING_STOP_WAIT_MS + 2_000, `the stop waited ${waited}ms`);

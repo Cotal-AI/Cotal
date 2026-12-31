@@ -1,7 +1,7 @@
-import { registry, type Connector, type ConnectorSetupProvider } from "@cotal-ai/core";
+import { registry, type Connector, type ConnectorSetupProvider, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
 import { connectorInstallHint, manifestExtensionNames, materializeFromManifest } from "@cotal-ai/workspace";
 
-type ExecutionHooks = "buildLaunch" | "launchUnavailable" | "seatModes" | "eventChannel" | "waitsForOperator";
+type ExecutionHooks = "buildLaunch" | "needsFullAccess" | "launchUnavailable" | "seatModes" | "eventChannel" | "waitsForOperator";
 
 type AwaitableHooks<T> = {
   [K in keyof T]: NonNullable<T[K]> extends (...args: infer Args) => infer Result
@@ -12,6 +12,16 @@ type AwaitableHooks<T> = {
 /** Local connectors and private executors expose the same launch operations. The Manager still
  * owns admission and waits for each result before it publishes dependent state. */
 export type ExecutionConnector = Omit<Connector, ExecutionHooks> & AwaitableHooks<Pick<Connector, ExecutionHooks>>;
+
+export function buildManagedLaunch(connector: ExecutionConnector, opts: LaunchOpts): LaunchSpec | Promise<LaunchSpec> {
+  return connector.buildManagedLaunch ? connector.buildManagedLaunch(opts) : connector.buildLaunch(opts);
+}
+
+/** The launch of an agent that comes back. A new agent is checked before its start is accepted (`SeatStart.prepareResume`). */
+export async function buildExecutionLaunch(connector: ExecutionConnector, opts: LaunchOpts & { cwd: string }): Promise<LaunchSpec> {
+  await connector.preflightLaunch?.(opts, opts.cwd);
+  return buildManagedLaunch(connector, opts);
+}
 
 export interface ConnectorExecution {
   resolveConnector(name: string): Promise<ExecutionConnector>;

@@ -5,7 +5,7 @@ import {
   CotalEndpoint, DEV_OWNER, EpEnvelopeError, REGISTRY_ENDPOINT, SERVICE_EXITED, SERVICE_READY,
   authorizeServeGrant, epAuthBucket, mintCreds, newIdentity, principalKey, recordsBucket,
   registerServiceInstance, registryClusterArtifacts, registryContractArtifactValues, serveIssuanceGateKv,
-  writeServiceStatus, type RegistryService, type RegistryServiceHandle, type SecretStore,
+  writeServiceStatus, type RegistryService, type RegistryServiceHandle, type RegistryServiceInputs, type SecretStore,
 } from "@cotal-ai/core";
 import { openAuthorityClient, registrationExecutorGrants, type AuthorityClient, type AuthorityClientOpts } from "./authority-client.js";
 import { makeDeliveryAdminHolderEvictor } from "./barrier-evict.js";
@@ -24,9 +24,9 @@ const EXECUTOR_CLOSE_SETTLE_MS = 1_000;
 async function publishExited(write: (state: string) => Promise<void>, executor: AuthorityClient | undefined, ended: () => boolean, log: (line: string) => void): Promise<void> {
   try { await write(SERVICE_EXITED); }
   catch (error) {
-    // Two loss shapes only, in nats-core 3.4.0: the connection was already closed when the write was
+    // Two loss shapes only, in nats-core 3.5.0: the connection was already closed when the write was
     // sent, or the request was rejected by that connection's own close, whose RequestError becomes the
-    // cause (muxsubscription.js:76-80, request.js:106-118). A permission denial, no-responders or any
+    // cause (muxsubscription.js:76-80, request.js:263-276). A permission denial, no-responders or any
     // cause type this client does not produce today is not a loss and is rethrown.
     const loss = error instanceof ClosedConnectionError || (error instanceof RequestError && error.cause instanceof RequestError);
     if (!loss || !executor) throw error;
@@ -90,6 +90,8 @@ interface RegistryHostOptions {
   ttlSeconds?: number;
   /** Trusted source for the non-policy setting. Deployments without a source keep their existing host configuration. */
   readDiscoveryDecision?: () => Promise<DiscoveryState>;
+  releaseSupported?: RegistryServiceInputs["releaseSupported"];
+  nameBindings?: RegistryServiceInputs["nameBindings"];
 }
 
 /** This is opened only under the auth lane's held plane claim. The factory gets no signing key. */
@@ -320,6 +322,7 @@ async function startRegistryLane(opts: RegistryHostOptions): Promise<void> {
           available();
           const handle = await implementation.start({ space, connection: nc, reader: readerNc!, grant, signal: controller.signal, log,
             onFailure: failure, ...(checkListingDiscovery ? { checkListingDiscovery } : {}),
+            releaseSupported: opts.releaseSupported, nameBindings: opts.nameBindings,
           });
           handles.add(handle);
           if (controller.signal.aborted) { handle.refuse(); await handle.stop(); }

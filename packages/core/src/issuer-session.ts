@@ -93,7 +93,7 @@ export async function withLifecycleExecutorSession<T>(
  *  handles and the connection; it lives for the callback only. */
 export async function withEndpointServeExecutorSession<T>(
   args: IssuerSessionArgs,
-  pin: { endpoint: string; instanceId: string },
+  pin: { endpoint: string; instanceId: string; changeArtifactsDeadline?: true },
   fn: (s: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>,
 ): Promise<T> {
   const creds = await mintCreds(args.auth, newIdentity(), "endpoint-serve-executor", { endpointServeExecutor: pin });

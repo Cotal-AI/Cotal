@@ -4,7 +4,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintLifecycleUid, newIdentity, remoteManagerActors, type RemoteManagerParticipationAuthorizationRequest } from "@cotal-ai/core";
-import { grantManagedActor } from "../src/ledger.js";
+import { grantActor, grantManagedActor } from "../src/ledger.js";
+import { editLiveRights } from "../src/live-rights.js";
+import type { LiveRightsAuthority } from "../src/live-rights-policy.js";
 import { authorizeRemoteManagerParticipation } from "../src/manager-participation-authorization.js";
 import { remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
 
@@ -40,6 +42,17 @@ try {
     grantManagedActor(dir, { owner, actor: r.caller.actor, lifecycleUid, tokenHash: "0".repeat(64), custody: { kind: "remote-manager", instanceId }, scope: ["run"], allowSubscribe: [], allowPublish: [] });
     assert.equal((await authorize(r)).authorized, false);
     assert.equal((await authorize(r, "retired")).authorized, false);
+  });
+  await cell("a live run restriction prevents renewal of personal participation", async () => {
+    const r = request();
+    grantManagedActor(dir, { owner, actor: r.caller.actor, lifecycleUid, tokenHash: "0".repeat(64), custody: { kind: "foreground" }, scope: ["run"], allowSubscribe: [], allowPublish: [] });
+    const person = grantActor(dir, { owner, actor: "cli", scope: ["run"], allowSubscribe: [], allowPublish: [] });
+    const authority: LiveRightsAuthority = { dir, space: "demo", observe: async () => ({ pluginChannelsEnabled: false,
+      isCurrent: () => true, permits: () => true, governs: (reviewer, target) => reviewer.owner === target.owner }) };
+    assert.equal((await authorize(r)).authorized, true);
+    await editLiveRights(authority, { space: "demo", ...r.caller }, { kind: "person", owner, actor: person.actor, lifecycleUid: person.lifecycleUid! },
+      { kind: "restrict", expectedRevision: 0, operationId: "1".repeat(32), rights: [{ kind: "capability", capability: "run" }] });
+    assert.equal((await authorize(r)).authorized, false);
   });
 } finally { rmSync(dir, { recursive: true, force: true }); }
 console.log(`\nmanager-participation-authorization: ${pass} passed, ${fail} failed`);

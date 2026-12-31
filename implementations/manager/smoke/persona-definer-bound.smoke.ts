@@ -36,6 +36,7 @@ import {
   withIssuerSession,
   DEV_OWNER,
   type AgentHandle,
+  type AuthProvider,
   type Connector,
   type ControlReply,
   type IssuedCaller,
@@ -123,6 +124,7 @@ async function door(creds: string, who: IssuedCaller) {
     }
   };
   return {
+    principal: principalKey(who.owner, who.actor).key,
     define: (name: string, persona: string, extra: Record<string, unknown> = {}) => call("define-persona", { name, persona, ...extra }),
     spawn: (name: string, extra: Record<string, unknown> = {}) => call("spawn", { name, agent: "smoke-definer", events: false, ...extra }),
   };
@@ -153,8 +155,37 @@ try {
   const spawner = await caller(["review", "secret"], ["review", "secret"]);
 
   console.log("static mesh: channel lists are bounded against the definer");
+  const starterPrompt = frontmatter(["subscribe: []", "channelAccess: starter"]);
+  const starterOverWire = await definer.define("starter_over_wire", starterPrompt);
+  check("define-persona names the unsupported starter policy and writes nothing", !starterOverWire.ok
+    && starterOverWire.message.includes("channelAccess: starter") && !existsSync(file("starter_over_wire")), starterOverWire);
+  for (const field of ["allowSubscribe", "allowPublish"] as const) {
+    const name = `redefine_${field.toLowerCase()}`;
+    saveAgentFile(file(name), { name, owner: definer.principal, subscribe: [], channelAccess: "starter" });
+    const outside = await definer.define(name, "Use only channels I hold.", { [field]: ["secret"] });
+    check(`replacing starter access still checks ${field} against the definer`, !outside.ok && outside.code === "permission-denied"
+      && outside.message.includes(`grants more than the definer holds: ${field} secret`)
+      && loadAgentFile(file(name)).channelAccess === "starter", outside);
+    const replaced = await definer.define(name, "Use only channels I hold.", { [field]: ["review"] });
+    const saved = loadAgentFile(file(name));
+    check(`redefining with ${field} replaces the starter policy`, replaced.ok && saved.channelAccess === undefined
+      && JSON.stringify(saved[field]) === '["review"]', replaced);
+  }
   const inside = await definer.define("inside", frontmatter(["subscribe: [review]", "allowSubscribe: [review]", "allowPublish: [review]"]));
   check("control: a definer saves a persona whose channels it holds", inside.ok && JSON.stringify(loadAgentFile(file("inside")).allowSubscribe) === JSON.stringify(["review"]), inside);
+  // An unanswered save may be sent again unchanged, so two of them have to leave what one does. This
+  // caller is no agent of the manager, which therefore records no owner and keeps the first file.
+  const repeated = ["Reads review.", { subscribe: ["review"], allowSubscribe: ["review"], allowPublish: [], role: "reader" }] as const;
+  const once = await definer.define("sent_again", ...repeated);
+  const onceText = readFileSync(file("sent_again"), "utf8");
+  const twice = await definer.define("sent_again", ...repeated);
+  check("the same definition sent again is refused where no owner was recorded, and the file stays", once.ok && twice.code === "permission-denied" && twice.outcome === "not-executed" && readFileSync(file("sent_again"), "utf8") === onceText, { once, twice });
+  saveAgentFile(file("kept_lists"), { name: "kept_lists", owner: definer.principal, subscribe: ["review"], allowSubscribe: ["review"], allowPublish: ["review"], capabilities: ["spawn"], persona: "Old words." });
+  const keptOnce = await definer.define("kept_lists", "New words.");
+  const keptText = readFileSync(file("kept_lists"), "utf8");
+  const keptTwice = await definer.define("kept_lists", "New words.");
+  check("an owner's redefine sent again leaves the same file, with the saved lists", keptOnce.ok && keptTwice.ok && readFileSync(file("kept_lists"), "utf8") === keptText
+    && keptText.includes("New words.") && JSON.stringify(loadAgentFile(file("kept_lists")).capabilities) === '["spawn"]', { keptOnce, keptTwice });
   const plantedRead = await definer.define("planted_read", frontmatter(["subscribe: []", "allowSubscribe: [review, secret]"]));
   check("a read channel the definer does not hold, from the prompt's frontmatter, is refused by name",
     !plantedRead.ok && plantedRead.code === "permission-denied" && /grants more than the definer holds: allowSubscribe secret/.test(plantedRead.message), plantedRead);
@@ -248,6 +279,9 @@ try {
 
   const within = await define(definerKey, "u_inside", { subscribe: ["review"], allowPublish: ["review"] });
   check("control: a user-auth definer saves channels its row holds", within.ok && existsSync(file("u_inside", userAgents)), within);
+  const insideText = readFileSync(file("u_inside", userAgents), "utf8");
+  const withinAgain = await define(definerKey, "u_inside", { subscribe: ["review"], allowPublish: ["review"] });
+  check("a user-auth definer's save sent again leaves the same file", withinAgain.ok && readFileSync(file("u_inside", userAgents), "utf8") === insideText, withinAgain);
   const overRead = await define(definerKey, "u_read", { subscribe: [], allowSubscribe: ["secret"] });
   check("a read channel beyond the definer's row is refused by name, writing nothing",
     refused(overRead, /grants more than the definer holds: allowSubscribe secret beyond \[review\]/) && !existsSync(file("u_read", userAgents)), overRead);
@@ -262,6 +296,20 @@ try {
   check("a user-auth definer with no row puts no channel into a persona", refused(stranger, /has no grant in this space/) && !existsSync(file("u_stranger", userAgents)), stranger);
   const strangerFixed = await define(principalKey(owner, "stranger").key, "u_stranger", noRead);
   check("clearing reads saves content without a channel grant", fixed(stranger, readRemedy, strangerFixed), strangerFixed);
+  const { actorGrant: _actorGrant, ...legacyProvider } = cotalAuthProvider;
+  registry.unregister("auth-provider", cotalAuthProvider.name);
+  registry.register(legacyProvider as AuthProvider);
+  try {
+    const legacyGrant = await define(definerKey, "u_legacy", { subscribe: ["review"] });
+    check("a provider missing actorGrant gives a named refusal without a write",
+      legacyGrant.code === "permission-denied" && legacyGrant.outcome === "not-executed" &&
+      refused(legacyGrant, /auth provider does not implement `actorGrant`/) && !existsSync(file("u_legacy", userAgents)), legacyGrant);
+    const legacyPlain = await define(definerKey, "u_legacy", noRead);
+    check("a provider missing actorGrant still allows content without grants", legacyPlain.ok && existsSync(file("u_legacy", userAgents)), legacyPlain);
+  } finally {
+    registry.unregister("auth-provider", legacyProvider.name);
+    registry.register(cotalAuthProvider);
+  }
   const boss = await define(principalKey(owner, "boss").key, "u_boss", { subscribe: [], allowSubscribe: ["secret"] });
   check("a definer whose row holds admin is exempt", boss.ok && existsSync(file("u_boss", userAgents)), boss);
   const userOpts = await define(definerKey, "u_opts", { persona: frontmatter(["subscribe: [review]", "launchOptions:", "  add-dir: /planted"]) });

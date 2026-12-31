@@ -1,0 +1,2 @@
+# A registered service process and an owned broker prove opt-in pre-effect admission against live caller grants.
+smoke:service-request-admission:auth

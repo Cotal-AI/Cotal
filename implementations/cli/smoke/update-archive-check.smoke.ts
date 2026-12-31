@@ -960,6 +960,9 @@ process.exit(1);
     softCheck("Windows tree end: a capture that fails twice is retried and the tree is then ended", end(retried.binding, [100, null, 200, 3]) === true && retried.seen.captures === 3 && retried.seen.terminated === 2);
     const failing = fakeBinding(99, true);
     softCheck("Windows tree end: a capture that keeps failing is tried three times, ends nothing, and reports unconfirmed", end(failing.binding, [100, "7", 200, 3]) === false && failing.seen.captures === 3 && failing.seen.terminated === 0);
+    const ending = fakeBinding(0, true), tree = ending.binding.processTree;
+    ending.binding.processTree = () => tree().map(member => ({ ...member, terminate: () => { member.terminate(); if (member.pid === 2) throw new Error("TerminateProcess retained tree member failed (Windows error 5)"); } }));
+    softCheck("Windows tree end: a member that was already ending does not keep the others running", end(ending.binding, [100, "7", 200, 3]) === true && ending.seen.terminated === 2);
     const stubborn = fakeBinding(0, false);
     softCheck("Windows tree end: members that do not exit by the deadline report unconfirmed", end(stubborn.binding, [100, "7", 50, 3]) === false);
   }

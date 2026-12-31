@@ -6,8 +6,8 @@
  *  - ledgerAclResolver, the channel permissions the callout mints from the grant files.
  *
  * For each: (a) a linked bearer whose link holds is accepted, red today with that site's own
- * refusal; (b) when the link cannot be read the site still refuses, and the legacy agent exchange
- * still refuses the linked grant, green today as the guard against a fallback.
+ * refusal; (b) when the link cannot be read the site still refuses. A bearer needs no agent ID of its
+ * own: one that names none is held to the grant's, so it is accepted and refused at the same places.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -19,7 +19,6 @@ import type { LinkReader } from "../src/agent-link-reader.js";
 const SITE_REFUSAL = {
   callout: "callout: permanent agent link verification is unavailable",
   ledger: "callout: permanent agent link verification is unavailable",
-  exchange: "permanent agent link verification is unavailable",
 } as const;
 
 const ACCEPTS = {
@@ -38,8 +37,10 @@ export interface LinkedReaderFixture {
   actor: string;
   lifecycleUid: string;
   credentialId: string;
-  /** The grant's actor secret, so the legacy exchange authenticates before it refuses. */
+  /** The grant's actor secret, so the agent exchange authenticates. */
   actorToken: string;
+  /** The plane's root mint for this lifecycle, as the agent exchange calls it. */
+  mintRoot(): Promise<string>;
   /** The link reserved and bound for this lifecycle. */
   link: { agentUid: string; operationId: string };
   /** Whether the link was committed: its identity record, winner and release-prepared journal. */
@@ -82,6 +83,12 @@ function answersWithPromises(f: LinkedReaderFixture, check: Check): void {
   check("linked reader, channel permissions answers with a promise", answer(() => ledgerAclResolver(f.dir, f.links)(token)) instanceof Promise);
 }
 
+/** The bearer the agent exchange signs: version 1, no agent ID. */
+const unnamed = (token: ValidatedUserToken): ValidatedUserToken => {
+  const { agentUid: _named, ...act } = token.act;
+  return { ...token, ver: 1, act };
+};
+
 /** (a) Each site accepts a linked bearer whose link holds. Each asserts its own refusal, so a red
  *  at another site's sentence is not this cell's red. */
 async function acceptsHeldLink(f: LinkedReaderFixture, token: ValidatedUserToken, check: Check, notReached: NotReached): Promise<void> {
@@ -89,6 +96,8 @@ async function acceptsHeldLink(f: LinkedReaderFixture, token: ValidatedUserToken
   check(ACCEPTS.connect, connect === undefined, connect === undefined ? undefined : { refusedByThisSite: connect === SITE_REFUSAL.ledger });
   const acl = await message(() => ledgerAclResolver(f.dir, f.links)(token));
   check(ACCEPTS.acl, acl === undefined, acl === undefined ? undefined : { refusedByThisSite: acl === SITE_REFUSAL.ledger });
+  check("linked reader, connect authorization: a bearer that names no ID is held to the grant's link and accepted", await message(() => ledgerAuthorizeConnect(f.dir, f.links)(unnamed(token))) === undefined);
+  check("linked reader, channel permissions: a bearer that names no ID is minted its permissions", await message(() => ledgerAclResolver(f.dir, f.links)(unnamed(token))) === undefined);
   f.calloutLog();
   const outcome = await f.tryConnect(await f.linkedBearer(f.link.agentUid));
   const atBearer = f.calloutLog().some((line) => line.includes("outcome=denied") && line.includes(SITE_REFUSAL.callout));
@@ -105,10 +114,12 @@ async function refusesUnreadableLink(f: LinkedReaderFixture, token: ValidatedUse
   // Fails if the callout lets a linked bearer connect when its link cannot be read.
   check("linked reader, callout bearer check: an unreadable link does not connect",
     (await f.tryConnect(await f.linkedBearer(f.link.agentUid))) === "denied");
-  // Fails if the legacy agent exchange stops refusing a linked grant, so a reader fault could be routed around through it.
-  const exchange = await message(() => ledgerAuthorizeAgentExchange(f.dir, f.owner, f.actor, f.actorToken));
-  check("linked reader, legacy agent exchange: a linked grant is still refused", exchange === SITE_REFUSAL.exchange,
-    { refused: exchange !== undefined, sameSentence: exchange === SITE_REFUSAL.exchange });
+  // Fails if a bearer that names no ID gets around the link its grant records.
+  check("linked reader, connect authorization: an unreadable link refuses a bearer that names no ID", (await message(() => ledgerAuthorizeConnect(f.dir, f.links)(unnamed(token)))) !== undefined);
+  check("linked reader, channel permissions: an unreadable link mints a bearer that names no ID nothing", (await message(() => ledgerAclResolver(f.dir, f.links)(unnamed(token)))) !== undefined);
+  // The exchange reads the grant alone; its root mint is what refuses.
+  check("linked reader, agent exchange: a linked grant authenticates, and its root mint refuses the unreadable link",
+    ledgerAuthorizeAgentExchange(f.dir, f.owner, f.actor, f.actorToken).lifecycleUid === f.lifecycleUid && (await message(f.mintRoot)) !== undefined);
 }
 
 export async function checkLinkedReaderSites(f: LinkedReaderFixture, check: Check, notReached: NotReached): Promise<void> {

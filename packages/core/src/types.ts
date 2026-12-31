@@ -36,7 +36,7 @@ export interface AgentCard {
   role?: string;
   /** A2A-style one-line summary of what this agent does (discovery / observability). */
   description?: string;
-  /** Cotal: free-form "what it can do" tags (A2A skill-tags, flattened) — discovery only. */
+  /** Self-reported tags, normally those of the persona the agent runs: a claim by whoever wrote it, for discovery only. Never an access tag. */
   tags?: string[];
   skills?: AgentSkill[];
   /** Free-form advisory display metadata. Reserved flat string keys are `connector`, `model`,
@@ -360,8 +360,9 @@ export interface AclRecord {
   /** The owner's current read ACL — the channels/patterns it may read (its `allowSubscribe`). */
   allowSubscribe: string[];
   /**
-   * Ceiling from the last credential issue for this lifecycle. Written on create and on
-   * `reissueAcl` (provision/remint); a plain `commitAcl` cannot raise it. Mediated history
+   * What the credential issues of this lifecycle were given. Written on create and on
+   * `reissueAcl` (provision/remint), which replaces it, or adds to it when the call reads the committed
+   * grant; a plain `commitAcl` cannot raise it. Mediated history
    * authorizes against `allowSubscribe ∩ issuedAllowSubscribe` so a registry widen without a remint
    * cannot grant reads the effective broker credential does not (SPEC §9.6). The ceiling is process-
    * bound to remint (callers must only reissue alongside baking the list into the JWT), not crypto-
@@ -369,6 +370,10 @@ export interface AclRecord {
    * `allowSubscribe` (legacy).
    */
   issuedAllowSubscribe?: string[];
+  /** Set only on the row of a file sharer ({@link openFileSharer}), which is never an agent's (SPEC 13.23). */
+  fileSharer?: true;
+  /** The lifecycle's retirement fence has been written. */
+  retiring?: true;
   /** Bumped each write; stale-write guard companion to the KV revision CAS. */
   revision: number;
   /** Epoch ms of the last write (diagnostics only). */
@@ -502,6 +507,9 @@ interface ArtifactPartShape {
   digest: string;
   /** Size in bytes. A publisher's claim: a receiver must never preallocate from it. */
   size: number;
+  /** The share the recipient opens the file with, on a message to one agent (SPEC §13.23). Absent on a channel.
+   * @pattern ^[0-9a-f]{32}$ */
+  ref?: string;
 }
 
 /** Any JSON value (SPEC §5): `null`, a boolean, a number, a string, an array, or an object whose
@@ -599,6 +607,9 @@ export type PresenceEvent =
  *  so a joiner doesn't act on a resolved 2-hour-old thread as if it were live. */
 export interface MessageMeta {
   historical: boolean;
+  /** Set on a channel post that was replayed for a join, or that the broker had stored over five minutes before it arrived. That age is
+   *  the broker's timestamp against this computer's clock. The sender's own time plays no part in this mark. */
+  backlog?: true;
   /** Authenticated message class, derived from the **delivering NATS subject** (NOT the
    *  forgeable payload routing fields `to`/`toService`). `channel` = multicast (chat.*),
    *  `dm` = unicast (inst.*), `anycast` = a role's work-queue (svc.*). This is the only

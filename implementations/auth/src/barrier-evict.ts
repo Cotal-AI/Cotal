@@ -19,7 +19,7 @@
  * already have; a dedicated narrow delivery-admin infra profile is the cleaner target once the
  * ledgered infra-mint family (#30) lands — migrate there, do not invent it here.
  */
-import { EVICT_PRINCIPALS_MAX, type EvictionResult, type KickTarget } from "@cotal-ai/core";
+import { CONFIRM_READ_RULES, EVICT_PRINCIPALS_MAX, readRulesPosition, type EvictionResult, type KickTarget, type ReadRulesPosition } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_REQUEST_TIMEOUT_MS, withDeliveryAdminEndpoint } from "./delivery-admin.js";
 import type { ServiceKeys } from "./store.js";
 
@@ -132,4 +132,14 @@ export function makeDeliveryAdminHolderEvictor(opts: Parameters<typeof makeDeliv
     }
     return evictions;
   };
+}
+
+/** A missing, old or unreachable delivery daemon cannot release the read-removal step. */
+export function makeTrustedReader(opts: Parameters<typeof makeDeliveryAdminEvictor>[0]) {
+  return (position: ReadRulesPosition) => withDeliveryAdminEndpoint(opts, "supervisor", "auth-trusted-reader", async ep => {
+    const reply = await ep.requestDeliveryAdmin(CONFIRM_READ_RULES, { position }, DELIVERY_ADMIN_REQUEST_TIMEOUT_MS);
+    if (!reply.ok) throw new Error(reply.error ?? "delivery did not confirm the policy position");
+    const confirmed = readRulesPosition((reply.data as { confirmed?: unknown } | undefined)?.confirmed);
+    return confirmed?.incarnation === position.incarnation && confirmed.sequence === position.sequence;
+  });
 }

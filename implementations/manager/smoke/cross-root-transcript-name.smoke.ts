@@ -55,6 +55,9 @@ async function main(): Promise<void> {
   const assertBase: typeof import("node:assert/strict") = (await import("node:assert/strict")).default;
   const { spawn, execFileSync } = await import("node:child_process");
   const { createServer } = await import("node:http");
+  const { createHash } = await import("node:crypto");
+  const { connect } = await import("@nats-io/transport-node");
+  const { jetstreamManager } = await import("@nats-io/jetstream");
   const { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -62,7 +65,8 @@ async function main(): Promise<void> {
   privateUserHome();
   const counted = countedAssert(assertBase);
   const assert: typeof assertBase = counted.assert;
-  const { createSpaceAuth, mintCreds, newIdentity, serverConfig, setupSpaceStreams, isReachable, remoteManagerActors, remoteManagerRegistrationProof, registry, eventChannel } = await import("@cotal-ai/core");
+  const { createSpaceAuth, mintCreds, newIdentity, serverConfig, setupSpaceStreams, isReachable, remoteManagerActors, remoteManagerRegistrationProof, registry, eventChannel,
+    invokeCommand, objectStoreStream, resolveService, standaloneConnectOpts, transferBucket, writeTransfer } = await import("@cotal-ai/core");
   const { authDir, userAuthStateDir, workspaceSecretStore, saveSpaceAuth } = await import("@cotal-ai/workspace");
   const { cotalAuthProvider, saveIdpSession, grantActor, loadAuthServiceInfo } = await import("@cotal-ai/auth");
   const { launchEnv, materialEnv, aclEnv } = await import("@cotal-ai/connector-core");
@@ -118,7 +122,7 @@ async function main(): Promise<void> {
     await until(async () => { assert(authChild!.exitCode === null, "auth service exited"); const info = loadAuthServiceInfo(hostDir); return !!info?.publicUrl && (await fetch(`${info.url}/health`).catch(() => undefined))?.ok === true; }, "auth readiness");
     const info = loadAuthServiceInfo(hostDir)!;
     const owner = await cotalAuthProvider.ownerForLogin({ store: hostStore, dir: hostDir, space });
-    grantActor(hostDir, { owner, actor: "cli", scope: ["spawn", "supervise", "role:worker"], allowSubscribe: [], allowPublish: [`events.${owner}.>`], label: "disposable regression operator" });
+    const operator = grantActor(hostDir, { owner, actor: "cli", scope: ["admin", "spawn", "supervise", "role:worker"], allowSubscribe: [], allowPublish: [`events.${owner}.>`], label: "disposable regression operator" });
     const fixtureConnector: import("@cotal-ai/core").Connector = { kind: "connector", name: "repro6612", requires: ["node"], eventChannel,
       buildLaunch: (opts: import("@cotal-ai/core").LaunchOpts) => {
         launchCalls++;
@@ -132,7 +136,7 @@ async function main(): Promise<void> {
     let launchCalls = 0;
     let onBuildLaunch: (() => void) | undefined;
     let executorCredential = "";
-    const createManager = async (root: string) => {
+    const createManager = async (root: string, transferCheck = false) => {
       mkdirSync(join(root, ".cotal", "agents"), { recursive: true, mode: 0o700 });
       writeFileSync(join(root, ".cotal", "agents", "same.md"), "---\nname: same\nrole: worker\n---\nfixture\n");
       const state = remote.loadOrCreateRemoteManagerIdentity(root, space);
@@ -145,6 +149,15 @@ async function main(): Promise<void> {
         const request = remote.remoteManagerMaintenanceRequest(state, "cli", "evict-family-principal", state.instanceId, [...principals]);
         return remote.remoteManagerMaintenanceResult(await cotalAuthProvider.maintainRemoteManager!({ ...callArgs, request }), request, owner).evictions!.map((e) => e.verifiedGone);
       } });
+      if (transferCheck) {
+        const bucket = transferBucket(space, state.instanceId);
+        const name = objectStoreStream(bucket);
+        const identity = newIdentity();
+        const creds = await mintCreds(auth, identity, "transfer-reader", { transferReader: { instanceId: state.instanceId } });
+        const nc = await connect({ servers, ...standaloneConnectOpts({ creds, tls: false }), reconnect: false });
+        try { await (await jetstreamManager(nc)).streams.add({ name, max_bytes: 4096, subjects: [`$O.${bucket}.C.>`, `$O.${bucket}.M.>`] }); }
+        finally { await nc.close(); }
+      }
       const artifacts = managerClusterArtifacts(), contractArtifacts = [artifacts.document, artifacts.manifest];
       const activate = await call(remote.remoteManagerAuthorityRequest(state, "cli", "activate", { registrationProof: remoteManagerRegistrationProof(owner, state, contractArtifacts), contractArtifacts }));
       const proof = remote.currentRegistrationProof(activate);
@@ -159,24 +172,47 @@ async function main(): Promise<void> {
         prepareAgentRetirement: async ({ target, opId }) => { const request = remote.remoteManagedAgentPrepareRetirementRequest(state, "cli", proof, registered.processEpoch, target, opId); remote.remoteManagedAgentRetirementPrepared(await cotalAuthProvider.prepareRemoteManagedAgentRetirement!({ ...callArgs, request }), request); },
         mintRetirementRequester: async ({ identity, target, opId, serveEpoch }) => remote.materialCredential(await call(remote.remoteManagerAuthorityRequest(state, "cli", "retire", { registrationProof: remoteManagerRegistrationProof(owner, state), retirement: { id: identity.id, target, opId, serveEpoch } })), "retirementRequester", identity),
         mintSessionServing: async (session) => remote.materialCredential(await call(remote.remoteManagerAuthorityRequest(state, "cli", "session", { registrationProof: proof, session: { id: session.identity.id, endpoint: session.endpoint, sessionId: session.sessionId, epoch: session.epoch, exp: session.exp } })), "sessionServing", session.identity),
+        mintTransferReader: async (identity) => remote.materialCredential(await call(remote.remoteManagerAuthorityRequest(state, "cli", "transferReader", {
+          registrationProof: remoteManagerRegistrationProof(owner, state), transferReader: { id: identity.id },
+        })), "transferReader", identity),
         validateRetainedAgent: async () => { throw new Error("fixture starts no retained seat"); },
         scanGoalIndex: async () => { const request = remote.remoteManagerGoalIndexScanRequest(state, "cli", proof, registered.processEpoch); return remote.remoteManagerGoalIndexEntries(await cotalAuthProvider.scanRemoteManagerGoalIndex!({ ...callArgs, request }), request, owner); },
       };
       const manager = new Manager({ space, servers, workspaceRoot: root, runtime: "pty", remoteAuthority, eventsRequired: true });
       managers.push(manager);
-      await manager.start();
+      const originalError = console.error;
+      const notices: string[] = [];
+      if (transferCheck) console.error = (...args: unknown[]) => { notices.push(args.map(String).join(" ")); originalError(...args); };
+      try { await manager.start(); }
+      finally { console.error = originalError; }
+      if (transferCheck) {
+        const reported = notices.filter(line => line.startsWith("Moving sessions between computers is unavailable:"));
+        assert.equal(reported.length, 1);
+        assert.match(reported[0]!, /Transfer store .* has another configuration/);
+      }
       console.log("manager", root, state.instanceId, "owner", owner);
-      return manager;
+      return { manager, state };
     };
-    const a = await createManager(join(scratch, "a"));
+    const { manager: a, state: firstState } = await createManager(join(scratch, "a"), true);
     const first = await a.startAgent({ name: "same", agent: "repro6612", owner });
     console.log("rootA spawn", JSON.stringify(first));
     assert(first.ok, "rootA must launch");
+    const caller = { owner, actor: operator.actor, uid: operator.lifecycleUid! };
+    const mover = newIdentity();
+    const moverCreds = await mintCreds(auth, mover, "control-caller-admin", { principal: caller, lifecycleUid: caller.uid,
+      endpointCapabilities: ["describe", "transcript-receive"].map(command => ({ endpoint: "manager", command, instanceId: firstState.instanceId })) });
+    const moverNc = await connect({ servers, ...standaloneConnectOpts({ creds: moverCreds, tls: false }), reconnect: false });
+    try {
+      const target = await resolveService(moverNc, space, "manager", caller, { instanceId: firstState.instanceId, commands: ["transcript-receive"] });
+      const { reply } = await invokeCommand(moverNc, space, target, "transcript-receive", { sha256: "a".repeat(64), size: 1, source: "fixture", sourceHost: "fixture" }, {});
+      assert.equal(reply.error?.code, "unavailable");
+      assert.match(reply.error?.message ?? "", /Moving sessions between computers is unavailable:.*Transfer store .* has another configuration/);
+    } finally { await moverNc.close(); }
     await until(() => rows().some((r) => r.name === "same" && Number(r.tip) > 0 && Number(r.frames) > 0), "rootA retained event receipt");
     console.log("rootA event", JSON.stringify(rows()));
     await a.stop({ withAgents: true });
     console.log("rootA stopped through Manager.stop");
-    const continuedManager = await createManager(join(scratch, "a"));
+    const { manager: continuedManager } = await createManager(join(scratch, "a"));
     const continuedEndpoint = (continuedManager as unknown as { ep: import("@cotal-ai/core").CotalEndpoint }).ep;
     await until(() => !continuedEndpoint.getRoster().some((p) => p.card.name === "same" && p.status !== "offline"), "previous same-root seat presence must expire");
     const continued = await continuedManager.startAgent({ name: "same", agent: "repro6612", owner });
@@ -186,7 +222,27 @@ async function main(): Promise<void> {
     const sameRootReceipts = rows().filter((r) => r.name === "same" && Number(r.tip) > 0);
     assert(Number(sameRootReceipts[1]!.tip) > Number(sameRootReceipts[0]!.tip), "same-root continuation must advance its acknowledged frontier");
     await continuedManager.stop({ withAgents: true });
-    const b = await createManager(join(scratch, "b"));
+    const rootB = join(scratch, "b");
+    const { manager: b, state: stateB } = await createManager(rootB);
+    const legacyMover = newIdentity();
+    const legacyMoverCreds = await mintCreds(auth, legacyMover, "control-caller-admin", { principal: caller, lifecycleUid: caller.uid,
+      endpointCapabilities: ["describe", "transcript-receive"].map(command => ({ endpoint: "manager", command, instanceId: stateB.instanceId })) });
+    const legacyNc = await connect({ servers, ...standaloneConnectOpts({ creds: legacyMoverCreds, tls: false }), reconnect: false });
+    try {
+      const target = await resolveService(legacyNc, space, "manager", caller, { instanceId: stateB.instanceId, commands: ["transcript-receive"] });
+      const bytes = Buffer.from("Transcript from another computer\n"), hex = createHash("sha256").update(bytes).digest("hex");
+      const input = { sha256: hex, size: bytes.length, source: "fixture", sourceHost: "other-computer" };
+      const receive = async () => (await invokeCommand(legacyNc, space, target, "transcript-receive", input, {})).reply;
+      assert.deepEqual((await receive()).data, { state: "upload" });
+      const writer = newIdentity();
+      const creds = await mintCreds(auth, writer, "transfer-writer", { transferWriter: { instanceId: stateB.instanceId, hex } });
+      const writerNc = await connect({ servers, ...standaloneConnectOpts({ creds, tls: false }), reconnect: false });
+      try { assert.equal((await writeTransfer(writerNc, transferBucket(space, stateB.instanceId), bytes)).state, "committed"); }
+      finally { await writerNc.close(); }
+      const staged = await receive();
+      assert.equal((staged.data as { state: string }).state, "staged");
+      assert.deepEqual(readFileSync(join(rootB, ".cotal", "transcripts", hex)), bytes);
+    } finally { await legacyNc.close(); }
     const endpoint = (b as unknown as { ep: import("@cotal-ai/core").CotalEndpoint }).ep;
     console.log("rootB initial roster", JSON.stringify(endpoint.getRoster().map((p) => ({ name: p.card.name, status: p.status }))));
     await until(() => !endpoint.getRoster().some((p) => p.card.name === "same" && p.status !== "offline"), "rootA presence must no longer occupy same");

@@ -28,15 +28,16 @@ export async function readModelCatalog(connector: Pick<Connector, "name" | "list
  *  A variant or modes need a catalog to be checked, so they are also refused when the connector lists
  *  no catalog, the host reports none, or `read` or the resolution failed. A model alone is then left to
  *  the harness, which reports a model it cannot run, and so is one an incomplete catalog does not
- *  list. Undefined when it chose none of them, or the catalog lists them all. `read` supplies the
+ *  list. A connector may also defer a model-only choice to its starting session. `read` supplies the
  *  catalog, kept or read now, and `opts` reach the harness a resolution asks. */
-export async function catalogChoiceRefusal(connector: Pick<Connector, "name" | "listModels" | "resolveModel">, choice: LaunchChoice, read: () => Promise<ModelCatalog>, opts: ModelCatalogOpts = {}): Promise<string | undefined> {
+export async function catalogChoiceRefusal(connector: Pick<Connector, "name" | "listModels" | "resolveModel" | "deferModelOnlyPreflight">, choice: LaunchChoice, read: () => Promise<ModelCatalog>, opts: ModelCatalogOpts = {}): Promise<string | undefined> {
   const chosen = choice.variant !== undefined || choice.modes !== undefined;
   if (!chosen && choice.model === undefined) return undefined;
   if (!connector.listModels) return chosen ? `${connector.name} connector lists no model catalog, so a launch cannot choose a variant or modes on it` : undefined;
   let catalog: ModelCatalog;
   let runs: string | undefined;
   try {
+    if (!chosen && await connector.deferModelOnlyPreflight?.(opts)) return undefined;
     catalog = await read();
   } catch (e) {
     return chosen ? `${connector.name} model catalog could not be read, so the launch's choice cannot be checked: ${rejectionText(e)}` : undefined;

@@ -10,6 +10,7 @@ import { WorkerLaunchFailure } from "./worker-startup-report.js";
 import { ManagerStartupError } from "./manager-start-failure.js";
 import { retireSystemdEnvironment, systemdEnvironmentProperties, systemdEnvironmentUnits } from "./systemd-environment.js";
 import { acquireLockAsync } from "@cotal-ai/core";
+import { processEnded } from "@cotal-ai/seat";
 import type { DaemonWorkerHost, ManagerHost, ManagerIdentity, ManagerLaunch, SupervisorAttestation } from "./manager-host.js";
 import { supervisorLaunchPins, type ServiceRead } from "./manager-supervisor.js";
 
@@ -111,7 +112,7 @@ export function linuxManagerAlive(id: Pick<ManagerIdentity, "pid" | "birth">): b
   if (birth) {
     if (birth !== id.birth) return false;
     try { return !/^\S+ \(.+\) [ZX] /s.test(readFileSync(`/proc/${id.pid}/stat`, "utf8")); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+    catch (error) { if (processEnded(error)) return false; throw error; }
   }
   try { process.kill(id.pid, 0); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
@@ -260,7 +261,16 @@ export const linuxManagerHost: ManagerHost = {
   async reap(where) { reapUnixManagerSocket(where.socket); await retireStoppedEnvironment(join(dirname(where.file), "unit-environment"), where.unit).catch(() => {}); },
   verify: (where, id) => nativeInvocation(where.unit, id, "hosted Manager"),
   async signal(where, signal) { await native("systemctl", ["kill", "--kill-who=main", `--signal=${signal}`, where.unit]); },
-  async stop(where) { await native("systemctl", ["stop", where.unit], undefined, 90_000); await retireStoppedEnvironment(join(dirname(where.file), "unit-environment"), where.unit).catch(() => {}); },
+  async stop(where, id, invocation, _ticket, beforeForce) {
+    if (beforeForce && linuxManagerAlive(id)) {
+      try {
+        if (await nativeInvocation(where.unit, id, "hosted Manager") !== invocation) throw new Error("The hosted Manager invocation changed before stop");
+      } catch (error) { if (linuxManagerAlive(id)) throw error; }
+    }
+    beforeForce?.();
+    await native("systemctl", ["stop", where.unit], undefined, 90_000);
+    await retireStoppedEnvironment(join(dirname(where.file), "unit-environment"), where.unit).catch(() => {});
+  },
   connect(where, id) { return connectUnixManager(where.socket, id.pid, () => linuxManagerAlive(id)); },
   listen(where, receive) { return listenUnixManager(where.socket, receive); },
   ownIdentity: () => ({ invocation: process.env.INVOCATION_ID }),

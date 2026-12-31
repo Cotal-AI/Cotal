@@ -1,20 +1,29 @@
-import type { ExecutionConnector } from "./execution-connector.js";
-import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
-import type { ControlReply, LaunchOpts, LaunchSpec, MeshLaunchAgent, Presence, RuntimeReference, UserAuthLaunch } from "@cotal-ai/core";
-import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, resolveSkillStacks, userAuthStateDir, decideLaunchConsent } from "@cotal-ai/workspace";
+import { buildExecutionLaunch, buildManagedLaunch, type ExecutionConnector } from "./execution-connector.js";
+import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, intersectReadLists, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider, SpawnRefused } from "@cotal-ai/core";
+import type { ControlReply, LaunchOpts, LaunchSpec, Presence, RuntimeReference } from "@cotal-ai/core";
+import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, prepareSeatSkills, previewSeatSkills, userAuthStateDir, decideLaunchConsent, type SkillChoice } from "@cotal-ai/workspace";
 import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { sameStrings } from "./credential-renewal.js";
+import { decideFullAccess } from "./full-access.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
-import { launchSpecForRun } from "./launch.js";
+import { otherPerson } from "./other-person.js";
 import type { Manager, FreeSlotCause, ManagerResumeAgent, ManagerResumeIdentity, ManagerResumeInventory, ManagerResumeResult, SupervisedRestart } from "./manager.js";
-import { checkSeatRecordLaunch, HeldSeatRecordError, parseResumeCommitArgs, parseResumeControlArgs, parseResumeFinalizeArgs, reportHeldSeatRecord } from "./resume.js";
+import { checkSeatRecordLaunch, HeldSeatRecordError, parseResumeCommitArgs, parseResumeControlArgs, parseResumeFinalizeArgs, reportHeldSeatRecord, writeSeatRecord } from "./resume.js";
+import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
+import { EndingNote } from "@cotal-ai/seat";
+import { beginSeatEnding, bindSeatEnding, matchingSeatEnding, runEnding, type EndingLaunch } from "./seat-ending.js";
+import { launchEvidence } from "./runtime/stopped-processes.js";
 import { seatModeRefusal } from "./harness-sessions.js";
+import { reopensStoppedRun } from "./seat-custody.js";
 import { requireRuntimeReap } from "./runtime/index.js";
 import type { CustodialRuntime } from "./runtime/index.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
+import { readRetainedSource } from "./retained-source.js";
+import { keptOptionsFile, withoutKeptOptions } from "./kept-launch-options.js";
+import { claudePermissionModePath } from "./launch.js";
+import { retainedAccess, type RetainedAccess } from "./retained-access.js";
 import { foreignEventChannels } from "./seat-launch.js";
 import type { ManagedAgent } from "./seat-types.js";
 import { ownedBySibling } from "./static-lifecycle.js";
@@ -26,6 +35,8 @@ import type { ManagerStartState } from "./manager-start-state.js";
 export function localUserAgentScope(capabilities: readonly string[] = []): string[] {
   return capabilities.filter(isDelegableCapability);
 }
+
+export class ChangedRetainedAuthority extends Error {}
 
 /** How often a resumed seat whose readiness was uncertain is checked for a join its predecessor's
  *  presence row hides (see {@link Manager.watchResumeAdoption}). The wait has no end of its own, so
@@ -53,18 +64,18 @@ export function bearerEntryArgv(): string[] {
 
 interface PreparedResume {
   spec?: LaunchSpec;
+  skillChoice: SkillChoice;
   /** The retained manifest declaration says `continuity: exact`. */
   exact?: boolean;
   /** Set once the spec is handed to runtime.spawn, which owns its launch artifacts from then on. A
    *  spec never handed over is the batch's to discard. */
   spawned?: boolean;
-  launchOpts: LaunchOpts;
-  id?: string;
-  creds?: string;
-  userAuth?: UserAuthLaunch;
+  launchOpts: LaunchOpts & RetainedAccess;
 }
 
 type MaterializedResume = PreparedResume & { spec: LaunchSpec };
+type RetainedLaunchAuthority = Pick<LaunchOpts, "id" | "creds" | "userAuth" | "role"> & { access: RetainedAccess; rootExpiresAt?: number };
+type RetainedAuthorityPurpose = "relaunch" | "wake" | "adopt-running" | "keep-stopped" | "restart-in-process" | "stop";
 
 /** What {@link PreservedResume} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
@@ -77,11 +88,13 @@ export interface PreservedResumeDeps {
   resumeRequired: () => Manager["resumeRequired"];
   setResumeRequired: (value: Manager["resumeRequired"]) => void;
   retirement: () => Manager["retirement"];
+  sleep: () => Manager["sleepComponent"];
   abortPreservation: (...args: Parameters<Manager["abortPreservation"]>) => ReturnType<Manager["abortPreservation"]>;
   armSessionRecovery: (...args: Parameters<Manager["armSessionRecovery"]>) => ReturnType<Manager["armSessionRecovery"]>;
   awaitHandleExit: (...args: Parameters<Manager["awaitHandleExit"]>) => ReturnType<Manager["awaitHandleExit"]>;
   awaitReadiness: (...args: Parameters<Manager["awaitReadiness"]>) => ReturnType<Manager["awaitReadiness"]>;
   beginLifecycle: (...args: Parameters<Manager["beginLifecycle"]>) => ReturnType<Manager["beginLifecycle"]>;
+  assertPlacementAllowed: (name: string, spec: LaunchSpec) => void;
   capabilityRefusal: (...args: Parameters<Manager["capabilityRefusal"]>) => ReturnType<Manager["capabilityRefusal"]>;
   commitPreservation: (...args: Parameters<Manager["commitPreservation"]>) => ReturnType<Manager["commitPreservation"]>;
   eventsRefusal: (...args: Parameters<Manager["eventsRefusal"]>) => ReturnType<Manager["eventsRefusal"]>;
@@ -89,6 +102,8 @@ export interface PreservedResumeDeps {
   forkProvenance: (...args: Parameters<Manager["forkProvenance"]>) => ReturnType<Manager["forkProvenance"]>;
   freeSlot: (...args: Parameters<Manager["freeSlot"]>) => ReturnType<Manager["freeSlot"]>;
   hostLaunchFields: (...args: Parameters<Manager["hostLaunchFields"]>) => ReturnType<Manager["hostLaunchFields"]>;
+  /** {@link decideFullAccess}, for a resume, which has no caller of its own. */
+  fullAccess: (connector: ExecutionConnector, launch: LaunchOpts, preflight?: true) => Promise<true | undefined>;
   inventoryReferenceError: (...args: Parameters<Manager["inventoryReferenceError"]>) => ReturnType<Manager["inventoryReferenceError"]>;
   loadSeatRuntime: (...args: Parameters<Manager["loadSeatRuntime"]>) => ReturnType<Manager["loadSeatRuntime"]>;
   maintenanceError: (...args: Parameters<Manager["maintenanceError"]>) => ReturnType<Manager["maintenanceError"]>;
@@ -103,7 +118,9 @@ export interface PreservedResumeDeps {
   recordContinuity: (...args: Parameters<Manager["recordContinuity"]>) => ReturnType<Manager["recordContinuity"]>;
   recordContinuityAtStop: (...args: Parameters<Manager["recordContinuityAtStop"]>) => ReturnType<Manager["recordContinuityAtStop"]>;
   recordSlotCustody: (...args: Parameters<Manager["recordSlotCustody"]>) => ReturnType<Manager["recordSlotCustody"]>;
+  recordedRuntime: (...args: Parameters<Manager["recordedRuntime"]>) => ReturnType<Manager["recordedRuntime"]>;
   recordSlotRuntime: (...args: Parameters<Manager["recordSlotRuntime"]>) => ReturnType<Manager["recordSlotRuntime"]>;
+  dropSeatRecord: (...args: Parameters<Manager["dropSeatRecord"]>) => ReturnType<Manager["dropSeatRecord"]>;
   refreshSeatRecord: (...args: Parameters<Manager["refreshSeatRecord"]>) => ReturnType<Manager["refreshSeatRecord"]>;
   reserveCustody: (...args: Parameters<Manager["reserveCustody"]>) => ReturnType<Manager["reserveCustody"]>;
   resolveConnector: (...args: Parameters<Manager["resolveConnector"]>) => ReturnType<Manager["resolveConnector"]>;
@@ -126,11 +143,13 @@ export function preservedResumeDeps(m: Manager): PreservedResumeDeps {
     resumeRequired: () => m["resumeRequired"],
     setResumeRequired: (value) => { m["resumeRequired"] = value; },
     retirement: () => m["retirement"],
+    sleep: () => m["sleepComponent"],
     abortPreservation: (...args) => m["abortPreservation"](...args),
     armSessionRecovery: (...args) => m["armSessionRecovery"](...args),
     awaitHandleExit: (...args) => m["awaitHandleExit"](...args),
     awaitReadiness: (...args) => m["awaitReadiness"](...args),
     beginLifecycle: (...args) => m["beginLifecycle"](...args),
+    assertPlacementAllowed: (name, spec) => m["seatCustody"].assertPlacementAllowed({ name, spec }),
     capabilityRefusal: (...args) => m["capabilityRefusal"](...args),
     commitPreservation: (...args) => m["commitPreservation"](...args),
     eventsRefusal: (...args) => m["eventsRefusal"](...args),
@@ -138,6 +157,7 @@ export function preservedResumeDeps(m: Manager): PreservedResumeDeps {
     forkProvenance: (...args) => m["forkProvenance"](...args),
     freeSlot: (...args) => m["freeSlot"](...args),
     hostLaunchFields: (...args) => m["hostLaunchFields"](...args),
+    fullAccess: (connector, launch, preflight) => decideFullAccess(m, connector, launch, { caller: undefined, preflight }),
     inventoryReferenceError: (...args) => m["inventoryReferenceError"](...args),
     loadSeatRuntime: (...args) => m["loadSeatRuntime"](...args),
     maintenanceError: (...args) => m["maintenanceError"](...args),
@@ -152,7 +172,9 @@ export function preservedResumeDeps(m: Manager): PreservedResumeDeps {
     recordContinuity: (...args) => m["recordContinuity"](...args),
     recordContinuityAtStop: (...args) => m["recordContinuityAtStop"](...args),
     recordSlotCustody: (...args) => m["recordSlotCustody"](...args),
+    recordedRuntime: (...args) => m["recordedRuntime"](...args),
     recordSlotRuntime: (...args) => m["recordSlotRuntime"](...args),
+    dropSeatRecord: (...args) => m["dropSeatRecord"](...args),
     refreshSeatRecord: (...args) => m["refreshSeatRecord"](...args),
     reserveCustody: (...args) => m["reserveCustody"](...args),
     resolveConnector: (...args) => m["resolveConnector"](...args),
@@ -211,6 +233,7 @@ export class PreservedResume {
   private recordContinuityAtStop(...args: Parameters<Manager["recordContinuityAtStop"]>): ReturnType<Manager["recordContinuityAtStop"]> { return this.deps.recordContinuityAtStop(...args); }
   private recordSlotCustody(...args: Parameters<Manager["recordSlotCustody"]>): ReturnType<Manager["recordSlotCustody"]> { return this.deps.recordSlotCustody(...args); }
   private recordSlotRuntime(...args: Parameters<Manager["recordSlotRuntime"]>): ReturnType<Manager["recordSlotRuntime"]> { return this.deps.recordSlotRuntime(...args); }
+  private dropSeatRecord(...args: Parameters<Manager["dropSeatRecord"]>): ReturnType<Manager["dropSeatRecord"]> { return this.deps.dropSeatRecord(...args); }
   private refreshSeatRecord(...args: Parameters<Manager["refreshSeatRecord"]>): ReturnType<Manager["refreshSeatRecord"]> { return this.deps.refreshSeatRecord(...args); }
   private reserveCustody(...args: Parameters<Manager["reserveCustody"]>): ReturnType<Manager["reserveCustody"]> { return this.deps.reserveCustody(...args); }
   private resolveConnector(...args: Parameters<Manager["resolveConnector"]>): ReturnType<Manager["resolveConnector"]> { return this.deps.resolveConnector(...args); }
@@ -233,13 +256,14 @@ export class PreservedResume {
   resumeEntry(a: ManagedAgent, backfillFloor?: number): ManagerResumeAgent {
     // A preservation cut is a stop boundary too, so a manifest launch after it reopens what a resume would.
     this.recordContinuityAtStop(a, "preservation");
-    return this.resumeEntryOf(a, backfillFloor);
+    return withoutKeptOptions(this.config.workspaceRoot, this.resumeEntryOf(a, backfillFloor));
   }
 
   /** The resume entry of one live seat, with no side effect: a preservation cut and a supervised
    *  seat's record both build it. The entry is its own copy, so a caller's write to the plan it was
    *  handed cannot change the launch the manager keeps supervising (#3241). */
-  resumeEntryOf(a: ManagedAgent, backfillFloor?: number): ManagerResumeAgent {
+  resumeEntryOf(a: ManagedAgent, backfillFloor?: number, sessionId?: string): ManagerResumeAgent {
+    const sessionStatePath = a.restart?.sessionStatePath ?? a.adoptedSessionStatePath;
     const principal = a.userOwner
       ? parsePrincipalKey(a.id)
       : { owner: DEV_OWNER, actor: a.id };
@@ -272,6 +296,8 @@ export class PreservedResume {
     const dependencies = [a.launch.source.configPath];
     if (a.launch.source.kind === "manifest" && a.launch.source.runId)
       dependencies.unshift(join(this.config.workspaceRoot, ".cotal", "run", `${a.launch.source.runId}.json`));
+    if (a.launch.claudePermissionMode) dependencies.push(claudePermissionModePath(this.config.workspaceRoot, a.lifecycleUid, a.launch.claudePermissionMode));
+    dependencies.push(...keptOptionsFile(this.config.workspaceRoot, this.managerInstanceId, a));
     return structuredClone({
       space: this.config.space,
       name: a.name,
@@ -299,14 +325,16 @@ export class PreservedResume {
         forkSource: a.launch.forkSource,
         ...(this.forkProvenance(a) ? { resumed: this.forkProvenance(a) } : {}),
         // A supervised seat whose connector keeps no session state is armed with no state file to read.
-        sessionId: a.restart?.armed && a.restart.sessionStatePath ? this.readManagedSession(a) : a.launch.sessionId,
+        sessionId: sessionId ?? ((a.restart?.armed || a.adoptedSessionStatePath) && sessionStatePath ? this.readManagedSession(a) : a.launch.sessionId),
         // Additive and only when the connector supplied one. A seat with no pointer records no
         // field, which is what keeps an older inventory and a fresh one the same document shape.
-        ...(a.restart?.sessionStatePath ? { sessionStatePath: a.restart.sessionStatePath } : {}),
+        ...(sessionStatePath ? { sessionStatePath } : {}),
+        seatMode: a.launch.seatMode,
         unresolvedLaunchOptionKeys: a.launch.unresolvedLaunchOptionKeys,
       },
       dependencies,
       spawner: a.spawner,
+      spawnerLifecycleUid: a.spawnerLifecycleUid,
       authorityParent: a.authorityParent,
       startedAt: new Date(a.startedAt).toISOString(),
       ...(backfillFloor !== undefined ? { backfillFloor } : {}),
@@ -442,7 +470,8 @@ export class PreservedResume {
         return { ok: true, data: { attemptId, state: "active" } };
       }
       const result = op === "preparePreservation"
-        ? await this.preparePreservation(attemptId, (rawArgs as { resumeVersion?: unknown }).resumeVersion === 3)
+        // The seats held asleep are not in the inventory: they have no process to stop or to resume.
+        ? { ...await this.preparePreservation(attemptId, (rawArgs as { resumeVersion?: unknown }).resumeVersion === 3), asleep: this.deps.sleep().heldPrincipals() }
         : await this.commitPreservation(attemptId);
       return result.ok
         ? { ok: true, data: result }
@@ -569,7 +598,7 @@ export class PreservedResume {
       const { entries, heldReplies } = this.resumeSeatRecords(original);
       const duplicates = new Set<string>();
       const principals = new Set<string>();
-      const orphans: Array<{ principal: string; reference: RuntimeReference }> = [];
+      const orphans: Array<{ entry: ManagerResumeAgent; principal: string; reference: RuntimeReference }> = [];
       await this.ep.waitForPresenceSnapshot();
       const roster = this.ep.getRoster();
       const liveRoster = roster.filter((presence) => presence.status !== "offline" && presence.status !== "asleep");
@@ -617,7 +646,7 @@ export class PreservedResume {
           const orphan = await this.orphanedResumeSeat(entry, principal, liveRoster);
           if (!orphan)
             return { ok: false, agents: [], error: `retained principal "${principal}" is already live and this runtime cannot authoritatively adopt it` };
-          orphans.push({ principal, reference: orphan });
+          orphans.push({ entry, principal, reference: orphan });
         }
         if (this.agents.has(entry.name) || this.namesCapacity.isReserved(entry.name))
           return { ok: false, agents: [], error: `retained agent "${entry.name}" is already managed or reserved` };
@@ -640,8 +669,8 @@ export class PreservedResume {
         };
       // Only now, with the whole inventory through preflight, is an orphan reaped: a refused batch
       // leaves every seat as it found it.
-      for (const { principal, reference } of orphans) {
-        const refusal = await this.reapOrphanedResumeSeat(principal, reference);
+      for (const { entry, principal, reference } of orphans) {
+        const refusal = await this.reapOrphanedResumeSeat(entry, principal, reference);
         if (refusal) return { ok: false, agents: [], error: refusal };
       }
       // Exit proof for pre-continuation store copies derives only from the preservation cut
@@ -699,88 +728,89 @@ export class PreservedResume {
    * during whole-inventory preflight, immediately before each individual spawn, and at commit. */
   async validateRetainedAuthority(
     entry: ManagerResumeAgent,
-    purpose: "relaunch" | "adopt-running" = "relaunch",
-  ): Promise<Pick<PreparedResume, "id" | "creds" | "userAuth">> {
-    // Live adoption's caller has already checked retained integrity. Relaunches require both halves.
-    const referenceError = purpose === "adopt-running" ? undefined : this.inventoryReferenceError(entry);
+    purpose: RetainedAuthorityPurpose = "relaunch",
+  ): Promise<RetainedLaunchAuthority> {
+    // Adoption already checked the references. In-process recovery has its own live launch options.
+    const referenceError = purpose === "adopt-running" || purpose === "restart-in-process" ? undefined
+      : this.inventoryReferenceError(entry, purpose === "wake" || purpose === "keep-stopped" || purpose === "stop");
     if (referenceError) throw new Error(`retained agent ${entry.name}: ${referenceError}`);
-    // THE OWN-CHANNEL RULE, ON THE RESUME DOOR, and it belongs here rather than beside the launch
-    // because BOTH resume paths funnel through this function and neither may skip it.
-    //
-    // A resume document is admin-supplied JSON. It carries the ACLs the managed row is re-armed
-    // from, and `renewManagedStaticCred` re-mints the credential out of that row at half TTL, so a
-    // foreign event channel written into an inventory becomes a minted read on another agent's tool
-    // inputs and outputs one renewal later. In static mode nothing else stops it: the checks below
-    // pin the credential's PATH, its IDENTITY and the broker's acceptance of it, and say nothing at
-    // all about its ACL. User mode compares the adopted authority's ACL against the inventory's, so
-    // it refuses a divergence on both fields already, but it refuses it as DRIFT rather than as this
-    // rule, and an inventory whose record and credential agree with each other and disagree with
-    // this rule is exactly the document an operator would not notice.
-    //
-    // Refuses rather than strips. Silently narrowing an admin document would leave the operator
-    // holding a record that says one thing and a mesh that does another, and the whole reason this
-    // is reachable is that nobody reads the record.
-    {
-      const owner = entry.identity.mode === "user" ? entry.identity.owner : DEV_OWNER;
-      // The ACTOR HALF IS THE PRINCIPAL, never the display name. In user mode the row this
-      // document re-arms is keyed by `identity.actor` (it is what the provider adopts below and
-      // what every liveness check reads), and an inventory supplies `name` and `identity.actor`
-      // independently, so judging the channel against `name` would judge it against the half that
-      // does not own the plane.
-      const actor = entry.identity.mode === "user" ? entry.identity.actor : entry.identity.id;
-      const foreign = foreignEventChannels(
-        [...(entry.launch.allowSubscribe ?? []), ...(entry.launch.allowPublish ?? [])],
-        owner,
-        actor,
-      );
-      if (foreign.length)
-        throw new Error(
-          `retained agent ${entry.name}: its record claims another agent's event channel ` +
-            `(${foreign.join(", ")}). An agent may hold its OWN event plane and no other, because that ` +
-            `plane carries the session's tool inputs and outputs. Remove it from the inventory and ` +
-            `grant the reader out of band instead: ` +
-            `${this.readerRemedy(owner, foreign[0]!)}`,
-        );
-    }
+    const access = retainedAccess(entry.launch);
+    this.validateRetainedEventChannels(entry, access);
     if (entry.identity.mode === "open") {
       if (this.auth || this.userMode)
         throw new Error(`retained agent ${entry.name} is open-mode but the current manager is authenticated`);
-      return { id: entry.identity.id };
+      return { id: entry.identity.id, access, role: entry.role };
     }
-    if (entry.identity.mode === "static") {
-      if (!this.auth || this.userMode)
-        throw new Error(`retained agent ${entry.name} is static-auth but the current manager is not`);
-      // CLOSED candidate set, not an open path: the lifecycle-keyed derivation (this generation's
-      // layout) or the name-keyed one (a pre-split inventory being carried across the upgrade).
-      // Anything else is a foreign path and refused exactly as before.
-      const candidates = [
-        resolve(agentLifecycleSecretFilePaths(this.config.workspaceRoot, this.config.space, entry.name, entry.identity.lifecycleUid).creds),
-        resolve(agentSecretFilePaths(this.config.workspaceRoot, this.config.space, entry.name).creds),
-      ];
-      const expected = resolve(entry.identity.credential.path);
-      if (!candidates.includes(expected))
-        throw new Error(`retained credential reference for ${entry.name} is not a manager-owned path (expected ${candidates.join(" or ")})`);
-      let credentialText: string;
-      try {
-        // The lstat guards the FS MATERIALIZATION the child will read at launch; the identity check
-        // runs on the store's value — the source of truth (byte-identical here, the local FS
-        // composition resolves the key to this same path).
-        const st = lstatSync(expected);
-        if (!st.isFile() || st.isSymbolicLink()) throw new Error("not a regular non-symlink file");
-        const stored = await this.config.secrets.get(agentSecretKeyForFile(expected, this.config.space));
-        if (stored === undefined) throw new Error("the credential is not in the secret store");
-        credentialText = stored;
-        const actual = idFromCreds(credentialText);
-        if (actual !== entry.identity.id)
-          throw new Error(`retained credential identity ${actual} does not match inventory principal ${entry.identity.id}`);
-      } catch (e) {
-        throw new Error(`retained credential for ${entry.name} is unusable: ${rejectionText(e)}`);
-      }
-      const accepted = await this.probeStaticCredential(credentialText);
-      if (!accepted.ok)
-        throw new Error(`retained credential for ${entry.name} is not accepted by the current broker (${accepted.reason})`);
-      return { id: entry.identity.id, creds: expected };
+    if (entry.identity.mode === "static")
+      return { ...await this.validateRetainedStaticAuthority({ ...entry, identity: entry.identity }, purpose), access, role: entry.role };
+    return this.validateRetainedUserAuthority({ ...entry, identity: entry.identity }, purpose);
+  }
+
+  private validateRetainedEventChannels(entry: ManagerResumeAgent, access: RetainedAccess): void {
+    // Static renewal mints from the retained ACL. Check it as well as the current user grant.
+    const owner = entry.identity.mode === "user" ? entry.identity.owner : DEV_OWNER;
+    // The actor half is the principal. The display name does not own the event plane.
+    const actor = entry.identity.mode === "user" ? entry.identity.actor : entry.identity.id;
+    const foreign = foreignEventChannels(
+      [...access.allowSubscribe, ...(access.allowPublish ?? [])],
+      owner,
+      actor,
+    );
+    if (foreign.length)
+      throw new Error(
+        `retained agent ${entry.name}: its record claims another agent's event channel ` +
+          `(${foreign.join(", ")}). An agent may hold its OWN event plane and no other, because that ` +
+          `plane carries the session's tool inputs and outputs. Remove it from the inventory and ` +
+          `grant the reader out of band instead: ` +
+          `${this.readerRemedy(owner, foreign[0]!)}`,
+      );
+  }
+
+  private async validateRetainedStaticAuthority(
+    entry: ManagerResumeAgent & { identity: Extract<ManagerResumeAgent["identity"], { mode: "static" }> },
+    purpose: RetainedAuthorityPurpose,
+  ): Promise<{ id: string; creds: string }> {
+    if (!this.auth || this.userMode)
+      throw new Error(`retained agent ${entry.name} is static-auth but the current manager is not`);
+    const candidates = [
+      resolve(agentLifecycleSecretFilePaths(this.config.workspaceRoot, this.config.space, entry.name, entry.identity.lifecycleUid).creds),
+      resolve(agentSecretFilePaths(this.config.workspaceRoot, this.config.space, entry.name).creds),
+    ];
+    const expected = resolve(entry.identity.credential.path);
+    if (!candidates.includes(expected))
+      throw new Error(`retained credential reference for ${entry.name} is not a manager-owned path (expected ${candidates.join(" or ")})`);
+    if (purpose === "keep-stopped" || purpose === "stop") await this.assertStoppedStaticAuthority(entry);
+    let credentialText: string;
+    try {
+      // Check the file the child will read at launch and the stored value that supplies its identity.
+      const st = lstatSync(expected);
+      if (!st.isFile() || st.isSymbolicLink()) throw new Error("not a regular non-symlink file");
+      const stored = await this.config.secrets.get(agentSecretKeyForFile(expected, this.config.space));
+      if (stored === undefined) throw new Error("the credential is not in the secret store");
+      credentialText = stored;
+      const actual = idFromCreds(credentialText);
+      if (actual !== entry.identity.id)
+        throw new Error(`retained credential identity ${actual} does not match inventory principal ${entry.identity.id}`);
+    } catch (e) {
+      throw new Error(`retained credential for ${entry.name} is unusable: ${rejectionText(e)}`);
     }
+    const accepted = await this.probeStaticCredential(credentialText);
+    if (!accepted.ok)
+      throw new Error(`retained credential for ${entry.name} is not accepted by the current broker (${accepted.reason})`);
+    return { id: entry.identity.id, creds: expected };
+  }
+
+  async assertStoppedStaticAuthority(entry: ManagerResumeAgent): Promise<void> {
+    if (entry.identity.mode !== "static") return;
+    const slot = await this.readStaticReconcileSlot(entry.name);
+    if (slot?.phase !== "active" || slot.actor !== entry.identity.id || slot.lifecycleUid !== entry.identity.lifecycleUid)
+      throw new ChangedRetainedAuthority("the active lifecycle grant changed");
+  }
+
+  private async validateRetainedUserAuthority(
+    entry: ManagerResumeAgent & { identity: Extract<ManagerResumeAgent["identity"], { mode: "user" }> },
+    purpose: RetainedAuthorityPurpose,
+  ): Promise<RetainedLaunchAuthority> {
     if (!this.userMode)
       throw new Error(`retained agent ${entry.name} is user-auth but the current manager is not`);
     try {
@@ -811,6 +841,7 @@ export class PreservedResume {
       const sentinelCreds = await secrets.get(agentSecretKeyForFile(recordedSentinel, this.config.space));
       if (actorToken === undefined || sentinelCreds === undefined)
         throw new Error("the retained actor token / sentinel credential is not in the secret store");
+      const readExpiry = purpose === "keep-stopped" || purpose === "stop";
       const adopted = this.remoteAuthority
         ? await this.remoteAuthority.validateRetainedAgent({
             owner: entry.identity.owner,
@@ -818,6 +849,7 @@ export class PreservedResume {
             lifecycleUid: entry.identity.lifecycleUid,
             actorToken,
             sentinelCreds,
+            ...(readExpiry ? { includeRootExpiresAt: true } : {}),
           })
         : await provider.validateRetainedAgent({
             store: secrets,
@@ -825,27 +857,38 @@ export class PreservedResume {
             space: this.config.space,
             owner: entry.identity.owner,
             actor: entry.identity.actor,
+            lifecycleUid: entry.identity.lifecycleUid,
             actorToken,
             sentinelCreds,
+            managerInstanceId: this.managerInstanceId,
+            ...(readExpiry ? { includeRootExpiry: true } : {}),
           });
       if (adopted.owner !== entry.identity.owner || adopted.actor !== entry.identity.actor)
-        throw new Error(`auth provider returned a replacement principal; expected ${entry.identity.owner}.${entry.identity.actor}`);
+        throw new ChangedRetainedAuthority(`auth provider returned a replacement principal; expected ${entry.identity.owner}.${entry.identity.actor}`);
       // Bind the inventory's uid to the CURRENT authority row BEFORE any spawn: a corrupt or
       // admin-supplied inventory naming a different incarnation is refused at pre-effect validation,
       // never left to broker-fail after the child is already running (SPEC §13.1).
       if (adopted.lifecycleUid !== entry.identity.lifecycleUid)
-        throw new Error(`retained user authority for ${entry.identity.owner}.${entry.identity.actor} is incarnation ${adopted.lifecycleUid}, not the inventory's ${entry.identity.lifecycleUid}; a resume binds the exact recovered uid before any spawn (SPEC 13.1)`);
-      const capabilities = entry.launch.capabilities;
-      // Local inventories carry persona capabilities, while the local ledger records only the
-      // scope derived from them. Hosted authorities can grant the full capability list.
-      const scopeMatches = sameStrings(adopted.scope, capabilities) ||
-        (!this.remoteAuthority && sameStrings(adopted.scope, localUserAgentScope(capabilities)));
-      if (!sameStrings(adopted.allowSubscribe, entry.launch.allowSubscribe) ||
-          !sameStrings(adopted.allowPublish, entry.launch.allowPublish) ||
-          !scopeMatches ||
-          adopted.role !== entry.role || adopted.parent !== entry.authorityParent)
-        throw new Error(`retained user authority for ${entry.identity.owner}.${entry.identity.actor} no longer matches the inventory`);
+        throw new ChangedRetainedAuthority(`retained user authority for ${entry.identity.owner}.${entry.identity.actor} is incarnation ${adopted.lifecycleUid}, not the inventory's ${entry.identity.lifecycleUid}; a resume binds the exact recovered uid before any spawn (SPEC 13.1)`);
+      const principal = `${entry.identity.owner}.${entry.identity.actor}`;
+      // The role selects a broker task queue provisioned at spawn.
+      if (purpose !== "stop" && adopted.role !== undefined && adopted.role !== entry.role)
+        throw new ChangedRetainedAuthority(`retained user authority for ${principal} changed its role from ${entry.role ?? "none"} to ${adopted.role}`);
+      if (adopted.parent !== entry.authorityParent)
+        throw new ChangedRetainedAuthority(`retained user authority for ${principal} no longer matches the inventory's starter`);
+      if (adopted.rootExpiresAt !== undefined && adopted.rootExpiresAt <= Date.now())
+        throw new EpEnvelopeError("expired", "the retained agent grant expired", undefined, "not-executed");
+      const access: RetainedAccess = {
+        capabilities: [...adopted.scope],
+        allowSubscribe: [...adopted.allowSubscribe],
+        allowPublish: [...adopted.allowPublish],
+        subscribe: intersectReadLists(entry.launch.subscribe ?? [], adopted.allowSubscribe),
+      };
+      this.validateRetainedEventChannels(entry, access);
       return {
+        access,
+        role: adopted.role ?? "",
+        rootExpiresAt: adopted.rootExpiresAt,
         userAuth: attestLaunchOwner({
           owner: entry.identity.owner,
           actor: entry.identity.actor,
@@ -865,7 +908,7 @@ export class PreservedResume {
         }, this.remoteAuthority),
       };
     } catch (e) {
-      throw new Error(`retained user principal ${entry.identity.owner}.${entry.identity.actor} could not be reused: ${rejectionText(e)}`);
+      throw new Error(`retained user principal ${entry.identity.owner}.${entry.identity.actor} could not be reused: ${rejectionText(e)}`, { cause: e });
     }
   }
 
@@ -878,7 +921,7 @@ export class PreservedResume {
    *  reference, and user or open meshes, which keep no slot. */
   private async orphanedResumeSeat(entry: ManagerResumeAgent, principal: string, liveRoster: Presence[]): Promise<RuntimeReference | undefined> {
     if (!this.auth || this.userMode || entry.identity.mode !== "static") return undefined;
-    const runtime = this.runtimeFor(entry.launch.runtime);
+    const runtime = await this.deps.recordedRuntime(entry.launch.runtime);
     if (typeof (runtime as Partial<CustodialRuntime>).reap !== "function") return undefined;
     if (liveRoster.some((p) => p.card.id === principal && p.lifecycleUid !== entry.identity.lifecycleUid)) return undefined;
     const slot = await this.readStaticReconcileSlot(entry.name);
@@ -890,9 +933,12 @@ export class PreservedResume {
   /** Reap a seat {@link orphanedResumeSeat} found, then wait for its principal to leave presence so
    *  the relaunch's readiness cannot match the dead seat's row. Returns the refusal when the reap
    *  proves nothing or the principal stays live, which means another process holds it. */
-  private async reapOrphanedResumeSeat(principal: string, reference: RuntimeReference): Promise<string | undefined> {
+  private async reapOrphanedResumeSeat(entry: ManagerResumeAgent, principal: string, reference: RuntimeReference): Promise<string | undefined> {
     try {
-      const evidence = await requireRuntimeReap(this.runtimeFor(reference.kind), reference);
+      const runtime = await this.deps.recordedRuntime(reference.kind);
+      const ending = matchingSeatEnding(this.config.workspaceRoot, this.config.space, entry.name, this.managerInstanceId, entry.identity.lifecycleUid);
+      const note = ending ? EndingNote.requested(ending.target, "orphan-resume-reap") : EndingNote.unrecordedRequest();
+      const evidence = await requireRuntimeReap(runtime, reference, note);
       console.error(`resume: reaped orphaned seat ${reference.kind}:${reference.id} of retained principal "${principal}" (${evidence.detail})`);
     } catch (e) {
       return `retained principal "${principal}" is already live and its recorded seat ${reference.kind}:${reference.id} could not be reaped: ${rejectionText(e)}`;
@@ -912,7 +958,6 @@ export class PreservedResume {
   private async recheckPreparedResume(entry: ManagerResumeAgent, prepared: PreparedResume): Promise<ExecutionConnector | string> {
     let connector: ExecutionConnector;
     try {
-      await this.validateRetainedAuthority(entry);
       connector = await this.resolveConnector(entry.launch.connector);
     } catch (e) {
       return rejectionText(e);
@@ -920,8 +965,15 @@ export class PreservedResume {
     await this.parts.connectorInventory.refreshConnectors(connector.name, true);
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) return harness.refusal;
+    // The Claude app replaces its copy of Claude Code when it updates, also while earlier seats of the batch start.
+    prepared.launchOpts.resolvedBinaries = harness.binaries;
+    prepared.launchOpts.resolvedPath = harness.path;
     try {
-      return await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries, harness.path) ?? connector;
+      const refusal = await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries, harness.path);
+      if (refusal) return refusal;
+      const { access, id, creds, userAuth, role } = await this.validateRetainedAuthority(entry);
+      Object.assign(prepared.launchOpts, access, { id, creds, userAuth, role });
+      return connector;
     } catch (e) {
       return rejectionText(e);
     }
@@ -932,7 +984,7 @@ export class PreservedResume {
       const connector = await this.recheckPreparedResume(entry, cached);
       if (typeof connector === "string") return { ok: false, error: connector };
       const config = loadCotalConfig(this.config.workspaceRoot, isTrustedProject);
-      const materialized = await this.materializeResume(connector, cached, config,
+      const materialized = await this.materializeResume(entry, connector, cached, config,
         batchReserved && !supervised && this.preservationExitProved);
       return this.launchPreparedResume(entry, materialized, batchReserved, supervised);
     } catch (e) {
@@ -940,12 +992,15 @@ export class PreservedResume {
     }
   }
 
-  private async materializeResume(connector: ExecutionConnector, prepared: PreparedResume, config: ReturnType<typeof loadCotalConfig>, preservedExit = false): Promise<MaterializedResume> {
+  private async materializeResume(entry: ManagerResumeAgent, connector: ExecutionConnector, prepared: PreparedResume, config: ReturnType<typeof loadCotalConfig>, preservedExit = false): Promise<MaterializedResume> {
     // The restart record keeps the original options, never this cut's exit proof. The consent is read
     // here, at final materialization, once: a batch prepared earlier never carries a stale value.
+    prepared.launchOpts.fullAccess = await this.deps.fullAccess(connector, prepared.launchOpts);
+    prepared.launchOpts.skills = prepareSeatSkills({ workspaceRoot: this.config.workspaceRoot, lifecycleUid: entry.identity.lifecycleUid, agent: entry.name, space: entry.space, choice: prepared.skillChoice });
     const opts: LaunchOpts = preservedExit ? { ...prepared.launchOpts, preservedExit: true } : prepared.launchOpts;
-    const consent = decideLaunchConsent(opts);
-    const spec = await connector.buildLaunch(consent.opts);
+    const consent = decideLaunchConsent(opts, otherPerson(this.remoteAuthority));
+    const spec = await buildExecutionLaunch(connector, { ...consent.opts, cwd: entry.launch.cwd });
+    this.deps.assertPlacementAllowed(entry.name, spec);
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(config, prepared.launchOpts.role), ...consent.env };
     return Object.assign(prepared, { spec });
   }
@@ -1013,39 +1068,9 @@ export class PreservedResume {
       if (retainedSession && !connector.supportsSessionContinuation)
         return { ok: false, error: `${connector.name} connector does not support exact-session continuation` };
 
-      let launchOptions: Record<string, unknown> | undefined;
-      // Re-read from the persona, as launchOptions is. A manifest launch has no slot for them.
-      let stackNames: string[] | undefined;
-      let exact = false;
-      if (entry.launch.source.kind === "manifest") {
-        const launchSource = entry.launch.source;
-        if (!launchSource.runId)
-          return { ok: false, error: `retained manifest launch for ${entry.name} has no runId; refusing to guess a .cotal/run source` };
-        let spec: MeshLaunchAgent | undefined;
-        try {
-          const source = launchSpecForRun(this.config.workspaceRoot, launchSource.runId);
-          if (source.space !== this.config.space)
-            return { ok: false, error: `retained launch spec space "${source.space}" does not match manager space "${this.config.space}"` };
-          spec = source.agents.find((a) => a.name === launchSource.requested);
-        } catch (e) {
-          return { ok: false, error: rejectionText(e) };
-        }
-        if (!spec || spec.hash !== launchSource.hash)
-          return { ok: false, error: `retained manifest agent ${launchSource.requested} is missing or its hash changed; refusing same-principal resume` };
-        const refusal = manifestPersonaLaunchOptionsRefusal(spec.personaPath, spec.launchOptions);
-        if (refusal) return { ok: false, error: refusal };
-        launchOptions = spec.launchOptions;
-        exact = spec.continuity === "exact";
-      } else {
-        try {
-          const checked = loadTrustCheckedPersona(entry.launch.source.configPath, "agent");
-          if (checked.refusal) return { ok: false, error: checked.refusal };
-          launchOptions = checked.def.launchOptions;
-          stackNames = checked.def.stacks;
-        } catch (e) {
-          return { ok: false, error: rejectionText(e) };
-        }
-      }
+      const source = readRetainedSource(this.config.workspaceRoot, this.config.space, entry);
+      if ("refusal" in source) return { ok: false, error: source.refusal };
+      const { launchOptions, skillChoice, exact } = source;
       // Asked once `exact` is known: an exact seat reopens its retained session or fails, like its
       // manifest launch, so the connector must honor reopenSession before the batch starts any child.
       const unsupported = this.capabilityRefusal(connector, { ...entry.launch, exact })
@@ -1054,19 +1079,13 @@ export class PreservedResume {
       const eventsRefused = this.eventsRefusal(connector, entry.launch.events);
       if (eventsRefused) return { ok: false, error: eventsRefused };
 
-      let authority: Pick<PreparedResume, "id" | "creds" | "userAuth">;
       try {
-        authority = await this.validateRetainedAuthority(entry);
-      } catch (e) {
-        return { ok: false, error: rejectionText(e) };
-      }
-
-      try {
+        const authority = await this.validateRetainedAuthority(entry);
         const config = loadCotalConfig(this.config.workspaceRoot, isTrustedProject);
-        const launchOpts: LaunchOpts = {
+        const launchOpts: LaunchOpts & RetainedAccess = {
           name: entry.name,
           displayName: entry.displayName,
-          role: entry.role,
+          role: authority.role,
           id: authority.id,
           creds: authority.creds,
           userAuth: authority.userAuth,
@@ -1083,15 +1102,12 @@ export class PreservedResume {
           model: entry.launch.model,
           variant: entry.launch.variant,
           modes: entry.launch.modes,
-          stacks: resolveSkillStacks(connector.name, stackNames),
           launchOptions,
+          claudeSeatMode: entry.launch.seatMode,
           resume: retainedSession ? undefined : entry.launch.forkSource,
           continueSession: exact ? undefined : retainedSession,
           reopenSession: exact ? retainedSession : undefined,
-          subscribe: entry.launch.subscribe,
-          allowSubscribe: entry.launch.allowSubscribe,
-          allowPublish: entry.launch.allowPublish,
-          capabilities: entry.launch.capabilities,
+          ...authority.access,
           endpoints: copyPersonaEndpoints(entry.launch.endpoints) ?? [],
           events: entry.launch.events,
           eventPayloads: this.config.eventPayloadsWithheld ? false : entry.launch.eventPayloads,
@@ -1101,17 +1117,20 @@ export class PreservedResume {
           // The host fields come last, so nothing a request, persona or record carries can stand in for them.
           ...this.hostLaunchFields(config, entry.launch.connector, entry.launch.shareTools, harness),
         };
-        const value = { launchOpts, ...authority, exact } satisfies PreparedResume;
+        const value = { launchOpts, skillChoice, exact } satisfies PreparedResume;
         if (preflightOnly) {
+          launchOpts.skills = previewSeatSkills(entry.name, skillChoice, { workspaceRoot: this.config.workspaceRoot, lifecycleUid: entry.identity.lifecycleUid });
+          launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, true);
           if (connector.supportsLaunchValidation) {
-            const preflightSpec = await connector.buildLaunch({ ...launchOpts, validateOnly: true });
+            const preflightSpec = await buildManagedLaunch(connector, { ...launchOpts, validateOnly: true });
             discardLaunchArtifacts(preflightSpec.artifacts);
+            this.deps.assertPlacementAllowed(entry.name, preflightSpec);
           }
           // A deferred lookup needs the post-exit pass. Caching now would launch a fresh chat.
           if (!session.deferred) prepared?.set(entry.name, value);
           return { ok: true, data: { name: entry.name, preflight: true } };
         }
-        return this.launchPreparedResume(entry, await this.materializeResume(connector, value, config), batchReserved, supervised);
+        return this.launchPreparedResume(entry, await this.materializeResume(entry, connector, value, config), batchReserved, supervised);
       } catch (e) {
         return { ok: false, error: rejectionText(e) };
       }
@@ -1153,6 +1172,7 @@ export class PreservedResume {
     supervised?: SupervisedRestart,
   ): Promise<ControlReply> {
     if (!batchReserved) this.namesCapacity.reserve(entry.name, resumeOwner(entry));
+    let unplaced = false;
     try {
       // Recover the STATIC identity's nkey seed from the adopted credential (the
       // creds file embeds it) so the manager stays this incarnation's RENEWAL OWNER across a
@@ -1179,11 +1199,27 @@ export class PreservedResume {
       const custody = await this.reserveCustody(runtime);
       if (custody) await this.recordSlotCustody({ name: entry.name, id: resumeId, lifecycleUid: entry.identity.lifecycleUid }, custody);
       prepared.spawned = true;
-      const handle = await this.spawnCustodied(runtime, entry.name, prepared.spec, entry.launch.cwd, custody, entry.launch.connector);
+      const spec: ScopedLaunchSpec & EndingLaunch = prepared.spec;
+      const ending = entry.identity.mode === "open" ? undefined : beginSeatEnding(this.config.workspaceRoot, this.config.space, this.managerInstanceId, entry.identity.lifecycleUid, false);
+      spec[runEnding] = ending;
+      const keep = spec.sessionStatePath !== undefined && reopensStoppedRun(this.config, this.state, connector, runtime);
+      if (keep) spec[beforeWorkScopeLaunch] = (reference, pid) => {
+        unplaced = supervised === undefined;
+        if (supervised) supervised.attempt = { workReference: reference, unconfirmed: true };
+        writeSeatRecord(this.config.workspaceRoot, {
+          version: "cotal-seat-record/v1", instanceId: this.managerInstanceId,
+          agent: { ...entry, role: prepared.launchOpts.role || undefined, launch: { ...entry.launch, ...retainedAccess(prepared.launchOpts) } },
+          crashes: supervised?.crashes ?? [], supervise: supervised?.policy,
+          ...launchEvidence({ pid, workReference: reference }),
+        });
+        bindSeatEnding(ending, this.config.workspaceRoot, this.config.space, entry.name, entry.identity.lifecycleUid);
+      };
+      if (supervised) supervised.attempt = { unconfirmed: true };
+      const handle = await this.spawnCustodied(runtime, entry.name, spec, entry.launch.cwd, custody, entry.launch.connector);
       const managed: ManagedAgent = {
         name: entry.name,
         ...(entry.displayName !== undefined ? { displayName: entry.displayName } : {}),
-        role: entry.role,
+        role: prepared.launchOpts.role || undefined,
         agent: entry.launch.connector,
         id: resumeId,
         seed: adoptedSeed,
@@ -1200,8 +1236,10 @@ export class PreservedResume {
             : undefined,
         userOwner: entry.identity.mode === "user" ? entry.identity.owner : undefined,
         spawner: entry.spawner,
+        spawnerLifecycleUid: entry.spawnerLifecycleUid,
         authorityParent: entry.authorityParent,
         startedAt: Date.now(),
+        ...(keep ? { keepAfterHostRestart: true as const } : {}),
         handle,
         control: prepared.spec.control,
         launch: {
@@ -1212,10 +1250,7 @@ export class PreservedResume {
           model: entry.launch.model,
           variant: connector.name === "claude" ? prepared.spec.env?.COTAL_VARIANT : entry.launch.variant,
           modes: entry.launch.modes,
-          subscribe: entry.launch.subscribe,
-          allowSubscribe: entry.launch.allowSubscribe,
-          allowPublish: entry.launch.allowPublish,
-          capabilities: entry.launch.capabilities,
+          ...retainedAccess(prepared.launchOpts),
           ...(entry.launch.endpoints?.length ? { endpoints: copyPersonaEndpoints(entry.launch.endpoints) } : {}),
           events: entry.launch.events,
           eventPayloads: this.config.eventPayloadsWithheld ? false : entry.launch.eventPayloads,
@@ -1225,6 +1260,7 @@ export class PreservedResume {
           ...(entry.launch.resumed ? { resumed: entry.launch.resumed } : {}),
           ...(prepared.launchOpts.resume !== undefined && prepared.spec.resumeRecordPath ? { resumeRecordPath: prepared.spec.resumeRecordPath } : {}),
           sessionId: entry.launch.sessionId,
+          seatMode: entry.launch.seatMode,
         },
         ...(supervised
           ? { restart: { opts: prepared.launchOpts, sessionStatePath: prepared.spec.sessionStatePath, crashes: supervised.crashes, recovering: false, armed: false, policy: supervised.policy } }
@@ -1234,6 +1270,10 @@ export class PreservedResume {
         suppressCleanup: true,
       };
       this.agents.set(entry.name, managed);
+      unplaced = false;
+      // From here the seat stays managed until its exit is proved.
+      if (supervised) supervised.attempt = { handle };
+      if (handle.workReference) this.refreshSeatRecord(managed);
       this.namesCapacity.placed(entry.name);
       if (this.config.resumeAttemptId) this.resumedAgentNames.add(entry.name);
       try {
@@ -1254,7 +1294,7 @@ export class PreservedResume {
       const unbound = await this.armResumedSeat(managed, connector, prepared, supervised);
       if (unbound !== undefined) return await this.stopFailedResume(managed, "resume-session-rebind-failed", unbound);
       if (!this.config.resumeAttemptId) managed.suppressCleanup = false;
-      if (supervised) this.refreshSeatRecord(managed);
+      if (supervised || managed.keepAfterHostRestart) this.refreshSeatRecord(managed);
       this.watchExit(managed);
       if (this.agents.get(managed.name) !== managed)
         return { ok: false, error: `${managed.name} exited immediately after same-principal readiness` };
@@ -1263,8 +1303,10 @@ export class PreservedResume {
         data: { name: managed.name, role: managed.role, agent: managed.agent, id: managed.id, mode: handle.kind, resumed: true },
       };
     } catch (e) {
+      if (supervised && e instanceof SpawnRefused) delete supervised.attempt;
       return { ok: false, error: rejectionText(e) };
     } finally {
+      if (unplaced) this.dropSeatRecord({ name: entry.name, lifecycleUid: entry.identity.lifecycleUid });
       if (!batchReserved) {
         this.namesCapacity.release(entry.name);
       }
@@ -1315,7 +1357,7 @@ export class PreservedResume {
       if (!stopped.ok) console.error(`! ${stopped.error}`);
       return;
     }
-    if (supervised) this.refreshSeatRecord(managed);
+    if (supervised || managed.keepAfterHostRestart) this.refreshSeatRecord(managed);
   }
 
   /** A resumed seat keeps its retained credentials, so freeing it runs no deprovision and nothing

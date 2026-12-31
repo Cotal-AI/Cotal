@@ -37,7 +37,7 @@ try {
     provenance: { kind: "issued", ref: { space, ...caller }, resolvedRevision: 1 } });
   const run = (id: string, a = admission(), fingerprint = contractDigest({ source: "same" })) => bindAndAdmitRunSubmission({ kv, jsm,
     admission: a, submissionId: id, fingerprint, processEpoch, deadline: { requestEndsAt: performance.now() + 3000 } });
-  const read = (id: string, who: EpCaller = caller, epoch = processEpoch) => readRunSubmission({ jsm, space, endpoint, caller: who, submissionId: id, instanceId, processEpoch: epoch });
+  const read = (id: string, who: EpCaller = caller, epoch = processEpoch, instance = instanceId) => readRunSubmission({ jsm, space, endpoint, caller: who, submissionId: id, instanceId: instance, processEpoch: epoch });
   const id = mintLifecycleUid(), contenders = await Promise.all(Array.from({ length: 8 }, () => run(id)));
   assert.equal(contenders.filter(r => r.winner).length, 1);
   assert.equal(new Set(contenders.map(r => r.view.runId)).size, 1);
@@ -51,9 +51,41 @@ try {
   check("same key changed semantic fingerprint conflicts without replacement");
   const other: EpCaller = { ...caller, uid: mintLifecycleUid() };
   assert.equal((await read(id, other)).state, "unbound");
-  await assert.rejects(read(id, { ...caller, generation: mintGeneration(Math.floor(Date.now() / 1000) + 172_800) } as EpCaller));
-  await assert.rejects(read(id, caller, processEpoch + 1));
-  check("caller lifecycle namespace, generation and exact epoch confinement");
+  const renewed = { ...caller, generation: mintGeneration(Math.floor(Date.now() / 1000) + 172_800) };
+  await assert.rejects(read(id, renewed));
+  check("caller lifecycle namespace and generation confinement");
+  // The Manager restarted: the same instance answers at a later epoch.
+  const refused = (pattern: RegExp) => (e: unknown) => (e as { code?: string }).code === "failed-precondition" && pattern.test((e as Error).message);
+  const restarted = processEpoch + 1, foreign = refused(/another caller generation or manager incarnation/);
+  assert.deepEqual(await read(id, caller, restarted), { ...original, processEpoch: restarted,
+    reason: "an earlier epoch of this manager accepted the submission; it is not known whether its run started or can still start" });
+  assert.equal(original.reason, undefined);
+  await assert.rejects(read(id, renewed, restarted), foreign);
+  await assert.rejects(read(id, caller, restarted, mintLifecycleUid()), foreign);
+  await assert.rejects(read(id, caller, processEpoch - 1), foreign);
+  assert.equal((await read(id, other, restarted)).state, "unbound");
+  check("a later epoch reads the binding of the same instance, caller and generation, and no other");
+  const again = (fingerprint = contractDigest({ source: "same" })) => bindAndAdmitRunSubmission({ kv, jsm, admission: admission(),
+    submissionId: id, fingerprint, processEpoch: restarted, deadline: { requestEndsAt: performance.now() + 3000 } });
+  const bindingBefore = await kv.get(runSubmissionKey(endpoint, caller, id));
+  await assert.rejects(again(), refused(/not started again; run-submission-status reads it/));
+  await assert.rejects(again(contractDigest({ source: "different" })), e => (e as { code?: string }).code === "conflict");
+  assert.deepEqual((await kv.get(runSubmissionKey(endpoint, caller, id)))!.value, bindingBefore!.value);
+  assert.deepEqual((await kv.get(admissionKey(endpoint, original.runId!)))!.value, originalAdmission!.value);
+  check("a start repeated at a later epoch is refused, changes nothing and names the status command");
+  const getMessage = jsm.streams.getMessage;
+  jsm.streams.getMessage = async (...args) => {
+    if ("last_by_subj" in args[1] && args[1].last_by_subj?.endsWith(`.${admissionKey(endpoint, original.runId!)}`)) throw new Error("injected unreadable admission");
+    return getMessage.apply(jsm.streams, args);
+  };
+  try {
+    const unreadable = await read(id, caller, restarted);
+    assert.equal(unreadable.state, "indeterminate"); assert.equal(unreadable.runId, original.runId);
+  } finally { jsm.streams.getMessage = getMessage; }
+  jsm.streams.getMessage = async () => { throw new Error("injected unreadable store"); };
+  try { await assert.rejects(read(id, caller, restarted), /injected unreadable store/); }
+  finally { jsm.streams.getMessage = getMessage; }
+  check("at a later epoch an unreadable admission is indeterminate and an unreadable binding is an error");
   const put = kv.put;
   let attempts = 0;
   kv.put = async (...args) => {
@@ -83,6 +115,7 @@ try {
   try { await assert.rejects(run(heldId)); assert.equal(attempts, 3); }
   finally { kv.put = put; }
   assert.equal((await read(heldId)).state, "binding-only");
+  assert.equal((await read(heldId, caller, restarted)).state, "binding-only");
   const duplicate = await run(heldId);
   assert.equal(duplicate.winner, false); assert.equal(duplicate.view.state, "binding-only");
   check("at most three attempts then visible binding-only hold, duplicate never repairs");

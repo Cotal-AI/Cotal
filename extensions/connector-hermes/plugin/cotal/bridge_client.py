@@ -254,7 +254,8 @@ class BridgeClient:
             cb = self._on_turn
             if cb:
                 cb(frame)
-        elif t in ("interrupt", "usage", "commands", "model", "model_choices", "native", "native_act", "fork_source", "session_command", "busy_mode") or (os.name == "nt" and t == "shutdown"):
+        elif t in ("interrupt", "usage", "commands", "model", "model_choices", "native", "native_act",
+                   "fork_source", "session_command", "busy_mode", "skills_apply", "skills_list", "sleep_check", "room") or (os.name == "nt" and t == "shutdown"):
             cb = self._on_request
             if cb:
                 cb(frame)
@@ -303,6 +304,11 @@ class BridgeClient:
     def turn_taken(self, turn_id: str, error: Optional[str] = None) -> None:
         """Tell the sidecar whether the gateway took turn ``turn_id``."""
         self._send({"t": "turn_taken", "id": turn_id} if error is None else {"t": "turn_refused", "id": turn_id, "error": error})
+
+    def turn_done(self, turn_id: str, outcome: str, session: Optional[str] = None) -> None:
+        """Tell the sidecar that the gateway finished turn ``turn_id``, how it says it ended, and the
+        Hermes session that turn called the model in, when it called one."""
+        self._send({"t": "turn_done", "id": turn_id, "outcome": outcome, **({"session": session} if session else {})})
 
     def busy(self, count: int, *, checkpoints_changed: bool = False) -> None:
         """Report the busy count and, on completion, a content-free operator transcript hint."""

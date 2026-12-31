@@ -6,20 +6,18 @@
  * The second half is the "a non-coding agent on the same harness gets none of it" proof at the
  * manager boundary: the same connector, the same harness, two personas, one list and one absent.
  *
- * It also records what the paths with no stack support do, so a later reader does not have to
- * rediscover it: an inline persona's body is literal text, and a manifest launch's spec has no slot.
+ * It checks the closed inline contract and the local manifest launch file.
  * Run: pnpm smoke:stack-launch
  */
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { composeWirePersona, principalKey, registry, saveAgentFile, DEV_OWNER, type AgentHandle, type Connector, type LaunchOpts, type LaunchSpec, type MeshLaunchAgent } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { resolveSkillStacks } from "@cotal-ai/workspace";
+import { readSeatSelection } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 
 const { check, finish, passed, failed } = createSuite();
-const j = (v: unknown) => JSON.stringify(v);
 
 const workspaceRoot = mkdtempSync(join(tmpdir(), "cotal-stack-launch-"));
 const agentsDir = join(workspaceRoot, ".cotal", "agents");
@@ -29,9 +27,10 @@ writeFileSync(join(agentsDir, "greeter.md"), "---\nname: greeter\nsubscribe: []\
 // What `define-persona` writes: the same compose-then-save the manager's own handler runs, so this
 // file is the one a `cotal_persona` call with stacks in its prompt frontmatter leaves behind.
 saveAgentFile(join(agentsDir, "defined.md"), composeWirePersona({
-  name: "defined", prompt: "---\nsubscribe: []\nstacks: [coding]\n---\nI was defined over the wire.",
+  name: "defined", prompt: "---\nsubscribe: []\nskills: [general-skills]\noperatingModel: { use: alone-with-notes, role: agent, values: { person: Ada, notes: notes.md, goal: Record progress } }\n---\nI was defined over the wire.",
 }));
 process.env.XDG_CONFIG_HOME = join(workspaceRoot, "xdg");
+process.env.COTAL_HOME = join(workspaceRoot, "home");
 
 const mgr = new Manager({ space: "smoke", servers: undefined, runtime: "pty", workspaceRoot });
 const fakeSession = { cols: 80, rows: 24, backlog: () => Buffer.alloc(0), onData: () => () => {}, onExit: () => () => {}, write: () => {}, resize: () => {} };
@@ -63,7 +62,7 @@ registry.register({
   resetOpts();
   const reply = await mgr.startAgent({ name: "coder", agent: "smoke-stacks", events: false });
   check("a persona with stacks: [coding] spawns", reply.ok === true, reply);
-  check("its launch carries the resolved stack", j(lastOpts?.stacks) === j(resolveSkillStacks("smoke-stacks", ["coding"])), lastOpts?.stacks);
+  check("its launch carries all 17 coding skills", lastOpts?.skills?.view.skills.length === 17, lastOpts?.skills);
 }
 
 // 2 — the same harness, a persona that does not ask: no trace of the bundle.
@@ -71,25 +70,26 @@ registry.register({
   resetOpts();
   const reply = await mgr.startAgent({ name: "greeter", agent: "smoke-stacks", events: false });
   check("a persona without stacks spawns on the same harness", reply.ok === true, reply);
-  check("and its launch carries none", lastOpts?.stacks === undefined, lastOpts?.stacks);
+  check("and its launch carries none", lastOpts?.skills?.view.skills.length === 0, lastOpts?.skills);
 }
 
 // 3 — the persona `define-persona` writes is read back by a later spawn of that name.
 {
   resetOpts();
   const reply = await mgr.startAgent({ name: "defined", agent: "smoke-stacks", events: false });
-  check("a spawn of a persona defined over the wire reaches buildLaunch with its stacks",
-    reply.ok === true && j(lastOpts?.stacks) === j(resolveSkillStacks("smoke-stacks", ["coding"])), { reply, stacks: lastOpts?.stacks });
+  check("a spawn of a persona defined over the wire carries its skills and Operating Model",
+    reply.ok === true && lastOpts?.skills?.view.skills.some((skill) => skill.package === "general-skills") === true &&
+    lastOpts.skills.view.skills.some((skill) => skill.package === "alone-with-notes"), { reply, skills: lastOpts?.skills });
 }
 
 // 4 — the spawn records its launch, and an in-place relaunch resolves the recorded stack names again.
 {
   const recorded = (mgr as unknown as { agents: Map<string, { restart?: { opts: LaunchOpts } }> }).agents;
-  const coder = [...recorded.values()].find((a) => a.restart?.opts.stacks !== undefined);
-  check("the seat's restart record carries the stacks whose names an in-place relaunch resolves again",
-    j(coder?.restart?.opts.stacks) === j(resolveSkillStacks("smoke-stacks", ["coding"])), coder?.restart?.opts.stacks);
+  const coder = recorded.get("coder");
+  const dir = coder?.restart?.opts.skills?.dir;
+  check("the coding skills are recorded in the seat's own list", dir !== undefined && readSeatSelection(dir)?.skills[0]?.package === "coding");
   const greeter = [...recorded.entries()].find(([name]) => name.startsWith("greeter"))?.[1];
-  check("and the seat that asked for none records a launch with none", greeter?.restart !== undefined && greeter.restart.opts.stacks === undefined, greeter?.restart?.opts);
+  check("and the seat that asked for none records a launch with none", greeter?.restart?.opts.skills?.view.skills.length === 0, greeter?.restart?.opts);
 }
 
 // 5 — the two paths with no stack support, recorded so the gap is visible rather than assumed.
@@ -100,19 +100,18 @@ registry.register({
     persona: { prompt: "---\nstacks: [coding]\n---\nI look like a file but I am a body.", subscribe: [] },
   });
   check("an inline persona spawns, and its body stays a body", inline.ok === true, inline);
-  check("so an inline persona carries no stacks: its record is closed and has no slot for them",
-    lastOpts?.stacks === undefined, lastOpts?.stacks);
+  check("an inline persona's body does not choose skills", lastOpts?.skills?.view.skills.length === 0, lastOpts?.skills);
 
   resetOpts();
   const resolved: MeshLaunchAgent = {
     name: "manifested", agent: "smoke-stacks", role: "worker", body: "body", events: false,
-    subscribe: [], allowSubscribe: [], allowPublish: [], personaPath: join(agentsDir, "coder.md"), hash: "hmanifest",
+    subscribe: [], allowSubscribe: [], allowPublish: [], personaPath: join(agentsDir, "coder.md"), hash: "hmanifest", skills: ["coding"],
   };
   const manifest = await mgr.startAgent({ name: "manifested", agent: "smoke-stacks", events: false, config: join(agentsDir, "coder.md"), resolved });
   check("a manifest launch spawns", manifest.ok === true, manifest);
-  check("and carries no stacks: the launch spec is the authority there and names none",
-    lastOpts?.stacks === undefined, lastOpts?.stacks);
+  check("the local launch spec chooses the coding skills", lastOpts?.skills?.view.skills.length === 17, lastOpts?.skills);
 }
 
 console.log(`\nstack-launch smoke: ${passed()} passed, ${failed()} failed`);
+rmSync(workspaceRoot, { recursive: true, force: true });
 finish();

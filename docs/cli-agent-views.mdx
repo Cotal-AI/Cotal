@@ -134,6 +134,15 @@ Current identity-verified presence can still add live wake diagnostics to `ps` a
 If both routes later disappear, the seat's current identity-verified `ps` row carries
 `startupNotice`, shown as `no idle wake` beside its mesh status.
 
+A supported managed agent that stops unexpectedly can keep its identity and conversation. Its row
+reports `stopped` with the observed time and reason. Starting it again requires an explicit request
+and reopens its saved conversation. The request refuses if that conversation is missing or if the
+Manager cannot establish that the earlier run and every replacement attempt ended. The Manager
+checks each run's own record or accepts a verified later boot of the same computer. Work the earlier
+run handed off can still be running.
+Workflow turns interrupted by the stop are not offered again.
+After an access change, a wake can be refused until the authority has issued a new sign-in.
+
 A managed launch prints its `Managed launch` plan on stdout before its receipt, so
 `cotal spawn <persona> -d > out.txt` keeps both, and a refusal prints on stderr. With `--json`,
 stdout holds only the envelope and the plan stays on stderr. The manager that refuses a launch
@@ -171,7 +180,10 @@ The selected principal and lifecycle stay pinned through the read.
 On a user-auth space it keeps the authorized manager census. An explicit `--server` and
 unregistered `--space` retain the raw open-broker connection, with or without `--on`.
 JSON has `identity`, `execution`, `mesh` and `activity` fields; missing optional observations
-are null with source annotations. The Identity Agent field shows the id when the name is missing or only whitespace. JSON `identity.name` stays the name the manager returned.
+are null with source annotations. Execution shows a Session ID, `execution.sessionId` in JSON, when you may
+stop the agent and its application confirms which conversation it holds. This is the application's own ID, which
+Claude Code, Codex and Pi confirm. A sleeping agent shows the conversation it reopens when it wakes. In every
+other case the line and the field are left out. The Identity Agent field shows the id when the name is missing or only whitespace. JSON `identity.name` stays the name the manager returned.
 `--on <manager-instance>` restricts the read and never redirects to a different owner.
 The named status retry for an invalid manager selector keeps `--json` or `--plain`, if supplied.
 If `cotal ps` refuses an invalid manager ID, its roster lookup keeps the space and broker you supplied.
@@ -237,7 +249,11 @@ returned control plane, auth service and (for auth mode) bound delivery
 responder stays unsettled and
 blocks a later fresh boot. `team show <id>` and the team inventory expose the original intent without
 claiming whether its broker started. `team show` displays up to 100 declared names from a
-summary and retains the complete list in JSON; none are claimed to have joined. A missing
+summary and retains the complete list in JSON; none are claimed to have joined. It names each
+agent that the manager did not start, with the time and the manager's last reason, such as a taken
+name or no free slot. An agent that runs from another start, such as one by hand, stays in that list,
+so check `cotal ps` for what runs now. JSON has them in `notStarted`, which is `null` when that record can't be read; the
+command then warns and exits 4. A missing
 or refused summary after boot is not a reason to boot again. A summary records the absolute folder
 `up -f` ran in. After that folder is moved or copied, the summary still reads but names the old
 path. It settles nothing in the new folder and blocks no `up` or `down` there, and `team show <id>`
@@ -358,9 +374,9 @@ attempts, and fresh boot attempts/summaries, plus selected-space service
 definitions, instances, supervisor receipts and retained native attempts. An
 unreadable additive or fresh record is listed rather than treated as absent.
 If the selected root records a completed stack stop and an earlier team boot, the preview
-reports that another team boot is blocked even when the earlier attempt's summary matches.
-JSON includes this notice in `warnings`. A matched summary does not establish current liveness,
-and the preview does not authorize an apply.
+reports when that blocks this boot: nothing shows that the stop ended the earlier team's agents, or
+the earlier boot read another file. JSON includes this notice in `warnings`. A matched summary does
+not establish current liveness, and the preview does not authorize an apply.
 The team inventory separately lists unsettled fresh and additive attempts
 and returned agent/channel receipts. `team show <id>` distinguishes those
 historical records without inferring current card or broker state. Bare
@@ -402,7 +418,8 @@ controller. A root without a stack journal takes the fresh static-auth or open r
 stopped stack can resume in static-auth, open or user-auth mode. The manifest's channels seed the broker. The stack's own manager
 starts its agents from a launch spec pinned by digest. One rich, JSON or plain receipt includes
 the controller members and requested topology. Agent joins are not checked, so the receipt is
-partial. A manifest that requests no agents leaves no join unchecked, so its receipt is `ok`. The fresh attempt and summary are launch records, not stop authority. No additive
+partial. It names `cotal team show <id> --space <space>`, which says why the manager did not start
+an agent. A manifest that requests no agents leaves no join unchecked, so its receipt is `ok`. The fresh attempt and summary are launch records, not stop authority. No additive
 ownership ledger is created; `cotal down` uses the stack journal and each member's native lifecycle.
 The text receipt offers `cotal team show <id> --space <space>` to read the launch summary in the
 booted space without changing your saved selection. Its stop preview changes to the booted project's
@@ -440,18 +457,58 @@ from its recorded project root to preview a stop. The preview and restart comman
 that root. The restart includes `--no-manager` when the stack started without a manager. To add new
 channels or agents, use `cotal team deploy <file>` with a separate manifest that declares only new
 resources.
-A recorded stack resumes only after its last whole-stack stop completed and its manager was never
-attempted. The manifest's `broker.servers`, `broker.host` and `broker.auth` must match that stack.
+A recorded stack resumes only after its last whole-stack stop completed. Its manager was never
+attempted, or an earlier boot of the same file started it and the stop ended the team's agents.
+The manifest's `broker.servers`, `broker.host` and `broker.auth` must match that stack.
 For a single broker URL, the scheme's letter case and an optional trailing slash do not affect
 the match. The stack resumes at its recorded address.
 A manifest that differs refuses `CONFLICT` (exit 2) and names each setting that differs with its
 recorded and declared values. Its Next names the manifest change that matches the stack, or a new
 space in another folder prepared with `cotal space create <space>`.
 The stack's broker inputs must be recorded, every applicable member must have its original
-settled stopped record, and no supervisor, retained custody or earlier team boot may remain. A
-stack that an earlier team boot started refuses with `LIFECYCLE_BLOCKED`, and its Next names
-`cotal up` in the root, which starts that stack again. It also offers `cotal team show <id> --space <space>`
-for each recorded boot so you can inspect it without changing your saved space selection.
+settled stopped record, and no supervisor or retained custody may remain.
+
+To start a booted team again, stop its stack with `cotal down` and boot the same file. The agents
+start new runs from the files as they are now, with the permissions of the person who boots them
+now. If the team file or a persona file changed since the last boot, or the last boot left no record
+of the files it read, `team boot` names that and asks first. `--yes` answers it, and a run without a
+terminal needs `--yes`. On a stack with user sign-in another person is refused. If the record of who
+booted the team before is gone, `team boot` asks first, and the team then runs with the permissions
+of the person who boots it now. A team file at another path refuses `CONFLICT`.
+
+A plain `cotal down` ends the agents that run inside the Manager, as the built-in pty runtime runs
+them. After one that left an agent running or left one asleep, or whose Manager was killed or
+already gone, `team boot` refuses with `LIFECYCLE_BLOCKED`, because the agents could start twice. So
+it does after a stop by an earlier version, which kept no record of it. Its Next names `cotal up` in
+the root, which starts that stack again, and then `cotal down --with-agents`. The second command ends
+the agents that the restarted Manager took back, whichever runtime they run in.
+The Next also offers `cotal team show <id> --space <space>` for each recorded boot so you can inspect
+it without changing your saved space selection. A boot whose outcome was not recorded as settled
+refuses in the same way. A team that `cotal up -f` started in the folder before it had this stack
+does not hold up a `team boot`.
+
+An agent in cmux, Orca or Herdr runs in a tab of its own. The Manager records the process of the
+agent, so a restarted Manager takes the agent back while that process runs, and ends it with
+`cotal down --with-agents`, also when the tab program was restarted or is closed. An empty tab can
+stay open then. If you stop a Herdr session yourself with `herdr session stop`, Herdr ends the agents
+in it. An agent that an earlier version started has no such record, and Windows and other
+runtimes keep none. A restarted Manager takes such an agent's access away and leaves the program
+open in its tab, so close that tab yourself. `team boot` names these agents, and asks each time
+before it starts such a team again. `--yes` answers it.
+
+On an open space a restarted Manager takes no agent back, tmux included. The agent goes on in its
+tab after both stops, so close that tab yourself. `team boot` names these agents there too, and asks
+each time.
+
+If you give an open space credentials later, an agent from before can still run. A
+`<name>.runtime-ref` file without a `<name>.json` beside it, in `.cotal/seat-records/<space>`, stands
+for such an agent, or for one whose record was lost. No Manager takes it back. `team boot` names the
+agent, its runtime and the file, and asks, also when it is the first boot in that folder. Close the
+program first. After your yes the boot removes that file and starts the team. `--yes` says that the
+program is closed, and the boot then names the agent in an `AGENT_MAY_STILL_RUN` warning, as
+`--dry-run` does. If another stop leaves such a file after the boot looked for them, the boot refuses
+and starts nothing. Run it again.
+
 The broker requires its kernel-exit receipt. Auth and delivery use their settled process
 stop and released custody; that is not proof of credential, lease or authority retirement. A generic
 process stop now records a `process-exit` receipt on the stopped instance when that stop signalled

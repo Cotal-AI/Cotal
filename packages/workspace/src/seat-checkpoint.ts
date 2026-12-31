@@ -30,6 +30,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { hardenPrivate } from "@cotal-ai/core";
+import { shippedPersonaReplaced } from "./default-persona.js";
 
 export const SEAT_CHECKPOINT_FORMAT = "cotal-seat-checkpoint/v1" as const;
 export const SEAT_CHECKPOINT_RECORD = "checkpoint.json";
@@ -333,6 +334,9 @@ export function parseSeatCheckpoint(value: unknown): SeatCheckpoint {
   // a gate.
   if (typeof record.capturedAt !== "string" || Number.isNaN(Date.parse(record.capturedAt)))
     fail(`seat checkpoint capturedAt is not a readable instant: ${JSON.stringify(record.capturedAt)}`);
+  // The identity gate compares this digest with the destination's file.
+  if (typeof record.profile?.configSha256 !== "string" || !/^[0-9a-f]{64}$/.test(record.profile.configSha256))
+    fail(`seat checkpoint profile.configSha256 is not a sha256 digest: ${JSON.stringify(record.profile?.configSha256)}`);
   const session = record.session;
   if (!session || typeof session !== "object")
     fail("seat checkpoint record has no session block");
@@ -503,7 +507,8 @@ export function assertSeatCheckpointIdentity(record: SeatCheckpoint, admission: 
   // could run the seat under the recorded revision even if an operator consented; the manager
   // re-digests the same file and refuses drift on its own. A flag that admitted here and was
   // refused there would be consent that changes no outcome, so the refusal names the remedy.
-  if (current !== undefined && current !== record.profile.configSha256)
+  // Like the manager, it takes the current shipped persona for an older one that an update replaced.
+  if (current !== undefined && current !== record.profile.configSha256 && !shippedPersonaReplaced(record.profile.configSha256, current))
     fail(`checkpoint identity: this destination's profile revision is ${current}, the checkpoint was cut at ${record.profile.configSha256}; restore the launch config to its recorded revision, then resume`);
 }
 

@@ -6,9 +6,15 @@
  * Run: pnpm smoke:claude-command-frames
  * Graded: node scripts/mutation-proof.mjs --config extensions/connector-claude-code/smoke/mutations/command-frames.json
  */
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { SKILL_VIEW_FORMAT } from "@cotal-ai/core/agent-selection";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import type { CommandFeed } from "../src/command-feed.js";
 import { MAX_LINE_BYTES, parseModFrame } from "../src/command-frames.js";
+import { terminalSkills } from "../src/terminal-skills.js";
 
 const { check, finish } = createSuite();
 const ID = "abcdefghijklmnopqrstuvwxyz";
@@ -199,6 +205,57 @@ refuses("a policy answer with no session", { id: ID, op: "policy", effective: {}
 refuses("a rename started answer whose session is not a session id", { id: ID, op: "rename", outcome: "started", session: "sdk-session" });
 refuses("a rename answer carrying the title back", { id: ID, op: "rename", outcome: "started", session: SESSION, title: "x" });
 
-check("ran 45 accepted and 88 refused frames", accepted === 45 && refused === 88, { accepted, refused });
+const twice = { name: "twice:two", source: "plugin", ambiguous: true };
+accepts("a skills answer with a skill of two plugins of one name", { id: ID, op: "skills", skills: [twice] });
+refuses("a skills answer whose ambiguous skill names a plugin", { id: ID, op: "skills", skills: [{ ...twice, plugin: "twice" }] });
+
+check("ran 46 accepted and 89 refused frames", accepted === 46 && refused === 89, { accepted, refused });
 console.log(`command-frames.smoke: ${accepted} accepted, ${refused} refused`);
+
+/** An agent whose list just got the skill "beta", and what it reports after Claude Code answered the reloads. */
+async function reported(before: (dir: string) => void, reload: () => object) {
+  const root = mkdtempSync(join(tmpdir(), "cotal-terminal-skills-"));
+  const dir = join(root, "seat"), path = join(root, "store", "beta");
+  mkdirSync(join(dir, "plugins"), { recursive: true });
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, "SKILL.md"), "---\nname: beta\ndescription: Beta\n---\n");
+  const beta = { package: "pkg-b", version: "1.0.0", checksum: "b", name: "beta", description: "Beta", path };
+  writeFileSync(join(dir, "view.json"), JSON.stringify({ format: SKILL_VIEW_FORMAT, revision: 1, store: join(root, "store"), skills: [beta] }));
+  before(dir);
+  const feed = {
+    claudeVersion: () => "2.1.358", awaiting: () => false,
+    async request(ask: { op: string; reload?: true }) {
+      if (ask.op === "state") return { id: ID, op: "state", running: false, turns: 0, session: SESSION };
+      return { id: ID, ...(ask.reload ? reload() : LISTED) };
+    },
+  } as unknown as CommandFeed;
+  const sync = terminalSkills({ COTAL_SKILLS_DIR: dir, COTAL_SKILLS_REVISION: "0" }, feed, () => true)!;
+  await sync.settle();
+  const report = JSON.parse(readFileSync(join(dir, "report.json"), "utf8"));
+  return { root, dir, report };
+}
+const LISTED = { op: "skills", skills: [{ name: "pkg-b:beta", source: "plugin", plugin: "pkg-b" }] };
+
+// A reload that failed, and whose undoing was not confirmed either, may have left the new skill in
+// Claude Code. The agent's own report must not call that skill the person's.
+let reloads = 0;
+const unsure = await reported(() => {}, () => ({ op: "error", reason: ++reloads === 1 ? "The reload timed out." : "Claude Code is not idle." }));
+rmSync(unsure.root, { force: true, recursive: true });
+check("a skill left by an unconfirmed reload is not reported as the person's",
+  reloads === 2 && unsure.report.state === "failed" && unsure.report.skills.length === 1 && unsure.report.skills[0].name === "beta" && unsure.report.skills[0].from !== "other", unsure.report);
+
+// Windows does not remove a folder that is in use. Here a folder that may not be written stands in for one.
+if (process.platform === "win32" || process.getuid?.() === 0) console.log("SKIP  the folder that cannot be removed: Windows and root remove a folder without write permission");
+else {
+  const held = await reported((dir) => {
+    mkdirSync(join(dir, "plugins", "pkg-a"));
+    writeFileSync(join(dir, "plugins", "pkg-a", "open"), "");
+    chmodSync(join(dir, "plugins", "pkg-a"), 0o500);
+  }, () => LISTED);
+  const kept = readdirSync(held.dir).filter((name) => name.startsWith(".plugins-")).map((name) => join(held.dir, name, "previous", "pkg-a")).filter((path) => existsSync(path));
+  for (const path of kept) chmodSync(path, 0o700);
+  rmSync(held.root, { force: true, recursive: true });
+  check("a confirmed change stands when the earlier folder cannot be removed",
+    kept.length === 1 && held.report.state === "listed" && held.report.applied === 1, { kept: kept.length, ...held.report });
+}
 finish();

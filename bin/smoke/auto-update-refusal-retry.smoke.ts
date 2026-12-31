@@ -33,6 +33,7 @@ interface AttemptRecord {
   result: string;
   next: number;
   deferred?: string;
+  checkRefusal?: string;
 }
 
 interface ObservedFields {
@@ -172,7 +173,7 @@ const LABELS = {
   refusalSecond: "second deterministic refusal counts as two failures and backs off at least one day without deferring",
   workflowWait: "control: a real workflow wait still retries at 60 seconds without counting a failure",
   ordinaryFailure: "control: an ordinary non-deferred failure backs off one hour then one day",
-  refusalReason: "the counted refusal records the updater's fixed sentence, not a wait for agents",
+  refusalReason: "the counted refusal records the preflight check, not a wait for agents",
   manualRun: "a manual update refused the same way leaves the attempt record as it was",
   ancestorVersion: "a refusal before the preflight marker is recorded under the release it was scheduled for",
   ancestorSecond: "that refusal counts again on the next attempt and backs off at least one day",
@@ -223,7 +224,8 @@ try {
         );
         check(
           LABELS.refusalReason,
-          first.attempt.result === "Automatic updater ended before completing" && !first.attempt.result.includes("waiting for agents"),
+          first.attempt.result === "Automatic updater ended before completing" &&
+            /^(?:update preflight|the running Manager check) stopped the update(?: \(SCHEMA_INVALID\))?; see update-attempt\.log$/.test(first.attempt.checkRefusal ?? ""),
           obs1,
         );
       }
@@ -461,7 +463,8 @@ try {
     process.env.HOME = wfHome;
     process.env.XDG_CONFIG_HOME = wfXdg;
     seedCheck(wfCotal, "99.0.0");
-    writeAttempt(wfCotal, { version: "99.0.0", failures: 0, result: "due", next: 0 });
+    writeAttempt(wfCotal, { version: "99.0.0", failures: 0, result: "config folder protection refused: repair it", next: 0,
+      checkRefusal: "config folder protection stopped the update; see update-attempt.log" });
     const waitReason = workflowUpdateWait("alpha", "run-1");
     try {
       const wf = await runDetachedTick(wfCotal, BIN, {
@@ -476,6 +479,7 @@ try {
         check(
           LABELS.workflowWait,
           isWorkflowUpdateWait(wf.attempt.result)
+            && wf.attempt.checkRefusal === undefined
             && wf.attempt.failures === 0
             && delta >= 30_000
             && delta <= 90_000,

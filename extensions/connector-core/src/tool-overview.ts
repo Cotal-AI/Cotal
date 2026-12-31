@@ -1,4 +1,4 @@
-import type { PresenceStatus } from "@cotal-ai/core";
+import type { AgentCard, PresenceStatus } from "@cotal-ai/core";
 import { z } from "zod";
 import type { MeshAgent } from "./agent.js";
 import { presenceLiveness } from "./orientation.js";
@@ -14,6 +14,10 @@ export interface OverviewPresence {
   name: string;
   status: PresenceStatus;
   activity?: string;
+  /** Its instance ID. It finds the participant too, and is shown only when several share the name. */
+  id?: string;
+  /** What the participant is when it is not an agent. */
+  kind?: "chat session" | "endpoint";
 }
 
 function speechLine(text: string, limit: number): string {
@@ -23,25 +27,32 @@ function speechLine(text: string, limit: number): string {
 }
 
 function peerLine(peer: OverviewPresence, detail: boolean): string {
-  const name = speechLine(peer.name, detail ? 80 : 24) || "Unnamed agent";
+  const name = `${speechLine(peer.name, detail ? 80 : 24) || "Unnamed agent"}${peer.kind ? ` (${peer.kind})` : ""}`;
   const activity = speechLine(peer.activity ?? "", detail ? 120 : 30);
   const status = peer.status === "working" ? "working, progress unknown" : peer.status;
   return `${name}: ${status}${activity ? `. ${activity}` : ""}`;
 }
 
+const counted = (n: number, what: string): string => `${n} ${what}${n === 1 ? "" : "s"}`;
+
 function presenceLines(peers: readonly OverviewPresence[], agent?: string, live = true): string[] {
   const present = peers.filter((peer) => peer.status !== "offline");
   const lastKnown = live ? "" : "Presence is last known. ";
   if (agent === undefined) {
-    return [`${lastKnown}${present.length} ${present.length === 1 ? "agent" : "agents"} present.`,
-      ...present.slice(0, MAX_PEERS).map((peer) => peerLine(peer, false))];
+    const shown = present.filter((peer) => peer.kind !== "endpoint"), chats = shown.filter((peer) => peer.kind !== undefined).length;
+    return [`${lastKnown}${counted(shown.length - chats, "agent")}${chats ? ` and ${counted(chats, "chat session")}` : ""} present.`,
+      ...shown.slice(0, MAX_PEERS).map((peer) => peerLine(peer, false))];
   }
   const target = agent.toLowerCase();
-  const matches = (rows: readonly OverviewPresence[]) => rows.filter((peer) => peer.name.trim().toLowerCase() === target);
-  const found = matches(present);
-  const candidates = found.length ? found : matches(peers);
+  const named = (rows: readonly OverviewPresence[]) => rows.filter((peer) => peer.name.trim().toLowerCase() === target);
+  // An exact instance ID goes first, also of someone who left. Then the name, among those present before the others.
+  const candidates = [peers.filter((peer) => peer.id === agent), named(present), named(peers)].find((rows) => rows.length) ?? [];
   const name = speechLine(agent, 80);
-  if (candidates.length > 1) return [`${lastKnown}More than one agent is named ${name}.`];
+  if (candidates.length > 1) {
+    if (!candidates.every((peer) => peer.id)) return [`${lastKnown}More than one participant is named ${name}.`];
+    return [`${lastKnown}${candidates.length} participants are named ${name}. Use an instance ID to check one.`,
+      ...candidates.slice(0, MAX_PEERS).map((peer) => `${peerLine(peer, false)} [${speechLine(peer.id!, 200)}]`)];
+  }
   if (!candidates[0]) return [live ? `No agent named ${name} is present.` : `No last-known presence for ${name}.`];
   return [`${lastKnown}${peerLine(candidates[0], true)}`];
 }
@@ -74,9 +85,13 @@ function inboxLines(agent: MeshAgent): { counts: string[]; previews: string[] } 
   return { counts, previews };
 }
 
+/** A person's `cotal chat` registers as an endpoint and says so in its card. */
+const kindOf = (card: AgentCard): OverviewPresence["kind"] =>
+  card.kind === "agent" ? undefined : card.meta?.sessionKind === "chat" ? "chat session" : "endpoint";
+
 async function connectedOverview(agent: MeshAgent, target?: string): Promise<string> {
   const read = await agent.readRoster();
-  const peers = read.roster.filter((peer) => peer.card.kind === "agent").map((peer) => ({ name: peer.card.name, status: peer.status, activity: peer.activity }));
+  const peers = read.roster.map(({ card, status, activity }) => ({ id: card.id, name: card.name, status, activity, kind: kindOf(card) }));
   const presence = presenceLines(peers, target, agent.connected && presenceLiveness(agent, read).live);
   if (target !== undefined) return presence.join("\n");
   const { counts, previews } = inboxLines(agent);
@@ -94,8 +109,8 @@ export const overviewToolSpec: CotalToolSpecDecl = {
   name: OVERVIEW,
   title: "Cotal: short mesh overview",
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-  description: "Summarize who is present and what is waiting in the current inbox, without clearing messages or taking role requests. Use agent to check one agent's presence and activity. In focus mode the summary does not count channel posts.",
-  schema: { agent: z.string().trim().min(1).optional().describe("Display name of the agent to check. Omit to summarize the mesh.") },
+  description: "Summarize who is present and what is waiting in the current inbox, without clearing messages or taking role requests. Use agent to check one participant's presence and activity. In focus mode the summary does not count channel posts.",
+  schema: { agent: z.string().trim().min(1).optional().describe("Display name or instance ID of the participant to check. Omit to summarize the mesh.") },
   async run(agent, _config, args: { agent?: string }) {
     return ok(await connectedOverview(agent, args.agent));
   },

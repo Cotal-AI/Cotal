@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { UPDATE_HANDOFF_TIMEOUT, WINDOWS_HELPER_DRAIN_MS, windowsHelperEnd, windowsHelperLeft } from "./update-handoff-limit.js";
+import { handoffAttemptResult, windowsUpdaterExitResult } from "./update-handoff-attempt.js";
 
 const home = process.argv[3];
 if (process.platform !== "win32" || !home || !isAbsolute(home)) throw new Error("Windows automatic helper needs its exact recorded home");
@@ -21,11 +22,13 @@ let launched = false, done = false, drained = false, drainAttempted = false;
 class LateAdmission extends Error {}
 // The updater did not exit by the helper's end: the attempt counts as timed out, as a late admission does.
 class HelperTimeout extends Error {}
+class UpdaterExit extends Error { constructor(readonly code: number) { super(`updater exited with ${code}; inspect update-attempt.log`); } }
 const failed = (error: unknown) => {
   const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
   const result = error instanceof HelperTimeout || error instanceof LateAdmission ? UPDATE_HANDOFF_TIMEOUT
     : `Windows automatic update refused: ${error instanceof Error ? error.message : String(error)}; retrying automatically`;
-  writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, failures: Math.max(attempt.failures ?? 0, custody.receipt.failures + 1), result, next: Date.now() + UPDATE_HOUR_MS })}\n`);
+  const outcome = error instanceof UpdaterExit ? windowsUpdaterExitResult(attempt, error.code) : handoffAttemptResult(attempt, result, false);
+  writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...outcome, failures: Math.max(attempt.failures ?? 0, custody.receipt.failures + 1), next: Date.now() + UPDATE_HOUR_MS })}\n`);
   process.exitCode = 1;
 };
 try {
@@ -37,7 +40,7 @@ try {
   process.env.npm_config_prefix = prefix;
   if (!readUpdateSettings().auto || process.env.COTAL_NO_UPDATE_CHECK === "1") {
     const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
-    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, result: "automatic updates disabled before Windows handoff", next: Date.now() + UPDATE_HOUR_MS })}\n`);
+    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, checkRefusal: undefined, result: "automatic updates disabled before Windows handoff", next: Date.now() + UPDATE_HOUR_MS })}\n`);
     done = true; drained = true;
   } else {
     // One monotonic end, fixed now from what the receipt's own deadline leaves. The time left to it is
@@ -59,7 +62,7 @@ try {
     if (native.drain(WINDOWS_HELPER_DRAIN_MS) !== "drained") throw new Error("Windows updater descendants did not drain by the custody deadline");
     drained = true;
     if (code === undefined) throw new HelperTimeout();
-    if (code !== 0) throw new Error(`updater exited with ${code}; inspect update-attempt.log`);
+    if (code !== 0) throw new UpdaterExit(code);
     done = true;
     custody.complete(true);
     await activation.activate();

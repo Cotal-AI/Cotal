@@ -15,6 +15,8 @@ import type { UserTokenIssuer } from "./issuer.js";
 import type { ServiceHostGranter, ServiceHostRequest, ServiceHostResult, ServiceProposalTombstoneView, ServiceProposalView } from "./service-host-contract.js";
 import { serviceRegisterHostRequest, type ServiceHostOperations, type ServiceServeOperation, type ServiceServeResult } from "./service-host-ops.js";
 import { serviceHostOperationId } from "./service-host-kernel.js";
+import type { ServiceRequestAdmission } from "./service-request-admission.js";
+import type { ValidatedUserToken } from "./token.js";
 
 export const SERVICE_ENDPOINT_AUTHORITY_PATH = "/service-endpoint-authority";
 /** The authenticated host route: an owner's decisions and reads with a fresh IdP proof on either
@@ -23,7 +25,7 @@ export const SERVICE_ENDPOINT_HOST_PATH = "/service-endpoint-host";
 
 /** The host operations only an operator grants: a name binding, a non-owner revoke and the restore
  *  controls. Everything else is the owner's, scoped by the engine to that owner's own rows. */
-const OPERATOR_HOST_OPERATIONS: ReadonlySet<string> = new Set(["name-bind", "quarantine-restored", "admission-open"]);
+const OPERATOR_HOST_OPERATIONS: ReadonlySet<string> = new Set(["name-bind", "name-claim-scope", "quarantine-restored", "admission-open"]);
 
 /** The granter the route passes for one request shape: the proved owner for owner operations, the
  *  capability holder (named by the proved subject for audit) for operator operations. A revoke is
@@ -38,7 +40,22 @@ export function serviceHostGranterFor(request: { operation: unknown; input: unkn
 
 /** What one face serves: the receiver's own account and space, the engine its plane opened, and
  *  the issuer that signs serving material once the engine has fixed its bounds. */
-export interface ServiceAuthorityDoor { space: string; accountPublicKey: string; engine: ServiceHostOperations; material?: ServiceMaterialIssuer }
+export interface ServiceAuthorityDoor { space: string; accountPublicKey: string; engine: ServiceHostOperations; material?: ServiceMaterialIssuer; admitRequest?: ServiceRequestAdmission }
+
+/** Private arm of the existing authority door. A service bearer supplies the entire selector. */
+export async function answerServiceRequestAdmission(door: ServiceAuthorityDoor, subject: string, token: ValidatedUserToken): Promise<ServiceAuthorityReply> {
+  if (!door.admitRequest) return { status: 422, body: { error: "unsupported" } };
+  const witness = token.act.service?.witness;
+  const refused = { status: 403, body: { decision: "refused", subject } };
+  if (token.act.view !== "service-endpoint" || token.act.service?.duty !== "serve" || !witness ||
+      witness.space !== door.space || witness.accountPublicKey !== door.accountPublicKey) return refused;
+  try {
+    return { status: 200, body: { decision: await door.admitRequest(subject, witness, token), subject } };
+  } catch (error) {
+    if (error instanceof EpEnvelopeError && (error.code === "permission-denied" || error.code === "expired")) return refused;
+    return { status: 503, body: { error: "unavailable" } };
+  }
+}
 /** Signs the access bearer and renewal proof of a current registration; it checks nothing else. */
 interface ServiceMaterialIssuer {
   issueServiceAccess(claims: { witness: ServiceRegistrationWitness; expiresAt: number }): Promise<string>;
@@ -149,7 +166,7 @@ const STATUS: Record<string, number> = {
   unauthenticated: 401, "proof-mismatch": 401, "rate-limited": 429, "resource-exhausted": 429,
   conflict: 409, "selector-pending": 409, "selector-bound": 409, expired: 409, "proposal-refused": 409, "proposal-expired": 409, "approval-revoked": 409,
   "approval-mismatch": 409, "registration-active": 409, "registration-pending": 409, "stale-witness": 409, "root-revoked": 409,
-  "bad-request": 422, "closure-invalid": 422, "unsupported-runtime": 422, unsupported: 422,
+  "bad-request": 422, "closure-invalid": 422, "registration-too-large": 422, "unsupported-runtime": 422, unsupported: 422,
 };
 
 const echoOf = (r: ServiceAuthorityRequest): Echo =>
@@ -167,6 +184,15 @@ const unknown = (detail: string): ServiceAuthorityReply =>
 /** The caller one verified proof establishes: an IdP owner, or a service renewal or access proof
  *  whose signed witness the face checked. A service proof is never owner authority. */
 export type ServiceAuthorityCaller = { kind: "idp"; owner: string } | { kind: "service"; witness: ServiceRegistrationWitness };
+
+/** Whether the effect credential of a registration with `count` contract artifacts exceeds the
+ *  broker's credential size limit. Logs the size when it does. */
+async function registrationTooLarge(door: ServiceAuthorityDoor, request: Parameters<ServiceHostOperations["oversizedRegistrationEffectBytes"]>[0], count: number, operationId: string): Promise<boolean> {
+  const oversized = await door.engine.oversizedRegistrationEffectBytes(request, operationId);
+  if (oversized === undefined) return false;
+  console.error(`auth-service: the effect credential for ${count} contract artifacts is ${oversized} bytes and exceeds the broker credential size limit.`);
+  return true;
+}
 
 /** Answer one parsed request for its verified caller. The face has already checked the account,
  *  space and the proof matrix; for a service proof it checked the signature and that the proof
@@ -210,10 +236,11 @@ export async function answerServiceAuthority(door: ServiceAuthorityDoor, request
   }
 
   if (request.operation === "register") {
+    const requestId = engineRequestId("register", request.requestId), operationId = serviceHostOperationId(door.space, requestId);
+    if (await registrationTooLarge(door, request, request.registration.contractArtifacts.length, operationId)) return deny("registration-too-large");
     let compiled: ReturnType<typeof compileServiceRegistration>;
     try { compiled = compileServiceRegistration(request.registration); }
     catch (e) { if (e instanceof ServiceRegistrationRefusal) return deny(e.reason); throw e; }
-    const requestId = engineRequestId("register", request.requestId), operationId = serviceHostOperationId(door.space, requestId);
     const requestDigest = serviceAuthorityRequestDigest(request);
     // Past approval the owner's assignment decides: its registration phase writes an intent and
     // runs the native registration. Before it, the proposal phase admits or replays the proposal.

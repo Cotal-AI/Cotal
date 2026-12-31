@@ -66,7 +66,7 @@ function isPlacementPair(v: unknown): v is { endpoint: string; instanceId: strin
  */
 const INLINE_STRINGS = ["role", "model", "variant", "description"] as const;
 
-const INLINE_LISTS = ["subscribe", "allowSubscribe", "allowPublish", "capabilities"] as const;
+const INLINE_LISTS = ["subscribe", "allowSubscribe", "allowPublish", "capabilities", "tags"] as const;
 
 const INLINE_KEYS: readonly string[] = ["name", "prompt", ...INLINE_STRINGS, ...INLINE_LISTS, "endpoints", "save"];
 

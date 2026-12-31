@@ -36,8 +36,9 @@ import nacl from "tweetnacl";
 import { assertUserInboxConnId, calloutReaderId, decodeNatsJwt, MANAGER_START_PAYLOAD_FLOOR, nativeNkeySigner, newIdentity, principalKey, principalTags, token } from "@cotal-ai/core";
 import type { JWTVerifyGetKey, CryptoKey } from "jose";
 import { expiredBearerPrincipal, validateUserToken, type ValidatedUserToken } from "./token.js";
-import { ConnectLimiter, ConnectRateLimited } from "./connect-limit.js";
-import { SESSION_EXP, ENDPOINT_CALLER_EXP, ENDPOINT_CALLER_RECHECK, PERMISSION_FINALIZE, PLUGIN_CHANNEL_RECHECK } from "./permissions.js";
+import { ConnectLimiter, ConnectRateLimited, type ConnectSource } from "./connect-limit.js";
+import { IssuanceFenced } from "./release-policy.js";
+import { SESSION_EXP, ENDPOINT_CALLER_EXP, ENDPOINT_CALLER_RECHECK, MEDIATED_ARTIFACT_ADMISSION, MEDIATED_CHANNEL_ADMISSION, MEDIATED_CHANNEL_RECHECK, MEDIATED_MANAGER_ADMISSION, NATIVE_GRANTED_GENERATION, PERMISSION_FINALIZE, PLUGIN_CHANNEL_RECHECK } from "./permissions.js";
 import type { NativeIssuanceRecorder } from "./native-issuance.js";
 import { assertNativeServiceCalloutAuthority, issueNativeServiceCallout, type NativeServiceCalloutAuthority } from "./native-service-callout.js";
 import type { ServiceKeys } from "./store.js";
@@ -94,7 +95,7 @@ export const CALLOUT_TIMEOUT_REASON = "timeout: the auth callout could not answe
 /** Taken off the broker's auth timeout so a timeout denial still reaches the broker in time. */
 const DEADLINE_MARGIN_MS = 250;
 
-/** Per-service callout limits. Every field is optional and has a default. */
+/** Per-service callout limits. */
 export interface AuthCalloutLimits {
   /** The broker's `authorization { timeout }`, in milliseconds. Set it to the broker's value: a
    *  request not answered 250 ms before it gets a signed timeout denial. Default 2000, the
@@ -110,6 +111,8 @@ export interface AuthCalloutLimits {
    *  that limit. A minted response over the bound gets a signed denial instead, since the broker would
    *  drop it and the client time out. Default {@link CALLOUT_RESPONSE_MAX_BYTES}. */
   maxResponseBytes?: number;
+  /** When set, every signed answer expires this many milliseconds after arrival, rounded up to seconds. */
+  responseDeadlineMs?: number;
 }
 
 /** The default bound on a sealed callout response: 263,168 bytes, the smallest `max_payload` a
@@ -117,8 +120,8 @@ export interface AuthCalloutLimits {
 export const CALLOUT_RESPONSE_MAX_BYTES = MANAGER_START_PAYLOAD_FLOOR;
 
 /** Resolve limits against their defaults. Throws on a value out of range. */
-export function calloutLimits(limits: AuthCalloutLimits = {}): Required<AuthCalloutLimits> {
-  const { authTimeoutMs = 2000, maxInFlight = 32, slowMs = 500, maxResponseBytes = CALLOUT_RESPONSE_MAX_BYTES } = limits;
+export function calloutLimits(limits: AuthCalloutLimits = {}): Required<Omit<AuthCalloutLimits, "responseDeadlineMs">> & Pick<AuthCalloutLimits, "responseDeadlineMs"> {
+  const { authTimeoutMs = 2000, maxInFlight = 32, slowMs = 500, maxResponseBytes = CALLOUT_RESPONSE_MAX_BYTES, responseDeadlineMs } = limits;
   if (!Number.isSafeInteger(authTimeoutMs) || authTimeoutMs < 2 * DEADLINE_MARGIN_MS)
     throw new Error(`auth callout: authTimeoutMs must be a whole number of milliseconds of at least ${2 * DEADLINE_MARGIN_MS}, got ${authTimeoutMs}`);
   if (!Number.isSafeInteger(maxInFlight) || maxInFlight < 1)
@@ -127,7 +130,9 @@ export function calloutLimits(limits: AuthCalloutLimits = {}): Required<AuthCall
     throw new Error(`auth callout: slowMs must be a positive whole number of milliseconds, got ${slowMs}`);
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1)
     throw new Error(`auth callout: maxResponseBytes must be a positive whole number, got ${maxResponseBytes}`);
-  return { authTimeoutMs, maxInFlight, slowMs, maxResponseBytes };
+  if (responseDeadlineMs !== undefined && (!Number.isSafeInteger(responseDeadlineMs) || responseDeadlineMs < authTimeoutMs))
+    throw new Error(`auth callout: responseDeadlineMs must be a whole number of milliseconds of at least authTimeoutMs (${authTimeoutMs}), got ${responseDeadlineMs}`);
+  return { authTimeoutMs, maxInFlight, slowMs, maxResponseBytes, ...(responseDeadlineMs === undefined ? {} : { responseDeadlineMs }) };
 }
 
 // The auth account is a quarantine: no JetStream, unlimited conns (every callout-mode connect
@@ -338,6 +343,7 @@ interface Callout {
   startedAt?: number;
   /** Unix seconds, for the native service path. */
   admittedAt: number;
+  responseExpiresAt?: number;
   deadline?: ReturnType<typeof setTimeout>;
   answered: boolean;
   phase: CalloutPhase | "queue";
@@ -418,7 +424,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       fromPublic(c.req.server_id.id),
       responseSigner,
       { ...data, issuer_account: opts.authAccount.pub },
-      { algorithm: Algorithms.v2 },
+      { algorithm: Algorithms.v2, ...(c.responseExpiresAt === undefined ? {} : { exp: c.responseExpiresAt }) },
     );
     const sealed = sealXkv1(enc(resp), c.sharedKey);
     const bound = responseBound(limits.maxResponseBytes, nc.info?.max_payload);
@@ -476,6 +482,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
 
   /** Authenticate a request as it arrives. Shape violations get NO response. */
   function admit(msg: CalloutMsg, arrivedAt: number): Callout | undefined {
+    const responseExpiresAt = limits.responseDeadlineMs === undefined ? undefined : Math.ceil((Date.now() + limits.responseDeadlineMs) / 1000);
     const serverXkey = msg.headers?.get(SERVER_XKEY_HEADER);
     if (!serverXkey) {
       log("auth callout: dropped an UNSEALED request (no Nats-Server-Xkey header) - check the account xkey config");
@@ -525,6 +532,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       id: req.user_nkey,
       arrivedAt, queuedAt,
       admittedAt: Math.floor(Date.now() / 1000),
+      responseExpiresAt,
       answered: false,
       phase: "queue",
       ms: { verify: queuedAt - arrivedAt, ledger: 0, policy: 0, sign: 0 },
@@ -534,6 +542,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
   // ---- validate the bearer; failures are authenticated denials (signed error response) ----
   async function work(c: Callout): Promise<void> {
     const { req } = c, preparedPermissions = new PermissionFinalizer();
+    let charged: ConnectSource | undefined;
     try {
       const bearer = req.connect_opts?.auth_token;
       let validated: ValidatedUserToken;
@@ -559,7 +568,9 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       c.owner = validated.owner;
       c.actor = validated.act.actor;
       // Before any ledger read or issuance write: a reconnect loop stops here once it is limited.
+      limiter.checkFence({ owner: validated.owner, actor: validated.act.actor });
       limiter.take({ owner: validated.owner, actor: validated.act.actor });
+      charged = { owner: validated.owner, actor: validated.act.actor };
       // A linked bearer is admitted only by a link reader that names its agent ID. With no reader the
       // callout refuses every linked bearer, whatever its own authorizeActor would say.
       if (validated.act.agentUid !== undefined) await step(c, "ledger", () => admitLinkedBearer(opts.links, validated));
@@ -589,13 +600,16 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       // signed deny.
       const readerId = calloutReaderId(req.server_id.id, req.client_info?.id as number);
       const { [SESSION_EXP]: sessionExp, [ENDPOINT_CALLER_EXP]: endpointExp, [ENDPOINT_CALLER_RECHECK]: endpointRecheck,
-        [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck, ...perms } =
+        [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck, [MEDIATED_CHANNEL_ADMISSION]: mediatedChannels, [MEDIATED_CHANNEL_RECHECK]: liveChannelRecheck,
+        [MEDIATED_MANAGER_ADMISSION]: mediatedManagerIngress, [MEDIATED_ARTIFACT_ADMISSION]: mediatedArtifactIngress, [NATIVE_GRANTED_GENERATION]: generation, ...perms } =
         await step(c, "policy", () => preparePermissionRows(opts, preparedPermissions, validated, connId, readerId));
       // #2312: a session-caller connection carries EXACTLY the static arm's expiry, the grant's,
       // and only when the permission builder vouched for it from the live session row.
       const exp = validated.act.view === "session-caller" ? sessionExp : endpointExp === undefined ? validated.exp : Math.min(validated.exp, endpointExp as number);
       if (typeof exp === "number" && exp <= Math.floor(Date.now() / 1000)) throw new Error("callout: endpoint caller authority expired before signing");
       if (typeof exp !== "number" || !Number.isSafeInteger(exp)) throw new Error("callout: no bound expiry for this connection");
+      if ((mediatedManagerIngress === true || mediatedArtifactIngress === true) && (mediatedChannels !== true || typeof generation !== "string"))
+        throw new Error("Dedicated ingress requires an issued connection.");
       // Stamp the principal into the minted JWT so the live identity is recoverable server-side: the
       // connection's `user_nkey` is a per-connect ephemeral the SERVER generated, not the principal,
       // so CONNZ-based attribution (the membership feed, live eviction) needs owner+actor carried
@@ -616,14 +630,29 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
         return { userJwt: jwt, iat: signedIat(jwt) };
       });
       await step(c, "ledger", () => opts.recordIssuance({ userNkey: req.user_nkey, token: validated, connId, iat, exp,
+        ...(mediatedChannels === true ? { mediatedChannels } : {}),
+        ...(mediatedManagerIngress === true ? { mediatedManagerIngress } : {}),
+        ...(mediatedArtifactIngress === true ? { mediatedArtifactIngress } : {}),
+        ...(typeof generation === "string" ? { generation } : {}),
         connection: { serverId: req.server_id.id, cid: req.client_info!.id! },
       }));
-      const check = () => finalCheck(c, exp, pluginChannelRecheck, endpointRecheck);
+      const check = async () => {
+        if (mediatedChannels === true) {
+          if (typeof liveChannelRecheck !== "function") throw new Error("The mediated channel admission has no release check.");
+          await liveChannelRecheck();
+        }
+        await finalCheck(c, exp, pluginChannelRecheck, endpointRecheck);
+      };
       await step(c, "policy", () => preparedPermissions.release(check));
       await check();
       const sealed = await seal(c, { jwt: userJwt }); // local signing and sealing only; no broker await after the release gate
       send(c, sealed, "minted", "", () => opts.onMint?.({ jwt: userJwt, principal: key, exp }));
-    } catch (caught) { const e = await preparedPermissions.abort(caught);
+    } catch (caught) {
+      if (charged && caught instanceof IssuanceFenced) {
+        limiter.giveBack(charged);
+        limiter.fence(charged, caught.retryAfterSeconds);
+      }
+      const e = await preparedPermissions.abort(caught);
       if (e === ANSWERED || c.answered) return;
       const { reason, replied } = denialOf(e);
       try {
@@ -666,29 +695,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
 
   // Awaiting one ledger or issuer must not consume every other client's broker auth deadline, and
   // a request the broker will have given up on must not take a slot or the CPU from one it has not.
-  const pump = (async () => {
-    for await (const msg of sub) {
-      if (stopped) break;
-      const arrivedAt = performance.now();
-      const c = admit(msg, arrivedAt);
-      if (!c) continue;
-      const left = budgetMs - (performance.now() - arrivedAt);
-      c.deadline = setTimeout(() => {
-        const queued = queue.indexOf(c);
-        if (queued >= 0) queue.splice(queued, 1);
-        void refuse(c, "timeout", ` at=${c.phase}`);
-      }, left);
-      // While the oldest request still waiting for a slot has waited more than half the budget, the
-      // queue is not draining in time, and a new request is refused at once instead of joining it.
-      const waited = queue.length ? performance.now() - queue[0].queuedAt : 0;
-      if (waited > budgetMs / 2) {
-        void refuse(c, "shed", ` waited_ms=${Math.round(waited)} ahead=${running.size + queue.length}`);
-        continue;
-      }
-      queue.push(c);
-      drain();
-    }
-  })();
+  const pump = pumpCalloutRequests(sub, budgetMs, queue, running, () => stopped, admit, refuse, drain);
   // Requests admitted before the input ended are still answered: each finish starts the next queued.
   const done = Promise.race([pump, workerFailure]).finally(async () => {
     while (running.size || refusing.size) await Promise.all([...running, ...refusing]);
@@ -699,11 +706,54 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
   return { done, drain: () => drainCalloutSubscription(sub, done) };
 }
 
+async function pumpCalloutRequests(sub: AsyncIterable<CalloutMsg>, budgetMs: number, queue: Callout[], running: Set<Promise<void>>,
+  stopped: () => boolean, admit: (msg: CalloutMsg, arrivedAt: number) => Callout | undefined,
+  refuse: (c: Callout, outcome: "timeout" | "shed", extra: string) => void, drain: () => void): Promise<void> {
+  for await (const msg of sub) {
+    if (stopped()) break;
+    const arrivedAt = performance.now();
+    const c = admit(msg, arrivedAt);
+    if (!c) continue;
+    const left = budgetMs - (performance.now() - arrivedAt);
+    c.deadline = setTimeout(() => {
+      const queued = queue.indexOf(c);
+      if (queued >= 0) queue.splice(queued, 1);
+      refuse(c, "timeout", ` at=${c.phase}`);
+    }, left);
+    // Shed a new request when the queue has spent half of its oldest request's budget.
+    const waited = queue.length ? performance.now() - queue[0].queuedAt : 0;
+    if (waited > budgetMs / 2) {
+      refuse(c, "shed", ` waited_ms=${Math.round(waited)} ahead=${running.size + queue.length}`);
+      continue;
+    }
+    queue.push(c);
+    drain();
+  }
+}
+
 async function drainCalloutSubscription(sub: { drain?(): Promise<void> }, done: Promise<void>): Promise<void> {
   // Drain only this subscription. The full connection must still be able to send replies.
   if (!sub.drain) throw new Error("auth callout: this subscription does not support draining");
   await sub.drain();
   await done;
+}
+
+/** Withdraw the subscription while its reply transport is live, up to the shutdown budget. */
+export async function flushDrainingCallout(
+  service: { drain(): Promise<void> }, connection: { flush(): Promise<void> }, unavailable: Promise<unknown>,
+  timeoutMs: number, log: (line: string) => void, space: string,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const flushed = await Promise.race([
+      service.drain().then(() => connection.flush()).then(() => true),
+      unavailable.then(() => false),
+      new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+    if (!flushed) log(`auth callout for ${space} stopped before its replies finished draining`);
+  } catch {
+    log(`auth callout for ${space} could not drain before close`);
+  } finally { clearTimeout(timer); }
 }
 
 function sendTimeoutDenial(
@@ -748,6 +798,10 @@ async function admitLinkedBearer(links: LinkReader | undefined, t: ValidatedUser
  *  sealed reply leaves this service, so the reply holds a fixed sentence and only the callout's line
  *  keeps the cause. */
 function denialOf(e: unknown): { reason: string; replied: string } {
+  if (e instanceof IssuanceFenced) {
+    const reason = `FENCED retry-after ${e.retryAfterSeconds}s: An access change is in progress.`;
+    return { reason, replied: reason };
+  }
   if (e instanceof ConnectRateLimited) {
     const reason = `${e.code} retry-after ${e.retryAfterSeconds}s: ${e.message}`;
     return { reason, replied: reason };

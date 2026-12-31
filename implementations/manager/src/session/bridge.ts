@@ -205,9 +205,9 @@ export function serveSessionBridge(opts: ServeSessionBridgeOpts): SessionBridge 
   // The pty exit surfaces its reason, deferred through an opening/repaint snapshot so the caller
   // receives the final canonical screen before the distinct terminal reason.
   // The reason is ASKED FOR at exit rather than fixed at `process-exit`: when this manager stops a
-  // seat it also kills the pty, so this handler fires for a despawn too and used to report the
-  // despawn as the agent's own exit. The manager's own free-slot path then reported
-  // `target-despawn` to a session that had already ended, and the caller never saw it.
+  // seat it also kills the pty, so this handler fires for a despawn too. A fixed reason would report
+  // the despawn as the agent's own exit, and the `target-despawn` of the manager's free-slot path
+  // would come after the end, where the caller never sees it.
   const exitReason = opts.exitReason ?? (() => "process-exit" as const);
   let pendingExit = false;
   const offExit = session.onExit(() => {

@@ -134,6 +134,22 @@ const receive = (session: string, frame: { id: string; route: string; inline: { 
   return receipt("claim").ok && receipt("commit", { uuid: randomUUID() }).ok;
 };
 const wakeFor = (id: string) => `Cotal: a new message for connection_id ${id}. Read it with cotal_inbox.`;
+async function checkHeldAttention(
+  sender: Served, recipient: Served, senderId: string, recipientId: string, session: string, lines: string[],
+): Promise<void> {
+  await recipient.call("cotal_status", { connection_id: recipientId, attention: "open" });
+  await sender.call("cotal_send", { connection_id: senderId, channel: "general", text: "HELD_ATTENTION" });
+  const line = () => lines.find((row) => row.startsWith("Cotal inline delivery:") && row.includes("HELD_ATTENTION"));
+  check("an open conversation has an inline channel offer awaiting claim", await until(() => line() !== undefined));
+  const frame = JSON.parse(line()!.slice("Cotal inline delivery: ".length));
+  const attention = await recipient.call("cotal_status", { connection_id: recipientId, attention: "dnd" });
+  check("the conversation switches to do-not-disturb during the handoff", attention.includes("Attention: dnd"), attention);
+  const quiet = await recipient.call("cotal_channel_mode", { connection_id: recipientId, channel: "general", mode: "quiet" });
+  check("the conversation quiets the offered message's channel", quiet.includes("#general is now quiet"), quiet);
+  check("an active offer keeps its handoff through attention changes", receive(session, frame));
+  const inbox = await recipient.call("cotal_inbox", { connection_id: recipientId });
+  check("the confirmed handoff is not returned on a later inbox read", !inbox.includes("HELD_ATTENTION"), inbox);
+}
 const within = <T>(p: Promise<T>) => Promise.race([p, sleep(20_000).then(() => "running")]);
 const sandboxes: Array<{ root: string; sandbox: SmokeSandboxAnchor; up: boolean; port: number }> = [];
 const cotal = (s: { root: string; sandbox: SmokeSandboxAnchor }, ...args: string[]) => {
@@ -150,6 +166,7 @@ const hasToolLead = (instructions: string) =>
   /never the `cotal` command line\..*`cotal_connect` first.*show the approval link.*Never approve for them.*`cotal_overview`.*`cotal_roster`.*`cotal_wait` only when asked to listen\./.test(instructions.slice(0, 512));
 let forged: ReturnType<typeof createServer> | undefined;
 let complete = false;
+const recoveryCounts: number[] = [];
 try {
   const installed = plugin("plugin", true);
   for (const kind of ["open", "static"] as const) {
@@ -222,6 +239,50 @@ try {
     check("  and the native receipt claims and commits it", frame.id === idB && receive(sessionB, frame));
     check("A's reader is not woken by its own message", !readA.lines.some((l) => l.includes(marker)));
 
+    const large = `PREVIEW_${kind}_${"x".repeat(7_000)}`;
+    const secondLarge = `SECOND_PREVIEW_${kind}_${"x".repeat(7_000)}`;
+    const later = `SHORT_AFTER_PREVIEW_${kind}`;
+    await codeA.call("cotal_dm", { connection_id: idA, to: "claude_b", text: large });
+    check("a long message gives one inbox notice", await until(() => readB.lines.includes(wakeFor(idB))), readB.lines.join("\n"));
+    await codeA.call("cotal_dm", { connection_id: idA, to: "claude_b", text: secondLarge });
+    await codeA.call("cotal_dm", { connection_id: idA, to: "claude_b", text: later });
+    check("an unread preview leaves later short deliveries eligible for inline handoff",
+      await until(() => readB.lines.some((line) => line.startsWith("Cotal inline delivery:") && line.includes(later))), readB.lines.join("\n"));
+    const laterFrame = JSON.parse(readB.lines.find((line) => line.startsWith("Cotal inline delivery:") && line.includes(later))!.slice("Cotal inline delivery: ".length));
+    check("committing the short message keeps the long one for an inbox read", receive(sessionB, laterFrame));
+    const unread = await codeB.call("cotal_inbox", { connection_id: idB });
+    check("the inbox returns both long messages, which got one notice", unread.includes(large) && unread.includes(secondLarge) && !unread.includes(later) &&
+      readB.lines.filter((line) => line === wakeFor(idB)).length === 1, unread);
+
+    // A native reader heard the pull notice, but its turn finished without reading the inbox.
+    const notices = () => readB.lines.filter(line => line === wakeFor(idB)).length;
+    const baseline = notices();
+    const pending = `RECEIPT_ONLY_${kind}_${"y".repeat(7_000)}`;
+    await codeA.call("cotal_dm", { connection_id: idA, to: "claude_b", text: pending });
+    check("a new head gets its initial notice", await until(() => notices() === baseline + 1));
+    const receiptTurn = () => {
+      for (const hook_event_name of ["UserPromptSubmit", "Stop"])
+        run([HOOK], JSON.stringify({ hook_event_name, session_id: sessionB, transcript_path: join(dir, `${sessionB}.jsonl`), cwd: root }));
+    };
+    receiptTurn();
+    await until(() => notices() > baseline + 1, 2_500);
+    receiptTurn();
+    await sleep(350);
+    recoveryCounts.push(notices() - baseline - 1);
+    console.log(`receipt-only ${kind}: recovery notices=${recoveryCounts.at(-1)}`);
+    const recovered = await codeB.call("cotal_inbox", { connection_id: idB });
+    check("only the normal inbox read consumes the held item", recovered.split(pending).length === 2);
+    const empty = await codeB.call("cotal_inbox", { connection_id: idB });
+    check("the next inbox read does not repeat the held item", !empty.includes(pending));
+    const next = `NEXT_${pending}`;
+    const afterRead = notices();
+    await codeA.call("cotal_dm", { connection_id: idA, to: "claude_b", text: next });
+    check("the next head gets its own notice", await until(() => notices() === afterRead + 1));
+    receiptTurn();
+    check("the reminder follows the new head", await until(() => notices() === afterRead + 2, 2_500));
+    const resumed = await codeB.call("cotal_inbox", { connection_id: idB });
+    check("the new head is still delivered once", resumed.split(next).length === 2);
+
     // Channel selection: A joins and posts on its selected channel and cannot post beyond it.
     check("A joins its selected channel", /general/.test(await codeA.call("cotal_join", { connection_id: idA, channel: "general" })));
     check("B joins a channel its default grant allows", /general/.test(await codeB.call("cotal_join", { connection_id: idB, channel: "general" })));
@@ -231,6 +292,9 @@ try {
     const heard = await until(() => readB.lines.some((l) => l.includes(posted)), 5_000) ||
       (await codeB.call("cotal_inbox", { connection_id: idB })).includes(posted);
     check("B receives that post", heard, readB.lines.join("\n"));
+    const channelOffer = readB.lines.find((line) => line.startsWith("Cotal inline delivery:") && line.includes(posted));
+    if (channelOffer) receive(sessionB, JSON.parse(channelOffer.slice("Cotal inline delivery: ".length)));
+    await checkHeldAttention(codeA, codeB, idA, idB, sessionB, readB.lines);
     // An open mesh enforces no post ACL, so only the static mesh's broker refuses this.
     if (kind === "static") {
       const beyond = await codeA.call("cotal_send", { connection_id: idA, channel: "team.alpha", text: "BEYOND_SELECTION" });
@@ -360,6 +424,7 @@ try {
   unrecorded.p.stdin!.end();
   check("an uninstalled plugin's server closes cleanly", await within(unrecorded.exited) === 0);
   complete = true;
+  check("one ordinary wake per unread head after a read-free turn", recoveryCounts.length === 2 && recoveryCounts.every(n => n === 1), JSON.stringify(recoveryCounts));
   console.log(`CLAUDE LOCAL SERVER SMOKE PASSED (${pass} checks; signed-in acceptance is separate)`);
 } finally {
   forged?.close();

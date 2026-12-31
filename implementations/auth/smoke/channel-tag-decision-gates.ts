@@ -3,9 +3,8 @@ import { proposeTagSave } from "../src/channel-tag-save-records.js";
 import { recoverChannelTagEntries } from "../src/channel-tag-store.js";
 import { parseTagAssignment } from "../src/tag-store-records.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { agent, assertRefusedClause, decide, fixture, memberKey, person, pin, refusedDetail, reply, revision, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { agent, assertRefusedClause, decide, fixture, memberKey, nextRevision, person, pin, previousRevision, refusedDetail, reply, revision, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
 
-const previousRevision = "9007199254740992";
 const owner = person.id;
 const subject = { kind: "channel", id: "build" } as const;
 const decisionCap = "cap-2";
@@ -156,10 +155,19 @@ async function exactStale(broker: HostedAuthFixture, account: HostedAuthAccount)
     await scenario(broker, account, { policy: { revision: current, assignments: assignments(64) },
       evidence: { baseSupport: () => assert.fail("stale preempted base") } }, async (f) => { await terminal(f, { reason: "S" }, person, expected); });
   }
+  const wide = "9007199254740993";
+  await scenario(broker, account, {}, async (f) => {
+    await f.editPolicy({ revision: wide });
+    await terminal(f, { reason: "S", revision: wide }, person, "9007199254740992");
+  });
+  await scenario(broker, account, {}, async (f) => {
+    await f.editPolicy({ revision: wide });
+    await reachesG4(f, person, wide);
+  });
   await scenario(broker, account, {}, reachesG4);
   await scenario(broker, account, {}, async (f) => {
-    await terminal(f, { reason: "S", revision: "9007199254740994" }, person, revision, async () => {
-      await f.editPolicy({ revision: "9007199254740994" });
+    await terminal(f, { reason: "S", revision: nextRevision }, person, revision, async () => {
+      await f.editPolicy({ revision: nextRevision });
     });
   });
   await scenario(broker, account, { policy: { revision: previousRevision } }, async (f) => {
@@ -189,7 +197,7 @@ async function sameKey(broker: HostedAuthFixture, account: HostedAuthAccount) {
       retirement: () => false, historicalOwner: () => true, delegationFacts: () => assert.fail("no-op must not consult delegation"),
     } }, async (f) => {
       await terminal(f, { unchanged: true });
-      await f.editPolicy({ revision: "9007199254740994", assignments: [] });
+      await f.editPolicy({ revision: nextRevision, assignments: [] });
       const removed = await f.read();
       assert.deepEqual(await f.call(person, "observe", "observe-noop"), unchanged("observe-noop"));
       assert.deepEqual(await f.read(), removed);
@@ -253,8 +261,8 @@ async function blockerOrder(broker: HostedAuthFixture, account: HostedAuthAccoun
   await scenario(broker, account, { policy: { rules: [rule("01"), rule("02")] }, evidence: { delegationFacts: () => deniedDelegation, readRule: () => false } },
     async (f) => { await terminal(f, { reason: "R" }, person, previousRevision); });
   await scenario(broker, account, { policy: { rules: [rule("01")] }, evidence: { delegationFacts: () => deniedDelegation } }, async (f) => {
-    await terminal(f, { reason: "B", revision: "9007199254740994", blocker: { id: "02", incarnation: "rule-02" } }, person, revision,
-      async () => f.editPolicy({ revision: "9007199254740994", rules: [rule("02")] }));
+    await terminal(f, { reason: "B", revision: nextRevision, blocker: { id: "02", incarnation: "rule-02" } }, person, revision,
+      async () => f.editPolicy({ revision: nextRevision, rules: [rule("02")] }));
   });
 }
 
@@ -401,7 +409,7 @@ async function handoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
       evidence: { delegationFacts: () => deniedDelegation, readRule: () => readable } }, async (f) => {
       let handoffHead: Awaited<ReturnType<Fixture["read"]>> | undefined;
       f.beforeHandoff(async () => {
-        if (change === "delete") await f.editPolicyHere({ revision: "9007199254740994", rules: [rule("02")] });
+        if (change === "delete") await f.editPolicyHere({ revision: nextRevision, rules: [rule("02")] });
         if (change === "replace") await f.editPolicyHere({ rules: [rule("01", { incarnation: "replacement" }), rule("02")] });
         if (change === "unreadable") readable = false;
         handoffHead = await f.read();
@@ -410,7 +418,7 @@ async function handoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
       const selected = await terminal(f, { reason: "B", blocker: { id: "01", incarnation: "rule-01" }, application: expect }, person, revision, undefined,
         () => handoffHead);
       assert(handoffHead);
-      const policyEdit = change === "delete" ? { revision: "9007199254740994", rules: [rule("02")] }
+      const policyEdit = change === "delete" ? { revision: nextRevision, rules: [rule("02")] }
         : change === "replace" ? { rules: [rule("01", { incarnation: "replacement" }), rule("02")] } : undefined;
       assert.deepEqual(handoffHead, policyEdit ? { position: selected.position + 1, head: { ...selected.head,
         policy: { ...selected.head.policy as object, ...policyEdit } } } : selected);

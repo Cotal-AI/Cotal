@@ -1,4 +1,4 @@
-import { checkConversationApprovedSelection, type ConversationSelection } from "@cotal-ai/core";
+import { checkConversationApprovedSelection, type ChannelAccess, type ConversationSelection } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
 
 /** One thing a `cotal_connect` asked for that the opened connection does not hold. `asked` is the
@@ -10,15 +10,15 @@ export interface LeftOut {
   granted?: string;
 }
 
-/** What `asked` names that `config` does not hold. A channel is compared as the host returned it:
- *  a pattern is held only when the configuration lists that same pattern. The connect-time read set is
- *  empty for a conversation, so reading is judged by the read ACL. */
-export function leftOut(asked: ConversationSelection | undefined, config: AgentConfig): LeftOut[] {
+/** What the requested selection names outside the connection's known grants. */
+export function leftOut(asked: ConversationSelection | undefined, config: AgentConfig, current: ChannelAccess): LeftOut[] {
   if (!asked) return [];
   const items: LeftOut[] = [];
   for (const { channel, access } of asked.channels) {
-    if (!config.allowSubscribe.includes(channel)) items.push({ kind: "channel", name: channel, asked: access });
-    else if (access === "read-post" && !config.allowPublish.includes(channel)) items.push({ kind: "access", name: channel, asked: access, granted: "read" });
+    const read = current.state === "current" ? current.canRead(channel) : current.read.includes(channel);
+    const post = current.state === "current" ? current.canPost(channel) : current.post.includes(channel);
+    if (!read) items.push({ kind: "channel", name: channel, asked: access });
+    else if (access === "read-post" && !post) items.push({ kind: "access", name: channel, asked: access, granted: "read" });
   }
   const held = config.capabilities ?? [];
   for (const capability of asked.capabilities)

@@ -82,11 +82,11 @@ for (const [name, answer, reason] of [["permission-denied", refused("permission-
     finishDisconnect: async () => { throw new Error("Manager registration removal is unconfirmed"); },
   });
   const disconnect = await failing("disconnect");
-  assert.equal(disconnect.state, "removed-unfinished");
-  assert.equal(disconnect.message, "The old registration in team was removed, but disconnecting the space from this computer didn't finish. Choose Repair again to finish it.");
+  assert.deepEqual([disconnect.state, "left" in disconnect && disconnect.left], ["removed-unfinished", "disconnect"]);
+  assert.equal(disconnect.message, "The old registration in team was removed, but disconnecting the space from this computer didn't finish. Try again to finish it.");
   const start = await failing("start");
-  assert.equal(start.state, "removed-unfinished");
-  assert.equal(start.message, "The old registration in team was removed, but the agent host didn't start again. Choose Repair again to start it.");
+  assert.deepEqual([start.state, "left" in start && start.left], ["removed-unfinished", "start"]);
+  assert.equal(start.message, "The old registration in team was removed, but the space didn't start again. Try again to start it.");
   console.log("PASS removed then a failed finish: says it was removed and names what is left");
 }
 
@@ -102,5 +102,8 @@ for (const [name, answer, reason] of [["permission-denied", refused("permission-
   assert.equal(accountSteps(status([{ ...base, mode: "account", cloud: { state: "retrying", since: "x", reason: "refused" } }])).length, 0, "a retrying read is left to the service");
   const other = accountSteps(status([{ ...base, mode: "account" }, { ...base, idpUrl: "https://hack.cotal.ai/api/auth", mode: "sign-in-required" }]));
   assert.deepEqual(other.map(step => step.found), ["Sign in to hack.cotal.ai again to keep using this computer from your spaces."], "one step per account that needs it, named by host when the provider is not known");
-  console.log("PASS account step: removed and expired sign-ins need the person, a retrying read gets 0 steps");
+  const damaged = status([{ ...base, mode: "sign-in-required" }]) as { account: Record<string, unknown> };
+  damaged.account.unread = "Cotal couldn't read accounts.json.";
+  assert.deepEqual(accountSteps(damaged as never), [{ step: "account", outcome: "cannot", found: "Cotal couldn't read accounts.json." }], "no sign-in is asked for while none can be saved");
+  console.log("PASS account step: removed and expired sign-ins need the person, a retrying read gets 0 steps, and saved accounts that can't be read ask for no sign-in");
 }

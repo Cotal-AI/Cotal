@@ -648,6 +648,19 @@ const NOT_A_HANDLER_FIELD: Readonly<Record<string, string>> = {
   ok("a malformed inline persona is refused as L3049, naming what is wrong", wrong.length === 0, wrong);
   const caught = await run(`try { await spawn({ ${bad[0]![1]} }, { name: "helper" }); } catch (e) { }\n`, { runId: "o-inline-nojournal", handler: new SimHandler({}) });
   ok("and the refusal journals nothing", caught.journal.entries().length === 0, caught.journal.entries().map((e) => `${e.kind}:${e.name}`));
+
+  const tagged = await run(src(`${BASE}, tags: ["code"]`), { runId: "o-inline-tags", handler: spy(new SimHandler({})) });
+  const taggedRequest = capture.at(-1) as { inline?: { tags?: unknown } } | undefined;
+  const malformedTags = `${BASE}, tags: [1]`;
+  const refusal = await run(src(malformedTags), { runId: "o-inline-tags-bad", handler: spy(new SimHandler({})) })
+    .then(() => undefined, (e: unknown) => e as { code?: string; message?: string });
+  const before = capture.length;
+  const rejected = await run(`try { await spawn({ ${malformedTags} }, { name: "helper" }); } catch (e) { }\n`,
+    { runId: "o-inline-tags-nojournal", handler: spy(new SimHandler({})) });
+  ok("workflow tags reach the spawn handler; a list with a non-string never journals or dispatches",
+    JSON.stringify(taggedRequest?.inline?.tags) === '["code"]' && tagged.journal.entries().some(e => e.kind === "spawn") &&
+    refusal?.code === "L3049" && refusal.message?.includes("`tags` must be a list of strings") === true &&
+    capture.length === before && rejected.journal.entries().length === 0, refusal);
 }
 
 console.log(`options.smoke: ${pass} checks passed`);

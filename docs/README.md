@@ -194,7 +194,7 @@ A plugin that an embedder offers runs as a service endpoint. The five service pa
 |---|---|
 | [CLI reference](cli.mdx) | Global flags, output modes, space targeting, and command index. |
 | [Lifecycle commands](cli-startup.mdx) | `setup`, `up`, `down`, `space`, `use`, `backup`, `reset`, `update`, `ext`, `config`, and `doctor`. |
-| [Agent commands](cli-agents.mdx) | `spawn`, `ps`, `attach`, `input`, `stop`, `persona`, `team`, `models`, and `runtimes`. |
+| [Agent commands](cli-agents.mdx) | `spawn`, `ps`, `attach`, `input`, `stop`, `sleep`, `wake`, `persona`, `team`, `models`, and `runtimes`. |
 | [Messaging commands](cli-messaging.mdx) | `send`, `chat`, `channel`, `history`, `watch`, `who`, `whoami`, and `status`. |
 | [Endpoint commands](cli-endpoints.mdx) | `service`, `endpoint`, `describe`, and `invoke`. |
 | [Authentication](cli-auth.mdx) | `login`, `logout`, `trust`, `auth`, and `app-identity`. |
@@ -236,6 +236,7 @@ A plugin that an embedder offers runs as a service endpoint. The five service pa
 | Reference | Covers |
 |---|---|
 | [Agent files](agent-files.mdx) | `.cotal/agents/<name>.md` frontmatter fields, permissions, and persona body. |
+| [Skills and Operating Models](skills-and-operating-models.mdx) | Manage skill packages and choose what each agent offers. |
 | [Mesh manifest](manifest.mdx) | `cotal.yaml` fields and defaults. |
 | [Channel permissions](channels-and-permissions.mdx) | Channel read, publish, and subscription rules. |
 | [Configuration](config.mdx) | Workstation preferences, precedence, and environment variables. |

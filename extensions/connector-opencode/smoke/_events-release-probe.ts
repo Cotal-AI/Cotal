@@ -2,21 +2,21 @@
  * Subprocess probe for the opencode event-release smoke (events-release.smoke.ts). Never run
  * standalone.
  *
- * A SEPARATE PROCESS BECAUSE THE CLAIM IS ABOUT PROCESSES: `dispose` ends the process it runs in,
+ * A SEPARATE PROCESS BECAUSE THE CLAIM IS ABOUT PROCESSES: a stop ends the process it runs in,
  * so only a parent can see that it did and what it left on disk.
  *
  * The probe boots the real plugin against a tiny fake OpenCode HTTP server, drives one event so the
- * emitter binds and takes the lock, and then disposes.
+ * emitter binds and takes the lock, and then stops.
  */
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { bootPlugin } from "./_boot-plugin.js";
+import { bootPlugin, seatStop } from "./_boot-plugin.js";
 
 const auth = `Basic ${Buffer.from("opencode:test-secret").toString("base64")}`;
 const READY = process.env.REL_READY!;
-const DISPOSE = process.env.REL_DISPOSE!;
+const STOP = process.env.REL_STOP!;
 const SESSION = process.env.REL_SESSION ?? "ses_rel";
 const WS = process.env.COTAL_WORKSPACE_ROOT!;
 
@@ -68,9 +68,8 @@ await fire({ type: "message.part.updated", properties: { part: { sessionID: SESS
 for (let i = 0; i < 100 && locks(WS).length === 0; i++) await sleep(200);
 writeFileSync(READY, `${process.pid} :: ${JSON.stringify(locks(WS))}\n`);
 
-while (!existsSync(DISPOSE)) await sleep(50);
-await (hooks as unknown as { dispose?: () => Promise<void> }).dispose?.();
-// Reached only when `dispose` returned instead of ending the process. Held up, so the exit code the
-// parent grades can only have come from the dispose.
+while (!existsSync(STOP)) await sleep(50);
+seatStop(hooks)();
+// Held up, so the exit code the parent grades can only have come from the stop.
 setInterval(() => undefined, 1_000);
 setTimeout(() => process.exit(4), 120_000);

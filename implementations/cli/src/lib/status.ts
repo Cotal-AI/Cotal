@@ -4,8 +4,8 @@ import { extensionNames, materializeExtension } from "../ext-loader.js";
 import { findNatsServer, natsServerProblem } from "./nats-bin.js";
 import { displayCmd } from "./self-exec.js";
 import { serviceInstanceStore, serviceInstances } from "./service-instances.js";
-import { missingHarnessExecutables } from "./spawn-defaults.js";
-import { resolvedWindowsCodex } from "@cotal-ai/workspace";
+import { harnessPrograms } from "./spawn-defaults.js";
+import { DESKTOP_APPS, installedProviderPackage, resolvedWindowsCodex } from "@cotal-ai/workspace";
 import { cliVersion } from "./version.js";
 
 // Moved into `@cotal-ai/workspace` (stage 4); re-exported for the CLI's many importers.
@@ -83,12 +83,16 @@ export interface MachineStatus {
 }
 
 /** One installed connector's harness readiness: the executables it declares (`requires`), the ones
- *  of those not on PATH, and its declared setup provider (`undefined` when a manifest cached before
- *  setup refs were cannot say). */
+ *  of those that no program is there for, and its declared setup provider (`undefined` when a manifest
+ *  cached before setup refs were cannot say). */
 export interface HarnessStatus {
   name: string;
   requires: readonly string[];
   missing: string[];
+  /** The commands that aren't installed and that a launch runs from a desktop app instead, with the app's name. */
+  desktop: Record<string, string>;
+  /** Why Cotal can't tell whether a desktop app brings a missing one, in whole sentences. */
+  unread: string[];
   setup: ExtensionRef | null | undefined;
 }
 
@@ -106,18 +110,28 @@ export async function machineStatus(): Promise<MachineStatus> {
  *  of harness names: the live registry plus the installed extension manifest's cached requirements, so
  *  status never imports connector code. A manifest that cannot answer throws, like every other reader. */
 export function connectorHarnesses(): HarnessStatus[] {
-  const declared = new Map<string, { requires: readonly string[]; setup: ExtensionRef | null | undefined }>();
+  const declared = new Map<string, { requires: readonly string[]; setup: ExtensionRef | null | undefined; pkg: string | undefined }>();
   for (const ext of loadExtensionsManifest().extensions)
-    for (const connector of extensionConnectors(ext)) declared.set(connector.name, { requires: connector.requires, setup: connector.setup });
+    for (const connector of extensionConnectors(ext)) declared.set(connector.name, { requires: connector.requires, setup: connector.setup, pkg: ext.pkg });
   for (const connector of registry.all<Connector>("connector"))
-    declared.set(connector.name, { requires: connector.requires ?? [], setup: connector.setup ?? null });
+    declared.set(connector.name, { requires: connector.requires ?? [], setup: connector.setup ?? null, pkg: installedProviderPackage(connector) });
   return [...declared]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([name, { requires, setup }]) => ({ name, requires, missing: missingHarnessExecutables(requires), setup }));
+    .map(([name, { requires, setup, pkg }]) => {
+      const { binaries, missing, unread } = harnessPrograms({ name, requires }, pkg);
+      return { name, requires, missing, unread, desktop: Object.fromEntries(Object.entries(DESKTOP_APPS).flatMap(([command, { app }]) => Object.hasOwn(binaries, command) ? [[command, app]] : [])), setup };
+    });
+}
+
+/** Where an agent application's programs are, or which are missing, in one line. A copy inside a desktop app counts as there. It isn't on PATH. */
+export function harnessText({ requires, missing, desktop = {}, unread = [] }: Pick<HarnessStatus, "requires" | "missing"> & Partial<HarnessStatus>): string {
+  if (missing.length) return [`${missing.join(", ")} not on PATH`, ...unread].join(" · ");
+  const onPath = requires.filter((command) => !Object.hasOwn(desktop, command));
+  return [...(onPath.length ? [`${onPath.join(", ")} on PATH`] : []), ...Object.entries(desktop).map(([command, app]) => `${command} in the ${app} app`)].join(" · ") || "in-process";
 }
 
 /** The local prerequisite that blocks a bare spawn, for human Next sections. */
-export function defaultLaunchBlock(harness: string, connectors: readonly Pick<HarnessStatus, "name" | "missing">[]): string | undefined {
+export function defaultLaunchBlock(harness: string, connectors: readonly (Pick<HarnessStatus, "name" | "missing"> & Partial<HarnessStatus>)[]): string | undefined {
   const connector = connectors.find((row) => row.name === harness);
   const pkg = Object.hasOwn(OFFICIAL_CONNECTORS, harness) ? OFFICIAL_CONNECTORS[harness] : undefined;
   if (!connector) {
@@ -126,7 +140,7 @@ export function defaultLaunchBlock(harness: string, connectors: readonly Pick<Ha
   }
   if (!connector.missing.length) return undefined;
   const guide = pkg ? `connect-${harness}` : "connectors";
-  return `The default application (${oneLine(harness)}) needs ${oneLine(connector.missing.join(", "))} on PATH. See https://docs.cotal.ai/docs/${guide}/.`;
+  return `The default application (${oneLine(harness)}) needs ${oneLine([`${connector.missing.join(", ")} on PATH`, ...connector.unread ?? []].join(". "))}. See https://docs.cotal.ai/docs/${guide}/.`;
 }
 
 /** The rows each connector's setup provider reports about what it installed, for the selected space

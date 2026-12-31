@@ -1,5 +1,609 @@
 # @cotal-ai/auth
 
+## 0.253.0
+
+### Minor Changes
+
+- 98b2e8d: Agents and people can claim a channel tag. `claim` saves a tag such as `owner:ana` only while the channel has no other value of that category, and otherwise says who has it. When two of them claim at the same moment, one gets it. Use it in the `cotal_tags` tool or with `cotal tags claim`. The mesh needs this version too, and an agent that was running before that reconnects once.
+- 60bd920: A managed OpenCode v2 seat can schedule a workflow turn in its own conversation. It uses `participant()` to bind itself and passes that handle to `turn()`. A wake whose deadline passes while the Manager is down is not delivered.
+
+### Patch Changes
+
+- 0f73fe0: Prepares the closing of open connections when somebody's access is taken away. Nothing uses it yet.
+  It also removes the history readers and the queued messages of somebody whose membership has ended.
+- df06973: A reopened chat keeps its approval and uses its current access after an edit.
+  The connector keeps the same identity and inbox.
+  The connect result shows the access the space reported when the chat was reopened.
+  This applies to reopening a chat. It does not update access inside an already connected session.
+- 98b2e8d: An agent that cannot use channel tags because there is no record of who started it is now told so. Before, it read that it was not authorized for the channel.
+- Updated dependencies [98b2e8d]
+- Updated dependencies [60bd920]
+- Updated dependencies [df06973]
+  - @cotal-ai/core@0.253.0
+  - @cotal-ai/lang@0.253.0
+  - @cotal-ai/workspace@0.253.0
+
+## 0.252.0
+
+### Patch Changes
+
+- 440c693: The auth service and a callout replica write the line of each answered connect to the `log` their host gives them. Until now that line went to standard error whatever `log` was set. The `cotal auth-service` command prints the same lines as before.
+- bcbe3f4: Prepares the check of memberships and access changes at every sign-in. Nothing uses it yet.
+- 5a5debf: When this computer's record for an account is damaged, `cotal daemon status` and the desktop app now say that signing out and in again solves it. A finished sign-out moves the record aside, and the next sign-in lists the computer as a new one with no space turned on. Signing out on this computer only leaves the record. Before, the account stayed unusable on this computer until somebody deleted the file by hand.
+- d954b31: Prepares the next step of changes to who may access what: the storage can now hold a record that is longer than one message, in several parts. No command uses it yet, so nothing changes for you.
+- 7d54739: Prepares the next step of changes to who may access what: a space can now record any number of removed permissions, where the storage held eight before. No command uses it yet, so nothing changes for you.
+- 5a5debf: A computer can now send its vitals to its account up to twice a second while somebody is looking at them there. It asks the account's server whether somebody looks, and only where the server says that it has this question. The numbers are the same as in the regular report, which still goes out about once a minute.
+- Updated dependencies [b210139]
+- Updated dependencies [70a4e79]
+- Updated dependencies [5a5debf]
+- Updated dependencies [2e48fdf]
+- Updated dependencies [83ca5d8]
+- Updated dependencies [5d489e4]
+- Updated dependencies [b75da0f]
+- Updated dependencies [4d7a24f]
+- Updated dependencies [5ca667a]
+  - @cotal-ai/core@0.252.0
+  - @cotal-ai/workspace@0.252.0
+  - @cotal-ai/lang@0.252.0
+
+## 0.251.0
+
+### Patch Changes
+
+- 00f18b8: After a Manager restart, `run-submission-status` answers for a workflow start that this Manager accepted before the restart. It used to refuse. When no run status is recorded, the answer is `admitted` and says that it is not known whether the run started or can still start. A repeated `run-start-keyed` is still refused, and the refusal now names `run-submission-status`.
+- Updated dependencies [5c7462d]
+- Updated dependencies [ef47e3b]
+- Updated dependencies [00f18b8]
+- Updated dependencies [281b1f8]
+  - @cotal-ai/core@0.251.0
+  - @cotal-ai/workspace@0.251.0
+  - @cotal-ai/lang@0.251.0
+
+## 0.250.2
+
+### Patch Changes
+
+- 0a5b394: An agent whose channel access is checked live can use channel tags. Its sign-in names no channel, so the Auth service refused `cotal_tags` on every one. The service now asks the same live decision that serves the agent's channel reads: a grant opens the tags of a channel on the same connection, and the end of the grant closes them. On a host with the dedicated Manager or file entry, an agent that signed in before this update is refused until it signs in again.
+- 033668a: The Auth service now removes the small files it writes at a sign-in, about an hour later. They used to stay in its state folder for good, up to three for each sign-in. The files of grants, started agents and workflows stay as they are.
+- f1e6269: Prepares the next step of changes to who may access what: the storage can now record the start and the end of a membership. No command uses it yet, so nothing changes for you.
+- Updated dependencies [9ad7b20]
+- Updated dependencies [1078a6e]
+- Updated dependencies [2edca8a]
+- Updated dependencies [0a5b394]
+- Updated dependencies [b29a6f1]
+  - @cotal-ai/workspace@0.250.2
+  - @cotal-ai/core@0.250.2
+  - @cotal-ai/lang@0.250.2
+
+## 0.250.1
+
+### Patch Changes
+
+- faa92c8: Add groundwork for access rules in the auth service. It is not switched on, and nothing changes for existing spaces. The checks on the local service's folder and socket moved to `@cotal-ai/seat` and are the same.
+- f5876ce: Agent owners and admins who govern an agent can see and decline its live rights requests even when they do not hold the requested rights. Other governing reviewers can decline a request when they hold every requested right. Approving a request still requires authority to give each approved right.
+- 70dd847: Signed-in agents recover their endpoint listing when they retry a failed first connection. The retry uses a fresh connection name so the auth service can issue permissions for that connection.
+- 7fee120: For hosts that enroll agents through the `commit` input of the enrollment door: an agent whose start got no answer starts when you start it again the same way. The repeated start gets the agent that is already enrolled, with the rights it has now. Until now the door refused it with `replay unresolved`, and the name could not be used on that Manager. A repeat on a connection that takes access changes live is still refused.
+- 5d99189: Service endpoints registered through the sign-in service's API can submit more command schemas in one cluster. The sign-in service checks that the broker credential for the submitted artifacts fits before it compiles the contract or asks for approval. A sign-in service from an earlier release still refuses such a registration, so update the service first.
+- 58a3c03: A workflow run attempt for a run that has no admission record is refused again with a sentence that names the run and says it has no admission record. When the record or its revocation marker cannot be read, the refusal names the run and no longer speaks of a cancel request.
+- Updated dependencies [70dd847]
+- Updated dependencies [5d99189]
+- Updated dependencies [58a3c03]
+- Updated dependencies [b2acbbb]
+- Updated dependencies [24d7fb3]
+  - @cotal-ai/core@0.250.1
+  - @cotal-ai/workspace@0.250.1
+  - @cotal-ai/lang@0.250.1
+
+## 0.250.0
+
+### Minor Changes
+
+- 7bee8f6: A team's agents no longer keep a file permission that the person who started the team has lost. When a Manager starts such an agent again from the saved team, it reads that person's grant again, and the agent gets no more than the grant still holds. After the grant ended or was replaced, or when it cannot be read, the agent starts without files and the Manager's log says why. A permission that the team file or a persona lists stays, and running agents keep what they have. An auth provider's `actorGrant` now also returns `lifecycleUid`. Without it, a team's agents get no file permission on a mesh with its own sign-in.
+
+### Patch Changes
+
+- 06267e9: Hosts can now repair a person's saved grant that can't pass on channel tag edits to the agents that person starts, for example after a crash or a restore. `confirmGrantOccurrence` from `@cotal-ai/auth` writes the same grant again when that is needed and changes no access. `widenInteractiveGrant` now stops with an error when it can't read what it has to keep, instead of telling the host to start over. Changing a grant and revoking it now also work when the old record of the grant can't be removed.
+- 5856dd2: Refused starts of a helper now say what is wrong. When the agent that asked lost a right while the start was under way, the answer is "permission denied" and names the right, and no longer says that the outcome is unknown. When a connected chat asks for a name that is taken, the answer says who has the name and asks for another one. A name held by an agent of another Manager is refused with the advice to stop that agent where it was started, or to choose another name.
+- e1515b3: Managed agents can reconnect and keep their channel access and other valid grants when a parent loses an endpoint grant. Access through the stale grant stays revoked until the agent gets a new grant backed by current parent grants. Unreadable policies still refuse the connection.
+- e1ce8a0: An agent whose start got no answer from the space's sign-in service starts when you start it again the same way. This does not yet cover a start on a connection that takes access changes live; there a repeat is still refused. Until now a repeat under a new start was refused with `The enrollment does not match the admitted child handoff`, although the error said to repeat it, and the name could not be used on that Manager. An enrollment that names a start request of another owner is refused before it takes that request, so the request can still enroll its own agent.
+- 99a59f6: Prepares the storage of access changes so that there is always room left to end a membership. No command uses it yet, so nothing changes for you.
+- 94fdeca: A computer checks with the sign-in service before it reads or changes an agent's skills for its owner. When that service was slow or away, the owner was told that they have no permission. The request is now refused as `unavailable`, with a sentence that says the check could not be made and to try again. A refusal by the service itself stays `permission-denied`.
+- 95d4990: Hosts can now give a person more access without ending the channel tag edits of the agents that person started. `widenInteractiveGrant` from `@cotal-ai/auth` keeps the grant's identity and refuses anything that also takes access away.
+- Updated dependencies [85cac7c]
+- Updated dependencies [ff33b5c]
+- Updated dependencies [7034937]
+- Updated dependencies [7ade347]
+- Updated dependencies [1cae58b]
+- Updated dependencies [0f56794]
+- Updated dependencies [5d80926]
+- Updated dependencies [5462b97]
+- Updated dependencies [8d6ff61]
+- Updated dependencies [7bee8f6]
+- Updated dependencies [46241db]
+  - @cotal-ai/workspace@0.250.0
+  - @cotal-ai/core@0.250.0
+  - @cotal-ai/lang@0.250.0
+
+## 0.249.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.2
+  - @cotal-ai/lang@0.249.2
+  - @cotal-ai/workspace@0.249.2
+
+## 0.249.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.1
+  - @cotal-ai/lang@0.249.1
+  - @cotal-ai/workspace@0.249.1
+
+## 0.249.0
+
+### Minor Changes
+
+- f7bb81d: Let an admitted agent send and open files on its existing connection after a live grant change.
+  
+  A channel file send can check its current post right through Delivery before uploading, even when the standing channel ACL does not allow the post.
+- f7bb81d: Allow a configured Manager to check live start rights for agents and workflows on the caller's existing connection. Current restrictions also govern workflow helper enrollment and cancellation. An agent keeps the ability to answer a pause addressed to its seat and despawn its own helpers.
+- f7bb81d: Auth can record and verify live rights for one running lifecycle. It uses the same revisioned ledger for a direct edit and a person's decision on an ask.
+- f7bb81d: Hosted Managers with current-grant checks enabled now require a saved grant for hand-made agent credentials on checked commands.
+  
+  Ask the space operator for a grant and sign in again, or use a managed agent started by the Manager. Existing operator instruments retain their independent workflow authority.
+  
+  Removing an agent or a person no longer ends a workflow they started. Cancel the workflow.
+
+### Patch Changes
+
+- 503adb9: A computer's report to its account now carries two codes, so that the account can show the Cotal installations of one machine together. They are made from the system's machine ID and the account. They don't reveal the ID, differ for every account and grant nothing.
+- e71b0bf: An agent whose starter no longer holds the rights it passed on is refused at its next connect. In 0.248.0 and earlier only the renewal of its sign-in was refused, unless plugin channels were on.
+- Updated dependencies [f7bb81d]
+- Updated dependencies [681bd75]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+  - @cotal-ai/core@0.249.0
+  - @cotal-ai/workspace@0.249.0
+  - @cotal-ai/lang@0.249.0
+
+## 0.248.0
+
+### Minor Changes
+
+- 0ef4fe4: A saved Claude Code chat can move to another of your computers. Your Manager there receives a copy through the space's file service, checks its size and SHA-256, and starts a fork of it with the permissions and the folder you pick there. The chat on the first computer stays as it is. The Manager gains `chat-receive` and `chat-send`, which only the person the Manager runs for can use. Both computers need this version and run Linux, and the person needs the file permission in the space. A transfer that is cut leaves no chat to start, and the file service removes its file soon after the transfer has ended.
+
+### Patch Changes
+
+- a4bb4c5: Hosts that commit their own managed-agent enrollments can now record the starter of a workflow helper. The enrollment checks the run's admission and the starter's current grant, and the helper's tag permissions are checked whenever it uses them.
+  
+  `attested` is now false when another grant or a chat session already holds the name. When the store doesn't answer the first read of the run's admission, `verify-enrollment` answers 503 instead of 403. A missing or damaged admission still answers 403.
+- 0b6a6db: Prepares storage and checks for changes to who may access what. No command uses them yet, so nothing changes for you.
+- f6dad69: When an account's server doesn't confirm a sign-out in Cotal Desktop, the message now says what to type under Add account to sign in there again. When Cotal still has to clean up on this computer afterwards, the message also names the spaces that didn't confirm the sign-out and says how many saved conversations may still be connected.
+- 3d1a04d: A sign-in server that starts to refuse and then says nothing more counts as a server that doesn't answer: a sign-in that waits for your approval goes on, and a new one says that the address isn't answering. A token answer of `null` is refused with a sentence. Cotal Desktop opens approval pages at every loopback address, as the background service does, and an open "Add account" form no longer comes back by itself after the saved accounts couldn't be read for a moment.
+- b3625ba: Agents started by a workflow run can list and edit channel tags when they and every starter in the chain still have `tags` and can read the channel.
+- Updated dependencies [328af49]
+- Updated dependencies [889677b]
+- Updated dependencies [7eab1b4]
+- Updated dependencies [5f056ae]
+- Updated dependencies [0ef4fe4]
+- Updated dependencies [6e09eac]
+  - @cotal-ai/core@0.248.0
+  - @cotal-ai/workspace@0.248.0
+  - @cotal-ai/lang@0.248.0
+
+## 0.247.0
+
+### Patch Changes
+
+- 272a3ec: A space that serves files no longer keeps the record of every expired serving credential. Each new credential removes up to 32 records of those that expired more than a day ago, and keeps a record as long as the space's account still needs it to forget a revoked key. A restart leaves out credentials that expired more than 23 hours ago, so it takes no longer after months of serving than on the first day.
+- 88cdc48: `grantManagedActor` again saves an ordinary pinned managed grant edit that adds and removes rights
+  when the starter authorizes the resulting row. Versions 0.245.0 and 0.246.0 refused such an edit.
+  If the starter check refuses the addition, the stored grant stays unchanged.
+  An edit pinned to the current grant of the same lifecycle and starter keeps a stored
+  `eventPayloads: false` when the field is omitted.
+- 6f58c6a: A chat that is just connecting while you sign out no longer connects afterwards without a new approval, also when its account wasn't recorded. `cotal logout` asks a space that didn't answer once more, with new time. The desktop app asks again only in what is left of its time. In the desktop app, the message after **Sign out** names every space that didn't confirm, by its name, and only those. The app also signs out with the account's server gone when another agent host of that account may still run, and says that something is left to clean up. A server that didn't answer the sign-out is no longer kept in the list for the next sign-in.
+- Updated dependencies [272a3ec]
+- Updated dependencies [69a2e01]
+- Updated dependencies [936c0dd]
+- Updated dependencies [0cc56d1]
+- Updated dependencies [d247cb6]
+- Updated dependencies [b4b70f2]
+- Updated dependencies [c5faf10]
+- Updated dependencies [cd5f068]
+- Updated dependencies [251710a]
+- Updated dependencies [a99eb07]
+  - @cotal-ai/core@0.247.0
+  - @cotal-ai/workspace@0.247.0
+  - @cotal-ai/lang@0.247.0
+
+## 0.246.0
+
+### Patch Changes
+
+- 9162bc7: Add a read-only `readChatRights` for trusted embedding hosts. It reports whether one chat holds a capability, can read a channel, and whether its observed broker read list is covered by its current grant, without exposing names or accepting holder proof.
+- ec7fff4: A host can give a channel back to a running agent, up to what the agent was started with (`restoreGrantedReads`).
+  
+  When a Manager or the auth service ends an agent, its read record is marked, and as long as that record exists no write opens it again. A start that is repeated in that time and asks for channels is refused: wait until the agent has ended, then start it again.
+- Updated dependencies [1a3fa14]
+- Updated dependencies [becdc6d]
+- Updated dependencies [26e111f]
+- Updated dependencies [e7600b2]
+- Updated dependencies [da0babf]
+- Updated dependencies [ec7fff4]
+- Updated dependencies [e7600b2]
+  - @cotal-ai/core@0.246.0
+  - @cotal-ai/workspace@0.246.0
+  - @cotal-ai/lang@0.246.0
+
+## 0.245.0
+
+### Minor Changes
+
+- a3a386a: An agent in a team file gets the file permission of the person who starts the team, when neither the team file nor its persona names `capabilities`, or when the team file includes the permissions of a persona that has `fileAccess: starter` beside a list that is not empty and lists no `capabilities` for that agent itself. Before, it got none. Write `capabilities: []` for an agent to start it without. Agents that already run keep what they have and do not become stale. An auth provider's `actorGrant` now says in `kind` whether the row is a person's own or a managed agent's, and only a person's own row hands on files.
+- e59f391: `cotal auth grant <name> --full` now also gives `artifacts`, so the person can send and open files, and so can the agents they start. Existing grants stay as they are until you grant them again. To leave files out, name the list yourself with `--scope`.
+- ddf3422: Export `unsupportedEventReads`: which event channels give an agent only the activity, as `cotal actor list` marks them.
+- 1299f7e: You can add MCP servers from Cotal Cloud to your own agents without a second step on the computer. This holds on a computer you registered for yourself. `cotal host mcp deny` switches it off, and an earlier `deny` stays. The new `cotal host mcp reset` takes a saved choice back. Where more than one account is signed in on the same computer account, no agent accepts them, even after `cotal host mcp allow`. `cotal host mcp` says which case applies.
+- ef4615a: An embedding host can narrow a managed agent's exact stored grant even when a starter is missing or unreadable. The take-away-only writer preserves the lifecycle, permanent link and original delegation, and additions still require the existing grant checks.
+
+### Patch Changes
+
+- a589586: In the desktop app, **Add account** offers Cotal Cloud first. For another Cotal server you enter the address you open in your browser, such as `cotal.example.com`. If something other than Cotal answers there, the app says so.
+- 1f36ccc: Space hosts can let registered services check a caller's current permissions immediately before acting on a request.
+  
+  The check is off by default. When a host enables it, services can opt in per command and distinguish a refused request from an unavailable permission check.
+- fccd940: On a space with sign-in, a workflow run starts a helper only while its starter may start agents. If the starter loses `spawn`, `run` and `admin` during the run, the run's next `spawn` fails and says that its starter "may not start agents now". A starter whose access was withdrawn altogether starts no helper either, as before. A run that does not catch the refusal fails, and a failed run ends the helpers it still holds, except those spawned with `onFork: "adopt"`. One that catches it goes on, and its earlier helpers keep running. A static mesh is unchanged.
+- cc8969e: In the desktop app, **Sign out** ends the sign-in on this computer also when the account's server is gone or doesn't confirm it, and says so. Before, the app kept you signed in and offered only **Try again**. A saved conversation that couldn't be ended at a sign-out no longer connects again without a new approval. An account without a name is shown by its server's address and not by an id, and a server that doesn't work is named by its own address. `cotal logout` still keeps the sign-in when the server doesn't confirm, and names `--local`.
+- Updated dependencies [5863da6]
+- Updated dependencies [74f55da]
+- Updated dependencies [96789c5]
+- Updated dependencies [c392055]
+- Updated dependencies [a3a386a]
+- Updated dependencies [17fedaa]
+- Updated dependencies [9b32152]
+- Updated dependencies [1f36ccc]
+- Updated dependencies [9d07781]
+- Updated dependencies [1299f7e]
+- Updated dependencies [f93b202]
+- Updated dependencies [3d68c98]
+- Updated dependencies [9d07781]
+- Updated dependencies [9d07781]
+  - @cotal-ai/core@0.245.0
+  - @cotal-ai/workspace@0.245.0
+  - @cotal-ai/lang@0.245.0
+
+## 0.244.0
+
+### Patch Changes
+
+- Updated dependencies [a497b36]
+- Updated dependencies [7e9e256]
+  - @cotal-ai/core@0.244.0
+  - @cotal-ai/workspace@0.244.0
+  - @cotal-ai/lang@0.244.0
+
+## 0.243.1
+
+### Patch Changes
+
+- Updated dependencies [f317653]
+  - @cotal-ai/core@0.243.1
+  - @cotal-ai/workspace@0.243.1
+  - @cotal-ai/lang@0.243.1
+
+## 0.243.0
+
+### Minor Changes
+
+- 19a1a48: From its next connection, an agent or chat session can read another person's agent's tool inputs and results only if its starter can read them. It keeps access to activity.
+
+### Patch Changes
+
+- ae2d25c: Cotal still refreshes your other accounts’ space lists when it can’t verify an older saved sign-in. It reports the failure for that account and keeps the saved sign-in unchanged.
+- 19a1a48: The host prepares a remote Manager's transfer store before issuing its transfer login.
+- Updated dependencies [19a1a48]
+- Updated dependencies [ffbe916]
+- Updated dependencies [e255f4c]
+  - @cotal-ai/core@0.243.0
+  - @cotal-ai/workspace@0.243.0
+  - @cotal-ai/lang@0.243.0
+
+## 0.242.0
+
+### Patch Changes
+
+- 342f474: After a lost network comes back, agents on your computer reconnect as soon as the Manager that started them is connected again. Before, an agent could wait up to a minute more.
+- Updated dependencies [342f474]
+- Updated dependencies [071654a]
+- Updated dependencies [a10c1f3]
+- Updated dependencies [1e5db50]
+- Updated dependencies [d9c6652]
+  - @cotal-ai/core@0.242.0
+  - @cotal-ai/workspace@0.242.0
+  - @cotal-ai/lang@0.242.0
+
+## 0.241.0
+
+### Minor Changes
+
+- 88c7a18: A new capability token, `artifacts-read`, lets an agent open the files attached in the channels it reads and do nothing else with files. It gets the `cotal_artifact_fetch` tool and no tool that sends. `artifacts` is unchanged and still covers both. Grant it in a persona's `capabilities`, at spawn, or with `cotal auth grant --scope`. An earlier release refuses the name in a Manager's launch and in `cotal auth grant --scope`. A connection request cannot ask for it yet; a connection honors it when its grant carries it.
+
+### Patch Changes
+
+- 929af5a: You can stop and take over a retained agent after its capabilities or channel permissions change. A new process starts with the lifecycle's current grant. Seats on a shared host that pins launch permissions still require a matching grant to start again.
+- 638843b: Choose skills for your own agents from a signed-in client on another computer. The client needs the explicit skills scope, and `cotal host skills deny` blocks adding and changing on the computer that runs the agents.
+- 959d254: Manager-started agents can now list channel tags with `cotal_tags` when they and everyone who started them hold `tags` and can read the channel.
+- Updated dependencies [8104774]
+- Updated dependencies [76447f6]
+- Updated dependencies [88c7a18]
+- Updated dependencies [9b9aaaf]
+- Updated dependencies [23d118a]
+- Updated dependencies [21eff9d]
+- Updated dependencies [a2e67da]
+- Updated dependencies [8013f29]
+- Updated dependencies [b02cfd2]
+- Updated dependencies [638843b]
+- Updated dependencies [8013f29]
+- Updated dependencies [e8f7224]
+- Updated dependencies [fbff164]
+- Updated dependencies [142ef0e]
+- Updated dependencies [e5103d0]
+  - @cotal-ai/lang@0.241.0
+  - @cotal-ai/core@0.241.0
+  - @cotal-ai/workspace@0.241.0
+
+## 0.240.0
+
+### Minor Changes
+
+- 719433e: Let trusted hosts remove rights from an attested agent without replacing its grant.
+
+### Patch Changes
+
+- Updated dependencies [64ce5bd]
+- Updated dependencies [9dd6a51]
+- Updated dependencies [1e19bc4]
+- Updated dependencies [6c753c6]
+- Updated dependencies [64ca9a9]
+- Updated dependencies [73077bd]
+- Updated dependencies [4b3c546]
+- Updated dependencies [7fe8f42]
+- Updated dependencies [cd77ad0]
+- Updated dependencies [b6dc3b4]
+  - @cotal-ai/workspace@0.240.0
+  - @cotal-ai/core@0.240.0
+  - @cotal-ai/lang@0.240.0
+
+## 0.239.1
+
+### Patch Changes
+
+- 5fc407d: Members with limited channel grants can start the standard agent with their own channel permissions. The agent joins no channels at startup. Cotal updates untouched copies of the old standard persona when it can write them, and keeps edited files as written. Hosted foreground launches use the host's returned permissions. If a Manager's grant check fails, the launch tells you when to sign in again or how to retry. `cotal persona show` describes starter-based access, and `cotal spawn --dry-run` checks explicit read overrides.
+- 14dcc95: `grantManagedActor` and `grantActor` take the grant that the caller read earlier as an optional last argument, or `null` when it read none. The write then goes through only over exactly that state and otherwise throws `StoredGrantChanged`. Without the argument nothing changes.
+- d6cb005: When a Manager of a signed-in space stops an agent, or an agent ends by itself, while the service can't be reached, the Manager now goes on until the service has retired that agent, also after the Manager restarts. The retirement was tried once, and after a restart it was forgotten: the agent stayed active at the service, and its name could not be used again. The name now stays reserved until the retirement is confirmed and the agent's process has ended, also after a restart.
+  
+  When a Manager ends an agent of a space whose sign-in service runs on the same computer, it now revokes only that agent's own access, and only while that Manager holds it. It revoked by name, so a late repeat, or a start that was refused, could take the access of another agent with the same name.
+- c51b53d: When a space has both a live grant and a removal record for the same run of an agent, starting that agent again now says so. Before, the refusal named a wrong secret.
+- Updated dependencies [5fc407d]
+- Updated dependencies [24e3da3]
+- Updated dependencies [93c79cb]
+- Updated dependencies [b608a24]
+- Updated dependencies [d6cb005]
+  - @cotal-ai/core@0.239.1
+  - @cotal-ai/workspace@0.239.1
+  - @cotal-ai/lang@0.239.1
+
+## 0.239.0
+
+### Minor Changes
+
+- 013ec99: Put a managed agent to sleep and wake it again without ending its lifecycle. The commands use the same target and authority as `stop`. Sleep checks when a user-auth agent's credential will expire before it stops the process.
+
+### Patch Changes
+
+- 013ec99: A supported managed agent keeps its identity and conversation after an unexpected stop. An explicit restart reopens the saved conversation without replaying interrupted workflow turns.
+- 5400773: An agent's call to its Manager, as to stop itself or to yield its turn, no longer fails because signing in took long. The time to connect began before the credential was there and could run out while the credential was still on its way. Unless the caller names a deadline, that time now begins when the credential is there.
+  
+  `cotal agent-bearer` now also asks a second time when nobody answered its first connection, and its error names the reason, such as `fetch failed: ETIMEDOUT`. When the message server doesn't answer in time, the call to the Manager says so.
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [9d0fc8d]
+- Updated dependencies [b5d5e5d]
+- Updated dependencies [013ec99]
+  - @cotal-ai/workspace@0.239.0
+  - @cotal-ai/core@0.239.0
+  - @cotal-ai/lang@0.239.0
+
+## 0.238.0
+
+### Patch Changes
+
+- 5c8b17f: On Windows, your spaces are listed sooner after you sign in. Before each save, Cotal set the access rights of its whole folder again. It now does that only when they aren't right.
+- ba39025: Operators can check whether recorded channel reads still fit current grants through a local read-only Auth export. It reports the entries outside the verified grant without listing anyone's full permissions.
+- Updated dependencies [5c8b17f]
+- Updated dependencies [a8130b6]
+- Updated dependencies [15a432d]
+- Updated dependencies [de95c84]
+  - @cotal-ai/workspace@0.238.0
+  - @cotal-ai/core@0.238.0
+  - @cotal-ai/lang@0.238.0
+
+## 0.237.0
+
+### Patch Changes
+
+- e990813: Stopping a sign-in replica no longer drops the connects it had already accepted. It leaves the queue first, answers what it holds, for at most two seconds, and then closes. Before, an agent whose connect was in progress at that moment waited for its own timeout and had to try again.
+- Updated dependencies [e7b2833]
+- Updated dependencies [fbc869c]
+- Updated dependencies [91197f6]
+- Updated dependencies [d2c72bd]
+- Updated dependencies [760c568]
+- Updated dependencies [e910333]
+- Updated dependencies [039c4e5]
+  - @cotal-ai/core@0.237.0
+  - @cotal-ai/workspace@0.237.0
+  - @cotal-ai/lang@0.237.0
+
+## 0.236.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.236.1
+  - @cotal-ai/lang@0.236.1
+  - @cotal-ai/workspace@0.236.1
+
+## 0.236.0
+
+### Patch Changes
+
+- Updated dependencies [e9965e6]
+- Updated dependencies [a5cdbd9]
+- Updated dependencies [436444d]
+- Updated dependencies [90ed26d]
+- Updated dependencies [3978317]
+  - @cotal-ai/workspace@0.236.0
+  - @cotal-ai/core@0.236.0
+  - @cotal-ai/lang@0.236.0
+
+## 0.235.0
+
+### Patch Changes
+
+- 6ba519b: When the sign-in service is busy, it can make room for a new request by ending the oldest request still arriving. Requests already received in full keep their place.
+- 5453714: When a signed-in account's saved record in `space-catalogs.json` has lost its address, issuer or subject, a refresh that fails on it now names the account, the damaged file and the way out, which is to sign in again. For a file outside your own Cotal folder, the message says to sign in with `COTAL_HOME` set to that folder. Before, `cotal sync` could report "space catalog for undefined failed".
+- Updated dependencies [db33f59]
+- Updated dependencies [ea3c496]
+- Updated dependencies [120f035]
+- Updated dependencies [ea289f5]
+- Updated dependencies [49349e7]
+- Updated dependencies [6b64741]
+- Updated dependencies [f4006bb]
+  - @cotal-ai/core@0.235.0
+  - @cotal-ai/workspace@0.235.0
+  - @cotal-ai/lang@0.235.0
+
+## 0.234.0
+
+### Patch Changes
+
+- fb8eeae: If a connection interruption causes an access record scan to miss records, Cotal now reports an error instead of returning an incomplete list.
+- 50a1e11: `cotal login` now says that the sign-in was saved when only the refresh of the account's spaces failed, for example because the provider's space list answered 503 or another `cotal` command was refreshing it. It gives the reason, exits 4 instead of 1, and names `cotal sync` as the next step, which needs no new approval.
+- b6db026: When `cotal login` switches accounts and the refresh of the new account's spaces fails, it now still names each credential file of the previous account that it could not delete. `cotal sync` no longer stops with "Cannot read properties of undefined" when an account is signed out while another one is refreshed. It goes on with the accounts that are left.
+- Updated dependencies [fd4f16e]
+- Updated dependencies [026ce86]
+- Updated dependencies [0dfd0fd]
+- Updated dependencies [d5f1bfd]
+  - @cotal-ai/workspace@0.234.0
+  - @cotal-ai/core@0.234.0
+  - @cotal-ai/lang@0.234.0
+
+## 0.233.0
+
+### Patch Changes
+
+- 1fbd0c2: The background service no longer ends when `idp-sessions.json` or `space-catalogs.json` can't be read while it runs. Each account keeps the state it last had, and `cotal daemon status` and `cotal daemon repair` name the file. A service started with a damaged file shows the account as `unavailable` instead of refusing its status. "Sign out on this computer" works again with a damaged sign-in file, as long as every sign-in saved in it can be recovered and `space-catalogs.json` is readable.
+- Updated dependencies [cafb738]
+- Updated dependencies [e596b76]
+- Updated dependencies [5ad5d54]
+- Updated dependencies [28d3db6]
+- Updated dependencies [272aa68]
+- Updated dependencies [6bb91d2]
+  - @cotal-ai/core@0.233.0
+  - @cotal-ai/workspace@0.233.0
+  - @cotal-ai/lang@0.233.0
+
+## 0.232.1
+
+### Patch Changes
+
+- Updated dependencies [882eac8]
+- Updated dependencies [c0c9f47]
+- Updated dependencies [ca3528d]
+  - @cotal-ai/core@0.232.1
+  - @cotal-ai/lang@0.232.1
+  - @cotal-ai/workspace@0.232.1
+
+## 0.232.0
+
+### Patch Changes
+
+- Updated dependencies [737ed99]
+- Updated dependencies [e9fdbc0]
+- Updated dependencies [cfb2fad]
+  - @cotal-ai/core@0.232.0
+  - @cotal-ai/workspace@0.232.0
+  - @cotal-ai/lang@0.232.0
+
+## 0.231.0
+
+### Patch Changes
+
+- Updated dependencies [b4c93cc]
+- Updated dependencies [2be9634]
+  - @cotal-ai/workspace@0.231.0
+  - @cotal-ai/core@0.231.0
+  - @cotal-ai/lang@0.231.0
+
+## 0.230.0
+
+### Patch Changes
+
+- d50e974: A computer that hosts about a hundred spaces for one account keeps following that account after a Repair request. Before, a long Repair answer could make the computer's report to the account too large to send, and the computer then stopped reading the account's spaces, also after a restart. Now it leaves the answer out and says so in its log.
+- 0d40c8e: `cotal status` starts a third faster. It no longer loads the CLI's other commands or the code that runs the daemons.
+- Updated dependencies [1575ff8]
+  - @cotal-ai/workspace@0.230.0
+  - @cotal-ai/core@0.230.0
+  - @cotal-ai/lang@0.230.0
+
+## 0.229.1
+
+### Patch Changes
+
+- 18eb69c: `cotal who`, `ps`, `send`, `history`, `whoami`, `stop` and `input` start more than a third faster. They no longer load most of the CLI's other commands, the Manager, the delivery and feedback servers, the workflow engine or the computer service. With an installed extension that adds a command of its own, such as `linear`, they load all of these as before.
+- @cotal-ai/core@0.229.1
+  - @cotal-ai/lang@0.229.1
+  - @cotal-ai/workspace@0.229.1
+
+## 0.229.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.229.0
+  - @cotal-ai/lang@0.229.0
+  - @cotal-ai/workspace@0.229.0
+
+## 0.228.1
+
+### Patch Changes
+
+- 3cf6e1e: An access edit made while the auth service enrolls a Manager's agent reaches the agent's read record. The enrollment reads the committed grant when it writes that record, and is refused when the grant is gone by then. Its answer names the shorter list if an edit took a channel from it.
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+- Updated dependencies [be910f8]
+- Updated dependencies [9aac466]
+- Updated dependencies [43fc42c]
+- Updated dependencies [28f485c]
+  - @cotal-ai/core@0.228.1
+  - @cotal-ai/workspace@0.228.1
+  - @cotal-ai/lang@0.228.1
+
+## 0.228.0
+
+### Patch Changes
+
+- Updated dependencies [ee2389d]
+- Updated dependencies [f974793]
+  - @cotal-ai/workspace@0.228.0
+  - @cotal-ai/core@0.228.0
+  - @cotal-ai/lang@0.228.0
+
 ## 0.227.1
 
 ### Patch Changes

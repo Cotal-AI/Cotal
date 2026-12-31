@@ -136,7 +136,7 @@ const providers = { all: [{ id: "opencode", models: {
   "m1": { id: "m1", limit: { context: 200000, input: 160000, output: 32000 } },
   "m2": { id: "m2" },
   "m3": { id: "m3", limit: { context: 262144, output: 65536 }, variants: { low: { reasoningEffort: "low" }, high: { reasoningEffort: "high" } } },
-} }], default: {}, connected: ["opencode"] };
+} }, { id: "other", models: { "m1": { id: "m1" } } }], default: {}, connected: ["opencode", "other"] };
 let held: (() => void) | undefined; // answers the POST of the command whose turn runs, ending that turn
 const calls: string[] = [];
 const bodies: Record<string, unknown>[] = [];
@@ -192,6 +192,10 @@ const oc = createServer((req, res) => {
     if (req.method === "GET" && req.url === "/provider") {
       calls.push("provider");
       return json(res, 200, providers);
+    }
+    if (req.method === "GET" && req.url === "/config/providers") {
+      calls.push("usable");
+      return json(res, 200, { providers: providers.all.filter(({ id }) => id !== "other"), default: {} });
     }
     if (req.method === "POST" && req.url === `/session/${SID}/abort`) {
       calls.push("abort");
@@ -457,8 +461,8 @@ try {
     check("set-model with no model, before any switch on an agent launched with none, is refused, failed-precondition, and asks OpenCode nothing",
       unnamed.verdict === "failed-precondition/not-executed" && unnamed.message.includes("name a model") && calls.length === beforeSwitch, [unnamed, calls.slice(beforeSwitch)]);
     const switched = await switchTo({ model: "opencode/m3", variant: "high" });
-    check("set-model to a model and variant GET /provider lists answers them, after one read of the list",
-      same(switched.data, { model: "opencode/m3", variant: "high" }) && same(calls.slice(beforeSwitch), ["provider"]), [switched, calls.slice(beforeSwitch)]);
+    check("set-model to a model and variant GET /provider lists answers them, after one read of the list and one of what the server can use",
+      same(switched.data, { model: "opencode/m3", variant: "high" }) && same(calls.slice(beforeSwitch), ["provider", "usable"]), [switched, calls.slice(beforeSwitch)]);
     const dm = await dmPrompt("on the new model");
     check("the next prompt a DM drives names that model and variant", same(dm?.model, m3) && dm?.variant === "high", dm);
     const turned = await call(webEp, "turn", { text: "and this one" });
@@ -477,7 +481,10 @@ try {
     const notAnId = await switchTo({ model: "m3" });
     check("a model the provider list lacks is not-found, and a variant the model lacks or an id with no provider failed-precondition, each not-executed",
       unknownModel.verdict === "not-found/not-executed" && unknownVariant.verdict === "failed-precondition/not-executed" && notAnId.verdict === "failed-precondition/not-executed"
-      && same(calls.slice(beforeRefusals), ["provider", "provider"]), [unknownModel, unknownVariant, notAnId, calls.slice(beforeRefusals)]);
+      && same(calls.slice(beforeRefusals), ["provider", "provider", "usable"]), [unknownModel, unknownVariant, notAnId, calls.slice(beforeRefusals)]);
+    const signedOut = await switchTo({ model: "other/m1" });
+    check("a model of a provider that the running server can't use is refused, failed-precondition, not-executed, also when the listing calls it connected, and the sentence says what to do",
+      signedOut.verdict === "failed-precondition/not-executed" && signedOut.message.includes("OpenCode isn't signed in to other, so it can't use model \"other/m1\". Run `opencode auth login`, then start the agent again"), signedOut);
     const kept = await dmPrompt("after the refusals");
     check("...and the next prompt still names the model and variant chosen before them", same(kept?.model, m3) && kept?.variant === "high", kept);
 

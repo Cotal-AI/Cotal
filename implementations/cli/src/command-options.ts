@@ -86,7 +86,7 @@ export function misspelledOption(cmd: Command, rest: readonly string[], flagName
       return { message: `${word} gives -${short[1]} the value "=${value}"`, remedy: `write ${correction}${windows && common === undefined ? " in PowerShell" : ""}` };
     }
     const typed = positionals.has(index) ? recognize(word) : undefined;
-    if (typed?.flagName && typed.flagName !== "help" && (cmd.name === "ext" || cmd.name === "endpoint" || cmd.name === "history" || cmd.name === "service")) {
+    if (typed?.flagName && typed.flagName !== "help" && (cmd.name === "ext" || cmd.name === "endpoint" || cmd.name === "history" || cmd.name === "service" || cmd.name === "doctor")) {
       const { positionals: modes } = metadataPositionals(cmd, rest, { optionSpelling: (arg) => recognize(arg)?.spelling });
       const sub = findSubcommand(cmd, modes[0]?.value);
       const nested = cmd.name === "endpoint" && sub ? findSubcommand(sub, modes[1]?.value) : undefined;
@@ -95,6 +95,8 @@ export function misspelledOption(cmd: Command, rest: readonly string[], flagName
       if (cmd.name === "history" && sub?.name === "clear" && HISTORY_LIMIT_FLAGS.some((name) => name === typed.flagName))
         return { message: typed.message, remedy: `omit --${typed.flagName} from \`history clear\` and keep the other arguments. Use it with \`history limit\` to change retention` };
       if (accepted && !accepted.includes(typed.flagName)) {
+        // The one `doctor` flag outside the bare check is the repair, which `doctor auth` takes.
+        if (cmd.name === "doctor") return { message: typed.message, remedy: typed.remedy ? `run \`cotal doctor auth --${typed.flagName}\` with any other option you gave` : `--${typed.flagName} takes no value; leave it out to run the check` };
         if (cmd.name === "ext" || (cmd.name === "endpoint" && sub?.name === "check"))
           return { message: typed.message, remedy: `omit this option; \`cotal ${cmd.name}${sub ? ` ${sub.name}` : ""}\` does not take --${typed.flagName}` };
         // Dropping a target or read limit can change the operation. Point to scoped help instead.

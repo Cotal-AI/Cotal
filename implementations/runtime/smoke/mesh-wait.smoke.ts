@@ -400,6 +400,26 @@ const tok = (n: string) => `w${n}`.padEnd(20, "0");
   c("and when the traffic stops, the idle window closes and the wait resolves", got?.channel === CHANNEL, JSON.stringify(got));
 }
 
+// A push that reaches the record after its window has ended, as after an outage longer than the window.
+{
+  const id = tok("push-late");
+  const late = new MeshHandler(
+    nc, kv, js, jsm,
+    { space: SPACE, endpoint: EP, runId: "r-push-late", caller: CALLER, instanceId: IID, epoch: EPOCH, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    new EpfSettleWatcher(jsm, SPACE, 3_000),
+    now,
+  );
+  const held = late as unknown as { push(...args: unknown[]): Promise<void> }, { push } = held;
+  let pushes = 0;
+  held.push = async function (...args) { pushes += 1; await wait(1_500); return push.apply(this, args); };
+  const awaited = late.wait({ event: { event: "idle", channel: CHANNEL, duration: "1s" } }, ctx(id).ctx).catch((e: Error) => e);
+  await wait(200);
+  await say("one last message");
+  await armPending();
+  const got = await withDeadline(awaited, 25_000, "the wait whose push came late") as { channel?: string };
+  c("an idle window that ended before its push was recorded ends the wait as idle", pushes === 1 && got?.channel === CHANNEL, { pushes, got });
+}
+
 // ── 7b) a wait that is over claims BOTH of its deadlines ──────────────────────────────────────
 //
 // An idle wait with a timeout arms two pauses: the idle window under the step's own id, and the
@@ -945,7 +965,7 @@ log("released", r.index);
   }
 }
 
-const EXPECTED_CELLS = 73;
+const EXPECTED_CELLS = 74;
 const ran = ok + fail;
 console.log(`mesh-wait.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

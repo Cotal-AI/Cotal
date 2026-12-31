@@ -42,6 +42,8 @@ const scratch = makeScratch("cotal-detach-");
 const home = mkdtempSync(join(tmpdir(), "cotal-detach-home-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 process.env.COTAL_HOME = home;
+// This Manager keeps its seat records here. In the real home their `.cotal` would stand above the scratch.
+process.env.COTAL_SEAT_ROOT = join(scratch, "seats");
 process.env.DO_NOT_TRACK = "1";
 
 const { parseCommandArgs, probeConnect, registry, CotalEndpoint, openSessionRail, EpEnvelopeError, eventChannel } = await import("@cotal-ai/core");
@@ -54,9 +56,15 @@ const TSX = join(import.meta.dirname, "..", "..", "node_modules", ".bin", "tsx")
 
 let pass = 0;
 const kids: ChildProcess[] = [];
+/** What the terminal of each launch printed, shown when a cell fails. */
+const terminals = new Map<string, string>();
 let releaseBroker: (() => void) | undefined;
 const ok = (name: string, cond: boolean, extra?: unknown) => {
-  if (!cond) throw new Error(`FAIL: ${name}${extra !== undefined ? ` — ${JSON.stringify(extra)}` : ""}`);
+  if (!cond) {
+    const last = [...terminals].at(-1);
+    if (last) console.error(`--- terminal of ${last[0]}\n${last[1].slice(-6000)}\n---`);
+    throw new Error(`FAIL: ${name}${extra !== undefined ? ` — ${JSON.stringify(extra)}` : ""}`);
+  }
   pass++;
   console.log(`  ✓ ${name}`);
 };
@@ -243,6 +251,15 @@ try {
 
   mgr = new Manager({ space: SPACE, servers: SERVER, runtime: "pty", workspaceRoot });
   await mgr.start();
+  const { runtime } = mgr as unknown as { runtime: { spawn(name: string, ...rest: unknown[]): AgentHandle } };
+  const spawnSeat = runtime.spawn.bind(runtime);
+  runtime.spawn = (name, ...rest) => {
+    const handle = spawnSeat(name, ...rest);
+    terminals.delete(name);
+    terminals.set(name, "");
+    handle.attach().onData((data) => terminals.set(name, terminals.get(name)! + data.toString("utf8")));
+    return handle;
+  };
 
   // Exercise the real wrapper connectors through the CLI, manager and PTY, without provider calls.
   const fakeBin = join(workspaceRoot, "fake-bin");
@@ -896,7 +913,7 @@ try {
       ok("and its Next names the seat's space and broker, never a reattach", scopedHints(refusal?.remedy ?? "") && !/reattach/.test(refusal?.remedy ?? ""), said);
       for (const name of ["pane", "pane2", "ptyseat"]) await capture(() => run("stop", ["--name", name, "--space", SPACE]));
     } finally {
-      await mgr2.stop().catch(() => {});
+      await mgr2.stop({ withAgents: true }).catch(() => {});
     }
   }
 
@@ -994,7 +1011,7 @@ try {
       for (const name of ["oldpane0", "oldpane1", "oldpane2", "oldpane3", "brokenseat"]) await capture(() => run("stop", ["--name", name, "--space", SPACE]));
     } finally {
       process.exitCode = exitBefore;
-      await mgr3.stop().catch(() => {});
+      await mgr3.stop({ withAgents: true }).catch(() => {});
     }
   }
 
@@ -1071,13 +1088,22 @@ try {
       ok("resume probe records its own offline broker", added.status === 0, added.out);
       const cleared = await childRun(["use", "--clear"]);
       ok("resume probe leaves the target to registry resolution", cleared.status === 0, cleared.out);
-      const on = (mgr as unknown as { managerInstanceId: string }).managerInstanceId;
+      const live = mgr as unknown as { managerInstanceId: string; managerStatusData(...args: unknown[]): object };
+      const on = live.managerInstanceId;
+      const here = await childRun(["spawn", "--detach", "--harness", "claude", "--space", SPACE, "--resume", heldId, "--json"]);
+      const sent = JSON.parse(here.stdout || "null");
+      ok("a resume without --on goes to the one Manager on this computer, which refuses a harness it does not have",
+        here.status === 2 && sent?.outcome === "refused" && sent.error?.code === "LIFECYCLE_BLOCKED" && sent.target?.managerInstanceId === on
+        && typeof sent.target?.requestId === "string" && !here.out.includes("carried session"), here);
+      // From here on the Manager says that it runs on another computer.
+      const answer = live.managerStatusData.bind(live);
+      live.managerStatusData = (...args) => ({ ...answer(...args), machine: "0".repeat(64) });
       for (const [harness, status, code] of [["claude", 1, "USAGE_INVALID"], ["no-such-connector", 2, "DEPENDENCY_UNAVAILABLE"]] as const) {
         const result = await childRun(["spawn", "--detach", "--harness", harness, "--space", SPACE, "--resume", heldId, "--json"]);
         const envelope = JSON.parse(result.stdout || "null");
         ok(`detached ${harness} resume writes a refusal envelope before sending a launch`,
           result.status === status && result.stderr === "" && envelope?.outcome === "refused" && envelope.error?.code === code
-          && envelope.target?.requestId === undefined && (harness !== "claude" || envelope.error?.remedy === "pass --on <instance>"), result);
+          && envelope.target?.requestId === undefined && (harness !== "claude" || envelope.error?.remedy === `pass --on ${on}`), result);
       }
       const shortId = "fixture-local-session", title = "fixture session title";
       writeFileSync(join(transcriptRoot, "projects", "synthetic", `${shortId}.jsonl`), JSON.stringify({ type: "custom-title", customTitle: title }) + "\n");
@@ -1119,7 +1145,7 @@ try {
 
   console.log(`\nspawn-detach live e2e: ${pass} checks passed`);
 } finally {
-  await mgr?.stop().catch(() => {});
+  await mgr?.stop({ withAgents: true }).catch(() => {});
   console.log("spawn-detach:live manager-stop-returned");
   await Promise.all(kids.map((k) => {
     k.kill("SIGKILL");

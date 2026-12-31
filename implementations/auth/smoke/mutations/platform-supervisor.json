@@ -62,8 +62,8 @@
     {
       "name": "renewed registration ceiling is no longer confirmed",
       "file": "implementations/auth/src/service-manager-issuance.ts",
-      "find": "              await session.store.confirm(existing, permissions);",
-      "replace": "              // mutation: native ceiling confirmation removed",
+      "find": "          await session.store.confirm(existing, permissions);",
+      "replace": "          // mutation: native ceiling confirmation removed",
       "expectRed": "FAIL: U7-5 signed permissions stay identical on renewal",
       "cell": "U7-5 signed permissions stay identical on renewal",
       "completionMarker": "COTAL_SMOKE_SENTINEL cells=9",

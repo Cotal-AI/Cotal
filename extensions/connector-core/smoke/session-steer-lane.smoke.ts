@@ -246,7 +246,7 @@ const settle = async (p: Promise<SessionSteerAnswer>) => { await flush(); return
 // ── 13. a connector's refusal before dispatch (a stopping or asleep seat) binds nothing ──
 {
   const l = lane(), f = fake(), a = l.attach(f, true);
-  let asleep: string | undefined = "this agent is asleep";
+  let asleep: string | undefined = "this agent is about to sleep";
   f.refuseNow = () => asleep;
   const key = KEY();
   const r1 = await settle(a.send(req({ key })));

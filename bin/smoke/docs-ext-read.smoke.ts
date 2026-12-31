@@ -8,7 +8,7 @@
  * Run: pnpm smoke:docs-ext-read
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
@@ -21,7 +21,8 @@ if (!existsSync(BIN)) {
 const { check, finish } = createSuite();
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
 const VERSION = (JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")) as { version: string }).version;
-const home = mkdtempSync(join(tmpdir(), "cotal-docs-ext-"));
+// The physical path: macOS reaches its temp folder through /var, a link, and cotal refuses a root it reads through one.
+const home = mkdtempSync(join(realpathSync.native(tmpdir()), "cotal-docs-ext-"));
 process.on("exit", () => rmSync(home, { recursive: true, force: true }));
 const xdg = join(home, ".config");
 

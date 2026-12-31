@@ -1,10 +1,11 @@
-import { canonicalJson, parseAgentStartChain, type AgentChainEntry, type AgentChainRecord, type AgentIdentityRecord } from "@cotal-ai/core";
+import { assertLifecycleToken, canonicalJson, parseAgentStartChain, type AgentChainEntry, type AgentChainRecord, type AgentIdentityRecord } from "@cotal-ai/core";
 import { firstIdentity } from "./agent-link-authority.js";
 import type { LinkJournal, LinkPlan, LinkTarget } from "./agent-link-rows.js";
-import { ownerKey, type Enforcement, type PolicyHeadState } from "./channel-tag-policy-head.js";
+import { ownerKey, type PolicyHeadState } from "./channel-tag-policy-head.js";
 import { readChannelTagPolicy } from "./channel-tag-policy.js";
 import { isAgentId, isPersonId, nonempty, type RegistrationHead } from "./channel-tag-store.js";
 import type { ChatSessionRow } from "./chat-session-row.js";
+import { openRecord, readPolicyChangeDocument, readPolicyPlanDocument, type PolicyChangeDocument, type PolicyDocumentBytes } from "./policy-change-document.js";
 
 type Intent = PolicyHeadState["intents"][string];
 type Principal = { kind: "person" | "agent"; id: string };
@@ -30,7 +31,7 @@ const ENDED = "The person's membership ended, so a head that was absent or unsta
 const UNRECORDED = "No membership was ever recorded for this key (SPEC 10231), so a signed-in person who is not a member cannot mint a root.";
 const UNUSABLE = "The stored membership value is neither an ended mark nor a non-empty interval, so the read cannot tell an active membership from a damaged one and admits nothing.";
 
-const enablementStarted = (head: RegistrationHead): boolean => head.cut !== undefined && (head.cut.started === true || head.cut.forbidWrite === true);
+const enablementStarted = (head: RegistrationHead): boolean => head.cut?.start !== undefined || head.cut?.forbidWrite === true;
 
 function keyOf(profile: MembershipProfile): string {
   switch (profile.kind) {
@@ -74,17 +75,22 @@ export function membershipBeforeBranch(head: RegistrationHead, profile: Membersh
 type FenceSubject =
   | { kind: "person"; person: string }
   | { kind: "chat-session"; row: Pick<ChatSessionRow, "owner"> }
-  | { kind: "agent"; record: Pick<AgentIdentityRecord, "agentUid">; chain: AgentChainRecord | undefined }
-  | { kind: "pending-first-link"; journal: Pick<LinkPlan, "agentUid" | "startChain"> }
-  | { kind: "pending-later-link"; journal: Pick<LinkTarget, "agentUid">; chain: AgentChainRecord | undefined };
+  | { kind: "unlinked-agent"; owner: string; lifecycle?: string; chain: readonly AgentChainEntry[] | undefined }
+  | { kind: "agent"; record: Pick<AgentIdentityRecord, "agentUid" | "owner">; chain: AgentChainRecord | undefined }
+  | { kind: "pending-first-link"; journal: Pick<LinkPlan, "agentUid" | "owner" | "startChain"> }
+  | { kind: "pending-later-link"; journal: Pick<LinkTarget, "agentUid" | "owner">; chain: AgentChainRecord | undefined };
 
 type ChainFailure = "absent-chain" | "chain-mismatch" | "unreadable-chain";
 type FailClosedWhy = ChainFailure | "unreadable-subject" | "no-revision";
 
 type FenceRead =
-  | { answer: "fenced"; why: "reached" | FailClosedWhy; intents: string[]; enforcements: string[]; reason: string }
-  | { answer: "unfenced-by-reach"; revision: string; open: { key: string; intent: Intent }[]; reason: string }
-  | { answer: "clear" };
+  | { answer: "fenced"; why: "reached" | "altered" | "open-key" | "unresolved" | "unreadable-document" | FailClosedWhy; intents: string[]; records: string[]; ends: string[]; reason: string; position: FencePosition }
+  | { answer: "refused"; why: "absent-chain"; position: FencePosition }
+  | { answer: "unfenced-by-reach"; revision: string; open: { key: string; intent: Intent }[]; reason: string; position: FencePosition }
+  | { answer: "clear"; position: FencePosition };
+
+export type FencePosition = { readonly incarnation: string; readonly sequence: number };
+export type FenceSnapshot = { readonly head: RegistrationHead; readonly position: FencePosition };
 
 const REACHED = "An open intent reaches the principal or an entity in its chain, or an enforcement record of the principal is open, so a release now would hand out access the change is about to remove.";
 const UNREADABLE = "The principal's identifier is outside its grammar, so the read cannot tell which intents and records name it and answers fenced rather than clear.";
@@ -93,14 +99,24 @@ const ABSENT_CHAIN = "In a policy-enabled space a subject with no recorded start
 const UNREADABLE_CHAIN = "The recorded start chain repeats an entity, names the agent itself, puts a person before its last entry or holds a malformed entry, so the read fails closed (SPEC 10653-10655) instead of matching an intent against it.";
 const CHAIN_REASONS: Record<ChainFailure, string> = { "absent-chain": ABSENT_CHAIN, "chain-mismatch": MISMATCH, "unreadable-chain": UNREADABLE_CHAIN };
 const NO_REVISION = "The head carries no policy revision, so an open intent's base revision cannot be compared with it and the read answers fenced rather than let a release pass.";
-const BY_REACH = "No open intent reaches the principal or its chain and none of its records is open, but an intent's result at its new revision can still differ from the current one: a release made without that check could outrun the change.";
+const BY_REACH = "No open intent reaches or alters the subject, and none of its records is open. An attempt must read the stored issuance again under its intent before committing.";
+const ALTERED = "An open intent's plan names a result that changes the subject's access.";
+const UNRESOLVED = "A membership end has not finished comparing the principal's access, so releasing a credential could preserve access that its result must remove.";
+const OPEN_KEY = "A membership end has not finished reading the person's lifecycles, so their credentials and those of their agents and chat sessions cannot be released.";
 
 const sameEntity = (a: Principal, b: Principal): boolean => a.kind === b.kind && a.id === b.id;
 
-function principalOf(subject: FenceSubject): Principal {
+export function namesFenceSubject(name: Principal, who: Principal | undefined, owner: string | undefined, chain: readonly AgentChainEntry[]): boolean {
+  return (who !== undefined && sameEntity(name, who)) ||
+    (owner !== undefined && name.kind === "person" && name.id === owner) ||
+    chain.some(starter => sameEntity(name, starter));
+}
+
+function principalOf(subject: FenceSubject): Principal | undefined {
   switch (subject.kind) {
     case "person": return { kind: "person", id: subject.person };
     case "chat-session": return { kind: "person", id: subject.row.owner };
+    case "unlinked-agent": return undefined;
     case "agent": return { kind: "agent", id: subject.record.agentUid };
     case "pending-first-link":
     case "pending-later-link": return { kind: "agent", id: subject.journal.agentUid };
@@ -109,10 +125,18 @@ function principalOf(subject: FenceSubject): Principal {
 
 const readablePrincipal = (who: Principal): boolean => who.kind === "person" ? isPersonId(who.id) : isAgentId(who.id);
 
+function readableSubject(subject: FenceSubject, who: Principal | undefined): boolean {
+  if (subject.kind !== "unlinked-agent") return who !== undefined && readablePrincipal(who);
+  if (!isPersonId(subject.owner)) return false;
+  if (subject.lifecycle === undefined) return true;
+  try { return assertLifecycleToken(subject.lifecycle) === subject.lifecycle; }
+  catch { return false; }
+}
+
 type ChainRead = { chain: readonly AgentChainEntry[] } | { failure: ChainFailure };
 
 /** The chain through the shipped reader, so a value that breaks the chain grammar is unreadable. */
-function readChain(value: unknown, agentUid: string): ChainRead {
+function readChain(value: unknown, agentUid: string | undefined): ChainRead {
   try { return { chain: parseAgentStartChain(value, agentUid) }; }
   catch { return { failure: "unreadable-chain" }; }
 }
@@ -127,6 +151,7 @@ function chainOf(subject: FenceSubject): ChainRead {
   switch (subject.kind) {
     case "person":
     case "chat-session": return { chain: [] };
+    case "unlinked-agent": return subject.chain === undefined ? { failure: "absent-chain" } : readChain(subject.chain, undefined);
     case "pending-first-link": return subject.journal.startChain === undefined ? { failure: "absent-chain" } : readChain(subject.journal.startChain, subject.journal.agentUid);
     case "agent": return recordedChain(subject.chain, subject.record.agentUid);
     case "pending-later-link": return recordedChain(subject.chain, subject.journal.agentUid);
@@ -140,49 +165,107 @@ function chainFor(head: RegistrationHead, subject: FenceSubject, intentOpen: boo
   return "failure" in read && read.failure === "absent-chain" && !required ? { chain: [] } : read;
 }
 
-const reaches = (intent: Intent, who: Principal, chain: readonly AgentChainEntry[]): boolean =>
-  intent.reach.some(entity => sameEntity(entity, who) || chain.some(starter => sameEntity(entity, starter)));
+const reaches = (reach: readonly Principal[], who: Principal | undefined, chain: readonly AgentChainEntry[]): boolean =>
+  reach.some(entity => (who !== undefined && sameEntity(entity, who)) || chain.some(starter => sameEntity(entity, starter)));
 
-const opens = (record: Enforcement, who: Principal): boolean => sameEntity(record.principal, who);
+function subjectOwner(subject: FenceSubject): string | undefined {
+  switch (subject.kind) {
+    case "person": return subject.person;
+    case "chat-session": return subject.row.owner;
+    case "unlinked-agent": return subject.owner;
+    case "agent": return subject.record.owner;
+    case "pending-first-link":
+    case "pending-later-link": return subject.journal.owner;
+  }
+}
 
-function failClosed(why: FailClosedWhy, reason: string, intents: string[], enforcements: string[]): FenceRead {
-  return { answer: "fenced", why, intents, enforcements, reason };
+function failClosed(why: FailClosedWhy | "unreadable-document", reason: string, intents: string[], records: string[], ends: string[], position: FencePosition): FenceRead {
+  return { answer: "fenced", why, intents, records, ends, reason, position };
 }
 
 /**
  * Whether the head fences a release for the subject. Every stored intent is open: the read takes no
  * clock and lifts nothing, so an intent whose base revision is not the head's still fences. Lifting a
  * fence with no commit after it is recovery's job, not this read's (SPEC 10965-10967).
- * `fenced` names each matching intent key and enforcement key; an enforcement matches on its stored
- * principal and its key is only the row's name. `unfenced-by-reach` says intents are open but none
- * reaches the subject: the caller still owes the result check at each intent's new revision before it
- * releases, and the answer carries each open intent with its key as the head stores it and the head's
- * revision. `clear` says the head holds no intent and no open record of the principal. A subject whose
- * principal is outside its grammar, a subject whose chain record names another agent, a subject whose
- * chain breaks the chain grammar, and an open intent under a head with no policy revision, answer
- * `fenced`. A chain failure (absent, another agent's record or unreadable) names every stored intent
- * key, since no chain can be matched to an intent, and every open enforcement key of the principal.
- * A principal outside its grammar names the stored intent keys and no enforcement key, for no record
- * can be matched to it. A subject with no recorded chain answers `fenced` once the head has started
- * enablement or holds an open intent, for a policy-enabled space refuses a subject with no chain as
- * unreadable; on any other head it reads as no chain. An explicit empty chain is a readable chain
- * that records no starter.
+ * `fenced` names matching intent keys, record lifecycles and membership-end change ids. An unresolved
+ * name matches a principal, or an unlinked agent through its owner or a starter. A subject whose result
+ * could not be compared cannot release. An unreadable plan or open change fences every subject.
+ * A closed change is skipped: the write proved it finished. `unfenced-by-reach`
+ * says intents are open but none reaches or alters the subject. The answer carries the open intents
+ * and the current revision. `clear` says the head holds no intent at all, and no open record and no unresolved end of
+ * the principal. A subject whose principal is outside its grammar, a subject whose chain record names
+ * another agent, a subject whose chain breaks the chain grammar, and an open intent under a head with
+ * no policy revision, answer `fenced`. A chain failure (absent, another agent's record or unreadable)
+ * names every stored intent key, since no chain can be matched to an intent, and every record lifecycle
+ * and end change id of the principal. A principal outside its grammar names the stored intent keys and no
+ * record lifecycle or end change id, for no record can be matched to it. A subject with no recorded chain answers
+ * `fenced` once the head has started enablement or holds an open intent. For an unlinked agent with
+ * no matching open work and no intent, a missing chain after enablement is a final refusal. An explicit
+ * empty chain is a readable chain that records no starter.
  */
-export function issuanceFenceRead(head: RegistrationHead, subject: FenceSubject): FenceRead {
+export function issuanceFenceRead(snapshot: FenceSnapshot, documents: PolicyDocumentBytes, subject: FenceSubject): FenceRead {
+  const { head, position } = snapshot;
   const who = principalOf(subject);
   const open = Object.entries(head.cut?.intents ?? {});
   const stored = open.map(([key]) => key);
-  if (!readablePrincipal(who)) return failClosed("unreadable-subject", UNREADABLE, stored, []);
-  const enforcements = Object.entries(head.cut?.enforce ?? {}).filter(([, record]) => opens(record, who)).map(([key]) => key);
+  const plans = open.map(([key, intent]) => [key, intent, readPolicyPlanDocument(documents, intent.plan, { space: head.space, incarnation: position.incarnation,
+    changeId: intent.changeId, kind: intent.kind, revision: intent.base })] as const);
+  const unreadablePlan = plans.find(([, , read]) => read.status === "unreadable");
+  if (unreadablePlan !== undefined) return failClosed("unreadable-document", "An intent plan cannot be read, so its reach cannot be proven clear.", [unreadablePlan[0]], [], [], position);
+  const changes: PolicyChangeDocument[] = [];
+  for (const [key, entry] of Object.entries(head.cut?.changes ?? {})) {
+    if (!entry.open) continue;
+    const changeId = key.slice("policychange.".length), read = readPolicyChangeDocument(documents, entry.document,
+      { space: head.space, incarnation: position.incarnation, changeId, kind: entry.kind, revision: entry.revision });
+    if (read.status === "unreadable" || read.document.kind === "end-membership" && read.document.keys[0]?.person !== entry.person) {
+      return failClosed("unreadable-document", "A change document cannot be read, so its obligations cannot be proven clear.", [], [], [changeId], position);
+    }
+    changes.push(read.document);
+  }
+  if (!readableSubject(subject, who)) return failClosed("unreadable-subject", UNREADABLE, stored, [], [], position);
+  for (const lifecycle of new Set(changes.flatMap(document => document.obligations.filter(row => row.mark.state !== "closed").map(row => row.lifecycle)))) {
+    const record = openRecord(changes, lifecycle);
+    if (record !== undefined && "status" in record) return failClosed("unreadable-document", "A lifecycle names obligations of two principals, so its fence cannot be proven clear.", [], [lifecycle], [record.changeId], position);
+  }
+  const records = [...new Set(changes.flatMap(document => document.obligations.filter(row => row.mark.state !== "closed"
+    && (subject.kind === "unlinked-agent" ? row.lifecycle === subject.lifecycle : who !== undefined && sameEntity(row.principal, who))).map(row => row.lifecycle)))].sort();
+  const owner = subjectOwner(subject);
+  const openKeys = changes.filter(document => document.kind !== "cut" && document.keys.some(key => key.open && key.person === owner)).map(document => document.changeId);
   const read = chainFor(head, subject, open.length > 0);
-  if ("failure" in read) return failClosed(read.failure, CHAIN_REASONS[read.failure], stored, enforcements);
-  const { chain } = read;
-  const intents = open.filter(([, intent]) => reaches(intent, who, chain)).map(([key]) => key);
-  if (intents.length > 0 || enforcements.length > 0) return { answer: "fenced", why: "reached", intents, enforcements, reason: REACHED };
-  if (open.length === 0) return { answer: "clear" };
+  const chain = "chain" in read ? read.chain : [];
+  const unlinked = subject.kind === "unlinked-agent";
+  const namesSubject = (name: Principal) => namesFenceSubject(name, who, unlinked ? subject.owner : undefined, unlinked ? chain : []);
+  const ends = changes.filter(document => document.kind === "end-membership" && document.unresolved.some(namesSubject)).map(document => document.changeId);
+  const unresolvedIntents = plans.filter(([, , read]) => read.status === "read" && read.document.unresolved.some(namesSubject)).map(([key]) => key);
+  if ("failure" in read) {
+    if (subject.kind === "unlinked-agent" && read.failure === "absent-chain" && !open.length && ends.length) {
+      return { answer: "fenced", why: "unresolved", intents: [], records, ends, reason: UNRESOLVED, position };
+    }
+    if (subject.kind === "unlinked-agent" && read.failure === "absent-chain" && !open.length && !records.length && !openKeys.length) {
+      return { answer: "refused", why: "absent-chain", position };
+    }
+    return failClosed(read.failure, CHAIN_REASONS[read.failure], stored, records, [...new Set([...ends, ...openKeys])], position);
+  }
+  const intents = plans.filter(([, intent, plan]) => plan.status === "read" && (
+    (intent.kind !== "start" || subject.kind === "unlinked-agent") && reaches(plan.document.reach, who, chain)
+    || intent.kind === "start" && plan.document.reach.some(person => person.id === owner)
+    || intent.kind === "end-membership" && owner === intent.person)).map(([key]) => key);
+  const allIntents = [...new Set([...intents, ...unresolvedIntents])];
+  if (intents.length > 0 || records.length > 0) return { answer: "fenced", why: "reached", intents: allIntents, records, ends, reason: REACHED, position };
+  if (openKeys.length > 0) return { answer: "fenced", why: "open-key", intents: unresolvedIntents, records, ends: openKeys, reason: OPEN_KEY, position };
+  if (unresolvedIntents.length > 0 || ends.length > 0) return { answer: "fenced", why: "unresolved", intents: unresolvedIntents, records, ends, reason: UNRESOLVED, position };
+  const altered = plans.filter(([, , plan]) => plan.status === "read" && plan.document.altered.some(namesSubject)).map(([key]) => key);
+  if (altered.length > 0) return { answer: "fenced", why: "altered", intents: altered, records, ends, reason: ALTERED, position };
+  if (open.length === 0) return { answer: "clear", position };
   const { revision } = readChannelTagPolicy(head);
-  if (revision === null) return failClosed("no-revision", NO_REVISION, stored, []);
-  return { answer: "unfenced-by-reach", revision, open: open.map(([key, intent]) => ({ key, intent })), reason: BY_REACH };
+  if (revision === null) return failClosed("no-revision", NO_REVISION, stored, [], ends, position);
+  return { answer: "unfenced-by-reach", revision, open: open.map(([key, intent]) => ({ key, intent })), reason: BY_REACH, position };
+}
+
+/** A clear or unaffected read releases only at its own position, after issuance is stored. */
+export function releaseCheck(answer: FenceRead, snapshot: FenceSnapshot): boolean {
+  return (answer.answer === "clear" || answer.answer === "unfenced-by-reach")
+    && answer.position.incarnation === snapshot.position.incarnation && answer.position.sequence === snapshot.position.sequence;
 }
 
 /** What `committedLinkOf` answers for one run's own journal, taken as a value. */

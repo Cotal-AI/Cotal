@@ -254,8 +254,8 @@ cell("D7", (dir) => {
   putFileRow(dir, "kid", { ...row, futureField: 1 });
   check("D7 an unknown field of another name is ignored the same way", () =>
     assert.equal(findManagedActor(dir, owner, "kid")?.lifecycleUid, row.lifecycleUid));
-  putFileRow(dir, "kid", { ...row, ver: 3 });
-  check("D7 an unknown version is refused, the whole row", () => assert.throws(() => findManagedActor(dir, owner, "kid"), /unknown actor-grant version 3/));
+  putFileRow(dir, "kid", { ...row, ver: 4 });
+  check("D7 an unknown version is refused, the whole row", () => assert.throws(() => findManagedActor(dir, owner, "kid"), /unknown actor-grant version 4/));
   rmSync(rowFile(dir, "kid"));
   admit(dir, "kid");
   check("D7 the writer still writes version 1", () => assert.equal(fileRow(dir, "kid").ver, 1));

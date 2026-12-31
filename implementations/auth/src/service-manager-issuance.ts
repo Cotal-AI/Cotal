@@ -1,12 +1,15 @@
 /** The authority plane's manager-service issuance family: the remote Manager's service authority,
  *  the platform supervisor's end, endpoint deregistration and remote Manager maintenance. */
-import { drainAndClose } from "@cotal-ai/core";
+import { drainAndClose, rejectionText } from "@cotal-ai/core";
 import { Kvm } from "@nats-io/kv";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { CREDENTIAL_LIFETIMES, lifecycleHeadKey, parseLifecycleHead, readRecordLeader, remoteManagerKeeperActor } from "@cotal-ai/core";
-import { dialerFor, commitSiblingIssuance, EpEnvelopeError, epAuthBucket, managedRetirementOpId, mintCreds, mintPublicUserJwt, newIdentity, observeHostedRunAttempt, openRecordsBucket, parseEndpointGate, credentialIdOf, reconcileEndpointGate, recordsBucket, remoteManagerActors, remoteManagerServePrincipal, runDriverCaller, serveIssuanceGateKv, standaloneConnectOpts, withIssuerSession, acceptedReadGrant, connectionAcceptedToken, importNativeSubjectPermissions, mintGeneration, writeAcceptedRow, callerTokens, issuedBucket, walkKvLatest, type IssuedAuthorityRef, type IssuerSession, principalKey, provisionEndpointGateOpen, type EpGateState, type RemoteManagerAuthorityRequest, type SpaceAuth, epgateKey, isCasLoss } from "@cotal-ai/core";
+import { CREDENTIAL_LIFETIMES, lifecycleHeadKey, parseLifecycleHead, parseServiceStatus, readRecordLeader, readSvcRecordLeader, recordStatusKey, RECORD_KINDS, remoteManagerKeeperActor } from "@cotal-ai/core";
+import { dialerFor, commitSiblingIssuance, EpEnvelopeError, epAuthBucket, managedRetirementOpId, mintCreds, mintPublicUserJwt, newIdentity, observeHostedRunAttempt, openRecordsBucket, parseEndpointGate, credentialIdOf, reconcileEndpointGate, recordsBucket, remoteManagerActors, remoteManagerServePrincipal, runDriverCaller, serveIssuanceGateKv, standaloneConnectOpts, withIssuerSession, acceptedReadGrant, connectionAcceptedToken, importNativeSubjectPermissions, mintGeneration, writeAcceptedRow, callerTokens, issuedBucket, walkKvLatest, type IssuedAuthorityRef, type IssuerSession, principalKey, provisionEndpointGateOpen, type EpGateState, type RemoteManagerAuthorityMaterial, type RemoteManagerAuthorityRequest, type SpaceAuth, epgateKey, isCasLoss } from "@cotal-ai/core";
 import { decodeJwt } from "jose";
 import { platformSupervisorEnded } from "./platform-supervisor.js";
+import { ownManagerEndOpId } from "./manager-end.js";
+import { recordedManagerOwner, type ManagerKeyRecorder } from "./manager-keys.js";
+export { openManagerIssuanceStore } from "./manager-keys.js";
 import type { managerGateReads } from "./callout-authority.js";
 import { authorizeRemoteManagerRenewal, isRenewal, holdsRunFence, issueRemoteManagerAuthority } from "./manager-authority.js";
 import { assertCurrentManagerGate, assertCurrentManagerRegistration, assertManagerGateNotRetired, assertManagerGatePrincipal, remoteManagerCurrentRegistrationProof } from "./retained-manager-validation.js";
@@ -18,6 +21,7 @@ import { remoteManagerRegistrationProof, type AuthorityClient, type AuthorityCli
 import type { AuthLedgerScanner } from "./ledger-scanner.js";
 import { makeDeliveryAdminPrincipalOracle } from "./plane-claim.js";
 import { makeDeliveryAdminHolderEvictor } from "./barrier-evict.js";
+import { managerTransferUnavailable, provisionManagerTransferStore } from "./manager-transfer-store.js";
 import type { AuthAuthorityPlane } from "./service-plane-types.js";
 import type { OpenAuthAuthorityPlaneOptions } from "./service.js";
 
@@ -90,6 +94,68 @@ async function issuePresenceKeeper(
   return ledgerManagerSibling(gate, observed, r.instanceId, issued, id, owner, actor);
 }
 
+async function issueTransferReader(deps: ManagerIssuanceDeps, owner: string, r: RemoteManagerAuthorityRequest, serveActor: string) {
+  const purpose = "manager-service transfer reader";
+  if (r.space !== deps.space) throw new EpEnvelopeError("bad-request", `${purpose} names another space`);
+  const original = assertCurrentManagerGate(await deps.observeLegacyManagerGate(r.instanceId), r.instanceId, undefined, owner, purpose);
+  const registration = { space: r.space, instanceId: r.instanceId, lifecycleUid: r.managerLifecycleUid, identities: r.identities };
+  const legacy = r.registrationProof === remoteManagerRegistrationProof(owner, registration);
+  if (!legacy) await assertCurrentManagerRegistration(r, original.processEpoch, {
+    owner, proofSecret: deps.dataAccount.signingSeed, observeManagerGate: async () => original,
+  }, purpose);
+  if (original.registrationRevision === 0)
+    throw new EpEnvelopeError("failed-precondition", `${purpose} requires a registered Manager instance`);
+  try { await deps.registeredManagerCluster(owner, r.instanceId, original); }
+  catch (error) {
+    if (error instanceof EpEnvelopeError && error.code !== "unavailable" && error.cause === undefined) throw error;
+    throw managerTransferUnavailable();
+  }
+  const gate = deps.managerIssuanceGate(r.instanceId);
+  await provisionManagerTransferStore(deps, r.instanceId, legacy ? undefined : async () => {
+    await fenceTransferStoreCreation(deps, owner, r.instanceId, original, purpose);
+  });
+  const current = assertCurrentManagerGate(await deps.observeLegacyManagerGate(r.instanceId), r.instanceId, original.processEpoch, owner, purpose);
+  if (current.generation !== original.generation || current.registrationRevision !== original.registrationRevision)
+    throw new EpEnvelopeError("conflict", "manager-service transfer reader gate moved before issuance");
+  deps.refuseIfFenced();
+  const id = r.transferReader!.id;
+  const issued = await mintPublicUserJwt(deps.issuerAuth(), id, "transfer-reader", {
+    principal: { owner, actor: serveActor }, lifecycleUid: r.managerLifecycleUid, transferReader: { instanceId: r.instanceId },
+  });
+  return legacy ? issued : ledgerManagerSibling(gate, current, r.instanceId, issued, id, owner, serveActor);
+}
+
+async function fenceTransferStoreCreation(deps: ManagerIssuanceDeps, owner: string, instanceId: string, activated: EpGateState, purpose: string) {
+  const gate = deps.managerIssuanceGate(instanceId);
+  const status = await jetstreamManager(deps.remoteIssuer.nc).then(jsm => readSvcRecordLeader(jsm, deps.space,
+    recordStatusKey(RECORD_KINDS.svc, ["manager", instanceId]))).catch((error: unknown) => {
+    if (error instanceof EpEnvelopeError && error.code !== "unavailable" && error.cause === undefined) throw error;
+    throw managerTransferUnavailable();
+  });
+  const current = status && !("deleted" in status) ? parseServiceStatus(status.value) : undefined;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const observed = assertCurrentManagerGate(await deps.observeLegacyManagerGate(instanceId), instanceId, activated.processEpoch, owner, purpose);
+    if (observed.generation !== activated.generation || observed.registrationRevision !== activated.registrationRevision || observed.nameAuthorityRevision !== activated.nameAuthorityRevision)
+      throw new EpEnvelopeError("conflict", `${purpose} gate moved before store creation`);
+    if (!current || current.observedSpecRevision !== observed.registrationRevision || current.epoch !== observed.processEpoch)
+      throw new EpEnvelopeError("failed-precondition", `${purpose} requires status at the current registration`);
+    deps.refuseIfFenced();
+    if (await gate.commit(observed.revision)) return;
+  }
+  throw managerTransferUnavailable();
+}
+
+async function prepareActivatedManagerTransferStore(deps: ManagerIssuanceDeps, owner: string, request: RemoteManagerAuthorityRequest, observed: EpGateState) {
+  try {
+    if (request.space !== deps.space || observed.registrationRevision === 0) return;
+    await deps.registeredManagerCluster(owner, request.instanceId, observed);
+    await provisionManagerTransferStore({ ...deps, log: () => {} }, request.instanceId,
+      () => fenceTransferStoreCreation(deps, owner, request.instanceId, observed, "manager-service activation"));
+  } catch (error) {
+    deps.log(`Manager ${request.instanceId}: transfer store preparation did not finish: ${rejectionText(error).replace(/\s+/g, " ")}`);
+  }
+}
+
 /** The accepted-row token one platform supervisor duty's issued generation is recorded under. */
 function supervisorAcceptedToken(owner: string, instanceId: string, lifecycleUid: string, duty: "supervisor" | "executor"): string {
   return connectionAcceptedToken(`platform-supervisor:${owner}:${instanceId}:${lifecycleUid}:${duty}`);
@@ -153,6 +219,52 @@ async function retireSupervisorGate(authKv: ManagerIssuanceDeps["authKv"], owner
   throw new EpEnvelopeError("conflict", `ending the platform supervisor of ${owner} lost repeated CAS attempts on ${key}; retry`);
 }
 
+/** Stage, release and record the generations a platform supervisor's issued duties rest on, or refuse
+ *  when its assignment ended while the call ran. */
+async function recordSupervisorGenerations(
+  deps: ManagerIssuanceDeps, owner: string, request: RemoteManagerAuthorityRequest,
+  material: RemoteManagerAuthorityMaterial, supervisorExpiresAt: number,
+): Promise<void> {
+  const { space } = deps;
+  await withIssuerSession({ servers: deps.server, space, auth: deps.issuerAuth(), tls: false }, async (session) => {
+    // The generations this call rests on, each staged before it is named here.
+    const refs: IssuedAuthorityRef[] = [];
+    let failed: { error: unknown } | undefined;
+    try {
+      for (const duty of ["supervisor", "executor"] as const) {
+        const credential = material.credentials[duty];
+        if (!credential) continue;
+        const payload = decodeJwt(credential.jwt) as { nats?: Record<string, unknown>; sub?: string };
+        const permissions = importNativeSubjectPermissions({ pub: payload.nats?.pub, sub: payload.nats?.sub });
+        const actor = remoteManagerActors(request.instanceId)[duty as keyof ReturnType<typeof remoteManagerActors>];
+        if (!actor || payload.sub !== request.identities[duty as keyof RemoteManagerAuthorityRequest["identities"]]?.id)
+          throw new EpEnvelopeError("internal", "platform supervisor issued a duty outside its fixed standing identities");
+        const acceptedToken = supervisorAcceptedToken(owner, request.instanceId, request.managerLifecycleUid, duty);
+        const existing = await supervisorGeneration(session, space, owner, request.instanceId, request.managerLifecycleUid, duty);
+        if (existing === undefined) {
+          const ref = { space, owner, actor, uid: request.managerLifecycleUid, generation: mintGeneration(supervisorExpiresAt) };
+          const prepared = await session.store.stage({ version: 1, ref, sources: [], permissions, expiresAt: supervisorExpiresAt });
+          refs.push(ref);
+          await session.store.release(prepared, async () => {});
+          await writeAcceptedRow(session.accepted, acceptedToken, ref);
+        } else {
+          refs.push(existing);
+          await session.store.resolve(existing, session.sourceIsLive);
+          await session.store.confirm(existing, permissions);
+        }
+      }
+    } catch (error) { failed = { error }; }
+    // The assignment can end while this call runs. Its end retires the gate before it last walks the
+    // generations, so an open gate here means that walk finds every generation staged above.
+    const gate = await deps.observeLegacyManagerGate(request.instanceId).catch((error: unknown) => { throw failed ? failed.error : error; });
+    if (gate?.state === "retired") {
+      for (const ref of refs) await session.store.retire(ref);
+      throw platformSupervisorEnded(owner);
+    }
+    if (failed) throw failed.error;
+  });
+}
+
 /** What managerIssuanceAuthority reads from the authority-plane closure. Each is a closure constant
  *  or parameter bound once before the plane's operations are built, never reassigned. */
 export interface ManagerIssuanceDeps {
@@ -164,14 +276,41 @@ export interface ManagerIssuanceDeps {
   remoteIssuer: AuthorityClient;
   scanner: AuthLedgerScanner;
   authKv: Awaited<ReturnType<Kvm["open"]>>;
+  recordManagerKeys: ManagerKeyRecorder;
   managerIssuanceGate: (instanceId: string) => ReturnType<typeof serveIssuanceGateKv>;
   observeManagerGate: ReturnType<typeof managerGateReads>["observeManagerGate"];
   observeLegacyManagerGate: ReturnType<typeof managerGateReads>["observeLegacyManagerGate"];
   registeredManagerCluster: (owner: string, instanceId: string, observed: { registrationRevision: number }) => Promise<ManagerCluster>;
   refuseIfFenced: () => void;
   issuerAuth: () => SpaceAuth;
+  readRunCredentialAdmission: (runId: string, instanceId: string, owner: string) => Promise<import("@cotal-ai/core").RunAdmission>;
+  recordRunCaller: (admission: import("@cotal-ai/core").RunAdmission, exp: number, placement?: string) => Promise<void>;
   composedSourceIsLive: (session: IssuerSession) => Parameters<IssuerSession["store"]["resolve"]>[1];
   onConnection: AuthorityClientOpts["onConnection"] | undefined;
+}
+
+async function renewRunCredentials(
+  deps: ManagerIssuanceDeps, request: RemoteManagerAuthorityRequest, owner: string,
+  observe: (runId: string) => ReturnType<typeof observeHostedRunAttempt>,
+  bounded: (opts: Parameters<typeof mintPublicUserJwt>[3]) => Parameters<typeof mintPublicUserJwt>[3],
+): Promise<RemoteManagerAuthorityMaterial["credentials"]> {
+  const { instanceId, managerLifecycleUid, run } = request;
+  if (!run) throw new EpEnvelopeError("bad-request", "manager-service renewal needs an active workflow attempt");
+  if (!holdsRunFence(await observe(run.runId), request))
+    throw new EpEnvelopeError("conflict", "manager-service run renewal authority moved before issuance");
+
+  const admission = await deps.readRunCredentialAdmission(run.runId, instanceId, owner);
+  const caller = runDriverCaller(admission.runId, owner);
+  const binding = { endpoint: "manager", runId: run.runId, takeoverId: run.takeoverId, instanceId, epoch: run.epoch, owner };
+  const opts = { principal: { owner, actor: caller.actor }, lifecycleUid: managerLifecycleUid, expiresInSeconds: deps.standingTtl };
+  const runDriver = await mintPublicUserJwt(deps.issuerAuth(), run.driverId, "run-driver", bounded({ ...opts, runDriver: binding }));
+  const runMediator = await mintPublicUserJwt(deps.issuerAuth(), run.mediatorId, "run-mediator", bounded({
+    ...opts, runMediator: { ...binding, placement: { instanceId } },
+  }));
+  if (!holdsRunFence(await observe(admission.runId), request))
+    throw new EpEnvelopeError("conflict", "manager-service run renewal authority moved before release");
+  await deps.recordRunCaller(admission, runMediator.exp, instanceId);
+  return { runDriver, runMediator };
 }
 
 /** The plane's manager-service issuance, platform-supervisor end, endpoint deregistration and remote
@@ -199,10 +338,13 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
           }
         });
       }
-      const observeManagerRun = async (r: RemoteManagerAuthorityRequest, runId: string) => observeHostedRunAttempt(
-        await openRecordsBucket(remoteIssuer.nc, space), "manager", runId,
-        { supervisorId: r.identities.supervisor.id, instanceId: r.instanceId },
-      );
+      const observeManagerRun = async (r: RemoteManagerAuthorityRequest, runId: string) => {
+        try {
+          return await observeHostedRunAttempt(await openRecordsBucket(remoteIssuer.nc, space), "manager", runId,
+            { supervisorId: r.identities.supervisor.id, instanceId: r.instanceId });
+        } catch { throw new EpEnvelopeError("unavailable", "the active workflow attempt could not be verified", undefined, "not-executed"); }
+      };
+      let activated: { request: RemoteManagerAuthorityRequest; observed: EpGateState } | undefined;
       const material = await issueRemoteManagerAuthority({
         ...holder,
         authorizeRenewal: ({ owner: o, request: r }) => authorizeRemoteManagerRenewal({
@@ -211,11 +353,15 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
           observeRun: (runId) => observeManagerRun(r, runId),
         }),
         issue: async ({ actors, request: r }) => {
+          if (r.operation === "transferReader")
+            return { credentials: { transferReader: await issueTransferReader(deps, owner, r, actors.serve) } };
           const existing = await observeLegacyManagerGate(r.instanceId);
           // Principal and not retired: prepare carries no registration proof and resumes a frozen gate.
           if (r.operation === "prepare" && existing !== null) {
             assertManagerGatePrincipal(existing, r.instanceId, owner, "manager-service prepare");
-            assertManagerGateNotRetired(existing, r.instanceId, "manager-service prepare");
+            // The kind goes to the owner that the plane itself recorded for the instance, whoever the gate names.
+            const ended = existing.op?.opId === ownManagerEndOpId(r.instanceId) && await recordedManagerOwner(authKv, r.instanceId) === owner;
+            assertManagerGateNotRetired(existing, r.instanceId, "manager-service prepare", ended ? "instance-retired" : undefined);
           }
           if (r.operation === "prepare" && existing === null) {
             await provisionEndpointGateOpen(authKv, {
@@ -296,19 +442,6 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
             );
             return { credentials };
           }
-          if (r.operation === "transferReader") {
-            assertCurrentManagerGate(existing, r.instanceId, undefined, owner, "manager-service transfer reader");
-            const expectedProof = remoteManagerRegistrationProof(owner, registration);
-            if (r.registrationProof !== expectedProof)
-              throw new EpEnvelopeError("permission-denied", "manager-service transfer reader proof does not match this owner/lifecycle");
-            credentials.transferReader = await mintPublicUserJwt(
-              issuerAuth(),
-              r.transferReader!.id,
-              "transfer-reader",
-              { principal: { owner, actor: actors.serve }, lifecycleUid: r.managerLifecycleUid, transferReader: { instanceId: r.instanceId } },
-            );
-            return { credentials };
-          }
           if (r.operation === "retire") {
             const expectedProof = remoteManagerRegistrationProof(owner, registration);
             if (r.registrationProof !== expectedProof)
@@ -370,34 +503,8 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
               credentials.sessionLedger = await sibling("sessionLedger", "session-ledger", actors.sessionLedger);
               return { credentials };
             }
-            if (r.operation === "renewRunDriver") {
-              if (!holdsRunFence(await observeManagerRun(r, r.run!.runId), r))
-                throw new EpEnvelopeError("conflict", "manager-service run renewal authority moved before issuance");
-
-              const caller = runDriverCaller(r.run!.runId, owner);
-              const binding = {
-                endpoint: "manager",
-                runId: r.run!.runId,
-                takeoverId: r.run!.takeoverId,
-                instanceId: r.instanceId,
-                epoch: r.run!.epoch,
-                owner,
-              };
-              credentials.runDriver = await mintPublicUserJwt(issuerAuth(), r.run!.driverId, "run-driver", bounded({
-                principal: { owner, actor: caller.actor },
-                lifecycleUid: r.managerLifecycleUid,
-                runDriver: binding,
-                expiresInSeconds: standingTtl,
-              }));
-              credentials.runMediator = await mintPublicUserJwt(issuerAuth(), r.run!.mediatorId, "run-mediator", bounded({
-                principal: { owner, actor: caller.actor },
-                lifecycleUid: r.managerLifecycleUid,
-                // Renewed with the placement the attempt was issued with (authorizeRemoteRunAttempt).
-                runMediator: { ...binding, placement: { instanceId: r.instanceId } },
-                expiresInSeconds: standingTtl,
-              }));
-              return { credentials };
-            }
+            if (r.operation === "renewRunDriver")
+              return { credentials: await renewRunCredentials(deps, r, owner, runId => observeManagerRun(r, runId), bounded) };
           }
           if (r.operation === "activate") {
             const expectedProof = remoteManagerRegistrationProof(owner, registration, r.contractArtifacts);
@@ -426,6 +533,7 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
             const sibling = siblingOn(gate, observed);
             credentials.goalWriter = await sibling("goalWriter", "goal-writer", actors.goalWriter);
             credentials.sessionLedger = await sibling("sessionLedger", "session-ledger", actors.sessionLedger);
+            activated = { request: r, observed };
             return {
               credentials,
               nextRegistrationProof: remoteManagerCurrentRegistrationProof(dataAccount.signingSeed, owner, r, {
@@ -437,46 +545,11 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
           return { credentials };
         },
       });
-      const supervisorExpiresAt = holder.supervisorExpiresAt;
-      if (supervisorExpiresAt !== undefined) {
-        await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, async (session) => {
-          // The generations this call rests on, each staged before it is named here.
-          const refs: IssuedAuthorityRef[] = [];
-          let failed: { error: unknown } | undefined;
-          try {
-            for (const duty of ["supervisor", "executor"] as const) {
-              const credential = material.credentials[duty];
-              if (!credential) continue;
-              const payload = decodeJwt(credential.jwt) as { nats?: Record<string, unknown>; sub?: string };
-              const permissions = importNativeSubjectPermissions({ pub: payload.nats?.pub, sub: payload.nats?.sub });
-              const actor = remoteManagerActors(holder.request.instanceId)[duty as keyof ReturnType<typeof remoteManagerActors>];
-              if (!actor || payload.sub !== holder.request.identities[duty as keyof RemoteManagerAuthorityRequest["identities"]]?.id)
-                throw new EpEnvelopeError("internal", "platform supervisor issued a duty outside its fixed standing identities");
-              const acceptedToken = supervisorAcceptedToken(owner, holder.request.instanceId, holder.request.managerLifecycleUid, duty);
-              const existing = await supervisorGeneration(session, space, owner, holder.request.instanceId, holder.request.managerLifecycleUid, duty);
-              if (existing === undefined) {
-                const ref = { space, owner, actor, uid: holder.request.managerLifecycleUid, generation: mintGeneration(supervisorExpiresAt) };
-                const prepared = await session.store.stage({ version: 1, ref, sources: [], permissions, expiresAt: supervisorExpiresAt });
-                refs.push(ref);
-                await session.store.release(prepared, async () => {});
-                await writeAcceptedRow(session.accepted, acceptedToken, ref);
-              } else {
-                refs.push(existing);
-                await session.store.resolve(existing, session.sourceIsLive);
-                await session.store.confirm(existing, permissions);
-              }
-            }
-          } catch (error) { failed = { error }; }
-          // The assignment can end while this call runs. Its end retires the gate before it last walks the
-          // generations, so an open gate here means that walk finds every generation staged above.
-          const gate = await observeLegacyManagerGate(holder.request.instanceId).catch((error: unknown) => { throw failed ? failed.error : error; });
-          if (gate?.state === "retired") {
-            for (const ref of refs) await session.store.retire(ref);
-            throw platformSupervisorEnded(owner);
-          }
-          if (failed) throw failed.error;
-        });
-      }
+      if (holder.supervisorExpiresAt !== undefined)
+        await recordSupervisorGenerations(deps, owner, holder.request, material, holder.supervisorExpiresAt);
+      // The platform's own control Manager belongs to no person, so no person's end reaches it (SPEC 13.1).
+      if (holder.holder !== "platform") await deps.recordManagerKeys(owner, holder.request.instanceId, Object.values(material.credentials));
+      if (activated) await prepareActivatedManagerTransferStore(deps, owner, activated.request, activated.observed);
       return material;
     },
     endPlatformSupervisor: async ({ owner, instanceId, lifecycleUid }) => {

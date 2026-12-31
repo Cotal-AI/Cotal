@@ -57,6 +57,7 @@ import {
   type Report,
   type UserBundle,
 } from "@cotal-ai/workspace";
+import { slowConnectWithin } from "@cotal-ai/core";
 import { localDiagnostic } from "../telemetry.js";
 import { forgetChatSessions } from "@cotal-ai/workspace/chat";
 import { recordNewProjectTrust } from "./up-project-trust.js";
@@ -824,7 +825,7 @@ function listenerAt(server: string): Promise<string | undefined> {
   try { url = new URL(server); } catch { return Promise.resolve(undefined); }
   const host = url.hostname.replace(/^\[(.*)\]$/, "$1"), port = Number(url.port) || 4222;
   return new Promise((done) => {
-    const socket = createConnection({ host, port });
+    const socket = createConnection({ host, port, ...slowConnectWithin(500) });
     const finish = (listening: boolean) => { socket.destroy(); done(listening ? `${url.hostname}:${port}` : undefined); };
     socket.setTimeout(500);
     socket.once("connect", () => finish(true));

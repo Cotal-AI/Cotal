@@ -12,6 +12,7 @@ Before launching, [start the mesh](self-hosted-mesh.mdx#start-the-mesh) and set 
 ## Launch an agent [#spawning-agents]
 
 From the space's project folder, run `cotal spawn` to open the default persona in this terminal. `--foreground` makes that choice explicit. Closing the terminal can end the agent.
+The default persona starts without joining channels. On a mesh with sign-in, its launcher uses your channel grant. A hosted foreground start uses the permissions returned by the host.
 
 If the manager has a persona named `reviewer`, use `--detach` to run it without opening its terminal. The command returns after the agent joins:
 

@@ -24,12 +24,13 @@ import {
   firstCommandEnv,
   launchEnv,
   materialEnv,
-  stackSkillsDirs,
+  launchSkillLinks,
+  skillsEnv,
 } from "@cotal-ai/connector-core";
 import { piCommandCatalog } from "./command-catalog.js";
 import { PI_THINKING_LEVELS } from "./model-switch.js";
 import { readLevels } from "./model-levels.js";
-import { selectPiInstall, UNCONFIRMED } from "./pi-install.js";
+import { managedWindowsPi, selectPiInstall, UNCONFIRMED } from "./pi-install.js";
 import { askLaunchRefusal, PI_FIXED_OPTIONS } from "./options.js";
 import { askPi, type PiAsk, type PiRpcResponse } from "./rpc-once.js";
 import { approvedPiSnapshot, approvedPiSource, checkPiResumeSource, listPiSavedSessions } from "./saved-sessions.js";
@@ -141,6 +142,17 @@ export const piConnector: Connector = {
       linux: { script: "https://pi.dev/install.sh", shell: "sh", binDir: "~/.pi/agent/bin", needs: ["node", "npm"] },
       win32: { script: "https://pi.dev/install.ps1", binDir: "%USERPROFILE%\\.pi\\agent\\bin", needs: ["node", "npm"] },
     },
+    update: {
+      darwin: { kind: "command", argv: ["pi", "update"] },
+      linux: { kind: "command", argv: ["pi", "update"] },
+      win32: { kind: "command", argv: ["pi", "update"] },
+    },
+    // What the installer's own uninstall deletes. The folder around it holds the person's sign-in, settings and sessions.
+    remove: {
+      darwin: { kind: "paths", paths: ["~/.pi/agent/bin/pi", "~/.pi/agent/install"] },
+      linux: { kind: "paths", paths: ["~/.pi/agent/bin/pi", "~/.pi/agent/install"] },
+      win32: { kind: "paths", paths: [...["pi", "pi.cmd", "pi.ps1", "pi-launcher.js"].map(file => `%USERPROFILE%\\.pi\\agent\\bin\\${file}`), "%USERPROFILE%\\.pi\\agent\\install"] },
+    },
   },
   supportsResume: true,
   sessions: { list: listPiSavedSessions },
@@ -148,6 +160,7 @@ export const piConnector: Connector = {
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   supportsSessionContinuation: true,
   supportsSleep: true,
+  confirmsSession: true,
   supportsSessionReopen: true,
   supportsPrompt: true, // pi takes the prompt as its positional initial message — see buildLaunch
   interruptKey: "\x1b", // Escape aborts the live turn ("Operation aborted")
@@ -178,6 +191,8 @@ export const piConnector: Connector = {
     checkPiResumeSource(opts);
     const askRefused = askLaunchRefusal(opts.fixedOptions, opts.askPermissions === true);
     if (askRefused) throw new Error(askRefused);
+    const bin = opts.resolvedBinaries?.pi ?? "pi";
+    const managed = managedWindowsPi(bin);
 
     const persona = opts.configPath ? loadAgentFile(opts.configPath).persona : undefined;
 
@@ -190,7 +205,7 @@ export const piConnector: Connector = {
       ...launchEnv({ providerKeys: PI_PROVIDER_KEYS, envAllow: opts.envAllow }),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
-      ...nameEnv(opts),
+      ...nameEnv(opts), ...skillsEnv(opts.skills),
     };
     // Arming is separate from the broker's publish grant. The WAL needs a stable root on restart.
     if (launchArmsEvents(opts)) {
@@ -202,7 +217,7 @@ export const piConnector: Connector = {
     if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     // The folder this seat was started in: the send tool also takes files from there.
     if (opts.cwd) env.COTAL_SEAT_CWD = opts.cwd;
-    if (opts.role) env.COTAL_ROLE = opts.role;
+    if (opts.role !== undefined) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
     if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
@@ -215,12 +230,12 @@ export const piConnector: Connector = {
     if (opts.configPath) env.COTAL_AGENT_FILE = opts.configPath;
 
     const args = ["--extension", SPAWN_ENTRY];
-    // One `--skill` folder per skill stack the persona asked for. pi lists each skill's name and
-    // description and reads its body only when the session uses it, so nothing of the stack enters
-    // the prompt and nothing is written into the person's own skill folders. These are not launch
-    // options, which this connector refuses above: they name a closed set of folders this package
-    // ships, and a name it does not ship refuses here, before any file this launch writes exists.
-    for (const dir of stackSkillsDirs(opts.stacks ?? [])) args.push("--skill", dir);
+    // One `--skill` folder that holds a link per chosen skill. pi lists each skill's name and
+    // description and reads its body only when the session uses it, so nothing of a package enters
+    // the prompt and nothing is written into the person's own skill folders. The folder is given even
+    // when it is empty, so a skill chosen later appears after a reload.
+    const skills = launchSkillLinks("pi", opts.skills);
+    if (skills !== undefined) args.push("--skill", skills);
     // Operator resume is a FORK, matching LaunchOpts.resume's contract: Pi creates a new session and
     // leaves the source transcript untouched. Crash recovery is the opposite operation: reopen the
     // exact already-meshed session rather than forking it again. A fresh managed seat gets an exact
@@ -249,16 +264,19 @@ export const piConnector: Connector = {
         throw new Error("pi connector: an initial prompt cannot start with '-' or '@' (pi reads those as an option or a file reference); reword it");
     }
     // The persona rides a private file the launcher removes once the child has exited (core
-    // launch-artifacts). The extension also removes it at session start, once Pi has read it.
+    // launch-artifacts). Cotal doesn't remove it earlier, because Pi reads it again on every resource
+    // reload. Its path stays in Pi's arguments, so what the agent runs can read it.
     // Creds, broker URL and the control token ride a 0600 file; only its path is exported, and the
-    // extension drops even that once it has read it, so a shell this seat runs inherits neither. Its
+    // extension drops that variable once it has read it, so a shell this seat runs doesn't inherit it. Its
     // directory is an artifact, so a failed persona write below removes it too. The control endpoint
     // is minted here, after every refusal, because minting makes its socket directory.
     if (opts.validateOnly) return { command: "", args: [] };
+    const command = managed ? opts.seatNode?.() ?? process.execPath : bin;
     const source = opts.resumeFromHandle ? opts.resumeSource! : undefined;
     const approved = source === undefined ? undefined
       : source.snapshot ? approvedPiSnapshot(source.snapshot, source.revision, opts.cwd!) : approvedPiSource(opts.resume!, source.revision);
     preloadDiscovery(env);
+    if (managed) env.PI_MANAGED_INSTALL_ROOT = managed.install;
     if (stateRoot) mkSecretDir(stateRoot);
     if (sessionStatePath) rmSync(sessionStatePath, { force: true });
     const control = controlEndpoint(opts.space, opts.name, artifacts);
@@ -269,11 +287,7 @@ export const piConnector: Connector = {
     // so neither the source path nor its Pi id reaches the seat's record.
     const resumeRecordSource = approved !== undefined ? `pfr1_${randomBytes(18).toString("base64url")}` : undefined;
     if (approved !== undefined) args.push("--fork", writeLaunchArtifact(artifacts, "cotal-pi-fork-", "source.jsonl", approved));
-    if (persona) {
-      const file = writeLaunchArtifact(artifacts, "cotal-persona-", "persona.md", persona);
-      env.COTAL_PI_PERSONA_FILE = file;
-      args.push("--append-system-prompt", file);
-    }
+    if (persona) args.push("--append-system-prompt", writeLaunchArtifact(artifacts, "cotal-persona-", "persona.md", persona));
     if (opts.model) {
       env.COTAL_MODEL = opts.model;
       args.push("--model", opts.model);
@@ -289,8 +303,8 @@ export const piConnector: Connector = {
 
     if (sessionStatePath) env.COTAL_PI_SESSION_STATE = sessionStatePath;
     return {
-      command: opts.resolvedBinaries?.pi ?? "pi",
-      args,
+      command,
+      args: managed ? [managed.program, ...args] : args,
       env,
       control,
       sessionStatePath,

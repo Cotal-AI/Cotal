@@ -2,10 +2,11 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { saveIdpSession } from "@cotal-ai/auth";
 import { peerCredentials } from "@cotal-ai/seat";
 import { killAndAwaitExit, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { filterDesktopApplicationPath, windowsApplicationPath } from "../daemon/desktop-path.js";
@@ -13,7 +14,9 @@ import { daemonPaths } from "../daemon/endpoint.js";
 import { queryDaemon } from "../daemon/client.js";
 import { excludeLifetime } from "../daemon/lifetime.js";
 import { serveDaemon } from "../daemon/server.js";
-import { refusalView, requireResult, SERVICE_START_SOCKET_IN_USE, type Frame as AppFrame } from "../../desktop/src/model.js";
+import { failureOf } from "../../desktop/src/failures.js";
+import { planButton, readPlan } from "../../desktop/src/fixes-model.js";
+import { requireResult, SERVICE_START_SOCKET_IN_USE, type Frame as AppFrame } from "../../desktop/src/model.js";
 
 if (process.platform !== "linux") skipSuite("daemon-desktop-install: Linux recording systemd fixture only");
 // systemd sets INVOCATION_ID in every unit it runs, and the daemon reads it to tell whether it runs as the native service
@@ -59,7 +62,7 @@ interface Frame {
   ok?: boolean;
   line?: string;
   progress?: { step: string; outcome: string; detail: string };
-  error?: { code: string; message?: string; remedy?: string; native?: { code: string; detail?: unknown }; detail?: { installed?: boolean } };
+  error?: { code: string; message?: string; remedy?: string; native?: { code: string; detail?: unknown }; detail?: { installed?: boolean; account?: unknown } };
   result?: { installed: boolean; status: { state: string; pid: number }; omittedRelativePathEntries?: string[]; text?: string };
 }
 async function requestFrames(target: Isolated, body: string | Record<string, unknown>, timeoutMs = 35_000): Promise<Frame[]> {
@@ -174,13 +177,13 @@ async function checkReceiptRecovery(finding: string): Promise<void> {
         "s4-5 a corrupt receipt with a surviving unit must not look absent");
       const status = await request(target, "status");
       assert.equal(status.error?.native?.code, "SERVICE_RECORD_UNREADABLE");
-      assert.equal(refusalView(status.error.native.code).action, "repair");
       const installRefusal = cliInstall(target);
       assert.notEqual(installRefusal.status, 0);
       assert.match(installRefusal.stdout + installRefusal.stderr, /run `cotal daemon repair`/);
       const frame = await request(target, "repair-plan");
       const plan = frame.result as unknown as { digest: string; steps: { step: string; outcome: string }[] };
       assert.equal(plan.steps.find(step => step.step === "service-owner")?.outcome, "fix");
+      assert.equal(planButton(readPlan(frame.result as unknown as Record<string, unknown>))?.label, "Restore the service record", "the app offers the change by its name");
       const restored = await request(target, { op: "repair-apply", digest: plan.digest, consent: [] });
       assert.equal(restored.ok, true, JSON.stringify(restored));
       assert.ok((restored.result as { steps?: { changed?: string }[] } | undefined)?.steps?.[0]?.changed);
@@ -325,15 +328,17 @@ async function checkRepairReportsLiveConflict(): Promise<void> {
     const before = lstatSync(paths.socket);
     const refused = await request(target, "install");
     assert.equal(refused.error?.native?.code, "SOCKET_IN_USE");
-    assert.throws(() => requireResult(refused as AppFrame), { message: `${SERVICE_START_SOCKET_IN_USE}\nNext: choose Repair.` });
+    assert.throws(() => requireResult(refused as AppFrame), { message: `${SERVICE_START_SOCKET_IN_USE}\nNext: restart this computer, then try again.` });
     const timedOut: AppFrame = { ...refused as AppFrame, error: { ...refused.error!, code: "DEPENDENCY_UNAVAILABLE", native: { code: "NOT_ANSWERING", detail: { startupReason: "SOCKET_IN_USE" } } } };
-    assert.throws(() => requireResult(timedOut), { message: `${SERVICE_START_SOCKET_IN_USE}\nNext: choose Repair.` });
-    assert.equal(refusalView("SOCKET_IN_USE").label, "Repair");
+    assert.throws(() => requireResult(timedOut), { message: `${SERVICE_START_SOCKET_IN_USE}\nNext: restart this computer, then try again.` });
+    const shown = (() => { try { requireResult(refused as AppFrame); } catch (error) { return failureOf(error, "The background service didn't start"); } })();
+    assert.deepEqual([shown?.title, shown?.label], ["The background service can't start", "Try again"], "the app names the cause and never offers a change it can't make");
     const plan = await request(target, "repair-plan");
     const steps = (plan.result as { steps?: { outcome: string; found: string }[] } | undefined)?.steps;
     assert.ok(plan.ok && steps, JSON.stringify(plan));
     assert.ok(steps.some(step => step.outcome === "cannot" && /can't verify|cannot verify/.test(step.found)), JSON.stringify(plan));
     assert.ok(!steps.some(step => step.outcome === "fix"), JSON.stringify(plan));
+    assert.equal(planButton(readPlan(plan.result as unknown as Record<string, unknown>)), undefined, "the app offers no button for it");
     assert.equal(lstatSync(paths.socket).ino, before.ino);
     assert.deepEqual(operations(target.calls).filter(op => nativeChanges.has(op)), []);
     console.log("Repair: identifies a live foreign listener without taking it over or offering another start");
@@ -359,9 +364,7 @@ assert.deepEqual((await request(powerRefused, "start")).error, { code: "TARGET_N
 const powerPaths = daemonPaths(powerRefused.env, powerRefused.env.COTAL_HOME);
 mkdirSync(powerPaths.dir!, { mode: 0o700 });
 writeFileSync(powerPaths.socket, "not a daemon socket", { mode: 0o600 });
-assert.deepEqual((await request(powerRefused, "stop")).error, {
-  code: "TARGET_UNAVAILABLE", message: "The running agents could not be read, so the background service was not stopped.",
-});
+assert.deepEqual((await request(powerRefused, "stop")).result, { state: "needs-confirm", agents: [], lines: [], unread: true });
 assert.deepEqual(operations(powerRefused.calls), [], "the refusals do not touch the service manager");
 
 // A real account-shell failure must remain actionable before any service operation: the refusal names the shell,
@@ -393,43 +396,26 @@ for (const shellCase of shellCases) {
 }
 console.log(`install PATH refusal names the shell's failure without service effects (${shellCases.length} cases)`);
 
-// A Windows non-timeout PATH read refusal never mentions a login shell, and a Windows timeout advises waiting and retrying.
-const winRoot = join(root, "win-system-root");
-const winPsDir = join(winRoot, "System32", "WindowsPowerShell", "v1.0");
-mkdirSync(winPsDir, { recursive: true, mode: 0o700 });
-writeFileSync(join(winPsDir, "powershell.exe"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-const prevSystemRoot = process.env.SystemRoot;
-process.env.SystemRoot = winRoot;
-try {
-  await assert.rejects(
-    () => windowsApplicationPath(),
-    (err: { code?: string; message?: string; remedy?: string }) => {
-      assert.equal(err.code, "DEPENDENCY_UNAVAILABLE");
-      assert.equal(err.message, "the account's application PATH could not be read: PowerShell exited with status 1; no service was changed");
-      assert.equal(err.remedy, "choose Try again, or run `cotal daemon install` in a terminal for diagnostics");
-      assert.ok(!String(err.remedy).includes("login shell"), "Windows remedy must not mention a login shell");
-      return true;
-    },
-  );
-  writeFileSync(join(winPsDir, "powershell.exe"), "#!/bin/sh\ntrap 'exit 143' TERM\nsleep 35 >/dev/null 2>&1 &\nwait\n", { mode: 0o700 });
-  const winSlowStart = Date.now();
-  await assert.rejects(
-    () => windowsApplicationPath(),
-    (err: { code?: string; message?: string; remedy?: string }) => {
-      const winSlowElapsed = Date.now() - winSlowStart;
-      assert.ok(winSlowElapsed >= 29_000, `expected 30 s Windows PATH read bound, got ${winSlowElapsed} ms`);
-      assert.equal(err.code, "DEPENDENCY_UNAVAILABLE");
-      assert.equal(err.message, "reading the account's application PATH timed out after 30 seconds; no service was changed");
-      assert.equal(err.remedy, "wait a moment and choose Try again");
-      assert.ok(!String(err.remedy).includes("login shell"), "Windows timeout remedy must not mention a login shell");
-      return true;
-    },
-  );
-} finally {
-  if (prevSystemRoot === undefined) delete process.env.SystemRoot;
-  else process.env.SystemRoot = prevSystemRoot;
-}
-console.log("windowsApplicationPath non-timeout and timeout refusals omit login-shell wording");
+// Windows keeps the PATH itself, so nothing is started to ask for it. A refusal says what Windows answered and never mentions a login shell.
+assert.throws(() => windowsApplicationPath(false, () => { throw new Error("RegGetValueW(Path) failed (Windows error 5)"); }), (err: { code?: string; message?: string; remedy?: string }) => {
+  assert.equal(err.code, "DEPENDENCY_UNAVAILABLE");
+  assert.equal(err.message, "the account's application PATH could not be read: RegGetValueW(Path) failed (Windows error 5); no service was changed");
+  assert.equal(err.remedy, "choose Try again, or run `cotal daemon install` in a terminal for diagnostics");
+  return true;
+});
+// An entry that is not a full path is left out and counted, never repeated. It does not hide every app on the computer.
+const own = "C:\\Program Files\\Cotal\\runtime";
+const storedPath = (machine: string | undefined, user?: string, require = true) => windowsApplicationPath(require, () => ({ machine, user }), own);
+assert.deepEqual(storedPath("C:\\Windows\\system32;%JAVA_HOME%\\bin", ".;C:\\Users\\José\\.local\\bin;"),
+  { path: `C:\\Windows\\system32;C:\\Users\\José\\.local\\bin;${own}`, omittedRelativeEntries: [], pathNote: "Cotal left out 2 entries of your PATH that are not full paths, so some apps may not be found." });
+assert.deepEqual(storedPath("C:\\Windows\\system32"), { path: `C:\\Windows\\system32;${own}`, omittedRelativeEntries: [] });
+// Node calls a folder without its drive absolute, but which folder it is depends on the drive the process runs on.
+assert.deepEqual(storedPath("d:/tools;\\apps;/apps;D:tools;\\\\server\\tools;\\\\server;C:"),
+  { path: `d:/tools;\\\\server\\tools;${own}`, omittedRelativeEntries: [], pathNote: "Cotal left out 5 entries of your PATH that are not full paths, so some apps may not be found." });
+// Without a single full path the look for agent apps (manager-entry.ts) refuses. Setup and the service's own start (daemon-native.ts) go on with Cotal's folder alone, so the person can see what is wrong.
+for (const unusable of [undefined, "", "%JAVA_HOME%\\bin;\\apps"]) assert.throws(() => storedPath(unusable), /returned no absolute application PATH entries/);
+assert.deepEqual(storedPath("%JAVA_HOME%\\bin", undefined, false), { path: own, omittedRelativeEntries: [], pathNote: "Cotal left out one entry of your PATH that is not a full path, so some apps may not be found." });
+console.log("the stored Windows PATH: a refusal names the cause, and one unusable entry hides nothing else");
 
 // A slow POSIX PATH read that exceeds the 30-second bound reports a timeout and keeps the POSIX login-shell remedy.
 const slowShell = isolated("slow-shell");
@@ -614,7 +600,7 @@ for (const target of [isolated("timeout"), control]) {
   assert.equal(timedOut.error?.code, "DEPENDENCY_UNAVAILABLE");
   assert.equal(timedOut.error?.native?.code, "NOT_ANSWERING");
   assert.equal(timedOut.error?.message, "Cotal asked the background service on this computer to start, and it did not answer within 15 seconds.");
-  assert.equal(timedOut.error?.remedy, "choose Repair.");
+  assert.equal(timedOut.error?.remedy, "restart the background service.");
   assert.ok(!JSON.stringify(timedOut).includes(target.dir), "fixed app guidance contains no private path or stale launch refusal");
   console.log(`${target === control ? "recorded start (stale log ignored)" : "fresh install"}: readiness timeout passed`);
 }
@@ -634,7 +620,7 @@ try {
     timedOut.error?.message,
     `Cotal asked the background service on this computer to start, and it did not answer within 15 seconds. It refused to start: ${join(refusedStart.dir, "cotal", "daemon", "daemon.lock")} is held by a live process: this daemon is already being served. Nothing was changed`,
   );
-  assert.equal(timedOut.error?.remedy, "choose Repair.");
+  assert.equal(timedOut.error?.remedy, "restart the background service.");
   console.log("refused start: current-attempt daemon.log refusal included");
 } finally {
   heldLock.release();
@@ -683,7 +669,7 @@ try {
     setupTimedOut.error?.message,
     `Cotal asked the background service on this computer to start, and it did not answer within 60 seconds. It refused to start: ${join(setupNonAnswerTarget.dir, "cotal", "daemon", "daemon.lock")} is held by a live process: this daemon is already being served. Nothing was changed`,
   );
-  assert.equal(setupTimedOut.error?.remedy, "choose Repair.");
+  assert.equal(setupTimedOut.error?.remedy, "restart the background service.");
   console.log("setup non-answer: real 60s window, app wording and current-attempt refusal included");
 
   assert.equal(oldVersionReply.ok, false);
@@ -713,7 +699,131 @@ try {
   assert.ok(!existsSync(control.receipt) && !existsSync(control.unit), "removal deletes the receipt and the unit");
   const again = await request(control, "remove-service");
   assert.equal((again.result as { state?: string } | undefined)?.state, "absent", "a second removal finds nothing");
+  // The sign-in outlives the service, so the app asks for the service back and not for another sign-in.
+  const idpUrl = "https://id.example.com/api/auth", signedOut = await request(control, "status");
+  saveIdpSession(join(control.dir, "cotal"), idpUrl, { token: "smoke-session", sub: "ada", label: "ada@example.com", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+  const signedIn = await request(control, "status");
+  assert.deepEqual([signedOut, signedIn].map(({ error }) => [error?.code, error?.detail?.account]), [["NOT_RUNNING", undefined], ["NOT_RUNNING", { idpUrl, label: "ada@example.com" }]], "a removed service names the account that is still signed in");
   console.log("remove-service: nothing recorded is left alone; this installation's service is removed");
+}
+
+// A recorded service whose package was removed, as `npm uninstall -g` does: the bridge says so only for a service that is down and that nobody
+// stopped, whose runtime is there and whose package is gone from a folder that is still there. Never for a stopped service, a link, a folder
+// where the program was, a path that can't be searched or a package folder that is not there, and reading changes nothing.
+{
+  const gone = isolated("program-removed");
+  const goneContext = JSON.parse(readFileSync(join(gone.dir, "context.json"), "utf8"));
+  writeFileSync(join(gone.dir, "context.json"), JSON.stringify({ ...goneContext, observeMissingUnit: true }), { mode: 0o600 });
+  const modules = join(gone.dir, "prefix", "lib", "node_modules"), packageDir = join(modules, "cotal-ai"), program = join(packageDir, "dist", "cotal.js"), runtime = join(gone.dir, "prefix", "node");
+  const lay = () => { mkdirSync(dirname(program), { recursive: true }); writeFileSync(program, "x"); writeFileSync(runtime, "x"); };
+  const take = () => rmSync(packageDir, { recursive: true, force: true });
+  lay();
+  const source = `[Service]\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${runtime}" "${program}" daemon serve\nRestart=always\n`;
+  mkdirSync(dirname(gone.unit), { recursive: true, mode: 0o700 });
+  writeFileSync(gone.unit, source, { mode: 0o600 });
+  writeFileSync(gone.receipt, JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath: gone.unit, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
+  const detail = async (stopped = false) => {
+    const reply = await request(gone, "status");
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error?.code, "NOT_RUNNING");
+    assert.equal(reply.error?.message, stopped ? "You stopped the background service. Start it to run agents on this computer again."
+      : "The background service is installed but stopped. Choose Start service to start it.");
+    return reply.error?.detail;
+  };
+  const settingsFiles = [join(gone.dir, "cotal", "daemon", "mcp-from-cloud.json"), join(gone.dir, "cotal", "daemon", "skills-from-cloud.json"), join(gone.dir, "cotal", "update-settings.json")];
+  const settings = [{ v: 1, allow: false }, { v: 1, allow: false }, { v: 1, auto: false, notify: false }];
+  settingsFiles.forEach((file, at) => { mkdirSync(dirname(file), { recursive: true, mode: 0o700 }); writeFileSync(file, `${JSON.stringify(settings[at])}\n`, { mode: 0o600 }); });
+  const kept = settingsFiles.map(file => readFileSync(file, "utf8"));
+  assert.deepEqual(await detail(), { installed: true }, "the program is there: the service is installed and down, and nothing says removed");
+  const before = operations(gone.calls).length;
+  const originalReceipt = readFileSync(gone.receipt, "utf8");
+  const unchanged = () => {
+    assert.deepEqual(operations(gone.calls).slice(before).filter(operation => nativeChanges.has(operation)), []);
+    assert.equal(readFileSync(gone.unit, "utf8"), source);
+    assert.equal(readFileSync(gone.receipt, "utf8"), originalReceipt);
+  };
+
+  take();
+  assert.deepEqual(await detail(), { installed: true, programRemoved: true }, "the package was removed and its folder is still there");
+
+  // A link at the package folder leads nowhere, as `npm link` and pnpm leave it, which a working installation behind a link can also look like.
+  symlinkSync(join(gone.dir, "nowhere"), packageDir);
+  assert.deepEqual(await detail(), { installed: true }, "a link that leads nowhere is not a removed package");
+  unchanged();
+  rmSync(packageDir, { force: true });
+
+  // The package folder is there and its program is not: broken, not removed.
+  mkdirSync(join(packageDir, "dist"), { recursive: true });
+  assert.deepEqual(await detail(), { installed: true }, "a package folder without its program is broken, and the question stays");
+  rmSync(packageDir, { recursive: true, force: true });
+  assert.deepEqual(await detail(), { installed: true, programRemoved: true });
+
+  // The folder that held the package is not there: a volume that is not mounted, a prefix that is not there yet.
+  const held = dirname(modules);
+  renameSync(held, `${held}-away`);
+  assert.ok(existsSync(runtime), "the runtime still exists, so only the missing package ancestor can prevent classification");
+  assert.deepEqual(await detail(), { installed: true }, "a missing volume is not a removed package: its folder is not there either");
+  unchanged();
+  renameSync(`${held}-away`, held);
+  assert.deepEqual(await detail(), { installed: true, programRemoved: true });
+
+  // The folder is there and can't be read.
+  if (process.getuid?.() !== 0) {
+    chmodSync(modules, 0o000);
+    try {
+      assert.deepEqual(await detail(), { installed: true }, "a folder that can't be read is not a removed package");
+      unchanged();
+    } finally { chmodSync(modules, 0o700); }
+  }
+
+  // A folder where the program was, and a program that is there but broken.
+  mkdirSync(program, { recursive: true });
+  assert.deepEqual(await detail(), { installed: true }, "a folder where the program was can't be told");
+  rmSync(packageDir, { recursive: true, force: true });
+  lay();
+  writeFileSync(program, "");
+  assert.deepEqual(await detail(), { installed: true }, "a program that is there but broken is not removed, and the question stays");
+  unchanged();
+
+  // The runtime is gone too: the app's service and a shell installation's go with their runtime, and that is not a removed package.
+  take();
+  rmSync(runtime);
+  assert.deepEqual(await detail(), { installed: true }, "the runtime is gone as well, so nothing here says that a package was removed from a working installation");
+  writeFileSync(runtime, "x");
+  assert.deepEqual(await detail(), { installed: true, programRemoved: true }, "and with the runtime back it is the removed package again, the state the plan below reads");
+
+  const stopMark = join(gone.dir, "cotal", "daemon", "service-stopped-by-you");
+  writeFileSync(stopMark, "stopped\n", { mode: 0o600 });
+  assert.deepEqual(await detail(true), { installed: true, stopped: "by-you" }, "a service the person stopped is never called removed");
+  type OwnerPlan = { digest: string; steps: { step: string; outcome: string; consent?: string; removed?: boolean; found: string }[] };
+  const readPlan = async () => {
+    const reply = await request(gone, "repair-plan");
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    const plan = reply.result as unknown as OwnerPlan;
+    const owner = plan.steps.find(step => step.step === "service-owner")!;
+    assert.ok(owner);
+    return { plan, owner };
+  };
+  const stoppedOwner = (await readPlan()).owner;
+  assert.deepEqual([stoppedOwner.consent, stoppedOwner.removed], ["takeover", undefined], "repair also withholds automatic takeover for a person's stop");
+  unchanged();
+  rmSync(stopMark);
+
+  assert.equal(operations(gone.calls).slice(before).some(operation => nativeChanges.has(operation)), false, "reading changes nothing in the service manager");
+  const { plan, owner } = await readPlan();
+  assert.deepEqual([owner.outcome, owner.consent, owner.removed], ["fix", "takeover", true], JSON.stringify(owner));
+  assert.equal(owner.found, "The background service points at a copy of Cotal that can't run from where it is now.");
+  // Recreating just the package directory changes only removal evidence. The entry is still missing.
+  mkdirSync(packageDir);
+  const changed = await readPlan();
+  assert.equal(changed.owner.removed, undefined);
+  assert.deepEqual({ ...changed.owner, removed: true }, owner);
+  const stale = await request(gone, { op: "repair-apply", digest: plan.digest, consent: ["takeover"] });
+  assert.deepEqual([stale.ok, stale.error?.code, stale.error?.native?.code, stale.error?.message],
+    [false, "CONFLICT", "PLAN_CHANGED", "this computer changed since it was checked; nothing was changed"]);
+  unchanged();
+  assert.deepEqual(settingsFiles.map(file => readFileSync(file, "utf8")), kept, "the choices about MCP servers, skills and updates read the same after");
+  console.log("program-removed: the bridge says removed only for a service that is down, not stopped, whose runtime is there and whose package is gone from a folder that is still there; the plan moves it");
 }
 
 console.log(`daemon-desktop-install: passed; isolated evidence retained at ${root}`);

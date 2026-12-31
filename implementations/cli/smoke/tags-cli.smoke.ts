@@ -43,7 +43,7 @@ try {
   try { await checkRefusals(fixture); }
   finally { await fixture.close(); }
 } finally { await new Promise<void>(resolve => idp.close(() => resolve())); }
-assert.equal(suite.passed() + suite.failed(), 15 + UNREADABLE_CELLS);
+assert.equal(suite.passed() + suite.failed(), 18 + UNREADABLE_CELLS);
 suite.finish();
 
 async function checkRefusals(fixture: HostedAuthFixture) {
@@ -80,8 +80,26 @@ async function checkRefusals(fixture: HostedAuthFixture) {
     await gradeRefusals(space, root, env);
     assert.ok(writer);
     await gradeFaults({ space, root, env, server: fixture.servers, sentinelCredsPath, sentinelCreds, writer });
+    await gradeClaims(space, root, env);
     await gradeRestored(fixture, root, env);
   } finally { await service.close(); }
+}
+
+/** The editor that gradeFaults signed in. */
+async function gradeClaims(space: string, root: string, env: NodeJS.ProcessEnv) {
+  const claim = async (tag: string) => {
+    const result = await runCli(root, env, [], ["claim", channel, tag, "--space", space, "--json"]);
+    return { ...result, receipt: JSON.parse(result.text) };
+  };
+  const first = await claim("owner:ana"), again = await claim("owner:ana"), second = await claim("owner:ben");
+  const { labelVersion } = first.receipt.result;
+  suite.check("claim saves a tag of a free category", first.code === 0 && first.receipt.outcome === "ok" && first.receipt.result.action === "claim" &&
+    first.receipt.result.status === "stored", first);
+  suite.check("the same claim again is a no-op", again.code === 0 && again.receipt.outcome === "no-op" && again.receipt.result.status === "unchanged" &&
+    again.receipt.result.labelVersion === labelVersion, again);
+  suite.check("a claim of a taken category exits 2 with the tag that holds it", second.code === 2 && second.receipt.outcome === "refused" &&
+    second.receipt.result === null && second.receipt.error.code === "CONFLICT" && second.receipt.error.message === `#${channel} already has owner:ana. Nothing was changed.` &&
+    JSON.stringify(second.receipt.error.cause) === JSON.stringify({ outcome: "not-executed", detail: { held: ["owner:ana"], labelVersion } }), second);
 }
 
 async function gradeRestored(fixture: HostedAuthFixture, root: string, env: NodeJS.ProcessEnv) {

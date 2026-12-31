@@ -360,6 +360,12 @@ console.log("describe REQUEST-BINDING (freelance HIGH #1):");
 // so the real describe path must time out while the cached unpinned control keeps resolving.
 {
   const ep = new CotalEndpoint({ space: SPACE, servers: "nats://127.0.0.1:1", lifecycleUid: CALLER.uid, card: { name: "cache-probe", kind: "agent" }, channels: [] });
+  const disconnected = await ep.displayLabels("label-list-many", { channels: ["review"] }).catch((error: unknown) => error);
+  const describeDisconnected = await ep.describeService(ENDPOINT).catch((error: unknown) => error);
+  c("display labels before start is unavailable and not executed, with the same diagnostic as describe",
+    disconnected instanceof EpEnvelopeError && disconnected.code === "unavailable" && disconnected.outcome === "not-executed" &&
+    describeDisconnected instanceof Error && disconnected.message === describeDisconnected.message && disconnected.message === "endpoint not started",
+    disconnected);
   const service: ResolvedService = { endpoint: ENDPOINT, owner: "local", caller: CALLER, responder: HONEST, commands: new Map() };
   const cache = new Map([[ENDPOINT, service]]);
   const commandCache = new Map([[ENDPOINT, new Map([["mutate", service]])]]);

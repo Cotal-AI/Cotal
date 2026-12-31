@@ -58,8 +58,8 @@
     {
       "name": "the timeout is never armed, so no deadline exists on the plane",
       "file": "implementations/runtime/src/mesh-handler.ts",
-      "find": "    if (primary !== undefined) await this.arm(primary, this.now() + parseDuration(req.timeout!));\n    const actx = await this.actionCtx();",
-      "replace": "    if (false) await this.arm(primary!, this.now() + parseDuration(req.timeout!));\n    const actx = await this.actionCtx();",
+      "find": "    if (primary !== undefined && await this.armUnlessDue(primary, this.now() + parseDuration(req.timeout!), ctx.signal)) return null;\n    const actx = await this.actionCtx();",
+      "replace": "    if (false) await this.armUnlessDue(primary!, this.now() + parseDuration(req.timeout!), ctx.signal);\n    const actx = await this.actionCtx();",
       "expectRed": "the timeout pause settled expired on the plane",
       "cell": "the timeout pause settled expired on the plane",
       "note": "With no mint there is nothing to expire or claim: the unanswered wait parks to its bounded deadline and every settle read is empty. Measured 2026-09-02: five reds across the timeout, level-claim and cancellation cells; 11 passed, 5 failed."

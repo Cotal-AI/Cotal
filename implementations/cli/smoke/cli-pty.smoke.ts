@@ -13,14 +13,16 @@
  *
  * Run: pnpm smoke:cli-pty
  */
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createSuite, freePort } from "@cotal-ai/smoke-kit";
 import { clean, COTAL, cotalPty, nodePty, repoRoot, screen, wait, type Pty } from "./_console-pty.js";
 
-const home = mkdtempSync(join(tmpdir(), "cotal-cli-pty-"));
+// The physical path: macOS reaches its temp folder through /var, a link, and cotal refuses a root it reads through one.
+const scratch = realpathSync.native(tmpdir());
+const home = mkdtempSync(join(scratch, "cotal-cli-pty-"));
 const env: Record<string, string> = {};
 for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !key.startsWith("COTAL_")) env[key] = value;
 Object.assign(env, { COTAL_HOME: home, XDG_CONFIG_HOME: join(home, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", TERM: "xterm-256color" });
@@ -111,6 +113,7 @@ try {
     );
   }
 
+  // Read each page as the terminal shows it: ConPTY sends cursor moves where cotal wrote line breaks.
   // Help fits the terminal: no line is wider than it, the usage breaks only between options, and a
   // flag column too wide to leave its descriptions 30 columns puts each description under its flag.
   const lines = (text: string) => text.split(/\r?\n/).filter((line) => line.trim() !== "");
@@ -127,9 +130,10 @@ try {
       ptys.push(pty);
       const s = session(pty);
       await until(() => s.exitCode !== undefined);
-      check(`${["cotal", ...argv].join(" ")} on a ${cols}-column terminal fits every line`, s.exitCode === 0 && fit(s.text(), cols).length === 0 && lines(s.text()).length > 10, fit(s.text(), cols));
+      const shown = await screen(s.raw, cols, 200);
+      check(`${["cotal", ...argv].join(" ")} on a ${cols}-column terminal fits every line`, s.exitCode === 0 && fit(shown, cols).length === 0 && lines(shown).length > 10, fit(shown, cols));
       if (argv[1] !== "spawn") continue;
-      const all = lines(s.text());
+      const all = lines(shown);
       const usage = usageOf(all);
       check(`on ${cols} columns its usage wraps only between options`, usage.length > 1 && usage.every((line, i) => line.split("[").length === line.split("]").length && (i === 0 ? /^ {2}\S/.test(line) : line.startsWith("  ["))), usage);
       const space = all.findIndex((line) => line.trimStart().startsWith("-s, --space <s>"));
@@ -151,7 +155,7 @@ try {
     ptys.push(pty);
     const s = session(pty);
     await until(() => s.exitCode !== undefined);
-    const all = lines(s.text());
+    const all = lines(await screen(s.raw, cols, 200));
     const examples = all.indexOf("Examples");
     const end = all.findIndex((line, i) => examples !== -1 && i > examples && /^\S/.test(line));
     const example = (i: number) => examples !== -1 && i > examples && (end === -1 || i < end) && all[i]!.startsWith("  cotal ");
@@ -242,10 +246,10 @@ try {
   ptys.push(failPty);
   const f = session(failPty);
   await until(() => f.exitCode !== undefined);
-  const failLines = lines(f.text());
+  const failLines = lines(await screen(f.raw, 40, 20));
   check(
     "a failure on a 40-column terminal wraps under its text",
-    f.exitCode === 2 && fit(f.text(), 40).length === 0 &&
+    f.exitCode === 2 && fit(failLines.join("\n"), 40).length === 0 &&
       ["cotal", "cotal.cmd", "pnpm cotal"].some((cli) => failLines.join("\n") === [
         "Request refused", "  You are not signed in, and no local", "  space is available.",
         "  Outcome", "    refused", "  Code", "    TARGET_NOT_FOUND", "Next", `  ${cli} login`,
@@ -254,7 +258,8 @@ try {
   );
 
   // A supervise refused before it connects fits the terminal: its deprecation notice wraps like any
-  // other warning, keeping each command whole, and no manager boot line comes before the refusal.
+  // other warning, keeping each command whole, and no manager boot line comes before the refusal. The
+  // folder in the next step is one word, so it can be wider than the terminal on its own.
   const prepared = mkdtempSync(join(home, "prepared-"));
   const createPty = cotalPty(["space", "create", "pty-prepared", "--root", prepared], { cwd: home, env, cols: 80, rows: 20 });
   ptys.push(createPty);
@@ -267,7 +272,7 @@ try {
   const supText = await screen(sup.raw, 80, 40);
   check(
     "a supervise refused before it connects fits an 80-column terminal, its deprecation notice wrapped and no boot line first",
-    preparedSpace.exitCode === 0 && sup.exitCode === 2 && fit(supText, 80).length === 0 && lines(supText)[0] === "! `cotal supervise` is deprecated and will be removed in 1.0.0. Use" &&
+    preparedSpace.exitCode === 0 && sup.exitCode === 2 && fit(supText.replace(prepared, ""), 80).length === 0 && lines(supText)[0] === "! `cotal supervise` is deprecated and will be removed in 1.0.0. Use" &&
       lines(supText)[1] === "  `cotal manager start`, or `cotal manager start --foreground` to keep it in" && lines(supText)[3] === "Mesh: pty-prepared" &&
       supText.includes("Request refused") && !supText.includes("manager boot"),
     { created: preparedSpace.text(), supervise: supText },
@@ -349,7 +354,7 @@ try {
     ptys.push(pty);
     const s = session(pty);
     await until(() => s.exitCode !== undefined);
-    check(`cotal help under ${label} is ${colored ? "colored" : "not colored"}`, s.exitCode === 0 && /\x1b\[[0-9;]*m/.test(s.raw) === colored && s.text().includes("cotal"), JSON.stringify(s.raw.slice(0, 200)));
+    check(`cotal help under ${label} is ${colored ? "colored" : "not colored"}`, s.exitCode === 0 && /\x1b\[[0-9;]*[1-9][0-9;]*m/.test(s.raw) === colored && s.text().includes("cotal"), JSON.stringify(s.raw.slice(0, 200)));
   }
 
   // Each stream is colored only when it is a terminal, so with stdout or stderr in a file the stream
@@ -395,7 +400,7 @@ try {
 
   // A catalog travels with a cloned repo, so on a terminal `personas show` escapes its control characters.
   // A project catalog must be outside the Cotal control home.
-  const catalog = mkdtempSync(join(tmpdir(), "cotal-cli-pty-catalog-"));
+  const catalog = mkdtempSync(join(scratch, "cotal-cli-pty-catalog-"));
   mkdirSync(join(catalog, ".cotal", "agents"), { recursive: true });
   writeFileSync(join(catalog, ".cotal", "agents", "evb.md"), "---\nname: evb\nsubscribe: []\n---\nbody \x1b]0;PWN\x07\x1b[2JB\n");
   const unpreparedPty = cotalPty(["personas", "show", "evb"], { cwd: catalog, env });
@@ -418,8 +423,9 @@ try {
   ptys.push(showPty);
   const shownCard = session(showPty);
   await until(() => shownCard.exitCode !== undefined);
+  // ConPTY clears its screen and sets its own title before it shows any output.
   check("personas show on a terminal escapes the file's control characters",
-    shownCard.exitCode === 0 && !/\x1b\]0;|\x07|\x1b\[2J/.test(shownCard.raw) && shownCard.raw.includes("body \\u001b]0;PWN\\u0007\\u001b[2JB"), JSON.stringify(shownCard.raw.slice(-300)));
+    shownCard.exitCode === 0 && !shownCard.raw.includes("\x1b]0;PWN") && !/\x1b\]0;|\x07|\x1b\[2J/.test(shownCard.raw.slice(shownCard.raw.indexOf("subscribe: []"))) && shownCard.raw.includes("body \\u001b]0;PWN\\u0007\\u001b[2JB"), JSON.stringify(shownCard.raw.slice(-300)));
   const card = await screen(shownCard.raw, 120, 32);
   check("the terminal displays the persona's path and complete escaped source",
     shownCard.exitCode === 0 && card === `${join(catalog, ".cotal", "agents", "evb.md")}\n---\nname: evb\nsubscribe: []\n---\nbody \\u001b]0;PWN\\u0007\\u001b[2JB`, card);

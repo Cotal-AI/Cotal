@@ -154,7 +154,10 @@ export function listenPipe(name: string): PipeListener {
   const handle = native("pipeListen")(name);
   const accept = native("pipeAccept");
   const close = native("pipeClose");
-  return { accept: () => accept(handle), close: () => close(handle) };
+  // Node joins its worker threads when the process ends, and a waiting accept keeps one until the listener is closed.
+  const atExit = () => close(handle);
+  process.once("exit", atExit);
+  return { accept: () => accept(handle), close: () => { process.off("exit", atExit); close(handle); } };
 }
 
 /** Windows: open pipe `name`, authenticate its server process, and write nothing. Rejects with code

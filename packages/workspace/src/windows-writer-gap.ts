@@ -6,7 +6,8 @@
 /** One access-control entry as the binding reports it. `mask` is the raw ACCESS_MASK. */
 export interface WindowsAce {
   readonly sid: string;
-  /** 0 ACCESS_ALLOWED, 1 ACCESS_DENIED. Other ACE types are reported and treated as unknown. */
+  readonly accountName?: string;
+  /** 0 ACCESS_ALLOWED, 1 ACCESS_DENIED. The home check also recognizes the other deny types. */
   readonly type: number;
   readonly mask: number;
   /** ACE header flags: OBJECT_INHERIT 0x1, CONTAINER_INHERIT 0x2, NO_PROPAGATE 0x4,
@@ -21,11 +22,26 @@ export interface WindowsSecurity {
   readonly dacl: readonly WindowsAce[] | null;
   readonly directory: boolean;
   readonly reparse: boolean;
+  /** Whether the list takes on entries of the folder above, also while it holds none. */
+  readonly inherits?: boolean;
+  /** DACL control flags included when checking the authority to change permissions. */
+  readonly daclControl?: number;
+  /** Whether this process could open the entry with WRITE_DAC, when requested and known. */
+  readonly canChangePermissions?: boolean;
+  /** Win32 error from the optional WRITE_DAC probe, when the open failed. */
+  readonly changePermissionsError?: number;
 }
+
+/** A path another account could write or replace, and why. `wayOut` is the rest of the sentence when the cause
+ *  is the access list: whose right to take away, or that there is no list. Whether this account may change the
+ *  list is not checked. */
+export interface WindowsWriterGap { path: string; reason: string; wayOut?: string }
 
 const ALLOWED = 0;
 const DENIED = 1;
 const INHERIT_ONLY = 0x8;
+/** OBJECT_INHERIT or CONTAINER_INHERIT: an inherit-only entry with neither applies to nothing. */
+const PASSED_ON = 0x3;
 
 const DELETE = 0x00010000;
 const WRITE_DAC = 0x00040000;
@@ -48,6 +64,16 @@ const ADMINISTRATORS = "S-1-5-32-544";
 const TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 /** CREATOR OWNER applies only to entries created later, as their new owner; never to this entry. */
 const CREATOR_OWNER = "S-1-3-0";
+
+/** Groups a folder is most often open to. Windows shows them in its own language, so the SID goes with the name. */
+const GROUPS: ReadonlyMap<string, string> = new Map([["S-1-1-0", "Everyone"], ["S-1-5-11", "Authenticated Users"], ["S-1-5-32-545", "Users"]]);
+
+/** How to close an entry that grants `sid` a right, or that has no access list and so grants everyone every right. */
+function closing(security: WindowsSecurity, sid: string): string {
+  if (security.dacl === null) return ". It has no access list: give it one that lets only your account change it, then try again";
+  const group = GROUPS.get(sid);
+  return `. Take that right away from ${group ? `${group} (${sid})` : sid} there and on the folders above it, then try again`;
+}
 
 /** Generic and maximum bits mapped through the file generic mapping, as the access check would. */
 export function mapGeneric(mask: number): number {
@@ -88,17 +114,21 @@ function names(mask: number): string {
 /** The rights untrusted accounts hold on one entry, from its explicit and inherited ACEs. A deny
  *  ACE is not credited: a broader allow for a group the account is also in, or a later ACE order,
  *  can still grant the right, and proving otherwise needs the account's tokens. An ACE type this
- *  check does not understand (object, callback, conditional) is reported as `unknown`. */
-function untrustedRights(security: WindowsSecurity, self: string, rights: number): { sid: string; mask: number; unknown?: true } | undefined {
+ *  check does not understand (object, callback, conditional) is reported as `unknown`. An inherit-only entry
+ *  says nothing about the entry itself. On the Cotal `home` it opens every file made there later, so it counts as `newItems`. */
+function untrustedRights(security: WindowsSecurity, self: string, rights: number, home = false): { sid: string; mask: number; unknown?: true; newItems?: true } | undefined {
   if (security.dacl === null) return { sid: "everyone (no access list)", mask: rights };
   for (const ace of security.dacl) {
-    if (ace.flags & INHERIT_ONLY) continue;
+    const newItems = (ace.flags & INHERIT_ONLY) !== 0;
+    if (newItems && !(home && ace.flags & PASSED_ON)) continue;
     if (ace.sid === CREATOR_OWNER) continue;
-    if (ace.type === DENIED) continue;
-    if (ace.type !== ALLOWED) return { sid: ace.sid, mask: rights, unknown: true };
-    if (trusted(ace.sid, self)) continue;
+    if (ace.type === DENIED || home && (ace.type === 6 || ace.type === 10 || ace.type === 12)) continue;
+    if (ace.type !== ALLOWED) {
+      return { sid: ace.sid, mask: rights, unknown: true };
+    }
+    if (home ? privateOwner(ace.sid, self) : trusted(ace.sid, self)) continue;
     const granted = mapGeneric(ace.mask) & rights;
-    if (granted) return { sid: ace.sid, mask: granted };
+    if (granted) return { sid: ace.sid, mask: granted, ...(newItems ? { newItems } : {}) };
   }
   return undefined;
 }
@@ -125,7 +155,7 @@ function untrustedRights(security: WindowsSecurity, self: string, rights: number
  *  - Every reparse tag is refused, not only links. That includes WOF/CompactOS-compressed files,
  *    OneDrive placeholders, dedup files, and app-execution aliases such as WinGet `Links` and Store
  *    `WindowsApps` entries, so those always report a gap. */
-export function windowsWriterGap(chain: readonly { path: string; security: WindowsSecurity }[], self: string, requireEntryOwner = false): { path: string; reason: string } | undefined {
+export function windowsWriterGap(chain: readonly { path: string; security: WindowsSecurity }[], self: string, requireEntryOwner = false): WindowsWriterGap | undefined {
   if (!chain.length) return { path: "", reason: "could not be read" };
   for (const [index, { path, security }] of chain.entries()) {
     const entry = index === 0;
@@ -136,14 +166,26 @@ export function windowsWriterGap(chain: readonly { path: string; security: Windo
     const entryRights = privateEntry && security.directory ? ENTRY_RIGHTS | FILE_DELETE_CHILD : ENTRY_RIGHTS;
     const own = untrustedRights(security, self, entry ? entryRights : ANCESTOR_RIGHTS);
     if (own?.unknown) return { path, reason: "has an access entry this check does not understand" };
-    if (own) return { path, reason: `lets another account ${names(own.mask)}` };
+    if (own) return { path, reason: `lets another account ${names(own.mask)}`, wayOut: closing(security, own.sid) };
     // The folder above can let an account delete this entry and put another in its place.
     const above = chain[index + 1];
     if (above) {
       const child = untrustedRights(above.security, self, FILE_DELETE_CHILD);
       if (child?.unknown) return { path: above.path, reason: "has an access entry this check does not understand" };
-      if (child) return { path: above.path, reason: "lets another account delete its contents" };
+      const refusedAnyway = above.security.reparse || !trusted(above.security.owner, self);
+      if (child) return { path: above.path, reason: "lets another account delete its contents", ...(refusedAnyway ? {} : { wayOut: closing(above.security, child.sid) }) };
     }
   }
   return undefined;
+}
+
+/** A write grant or an unreadable access entry on the home itself, or one that it passes on to new items. */
+export function windowsHomeWriter(security: WindowsSecurity, self: string): string | undefined {
+  const found = untrustedRights(security, self, ENTRY_RIGHTS | FILE_DELETE_CHILD, true);
+  if (!found) return undefined;
+  if (found.unknown) return "has an access entry Cotal can't read";
+  const sid = security.dacl === null ? "S-1-1-0" : found.sid;
+  const group = GROUPS.get(sid) ?? security.dacl?.find(ace => ace.sid === sid)?.accountName;
+  const who = group ? `${group} (${sid})` : sid;
+  return found.newItems ? `gives ${who} these rights on new items in it: ${names(found.mask)}` : `lets ${who} ${names(found.mask)}`;
 }

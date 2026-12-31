@@ -288,6 +288,7 @@ try {
       prepareManagedAgentRetirement: wrongArm as never,
       scanManagerGoalIndex: wrongArm as never,
       authorizeManagerAdmin: wrongArm as never,
+      authorizeManagerSkills: wrongArm,
       admitManagerRun: wrongArm as never,
       issueManagerRunAttempt: wrongArm as never,
     };

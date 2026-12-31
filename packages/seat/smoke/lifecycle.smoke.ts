@@ -337,6 +337,50 @@ try {
   }
 
   {
+    // The child prints and exits while its custodian is not running, as on a busy machine, so the
+    // custodian's first read comes after the exit. One read of a Linux pty returns 4095 bytes at most.
+    // That cuts a four-byte character here, so a reader that decodes each part alone damages the text.
+    // The attach comes after the custodian reported the exit, so what arrives is what it kept.
+    const text = "\u{1f642}".repeat(2100), want = `${text}\r\nLATE_MARK=1\r\n`;
+    const rounds: Array<{ custodian: string; child: string; reported: boolean; length: number; whole: boolean; code?: number }> = [];
+    for (let round = 0; round < 8; round++) {
+      const go = join(root, `late-read-go-${round}`);
+      const rec = launchSeat({
+        root,
+        name: `late-read-${round}`,
+        spec: {
+          command: process.execPath,
+          args: ["-e", `const t = setInterval(() => { if (!require("node:fs").existsSync(${JSON.stringify(go)})) return; clearInterval(t); process.stdout.write(${JSON.stringify(`${text}\nLATE_MARK=1\n`)}, () => process.exit(3)); }, 10)`],
+          env: { PATH: process.env.PATH ?? "" },
+        },
+        cwd: process.cwd(),
+      });
+      const h = adoptSeatSync(rec);
+      handles.push(h);
+      await h.attach().backlog();
+      process.kill(rec.custodianPid, "SIGSTOP");
+      let custodian: string, child: string;
+      try {
+        await until(() => state(rec.custodianPid) === "T", 5_000);
+        custodian = state(rec.custodianPid);
+        writeFileSync(go, "");
+        await until(() => state(rec.childPid) === "Z", 5_000);
+        child = state(rec.childPid);
+      } finally {
+        process.kill(rec.custodianPid, "SIGCONT");
+      }
+      const reported = await until(() => h.status() === "exited", 5_000);
+      let buf = "";
+      h.attach().onData((b) => {
+        buf += b.toString("utf8");
+      });
+      await until(() => buf.length >= want.length, 5_000);
+      rounds.push({ custodian, child, reported, length: buf.length, whole: buf === want, code: h.exitInfo()?.code });
+    }
+    check("the custodian keeps all the output an exited child left in its terminal", rounds.every((r) => r.custodian === "T" && r.child === "Z" && r.reported && r.whole && r.code === 3), rounds);
+  }
+
+  {
     const leakRoot = makeSeatRoot("sl-");
     try {
       const here = dirname(fileURLToPath(import.meta.url));
@@ -488,6 +532,42 @@ await h.waitForExit();
     const reaped = departed ? await reapSeat(root, rec.id) : undefined;
     check("verified empty group permits custody cleanup", reaped?.outcome === "reaped" && !existsSync(join(root, rec.id, "record.json")));
 
+  }
+
+  // The helper ignores the hangup of its terminal. Its parent moves out of the seat's process group and collects the
+  // ended helper after `seconds`, and the helper stays a member of the group until then.
+  for (const [seconds, title] of [[1, "a hard stop reports the exit once the helper is gone too"], [8, "a helper that stays does not hold the exit back for good"]] as const) {
+    const ready = join(root, `helper-${seconds}.ready`);
+    const helper = `$SIG{HUP} = "IGNORE"; my $h = fork; unless ($h) { sleep 60 while 1 } setpgrp(0, 0); open(my $f, ">", $ARGV[0]); close($f); while (1) { open(my $s, "<", "/proc/$h/stat"); last if <$s> =~ /\\) Z /; select(undef, undef, undef, 0.02) } sleep $ARGV[1]; waitpid($h, 0);`;
+    const rec = launchSeat({
+      root,
+      name: `hard-stop-helper-${seconds}`,
+      spec: {
+        command: process.execPath,
+        args: ["-e", `require('child_process').spawn('perl', ['-e', ${JSON.stringify(helper)}, ${JSON.stringify(ready)}, '${seconds}'], { stdio: 'ignore' }); setInterval(()=>{},1000);`],
+        env: { PATH: process.env.PATH ?? "" },
+      },
+      cwd: process.cwd(),
+    });
+    const group = (): number[] => readdirSync("/proc").filter((e) => /^\d+$/.test(e)).map(Number).filter((pid) => {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        return Number(stat.slice(stat.lastIndexOf(") ") + 2).split(" ")[2]) === rec.childPid;
+      } catch {
+        return false;
+      }
+    });
+    const started = await until(() => existsSync(ready), 10_000), members = group();
+    check(`instrument: a helper that ignores the hangup runs in the seat's process group (${seconds})`, started && members.length === 2, members);
+    const h = adoptSeatSync(rec);
+    h.stop({ graceful: false });
+    await h.waitForExit();
+    const left = group();
+    check(title, seconds === 1 ? left.length === 0 : left.length === 1, left);
+    const evidence = await reapSeat(root, rec.id).catch((e: Error) => e);
+    if (seconds === 1) check("a seat that a hard stop ended is reaped by reference", !(evidence instanceof Error) && evidence.outcome === "reaped", evidence instanceof Error ? evidence.message : evidence);
+    else check("and its seat stays in custody", evidence instanceof Error && /group ownership is unproved/.test(evidence.message), evidence);
+    try { process.kill(-rec.childPid, "SIGKILL"); } catch { /* already gone */ }
   }
 
   {
@@ -678,6 +758,18 @@ try {
     verdict: seat.identityVerdict(P, expectedToken),
     runMarker: seat.runMarker(process.env, P),
   });
+
+  // Linux answers ESRCH for a file that was opened before its process ended, and ENOENT afterwards.
+  const short = cp.spawn(sleepBin, ["300"], { stdio: "ignore", env: { PATH: process.env.PATH ?? "" } });
+  const opened = fs.openSync(\`/proc/\${short.pid}/stat\`, "r");
+  const answer = (read) => { try { read(); return undefined; } catch (error) { return error; } };
+  assert.equal(answer(() => fs.readSync(opened, Buffer.alloc(64))), undefined);
+  await new Promise((resolve) => { short.once("exit", resolve); short.kill("SIGKILL"); });
+  const late = answer(() => fs.readSync(opened, Buffer.alloc(64), 0, 64, 0));
+  const absent = answer(() => fs.readdirSync(\`/proc/\${short.pid}/task\`));
+  fs.closeSync(opened);
+  assert.deepEqual([late?.code, absent?.code], ["ESRCH", "ENOENT"]);
+  assert.deepEqual([late, absent, { code: "EACCES" }, undefined].map(seat.processEnded), [true, true, false, false]);
 
   const before = observe();
   assert.ok(Array.isArray(before.fields) && before.fields.length >= 20);

@@ -107,13 +107,14 @@ import { syncBuiltinESMExports } from "node:module";
 import { basename } from "node:path";
 const fault = ${JSON.stringify(fault ?? null)};
 let createAttempted = false;
+const readsTask = args => args[0]?.[0] === "-e" && String(args[0][1]).includes("scheduledTask") && args[0].at(-1) !== "null";
 appendFileSync(${JSON.stringify(launches)}, "recording\\n");
 for (const method of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
   const original = childProcess[method];
   childProcess[method] = function (file, ...args) {
     const program = method === "exec" || method === "execSync" ? "shell" : basename(String(file));
     appendFileSync(${JSON.stringify(launches)}, JSON.stringify({ method, program }) + "\\n");
-    if (method === "spawnSync" && fault === "read" && program.toLowerCase() === "powershell.exe" && args[1]?.env?.COTAL_DAEMON_TASK) {
+    if (method === "spawnSync" && fault === "read" && readsTask(args)) {
       return { status: 1, signal: null, stdout: "", stderr: "test task read refused" };
     }
     if (method === "spawnSync" && program.toLowerCase() === "schtasks.exe" && args[0]?.[0] === "/Create") {
@@ -125,7 +126,7 @@ for (const method of ["spawn", "spawnSync", "exec", "execSync", "execFile", "exe
       }
       if (fault === "create" || fault === "create-read") return { status: 1, signal: null, stdout: "", stderr: "test task registration refused" };
     }
-    if (method === "spawnSync" && fault === "create-read" && createAttempted && program.toLowerCase() === "powershell.exe" && args[1]?.env?.COTAL_DAEMON_TASK) {
+    if (method === "spawnSync" && fault === "create-read" && createAttempted && readsTask(args)) {
       return { status: 1, signal: null, stdout: "", stderr: "test follow-up read refused" };
     }
     if (method === "spawnSync" && fault === "run" && createAttempted && program.toLowerCase() === "schtasks.exe" && args[0]?.[0] === "/Run") {
@@ -206,7 +207,7 @@ async function checkDesktopStatusLaunches(pid) {
   const recorded = observed.launches.split("\n");
   assert.equal(recorded.shift(), "recording");
   const programs = recorded.map(line => JSON.parse(line).program.toLowerCase());
-  const expected = process.platform === "win32" ? ["whoami.exe", "powershell.exe"] : [process.platform === "darwin" ? "launchctl" : "systemctl"];
+  const expected = process.platform === "win32" ? ["node.exe", "node.exe"] : [process.platform === "darwin" ? "launchctl" : "systemctl"];
   assert.deepEqual(programs, expected, "the ownership observation checks the recorded service once");
 }
 
@@ -486,6 +487,11 @@ try {
     ok("install");
     await statusUntil(true);
     ok("uninstall", "--dry-run");
+    // Its trigger fires every minute, so an enabled task could start the daemon again before its registration is gone.
+    const disabled = spawnSync(join(process.env.SystemRoot, "System32", "schtasks.exe"), ["/Change", "/TN", plan.unit, "/DISABLE"], {
+      encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+    });
+    check("owned installed task can be disabled before uninstall", disabled.status === 0 && !disabled.error && !disabled.signal);
     const ended = spawnSync(join(process.env.SystemRoot, "System32", "schtasks.exe"), ["/End", "/TN", plan.unit], {
       encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
     });

@@ -3,6 +3,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { createConnection, isIP } from "node:net";
 import { connect as tlsConnect } from "node:tls";
+import { slowConnectWithin } from "@cotal-ai/core";
 
 export const BROKER_PROBE_MS = 3000;
 const NETWORK_FAILURE = /^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|ENOTFOUND|EAI_AGAIN)$/;
@@ -35,7 +36,8 @@ export async function brokerUnavailable(servers: string, tlsRequired: boolean): 
 /** Read the unsolicited NATS greeting, never a CONNECT frame. Also try TLS-first when required. */
 function tcpUnavailable(host: string, port: number, tls: boolean): Promise<boolean> {
   return new Promise(resolve => {
-    const socket = tls ? tlsConnect({ host, port, servername: isIP(host) ? undefined : host }) : createConnection({ host, port });
+    const address = { host, port, ...slowConnectWithin(BROKER_PROBE_MS) };
+    const socket = tls ? tlsConnect({ ...address, servername: isIP(host) ? undefined : host }) : createConnection(address);
     let connected = false;
     const finish = (down: boolean) => { clearTimeout(timer); resolve(down); socket.destroy(); };
     const timer = setTimeout(() => finish(!connected), BROKER_PROBE_MS);
@@ -53,7 +55,7 @@ function webSocketUnavailable(url: URL): Promise<boolean> {
   const secure = url.protocol === "wss:";
   url.protocol = secure ? "https:" : "http:";
   return new Promise(resolve => {
-    const request = (secure ? httpsRequest : httpRequest)(url, { agent: false, headers: {
+    const request = (secure ? httpsRequest : httpRequest)(url, { agent: false, ...slowConnectWithin(BROKER_PROBE_MS), headers: {
       connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13", "sec-websocket-key": randomBytes(16).toString("base64"),
     } });
     let connected = false;

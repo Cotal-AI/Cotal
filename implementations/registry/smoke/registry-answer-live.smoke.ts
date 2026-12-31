@@ -11,14 +11,15 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  DEV_OWNER, EP_UNBOUND_CALLER_AUTHORITY, EpEnvelopeError, VOID_SCHEMA_DIGEST, canonicalJson, contractArtifactCanonicalBytes, contractStoreContext,
+  DEV_OWNER, EP_UNBOUND_CALLER_AUTHORITY, EpEnvelopeError, REGISTRY_CONTRACTS, VOID_SCHEMA_DIGEST, authorizeServeGrant, canonicalJson, contractArtifactCanonicalBytes, contractStoreContext, epCall,
   ensureIssuedStores, epRequestGrantRows, epRequestSubject, importNativeSubjectPermissions, isReachable, issuedBucket, mintGeneration,
-  mintLifecycleUid, newIdentity, openIssuedStore, parseEpSubject, publishContractArtifact, recordsBucket, setupSpaceStreams, singleDocumentClosure,
+  mintLifecycleUid, newIdentity, openIssuedStore, parseEpSubject, publishContractArtifact, recordsBucket, registryClusterArtifacts, setupSpaceStreams, singleDocumentClosure,
   type EpCaller, type IssuedAuthorityRef, type ParsedEpRequest,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { answerEndpoints, natsRegistryReads, type RegistryAnswerOptions, type ResolveAnswerOptions } from "../src/index.js";
 import * as hostAnswers from "../src/answer.js";
+import { startRegistryService } from "../src/host.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 
 const suite = createSuite();
@@ -160,6 +161,53 @@ try {
     artifactsOf(A1) === "verified" && artifactsOf(A2) === "verified" && artifactsOf(A3) === "missing", alpha?.instances);
   suite.check("an endpoint whose declarations cannot be read is left out, even where the ceiling names its command",
     !page.rows.some((r) => r.endpoint === "gamma.example"), page.rows.map((r) => r.endpoint));
+
+  // Synthetic binding evidence, exercised through the hosted command on a real fixture broker.
+  {
+    const endpoint = "alpha.example", instanceId = mintLifecycleUid(), epoch = 0;
+    const registry = registryClusterArtifacts();
+    await register("registry", instanceId, registry.closureDigest);
+    const artifacts = new Map<string, unknown>([[registry.closureDigest, registry.manifest], [registry.rootDigest, registry.document]]);
+    const grant = await authorizeServeGrant(records, { space, endpoint: "registry", instanceId, epoch, holder: { owner: DEV_OWNER },
+      authority: { authorize: () => ({ authorized: true, revision: 0 }) }, readProcessEpoch: () => epoch,
+      readClusterArtifact: (digest) => artifacts.get(digest) });
+    const reader = await connect({ servers });
+    const signal = new AbortController().signal;
+    const inputs = { space, connection: nc, reader, grant, signal, log: authed.log, onFailure: authed.log, releaseSupported: true };
+    try {
+      await assert.rejects(() => startRegistryService(inputs), /requires a current name binding view/);
+      suite.check("hosted registry refuses release support without a binding view", true);
+      let binding: { endpoint: string; owner: string; revision: number; requestId: string } | undefined =
+        { endpoint, owner: DEV_OWNER, revision: 1, requestId: "a".repeat(32) };
+      const handle = await startRegistryService({ ...inputs, nameBindings: {
+        check: async () => {}, binding: async (name) => name === endpoint ? binding : undefined,
+        service: reads.resolve.service,
+        gate: async (name, id) => {
+          const spec = await reads.resolve.service(name, id);
+          return spec ? { row: { nameAuthorityRevision: id === A2 ? 3 : 1, registrationRevision: spec.revision } } : undefined;
+        },
+      } });
+      try {
+        await handle.bound();
+        const ask = async () => {
+          const result = await epCall(reader, space, { mode: "inst", instanceId, epoch },
+            { endpoint: "registry", command: "endpoints", contract: REGISTRY_CONTRACTS.endpoints!, caller: issued, args: {} }, { deadlineMs: 2000 });
+          assert.ok(result.reply.ok);
+          return (result.reply.data as typeof page).rows.find((row) => row.endpoint === endpoint)?.instances.map((row) => row.instanceId).sort();
+        };
+        const before = await ask();
+        binding = undefined;
+        const during = await ask();
+        binding = { endpoint, owner: DEV_OWNER, revision: 3, requestId: "b".repeat(32) };
+        const after = await ask();
+        suite.check("hosted registry lists only the current binding before, during and after release",
+          JSON.stringify(before) === JSON.stringify([A1, A3].sort()) && during === undefined && JSON.stringify(after) === JSON.stringify([A2]), { before, during, after });
+      } finally { await handle.stop(); }
+    } finally {
+      await reader.close();
+      await records.delete(`svc.registry.${instanceId}.spec`);
+    }
+  }
 
   {
     const wide = { ...caller, actor: newIdentity().id, uid: mintLifecycleUid() };

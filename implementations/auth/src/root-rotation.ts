@@ -42,7 +42,8 @@ import {
   rotateCurrentRootCredential,
   type LifecycleRegistry,
 } from "./lifecycle-registry.js";
-import { ROOT_CREDENTIAL_TTL_MS } from "./root-credential.js";
+import { checkRootRelease, ROOT_CREDENTIAL_TTL_MS } from "./root-credential.js";
+import type { CredentialRelease } from "./release-policy.js";
 
 interface RotateArgs {
   owner: string;
@@ -94,7 +95,7 @@ async function revokeBeforeCas(reg: LifecycleRegistry, lifecycleUid: string, fro
 }
 
 /** After the head moved: the replacement's own row must still read active, or nothing is released. Every active
- *  root row staged before it is then stale (its reissue read an older head and can no longer win) and is revoked. A
+ *  root row staged before it is then stale (its reissue read an older head and cannot win) and is revoked. A
  *  row staged after it may belong to a later reissue and is left alone. */
 async function revokeOlderRoots(reg: LifecycleRegistry, lifecycleUid: string, credentialId: string): Promise<void> {
   const key = credRowKey(lifecycleUid, credentialId);
@@ -149,7 +150,7 @@ async function stageFinalizedRoot(reg: LifecycleRegistry, args: RotateArgs, now:
  * committed link, as `ensureRootCredential` does: the admission is read before any write and the link
  * is committed after the head moved.
  */
-export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateArgs): Promise<string> {
+export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateArgs, policy?: CredentialRelease): Promise<string> {
   const { owner, actor, lifecycleUid } = args;
   if (typeof args.from !== "string" || args.from.length === 0)
     throw new EpEnvelopeError("failed-precondition", "rotating the root credential requires the superseded id; an absent stamp is stamped by setCurrentRootCredential only");
@@ -182,6 +183,7 @@ export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateA
   }
   if (!args.widening) await revokeOlderRoots(reg, lifecycleUid, credentialId);
   await args.renewal?.beforeRelease(credentialId);
+  if (policy) await checkRootRelease(reg, lifecycleUid, policy, credentialId);
   if (linked) await commitAgentLinkAtRootMint(reg, { owner, actor, lifecycleUid }, now());
   return credentialId;
 }
@@ -191,7 +193,7 @@ export async function completeRootRenewalCleanup(reg: LifecycleRegistry, lifecyc
   await revokeOlderRoots(reg, lifecycleUid, credentialId);
 }
 
-/** Close one staged renewal candidate that can no longer win its pinned head revision. */
+/** Close one staged renewal candidate that cannot win its pinned head revision. */
 export async function closeRootRenewalCandidate(reg: LifecycleRegistry, lifecycleUid: string, credentialId: string): Promise<void> {
   await revokeAndVerify(reg, lifecycleUid, [credRowKey(lifecycleUid, credentialId)]);
 }

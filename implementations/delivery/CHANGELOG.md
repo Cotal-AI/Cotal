@@ -1,5 +1,469 @@
 # @cotal-ai/delivery
 
+## 0.253.0
+
+### Patch Changes
+
+- Updated dependencies [98b2e8d]
+- Updated dependencies [60bd920]
+- Updated dependencies [df06973]
+  - @cotal-ai/core@0.253.0
+  - @cotal-ai/workspace@0.253.0
+
+## 0.252.0
+
+### Patch Changes
+
+- 5d489e4: Delivery logs an hourly, anonymous distribution of connections per person for the server operator.
+- b03e39d: The file service no longer begins to share a file once the request's own time limit has passed. Such a request answers `deadline-exceeded` and nothing is shared. Until now a request that waited for its file could still share it long after its caller had stopped waiting.
+- Updated dependencies [b210139]
+- Updated dependencies [70a4e79]
+- Updated dependencies [5a5debf]
+- Updated dependencies [2e48fdf]
+- Updated dependencies [83ca5d8]
+- Updated dependencies [5d489e4]
+- Updated dependencies [b75da0f]
+- Updated dependencies [4d7a24f]
+- Updated dependencies [5ca667a]
+  - @cotal-ai/core@0.252.0
+  - @cotal-ai/workspace@0.252.0
+
+## 0.251.0
+
+### Patch Changes
+
+- Updated dependencies [5c7462d]
+- Updated dependencies [ef47e3b]
+- Updated dependencies [00f18b8]
+- Updated dependencies [281b1f8]
+  - @cotal-ai/core@0.251.0
+  - @cotal-ai/workspace@0.251.0
+
+## 0.250.2
+
+### Patch Changes
+
+- Updated dependencies [9ad7b20]
+- Updated dependencies [1078a6e]
+- Updated dependencies [2edca8a]
+- Updated dependencies [0a5b394]
+- Updated dependencies [b29a6f1]
+  - @cotal-ai/workspace@0.250.2
+  - @cotal-ai/core@0.250.2
+
+## 0.250.1
+
+### Patch Changes
+
+- Updated dependencies [70dd847]
+- Updated dependencies [5d99189]
+- Updated dependencies [58a3c03]
+- Updated dependencies [b2acbbb]
+- Updated dependencies [24d7fb3]
+  - @cotal-ai/core@0.250.1
+  - @cotal-ai/workspace@0.250.1
+
+## 0.250.0
+
+### Minor Changes
+
+- 8d6ff61: A file from a direct message opens by its digest alone. Versions before 0.241.0 showed the digest of such a file and not the `ref` that opens it, so after an update the file stood there and nothing opened it. `cotal_artifact_fetch` now takes the digest without a channel and without a `ref`, and finds the share that was made for the agent, or by it. The space's file service has to be of this version too. An older one refuses, and the tool says what to do instead. In `@cotal-ai/core`, `fetchArtifact` and `fetchArtifactTo` take `undefined` in place of the channel or the `ref`.
+
+### Patch Changes
+
+- 7034937: On a store that takes files directly and can end a link by its own clock, a download link now works for 30 seconds instead of 5 minutes, so an agent that lost the right to a file can't use an old link for long. Other stores keep up to 5 minutes, and the service's log says so. A download asks for a new link when one ran out on the way.
+- Updated dependencies [85cac7c]
+- Updated dependencies [ff33b5c]
+- Updated dependencies [7034937]
+- Updated dependencies [7ade347]
+- Updated dependencies [1cae58b]
+- Updated dependencies [0f56794]
+- Updated dependencies [5d80926]
+- Updated dependencies [5462b97]
+- Updated dependencies [8d6ff61]
+- Updated dependencies [7bee8f6]
+- Updated dependencies [46241db]
+  - @cotal-ai/workspace@0.250.0
+  - @cotal-ai/core@0.250.0
+
+## 0.249.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.2
+  - @cotal-ai/workspace@0.249.2
+
+## 0.249.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.1
+  - @cotal-ai/workspace@0.249.1
+
+## 0.249.0
+
+### Minor Changes
+
+- f7bb81d: Let an admitted agent send and open files on its existing connection after a live grant change.
+  
+  A channel file send can check its current post right through Delivery before uploading, even when the standing channel ACL does not allow the post.
+- f7bb81d: Hosted Managers with current-grant checks enabled now require a saved grant for hand-made agent credentials on checked commands.
+  
+  Ask the space operator for a grant and sign in again, or use a managed agent started by the Manager. Existing operator instruments retain their independent workflow authority.
+  
+  Removing an agent or a person no longer ends a workflow they started. Cancel the workflow.
+
+### Patch Changes
+
+- 681bd75: What a cut upload of a large file left in the store is removed at the latest an hour after the upload began, plus the time its size may take, also when the file service was started again in between. A piece that reaches the store only after that is found and removed within about four days. It stayed for good before. An `ArtifactStore` of your own that has `uploads` now also needs `endsAt` there, `putBlock` gets that time, and `list` has to name an upload that has lost its first block too.
+- f7bb81d: A hosted session can post to an ordinary channel after a live grant and loses that ability on its next call after removal. Delivery publishes on a broker-confined subject that preserves attributed sender identity.
+- f7bb81d: Hosted sessions admitted for mediated channel access can join and read ordinary channels as their rights change on the same connection. Delivery checks the current right before releasing each page. After removal or expiry, the reader joins again with a fresh cursor.
+- f7bb81d: A session can read its own current rights and wait for a later revision over its existing delivery request row. The reply contains only that session's own ask statuses.
+- Updated dependencies [f7bb81d]
+- Updated dependencies [681bd75]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+  - @cotal-ai/core@0.249.0
+  - @cotal-ai/workspace@0.249.0
+
+## 0.248.0
+
+### Minor Changes
+
+- 0ef4fe4: A saved Claude Code chat can move to another of your computers. Your Manager there receives a copy through the space's file service, checks its size and SHA-256, and starts a fork of it with the permissions and the folder you pick there. The chat on the first computer stays as it is. The Manager gains `chat-receive` and `chat-send`, which only the person the Manager runs for can use. Both computers need this version and run Linux, and the person needs the file permission in the space. A transfer that is cut leaves no chat to start, and the file service removes its file soon after the transfer has ended.
+
+### Patch Changes
+
+- a21256e: A file upload is no longer lost when the broker does not answer at the start of its commit. The file service now refuses that commit as not executed and keeps the upload, so the same commit can be sent again. Before, the upload was gone and the answer left open whether it had been stored.
+- 6e09eac: A file over 256 MiB is not reported as saved any more when its first pieces were removed while another file service held the space. The upload is refused at the next piece or at the end, and the sender begins a new one. While the store does not answer whether the pieces are still there, the upload is kept and the same request can be sent again. An `ArtifactStore` of your own that has `uploads` now also needs `holdsBlock` there.
+- Updated dependencies [328af49]
+- Updated dependencies [889677b]
+- Updated dependencies [7eab1b4]
+- Updated dependencies [5f056ae]
+- Updated dependencies [0ef4fe4]
+- Updated dependencies [6e09eac]
+  - @cotal-ai/core@0.248.0
+  - @cotal-ai/workspace@0.248.0
+
+## 0.247.0
+
+### Patch Changes
+
+- Updated dependencies [272a3ec]
+- Updated dependencies [69a2e01]
+- Updated dependencies [936c0dd]
+- Updated dependencies [0cc56d1]
+- Updated dependencies [d247cb6]
+- Updated dependencies [b4b70f2]
+- Updated dependencies [c5faf10]
+- Updated dependencies [cd5f068]
+- Updated dependencies [251710a]
+- Updated dependencies [a99eb07]
+  - @cotal-ai/core@0.247.0
+  - @cotal-ai/workspace@0.247.0
+
+## 0.246.0
+
+### Minor Changes
+
+- 26e111f: The store that Cotal comes with now takes files over 256 MiB. The delivery daemon writes such an upload to the store as it arrives, so it no longer has to hold the whole file in memory. An upload that is never finished is cleaned up. The daemon now holds at most 256 MiB of uploads in memory for all agents together, and what does not fit goes to the store as it arrives. An earlier release cannot open a file that went to the store as it arrived. It keeps the file as long as any other, so the file opens again after the next update.
+
+### Patch Changes
+
+- 1a3fa14: Let a trusted host set an artifact serving deadline for one space. Renewal inherits the stored deadline. Bound direct download and upload links to the serving credential that signed them.
+- Updated dependencies [1a3fa14]
+- Updated dependencies [becdc6d]
+- Updated dependencies [26e111f]
+- Updated dependencies [e7600b2]
+- Updated dependencies [da0babf]
+- Updated dependencies [ec7fff4]
+- Updated dependencies [e7600b2]
+  - @cotal-ai/core@0.246.0
+  - @cotal-ai/workspace@0.246.0
+
+## 0.245.0
+
+### Patch Changes
+
+- Updated dependencies [5863da6]
+- Updated dependencies [74f55da]
+- Updated dependencies [96789c5]
+- Updated dependencies [c392055]
+- Updated dependencies [a3a386a]
+- Updated dependencies [17fedaa]
+- Updated dependencies [9b32152]
+- Updated dependencies [1f36ccc]
+- Updated dependencies [9d07781]
+- Updated dependencies [1299f7e]
+- Updated dependencies [f93b202]
+- Updated dependencies [3d68c98]
+- Updated dependencies [9d07781]
+- Updated dependencies [9d07781]
+  - @cotal-ai/core@0.245.0
+  - @cotal-ai/workspace@0.245.0
+
+## 0.244.0
+
+### Patch Changes
+
+- Updated dependencies [a497b36]
+- Updated dependencies [7e9e256]
+  - @cotal-ai/core@0.244.0
+  - @cotal-ai/workspace@0.244.0
+
+## 0.243.1
+
+### Patch Changes
+
+- Updated dependencies [f317653]
+  - @cotal-ai/core@0.243.1
+  - @cotal-ai/workspace@0.243.1
+
+## 0.243.0
+
+### Patch Changes
+
+- Updated dependencies [19a1a48]
+- Updated dependencies [ffbe916]
+- Updated dependencies [e255f4c]
+  - @cotal-ai/core@0.243.0
+  - @cotal-ai/workspace@0.243.0
+
+## 0.242.0
+
+### Patch Changes
+
+- Updated dependencies [342f474]
+- Updated dependencies [071654a]
+- Updated dependencies [a10c1f3]
+- Updated dependencies [1e5db50]
+- Updated dependencies [d9c6652]
+  - @cotal-ai/core@0.242.0
+  - @cotal-ai/workspace@0.242.0
+
+## 0.241.0
+
+### Minor Changes
+
+- 76447f6: An agent can send a file to one other agent in a direct message. `cotal_artifact_send` takes a peer in `to` instead of a channel, `cotal_artifact_fetch` takes the `ref` the message shows, and `cotal_artifact_unshare` ends the share. When a send ends without a receipt and the share may stand, its error gives the `ref` that ends the share. The `artifacts` endpoint is at revision 5 with the commands `share` and `unshare`: a share opens the file for the recipient and the sender as they run now, for 14 days. **An agent whose credential already holds `artifacts` can receive such a file once its Cotal is updated, and cannot send one, or end a share, until its credential is issued again.** An agent that holds only `artifacts-read` opens a file that is sent to it as well. An endpoint can answer its caller with a file in the same way: `giveArtifact` uploads a file, shares it with one agent and returns the message part that opens it, and `ARTIFACT_PART_SCHEMA` describes that part for the command's output. In `@cotal-ai/core`, `shareArtifact`, `unshareArtifact` and `ShareUnconfirmed` are new too, and `fetchArtifact` takes a channel or `{ ref }`. A direct message that the broker did not store, because the address of an agent that is away had changed, now fails with `OfflineAddressChanged`. A call of an endpoint's command now says `not-executed` when there is no live connection, the endpoint does not serve the command, its target is missing or not wanted, or there was no time left to look the command up. A call that follows a goal, such as a spawn, keeps its own error for the last one. Without a live connection its error is an `EpEnvelopeError` with the same message.
+
+### Patch Changes
+
+- Updated dependencies [76447f6]
+- Updated dependencies [88c7a18]
+- Updated dependencies [9b9aaaf]
+- Updated dependencies [23d118a]
+- Updated dependencies [21eff9d]
+- Updated dependencies [a2e67da]
+- Updated dependencies [8013f29]
+- Updated dependencies [b02cfd2]
+- Updated dependencies [638843b]
+- Updated dependencies [8013f29]
+- Updated dependencies [e8f7224]
+- Updated dependencies [fbff164]
+- Updated dependencies [142ef0e]
+- Updated dependencies [e5103d0]
+  - @cotal-ai/core@0.241.0
+  - @cotal-ai/workspace@0.241.0
+
+## 0.240.0
+
+### Patch Changes
+
+- Updated dependencies [64ce5bd]
+- Updated dependencies [9dd6a51]
+- Updated dependencies [1e19bc4]
+- Updated dependencies [6c753c6]
+- Updated dependencies [64ca9a9]
+- Updated dependencies [73077bd]
+- Updated dependencies [4b3c546]
+- Updated dependencies [7fe8f42]
+- Updated dependencies [cd77ad0]
+- Updated dependencies [b6dc3b4]
+  - @cotal-ai/workspace@0.240.0
+  - @cotal-ai/core@0.240.0
+
+## 0.239.1
+
+### Patch Changes
+
+- Updated dependencies [5fc407d]
+- Updated dependencies [24e3da3]
+- Updated dependencies [93c79cb]
+- Updated dependencies [b608a24]
+- Updated dependencies [d6cb005]
+  - @cotal-ai/core@0.239.1
+  - @cotal-ai/workspace@0.239.1
+
+## 0.239.0
+
+### Patch Changes
+
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [9d0fc8d]
+- Updated dependencies [b5d5e5d]
+- Updated dependencies [013ec99]
+  - @cotal-ai/workspace@0.239.0
+  - @cotal-ai/core@0.239.0
+
+## 0.238.0
+
+### Patch Changes
+
+- Updated dependencies [5c8b17f]
+- Updated dependencies [a8130b6]
+- Updated dependencies [15a432d]
+- Updated dependencies [de95c84]
+  - @cotal-ai/workspace@0.238.0
+  - @cotal-ai/core@0.238.0
+
+## 0.237.0
+
+### Patch Changes
+
+- Updated dependencies [e7b2833]
+- Updated dependencies [fbc869c]
+- Updated dependencies [91197f6]
+- Updated dependencies [d2c72bd]
+- Updated dependencies [760c568]
+- Updated dependencies [e910333]
+- Updated dependencies [039c4e5]
+  - @cotal-ai/core@0.237.0
+  - @cotal-ai/workspace@0.237.0
+
+## 0.236.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.236.1
+  - @cotal-ai/workspace@0.236.1
+
+## 0.236.0
+
+### Patch Changes
+
+- Updated dependencies [e9965e6]
+- Updated dependencies [a5cdbd9]
+- Updated dependencies [436444d]
+- Updated dependencies [90ed26d]
+- Updated dependencies [3978317]
+  - @cotal-ai/workspace@0.236.0
+  - @cotal-ai/core@0.236.0
+
+## 0.235.0
+
+### Patch Changes
+
+- Updated dependencies [db33f59]
+- Updated dependencies [ea3c496]
+- Updated dependencies [120f035]
+- Updated dependencies [ea289f5]
+- Updated dependencies [49349e7]
+- Updated dependencies [6b64741]
+- Updated dependencies [f4006bb]
+  - @cotal-ai/core@0.235.0
+  - @cotal-ai/workspace@0.235.0
+
+## 0.234.0
+
+### Patch Changes
+
+- Updated dependencies [fd4f16e]
+- Updated dependencies [026ce86]
+- Updated dependencies [0dfd0fd]
+- Updated dependencies [d5f1bfd]
+  - @cotal-ai/workspace@0.234.0
+  - @cotal-ai/core@0.234.0
+
+## 0.233.0
+
+### Patch Changes
+
+- Updated dependencies [cafb738]
+- Updated dependencies [5ad5d54]
+  - @cotal-ai/core@0.233.0
+  - @cotal-ai/workspace@0.233.0
+
+## 0.232.1
+
+### Patch Changes
+
+- Updated dependencies [882eac8]
+- Updated dependencies [ca3528d]
+  - @cotal-ai/core@0.232.1
+  - @cotal-ai/workspace@0.232.1
+
+## 0.232.0
+
+### Patch Changes
+
+- Updated dependencies [737ed99]
+- Updated dependencies [e9fdbc0]
+  - @cotal-ai/core@0.232.0
+  - @cotal-ai/workspace@0.232.0
+
+## 0.231.0
+
+### Patch Changes
+
+- Updated dependencies [b4c93cc]
+- Updated dependencies [2be9634]
+  - @cotal-ai/workspace@0.231.0
+  - @cotal-ai/core@0.231.0
+
+## 0.230.0
+
+### Patch Changes
+
+- Updated dependencies [1575ff8]
+  - @cotal-ai/workspace@0.230.0
+  - @cotal-ai/core@0.230.0
+
+## 0.229.1
+
+### Patch Changes
+
+- 18eb69c: `cotal who`, `ps`, `send`, `history`, `whoami`, `stop` and `input` start more than a third faster. They no longer load most of the CLI's other commands, the Manager, the delivery and feedback servers, the workflow engine or the computer service. With an installed extension that adds a command of its own, such as `linear`, they load all of these as before.
+- @cotal-ai/core@0.229.1
+  - @cotal-ai/workspace@0.229.1
+
+## 0.229.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.229.0
+  - @cotal-ai/workspace@0.229.0
+
+## 0.228.1
+
+### Patch Changes
+
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+- Updated dependencies [be910f8]
+- Updated dependencies [9aac466]
+- Updated dependencies [43fc42c]
+- Updated dependencies [28f485c]
+  - @cotal-ai/core@0.228.1
+  - @cotal-ai/workspace@0.228.1
+
+## 0.228.0
+
+### Patch Changes
+
+- Updated dependencies [ee2389d]
+- Updated dependencies [f974793]
+  - @cotal-ai/workspace@0.228.0
+  - @cotal-ai/core@0.228.0
+
 ## 0.227.1
 
 ### Patch Changes

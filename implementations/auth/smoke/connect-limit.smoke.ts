@@ -246,12 +246,12 @@ try {
   const secret = newActorToken();
   grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, owner: human, actor: "seat", scope: [], allowSubscribe: ["general"], allowPublish: ["general"],
     parent: `${human}.cli`, tokenHash: secret.tokenHash, lifecycleUid: mintLifecycleUid() });
-  const serviceJournal: string[] = [];
+  const serviceJournal: string[] = [], serviceLog: string[] = [];
   console.error = (...args: unknown[]) => { serviceJournal.push(args.map(String).join(" ")); };
   service = await startAuthService({
     context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() },
     space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity,
-    connectLimits: { actorPerMinute: 2 },
+    connectLimits: { actorPerMinute: 2 }, log: (line) => serviceLog.push(line),
   });
   const proof = () => new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "limit-idp" }).setSubject("limit-human").setIssuer(IDP)
     .setAudience(IDP).setIssuedAt(now()).setExpirationTime(now() + 600).sign(idpKeys.privateKey);
@@ -266,8 +266,9 @@ try {
   const minted = [await dial(hb), await dial(hb), await dial(ab), await dial(ab)];
   const over = [await dial(hb), await dial(ab)];
   check("the service's callout mints each actor up to its limit and then refuses it", minted.every((r) => r.ok) && over.every((r) => !r.ok), { minted, over });
-  check("the service journals each limited connect with its owner and actor",
-    denials(serviceJournal).filter((d) => d.owner === human && /^RATE_LIMITED retry-after \d+s: actor (loop|seat) of owner /.test(d.reason)).length === 2, serviceJournal.slice(-4));
+  check("the service journals each limited connect with its owner and actor, in the log its host gave",
+    denials(serviceLog).filter((d) => d.owner === human && /^RATE_LIMITED retry-after \d+s: actor (loop|seat) of owner /.test(d.reason)).length === 2, serviceLog.slice(-4));
+  check("and writes no connect line to standard error beside it", !serviceJournal.some((l) => l.includes("auth callout: ")), serviceJournal.slice(-4));
   const human2 = await exchange({ idpToken: await proof(), actor: "loop" });
   check("the human exchange for the limited actor answers 429 RATE_LIMITED naming the actor's limit", human2.status === 429 && human2.body.code === "RATE_LIMITED" && human2.body.limit === "actor", human2);
   const secs = human2.body.retryAfterSeconds;

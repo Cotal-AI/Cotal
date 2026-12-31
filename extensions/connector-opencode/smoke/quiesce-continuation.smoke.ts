@@ -36,7 +36,7 @@
  */
 import { spawn } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -48,6 +48,7 @@ import { strict as assert } from "node:assert";
 import { CONTROL_PROTOCOL_VERSION, controlCall, CotalEndpoint, dmDurable, dmStream, LAUNCH_MATERIAL_ENV, mintLifecycleUid, presenceBucket, readLaunchMaterial, seedChannelRegistry, isReachable, type ControlEndpoint, type Presence } from "@cotal-ai/core";
 import { MeshAgent } from "@cotal-ai/connector-core";
 import { opencodeConnector } from "../src/extension.js";
+import { OPENCODE_UNLOADED } from "../src/startup.js";
 import { resolve1xSession } from "../src/session-continuation.js";
 import { activeSessionsOf, sessionRecordIdle } from "../src/native-idle.js";
 import { bootPlugin, bootPlugin2, deliverPrompt, disposeInProcess, fakeOpenCode2Context } from "./_boot-plugin.js";
@@ -238,8 +239,7 @@ const oc = createHttpServer((req, res) => {
   req.on("data", (d) => (raw += d));
   req.on("end", () => {
     if (req.method === "GET" && req.url === "/session/status") {
-      const entry = statusMap[RECORDED] ?? { type: "idle" };
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ [RECORDED]: entry }));
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ [RECORDED]: { type: "idle" }, ...statusMap }));
       return;
     }
     const get = req.method === "GET" && req.url?.match(/^\/session\/([^/]+)$/);
@@ -403,6 +403,19 @@ try {
   check("the same server reporting idle lets the quiesce through",
     nativeIdleAfter.ok === true && nativeIdleAfter.sessionId === RECORDED, nativeIdleAfter);
   await sendControl(sleeperControl.path, sleeperControl.token, { op: "unquiesce" });
+
+  // A subagent in the background is another busy session of the same server.
+  {
+    const sleepCheck = async () => (await sendControl(sleeperControl!.path, sleeperControl!.token, { op: "session", sleep: true })).sleep as Record<string, unknown> | undefined;
+    statusMap.ses_child = { type: "busy" };
+    const asked = await sleepCheck(), slept = await sendControl(sleeperControl.path, sleeperControl.token, { op: "quiesce" });
+    check("a 1.x subagent in the background refuses the sleep and its check",
+      asked?.ok === false && asked.reason === "a background task is running" && slept.ok === false && slept.reason === asked.reason, { asked, slept });
+    delete statusMap.ses_child;
+    const free = await sleepCheck();
+    check("a 1.x seat without one could sleep and has no work in the background", free?.ok === true && free.sessionId === RECORDED && free.background === "none", free);
+    check("a sleep check leaves the 1.x gate down", builtAgents[0]?.quiesced === false);
+  }
 
   // A HELD WORKFLOW TURN refuses quiesce: the gate's quiesceTurnRefusalReason reads the agent's
   // turn registry, so the cell holds a run turn in it the way the engine's own pull does (the same
@@ -764,6 +777,11 @@ try {
   const info2: { data: { id: string; time: Record<string, number> } } = {
     data: { id: RECORDED2, time: { created: 0, updated: 0 } },
   };
+  /** The server's list of background jobs. Without one it has no such route, as before OpenCode 2.4. */
+  let jobs2: { kind: string; status: string; sessionID?: string }[] | undefined;
+  /** The other sessions of the server, and the session each is a subagent of. */
+  const others2: Record<string, string | undefined> = { ses2_child: RECORDED2, ses2_grandchild: "ses2_child", ses2_stranger: undefined };
+  const jobReads2: string[] = [];
   /** When set, the Session.Info GET is held until the release fn runs (the shutdown-race cell). */
   let holdInfo2: ((res: import("node:http").ServerResponse) => void) | undefined;
   let heldInfo2: import("node:http").ServerResponse[] = [];
@@ -776,6 +794,11 @@ try {
     req.setEncoding("utf8");
     req.on("data", (d) => (raw += d));
     req.on("end", () => {
+      if (req.method === "GET" && req.url?.startsWith("/api/experimental/job?") && jobs2) {
+        jobReads2.push(req.url.slice(req.url.indexOf("?") + 1));
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: jobs2 }));
+        return;
+      }
       if (req.method === "GET" && req.url === "/api/session/active") {
         gets2.push("active");
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: active2 }));
@@ -791,6 +814,10 @@ try {
             return;
           }
           res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(info2));
+          return;
+        }
+        if (get[1] in others2) {
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: get[1], parentID: others2[get[1]] } }));
           return;
         }
         res.writeHead(404).end();
@@ -907,6 +934,27 @@ try {
     // Settled: absent from the active map, both timestamps present, idle >= busy.
     delete active2[RECORDED2];
     info2.data.time = { created: 0, updated: 1366, busy: 1234, idle: 1375 };
+    const sleepCheck2 = async () => (await sendControl(control2!.path, control2!.token, { op: "session", sleep: true })).sleep as Record<string, unknown> | undefined;
+    check("a 2.x server without a job list leaves background work unknown", (await sleepCheck2())?.background === "unknown");
+    for (const [kind, reason, sessionID] of [
+      ["shell", "a background command is running", RECORDED2], ["subagent", "a background task is running", RECORDED2],
+      // As OpenCode 2.4.3 and 2.6.7 list the command of a subagent whose turn has ended.
+      ["shell", "a background command is running", "ses2_child"], ["shell", "a background command is running", "ses2_grandchild"],
+    ] as const) {
+      jobs2 = [{ kind: "shell", status: "completed", sessionID: RECORDED2 }, { kind, status: "running", sessionID }];
+      const asked = await sleepCheck2(), slept = await sendControl(control2.path, control2.token, { op: "quiesce" });
+      check(`a 2.x ${kind} that ${sessionID} left in the background refuses the sleep and its check`,
+        asked?.ok === false && asked.reason === reason && slept.ok === false && slept.reason === reason && readFileSync(state2, "utf8") === quit2, { asked, slept });
+    }
+    for (const [what, sessionID, said] of [["of another session does not count", "ses2_stranger", "none"], ["without a session leaves it unknown", undefined, "unknown"]] as const) {
+      jobs2 = [{ kind: "shell", status: "running", sessionID }];
+      const asked = await sleepCheck2();
+      check(`a 2.x job ${what}`, asked?.ok === true && asked.background === said, asked);
+    }
+    jobs2 = [{ kind: "shell", status: "completed", sessionID: RECORDED2 }];
+    const free2 = await sleepCheck2();
+    check("a 2.x seat whose jobs have ended could sleep and has no work in the background", free2?.ok === true && free2.sessionId === RECORDED2 && free2.background === "none", free2);
+    check("the 2.x seat asks for the jobs of its session and of the session's subagents", jobReads2.length > 0 && jobReads2.every((query) => query === `sessionID=${RECORDED2}&descendants=true`), jobReads2);
     const idle2 = await sendControl(control2.path, control2.token, { op: "quiesce" });
     check("an idle 2.x quiesce returns { ok:true, sessionId }",
       idle2.ok === true && idle2.sessionId === RECORDED2, idle2);
@@ -1084,7 +1132,7 @@ case "$1" in
   serve)
     echo "[cotal-session] ses_launch_exit" >&2
     for i in $(seq 1 200); do
-      [ -f "$OC_TEST_VIEWER_STARTED" ] && exit 23
+      [ -f "$OC_TEST_VIEWER_STARTED" ] && { echo "[cotal-connector] ${OPENCODE_UNLOADED}" >&2; exit 23; }
       sleep 0.05
     done
     exit 24 ;;
@@ -1117,6 +1165,10 @@ esac
         viewerStarted: existsSync(viewerStarted), code: result?.[0],
         diagnostic: diagnostic.split("\n").find((line) => /^(?:\S*Error:|\[cotal-connector\])/.test(line)),
       });
+    const bootDir = join(root, ".cotal", "opencode-boot");
+    const endings = [diagnostic, ...readdirSync(bootDir).map((f) => readFileSync(join(bootDir, f), "utf8"))].map((text) => text.trimEnd().split("\n").at(-1));
+    check("the launcher's last line and the boot log's say why the serve behind a viewer ended",
+      endings.length === 2 && endings.every((line) => line === `[cotal-connector] OpenCode ended after its Cotal session was ready (code 23): ${OPENCODE_UNLOADED}.`), endings);
     if (!result) {
       child.kill("SIGKILL");
       await once(child, "exit");

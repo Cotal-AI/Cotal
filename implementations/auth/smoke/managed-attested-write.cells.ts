@@ -23,11 +23,11 @@ import { Kvm, type KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
   actorLedgerSource, capabilityWithin, EpEnvelopeError, ensureIssuedStores, epAuthBucket, epRequestSubject, issuedBucket, mintGeneration,
-  lifecycleHeadKey, mintCreds, mintLifecycleUid, newIdentity, openIssuedStore, parseActorLedgerSource, patternInAllow, remoteManagerServePrincipal, resolveReadAcl, setupSpaceStreams, uidReservationKey,
-  type IssuedCaller, type IssuedSourceRef, type IssuerSession, type RemoteManagedAgentEnrollmentRequest, type SpaceAuth,
+  lifecycleHeadKey, mintCreds, mintLifecycleUid, newIdentity, openIssuedStore, parseActorLedgerSource, patternInAllow, remoteManagerServePrincipal, resolveReadAcl, runDriverCaller, setupSpaceStreams, uidReservationKey,
+  type IssuedCaller, type IssuedSourceRef, type IssuerSession, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RunAdmission, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
-  assertWithinRunDelegation, findActorUnified, findManagedActor, grantActor, grantManagedActor, ledgerActorSourceIsLive, ledgerRowFilename,
+  assertWithinRunDelegation, findActorUnified, findInteractiveActor, findManagedActor, grantActor, grantManagedActor, ledgerActorSourceIsLive, ledgerRowFilename,
   managedActorLedgerDir, newActorToken, revokeActor, revokeManagedActor, withManagedGrantTransaction, type ActorRow,
 } from "../src/ledger.js";
 import {
@@ -36,11 +36,12 @@ import {
 } from "../src/lifecycle-registry.js";
 import { assertManagedParentContinuity, captureManagedParent } from "../src/managed-parent-edge.js";
 import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, type ObserveManagerGate } from "../src/managed-agent-enrollment.js";
-import { captureGrantOccurrence, readParentAdmission, recordParentAdmission } from "../src/managed-parent-admission.js";
+import { captureGrantOccurrence, generationKey, readParentAdmission, recordParentAdmission, runParentAdmissionKey } from "../src/managed-parent-admission.js";
 import { childHandoffWasConsumed } from "../src/managed-child-handoff.js";
 import { remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
-import { handleVerifyManagedAgentEnrollment } from "../src/service-manager-routes.js";
+import { dispatchManagerAuthorityRequest, handleVerifyManagedAgentEnrollment } from "../src/service-manager-routes.js";
 import { managedAgentAuthority, type ManagedAgentDeps } from "../src/service-managed-agents.js";
+import { managedRetirementAuthority, type ManagedRetirementDeps } from "../src/service-managed-retirement.js";
 
 export type Narrower = {
   capabilities?: string[]; role?: string | null; subscribe?: string[]; allowSubscribe?: string[]; allowPublish?: string[]; eventPayloads?: false;
@@ -62,7 +63,8 @@ export interface AttestedWriteDeps {
   proofSecret: string;
   observeManagerGate: ObserveManagerGate;
   takeObservedSpawnRequest(subject: string, who: { actor: string; tokenHash: string }): Promise<boolean>;
-  readRunStarterAdmission(runId: string): Promise<undefined>;
+  liveAdmission?: ManagedAgentDeps["liveAdmission"];
+  readRunStarterAdmission(runId: string): Promise<RunAdmission | undefined>;
   parentHandoffKv: KV;
   admitAndConsume: HostedFn;
   server: string;
@@ -116,19 +118,33 @@ type DoorCtx = Parameters<typeof handleVerifyManagedAgentEnrollment>[2];
 export const partialCtx = <Ctx>(members: object): Ctx => members as unknown as Ctx;
 
 export interface Started { actor: string; tokenHash: string; actorToken: string; subject: string; request: RemoteManagedAgentEnrollmentRequest; }
+interface RunStartOptions {
+  actor?: string;
+  driverOwner?: string;
+  manager?: Parameters<FixtureRequest>[4];
+  target?: Partial<RemoteManagedAgentEnrollmentRequest["target"]>;
+}
+type FixtureRequest = (actor: string, tokenHash: string, served?: string, target?: Partial<Record<keyof Target, unknown>>,
+  manager?: { instanceId?: string; managerLifecycleUid?: string; owner?: string }) => RemoteManagedAgentEnrollmentRequest;
 export interface Rig {
   space: string; dir: string; owner: string; reg: LifecycleRegistry; handoffs: KV;
   /** The rig's own broker connection, address and space auth, for a cell that builds a shipped authority on them. */
   wire: { nc: NatsConnection; servers: string; auth: SpaceAuth };
   name(): string;
   take: AttestedWriteDeps["takeObservedSpawnRequest"];
-  parent(over?: Partial<{ scope: string[]; allowSubscribe: string[]; allowPublish: string[] }>): ActorRow;
-  start(parent: ActorRow, o?: { actor?: string; served?: boolean; association?: boolean; target?: Partial<Record<keyof Target, unknown>> }): Promise<Started>;
-  requestFor(actor: string, tokenHash: string, served?: string, target?: Partial<Record<keyof Target, unknown>>, manager?: { instanceId?: string; managerLifecycleUid?: string }): RemoteManagedAgentEnrollmentRequest;
+  parent(over?: Partial<{ owner: string; scope: string[]; allowSubscribe: string[]; allowPublish: string[] }>): ActorRow;
+  /** A start that the instance `instanceId` of the parent's owner serves, and that instance's enrollment under it. A
+   *  `dedicated` one came on the ingress that live rights admit. */
+  start(parent: ActorRow, o?: { actor?: string; instanceId?: string; dedicated?: boolean; served?: boolean; association?: boolean; command?: "live-spawn"; target?: Partial<Record<keyof Target, unknown>> }): Promise<Started>;
+  admitRun(parent: ActorRow, opts?: { association?: boolean; delegation?: RunAdmission["delegation"] }): RunAdmission;
+  startRun(admission: RunAdmission, opts?: RunStartOptions): Started;
+  observeManagerGate: ObserveManagerGate;
+  requestFor: FixtureRequest;
   /** One POST to stock's own `handleVerifyManagedAgentEnrollment` over a loopback socket in this process. The context it gets wires verify and commit to the deps this rig builds, with the real dir, KV and issuer session; the observation stand-in is the rig's own. */
   door(body: unknown, over?: Partial<AttestedWriteDeps>, plane?: { noHandoffKv?: true }): Promise<DoorAnswer>;
-  /** Stock's own `enrollManagedAgent` over the same deps, with the durables it provisions made on the rig's broker. It answers nothing: read the row. */
-  enroll(request: RemoteManagedAgentEnrollmentRequest): Promise<void>;
+  prepareRetirement(dir: string, request: unknown, deprovision: ManagedRetirementDeps["deprovisionManagedFootprint"]): Promise<unknown>;
+  /** Stock's own `enrollManagedAgent` over the same deps, with the durables it provisions made on the rig's broker. */
+  enroll(request: RemoteManagedAgentEnrollmentRequest, over?: Partial<AttestedWriteDeps>, as?: string): Promise<RemoteManagedAgentEnrollmentResult>;
   write(request: RemoteManagedAgentEnrollmentRequest, proposed?: Partial<AttestedWriteArgs["proposed"]>, over?: Partial<AttestedWriteDeps>): Promise<AttestedWriteResult>;
   /** One call of the single consume interface for a started spawn, with the same admission inputs the write builds. */
   hosted(s: Started, policy: unknown, over?: { parentHandoffKv?: KV }): Promise<HostedResult>;
@@ -289,6 +305,36 @@ export const BLOCKED: readonly string[] = [
   "R19 BLOCKED, proved by reading only: the pin read-back is captureGrantOccurrence(dir, ...) (managed-parent-admission.ts:51-62), synchronous node:fs reads of parent-evidence/grant.<digest>.json and a stat of the row file, inside the grant lock; the function receives only `dir` and no reader or store the rig could wrap. The pin is written by the same call that writes the row (ledger.ts:309-321, recordGrantOccurrence at managed-parent-admission.ts:44-49, which swallows its own errors), so no outside change to `dir` separates a failed pin write from a failed read-back, and a hook inside the lock would be a test switch in shipped code. The product refuses with the row written and the pin unknown when the read-back does not match; nothing here ran that branch.",
 ];
 
+function runFixtures(space: string, dir: string, observe: (subject: string) => void, name: () => string, requestFor: FixtureRequest) {
+  const admissions = new Map<string, RunAdmission>();
+  const admitRun: Rig["admitRun"] = (parent, opts = {}) => {
+    if (!parent.lifecycleUid) throw new RigDefect("run starter has no lifecycle");
+    const caller: IssuedCaller = { owner: parent.owner, actor: parent.actor, uid: parent.lifecycleUid, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) };
+    const runId = `run-${mintLifecycleUid()}`;
+    const delegation = opts.delegation ?? ceilingOf(parent);
+    const admission: RunAdmission = { version: 1, space, endpoint: "manager", instanceId: INSTANCE, runId, caller,
+      ceiling: { publish: { allow: { mode: "none" }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } },
+      provenance: { kind: "issued", ref: { space, ...caller }, resolvedRevision: 1 }, admittedAt: Date.now(), delegation };
+    admissions.set(runId, admission);
+    if (opts.association !== false) {
+      const occurrence = captureGrantOccurrence(dir, caller);
+      if (!occurrence) throw new RigDefect("run starter has no grant occurrence");
+      recordParentAdmission(dir, space, "run", runParentAdmissionKey(admission), { ...occurrence, ceiling: delegation });
+    }
+    return admission;
+  };
+  const startRun: Rig["startRun"] = (admission, { actor = name(), driverOwner = admission.caller.owner, manager, target } = {}) => {
+    const caller = runDriverCaller(admission.runId, driverOwner);
+    const subject = epRequestSubject(space, { route: { mode: "inst", instanceId: manager?.instanceId ?? admission.instanceId }, endpoint: "manager",
+      command: "spawn", caller, nonce: mintLifecycleUid() });
+    observe(subject);
+    const { actorToken, tokenHash } = newActorToken();
+    const request = { ...requestFor(actor, tokenHash, subject, target, manager), spawn: { served: subject, runId: admission.runId } };
+    return { actor, actorToken, tokenHash, subject, request };
+  };
+  return { admitRun, startRun, read: async (runId: string) => admissions.get(runId) };
+}
+
 export async function buildRig(nc: NatsConnection, space: string, dir: string, reg: LifecycleRegistry, issuer: { servers: string; auth: SpaceAuth }): Promise<Rig> {
   const jsm = await jetstreamManager(nc), kvm = new Kvm(nc);
   let sessionSeen = false, sessionCalls = 0;
@@ -300,6 +346,15 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
   const taken = new Map<string, { actor: string; tokenHash: string } | undefined>();
   let counter = 0;
   const name = () => `c${++counter}`;
+  const requestFor: FixtureRequest = (actor, tokenHash, served, target, manager) => {
+    const base = { space, actor: MANAGER_ACTOR, instanceId: manager?.instanceId ?? INSTANCE, managerLifecycleUid: manager?.managerLifecycleUid ?? MANAGER_UID, identities };
+    return {
+      v: 1, kind: "manager-managed-agent-enrollment", ...base, requestId: `enroll${mintLifecycleUid()}`,
+      registrationProof: remoteManagerCurrentRegistrationProof(SECRET, manager?.owner ?? owner, base as never, { registrationRevision: REVISION, processEpoch: EPOCH }),
+      serveEpoch: EPOCH, target: { actor, tokenHash, ...DEFAULT_TARGET, ...target }, ...(served ? { spawn: { served } } : {}),
+    } as unknown as RemoteManagedAgentEnrollmentRequest;
+  };
+  const runs = runFixtures(space, dir, subject => { taken.set(subject, undefined); }, name, requestFor);
   const deps: AttestedWriteDeps = {
     space, dir, proofSecret: SECRET,
     observeManagerGate: async () => ({ state: "open", principal: remoteManagerServePrincipal(owner, INSTANCE), processEpoch: EPOCH, registrationRevision: REVISION }),
@@ -309,7 +364,7 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
       const by = taken.get(subject)!;
       return by.actor === who.actor && by.tokenHash === who.tokenHash;
     },
-    readRunStarterAdmission: async () => undefined,
+    readRunStarterAdmission: runs.read,
     parentHandoffKv: handoffs,
     admitAndConsume: (...args) => {
       if (hostedModule.admitAndConsumeHostedParent === undefined) throw new FunctionAbsent("admitAndConsumeHostedParent", "service-managed-agents.ts");
@@ -330,14 +385,6 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
     claimUid: (uid, audit) => tryReserveUid(reg, uid, audit),
     serializedForAlias: (_dir, _owner, _actor, fn) => fn(),
   };
-  const requestFor: Rig["requestFor"] = (actor, tokenHash, served, target, manager) => {
-    const base = { space, actor: MANAGER_ACTOR, instanceId: manager?.instanceId ?? INSTANCE, managerLifecycleUid: manager?.managerLifecycleUid ?? MANAGER_UID, identities };
-    return {
-      v: 1, kind: "manager-managed-agent-enrollment", ...base, requestId: `enroll${mintLifecycleUid()}`,
-      registrationProof: remoteManagerCurrentRegistrationProof(SECRET, owner, base as never, { registrationRevision: REVISION, processEpoch: EPOCH }),
-      serveEpoch: EPOCH, target: { actor, tokenHash, ...DEFAULT_TARGET, ...target }, ...(served ? { spawn: { served } } : {}),
-    } as unknown as RemoteManagedAgentEnrollmentRequest;
-  };
   const CAP = "rig-capability", active: { over: Partial<AttestedWriteDeps>; noKv: boolean } = { over: {}, noKv: false };
   let streamsReady: Promise<void> | undefined;
   const unserved = async (): Promise<never> => { throw new EpEnvelopeError("unimplemented", "the rig's door serves enrollment only"); };
@@ -345,9 +392,9 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
    *  Names the contract the build conforms to: `managedAgentAuthority(deps)` answers a member `commitManagedAgentEnrollment(args: AttestedWriteArgs)`
    *  that the context carries as the same-named member, and `ManagedAgentDeps` gains `claimUid(uid, audit)`. */
   const authority = () => managedAgentAuthority({
-    server: issuer.servers, space, dataAccount: { pub: "rig", signingSeed: SECRET }, observeLegacyManagerGate: deps.observeManagerGate, refuseIfFenced: () => {},
+    server: issuer.servers, space, dataAccount: { pub: "rig", signingSeed: SECRET }, observeLegacyManagerGate: active.over.observeManagerGate ?? deps.observeManagerGate, refuseIfFenced: () => {},
     issuerAuth: deps.issuerAuth, composedSourceIsLive: deps.composedSourceIsLive, takeObservedSpawnRequest: deps.takeObservedSpawnRequest,
-    readRunStarterAdmission: deps.readRunStarterAdmission, serializedForAlias: deps.serializedForAlias, resolvePluginChannelState: deps.resolvePluginChannelState, deprovisionManagedFootprint: async () => {},
+    liveAdmission: active.over.liveAdmission, readRunStarterAdmission: active.over.readRunStarterAdmission ?? deps.readRunStarterAdmission, serializedForAlias: deps.serializedForAlias, resolvePluginChannelState: deps.resolvePluginChannelState, deprovisionManagedFootprint: async () => {},
     claimUid: (uid: string, audit: { owner: string; actor: string; mintedBy: string }) => (active.over.claimUid ?? deps.claimUid)(uid, audit), managedRetirement: {}, opts: { dir, log: () => {}, get eventPayloadsWithheld() { return active.over.eventPayloadsWithheld; } },
     get parentHandoffKv() { return active.noKv ? undefined : active.over.parentHandoffKv ?? handoffs; },
   } as unknown as ManagedAgentDeps);
@@ -367,13 +414,25 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
     });
   });
   return {
-    space, dir, owner, reg, handoffs, name, requestFor, take: deps.takeObservedSpawnRequest, wire: { nc, servers: issuer.servers, auth: issuer.auth },
-    enroll: async request => {
+    space, dir, owner, reg, handoffs, name, requestFor, take: deps.takeObservedSpawnRequest, observeManagerGate: deps.observeManagerGate,
+    admitRun: runs.admitRun, startRun: runs.startRun,
+    wire: { nc, servers: issuer.servers, auth: issuer.auth },
+    prepareRetirement: async (targetDir, request, deprovisionManagedFootprint) => {
+      const { actor } = request as { actor: string };
+      if (!findInteractiveActor(targetDir, owner, actor))
+        grantActor(targetDir, { owner, actor, scope: ["supervise"], allowSubscribe: [], allowPublish: [] });
+      const retirement = managedRetirementAuthority(partialCtx<ManagedRetirementDeps>({
+        dir: targetDir, space, dataAccount: { signingSeed: SECRET }, observeLegacyManagerGate: deps.observeManagerGate,
+        refuseIfFenced: () => {}, serializedForAlias: deps.serializedForAlias, deprovisionManagedFootprint,
+      }));
+      return dispatchManagerAuthorityRequest(partialCtx({ dir: targetDir, ...retirement }), owner, { request });
+    },
+    enroll: async (request, over = {}, as = owner) => {
       streamsReady ??= (async () => { await setupSpaceStreams({ servers: issuer.servers, space, creds: await mintCreds(issuer.auth, newIdentity(), "provisioner") }); })();
       await streamsReady;
-      active.over = {};
+      active.over = over;
       active.noKv = false;
-      await authority().enrollManagedAgent({ owner, scope: ["supervise"], request, sentinelCreds: "unused", agentBearerExchangeUrl: "http://127.0.0.1:9/unused" });
+      return authority().enrollManagedAgent({ owner: as, scope: ["supervise"], request, sentinelCreds: "unused", agentBearerExchangeUrl: "http://127.0.0.1:9/unused" });
     },
     door: async (body, over = {}, plane = {}) => {
       const url = await serveDoor();
@@ -384,16 +443,21 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
     },
     parent: over => grantActor(dir, { owner, actor: name(), scope: PARENT_SCOPE, allowSubscribe: PARENT_ACL, allowPublish: PARENT_ACL, ...over }),
     start: async (parent, o = {}) => {
+      const { owner } = parent, instanceId = o.instanceId ?? INSTANCE;
       const caller: IssuedCaller = { owner, actor: parent.actor, uid: parent.lifecycleUid!, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) };
-      const subject = epRequestSubject(space, { route: { mode: "inst", instanceId: INSTANCE }, endpoint: "manager", command: "spawn", caller, nonce: mintLifecycleUid() });
+      const subject = epRequestSubject(space, { ...(o.dedicated ? { route: { mode: "one" as const }, command: "live-spawn" } : { route: { mode: "inst" as const, instanceId }, command: o.command ?? "spawn" }),
+        endpoint: "manager", caller, nonce: mintLifecycleUid() });
       const staged = await issued.stage({ version: 1, ref: { space, ...caller }, sources: [actorLedgerSource(space, owner, caller.actor, caller.uid)],
         permissions: { publish: { allow: { mode: "patterns", patterns: [subject, `cotal.${space}.>`] }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } } });
       await issued.release(staged, async () => {});
       const occurrence = captureGrantOccurrence(dir, caller);
-      if (o.association !== false && occurrence) recordParentAdmission(dir, space, "spawn", subject, { ...occurrence, ceiling: ceilingOf(parent) });
-      taken.set(subject, undefined);
+      // A chat's start is tied to what its sign-in recorded, so the door makes that start's own record.
+      const live = o.dedicated === true || o.command === "live-spawn";
+      const [kind, key] = live ? ["generation", generationKey(caller)] as const : ["spawn", subject] as const;
+      if (o.association !== false && occurrence) recordParentAdmission(dir, space, kind, key, { ...occurrence, ceiling: ceilingOf(parent) });
+      if (!o.dedicated) taken.set(subject, undefined);
       const secret = newActorToken(), actor = o.actor ?? name(), tokenHash = secret.tokenHash;
-      return { actor, tokenHash, actorToken: secret.actorToken, subject, request: requestFor(actor, tokenHash, o.served === false ? undefined : subject, o.target) };
+      return { actor, tokenHash, actorToken: secret.actorToken, subject, request: requestFor(actor, tokenHash, o.served === false ? undefined : subject, o.target, { instanceId, owner }) };
     },
     write: async (request, proposed = {}, over = {}) => {
       if (loaded.writeAttestedManagedChild === undefined) throw new FunctionAbsent();

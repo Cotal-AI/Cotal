@@ -1,4 +1,4 @@
-import { lstatSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { assertLifecycleToken, isAccountNkey, mkSecretDir } from "@cotal-ai/core";
 import { homeCotalDir, readLocalRecordSource, spaceFromSegment, spaceSegment } from "@cotal-ai/workspace";
@@ -41,6 +41,18 @@ function identityEntry(space: string, home: string) {
   return { file, stat: lstatSync(file, { throwIfNoEntry: false, bigint: true }) };
 }
 
+/** The account that this computer's registration in `space` was made with. Undefined where there is none, and where its record is lost or
+ *  damaged. It throws where the record can't be read. */
+export function registeredAccount(space: string, home: string): string | undefined {
+  const { file, stat } = identityEntry(space, home);
+  if (!stat?.isFile()) return undefined;
+  let saved: string;
+  try { saved = readFileSync(file, "utf8"); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+  try { return parseDaemonServiceIdentity(space)(JSON.parse(saved))?.accountPublicKey; }
+  catch { return undefined; }
+}
+
 export function serviceIdentityRepairState(space: string, home: string) {
   const { file, stat } = identityEntry(space, home);
   if (!stat) return hasDaemonServiceRegistrationRecords(space, home) ? { kind: "lost" as const } : undefined;
@@ -70,6 +82,17 @@ export function hasDaemonServiceRegistrationRecords(space: string, home: string)
   const dir = join(home, "daemon", spaceSegment(space));
   return [daemonRegisterFile(space, home), join(dir, "service-connect.json"), join(dir, "service-store")]
     .some(path => lstatSync(path, { throwIfNoEntry: false }) !== undefined);
+}
+
+/** The spaces that this computer registered its service with, whether or not it is approved or connected. An uninstall removes these records. */
+export function registeredServiceSpaces(home: string): string[] {
+  const root = join(home, "daemon");
+  try {
+    return readdirSync(root).flatMap(entry => {
+      const space = spaceFromSegment(entry);
+      return space !== undefined && hasDaemonServiceRegistrationRecords(space, home) ? [space] : [];
+    });
+  } catch { return []; }
 }
 
 /** Remove only a stopped machine service's private records, never its Manager or the lifetime lock.

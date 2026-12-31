@@ -1,10 +1,16 @@
 {
   "expected": {
-    "total": 1292,
-    "honest-text": 77,
-    "presence-only-glyph/count": 143,
-    "command-ack": 26,
-    "non-render/control": 1046
+    "total": 1360,
+    "honest-text": 78,
+    "presence-only-glyph/count": 146,
+    "command-ack": 27,
+    "non-render/control": 1109
+  },
+  "grantOutputs": {
+    "extensions/connector-core/src/tool-specs-manager.ts": "A live start reports acceptance without claiming the helper has joined.",
+    "extensions/connector-core/src/orientation.ts": "The capability line reports current grant unavailable when the revision read cannot be verified.",
+    "extensions/connector-core/src/session-capabilities.ts": "A fixed tool catalog refuses calls when the current grant is unavailable or missing the required capability.",
+    "extensions/connector-core/src/tool-specs-rights.ts": "The request result reports only the current session's own request status."
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -73,16 +79,37 @@
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
       "kind": "derived-output",
-      "anchor": "`${lastKnown}${present.length} ${present.length === 1 ? \"agent\" : \"agents\"} present.`",
+      "anchor": "`${lastKnown}${counted(shown.length - chats, \"agent\")}${chats ? ` and ${counted(chats, \"chat session\")}` : \"\"} present.`",
       "class": "presence-only-glyph/count",
-      "rationale": "Counts present agents and labels a last-known snapshot without making a progress claim."
+      "rationale": "Counts present agents and chat sessions and labels a last-known snapshot without making a progress claim."
     },
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
       "kind": "derived-output",
-      "anchor": "matches(present)",
+      "anchor": "` and ${counted(chats, \"chat session\")}`",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts present chat sessions without making a progress claim."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "counted(chats, \"chat session\")",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts present chat sessions without making a progress claim."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "`${lastKnown}${candidates.length} participants are named ${name}. Use an instance ID to check one.`",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts the participants that share a requested name without making a progress claim."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "named(present)",
       "class": "non-render/control",
-      "rationale": "Resolves the requested display name among the present agents."
+      "rationale": "Resolves the requested display name among the present participants."
     },
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
@@ -147,7 +174,7 @@
     {
       "path": "implementations/cli/src/commands/ext.ts",
       "kind": "derived-output",
-      "anchor": "`extension set verification failed for ${request.pkg}: ${child.stderr || child.error?.message || child.status}`",
+      "anchor": "`extension set verification failed for ${[first, ...more].map(({ pkg }) => pkg).join(\", \")}: ${child.stderr || child.error?.message || child.status}`",
       "class": "non-render/control",
       "rationale": "Staged package verification failure reports the verifier child's stderr, launch error or numeric process exit status, not a peer's presence or work progress."
     },
@@ -252,7 +279,7 @@
     {
       "path": "extensions/connector-core/src/agent-presence.ts",
       "kind": "status-token",
-      "anchor": "one.\n      if (prev === \"working\" && status === \"idle\") t",
+      "anchor": "one.\n      if (prev === \"working\" && (status === \"idle\" |",
       "class": "non-render/control"
     },
     {
@@ -260,6 +287,27 @@
       "kind": "status-token",
       "anchor": "\"idle\"",
       "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/connected-turns.ts",
+      "kind": "status-token",
+      "anchor": "\"idle\"",
+      "class": "non-render/control",
+      "rationale": "The status that a connected chat publishes when its turn ends."
+    },
+    {
+      "path": "extensions/connector-core/src/connected-turns.ts",
+      "kind": "status-token",
+      "anchor": "Status(ended ? \"idle\" : \"working\"));\n  };\n  // A publishe",
+      "class": "non-render/control",
+      "rationale": "The status that a connected chat publishes for a turn's start and end."
+    },
+    {
+      "path": "extensions/connector-core/src/connected-turns.ts",
+      "kind": "status-token",
+      "anchor": "  write(agent.setStatus(\"working\"));\n  return (edge) => {",
+      "class": "non-render/control",
+      "rationale": "The status that a chat publishes when it connects, which it does inside a turn."
     },
     {
       "path": "extensions/connector-core/src/orientation.ts",
@@ -326,7 +374,7 @@
     {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "status-token",
-      "anchor": "progress = p.status === \"working\" ? `working${condition} ",
+      "anchor": "\"working\"",
       "class": "non-render/control"
     },
     {
@@ -371,28 +419,198 @@
       "class": "non-render/control"
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "         .enum([\"idle\", \"working\", \"waiting\"])\n          ",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "num([\"idle\", \"working\", \"waiting\"])\n          .optional()",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
       "kind": "derived-output",
-      "anchor": "`You are now ${agent.status}${activity ? `: ${activity}` : \"\"}.`",
+      "anchor": "`No request seq ${seq} from you is on the queue, and the delivery daemon holds no record of it. ${UNKNOWN_OUTCOME}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Request seq ${seq} on @${status.role} is cancelled. ${removalLine(status)}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "s.role} is cancelled. ${removalLine(status)}`;\n  if (status.state =",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "status-token",
+      "anchor": "\n  if (status.state === \"waiting\")\n    return `Request se",
+      "class": "non-render/control",
+      "rationale": "Comparison on the anycast request record's state: \"waiting\" is one request's place on the queue, not a presence status, and the token picks the reply text without being rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, \"now\")}). ` +\n      `A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder.${legacy ? ` Cancel it with seq ${seq} and cancel: true.` : \"\"}`",
+      "class": "honest-text",
+      "rationale": "Textual presence: a waiting request's status names the role's holders online when it was read, from a fresh roster read, says none is, or says the presence view was not current; it makes no availability or work progress claim. The cited assertion checks that output.",
+      "proof": {
+        "path": "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts",
+        "anchor": "check(\"9a a waiting request's status names the role's holder online now, by name and id\""
+      }
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, \"now\")}). `",
+      "class": "honest-text",
+      "rationale": "Textual presence: a waiting request's status names the role's holders online when it was read, from a fresh roster read, says none is, or says the presence view was not current; it makes no availability or work progress claim. The cited assertion checks that output.",
+      "proof": {
+        "path": "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts",
+        "anchor": "check(\"9b with no holder online it says none is\""
+      }
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder.${legacy ? ` Cancel it with seq ${seq} and cancel: true.` : \"\"}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "` Cancel it with seq ${seq} and cancel: true.`",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "` Before that, ${holderLabel(status.previous)} took it and did not confirm it before its ack wait ran out, so ${attributionSafe(status.previous.name)} may also have started it.`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Request seq ${seq} on @${status.role} was taken by ${holderLabel(status.taker)} at ${new Date(status.at).toISOString()}.${before} ` +\n    `${TAKEN_MEANS} ${takenFollowUp(status.taker)}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Request seq ${seq} on @${status.role} was taken by ${holderLabel(status.taker)} at ${new Date(status.at).toISOString()}.${before} `",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`${TAKEN_MEANS} ${takenFollowUp(status.taker)}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Cancelled request seq ${seq} on @${status.role}. ${removalLine(status)}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "} on @${status.role}. ${removalLine(status)}`;\n  if (status.state =",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Not cancelled: request seq ${seq} on @${status.role} was already taken by ${holderLabel(status.taker)}. ${TAKEN_MEANS} ${takenFollowUp(status.taker)}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Not cancelled: no request seq ${seq} from you is on the queue, and the delivery daemon holds no record of it. ${UNKNOWN_OUTCOME}`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Not cancelled: request seq ${seq} on @${status.role} is still waiting. Try the cancel again.`",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "status-token",
+      "anchor": "ders = status.state === \"waiting\" ? await agent.roleHolde",
+      "class": "non-render/control",
+      "rationale": "Comparison on the anycast request record's state: \"waiting\" is one request's place on the queue, not a presence status, and the token picks the reply text without being rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "renderAnycastStatus(status, holders, legacy)",
+      "class": "honest-text",
+      "rationale": "Textual presence: a waiting request's status names the role's holders online when it was read, from a fresh roster read, says none is, or says the presence view was not current; it makes no availability or work progress claim. The cited assertion checks that output.",
+      "proof": {
+        "path": "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts",
+        "anchor": "check(\"9c a failed roster read reads unknown, not empty\""
+      }
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "status-token",
+      "anchor": "   if (status.state === \"waiting\") await agent.roleHolder",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "renderAnycastCancel(status)",
+      "class": "non-render/control",
+      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`Status: ${agent.status}. Attention: ${ATTENTION_DESC[agent.attention]}.`",
       "class": "command-ack",
       "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "status-token",
+      "anchor": "\"idle\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "status-token",
+      "anchor": "\"working\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "status-token",
+      "anchor": "num([\"idle\", \"working\", \"waiting\"])\n      .optional()\n   ",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
       "kind": "derived-output",
-      "anchor": "`Status: ${agent.status}. Attention: ${ATTENTION_DESC[agent.attention]}.`",
+      "anchor": "agent.resetStatus(status, activity)",
+      "class": "non-render/control",
+      "rationale": "Connector lifecycle: publishes status and activity to the mesh; no rendering."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-status.ts",
+      "kind": "derived-output",
+      "anchor": "`You are now ${agent.status}${activity ? `: ${activity}` : \"\"}.`",
       "class": "command-ack",
       "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
     },
@@ -498,13 +716,6 @@
       "path": "implementations/cli/src/commands/ext.ts",
       "kind": "derived-output",
       "anchor": "`npm intermediary terminated by ${closed.signal}`",
-      "class": "non-render/control",
-      "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/ext.ts",
-      "kind": "derived-output",
-      "anchor": "`Windows npm intermediary exited ${closed.status}; descendant completion is unproved`",
       "class": "non-render/control",
       "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
     },
@@ -678,6 +889,13 @@
       "kind": "status-token",
       "anchor": "\"offline\"",
       "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "derived-output",
+      "anchor": "uncheckedAgentsLine(staying)",
+      "class": "non-render/control",
+      "rationale": "The update reports that it could not read the list of agents, not what an agent does."
     },
     {
       "path": "implementations/cli/src/commands/update-process.ts",
@@ -1531,7 +1749,7 @@
     {
       "path": "implementations/cli/src/commands/ext.ts",
       "kind": "derived-output",
-      "anchor": "mutation.complete(\n      closed.status,\n      closed.signal,\n      closed.signal !== null\n        ? `npm intermediary terminated by ${closed.signal}`\n        : `Windows npm intermediary exited ${closed.status}; descendant completion is unproved`,\n    )",
+      "anchor": "mutation?.complete(closed.status, closed.signal, `npm intermediary terminated by ${closed.signal}`)",
       "class": "non-render/control",
       "rationale": "Terminal command plumbing: drives the spinner's closing state; the teardown output reports process state, not agent presence progress."
     },
@@ -3628,9 +3846,58 @@
     {
       "path": "extensions/connector-core/src/agent-turns.ts",
       "kind": "derived-output",
-      "anchor": "yielded: status });\n    return r;\n  }\n\n  /** Drop an acti",
+      "anchor": "this.askEnding(id, result)",
       "class": "non-render/control",
-      "rationale": "The run turn's yield status (done, blocked or handoff) the manager accepted, kept so a later yield is refused with it; it is not presence status."
+      "rationale": "Turn-yield request: passes the caller's yield result to the manager; it is a request field, not a rendered presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": "this.sendYield(t.goalId, result)",
+      "class": "non-render/control",
+      "rationale": "Turn-yield request: passes the caller's yield result to the manager; it is a request field, not a rendered presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": " if (canPass(r.code)) { t.result = result; this.pullLater(); }\n  ",
+      "class": "non-render/control",
+      "rationale": "Turn-yield control flow: keeps a result the manager could not take, to send it again; it is not presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": "nded.\n    const state = endingOf(r);\n    if (state !== \"suc",
+      "class": "non-render/control",
+      "rationale": "Turn-yield control flow: reads the ending the manager named for a turn, to word a refusal; it is not presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": "s const } : {}) });\n    return r;\n  }\n\n  /** The turns wh",
+      "class": "non-render/control",
+      "rationale": "Turn-yield control flow: returns the manager's refusal to the caller early; the status is a request field, not a rendered presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": "is.pullLater(); }\n      return r;\n    }\n    this.yieldedS",
+      "class": "non-render/control",
+      "rationale": "Turn-yield control flow: returns the manager's refusal to the caller early; the status is a request field, not a rendered presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": "held.result = result",
+      "class": "non-render/control",
+      "rationale": "Turn-yield control flow: keeps the result an ended turn still owes the run; it is not presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": "`turn \"${t.goalId}\" ended with your session turn, and its result \"${t.result?.status}\" is on its way to the run, so this yield was not recorded`",
+      "class": "non-render/control",
+      "rationale": "Refusal text: names the result (done, blocked or handoff) that an ended turn still owes the run; it is not presence status."
     },
     {
       "path": "extensions/connector-core/src/feedback.ts",
@@ -4038,13 +4305,6 @@
       "rationale": "Connector lifecycle: hands the status to the embedded endpoint, which owns the wire protocol; no rendering."
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "agent.resetStatus(status, activity)",
-      "class": "non-render/control",
-      "rationale": "Connector lifecycle: publishes status and activity to the mesh; no rendering."
-    },
-    {
       "path": "packages/workspace/src/view/mesh-view.ts",
       "kind": "derived-output",
       "anchor": "pe.lastTs = Math.max(pe.lastTs, c.last)",
@@ -4064,6 +4324,13 @@
       "anchor": "   observed.authority = \"offline\";\n    observed.attempted",
       "class": "non-render/control",
       "rationale": "Doctor renewal authority: records that the repair ran without the mesh lease; not an agent presence status."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-stay.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control",
+      "rationale": "An agent held asleep has no process, so the update leaves it out of the running agents. The state is not displayed."
     },
     {
       "path": "implementations/cli/src/commands/who.ts",
@@ -4252,13 +4519,6 @@
       "class": "non-render/control"
     },
     {
-      "path": "extensions/connector-core/src/agent-turns.ts",
-      "kind": "derived-output",
-      "anchor": "f\" } });\n    if (!r.ok) return r;\n    this.yieldedSincePu",
-      "class": "non-render/control",
-      "rationale": "Turn-yield control flow: returns the manager's refusal to the caller early; the status is a request field, not a rendered presence status."
-    },
-    {
       "path": "extensions/connector-core/src/agent-presence.ts",
       "kind": "derived-output",
       "anchor": "ransition at all.\n      this._status = status;\n      this.turnStatus ",
@@ -4273,163 +4533,18 @@
       "rationale": "Connector lifecycle: stores the in-memory turn status field beside the seat status; not a rendered textual progress claim."
     },
     {
-      "path": "extensions/connector-core/src/agent-presence.ts",
+      "path": "extensions/connector-core/src/agent-turns.ts",
       "kind": "derived-output",
-      "anchor": "this.yieldTurn(status, { turn: t.goalId, ...(note !== undefined ? { note } : {}) })",
+      "anchor": "this.yieldTurn(status, { turn: t.goalId, ...rest })",
       "class": "non-render/control",
       "rationale": "Yields each surfaced run turn when the harness turn ends, done or blocked with the failure as its note; the argument is a turn-control token, not a peer's presence, and nothing is rendered here."
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
+      "path": "extensions/connector-core/src/tool-specs-shared.ts",
       "kind": "status-token",
       "anchor": "\"offline\"",
       "class": "non-render/control",
       "rationale": "Comparison that chooses whether the DM acknowledgement appends the offline-delivery note; the token itself is not rendered."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`No request seq ${seq} from you is on the queue, and the delivery daemon holds no record of it. ${UNKNOWN_OUTCOME}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Request seq ${seq} on @${status.role} is cancelled. ${removalLine(status)}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "s.role} is cancelled. ${removalLine(status)}`;\n  if (status.state =",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "\n  if (status.state === \"waiting\")\n    return `Request se",
-      "class": "non-render/control",
-      "rationale": "Comparison on the anycast request record's state: \"waiting\" is one request's place on the queue, not a presence status, and the token picks the reply text without being rendered."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, \"now\")}). ` +\n      `A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder. Cancel it with seq ${seq} and cancel: true.`",
-      "class": "honest-text",
-      "rationale": "Textual presence: a waiting request's status names the role's holders online when it was read, from a fresh roster read, says none is, or says the presence view was not current; it makes no availability or work progress claim. The cited assertion checks that output.",
-      "proof": {
-        "path": "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts",
-        "anchor": "check(\"9a a waiting request's status names the role's holder online now, by name and id\""
-      }
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Request seq ${seq} on @${status.role} is waiting on the queue, and no holder has taken it (${holdersLine(holders, \"now\")}). `",
-      "class": "honest-text",
-      "rationale": "Textual presence: a waiting request's status names the role's holders online when it was read, from a fresh roster read, says none is, or says the presence view was not current; it makes no availability or work progress claim. The cited assertion checks that output.",
-      "proof": {
-        "path": "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts",
-        "anchor": "check(\"9b with no holder online it says none is\""
-      }
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`A busy holder may already have it. If that holder does not confirm it in time, it goes back on the queue for a holder. Cancel it with seq ${seq} and cancel: true.`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "` Before that, ${holderLabel(status.previous)} took it and did not confirm it before its ack wait ran out, so ${attributionSafe(status.previous.name)} may also have started it.`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Request seq ${seq} on @${status.role} was taken by ${holderLabel(status.taker)} at ${new Date(status.at).toISOString()}.${before} ` +\n    `${TAKEN_MEANS} ${takenFollowUp(status.taker)}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Request seq ${seq} on @${status.role} was taken by ${holderLabel(status.taker)} at ${new Date(status.at).toISOString()}.${before} `",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`${TAKEN_MEANS} ${takenFollowUp(status.taker)}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Cancelled request seq ${seq} on @${status.role}. ${removalLine(status)}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "} on @${status.role}. ${removalLine(status)}`;\n  if (status.state =",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Not cancelled: request seq ${seq} on @${status.role} was already taken by ${holderLabel(status.taker)}. ${TAKEN_MEANS} ${takenFollowUp(status.taker)}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Not cancelled: no request seq ${seq} from you is on the queue, and the delivery daemon holds no record of it. ${UNKNOWN_OUTCOME}`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Not cancelled: request seq ${seq} on @${status.role} is still waiting. Try the cancel again.`",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "ders = status.state === \"waiting\" ? await agent.roleHolde",
-      "class": "non-render/control",
-      "rationale": "Comparison on the anycast request record's state: \"waiting\" is one request's place on the queue, not a presence status, and the token picks the reply text without being rendered."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "renderAnycastCancel(status)",
-      "class": "non-render/control",
-      "rationale": "Anycast request status view: the request record's own state (waiting, taken, cancelled), role, seq and holder, from the delivery daemon's status or cancel reply; not an agent's presence."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "renderAnycastStatus(status, holders)",
-      "class": "honest-text",
-      "rationale": "Textual presence: a waiting request's status names the role's holders online when it was read, from a fresh roster read, says none is, or says the presence view was not current; it makes no availability or work progress claim. The cited assertion checks that output.",
-      "proof": {
-        "path": "extensions/connector-core/smoke/anycast-take-gate-auth.smoke.ts",
-        "anchor": "check(\"9c a failed roster read reads unknown, not empty\""
-      }
     },
     {
       "path": "implementations/cli/src/chat/chat-view.tsx",
@@ -4974,7 +5089,14 @@
     {
       "path": "implementations/cli/src/commands/agents.ts",
       "kind": "derived-output",
-      "anchor": "agentStatusProjection(item, managerInstanceId)",
+      "anchor": "agentSessionId(values, item, managerInstanceId)",
+      "class": "non-render/control",
+      "rationale": "Control read: names the managed row's lifecycle to its Manager and returns the session id it answers; no presence value is shown."
+    },
+    {
+      "path": "implementations/cli/src/commands/agents.ts",
+      "kind": "derived-output",
+      "anchor": "agentStatusProjection(item, managerInstanceId, sessionId)",
       "class": "non-render/control",
       "rationale": "Status data shaping: projects the manager row into the identity, execution, mesh and activity record; rendering classifies at its sinks."
     },
@@ -5285,20 +5407,6 @@
       "anchor": "`  source: ${storeDir}`",
       "class": "non-render/control",
       "rationale": "Preserve report line: prints the preserved source store path; a registration record, not presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/down-preserve.ts",
-      "kind": "derived-output",
-      "anchor": "`preservation attempt ${attemptId} no longer matches its manager's inventory (${(cause as Error).message}); the stale cut intent was aborted - rerun \\`cotal down --preserve-state\\``",
-      "class": "non-render/control",
-      "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/down-preserve.ts",
-      "kind": "derived-output",
-      "anchor": "`${cause instanceof Error ? cause.message : String(cause)}; the delivery daemon stopped for the cut could not be started again (${notRestarted})`",
-      "class": "non-render/control",
-      "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
     },
     {
       "path": "implementations/cli/src/commands/endpoint-deregister.ts",
@@ -6269,7 +6377,7 @@
     {
       "path": "implementations/cli/src/watch-data.ts",
       "kind": "status-token",
-      "anchor": "s, tone: row.status === \"waiting\" ? \"waiting\" : \"hint\" },",
+      "anchor": "`, tone: row.status === \"waiting\" ? \"waiting\" : \"hint\" },",
       "class": "non-render/control",
       "rationale": "Watch roster table: compares the peer's status to pick the state cell's color tone; the token itself is not rendered."
     },
@@ -6300,6 +6408,17 @@
       "anchor": "\"working\"",
       "class": "non-render/control",
       "rationale": "Comparison operand that selects the watch roster state cell's working branch, whose text names unknown progress; the token itself is not rendered."
+    },
+    {
+      "path": "implementations/cli/src/watch-data.ts",
+      "kind": "derived-output",
+      "anchor": "`${row.status === \"working\" ? \"working · progress unknown\" : row.status}${row.condition ? ` (${presenceText(row.condition.code)})` : \"\"}`",
+      "class": "honest-text",
+      "rationale": "Watch roster table: the state cell's text, the reported status with unknown progress named and the reported condition beside it. The cited assertion captures the real stream's output.",
+      "proof": {
+        "path": "implementations/cli/smoke/watch-output.tsx",
+        "anchor": "assert.match(output, /\\balice\\b[^\\n]*working - progress unknown/, \"the real watch stream prints working with unknown progress\")"
+      }
     },
     {
       "path": "implementations/cli/src/watch-json.ts",
@@ -6549,7 +6668,7 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record.remote), \"retire\")",
+      "anchor": "checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record), \"retire\")",
       "class": "non-render/control",
       "rationale": "Revalidates recovered credentials, request binding, selection and approval against the retirement authority; no presence or progress text is produced."
     },
@@ -6654,6 +6773,13 @@
     {
       "path": "implementations/cli/src/lib/conversation-resume.ts",
       "kind": "derived-output",
+      "anchor": "canonicalJson(resumed)",
+      "class": "non-render/control",
+      "rationale": "Serializes the expected lifecycle-bound resume envelope solely for an equality check. The serialized value is never rendered."
+    },
+    {
+      "path": "implementations/cli/src/lib/conversation-resume.ts",
+      "kind": "derived-output",
       "anchor": "`the conversation resume exchange did not confirm its approval (HTTP ${response.status}); the saved identity was retained.${hint}`",
       "class": "non-render/control",
       "rationale": "The HTTP response status is the outcome of an authority check, not an agent's presence or work progress."
@@ -6715,11 +6841,11 @@
       "rationale": "Manager choice: keeps only present manager presences as pin candidates; the status is a filter predicate, not rendered."
     },
     {
-      "path": "implementations/cli/src/seed/reconcile.ts",
+      "path": "implementations/cli/src/commands/ext.ts",
       "kind": "derived-output",
-      "anchor": "`the seed child exited with status ${r.status}`",
+      "anchor": "`the connector verifier exited with status ${r.status}`",
       "class": "non-render/control",
-      "rationale": "Connector seed failure: the seed child's exit status; process state, not agent presence."
+      "rationale": "Connector verification failure: the verifier child's exit status; process state, not agent presence."
     },
     {
       "path": "implementations/cli/src/seed/store.ts",
@@ -6904,6 +7030,13 @@
       "rationale": "The status variable holds command guidance for inspecting the manager, not an agent's presence or reported progress."
     },
     {
+      "path": "implementations/cli/src/commands/agents.ts",
+      "kind": "status-token",
+      "anchor": "eason === \"requested\" ? \"waiting\" : \"failed\" };\n  }\n  if ",
+      "class": "non-render/control",
+      "rationale": "\"waiting\" is the color tone of a stopped agent's process column; the text beside it says when and why the agent stopped."
+    },
+    {
       "path": "implementations/cli/src/commands/service-registry.ts",
       "kind": "status-token",
       "anchor": "w.state === \"stopped\" ? \"waiting\" : \"failed\" }, next: { t",
@@ -6944,6 +7077,153 @@
       "anchor": "hasNoSeatOwner(census, roster, peer)",
       "class": "non-render/control",
       "rationale": "The ownership predicate determines whether foreground recovery advice applies without printing presence status."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "launchFolder(values, flags, on, pinAdvice)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "resolveLaunchingSeat(flags, on)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "  let t = seat ?? await resolveControlTarget(flags, \"control-caller-privileged\", on, { onRefusal: \"throw\" });\n  recordOperationSpace",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "refreshRegistrationPolicy(t)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`space \"${t.space}\" requires the event plane by registration policy; no launch was submitted`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "refuseUnregisteredManager(t.space, t.server, t.auth, on, pinAdvice)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "refuseRuntimeHere(values.runtime.trim(), t, on ?? t.auth.managerInstanceId, live)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "length > 1)\n      throw ambiguousResume(live);\n    // Without a flag ",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "launchAgentOrExit(t, on, { name: ref, config: managerConfigRef, defaultAgent })",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "prepareManagedResume({ ...flags, space: t.space, server: t.server }, t, on, live, values.resume, agent, seat !== undefined)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "resumeLaunchFolder(values, flags, t, on)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`${managerConfigRef} · manager execution host`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "settleHeldName(flags, startOnce, (o) => \"value\" in o && !o.value.ok && o.value.nativeOutcome === \"not-executed\"\n      ? heldAnswer({ code: o.value.code, details: o.value.details, message: o.value.error ?? \"\" }, values.name) : undefined, meshRelease(mesh))",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "unservedClassLaunch(seat ? undefined : flags, t, values.agent ?? defaultAgent, { target, native })",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`manager instance ${on} did not answer, so the launch was not sent and nothing was launched`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "unansweredClassLaunch(t, { target, native: { code: reply.code, ...(reply.error ? { detail: oneLine(reply.error) } : {}) } })",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`no persona \"${ref}\"`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "managersWithPersona(flags, reply.managerInstanceId ?? on, ref)",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`persona \"${ref}\"`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`nothing was launched; in the project shown above on the manager's host, run ${codeSpan(`cotal persona create default --space ${shellWord(t.space)} --prompt 'You are an agent on the Cotal mesh.' --subscribe ''`)}, then run the spawn again`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "`cotal persona create default --space ${shellWord(t.space)} --prompt 'You are an agent on the Cotal mesh.' --subscribe ''`",
+      "class": "non-render/control",
+      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
     },
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
@@ -7081,9 +7361,9 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "`${result.name} joined, but ${startupNotice}`",
+      "anchor": "launchWarnings(result, target, notices)",
       "class": "non-render/control",
-      "rationale": "Spawn startup warning: names the launched seat and the manager's startup notice; the spawn reply is tainted only through the local `mesh` registry target, no peer presence is rendered."
+      "rationale": "Spawn warnings: the event, startup and terminal notices of the launched seat; the spawn reply is tainted only through the local `mesh` registry target, no peer presence is rendered."
     },
     {
       "path": "implementations/cli/src/lib/up-broker-address.ts",
@@ -7726,20 +8006,6 @@
       "rationale": "App user identity provisioning: maps a legacy agent-cap HTTP refusal response into a typed CommandFailure; no presence rendering."
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "` ${who} has no roster row: it messaged you from a connection that never joined the roster or has left it, so the space's DM history keeps this DM under its id and it may never reach an inbox.`",
-      "class": "command-ack",
-      "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "` ${who} is offline. The message is stored, but delivery is not confirmed. Only the same lifecycle can receive it, and only if its inbox still exists. A new session with the same name does not receive it.`",
-      "class": "command-ack",
-      "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
-    },
-    {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
       "anchor": "joinedAgentRows(result)",
@@ -8015,7 +8281,7 @@
     {
       "path": "extensions/connector-core/src/agent.ts",
       "kind": "derived-output",
-      "anchor": "this.presence.setStatus(status, activity, failure)",
+      "anchor": "this.presence.setStatus(status, activity, failure, turns)",
       "class": "non-render/control",
       "rationale": "Forwards the caller's status to the presence component, which publishes it on the wire; the forwarder renders nothing."
     },
@@ -8113,9 +8379,9 @@
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",
       "kind": "derived-output",
-      "anchor": "he manager */ }\n        clearPreservationPrepareIntent(lock);\n        // The deliver",
+      "anchor": "undoCut(target, holder, attemptId, restartDelivery, () => clearPreservationPrepareIntent(lock), cause)",
       "class": "non-render/control",
-      "rationale": "Preserve control flow: clears the prepare intent through the maintenance lock handle; a local lock, not presence, and no rendering."
+      "rationale": "Preserve control flow: undoes a cut the manager has not committed and returns the failure to report; local operational state, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",
@@ -8503,12 +8769,6 @@
       "class": "non-render/control"
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "\"idle\"",
-      "class": "non-render/control"
-    },
-    {
       "path": "implementations/cli/src/commands/personas.ts",
       "kind": "status-token",
       "anchor": "\"asleep\"",
@@ -8572,6 +8832,20 @@
       "rationale": "Excludes sleepers from running status without changing the seat's name occupancy."
     },
     {
+      "path": "implementations/cli/src/lib/restore-gates.ts",
+      "kind": "derived-output",
+      "anchor": "evidence[endpoint] = {\n        revision: spec?.revision ?? 0,\n        ...(status && !(\"deleted\" in status) ? { statusEpoch: parseServiceStatus(status.value).epoch } : {}),\n      }",
+      "class": "non-render/control",
+      "rationale": "Records the restored service revision and epoch for the restore decision."
+    },
+    {
+      "path": "implementations/cli/src/lib/restore-gates.ts",
+      "kind": "derived-output",
+      "anchor": "evidence[endpoint] = {\n          revision: 0,\n          ...(status && !(\"deleted\" in status) ? { statusEpoch: parseServiceStatus(status.value).epoch } : {}),\n          ...(gate ? { gateEpoch: gate.processEpoch } : {}),\n        }",
+      "class": "non-render/control",
+      "rationale": "Collects the previous store's service and gate epochs without displaying agent activity."
+    },
+    {
       "path": "implementations/web/client/src/lib/roster.ts",
       "kind": "status-token",
       "anchor": "\"asleep\"",
@@ -8600,7 +8874,28 @@
     {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "derived-output",
-      "anchor": "`Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
+      "anchor": "`Sent to ${who}.${awayNotice(who, recipientStatusAtSend)} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "derived-output",
+      "anchor": "awayNotice(who, recipientStatusAtSend)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-shared.ts",
+      "kind": "derived-output",
+      "anchor": "sleepingDmNotice(status)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-shared.ts",
+      "kind": "derived-output",
+      "anchor": "` ${asleep}`",
       "class": "command-ack",
       "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
     },
@@ -8866,6 +9161,13 @@
       "rationale": "The status is the outcome of a display label write, saved or unchanged, not a peer's presence or work progress."
     },
     {
+      "path": "extensions/connector-core/src/tool-specs-tags.ts",
+      "kind": "derived-output",
+      "anchor": "`${result} for ${tag} on #${channel} (label version ${labelVersion}).`",
+      "class": "non-render/control",
+      "rationale": "The status is the outcome of a display label write, saved or unchanged, not a peer's presence or work progress."
+    },
+    {
       "path": "extensions/connector-core/src/agent-inbox-commits.ts",
       "kind": "status-token",
       "anchor": "nding[\"ack\"]): \"done\" | \"waiting\" | \"failed\" {\n  try {\n  ",
@@ -9007,10 +9309,80 @@
     },
     {
       "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
-      "kind": "derived-output",
-      "anchor": "buildLiveCutoverDeps(manager, controlTarget, stackKind, spaceAuth, sourceEpoch)",
+      "kind": "status-token",
+      "anchor": ";\n    if (rest.kind === \"asleep\") return undefined;\n    ",
       "class": "non-render/control",
-      "rationale": "Builds the live cutover's dependency bundle from the resolved Manager and control target; construction, not peer presence."
+      "rationale": "The outcome of putting a Manager's agents to sleep for its move; the token ends that step and is never rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "status-token",
+      "anchor": "eUid && seen.status === \"asleep\")?.sleep?.at;\n\n/** `cota",
+      "class": "non-render/control",
+      "rationale": "Finds the roster row of a sleeping agent by its lifecycle to read since when it sleeps; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "derived-output",
+      "anchor": "finishLaterLines(staying, agents.running)",
+      "class": "non-render/control",
+      "rationale": "The update names the agents whose process runs, because they keep a Manager on its version. It says nothing about their work."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "derived-output",
+      "anchor": "noMoveLines(staying, right, !rest, readRestRecord(manager) !== undefined)",
+      "class": "non-render/control",
+      "rationale": "Says why a Manager stays on its version: the sign-in may not move it, or the Manager did not answer. No agent and no peer status is named."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "derived-output",
+      "anchor": "restForMove(cut(agents.ended), staying, agents, askerOver(manager, controlTarget), out)",
+      "class": "non-render/control",
+      "rationale": "Passes the Manager and its listed agents to the step that puts them to sleep; no peer status is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-rest.ts",
+      "kind": "status-token",
+      "anchor": " =\n  | { readonly kind: \"asleep\" }\n  | { readonly kind: ",
+      "class": "non-render/control",
+      "rationale": "Names an outcome of the step that puts a Manager's agents to sleep; a type, not a rendered state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-rest.ts",
+      "kind": "status-token",
+      "anchor": "status }) => status === \"asleep\" && !record.agents.some(",
+      "class": "non-render/control",
+      "rationale": "Finds agents of a Manager's list that sleep already, to add them to the update's record; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-rest.ts",
+      "kind": "status-token",
+      "anchor": ");\n      return { kind: \"asleep\" };\n    }\n    const answ",
+      "class": "non-render/control",
+      "rationale": "The outcome that lets the Manager move, once none of its agents runs; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-rest.ts",
+      "kind": "status-token",
+      "anchor": "de<RestOutcome, { kind: \"asleep\" | \"older\" }>, record: R",
+      "class": "non-render/control",
+      "rationale": "Leaves out the outcomes that need no text; a type, not a rendered state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-rest.ts",
+      "kind": "status-token",
+      "anchor": "); }\n    if (status !== \"asleep\" && status !== \"waking\")",
+      "class": "non-render/control",
+      "rationale": "Drops an agent from the update's record when it is awake again; a comparison that renders nothing."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-rest.ts",
+      "kind": "derived-output",
+      "anchor": "waiting.splice(0, WAKES_AT_ONCE).map(wake)",
+      "class": "non-render/control",
+      "rationale": "Wakes the next few agents of the update's record; a request, not a rendered state."
     },
     {
       "path": "implementations/cli/src/seed/verify.ts",
@@ -9104,6 +9476,104 @@
       "rationale": "Tracks where one change to an agent's MCP servers stands (pending, applying, applied, refused or unknown), not a presence state."
     },
     {
+      "path": "extensions/connector-core/src/skill-sync.ts",
+      "kind": "status-token",
+      "anchor": "(!this.harness.idle()) return this.report(view, \"waiting\", { skills: this.last });\n    try { await this.h",
+      "class": "non-render/control",
+      "rationale": "A state of the skill report a connector writes ('waiting': the change waits for the turn to end), not a presence state; nothing renders it as presence."
+    },
+    {
+      "path": "extensions/connector-core/src/skill-sync.ts",
+      "kind": "status-token",
+      "anchor": "instanceof SkillsBusy) return this.report(view, \"waiting\", { skills: this.last });\n      this.settledRevi",
+      "class": "non-render/control",
+      "rationale": "A state of the skill report a connector writes ('waiting': the change waits for the turn to end), not a presence state; nothing renders it as presence."
+    },
+    {
+      "path": "extensions/connector-core/src/skill-sync.ts",
+      "kind": "status-token",
+      "anchor": "tten.\n    if (state === \"waiting\" && this.written === JSO",
+      "class": "non-render/control",
+      "rationale": "A state of the skill report a connector writes ('waiting': the change waits for the turn to end), not a presence state; nothing renders it as presence."
+    },
+    {
+      "path": "implementations/cli/src/commands/agent-selection.ts",
+      "kind": "status-token",
+      "anchor": "\"waiting\"",
+      "class": "non-render/control",
+      "rationale": "A state of the skill report the selection command reads ('waiting': the change waits for the turn to end), not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "`the broker of space ${mesh.space} runs elsewhere, and only the computer that runs a broker can read its connections`",
+      "class": "non-render/control",
+      "rationale": "Broker report refusal: names the space whose broker runs elsewhere; no peer status is involved."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "readConnections(mesh, target)",
+      "class": "non-render/control",
+      "rationale": "Broker report input: passes the resolved mesh target to the read of the broker's connections; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "readStoredBytes(mesh, \"doctor-broker\")",
+      "class": "non-render/control",
+      "rationale": "Broker report input: passes the resolved mesh target to the read of the stored bytes; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "unanswered(target)",
+      "class": "non-render/control",
+      "rationale": "Broker report refusal: passes the space and address of the broker that did not answer; no peer status is involved."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "storeFull(mesh.root, mesh.space, storedBytes)",
+      "class": "non-render/control",
+      "rationale": "Broker report input: compares the stored bytes with the recorded cap; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "getSpaceAuth(store, mesh.space)",
+      "class": "non-render/control",
+      "rationale": "Broker report input: loads the space's keys by its name; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "`this computer does not hold the keys of space ${mesh.space}`",
+      "class": "non-render/control",
+      "rationale": "Broker report refusal: names the space whose keys are missing; no peer status is involved."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "retainedSeedForSystemAccount(store, mesh.root, auth.sys.pub)",
+      "class": "non-render/control",
+      "rationale": "Broker report input: looks up the kept key of the broker's system account; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/doctor-broker.ts",
+      "kind": "derived-output",
+      "anchor": "`the folder of space ${mesh.space} keeps no key for the broker's system account, which lists the connections`",
+      "class": "non-render/control",
+      "rationale": "Broker report refusal: names the space whose folder keeps no system key; no peer status is involved."
+    },
+    {
+      "path": "implementations/cli/src/commands/sleep-wake.ts",
+      "kind": "derived-output",
+      "anchor": "pin.beforeTargetSubmit = (row) => {\n    inspected = true;\n    // A waking row hides the stopped marker, including after an interrupted wake.\n    if (row.stopped || row.status === \"waking\") warn(t.space, on);\n  }",
+      "class": "non-render/control",
+      "rationale": "Reads the Manager's row to decide whether to print the wake warning; the status itself is not rendered."
+    },
+    {
       "path": "implementations/cli/src/commands/update-linux-package.ts",
       "kind": "status-token",
       "anchor": "\"waiting\"",
@@ -9121,20 +9591,6 @@
       "path": "implementations/cli/src/commands/update-linux-package.ts",
       "kind": "derived-output",
       "anchor": "startFailedQuietly(rt, mode, names, startExit)",
-      "class": "non-render/control",
-      "rationale": "Follows one Linux package update run and reports its result, not a presence state."
-    },
-    {
-      "path": "implementations/cli/src/commands/update-linux-package.ts",
-      "kind": "derived-output",
-      "anchor": "report(presentation, mode, reading, resultOf(reading, file, observed.pointers, runMode), worker, rt.env)",
-      "class": "non-render/control",
-      "rationale": "Follows one Linux package update run and reports its result, not a presence state."
-    },
-    {
-      "path": "implementations/cli/src/commands/update-linux-package.ts",
-      "kind": "derived-output",
-      "anchor": "resultOf(reading, file, observed.pointers, runMode)",
       "class": "non-render/control",
       "rationale": "Follows one Linux package update run and reports its result, not a presence state."
     },
@@ -9158,6 +9614,34 @@
       "anchor": "nst unended = state === \"waiting\" ? stage === \"lock\" && c",
       "class": "non-render/control",
       "rationale": "Checks the recorded stage of a Linux package update run, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/down-preserve.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control",
+      "rationale": "Preserve control flow: the row of an agent the manager holds asleep doesn't refuse the cut; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/down-preserve.ts",
+      "kind": "derived-output",
+      "anchor": "        let unmanaged = observed.roster.filter(cutOff);\n        if (unmanaged.",
+      "class": "non-render/control",
+      "rationale": "Preserve control flow: finds the endpoints that refuse the cut; the refusal text is its own entry."
+    },
+    {
+      "path": "implementations/cli/src/commands/down-preserve.ts",
+      "kind": "derived-output",
+      "anchor": ";\n          unmanaged = observed.roster.filter(cutOff);\n        }\n        // A",
+      "class": "non-render/control",
+      "rationale": "Preserve control flow: finds the endpoints that refuse the cut; the refusal text is its own entry."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-supervision.ts",
+      "kind": "status-token",
+      "anchor": "\"offline\"",
+      "class": "non-render/control",
+      "rationale": "An offline roster entry does not confirm that an accepted spawn joined."
     }
   ]
 }

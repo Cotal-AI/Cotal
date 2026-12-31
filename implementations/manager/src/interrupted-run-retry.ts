@@ -2,8 +2,8 @@
  * Whether automatic recovery of a released run tries again, and how long that retry waits.
  * An HTTP 501 stops. An HTTP 429 waits for the time it named, and at most one minute.
  */
-import { EpEnvelopeError } from "@cotal-ai/core";
-import { ClosedConnectionError, ConnectionError, RequestError, TimeoutError } from "@nats-io/transport-node";
+import { EpEnvelopeError, unansweredDial } from "@cotal-ai/core";
+import { ClosedConnectionError, ConnectionError, RequestError } from "@nats-io/transport-node";
 import { recoveryHttpStatus, recoveryRetryAfterSeconds } from "./interrupted-run-recovery.js";
 
 /** A rate-limit answer names its own wait. Recovery never waits longer than one ordinary gap. */
@@ -13,7 +13,7 @@ const INTERRUPTED_RUN_RATE_LIMIT_WAIT_MS = 60_000;
 export function retryInterruptedRun(error: unknown): boolean {
   const request = error instanceof RequestError ? error : error instanceof Error ? error.cause : undefined;
   if (recoveryHttpStatus(error) === 501) return false;
-  return error instanceof TimeoutError || error instanceof ConnectionError || error instanceof ClosedConnectionError
+  return unansweredDial(error) !== undefined || error instanceof ConnectionError || error instanceof ClosedConnectionError
     || (request instanceof RequestError && request.isNoResponders())
     || (error instanceof EpEnvelopeError && (error.code === "unavailable" || error.code === "resource-exhausted"))
     || recoveryHttpStatus(error) === 429;

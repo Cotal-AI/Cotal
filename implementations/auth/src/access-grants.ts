@@ -137,22 +137,36 @@ function ownsPayload(records: Records, who: AccessPrincipal, owner: string): boo
   return holder === owner || (person?.active === true && person.spaceOwner === true);
 }
 
-/** An exact source of `read` on the name: a standing grant, a launch grant whose represented owner holds, or a rule with no `same`. The author, the owner and the spawner are read from `holds`, and who-side tag writers from `chatHolds`. */
-function exactSource(records: Records, holds: Holds, chatHolds: Holds, who: AccessPrincipal, object: AccessObject): boolean {
+type Sources = { readonly grants: AccessBaseGrant[]; readonly rules: AccessRule[] };
+
+/** The exact sources of `read` on the name: a standing grant, a launch grant whose represented owner holds, or a rule with no `same`. The author, the owner and the spawner are read from `holds`, and who-side tag writers from `chatHolds`. */
+function exactSources(records: Records, holds: Holds, chatHolds: Holds, who: AccessPrincipal, object: AccessObject): Sources {
   const ownerHolds = holds({ kind: "person", id: ownerOf(records, who) });
-  const grant = supplyingGrants(records, holds, who, "read").some(item =>
-    "id" in item.which && selectorMatches(records, item.which, object, noTags) && (item.source === "standing" || ownerHolds));
-  return grant || supplyingRules(records, holds, who, "read", chatHolds).some(({ rule, eligible }) =>
-    "id" in rule.which && rule.same === undefined && ruleMatches(records, rule, who, object, eligible));
+  return {
+    grants: supplyingGrants(records, holds, who, "read").filter(item =>
+      "id" in item.which && selectorMatches(records, item.which, object, noTags) && (item.source === "standing" || ownerHolds)),
+    rules: supplyingRules(records, holds, who, "read", chatHolds).filter(({ rule, eligible }) =>
+      "id" in rule.which && rule.same === undefined && ruleMatches(records, rule, who, object, eligible)).map(({ rule }) => rule),
+  };
 }
+
+const holdsIn = (held: ReadonlySet<string>): Holds => who => held.has(principalKey(who));
 
 /** The principals with payload authority over the event channel of `owner`: its owner, an active space owner, or a holder of `read` on exactly that name through an exact source. */
 export function payloadHolders(records: Records, object: AccessObject, owner: string): ReadonlySet<string> {
-  const chat = holders(records, "read", object);
-  const chatHolds: Holds = who => chat.has(principalKey(who));
+  const chatHolds = holdsIn(holders(records, "read", object));
   const candidates = everyone(records).filter(who => !forbids(records, who, "read", object));
-  return fixpoint(candidates, (who, holds) => ownsPayload(records, who, owner) || exactSource(records, holds, chatHolds, who, object),
-    () => records.observe?.("payloadHolders", "read", object));
+  return fixpoint(candidates, (who, holds) => {
+    if (ownsPayload(records, who, owner)) return true;
+    const { grants, rules } = exactSources(records, holds, chatHolds, who, object);
+    return grants.length > 0 || rules.length > 0;
+  }, () => records.observe?.("payloadHolders", "read", object));
+}
+
+/** The exact sources that give `who` payload authority, read against the `held` that `payloadHolders` found. Undefined for a principal with none, and for one that has it by ownership. */
+export function payloadSources(records: Records, held: ReadonlySet<string>, who: AccessPrincipal, object: AccessObject, owner: string): Sources | undefined {
+  if (!held.has(principalKey(who)) || ownsPayload(records, who, owner)) return undefined;
+  return exactSources(records, holdsIn(held), holdsIn(holders(records, "read", object)), who, object);
 }
 
 /** The pattern a selector names, or none. */

@@ -1,7 +1,6 @@
 /**
- * Callout request-authentication unit smoke (broker-free) — pins the fail-closed "drop with NO
- * response" paths in `startAuthCallout` that the live E2E can't exercise directly, plus the
- * request-provenance forgery guard (plan §"Plane 2"; panel finding on 8dd59ed).
+ * Callout request authentication and response expiry. A REAL broker checks the expiry on the
+ * signed authorization response itself.
  *
  * Drives the handler with a fake connection + hand-built sealed requests and asserts respond() is
  * NEVER called for: missing seal header, undecryptable payload, signed server_id.xkey != sealing
@@ -10,6 +9,7 @@
  * Run: pnpm smoke:callout-shape
  */
 import { Algorithms, decode, encode } from "@nats-io/jwt";
+import assert from "node:assert/strict";
 import { SignJWT, generateKeyPair } from "jose";
 import { createAccount, createCurve, createServer, createUser } from "@nats-io/nkeys";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -23,6 +23,14 @@ import {
 import { chatAwareAclResolver, chatHolderHash } from "../src/chat-session-authority.js";
 import { createPendingChatSessionRow } from "../src/chat-session-row.js";
 import { createSpaceAuth } from "@cotal-ai/core";
+import { calloutLimits, type CalloutAuth } from "../src/callout.js";
+import { IssuanceFenced } from "../src/release-policy.js";
+import { createUserTokenIssuer, generateSigningKey } from "../src/issuer.js";
+import { loadCalloutAuth } from "../src/store.js";
+import { brokerRejectsExpiredAnswer } from "./_callout-response-deadline.js";
+import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
+import { provisionServiceCallout } from "./_policy-release-service.js";
+import { withWorld, type ReleaseWorld } from "./_policy-release-world.js";
 
 let pass = 0, fail = 0;
 const check = (name: string, cond: boolean) => {
@@ -43,16 +51,16 @@ const serverCurve = createCurve();
 const serverXkey = serverCurve.getPublicKey();
 
 /** Build a sealed callout request. Overrides let each case bend exactly one property. */
-async function sealedRequest(opts: { signer?: ReturnType<typeof createServer>; serverIdInClaim?: string; xkeyInClaim?: string; sealWith?: string; token?: string } = {}) {
+async function sealedRequest(opts: { signer?: ReturnType<typeof createServer>; serverIdInClaim?: string; xkeyInClaim?: string; sealWith?: string; token?: string; name?: string; clientId?: number } = {}) {
   const userNkey = createUser().getPublicKey();
   const claim = {
-    aud: calloutXkeyPub,
+    aud: opts.sealWith ?? calloutXkeyPub,
     sub: "nats_user_auth_request",
     nats: {
       user_nkey: userNkey,
       server_id: { name: "n", host: "127.0.0.1", id: opts.serverIdInClaim ?? serverId, xkey: opts.xkeyInClaim ?? serverXkey },
-      connect_opts: { auth_token: opts.token ?? "irrelevant.for.shape", name: userNkey },
-      client_info: { id: 1 },
+      connect_opts: { auth_token: opts.token ?? "irrelevant.for.shape", name: opts.name ?? userNkey },
+      client_info: { id: opts.clientId ?? 1 },
       type: "authorization_request",
       version: 2,
     },
@@ -240,6 +248,79 @@ const replyOf = (m: Tracked) => {
   const opened = m.reply && serverCurve.open(m.reply, calloutXkeyPub);
   return opened ? (decode(new TextDecoder().decode(opened)) as { nats: { jwt?: string; error?: string } }).nats : undefined;
 };
+
+type SignedAnswer = { exp?: number; nats: { jwt?: string; error?: string } };
+
+function signedOf(m: Tracked, recipient = calloutXkeyPub): SignedAnswer {
+  const opened = m.reply && serverCurve.open(m.reply, recipient);
+  assert(opened);
+  return decode(new TextDecoder().decode(opened)) as SignedAnswer;
+}
+
+function replyDeadline(m: Tracked, sent: [number, number], deadline?: number, recipient?: string): SignedAnswer {
+  assert.equal(m.answers, 1);
+  const answer = signedOf(m, recipient);
+  if (deadline === undefined) assert(!Object.hasOwn(answer, "exp"));
+  else assert(typeof answer.exp === "number" && answer.exp >= Math.ceil((sent[0] + deadline) / 1000)
+    && answer.exp <= Math.ceil((sent[1] + deadline) / 1000));
+  return answer;
+}
+
+async function signedOrdinaryAnswers(responseDeadlineMs?: number) {
+  const cases = await Promise.all(["mint", "refusal", "fence"].map(tracked));
+  const arrival: [number, number][] = [];
+  await startAuthCallout({ async *subscribe() {
+    for (const [index, msg] of cases.entries()) {
+      const before = Date.now();
+      yield msg;
+      arrival[index] = [before, Date.now()];
+    }
+  } }, { ...options, limits: { responseDeadlineMs }, authorizeActor(t) {
+    if (t.act.actor === "refusal") throw new Error("fixture refusal");
+    if (t.act.actor === "fence") throw new IssuanceFenced();
+  } }).done;
+  const [mint, refusal, fence] = cases.map((m, i) => replyDeadline(m, arrival[i]!, responseDeadlineMs));
+  assert(mint?.nats.jwt);
+  assert.equal(refusal?.nats.error, "fixture refusal");
+  assert.equal(fence?.nats.error, "FENCED retry-after 2s: An access change is in progress.");
+}
+
+async function signedOverloadAnswers(responseDeadlineMs?: number) {
+  const [held, queued, shed] = await Promise.all(["timeout_deadline", "queued_deadline", "shed_deadline"].map(tracked));
+  const entered = deferred(), release = deferred(), arrival: [number, number][] = [];
+  const logs: string[] = [];
+  const worker = startAuthCallout({ async *subscribe() {
+    const first = Date.now(); yield held; arrival[0] = [first, Date.now()];
+    await entered.promise;
+    yield queued;
+    await sleep(350);
+    const last = Date.now(); yield shed; arrival[1] = [last, Date.now()];
+  } }, { ...options, limits: { authTimeoutMs: 850, maxInFlight: 1, responseDeadlineMs }, async authorizeActor(t) {
+    if (t.act.actor === "timeout_deadline") { entered.resolve(); await release.promise; }
+  }, log: line => logs.push(line) });
+  try {
+    for (let i = 0; i < 200 && !(held.answers && shed.answers); i++) await sleep(10);
+  } finally { release.resolve(); await worker.done; }
+  assert.equal(replyDeadline(held, arrival[0]!, responseDeadlineMs).nats.error, CALLOUT_TIMEOUT_REASON);
+  assert.equal(replyDeadline(shed, arrival[1]!, responseDeadlineMs).nats.error, CALLOUT_TIMEOUT_REASON);
+  assert.equal(logs.filter(line => line.includes("outcome=timeout") && line.includes("actor=timeout_deadline")).length, 1);
+  assert.equal(logs.filter(line => line.includes("outcome=shed")).length, 1);
+}
+
+async function signedServiceAnswer(world: ReleaseWorld, material: CalloutAuth, deadline?: number) {
+  const { witness, authority, dataAccount } = await provisionServiceCallout(world, owner);
+  const issuer = createUserTokenIssuer({ issuer: "policy-service-deadline", key: await generateSigningKey() });
+  const bearer = await issuer.issueServiceAccess({ witness, expiresAt: Math.floor(Date.now() / 1000) + 45 });
+  const m = await tracked("service_deadline");
+  m.data = await sealedRequest({ token: bearer, sealWith: material.xkey.pub, name: "deadline_fixture", clientId: 91 });
+  let arrived: [number, number] = [0, 0];
+  await startAuthCallout({ async *subscribe() { const before = Date.now(); yield m; arrived = [before, Date.now()]; } }, {
+    ...options, space: world.account.space, xkeySeed: material.xkey.seed, dataAccount,
+    authAccount: { pub: material.account.pub, signingSeed: material.account.signingSeed },
+    token: { key: issuer.localKeySet(), issuer: issuer.issuer }, serviceAuthority: authority, limits: { responseDeadlineMs: deadline },
+  }).done;
+  assert(replyDeadline(m, arrived, deadline, material.xkey.pub).nats.jwt);
+}
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const deadlineLog: string[] = [];
 const heldRelease = deferred(), heldEntered = deferred();
@@ -546,5 +627,27 @@ const refusedOnce = async (act: Record<string, unknown>, opts: Partial<StartAuth
   }
 }
 
+await signedOrdinaryAnswers();
+await signedOrdinaryAnswers(3_000);
+check("mint, refusal and fence sign arrival-based expiry only when configured", true);
+await signedOverloadAnswers();
+await signedOverloadAnswers(3_000);
+check("timeout and shed sign arrival-based expiry only when configured", true);
+assert.throws(() => calloutLimits({ authTimeoutMs: 1_000, responseDeadlineMs: 999 }), /responseDeadlineMs.*authTimeoutMs/);
+assert.equal(calloutLimits({ authTimeoutMs: 1_000, responseDeadlineMs: 1_000 }).responseDeadlineMs, 1_000);
+check("the response deadline cannot precede auth timeout", true);
+const broker = await startHostedAuthFixture("callout-deadline", 3);
+try {
+  for (const [index, limit] of [undefined, 3_000].entries()) await withWorld(async world => {
+    const material = await loadCalloutAuth(world.account.store, world.account.space);
+    assert(material);
+    await signedServiceAnswer(world, material, limit);
+  }, { inject: false })(broker, broker.accounts[index]!);
+  check("native service answers sign arrival-based expiry only when configured", true);
+  await brokerRejectsExpiredAnswer(broker, broker.accounts[2]!);
+  check("NATS rejects an expired signed answer and accepts its fresh control", true);
+} finally { await broker.close(); }
+const count = pass + fail;
 console.log(`\ncallout-shape smoke: ${pass} passed, ${fail} failed`);
-process.exit(fail > 0 ? 1 : 0);
+if (count !== 46) console.error(`callout-shape cell count: ran ${count}, expected 46`);
+process.exit(fail > 0 || count !== 46 ? 1 : 0);

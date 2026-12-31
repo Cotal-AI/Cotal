@@ -61,12 +61,14 @@ function seedRecords(home: string): void {
 
 /** A second CLI entry backed by the checkout's dependencies, exercising the linked runtime under
  *  a recording supervisor that cannot launch separate daemon workers. */
-function otherInstallation(): string {
+function otherInstallation(npm = false): string {
   const other = mkdtempSync(join(repo, ".repro-tmp", "other-install-"));
-  cpSync(join(repo, "bin/dist"), join(other, "dist"), { recursive: true });
-  cpSync(join(repo, "bin/package.json"), join(other, "package.json"));
-  symlinkSync(realpathSync(join(repo, "bin/node_modules")), join(other, "node_modules"), "dir");
-  return join(other, "dist/cotal.js");
+  const packageDir = npm ? join(other, "lib", "node_modules", "cotal-ai") : other;
+  mkdirSync(packageDir, { recursive: true });
+  cpSync(join(repo, "bin/dist"), join(packageDir, "dist"), { recursive: true });
+  cpSync(join(repo, "bin/package.json"), join(packageDir, "package.json"));
+  symlinkSync(realpathSync(join(repo, "bin/node_modules")), join(packageDir, "node_modules"), "dir");
+  return join(packageDir, "dist/cotal.js");
 }
 
 /** This app, run from App Translocation: the same built CLI as the app's packaged runtime (it carries
@@ -208,8 +210,8 @@ function realUnitFixtureAvailable(): boolean {
   catch { return false; }
 }
 
-type Mode = "moved" | "rolled-back" | "declined" | "uninstall-erases" | "app-change-running" | "stopped" | "ejected" | "temporary-here";
-for (const mode of ["uninstall-erases", "declined", "app-change-running", "moved", "rolled-back", "stopped", "ejected", "temporary-here"] as const satisfies readonly Mode[]) {
+type Mode = "moved" | "rolled-back" | "declined" | "uninstall-erases" | "app-change-running" | "stopped" | "ejected" | "removed-npm" | "temporary-here";
+for (const mode of ["uninstall-erases", "declined", "app-change-running", "moved", "rolled-back", "stopped", "ejected", "removed-npm", "temporary-here"] as const satisfies readonly Mode[]) {
   if (process.argv.includes("--observe-offline-takeover") && mode !== "ejected") continue;
   const root = mkdtempSync(join(tmpdir(), "drt-"));
   const home = join(root, "home"), config = join(root, "config"), rt = join(root, "rt"), native = join(root, "native");
@@ -223,7 +225,7 @@ for (const mode of ["uninstall-erases", "declined", "app-change-running", "moved
   const paths = daemonPaths(env, home);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
   seedRecords(home);
-  const otherEntry = mode === "uninstall-erases" ? entry : otherInstallation();
+  const otherEntry = mode === "uninstall-erases" ? entry : otherInstallation(mode === "removed-npm");
   const unitPath = join(config, "systemd/user/cotal-daemon.service");
   for (const dir of [join(config, "systemd"), dirname(unitPath)]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const source = `[Service]\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${process.execPath}" "${otherEntry}" daemon serve\nRestart=always\n`;
@@ -307,6 +309,9 @@ process.exit(0)
       assert.equal(owner.action, "move");
       assert.match(owner.found, /^This copy is running from a disk image or a temporary App Translocation folder/);
       const applied = await run(["daemon", "repair", "--apply", plan.json.result.digest, "--yes", "--json"]);
+      assert.equal(applied.code, 0, applied.output);
+      assert.ok(applied.json.result.steps.every((step: { outcome: string }) => step.outcome !== "fix"), "a temporary copy has no runnable repair step");
+      assert.deepEqual(applied.json.result.remaining.find((step: { step: string }) => step.step === "service-owner"), owner);
       assert.ok(!existsSync(effects), `applying ran no native command: ${applied.output}`);
       assert.equal(readFileSync(unitPath, "utf8"), source, "the other installation's unit is unchanged");
       const reply = await queryDaemon({ paths });
@@ -374,18 +379,28 @@ process.exit(0)
       console.log("PASS a stopped service of an installed copy moves to this app, keeps 7/7 records, and is reviewed again if it came back, before or during the approval");
       continue;
     }
-    if (mode === "ejected") {
+    if (mode === "ejected" || mode === "removed-npm") {
       // The disk image that held the other copy was ejected: its program is gone and nothing answers.
       await stopOther(daemon);
       rmSync(dirname(dirname(otherEntry)), { recursive: true, force: true });
-      if (realUnitFixtureAvailable()) await offlineTakeoverCells(paths, home, root, run);
-      else console.log("SKIP real offline takeover cells: no user systemd");
+      // What the person switched off on this computer account, written before the move and read after it.
+      const choices: [string, string][] = [
+        [join(paths.state, "mcp-from-cloud.json"), '{"v":1,"allow":false}\n'],
+        [join(paths.state, "skills-from-cloud.json"), '{"v":1,"allow":false}\n'],
+        [join(home, "update-settings.json"), '{\n  "v": 1,\n  "auto": false,\n  "notify": false\n}\n'],
+      ];
+      for (const [file, text] of choices) writeFileSync(file, text, { mode: 0o600 });
+      if (mode === "ejected") {
+        if (realUnitFixtureAvailable()) await offlineTakeoverCells(paths, home, root, run);
+        else console.log("SKIP real offline takeover cells: no user systemd");
+      }
       if (process.argv.includes("--observe-offline-takeover")) continue;
       const plan = await run(["daemon", "repair", "--json"]);
       assert.equal(plan.code, 0, plan.output);
       const owner = plan.json.result.steps.find((step: { step: string }) => step.step === "service-owner");
       assert.equal(owner.outcome, "fix", "a copy that can't run is moved, not refused for its unknown version");
       assert.equal(owner.consent, "takeover");
+      assert.equal(owner.removed, mode === "removed-npm" ? true : undefined);
       assert.equal(owner.found, "The background service points at a copy of Cotal that can't run from where it is now.");
       const applied = await run(["daemon", "repair", "--apply", plan.json.result.digest, "--yes", "--json"]);
       assert.equal(applied.code, 0, applied.output);
@@ -394,6 +409,10 @@ process.exit(0)
       assert.ok(readFileSync(unitPath, "utf8").includes(`"${entry}"`), "the unit now names this installation");
       const after = files(home);
       assert.equal(records.filter(path => after.get(path) === before.get(path)).length, 7, "every record kept byte for byte");
+      assert.equal(readFileSync(choices[0]![0], "utf8"), choices[0]![1], "a deny for MCP servers from Cloud reads the same after the move");
+      assert.equal(readFileSync(choices[1]![0], "utf8"), choices[1]![1], "a deny for skills from Cloud reads the same after the move");
+      assert.equal(readFileSync(choices[2]![0], "utf8"), choices[2]![1], "the automatic update choice reads the same after the move");
+      console.log("PASS the choices about MCP servers, skills and updates are byte for byte the same after a move");
       console.log("PASS a service whose copy was ejected moves to this app, answers at this version, and keeps 7/7 records");
       continue;
     }
@@ -427,18 +446,20 @@ process.exit(0)
       continue;
     }
     if (mode === "app-change-running") {
-      // An agent-app install holds the shared admission gate; a move must wait, never cut it off.
+      // Another change of the service holds the service-change lock; a move waits for it, never cuts it off, and then goes on.
       const gate = openSync(join(paths.state, "agent-app.lock"), constants.O_RDWR | constants.O_CREAT, 0o600);
-      assert.ok(lockExclusiveNb(gate), "the smoke holds the agent-app gate");
+      assert.ok(lockExclusiveNb(gate), "the smoke holds the service-change lock");
+      const moving = run(["daemon", "repair", "--apply", plan.json.result.digest, "--yes", "--json"]);
       try {
-        const blocked = await run(["daemon", "repair", "--apply", plan.json.result.digest, "--yes", "--json"]);
-        assert.equal(blocked.code, 2, blocked.output);
-        assert.equal(blocked.json.error.code, "LIFECYCLE_BLOCKED");
-        assert.ok(!existsSync(effects), "a move during an app change runs no native command");
+        await delay(8_000);
+        assert.ok(!existsSync(effects), "a move during another service change runs no native command");
         assert.equal(readFileSync(unitPath, "utf8"), source, "the other installation's unit is unchanged");
         assert.equal((await queryDaemon({ paths })).ok, true, "its service keeps answering");
       } finally { closeSync(gate); }
-      console.log("PASS a move waits for a running agent-app change and changes nothing");
+      const moved = await moving;
+      assert.equal(moved.code, 0, moved.output);
+      assert.ok(readFileSync(unitPath, "utf8").includes(`"${entry}"`), "once the other change has ended, the unit names this installation");
+      console.log("PASS a move waits for another change of the service, then goes on");
       continue;
     }
     const applied = await run(["daemon", "repair", "--apply", plan.json.result.digest, "--yes", "--json"]);
@@ -465,7 +486,10 @@ process.exit(0)
     try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTERM"); } catch { /* already gone */ }
     await killAndAwaitExit(daemon, "SIGTERM").catch(() => undefined);
     // The copied installation is this run's own scratch; the fixture home stays for diagnosis.
-    if (otherEntry !== entry) rmSync(dirname(dirname(otherEntry)), { recursive: true, force: true });
+    if (otherEntry !== entry) {
+      const packageDir = dirname(dirname(otherEntry));
+      rmSync(mode === "removed-npm" ? dirname(dirname(dirname(packageDir))) : packageDir, { recursive: true, force: true });
+    }
     if (here !== entry) rmSync(dirname(dirname(dirname(dirname(dirname(dirname(here)))))), { recursive: true, force: true });
     console.log(`Retained ${mode} takeover fixture: ${root}`);
   }

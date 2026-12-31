@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
 import type { RequestLogPoint } from "../src/channel-tag-log-proof.js";
-import { decide, fixture, person, pin, reply, revision } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, nextRevision, person, pin, reply, revision } from "./_channel-tag-decision-fixture.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { FixtureWitness } from "./_channel-tag-log-proof.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { eventHeader } from "./_channel-tag-saved-request.js";
-
-const nextRevision = "9007199254740994";
 
 // STAND-IN self-check, not a behaviour cell: it drives the fixture witness alone and no shipped code.
 export function witnessStandInSelfCheck() {

@@ -86,6 +86,8 @@ Aliases: `h`.
 | `--grep <text>` | Filter messages containing the given substring. |
 | `--follow` | Keep streaming new messages as they arrive. |
 
+If the broker refuses the DM history read, `history --dms` still shows readable channel history. It warns with `DM_STREAM_UNREAD` and exits with status 4 for a partial result.
+
 ## Observation
 
 ### `cotal watch`

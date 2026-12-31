@@ -2,7 +2,6 @@ import { closeSync, constants, fstatSync, openSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { assertValidChannel, type ParsedArgs } from "@cotal-ai/core";
 import { colorEnabled, CommandFailure, decodeLocalJson, identityRecord, observeServiceStartup, protectedCredentialReference, protectedLocalDirectory, publishServiceStartup, readLocalRecordSource, resolveNativeServiceTarget, serviceOperationId, serviceStartupPath, spaceKey, validateServiceStartupPath, type LocalProcess, type ServicePreset } from "@cotal-ai/workspace";
-import { feedbackTesters, runFeedbackIntake } from "./feedback-intake.js";
 
 /** This preset supplies references and native options only, never an operator-wide credential. */
 export const feedbackIntakePreset: ServicePreset = {
@@ -61,6 +60,7 @@ export async function runNativeFeedbackIntake(args: ParsedArgs): Promise<void> {
   validateServiceStartupPath(ready, id, request);
   const recorded = identityRecord(process.pid);
   if (!("token" in recorded)) throw new CommandFailure("refused", "UNSUPPORTED", "the native intake child cannot establish a process creation identity");
+  const { feedbackTesters, runFeedbackIntake } = await import("./feedback-intake.js");
   let creds: string, testers: ReturnType<typeof feedbackTesters>;
   try {
     const read = (path: string) => { protectedCredentialReference(path); const bytes = readLocalRecordSource(path, 1024 * 1024, true); if (!bytes) throw new Error(); return bytes; };

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { CotalEndpoint, isReachable, seedChannelRegistry } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { BRIDGE_RECOVERY_WINDOW_MS } from "../src/host.js";
+import { hostSession } from "./_host-session.js";
 
 // #781: a provider stream can make Jcode close the Harness API connection while a seat is in an
 // inbox-driven turn. That failed turn must not take the mesh seat down with it. This uses the real
@@ -19,10 +20,10 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // A wait on a step of a bridge recovery passes the host's own BRIDGE_RECOVERY_WINDOW_MS. On a loaded
 // runner, teardown, relaunch and attach can outlast the 20 s default while the host is still inside
 // its window, and a shorter budget reds a recovery the host is entitled to finish (#1219).
-async function waitFor<T>(name: string, read: () => T | undefined, timeoutMs = 20_000): Promise<T> {
+async function waitFor<T>(name: string, read: () => T | undefined | Promise<T | undefined>, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const value = read();
+    const value = await read();
     if (value !== undefined) return value;
     if (Date.now() > deadline) {
       throw new Error(`timed out waiting for ${name}`);
@@ -62,7 +63,7 @@ const safetyLaunchCount = join(root, "safety-launch-count");
 const safetyProbeLog = join(root, "safety-version-probes");
 const kickoffLog = join(root, "kickoff.jsonl");
 const kickoffSessionState = join(root, "kickoff-session.json");
-const kickoffNoticeClosed = join(root, "kickoff-notice-closed");
+const kickoffBridgeClose = join(root, "kickoff-bridge-close");
 const guardLog = join(root, "guard-kickoff.jsonl");
 const guardIdle = join(root, "guard-native-idle");
 const guardSteerAck = join(root, "guard-steer-ack");
@@ -136,8 +137,8 @@ try {
   writeFileSync(join(inheritedJcodeHome, "auth.json"), "provider-disconnect-smoke-token", { mode: 0o600 });
 
   if (!steadyOnly) {
-    // A close after the refused notice but before drive() dispatches the busy startup kickoff leaves
-    // that kickoff provably unsent. Recovery must reattach and drive it without any inbox wake.
+    // A close after the start has finished but while the first turn is still open leaves the kickoff
+    // provably unsent. Recovery must reattach and drive it without any inbox wake.
     kickoffChild = spawn(tsx, [host], {
       cwd: root,
       env: {
@@ -146,9 +147,8 @@ try {
         FAKE_JCODE_LOG: kickoffLog,
         FAKE_JCODE_BUSY_MODEL: "1",
         FAKE_JCODE_BUSY_AFTER_READINESS: "1",
-        FAKE_JCODE_BUSY_AFTER_READINESS_STATUS: "1",
-        FAKE_JCODE_BUSY_HOLD_MS: "500",
-        FAKE_JCODE_CLOSE_AFTER_BUSY_NOTICE_FILE: kickoffNoticeClosed,
+        FAKE_JCODE_BUSY_HOLD_MS: "60000",
+        FAKE_JCODE_BUSY_CLOSE_FILE: kickoffBridgeClose,
         FAKE_JCODE_SESSION_STATE: kickoffSessionState,
         JCODE_HOME: inheritedJcodeHome,
         COTAL_SPACE: "jcodeclose",
@@ -168,7 +168,8 @@ try {
     });
     let kickoffStderr = "";
     kickoffChild.stderr?.on("data", (chunk: Buffer) => (kickoffStderr += chunk.toString()));
-    await waitFor("pending-kickoff notice close", () => existsSync(kickoffNoticeClosed) ? true : undefined);
+    await waitFor("pending-kickoff start finishes", () => hostSession(join(sockRoot, "kickoff-control.sock"), "jcode-kickoff-recovery-token"));
+    writeFileSync(kickoffBridgeClose, "close");
     await waitFor("pending-kickoff recovery reattachment", () => {
       const attaches = entriesOf(kickoffLog).filter((entry) => entry.ev === "session_path" && entry.req === "attach_session");
       return attaches.length ? attaches : undefined;
@@ -202,7 +203,6 @@ try {
         FAKE_JCODE_LOG: guardLog,
         FAKE_JCODE_BUSY_MODEL: "1",
         FAKE_JCODE_BUSY_AFTER_READINESS: "1",
-        FAKE_JCODE_BUSY_AFTER_READINESS_STATUS: "1",
         FAKE_JCODE_BUSY_RELEASE_FILE: guardIdle,
         FAKE_JCODE_STEER_RELEASE_FILE: guardSteerAck,
         FAKE_JCODE_STEER_IDLE_FILE: guardSteerIdle,
@@ -225,7 +225,7 @@ try {
     let guardStderr = "";
     guardChild.stderr?.on("data", (chunk: Buffer) => (guardStderr += chunk.toString()));
     await waitFor("guard peer joins", () => guardPeerId);
-    await waitFor("guard peer has an external busy turn", () =>
+    await waitFor("guard peer has its first turn open", () =>
       entriesOf(guardLog).find((entry) => entry.ev === "busy_after_readiness_status" && entry.status === "working"));
     await operator.unicast(guardPeerId!, "STEER-HELD-BEFORE-KICKOFF");
     await waitFor("first steer reply is held", () => entriesOf(guardLog).find((entry) => entry.ev === "steer_held"));

@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { awaitMove, createIdleMover, singleFlight, hostsNothing, movePreflight, moveIdleManager, moveNote, MOVE_NEXT, MOVE_QUIET_MS, MOVE_REASON, MOVE_WAIT_MS, quietPeriod, readSleepers, type MoverDeps, type MoveSteps, type Occupancy } from "../daemon/manager-move.js";
+import { awaitMove, createIdleMover, singleFlight, hostsNothing, movePreflight, moveIdleManager, MOVE_NEXT, MOVE_QUIET_MS, MOVE_REASON, MOVE_WAIT_MS, quietPeriod, readSleepers, type MoverDeps, type MoveSteps, type Occupancy } from "../daemon/manager-move.js";
+import { moveNote } from "../daemon/manager-move-note.js";
 import { ManagerUnit } from "../daemon/manager-unit.js";
 import { refusedBeforeSend } from "./fixtures/move-refusals.js";
 import type { Live } from "../daemon/manager.js";
@@ -280,19 +281,19 @@ async function fixtureMover(opts: { diskFull?: boolean; launchFails?: boolean; s
   try {
     await f.tick(0);
     await f.ticks(60);
-    assert.match(String(moveNote(f.live).next), /does not match this Cotal app's version/, "a blocked move says why while the Manager answers");
-    assert.doesNotMatch(String(moveNote(f.live).next), /Repair/, "a Manager that answers has nothing for Repair to act on, so the note names no action");
-    assert.match(String(moveNote(f.live).next), /checks again in 5 minutes/, "the note says it is checked again by itself");
+    assert.match(String(moveNote(f.live, f.now()).next), /does not match this Cotal app's version/, "a blocked move says why while the Manager answers");
+    assert.doesNotMatch(String(moveNote(f.live, f.now()).next), /Repair/, "a Manager that answers has nothing for Repair to act on, so the note names no action");
+    assert.match(String(moveNote(f.live, f.now()).next), /checks again in 5 minutes/, "the note says it is checked again by itself");
     f.state.occupied = true;
     await f.tick();
-    assert.equal(moveNote(f.live).next, undefined, "a Manager that took on an agent no longer says it is being checked");
+    assert.equal(moveNote(f.live, f.now()).next, undefined, "a Manager that took on an agent no longer says it is being checked");
     f.state.occupied = false;
     await f.ticks(300);
     assert.equal(f.count("prepare"), 0, "a connector mismatch never reaches the fence");
-    assert.notEqual(moveNote(f.live).next, undefined, "the next blocked attempt says why again");
+    assert.notEqual(moveNote(f.live, f.now()).next, undefined, "the next blocked attempt says why again");
     f.live.agents = { space: "demo", observedAt: "now", state: "read", agents: [{ name: "a" }] } as never;
     await f.tick();
-    assert.equal(moveNote(f.live).next, undefined, "a Manager that is no longer a candidate says nothing");
+    assert.equal(moveNote(f.live, f.now()).next, undefined, "a Manager that is no longer a candidate says nothing");
     assert.equal(f.count("stop"), 0);
     console.log("PASS the not-moved note is shown only while the Manager is a candidate that was blocked");
   } finally { f.done(); }

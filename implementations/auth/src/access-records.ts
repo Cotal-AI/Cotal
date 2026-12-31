@@ -278,7 +278,7 @@ function selectorChannels(selector: AccessSelector): string[] {
 const objectChannels = (object: AccessObject): string[] => (object.kind === "channel" ? [object.id] : []);
 
 /** With the plugin route enabled, a channel ID or pattern that SPEC 7.1 says covers nothing is refused. */
-function deadChannel(records: Pick<Records, "pluginChannelsEnabled">, names: readonly string[]): string | undefined {
+export function deadChannel(records: Pick<Records, "pluginChannelsEnabled">, names: readonly string[]): string | undefined {
   if (!records.pluginChannelsEnabled) return undefined;
   for (const name of names) {
     try { classifyChannel(name); }

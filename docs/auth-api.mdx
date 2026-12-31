@@ -520,7 +520,9 @@ Content type: `application/json`.
 POST /manager-service-authority
 ```
 
-Fresh JSON idpToken derives the owner; request.actor is checked against its current interactive ledger grant. Native request kinds and phase-specific results are not a stable cloud API. Manager lifecycle prepare/activate/renew/retire, presence keeper issuance, enrollment, retirement preparation, retained validation, goal-index scan, admin authorization and run operations dispatch to their native contracts. The keepPresence operation requires the Manager's current serve epoch, registration proof, and a fresh public user nkey for a same-owner active lifecycle. The result echoes the keeper and serve epoch and returns only credentials.presenceKeeper. Stock runtime-create/runtime-status and delegated intent kinds require host interception; the HTTP wrapper currently reports those refusals as 403 (not 501). Missing IdP proof is 400; a native conflict, such as a name another lifecycle holds or a stale serve epoch, is 409; failed proof, native parser/authority/unsupported failures are 403. When prepare is refused because the actor's grant lacks the supervise scope or the instance is registered to another member, the 403 names that reason in refusal: scope-missing or instance-owned-by-another. Other 403s can omit the field, also for the same two reasons, so a client treats an absent or unknown value as no reason given. A 403 or 409 refusal is 429 instead when the peer is throttled. A temporarily unavailable run credential issuer answers 503 and does not spend the refusal budget. Origin is refused. Credential verification and other native dispatch failures share the public peer refusal budget.
+Fresh JSON idpToken derives the owner; request.actor is checked against its current interactive ledger grant. Native request kinds and phase-specific results are not a stable cloud API. Manager lifecycle prepare/activate/renew/retire, presence keeper issuance, enrollment, retirement preparation, retained validation, goal-index scan, admin authorization and run operations dispatch to their native contracts. The keepPresence operation requires the Manager's current serve epoch, registration proof, and a fresh public user nkey for a same-owner active lifecycle. The result echoes the keeper and serve epoch and returns only credentials.presenceKeeper. After activation commits, the host prepares the Manager's transfer store. The transferReader operation can prepare a missing store with a current registration proof and matching service status. A missing store under a legacy proof or a different store configuration returns 409 with code failed-precondition and spends the refusal budget. If verification is unavailable, the route returns 503 with code unavailable and does not spend the refusal budget. These 409 and 503 responses carry outcome not-executed. Stock runtime-create/runtime-status and delegated intent kinds require host interception; the HTTP wrapper currently reports those refusals as 403 (not 501). Missing IdP proof is 400; a native conflict, such as a name another lifecycle holds or a stale serve epoch, is 409; failed proof, native parser/authority/unsupported failures are 403. When prepare is refused because the actor's grant lacks the supervise scope, the instance is registered to another member, or the host ended the instance together with its owner's earlier access, the 403 names that reason in refusal: scope-missing, instance-owned-by-another or instance-retired. Other 403s can omit the field, also for the same reasons, so a client treats an absent or unknown value as no reason given. A grant that is taken away or replaced while prepare, activate, renew or a run attempt runs is a 403 too, and nothing is handed out. A 403 or 409 refusal is 429 instead when the peer is throttled. A temporarily unavailable run credential issuer answers 503 and does not spend the refusal budget. An unavailable retained-agent validation also answers 503 without spending that budget, with code unavailable and outcome not-executed. Origin is refused. Credential verification and other native dispatch failures share the public peer refusal budget.
+
+For a run attempt, a missing admission record answers 403 and names the run and endpoint. If the admission or its revocation marker cannot be read, the route answers 503 and names the run.
 
 ### Parameters
 
@@ -940,7 +942,7 @@ Content type: `application/json`.
 POST /service-endpoint-authority
 ```
 
-Only enabled with service endpoints; otherwise 404 before all guards. Fresh JSON proof is verified by kind, never by a loopback capability. Account/space mismatch yields a native denied result. Protocol denials echo coordinates and state=denied: 401 unauthenticated/proof-mismatch; 409 conflict or registration/proposal state; 422 bad-request, closure-invalid, unsupported-runtime or unsupported; 429 resource-exhausted/rate-limited; other authority denials 403. Native envelope/parser errors are plain 400 errors. revoke and describe-view are currently unsupported (422). Transport, 5xx or unknown effects never justify changing the mutation identity. Origin is refused. registered, credential, ready and status answer 200; approval-required and pending answer 202.
+Only enabled with service endpoints; otherwise 404 before all guards. Fresh JSON proof is verified by kind, never by a loopback capability. Account/space mismatch yields a native denied result. Protocol denials echo coordinates and state=denied: 401 unauthenticated/proof-mismatch; 409 conflict or registration/proposal state; 422 bad-request, closure-invalid, registration-too-large, unsupported-runtime or unsupported; 429 resource-exhausted/rate-limited; other authority denials 403. Native envelope/parser errors are plain 400 errors. revoke and describe-view are currently unsupported (422). Transport, 5xx or unknown effects never justify changing the mutation identity. Origin is refused. registered, credential, ready and status answer 200; approval-required and pending answer 202.
 
 ### Parameters
 
@@ -949,6 +951,8 @@ No operation parameters.
 ### Request body
 
 UTF-8 JSON; maximum 2097152 bytes. An Authorization header does not replace the JSON proof.
+
+For `register`, let `C` be the number of submitted cluster digests. The `contractArtifacts` array and the register reply's snapshot array each allow at most `max(65 * C, 2 * C + 512)` entries. The schema allowance covers an input and an output for each of the 128 possible commands, with a root and manifest for each schema. After verifying sign-in and before compiling the contract, the service checks that the encoded broker effect credential for the submitted artifacts fits within 65024 bytes. If it does not fit, the service answers `denied` with the reason `registration-too-large` (422). The refusal writes nothing and does not ask for approval. Include fewer schemas in one registration, or publish the schemas separately and leave them out.
 
 Required: yes.
 
@@ -2193,7 +2197,7 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
     },
     "refusal": {
       "type": "string",
-      "description": "Optional reason of a manager-service-authority 403: scope-missing or instance-owned-by-another. An absent or unknown value means no reason was given."
+      "description": "Optional reason of a manager-service-authority 403: scope-missing, instance-owned-by-another or instance-retired. An absent or unknown value means no reason was given."
     }
   },
   "required": [
@@ -2712,6 +2716,31 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
           "then": {
             "$ref": "#/components/schemas/ManagerAuthorityRequest"
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "manager-retained-agent-validation"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "includeRootExpiresAt": {
+                "type": "boolean",
+                "description": "When true, request the root credential expiry for this exact lifecycle. The Manager must hold the agent and pass retained-agent validation. Omit for compatibility when no expiry is needed."
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "includeRootExpiresAt": false
+            }
+          }
         }
       ],
       "description": "Transport envelope only. Nested native fields and operation-specific constraints are defined by RemoteManagerAuthorityRequest and dispatchManagerAuthorityRequest request union in the linked source; this schema is not a complete native command contract.",
@@ -3126,6 +3155,33 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
               "presenceKeeper"
             ],
             "maxProperties": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "manager-retained-agent-validation"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "authority"
+        ],
+        "properties": {
+          "authority": {
+            "type": "object",
+            "properties": {
+              "rootExpiresAt": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991,
+                "description": "The current root expiry in Unix milliseconds. Returned only on opt-in when available. Omission means the expiry is unknown."
+              }
+            }
           }
         }
       }

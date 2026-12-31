@@ -141,6 +141,7 @@ export function createJcodeEventPlane(opts: {
         },
       )
     : undefined;
+  if (events) agent.eventHolder = events;
 
   /** Close the delta journal and release the WAL directory's lock. */
   const releaseEventFiles = async (): Promise<void> => {

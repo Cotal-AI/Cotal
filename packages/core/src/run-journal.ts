@@ -62,11 +62,12 @@
  * fence that fails open when misconfigured is worse than one coordinate less addressable.
  */
 import { randomBytes } from "node:crypto";
-import { jetstream, jetstreamManager, type ConsumerInfo, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager, type ConsumerInfo, type ConsumerMessages, type JetStreamClient, type JetStreamManager, type JsMsg } from "@nats-io/jetstream";
 import { headers as natsHeaders, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { wfjStreamName, wfjSubject, runJournalConsumerConfig } from "./endpoint-binding.js";
 import { isCasLoss } from "./endpoint-records.js";
 import { isConsumerAlreadyExists, isConsumerNotFound } from "./jetstream-missing.js";
+import { pullWindow } from "./pull-window.js";
 
 /**
  * The successor's first act, and the only record the runtime layer writes that is not a step.
@@ -333,36 +334,53 @@ function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** A stored record this build cannot read: damaged, or written in a format it does not know. */
+export class RunJournalRecordMalformed extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RunJournalRecordMalformed";
+  }
+}
+
 function assertKeys(o: Record<string, unknown>, allowed: readonly string[], what: string): void {
   for (const k of Object.keys(o))
-    if (!allowed.includes(k)) throw new Error(`${what} carries unknown key ${JSON.stringify(k)}`);
+    if (!allowed.includes(k)) throw new RunJournalRecordMalformed(`${what} carries unknown key ${JSON.stringify(k)}`);
+}
+
+/** What a stored message holds, before anything about it is checked. */
+function recordJson(m: JsMsg, subject: string): unknown {
+  try {
+    return m.json();
+  } catch {
+    throw new RunJournalRecordMalformed(`run-journal record on ${subject} at stream sequence ${m.seq} is not JSON`);
+  }
 }
 
 /** Parse one stored record. The envelope is validated; the step's `entry` is passed through. */
 export function parseRunJournalRecord(raw: unknown, subject: string): RunJournalRecord {
-  if (!isObj(raw)) throw new Error(`run-journal record on ${subject} is not an object`);
-  if (raw.v !== 1) throw new Error(`run-journal record on ${subject} has version ${JSON.stringify(raw.v)}, expected 1`);
+  if (!isObj(raw)) throw new RunJournalRecordMalformed(`run-journal record on ${subject} is not an object`);
+  if (raw.v !== 1) throw new RunJournalRecordMalformed(`run-journal record on ${subject} has version ${JSON.stringify(raw.v)}, expected 1`);
   if (typeof raw.run !== "string" || raw.run.length === 0)
-    throw new Error(`run-journal record on ${subject} has no run id`);
-  if (typeof raw.at !== "number") throw new Error(`run-journal record on ${subject} has no timestamp`);
+    throw new RunJournalRecordMalformed(`run-journal record on ${subject} has no run id`);
+  if (typeof raw.at !== "number") throw new RunJournalRecordMalformed(`run-journal record on ${subject} has no timestamp`);
   if (raw.kind === "step") {
     assertKeys(raw, ["v", "kind", "run", "n", "at", "entry"], `run-journal step on ${subject}`);
-    if (!("entry" in raw)) throw new Error(`run-journal step on ${subject} carries no entry`);
+    if (!("entry" in raw)) throw new RunJournalRecordMalformed(`run-journal step on ${subject} carries no entry`);
     if (typeof raw.n !== "number" || !Number.isInteger(raw.n) || raw.n < 0)
-      throw new Error(`run-journal step on ${subject} has no n`);
+      throw new RunJournalRecordMalformed(`run-journal step on ${subject} has no n`);
     return raw as unknown as RunJournalStep;
   }
   if (raw.kind === "activation") {
     assertKeys(raw, ["v", "kind", "run", "n", "holder", "fencingToken", "epoch", "replayedTo", "at"], `run-journal activation on ${subject}`);
     if (typeof raw.holder !== "string" || raw.holder.length === 0)
-      throw new Error(`run-journal activation on ${subject} has no holder`);
+      throw new RunJournalRecordMalformed(`run-journal activation on ${subject} has no holder`);
     for (const k of ["epoch", "replayedTo", "n"] as const)
-      if (typeof raw[k] !== "number") throw new Error(`run-journal activation on ${subject} has no ${k}`);
+      if (typeof raw[k] !== "number") throw new RunJournalRecordMalformed(`run-journal activation on ${subject} has no ${k}`);
     if (typeof raw.fencingToken !== "number" || !Number.isInteger(raw.fencingToken) || raw.fencingToken < 1)
-      throw new Error(`run-journal activation on ${subject} has no fencingToken`);
+      throw new RunJournalRecordMalformed(`run-journal activation on ${subject} has no fencingToken`);
     return raw as unknown as RunJournalActivation;
   }
-  throw new Error(`run-journal record on ${subject} has unknown kind ${JSON.stringify(raw.kind)}`);
+  throw new RunJournalRecordMalformed(`run-journal record on ${subject} has unknown kind ${JSON.stringify(raw.kind)}`);
 }
 
 export interface RunJournalReplay {
@@ -390,9 +408,17 @@ async function dropReplayConsumer(jsm: JetStreamManager, stream: string, durable
   }
 }
 
-/** How long the broker holds a replay's pull open, and the client's grace on top of it. */
+/** How long the broker holds a replay's pull open, and how long a replay waits for its next record. */
 const REPLAY_FETCH_EXPIRES_MS = 15_000;
-const REPLAY_FETCH_GRACE_MS = 5_000;
+const REPLAY_SILENCE_MS = 20_000;
+
+/** How many pulls one replay keeps open, and the bytes each may bring. The broker queues what a pull asks
+ *  for on the connection at once and cuts off a connection that cannot read its queue in time, so a replay
+ *  is bounded by bytes. A record that is larger is pulled alone, and each pull may do that at the same time.
+ *  The client puts at most 100 records on a pull by bytes. A drive reads its journal at every effect, so
+ *  several are open together and a long journal of short records takes few round trips. */
+const REPLAY_PULLS = 4;
+const REPLAY_PULL_BYTES = 1024 * 1024;
 
 /** The replays still queued on one durable name, keyed `<stream>/<durable>`. */
 const replaysOnDurable = new Map<string, Promise<void>>();
@@ -480,11 +506,16 @@ export async function replayRunJournal(
       await dropReplayConsumer(jsm, stream, durable);
       created = await jsm.consumers.add(stream, cfg);
     }
+    let replay: RunJournalReplay;
     try {
-      return await readReplay(js, stream, durable, created, subject, runId);
-    } finally {
-      await dropReplayConsumer(jsm, stream, durable);
+      replay = await readReplay(js, stream, durable, created, subject, runId);
+    } catch (e) {
+      // Why the read failed is the answer, whatever becomes of the consumer.
+      await dropReplayConsumer(jsm, stream, durable).catch(() => {});
+      throw e;
     }
+    await dropReplayConsumer(jsm, stream, durable);
+    return replay;
   });
 }
 
@@ -510,26 +541,80 @@ async function readReplay(
   // The CACHED info from the create, so the count is the one this consumer was born with rather
   // than a second round trip that a concurrent append could have moved under us.
   const pending = (await consumer.info(true)).num_pending;
-  const records: StoredRunJournalRecord[] = [];
-  if (pending === 0) return { records, lastSeq: 0 };
-  const iter = await consumer.fetch({ max_messages: pending, expires: REPLAY_FETCH_EXPIRES_MS });
-  // `expires` is the broker's. The client stops watching for missed heartbeats while its connection
-  // is down, so a fetch that began on a link that then dropped would wait for as long as the outage
-  // lasts. `stop` with an error rejects the loop below; `close` would end it as a short replay.
-  const deadline = setTimeout(
-    () => iter.stop(new TimeoutError()),
-    REPLAY_FETCH_EXPIRES_MS + REPLAY_FETCH_GRACE_MS,
-  );
-  try {
-    for await (const m of iter) {
-      records.push({ seq: m.seq, record: parseRunJournalRecord(m.json(), subject) });
-      m.ack();
-      if (records.length >= pending) break;
+  if (pending === 0) return { records: [], lastSeq: 0 };
+  // By stream position, so a record that the broker delivers again takes its own place and no other.
+  const stored = new Map<number, StoredRunJournalRecord>();
+  // How often the broker had delivered each record when it last came, by stream position.
+  const deliveries = new Map<number, number>();
+  // The delivery numbers that arrived ahead of a missing one, the last number before the first missing one,
+  // and the lowest number that proves a hole in the journal.
+  const arrived = new Set<number>();
+  let through = 0, proof = Infinity;
+  const open = new Set<ConsumerMessages>();
+  // A pull may still be opening when the reading ends, so it is stopped once it is open.
+  let over: { error?: Error } | undefined;
+  const stopAll = (error?: Error) => { over ??= { error }; for (const iter of open) iter.stop(error); };
+  // Only silence ends a read that is not whole, once the broker has said what it delivered or has not
+  // answered. The client stops watching for missed heartbeats while its connection is down, so a pull that
+  // began on a link that then dropped would wait for as long as the outage lasts. The time starts again with
+  // every new record of this read, so a slow link that delivers may take longer, and a run that goes on
+  // appending does not keep a read alive.
+  // Where the broker has nothing left and had made no delivery but those that had come here before it was
+  // asked, a counted record that is not here is gone. The checks below say so, and which one where the records
+  // that were kept show it. A delivery to another reader, or one on its way, leaves it open.
+  // Where a hole is proven all the same, the read says so. Which record is gone may not be known.
+  const silent = async (): Promise<void> => {
+    const had = stored.size, seen = [...deliveries.values()].reduce((sum, times) => sum + times, 0);
+    const info = seen > 0 ? await consumer.info().catch(() => undefined) : undefined;
+    // A record that came meanwhile has started the time again.
+    if (stored.size > had) return;
+    if (info?.num_pending === 0 && info.delivered.consumer_seq === seen) return stopAll();
+    stopAll(proof < Infinity ? new RunJournalReplayIncomplete(runId, pending, stored.size) : new TimeoutError());
+  };
+  const deadline = setTimeout(() => void silent(), REPLAY_SILENCE_MS);
+  const read = async (): Promise<void> => {
+    while (!over) {
+      const mine: ConsumerMessages[] = [];
+      try {
+        const window = pullWindow({ info: undefined }, consumer, Infinity, REPLAY_FETCH_EXPIRES_MS,
+          (iter) => { mine.push(iter); open.add(iter); if (over) iter.stop(over.error); }, REPLAY_PULL_BYTES);
+        for await (const m of window) {
+          m.ack();
+          const delivery = m.info.deliverySequence;
+          deliveries.set(m.seq, Math.max(deliveries.get(m.seq) ?? 0, m.info.deliveryCount));
+          if (delivery <= pending) arrived.add(delivery);
+          while (arrived.delete(through + 1)) through++;
+          if (!stored.has(m.seq)) {
+            const record = parseRunJournalRecord(recordJson(m, subject), subject);
+            // The records that were counted are the first ones the broker delivers, and in a whole journal they
+            // are numbered below the count. One numbered higher that comes later was appended since. One that
+            // comes among the first proves that a record before it is gone. The numbering check below says
+            // which, so the read goes on until every delivery before the proof has arrived. A delivery that
+            // went to another reader comes again under a later number, and then the read has all it counted.
+            // Where deliveries were repeated, the proof can come too late to be told from an append. Then the
+            // read goes on until the silence, and what the broker answers there decides.
+            if (record.n < pending || delivery <= pending) {
+              deadline.refresh();
+              stored.set(m.seq, { seq: m.seq, record });
+              if (record.n >= pending) proof = Math.min(proof, delivery);
+            }
+          }
+          if (stored.size >= pending || through >= proof) return stopAll();
+        }
+      } finally {
+        for (const iter of mine) open.delete(iter);
+      }
     }
+  };
+  try {
+    await Promise.all(Array.from({ length: REPLAY_PULLS }, read));
   } finally {
     clearTimeout(deadline);
+    stopAll();
   }
-  if (records.length !== pending) throw new RunJournalReplayIncomplete(runId, pending, records.length);
+  if (over?.error) throw over.error;
+  // Each record went to one of the pulls, so the order they arrived in is not the order of the journal.
+  const records = [...stored.values()].sort((a, b) => a.seq - b.seq);
   // A count is only self-consistency: it says the consumer delivered what it promised, not that what
   // it promised is the whole run. The CHAIN is the integrity check — every record carries its
   // ordinal, so `records[i].n === i` fails on a short front (a purge that retired the run, a
@@ -541,6 +626,7 @@ async function readReplay(
       throw new RunJournalPrefixTruncated(runId, records[i]!.seq, i, records[i]!.record.n);
     }
   }
+  if (records.length !== pending) throw new RunJournalReplayIncomplete(runId, pending, records.length);
   // The chain proves the records are CONSECUTIVE; it does not prove they start where a run starts.
   // A step numbered 0, or an activation that replayed something, is a journal beginning in the
   // middle of a story with its page numbers rewritten — so the genesis anchor stays alongside it.

@@ -132,19 +132,34 @@ pub fn apply_request(phase: &str, policy: Policy) -> Option<&'static str> {
     match apply_action(phase) { ApplyAction::Install => install_mode(policy), ApplyAction::Nothing => None }
 }
 
-/// Whether Install as administrator starts the administrator install: while the updater's own view says installs are paused,
-/// and while the app cannot read the updater's record. From an unreadable record the app can say neither paused nor not paused,
-/// and the worker, which reads the record as root, decides: if installs are paused, the administrator install ends the pause;
-/// if not, it is the administrator install Update sends while automatic installs are off. Update itself installs only from an
-/// available update, so without this nothing could install from that state. Otherwise the command answers the view and starts
-/// nothing.
+/// Allow the administrator request for a reported pause, an unreadable run result, or an unconfirmed run with an unknown
+/// pause answer. The worker decides whether it can install under its own lock.
 pub fn resolve_starts(view: &UpdateView) -> bool {
-    (view.phase == "unconfirmed" && view.unresolved == Some(true))
-        || (view.phase == "failed" && view.reason.as_deref() == Some("unreadable-result"))
+    view.install_pause == Some("paused")
+        || view.phase == "failed" && view.reason.as_deref() == Some("unreadable-result")
+        || view.phase == "unconfirmed" && view.install_pause == Some("unknown")
+}
+
+pub(crate) fn pause_word(success: bool, output: &[u8]) -> &'static str {
+    if !success { return "unknown"; }
+    match output.strip_suffix(b"\n").unwrap_or(output) {
+        b"clear" => "clear",
+        b"running" => "running",
+        b"paused" => "paused",
+        _ => "unknown",
+    }
 }
 
 /// Why a request to the system updater did not succeed, closed. The window reads only the word it maps to.
-pub enum RequestError { Unpackaged, Unsupported(&'static str), Spawn, Exit, Lost }
+pub enum RequestError { Unpackaged, Unsupported(&'static str), Refused, Spawn, Exit, Lost }
+
+/// How `systemctl start` ended. Status 4 says that the system did not take this start: mostly nobody entered an administrator's
+/// password, or its rules say no. A start that would undo another job of the unit, as during a shutdown, ends the same way (systemd,
+/// `translate_bus_error_to_exit_status` in src/systemctl/systemctl-util.c), so it says nothing about what another run of the unit
+/// changes. Any other failure can have come after the unit started.
+pub fn start_end(code: Option<i32>) -> Result<(), RequestError> {
+    match code { Some(0) => Ok(()), Some(4) => Err(RequestError::Refused), _ => Err(RequestError::Exit) }
+}
 
 const UNSUPPORTED_WORDS: [&str; 6] = ["image-based", "no-systemd", "no-polkit", "no-apt", "no-dnf", "unknown-format"];
 
@@ -153,6 +168,7 @@ pub fn request_word(error: &RequestError) -> String {
     match error {
         RequestError::Unpackaged => "unsupported:unpackaged".into(),
         RequestError::Unsupported(reason) if UNSUPPORTED_WORDS.contains(reason) => format!("unsupported:{reason}"),
+        RequestError::Refused => "request-refused".into(),
         _ => "request-unconfirmed".into(),
     }
 }
@@ -160,6 +176,17 @@ pub fn request_word(error: &RequestError) -> String {
 /// Whether starting this mode may show the session's authorization prompt. Only the modes the polkit rule answers with an
 /// administrator may; every other start keeps refusing to ask.
 pub fn prompts(mode: &str) -> bool { matches!(mode, "admin-install" | "enable" | "disable") }
+
+/// The unit that is started for a mode. The system's question for a password names it, so the modes that ask have a unit whose name says
+/// what happens. That one starts the mode's own unit and waits for its end.
+pub fn unit_to_start(mode: &str) -> String {
+    match mode {
+        "admin-install" => "cotal-install-the-update.service".into(),
+        "enable" => "cotal-turn-on-automatic-updates.service".into(),
+        "disable" => "cotal-turn-off-automatic-updates.service".into(),
+        _ => format!("cotal-package-update@{mode}.service"),
+    }
+}
 
 /// What an explicit apply does, by the phase before it. A version already installed is reported as it is: an update never
 /// relaunches the app.
@@ -189,7 +216,7 @@ fn available_on_disk(current: &str, installed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_action, available_on_disk, check_result, check_skips, apply_request, decide, install_mode, LEGACY_FAILURE_REASONS, policy_word, prompts, request_word, schedule_word, support_word, timer_schedules_updates, Policy, RequestError, Schedule, StatRead, ApplyAction, SystemTime, UpdateView};
+    use super::{apply_action, available_on_disk, check_result, check_skips, apply_request, decide, install_mode, LEGACY_FAILURE_REASONS, policy_word, prompts, request_word, schedule_word, support_word, timer_schedules_updates, unit_to_start, Policy, RequestError, Schedule, StatRead, ApplyAction, SystemTime, UpdateView};
     use crate::update_receipt::Receipt;
 
     #[test]
@@ -409,6 +436,7 @@ mod tests {
         let reasons: Vec<&str> = doc["unsupportedReasons"].as_array().expect("unsupportedReasons").iter().map(|word| word.as_str().expect("a word")).collect();
         let mut cases: Vec<(RequestError, String)> = vec![
             (RequestError::Unpackaged, "unsupported:unpackaged".into()),
+            (RequestError::Refused, "request-refused".into()),
             (RequestError::Spawn, "request-unconfirmed".into()),
             (RequestError::Exit, "request-unconfirmed".into()),
             (RequestError::Lost, "request-unconfirmed".into()),
@@ -420,6 +448,16 @@ mod tests {
             assert_eq!(word, expected);
             assert!(words.contains(&word.as_str()), "{word} is in requestWords");
             assert!(!word.contains(' ') && !word.contains('/') && !word.chars().any(|c| c.is_ascii_digit()), "{word} carries no text, path or code");
+        }
+    }
+
+    /// Only the status that `systemctl` gives for a start the system did not take says that this start did not happen. A failed run,
+    /// a missing unit and an end without a status do not.
+    #[test]
+    fn only_a_start_that_was_not_taken_is_a_refusal() {
+        assert!(super::start_end(Some(0)).is_ok(), "control: the start went through");
+        for (code, word) in [(Some(4), "request-refused"), (Some(1), "request-unconfirmed"), (Some(5), "request-unconfirmed"), (Some(143), "request-unconfirmed"), (None, "request-unconfirmed")] {
+            assert_eq!(super::start_end(code).err().map(|error| request_word(&error)).as_deref(), Some(word), "{code:?}");
         }
     }
 
@@ -475,6 +513,20 @@ mod tests {
             assert_eq!(prompts(mode), administrator.contains(&mode), "{mode}");
         }
         assert!(!prompts("scheduled"), "the timer's unit never prompts");
+    }
+
+    #[test]
+    fn a_start_that_asks_uses_a_unit_with_a_name_a_person_can_read() {
+        for (mode, file) in [
+            ("admin-install", include_str!("../installers/linux-update/cotal-install-the-update.service")),
+            ("enable", include_str!("../installers/linux-update/cotal-turn-on-automatic-updates.service")),
+            ("disable", include_str!("../installers/linux-update/cotal-turn-off-automatic-updates.service")),
+        ] {
+            assert!(prompts(mode) && !unit_to_start(mode).contains('@'), "{mode}");
+            let starts = format!("ExecStart=/usr/bin/systemctl start cotal-package-update@{mode}.service");
+            assert_eq!(file.lines().filter(|line| line.starts_with("Exec")).collect::<Vec<_>>(), [starts.as_str()], "{mode}");
+        }
+        for mode in ["check", "install"] { assert_eq!(unit_to_start(mode), format!("cotal-package-update@{mode}.service")); }
     }
 }
 

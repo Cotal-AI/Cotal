@@ -12,13 +12,6 @@ let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: 
 guard candidates.count == 1 else { fail("expected one running owned app, found \(candidates.count)") }
 let running = candidates[0]
 let pid = running.processIdentifier
-#if DESKTOP_DIAGNOSTICS
-let environment = ProcessInfo.processInfo.environment
-guard operation == "describe" || environment["FIXTURE_APP_PID"] == String(pid),
-      environment["RUNNER_ENVIRONMENT"] == "github-hosted", let temp = environment["RUNNER_TEMP"], temp.hasPrefix("/"),
-      URL(fileURLWithPath: path).resolvingSymlinksInPath().path.hasPrefix(URL(fileURLWithPath: temp).resolvingSymlinksInPath().path + "/")
-else { fail("expected the original disposable picker fixture") }
-#endif
 let app = AXUIElementCreateApplication(pid)
 AXUIElementSetMessagingTimeout(app, 5)
 func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? { var value: CFTypeRef?; return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil }
@@ -104,57 +97,6 @@ case "describe":
 case "text":
     guard CommandLine.arguments.count == 4 else { fail("missing DOM id") }
     output(text(element(CommandLine.arguments[3])))
-#if DESKTOP_DIAGNOSTICS
-case "enabled":
-    guard CommandLine.arguments.count == 4 else { fail("missing DOM id") }
-    guard let enabled = attribute(element(CommandLine.arguments[3]), "AXEnabled") as? Bool else { fail("AXEnabled unavailable") }
-    output(enabled)
-case "open-space-picker":
-    // A synchronous AXPress can wait for the menu to close. Use one owned, hit-tested click.
-    let picker = element("space")
-    guard attribute(picker, "AXEnabled") as? Bool == true else { fail("space picker disabled") }
-    output(clickBounds(picker))
-case "select-research":
-    // WebKit ignores the DOM menu-list popup on macOS. Hit-test the owned AppKit popup,
-    // then use its accessibility children, never a guessed item coordinate.
-    guard let anchor = bounds(element("space")), anchor.height > 0,
-          let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
-    else { fail("space picker bounds unavailable") }
-    var menus: [AXUIElement] = []
-    for window in windows where window[kCGWindowOwnerPID as String] as? pid_t == pid {
-        guard let layer = window[kCGWindowLayer as String] as? Int, layer > 0,
-              let frame = window[kCGWindowBounds as String] as? [String: Any],
-              let rect = CGRect(dictionaryRepresentation: frame as CFDictionary),
-              rect.intersects(anchor.insetBy(dx: 0, dy: -anchor.height)) else { continue }
-        var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(app, Float(rect.midX), Float(rect.midY), &hit) == .success else { continue }
-        for _ in 0..<40 {
-            guard let node = hit else { break }
-            if attribute(node, "AXRole") as? String == "AXMenu" {
-                if !menus.contains(where: { CFEqual($0, node) }) { menus.append(node) }
-                break
-            }
-            guard let parent = attribute(node, "AXParent"), CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
-            hit = (parent as! AXUIElement)
-        }
-    }
-    guard menus.count == 1, let items = attribute(menus[0], "AXChildren") as? [AXUIElement] else { fail("no unique readable space menu") }
-    var choices: [String: Bool] = [:]
-    var target: AXUIElement?
-    for item in items {
-        var owner: pid_t = 0
-        guard AXUIElementGetPid(item, &owner) == .success, owner == pid,
-              attribute(item, "AXRole") as? String == "AXMenuItem",
-              let title = attribute(item, "AXTitle") as? String, ["Choose a space", "Acme team", "Research"].contains(title),
-              choices[title] == nil, let enabled = attribute(item, "AXEnabled") as? Bool else { fail("unexpected or unreadable space option") }
-        choices[title] = enabled
-        if title == "Research" { target = item }
-    }
-    guard choices["Choose a space"] != nil, choices["Acme team"] != true, choices["Research"] == true,
-          let research = target else { fail("space menu did not offer only the new space") }
-    guard AXUIElementPerformAction(research, kAXPressAction as CFString) == .success else { fail("Research selection not confirmed") }
-    output(["pid": pid, "options": choices] as [String: Any])
-#endif
 case "click":
     guard CommandLine.arguments.count == 4 else { fail("missing DOM id") }
     output(press(element(CommandLine.arguments[3])))

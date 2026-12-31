@@ -1,5 +1,12 @@
 import { TimeoutError } from "@nats-io/transport-node";
-import type { EpIssuanceBarrier } from "@cotal-ai/core";
+import type { EndpointFamilyRead, EpIssuanceBarrier } from "@cotal-ai/core";
+
+export function logCredentialHistory({ mode, fromCopy, fromBroker }: EndpointFamilyRead): void {
+  const rows = (n: number) => `${n} ${n === 1 ? "row" : "rows"}`;
+  const source = mode === "copy" ? `${rows(fromCopy)} from this computer's verified copy, ${fromBroker} new from the broker`
+    : `full read, ${rows(fromBroker)} from the broker`;
+  console.error(`manager registration: credential history: ${source}`);
+}
 
 /** The least time between two progress lines of one step. */
 const PROGRESS_INTERVAL_MS = 5_000;

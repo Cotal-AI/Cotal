@@ -258,6 +258,31 @@ test('the stand-in answers a model-catalog probe without writing a launch record
   }
 });
 
+test('the stand-in records a managed launch without a terminal and answers its first two requests', () => {
+  if (process.platform === 'win32') return;
+  const root = mkdtempSync(join(tmpdir(), 'standin-structured-'));
+  try {
+    const standin = buildStandinClaude(join(root, 'bin'), 'linux');
+    const probeLog = join(root, 'probe.log');
+    const mcpCfg = join(root, 'mcp.json');
+    writeFileSync(mcpCfg, JSON.stringify({ mcpServers: {
+      cotal: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+      trustProbe: { command: process.execPath, args: [standin.probeScript, '$TRUST_PROBE_LOG'] },
+    } }));
+    // The argv of a managed launch on Windows (extensions/connector-claude-code/src/structured-transport.ts).
+    const argv = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--permission-mode', EXPECTED_PROJECT_TRUST_OPTION, '--mcp-config', mcpCfg];
+    const env = { ...process.env, TRUST_PROBE_LOG: probeLog, TRUST_MATRIX_ENV: EXPECTED_PROJECT_TRUST_ENV, TRUST_LAUNCH_MODE: 'managed' };
+    const input = ['initialize', 'mcp_status'].map((subtype, id) => `${JSON.stringify({ type: 'control_request', request_id: String(id), request: { subtype } })}\n`).join('');
+    const [first, second] = execFileSync(standin.executable, argv, { env, input, encoding: 'utf8' }).trim().split('\n').map(line => JSON.parse(line).response);
+    assert.equal(first.request_id, '0');
+    assert.equal(first.response.current_permission_mode, EXPECTED_PROJECT_TRUST_OPTION);
+    assert.deepEqual(second.response.mcpServers.find(server => server.name === 'cotal'), { name: 'cotal', status: 'connected' });
+    assert(validProjectTrustLaunchRecord(JSON.parse(readFileSync(probeLog, 'utf8').trim()), 'managed'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('verifyProjectTrustEvidence accepts complete cross-platform evidence and rejects any weakened check', () => {
   for (const platform of ['linux', 'darwin', 'win32']) {
     for (const scenario of ['project-trust-migration', 'project-trust-migration-0.182.1']) {

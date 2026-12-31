@@ -55,16 +55,23 @@ The plane wires live connection eviction for `revoke` over the space's delivery 
 authenticate the operator or owner granter it passes. The stock service does that on
 `POST /service-endpoint-host`: the body is `{ idpToken, request }` with no granter, and the route
 verifies the token and derives the granter. A decision, an `owner-request` revoke, the four
-caller-policy operations and the reads run as the proved owner on either face; `name-bind`, any
-other revoke and the admission operations are the operator's, served on the loopback face under the
+caller-policy operations and the reads run as the proved owner on either face. A host that supports
+name release also accepts `name-release` from an authenticated active space owner. `name-bind`,
+`name-claim-scope`, any other revoke and the admission operations are the operator's, served on the loopback face under the
 exchange capability only, with the proved subject as the audit id (the admission operations have no
 engine handler yet and answer `unsupported`). Mint requestIds unpredictably: they share one
 space-wide namespace. `cotal service-endpoint` drives that route as the signed-in user
 ([docs/cli.mdx](cli-reference.mdx#service-endpoint)). Register admission is reachable only through [the service authority route](embedding-service-access.mdx#authority-routes). `name-bind` needs an operator granter and `expectedRevision: 0`. It creates
 the endpoint's name binding once, with your `claimReference`, and only the identical request recovers
-it; nothing updates, transfers or releases a name. The host checks no domain control, so verify the
-claim, or delegate a namespace you control, before you bind. The host runs over the plane's claim hold, data account and
-actor ledger directory. A restore or missing startup refuses the plane open, which unwinds and
+it. On a host with name release enabled, bind the name before requesting registration.
+Stock auth does not enable name release. A release-capable host also needs authoritative membership
+and audit records and proof that the old binding's credentials, connections and requests are closed.
+It can bind a released name at the released record's revision after a new claim check. A claim scope
+assertion does not grant approval or invocation. An incomplete release stays unbound until those
+proofs are available. When a host enables release support, existing approvals remain valid for their
+recorded binding. An unapproved proposal without a binding must be registered again before it can
+be approved. The host runs over the plane's claim hold, data account and actor ledger directory.
+A stock restore or missing startup refuses the plane open, which unwinds and
 releases the claim. If that unwind cannot close an effect connection, it stops there: the claim
 stays held, the plane's clients, scanners and cleanup timer stay live, and there is no handle to
 retry. Only the process exiting ends them, after which the existing crash reclaim applies. Its discovery connection is an ordinary renewing read-only client: a broker loss

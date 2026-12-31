@@ -151,7 +151,7 @@ export interface FallbackState {
   queuedTurnTierStopped: boolean;
   /** A bridge replacement owns the session; it redrives the durable batch itself. */
   reconnecting: boolean;
-  /** Startup has finished its readiness proof and post-join notice. */
+  /** Startup has finished its readiness proof and joined the mesh. */
   initialized: boolean;
   /** A live Harness client and session id are both held. */
   hasSession: boolean;
@@ -169,6 +169,8 @@ export interface FallbackState {
   consecutiveFailures: number;
   /** The #790 bound itself, passed in so this module owns no copy of it. */
   giveUpAfter: number;
+  /** A failed turn's paced retry is scheduled and starts the next turn. */
+  retryPlanned: boolean;
 }
 
 interface FallbackDecision {
@@ -181,6 +183,7 @@ interface FallbackDecision {
     | "reconnecting"
     | "turn-work"
     | "gave-up"
+    | "retry-planned"
     | "mid-turn-handoff"
     | "soft-interrupt-timed-out"
     | "steer-in-flight"
@@ -206,6 +209,9 @@ export function nextFallbackAction(s: FallbackState): FallbackDecision {
     // The #790 bound. It refuses to re-drive; it does NOT discard. The batch stays un-acked, so it
     // redelivers, and the reported connection state stops calling this seat ready.
     if (s.consecutiveFailures >= s.giveUpAfter) return { action: "wait", reason: "gave-up" };
+    // This loop's timer often fires just before the planned retry. If a turn started here failed too,
+    // the planned one would follow at once and use up a second try.
+    if (s.retryPlanned) return { action: "wait", reason: "retry-planned" };
     return { action: "drive", reason: "turn-work" };
   }
   if (s.unserved <= 0) return { action: "wait", reason: "nothing-owed" };
@@ -221,6 +227,16 @@ export function nextFallbackAction(s: FallbackState): FallbackDecision {
 export function nextFallbackDelay(current: number): number {
   const doubled = current * 2;
   return doubled > FALLBACK_MAX_MS ? FALLBACK_MAX_MS : doubled;
+}
+
+/**
+ * Whether an arriving message starts the pacing over at the first delay, replacing a tick already
+ * scheduled. `nextDelay` is the delay that would follow that tick.
+ *
+ * A pending first tick stays: replacing it on every message would let steady traffic postpone it forever.
+ */
+export function arrivalRestartsPacing(tickPending: boolean, nextDelay: number): boolean {
+  return !tickPending || nextDelay > nextFallbackDelay(FALLBACK_INITIAL_MS);
 }
 
 /**

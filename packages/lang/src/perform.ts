@@ -38,6 +38,8 @@ export interface EffectHost {
   readonly options: RunOptions;
   readonly ceiling: number;
   effectCount: number;
+  /** The reason the host's `beforeEffect` policy gave. It holds for the rest of the activation. */
+  released?: string | undefined;
   readonly kindCounts: Map<EffectKind, number>;
 }
 
@@ -144,6 +146,20 @@ function countEffect(host: EffectHost, verdict: LookupVerdict, kind: EffectKind)
   if (count !== undefined) host.kindCounts.set(kind, count + 1);
 }
 
+/** The reason a host policy gives to release the run before `kind`, or undefined to go on. A policy that
+ *  throws, or answers anything else, gives one too: the fault is the host's, so it must neither let the
+ *  effect through nor reach the program as an error it could catch. */
+export function policyReason(policy: NonNullable<RunOptions["beforeEffect"]>, kind: EffectKind): string | undefined {
+  try {
+    const answer: unknown = policy(kind);
+    if (answer === undefined || typeof answer === "string") return answer;
+    Promise.resolve(answer).catch(() => {}); // a promise's own fault must not end the host process
+    return `the host's beforeEffect policy answered neither a reason nor undefined before \`${kind}\``;
+  } catch (e) {
+    return `the host's beforeEffect policy failed before \`${kind}\`: ${messageOf(e)}`;
+  }
+}
+
 /**
  * Admit one live dispatch: the checks it passes after every replay verdict has been served and
  * before its entry is begun. Every path that dispatches calls this, {@link enterStep} for an effect
@@ -164,9 +180,13 @@ function admitDispatch(host: EffectHost, frame: EffectFrame, verdict: LookupVerd
   // performed; inside the handler would mean settling a failure for work that really happened.
   // Replays are deliberately unaffected: replaying a recorded prefix performs nothing, and a run
   // that stopped mid-journal has to be able to walk back to where it stopped.
-  const stop = host.options.shouldStop?.();
+  const stop = host.released ?? host.options.shouldStop?.();
   if (stop !== undefined) {
     throw new RunReleased(stop);
+  }
+  if (host.options.beforeEffect !== undefined) {
+    host.released = policyReason(host.options.beforeEffect, kind);
+    if (host.released !== undefined) throw new RunReleased(host.released);
   }
 
   countEffect(host, verdict, kind);
@@ -1016,6 +1036,17 @@ function throwIfStackExhausted(settled: readonly PromiseSettledResult<unknown>[]
   if (exhausted !== undefined) throw exhausted.reason as Error;
 }
 
+/** A row the journal could not record ends the run ahead of a branch that was released or held, and
+ *  whichever row was refused first (§7.6, §9.2, §10.5). The error names one row: the end of a step that finished if there is one,
+ *  since nothing else says what it did, then of a cancelled one, which may have started, then of one
+ *  this host refused, then a `pending` row. */
+function throwIfRowRefused(settled: readonly PromiseSettledResult<unknown>[]): void {
+  const refused = settled.flatMap((r) => (r.status === "rejected" && r.reason instanceof JournalAppendRejected ? [r.reason] : []));
+  const ended = (...except: string[]) => refused.find((e) => e.state === "settled" && !except.includes(e.status ?? ""));
+  const row = ended("refused", "cancelled") ?? ended("refused") ?? ended() ?? refused[0];
+  if (row !== undefined) throw row;
+}
+
 export async function runScope(
   host: EffectHost,
   scopeKind: ScopeKind,
@@ -1105,7 +1136,8 @@ export async function runScope(
         // that wrote this journal, so cancelling a sibling would record a consequence of the
         // disagreement on a run the program has no standing to speak for.
         if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {
-          await Promise.allSettled(running);
+          const settled = await Promise.allSettled(running);
+          if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected) throwIfRowRefused(settled);
           throw e;
         }
         // The first rejection cancels the rest, then rethrows. The intent travels WITH the
@@ -1222,17 +1254,17 @@ export async function runScope(
     // decision this driver may keep (its own cell). A HELD run rides the same hoist: the refused
     // step is settled `refused` and heals only when a resume REACHES it, and a resume
     // short-circuits a settled scope, so a race that completed over a held arm would bury the
-    // heal forever. A DIVERGENCE rides it too, and for the run's own sake rather than a step's:
+    // heal forever. It comes after the refused append, whose step is done and has no row to heal
+    // from. A DIVERGENCE rides it too, and for the run's own sake rather than a step's:
     // an arm whose journal lookup refused the program must not be discarded by the tie-break,
     // because the winner scan's `find` below would otherwise drop the losing arm's rejection on
     // the floor and hand the program a value recorded by a run this source no longer is. Measured
     // before this line: a losing arm's divergence, a pure sibling winning, and the run COMPLETED.
-    const refusedAppend = settled.find(
-      (r): r is PromiseRejectedResult =>
-        r.status === "rejected" &&
-        (r.reason instanceof RunHeld || r.reason instanceof JournalAppendRejected || r.reason instanceof RunDivergence),
+    throwIfRowRefused(settled);
+    const heldOrDiverged = settled.find(
+      (r): r is PromiseRejectedResult => r.status === "rejected" && (r.reason instanceof RunHeld || r.reason instanceof RunDivergence),
     );
-    if (refusedAppend !== undefined) throw refusedAppend.reason as Error;
+    if (heldOrDiverged !== undefined) throw heldOrDiverged.reason as Error;
 
     let winnerAt = -1;
     let winnerIndex = -1;
@@ -1340,7 +1372,8 @@ export async function runScope(
       // The same host-side rule as `parallel`: a release, a held run, a refused append, or a
       // divergence cancels nothing.
       if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected || e instanceof RunDivergence || isStackExhaustion(e)) {
-        await Promise.allSettled(launched);
+        const settled = await Promise.allSettled(launched);
+        if (e instanceof RunReleased || e instanceof RunHeld || e instanceof JournalAppendRejected) throwIfRowRefused(settled);
         throw e;
       }
       for (const f of frames) f.signal.cancel("a sibling branch failed");

@@ -6,7 +6,6 @@
  *
  * This suite grades the scan in `ci-suites.mjs`, not a copy of the rule. The positive control
  * appends a suite line onto the real file and asserts the SET of names the scan returns.
- * The required unit job reaches the same scan through `pnpm check:shard-stability`.
  *
  * The committed-list cell always runs. BASE and HEAD select the two revisions. When they are
  * absent the cell is red by name; it is not omitted, and the inventory count does not shrink to
@@ -92,20 +91,24 @@ check(
 
 const COMMITTED_LIST_CELL = "the committed frozen list added no suite names versus base";
 const zero = "0000000000000000000000000000000000000000";
-const base = process.env.BASE;
+const git = (...args: string[]): string => execFileSync("git", ["--no-replace-objects", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 const head = process.env.HEAD;
+let base = process.env.BASE;
+if (head && (base === "" || base === zero)) {
+  // The CI workflow names no commit for a pull request, and a push that creates the branch has none, so the list is
+  // compared with the first parent. A commit that is named and missing from this checkout is not replaced: the cell
+  // below is red and names it.
+  try { base = git("rev-parse", "--verify", `${head}^1`).trim(); console.log(`  .. BASE names no commit, so the list is compared with the first parent ${base}`); }
+  catch { /* no first parent either, so the cell below is red */ }
+}
 if (!base || !head || base === zero || head === zero) {
   check(
     COMMITTED_LIST_CELL,
     false,
-    "BASE and HEAD were unset, so the committed frozen list was not compared",
+    "BASE or HEAD names no commit, so the committed frozen list was not compared",
   );
 } else {
-  const show = (sha: string): string =>
-    execFileSync("git", ["--no-replace-objects", "show", `${sha}:bin/smoke/ci-suites.txt`], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+  const show = (sha: string): string => git("show", `${sha}:bin/smoke/ci-suites.txt`);
   let live: string[] | string;
   try {
     live = addedLegacySuites(show(base), show(head), `ci-suites.txt@${base}`, `ci-suites.txt@${head}`);

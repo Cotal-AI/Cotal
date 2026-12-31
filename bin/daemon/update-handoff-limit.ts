@@ -5,10 +5,6 @@ export const UPDATE_RETRY_SUFFIX = "; retrying automatically";
 /** A macOS or Windows hand-off that outlived its limit: the Linux timeout's words with the shared retry suffix. */
 export const UPDATE_HANDOFF_TIMEOUT = `${linuxUpdateTimeout}${UPDATE_RETRY_SUFFIX}`;
 
-/** What a counted interruption of a Windows hand-off records while its pause stands. The status line
- *  shown during the pause is the shared interrupted sentence; this record adds no instruction. */
-export const UPDATE_HANDOFF_INTERRUPTED = "The last automatic update was interrupted.";
-
 /** The time the automatic updater may run once it is handed to an OS job, the same as the Linux unit's runtime limit. */
 export const UPDATE_HANDOFF_LIMIT_MS = 30 * 60_000;
 

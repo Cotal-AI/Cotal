@@ -133,6 +133,9 @@ check("cotal_inbox, whose args this adapter SUBSTITUTES, refuses the caller's ex
   inboxOut.startsWith("⚠") && Object.keys(IDENTITY_EXTRA).every((k) => inboxOut.includes(k)) &&
     !inboxOut.includes("reached the mesh agent"),
   { inboxOut });
+const bothOut = await dispatch("cotal_inbox", { peek: true, discard: "history" });
+check("cotal_inbox passes every argument it was given on to the shared tool, which refuses these two together",
+  bothOut.includes("peek or discard, not both") && !bothOut.includes("reached the mesh agent"), { bothOut });
 
 console.log(`\n${failures === 0 ? "OPENCODE-TOOL-CLOSED SMOKE OK ✅" : "OPENCODE-TOOL-CLOSED SMOKE FAILED"}  (${failures} failed)`);
 process.exit(failures === 0 ? 0 : 1);

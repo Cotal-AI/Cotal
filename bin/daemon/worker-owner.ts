@@ -16,7 +16,7 @@ import { workerChannel, workerCalls } from "./worker-channel.js";
 import { controls, recover, type Recovery, type RecoveryHost } from "./worker-recovery.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS, DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS, DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, LOGOUT_REVIEW_PROTOCOL, MANAGER_START_ADMISSION_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE, type CancelResult, type DaemonGenerationMeta, type DaemonGenerationState, type DaemonStatus } from "./protocol.js";
-import { ACCOUNT_DISCONNECT_PROTOCOL, REQUEST_DISCONNECT_PROTOCOL, SERVICE_DISCONNECT_REVIEW_PROTOCOL } from "./worker-protocol.js";
+import { ACCOUNT_DISCONNECT_PROTOCOL, DAMAGED_SIGN_IN_PROTOCOL, REQUEST_DISCONNECT_PROTOCOL, SERVICE_DISCONNECT_REVIEW_PROTOCOL, TAKE_BACK_PROTOCOL, endsWithItsRequest } from "./worker-protocol.js";
 import type { DaemonRequestWorker, ServeOptions } from "./server.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
 import { notifySystemd, notifySystemdStartup, workerStartupSilenceMs } from "./systemd-notify.js";
@@ -35,7 +35,7 @@ type Pending = {
   managerStart?: { state: "queued"; deadlinePassed: () => boolean; stopWatchingDisconnect?: () => void } | { state: "admitted" | "expired" | "withdrawn" };
 };
 
-const WORKER_DEADLINE = "the daemon worker did not confirm the request before its deadline";
+const WORKER_DEADLINE = "the background service didn't confirm this in time";
 const MANAGER_START_QUEUE_EXPIRED = "Cotal was still starting up, so the Manager was not started. Try again once Cotal has finished starting.";
 
 type Generation = {
@@ -195,11 +195,11 @@ function resolveWaitingOnPublish(
   return current;
 }
 
-async function retainDaemonRuntime(home: string, logicalEntry: string, sourceEntry = logicalEntry): Promise<string> {
+async function retainDaemonRuntime(home: string, logicalEntry: string, sourceEntry = logicalEntry, appVersion?: string): Promise<string> {
   const source = dirname(dirname(sourceEntry));
   const identity = executionIdentity();
   const retainedPnpmRoot = identity?.loadedEntry === sourceEntry ? identity.retainedPnpmRoot : undefined;
-  const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source, logicalEntry, retainedPnpmRoot, daemonRuntimeNode: identity?.daemonRuntimeNode ?? process.execPath }, execArgv: [] });
+  const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source, logicalEntry, retainedPnpmRoot, daemonRuntimeNode: identity?.daemonRuntimeNode ?? process.execPath, appVersion }, execArgv: [] });
   return new Promise<string>((resolve, reject) => {
     worker.once("message", resolve);
     worker.once("error", reject);
@@ -226,8 +226,8 @@ async function retainedWorkerLaunch(options: Options, generation: Generation, re
   const { machineHome: home, ownerUnit, logicalEntry, opts } = options;
   const existing = executionIdentity();
   const selected = selectExecutionProgram(dirname(dirname(logicalEntry)));
-  const sourceEntry = generation.ticket.version === opts.version && existing ? existing.loadedEntry : join(selected.root, "dist", "cotal.js");
-  const entry = await retainDaemonRuntime(home, logicalEntry, sourceEntry);
+  const own = generation.ticket.version === opts.version ? existing : undefined;
+  const entry = await retainDaemonRuntime(home, logicalEntry, own ? own.loadedEntry : join(selected.root, "dist", "cotal.js"), own ? undefined : generation.ticket.version);
   retained();
   if (!generation.failed) return;
   await linuxDaemonWorkerHost.launch(generation.ticket.unit, ownerUnit, {
@@ -344,6 +344,10 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
   return (request: Parameters<DaemonRequestWorker["handle"]>[0], connection: Parameters<DaemonRequestWorker["handle"]>[1]) => {
     const peer = active();
     const switchingWriter = fenced();
+    if (peer && peer.version < DAMAGED_SIGN_IN_PROTOCOL && request.op === "logout" && request.deleteDamagedSession !== undefined) {
+      void connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "UNKNOWN_FIELD", message: "the background service does not support damaged sign-in deletion" } });
+      return;
+    }
     if (peer && ((peer.version < SERVICE_DISCONNECT_REVIEW_PROTOCOL && (request.op === "service-disconnect-review" || request.op === "service-disconnect"))
       || (peer.version < ACCOUNT_DISCONNECT_PROTOCOL && request.op === "service-disconnect" && request.provider !== undefined))) {
       void connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "UNKNOWN_OP", outcome: "refused", message: DISCONNECT_REVIEW_OLD_SERVICE } });
@@ -352,6 +356,10 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
     if (peer && peer.version < LOGOUT_REVIEW_PROTOCOL && (request.op === "logout-review"
       || (request.op === "logout" && (request.stopAgents !== undefined || request.reviewed !== undefined || request.fixPermissions !== undefined)))) {
       void connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "UNKNOWN_OP", message: "the background service does not support sign-out reviews" } });
+      return;
+    }
+    if (peer && peer.version < TAKE_BACK_PROTOCOL && request.op === "space-intent" && request.undoes !== undefined) {
+      void connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "UNKNOWN_OP", outcome: "refused", message: "the background service can't take back that a space was turned on" } });
       return;
     }
     if (request.op === "login-cancel") {
@@ -387,7 +395,7 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
     const login = request.op === "login-start";
     const waitForAdmission = request.op === "manager-start" && peer.version >= MANAGER_START_ADMISSION_PROTOCOL;
     const admissionDeadline = waitForAdmission ? monotonicNow() + DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS : undefined;
-    const timeout = login ? 20 * 60_000 : request.op === "agent-app-sign-in" || request.op === "agent-app-setup" || request.op === "agent-app-update" || request.op === "agent-app-remove"
+    const timeout = login ? 20 * 60_000 : request.op === "agent-app-sign-in" || request.op === "agent-app-setup" || request.op === "agent-app-update" || request.op === "agent-app-remove" || request.op === "agent-app-sign-out"
       ? AGENT_APP_SIGN_IN_TIMEOUT_MS + DAEMON_WORKER_CALL_TIMEOUT_MS : DAEMON_WORKER_CALL_TIMEOUT_MS;
     const settled = new Promise<void>(resolve => peer.pending.set(id, { requestId: request.id, connection, resolve,
       ...(request.op === "status" ? { statusOnDisconnect: status } : {}),
@@ -401,7 +409,7 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
       queued.stopWatchingDisconnect = connection.disconnect.watch(() => withdrawManagerStart(peer, id));
     }
     if (!peer.channel.send({ kind: "request", version: peer.version, id, request, restartOwner: owner })) finish(peer, id, "the daemon worker channel closed");
-    else if (request.op === "agent-app-sign-in") watchRequestDisconnect(peer, id);
+    else if (endsWithItsRequest(request)) watchRequestDisconnect(peer, id);
   };
 }
 
@@ -504,7 +512,8 @@ function ownerCalls({ machineHome, services, stopAllowed, relay, writer, initial
     if (method === "initialized") return initialized(peer);
     if (method === "owned") {
       const owner = await stopAllowed?.();
-      return owner === true || (typeof owner === "object" && owner.state === "owned");
+      // A worker of an earlier version reads everything but `true` as a no.
+      return typeof owner === "object" ? owner.state === "unknown" ? "unknown" : owner.state === "owned" : owner === true;
     }
     if (method === "manager") {
       const [, slug, launch, frame] = args;
@@ -537,14 +546,14 @@ function retirePeer(peer: Peer, generations: Map<string, Generation>, retiring: 
   }
 }
 
-async function closeWorkers(retiring: Set<Peer>, generations: Map<string, Generation>, retain: () => boolean, paths: DaemonPaths, committed = false): Promise<void> {
+async function closeWorkers(retiring: Set<Peer>, generations: Map<string, Generation>, retain: () => boolean, paths: DaemonPaths, committed = false, requested?: boolean): Promise<void> {
   const retiringStops = [...retiring].map(peer => {
     peer.channel.close();
     return linuxDaemonWorkerHost.stop(peer.generation.ticket.unit, workerEnvironmentFolder(paths));
   });
   const stops = [...generations.values()].map(async generation => {
     const peer = generation.current;
-    if (peer) { await peer.calls.call("close", [retain()]).catch(() => {}); peer.channel.close(); }
+    if (peer) { await peer.calls.call("close", [retain(), requested ?? null]).catch(() => {}); peer.channel.close(); }
     await linuxDaemonWorkerHost.stop(generation.ticket.unit, workerEnvironmentFolder(paths));
   });
   if (!committed) void Promise.allSettled(retiringStops);
@@ -611,11 +620,11 @@ function ownerLifecycle(deps: {
       });
     },
     settled: () => activateTask,
-    async close(retain, committed) {
+    async close(retain, committed, requested) {
       markClosed();
       for (const generation of generations.values()) generation.failed?.(new Error("The daemon owner is stopping"));
       await getReplacement()?.catch(() => {});
-      await closeWorkers(retiring, generations, retain, opts.paths, committed);
+      await closeWorkers(retiring, generations, retain, opts.paths, committed, requested);
       for (const socket of sockets) socket.destroy();
       closeListener();
       reapUnixManagerSocket(path);

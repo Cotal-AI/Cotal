@@ -7,7 +7,8 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -55,7 +56,7 @@ async function queueAfterRefusedInitialize(): Promise<void> {
 const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
 const first = !existsSync('started');
-writeFileSync('started', '');
+writeFileSync('started', process.argv.slice(2).join(' '));
 let initialized = false;
 const failedReads = new Set();
 const queued = [];
@@ -69,6 +70,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (method === 'thread/read') return reply({ result: { thread: { id: params.threadId, cwd: process.cwd() } } });
   if (method === 'thread/queue/list') {
     if (params.threadId === 'missing-queue') return reply({ error: { code: -32601, message: 'fixture private text' } });
+    // What Codex 0.144.0 answers.
+    if (params.threadId === 'older-codex') return reply({ error: { code: -32600, message: 'Invalid request: unknown variant \`thread/queue/list\`, expected one of \`initialize\`, \`thread/start\`' } });
+    if (params.threadId === 'other-invalid') return reply({ error: { code: -32600, message: 'Invalid request: unknown variant \`nothing\`, expected one of \`asc\`, \`desc\`' } });
     if (['retry-queue', 'retry-wake'].includes(params.threadId) && !failedReads.has(params.threadId)) {
       failedReads.add(params.threadId);
       return reply({ error: { code: -32603, message: 'fixture private text' } });
@@ -94,6 +98,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     console.log("  ✓ a refused initialize is reported without copying Codex's error text");
     const read = await controller.read("fixture-thread").catch(() => undefined);
     assert.equal(read?.id, "fixture-thread", "a later thread read starts a fresh controller after a refused initialize");
+    assert.equal(readFileSync(join(root, "started"), "utf8"), "-c features.plugins=false");
+    console.log("  ✓ the controller's server runs with plugins off, so it updates none that the person's Codex has loaded");
     await controller.supported("fixture-thread");
     assert.equal(await controller.offer("fixture-thread", "cotal-wake-fixture-", "fixture notice"), true);
     assert.equal(await controller.offer("fixture-thread", "cotal-wake-fixture-", "fixture notice"), false);
@@ -101,7 +107,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     await assert.rejects(controller.supported("missing-queue"), {
       message: "this Codex cannot queue a turn for this conversation; update Codex to a release with thread/queue/add",
     });
-    console.log("  ✓ a missing queue method still asks for an upgrade");
+    await assert.rejects(controller.supported("older-codex"), {
+      message: "this Codex cannot queue a turn for this conversation; update Codex to a release with thread/queue/add",
+    }, "a Codex from before the queue must ask for an update");
+    await assert.rejects(controller.supported("other-invalid"), {
+      message: "Codex could not read this conversation's queue; retry cotal_connect in the same conversation",
+    }, "another refused request must not ask for an update");
+    console.log("  ✓ a missing queue method asks for an update, in the words of a newer and an older Codex");
     await assert.rejects(controller.supported("retry-queue"), {
       message: "Codex could not read this conversation's queue; retry cotal_connect in the same conversation",
     }, "a failed queue read must not ask for a Codex upgrade");
@@ -157,6 +169,8 @@ try {
   await queueAfterRefusedInitialize();
   checks += 6;
 } finally {
-  rmSync(root, { recursive: true, force: true });
+  // Windows keeps the folder until the controller's stopped process, which ran in it, is gone. Node 22's rmSync does
+  // not retry a busy folder, whatever maxRetries says.
+  await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 }
 console.log(`codex-parent-binary smoke: ${checks} passed`);

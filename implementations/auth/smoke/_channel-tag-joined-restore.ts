@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import { liveFloor, recoverChannelTagEntries, type RegistrationSnapshot } from "../src/channel-tag-store.js";
-import { decide, fixture, openConnection, person, pin, policyModule, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, oneEndRetainedBytes, openConnection, person, pin, policyModule, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
@@ -304,7 +304,7 @@ async function outsideSuffixRestored() {
 }
 
 async function lostRecoveryAck(broker: HostedAuthFixture, account: HostedAuthAccount, lost: "recovery" | "terminal") {
-  for (const limit of [{ maxRetainedMessages: 9 }, { maxRetainedBytes: 66000 }]) {
+  for (const limit of [{ maxRetainedMessages: 10 }, { maxRetainedBytes: oneEndRetainedBytes(account.space, 66_000, 8192) }]) {
     const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
     try {
       const original = await f.register();
@@ -345,7 +345,7 @@ async function lostRecoveryAck(broker: HostedAuthFixture, account: HostedAuthAcc
 }
 
 async function sharedBerth(broker: HostedAuthFixture, account: HostedAuthAccount, expired: boolean) {
-  const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 9 });
+  const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 10 });
   try {
     assert(policyModule);
     const original = await f.register();

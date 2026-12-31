@@ -1,10 +1,10 @@
 /**
  * The Claude Code seat's commands on its `agent` endpoint (SPEC 13.22). The plugin's command mod
  * (`hooks/commands.js`) lists, runs and interrupts inside Claude Code, and the seat's command socket
- * (`command-feed.ts`) carries each request to it. It also switches the model of later turns
- * (`model-switch.ts`) and hands an owner's words to the turn that is running (`steer.ts`). The mod
- * lists only what may run remotely, and
- * Claude's list does not say which entries are skills, so every entry is a `command`.
+ * (`command-feed.ts`) carries each request to it. It switches the model from the next main request,
+ * including during a running turn (`model-switch.ts`), and hands the owner's words to that turn
+ * (`steer.ts`). The mod lists only what may run remotely. Claude's list does not say which entries
+ * are skills, so every entry is a `command`.
  */
 import { CommandRefused, turnImagesPrompt, type AgentTurn, type AgentUsage, type CommandDispatcher, type McpDispatcher, type MeshAgent, type NativeDispatcher, type TurnImageStore } from "@cotal-ai/connector-core";
 import type { CommandEntry, ModelChoice } from "@cotal-ai/core";
@@ -29,6 +29,7 @@ const NO_FEED =
   "this session's MCP server serves no command socket, because the host that runs it named no Claude Code process for it";
 
 interface ClaudeCommandsOptions {
+  settleSkills?: () => Promise<void> | undefined;
   /** The seat's command socket, read at each call because it opens after the agent that owns the
    *  dispatcher. Undefined when the session names no Claude Code process. */
   feed(): CommandFeed | undefined;
@@ -133,6 +134,7 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
     ...(o.imageStore ? { turnImages: o.imageStore } : {}),
     ...(o.native ? { native: o.native } : {}),
     ...(o.mcp ? { mcp: o.mcp } : {}),
+    ...(o.settleSkills ? { prepare: o.settleSkills } : {}),
     async turn({ text, images }: AgentTurn) {
       const feed = served();
       const late = `Claude Code did not take the prompt within ${bounds.runMs / 1000} s. A panel or dialog open at the seat holds it until someone there closes it, so it may still run`;
@@ -152,10 +154,21 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
     },
     usage: readUsage,
     ...(o.models ? {
-      setModel: (model: string | undefined, variant: string | undefined) => switchClaudeModel(o.models!, model, variant, async (ask) => {
-        const late = `the command mod did not take the switch within ${bounds.interruptMs / 1000} s`;
-        return expect(await within(served().request(ask), bounds.interruptMs, late), "model");
-      }),
+      setModel: async (model: string | undefined, variant: string | undefined) => {
+        const request = { model: model ?? null, variant: variant ?? null };
+        const report = (answer: unknown) => o.warn(`${new Date().toISOString()} model switch ${JSON.stringify({ request, answer })}`);
+        try {
+          const taken = await switchClaudeModel(o.models!, model, variant, async (ask) => {
+            const late = `the command mod did not take the switch within ${bounds.interruptMs / 1000} s`;
+            return expect(await within(served().request(ask), bounds.interruptMs, late), "model");
+          });
+          report({ outcome: "taken", ...taken });
+          return taken;
+        } catch (error) {
+          report(error instanceof CommandRefused ? { outcome: "refused", code: error.code } : { outcome: "unknown" });
+          throw error;
+        }
+      },
       // The models and efforts `claude` lists for the seat's login: what /model and /effort offer, and
       // the list a switch is checked against.
       listModelChoices: async (signal: AbortSignal): Promise<ModelChoice[]> => {

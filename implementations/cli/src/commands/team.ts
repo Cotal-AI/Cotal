@@ -1,13 +1,13 @@
 import { basename, join, resolve } from "node:path";
 import { CotalEndpoint, DEFAULT_SERVER, isReachable, realDirNoSymlink, subjectMatches, durableCovers, type ChannelDefaults, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
-import { assertSingleSpaceBroker, recordOperationSpace, authDir, CommandFailure, oneLine, credentialRefusalMessage, brokerAddressForDisplay, canonicalRoot, codeSpan, connectOrThrow, findCotalRoot, findMesh, findPreparedSpace, preparedSpaceAt, jsonFlag, loadMeshes, localMeshesForRoot, nearbyMeshManifest, plainFlag, presentationOf, readMaintenanceJournal, shellPath, spaceFlag, userViewAuth, writeResult, type Report } from "@cotal-ai/workspace";
+import { assertSingleSpaceBroker, recordOperationSpace, authDir, CommandFailure, oneLine, credentialRefusalMessage, brokerAddressForDisplay, canonicalRoot, codeSpan, connectOrThrow, findCotalRoot, findMesh, findPreparedSpace, preparedSpaceAt, jsonFlag, loadMeshes, localMeshesForRoot, nearbyMeshManifest, plainFlag, presentationOf, readMaintenanceJournal, readTeamStartRefusals, teamStartsPath, shellPath, spaceFlag, userViewAuth, writeResult, type Report, type TeamStartRefusal } from "@cotal-ai/workspace";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { targetWords } from "../lib/confirmation-required.js";
 import { displayCmd } from "../lib/self-exec.js";
 import { personaCatalog, type PersonaCatalog } from "../lib/persona-files.js";
 import { formatIssue, loadManifest, manifestPathFailure, ManifestError, type PreparedManifest } from "../lib/manifest/index.js";
 import { findLedgerByRun, listLedgerFiles, type MeshLedger } from "../lib/manifest/ledger.js";
-import { findFreshTeamAttempt, findFreshTeamSummary, freshTeamAttemptSettled, freshTeamSummaryRecordedElsewhere, listFreshTeamAttempts, listFreshTeamSummaries, type FreshTeamSummary } from "../lib/team-fresh.js";
+import { findFreshTeamAttempt, findFreshTeamSummary, findLeftAgents, freshTeamAgentsEnded, freshTeamAttemptSettled, freshTeamSummaryRecordedElsewhere, leftAgentText, listFreshTeamAttempts, listFreshTeamSummaries, type FreshTeamSummary } from "../lib/team-fresh.js";
 import { additiveTeamRecordedState, findAdditiveTeamAttempt, listAdditiveTeamAttempts, removedAdditiveDeploymentIds, retainedAdditiveTeamAttempts, stoppedAttemptEffects, type AdditiveTeamAttempt } from "../lib/team-additive-attempt.js";
 import { completedFlagValue, positionalsForCompletion } from "../lib/completion.js";
 import { cardsWithoutLiveDelivery, inspectTeamDeployment, invalidTeamChannelCards, liveDeliveryRemedy, readOwnedChannelRevisions, stoppedTeamDeploy } from "../lib/team-deploy-inspection.js";
@@ -26,7 +26,7 @@ export const teamFlags = [spaceFlag, jsonFlag, plainFlag,
   { name: "runtime", type: "string", value: "<name>", description: "deploy: require the selected manager's native runtime; channel-only apply refuses it" },
   { name: "allow-stale", type: "string", value: "<names>", description: "retained agents: keep named stale agents on their old policy without restarting; new/channel-only apply refuses it" },
   { name: "foreground", type: "boolean", description: "boot: hold the booted stack's lifetime in this terminal; Ctrl-C runs the guarded whole-stack stop" },
-  { name: "yes", short: "y", type: "boolean", description: "remove: confirm recorded static agent retirement and unchanged channel-card removal, or record observed outcomes of an unsettled removal; not accepted with a preview" },
+  { name: "yes", short: "y", type: "boolean", description: "boot: start a team that ran here before without asking, also when its file changed; remove: confirm recorded static agent retirement and unchanged channel-card removal, or record observed outcomes of an unsettled removal; not accepted with a preview" },
 ] as const satisfies readonly FlagSpec[];
 
 export type TeamValues = FlagValues<typeof teamFlags>;
@@ -65,7 +65,7 @@ export function validateTeamArguments(args: ParsedArgs): void {
   presentationOf(args.values);
   const [mode = "list", subject, ...extra] = args.positionals;
   if (!["list", "show", "check", "boot", "deploy", "remove"].includes(mode) || extra.length || (mode === "list" ? subject !== undefined : !subject?.trim()))
-    throw new CommandFailure("refused", "USAGE_INVALID", "use team, team show <deployment-id>, team check <file> [--graph], team boot <file> [--dry-run], team deploy <file> [--dry-run], or team remove <deployment-id> [--dry-run] [--yes]");
+    throw new CommandFailure("refused", "USAGE_INVALID", "use team, team show <deployment-id>, team check <file> [--graph], team boot <file> [--dry-run] [--yes], team deploy <file> [--dry-run], or team remove <deployment-id> [--dry-run] [--yes]");
   if (mode !== "check" && args.values.graph) throw new CommandFailure("refused", "USAGE_INVALID", "--graph belongs to team check");
   if (!["boot", "deploy", "remove"].includes(mode) && args.values["dry-run"] !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "--dry-run belongs to team boot, deploy or remove in this source");
   if (mode !== "deploy" && (args.values.runtime !== undefined || args.values["allow-stale"] !== undefined)) throw new CommandFailure("refused", "USAGE_INVALID", "--runtime and --allow-stale belong to team deploy");
@@ -73,7 +73,7 @@ export function validateTeamArguments(args: ParsedArgs): void {
   if (mode === "deploy" && args.values["dry-run"] === true && args.values["allow-stale"] !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "--allow-stale is apply-only and cannot be validated by a declaration-only preview");
   if (mode !== "boot" && args.values.foreground !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "--foreground belongs to team boot");
   if (mode === "boot" && args.values["dry-run"] !== true && args.values.foreground === true && (args.values.json === true || args.values.plain === true)) throw new CommandFailure("refused", "USAGE_INVALID", "a foreground team boot keeps terminal custody and cannot produce a finite JSON or plain receipt");
-  if ((mode !== "remove" && args.values.yes !== undefined) || (mode === "remove" && args.values["dry-run"] === true && args.values.yes === true)) throw new CommandFailure("refused", "USAGE_INVALID", "--yes belongs only to a real guarded team removal, not a read or dry-run");
+  if ((mode !== "remove" && mode !== "boot" && args.values.yes !== undefined) || (args.values["dry-run"] === true && args.values.yes === true)) throw new CommandFailure("refused", "USAGE_INVALID", "--yes belongs only to a real team boot or guarded team removal, not a read or dry-run");
   if (mode === "remove" && !/^[a-f0-9]{16}$/.test(subject!)) throw new CommandFailure("refused", "USAGE_INVALID", "team remove requires the complete recorded 16-character deployment ID, not a manifest path or prefix");
   if (mode === "show" && !/^[A-Za-z0-9_-]+$/.test(subject!)) throw new CommandFailure("refused", "USAGE_INVALID", "use the full recorded deployment ID, not a manifest path");
 }
@@ -149,6 +149,18 @@ function freshRecorded(summary: FreshTeamSummary) {
     nextAction: "inspect-selected-stack" as const };
 }
 
+/** The agents that the Manager of this boot did not start, with its last answer to each. Null when that record can't be read. */
+function freshNotStarted(root: string, deploymentId: string): TeamStartRefusal[] | null {
+  try { return readTeamStartRefusals(root, deploymentId); } catch { return null; }
+}
+
+function notStartedView(rows: TeamStartRefusal[] | null): Report["sections"] {
+  return !rows?.length ? [] : [{ title: "Not started", blocks: [
+    { kind: "lines", lines: rows.slice(0, 100).map((row) => `${oneLine(row.name)} at ${oneLine(row.at)}: ${oneLine(row.reason)}`) },
+    { kind: "lines", lines: [{ text: "These are the manager's last answers when it started this team. An agent that runs from another start stays in this list.", tone: "hint" }] },
+  ] }];
+}
+
 export async function team(args: ParsedArgs): Promise<void> {
   validateTeamArguments(args);
   const values = args.values as TeamValues;
@@ -182,19 +194,21 @@ export async function team(args: ParsedArgs): Promise<void> {
       try { ledgers = listLedgerFiles(catalog.root); }
       catch { throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the additive ledger directory could not be safely read; the fresh run ID was not treated as unique"); }
       if (ledgers.valid.some(({ ledger }) => ledger.runId === subject) || ledgers.refused.some(({ path }) => basename(path) === `${subject}.json`)) throw new CommandFailure("refused", "CONFLICT", "fresh and additive records claim the same deployment ID; neither was used as teardown authority");
-      const row = freshRecorded(summary);
+      const notStarted = freshNotStarted(catalog.root, subject!), row = { ...freshRecorded(summary), notStarted };
       writeResult(presentationOf(values), { command: "team", target: { space: row.space, root: row.root, deploymentId: row.deploymentId }, result: row,
-        ...(row.recordedState !== "broker-boot-returned" ? { completeness: "partial" as const } : {}) }, (data): Report => ({ sections: [
+        ...(notStarted === null ? { partial: { message: "The record of the agents that the manager did not start could not be read, so none of them is named here." }, warnings: [{ code: "DEPLOYMENT_RECORD_UNREADABLE", message: "A local deployment record could not be read or validated; it was not reset.", target: { path: teamStartsPath(row.root, row.deploymentId) } }] } : {}),
+        ...(row.recordedState !== "broker-boot-returned" || notStarted === null ? { completeness: "partial" as const } : {}) }, (data): Report => ({ sections: [
         { title: "Recorded fresh boot", blocks: [{ kind: "fields", rows: [["Deployment", data.deploymentId], ["Kind", teamText(data.kind)], ["Space", data.space], ["Root", data.root], ["Initial broker PID", data.brokerPid === null ? "not recorded" : String(data.brokerPid)], ["Auth mode", authModeText(data.authMode)], ["Recorded state", teamText(data.recordedState)], ["Next action", teamText(data.nextAction)], ["Manager requested", data.managerRequested ? "yes" : "no (broker-only)"], ["Control-plane ensure", data.controlPlaneReturned ? "returned" : "did not confirm return"], ["Auth-service command", data.authServiceReturned ? "returned or not required" : "did not confirm return"], ["Delivery responder", data.deliveryResponder.replaceAll("-", " ")], ["Requested agent readiness", "not checked"], ["Live state", "not checked"], ["Source context", data.manifestPath]] }] },
         { title: "Declared at boot", blocks: [
           { kind: "fields", rows: [["Requested agents", String(data.agents.length)], ["Declared channels", String(data.channels.length)]] },
-          { kind: "lines", lines: data.agents.length ? data.agents.slice(0, 100).map((agent) => `requested agent ${agent.requested} (allocation not checked)`) : ["No agents requested in this fresh boot."] },
+          { kind: "lines", lines: data.agents.length ? data.agents.slice(0, 100).map((agent) => `requested agent ${agent.requested} (${data.notStarted?.some((row) => row.name === agent.requested) ? "not started" : "allocation not checked"})`) : ["No agents requested in this fresh boot."] },
           { kind: "lines", lines: data.channels.length ? data.channels.slice(0, 100).map((channel) => `declared #${channel}`) : ["No channels declared in this fresh boot."] },
           ...((data.agents.length > 100 || data.channels.length > 100) ? [{ kind: "lines" as const, lines: ["Additional declared names are not shown; JSON retains the full summary."] }] : []),
           { kind: "lines", lines: [{ text: "The requested agent names are not allocated identities. A returned boot command does not prove current broker health, agent joins or retained ownership.", tone: "hint" }] },
         ] },
         ...(data.recordedState !== "broker-boot-returned" ? [{ blocks: [{ kind: "lines" as const, lines: ["The fresh boot summary did not verify every returned startup component, or predates delivery-responder observation; this record proves no current ownership."] }] }] : []),
-        { title: "Next", blocks: [{ kind: "commands", items: [{ command: `cotal down --space ${data.space} --dry-run`, description: "Preview the guarded whole-stack stop" }] }, { kind: "lines", lines: ["The launch summary is not stop authority; stop the stack with `cotal down`."] }] },
+        ...notStartedView(data.notStarted),
+        { title: "Next", blocks: [{ kind: "commands", items: [...(data.notStarted?.length ? [{ command: `cotal ps --space ${data.space}`, description: "List the agents that run now" }] : []), { command: `cotal down --space ${data.space} --dry-run`, description: "Preview the guarded whole-stack stop" }] }, { kind: "lines", lines: ["The launch summary is not stop authority; stop the stack with `cotal down`."] }] },
       ] }));
       return;
     }
@@ -584,7 +598,7 @@ async function bootTeam(file: string, values: TeamValues): Promise<void> {
   };
   process.chdir(selected);
   try {
-    await controllerTeamBoot({ file: path, space, transport: recordedBrokerTransport(selected), foreground, presentation, retry });
+    await controllerTeamBoot({ file: path, space, transport: recordedBrokerTransport(selected), foreground, presentation, yes: values.yes === true, retry });
   } finally { process.chdir(previous); }
 }
 
@@ -602,7 +616,7 @@ async function previewBoot(file: string, values: TeamValues): Promise<void> {
   let serviceCensus: ReturnType<typeof readLocalServiceCensus>;
   let additiveRecords: ReturnType<typeof listLedgerFiles>, additiveAttempts: ReturnType<typeof listAdditiveTeamAttempts>;
   let bootAttempts: ReturnType<typeof listFreshTeamAttempts>;
-  let bootSummaries: ReturnType<typeof listFreshTeamSummaries>;
+  let bootSummaries: ReturnType<typeof listFreshTeamSummaries>, leftAgents: ReturnType<typeof findLeftAgents>;
   try {
     const controlDir = realDirNoSymlink(root, ".cotal") ? "real" as const : "absent" as const;
     if (controlDir === "real") assertSingleSpaceBroker(authDir(root), "team boot preview");
@@ -620,6 +634,7 @@ async function previewBoot(file: string, values: TeamValues): Promise<void> {
     additiveAttempts = controlDir === "real" ? listAdditiveTeamAttempts(root) : { valid: [], steps: [], agentSteps: [], returned: [], stopped: [], refused: [] };
     bootAttempts = controlDir === "real" ? listFreshTeamAttempts(root) : { valid: [], refused: [] };
     bootSummaries = controlDir === "real" ? listFreshTeamSummaries(root) : { valid: [], refused: [], elsewhere: [] };
+    leftAgents = controlDir === "real" ? findLeftAgents(root, space) : [];
   } catch (error) {
     if (error instanceof CommandFailure) throw error;
     throw new CommandFailure("refused", "CONFLICT", "the boot root's control directory, tenant inventory, maintenance state, additive ledgers, process records or selected-space service records could not be read safely; no startup eligibility was inferred", { target: { space, root } });
@@ -641,11 +656,14 @@ async function previewBoot(file: string, values: TeamValues): Promise<void> {
   const folderSpaces = waiting || local ? [] : [...new Set([...localState.recordedSpaces, ...(localState.controlDir === "real" ? [preparedSpaceAt(root)?.space] : [])])].filter((name): name is string => name !== undefined && name !== space).sort();
   const blockingAdditiveAttempts = retainedAdditiveTeamAttempts(additiveAttempts);
   let priorBootBlocker: string | undefined;
-  if ((waiting || local) && (bootAttempts.valid.length || bootSummaries.valid.length)) {
+  if ((waiting || local) && bootAttempts.valid.length) {
     try {
       const stack = readStackJournal(root)?.journal;
-      if (stack?.space === space && stack.operation.kind === "down" && stack.operation.phase === "completed")
-        priorBootBlocker = "This stopped root records an earlier team boot. It blocks another team boot even when its summary matches.";
+      const last = bootAttempts.valid.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);
+      if (stack?.space === space && stack.operation.kind === "down" && stack.operation.phase === "completed") {
+        if (!freshTeamAgentsEnded(root, stack.operation)) priorBootBlocker = "This stopped root records an earlier team boot, and nothing shows that the last stop ended its agents. That blocks another team boot even when its summary matches.";
+        else if (last?.manifestPath !== path) priorBootBlocker = "This stopped root records an earlier team boot of another file. That blocks a boot of this one.";
+      }
     } catch { /* This advisory check cannot establish a completed stop from an unreadable journal. */ }
   }
   const presentation = presentationOf(values);
@@ -671,6 +689,7 @@ async function previewBoot(file: string, values: TeamValues): Promise<void> {
     nativePreflight: "local-read-and-credless-probe-only", openDurableUnsupported: openDurable, effectAttempted: false, persisted: false };
   writeResult(presentation, { command: "team boot", target: { space, root, path }, result, completeness: "partial", warnings: [
     ...(priorBootBlocker && presentation === "json" ? [{ code: "LIFECYCLE_BLOCKED", target: { space, root }, message: priorBootBlocker }] : []),
+    ...leftAgents.map((agent) => ({ code: "AGENT_MAY_STILL_RUN", target: { space, agent: agent.name, path: agent.path }, message: leftAgentText(agent) })),
     ...prepared.warnings.map((warning) => ({ code: "MANIFEST_WARNING", target: { agent: warning.agent }, message: warning.message })), ...(openDurable ? [{ code: "OPEN_DURABLE_UNSUPPORTED", target: { space }, message: "The open manifest declares durable delivery, but its broker has no delivery daemon; fresh apply refuses before writing." }] : []), ...(otherBrokerRegistrations?.length ? [{ code: "BROKER_ADDRESS_SHARED", target: { space, root, otherSpaces: otherBrokerRegistrations.map((row) => row.space) }, message: "Other local registrations name this exact broker address; fresh apply refuses rather than binding over their recorded target." }] : []), ...(additiveRecords.valid.length || additiveRecords.refused.length ? [{ code: "ADDITIVE_OWNERSHIP_REMAINS", target: { space, root, deploymentIds: additiveRecords.valid.map(({ ledger }) => ledger.runId), unreadable: additiveRecords.refused.map(({ path }) => path) }, message: "Additive ledgers remain under this boot root. Fresh apply refuses until their lifecycle is resolved; unreadable ledgers are not absence." }] : []), ...(blockingAdditiveAttempts.length || additiveAttempts.refused.length ? [{ code: "ADDITIVE_ATTEMPT_REMAINS", target: { space, root, deploymentIds: blockingAdditiveAttempts.map((attempt) => attempt.deploymentId), unreadable: additiveAttempts.refused.map(({ path }) => path) }, message: "An unremoved or unreadable additive deployment record blocks fresh boot." }] : [])] }, (data): Report => ({ sections: [
     { title: "Fresh team local impact", blocks: [{ kind: "fields", rows: [["Space", data.space], ["Local root", data.root], ["Root source", data.rootSource === "prepared-local-record" ? "prepared for this space" : data.rootSource === "local-up-registration" ? "registered by `cotal up`" : folderSpaces.length ? `this folder, which belongs to ${folderSpaces.map((name) => `"${name}"`).join(", ")}` : "this folder, not prepared"], ["Control directory", data.localState.controlDir], ["Other locally recorded spaces", data.localState.recordedSpaces.join(", ") || "none"], ["Maintenance", data.localState.maintenance], ["Manager record", data.localState.managerRecord ? `${data.localState.managerRecord.state}${data.localState.managerRecord.pid === null ? "" : ` (pid ${data.localState.managerRecord.pid})`}` : "not checked"], ["Possibly live recorded processes", data.localState.possibleProcesses.join(", ") || "none found"], ["Broker candidate", data.brokerCandidate ?? "host-derived at apply; not probed"], ["Credless broker probe", data.brokerProbe], ["Other exact-address registrations", data.otherBrokerRegistrations === null ? "not checked" : String(data.otherBrokerRegistrations.length)], ["Manifest", data.path], ["Runtime request", data.runtime], ["Lifetime request", data.lifetimeRequest], ["Auth mode request", authModeText(data.authMode)], ...(data.authMode === "open" ? [["Durable delivery on open", data.openDurableUnsupported ? "unsupported at apply" : "not a contradiction"] as [string, string]] : []), ["Agents requested", String(data.agents.length)], ["Channels declared", String(data.channels.length)], ["Saved service definitions", String(data.serviceCensus.serviceDefinitions.length)], ["Saved service instances", String(data.serviceCensus.serviceRecords.length)], ["Supervisor receipts", String(data.serviceCensus.supervisors.length)], ["Retained native attempts", String(data.serviceCensus.nativeAttempts.length)], ["Additive ledgers", data.additiveInventory === "selected-root-local-ledgers" ? String(data.additiveLedgers.length) : "not checked"], ["Unreadable additive ledgers", data.additiveInventory === "selected-root-local-ledgers" ? String(data.unreadableAdditiveLedgers.length) : "not checked"], ["Additive attempts", data.additiveInventory === "selected-root-local-ledgers" ? String(data.additiveAttempts.length) : "not checked"], ["Unreadable additive attempts", data.additiveInventory === "selected-root-local-ledgers" ? String(data.unreadableAdditiveAttempts.length) : "not checked"], ["Fresh boot attempts", data.additiveInventory === "selected-root-local-ledgers" ? String(data.bootAttempts.length) : "not checked"], ["Unsettled fresh attempts", data.additiveInventory === "selected-root-local-ledgers" ? String(data.bootAttempts.filter((attempt) => !attempt.matchedSummary).length) : "not checked"], ["Unreadable fresh records", data.additiveInventory === "selected-root-local-ledgers" ? String(data.unreadableBootRecords.length) : "not checked"]] }, { kind: "lines", lines: [{ text: "A dead manager PID record remains visible here even when the possibly-live list omits it. Neither that record nor a credless probe proves safe reuse, broker absence on a TLS-first address, or authority to stop a leftover process. Bind authority, credentials, provider readiness and startup ownership remain unproved. No process or native resource was started.", tone: "waiting" }] }] },
     { title: "Recorded additive deployments", blocks: [data.additiveLedgers.length ? { kind: "table", columns: [{ key: "id", label: "Deployment" }, { key: "space", label: "Recorded space" }, { key: "agents", label: "Agent rows" }, { key: "channels", label: "Channel rows" }], rows: data.additiveLedgers.slice(0, 100).map((row) => ({ id: row.deploymentId, space: row.space, agents: String(row.agents), channels: String(row.channels) })) } : { kind: "lines", lines: [data.additiveInventory === "selected-root-local-ledgers" ? "No readable additive deployment ledgers in this root." : "The unprepared root has no control directory; additive ownership was not checked."] }, { kind: "lines", lines: [...(data.additiveLedgers.length > 100 ? ["Additional additive ledgers are in JSON."] : []), ...data.unreadableAdditiveLedgers.slice(0, 100).map((path) => `Unreadable ledger: ${path}`), ...(data.unreadableAdditiveLedgers.length > 100 ? ["Additional unreadable ledger paths are in JSON."] : []), "A recorded or unreadable additive ledger blocks fresh apply. The preview neither adopts nor tears down its resources."] }] },

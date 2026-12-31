@@ -74,7 +74,7 @@ try {
           ...env, HOME: cell, XDG_CONFIG_HOME: join(cell, "config"), COTAL_HOME: join(cell, "cotal"),
           PATH: `${join(root, "bin")}:${env.PATH ?? ""}`, JCODE_HOME: join(root, "source"),
           FAKE_JCODE_LOG: log, FAKE_JCODE_BUSY_MODEL: "1", FAKE_JCODE_BUSY_AFTER_READINESS: "1",
-          FAKE_JCODE_BUSY_AFTER_READINESS_STATUS: "1", FAKE_JCODE_BUSY_RELEASE_FILE: join(cell, "boundary"),
+          FAKE_JCODE_BUSY_RELEASE_FILE: join(cell, "boundary"),
           FAKE_JCODE_STEER_BLACKHOLE: mode === "timeout" ? "1" : "",
           FAKE_JCODE_STEER_REFUSE: mode === "refusal" ? "1" : "",
           FAKE_JCODE_STEER_LATE_REPLY_FILE: mode.startsWith("late-") ? join(cell, "late-reply") : "",

@@ -19,8 +19,13 @@ to see the agent's mesh status, with the same `--space` and `--server` options i
 cotal ps [--json | --plain] [--on <instance>] [--wide] [--slots] [--space <s>]
 cotal stop <name> [--force] [--on <instance>] [--space <s>]
 cotal stop --self [--force]
+cotal sleep <name> [--now] [--on <instance>] [--space <s>]
+cotal wake <name> [--on <instance>] [--space <s>]
 cotal attach [<name>] [--on <instance>] [--no-reconnect] [--space <s>]
 ```
+
+[`sleep` and `wake`](cli-agents.mdx#sleep-and-wake) use the same target selectors as `stop` and
+can select a sleeping agent. Sleep keeps the lifecycle for wake. `stop` ends the lifecycle.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -378,13 +383,13 @@ affects all interactive Manager verbs, not only `ps`. Select your remote Manager
 spawn, run or terminal operations. Explicit pins and managed-seat launching bindings keep their rules.
 There is no user flag for the policy, and stock `up` and recovery defaults do not enable it.
 
-A connection that the broker refuses, or that does not open within 5 seconds, sends nothing. A manager
-command then connects again, as do `send` and the other commands that open a one-shot connection, up
-to 4 attempts 1 second apart. A view the auth service refused for a moment, or an auth service that
-answered late, then just works. When every attempt fails the command says nothing was sent and is
-refused, exit 2: `PERMISSION_DENIED` when the broker refused each attempt, `TARGET_UNAVAILABLE` when
-none opened in time. The broker's own words stay in the native detail. On a user-auth mesh the space's
-auth service logs why it refused.
+A connection that the broker refuses, or that does not open within 5 seconds, ends before the command
+sends its request. A manager command then connects again, as do `send` and the other commands that
+open a one-shot connection, up to 4 attempts 1 second apart. A view the auth service refused for a
+moment, or an auth service that answered late, then just works. When every attempt fails the command
+says its request was not sent and is refused, exit 2: `PERMISSION_DENIED` when the broker refused each
+attempt, `TARGET_UNAVAILABLE` when none opened in time. The broker's own words stay in the native
+detail. On a user-auth mesh the space's auth service logs why it refused.
 
 A seat is reported as **not found** only when every reachable instance answered for itself. An
 instance that stayed silent past the deadline, or that refused the read rather than answering, said
@@ -425,7 +430,20 @@ as the legacy control byte and as the kitty keyboard protocol and xterm modifyOt
 the same press, so a terminal with either protocol enabled detaches too. It does so over a one-use, holder-bound
 mesh session ([SPEC](../SPEC.md) §13.6): the manager replies with a signed session grant (never a
 `127.0.0.1` URL), the CLI redeems it once over the broker, and the browser console (`cotal console`)
-drives the same session. `stop` and `attach` need a running manager to talk to. On a static mesh
+drives the same session.
+
+An agent on this computer opens without the mesh, so its terminal also works while the internet
+connection is down. `attach --on <instance>` first asks the manager that this computer's background
+service hosts, over that manager's private socket. **Open in terminal** in the desktop app uses the same
+command. This covers agents of the account that this computer is registered under. Another owner's
+agent, another manager, a manager of an older version and a command that runs inside an agent all go
+over the mesh. Without `--on`, `attach` asks the mesh first which manager holds the agent. A session
+opened this way counts against `--max-sessions`, reconnects and ends like one over the mesh, and leaves
+one line with the agent's name in the manager's log. The log holds nothing that was typed or shown.
+An expired or ended sign-in does not close this way. A right that is taken away in Cotal Cloud reaches
+it only when the manager on this computer learns of it.
+
+`stop` and `attach` need a running manager to talk to. On a static mesh
 they are cross-agent admin operations. On a user-auth mesh, your sign-in stops and attaches to your own agents (any agent under your
 owner) whatever your scope; another owner's agent needs `admin` on your ledger row
 ([identity & auth](identity-authority.mdx)). Launch detached agents with [`spawn --detach`](cli-agents-reference.mdx#spawn).
@@ -466,6 +484,8 @@ It stops on its own when reconnecting cannot help, and says why: a manager that 
 exits non-zero with the manager's own message, and a reconnect that finds the seat no longer there
 (despawned, or its agent exited while the link was down) exits cleanly with `seat <name> is gone`.
 It stops the same way on a refusal the CLI raises itself, such as a broker that denies the request.
+When the manager does not answer in time, `attach` says that a connection may be slow or down and that
+the agent was not touched.
 A local connect refusal that retrying cannot fix, such as a static-auth mesh whose seed is now
 missing, also exits non-zero with the refusal's own sentence. A broker that is still unreachable,
 or a user-auth service that does not answer, keeps the loop trying in silence.
@@ -488,6 +508,16 @@ time. If that message never gets a link, the attach says so when it ends. The li
 defaults to 64 concurrent sessions (`--max-sessions`); the browser console opens one session per
 pane, so a dashboard over a large mesh should size for agents × panes. A pane whose agent name is missing or only whitespace is labelled with that agent's id. Hitting the ceiling refuses
 before a credential is minted and names `--max-sessions`.
+
+A viewer that loses its connection for good cannot tell the Manager. While a slot is free, its session
+stays open. While live sessions take every slot, the Manager asks the broker whether each session still has a
+viewer, waits for the answers, pauses for 30 seconds and asks again. A session ends when nobody was there
+twice in a row and nothing came from the viewer in between, so it is worth trying a refused attach again
+after about a minute. The agent keeps running, and a connected viewer that types nothing keeps its
+session. If the broker cannot say whether anybody is there, the session stays. A session whose own
+connection to the broker has closed for good ends without a question. The answer is true for the moment
+it is given: a viewer that comes back in that same moment can still see its session end, and can attach
+again.
 
 
 ### Session grant redemption

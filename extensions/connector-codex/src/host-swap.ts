@@ -113,7 +113,11 @@ export function createCodexSwapCoordinator(deps: SwapCoordinatorDeps) {
   }
 
   function runLatchedIfClear(): void {
-    if (!latched || swapInFlight || deps.isStopping() || hasActiveLatch(deps.getWorker())) return;
+    if (!latched || swapInFlight || deps.isStopping()) return;
+    if (hasActiveLatch(deps.getWorker())) {
+      deps.getWorker().cancelSwapDrain();
+      return;
+    }
     const pending = latched;
     latched = undefined;
     void runSerialized(() => executeCutover(pending.targetVersion, pending.workerSha256, pending.staged)).catch((error) => {

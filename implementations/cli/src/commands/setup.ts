@@ -68,7 +68,7 @@ import { shellWord } from "../lib/endpoint-errors.js";
 import { applyServiceHiddenApplication, connectorPrograms, cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
 import { addExtension, ExtensionAddInterrupted, exitOnInterruptedAdd } from "./ext.js";
 import { canPrompt } from "./meshes-wizard.js";
-import { setupHarnessRemedy, setupProviderAvailable } from "./setup-harness-readiness.js";
+import { setupHarnessProblem, setupProviderAvailable } from "./setup-harness-readiness.js";
 import type { ManagedLaunchResult } from "@cotal-ai/workspace/launch";
 import { joinedAgentRows } from "./agents.js";
 import type { SetupStackStartResult } from "./setup-start.js";
@@ -759,7 +759,7 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
   if (candidate.missing.length > 0) recordTelemetryError("the selected agent application was unavailable during setup");
   const problems: Problem[] = [
     ...(candidate.missing.length > 0
-      ? [{ message: candidate.unavailable ? `${candidate.value} is unavailable, so its own setup did not run` : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`, remedy: setupHarnessRemedy(candidate) }]
+      ? [setupHarnessProblem(candidate)]
       : failed
         ? [{ message: `${failed.title} did not finish (${failed.message})`, remedy: "fix it, then run the same setup again" }]
         : []),
@@ -1283,7 +1283,7 @@ async function reconcileOtherConnectorSkills(
 }
 
 /** Update reports refreshes and throws after the pass; migration stops at the first failure; a deferral is returned. */
-export async function refreshConnectorInstalls(report?: (line: string) => void, selfUpdate = false): Promise<{ lines: string[]; deferred: RefreshDeferral[] }> {
+export async function refreshConnectorInstalls(report?: (line: string) => void, selfUpdate = false, owed?: (provider: ConnectorSetupProvider) => boolean): Promise<{ lines: string[]; deferred: RefreshDeferral[] }> {
   const lines: string[] = [], failures: string[] = [], deferred: RefreshDeferral[] = [];
   let programs: ReturnType<typeof connectorPrograms> | undefined;
   const names = [...new Set([...registry.all<Connector>("connector").map((c) => c.name), ...manifestExtensionNames("connector")])].sort();
@@ -1295,8 +1295,8 @@ export async function refreshConnectorInstalls(report?: (line: string) => void, 
     if (setupSkew) { console.error(`! ${setupSkew}`); continue; }
     // Refresh owns installed state even when a harness executable disappeared. Its provider must
     // distinguish an absent integration from one it cannot update; availability must not hide it.
-    const refresh = (await connectorSetupProvider(connector))?.refresh;
-    if (!refresh) continue;
+    const provider = await connectorSetupProvider(connector), refresh = provider?.refresh;
+    if (!provider || !refresh || owed?.(provider) === false) continue;
     const input = { ...(programs ??= connectorPrograms()), skills: connectorSkillsInput(), ...(connector.name === "codex" ? resolvedWindowsCodex() : {}) };
     const started = Date.now();
     console.error(refresh.title);

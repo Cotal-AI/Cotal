@@ -21,7 +21,11 @@
  * - the supervisor changes only after a new invocation is attested and the previously accepted
  *   supervisor's exit is proved; a connection opened before that change, and a frame still waiting
  *   for its decision when the change is made, are refused; the Manager hears the change once, just
- *   before the new supervisor's first frame, and a reconnect alone produces no second notice.
+ *   before the new supervisor's first frame, and a reconnect alone produces no second notice;
+ * - a request for an agent's terminal is taken from any process of this account that holds the unit's
+ *   nonce; its connection goes to the Manager and stays open, and a malformed one never gets there;
+ * - an accepted `stop` ends the unit also while its Manager still starts and nothing listens for a
+ *   stop in it, and reaches a Manager that listens once, also when whoever asked closes late.
  *
  * Run: pnpm smoke:manager-unit-supervisor
  */
@@ -101,7 +105,7 @@ const receiverEntry = new URL("../../implementations/manager/src/parent-generati
  * The unit's main: the real serveManagerUnit over a host whose attestation is a file (each read waits
  * while the hold file exists), or, in mode `unsupported`, a host with no attestation method. The
  * launch pins come from argv (`-` for none). Every effect a frame can have (the stop signal, a frame
- * handed to the Manager) is appended to the events file.
+ * handed to the Manager) is appended to the events file. In mode `starting` nothing listens for a stop.
  */
 const FIXTURE = `
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -111,7 +115,7 @@ import { parentGenerationHandler } from ${JSON.stringify(receiverEntry)};
 const [mode, dir, pinUnit, pinInvocation] = process.argv.slice(2, 6);
 const pins = pinUnit === "-" ? undefined : { unit: pinUnit, invocation: pinInvocation };
 const record = (event) => appendFileSync(dir + "/events.jsonl", JSON.stringify(event) + "\\n");
-process.on("SIGTERM", () => record({ kind: "stop-signal" }));
+if (mode !== "starting") process.on("SIGTERM", () => record({ kind: "stop-signal" }));
 setInterval(() => {}, 1000);
 const where = { file: dir + "/manager-unit.json", identity: dir + "/manager-unit.json.pid", socket: dir + "/m.sock", unit: "cotal-manager-" + mode + ".service" };
 const refuse = async () => { throw new Error("not used by this suite"); };
@@ -131,7 +135,7 @@ const host = {
   ownIdentity: () => ({ invocation: "0123456789abcdef0123456789abcdef" }),
 };
 let reads = 0;
-if (mode !== "unsupported") host.supervisor = async () => {
+if (mode !== "unsupported" && mode !== "terminals") host.supervisor = async () => {
   while (existsSync(${JSON.stringify(holdReads)})) await new Promise((r) => setTimeout(r, 20));
   // The unit's first read (its launch read) waits on the hold-launch latch; it is recorded when it starts.
   if (++reads === 1 && existsSync(${JSON.stringify(holdLaunch)})) {
@@ -162,13 +166,19 @@ if (mode === "receiver") {
   if (frame.kind === "machine-generation") control.send({ kind: "machine-generation-result", attemptId: frame.attemptId, op: frame.op, ok: true, seats: 0 });
   if (frame.kind === "machine-agents") control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: true, agents: [] });
 });
+if (mode === "terminals") control.terminals((request, socket) => {
+  record({ kind: "terminal", ...request });
+  socket.write('{"kind":"machine-terminal-result","ok":true}\\n');
+  socket.on("data", (d) => socket.write(d));
+});
 writeFileSync(dir + "/ready", "ready");
 `;
 /**
  * A peer. Each stdin line is a JSON command with an `id`; each answer line carries that id.
  * `{ socket, line }` opens a connection, sends the line and answers the reply or `closed`;
  * `{ socket, hold: true }` opens a connection and answers `held`; `{ line }` sends on the held
- * connection and answers its reply or `closed`; `{ socket, line, drop: true }` sends the line and
+ * connection and answers its reply or `closed`; `{ line, open: ms }` sends on the held connection,
+ * reads nothing, closes it after that time and answers `dropped`; `{ socket, line, drop: true }` sends the line and
  * closes the connection at once, answering `dropped`.
  */
 const PEER = `
@@ -187,6 +197,7 @@ createInterface({ input: process.stdin }).on("line", (raw) => {
   const cmd = JSON.parse(raw);
   if (cmd.drop) { const d = connect(cmd.socket); d.on("error", () => {}); d.on("connect", () => { d.write(cmd.line + "\\n", () => { d.destroy(); out(cmd.id, { dropped: true }); }); }); return; }
   if (cmd.hold) { held = connect(cmd.socket); held.on("error", () => {}); held.on("connect", () => out(cmd.id, { held: true })); return; }
+  if (cmd.open) { const s = held; held = undefined; s.write(cmd.line + "\\n"); setTimeout(() => { s.destroy(); out(cmd.id, { dropped: true }); }, cmd.open); return; }
   if (!cmd.socket) { const s = held; held = undefined; if (!s || s.destroyed) { out(cmd.id, { closed: true }); return; } watch(cmd.id, s); s.write(cmd.line + "\\n"); return; }
   const s = connect(cmd.socket);
   watch(cmd.id, s);
@@ -214,9 +225,10 @@ class Unit {
   }
   /** Starts the unit without waiting for it to serve. */
   spawn(fixture: string): void { this.launch(fixture); }
-  async start(fixture: string): Promise<void> {
-    this.launch(fixture);
+  async start(fixture: string): Promise<ChildProcess> {
+    const child = this.launch(fixture);
     if (!(await until(() => existsSync(join(this.dir, "ready")), 20_000))) throw new Error(`the ${this.mode} unit fixture did not start`);
+    return child;
   }
   effects(): Effect[] {
     try {
@@ -257,6 +269,7 @@ class Peer {
   send(unit: Unit, frame: Record<string, unknown>): Promise<Answer> { return this.command({ socket: unit.socket, line: unit.line(frame) }); }
   hold(unit: Unit): Promise<Answer> { return this.command({ socket: unit.socket, hold: true }); }
   sendHeld(unit: Unit, frame: Record<string, unknown>): Promise<Answer> { return this.command({ line: unit.line(frame) }); }
+  keepOpen(unit: Unit, frame: Record<string, unknown>, open: number): Promise<Answer> { return this.command({ line: unit.line(frame), open }); }
   drop(unit: Unit, frame: Record<string, unknown>): Promise<Answer> { return this.command({ socket: unit.socket, line: unit.line(frame), drop: true }); }
   async exit(): Promise<boolean> {
     this.child.kill("SIGKILL");
@@ -604,6 +617,74 @@ async function unsupported(fixture: string, peer: Peer): Promise<void> {
   check("M3 a host with no attestation method refuses a guarded op before any effect", refusedClean(o), o);
 }
 
+/** An agent's terminal: one request, and then the connection itself is the terminal's. */
+async function terminals(fixture: string, older: Unit): Promise<void> {
+  const unit = new Unit("terminals", undefined);
+  await unit.start(fixture);
+  const instance = "i".repeat(26);
+  const open = async (to: Unit, line: string): Promise<{ text: () => string; closed: () => boolean; write: (more: string) => void; end: () => void }> => {
+    let text = "", closed = false;
+    const socket = connectSocket(to.socket);
+    socket.on("error", () => {});
+    socket.on("data", (bytes) => { text += bytes.toString(); });
+    socket.on("close", () => { closed = true; });
+    socket.write(line + "\n");
+    await until(() => text.includes("\n") || closed, 5_000);
+    return { text: () => text, closed: () => closed, write: (more) => { socket.write(more); }, end: () => socket.destroy() };
+  };
+  const frame = { kind: "machine-terminal", instance, agent: "writer", lifecycle: "u".repeat(26) };
+  const terminal = await open(unit, unit.line(frame));
+  // Longer than a request may take to arrive.
+  await wait(2_500);
+  terminal.write("typed");
+  const back = await until(() => terminal.text().endsWith("typed"), 5_000);
+  check("T1 a terminal request from a process that is not the supervisor reaches the Manager with its agent, and its connection stays open both ways",
+    back && !terminal.closed() && unit.effects().some((e) => JSON.stringify(e) === JSON.stringify({ kind: "terminal", instance, agent: "writer", lifecycle: "u".repeat(26) })), { text: terminal.text(), effects: unit.effects() });
+  terminal.end();
+  const before = unit.effects().length, refused: boolean[] = [];
+  for (const line of [JSON.stringify({ v: 1, nonce: "0".repeat(64), frame }), unit.line({ ...frame, agent: "" }), unit.line({ ...frame, agent: "a".repeat(129) }), unit.line({ kind: "machine-terminal", agent: "writer" }), unit.line({ ...frame, lifecycle: 1 })]) {
+    const answer = await open(unit, line);
+    refused.push(answer.closed() && answer.text() === "");
+    answer.end();
+  }
+  check("T2 a terminal request with another nonce, or without a usable instance, agent or run, is closed without an answer and never reaches the Manager",
+    refused.length === 5 && refused.every(Boolean) && unit.effects().length === before, { refused, effects: unit.effects().slice(before) });
+  const none = await open(older, older.line(frame));
+  check("T3 a unit whose Manager opens no terminals closes the connection, so the caller can ask the mesh", none.closed() && none.text() === "", none.text());
+}
+
+async function stops(fixture: string, peerFile: string): Promise<void> {
+  const supervisor = new Peer(peerFile);
+  const pinned = randomBytes(16).toString("hex");
+  attestPeer(supervisor, pinned);
+  nameInRecord(supervisor);
+  const pins = { unit: SUPERVISOR_UNIT, invocation: pinned };
+  const unit = new Unit("starting", pins);
+  const child = await unit.start(fixture);
+  const hello = await supervisor.send(unit, { kind: "hello" });
+  await wait(400);
+  const running = child.exitCode === null && child.signalCode === null;
+  const answer = await supervisor.send(unit, frameFor("stop"));
+  const ended = await until(() => child.exitCode !== null || child.signalCode !== null, 5_000);
+  check("S1 a stop that arrives while the Manager still starts, with nothing listening for it, is answered and ends the unit",
+    hello.reply?.version === VERSION && running && answer.reply?.ok === true && ended && child.exitCode === 0,
+    { hello: hello.reply?.version, running, answer, ended, code: child.exitCode, signal: child.signalCode });
+  const listening = new Unit("listening", pins);
+  await listening.start(fixture);
+  const signals = () => listening.effects().filter((e) => e.kind === "stop-signal").length;
+  await supervisor.hold(listening);
+  // The peer holds the connection for 5 s, so a signal within 3 s didn't come from its close.
+  const asked = supervisor.keepOpen(listening, frameFor("stop"), 5_000);
+  await wait(500);
+  const early = signals();
+  const whileOpen = await until(() => signals() === 1, 2_500);
+  await asked;
+  await wait(400);
+  check("S2 a stop from a peer that keeps its connection open reaches the Manager after a second, and not again when the connection closes",
+    early === 0 && whileOpen && signals() === 1, { early, whileOpen, signals: signals() });
+  await supervisor.exit();
+}
+
 let failedEarly: unknown;
 try {
   const fixture = join(root, "unit.mts");
@@ -628,6 +709,8 @@ try {
   await rebindOrder(fixture, peerFile);
   await recordChange(fixture, peerFile);
   await acceptOccurrence(fixture, peerFile);
+  await terminals(fixture, unit);
+  await stops(fixture, peerFile);
 } catch (e) {
   failedEarly = e;
   fail++;

@@ -1,8 +1,8 @@
 import { join, resolve } from "node:path";
-import { isCredentialTransportUrl, mkSecretDir, resolveAuthProvider, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
+import { isCredentialTransportUrl, resolveAuthProvider, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
 import {
   clearCurrent, cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, getCurrent, homeCotalDir,
-  meshFile, readMesh, readMeshRegistry, recordMeshes, removeMeshes, userAuthStateDir, withProjectTrustMigration, type MeshEntry,
+  keepPrivateDir, keepSecretFile, meshFile, readMesh, readMeshRegistry, recordMeshes, removeMeshes, userAuthStateDir, withProjectTrustMigration, type MeshEntry,
 } from "@cotal-ai/workspace";
 import { checkBundleDocument, type UserBundle } from "../commands/meshes-add.js";
 
@@ -148,7 +148,8 @@ function entryFor(account: AuthSpaceCatalogAccount, row: CatalogSpace, prior?: M
   };
 }
 
-/** Import one desired account space without treating the desired set as the full catalog. */
+/** Import one desired account space without treating the desired set as the full catalog. The background service does this for every space each
+ *  time it asks the account. Where the row says nothing new, the entry stays as it was recorded, with its time. */
 export function importAccountComputerSpace(account: AuthSpaceCatalogAccount, row: CatalogSpace): void {
   validateCatalogSnapshot({ v: 1, account, spaces: [row] }, account);
   const prior = readMesh(row.slug);
@@ -156,15 +157,16 @@ export function importAccountComputerSpace(account: AuthSpaceCatalogAccount, row
   if (prior && !sameOwner && (prior.origin !== "catalog" || prior.catalogOwner !== account.ownerKey))
     throw new Error("a different local registration owns this space name");
   const next = entryFor(account, row, prior, new Date().toISOString());
-  writeCatalogCredential(next, row);
-  withProjectTrustMigration(true, false, () => recordMeshes([next]));
+  const entry = prior && !prior.catalogError && sameEntry(prior, next) ? prior : next;
+  writeCatalogCredential(entry, row);
+  withProjectTrustMigration(true, false, () => recordMeshes([entry]));
 }
 
 function writeCatalogCredential(entry: MeshEntry, row: CatalogSpace): void {
   const path = entry.userAuth?.sentinelCredsPath;
   if (!path) throw new Error(`catalog registration for "${entry.space}" has no sentinel credential path`);
-  mkSecretDir(userAuthStateDir(entry.catalogRoot ?? entry.root, entry.space));
-  writeSecretFileAtomic(path, row.registration.sentinelCreds);
+  keepPrivateDir(userAuthStateDir(entry.catalogRoot ?? entry.root, entry.space));
+  keepSecretFile(path, row.registration.sentinelCreds);
 }
 
 /** Prepare an auth-base origin migration without writing local state. The caller must prove the

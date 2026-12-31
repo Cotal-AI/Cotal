@@ -1,0 +1,4 @@
+# The permission rules an agent started by Cotal runs under on OpenCode 1.x and 2.x: a person's and a project's denials hold, an ask
+# counts as allow, "*": "deny" leaves the four tools to hear and answer with, and the launch's own rules stay as written. Then the
+# plugin's wiring for both lines, with a private broker and a fake OpenCode server.
+smoke:opencode-permission-rules

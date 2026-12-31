@@ -1,0 +1,2 @@
+# An agent of a team that the Manager did not start is named with the reason.
+smoke:team-not-started:live

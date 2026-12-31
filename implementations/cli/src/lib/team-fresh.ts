@@ -1,8 +1,9 @@
-import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { ensureDirNoSymlink, realDirNoSymlink, writeSecretFileCreateOnly } from "@cotal-ai/core";
-import { canonicalRoot, protectedLocalDirectory } from "@cotal-ai/workspace";
+import { ensureDirNoSymlink, realDirNoSymlink, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
+import { CommandFailure, canonicalRoot, protectedLocalDirectory, readLocalRecordSource } from "@cotal-ai/workspace";
 import { z } from "zod";
+import type { StackMode } from "./stack-journal.js";
 
 const ID = /^[a-f0-9]{16}$/;
 const MAX_BYTES = 256 * 1024;
@@ -51,6 +52,132 @@ export function freshTeamAttemptSettled(attempt: FreshTeamAttempt, summary: Fres
 
 const attemptFile = (dir: string, id: string) => join(dir, `team-boot-attempt-${id}.json`);
 
+/** The files one boot read, for the next boot of the same stack to compare, and where its agents ran. It is a record of its
+ *  own, under that boot's ID, because an earlier version refuses an attempt or a summary that has a field it does not know. */
+const Inputs = z.strictObject({
+  schemaVersion: z.literal(1), kind: z.literal("fresh-team-inputs"), deploymentId: z.string().regex(ID),
+  /** The SHA-256 of the team file and of each persona file it names, by path. */
+  sources: z.record(z.string(), z.string()),
+  runtime: z.string().min(1),
+  agents: z.array(z.string().min(1)),
+  /** Whether a restarted Manager can take these agents back and end them. An earlier version recorded nothing about it. On
+   *  an open space the mode decides instead, whatever this says. */
+  takenBack: z.boolean().optional(),
+});
+export type FreshTeamInputs = z.infer<typeof Inputs>;
+const inputsFile = (dir: string, id: string) => join(dir, `team-boot-inputs-${id}.json`);
+
+export function writeFreshTeamInputs(root: string, inputs: FreshTeamInputs): void {
+  const valid = Inputs.parse(inputs), dir = realDirNoSymlink(root, ".cotal");
+  if (!dir) throw new Error("fresh boot inputs require a real prepared control directory");
+  protectedLocalDirectory(dir);
+  const body = JSON.stringify(valid, null, 2) + "\n";
+  if (Buffer.byteLength(body) > MAX_BYTES) throw new Error("fresh boot inputs exceed their record limit");
+  writeSecretFileCreateOnly(inputsFile(dir, valid.deploymentId), body);
+}
+
+/** The inputs of boot `id`, or undefined when they are missing, as after a boot of an earlier version, or unreadable. */
+export function findFreshTeamInputs(root: string, id: string): FreshTeamInputs | undefined {
+  try {
+    const dir = realDirNoSymlink(root, ".cotal");
+    if (!dir) return undefined;
+    protectedLocalDirectory(dir);
+    const inputs = Inputs.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readPrivate(inputsFile(dir, id)))));
+    return inputs.deploymentId === id ? inputs : undefined;
+  } catch { return undefined; }
+}
+
+/** Whether a stop, or the next Manager's stop, ends an agent that a Manager started in `runtime`: its seat record then names
+ *  the seat's own process. The runtimes that open a tab in another program record none on Windows, nor does a runtime we don't
+ *  know. On an open space no Manager takes an agent back, so only the built-in runtime ends its agents there. */
+export const agentsTakenBack = (runtime: string, mode: StackMode): boolean =>
+  runtime === "pty" || (mode !== "open" && (runtime === "tmux" || (process.platform !== "win32" && ["cmux", "orca", "herdr"].includes(runtime))));
+
+/** Which tabs to close before the team of an earlier boot starts again, or undefined when a stop ends its agents. Where a
+ *  restarted Manager can't take an agent back, it takes the agent's sign-in away and leaves the program open in its tab, so
+ *  no later stop shows that the program ended. On an open space the agent has no sign-in and goes on in its tab. */
+export function teamTabsToClose(inputs: FreshTeamInputs | undefined, mode: StackMode): string | undefined {
+  if (!inputs) return `if this team's agents run in ${mode === "open" ? "tmux, " : ""}cmux, Orca or Herdr, they can keep running in their own tabs after a stop, so close those tabs first`;
+  if (mode === "open" ? agentsTakenBack(inputs.runtime, mode) : inputs.takenBack ?? (inputs.runtime === "pty" || inputs.runtime === "tmux")) return undefined;
+  if (!inputs.agents.length) return undefined;
+  return `this team's agents run in ${inputs.runtime} and can keep running in their own tabs after a stop, so close those tabs first: ${inputs.agents.join(", ")}`;
+}
+
+const REFERENCE = ".runtime-ref";
+/** The references among the space's seat records that have no seat record beside them. */
+const leftReferences = (files: readonly string[]) => files.filter((file) => file.endsWith(REFERENCE) && file !== REFERENCE && !files.includes(`${file.slice(0, -REFERENCE.length)}.json`));
+
+/** An agent that an earlier stop let go on, known only by the reference this stop wrote. */
+export interface LeftAgent { name: string; /** Where it ran, or undefined when the reference doesn't say. */ runtime: string | undefined; path: string; bytes: Buffer }
+
+/** The agents that an earlier stop let go on and that have no seat record. A folder that ran an open space can hold them, and
+ *  so can one that lost a seat record. No Manager takes such an agent back, and nothing shows that its program ended. A
+ *  reference that can't be read is refused by its path. */
+export function findLeftAgents(root: string, space: string): LeftAgent[] {
+  const dir = realDirNoSymlink(root, ".cotal", "seat-records", space);
+  return !dir ? [] : leftReferences(readdirSync(dir)).sort().flatMap((file) => {
+    const path = join(dir, file), bytes = readLocalRecordSource(path, MAX_BYTES, true);
+    if (!bytes) return [];
+    let kind: unknown;
+    try { kind = (JSON.parse(bytes.toString("utf8")) as { kind?: unknown } | null)?.kind; } catch { /* It names no runtime. */ }
+    return [{ name: file.slice(0, -REFERENCE.length), runtime: typeof kind === "string" && /^[\w.-]{1,64}$/.test(kind) ? kind : undefined, path, bytes }];
+  });
+}
+
+/** What the operator should know about such an agent before a boot starts the team beside it. */
+export const leftAgentText = ({ name, runtime, path }: LeftAgent): string =>
+  `an earlier stop let the agent ${name} go on in ${runtime ?? "a runtime that its file does not name"}, and nothing shows that its program ended, so close it first (a yes removes its file ${path})`;
+
+/** Remove the references of the agents that a boot named, under its lock and before it writes anything. Another stop can have
+ *  let an agent go on since the boot looked. The operator was not asked about that one, so a reference that is new or has
+ *  other bytes refuses, and every file stays. One that is gone by now needs nothing. */
+export function removeLeftAgents(root: string, space: string, named: readonly LeftAgent[], retry: string): void {
+  const now = findLeftAgents(root, space), unnamed = now.filter((agent) => !named.some((one) => one.path === agent.path && one.bytes.equals(agent.bytes)));
+  if (unnamed.length) throw new CommandFailure("refused", "CONFLICT", "the agents left in this folder changed since this boot looked for them; nothing was started",
+    { target: { root, space, agents: unnamed.map((agent) => agent.name) }, remedy: `retry with ${retry}, which names them` });
+  for (const { path } of now) {
+    try { rmSync(path, { force: true }); }
+    catch (error) { throw new CommandFailure("refused", "PERMISSION_DENIED", `${path} could not be removed; nothing was started`, { cause: error, target: { path } }); }
+  }
+}
+
+/** The last whole-stack stop that ended every agent its manager had. It is a record of its own, because an earlier version
+ *  refuses a stack journal that has a field it does not know. */
+const Stop = z.strictObject({ schemaVersion: z.literal(1), kind: z.literal("fresh-team-stop"), operation: z.string().min(1) });
+const STOP_FILE = "team-boot-stopped.json";
+
+/** Record under a root with a team boot that stop `operation` left no agent its manager had. Anything still in the space's seat
+ *  records speaks against it: a sleeping agent, which no stop plan names and the next Manager brings back, or a retirement that
+ *  is not finished. A reference without its seat record does not count here, because no later stop would remove it: the next
+ *  boot finds that agent with {@link findLeftAgents} and asks. */
+export function recordFreshTeamStop(root: string, space: string, operation: string): void {
+  if (!listFreshTeamAttempts(root).valid.length) return;
+  const seats = realDirNoSymlink(root, ".cotal", "seat-records", space), files = seats ? readdirSync(seats) : [];
+  if (files.length > leftReferences(files).length) return;
+  writeSecretFileAtomic(join(realDirNoSymlink(root, ".cotal")!, STOP_FILE), JSON.stringify(Stop.parse({ schemaVersion: 1, kind: "fresh-team-stop", operation }), null, 2) + "\n");
+}
+
+/** Whether the record of this same completed stop says that it ended every agent its manager had. A stop that was asked to
+ *  end them counts no more than another: its manager may not have found one. Without a readable record, as after a stop by
+ *  an earlier version, the answer is no. */
+export function freshTeamAgentsEnded(root: string, stop: { id: string }): boolean {
+  try {
+    const dir = realDirNoSymlink(root, ".cotal");
+    if (!dir) return false;
+    protectedLocalDirectory(dir);
+    return Stop.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readPrivate(join(dir, STOP_FILE))))).operation === stop.id;
+  } catch { return false; }
+}
+
+/** The bytes of one of these records: an owned, private, bounded regular file. */
+function readPrivate(path: string): Buffer {
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_BYTES || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))) throw new Error("not an owned private bounded regular record file");
+  const bytes = readFileSync(path);
+  if (bytes.length > MAX_BYTES) throw new Error("record file changed or exceeds its limit");
+  return bytes;
+}
+
 /** Publish one private intent before the launch spec or broker changes. A matching summary settles
  * the command's returned outcome; an intent without one remains a visible unknown, not authority
  * to retry or stop. The already prepared `.cotal` is fsynced before the first native effect. */
@@ -71,11 +198,7 @@ export function writeFreshTeamAttempt(root: string, attempt: FreshTeamAttempt): 
 }
 
 function readAttempt(path: string, id: string, root: string): FreshTeamAttempt {
-  const stat = lstatSync(path);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_BYTES || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))) throw new Error("not an owned private bounded regular attempt file");
-  const bytes = readFileSync(path);
-  if (bytes.length > MAX_BYTES) throw new Error("attempt file changed or exceeds its record limit");
-  const parsed = BootAttempt.safeParse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+  const parsed = BootAttempt.safeParse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readPrivate(path))));
   if (!parsed.success || parsed.data.deploymentId !== id || canonicalRoot(parsed.data.root) !== canonicalRoot(root)) throw new Error("attempt schema, root or full deployment ID differs from its file");
   return parsed.data;
 }
@@ -123,11 +246,7 @@ export function writeFreshTeamSummary(root: string, summary: FreshTeamSummary): 
 }
 
 function readSummary(path: string, name: string): FreshTeamSummary {
-  const stat = lstatSync(path);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_BYTES || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))) throw new Error("not an owned private bounded regular summary file");
-  const bytes = readFileSync(path);
-  if (bytes.length > MAX_BYTES) throw new Error("summary file changed or exceeds its record limit");
-  const result = Summary.safeParse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+  const result = Summary.safeParse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readPrivate(path))));
   if (!result.success || result.data.deploymentId !== name) throw new Error("summary schema or full deployment ID does not match its file");
   return result.data;
 }

@@ -60,8 +60,9 @@ def register(ctx):
     from __main__ import config
     from gateway.config import PlatformConfig
     config.platforms[Platform("qualification")] = PlatformConfig(enabled=True)
-    from __main__ import home, event_hooks, journals
+    from __main__ import home, event_hooks, journals, told
     event_hooks.register_events(ctx, home, journals)
+    event_hooks.register_turns(ctx, home, journals, told.append)
 '''
 if not stock_arm:
     plugin.mkdir(parents=True)
@@ -88,6 +89,7 @@ event_hooks = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(event_hooks)
 journals = home / "qualification-journals"
 journals.mkdir(mode=0o700)
+told = []
 
 async def main():
     os.environ["QUALIFICATION_ALLOW_ALL_USERS"] = "true"
@@ -144,7 +146,7 @@ async def main():
                 or not any(row["role"] == "user" and "model-argument" in row["text"] for row in native_history["rows"])):
             return False
         print("bound native reads: passed", flush=True)
-        if any(journals.iterdir()):
+        if any(journals.iterdir()) or told:
             return False
         print("preapproval events excluded: passed", flush=True)
         journal = journals / "fixture.jsonl"
@@ -158,6 +160,9 @@ async def main():
                 or len({row["key"] for row in records}) != 1):
             return False
         print("bound native turn events: passed", flush=True)
+        if [(edge["turn"], edge["ended"], "reason" in edge) for edge in told] != [(first, False, False), (first, True, False)]:
+            return False
+        print("bound turn start and end: passed", flush=True)
         before_sibling = journal.read_bytes()
         sibling = adapter.build_source(chat_id="fixture-sibling", user_id="fixture-person")
         await runner._handle_message(MessageEvent(text="ECHO:qualification-sibling", message_type=MessageType.TEXT, source=sibling))
@@ -187,6 +192,12 @@ async def main():
         if current() != first or not await verify_context() or current() != first:
             return False
         print("resumed tool context: passed", flush=True)
+        # Last, because Hermes sends an unanswered message again with the next one.
+        told.clear()
+        await message("FAIL:401")
+        if [(edge["ended"], edge.get("reason"), edge.get("status")) for edge in told] != [(False, None, None), (True, "auth", 401)]:
+            return False
+        print("refused turn ended: passed", flush=True)
         return True
     finally:
         await runner.stop()

@@ -202,6 +202,8 @@ def register(ctx: Any) -> None:
     ctx.register_hook("pre_tool_call", hooks.pre_tool_call)
     ctx.register_hook("post_llm_call", hooks.post_llm_call)
     ctx.register_hook("on_session_end", hooks.on_session_end)
+    ctx.register_hook("api_request_error", hooks.api_request_error)
+    ctx.register_hook("post_api_request", hooks.api_request_answered)
     # Command approvals: presence, and the prompts of a seat launched with askPermissions (approvals.py).
     ctx.register_hook("pre_approval_request", hooks.pre_approval_request)
     ctx.register_hook("post_approval_response", hooks.post_approval_response)

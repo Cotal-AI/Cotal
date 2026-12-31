@@ -23,7 +23,7 @@ import { generationOf, holdLifetime, holdSocketEndpoint, processBirth, reclaimSo
 import { encode, parseRequest, type DaemonGenerationMeta, type DaemonResponse, type DaemonStatus, type ParsedDaemonRequest } from "./protocol.js";
 import type { LoginCoordinator } from "./login.js";
 import { createServiceConnections, type ServiceConnections } from "./service.js";
-import { homeCotalDir } from "@cotal-ai/workspace";
+import { homeCotalDir, lookBeforeHardening } from "@cotal-ai/workspace";
 import { idpTimeoutMs, withIdpSessionDir } from "@cotal-ai/auth";
 import { createDiskFullState } from "./disk-state.js";
 import type { ObserveWrite } from "./write-observation.js";
@@ -70,7 +70,7 @@ export interface RunningDaemon {
   prepareHostedHandoff(): Promise<boolean>;
   abortHostedHandoff(): void;
   abortGenerationRestart(): Promise<void>;
-  close(retainManagers?: boolean): Promise<void>;
+  close(retainManagers?: boolean, requested?: boolean): Promise<void>;
   readonly stopped: Promise<void>;
   readonly workerReady?: Promise<void>;
 }
@@ -100,6 +100,7 @@ export interface ServeOptions {
   readonly retainPlatform?: string;
   readonly holdRetainStopUpdate?: () => () => void;
   readonly runtimeNotice?: string;
+  readonly serviceNodeNotice?: () => string | undefined;
   readonly worker?: (opts: ServeOptions, home: string, services: ServiceConnections, notify: () => void) => Promise<DaemonRequestWorker>;
 }
 
@@ -132,6 +133,7 @@ function listen(server: Server, path: string): Promise<void> {
 
 export async function serveDaemon(opts: ServeOptions): Promise<RunningDaemon> {
   assertSupportedPlatform();
+  lookBeforeHardening();
   // Refuse local IdP configuration before publishing readiness or resuming any connection.
   idpTimeoutMs();
   const uid = process.platform === "win32" ? undefined : (opts.uid ?? process.geteuid!());
@@ -228,7 +230,9 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const worker = opts.worker ? await opts.worker(opts, machineHome, services, notify)
     : await createDaemonWorker(DAEMON_OWNER_PROTOCOLS, { opts, machineHome, services, diskFull, counters, notifyStatusWatchers: notify });
   const acks = createAckLedger();
-  const status = () => acks.status(worker.status()), snapshotStatus = async (cached: boolean) => acks.status(await worker.snapshotStatus(cached));
+  // What this process adds for itself. The worker can be of a newer version and doesn't speak for it.
+  const own = (from: DaemonStatus): DaemonStatus => ({ ...acks.status(from), anyServiceNode: 1 });
+  const status = () => own(worker.status()), snapshotStatus = async (cached: boolean) => own(await worker.snapshotStatus(cached));
   const statusWatchKey = (s: DaemonStatus): string => {
     const normAccount = (a: DaemonStatus["account"]) => a ? {
       ...a,
@@ -449,8 +453,8 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       if (answerAckOrHandoff(req, ackConnection, counters, frame => replyTask(write(frame)))) return;
       const handed = workerWrite(req, ackConnection, counters, write, frame => replyTask(write(frame)));
       if (!handed) return;
-      // The worker answers `status` from its own snapshot; the acknowledgement counts are the server's to add.
-      const reply = req.op === "status" ? (frame: DaemonResponse) => handed(frame.ok && "result" in frame ? { ...frame, result: acks.status(frame.result as DaemonStatus) } : frame) : handed;
+      // The worker answers `status` from its own snapshot; what this process says of itself is the server's to add.
+      const reply = req.op === "status" ? (frame: DaemonResponse) => handed(frame.ok && "result" in frame ? { ...frame, result: own(frame.result as DaemonStatus) } : frame) : handed;
       worker.handle(req, { write: reply, replyTask, restartOwner, disconnect,
         loginStarted: attempt => {
           if (sock.destroyed) void worker.cancelLogin(attempt).catch(() => {});
@@ -562,18 +566,18 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   }, () => {}));
   const stopDiskFullRecheck = diskFull.startRecheck();
 
-  const close = (retainManagers = false): Promise<void> => {
+  const close = (retainManagers = false, requested?: boolean): Promise<void> => {
     if (retainManagers) retainStop.closing();
     if (!retainManagers && !retainedClose && !retainedStopCommitted) explicitShutdown = true;
     closed ??= (async () => {
       stopDiskFullRecheck();
       acks.close();
       const servicesClosed = services.close();
-      await worker.close(() => !explicitShutdown, retainedStopCommitted);
+      await worker.close(() => !explicitShutdown, retainedStopCommitted, requested ?? explicitShutdown);
       // Every service connection, its endpoint and its renewal source close before the socket does.
       await servicesClosed;
       await worker.settled().catch(error => { if (!opts.worker) throw error; });
-      if (opts.independentManagerUnits && explicitShutdown) await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, opts.sessionDir);
+      if (opts.independentManagerUnits && explicitShutdown) await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, opts.sessionDir, requested ?? true);
       for (const s of sockets) s.destroy();
       await endpoint.close();
       // The lock is released only once this daemon's own endpoint is gone. If its socket is still

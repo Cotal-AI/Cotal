@@ -189,7 +189,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
       "config:string", "creds:string", "cwd:string:C", "detach:boolean:d", "dry-run:boolean",
       "enrollment-file:string", "events:boolean", "expect-lifecycle-uid:string", "expect-owner:string",
       "expires-at:string", "expires-in:string", "file:string:f", "foreground:boolean", "harness:string:H", "json:boolean:j", "live-only:boolean",
-      "mode:string", "model:string:m", "name:string:n", "no-event-payloads:boolean", "no-events:boolean", "on:string", "opt:string", "plain:boolean",
+      "mode:string", "model:string:m", "name:string:n", "no-event-payloads:boolean", "no-events:boolean", "no-files:boolean", "on:string", "opt:string", "plain:boolean",
       "prompt:string:p", "restart-window:string", "restarts:string", "resume:string", "role:string",
       "runtime:string", "server:string", "share-tools:string", "space:string:s", "subscribe:string",
       "variant:string",
@@ -207,6 +207,8 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // `stop <agent>`; `--self` stops the calling seat from its own shell and `--force` asks for the
   // hard despawn.
   stop: { flags: [...TARGET, "force:boolean", "json:boolean:j", "name:string", "on:string", "plain:boolean", "self:boolean"], positionals: true },
+  sleep: { flags: [...TARGET, "json:boolean:j", "name:string", "now:boolean", "on:string", "plain:boolean"], positionals: true },
+  wake: { flags: [...TARGET, "json:boolean:j", "name:string", "on:string", "plain:boolean"], positionals: true },
   // `input` (2026-08): type one line into a seat without attaching. `--text` is a VALUE
   // flag on purpose, so a payload that starts with `/` or `-` (a harness command such as
   // `/compact`) is taken verbatim instead of being parsed as an option; `--no-enter` is a declared
@@ -214,6 +216,9 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   input: { flags: [...TARGET, "json:boolean:j", "name:string", "no-enter:boolean", "on:string", "plain:boolean", "text:string"], positionals: true },
   models: { flags: [...TARGET, "harness:string:H", "on:string", "refresh:boolean", "json:boolean:j", "plain:boolean"], positionals: false },
   host: { flags: ["json:boolean:j", "plain:boolean"], positionals: true },
+  // `library` and `agent selection` (2026-12): local skill packages, and one agent's list of skills.
+  library: { flags: ["json:boolean:j", "plain:boolean"], positionals: true },
+  agent: { flags: ["add:string", "choose:string", "from:string", "json:boolean:j", "limit:string", "no-operating-model:boolean", "operating-model:string", "plain:boolean", "remove:string", "role:string", "set:string", "space:string"], positionals: true },
   // Read-only listing of the manager's spawn backends (pty + installed/known runtime providers).
   runtimes: { flags: ["json:boolean:j", "plain:boolean"], positionals: false },
   // Local definitions, or an exact manager's catalog with `--on`; `--announce` posts after a remote save.
@@ -380,6 +385,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   },
   "auth-service": {
     flags: [
+      "admit-service-requests:boolean",
       // `--advertised-server` (2026-08): rides the public bundle, so it is threaded from `up` to
       // this daemon and must appear in both inventories.
       "advertised-server:string",
@@ -400,6 +406,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   },
   "__daemon-auth-service": {
     flags: [
+      "admit-service-requests:boolean",
       "advertised-server:string", "agent-provisioning-url:string", "callout-only:boolean",
       "exchange-public-port:string", "exchange-public-url:string", "exchange-trusted-proxy:boolean",
       "port:string", "registry:boolean", "server:string", "service-endpoints:boolean", "space:string", "auth-timeout:string", "spaces:string",
@@ -433,6 +440,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // startup child `setup --start` execs. Each takes only the arguments its launcher writes.
   "__service-auth": {
     flags: [
+      "admit-service-requests:boolean",
       "advertised-server:string", "agent-provisioning-url:string", "exchange-public-port:string",
       "exchange-public-url:string", "exchange-trusted-proxy:boolean", "launch-request:string", "port:string",
       "ready-file:string", "registry:boolean", "root:string", "server:string", "service-endpoints:boolean", "service-instance:string",

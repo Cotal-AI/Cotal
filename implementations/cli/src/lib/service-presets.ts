@@ -102,6 +102,19 @@ function placeholder(kind: string | undefined, type: unknown): string {
   return kind === "directory" ? "<dir>" : kind === "file" || kind === "private-file" ? "<file>" : `<${type === "object" || type === "array" ? "json" : String(type)}>`;
 }
 
+/** The limits a numeric option declares, as help shows them after its description. A maximum of the
+ *  largest safe integer is not shown, because nobody reaches it. */
+function declaredRange(schema: Record<string, unknown>): string {
+  if (schema.type !== "integer" && schema.type !== "number") return "";
+  const { minimum, maximum, exclusiveMinimum, exclusiveMaximum } = schema, capped = maximum !== undefined && Number(maximum) < Number.MAX_SAFE_INTEGER;
+  if (minimum !== undefined && capped) return ` (${minimum} to ${maximum})`;
+  const limits = [
+    ...(minimum !== undefined ? [`at least ${minimum}`] : []), ...(exclusiveMinimum !== undefined ? [`more than ${exclusiveMinimum}`] : []),
+    ...(capped ? [`at most ${maximum}`] : []), ...(exclusiveMaximum !== undefined ? [`less than ${exclusiveMaximum}`] : []),
+  ];
+  return limits.length ? ` (${limits.join(", ")})` : "";
+}
+
 /** One source for parsing, help, completion and option collection. Complex options use bounded
  *  JSON strings; scalar fields are parsed according to their declared type, without coercion. */
 export function servicePresetFlags(preset: ServicePreset, registeredOnly = false): FlagSpec[] {
@@ -111,7 +124,7 @@ export function servicePresetFlags(preset: ServicePreset, registeredOnly = false
   for (const [option, schema] of Object.entries(properties)) {
     const name = presetFlagName(option);
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(name) || reserved.has(name) || schema.type === "boolean" && (reserved.has(`no-${name}`) || names.has(`no-${name}`))) throw new CommandFailure("refused", "UNSUPPORTED", "the preset option names cannot be represented without shadowing CLI flags; use a validated --file definition instead");
-    const description = typeof schema.description === "string" ? schema.description : `add --preset ${preset.name}: declared ${option} option`;
+    const description = `${typeof schema.description === "string" ? schema.description : `add --preset ${preset.name}: declared ${option} option`}${declaredRange(schema)}`;
     const fallback = preset.defaults?.[option];
     const marked = fallback ? `${description} (default: ${describeDefault(fallback)})` : required.has(option) && !description.includes("(required)") ? `${description} (required)` : description;
     const value = resolvedPaths[preset.adapter]?.includes(option) ? "<path>" : urlOptions[preset.adapter]?.includes(option) ? "<url>" : placeholder(adapter.declaration.paths?.[option], schema.type);

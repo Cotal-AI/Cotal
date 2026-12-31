@@ -3,7 +3,7 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
-  agentIdentityKey, canonicalJson, contractDigest, createEndpointStreams, epAuthBucket, EpEnvelopeError, mintAgentUid, mintLifecycleUid,
+  agentIdentityKey, canonicalJson, contractDigest, createEndpointStreams, epAuthBucket, EpEnvelopeError, eventChannel, mintAgentUid, mintLifecycleUid,
   parseAgentIdentityRecord,
 } from "@cotal-ai/core";
 import { linkCustody } from "../src/agent-link-rows.js";
@@ -78,7 +78,7 @@ export async function checkAgentLinkAdmission(
   };
 
   /** A lifecycle whose exact link journal is reserved and bound, as an admission producer leaves it. */
-  const bound = async (actor: string, agentUid: string, expectedIdentityRevision: number, linkSeq: number, at: LifecycleRegistry = reg) => {
+  const bound = async (actor: string, agentUid: string, expectedIdentityRevision: number, linkSeq: number, at: LifecycleRegistry = reg, extra?: { allowSubscribe: string[] }) => {
     const { mapping: { lifecycleUid } } = await activateLifecycle(at, { owner, actor, managerInstance });
     const operationId = randomBytes(16).toString("hex");
     const target = { space: at.space, agentUid, operationId, owner, actor, lifecycleUid };
@@ -88,7 +88,7 @@ export async function checkAgentLinkAdmission(
     };
     const custody = { incarnation: mintLifecycleUid(), custodianId: "fixture-custodian", managerInstance,
       originalDelegation: { kind: "independent" as const } };
-    await linkAuthority.reserveAgentLinkJournal(at, { ...target, authorization, custody, expectedIdentityRevision, linkSeq });
+    await linkAuthority.reserveAgentLinkJournal(at, { ...target, authorization, custody, expectedIdentityRevision, linkSeq, ...extra });
     await linkAuthority.bindAgentLinkIncarnation(at, target, authorization.proofDigest, custody);
     return { target, run: { owner, actor, lifecycleUid } };
   };
@@ -138,12 +138,40 @@ export async function checkAgentLinkAdmission(
       { linkSeq: id?.record.linkSeq, state: id?.record.state, winner: winner !== undefined, stage: journal?.row.stage });
   });
 
-  // 2. A crash after the head stamp cannot let the fast path return the credential unlinked.
-  await cell("a stamped bound lifecycle does not get its credential back unlinked", async () => {
-    const { run } = await bound("admitb", mintAgentUid(), 0, 1);
+  await cell("an owner link records identity without creating a managed channel grant", async () => {
+    const channel = eventChannel({ owner: `u_${"z".repeat(26)}`, actor: "speaker" });
+    const { target, run } = await bound("linkevent", mintAgentUid(), 0, 1, reg, { allowSubscribe: [channel] });
     await stamped(run);
-    await refuses("a stamped bound lifecycle does not get its credential back unlinked",
-      () => ensureRootCredential(reg, { ...run, managerInstance }), ["failed-precondition"]);
+    await commit(reg, run, now());
+    const journal = await linkAuthority.readAgentLinkJournal(reg, target);
+    const committed = await identity(target.agentUid);
+    check("an owner link records identity without carrying requested channel reads",
+      committed?.record.current.actor === run.actor && journal !== undefined &&
+      !Object.hasOwn(journal.row, "allowSubscribe") && !Object.hasOwn(committed.record, "allowSubscribe"));
+  });
+
+  // 2. A crash after the head stamp cannot let the fast path return the credential unlinked.
+  await cell("a stamped bound lifecycle gets its credential back only with its link", async () => {
+    const agentUid = mintAgentUid(), { run } = await bound("admitb", agentUid, 0, 1);
+    const credentialId = await stamped(run);
+    check("the stamped lifecycle has no link yet", await identity(agentUid) === undefined);
+    const released = await ensureRootCredential(reg, { ...run, managerInstance });
+    check("a stamped bound lifecycle gets its credential back only with its link", released === credentialId &&
+      (await identity(agentUid))?.record.current.lifecycleUid === run.lifecycleUid && await json(`agentlinkwinner.${agentUid}`) !== undefined);
+  });
+
+  // The link was committed and the run ended afterwards: the committed winner releases nothing.
+  await cell("a committed link of an ended run releases nothing", async () => {
+    const { first } = await linked("admitended");
+    const gate = (await observeGate(reg, first.run.lifecycleUid))!;
+    await commit(reg, first.run, now());
+    await freezeGate(reg, { lifecycleUid: first.run.lifecycleUid, revision: gate.revision, op: { opId: mintLifecycleUid(), kind: "retirement" } });
+    await refuses("a committed link of an ended run releases nothing", () => commit(reg, first.run, now()), ["failed-precondition"]);
+  });
+  await cell("a committed link with an expired root releases nothing", async () => {
+    const { first } = await linked("admitexpired");
+    await refuses("a committed link with an expired root releases nothing", () => commit(reg, first.run, now() + 3_600_000), ["failed-precondition"]);
+    check("the control: before it expires the same link commits again", await commit(reg, first.run, now()) !== undefined);
   });
 
   // 3. Two authorities racing the same exact commit converge on one record and one winner.
@@ -168,14 +196,14 @@ export async function checkAgentLinkAdmission(
     check("a refused successor leaves the identity record unchanged", (await identity(agentUid))?.revision === committed.revision);
   });
 
-  // 5. With the switch absent, a bound lifecycle holds before any root is minted.
-  await cell("switch absent: a bound lifecycle holds before the first root mint", async () => {
-    const { run } = await bound("admite", mintAgentUid(), 0, 1);
-    await refuses("switch absent: a bound lifecycle holds before the first root mint",
-      () => ensureRootCredential(reg, { ...run, managerInstance }), ["failed-precondition"]);
+  // 5. The switch decides whether an ID is drawn, never whether a drawn one counts.
+  await cell("switch absent: a bound lifecycle gets its first root with its link", async () => {
+    const agentUid = mintAgentUid(), { run } = await bound("admite", agentUid, 0, 1);
+    const credentialId = await ensureRootCredential(reg, { ...run, managerInstance });
     const head = await readLifecycleHeadForOperation(reg, owner, run.actor);
-    check("a held first mint stamps no root credential", head?.mapping.currentCredentialId === undefined,
-      { stamped: head?.mapping.currentCredentialId !== undefined });
+    check("switch absent: a bound lifecycle gets its first root with its link",
+      head?.mapping.currentCredentialId === credentialId && (await identity(agentUid))?.record.current.lifecycleUid === run.lifecycleUid,
+      { stamped: head?.mapping.currentCredentialId === credentialId });
   });
 
   // 6. Unknown settlement holds: a retiring or unreadable predecessor never yields a new link.
@@ -250,7 +278,7 @@ export async function checkAgentLinkAdmission(
       { returned, stamped: head?.mapping.currentCredentialId !== undefined });
   });
 
-  // The switch: absent means off, an unknown shape throws, and this release refuses "enabled".
+  // The switch: absent means off, on and off read at their revision, and an unknown shape throws.
   // Each shape is its own check so a later red names the shape that broke.
   await createEndpointStreams(await jetstreamManager(nc), new Kvm(nc), "link-switch");
   const own = await openLifecycleRegistry(nc, "link-switch");
@@ -265,9 +293,10 @@ export async function checkAgentLinkAdmission(
     const stored = await readSwitch(own);
     check("a stored off agent link switch reads as off at its revision", stored.enabled === false && stored.revision === written, stored);
   });
-  await cell("this release refuses an enabled agent link switch", async () => {
-    await putSwitch({ v: 1, enabled: true });
-    await refuses("this release refuses an enabled agent link switch", () => readSwitch(own), ["failed-precondition"]);
+  await cell("a stored on agent link switch reads as on at its revision", async () => {
+    const written = await putSwitch({ v: 1, enabled: true });
+    const stored = await readSwitch(own);
+    check("a stored on agent link switch reads as on at its revision", stored.enabled === true && stored.revision === written, stored);
   });
   await cell("an unknown agent link switch shape refuses", async () => {
     await putSwitch({ v: 2, enabled: false });

@@ -180,7 +180,6 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
   const bound = probe.timeoutMs ?? DAEMON_GENERATION_WAIT_MS;
   const seconds = Math.round(bound / 1000);
   const waitLine = daemonWaitLine(version, seconds, !expectedSpaces);
-  if (!probe.quiet) console.log(waitLine);
   const progress = convergenceProgress(version, bound);
   const remaining = progress.remaining;
   let waiting = "the recorded daemon has not answered";
@@ -190,8 +189,11 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
   let nextBrokerProbe = 0;
   let restartRequested = false;
   const required = new Set(expectedSpaces);
+  // It looks at the service first. On Linux and macOS a service that ran at that look is never started by this update, also when it stops
+  // as the line comes out. On Windows the update starts it.
   const lifecycle = await probe.lifecycle?.(paths, remaining, progress.advance);
   try {
+  if (!probe.quiet) console.log(waitLine);
   for (;;) {
     const left = remaining();
     if (left <= 0) {

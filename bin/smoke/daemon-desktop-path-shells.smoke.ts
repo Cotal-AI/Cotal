@@ -99,7 +99,7 @@ async function terminalBashCells(bash: string) {
   bashrc("shopt -q login_shell || exit 3");
   const fallback = await discoverDesktopApplicationPath();
   assert.deepEqual(fixtureEntries(fallback.path), [login]);
-  assert.equal(fallback.terminalPathNote, "Cotal couldn't read the folders your .bashrc adds, so some apps may not be found. Check that file and try again.");
+  assert.equal(fallback.pathNote, "Cotal couldn't read the folders your .bashrc adds, so some apps may not be found. Check that file and try again.");
   pass("A failed terminal read names the fallback and preserves the login PATH");
 
   const terminalProgram = join(home, "needs-terminal");

@@ -1,5 +1,6 @@
 // The plane-3 delivery region of CotalEndpoint, as an internal component. Moved verbatim from
 // endpoint.ts; the endpoint keeps the public methods and forwards to it. Not re-exported by the index.
+import { InboxReader } from "./inbox-reader.js";
 import type { JetStreamManager } from "@nats-io/jetstream";
 import type { DeliveryState } from "./endpoint-delivery-state.js";
 import type { LifecycleState } from "./endpoint-lifecycle-state.js";
@@ -7,16 +8,21 @@ import type { CredentialState } from "./endpoint-credential-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
-import { aclRetired, readAcl } from "./acls.js";
+import { aclRetired } from "./acls.js";
 import { ANYCAST_CANCEL_OP, ANYCAST_STATUS_OP, ANYCAST_TAKES_OP } from "./anycast-requests.js";
 import { DELIVERY_LIMIT_HEADER, HISTORY_NO_COUNT } from "./backup-config.js";
 import { isRestoredConsumer, validatePersistentConsumer } from "./backup.js";
-import { ackWaitOf, authenticatedChannelMessage, durableDelivery, isRecord, recordBound } from "./endpoint-inbound.js";
+import { deliveryHistoryLimit, deliveryHistoryPage } from "./delivery-history.js";
+import { readChannelAdmissionProfile, type LiveChannelAuthority } from "./live-channel-authority.js";
+import { ackWaitOf, authenticatedChannelMessage, durableDelivery, isRecord, recordBound, type BoundConsumer } from "./endpoint-inbound.js";
 import { isPlane3DeliveryFrame, type Plane3DeliveryFrame } from "./endpoint-delivery-frame.js";
-import { channelSubjectInSpace, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS } from "./endpoint-channel-route.js";
+import { removeRetiredEntry, READER_MAX_REDELIVERIES } from "./endpoint-retired-reader.js";
+import { ReaderRulesWait } from "./endpoint-reader-rules.js";
+import { CONFIRM_READ_RULES, ReadRulesUnavailable, type ReadRules, type ReadRulesPosition, type ReadRulesWork } from "./read-rules.js";
+import { channelSubjectInSpace, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS, storedLongAgo } from "./endpoint-channel-route.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import { deliveryLimitOf, fitHistoryPage, type HistoryPage } from "./endpoint-options.js";
+import { deliveryLimitOf, fitHistoryPage } from "./endpoint-options.js";
 import { EVICT_PRINCIPALS_MAX, type KickTarget } from "./evict.js";
 import { isUserNkey } from "./identity.js";
 import { issuedPermitsSubject } from "./issued-authority.js";
@@ -35,6 +41,10 @@ import { DeliverPolicy, JetStreamApiCodes, jetstreamManager, type ConsumerConfig
 import { headers, type NatsConnection } from "@nats-io/transport-node";
 
 const PLANE3_FRAME_HEADER = "Cotal-Delivery-Frame";
+const aclError = (error: unknown, detail?: string): ControlReply => ({ ok: false,
+  ...(error instanceof ReadRulesUnavailable ? { code: "unavailable" as const } : {}), error: detail ?? (error as Error).message });
+const deliveryProfileRefusal = (operation: string): ControlReply => ({ ok: false, code: "unavailable",
+  error: `${operation}: native channel delivery is not available for this admission` });
 
 /** The `ctl.delivery` ops a sender calls about one of its own anycast requests (SPEC §8.1). */
 const ANYCAST_CONTROL_OPS: ReadonlySet<string> = new Set([ANYCAST_STATUS_OP, ANYCAST_CANCEL_OP, ANYCAST_TAKES_OP]);
@@ -45,24 +55,9 @@ const DAEMON_ROUTE_RETRY_MIN_MS = 250;
 const DAEMON_ROUTE_RETRY_MAX_MS = 4_000;
 const DAEMON_ROUTE_DEFER_MS = 1_000;
 
-/** Plane-3 trusted-reader redelivery ceiling: a dinbox entry that keeps failing re-auth-defer
- *  (unknown owner) or DELIVER transfer is `term()`d + surfaced after this many redeliveries, so one
- *  stuck/poison entry can't head-of-line the single shared reader forever. */
-const READER_MAX_REDELIVERIES = 10;
-
 /** A value or a promise of it — the Plane-3 `aclFor` reads the durable ACL registry FRESH per entry
  *  (async), so the reader/fan-out call sites await it. */
 export type MaybePromise<T> = T | Promise<T>;
-
-/** Page size for the mediated history read when the caller names none — matches `channelHistory`'s
- *  own default, since the mediated read exists to be a drop-in for it. */
-const READ_HISTORY_DEFAULT_LIMIT = 100;
-
-/** Hard server-side ceiling on one mediated page. The caller PROPOSES a limit and the mediator
- *  decides: the reader is pooled and privileged, so an unbounded caller-chosen limit would let one
- *  request pull a channel's whole retained set through it. Clamped, not refused — a UI asking for
- *  more than a page should get a page, and `complete: false` already tells it more remains. */
-const READ_HISTORY_MAX_LIMIT = 200;
 
 /** What the delivery plane reads from its endpoint. State is read when it is used, never copied, and
  *  every method is looked up on the endpoint at call time. */
@@ -71,6 +66,10 @@ export interface EndpointDeliveryPlaneDeps {
   notLiveMsg: () => string;
   emit: (event: string, ...args: unknown[]) => boolean;
 }
+
+/** How many messages a delivery loop holds at once. It handles them one after the other, so more would only
+ *  wait here, and the client's own 100 large ones are more than a broker lets one connection hold. */
+const READ_AHEAD = 4;
 
 /** The plane-3 delivery daemon's side of one endpoint: the fan-out writer, the trusted reader, the
  *  `ctl.delivery` and `ctl.delivery-admin` responders and the quiesce fence around them, plus the agent's
@@ -109,6 +108,7 @@ export class EndpointDeliveryPlane {
     retryDelay?: number;
   };
   private daemonRouteUnknown = false;
+  private dlvPump?: { bind: Promise<void>; messages?: InboxReader };
 
   private withheldChannel(channel: string): boolean {
     const wire = this.daemonRouteWire;
@@ -130,6 +130,10 @@ export class EndpointDeliveryPlane {
    *  re-authorization — read FRESH per entry from the durable ACL registry KV, hence async. */
   plane3?: {
     aclFor: (owner: string, lifecycleUid: string) => MaybePromise<string[] | undefined>;
+    readRules?: ReadRules;
+    readRulesWork?: ReadRulesWork;
+    confirmReadRules?: (position: unknown) => Promise<{ confirmed: ReadRulesPosition }>;
+    channelProfile?: LiveChannelAuthority["channelProfile"];
     /** The delivery composition authenticates with the scoped leader-read credential. */
     readPluginChannelAuthority?: boolean;
     /** Composition-root hook: reload+reconnect the membership feed's rw connection as part of an
@@ -180,7 +184,7 @@ export class EndpointDeliveryPlane {
   private readonly notLiveMsg: EndpointDeliveryPlaneDeps["notLiveMsg"];
   private readonly emit: EndpointDeliveryPlaneDeps["emit"];
 
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly cred: Readonly<CredentialState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointDeliveryPlaneDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "consumers" | "controlPlane" | "credentials" | "deliveryLease" | "durableBackstop" | "history" | "presence">) {
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly cred: Readonly<CredentialState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointDeliveryPlaneDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "connection" | "consumers" | "controlPlane" | "credentials" | "deliveryLease" | "durableBackstop" | "history" | "presence">) {
     this.notLiveMsg = deps.notLiveMsg;
     this.emit = deps.emit;
   }
@@ -359,6 +363,8 @@ export class EndpointDeliveryPlane {
       let uid: string;
       try { uid = assertLifecycleToken(args.lifecycleUid); }
       catch (e) { return { ok: false, error: (e as Error).message }; }
+      const current = await this.parts.durableBackstop.aclForAlias(caller, { withoutRules: true });
+      if (current && await this.channelProfile(caller, current.lifecycleUid) !== "native") return deliveryProfileRefusal("listMemberships");
       let memberships;
       if (args.channel !== undefined) {
         const channel = this.checkDurableChannelArg(args, "listMemberships", { family: true });
@@ -409,13 +415,16 @@ export class EndpointDeliveryPlane {
     // its single live lifecycle-keyed ACL row SERVER-SIDE — the trusted registry, never a caller
     // assertion, decides which lifecycle joins. Two live rows (a reservation breach / unfinished
     // teardown) refuse loudly rather than binding a membership to a guessed lifecycle.
-    let acl: { allowSubscribe: string[]; issuedAllowSubscribe: string[]; lifecycleUid: string } | undefined;
+    let acl: { allowSubscribe: string[]; issuedAllowSubscribe: string[]; lifecycleUid: string; denied?: true } | undefined;
     try { acl = await this.parts.durableBackstop.aclForAlias(caller); }
-    catch (e) { return { ok: false, error: (e as Error).message }; }
+    catch (e) { return aclError(e); }
     const plugin = isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel);
     if (this.withheldChannel(channel) || (plugin && !this.plane3DispatchFence(this.conn.nc, true)())) return unavailable;
     if (acl === undefined)
       return { ok: false, error: `durableJoin: no read ACL on record for ${caller} (not provisioned for durable delivery)` };
+    if (acl.denied)
+      return { ok: false, error: `channel "${channel}" is not within your read ACL []` };
+    if (await this.channelProfile(caller, acl.lifecycleUid) !== "native") return deliveryProfileRefusal("durableJoin");
     if (!membershipInAllow(acl.allowSubscribe, channel, this.conn.pluginChannelsEnabled) ||
         (plugin && !membershipInAllow(acl.issuedAllowSubscribe, channel, true)))
       return { ok: false, error: `channel "${channel}" is not within your read ACL [${acl.allowSubscribe.join(", ")}]` };
@@ -424,7 +433,7 @@ export class EndpointDeliveryPlane {
     // The lookup above may be stale by the time the row is written (a retirement can fence and purge
     // this lifecycle meanwhile), so the write re-checks the exact ACL row itself (`aclFence`).
     try { return { ok: true, data: await this.membershipWrite(caller, uid, () => this.parts.durableBackstop.durableJoinFor(caller, channel, uid, { aclFence: true })) }; }
-    catch (e) { return { ok: false, error: (e as Error).message }; }
+    catch (e) { return aclError(e); }
   }
 
   /** Whether `lifecycleUid`'s exact ACL row still allows reads, so an inventory of it came from a
@@ -432,8 +441,7 @@ export class EndpointDeliveryPlane {
    *  that fails answers true: the caller keeps its in-memory mark, which only ever refuses. */
   private async lifecycleAclUnfenced(principal: string, lifecycleUid: string): Promise<boolean> {
     try {
-      const row = await readAcl(await this.parts.durableBackstop.aclRegistry(), principal, lifecycleUid);
-      return row !== undefined && row.record.allowSubscribe.length > 0;
+      return (await this.parts.durableBackstop.aclForOwner(principal, lifecycleUid, { withoutRules: true }))?.length ? true : false;
     } catch {
       return true;
     }
@@ -516,10 +524,9 @@ export class EndpointDeliveryPlane {
 
     // The caller PROPOSES a limit; the mediator decides. Reject a nonsense limit loudly rather than
     // silently substituting a default — a caller asking for -1 has a bug and should hear about it.
-    const asked = args.limit === undefined ? READ_HISTORY_DEFAULT_LIMIT : args.limit;
-    if (typeof asked !== "number" || !Number.isInteger(asked) || asked < 1)
+    const limit = deliveryHistoryLimit(args.limit);
+    if (limit === undefined)
       return { ok: false, error: `readHistory: limit must be a positive integer (got ${JSON.stringify(args.limit)})` };
-    const limit = Math.min(asked, READ_HISTORY_MAX_LIMIT);
 
     // FRESH per call — see the method doc. Same registry, same alias resolution, and the same loud
     // refusal on two live rows that `durableJoin` uses: a stale lifecycle must never authorize its
@@ -532,11 +539,12 @@ export class EndpointDeliveryPlane {
     // requires the channel in BOTH the live row AND the mint-time ceiling (`issuedAllowSubscribe`).
     // Revocation still works: narrowing allowSubscribe stops the next read. Raising the ceiling
     // requires reissueAcl (provision/remint), which is the same act that bakes the list into the JWT.
-    let acl: { allowSubscribe: string[]; issuedAllowSubscribe: string[]; lifecycleUid: string } | undefined;
+    let acl: { allowSubscribe: string[]; issuedAllowSubscribe: string[]; lifecycleUid: string; denied?: true } | undefined;
     try { acl = await this.parts.durableBackstop.aclForAlias(caller); }
-    catch (e) { return { ok: false, error: (e as Error).message }; }
+    catch (e) { return aclError(e); }
     if (acl === undefined)
       return { ok: false, error: `readHistory: no read ACL on record for ${caller} - not permitted` };
+    if (!acl.denied && await this.channelProfile(caller, acl.lifecycleUid) !== "native") return deliveryProfileRefusal("readHistory");
     const inLive = channelInAllow(acl.allowSubscribe, channel, this.conn.pluginChannelsEnabled);
     const inIssued = channelInAllow(acl.issuedAllowSubscribe, channel, this.conn.pluginChannelsEnabled);
     if (!inLive || !inIssued) {
@@ -569,25 +577,17 @@ export class EndpointDeliveryPlane {
     if (!plugin && this.routeChannel(channel) &&
         (this.withheldChannel(channel) || isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel)))
       return { ok: false, error: "readHistory: plugin channel authority is unavailable" };
-    const reachedStart = page.length <= limit;
-    const wanted = reachedStart ? page : page.slice(-limit);
-
-    // A page that cannot be SENT is not a page. The reply rides one NATS message, so `limit` alone is
-    // the wrong bound: 200 large messages serialize past `max_payload`, and `serveControl` can then only
-    // answer with a refusal in place of the page.
-    //
-    // So bound by BYTES too, keeping the NEWEST that fit — which needs no new vocabulary, because
-    // `complete: false` already means "older history remains behind this page". Trimming here is the
-    // documented truncation signal doing its job, not a silent degradation.
-    const fitted = fitHistoryPage(wanted, this.maxPayload);
-    // `wanted.length > 0` is load-bearing, not defensive: an EMPTY channel also fits nothing, and
-    // without this guard a channel nobody has posted to was refused with "the newest message exceeds
-    // the payload budget" — a confident, entirely wrong explanation for a legitimately empty result.
-    // Genuine emptiness is `{ items: [], complete: true }`; only a message too large to ever send is
-    // the error.
-    if (wanted.length > 0 && fitted.length === 0)
-      return { ok: false, error: `readHistory: the newest message on "${channel}" alone exceeds the broker payload budget (${this.maxPayload} bytes) - refused loudly rather than served as an empty page` };
-    return { ok: true, data: { items: fitted, complete: reachedStart && fitted.length === wanted.length } satisfies HistoryPage };
+    let current: typeof acl | undefined;
+    try { current = await this.parts.durableBackstop.aclForAlias(caller); }
+    catch { return { ok: false, code: "unavailable", error: "readHistory: the current read ACL could not be verified" }; }
+    if (!current || current.lifecycleUid !== acl.lifecycleUid ||
+        !channelInAllow(current.allowSubscribe, channel, this.conn.pluginChannelsEnabled) ||
+        !channelInAllow(current.issuedAllowSubscribe, channel, this.conn.pluginChannelsEnabled))
+      return { ok: false, code: "permission-denied", error: "readHistory: the channel is no longer within your read ACL" };
+    if (await this.channelProfile(caller, current.lifecycleUid) !== "native") return deliveryProfileRefusal("readHistory");
+    if (!mayAct() || this.withheldChannel(channel) || plugin !== isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel))
+      return { ok: false, code: "unavailable", error: "readHistory: delivery binding could not be verified" };
+    return deliveryHistoryPage(channel, page, limit, this.maxPayload);
   }
 
   private async deliveryReadPluginMentionHistory(caller: string, args: Record<string, unknown>): Promise<ControlReply> {
@@ -605,16 +605,20 @@ export class EndpointDeliveryPlane {
     const refused = { ok: false, error: `${op}: access or delivery binding could not be verified` };
     try {
       const acl = await this.parts.durableBackstop.aclForAlias(caller);
-      if (!permits(acl) || !mayAct()) return refused;
+      if (!permits(acl) || !acl || await this.channelProfile(caller, acl.lifecycleUid) !== "native" || !mayAct()) return refused;
       const item = await this.parts.history.exactPluginHistory({ channel, message, seq });
       const current = await this.parts.durableBackstop.aclForAlias(caller);
-      if (!mayAct() || !permits(current) || current?.lifecycleUid !== acl?.lifecycleUid) return refused;
+      if (!mayAct() || !permits(current) || current?.lifecycleUid !== acl.lifecycleUid) return refused;
       if (item && !fitHistoryPage([item], this.maxPayload).length)
         return { ok: false, error: `${op}: message exceeds broker reply budget` };
       return { ok: true, data: { item: item ?? null } };
     } catch (error) {
-      return { ok: false, error: `${op}: ${(error as Error).message}` };
+      return aclError(error, `${op}: ${(error as Error).message}`);
     }
+  }
+
+  private channelProfile(principal: string, lifecycleUid: string) {
+    return readChannelAdmissionProfile(this.plane3?.channelProfile, this.identity.space, principal, lifecycleUid);
   }
 
   /** Stop serving Plane-3 WITHOUT tearing down the connection, so a daemon that has just learned its
@@ -744,6 +748,8 @@ export class EndpointDeliveryPlane {
     this.deliveryServeSub = this.parts.controlPlane.serveControl(CONTROL_DELIVERY, (req) => this.handleDeliveryControl(req), {
       boundReply: true,
       concurrent: (req) => ANYCAST_CONTROL_OPS.has(req.op),
+      begin: this.plane3?.readRulesWork && (req =>
+        (req.op === "durableJoin" || req.op === "readHistory" || req.op === "readPluginMentionHistory") ? this.plane3?.readRulesWork?.begin() : undefined),
     });
     if (this.deliveryAdminServeSub) {
       try { this.deliveryAdminServeSub.unsubscribe(); } catch { /* dead with the old connection */ }
@@ -753,7 +759,8 @@ export class EndpointDeliveryPlane {
     // Membership inventory and exact session evictions run outside the in-order admin chain.
     this.deliveryAdminServeSub = this.parts.controlPlane.serveControl(CONTROL_DELIVERY_ADMIN, (req) => this.handleDeliveryAdmin(req), {
       boundReply: true,
-      concurrent: (req) => req.op === "lifecycleMemberships" || req.op === "evictSessionConnections" || req.op === "artifactUsage",
+      concurrent: (req) => req.op === "lifecycleMemberships" || req.op === "evictSessionConnections" || req.op === "artifactUsage"
+        || (req.op === CONFIRM_READ_RULES && this.plane3?.confirmReadRules !== undefined),
     });
   }
 
@@ -801,6 +808,8 @@ export class EndpointDeliveryPlane {
     await this.cred.residentSwap;
     // FENCE: same reason as the runtime rail above.
     if (!this.plane3MayAct()) return { ok: false, error: "delivery: this daemon is not serving this shard (it is re-checking ownership); retry" };
+    if (req.op === CONFIRM_READ_RULES && this.plane3?.confirmReadRules)
+      return { ok: true, data: await this.plane3.confirmReadRules(req.args?.position) };
     if (req.op === "reloadCreds") {
       // NOT BEFORE START-UP IS DONE (#2304). Both halves below would run: the delivery half commits
       // and schedules `nc.reconnect()`, which lands underneath start-up awaits still in flight on
@@ -1054,7 +1063,7 @@ export class EndpointDeliveryPlane {
     await this.addPlane3Durable(stream, config);
     if (!lease() || this.lifecycle.stopped) return;
     const consumer = await js.consumers.get(stream, name);
-    const msgs = await consumer.consume();
+    const msgs = await consumer.consume({ max_messages: READ_AHEAD });
     if (!lease() || this.lifecycle.stopped) { msgs.stop(); return; }
     this.delivery.streamMsgs.push(msgs);
     void (async () => {
@@ -1121,9 +1130,9 @@ export class EndpointDeliveryPlane {
       // row for BOTH the read-authorization and the lifecycle to address. Ambiguity (two live rows)
       // refuses THIS copy loudly rather than guessing a lifecycle.
       let row: { allowSubscribe: string[]; issuedAllowSubscribe: string[]; lifecycleUid: string } | undefined;
-      try { row = await this.parts.durableBackstop.aclForAlias(owner); }
+      try { row = await this.parts.durableBackstop.aclForAlias(owner, { withoutRules: true }); }
       catch (e) { this.emit("error", e as Error); continue; }
-      if (row) mentioned.push({ name, owner, lifecycleUid: row.lifecycleUid,
+      if (row && await this.channelProfile(owner, row.lifecycleUid) === "native") mentioned.push({ name, owner, lifecycleUid: row.lifecycleUid,
         readable: channelInAllow(row.allowSubscribe, channel, this.conn.pluginChannelsEnabled) &&
           (kind === "chat" || channelInAllow(row.issuedAllowSubscribe, channel, true)) });
     }
@@ -1133,6 +1142,9 @@ export class EndpointDeliveryPlane {
       for (const rec of await membersForFanout(await this.parts.durableBackstop.membersRegistry(), channel, this.conn.pluginChannelsEnabled)) {
         if (rec.owner === msg.from.id) continue;      // never backstop the sender's own post
         if (!durableEligible(rec, seq)) continue;     // routing fast-filter (reader re-checks)
+        const profile = await this.channelProfile(rec.owner, rec.lifecycleUid);
+        if (profile === "unavailable") { if (mayAct()) m.nak(DAEMON_ROUTE_DEFER_MS); return; }
+        if (profile === "mediated") continue;
         // Address the member row's RECORDED lifecycle: a retired row (tombstone pending) routes to the
         // retired lifecycle's inbox, never the alias's new occupant (SPEC 13.1 cross-plane scoping).
         // Store the AUTHENTICATED-channel copy (main's normalization): the durable frame validates
@@ -1174,7 +1186,7 @@ export class EndpointDeliveryPlane {
     const recipient = parsePrincipalKey(owner);
     if (!recipient || !this.conn.js || typeof msg.id !== "string") return;
     if (!Number.isFinite(msg.ts) || Date.now() - msg.ts > PLUGIN_CHANNEL_CATCHUP_AGE_MS) return;
-    const acl = (await readAcl(await this.parts.durableBackstop.aclRegistry(), owner, lifecycleUid))?.record;
+    const acl = await this.parts.durableBackstop.exactReadAcl(owner, lifecycleUid, "pointer");
     if (!acl || !channelInAllow(acl.allowSubscribe, channel, true) || !channelInAllow(acl.issuedAllowSubscribe ?? [], channel, true)) return;
     if (!mayAct()) return;
     const notice: CotalMessage = {
@@ -1206,18 +1218,20 @@ export class EndpointDeliveryPlane {
     const nc = this.conn.nc;
     await this.addPlane3Durable(inboxStream(this.identity.space), inboxReaderConfig(this.identity.space, { ackWaitMs: this.identity.ackWaitMs }));
     const consumer = await this.conn.js.consumers.get(inboxStream(this.identity.space), INBOX_READER_DURABLE);
-    const msgs = await consumer.consume();
+    const msgs = await consumer.consume({ max_messages: READ_AHEAD });
     this.delivery.streamMsgs.push(msgs);
+    const rules = this.plane3?.readRules && new ReaderRulesWait(line => this.emit("warning", new Error(line)));
     void (async () => {
       for await (const m of msgs) {
         const mayAct = this.plane3DispatchFence(nc);
-        try { await this.readerHandle(m, nc, mayAct); }
+        const finish = this.plane3?.readRulesWork?.begin();
+        try { await this.readerHandle(m, nc, mayAct, rules); }
         catch (e) {
           if (!this.lifecycle.stopped) this.emit("error", e as Error);
           if (mayAct()) try { m.nak(); } catch { /* draining */ }
-        }
+        } finally { finish?.(); }
       }
-    })().catch((e) => { if (!this.lifecycle.stopped) this.emit("error", e as Error); });
+    })().catch((e) => { if (!this.lifecycle.stopped) this.emit("error", e as Error); }).finally(() => rules?.close());
   }
 
   /** Whether one of the lifecycle's rows covering concrete `channel`, the channel's own or a family
@@ -1247,7 +1261,7 @@ export class EndpointDeliveryPlane {
   /** Re-authorize ONE mixed-inbox entry and transfer it to the owner's DELIVER store. Deny (drop) on a
    *  revoked/narrowed ACL or out-of-interval seq; on transfer success, ack the mixed entry (durability
    *  has moved to DLV — an §8 equivalent per-member at-least-once mechanism). The agent acks DLV. */
-  private async readerHandle(m: JsMsg, nc: NatsConnection | undefined, mayAct: () => boolean): Promise<void> {
+  private async readerHandle(m: JsMsg, nc: NatsConnection | undefined, mayAct: () => boolean, rules?: ReaderRulesWait): Promise<void> {
     // FENCE, same rule as the fan-out writer: no effect and no ack once this daemon has stopped
     // serving the shard. The entry redelivers to the holder rather than being consumed here.
     if (!mayAct()) return;
@@ -1257,6 +1271,10 @@ export class EndpointDeliveryPlane {
     let entry: Plane3Entry;
     try { entry = m.json<Plane3Entry>(); } catch { m.ack(); return; } // undecodable — drop
     if (!isRecord(entry)) { m.ack(); return; } // non-object envelope — permanently invalid
+    const profile = await this.channelProfile(owner, pr.lifecycleUid);
+    if (!mayAct()) return;
+    if (profile === "mediated") { m.ack(); return; }
+    if (profile !== "native") { m.nak(DAEMON_ROUTE_DEFER_MS); return; }
     if (typeof entry.channel === "string" && this.routeChannel(entry.channel)) {
       const route = this.legacyPluginRoute();
       if (route === "drop") { m.ack(); return; }
@@ -1268,45 +1286,15 @@ export class EndpointDeliveryPlane {
     // Lifecycle-exact ACL re-auth (SPEC 13.1): the entry was addressed to pr.lifecycleUid's inbox, so
     // the row read is that lifecycle's exact key — a retired lifecycle's purged row reads as unknown
     // and its residual entries are removed below, never authorized against the successor's row.
-    const acl = await this.plane3?.aclFor(owner, pr.lifecycleUid);
+    const lookup = () => this.plane3?.aclFor(owner, pr.lifecycleUid);
+    const reader = `${owner}.${pr.lifecycleUid}`;
+    const checked = rules ? await rules.read(m, reader, mayAct, lookup) : { allow: await lookup() };
+    if ("handled" in checked) return;
+    const acl = checked.allow;
     if (!mayAct()) return;
     if (acl === undefined) {
-      // RETIRED lifecycle: its exact ACL key carries retirement's tombstone, so no attempt can ever
-      // deliver this entry. Drop it AND remove it from the store. Deferring it to the ceiling and
-      // keeping it would make every reader that starts from a fresh cursor pay the same sweep again.
-      // An ACL row that is merely absent proves nothing and still defers below.
-      if (await aclRetired(await this.parts.durableBackstop.aclRegistry(), owner, pr.lifecycleUid)) {
-        if (!mayAct()) return;
-        // Remove BEFORE the ack. The ack ends the reader's work on this entry, so acking first and
-        // then failing the delete would keep the entry with nothing left to remove it. A failed delete
-        // stays pending and retries, bounded by the same ceiling; an entry the stream no longer holds
-        // is already removed (the broker answers a delete of a missing sequence with 10043).
-        let failure: Error | undefined;
-        try { await this.conn.jsm!.streams.deleteMessage(inboxStream(this.identity.space), m.seq, false); }
-        catch (e) { if (!isJetStreamMissing(e, 10043)) failure = e instanceof Error ? e : new Error(String(e)); }
-        // FENCE AFTER THE DELETE, which is broker I/O. A daemon that stopped serving while it was in
-        // flight leaves the entry to the holder: a term here would move the shared durable past an entry
-        // the failed delete left stored, so the holder would never retry it.
-        if (!mayAct()) return;
-        if (failure) {
-          if (redeliveries >= READER_MAX_REDELIVERIES) {
-            m.term();
-            this.emit("error", new Error(`plane-3 reader: gave up removing entry ${m.seq} for retired lifecycle ${owner}.${pr.lifecycleUid} after ${redeliveries} redeliveries: ${failure.message}`));
-            return;
-          }
-          m.nak(2000);
-          return;
-        }
-        // The member row that addressed this entry is one a daemon left behind when it died between
-        // its create and its post-write ACL read (#4994). It authorizes nothing, but fan-out copies
-        // every later message on the channel into this inbox until it goes, and this reader then
-        // removes each copy. Remove the row where that cost is paid, by its exact key, only when it
-        // exists: a purge of an absent key would write a marker per dropped entry.
-        if (entry.reason === "durable-channel") await this.removeRetiredMemberRow(entry.row ?? entry.channel, owner, pr.lifecycleUid);
-        if (!mayAct()) return;
-        m.ack();
-        return;
-      }
+      if (await removeRetiredEntry(this.parts.durableBackstop, this.conn.jsm!, this.identity.space, m, entry, owner, pr, redeliveries,
+        mayAct, this.emit, (channel, owner, uid) => this.removeRetiredMemberRow(channel, owner, uid))) return;
       // UNKNOWN owner — the manager has not (re)hydrated this owner's ACL yet (e.g. right after a
       // manager PROCESS restart). This is NOT a revocation: DEFER (redeliver), never drop — an ack here
       // would lose at-least-once on restart (impl-review BLOCKER-2). A delayed nak + a redelivery
@@ -1349,6 +1337,12 @@ export class EndpointDeliveryPlane {
       frameHeaders.set(PLANE3_FRAME_HEADER, "1");
       // The count read may be broker I/O, so the fence is asked again before the write.
       frameHeaders.set(DELIVERY_LIMIT_HEADER, await this.deliveryLimitStamp());
+      if (rules) {
+        const current = await rules.read(m, reader, mayAct, lookup);
+        if ("handled" in current || !mayAct()) return;
+        if (current.allow === undefined) { m.nak(2000); return; }
+        if (!channelInAllow(current.allow, entry.channel, this.conn.pluginChannelsEnabled)) { m.ack(); return; }
+      }
       if (!mayAct()) return;
       // Lifecycle-keyed subject + msgID (ours): the DLV consumer filters on the lifecycle-scoped
       // subject (streams.ts filter_subject), and a predecessor's transferred copy must never suppress
@@ -1378,54 +1372,78 @@ export class EndpointDeliveryPlane {
     m.ack();
   }
 
-  /** Agent-side: bind + pump our pre-created Plane-3 DELIVER durable (`dlv_<id>`). Every message here is
-   *  delivery-daemon-written (DLV is delivery-write-only, broker-enforced) and is a CHANNEL message by contract
-   *  (the backstop never carries DMs), so `kind=channel` is path-derived (SPEC §4) and the body is
-   *  trusted after the stored-origin check. `durable:true` — real JetStream ack, coalesced with the core-sub live
-   *  copy by `MeshAgent.ingest`. No-op when the durable isn't present (open mode / not provisioned). A read
-   *  list declared on a credential that cannot fetch the durable refuses. */
-  async pumpDlv(): Promise<void> {
-    if (!this.conn.js) return;
-    const boundOn = this.conn.nc;
-    if (!this.identity.ownLifecycleUid) return; // no lifecycle uid — never provisioned for Plane-3 (its durable is lifecycle-keyed)
-    if (this.identity.allowSubscribe?.length === 0) return; // known channel-less grant: no DLV durable or bind rows exist
-    const durable = dlvDurable(this.identity.owner, this.identity.actor, this.identity.ownLifecycleUid);
-    if (this.identity.allowSubscribe === undefined && !this.identity.userMode && this.conn.nc) {
-      // Native credential-only clients have no separate ACL option. Use the publish permissions
-      // captured when THIS connection authenticated; a callout sentinel does not carry the grant.
-      const permission = this.conn.watchDeletePermissions.get(this.conn.nc)?.();
-      // Only an absent allow selects no binding. A declared bind with a deny still reaches the
-      // broker and fails, so a refusal cannot masquerade as a channel-less credential.
-      if (permission && !issuedPermitsSubject({ ...permission, deny: [] }, `$JS.API.CONSUMER.INFO.${dlvStream(this.identity.space)}.${durable}`)) return;
+  /** Bind the lifecycle's pre-created DLV consumer and coalesce concurrent starts. */
+  pumpDlv(): Promise<void> {
+    if (this.dlvPump) return this.dlvPump.bind;
+    const pump: NonNullable<EndpointDeliveryPlane["dlvPump"]> = { bind: Promise.resolve().then(() => this.bindDlv(pump)) };
+    this.dlvPump = pump;
+    pump.bind = pump.bind.finally(() => {
+      if (this.dlvPump === pump && !pump.messages) this.stopDlv();
+    });
+    return pump.bind;
+  }
+
+  stopDlv(): void {
+    const pump = this.dlvPump;
+    this.dlvPump = undefined;
+    const uid = this.identity.ownLifecycleUid;
+    if (pump && uid) this.conn.boundConsumers.delete(`${dlvStream(this.identity.space)}/${dlvDurable(this.identity.owner, this.identity.actor, uid)}`);
+    const msgs = pump?.messages;
+    if (!msgs) return;
+    try { msgs.stop(); } catch { /* already closed */ }
+    const index = this.delivery.streamMsgs.indexOf(msgs);
+    if (index >= 0) this.delivery.streamMsgs.splice(index, 1);
+  }
+
+  private async bindDlv(pump: NonNullable<EndpointDeliveryPlane["dlvPump"]>): Promise<void> {
+    const { nc, js } = this.conn;
+    const uid = this.identity.ownLifecycleUid;
+    if (!js || !nc || !uid || this.dlvPump !== pump) return;
+    const access = this.parts.connection.acceptedChannelAccess();
+    if (!access && this.parts.connection.hasChannelAccessObservation()) return;
+    const current = () => this.dlvPump === pump && this.conn.nc === nc && !this.lifecycle.stopped &&
+      !nc.isClosed() && (access?.current() ?? true);
+    if (access ? !access.hasRead : this.identity.allowSubscribe?.length === 0) return;
+    const stream = dlvStream(this.identity.space);
+    const durable = dlvDurable(this.identity.owner, this.identity.actor, uid);
+    const issued = this.conn.watchDeletePermissions.get(nc)?.();
+    const fetch = `$JS.API.CONSUMER.MSG.NEXT.${stream}.${durable}`;
+    const info = `$JS.API.CONSUMER.INFO.${stream}.${durable}`;
+    const allowsFetch = !issued || issuedPermitsSubject(issued, fetch);
+    const allowsInfo = !issued || issuedPermitsSubject({ ...issued, deny: [] }, info);
+    if (access && !allowsFetch) {
+      if (allowsInfo) throw new Error(`the read grant and delivery fetch grant disagree for durable "${durable}"`);
+      return;
     }
-    let consumer;
-    try { consumer = await this.conn.js.consumers.get(dlvStream(this.identity.space), durable); }
-    catch (e) {
-      if (isJetStreamMissing(e, JetStreamApiCodes.ConsumerNotFound)) {
-        // A channel-less credential may ask about its durable but holds no fetch row for it. A read
-        // list declared on such a credential disagrees with the grant, so the start refuses.
-        const issued = this.conn.nc && this.conn.watchDeletePermissions.get(this.conn.nc)?.();
-        if ((this.identity.allowSubscribe?.length ?? 0) > 0 && issued
-          && !issuedPermitsSubject({ ...issued, deny: [] }, `$JS.API.CONSUMER.MSG.NEXT.${dlvStream(this.identity.space)}.${durable}`))
-          throw new Error(`this connection declared a read list, but its credential cannot fetch delivery durable "${durable}" for space "${this.identity.space}"; the read list and the credential disagree`);
-        return;
-      }
-      throw e; // a denied bind is not evidence that the read ACL is empty or the durable is absent
-    }
+    if (!access && this.identity.allowSubscribe === undefined && !this.identity.userMode && !allowsInfo) return;
+
+    const consumer = await js.consumers.get(stream, durable).catch((error: unknown) => {
+      if (!current()) return undefined;
+      if (!isJetStreamMissing(error, JetStreamApiCodes.ConsumerNotFound)) throw error;
+      if (!access && (this.identity.allowSubscribe?.length ?? 0) > 0 && !allowsFetch)
+        throw new Error(`this connection declared a read list, but its credential cannot fetch delivery durable "${durable}" for space "${this.identity.space}"; the read list and the credential disagree`);
+    });
+    if (!consumer || !current()) return;
     const lease = await this.parts.deliveryLease.readDeliveryLease(0);
-    const liveDeliveryPlane = lease?.ready === true;
-    if (!liveDeliveryPlane) this.emit("warning", new Error(
+    if (!current()) return;
+    if (lease?.ready !== true) this.emit("warning", new Error(
       `delivery durable "${durable}" for space "${this.identity.space}" bound while the plane this connection reaches has no ready delivery lease, so the durable delivers nothing until a delivery daemon serves this plane. If a daemon serves this space on another plane, reconnect against it, which re-binds the durable there.`,
     ));
     const ackWaitMs = await ackWaitOf(consumer);
-    const bound = await recordBound(this.conn, boundOn, consumer);
-    const msgs = await consumer.consume();
+    const bound = await recordBound(this.conn, nc, consumer, current);
+    if (!current()) return;
+    const msgs = new InboxReader(nc, consumer);
+    pump.messages = msgs;
     this.delivery.streamMsgs.push(msgs);
-    // Built once, outside the loop, for the reason the DM consumer gives where it does the same: a
-    // closure the endpoint keeps past the handler must not come from a scope that holds the copy.
+    this.consumeDlv(pump, msgs, nc, bound, ackWaitMs, current, access?.canReceive);
+  }
+
+  private consumeDlv(pump: NonNullable<EndpointDeliveryPlane["dlvPump"]>, msgs: InboxReader, nc: NatsConnection,
+    bound: BoundConsumer, ackWaitMs: number, current: () => boolean, canReceive?: (channel: string) => boolean): void {
     const stopped = () => this.lifecycle.stopped;
     void (async () => {
       for await (const m of msgs) {
+        if (!current()) return;
         if (hasStoredOrigin(m.headers)) {
           try { m.term(); } catch { /* draining */ }
           this.emit("error", new Error("dropped delivery copy carrying stored-message headers. Send a fresh channel post without those headers."));
@@ -1455,10 +1473,14 @@ export class EndpointDeliveryPlane {
           continue;
         }
         if (isRoutedPluginChannel(this.conn.pluginChannelsEnabled, raw.channel)) { m.ack(); continue; }
+        if (!current()) return;
+        if (canReceive && !canReceive(raw.channel)) { m.ack(); continue; }
         const msg = authenticatedChannelMessage(raw.msg, raw.channel);
         if (msg.from?.id === this.identity.card.id) { m.ack(); continue; } // own echo (defensive)
-        this.emit("message", msg, durableDelivery(m, ackWaitMs, this.conn, bound, boundOn, stopped), { historical: false, kind: "channel" } satisfies MessageMeta);
+        this.emit("message", msg, durableDelivery(m, ackWaitMs, this.conn, bound, nc, stopped), { historical: false, kind: "channel", ...storedLongAgo(m) } satisfies MessageMeta);
       }
-    })().catch((e) => { if (!this.lifecycle.stopped) this.emit("error", e as Error); });
+    })().catch((e) => { if (current()) this.emit("error", e as Error); }).finally(() => {
+      if (this.dlvPump === pump) this.stopDlv();
+    });
   }
 }

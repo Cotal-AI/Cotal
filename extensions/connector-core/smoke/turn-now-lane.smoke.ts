@@ -322,4 +322,83 @@ const queueTurn = async (lane: CommandLane, text: string) => {
     && lane.queued === 1 && !lane.ownerFirst && h.stops.length === 0, r);
 }
 
+const sent = (h: ReturnType<typeof harness>) => h.log.filter((line) => line.startsWith("turn:"));
+
+// What a harness has to do before a turn, such as taking a changed skill list, happens while the next
+// entry is still queued: a Stop finds no turn, and the sender can take the entry back.
+{
+  const h = harness();
+  h.setRunning(undefined);
+  let ready!: () => void;
+  let asked = 0;
+  const lane = createCommandLane({ ...h.d, prepare: () => { asked++; return new Promise<void>((resolve) => { ready = resolve; }); } }, () => {});
+  const first = await queueTurn(lane, "first");
+  const second = await queueTurn(lane, "second");
+  const taking = lane.dispatchNext();
+  await flush();
+  check("prepare: the entry stays queued and nothing is handed over while the harness gets ready",
+    asked === 1 && sent(h).length === 0 && (await stateOf(lane, first))?.kind === "queued");
+  const stopping = call(lane, "interrupt", {});
+  await flush();
+  h.stops.at(-1)?.answer("idle");
+  const stopped = await stopping;
+  check("prepare: a Stop answers idle and leaves the entry queued", stopped.ok && (stopped.data as unknown as { state: string }).state === "idle"
+    && (await stateOf(lane, first))?.kind === "queued", stopped);
+  const cancelled = await call(lane, "command-cancel", { id: first });
+  ready();
+  const outcome = await taking;
+  check("prepare: an entry cancelled meanwhile is never handed over, and the lane says look again", cancelled.ok && outcome === "busy" && sent(h).length === 0, { outcome, log: h.log });
+  const next = lane.dispatchNext();
+  await flush();
+  ready();
+  await next;
+  check("prepare: the next entry then goes out as usual", asked === 2 && sent(h).length === 1 && (await stateOf(lane, second))?.kind === "started", h.log);
+}
+{
+  const h = harness();
+  h.setRunning(undefined);
+  const lane = createCommandLane({ ...h.d, prepare: () => undefined }, () => {});
+  const id = await queueTurn(lane, "at once");
+  const taking = lane.dispatchNext();
+  check("prepare: with nothing to wait for, the entry is taken before the call returns", lane.queued === 0);
+  await taking;
+  check("prepare: and it goes out", sent(h).length === 1 && (await stateOf(lane, id))?.kind === "started", h.log);
+}
+
+// ── an agent that agreed to sleep: a repeat is answered, new words are not taken ──
+{
+  const h = harness();
+  h.setRunning(undefined);
+  let asleep = false;
+  const lane = createCommandLane(h.d, () => {}, undefined, undefined, () => asleep);
+  const key = KEY();
+  const first = await now(lane, "before", { key });
+  const waiting = await queueTurn(lane, "waiting");
+  asleep = true;
+  const again = await now(lane, "before", { key });
+  const otherWords = await now(lane, "changed", { key });
+  const fresh = await now(lane, "late");
+  const moved = await promote(lane, waiting);
+  check("asleep: the same key and words answer the first receipt, and other words cannot reuse the key",
+    first.ok && again.ok && same(again.data, first.data) && !otherWords.ok && otherWords.error.code === "bad-request", { first, again, otherWords });
+  check("asleep: new words and a queued turn are refused unavailable, not executed, and nothing moves or stops",
+    [fresh, moved].every((r) => !r.ok && r.error.code === "unavailable" && r.error.outcome === "not-executed") && lane.queued === 2 && h.stops.length === 0, { fresh, moved, queued: lane.queued });
+  asleep = false;
+  const drain = async () => { while (lane.queued) { await lane.dispatchNext(); h.setRunning(undefined); } };
+  await drain();
+  // Each call holds two records, and its turn leaves the queue at once, so only the keys fill up.
+  let taken = 0;
+  for (; taken < 200; taken++) {
+    const r = await now(lane, `fill ${taken}`);
+    if (!r.ok) break;
+    await drain();
+  }
+  const full = await now(lane, "full");
+  asleep = true;
+  const asleepFull = await now(lane, "full");
+  check("asleep: the reason is the sleep, also where awake the held keys are the reason",
+    taken > 100 && taken < 200 && lane.queued === 0 && !full.ok && full.error.code === "resource-exhausted" && String((full.error as { message?: string }).message).includes("too many turn-now keys")
+    && !asleepFull.ok && asleepFull.error.code === "unavailable", { taken, queued: lane.queued, full, asleepFull });
+}
+
 finish();

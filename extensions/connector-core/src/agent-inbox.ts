@@ -2,12 +2,15 @@ import { randomUUID } from "node:crypto";
 import { channelInAllow, isConcreteChannel, partsToText, type AnycastTakeOutcome, type AttentionMode, type ChannelMode, type CotalMessage, type Delivery, type MessageMeta, type PluginMentionPointer } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
-import { CHANNEL_CATCHUP_AGE_MS, afterRecallMark, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, MAX_AHEAD, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
-import { InboxCommits, safeAck } from "./agent-inbox-commits.js";
+import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
+import { CHANNEL_CATCHUP_AGE_MS, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey, wakesForAttention } from "./agent-inbox-model.js";
+import { CarriedRequests, InboxCommits, safeAck } from "./agent-inbox-commits.js";
+import { RecallWalk } from "./recall-walk.js";
 import { readCommittedEvent } from "./read-committed-event.js";
-import type { AgentInboxDeps, InboxItem, InboxSnapshot, Pending, IdlessTally, IdlessCopy, RecallMark, InboxScope, ExactDrainResult, DeliveryNotice } from "./agent-inbox-model.js";
+import type { AgentInboxDeps, InboxItem, InboxSnapshot, Pending, IdlessTally, IdlessCopy, InboxScope, ExactDrainResult, DeliveryNotice } from "./agent-inbox-model.js";
 import type { AgentInboxHandoffState } from "./agent-handoff.js";
 import { hasPluginRoot as reserved, ROUTING_UNKNOWN } from "./agent-channels.js";
+import { MAX_CORRELATIONS } from "./agent-messaging.js";
 export { deliveryNoticeOf, afterRecallMark, MAX_INBOX } from "./agent-inbox-model.js";
 export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice, ReadCommittedEvent } from "./agent-inbox-model.js";
 
@@ -33,13 +36,14 @@ export class AgentInbox {
       this.transportDrops++;
       for (const p of this.inbox.filter((x) => x.take && !this.inFlightIds.has(x.item.recvKey))) this.regate(p);
     }
-    if (connected && this.mayAskTakes()) this.announceHeld();
+    if (connected) this.onBound();
   }
 
-  /** The endpoint finished binding. The announcement a rebuild triggers comes from here and not from
-   *  its transport edge, so a host is not asked about a held request before the bind can answer for it.
-   *  Other wakes are unchanged, such as the take retry timer. */
+  /** The link is up, and the endpoint has bound where it had to. Each held copy is renewed at once, because its next
+   *  renewal may come after its ack wait. The announcement a rebuild triggers waits for the bind ({@link mayAskTakes}),
+   *  so a host is not asked about a held request before the bind can answer for it. */
   onBound(): void {
+    for (const key of this.inFlightIds.keys()) { this.stopRenewal(key); this.keepOwned(key); }
     if (this.mayAskTakes()) this.announceHeld();
   }
 
@@ -67,8 +71,8 @@ export class AgentInbox {
     this.takeRetry = undefined;
   }
 
-
   private inbox: Pending[] = [];
+  private readonly carried = new CarriedRequests((key) => this.releaseInFlight([key]));
   private omittedChannelCount = 0;
 
   get omittedChannelPosts(): number {
@@ -99,6 +103,9 @@ export class AgentInbox {
    *  got wrong (it acked at receive time, before handling). Two rotating windows bound memory. */
   private handledIds = new Set<string>();
   private handledIdsPrev = new Set<string>();
+  /** The messages a peek showed in full that are not handled yet. Kept by id and not on the buffered copy, which can go
+   *  and come back: its take lapses, others push it out, or the connector is swapped. */
+  private peekedIds = new Set<string>();
   /** The acknowledgements of surfaced copies: made, failed, or waiting for the bind. */
   private readonly commits = new InboxCommits({
     deferredCommitted: (p) => this.commitRead([p]),
@@ -139,11 +146,8 @@ export class AgentInbox {
    *  queue that serves only its newest arrivals is not draining, it is skipping. */
   private _lastAutomaticHeadDrainedAt?: number;
   private _attention: AttentionMode = "open"; // F3: fail-open default; reset to open on SessionStart
-  private _recallCursor: RecallMark = { ts: 0, id: "" };
-  /** Recall items stamped ahead of this session's clock that it has already handed over. They are
-   *  tracked by id rather than by {@link _recallCursor}, because a sender's clock must not be able to
-   *  move this session's mark. Bounded by {@link MAX_AHEAD}. */
-  private aheadDelivered = new Set<string>();
+  /** How far this session has read the focus-mode channel recall. */
+  readonly recall = new RecallWalk();
   /** Per-channel attention overrides — the AUTHORITATIVE runtime state (read by {@link ingest} on
    *  every message). Seeded from the agent-file default; mutated by {@link setChannelMode}; mirrored
    *  to presence for peers. An absent key ⇒ that channel follows the global {@link _attention}. Reset
@@ -186,22 +190,23 @@ export class AgentInbox {
    *  Cleared wherever `focusRecallUnsafeChannels` is, so a fresh focus says it again. */
   private droppedShown = new Set<string>();
 
-  /** The channels of `droppedChannels` a reader has not been told about yet this focus episode,
-   *  marking them told. The warning rendered from this list says the same sentence whatever caused
+  /** The channels of `droppedChannels` a reader has not been told about yet this focus episode.
+   *  The warning rendered from this list says the same sentence whatever caused
    *  the gap, so naming a channel twice adds nothing a reader can act on, and a plugin channel now
    *  reports an unaccounted position on most reads: it shares one stream with every other plugin
    *  channel in its space, so a sibling's post leaves a position this reader's window cannot
    *  account for.
    *
-   *  THE MARK BELONGS AT THE RENDER, NOT AT THE RECALL. `recallAmbient` is also called
-   *  programmatically, and marking there let a caller that displays nothing consume the one
-   *  telling, after which the reader was never warned at all. That is silence, which is the
-   *  failure this warning exists to prevent, so only a caller that is about to show the list
-   *  calls this. `droppedChannels` itself stays complete for every other caller. */
-  takeUnshownDropped(channels: readonly string[]): string[] {
-    const fresh = channels.filter((c) => !this.droppedShown.has(c));
-    for (const c of fresh) this.droppedShown.add(c);
-    return fresh;
+   *  Asking marks nothing, and `droppedChannels` itself stays complete: `recallAmbient` is also
+   *  called programmatically, and a caller that displays nothing must not consume the one telling.
+   *  The read whose reply named them marks them ({@link noteDroppedShown}). */
+  unshownDropped(channels: readonly string[]): string[] {
+    return channels.filter((c) => !this.droppedShown.has(c));
+  }
+
+  /** A reply that its reader keeps named these channels' gaps. */
+  noteDroppedShown(channels: readonly string[]): void {
+    for (const c of channels) this.droppedShown.add(c);
   }
 
   /** The latest successful, non-empty inbox drain in this session. */
@@ -342,7 +347,7 @@ export class AgentInbox {
     // double-surfaces. So only a durable delivery may replace the stored handle; a live duplicate is
     // dropped as-is. A first stored channel copy upgrades the handle without a second wake.
     // JetStream redelivery re-announces the item so a dropped wake can be retried.
-    const existing = key === undefined ? undefined : this.inbox.find((p) => p.item.id === key) ?? this.gated.find((p) => p.item.id === key);
+    const existing = key === undefined ? undefined : this.inbox.find((p) => p.item.id === key) ?? this.gated.find((p) => p.item.id === key) ?? this.carried.get(key);
     if (existing) {
       if (delivery.durable) {
         existing.ack = delivery.ack;
@@ -354,7 +359,7 @@ export class AgentInbox {
         // A role request taken for an earlier copy and not yet shown needs a take of this one: the
         // broker redelivered it, so the earlier take may have lost it to another holder.
         else if (existing.take && existing.takenCount !== existing.item.deliveryCount) this.regate(existing);
-        if (!this.announcedAtBind(existing) && (existing.item.kind !== "channel" || (delivery.redelivery?.deliveryCount ?? 1) > 1)) this.emit("incoming", existing.item);
+        if (!this.carried.has(existing.item.recvKey) && !this.announcedAtBind(existing) && (existing.item.kind !== "channel" || (delivery.redelivery?.deliveryCount ?? 1) > 1)) this.emit("incoming", existing.item);
       }
       return;
     }
@@ -365,6 +370,7 @@ export class AgentInbox {
     // retain their classification through the dedupe above. DMs and role requests are unchanged.
     const historical = meta.historical || (meta.kind === "channel" && delivery.durable && Date.now() - m.ts > CHANNEL_CATCHUP_AGE_MS);
     const item = this.toInboxItem(m, meta.kind, historical);
+    if (meta.backlog && historical) item.backlog = true;
     if (notice) item.notice = notice;
     // A notice asks for nothing and answers nothing. A role request awaiting its take is recorded
     // as asked of us only once it is taken, since a refused take drops it unseen.
@@ -475,16 +481,23 @@ export class AgentInbox {
     this.emit("incoming", item);
   }
 
+  /** How many entries the shown inbox has room for. What a running turn holds is shown already, so it
+   *  does not use up the room of what still waits. */
+  private get room(): number {
+    return Math.min(MAX_INBOX + this.inbox.filter((p) => this.inFlightIds.has(p.item.recvKey)).length, MAX_IN_FLIGHT);
+  }
+
   /** Put one entry in the shown inbox at its arrival place, running the overflow valve. */
   private admit(pending: Pending): void {
     let at = this.inbox.length;
     while (at > 0 && this.inbox[at - 1]!.arrival > pending.arrival) at--;
     this.inbox.splice(at, 0, pending);
-    if (this.inbox.length > MAX_INBOX) {
+    const { room } = this;
+    if (this.inbox.length > room) {
       // Prefer sacrificing pull-only backlog so it cannot crowd out DMs/mentions. Overflow is bounded
       // local loss for channel traffic only: an evicted channel item is acked without being marked
       // handled. An evicted directed item is never acked (below).
-      let excess = this.inbox.length - MAX_INBOX;
+      let excess = this.inbox.length - room;
       while (excess-- > 0) {
         // Eviction order, weakest claim first. The tiers below `pullOnly` also protect against live
         // mention floods: `mentionsMe` derives from the payload `mentions` field, forgeable by the
@@ -702,6 +715,7 @@ export class AgentInbox {
       replyTo: m.replyTo,
       ...(replyExcerpt ? { replyExcerpt } : {}),
       contextId: m.contextId,
+      ...(this.peekedIds.has(m.id) ? { peeked: true as const } : {}),
     };
   }
 
@@ -737,11 +751,13 @@ export class AgentInbox {
    *  items that may be shown now, in the order chosen. A take is a claim that this session's agent is
    *  about to see the request, which ends its sender's chance to cancel it, so call this just before
    *  showing and choose only what will be shown. A request whose take is refused or not yet decided
-   *  is left out. Never throws. */
+   *  is left out. A `peek` shows without handing over: nothing confirms it, so a later copy says nothing
+   *  of a failed handoff. Never throws. */
   async takeChosen(
     scope: InboxScope,
     choose: (preview: InboxItem[]) => readonly InboxItem[],
     waitMs = TAKE_WAIT_MS,
+    peek = false,
   ): Promise<InboxItem[]> {
     const chosen = choose(this.inboxPreview(scope));
     const keys = new Set(chosen.map((i) => i.recvKey));
@@ -758,8 +774,26 @@ export class AgentInbox {
     for (const p of asked) p.awaited = (p.awaited ?? 1) - 1;
     const showable = new Map(this.peekInbox(scope).map((i) => [i.recvKey, i]));
     const shown = chosen.flatMap((i) => showable.get(i.recvKey) ?? []);
-    for (const i of shown) handOver(i);
+    if (!peek) for (const i of shown) handOver(i);
     return shown;
+  }
+
+  /** A peek showed these messages in full. The ones shown last are kept longest. */
+  notePeeked(ids: readonly string[]): void {
+    // The copy waiting here can be a later one than the peek showed: it came while the peek waited for a take.
+    const shown = new Set(ids);
+    for (const { item } of [...this.inbox, ...this.gated]) if (item.id !== "" && shown.has(item.id)) item.peeked = true;
+    for (const id of ids) if (id !== "") { this.peekedIds.delete(id); this.peekedIds.add(id); }
+    while (this.peekedIds.size > MAX_CORRELATIONS) this.peekedIds.delete(this.peekedIds.keys().next().value!);
+  }
+
+  /** The agent answered message `id` by its id. When a peek had shown it in full, it is handled and needs no turn of
+   *  its own. One that a turn carries is left to that turn's end, which can still give it back. */
+  commitAnswered(id: string): void {
+    if (!this.peekedIds.has(id) || this.isInFlight(id)) return;
+    // The peek took and showed an earlier copy of a role request that is held again.
+    for (const p of this.gated) if (p.item.id === id) p.takenOnce = true;
+    this.drainInboxDeliveries([id]);
   }
 
   /** How many role requests are held because their take is pending or could not be decided, and why. */
@@ -914,6 +948,15 @@ export class AgentInbox {
     return true;
   }
 
+  /** The frame that held `ids` showed them. Its hold on each role request becomes the turn's. Returns the other ids. */
+  carryRequests(ids: readonly string[], holds: () => boolean): string[] {
+    this.releaseInFlight(ids.filter((id) => this.carried.has(id))); // an overlapping frame gave the turn its hold already
+    const taken = this.carried.carry(this.inbox, ids, holds);
+    this.noteAutomaticHeadProgress(taken);
+    this.inbox = this.inbox.filter((p) => !taken.includes(p));
+    return ids.filter((id) => !this.carried.has(id));
+  }
+
   /** Whether this id is currently protected from the overflow valve — i.e. some frame is mid-delivery
    *  holding it. Read-only observability for the property {@link holdInFlight} establishes. A caller
    *  that needs a batch to actually BE in flight before it acts must wait on this, never on a sleep:
@@ -930,6 +973,7 @@ export class AgentInbox {
       if (held === undefined) continue;
       if (held <= 1) {
         this.inFlightIds.delete(id);
+        this.carried.delete(id);
         this.stopRenewal(id);
         if (!this.lowerOnRelease.delete(id)) continue;
         // A failed turn leaves the entry buffered; the change it missed applies now.
@@ -955,10 +999,10 @@ export class AgentInbox {
    *  take, and an abandoned one (released) runs out and redelivers. */
   private keepOwned(key: string): void {
     if (this.renewals.has(key)) return;
-    const p = this.inbox.find((x) => x.item.recvKey === key);
+    const p = this.carried.get(key) ?? this.inbox.find((x) => x.item.recvKey === key);
     if (!p?.redelivery || !this.renewOwned(p)) return;
     const timer = setInterval(() => {
-      const held = this.inbox.find((x) => x.item.recvKey === key);
+      const held = this.carried.get(key) ?? this.inbox.find((x) => x.item.recvKey === key);
       if (!held || !this.renewOwned(held)) this.stopRenewal(key);
     }, p.redelivery.ackWaitMs / 2);
     timer.unref?.();
@@ -975,8 +1019,8 @@ export class AgentInbox {
    *  wait may have run out (a stalled loop, a link down for longer than the wait) would extend the
    *  copy the broker has since handed to another reader. Renewal stops instead and the copy is the
    *  broker's to redeliver. Nothing is sent while the link is down, because the client buffers a
-   *  publish and would replay it after the wait had run out; a handle whose connection was torn
-   *  down throws, which is the same lost ownership. */
+   *  publish and would replay it after the wait had run out. A handle whose connection was torn
+   *  down throws. {@link onBound} renews both once the link is back, if their wait still runs. */
   private renewOwned(p: Pending): boolean {
     if (!p.redelivery || p.ownedUntil === undefined || Date.now() >= p.ownedUntil) return false;
     if (!this._transportConnected || !this.deps.connected()) return true;
@@ -1031,7 +1075,7 @@ export class AgentInbox {
     const regated = this.gated.filter((p) => wanted.has(p.item.recvKey) && p.takenOnce);
     const unshown = new Set(this.gated.filter((p) => wanted.has(p.item.recvKey) && !p.takenOnce).map((p) => p.item.recvKey));
     if (regated.length) this.gated = this.gated.filter((p) => !regated.includes(p));
-    const selected = [...this.inbox.filter((p) => wanted.has(p.item.recvKey)), ...regated];
+    const selected = [...this.inbox.filter((p) => wanted.has(p.item.recvKey)), ...regated, ...this.carried.due(requested)];
     this.noteAutomaticHeadProgress(selected);
     const present = new Set(selected.map((p) => p.item.recvKey));
     const pullOnly = new Map(selected.map((p) => [p.item.recvKey, p.pullOnly]));
@@ -1092,6 +1136,7 @@ export class AgentInbox {
       ids.add(id);
       if (ids.size > PROTECTED_DISPOSITION_CAP) ids.delete(ids.values().next().value!);
     }
+    this.peekedIds.delete(id);
     this.handledIds.add(id);
     if (this.handledIds.size >= 4096) {
       this.handledIdsPrev = this.handledIds;
@@ -1144,106 +1189,6 @@ export class AgentInbox {
     return oldest;
   }
 
-  /**
-   * How far this session has read the focus-mode channel recall.
-   *
-   * {@link recallAmbient} re-derives the same items from an unchanged frontier on every call, so a
-   * reader that shows only what fits in one response would show the same prefix forever. This mark
-   * moves when a response actually delivered recall items, and it belongs to ONE walk over ONE
-   * frontier: it says how far this focus episode has read, not what the stream still holds, and
-   * {@link setAttention} forgets it whenever the frontier under it changes.
-   *
-   * WHAT THIS MARK DOES NOT OWN, said here so nothing above it claims otherwise. It orders what
-   * {@link recallAmbient} hands over; it does not decide what becomes recallable. A message that only
-   * becomes readable after this mark has passed its timestamp, through late persistence, is below the
-   * watermark and will not be walked to. That is governed by the frontier `recallAmbient` derives from
-   * ({@link chatFrontier} and the focus watermark), not here, and it is the same for any
-   * timestamp-ordered reader of that stream.
-   *
-   * What the mark DOES own is where it can be moved to, and only this session's own traffic may move
-   * it: an item stamped ahead of the local clock is walked by {@link recallAhead}, not by this mark,
-   * so no sender can push it past the messages it has not read yet.
-   */
-  get recallCursor(): RecallMark {
-    return this._recallCursor;
-  }
-
-  /**
-   * Record the last recall item actually handed to the caller.
-   *
-   * The mark is a PAIR, not a timestamp, because two recall items can share a millisecond: a
-   * timestamp alone either filters the twin out for good, if it advances past both, or re-serves the
-   * one already delivered, if it stops below them. Ordering by `(ts, id)` gives every item a place of
-   * its own, so the next call resumes strictly after the last one delivered.
-   */
-  noteRecalled(mark: RecallMark): void {
-    if (afterRecallMark(mark, this._recallCursor)) this._recallCursor = mark;
-  }
-
-  /**
-   * Does this recall item claim a time this session has not reached?
-   *
-   * `ts` is stamped by the SENDING endpoint, so it is neither trustworthy nor bounded, and a mark
-   * that walks it is a mark a peer can move. One message stamped far ahead otherwise parks
-   * {@link recallCursor} in the future: every ordinary message after it sorts below the mark, is
-   * filtered out of recall for the rest of the session, and the reply says there is no chatter. That
-   * is one peer suppressing OTHER peers' recall, which makes it a security property and not only a
-   * clock one, and the defence has to hold when the field is chosen rather than merely wrong.
-   *
-   * So the walk splits. An item at or behind this session's clock is ordered by its timestamp and
-   * moves the mark. An item ahead of it is not ordered at all and NEVER moves the mark: it is handed
-   * over once and remembered by id ({@link noteRecalledAhead}), so it neither leads the walk nor
-   * comes back on the next call.
-   *
-   * THE LANES SWAP MEMBERSHIP, and the record is what keeps them honest with each other. An item
-   * stamped just ahead of the clock crosses into the ordered lane the moment the clock passes it,
-   * arriving above a mark that never moved for it, so the reader has to consult
-   * {@link recallAheadSeen} there too or hand it over a second time. That crossing is the one part of
-   * this mechanism that cannot be staged by choosing timestamps, so its cell waits for real time
-   * rather than reasoning about it.
-   */
-  recallAhead(item: { ts: number }): boolean {
-    return item.ts > Date.now();
-  }
-
-  /** Has this future-stamped recall item already been handed over in this session? */
-  recallAheadSeen(id: string): boolean {
-    return this.aheadDelivered.has(id);
-  }
-
-  /**
-   * How many more future-stamped recall items this session will take responsibility for.
-   *
-   * Exactness costs memory, and that memory is what a flood of forged stamps would grow, so it is
-   * bounded. A caller must not hand over what it cannot record, or it will hand it over again on
-   * every call forever; past this bound it has to say so instead. Note where the cost lands: an item
-   * at or behind the clock never enters this set, so a peer that spends the whole bound spends it on
-   * ITS OWN messages and cannot use it to silence anyone else's.
-   */
-  recallAheadRoom(): number {
-    return MAX_AHEAD - this.aheadDelivered.size;
-  }
-
-  /** Record that a future-stamped recall item was actually handed to the caller. */
-  noteRecalledAhead(id: string): void {
-    if (this.aheadDelivered.size < MAX_AHEAD) this.aheadDelivered.add(id);
-  }
-
-  /**
-   * Forget how far a recall walk had read, because the thing it was walking is gone.
-   *
-   * The mark is session-local, which is a longer life than it can honestly carry: it describes a
-   * position in ONE walk over ONE frontier, and {@link setAttention} both drops the frontier on the
-   * way out of focus and captures a new one on the way in. Measured before this reset, a mark left
-   * over from an earlier focus episode filtered a new episode's messages out of recall whenever they
-   * were stamped behind it, which a lagging or a chosen clock produces. The focus watermark was
-   * already cleared here; the mark that walks it was not.
-   */
-  private resetRecallWalk(): void {
-    this._recallCursor = { ts: 0, id: "" };
-    this.aheadDelivered.clear();
-  }
-
   /** Buffered receive-time lane for one delivery, addressed by its receive key. Undefined means it
    *  is no longer pending. */
   inboxScope(key: string): Exclude<InboxScope, "all"> | undefined {
@@ -1270,12 +1215,7 @@ export class AgentInbox {
     this.dropLapsedTakes();
     const held = this.mayAskTakes() ? this.gated.filter((p) =>
       (p.taking === undefined || p.takingDrops !== this.transportDrops) && !skip?.(p.item)).length : 0;
-    return held + this.inbox.filter((p) => {
-      const it = p.item;
-      if (p.pullOnly || (it.kind === "channel" && it.historical) || skip?.(it)) return false;
-      if (it.kind !== "channel" || it.mentionsMe) return true;
-      return this._attention === "open";
-    }).length;
+    return held + this.inbox.filter((p) => !p.pullOnly && wakesForAttention(p.item, this._attention, skip)).length;
   }
 
   // ---- attention ------------------------------------------------------------
@@ -1309,11 +1249,13 @@ export class AgentInbox {
   async setChannelMode(channel: string, mode: ChannelMode | "normal"): Promise<void> {
     if (!isConcreteChannel(channel))
       throw new Error(`"${channel}" must be a concrete channel (no wildcard) to set its attention`);
-    const route = this.port.read.channelRoutingMode();
-    if (reserved(channel) && route === undefined) throw new Error(ROUTING_UNKNOWN);
-    if (!channelInAllow(this.config.allowSubscribe, channel, route === "isolated"))
-      throw new Error(`"${channel}" is not within your read ACL (allowSubscribe) [${this.config.allowSubscribe.join(", ")}]`);
     await this.inOrder(() => {
+      const route = this.port.read.channelRoutingMode();
+      if (reserved(channel) && route === undefined) throw new Error(ROUTING_UNKNOWN);
+      const access = this.port.read.channelAccess();
+      // The setting is this session's own and permits no read, so the rights it last had decide while it redials.
+      if (!access.knownRead(channel, route === "isolated"))
+        throw new Error(`cannot set the attention of #${channel}: ${outsideChannelAccess("read", access)}.${channelAccessNotice(access)}`);
       if (mode === "normal") this.channelModes.delete(channel);
       else {
         this.channelModes.set(channel, mode);
@@ -1383,7 +1325,7 @@ export class AgentInbox {
         throw error;
       }
       this.enteringFocus = false;
-      this.resetRecallWalk();
+      this.recall.reset();
     } else {
       this.enteringFocus = false;
       this.focusSince = undefined;
@@ -1394,7 +1336,7 @@ export class AgentInbox {
       this.focusIdlessEntries = 0;
       this.focusRecallUnsafeChannels.clear();
       this.droppedShown.clear();
-      this.resetRecallWalk();
+      this.recall.reset();
     }
     this._attention = mode;
     // Mirror to presence (advisory observability — peers can see "they're in focus"). Best-effort:
@@ -1509,7 +1451,7 @@ export class AgentInbox {
           continue;
         }
         // A full inbox leaves it in the stream for a later call, rather than evict something else.
-        const fresh = this.inbox.length < MAX_INBOX ? this.reserveIdless(digest, channel) : undefined;
+        const fresh = this.inbox.length < this.room ? this.reserveIdless(digest, channel) : undefined;
         if (!fresh) {
           incompleteLocal = true;
           continue;
@@ -1530,12 +1472,12 @@ export class AgentInbox {
     return {
       handledIds: [...this.handledIds],
       handledIdsPrev: [...this.handledIdsPrev],
+      peekedIds: [...this.peekedIds],
       attention: this._attention,
       channelModes: [...this.channelModes.entries()],
       ...(this.focusSince !== undefined ? { focusSince: this.focusSince, focusRoute: this.focusRoute } : {}),
       ...(this.pluginFocusSince.size ? { pluginFocusSince: [...this.pluginFocusSince] } : {}),
-      recallCursor: { ...this._recallCursor },
-      aheadDelivered: [...this.aheadDelivered],
+      ...this.recall.exportState(),
       surfacedIds: [...surfacedIds],
     };
   }
@@ -1543,13 +1485,14 @@ export class AgentInbox {
   importHandoffState(state: AgentInboxHandoffState): void {
     this.handledIds = new Set(state.handledIds);
     this.handledIdsPrev = new Set(state.handledIdsPrev);
+    this.peekedIds.clear();
+    this.notePeeked(state.peekedIds ?? []);
     this._attention = state.attention;
     this.channelModes = new Map(state.channelModes);
     this.focusSince = state.focusSince;
     this.focusRoute = state.focusRoute;
     this.pluginFocusSince = new Map(state.pluginFocusSince);
-    this._recallCursor = { ...state.recallCursor };
-    this.aheadDelivered = new Set(state.aheadDelivered);
+    this.recall.importState(state);
     for (const id of state.surfacedIds) {
       if (id) this.inFlightIds.set(id, (this.inFlightIds.get(id) ?? 0) + 1);
     }

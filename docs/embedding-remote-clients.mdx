@@ -52,9 +52,12 @@ The host implements `GatewayHost`:
   hide or add an item, and a connection without it prints what it printed before.
 - `find(account, id)` and `close(account, id)` act only on a connection that account owns.
 - Optional `overview(account, agent?)` reads presence visible to the authenticated account without
-  opening or selecting a connection. Return agent rows with `name`, `status` and optional `activity`
-  (`OverviewPresence`). Filter by the display name if supplied. The gateway limits and formats the
-  reply. Throw if live presence cannot be read. Omit the method if no viewer is available.
+  opening or selecting a connection. Return a row for each participant with `name`, `status` and
+  optional `activity` (`OverviewPresence`). Set `id` to its instance ID, and `kind` to `chat session`
+  or `endpoint` for one that is no agent. `agent` is a display name or an instance ID. If you filter by
+  it, return every row that has it as its name or its ID. A row without `id` is found by name only. The
+  gateway limits and formats the reply. Throw if live presence cannot be read. Omit the method if no
+  viewer is available.
 
 `cotal_overview` with `connection_id` uses only the connection that the account owns. If the host
 implements `overview`, the caller may omit `connection_id`, and the call returns presence and activity
@@ -72,8 +75,26 @@ the service endpoint tools `cotal_endpoints`, `cotal_describe` and `cotal_invoke
 tool grants nothing: the endpoint decides each call from its caller grant for the connection's own
 identity. The MCP tool list is shared
 across connections. Each connection can call only the registered tools its host lists in
-`GatewayConnection.tools` (defaults to `GATEWAY_TOOLS`) and its capabilities allow. The briefing
-reflects that narrower set. With `options.selection`, `cotal_connect` takes channels, a role and capabilities,
+`GatewayConnection.tools` (defaults to `GATEWAY_TOOLS`) and its capabilities allow. The separate
+read-only tools below use their parent tool's entry in that list. The briefing
+and spawn results reflect that narrower set. The shared tool descriptions reflect what the gateway
+registers. Without `cotal_invoke`, the conversation cannot read the result of a single-job spawn.
+If a report is needed, the task prompt asks the helper to send a summary to an authorized recipient or
+channel. Starting the job again does not retrieve it.
+
+To offer separate read-only tools, add the names you want from `GATEWAY_READ_TOOLS` to `options.tools`:
+`cotal_inbox_peek`, `cotal_run_status`, `cotal_run_list`, `cotal_anycast_status` or `cotal_get_status`.
+Each call requires an owned `connection_id` and the same tool access and permissions as its parent.
+The inbox preview shows a bounded view of buffered messages and counts available role requests without
+taking them. It leaves messages and notices unread and does not recall messages held back in focus.
+The existing calls still work; `peek: true` on `cotal_inbox` can still take a role request.
+
+A new `cotal_connect` request can replace a pending request, and the host may close an older idle
+connection. `cotal_docs` uses the bundled docs by default; `refresh: true` on a page read can fetch
+from the public documentation site. `cotal_spawn` and `cotal_run` can start agents that act with the
+access their computer allows.
+
+With `options.selection`, `cotal_connect` takes channels, a role and capabilities,
 builds a canonical proposal with core's `conversationSelection`, and hands it to `open`. Its
 description tells the agent to ask in that first call for the channels, role and capabilities it
 already knows it needs, so the person approves one request. Only the
@@ -123,7 +144,7 @@ waiting.
 
 ### HTTP adapter
 
-`handleGatewayRequest(host, { req, res, body?, auth?, source?, instructions?, approvalResume?, selection?, space?, tools?, waitSeconds? })`
+`handleGatewayRequest(host, { req, res, body?, auth?, source?, instructions?, approvalResume?, selection?, space?, tools?, hostTools?, waitSeconds? })`
 serves one HTTP request to the endpoint with the package's own MCP server, so the embedding service
 never imports an MCP SDK or a zod version of its own. The service authenticates the request, answers
 401 itself when that fails, and passes the result as `auth`. A framework that already parsed the JSON body passes it
@@ -165,10 +186,63 @@ a connection whose approved grant includes the capability each tool needs, such 
 `AgentConfig.capabilities` from the approved grant, too. Registering the tools does not supply the
 credential or grant permission.
 
-The file tools, `cotal_artifact_send` and `cotal_artifact_fetch`, need one thing more: a
+The file tools, `cotal_artifact_send`, `cotal_artifact_fetch` and `cotal_artifact_unshare`, need one thing more: a
 `GatewayConnection.files` that names the folder to save under and the folder to send from. Set it only
 in a host that runs on the computer the conversation works on. A connection without it is not offered
 the file tools, so a hosted gateway never reads or writes its own disk for a caller.
+
+### Tools of your own [#gateway-host-tools]
+
+A hosted service can offer tools that only it can serve. Pass `hostTools` with each request:
+
+```ts
+await handleGatewayRequest(host, { req, res, auth, hostTools: (z): readonly GatewayHostTool[] => [{
+  name: "ticket_status", title: "Ticket status", description: "Read the status of a ticket.",
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  schema: { ticket: z.string() },
+  run: async (connection, { ticket }, { signal }) =>
+    ({ content: [{ type: "text", text: await statusFor(connection, String(ticket), signal) }] }),
+}] });
+```
+
+Build the schema with the `z` that the function receives, because the gateway checks calls with that zod version.
+The gateway adds `connection_id`, authenticates the account and finds the connection as for its own tools. It then
+runs the tool only if `GatewayConnection.tools` names it. A connection without `tools` gets none of them. The gateway
+does not check what the tool does. If the tool calls the mesh, call it through `connection.agent`, so that
+the connection's own grant decides.
+
+- A name has lowercase letters, digits and underscores. `cotal_` names are refused.
+- Clients store the tool list. Return the same tools for every account, and don't rename a published one.
+- An answer has text and image blocks. Put text from somebody else in a block of its own.
+- When messages are waiting for the connection, the gateway adds a text block that says so after your blocks, as it
+  does for its own tools.
+- To refuse a call, answer with `isError: true` and say why. If the tool throws, the caller only learns that it
+  failed. The log gets the tool's name and the error's class, because an error message can hold a private address.
+- `signal` aborts when the client goes away or after `waitSeconds`. At that limit the caller gets an answer
+  even if the tool has not stopped, and the log names the tool and the time limit.
+- `meta` becomes the declaration's `_meta`, for a chat app that reads something there. The gateway does not read it.
+
+To send a file from such a tool, call `sendFile` with bytes the service holds. It sends as the connection's agent,
+with the same rights checks on the target and the same answers as `cotal_artifact_send`. Two checks of that tool
+do not apply here: the bytes come from your service, so no workspace path is checked, and an empty file is accepted.
+
+```ts
+import { endFileShare, sendFile } from "@cotal-ai/connector-core";
+
+const tools = { send: "files_send", unshare: "files_unshare" };
+await sendFile(connection, { size, read }, { channel: "work.reports" }, { name: "chart.png", mediaType: "image/png", text }, tools, signal);
+await endFileShare(connection, { digest, ref }, tools.unshare);
+```
+
+- The target is `{ channel }` or `{ to }`, one peer by its name or instance id. You can pass on what the agent filled
+  in: with both or with neither, nothing is sent and the answer says why. A file for a peer is shared with it. If
+  something goes wrong after that, the answer tells the agent to end the share with the tool that `unshare`
+  names, so offer both tools. If your connections can call `cotal_ask_right`, name it as `ask`, and a refused post
+  points to it.
+- `read(offset, length)` returns that many bytes. The file is read at least twice, first for its digest, and again if the
+  upload has to be repeated. What `read` throws is not shown to the caller.
+- `signal` is checked before each `read`. It does not end a `read` that never returns, so give yours a time limit. A
+  message that is going out by then is not taken back.
 
 ### Stdio adapter
 
@@ -294,22 +368,25 @@ the accepted generation through that connection. The class queue may deliver a c
 responder. The request names the instance and epoch that answered describe, and a different
 incarnation refuses before running the command.
 
-The Auth endpoint lists these commands to any caller that can describe it; being listed is not permission. A person’s own signed-in session can use every one of them under the conditions this page gives. A started agent can use only `label-add`, `label-set` and `label-remove`, under the conditions in Channel display labels below, and none of the others.
+The Auth endpoint lists these commands to any caller that can describe it; being listed is not
+permission. A person’s own signed-in session can use every one of them under the conditions this
+page gives. A Manager-started agent can list and edit display labels under the conditions in
+[Channel display labels](#channel-display-labels).
 
 Invoke `label-list` with `{ channel }` or `label-list-many` with `{ channels }`. The batch takes 1 to
 50 distinct channel names and returns `{ channels: [{ channel, labelVersion, labels }, ...] }` in input
 order, omitting unreadable or absent channels. A batch that exceeds the reply limit returns
-`resource-exhausted` without any rows. Invoke `label-add`, `label-remove` or `label-set` with
-`{ channel, tag }`. The session needs the `tags` grant and read access to that channel. If the broker
+`resource-exhausted` without any rows. Invoke `label-add`, `label-remove`, `label-set` or `label-claim` with
+`{ channel, tag }`. A `label-claim` for a category that already has another value succeeds with `status: "taken"`
+and lists those labels in `held`; nothing was changed. `status: "unchanged"` means that the same label was already there,
+and does not show who put it there. The session needs the `tags` grant and read access to that channel. If the broker
 refuses the command, `invoke` throws `permission-denied` with outcome `not-executed`. A service
 refusal of channel read before execution returns `error-reply` with `reply.error.code` set to
 `permission-denied` and `reply.error.outcome` set to `not-executed`. If read access is withdrawn
 after an edit commits, the same error code can carry `executed`. For an `error-reply`, read
 `reply.error.outcome`. If no reply arrives by the deadline, `invoke` throws `deadline-exceeded`
-with `outcome: "unknown"` on the exception. If either form reports `unknown`, a caller that may list on its
-own authority, such as the person's own signed-in session, lists the channel's current labels before
-deciding what to do. A started agent must not list with a person's credential and must not resend the
-edit. Do not resend the edit blindly. The top-level
+with `outcome: "unknown"` on the exception. If either form reports `unknown`, use a fresh list from a
+session with current authority to check the channel's labels. Do not resend the edit. The top-level
 `refused-before-effect` is specific to a verified instance/epoch bind refusal. A cluster mismatch
 throws `unsupported-version` before any command is sent. An older Auth service without display
 labels throws `unimplemented`; update the Auth service.
@@ -340,7 +417,8 @@ grants, and their own agents' commands whatever the scope: `inspect`, `ps`, and 
 `goal-result`, plus the reads `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that one
 instance. That `ps` lists only the person's own agents, unless their grant holds `admin`, whose `ps`
 lists every owner's. A person's own view that carries `spawn` also carries
-[`harness-sessions`](control-discovery.mdx#harness-sessions) there, which no managed agent's or
+[`harness-sessions`](control-discovery.mdx#harness-sessions) and the two commands of a
+[session transfer](control-discovery.mdx#session-transfer) there, which no managed agent's or
 operator's view carries. Operator reads such as `slots` come only with `admin`, and the broker refuses a
 command the view does not carry. The connection never reconnects
 on its own; `reopen` acquires again and re-checks every pin.
@@ -348,19 +426,21 @@ on its own; `reopen` acquires again and re-checks every pin.
 ### Channel display labels
 
 A person's own signed-in web or terminal session can use every one of these commands under the
-conditions this page gives. A started agent can use only `label-add`, `label-set` and `label-remove`,
-one channel per call, with its own credential, when every start in its chain is an issued
-spawn up to a person's own signed-in session and each link holds `tags` and covers that channel.
-A started agent cannot use `label-list`, `label-list-many` or `label-purge`. Connected chats cannot use these
-commands, and an agent started by a run is refused. An eligible Manager-started agent can call these
-three edit commands directly through `resolveDisplayLabelCall` with its own credential.
+conditions this page gives. A Manager-started agent can list and edit labels with its own credential
+using `cotal_tags` or a direct Auth call. Every start in its chain must be an issued spawn or a start by
+a workflow run, up to a live, signed-in session of the same owner. The agent and each link need
+`tags` and channel read access. A batch omits channels the agent or a link cannot read and refuses
+the whole call if the chain fails or a link lacks `tags`. A started agent cannot use `label-purge`.
+Connected chats cannot use these commands. For an agent whose channel access is checked live, what
+counts is whether it may read the channel when the service handles the call.
 
 For a person's own session, use the signed-in person's own user-auth exchange bearer, the space's
 sentinel credential, and the registered broker and TLS settings. A started agent connects with its own
 credential instead. With that connection, use `resolveDisplayLabelCall` from
 `@cotal-ai/core` to discover `auth` and bind one call to the issued generation. The `tags` grant
 and channel read must still hold when the service handles the call. A user ID in the body cannot
-supply attribution. If an edit's outcome is unknown, a person's own signed-in session offers a fresh list on the same channel. Only an independently authorized reader can list after an unknown edit: a started agent must not replay the edit or borrow a person's credential to list.
+supply attribution. If an edit's outcome is unknown, use a fresh list from a session with current
+authority to check the channel's labels. Do not resend the edit.
 
 For a view of several channels, discover `auth` and invoke `label-list-many` on the same issued
 connection. Pass 1 to 50 unique concrete names as `channels`. The reply keeps the request order

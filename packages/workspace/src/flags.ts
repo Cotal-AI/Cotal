@@ -54,6 +54,7 @@ export const launchFlags = [
   { name: "events", type: "boolean", description: "force the session's AG-UI event plane on (already the default where supported)" },
   { name: "no-events", type: "boolean", description: "opt out of the session's AG-UI event plane" },
   { name: "no-event-payloads", type: "boolean", description: "withhold tool arguments and results, keeping event names and times" },
+  { name: "no-files", type: "boolean", description: "start the agent without permission to send or open files" },
   { name: "share-tools", type: "string", value: "<sel>", description: "share named operator MCP servers with the agent" },
   { name: "subscribe", type: "string", value: "<a,b>", description: "channel read set override" },
   { name: "allow-subscribe", type: "string", value: "<a,b>", description: "read ACL override" },

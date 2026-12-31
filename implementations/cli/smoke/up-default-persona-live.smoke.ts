@@ -11,7 +11,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { DEFAULT_AGENT, LEGACY_DEFAULT_AGENT } from "../src/lib/default-persona.js";
+import { DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, LEGACY_WILDCARD_DEFAULT_AGENT } from "@cotal-ai/workspace";
 
 const tree = resolve(import.meta.dirname, "../../..");
 const scratch = mkdtempSync(join(tmpdir(), "cotal-up-default-persona-"));
@@ -29,6 +29,7 @@ const cells: Cell[] = [
   { name: "user", mode: ["--user-auth", "--idp", idpUrl], expected: DEFAULT_AGENT },
   { name: "user-current", mode: ["--user-auth", "--idp", idpUrl], before: DEFAULT_AGENT, expected: DEFAULT_AGENT },
   { name: "user-legacy", mode: ["--user-auth", "--idp", idpUrl], before: LEGACY_DEFAULT_AGENT, expected: DEFAULT_AGENT },
+  { name: "user-wildcard", mode: ["--user-auth", "--idp", idpUrl], before: LEGACY_WILDCARD_DEFAULT_AGENT, expected: DEFAULT_AGENT },
   { name: "open-legacy", mode: ["--open"], before: LEGACY_DEFAULT_AGENT, expected: DEFAULT_AGENT },
 ];
 

@@ -38,7 +38,7 @@
 import type { KV } from "@nats-io/kv";
 import { createRunSpec, readRunRecord, recordRunProgram } from "@cotal-ai/core";
 import {
-  ENGINE_LANGUAGE_VERSION,
+  isCompiledLanguageVersion,
   Journal,
   JournalReadOnlyError,
   journalEntryKeyString,
@@ -216,7 +216,7 @@ export async function planFork(req: ForkRequest): Promise<ForkPlan> {
   let reached = false;
   let inspectedOrphans: readonly JournalEntry[] | undefined;
   try {
-    if (req.pins.languageVersion === ENGINE_LANGUAGE_VERSION) {
+    if (isCompiledLanguageVersion(req.pins.languageVersion)) {
       const inspected = await inspectCompiled({
         source: req.source, runId: req.parent, pins: req.pins, entries: req.entries,
         cutAt: req.fromStepKey, ...(req.file !== undefined ? { file: req.file } : {}),

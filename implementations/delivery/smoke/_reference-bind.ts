@@ -19,3 +19,6 @@ export function referenceBinding(settings: ReferenceSettings): { entries: Record
 export async function bindReference(store: SecretStore, space: string, settings: ReferenceSettings): Promise<void> {
   await writeArtifactStoreBound(store, space, { store: REFERENCE_DIRECT_STORE, ...referenceBinding(settings) });
 }
+
+/** The store's own server, for a suite of a package that does not depend on it. */
+export { referenceServer, stopReferenceServers } from "@cotal-ai/reference-direct-store";

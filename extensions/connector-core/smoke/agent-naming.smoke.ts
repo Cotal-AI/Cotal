@@ -11,6 +11,7 @@
 import { EventEmitter } from "node:events";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { AutoNaming, NAMING_SOURCE_MAX, nameRequest, sanitizeLabel, type NameRequest } from "../src/agent-naming.js";
+import { createModelLane } from "../src/agent-model.js";
 import { createNameLane, type NameLane } from "../src/agent-name.js";
 import { buildMeta } from "../src/agent-support.js";
 import { AGENT_LABEL_META_KEY, AGENT_NAMING_META_KEY, CotalEndpoint, EpEnvelopeError, parseAgentFileSource, type EpPrincipalServeContext, type Presence } from "@cotal-ai/core";
@@ -276,6 +277,44 @@ console.log("\nan owner's set-name and the label");
   const ended: string[] = [];
   const refused = await setName(createNameLane(taken, () => {}, () => ended.push("ended")), "rival").then(() => "ok", (e: Error) => e.message);
   check("a refused set-name ends nothing and keeps the label", refused.includes("is named") && ended.length === 0 && taken.card.meta?.[AGENT_LABEL_META_KEY] === "Login bug", { refused, ended, meta: taken.card.meta });
+}
+
+console.log("\na change that has answered is over");
+{
+  // The connector asks both lanes right before it agrees to sleep, so neither may lag behind its answer.
+  const ask = (args: Record<string, unknown>) => ({ request: { args }, principal: { owner: "o", actor: "coder", uid: "u" }, caller: { owner: "o", actor: "web", uid: "w" } } as unknown as EpPrincipalServeContext);
+  const names = createNameLane(endpoint("coder", undefined), () => {});
+  const naming = names.handlers[0]!.handler(ask({ name: "Next" })), during = names.busy;
+  await naming;
+  const named = names.busy;
+  const switches = { targets: new Set<string>(), dispatch: async () => {}, setModel: async (model?: string) => ({ model: model ?? "x" }) } as unknown as Parameters<typeof createModelLane>[0];
+  const models = createModelLane(switches, { show: async () => {}, warn: () => {} });
+  const switching = models.handler.handler(ask({ model: "next" })), meanwhile = models.busy;
+  await switching;
+  check("a name and a model change count as unfinished until they answer, and not one moment longer", during && !named && meanwhile && !models.busy, { during, named, meanwhile, after: models.busy });
+
+  // An agent that agreed to sleep takes no change. The name it has answers and leaves its own naming alone.
+  let told = 0;
+  const rested = createNameLane(endpoint("coder", undefined), () => {}, () => { told++; }, () => true);
+  const refusal = (name: string) => Promise.resolve(rested.handlers[0]!.handler(ask({ name }))).then(() => "ok", (e: { code?: string }) => e.code);
+  const kept = await refusal("coder"), other = await refusal("Next");
+  check("asleep, another name is refused, and the one the agent has answers ok without ending its own naming", kept === "ok" && other === "unavailable" && told === 0, { kept, other, told });
+  let asleep = true, release!: () => void, asked = 0;
+  const line = new Promise<void>((resolve) => { release = resolve; });
+  const counted = { targets: new Set<string>(), dispatch: async () => {}, setModel: async (model?: string) => { asked++; return { model: model ?? "x" }; } } as unknown as Parameters<typeof createModelLane>[0];
+  const waiting = createModelLane(counted, { show: async () => {}, warn: () => {}, asleep: () => asleep, exclusive: async (fn) => { await line; return fn(); } });
+  const late = await Promise.resolve().then(() => waiting.handler.handler(ask({ model: "late" }))).then(() => "ok", (e: { code?: string }) => e.code);
+  asleep = false;
+  release();
+  await line;
+  check("asleep, a model switch is refused while the line is held, and never runs once the agent goes on", late === "unavailable" && asked === 0 && !waiting.busy, { late, asked, busy: waiting.busy });
+  let cause: string | undefined = "the feed is not attached", go!: () => void;
+  const turn = new Promise<void>((resolve) => { go = resolve; });
+  const back = createModelLane({ ...counted, unsupported: () => cause } as unknown as Parameters<typeof createModelLane>[0], { show: async () => {}, warn: () => {}, asleep: () => false, exclusive: async (fn) => { await turn; return fn(); } });
+  const queued = Promise.resolve(back.handler.handler(ask({ model: "back" }))).then(() => "ok", (e: { code?: string }) => e.code);
+  cause = undefined;
+  go();
+  check("awake, a harness that cannot switch when the request arrives is asked again when its turn comes", await queued === "ok" && asked === 1, { asked });
 }
 
 console.log("\nan owner's set-label and the label");

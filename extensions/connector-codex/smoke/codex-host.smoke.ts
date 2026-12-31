@@ -98,6 +98,8 @@ function turnStarts(): string[] {
     .filter((e) => e.ev === "recv" && e.method === "turn/start")
     .map((e) => ((e.params?.input as { text?: string }[] | undefined) ?? []).map((i) => i.text ?? "").join("\n"));
 }
+/** How many turns told the agent to go on with a message the thread holds. */
+const goOns = (): number => turnStarts().filter((t) => t.includes("already in this conversation")).length;
 async function waitFor<T>(name: string, get: () => T | undefined, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -126,12 +128,12 @@ let online = false;
 // entirely. Recording every push as it lands, the way `logEntries()` does for the fake's own
 // journal, means a condition that was genuinely published is never missed just because nothing
 // polled while it was live.
-const presenceLog: { at: number; status?: string; condition?: PresenceCondition }[] = [];
-operator.on("presence", (e: { type: string; presence: { card: { id: string; name: string }; status?: string; condition?: PresenceCondition } }) => {
+const presenceLog: { at: number; status?: string; activity?: string; condition?: PresenceCondition }[] = [];
+operator.on("presence", (e: { type: string; presence: { card: { id: string; name: string }; status?: string; activity?: string; condition?: PresenceCondition } }) => {
   const c = e.presence.card;
   if ((c.id === PEER || c.name === PEER) && e.type !== "offline") {
     online = true;
-    presenceLog.push({ at: Date.now(), status: e.presence.status, condition: e.presence.condition });
+    presenceLog.push({ at: Date.now(), status: e.presence.status, activity: e.presence.activity, condition: e.presence.condition });
   }
 });
 
@@ -253,6 +255,7 @@ try {
     argvStr.includes('mcp_servers.cotal.default_tools_approval_mode="approve"'),
     argv,
   );
+  check("child argv: a Cotal tool does not wait for a shell command of the same response", argvStr.includes("mcp_servers.cotal.supports_parallel_tool_calls=true"), argv);
   check("thread/start no longer carries dynamicTools", threadStart.dynamicTools === undefined, threadStart.dynamicTools);
   const childEnv = await waitFor("fake env", () => logEntries().find((e) => e.ev === "env"));
   check("child receives the MCP token and no secret or connector-internal COTAL_* vars", childEnv.mcpTokenPresent === true && (childEnv.cotalLeak as string[]).length === 0, childEnv);
@@ -451,12 +454,14 @@ try {
   // so that redelivery completes normally. The wait is caught rather than left to throw, so a
   // mutant that acks it instead reddens a named check rather than an uncaught timeout.
   await sleep(300);
+  const goOnsBeforeUnknown = goOns();
   await dm("UNKNOWNSTATUS now");
   await waitFor("unknown-status turn", () => turnStarts().find((t) => t.includes("UNKNOWNSTATUS now")));
   const unknownRedelivered = await waitFor("unknown-status redelivery", () =>
-    turnStarts().filter((t) => t.includes("UNKNOWNSTATUS now")).length >= 2 ? true : undefined,
+    goOns() > goOnsBeforeUnknown ? true : undefined,
   ).catch(() => false);
-  check("unknown terminal status leaves the batch un-acked", unknownRedelivered === true);
+  check("unknown terminal status leaves the batch un-acked, and the next turn does not repeat it",
+    unknownRedelivered === true && turnStarts().filter((t) => t.includes("UNKNOWNSTATUS now")).length === 1);
   await dm("after-unknown");
   await waitFor("after-unknown turn", () => turnStarts().find((t) => t.includes("after-unknown")));
 
@@ -464,13 +469,15 @@ try {
   // one-shot, so the retry completes and acks), and the loop is not wedged afterwards.
   await sleep(300);
   const failSentAt = Date.now();
+  const goOnsBeforeFail = goOns();
   await dm("FAIL this");
   await waitFor("FAIL turn", () => turnStarts().find((t) => t.includes("FAIL this")));
   const failSeenAt = Date.now();
   const retried = await waitFor("failed-turn retry", () =>
-    turnStarts().filter((t) => t.includes("FAIL this")).length >= 2 ? true : undefined,
+    goOns() > goOnsBeforeFail ? true : undefined,
   );
-  check("failed turn's batch retries with backoff (never acked-dropped)", retried === true);
+  check("failed turn's batch retries with backoff (never acked-dropped), and the retry does not repeat it",
+    retried === true && turnStarts().filter((t) => t.includes("FAIL this")).length === 1);
   // The fake fails this turn in the same frame it starts it, so the host handles the start and
   // the failure in one tick. Its start clears the condition and its failure sets one; the record
   // that STANDS after the boundary is whichever write went out last. Grade that standing record,
@@ -481,10 +488,12 @@ try {
   const boundary = presenceLog.filter((e) => e.at >= failSentAt && e.at < failSeenAt + 600);
   const standing = boundary.at(-1)?.condition;
   check(
-    "failed turn relays Codex's native error as a rate-limit condition",
-    standing?.code === "rate_limit" && standing.source === "rateLimitExceeded" && standing.message === "fake rate limit",
+    "failed turn relays Codex's kind of error as a rate-limit condition",
+    standing?.code === "rate_limit" && standing.source === "rateLimitExceeded" && standing.message === "The model provider limits the number of requests.",
     boundary,
   );
+  check("and nothing the host published holds a word of the provider's answer",
+    ["sk-made-up", "ada@example.com", "gateway.example", "8443"].every((word) => !JSON.stringify(presenceLog).includes(word)), boundary);
   await dm("after-fail");
   const t6 = await waitFor("post-fail turn", () => turnStarts().find((t) => t.includes("after-fail")));
   check("loop released after the failed batch settled", !t6.includes("FAIL this"), t6);
@@ -504,6 +513,16 @@ try {
   check("MCP tools/call round-trips (roster shows the operator)", replyText.includes("operator"), replyText);
   const noAuth = await waitFor("unauthenticated tool call", () => logEntries().find((e) => e.ev === "toolReplyNoAuth"));
   check("MCP endpoint refuses a call with no bearer token", noAuth.httpStatus === 401, noAuth);
+
+  // Everyone in the space reads the roster, so the activity names the kind of work alone.
+  const kindsFrom = presenceLog.length;
+  await dm("KINDS of work");
+  await waitFor("items of each kind", () => logEntries().find((e) => e.ev === "kindsEnded"));
+  const activities = presenceLog.slice(kindsFrom).map((e) => e.activity);
+  check("a running command reads as a shell command", activities.includes("shell command"), activities);
+  check("a tool call reads as its tool's name", activities.includes("read_file"), activities);
+  check("no activity carries a command, a path, a query or an argument",
+    activities.length > 0 && !presenceLog.some((e) => JSON.stringify(e).includes("private-canary")), activities);
 
   await dm("APPROVAL probe");
   await waitFor("approval request", () => logEntries().find((e) => e.ev === "serverRequest" && e.method === "execCommandApproval"));
@@ -566,12 +585,6 @@ try {
     toolText(soloPeek).includes("stranded-during-tui") && toolText(soloPeek).includes("peek: nothing cleared"),
     soloPeek,
   );
-  const soloPull = logEntries().find((e) => e.ev === "soloPull");
-  check(
-    "a clearing read after the peek leaves that DM queued for the turn loop",
-    toolText(soloPull).includes("1 connector-managed automatic message is still queued; peek to read it now."),
-    soloPull,
-  );
   check(
     "automatic DM delivery does not steer an externally started turn",
     !logEntries().some(
@@ -587,6 +600,30 @@ try {
   await dm("after-solo");
   const tSolo = await waitFor("post-solo turn", () => turnStarts().find((t) => t.includes("after-solo")));
   check("the pumped batch was acked with its own turn", !tSolo.includes("stranded-during-tui"), tSolo);
+
+  // The agent asks for them itself: a plain read in a turn the connector did not start returns the
+  // waiting posts and clears them, so the connector's next turn carries only what came after the read.
+  await sleep(500);
+  await dm("SOLOREAD hold");
+  await waitFor("the turn that reads", () => logEntries().find((e) => e.ev === "soloReadTurn"));
+  const posts = Array.from({ length: 16 }, (_, i) => `handled-post-${i + 1}.`);
+  for (const post of posts) await operator.multicast(post, { channel: "team" });
+  await waitFor("the second read", () => logEntries().find((e) => e.ev === "soloReadAgain"));
+  await dm("after-the-read");
+  const afterRead = await waitFor("the message sent after the read", () => turnStarts().find((t) => t.includes("after-the-read")));
+  const [firstRead, secondRead] = ["soloRead", "soloReadAgain"].map((ev) => toolText(logEntries().find((e) => e.ev === ev)));
+  check("a plain read in an externally started turn returns the 16 waiting posts", posts.every((post) => firstRead!.includes(post)), firstRead);
+  check("and a second read finds none of them", !secondRead!.includes("handled-post-") && !secondRead!.includes("queued"), secondRead);
+  await sleep(500);
+  check("no later turn brings a post that was read, and the message sent after the read comes", !turnStarts().some((t) => t.includes("handled-post-")), afterRead);
+
+  // In a turn the connector started, its own end commits what it carries, so a plain read leaves that and the post.
+  await dm("OWNREAD hold");
+  await waitFor("the connector's turn that reads", () => logEntries().find((e) => e.ev === "ownReadTurn"));
+  await operator.multicast("post-in-own-turn", { channel: "team" });
+  const ownRead = toolText(await waitFor("the read in the connector's turn", () => logEntries().find((e) => e.ev === "ownRead")));
+  check("a plain read in the connector's own turn leaves the waiting post", ownRead.includes("2 connector-managed automatic messages are still queued; peek to read them now."), ownRead);
+  check("and the next turn brings it", await waitFor("the post after the connector's turn", () => turnStarts().find((t) => t.includes("post-in-own-turn"))) !== undefined);
 
   // (7d) a turn we CLAIMED but never saw start. The claim comes from the turn/start response;
   // if closing the ledger also required a `turn/started` we never got, the host would wait for a
@@ -820,12 +857,12 @@ try {
   // (freeSlot → deprovision) rather than restarting it, and a same-name successor gets a fresh
   // delivery frontier — so a host that exited here would STRAND the un-acked in-flight batch.
   // The host must instead restart the CHILD on the same mesh lifecycle and re-drive that batch.
-  // Proof: the host stays alive, a SECOND app-server process boots, and the same message text
-  // starts a new turn that completes — end to end, not just "the host exited nonzero".
+  // Proof: the host stays alive, a SECOND app-server process boots, and a new turn about the same
+  // message completes — end to end, not just "the host exited nonzero".
   await sleep(300);
   const boots = () => logEntries().filter((e) => e.ev === "argv").length;
   const bootsBefore = boots();
-  const startsBefore = turnStarts().filter((t) => t.includes("DIE now")).length;
+  const goOnsBeforeDeath = goOns();
   let hostExited: number | null | "alive" = "alive";
   host!.on("exit", (code) => (hostExited = code));
   await dm("DIE now");
@@ -835,9 +872,9 @@ try {
   // The un-acked batch re-drives after the app-server resumes the thread.
   await waitFor(
     "crashed batch re-driven on the restarted thread",
-    () => (turnStarts().filter((t) => t.includes("DIE now")).length > startsBefore ? true : undefined),
+    () => (goOns() > goOnsBeforeDeath ? true : undefined),
   );
-  check("un-acked crashed batch redelivers to the SAME incarnation", true);
+  check("un-acked crashed batch goes on in the SAME incarnation, without a second copy", turnStarts().filter((t) => t.includes("DIE now")).length === 1);
   // A fresh DM still drives a turn after recovery.
   await dm("post-crash");
   const t8 = await waitFor("post-crash turn", () => turnStarts().find((t) => t.includes("post-crash")));

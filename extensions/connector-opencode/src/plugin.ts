@@ -12,4 +12,4 @@ export {
   SurfacedBatch,
 } from "./plugin-seams.js";
 
-export const cotal: Plugin = async () => cotalBody();
+export const cotal: Plugin = async (input) => cotalBody(input?.directory);

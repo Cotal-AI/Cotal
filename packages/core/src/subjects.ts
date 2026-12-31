@@ -532,6 +532,17 @@ export function chatWildcard(space: string): string {
   return `${chatSubjectPrefix(space)}>`;
 }
 
+const MEDIATED_CHAT_SENDER = "via-post";
+
+export function mediatedChatPublishGrant(space: string): string {
+  return `${chatSubjectPrefix(space)}${MEDIATED_CHAT_SENDER}.>`;
+}
+
+export function mediatedChatSubject(space: string, owner: string, actor: string, channel: string): string {
+  if (!isConcreteChannel(channel)) throw new Error("a mediated post requires a concrete channel");
+  return `${chatSubjectPrefix(space)}${MEDIATED_CHAT_SENDER}.${principalKey(owner, actor).name}.${assertValidChannel(channel)}`;
+}
+
 /** The three peer-message delivery modes (control/trace/presence are not deliveries). */
 export type DeliveryMode = "chat" | "anycast" | "unicast";
 
@@ -548,6 +559,8 @@ export interface ParsedSubject {
   sender: string;
   /** chat/ext → logical channel (possibly hierarchical); inst → recipient principal `<owner>.<actor>`; svc → role; ctl → service. */
   rest: string;
+  /** The broker reserved the publishing subject for the channel delivery service. */
+  mediated?: true;
 }
 
 /**
@@ -574,6 +587,16 @@ export function parseSubject(subject: string): ParsedSubject | null {
   }
   if (kind === "chat") {
     if (parts.length < 6) return null; // cotal.<space>.chat.<owner>.<actor>.<channel…>
+    if (parts[3] === MEDIATED_CHAT_SENDER) {
+      const sender = parts[4]!.split("-");
+      const channel = parts.slice(5).join(".");
+      if (sender.length !== 2 || !isConcreteChannel(channel)) return null;
+      try {
+        principalKey(sender[0]!, sender[1]!);
+        assertValidChannel(channel);
+        return { ...mk(kind, sender[0]!, sender[1]!, channel), mediated: true };
+      } catch { return null; }
+    }
     return mk(kind, parts[3], parts[4], parts.slice(5).join("."));
   }
   if (kind === PLUGIN_CHANNEL_ROOT) {

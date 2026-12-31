@@ -144,6 +144,21 @@ try {
     for (const name of [first, second]) unregisterRefresh(name);
   }
 
+  // The background service's pass runs only a provider that is sure that its copy is behind.
+  const ran: string[] = [];
+  const answers: Record<string, boolean | undefined> = { "owed-yes": true, "owed-no": false, "owed-unknown": undefined };
+  for (const [name, answer] of Object.entries(answers)) {
+    registerRefresh(name, () => { ran.push(name); return "done"; });
+    Object.assign(registry.resolve<ConnectorSetupProvider>("connector-setup", name), { refreshOwed: () => answer });
+  }
+  const owedLines: string[] = [], before = repaired;
+  await refreshConnectorInstalls((line) => owedLines.push(line), true, (provider) => provider.refreshOwed?.({ version: "1.0.0", skillsRemedy: "" }) === true);
+  assert.deepEqual([ran.splice(0), owedLines], [["owed-yes"], ["Refresh owed-yes: done"]], "a provider that says no, cannot tell or has no answer is left alone");
+  assert.equal(repaired, before, "a provider without the check is left alone too");
+  await refreshConnectorInstalls(() => {});
+  assert.deepEqual(ran.sort(), ["owed-no", "owed-unknown", "owed-yes"], "control: an ordinary update refreshes all of them");
+  for (const name of Object.keys(answers)) unregisterRefresh(name);
+
   const plain = passOf(await refreshConnectorInstalls(() => {}));
   assert.deepEqual(plain.deferred, [], "control: no deferral when every refresh finishes");
 

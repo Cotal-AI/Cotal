@@ -3,7 +3,8 @@ import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { logTimePrefix } from "./native-log.js";
 export const safeDiagnostic = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
-const redactConsoleLinks = (line: string) => line.replace(/(https?:\/\/[^\s]+\/#t=)\S+/g, "$1<redacted>");
+/** A console link carries the key that opens the console. */
+export const redactConsoleLinks = (line: string) => line.replace(/(https?:\/\/[^\s]+\/#t=)\S+/g, "$1<redacted>");
 const statusLine = (line: string) => redactConsoleLinks(safeDiagnostic(line)).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim().slice(0, 300);
 
 export function appendManagerLog(file: string, text: string): void {

@@ -151,7 +151,7 @@ function parsePresenceKeeper(o: Record<string, unknown>, allowPlatform?: boolean
 export function parseRemoteManagerAuthorityRequest(raw: unknown, opts: { allowPlatform?: boolean } = {}): RemoteManagerAuthorityRequest {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) requestError("must be an object");
   const o = raw as Record<string, unknown>;
-  const allowed = new Set(["v", "kind", "operation", "space", "actor", "instanceId", "managerLifecycleUid", "requestId", "registrationProof", "session", "retirement", "serveEpoch", "keeper", "contractArtifacts", "identities", "accountPublicKey", "processEpoch", "run", "transferReader"]);
+  const allowed = new Set(["v", "kind", "operation", "space", "actor", "instanceId", "managerLifecycleUid", "requestId", "registrationProof", "session", "retirement", "serveEpoch", "keeper", "contractArtifacts", "identities", "accountPublicKey", "processEpoch", "run", "transferReader", "managerCapabilityAuthorizationVersion"]);
   for (const key of Object.keys(o)) if (!allowed.has(key)) requestError(`carries unknown field ${JSON.stringify(key)} (the protocol is closed)`);
   if (!(REMOTE_MANAGER_AUTHORITY_OPERATIONS as readonly unknown[]).includes(o.operation))
     requestError(`operation must be one of ${REMOTE_MANAGER_AUTHORITY_OPERATIONS.join(", ")}`);
@@ -160,6 +160,8 @@ export function parseRemoteManagerAuthorityRequest(raw: unknown, opts: { allowPl
     requestError("activate requires 1-64 canonical manager contractArtifacts");
   if (o.operation !== "activate" && o.contractArtifacts !== undefined)
     requestError(`${o.operation} must not carry contractArtifacts`);
+  if (Object.hasOwn(o, "managerCapabilityAuthorizationVersion") && (o.operation !== "activate" || o.managerCapabilityAuthorizationVersion !== 1))
+    requestError("only activate can carry managerCapabilityAuthorizationVersion, and its value must be 1");
   const renewal = isRenewal(o.operation);
   if (renewal) {
     if (!isAccountNkey(o.accountPublicKey))
@@ -242,6 +244,7 @@ export function parseRemoteManagerAuthorityRequest(raw: unknown, opts: { allowPl
     ...parsePresenceKeeper(o, opts.allowPlatform),
     ...(o.operation === "transferReader" ? { transferReader: { id: (o.transferReader as { id: string }).id } } : {}),
     ...(Array.isArray(o.contractArtifacts) ? { contractArtifacts: o.contractArtifacts } : {}),
+    ...(o.managerCapabilityAuthorizationVersion === 1 ? { managerCapabilityAuthorizationVersion: 1 } : {}),
   };
 }
 
@@ -452,19 +455,31 @@ export async function admitRemoteRun(args: {
   delegationOf: (owner: string, actor: string) => RunDelegation | undefined;
   recordParentAdmission?: (admission: RunAdmission, caller: IssuedCaller) => void;
   admissions: KV;
+  liveAdmission?: import("./live-manager-admission.js").LiveManagerAdmission;
+  registeredLiveCommand?: (instanceId: string, revision: number) => Promise<Pick<EpCommandAuthority, "class" | "inputDigest" | "outputDigest">>;
   now?: () => number;
 }): Promise<RemoteRunAdmissionResult> {
   const r = parseRemoteRunAdmissionRequest(args.request);
-  await authenticateRegisteredManager(r, args, "run admission");
+  const gate = await authenticateRegisteredManager(r, args, "run admission");
   const parsed = parseEpSubject(r.run.subject);
+  const dedicated = parsed?.plane === "request" && parsed.command === "live-run-start";
   if (!r.run.subject.startsWith(`cotal.${r.space}.`) || parsed === null || parsed.plane !== "request" || parsed.rail !== EP_RAIL_V1 ||
-      parsed.endpoint !== args.endpoint || parsed.command !== "run-start" || parsed.target !== null ||
+      parsed.endpoint !== args.endpoint || (parsed.command !== "run-start" && !dedicated) || parsed.target !== null ||
       (parsed.route === "inst" && parsed.instanceId !== r.instanceId) || !isIssuedCaller(parsed.caller))
     throw new EpEnvelopeError("permission-denied", "manager run admission needs the served v1 run-start subject of this space, endpoint and instance with an issued caller");
   // The subject's caller is the broker's word only if the broker carried it: a manager can name any
   // live issuance in a subject it never received.
-  if ((await args.takeObserved(r.run.subject)) === undefined)
+  const live = dedicated ? await args.liveAdmission?.("live-run-start", r.run.subject, args.owner) : undefined;
+  if ((dedicated && !live) || (!dedicated && (await args.takeObserved(r.run.subject)) === undefined))
     throw new EpEnvelopeError("permission-denied", "the issuing host did not observe this run-start request, or already admitted a forward of it (SPEC 14.8)");
+  if (live) {
+    const observed = live.request;
+    const contract = await args.registeredLiveCommand?.(r.instanceId, gate.registrationRevision);
+    if (!contract || contract.class !== observed.class || contract.inputDigest !== observed.op.inputDigest ||
+        contract.outputDigest !== observed.op.outputDigest || (observed.bind &&
+        (observed.bind.instanceId !== r.instanceId || observed.bind.epoch !== r.processEpoch)))
+      throw new EpEnvelopeError("permission-denied", "The dedicated run request does not match the manager's registered contract.");
+  }
   const caller = parsed.caller;
   if (isDerivedOwner(caller.owner) && caller.owner !== args.owner)
     throw new EpEnvelopeError("permission-denied", "a user's run is admitted only on the participant manager that user registered");
@@ -483,6 +498,15 @@ export async function admitRemoteRun(args: {
     admittedAt: (args.now ?? Date.now)(),
     ...(delegation !== undefined ? { delegation } : {}),
   };
+  if (live) {
+    await live.claim();
+    const current = await authenticateRegisteredManager(r, args, "dedicated run admission");
+    const fresh = await args.issued.resolve(ref, args.sourceIsLive);
+    if (current.registrationRevision !== gate.registrationRevision || fresh.revision !== resolved.revision ||
+        canonicalJson(fresh.evidence) !== canonicalJson(resolved.evidence))
+      throw new EpEnvelopeError("permission-denied", "The dedicated run's original authority changed before admission.");
+    await live.recheck();
+  }
   try {
     const revision = await createRunAdmission(args.admissions, admission);
     args.recordParentAdmission?.(admissionSnapshot(admission), caller);
@@ -520,9 +544,11 @@ export async function handleRemoteRunCancel(args: {
   observations: RunCancelObservations; flush: () => Promise<void>;
   issued: IssuedStore; sourceIsLive: (source: IssuedSourceRef) => Promise<boolean>;
   interactiveScope: (caller: IssuedCaller, sources: readonly IssuedSourceRef[]) => Promise<readonly string[] | undefined>;
+  checkCurrentRun?: (caller: IssuedCaller, sources: readonly IssuedSourceRef[]) => Promise<void>;
   registeredCommand: (instanceId: string, revision: number, command: string) => Promise<Pick<EpCommandAuthority, "class" | "inputDigest" | "outputDigest">>;
   readAdmission: (runId: string) => Promise<RunAdmissionView>;
   readRevocation: (runId: string) => Promise<RunRevocation | undefined>;
+  revokeRunCaller?: (admission: RunAdmission) => Promise<void>;
   withStore: <T>(runId: string, work: (kv: KV) => Promise<T>) => Promise<T>;
   assertServing: () => void;
 }): Promise<RemoteRunCancelResult> {
@@ -563,6 +589,7 @@ export async function handleRemoteRunCancel(args: {
       else if (caller.owner === original.owner && scope?.includes("run")) authority = "owner-interactive";
       else throw new EpEnvelopeError("permission-denied", "run-cancel request is not authorized");
     }
+    await args.checkCurrentRun?.(caller, resolved.evidence.sources);
     args.assertServing();
     if (performance.now() >= observation.requestEndsAt)
       throw new EpEnvelopeError("deadline-exceeded", "run-cancel original observed deadline expired");
@@ -578,12 +605,17 @@ export async function handleRemoteRunCancel(args: {
     return { ...common, stage: "inspect", authority };
   }
   let claim: RunCancelClaim | undefined;
+  let markerConfirmed = false;
   try {
     await args.flush();
     claim = args.observations.claim(request.subject);
     const first = await authorize(claim.observation);
     claim.assertCurrent();
-    if (first.view.revoked) return { ...common, stage: "commit", result: { kind: "committed", outcome: "existed", revocation: first.view.revoked } };
+    if (first.view.revoked) {
+      markerConfirmed = true;
+      await args.revokeRunCaller?.(first.view.admission);
+      return { ...common, stage: "commit", result: { kind: "committed", outcome: "existed", revocation: first.view.revoked } };
+    }
     const result = await args.withStore(request.cancel.runId, async kv => {
       const fresh = await authorize(claim!.observation);
       claim!.assertCurrent();
@@ -598,13 +630,15 @@ export async function handleRemoteRunCancel(args: {
       if (!stored) throw new EpEnvelopeError("unavailable", "run-cancel marker could not be read after an existing write");
       return { kind: "committed" as const, outcome, revocation: stored };
     });
+    markerConfirmed = true;
+    await args.revokeRunCaller?.(first.view.admission);
     return { ...common, stage: "commit", result };
   } catch (error) {
     claim?.finish();
     const refusal = args.observations.refusal(request.subject);
     const allowed = new Set<RunCancelCommitCode>(["permission-denied", "failed-precondition", "deadline-exceeded", "resource-exhausted", "unavailable"]);
     const code = error instanceof EpEnvelopeError && allowed.has(error.code as RunCancelCommitCode) ? error.code as RunCancelCommitCode : "unavailable";
-    return { ...common, stage: "commit", result: { kind: refusal.kind, code } };
+    return { ...common, stage: "commit", result: { kind: markerConfirmed ? "outcome-unknown" : refusal.kind, code } };
   } finally { claim?.finish(); }
 }
 
@@ -631,6 +665,7 @@ export async function revokeRemoteRun(args: ManagerAuthorityHolder & {
   observeManagerGate: ObserveManagerGate;
   readAdmission: (runId: string) => Promise<RunAdmissionView>;
   readRevocation: (runId: string) => Promise<RunRevocation | undefined>;
+  revokeRunCaller?: (admission: RunAdmission) => Promise<void>;
   admissions: KV;
   now?: () => number;
 }): Promise<RemoteRunRevokeResult> {
@@ -652,6 +687,7 @@ export async function revokeRemoteRun(args: ManagerAuthorityHolder & {
   });
   const revocation = await args.readRevocation(r.revoke.runId);
   if (revocation === undefined) throw new EpEnvelopeError("internal", `run ${r.revoke.runId}: revoke wrote no readable marker`);
+  await args.revokeRunCaller?.(view.admission);
   return { v: 1, kind: "manager-run-revoke", requestId: r.requestId, runId: r.revoke.runId, revocation };
 }
 

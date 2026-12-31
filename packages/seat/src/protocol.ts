@@ -110,7 +110,7 @@ export type ClientRequest =
  *  that never appeared) or the last line the child printed under a connector's `[cotal-<name>]` or
  *  `[cotal-<name>/<part>]` prefix, if it printed one. Only a line that starts with that prefix is
  *  kept, so a harness's own output never leaves the seat through this field. */
-export type SeatExit = { code?: number; signal?: number; diagnostic?: string };
+export type SeatExit = { code?: number; signal?: number; diagnostic?: string; requested?: true };
 
 export type ServerEvent =
   | { event: "output"; sub: number; data: string }

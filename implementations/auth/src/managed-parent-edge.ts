@@ -28,7 +28,8 @@ function deny(reason: string): never {
   throw new EpEnvelopeError("permission-denied", `Managed parent delegation ${reason}.`);
 }
 
-function ceilingOf(row: Ceiling): Ceiling {
+/** The rights of a grant that an edge keeps as its ceiling. */
+export function ceilingOf(row: Ceiling): Ceiling {
   return { scope: [...row.scope], allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish],
     ...(row.role !== undefined ? { role: row.role } : {}) };
 }
@@ -55,9 +56,11 @@ export function assertParentAdmissionCeiling(parent: { owner: string; actor: str
   assertBound("parent admission", parent, ceiling, child, enabled);
 }
 
-/** Use the existing transaction's read: no alias-only edge, and no new proof from an old row. */
+/** Use the existing transaction's read: no alias-only edge, and no new proof from an old row. `startOf` names the start a link
+ *  rests on. Only display labels pass one of their own. */
 export function assertManagedParentContinuity(read: Reader, space: string, edge: ManagedParentEdge, enabled: boolean,
-  assertBound: typeof assertWithinRunDelegation, dir: string, allowUnattested = false): boolean {
+  assertBound: typeof assertWithinRunDelegation, dir: string, allowUnattested = false,
+  startOf: (row: ActorRow) => ManagedParentEdge | undefined = row => row.originalDelegation): boolean {
   const seen = new Set([edge.child.lifecycleUid]);
   let link = edge;
   for (;;) {
@@ -70,13 +73,17 @@ export function assertManagedParentContinuity(read: Reader, space: string, edge:
       if (allowUnattested) return false;
       return deny("no longer names the original parent grant");
     }
-    assertBound(link.grantOccurrence, parent, row, { ...link.child, ...link.ceiling }, enabled);
+    const child = read(link.child.owner, link.child.actor);
+    const grant = child?.restrictionRevision !== undefined && child.lifecycleUid === link.child.lifecycleUid &&
+      child.originalDelegation?.grantOccurrence === link.grantOccurrence ? ceilingOf(child) : link.ceiling;
+    assertBound(link.grantOccurrence, parent, row, { ...link.child, ...grant }, enabled);
     if (isIndependentDelegationRoot(row)) return true;
-    if (!row.originalDelegation) {
+    const start = startOf(row);
+    if (!start) {
       if (allowUnattested) return false;
       return deny("has an unattested ancestor");
     }
-    link = row.originalDelegation;
+    link = start;
   }
 }
 

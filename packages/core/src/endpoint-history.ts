@@ -11,9 +11,11 @@ import { isConsumerAlreadyExists, isConsumerNotFound, isStreamNotFound } from ".
 import { effectiveReplay, effectiveReplayWindowMs, readChannelConfig, readChannelDefaults } from "./channels.js";
 import { isPermissionDenied } from "./permission-denied.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import { endpointChannelRoute, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS } from "./endpoint-channel-route.js";
+import { endpointChannelRoute, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS, storedLongAgo } from "./endpoint-channel-route.js";
 import type { CotalMessage, DmHistoryRead, HistoryMessage, Delivery, MessageMeta, PluginMentionPointer } from "./types.js";
 import type { HistoryPage } from "./endpoint.js";
+import { readStored } from "./pull-window.js";
+import { readDeliveryWindow } from "./delivery-history.js";
 
 type ChatHistoryRead = { untilSeq?: number; limit?: number; visitPage?: (page: readonly JsMsg[]) => Promise<void>; active?: () => boolean };
 type ReplayFilter = { channel: string; subject: string; frontier: number; since: number };
@@ -169,8 +171,6 @@ export class EndpointHistory {
    *  waiting for one (see {@link acquireHistoryReader}). */
   private readonly historyReaderSlots = new Map<string, HistoryReaderSlots>();
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly deps: EndpointHistoryDeps, private readonly parts: Pick<EndpointParts, "consumers" | "controlPlane">) {}
-
-
   /** Fetch recent messages from a channel's JetStream backlog. `signal` cancels the active pull and
    *  reclaims its ephemeral consumer before the promise rejects. Returns `HistoryMessage[]`
    *  (#1413): every field present on a row was checked by the drain before the row was
@@ -205,6 +205,28 @@ export class EndpointHistory {
       undefined,
       opts?.signal,
     )).map((r) => r.msg);
+  }
+
+  /** Delivery-side retained window. Keep broker sequences so the caller can acknowledge its cursor. */
+  async retainedChannelAfter(channel: string, after: number, limit: number): Promise<{
+    entries: { sequence: number; message: HistoryMessage }[]; cursor: number; complete: boolean;
+  }> {
+    const subject = chatSubject(this.identity.space, "*", "*", channel);
+    const stream = chatStream(this.identity.space);
+    const nc = this.conn.nc;
+    if (!nc) throw new Error(this.deps.notLiveMsg());
+    const signal = AbortSignal.timeout(4_000);
+    const jsm = this.conn.jsm ?? await jetstreamManager(nc);
+    const reader = await this.acquireHistoryReader(nc, jsm, stream, signal);
+    try {
+      const frontier = await this.lastMatchingSeq(reader, [subject], signal);
+      if (after >= frontier) return { entries: [], cursor: after, complete: true };
+      const consumer = await this.openHistoryReader(reader, {
+        filter_subjects: [subject], deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: after + 1,
+      });
+      try { return await readDeliveryWindow(consumer, subject, frontier, after, limit, signal, this.deps.decodeHistory); }
+      finally { await this.closeHistoryReader(reader); }
+    } finally { this.releaseHistoryReader(reader); }
   }
 
 
@@ -553,13 +575,8 @@ export class EndpointHistory {
 
 
   /** Fetch recent DMs (any sender→any recipient) from the space's DM backlog. `signal` cancels the
-   *  active pull and reclaims its ephemeral consumer. God-view only:
-   *  a normal agent/observer's ACL denies CONSUMER.CREATE on DM_<space>, so this throws-and-
-   *  skips for them — only an `admin`-profile cred can read it. Returns `HistoryMessage[]`
-   *  (#1413): every field present on a row was checked by the drain before the row was
-   *  returned — a stored row missing `ts` / `space` / `parts` / `from.name` is dropped, never
-   *  returned with that member silently `undefined`. */
-  async dmHistory(opts?: { limit?: number; signal?: AbortSignal }): Promise<HistoryMessage[]> {
+   *  active pull. `throwOnDenied` distinguishes a broker permission refusal from an empty page. */
+  async dmHistory(opts?: { limit?: number; signal?: AbortSignal; throwOnDenied?: boolean }): Promise<HistoryMessage[]> {
     try {
       // every inst.<recipOwner>.<recipActor>.<sndOwner>.<sndActor> DM — the whole DM subtree (god-view)
       return (await this.streamHistory(
@@ -570,7 +587,7 @@ export class EndpointHistory {
         opts?.signal,
       )).map((r) => r.msg);
     } catch (e) {
-      if (isPermissionDenied(e)) return [];
+      if (!opts?.throwOnDenied && isPermissionDenied(e)) return [];
       throw e;
     }
   }
@@ -708,7 +725,6 @@ export class EndpointHistory {
       // with no history yet). Anything else — a denial, a timeout, a 503, a protocol or
       // consumer-create failure — is raised, because "no history" and "I could not read the history"
       // are different answers and only one of them is safe to render as an empty conversation.
-      // `dmHistory` alone turns a denial into its documented empty god-view result.
       const msg = String((e as { message?: unknown } | null)?.message ?? "");
       if (/stream not found/i.test(msg) || (e as { code?: number } | null)?.code === 404) return [];
       throw e;
@@ -1083,58 +1099,47 @@ export class EndpointHistory {
       try { await jsm.consumers.delete(stream, name); }
       catch (error) { if (!isConsumerNotFound(error) && !isStreamNotFound(error)) throw error; }
     };
-    await remove();
-    await jsm.consumers.add(stream, {
-      name,
-      filter_subject: subject,
-      ack_policy: AckPolicy.None,
-      mem_storage: true,
-      inactive_threshold: nanos(30_000),
-      ...("time" in start
-        ? { deliver_policy: DeliverPolicy.StartTime, opt_start_time: start.time.toISOString() }
-        : "seq" in start
-          ? { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: start.seq }
-          : { deliver_policy: DeliverPolicy.Last }),
-    });
+    const open = async (after?: number) => {
+      await remove();
+      await jsm.consumers.add(stream, {
+        name,
+        filter_subject: subject,
+        ack_policy: AckPolicy.None,
+        mem_storage: true,
+        inactive_threshold: nanos(30_000),
+        ...(after !== undefined || "seq" in start
+          ? { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: after !== undefined ? after + 1 : (start as { seq: number }).seq }
+          : "time" in start
+            ? { deliver_policy: DeliverPolicy.StartTime, opt_start_time: start.time.toISOString() }
+            : { deliver_policy: DeliverPolicy.Last }),
+      });
+      return js.consumers.get(stream, name);
+    };
+    const active = () => {
+      if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
+      return opts.active?.() ?? true;
+    };
+    let page: JsMsg[] = opts.visitPage ? [] : out;
+    const visit = async () => {
+      if (!opts.visitPage || page.length === 0) return;
+      const visited = page;
+      page = [];
+      await opts.visitPage(visited);
+    };
     try {
-      const consumer = await js.consumers.get(stream, name);
-      let pending = (await consumer.info()).num_pending;
-      while (pending > 0 && (opts.active?.() ?? true)) {
-        const want = Math.min(pending, 256);
-        const iter = await consumer.fetch({ max_messages: want, expires: 5_000 });
-        let got = 0;
-        const page: JsMsg[] = opts.visitPage ? [] : out;
-        try {
-          for await (const m of iter) {
-            got++;
-            if (opts.untilSeq !== undefined && m.seq > opts.untilSeq) return out;
-            // Recheck the subject even when the broker's filter holds the same boundary.
-            if (!subjectMatches(subject, m.subject)) continue;
+      try {
+        for await (const m of readStored(nc, open, active, visit)) {
+          if (opts.untilSeq !== undefined && m.seq > opts.untilSeq) break;
+          // Recheck the subject even when the broker's filter holds the same boundary.
+          if (subjectMatches(subject, m.subject)) {
             page.push(m);
-            if (opts.limit !== undefined && ++matched >= opts.limit) return out;
+            if (opts.limit !== undefined && ++matched >= opts.limit) break;
           }
-        } finally {
-          if (page.length && opts.visitPage) await opts.visitPage(page);
+          // Nothing after this one belongs to the read, so another pull could only fail it.
+          if (m.seq === opts.untilSeq) break;
         }
-        if (got < want) {
-          if (stream !== chatStream(this.identity.space)) {
-            if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
-            const current = (await consumer.info()).num_pending;
-            if (current === 0) break;
-            if (got === 0 && current >= pending)
-              throw new Error("plugin channel history read ended before the requested window was complete");
-            pending = current;
-            continue;
-          }
-          if (opts.visitPage) {
-            if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
-            // Retention can remove rows from the pending snapshot. A short page alone does not
-            // establish this, since a pull can also time out while the connection recovers.
-            if ((await consumer.info()).num_pending > 0) throw new Error("channel history pull ended with pending messages");
-          }
-          break; // retention may have removed pending rows
-        }
-        pending -= got;
+      } finally {
+        await visit();
       }
     } finally {
       if (!nc.isClosed() && this.conn.nc === nc) await remove();
@@ -1186,7 +1191,10 @@ export class EndpointHistory {
       if (!msg || msg.from.id === this.identity.card.id) continue;
       if (receipts.has(JSON.stringify([row.subject, msg.id])) ||
           !this.parts.consumers.recordPluginReceipt(channel, row.subject, msg.id)) continue;
-      this.deps.emit("message", msg, delivery, { historical: initialReplay || Date.now() - msg.ts > PLUGIN_CHANNEL_CATCHUP_AGE_MS, kind: "channel" } satisfies MessageMeta);
+      this.deps.emit("message", msg, delivery, {
+        historical: initialReplay || Date.now() - msg.ts > PLUGIN_CHANNEL_CATCHUP_AGE_MS, kind: "channel",
+        ...(initialReplay ? { backlog: true } : storedLongAgo(row)),
+      } satisfies MessageMeta);
       if (++emitted % 128 === 0) await delay(0);
     }
     return emitted;
@@ -1268,7 +1276,7 @@ export class EndpointHistory {
     const parsed = parseSubject(sm.subject);
     if (!parsed || !this.deps.isFromSubjectSender(msg, parsed) || msg.from.id === this.identity.card.id) return false;
     if (liveIds?.delete(msg.id)) return false;
-    this.deps.emit("message", this.deps.authenticatedMessage(msg, parsed), noop, { historical: true, kind: "channel" } satisfies MessageMeta);
+    this.deps.emit("message", this.deps.authenticatedMessage(msg, parsed), noop, { historical: true, backlog: true, kind: "channel" } satisfies MessageMeta);
     return true;
   }
 
@@ -1307,7 +1315,7 @@ export class EndpointHistory {
     try {
       raw = await this.collectHistory(subject, { seq: sinceSeq + 1 }, {}, route.stream);
     } catch (e) {
-      this.deps.emit("error", e as Error);
+      this.deps.emitReplayError(e as Error);
       if (isPermissionDenied(e)) throw e;
       return { messages: [], seqs: [], dropped: true, unanswered: true };
     }
@@ -1375,7 +1383,7 @@ export class EndpointHistory {
         : raw.some((sm, i) => !Number.isSafeInteger(sm.seq) || sm.seq !== sinceSeq + 1 + i);
     } catch (e) {
       // Completeness could not be read, so the read is reported as unanswered: nothing settles on it.
-      this.deps.emit("error", e as Error);
+      this.deps.emitReplayError(e as Error);
       if (isPermissionDenied(e)) throw e;
       return { messages: [], seqs: [], dropped: true, unanswered: true };
     }
@@ -1467,16 +1475,8 @@ export class EndpointHistory {
     return { replay: effectiveReplay(cfg, defaults), windowMs: effectiveReplayWindowMs(cfg, defaults) };
   }
 
-  /** Whether the chat stream's limits may have removed posts on `subject` after `sinceSeq`, read from
-   *  the stream's own config rather than a compiled default. Throws when it cannot read, so no caller
-   *  takes an unread stream for a complete one. It reports possible loss, never proof: a removed
-   *  sequence does not record its subject, so the stream cannot say which channel lost it.
-   *
-   *  Either rule is enough. The stream's oldest retained post is past the watermark, so every post up
-   *  to it is gone, from this channel or another. Or a sender on the channel is at the stream's
-   *  per-sender limit and the channel's oldest retained post is past the watermark, so that sender's
-   *  eviction may have reached into the window; a sender at exactly the limit may have lost nothing.
-   *  A hole behind a retained older post, as a channel-filtered purge leaves, sets neither. */
+  /** Detect possible retention loss by the stream frontier or a sender at its retention cap.
+   *  A removed sequence does not identify its subject, so neither condition proves channel loss. */
   private async chatMayHaveLost(subject: string, sinceSeq: number): Promise<boolean> {
     if (!this.conn.jsm) throw new Error(this.deps.notLiveMsg());
     const info = await this.conn.jsm.streams.info(chatStream(this.identity.space), { subjects_filter: subject });

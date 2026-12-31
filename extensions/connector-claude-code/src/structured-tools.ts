@@ -34,8 +34,11 @@ function authenticate(socket: Socket, key: Buffer, verified: () => void): void {
 export async function startStructuredTools(agent: MeshAgent, config: AgentConfig, dir: string, plan: StructuredLaunchPlan): Promise<{ path: string; close(): void }> {
   const key = randomBytes(TOKEN_BYTES);
   const path = join(dir, "mcp.json");
-  // Keep the socket beside the existing short Manager control socket, in its private directory.
-  const socketPath = join(dirname(process.env.COTAL_CONTROL_SOCKET!), "mcp");
+  // Keep the socket beside the existing short Manager control socket, in its private directory. A
+  // Windows pipe has no directory: its random name is in the private credential file, and the key
+  // is what admits a caller.
+  const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\cotal-tools-${randomBytes(16).toString("hex")}`
+    : join(dirname(process.env.COTAL_CONTROL_SOCKET!), "mcp");
   const credential = join(dir, "mcp-key.json");
   writeSecretFile(credential, JSON.stringify({ socketPath, key: key.toString("base64") }));
   writeSecretFile(path, JSON.stringify({ mcpServers: {

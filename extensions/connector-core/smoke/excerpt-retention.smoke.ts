@@ -11,7 +11,7 @@
  */
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import type { CotalMessage } from "@cotal-ai/core";
+import { declaredChannelAccess, type CotalMessage } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import type { InboxItem } from "../src/agent-inbox.js";
 import { AgentMessaging, type AgentMessagingDeps } from "../src/agent-messaging.js";
@@ -29,9 +29,16 @@ function session() {
   const unanswered = new Map<string, { text?: string }>();
   let sent = 0;
   const messaging = new AgentMessaging({
+    id: () => "me",
     unanswered: () => unanswered,
-    requireConnected: async () => {},
-    port: () => ({ publish: { multicast: async (text: string) => ({ id: `sent-${sent++}`, ts: 1, from: { id: "me", name: "me" }, parts: [{ kind: "text", text }] }) } }),
+    settledChannelAccess: async () => declaredChannelAccess(["general"], [], "open"),
+    port: () => ({
+      read: {
+        channelRoutingMode: () => "legacy",
+        joinedChannels: () => ["general"],
+      },
+      publish: { multicast: async (text: string) => ({ id: `sent-${sent++}`, ts: 1, from: { id: "me", name: "me" }, parts: [{ kind: "text", text }] }) },
+    }),
   } as unknown as AgentMessagingDeps);
   return { messaging, unanswered };
 }

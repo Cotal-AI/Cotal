@@ -33,9 +33,9 @@ import { fileURLToPath } from "node:url";
 import {
   compileContract, VOID_SCHEMA, SPAWN_INPUT_SCHEMA, SPAWN_OUTPUT_SCHEMA,
   GRACEFUL_INPUT_SCHEMA, STOP_OUTPUT_SCHEMA, INSPECT_INPUT_SCHEMA, AGENT_ROW_SCHEMA,
-  CANCEL_INPUT_SCHEMA, TURN_YIELD_OUTPUT_SCHEMA,
+  CANCEL_INPUT_SCHEMA, TURN_YIELD_OUTPUT_SCHEMA, MANAGER_GRANT_POLICIES,
 } from "@cotal-ai/core";
-import { managerClusterDocument, managerContractArtifactValues } from "../src/manager-service-contract.js";
+import { managerClusterDocument, managerCommandDefs, managerContractArtifactValues } from "../src/manager-service-contract.js";
 
 let checked = 0;
 let refused = 0;
@@ -81,6 +81,44 @@ artifacts.forEach((a, i) => {
 const FLOOR = 20;
 const enough = checked >= FLOOR;
 if (!enough) console.log(`  FAIL  only ${checked} documents reached the check (floor ${FLOOR}) - the input set collapsed`);
+
+const grantDefs = managerCommandDefs({} as Parameters<typeof managerCommandDefs>[0]);
+const grantNames = new Set(grantDefs.map(def => def.command));
+const declared = managerClusterDocument().commands;
+const existingPolicies = {
+  "skill-packages": "ManagerSkills checks current host skills authority before listing packages.",
+  "add-skill-package": "ManagerSkills checks current host skills authority before adding a package.",
+  "agent-skills": "ManagerSkills checks current host skills authority before reading a seat's selection.",
+  "change-agent-skills": "ManagerSkills checks current host skills authority before changing a seat's selection.",
+  "chat-receive": "The host checks the person's current grant before it gives out the name a new transfer needs. Later calls reach only the caller's own transfer, so it can always be ended.",
+  "chat-send": "The host checks the person's current grant before it gives out the name a new transfer needs. Later calls reach only the caller's own transfer, so it can always be ended. Measuring reads only the size of a session the caller listed.",
+  slots: "Only static Managers have durable slot rows.",
+  "turn-participate": "The baseline command serves the caller's own seat and pending turn.",
+  "turn-pending": "The baseline command reads only the caller's own pending turn.",
+  "turn-yield": "The baseline command yields only the turn addressed to the caller's lifecycle.",
+  "turn-unconfirmed": "The baseline command reports delivery for the caller's own pending turn.",
+  cancel: "Cancels only the caller's accepted turn through its authenticated goal reference.",
+  stop: "The baseline command stops only the caller's own seat.",
+  "goal-result": "The outcome lookup uses the authenticated caller's own goal reference.",
+  "chat-session-open": "The handler refuses outside static-auth spaces.",
+  "chat-session-retire": "The handler refuses outside static-auth spaces.",
+  purge: "adminGated checks current admin before purge.",
+  "set-limits": "authorizeManagerLimitChange requires a static issued owner instrument or a fresh hosted owner-admin check.",
+  "resume-preserved": "adminGated checks current admin before resume.",
+  "commit-resume": "adminGated checks current admin before committing resume.",
+  "finalize-resume": "adminGated checks current admin before finalizing resume.",
+  "prepare-preservation": "adminGated checks current admin before preparing preservation.",
+  "commit-preservation": "adminGated checks current admin before committing preservation.",
+  "abort-preservation": "adminGated checks current admin before aborting preservation.",
+  "transcript-receive": "adminGated checks current admin before receiving the transcript.",
+};
+const existingNames = new Set(grantDefs.filter(def => def.grantPolicy === "existing").map(def => def.command));
+const grantCensus = grantNames.size === grantDefs.length && grantNames.size === declared.length &&
+  declared.every(row => grantNames.has(row.name)) && grantDefs.every(def => MANAGER_GRANT_POLICIES.includes(def.grantPolicy)) &&
+  existingNames.size === Object.keys(existingPolicies).length && Object.keys(existingPolicies).every(name => existingNames.has(name));
+checked++;
+if (!grantCensus) refused++;
+console.log(`  ${grantCensus ? "ok  " : "FAIL"}  command policy census (${grantDefs.length} Manager commands)`);
 
 // THE IMPORT-COST CELL (#1323): importing the contract module must not compile the schemas. The
 // compile used to run at module scope, so EVERY CLI invocation paid ~1.8 CPU-seconds of Ajv work

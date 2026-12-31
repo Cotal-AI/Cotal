@@ -242,10 +242,9 @@ try {
     threadDirs(WS_INPROC).length === beforeDispose, { beforeDispose, after: threadDirs(WS_INPROC) });
   check("teardown gives the principal's lock back", !lockExists(WS_INPROC), principalDir(WS_INPROC));
 
-  // ── 2. DISPOSE GIVES THE LOCK BACK, THEN ENDS ITS HOST ────────────────────────────────────────
-  // A separate process because `dispose` ends the one it runs in: the host loads the plugin again
-  // after a dispose and gets the cached hooks back, so a host left running would serve a stopped
-  // seat (#2634). The lock still has to go back first, or its record outlives the teardown.
+  // ── 2. A STOP GIVES THE LOCK BACK, THEN ENDS ITS HOST ─────────────────────────────────────────
+  // A separate process because a stop ends the one it runs in: a host left running would serve a
+  // stopped seat (#2634). The lock still has to go back first, or its record outlives the teardown.
   const WS_PROC = join(dir, "ws-proc");
   mkdirSync(WS_PROC, { recursive: true });
   const env = (extra: Record<string, string>): NodeJS.ProcessEnv => ({
@@ -261,10 +260,10 @@ try {
     return false;
   };
 
-  const ready1 = join(dir, "p1-ready"), goDispose = join(dir, "p1-go");
+  const ready1 = join(dir, "p1-ready"), goStop = join(dir, "p1-go");
   const firstOut: string[] = [];
   first = spawn(process.execPath, ["--import", "tsx", PROBE], {
-    env: env({ REL_READY: ready1, REL_DISPOSE: goDispose, REL_SESSION: "ses_p1" }),
+    env: env({ REL_READY: ready1, REL_STOP: goStop, REL_SESSION: "ses_p1" }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   sink("first", first, firstOut);
@@ -272,9 +271,9 @@ try {
     ready: existsSync(ready1) ? readFileSync(ready1, "utf8").trim() : "(absent)",
   });
 
-  writeFileSync(goDispose, "go\n");
+  writeFileSync(goStop, "go\n");
   for (let i = 0; i < 400 && first.exitCode === null && first.signalCode === null; i++) await sleep(100);
-  check("dispose ends its host process", first.exitCode === 0, { exitCode: first.exitCode, signal: first.signalCode });
+  check("a stop ends its host process", first.exitCode === 1, { exitCode: first.exitCode, signal: first.signalCode });
   check("and gave the principal's lock back before it went", !lockExists(WS_PROC), principalDir(WS_PROC));
 
   // ── 3. A FRAME THE BROKER NEVER CONFIRMED ─────────────────────────────────────────────────────

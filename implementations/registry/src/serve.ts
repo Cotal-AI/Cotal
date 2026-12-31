@@ -17,6 +17,7 @@ import {
 import { answerEndpoints, type RegistryAnswerOptions } from "./answer.js";
 
 export function registryCommandDefs(opts: RegistryAnswerOptions): EpCommandDef[] {
+  if (opts.releaseSupported && !opts.nameBindings) throw new Error("registry name release requires a current name binding view");
   return [{
     command: REGISTRY_ENDPOINTS_COMMAND,
     contract: REGISTRY_CONTRACTS[REGISTRY_ENDPOINTS_COMMAND]!,

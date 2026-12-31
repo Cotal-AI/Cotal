@@ -37,7 +37,7 @@ export function installPolicy(stateDirectory: string): InstallPolicy {
   }
 }
 
-/** Whether starting this mode's unit may show the session's administrator prompt. Only the administrator unit may. */
+/** Whether the first start of this mode's unit may show the session's administrator prompt. Only the administrator unit may. */
 export function mayPrompt(mode: PackageUpdateMode): boolean {
   return mode === "admin-install";
 }

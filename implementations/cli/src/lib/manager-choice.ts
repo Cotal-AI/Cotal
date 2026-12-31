@@ -79,7 +79,7 @@ export function managerRosterHint(values: RosterOptions, rosterCommand?: string)
 }
 
 /** Your live managers on the user-auth mesh `flags` resolve to, as presence shows them. */
-async function yourLiveManagers(flags: { space?: string; server?: string }): Promise<ManagerCandidate[]> {
+export async function yourLiveManagers(flags: { space?: string; server?: string }): Promise<ManagerCandidate[]> {
   const { roster, connection } = await presenceOf(flags);
   // Your managers' presence keys are `<owner>.manager_<instanceId>`, and a key is written only by
   // its holder, so the instance id is read from the key, never from what the card says.

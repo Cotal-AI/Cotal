@@ -23,6 +23,7 @@ import { CommandRefused, OptionLane, optionFlags, type AgentCommand, type AgentT
 import { SteerLane } from "../../connector-core/dist/steer-lane.js";
 import { emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { jcodeCommands, JCODE_OPTIONS_UNSUPPORTED } from "../src/commands.js";
+import { typedTurnEndNotice } from "../src/host-support.js";
 import { JCODE_STEER_UNSUPPORTED } from "../src/steer.js";
 import type { HostTurnState } from "../src/host-turns.js";
 
@@ -63,7 +64,7 @@ const session = {
     return { v: 1, ...runtime };
   },
 };
-type Host = Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting">;
+type Host = Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "isQuiesced" | "reconnecting">;
 const host = { client: session, sessionId: "session_1", turnActive: false, driving: false, reconnecting: false } as unknown as Host;
 const commands = jcodeCommands(host, async (turn) => { ownerTurns.push(turn); });
 const run = (name: string, args = "") => commands.dispatch({ target: "command", name, args } satisfies AgentCommand);
@@ -217,6 +218,9 @@ console.log("Jcode model choices");
     same(requestNames, ["list_models", "get_runtime_info"]), requestNames);
   modelHost.jcodeRelease = "1.3.3";
   check("unqualified releases do not register live model choices", modelCommands.listModelChoices === undefined);
+  check("only a release that hides the end of a typed turn gets the notice to update",
+    ["0.78.1", "0.84.0"].every((version) => typedTurnEndNotice(version)?.includes(`Jcode ${version} does not tell Cotal`)) &&
+    ["0.85.0", "0.99.0", "1.3.2", undefined].every((version) => typedTurnEndNotice(version) === undefined));
   modelHost.jcodeRelease = "1.3.2";
   let release!: (reply: typeof modelList) => void;
   const held = new Promise<typeof modelList>(resolve => { release = resolve; });
@@ -293,6 +297,10 @@ console.log("Jcode set-model");
   check("a switch while Jcode's connection is replaced is refused",
     (await switchTo("gpt-6")) === "failed-precondition: Jcode's session is not ready" && calls.length === 0, calls);
   host.reconnecting = false;
+  host.isQuiesced = () => true;
+  check("a quiesced host refuses a model and effort switch without calling Jcode",
+    (await switchTo("gpt-6", "high")) === "failed-precondition: this agent is about to sleep" && calls.length === 0, calls);
+  delete host.isQuiesced;
 }
 
 console.log("Jcode options, agent mode and owner steer refusals");

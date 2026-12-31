@@ -25,6 +25,8 @@ A built-in `pty` seat ends when its Manager stops. Before replacing software, ta
 
 Stop components in the release's stated order. For a local stack, follow [Stop the stack](run-a-mesh.mdx#stop-the-stack) or use its existing supervisor. If the backup left a ready preserved cut, keep it stopped for the upgrade.
 
+Before downgrading, finish any interrupted full restore with the version that started it. Run `cotal up` from the same folder. An older version can refuse an unfinished restore. A completed restore has a journal the older version can read.
+
 ## Install the target version
 
 Use the installation route and prefix that currently supply `cotal`. Substitute the exact release for `<target-version>`. If the release notes call for a downgrade, follow their recovery instructions before [removing an installation](installation.mdx#remove-cotal).
@@ -43,13 +45,42 @@ curl -fsSL https://get.cotal.ai | sh -s -- --version <target-version> --no-setup
 npm install -g cotal-ai@<target-version>
 ```
 
+### pnpm installation
+
+```bash
+pnpm add --global cotal-ai@<target-version>
+cotal update
+```
+
+pnpm keeps each version in its own directory, so after the first command a background service still runs the earlier version. On Linux, `cotal update` then moves the service to the version that pnpm installed, and the agents it hosts keep running. The output names both versions, the directory the service left and the one it runs from now. With pnpm 11, this can also move a service that was set up from a copy of Cotal inside a project, because pnpm stores that copy in the same place.
+
+`cotal update` moves the service only if all of this holds:
+
+- Both versions are in your own pnpm directory, and no other account can write to them.
+- pnpm has replaced the service's version with the one you run.
+- The service is running and can hand over without stopping its agents. If you stopped it, it stays stopped.
+
+If the new service doesn't start, the earlier one runs again and the command fails. In every other case, `cotal daemon repair` shows what moving the service would change. Automatic updates never move a service to another installation.
+
+### Volta installation
+
+After stopping the local stack and other processes that use this installation, run:
+
+```bash
+volta install cotal-ai@<target-version>
+volta list cotal-ai
+volta run -- cotal --version
+```
+
+Confirm that both version checks show the target, then [reconcile the installation](#reconcile-the-installation).
+
 ### Windows desktop installation
 
 On macOS and Windows, `cotal update --self` in the app's bundled CLI runs the same update as the app's update button, with or without the app window open. It prints each step and ends once the background service runs the new version. With no background service set up, it ends once the new version is installed. If the app or another `cotal update --self` already runs that update, the command waits for it and reports its result. Agents keep running. If an agent or program blocks the update, the command says so and nothing changes. If the update stops before it finishes, or the service does not answer on the new version, the command reports an unconfirmed outcome and exits with 3.
 
 On Windows the setup program replaces the app, and `cotal update --self` cannot wait inside the folder being replaced. It reports that the installer took over and exits. Run `cotal update --self` again to see the result that setup recorded. Setup starts Cotal again in the background, also when it refused and changed nothing.
 
-From 0.224.7, the Linux `.deb` and `.rpm` packages update themselves on systems with APT or DNF5. Installing one turns on a daily update from Cotal's signed package repository, and `cotal update --self` in the bundled CLI runs the same update at once. In an earlier package, `cotal update --self` refuses and changes nothing, so install the newest package once with `apt` or `dnf`. After either kind of update, the running background service moves itself to the installed version, which takes a few seconds. A `cotal update` run during that window waits for the service to finish and says so, so you can run it as soon as the package is in place. See the [update reference](cli-installation.mdx#update) for the wait and its bound.
+From 0.224.7, the Linux `.deb` and `.rpm` packages update themselves on systems with APT or DNF5. On Enterprise Linux 10, which has DNF4, an app from before DNF4 support needs a newer package that has it, installed once by hand. Installing one turns on a daily update from Cotal's signed package repository, and `cotal update --self` in the bundled CLI runs the same update at once. In an earlier package, `cotal update --self` refuses and changes nothing, so install the newest package once with `apt` or `dnf`. After either kind of update, the running background service moves itself to the installed version, which takes a few seconds. A `cotal update` run during that window waits for the service to finish and says so, so you can run it as soon as the package is in place. See the [update reference](cli-installation.mdx#update) for the wait and its bound.
 
 On any platform you can instead run the signed platform installer for Cotal Desktop.
 
@@ -77,6 +108,8 @@ If the shell selects the old binary, open a new terminal or use the target insta
 
 After a staged update, `cotal --version` reports the release in use even if npm still lists the earlier package. Use `cotal status --verbose` to compare them. A running Manager can still hold its older code and connector files. See [Manager continuity](cli-installation.mdx#manager-continuity) for what keeps running and when activation needs consent. Keep retained files and recovery records while any process may still use them.
 
+On Linux, `volta list cotal-ai` reports the version Volta installed. After `cotal update --self`, that version can differ from the release shown by `cotal --version` even when the update succeeded. To update Volta's inventory, use the [Volta installation](#volta-installation) steps.
+
 ## Update a standalone stack
 
 If `cotal update --self` cannot preserve a standalone Manager's seats and can prove the original startup settings, it prints a cold-update sequence. Save work and run the printed stop, update, and start commands in order. The listed seats end and do not restart. If the updater cannot prove ownership or launch settings, identify the Manager's original host and use it to stop the Manager before the update and start it afterward. `--stop-agents` supplies consent for daemon-hosted Managers only. See [CLI upgrade](cli-installation.mdx#cli-upgrade) before using it.
@@ -88,6 +121,8 @@ If a self-update was interrupted, run `cotal update --self` from the owning inst
 The first hop still uses the installed updater. If the old updater cannot replace itself, use the original shell or npm route above and reconcile with the new CLI. This applies to `update snapshot refused: ENOENT` on an unconfigured home on 0.159.1 through 0.160.7, an unusable interrupted-update record on 0.164.6 or earlier, and older updates paused on a failed service restart. Keep daemon credentials and configuration. If rollback is incomplete, follow the reported snapshot recovery before retrying.
 
 A manual update from 0.164.10 with a machine daemon can report a readiness failure after installing and starting the target. Check `cotal daemon status` for the target version before trying to repair or reinstall it.
+
+A Manager without managed self-participation does not continue a version 3 run or deliver its managed self-wake; a compatible Manager can resume the run, but a wake whose recorded delivery deadline has passed cannot be delivered.
 
 ## Restart the mesh
 

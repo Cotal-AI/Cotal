@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { writeSecretFileAtomic } from "@cotal-ai/core";
+import { keepPrivateDir } from "./private-dir.js";
 import { homeCotalDir } from "./cotal-home.js";
 import { UPDATE_HOUR_MS } from "./update-check.js";
 
@@ -72,7 +73,7 @@ function attemptRecord(): Record<string, unknown> | undefined {
 }
 
 function saveRecord(record: Record<string, unknown>): void {
-  mkSecretDir(homeCotalDir());
+  keepPrivateDir(homeCotalDir());
   writeSecretFileAtomic(attemptPath(), `${JSON.stringify(record, null, 2)}\n`);
 }
 

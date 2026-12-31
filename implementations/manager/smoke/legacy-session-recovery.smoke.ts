@@ -1,7 +1,7 @@
 /**
- * Pre-continuation legacy seat session recovery suite (Codex rollouts, OpenCode store copy/probe, Claude Code events WAL).
+ * Pre-continuation legacy seat session recovery, including Jcode's private-home launch.
  *
- * Drives the real `SessionRecovery.retainedSessionId` entry point directly across all 14 cells.
+ * Drives the real `SessionRecovery.retainedSessionId` entry point directly.
  * Never prints or logs any `sessionId`; emits only fixed cell labels, booleans, counts, and closed
  * outcome/cause words. Cell 8b uses a loopback stand-in HTTP server to prove filter logic only;
  * real OpenCode session counting against a real copied `opencode.db` is proved in `cell0`.
@@ -82,7 +82,7 @@ function codexSeatHome(workspaceRoot: string, space: string, name: string): stri
   return namedSeatHomeDir(workspaceRoot, "codex", space, name);
 }
 
-function makeConnector(name: "codex" | "opencode" | "claude"): ExecutionConnector {
+function makeConnector(name: "codex" | "opencode" | "claude" | "jcode"): ExecutionConnector {
   return {
     kind: "connector",
     name,
@@ -123,7 +123,7 @@ function makeRecovery(workspaceRoot: string): SessionRecovery {
 }
 
 function makeEntry(opts: {
-  connector: "codex" | "opencode" | "claude";
+  connector: "codex" | "opencode" | "claude" | "jcode";
   name: string;
   cwd: string;
   lifecycleUid?: string;
@@ -1188,6 +1188,25 @@ async function runCell13(root: string): Promise<void> {
   );
 }
 
+async function runJcodeCell(root: string): Promise<void> {
+  const { ws, cwd } = makeWorkspace(root, "jcode-cut");
+  const recovery = makeRecovery(ws);
+  const connector = makeConnector("jcode");
+  const entry = makeEntry({ connector: "jcode", name: "reviewer", cwd });
+  const context = { exitProved: false };
+  const legacy = await invokeRetained(recovery, entry, connector, undefined, context);
+  const exact = { ...entry, launch: { ...entry.launch, sessionId: "recorded-session" } };
+  const bound = await invokeRetained(recovery, exact, connector, exact.launch.sessionId, context);
+  const sessionStatePath = join(ws, "session-state.json");
+  const pointed = { ...entry, launch: { ...entry.launch, sessionStatePath } };
+  const refused = await invokeRetained(recovery, pointed, connector, undefined, context);
+  writeFileSync(sessionStatePath, JSON.stringify({ version: 1, sessionId: "checkpointed-session", status: "running" }), { mode: 0o600 });
+  const checkpoint = await invokeRetained(recovery, pointed, connector, "checkpointed-session", context);
+  record("jcode-legacy-inventory-keeps-private-home-launch", legacy.shape === "not-applicable" &&
+    bound.shape === "bound" && bound.matchedExpected === true && checkpoint.shape === "bound" && checkpoint.matchedExpected === true &&
+    refused.shape === "threw-untyped", `legacy=${legacy.shape} recorded=${bound.shape} checkpoint=${checkpoint.shape} missing-state=${refused.shape}`);
+}
+
 async function runCell(name: string, fn: () => Promise<void>): Promise<void> {
   const before = passed + failed;
   try {
@@ -1201,6 +1220,7 @@ if (process.platform !== "linux") skipSuite("linux-only-posix-ownership-and-proc
 
 const scratchRoot = mkdtempSync(join(tmpdir(), "cotal-legacy-rec-"));
 try {
+  await runCell("jcode-legacy-inventory-keeps-private-home-launch", () => runJcodeCell(scratchRoot));
   await runCell("codex-pre-0193-single-rollout-resumes-same-thread", () => runCell1(scratchRoot));
   await runCell("codex-pre-0193-zero-or-ambiguous-rollouts-typed-cause", () => runCell2(scratchRoot));
   await runCell("codex-pre-0193-started-at-from-manager-record-only", () => runCell3(scratchRoot));

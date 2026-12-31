@@ -9,9 +9,10 @@ impl RequestSlots {
         Self(Arc::new(Semaphore::new(slots)))
     }
 
-    /// The watch and the ownership read hold no slot: they must answer while every slot is taken.
+    /// Only reads share the slots. An action the person started takes none, so no number of installs or sign-ins holds up a read
+    /// or another action. The watch and the ownership read take none either: they must answer while every slot is taken.
     fn exempt(request: &DesktopRequest) -> bool {
-        request.is_watch() || request.is_ownership_observation()
+        !request.is_read() || request.is_watch() || request.is_ownership_observation()
     }
 
     /// Waits for a slot. Requests get slots in the order they asked, and nothing the person sees changes while one waits.
@@ -221,6 +222,19 @@ mod tests {
             let got = tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("the waiting request never finished").unwrap();
             assert!(matches!(got, Ok(Some(ref reason)) if reason == crate::app_activity::REPLACING), "got {got:?}");
             assert!(matches!(slots.try_take(&DesktopRequest::Status {}), Ok(Some(_))), "its slot is free once it returns");
+        });
+    }
+
+    #[test]
+    fn actions_take_no_slot_and_leave_every_slot_to_the_reads() {
+        runtime().block_on(async {
+            let slots = RequestSlots::new(1);
+            for action in [DesktopRequest::AgentAppInstall { name: "claude".into(), replace: None }, DesktopRequest::AgentAppInstall { name: "codex".into(), replace: None },
+                DesktopRequest::Setup { space: "team".into(), idp: "https://example.com".into() }, DesktopRequest::Stop { confirm: None, agents: None }, DesktopRequest::Connect { space: "team".into() }] {
+                assert!(matches!(slots.take(&action).await, Ok(None)), "{action:?} must not hold a slot");
+            }
+            let _read = slots.take(&DesktopRequest::Status {}).await.unwrap().expect("the read gets the only slot");
+            assert!(matches!(slots.take(&DesktopRequest::Stop { confirm: None, agents: None }).await, Ok(None)), "an action must start while every slot is taken");
         });
     }
 

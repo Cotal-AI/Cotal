@@ -16,7 +16,8 @@ import { SERVICE_AUTHORITY_MAX_BYTES, contractDigest, epAuthBucket } from "@cota
 import { findInteractiveActor, grantActor, revokeActor, withManagedGrantTransaction } from "../src/ledger.js";
 import { SERVICE_CALLER_PAYLOAD_FLOOR, SERVICE_CALLER_PAYLOAD_OVERHEAD } from "../src/service-caller-payload.js";
 import { parseServiceHostResult } from "../src/service-host-contract.js";
-import { openServiceHostOperations, serviceMarkerCeilSeconds, type ServiceHostOperations } from "../src/service-host-ops.js";
+import { openServiceHostOperations, serviceMarkerCeilSeconds, type ServiceHostOperations, type ServiceHostOperationsOptions } from "../src/service-host-ops.js";
+import { serviceNameKey } from "../src/native-service-name.js";
 import { currentServiceAppointment, recordServiceAppointment } from "../src/service-appointment.js";
 import { serviceHostOperationId } from "../src/service-host-kernel.js";
 import { bytesOf, checks, openFixture, type Fixture } from "./_service-custody-fixture.js";
@@ -49,10 +50,10 @@ const fixtures: Fixture[] = [];
 const fixture = async (space: string, maxPayload?: number) => {
   const f = await openFixture(space, { limited: true, ...(maxPayload === undefined ? {} : { maxPayload }) }); fixtures.push(f); return f;
 };
-async function engine(f: Fixture, dir: string): Promise<ServiceHostOperations> {
+async function engine(f: Fixture, dir: string, nameRelease?: ServiceHostOperationsOptions["nameRelease"]): Promise<ServiceHostOperations> {
   const d = await f.discovery();
   return openServiceHostOperations({ discovery: d.registry, openEffect: (scope) => f.effect(scope.keys, scope.deadlineMs), hold: f.hold,
-    accountPublicKey: f.accountPublicKey, ledgerDir: dir, startup: { kind: "normal" } });
+    accountPublicKey: f.accountPublicKey, ledgerDir: dir, startup: { kind: "normal" }, nameRelease });
 }
 const handle = async (e: ServiceHostOperations, req: object) => (await e.handle(req)) as unknown as R;
 const parsesClosed = (label: string, r: unknown) => {
@@ -436,6 +437,44 @@ const revisionOf = async (f: Fixture, key: string) => (await f.auth.get(key))?.r
     const ag = await handle(e, grantReq(svc.service, g, [pin(svc.selector, "lookup")], rev, ownerOf(f.owner)));
     c.check("L-10 with a finite auth-stream limit the precondition fails its live check, so a new grant is denied unsupported", ag.state === "denied" && ag.reason === "unsupported", ag);
     parsesClosed("P1-2", ka);
+  } finally { await f.close(); }
+}
+
+{
+  const f = await fixture("s3a-operation-binding", 4 * 1024 * 1024);
+  try {
+    const dir = ledger(f.owner, other), grantee = principal(dir, other), legacy = await engine(f, dir);
+    const svc = await approved(f, legacy);
+    await assertPrecondition(f);
+    const grant = await handle(legacy, grantReq(svc.service, grantee, [pin(svc.selector, "lookup")], 0, ownerOf(f.owner)));
+    if (grant.state !== "granted" || !grant.grant || grant.revision === undefined) throw new Error("fixture grant did not land");
+    const revoke = revokeReq(grantee, grant.grant.grantId, grant.revision, ownerOf(f.owner));
+    const started = await handle(legacy, revoke);
+    if (started.state !== "pending") throw new Error(`fixture revoke did not bind: ${JSON.stringify(started)}`);
+    const operationId = serviceHostOperationId(f.space, revoke.requestId);
+    const record = await opRecord(f, revoke.requestId);
+    c.check("fixture caller revoke has no proposal ID", (record?.projection as { proposalId: string | null } | undefined)?.proposalId === null, record);
+    await legacy.close();
+    const enabled = await engine(f, dir, { releaseSupported: true, authority: {
+      compatibleHosts: async () => true, verifyNameClaim: async () => false, membership: async () => undefined,
+      appendAudit: async () => { throw new Error("fixture does not release names"); },
+      retireAndClose: async () => { throw new Error("fixture does not release names"); },
+    } });
+    try {
+      const readOperation = (granter: object) => handle(enabled, { v: 1, kind: "service-endpoint-host", operation: "operation-read",
+        requestId: rid(), granter, input: { operationId } });
+      const current = await readOperation(ownerOf(f.owner));
+      c.check("owner can read a caller operation pinned to the current binding", current.state === "present" &&
+        JSON.stringify(current.record?.value.target) === JSON.stringify({ kind: "caller", grantee }), current);
+      parsesClosed("current caller operation with no proposal", current);
+      // Simulation: install a new revision and request ID on the owned broker, keeping the same owner.
+      const key = serviceNameKey(f.endpoint), binding = await f.auth.get(key), row = await f.value(f.auth, key);
+      if (!binding || !row) throw new Error("fixture name binding missing");
+      await f.auth.update(key, bytesOf({ ...row, requestId: rid(), requestDigest: D("new binding") }), binding.revision);
+      const earlier = await readOperation(ownerOf(f.owner)), operatorRead = await readOperation(operator);
+      c.check("same owner cannot read an earlier caller operation through the new binding; operator can still inspect it",
+        earlier.state === "absent" && operatorRead.state === "present", { earlier, operatorRead });
+    } finally { await enabled.close(); }
   } finally { await f.close(); }
 }
 

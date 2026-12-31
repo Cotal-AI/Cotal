@@ -18,9 +18,12 @@
  * the manager's freeSlot hold — never by the head CAS alone (the head is principal-keyed).
  */
 import {
+  DEV_OWNER,
   EpEnvelopeError,
   assertOrdinaryNativeMutation,
   lifecycleBlocked,
+  rejectionText,
+  type RuntimeReference,
   type LifecycleStateTransport,
   type LifecycleKvEntry,
   type StaticManagedSlotRow,
@@ -49,6 +52,7 @@ import {
   walkKvLatest,
 } from "@cotal-ai/core";
 import type { KV } from "@nats-io/kv";
+import { RequestError, TimeoutError } from "@nats-io/transport-node";
 
 const enc = new TextEncoder();
 
@@ -332,6 +336,47 @@ export async function casStaticSlot(
   revision: number,
 ): Promise<number> {
   return t.updateRecord(staticSlotKey(row.owner, row.alias), row, revision);
+}
+
+/** Whether a write ended without an answer, so it may have been stored: its time ran out, or its connection was lost.
+ *  Any other error is a refusal, or a write that was never sent. */
+const unanswered = (e: unknown): boolean => e instanceof TimeoutError || (e instanceof RequestError && /^connection (closed|disconnected)$/.test(e.message));
+
+/** The slot of a start does not hold that start's intent, so the start may not take it. */
+class StaticSlotRefused extends Error {}
+
+/** Give the slot of a launched agent to its lifecycle (`provisioning` to `active`). `run` runs one attempt over a
+ *  connection of its own. An attempt that ended without an answer may have been written, so one more reads the slot again,
+ *  and an active slot is that write when this call sent it without an answer, and lifecycle and runtime match. */
+export async function takeStaticSlot(
+  run: (take: (t: LifecycleStateTransport) => Promise<void>) => Promise<void>,
+  alias: string,
+  lifecycleUid: string,
+  runtime: RuntimeReference | undefined,
+): Promise<void> {
+  let sent: StaticManagedSlotRow | undefined;
+  const take = async (t: LifecycleStateTransport): Promise<void> => {
+    const slot = await readStaticSlot(t, DEV_OWNER, alias), held = slot?.row.runtime;
+    if (sent && slot?.row.lifecycleUid === lifecycleUid && slot.row.phase === "active" && held?.kind === sent.runtime?.kind && held?.id === sent.runtime?.id) return;
+    if (slot === undefined || slot.row.lifecycleUid !== lifecycleUid || slot.row.phase !== "provisioning")
+      throw new StaticSlotRefused(`the static slot for "${alias}" is ${slot === undefined ? "absent" : `${slot.row.phase} at uid ${slot.row.lifecycleUid}`}, not this spawn's provisioning intent; refusing to take the slot`);
+    // The custody reference rides the SAME CAS as activation: a crash after this write leaves
+    // an active slot a successor can reap by reference, never a live seat nobody addresses.
+    sent = { ...slot.row, phase: "active", ...(runtime ? { runtime } : {}) };
+    try {
+      await casStaticSlot(t, sent, slot.revision);
+    } catch (e) {
+      if (!unanswered(e)) sent = undefined;
+      throw e;
+    }
+  };
+  try {
+    await run(take);
+  } catch (e) {
+    if (e instanceof StaticSlotRefused) throw e;
+    console.error(`! ${alias}: the broker did not confirm its slot, which is tried once more (lifecycle ${lifecycleUid}): ${rejectionText(e)}`);
+    await run(take);
+  }
 }
 
 /** Record a credentialId on the slot BEFORE its ledger row is appended and BEFORE the cred is

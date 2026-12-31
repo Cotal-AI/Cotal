@@ -4,6 +4,7 @@ import { lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { win32 } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { cancelled } from "./cancelled.js";
 import { CommandFailure, discardCodexReplacementJournal, writeCodexReplacementJournal } from "@cotal-ai/workspace";
 
 export const codexWindowsInstaller = "https://chatgpt.com/codex/install.ps1";
@@ -99,10 +100,15 @@ export function requireOlderCodexFolder(dir: string): void {
   }
 }
 
-export async function replaceStandaloneCodex(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string) {
+function oldFolderStays(dir: string): boolean {
+  try { return lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() === true; }
+  catch { return false; }
+}
+
+export async function replaceStandaloneCodex(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string, signal?: AbortSignal) {
   requireOlderCodexFolder(dir);
   const runId = randomUUID();
-  const result = await runReplacementConsole(powershell, taskkill, command, dir, env, timeoutMs, progress, clean, runId).catch(error => {
+  const result = await runReplacementConsole(powershell, taskkill, command, dir, env, timeoutMs, progress, clean, runId, signal).catch(error => {
     if (error instanceof CommandFailure) throw error;
     throw codexReplacementFailure("Cotal couldn’t start OpenAI’s Codex installer.", clean(String(error)));
   });
@@ -117,12 +123,14 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
       catch { throw codexReplacementFailure("Cotal couldn’t clear the interrupted Codex update. Choose Check again.", "", "check-again"); }
     }
   }
+  if (result.cancelled) throw cancelled("You stopped the Codex update.");
   if (result.differentFolder) throw codexReplacementFailure("OpenAI’s installer found older Codex in a different folder. Choose Check again.", detail, "check-again");
   if (result.unexpectedPrompt) throw codexReplacementFailure("Cotal stopped because OpenAI’s installer asked a question it could not approve. Choose Check again.", `${result.unexpectedPrompt}\n${detail}`, "check-again");
   if (detail.includes("Could not download OpenAI’s Codex installer")) throw codexReplacementFailure("Check your internet connection because Cotal couldn’t download OpenAI’s Codex installer.", detail);
   if (result.timedOut) throw codexReplacementFailure("OpenAI’s installer took too long and was stopped.", detail);
+  // The folder is only offered while it is there and no link: a finished swap leaves a link, whatever an earlier line says.
   const nonEmpty = `Refusing to replace non-empty directory at ${dir} with a junction.`.toLowerCase();
-  if (result.lines.some(line => line.toLowerCase() === nonEmpty || `${line.toLowerCase()}.` === nonEmpty)) throw codexReplacementFailure("Cotal couldn't finish installing Codex. The installer stopped before finishing.", detail);
+  if (oldFolderStays(dir) && result.lines.some(line => line.toLowerCase() === nonEmpty || `${line.toLowerCase()}.` === nonEmpty)) throw codexReplacementFailure("Other files are in the older Codex folder, so OpenAI’s installer left it as it is. Open the folder and move them out, then try again.", detail, "folder");
   const folderPath = dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const locksFolder = new RegExp(`(?:^|[\\s'\"])${folderPath}(?=$|[\\s'\"\\\\])`, "i");
   if (beforeSwap && result.lines.some(line => locksFolder.test(line) && /being used by another process|sharing violation/i.test(line)
@@ -140,7 +148,7 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
   return { code: 0, timedOut: false, tail: result.tail, codexRoot: result.root };
 }
 
-async function runReplacementConsole(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string, runId: string) {
+async function runReplacementConsole(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string, runId: string, signal?: AbortSignal) {
   const { spawn } = await import("@lydell/node-pty");
   const args = ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")];
   progress("Starting OpenAI’s installer…");
@@ -181,8 +189,8 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     try { return lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true && lstatSync(win32.join(dir, "codex.exe"), { throwIfNoEntry: false })?.isFile() === true; }
     catch { return false; }
   });
-  return new Promise<{ code: number; timedOut: boolean; confirmed: boolean; installed: boolean; tail: string[]; lines: string[]; root?: string; unexpectedPrompt?: string; stopFailure?: string; differentFolder?: boolean }>(resolve => {
-    let output = "", timedOut = false, stopping = false, installed = false;
+  return new Promise<{ code: number; timedOut: boolean; cancelled: boolean; confirmed: boolean; installed: boolean; tail: string[]; lines: string[]; root?: string; unexpectedPrompt?: string; stopFailure?: string; differentFolder?: boolean }>(resolve => {
+    let output = "", timedOut = false, cancelledByPerson = false, stopping = false, installed = false;
     let unexpectedPrompt: string | undefined;
     let differentFolder: boolean | undefined;
     let promptTimer: ReturnType<typeof setTimeout> | undefined;
@@ -193,9 +201,10 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
       clearTimeout(timer);
       clearTimeout(promptTimer);
       clearInterval(watch);
+      signal?.removeEventListener("abort", cancel);
       const lines = stripVTControlCharacters(output).split(/[\r\n]+/).map(line => line.trim()).filter(Boolean);
       const tail = lines.map(clean).filter(line => line && !/^==> (?:Current PowerShell session:|Future PowerShell windows:)/i.test(line)).slice(-40);
-      resolve({ code, stopFailure, timedOut, confirmed: prompts.confirmed, installed, unexpectedPrompt, differentFolder, lines, tail, root });
+      resolve({ code, stopFailure, timedOut, cancelled: cancelledByPerson, confirmed: prompts.confirmed, installed, unexpectedPrompt, differentFolder, lines, tail, root });
     };
     const stop = () => {
       if (stopping) return;
@@ -225,6 +234,8 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
     const caller = process.ppid;
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") stop(); } }, 2_000);
+    const cancel = () => { if (stopping) return; cancelledByPerson = true; stop(); };
+    if (signal?.aborted) cancel(); else signal?.addEventListener("abort", cancel, { once: true });
     const exit = proc.onExit(({ exitCode }) => {
       exit.dispose();
       observedExit = exitCode;

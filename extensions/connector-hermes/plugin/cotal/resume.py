@@ -361,7 +361,7 @@ def _descends_from(db: Any, session_id: str, fork_id: str) -> bool:
     return False
 
 
-def seed_chat(store: Any, source: Any, fork_id: str) -> bool:
+def seed_chat(store: Any, source: Any, fork_id: str, *, preserve_existing: bool = False, key: str | None = None) -> bool:
     """Branch ``fork_id`` into the chat ``source`` names, unless the chat already holds history that
     descends from this fork. Returns whether it branched. A chat holding history from an earlier seat
     of the same name is switched to the branch too; that history stays in the database under its own
@@ -370,10 +370,13 @@ def seed_chat(store: Any, source: Any, fork_id: str) -> bool:
     db = getattr(store, "_db", None)
     if db is None:
         raise RuntimeError("the gateway session store has no session database, so the resumed fork cannot be seeded")
+    # Exact continuation also keeps an operator-selected or intentionally empty session.
+    if preserve_existing and key in (getattr(store, "_entries", None) or {}):
+        return False
     entry = store.get_or_create_session(source)
     # Read through the database, which raises, not store.load_transcript, which returns [] on any
     # error: an unreadable chat taken for an empty one would be switched off its own history.
-    if db.get_messages_as_conversation(entry.session_id) and _descends_from(db, entry.session_id, fork_id):
+    if db.get_messages_as_conversation(entry.session_id) and (preserve_existing or _descends_from(db, entry.session_id, fork_id)):
         return False
     history = db.get_messages_as_conversation(fork_id)
     if not history:

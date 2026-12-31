@@ -18,8 +18,8 @@
     {
       "name": "the watch never matches the refused subject, so the call waits out the budget",
       "file": "packages/core/src/endpoint-publish-denial.ts",
-      "find": "        if (s.error instanceof PermissionViolationError && s.error.subject === subject) {",
-      "replace": "        if (s.error instanceof PermissionViolationError && s.error.subject === \"\") {",
+      "find": "        if (isPermissionViolation(s.error) && s.error.subject === subject) {",
+      "replace": "        if (isPermissionViolation(s.error) && s.error.subject === \"\") {",
       "expectRed": "describe is permission-denied, not a deadline",
       "cell": "describe is permission-denied, not a deadline"
     },

@@ -43,6 +43,10 @@ export interface NativeIssuance {
   iat: number;
   exp: number;
   connection?: { serverId: string; cid: number };
+  mediatedChannels?: true;
+  mediatedManagerIngress?: true;
+  mediatedArtifactIngress?: true;
+  generation?: string;
   service?: { credentialId: string; connection: ServiceConnectionBinding };
 }
 

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import {
   DEFAULT_SERVER, MANAGED_HANDOFF_KIND, assertLifecycleToken, canonicalJson, parsePrincipalKey, principalKey,
-  provisionAgentDurables, resolveAuthProvider, runAgentBearer, rejectionText, attemptCleanup, describeCleanupFailures,
+  provisionAgentDurables, resolveAuthProvider, runAgentBearer, rejectionText, attemptCleanup, describeCleanupFailures, lifecycleBlockedFrom,
   type CleanupFailure, type CotalEndpoint, type EpCaller, type EpErrorCode, type EpErrorDetail,
   type ManagedLifecycleHandoff, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult,
   type UserAuthLaunch,
@@ -12,7 +12,7 @@ import {
   type MeshEntry, type UserAuthInfo,
 } from "@cotal-ai/workspace";
 import { caughtEnvelope } from "./turn-relay.js";
-import { pendingEnrollment } from "./pending-enrollment.js";
+import { pendingEnrollment, unlabelled } from "./pending-enrollment.js";
 import type { RunHosting } from "./run-hosting.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { Manager } from "./manager.js";
@@ -54,8 +54,9 @@ export interface ProvisionUserAgentOpts {
   delegatedIntent?: { intentId: string; owner: string; parent: string };
   /** The served spawn this enrollment answers, which the hosted arm forwards. */
   spawnRequest?: { served: string; runId?: string };
-  /** Authenticated caller identity, so another caller cannot adopt an unanswered enrollment. */
-  enrollmentCaller?: { owner: string; actor: string };
+  /** The caller as the message server checked it. The hosted arm keeps its identity, so another caller cannot adopt an
+   *  unanswered enrollment. The local arm hands it on with the grant. */
+  caller?: EpCaller;
   /** Called once the host's enrollment answer passed the owner, actor and uid checks, before any
    *  later step, so a caller that must hold the enrolled uid holds it whatever fails after. */
   onEnrolled?: (enrolled: Pick<ProvisionedUserAgent, "owner" | "lifecycleUid" | "files">) => void;
@@ -186,6 +187,8 @@ export class UserProvision {
         // This manager attests its own persisted logical instance id: the same id a static slot
         // records as its owner. Recovery binds a managed row to a manager only through this.
         custody: { kind: "local-manager", instanceId: this.managerInstanceId },
+        // A workflow's spawn names its run and is left out: its caller is not the one who started the agent.
+        ...(opts.caller && opts.spawnRequest && opts.spawnRequest.runId === undefined ? { start: { caller: opts.caller, subject: opts.spawnRequest.served } } : {}),
       });
       // Durables + ACL row, LIFECYCLE-keyed (SPEC 13.1) — the same onboarding as static agents minus
       // the mint (a user agent's credential is its bearer, minted by the callout per connect from the
@@ -232,11 +235,14 @@ export class UserProvision {
       // and revokes the grant, but only logs a failed revoke, so the revoke is attempted here first.
       // Each failure joins the refusal, so the caller learns what this spawn left behind.
       const failed: CleanupFailure[] = [];
-      await attemptCleanup(failed, "revoke agent grant", () => provider.revokeAgent({ dir, owner, actor: name }));
+      await attemptCleanup(failed, "revoke agent grant", () => provider.revokeAgent({ dir, owner, actor: name, lifecycleUid: opts.lifecycleUid,
+        heldBy: { kind: "local-manager", instanceId: this.managerInstanceId } }));
       await attemptCleanup(failed, "deprovision", () =>
         this.deps.deprovision({ id: principalKey(owner, name).key, name, lifecycleUid: opts.lifecycleUid, userOwner: owner, secretPaths: files }));
       const leftover = failed.length ? `; cleanup failed: ${describeCleanupFailures(failed)}` : "";
-      return { error: `agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}` };
+      const refusal = caughtEnvelope(e);
+      return { error: `agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}`,
+        ...(failed.length === 0 && refusal?.code === "permission-denied" && refusal.outcome === "not-executed" ? { refused: refusal.code } : {}) };
     }
   }
 
@@ -291,7 +297,7 @@ export class UserProvision {
           instanceId: this.managerInstanceId, actor: name, input,
           authority: { target: input.target, owner: this.remoteAuthority!.owner,
             managerLifecycleUid: this.remoteAuthority!.lifecycleUid, specOwner: opts.specOwner, spawner: opts.spawner,
-            caller: opts.enrollmentCaller, runId: opts.spawnRequest?.runId } });
+            caller: opts.caller && { owner: opts.caller.owner, actor: opts.caller.actor }, runId: opts.spawnRequest?.runId } });
       } catch (e) {
         return { error: `agent auth preflight failed for "${name}": ${rejectionText(e)}` };
       }
@@ -310,7 +316,7 @@ export class UserProvision {
       await secrets.put(agentSecretKeyForFile(staged.actorToken, this.config.space), actorToken);
       await materializeSecretToFile(secrets, agentSecretKeyForFile(staged.actorToken, this.config.space), staged.actorToken);
       const saved = pending?.record.input ?? input;
-      if (canonicalJson(saved.target) !== canonicalJson(input.target))
+      if (canonicalJson(unlabelled(saved.target)) !== canonicalJson(unlabelled(input.target)))
         throw new Error(`pending enrollment for "${name}" names different target authority`);
       sent = true;
       // The original observation may have expired, or vanished on a host restart before commit.
@@ -375,7 +381,9 @@ export class UserProvision {
       }
       const retained = pending && !discard;
       const leftover = unshredded.length ? `; cleanup failed: ${describeCleanupFailures(unshredded)}` : "";
-      const remedy = retained ? `; the name "${name}" is held by this manager's earlier enrollment. Retry this persona with the same caller to replay it. Once it launches, stop it before changing its authority` : "";
+      const replay = lifecycleBlockedFrom(rejected)?.blockedOp === "retirement"
+        ? ". Once that agent has ended, start it exactly as the first time, or use another name" : ". Retry this persona with the same caller to replay it. Once it launches, stop it before changing its authority";
+      const remedy = retained ? `; the name "${name}" is held by this manager's earlier enrollment${replay}` : "";
       const refusal = !retained && material === undefined && !unshredded.length ? rejected : undefined;
       return {
         error: `agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}${remedy}`,

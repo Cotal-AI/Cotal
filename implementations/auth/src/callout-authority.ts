@@ -1,4 +1,4 @@
-import { generationKey, recordParentAdmission } from "./managed-parent-admission.js";
+import { generationKey, recordGenerationRoot, recordParentAdmission } from "./managed-parent-admission.js";
 /**
  * The decisions the auth callout runs for every connect: the connect authority, the native-key
  * issuance recorder and the permission hooks. The full auth service and a callout-only replica
@@ -20,14 +20,16 @@ import { chatAwareAclResolver, type ChatSessionAuthority } from "./chat-session-
 import { authorizeConnectCredential, authorizeNativeCredential, type ConnectReader } from "./connect-reader.js";
 import type { ConnectLimiter } from "./connect-limit.js";
 import type { UserTokenIssuer } from "./issuer.js";
-import { ledgerAclResolver, ledgerAuthorizeConnect } from "./ledger.js";
+import { findActorUnified, ledgerAclResolver, ledgerAuthorizeConnect } from "./ledger.js";
+import { IssuanceFenced, type ReleasePolicy, type ReleaseSubject } from "./release-policy.js";
 import { registryLinkReader, type LinkReader } from "./agent-link-reader.js";
 import { observeGate, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { recordConnection } from "./connection-records.js";
 import { recordSessionConnection } from "./session-connections.js";
 import { makeNativeIssuanceRecorder, type NativeIssuance, type NativeIssuanceRecorder } from "./native-issuance.js";
+import { isMediatedChannelProfile, liveChannelProfileIsMediated, selectLiveChannelProfile, type LiveChannelAdmissionPolicy } from "./live-channel-admission.js";
 import type { NativeServiceCalloutAuthority } from "./native-service-callout.js";
-import { calloutPermissions, type DeferredPermissions, type EndpointCallerResolver, type ListingIssuer, type UserCallerIssuer } from "./permissions.js";
+import { calloutPermissions, NATIVE_GRANTED_GENERATION, type DeferredPermissions, type EndpointCallerResolver, type ListingIssuer, type UserCallerIssuer } from "./permissions.js";
 import { effectiveEndpointCaller } from "./service-caller-effective.js";
 import { verifySessionRedemption } from "./session-redemption.js";
 import type { ServiceKeys } from "./store.js";
@@ -132,6 +134,7 @@ export interface CalloutAuthority {
 
 interface CalloutAuthorityDeps {
   space: string;
+  releasePolicy?: ReleasePolicy;
   /** The issuer session this process holds for user-caller issuance. Its owner closes it. */
   issuer: HeldIssuerSession;
   /** The provider state dir holding the actor ledger. */
@@ -147,6 +150,7 @@ interface CalloutAuthorityDeps {
   recordsJsm: JetStreamManager;
   /** Present only when the service host bootstrapped its caller payload. */
   checkCallerPayload?: () => Promise<void>;
+  admitRequests?: true;
   /** Throws once this process must authorize nothing more: a fenced plane, a stopping replica. */
   refuse: () => void;
 }
@@ -185,7 +189,10 @@ async function deferredIssue(issuer: HeldIssuerSession,
 /** The connection record of one admission. It is written before the issuance fence, as the natkey row is: a revoke that lands after the fence finds the record. */
 async function recordAdmission(registry: LifecycleRegistry, space: string, i: NativeIssuance): Promise<void> {
   if (!i.connection) throw new Error("connection record requires the broker's coordinates for this connection");
-  await recordConnection(registryStores(registry).authKv, { space, token: i.token, connection: i.connection, exp: i.exp });
+  await recordConnection(registryStores(registry).authKv, { space, token: i.token, connection: i.connection, exp: i.exp,
+    ...(i.mediatedChannels === true ? { mediatedChannels: true } : {}), ...(i.mediatedManagerIngress === true ? { mediatedManagerIngress: true } : {}),
+    ...(i.mediatedArtifactIngress === true ? { mediatedArtifactIngress: true } : {}),
+    ...(i.generation !== undefined ? { generation: i.generation } : {}) });
 }
 
 function authorizeCalloutConnect(deps: CalloutAuthorityDeps, links: LinkReader): (t: ValidatedUserToken) => Promise<void> {
@@ -195,6 +202,30 @@ function authorizeCalloutConnect(deps: CalloutAuthorityDeps, links: LinkReader):
     if (chat.isChatPrincipal(t.owner, t.act.actor)) await chat.authorizeConnect(t);
     else await fileArm(t);
   };
+}
+
+function calloutReleaseSubject(deps: CalloutAuthorityDeps, t: ValidatedUserToken): ReleaseSubject | undefined {
+  const { owner, act } = t;
+  if (deps.chat.isChatPrincipal(owner, act.actor)) return { kind: "chat-session", owner };
+  try {
+    const row = findActorUnified(deps.dir, owner, act.actor);
+    if (row && row.lifecycleUid === act.lifecycleUid && act.lifecycleUid !== undefined && act.agentUid === undefined && row.agentUid === undefined) {
+      if (row.kind === "interactive") return { kind: "person", owner };
+      return { kind: "agent", owner, actor: act.actor, lifecycleUid: act.lifecycleUid };
+    }
+  } catch (error) {
+    console.error(`auth-service: issuance policy could not read the callout grant for ${owner}.${act.actor}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new IssuanceFenced();
+  }
+  return undefined;
+}
+
+/** The late check of a connect, after its records are written. */
+async function releaseConnect(deps: CalloutAuthorityDeps, t: ValidatedUserToken): Promise<void> {
+  if (!deps.releasePolicy) return;
+  const subject = calloutReleaseSubject(deps, t);
+  if (!subject) throw new IssuanceFenced();
+  await deps.releasePolicy.release(subject);
 }
 
 function endpointCallerResolver(deps: CalloutAuthorityDeps, registry: LifecycleRegistry,
@@ -219,7 +250,7 @@ function endpointCallerResolver(deps: CalloutAuthorityDeps, registry: LifecycleR
 }
 
 export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
-  const { space, issuer, dir, dataAccount, registry, chat, gate, refuse } = deps, links = registryLinkReader(registry),
+  const { space, issuer, dir, dataAccount, registry, chat, gate, refuse, releasePolicy } = deps, links = registryLinkReader(registry),
     connectArm = authorizeCalloutConnect(deps, links), fileArm = ledgerAuthorizeConnect(dir, links, () => pluginChannelStateResolver(deps.recordsJsm, space, refuse)(space));
   // The callout's issuance evidence: create-only natkey row, then the connect authority re-read
   // in the same stream before the minted JWT may leave. For a chat session this re-read is the
@@ -235,19 +266,31 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       }, { owner: t.owner, actor: t.act.actor, lifecycleUid: t.act.lifecycleUid }, t.act.session!);
     }
   });
+  // Before a sign-in may carry display label rows, its root credential is proved live. Every label request proves it again.
+  const assertLabelRoot = async (t: ValidatedUserToken, uid: string, credid: string) => {
+    refuse();
+    if ((await observeGate(registry, uid))?.row.state !== "open")
+      throw new EpEnvelopeError("permission-denied", "display labels require an open caller lifecycle");
+    await authorizeNativeCredential(await deps.reader(), { owner: t.owner, actor: t.act.actor, uid, credid }, Date.now, true);
+    await fileArm(t);
+  };
   return {
     links, resolvePluginChannelState: pluginChannelStateResolver(deps.recordsJsm, space, refuse),
     resolveEndpointCaller: endpointCallerResolver(deps, registry, dataAccount, dir, chat, refuse),
     authorizeConnect: async (t) => {
       refuse();
+      const subject = releasePolicy && calloutReleaseSubject(deps, t);
+      if (releasePolicy && subject) await releasePolicy.admit(subject);
       await connectArm(t);
       await authorizeConnectCredential(await deps.reader(), t, Date.now);
+      if (releasePolicy && !subject) throw new IssuanceFenced();
     },
     recordIssuance: async (i) => {
       refuse();
       await recordSessionConnection(registryStores(registry).authKv, i, { jsm: deps.recordsJsm, space, secret: dataAccount.signingSeed });
       await recordAdmission(registry, space, i);
       await recordIssuance(i);
+      await releaseConnect(deps, i.token);
     },
     authorizeManagerCaller: async (owner, instanceId) => {
       refuse();
@@ -258,6 +301,8 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       refuse();
       const owner = assertDerivedOwnerToken(t.owner), actor = t.act.actor,
         uid = assertLifecycleToken(t.act.lifecycleUid ?? "", "lifecycleUid"), acceptedToken = connectionAcceptedToken(connId);
+      const labelRoot = t.act.view === undefined && t.act.scope?.includes(TAGS_CAPABILITY) && !chat.isChatPrincipal(owner, actor) ? t.act.credentialId : undefined;
+      const labels = labelRoot === undefined ? undefined : true;
       const prepare = async (session: IssuerSession, beforeCommit: () => Promise<void>) => {
         // The row this connection's nonce names, read the way the client reads it.
         const existing = await session.nc.request(acceptedReadGrant(space, acceptedToken), new Uint8Array(0), { timeout: 3000 });
@@ -269,16 +314,18 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         if (missing) {
           // The generation ends with this bearer, which is already its resolution bound.
           const generation = mintGeneration(t.exp);
-          const perms = mint({ generation, acceptedToken, listing: true });
+          const perms = mint({ generation, acceptedToken, listing: true }, labels);
           const ref = { space, owner, actor, uid, generation };
-          return { permissions: perms, commit: async () => {
+          return { permissions: { ...perms, [NATIVE_GRANTED_GENERATION]: generation }, commit: async () => {
             const prepared = await session.store.stage({
               version: 1, ref, sources: [actorLedgerSource(space, owner, actor, uid)], permissions: importNativeSubjectPermissions(perms), expiresAt: t.exp,
             });
             await session.store.release(prepared, async () => {});
             try {
+              if (labelRoot !== undefined) await assertLabelRoot(t, uid, labelRoot);
               // Path B's release seam: the authority check sits directly before the accepted-row write.
               await beforeCommit();
+              if (labelRoot !== undefined) recordGenerationRoot(dir, space, ref, labelRoot);
               if (grantOccurrence) recordParentAdmission(dir, space, "generation", generationKey(ref), grantOccurrence);
               await writeAcceptedRow(session.accepted, acceptedToken, ref);
             } catch (error) {
@@ -291,17 +338,21 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         const ref = row.ref;
         if (row.version !== 1 || ref === undefined || ref.space !== space || ref.owner !== owner || ref.actor !== actor || ref.uid !== uid)
           throw new Error("callout permissions: this connection's accepted row names another issued reference; reconnect under a new nonce");
-        // A generation issued before the listing row existed renews its recorded ceiling, without it.
-        const listed = mint({ generation: ref.generation, acceptedToken, listing: true });
-        try {
-          await session.store.confirm(ref, importNativeSubjectPermissions(listed));
-          return { permissions: listed, commit: async () => {} };
-        } catch (e) {
-          if (!(e instanceof EpEnvelopeError && e.code === "failed-precondition")) throw e;
-        }
-        const perms = mint({ generation: ref.generation, acceptedToken });
-        await session.store.confirm(ref, importNativeSubjectPermissions(perms));
-        return { permissions: perms, commit: async () => {} };
+        // A generation issued before the label rows or the listing row existed renews its recorded ceiling, without them.
+        const binding = { generation: ref.generation, acceptedToken };
+        const renew = async ([ceiling, ...older]: (() => Record<string, unknown>)[]): Promise<Record<string, unknown>> => {
+          const perms = ceiling!();
+          try {
+            await session.store.confirm(ref, importNativeSubjectPermissions(perms));
+            return perms;
+          } catch (e) {
+            if (older.length && e instanceof EpEnvelopeError && e.code === "failed-precondition") return renew(older);
+            throw e;
+          }
+        };
+        const perms = await renew([...(labels ? [() => mint({ ...binding, listing: true }, labels)] : []),
+          () => mint({ ...binding, listing: true }), () => mint(binding)]);
+        return { permissions: { ...perms, [NATIVE_GRANTED_GENERATION]: ref.generation }, commit: async () => {} };
       };
       if (defer) return deferredIssue(issuer, prepare);
       return issuer.run(async (session) => {
@@ -310,7 +361,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         return prepared.permissions;
       });
     },
-    issueListing: async ({ t, connId, mint, seeActivation, defer }) => {
+    issueListing: async ({ t, connId, mint, mintEndpointCalls, seeActivation, defer }) => {
       refuse();
       const owner = assertDerivedOwnerToken(t.owner), actor = t.act.actor, uid = assertLifecycleToken(t.act.lifecycleUid ?? "", "lifecycleUid"),
         source = actorLedgerSource(space, owner, actor, uid);
@@ -318,20 +369,17 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         t.act.view === "channel-purger";
       const credid = labelCaller && !chat.isChatPrincipal(owner, actor) ? t.act.credentialId : undefined;
       const root = credid === undefined ? undefined : { space, bucket: epAuthBucket(space), key: credRowKey(uid, credid) };
-      const beforeRelease = credid === undefined ? undefined : async () => {
-        refuse();
-        if ((await observeGate(registry, uid))?.row.state !== "open")
-          throw new EpEnvelopeError("permission-denied", "display labels require an open caller lifecycle");
-        await authorizeNativeCredential(await deps.reader(), { owner, actor, uid, credid }, Date.now, true);
-        await fileArm(t);
-      };
+      const endpointCred = deps.admitRequests === true && mintEndpointCalls ? t.act.credentialId : undefined;
+      const extension = endpointCred && mintEndpointCalls ? { mint: mintEndpointCalls,
+        sources: [source, { space, bucket: epAuthBucket(space), key: credRowKey(uid, endpointCred) }] } : undefined;
+      const beforeRelease = credid === undefined ? undefined : () => assertLabelRoot(t, uid, credid);
       const prepare = async (session: IssuerSession, beforeCommit: () => Promise<void>) => {
         // The horizon is the bearer's expiry, which bounds every connection minted on it.
         const prepared = await prepareListing(session, {
           space, owner, actor, uid, connId, horizon: t.exp, sources: root ? [source, root] : [source], expiresAt: t.exp, seeActivation,
           // Path A uses core's release seam: check, activation CAS, then the accepted-row write.
           beforeRelease: async () => { await beforeRelease?.(); await beforeCommit(); },
-        }, mint);
+        }, mint, extension);
         return prepared;
       };
       if (defer) return deferredIssue(issuer, prepare);
@@ -357,6 +405,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
 export function serveCallout(nc: CalloutConnection, args: {
   space: string;
   eventPayloadsWithheld?: boolean;
+  liveChannelAdmission?: LiveChannelAdmissionPolicy;
   /** The provider state dir holding the actor ledger. */
   dir: string;
   callout: Pick<CalloutAuth, "xkey" | "account">;
@@ -369,6 +418,8 @@ export function serveCallout(nc: CalloutConnection, args: {
   /** The connect limits, shared with the exchange in the full service. Absent: the callout keeps
    *  its own at the defaults, as a replica does. */
   connectLimiter?: ConnectLimiter;
+  /** Where the line of each answered connect goes: the host's own log. */
+  log: (line: string) => void;
 }): { done: Promise<void>; drain(): Promise<void> } {
   const { space, dir, callout, issuer, hooks } = args;
   const resolveLedgerAcl = ledgerAclResolver(dir, hooks.links);
@@ -391,12 +442,25 @@ export function serveCallout(nc: CalloutConnection, args: {
       async (token, enabled) => {
         const acl = await (enabled ? resolveRoutedAcl : resolveAcl)(token);
         if (enabled && acl.kind === undefined)
-          assertChatListsContained(readChatParentRow(dir, token.owner), { read: acl.allowSubscribe ?? [], post: acl.allowPublish ?? [] }, true);
-        return args.eventPayloadsWithheld === true ? { ...acl, eventPayloads: false } : acl;
+          assertChatListsContained(readChatParentRow(dir, token.owner), {
+            read: [...(acl.allowSubscribe ?? []), ...(acl.literalSubscribe ?? [])], post: acl.allowPublish ?? [],
+          }, true);
+        const target = { space, owner: token.owner, actor: token.act.actor, lifecycleUid: assertLifecycleToken(token.act.lifecycleUid ?? "") };
+        // These views mint only their scoped Manager, session, or DM-reader rows, never native channels.
+        const scopedView = token.act.view === "manager-caller" || token.act.view === "session-caller" || token.act.view === "dm-reader";
+        const mediated = !scopedView && acl.kind !== "interactive" && (args.liveChannelAdmission !== undefined || isMediatedChannelProfile(dir, target)) &&
+          await selectLiveChannelProfile(dir, target, token.act.view === undefined ? args.liveChannelAdmission : undefined) === "mediated";
+        return { ...acl, ...(args.eventPayloadsWithheld === true ? { eventPayloads: false } : {}),
+          ...(mediated ? { mediatedChannels: true, ...(args.liveChannelAdmission?.post === true ? { mediatedChannelPost: true } : {}),
+             ...(acl.kind === "managed-agent" && args.liveChannelAdmission?.managerIngress === true ? { mediatedManagerIngress: true } : {}),
+             ...(acl.kind === "managed-agent" && args.liveChannelAdmission?.artifactIngress === true ? { mediatedArtifactIngress: true } : {}),
+            recheckMediatedChannels: async () => {
+              if (!await liveChannelProfileIsMediated(dir, target, args.liveChannelAdmission)) throw new Error("The mediated channel profile changed before release.");
+            } } : {}) };
       },
       hooks.authorizeManagerCaller, hooks.verifySession, hooks.issueUserCaller, hooks.resolveEndpointCaller, hooks.issueListing, hooks.resolvePluginChannelState,
     ),
-    log: (l) => console.error(l),
+    log: args.log,
     ...(args.limits !== undefined ? { limits: args.limits } : {}),
     ...(args.connectLimiter !== undefined ? { connectLimiter: args.connectLimiter } : {}),
   });

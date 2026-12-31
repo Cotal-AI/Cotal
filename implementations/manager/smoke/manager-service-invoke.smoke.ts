@@ -24,18 +24,18 @@
  */
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect, PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
 import {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
-  mintLifecycleUid, standaloneConnectOpts, DEV_OWNER, EpEnvelopeError,
+  mintLifecycleUid, standaloneConnectOpts, DEV_OWNER, EpEnvelopeError, loadAgentFile,
   MANAGER_VITALS_SCOPE,
-  resolveService, invokeCommand, registry, parseGoalResultFact, goalResultSubject, epfStreamName,
-  parseEpSubject, deriveReplySubject, epCallerReplyFilter, epRequestSubject,
-  type Connector, type EpCaller, type EpAttributedReply, type LaunchOpts, type LaunchSpec,
+  resolveService, invokeCommand, registry, parseGoalResultFact, goalResultSubject, epGoalProgressGrantRow, epfStreamName,
+  parseEpSubject, deriveReplySubject, epCallerReplyFilter, epReplySubject, epRequestSubject, parseEndpointReply,
+  type Connector, type EpCaller, type EpAttributedReply, type LaunchOpts, type LaunchSpec, type ResolvedService,
 } from "@cotal-ai/core";
 import { authDir, saveSpaceAuth } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
@@ -83,6 +83,67 @@ const connections: NatsConnection[] = [];
 // takeover advances it). A production generic caller reads this from the registered svc record.
 const currentEpoch = async () => 0;
 
+async function checkPersonaTags(nc: NatsConnection, service: ResolvedService) {
+  const name = "tagged-persona";
+  const path = join(workspaceRoot, ".cotal", "agents", `${name}.md`);
+  const ask = async (command: string, args?: Record<string, unknown>) =>
+    (await invokeCommand(nc, space, service, command, args, { currentEpoch })).reply;
+  const define = (args: Record<string, unknown>) => ask("define-persona", { name, persona: "---\ntags: [frontmatter]\n---\nBody.", ...args });
+  const shows = async (tags?: string[]) => {
+    const single = await ask("show-persona", { name });
+    const list = await ask("list-personas");
+    const row = (list.data as { personas?: { name: string; tags?: string[] }[] } | undefined)?.personas?.find(p => p.name === name);
+    const shown = single.data as { tags?: string[] } | undefined;
+    return single.ok && list.ok && !!shown && !!row && [shown, row].every(p => tags === undefined
+      ? !Object.hasOwn(p, "tags") : JSON.stringify(p.tags) === JSON.stringify(tags));
+  };
+  const good = ["code", "area:billing"], replacement = ["area:reviews"];
+  const created = await define({ tags: good });
+  const file = created.ok ? readFileSync(path, "utf8") : "";
+  // The static operator instrument is not a seat and writes an ownerless file. Give this fixture
+  // a stable owner to exercise authorized reads and redefines with the same connection.
+  if (created.ok) writeFileSync(path, file.replace(/^---\n/, `---\nowner: ${service.caller.owner}.${service.caller.actor}\n`));
+  const creates = created.ok && await shows(good);
+  const keeps = (await define({})).ok && await shows(good);
+  const changes = (await define({ tags: replacement })).ok && await shows(replacement);
+  const clears = (await define({ tags: [] })).ok && await shows();
+  const frontmatterOnly = "frontmatter-only";
+  const inherited = (await define({ name: frontmatterOnly })).ok &&
+    JSON.stringify(loadAgentFile(join(workspaceRoot, ".cotal", "agents", `${frontmatterOnly}.md`)).tags) === '["frontmatter"]';
+  check("served definitions take frontmatter on create; both reads show explicit tags, retained tags, replacements and no tags after clearing",
+    inherited && creates && keeps && changes && clears, { inherited, creates, keeps, changes, clears });
+
+  const maximum = ["area:billing", "area:reviews", ...Array.from({ length: 30 }, (_, index) => `tag${index}`)];
+  const control = (await define({ tags: maximum })).ok && await shows(maximum);
+  const saved = readFileSync(path);
+  const invalidCases = [];
+  for (const tags of [[...maximum, "over"], ["Capital"], [""], ["a:b:c"], ["code", "code"]]) {
+    const result = await askInvalidPersonaDefinition(nc, service, { name, persona: "Do not save this.", tags });
+    invalidCases.push({ tags, result, unchanged: readFileSync(path).equals(saved) });
+  }
+  check("bad persona tags are refused and leave the saved bytes untouched; 32 distinct tags are accepted",
+    control && invalidCases.every(({ result, unchanged }) => !result.ok && result.error.code === "bad-request" &&
+      result.error.outcome === "not-executed" && result.error.message.includes("tags") && unchanged), invalidCases);
+}
+
+/** Use the advertised contract without local validation so the refusal comes from the Manager. */
+async function askInvalidPersonaDefinition(nc: NatsConnection, service: ResolvedService, args: Record<string, unknown>) {
+  const command = "define-persona";
+  const contract = service.commands.get(command)?.contract;
+  if (!contract) throw new Error("fixture: Manager does not serve define-persona");
+  const { endpoint, caller, responder } = service;
+  const nonce = mintLifecycleUid();
+  const subject = epRequestSubject(space, { endpoint, command, caller, nonce, route: { mode: "one" } });
+  const replies = nc.subscribe(epReplySubject(space, { endpoint, caller, nonce, ...responder }), { max: 1, timeout: 5000 });
+  try {
+    nc.publish(subject, JSON.stringify({ v: 1, id: nonce, class: "ephemeral", replyExpected: true,
+      op: { endpoint, command, inputDigest: contract.input.closureDigest, outputDigest: contract.output.closureDigest },
+      bind: responder, args, from: { id: `${caller.owner}.${caller.actor}`, name: caller.actor }, deadlineMs: 5000 }));
+    for await (const reply of replies) return parseEndpointReply(reply.json());
+    throw new Error("fixture: Manager did not answer the persona definition");
+  } finally { replies.unsubscribe(); }
+}
+
 try {
   let up = false;
   for (let i = 0; i < 50; i++) { if (await isReachable(SERVERS)) { up = true; break; } await wait(200); }
@@ -109,7 +170,14 @@ try {
 
   console.log("1. resolveService: describe + fetch + recompile the full surface (no hand-imported schemas)");
   const service = await resolveService(nc, space, MANAGER_ENDPOINT, caller, { deadlineMs: 10_000 });
-  check("revision 67 keeps the saved-session read and the existing commands", shipped.revision === 67 && service.commands.has("harness-sessions") && service.commands.has("harness-commands") && service.commands.has("interrupt") && service.commands.has("list-dir") && service.commands.has("turn-unconfirmed") && service.commands.has("turn-participate") && service.commands.has("remove-persona") && service.commands.has("vitals") && service.commands.has("run-cancel") && service.commands.has("run-start-keyed") && service.commands.has("run-submission-status") && service.commands.has("chat-session-open") && service.commands.has("chat-session-retire") && service.commands.has("cancel") && service.commands.has("transcript-receive") && service.commands.has("goal-result") && service.commands.has("resolve-cwd"), shipped);
+  const adminId = newIdentity();
+  const admin: EpCaller = { owner: DEV_OWNER, actor: adminId.id, uid: mintLifecycleUid() };
+  const adminCreds = await mintCreds(auth, adminId, "control-caller-admin", { lifecycleUid: admin.uid });
+  const adminNc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: adminCreds, tls: false }), maxReconnectAttempts: 0 });
+  connections.push(adminNc);
+  const catalogService = await resolveService(adminNc, space, MANAGER_ENDPOINT, admin, { commands: ["define-persona", "show-persona", "list-personas"], deadlineMs: 10_000 });
+  await checkPersonaTags(adminNc, catalogService);
+  check("revision 79 keeps the saved-session read and the existing commands", shipped.revision === 79 && service.commands.has("harness-sessions") && service.commands.has("harness-commands") && service.commands.has("interrupt") && service.commands.has("list-dir") && service.commands.has("turn-unconfirmed") && service.commands.has("turn-participate") && service.commands.has("remove-persona") && service.commands.has("vitals") && service.commands.has("run-cancel") && service.commands.has("run-start-keyed") && service.commands.has("run-submission-status") && service.commands.has("chat-session-open") && service.commands.has("chat-session-retire") && service.commands.has("cancel") && service.commands.has("transcript-receive") && service.commands.has("goal-result") && service.commands.has("resolve-cwd"), shipped);
   const spawnInput = service.commands.get("spawn")!.contract.input;
   check("resolved spawn contract accepts both payload policies and omission", [undefined, true, false].every((eventPayloads) => spawnInput.validate({ name: "payload-probe", ...(eventPayloads === undefined ? {} : { eventPayloads }) })));
   check("resolved spawn contract refuses a nonboolean payload policy", !spawnInput.validate({ name: "payload-probe", eventPayloads: "false" }));
@@ -117,6 +185,26 @@ try {
     spawnInput.validate({ name: "fields-probe", askPermissions: true, reasoningEvents: false }) === true &&
     !spawnInput.validate({ name: "fields-probe", askPermissions: "true" }) && !spawnInput.validate({ name: "fields-probe", reasoningEvents: 1 }));
   check("the resolved surface matches the shipped cluster document", service.commands.size === shipped.commandCount && shipped.names.every((n) => service.commands.has(n)) && service.commands.has("status") && service.commands.has("spawn") && service.commands.has("despawn"), [...service.commands.keys()].sort());
+  check("explicit Stop and the session read join sleep and wake on the lifecycle surface", shipped.commandCount === 59 && ["agent-session", "sleep", "stop-keep-chat", "wake"].every((name) => {
+    const command = service.commands.get(name);
+    return command?.capability === "manager.lifecycle" && command.targeted && command.modes.join(",") === "owner,any";
+  }));
+  const sleepContract = service.commands.get("sleep")!.contract;
+  const wakeContract = service.commands.get("wake")!.contract;
+  check("only sleep takes the optional true flag", sleepContract.input.validate({}) && sleepContract.input.validate({ now: true }) &&
+    !sleepContract.input.validate({ now: false }) && wakeContract.input.validate({}) && !wakeContract.input.validate({ now: true }));
+  const receipt = { name: "worker", lifecycleUid: mintLifecycleUid(), asleepForMs: 1 };
+  const conversations = ["same", "fresh", "copy"].map((conversation) => wakeContract.output.validate({ ...receipt, conversation }));
+  check("wake reports a same or fresh conversation", conversations[0] === true && conversations[1] === true && conversations[2] === false, conversations);
+  const sleptReceipt = { name: receipt.name, lifecycleUid: receipt.lifecycleUid, asleepAt: 1 };
+  check("lifecycle receipts exclude session IDs", sleepContract.output.validate(sleptReceipt) &&
+    !sleepContract.output.validate({ ...sleptReceipt, sessionId: "saved" }) &&
+    !wakeContract.output.validate({ ...receipt, conversation: "same", sessionId: "saved" }));
+  const asleep = { name: "worker", id: "worker", lifecycleUid: receipt.lifecycleUid, agent: "fixture", space, mode: "local", status: "asleep", uptimeMs: 1, mesh: "asleep" };
+  const inspectOutput = service.commands.get("inspect")!.contract.output;
+  const stopped = { at: 1, reason: "requested" };
+  check("only an asleep row admits closed stopped metadata", inspectOutput.validate(asleep) && inspectOutput.validate({ ...asleep, stopped }) &&
+    !inspectOutput.validate({ ...asleep, stopped: { ...stopped, extra: true } }) && !inspectOutput.validate({ ...asleep, stopped, status: "running" }));
   const personaInput = service.commands.get("define-persona")!.contract.input;
   for (const field of ["model", "role", "agent"] as const) {
     for (const value of ["", "   ", "\t\n", "  "])
@@ -161,13 +249,14 @@ try {
   const rVitals = await invokeCommand(vitalsNc, space, vitalsService, "vitals", undefined, { currentEpoch });
   const vitals = rVitals.reply.data as {
     sampledAt: string;
-    cpu: { logicalCount: number; load1: number; load5: number; load15: number };
+    cpu: { logicalCount: number; load1: number; load5: number; load15: number; utilisationPercent: number; intervalMs: number };
     memory: { totalBytes: number; availableBytes: number };
     filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>;
   };
   check("invoke vitals returns a complete live host sample over the public Manager endpoint",
     rVitals.reply.ok === true && Number.isFinite(Date.parse(vitals.sampledAt))
     && vitals.cpu.logicalCount > 0 && [vitals.cpu.load1, vitals.cpu.load5, vitals.cpu.load15].every(Number.isFinite)
+    && vitals.cpu.utilisationPercent >= 0 && vitals.cpu.utilisationPercent <= 100 && vitals.cpu.intervalMs > 0
     && vitals.memory.totalBytes > 0 && vitals.memory.availableBytes >= 0 && vitals.memory.availableBytes <= vitals.memory.totalBytes
     && vitals.filesystems.length > 0 && vitals.filesystems.every((row) => row.mount.startsWith("/") && row.totalBytes > 0 && row.freeBytes >= 0 && row.freeBytes <= row.totalBytes), vitals);
 
@@ -194,6 +283,8 @@ try {
   catch (e) { badCode = e instanceof EpEnvelopeError ? e.code : (e as Error).message; }
   check("a bad spawn field is bad-request at the FETCHED-then-recompiled input contract (not a hand-written schema)", badCode === "bad-request", badCode);
   // P2 item 2: spawn is an ACTION - invoke returns the acceptance floor (before the agent is live).
+  const steps: { goalId?: string; phase?: string }[] = [];
+  nc.subscribe(epGoalProgressGrantRow(space, MANAGER_ENDPOINT, caller), { callback: (err, m) => { if (!err) steps.push(m.json()); } });
   const rSpawn = await invokeCommand(nc, space, service, "spawn", { name: "w1", agent: "e2e-stub", cwd: repoRoot, events: false }, { currentEpoch, deadlineMs: 30_000 });
   const acc = (rSpawn.reply.data ?? {}) as { name?: string; goalId?: string; fingerprint?: string; readinessDeadlineMs?: number };
   check("invoke spawn accepts the goal with the exact connector readiness budget a follower must outlive",
@@ -226,6 +317,11 @@ try {
   check("goal-result reads the real manager's committed terminal for its authenticated caller", terminal !== undefined, terminal);
   const fact = terminal === undefined ? undefined : parseGoalResultFact(terminal, goalResultSubject(space, ref), ref);
   check("the mediated terminal matches the accepted goal and fingerprint", fact?.state === "succeeded" && fact.fingerprint === acc.fingerprint && (fact.data as { name?: string })?.name === "w1", fact);
+
+  // A caller waits from the last of these, so the setup before the launch must not be one silent stretch. The terminal
+  // event follows the recorded result, so it may still be on its way here.
+  const phases = steps.filter((step) => step.goalId === goalId && step.phase !== "terminal").map((step) => step.phase);
+  check("the start reports each of its steps, the agent's registration among them", phases.join() === "handoff,registered,launched,presence", phases);
 
   const otherCallers = [
     { label: "actor", caller: { ...caller, actor: newIdentity().id } },
@@ -335,8 +431,9 @@ try {
   }
 }
 
-const EXPECTED = 45;
-check("every declared manager service invoke cell ran", pass + fail === EXPECTED, { ran: pass + fail, expected: EXPECTED });
+const EXPECTED = 54;
+const totalWithCountCheck = pass + fail + 1;
+check("every declared manager service invoke cell ran", totalWithCountCheck === EXPECTED, { ran: totalWithCountCheck, expected: EXPECTED });
 console.log(`\n${fail === 0 ? "MANAGER SERVICE INVOKE SMOKE OK ✅" : "MANAGER SERVICE INVOKE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 emitSentinel({ passed: pass, failed: fail });
 process.exit(fail === 0 ? 0 : 1);

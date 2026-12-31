@@ -12,11 +12,11 @@
  * `unknown` at the start bound, and so does one whose reader leaves. The queue starts commands only
  * while the seat runs no turn, one at a time, and a remote interrupt ends the hooks' turn only when
  * no other turn opened since. A model switch reaches the mod only once claude's list names the model
- * and its effort; it answers what later turns run, keeping the launch effort when it names none, and
- * an unreadable list, an unlisted model or effort, a mod that took another switch and a silent mod
- * each map to their outcome. Presence shows the switch served only while a mod runs. `turn-now` is
- * served only with the plane's open run, which names the turn by its prompt, and its stop asks the
- * mod for that prompt's turn only.
+ * and its effort. It reports the model the command mod took and keeps the launch effort when the
+ * request names none. An unreadable list, an unlisted model or effort, a mod that took another switch
+ * and a silent mod each map to their outcome. Presence shows the switch served only while a mod runs.
+ * `turn-now` is served only with the plane's open run, which names the turn by its prompt. Its stop
+ * asks the mod for that prompt's turn only.
  *
  * Run: pnpm smoke:claude-command-dispatcher
  * Graded: node scripts/mutation-proof.mjs --config extensions/connector-claude-code/smoke/mutations/command-dispatcher.json
@@ -29,6 +29,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { MeshAgent, SteerRefused, type AgentConfig, type CommandDispatch, type CommandDispatcher, type HookEvent } from "@cotal-ai/connector-core";
 import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 import { EpEnvelopeError, type CommandState, type PresenceStatus } from "@cotal-ai/core";
@@ -43,7 +44,7 @@ import { steerMessageId } from "../src/agui-map.js";
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
 
-const EXPECTED_CELLS = 97;
+const EXPECTED_CELLS = 98;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "cmd-disp-"));
 process.env.TMPDIR = scratch;
@@ -484,8 +485,9 @@ const CATALOG = { models: [{ id: "opus", name: "Opus", variants: [{ name: "low" 
 async function switching(): Promise<void> {
   let reads = 0;
   let listing: () => Promise<typeof CATALOG> = async () => CATALOG;
+  const audit: string[] = [];
   const switcher = claudeCommands({
-    feed: () => feed, interrupting: () => undefined, warn: () => {}, bounds: BOUNDS,
+    feed: () => feed, interrupting: () => undefined, warn: (line) => audit.push(line), bounds: BOUNDS,
     models: { catalog: () => { reads++; return listing(); }, launchEffort: "high" },
   });
   const lane = createModelLane(switcher, { show: async () => {}, warn: () => {} });
@@ -501,7 +503,7 @@ async function switching(): Promise<void> {
 
   const both = await ask({ model: "opus", variant: "low" }, took);
   check("a listed model and effort reach the mod as its model request", both.seen?.op === "model" && both.seen.model === "opus" && both.seen.effort === "low", both.seen);
-  check("...and the switch answers what later turns run", both.reply.ok && JSON.stringify(both.reply.value) === '{"model":"opus","variant":"low"}', both.reply);
+  check("...and the switch answers what the next request runs", both.reply.ok && JSON.stringify(both.reply.value) === '{"model":"opus","variant":"low"}', both.reply);
   const kept = await ask({ model: "opus" }, took);
   check("a switch naming no effort sends none and answers the launch effort, which stays in force",
     kept.seen !== undefined && !("effort" in kept.seen) && kept.reply.ok && JSON.stringify(kept.reply.value) === '{"model":"opus","variant":"high"}', [kept.seen, kept.reply]);
@@ -523,6 +525,22 @@ async function switching(): Promise<void> {
   check("a mod that took another switch is internal, outcome unknown", /^internal\/unknown: .*took haiku at effort unset, not the switch it was sent/.test(refusal(other.reply)), refusal(other.reply));
   const silent = await ask({ model: "opus" }, () => ({ op: "error", reason: "unused" }));
   check("a mod that cannot serve the switch is internal, outcome unknown", /^internal\/unknown: .*the command mod failed: unused/.test(refusal(silent.reply)), refusal(silent.reply));
+  const entries = audit.map((line) => {
+    const payload = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z model switch (.+)$/.exec(line)?.[1];
+    try { return payload === undefined ? undefined : JSON.parse(payload); }
+    catch { return undefined; }
+  });
+  check("each switch logs its time, request and outcome without the error text", isDeepStrictEqual(entries, [
+    { request: { model: "opus", variant: "low" }, answer: { outcome: "taken", model: "opus", variant: "low" } },
+    { request: { model: "opus", variant: null }, answer: { outcome: "taken", model: "opus", variant: "high" } },
+    { request: { model: "haiku", variant: null }, answer: { outcome: "taken", model: "haiku" } },
+    { request: { model: null, variant: "low" }, answer: { outcome: "taken", model: "claude-opus-5-5", variant: "low" } },
+    { request: { model: "sonnet-9", variant: null }, answer: { outcome: "refused", code: "not-found" } },
+    { request: { model: "haiku", variant: "low" }, answer: { outcome: "refused", code: "not-found" } },
+    { request: { model: "opus", variant: null }, answer: { outcome: "refused", code: "failed-precondition" } },
+    { request: { model: "opus", variant: "low" }, answer: { outcome: "unknown" } },
+    { request: { model: "opus", variant: null }, answer: { outcome: "unknown" } },
+  ]), audit);
 }
 
 /** The model choices /model and /effort offer: the catalog `claude` lists for the login, read once. */

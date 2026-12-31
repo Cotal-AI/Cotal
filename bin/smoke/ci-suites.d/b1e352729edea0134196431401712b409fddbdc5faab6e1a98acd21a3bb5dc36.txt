@@ -1,0 +1,2 @@
+# The stand-in for Claude Code in the upgrade check of each published version must answer a managed launch.
+smoke:claude-upgrade-standin

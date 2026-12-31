@@ -1,5 +1,5 @@
 import { credentialFailure } from "@cotal-ai/workspace";
-import type { UserCredentialsRequest } from "@cotal-ai/core";
+import { retryAfterSeconds, type UserCredentialsRequest } from "@cotal-ai/core";
 import { fetchIdpJwt } from "./login.js";
 import { readAuthResponseJson } from "./response-json.js";
 import { remoteExchangeRetryAllowed } from "./session-context.js";
@@ -71,6 +71,8 @@ export async function postRemoteExchange(request: UserCredentialsRequest, exchan
     if (res && (deadline === undefined || res.status < 500 || res.status > 599)) {
       try { body = await readAuthResponseJson(res, `the exchange at ${exchangeUrl}`); break; }
       catch (e) {
+        if (res.status === 429 && e instanceof Error)
+          throw Object.assign(e, { code: "rate-limited", retryAfterSeconds: retryAfterSeconds(res.headers.get("retry-after")) });
         // A 4xx still refuses once, even if its body stalls. Only a timed-out success may retry.
         if (deadline === undefined || !res.ok || !signal.aborted) throw e;
       }

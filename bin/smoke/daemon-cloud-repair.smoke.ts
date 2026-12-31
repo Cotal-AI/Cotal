@@ -312,7 +312,7 @@ await cell("U3 a step outside the door's list is needs-this-computer whatever th
   assert.equal(repair.ack(one)?.reason, "needs-this-computer", "refused even with the takeover consent");
   assert.equal(calls.apply, 0, "0 applies");
   await repair.close();
-  const stale: RepairPlan = { digest: "c".repeat(64), steps: [step("stale-registration", "fix", "An old copy of this computer's agent host is still registered in team.", { space: "team", consent: "remove-old-registration", change: "Remove the old registration and start the agent host again." })] };
+  const stale: RepairPlan = { digest: "c".repeat(64), steps: [step("stale-registration", "fix", "This computer still has an old registration in team.", { space: "team", consent: "remove-old-registration", change: "Remove the old registration and start the space again." })] };
   const second = door(stale);
   const two = second.account("one");
   second.repair.offer(two, { revision: 1, request: "plan" }, true);

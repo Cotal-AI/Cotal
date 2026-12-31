@@ -16,13 +16,13 @@
  * mediator (§13.9 "Mediated reads"); the helpers below run inside trusted principals.
  */
 import { Kvm, type KV, type KvEntry } from "@nats-io/kv";
-import { PermissionViolationError } from "@nats-io/nats-core";
 import type { JetStreamManager } from "@nats-io/jetstream";
 import { token } from "./subjects.js";
 import {
   endpointToken, assertBoundedOwner, assertIdToken, assertLifecycleToken, assertPoolToken,
 } from "./endpoint-subjects.js";
 import { EpEnvelopeError } from "./endpoint-envelope.js";
+import { isPermissionViolation } from "./endpoint-publish-denial.js";
 
 /** The per-space records bucket (§13.12): per-key CAS; `allow_direct=true`, but the lifecycle
  *  head and every FENCED read are leader-served `STREAM.MSG.GET` (§13.9) — helpers here are the
@@ -589,7 +589,7 @@ export function isCasLoss(e: unknown): boolean {
  *  {@link writeRefusal} builds from it, and a second public entry point is a second place for a
  *  caller to classify a refused write and word it differently. */
 function isPublishDenied(e: unknown): boolean {
-  const denied = (x: unknown): boolean => x instanceof PermissionViolationError && x.operation === "publish";
+  const denied = (x: unknown): boolean => isPermissionViolation(x) && x.operation === "publish";
   return denied(e) || denied((e as { cause?: unknown })?.cause);
 }
 

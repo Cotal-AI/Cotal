@@ -1,7 +1,8 @@
-/** Setup says it is still waiting, every 10 seconds, while the sign-in provider or the agent host is slow. A fake clock drives the timer. */
+/** Setup says it is still waiting, every 10 seconds, while the sign-in provider or the agent host is slow. A fake clock drives the timer.
+ *  At a terminal it asks again while nothing answers. */
 import { mock } from "node:test";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { reportWhileWaiting } from "../daemon/setup-wait.js";
+import { askUntilAnswered, reportWhileWaiting } from "../daemon/setup-wait.js";
 import type { SetupStep } from "../daemon/setup.js";
 
 const { check, finish } = createSuite();
@@ -67,4 +68,24 @@ function pending<T>() {
 }
 
 mock.timers.reset();
+
+{
+  const answers = ["silent", "silent", "silent", "ready"], silent = (answer: string) => answer === "silent" ? "the space's sign-in provider could not be reached" : undefined;
+  const run = async (keepAsking: boolean, signal?: AbortSignal, stop?: () => void) => {
+    const rows: Row[] = [];
+    let asked = 0;
+    const end = await askUntilAnswered({ keepAsking, signal, report: (line, progress) => { rows.push({ line, progress }); if (rows.length === 2) stop?.(); } }, "sign-in", async () => answers[asked++]!, silent, [0, 1])
+      .catch((error: unknown) => error as { native?: { code?: string } });
+    return { end, asked, rows };
+  };
+  const person = await run(true);
+  check("W5 at a terminal it asks until something answers", "answer" in person.end && person.end.answer === "ready" && person.end.waited && person.asked === 4, person);
+  check("W5 it says once what is silent and how to stop, then that it asks again", person.rows.map(row => row.line).join("|")
+    === "sign-in: the space's sign-in provider could not be reached. Cotal asks again until it answers. Press Ctrl+C to stop.|sign-in: still no answer, asking again|sign-in: still no answer, asking again", person.rows);
+  const script = await run(false);
+  check("W6 without a person the first answer counts", "answer" in script.end && script.end.answer === "silent" && !script.end.waited && script.asked === 1 && script.rows.length === 0, script);
+  const stop = new AbortController(), stopped = await run(true, stop.signal, () => stop.abort());
+  check("W7 a stop ends the wait at once", "native" in stopped.end && stopped.end.native?.code === "CANCELLED" && stopped.asked === 2, stopped);
+}
+
 finish();

@@ -148,6 +148,15 @@ try {
     const i = await jsm.consumers.info(DM, durable);
     return { pending: i.num_pending, ackPending: i.num_ack_pending };
   };
+  /** The counts once nothing is left, or as they stand after a second. The broker takes an acknowledgement and counts it on two
+   *  separate paths, so a question right behind one can still see the copy as unacknowledged. A second is less than every ack wait
+   *  here, so a copy that was never acknowledged stays visible. */
+  const settled = async (jsm: JetStreamManager, durable: string) => {
+    const end = Date.now() + 1000;
+    let left = await pending(jsm, durable);
+    while ((left.pending > 0 || left.ackPending > 0) && Date.now() < end) { await sleep(25); left = await pending(jsm, durable); }
+    return left;
+  };
   // Redelivery has to be observable without waiting out the durable's default minute. The
   // provisioner owns the durable and can shorten its ack wait before the endpoint binds it.
   const adminJsm = await jetstreamManager(await ownConn(provCreds, provId.id), { checkAPI: false });
@@ -238,7 +247,7 @@ try {
     for (let i = 0; i < 50 && got.length === 0; i++) await sleep(100);
     check("P2.recv: the DM reaches the handler with the authenticated sender", got.length >= 1 && got.some((m) => textOf(m) === "p2" && m.from.id === sKey), { count: got.length });
     await sleep(300);
-    const after = await pending(rJsm, R.durable);
+    const after = await settled(rJsm, R.durable);
     check("P2.acked: nothing is left pending or unacked", after.pending === 0 && after.ackPending === 0, after);
     await ep.stop();
   }
@@ -262,7 +271,7 @@ try {
     check("U1.after-renew: a DM sent after the first credential expired is still handled", got.includes("u1-a") && got.includes("u1-b"), { count: got.length });
     const stopped = await within(ep.stop().then(() => "ok", (e) => errClass(e)), 10000);
     check("U1.stop: stop resolves", stopped === "ok", { stopped });
-    const after = await pending(uJsm, U.durable);
+    const after = await settled(uJsm, U.durable);
     check("U1.drained: no copy left pending or unacked after stop", after.pending === 0 && after.ackPending === 0, after);
   }
 
@@ -283,7 +292,7 @@ try {
     check("U2.spoof: a payload from that is not the subject sender never reaches the handler", !seen.includes("spoof"), { seen: seen.length });
     check("U2.no-id: an id-less envelope never reaches the handler", !seen.includes("no-id"));
     check("U2.genuine: the authenticated DM after them still arrives", seen.includes("genuine"));
-    const after = await pending(gJsm, G.durable);
+    const after = await settled(gJsm, G.durable);
     check("U2.termed: rejected copies are terminated, not left pending", after.pending === 0 && after.ackPending === 0, after);
     await ep.stop();
   }
@@ -388,7 +397,7 @@ try {
     finishHandler();
     const res = await within(stopping, 10000);
     check("C.settled: stop resolves after the handler settles", res === "ok", { res });
-    const after = await pending(cJsm, Cx.durable);
+    const after = await settled(cJsm, Cx.durable);
     check("C.ack-landed: the handler's ack reached the broker before close", after.pending === 0 && after.ackPending === 0, after);
 
     const Hx = await recipient();
@@ -495,7 +504,7 @@ try {
     await sender.unicast(Pc.key, "p1");
     await sender.unicast(Pc.key, "p2");
     for (let i = 0; i < 50 && !(both.includes("p1") && both.includes("p2")); i++) await sleep(100);
-    const drained = await pending(pJsm, Pc.durable);
+    const drained = await settled(pJsm, Pc.durable);
     check("F.stop.control-both: without stop both copies reach the handler", both.includes("p1") && both.includes("p2"), { seen: both.length });
     check("F.stop.control-drained: without stop both copies are acked", drained.pending === 0 && drained.ackPending === 0, drained);
     await positive.stop();
@@ -537,7 +546,7 @@ try {
     for (let i = 0; i < 40 && !seen.some((t) => t.startsWith("r1:dc=") && Number(t.slice(6)) > 1); i++) await sleep(100);
     check("F.reconnect.ack-throws: the held handler's ack throws on the closed connection", ackErr instanceof Error && /DM-only ack refused/.test(ackErr.message) && seen.includes("r1:ack-threw"));
     check("F.reconnect.redelivered: the copy is handled again on the new connection", seen.some((t) => t.startsWith("r1:dc=") && Number(t.slice(6)) > 1), { seen: seen.length });
-    const after = await pending(rOnly, Rx.durable);
+    const after = await settled(rOnly, Rx.durable);
     check("F.reconnect.drained: the redelivered copy is acked", after.pending === 0 && after.ackPending === 0, after);
     await ep.stop();
 

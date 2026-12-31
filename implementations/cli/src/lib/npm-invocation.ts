@@ -460,7 +460,7 @@ export function npmInvocation(env: NodeJS.ProcessEnv, args: string[], scratch = 
   const npm = resolveNpmInvocation(env, args);
   const at = args.indexOf("--prefix");
   const prefix = args[at + 1];
-  if (at < 0 || !prefix || npm.missingOnPath || !["install", "remove"].includes(args[0] ?? "") ||
+  if (at < 0 || !prefix || npm.missingOnPath || !["install", "remove", "view"].includes(args[0] ?? "") ||
       Object.keys(npm.env).some(key => key.toLowerCase() === "npm_config_globalconfig")) return npm;
   // npm derives globalconfig from the prefix. Resolve it without our prefix, using the same npm.
   const globalConfig = effectiveGlobalConfig(npm, npm.args.slice(0, npm.args.length - args.length));

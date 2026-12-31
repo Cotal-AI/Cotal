@@ -60,6 +60,7 @@ const flagToOpKey: Record<string, string> = {
   "allow-publish": "allowPublish",
   "no-events": "events",
   "no-event-payloads": "eventPayloads",
+  "no-files": "files",
 };
 
 // 1 — spawn parses the whole shared grammar.

@@ -26,7 +26,7 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { connect, credsAuthenticator, tokenAuthenticator } from "@nats-io/transport-node";
 import {
   mintCreds, newIdentity, mintLifecycleUid, setupSpaceStreams, issuedUserCaller, resolveService,
-  prepareKeyedRunSubmission, invokeKeyedRunSubmission, readKeyedRunSubmission, invokeCommand, inspectCredHealth,
+  prepareKeyedRunSubmission, invokeKeyedRunSubmission, readKeyedRunSubmission, invokeCommand, inspectCredHealth, standaloneConnectOpts,
   type RunStatusView,
 } from "@cotal-ai/core";
 import {
@@ -37,8 +37,9 @@ import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { nativeRemoteManager } from "../../manager/smoke/_native-remote-manager.js";
 import { interruptedRunRecoveryDir, readInterruptedRunRecovery } from "../../manager/src/interrupted-run-recovery.js";
 import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
+import { hostTimerWriter } from "../../manager/smoke/_timer-writer.js";
 import { homeCotalDir, recordMesh, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
-import "../../runtime/src/index.js";
+import { RunJournalStore } from "../../runtime/src/index.js";
 privateUserHome();
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
@@ -103,23 +104,12 @@ const signProof = (ttl: string) => new SignJWT({}).setProtectedHeader({ alg: "Ed
 let service: AuthServiceHandle | undefined;
 let remote: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
+let timerWriter: Awaited<ReturnType<typeof hostTimerWriter>> | undefined;
 const connections: Awaited<ReturnType<typeof connect>>[] = [];
 let keyedHostCalls = 0, legacyHostAdmissions = 0;
 let outageStart = Infinity;
 const outageMs = 20_000;
-const beforeSleepMs = 8_000;
 const maxCredentialAgeMs = 30_000;
-/** Time allowed for the driver to arm its pause between the parked row and the broker cut. It is a
- * delay, not a check that the pause is armed: nothing the suite can read says so. The driver appends
- * the row, then replays its journal and arms the pause, and a cut that lands inside that replay leaves
- * it waiting with no deadline. In the logs of three suite runs the first pause read began 14 to 77 ms
- * after the row; this is twenty times that. */
-const armWindowMs = 1_500;
-/** What the cell needs between the cut and the first sleep settling. The cut is the next statements
- * after the arm window (a flag and the socket destroys, no await between), so the margin only has to
- * cover a late timer or a slow turn of the event loop. Two seconds is about twenty times the few
- * milliseconds those statements take, and a settle that comes late only helps. */
-const minSleepLeftAtCutMs = 2_000;
 const standingRequests: { at: number; status: number }[] = [];
 const brokerSockets = new Set<Socket>();
 let brokerCut = false;
@@ -133,6 +123,21 @@ const brokerRelay = createRelay(client => {
   }
   client.pipe(upstream).pipe(client);
 });
+/** The runs to release at the cut, each with what lets its held record go. A step waits out an outage, so a run is
+ * released there only over a record it can't write: the end of its first sleep, which is held until the broker is away. */
+const releasing = new Map<string, (() => void) | undefined>();
+const { append } = RunJournalStore.prototype;
+RunJournalStore.prototype.append = async function (entry) {
+  if (releasing.has(entry.run) && entry.name === "before" && entry.state === "settled")
+    await new Promise<void>((go) => releasing.set(entry.run, go));
+  return append.call(this, entry);
+};
+function cutBroker() {
+  brokerCut = true;
+  for (const socket of brokerSockets) socket.destroy();
+  for (const go of releasing.values()) go!();
+  releasing.clear();
+}
 const edge = createServer(async (req, res) => {
   try {
     const chunks: Buffer[] = [];
@@ -313,47 +318,39 @@ type JournalRow = RunStatusView["journal"][number];
 const isParkedSleep = (row: JournalRow): row is Extract<JournalRow, { kind: "step" }> =>
   row.kind === "step" && row.step === "/sleep:before#0" && row.state === "pending";
 
-/** Starts `count` runs and returns them once each is parked in its first sleep and has been given
- * {@link armWindowMs} to arm its pause, with at least {@link minSleepLeftAtCutMs} of the sleep still
- * left after that time, so the broker cut lands before the sleep settles. A run that is too late at
- * either check is let finish and replaced, up to three attempts, and the standing credentials are
- * checked again before each retry. */
+/** Starts `count` runs and returns them once the first sleep of each has ended, with that record held for {@link cutBroker}. */
 async function startParked(
   count: number,
   start: () => Promise<string>,
   show: (runId: string) => Promise<RunStatusView>,
-  describe: (runId: string) => string,
 ) {
-  for (let attempt = 1; ; attempt++) {
-    if (attempt > 1) await awaitFreshStandingFamily();
-    const runIds: string[] = [];
-    for (let n = 0; n < count; n++) runIds.push(await start());
-    const parked: RunStatusView[] = [];
-    for (const runId of runIds) {
-      parked.push(await until(describe(runId), async () => {
-        const view = await show(runId);
-        return view?.journal.some(isParkedSleep) ? view : undefined;
-      }, 10_000));
-    }
-    const sleepLeft = () => Math.min(...parked.map((view) => view.journal.find(isParkedSleep)!.startedAt + beforeSleepMs - Date.now()));
-    let left = sleepLeft();
-    console.log(`${count} run(s) parked with ${left}ms of the ${beforeSleepMs}ms sleep left (attempt ${attempt})`);
-    let tooLate: string | undefined;
-    if (left < armWindowMs + minSleepLeftAtCutMs) {
-      tooLate = `it parked with ${left}ms of the sleep left, under the ${armWindowMs + minSleepLeftAtCutMs}ms that the ${armWindowMs}ms allowed for arming and the ${minSleepLeftAtCutMs}ms needed at the cut add up to`;
-    } else {
-      await wait(armWindowMs);
-      left = sleepLeft();
-      console.log(`${count} run(s) given ${armWindowMs}ms to arm; ${left}ms of the sleep left at the cut`);
-      if (left >= minSleepLeftAtCutMs) return runIds.map((runId, i) => ({ runId, parked: parked[i]! }));
-      tooLate = `only ${left}ms of the sleep were left after the ${armWindowMs}ms allowed for arming, under the ${minSleepLeftAtCutMs}ms needed at the cut`;
-    }
-    assert.ok(attempt < 3, `a run did not keep ${minSleepLeftAtCutMs}ms of its ${beforeSleepMs}ms sleep for the cut on each of three attempts; on the last, ${tooLate}`);
-    for (const runId of runIds) {
-      await until(`run ${runId} did not finish its sleep before the next attempt`, async () =>
-        (await show(runId))?.status?.state === "completed" ? true : undefined, 30_000);
-    }
+  const started: { runId: string; parked: RunStatusView }[] = [];
+  for (let n = 0; n < count; n++) {
+    const runId = await start();
+    releasing.set(runId, undefined);
+    started.push({ runId, parked: await until(`run ${runId} did not park before the outage`, async () => {
+      const view = await show(runId);
+      return view?.journal.some(isParkedSleep) ? view : undefined;
+    }, 10_000) });
   }
+  for (const { runId } of started) await until(`the first sleep of run ${runId} did not end`, async () => releasing.get(runId) && true, 20_000);
+  return started;
+}
+
+/** A run whose sleep ends while the broker is away goes on in the same attempt. */
+async function sleepThroughOutage(start: () => Promise<string>, show: (runId: string) => Promise<RunStatusView>) {
+  await awaitFreshStandingFamily();
+  const runId = await start();
+  await until("the run did not park before the outage", async () => (await show(runId))?.journal.some(isParkedSleep) || undefined, 10_000);
+  cutBroker();
+  await wait(10_000);
+  brokerCut = false;
+  const over = await untilBroker("the run did not complete after the outage", async () => {
+    const view = await show(runId);
+    return view?.status?.state === "completed" ? view : undefined;
+  }, 60_000);
+  assert.equal(over.status?.epoch, 1);
+  console.log("PASS a run whose sleep ended while the broker was away completed in the same attempt");
 }
 
 async function recoverInterruptedRun(
@@ -369,7 +366,7 @@ async function recoverInterruptedRun(
   idpRateNotedAt = undefined;
   let resumedAt: number | undefined;
   saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: "fixture-session", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "keyed-human" });
-  const { runId, parked } = (await startParked(1, start, show, () => "run did not park before the outage"))[0]!;
+  const { runId, parked } = (await startParked(1, start, show))[0]!;
   assert.equal(parked.status?.epoch, 1);
   const log = console.error;
   let releasePending = false;
@@ -389,8 +386,7 @@ async function recoverInterruptedRun(
     log(...args);
   };
   try {
-    brokerCut = true;
-    for (const socket of brokerSockets) socket.destroy();
+    cutBroker();
     await until("the outage did not interrupt a journal append", async () => releasePending || undefined, 90_000);
     runRecovery = outcome === "restart" || outcome === "cancel-backoff" ? "hold"
       : outcome === true ? "permanent"
@@ -583,13 +579,12 @@ async function recoverTwoRateLimitWaits(
     || line.includes("released - JournalAppendRejected")));
   const notes = () => readInterruptedRunRecovery(interruptedRunRecoveryDir(recoveryRoot, a.space)).notes.map((item) => item.runId);
   try {
-    const started = await startParked(2, start, show, (runId) => `run ${runId} did not park before the outage`);
+    const started = await startParked(2, start, show);
     const [earlier, later] = started.map((row) => row.runId) as [string, string];
     for (const { parked } of started) assert.equal(parked.status?.epoch, 1);
     pairRunIds.add(earlier);
     pairRunIds.add(later);
-    brokerCut = true;
-    for (const socket of brokerSockets) socket.destroy();
+    cutBroker();
     await until("the outage did not interrupt both journal appends", async () =>
       released(earlier) && released(later) ? true : undefined, 90_000);
     runRecovery = "cancel-pair";
@@ -700,6 +695,10 @@ async function post<T>(path: string, body: unknown): Promise<T> {
 try {
   await setupSpaceStreams({ servers: fx.servers, space: a.space, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
   delivery = await bootDeliveryDaemon({ space: a.space, servers: fx.servers, auth: a.auth, reloadStoreIdentity: a.store.identity });
+  // The timer writer that the delivery daemon hosts on a live mesh ends the runs' sleeps. The cut does not reach it.
+  const timerNc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: delivery.ep.wireCreds(), tls: false }), maxReconnectAttempts: 0 });
+  connections.push(timerNc);
+  timerWriter = await hostTimerWriter(timerNc, a.space, { pollMs: 1_000 });
   service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() },
     space: a.space, servers: fx.servers, stateDir, store: a.store, storeIdentity: a.store.identity,
     publicFace: { port: 0, trustedProxy: false }, standingRenewableTtlSeconds: Number(process.env.F_STANDING_TTL ?? 128) });
@@ -827,6 +826,7 @@ try {
       } finally { remote!.manager.abortPreservation(attempt); }
     });
   } else {
+  await sleepThroughOutage(start, show);
   for (const outcome of recoveryCells) {
     if (outcome === "cancel-pair") {
       await recoverTwoRateLimitWaits(start, show, async (waiting) => {
@@ -853,7 +853,7 @@ try {
     modelSeats: 0 }));
 } finally {
   const errors: unknown[] = [];
-  for (const close of [...connections.map(nc => () => nc.close()), () => remote?.manager.stop(), () => service?.close(), () => delivery?.stop(),
+  for (const close of [() => timerWriter?.stop(), ...connections.map(nc => () => nc.close()), () => remote?.manager.stop(), () => service?.close(), () => delivery?.stop(),
     () => brokerRelay.listening ? new Promise<void>(resolve => {
       for (const socket of brokerSockets) socket.destroy();
       brokerRelay.close(() => resolve());

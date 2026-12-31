@@ -138,6 +138,8 @@ c(`every exported array (${arrays}) and plain-object (${objects}) collection in 
     ["./browser-validators-build", { module: "browser-validators-build", additions: ["generateBrowserContracts"] }],
     ["./contract-validator", { module: "contract-validator", additions: ["prepareContractValidator"] }],
     ["./agent-contract", { module: "agent-contract", additions: [] }],
+    ["./agent-selection", { module: "agent-selection", additions: [] }],
+    ["./skill-package", { module: "skill-package", additions: [] }],
   ]);
   const unexpected = keys.filter((k) => k !== "." && !ALLOWED_SUBPATHS.has(k));
   c(`core's package "exports" map is the barrel "." plus only allow-listed subpaths (no wildcard/opaque deep import)`,

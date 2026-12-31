@@ -39,6 +39,8 @@ import {
   NATS_PIDFILE,
   presentationOf,
   readBrokerPolicy,
+  readServeChoice,
+  recordServeChoice,
   readMaintenanceJournal,
   renderReport,
   resolveNativeServiceTarget,
@@ -59,17 +61,17 @@ import {
   unparsableDaemonCreds,
   loopbackListeners,
   readProcessCommand,
-  resolveMeshTarget,
   processStopped,
   WEB_SERVICE_ADAPTER,
 } from "@cotal-ai/workspace";
 import { liveMeshProcesses } from "./clean.js";
 import { addressHolder, brokerListenAddress, canonicalServer, listenerBindError } from "../lib/broker-service.js";
-import { brokerStoreWrite, jetStreamDisabled, jetStreamDisabledRefusal, readStoredBytes, storeDamageNotice, storeFull } from "../lib/broker-store-health.js";
+import { brokerStoreWrite, jetStreamDisabled, jetStreamDisabledRefusal, storeDamageNotice, storeRefusalAfterStart } from "../lib/broker-store-health.js";
 import { loadChannelsFile } from "../lib/channel-seed.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { seedDefaultPersona } from "../lib/default-persona.js";
 import { noManagerCredentialWarning } from "../lib/daemon-credential-warning.js";
+import { servedOrWithout } from "../lib/delivery-proc.js";
 import { definitionListeners, exposedPlaintext, listenerRow, type StackListener } from "../lib/stack-listeners.js";
 import { controlsRecordedAdapter } from "../lib/service-adapters.js";
 import { definitionRootMatch, serviceDefinitionStore, validateServiceDefinition, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
@@ -108,15 +110,16 @@ function websocketPortTaken(error: unknown, wsPort: number, logFile: string | un
 export interface StackUpNative {
   /** `userAuth` asks the native `authSetup` user arm (`prepareServer`) and must return its private
    *  `user` material; any other mode must return none. */
-  prepareBroker(opts: { transport: BrokerTransport; server: string; space: string; open: boolean; userAuth?: { idpUrl?: string }; host?: string; wsPort?: number; storeDir?: string; existingStore?: ExistingStorePin; maxFileStore?: number; logFile?: string; logfileSizeLimit?: number; logfileMaxNum?: number; authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full"; noManager?: boolean; serve?: readonly string[] }): Promise<{ root: string; server: string; space: string; storeDir: string; transport: BrokerTransport; setup?: { mintProvisioner(): Promise<string>; wsPort: number; moveWebsocketPort(): Promise<number> }; user?: StackUserPrepared; confPath: string; bin: string; source: "path" | "bundled"; version: string | null; authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full" }>;
+  prepareBroker(opts: { transport: BrokerTransport; server: string; space: string; open: boolean; userAuth?: { idpUrl?: string }; host?: string; wsPort?: number; storeDir?: string; existingStore?: ExistingStorePin; maxFileStore?: number; logFile?: string; logfileSizeLimit?: number; logfileMaxNum?: number; authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full"; noManager?: boolean; serve?: readonly string[] }): Promise<{ root: string; server: string; space: string; storeDir: string; transport: BrokerTransport; setup?: { mintProvisioner(): Promise<string>; wsPort: number; moveWebsocketPort(): Promise<number>; serve?: string[]; servesByDefault?: true }; user?: StackUserPrepared; confPath: string; bin: string; source: "path" | "bundled"; version: string | null; authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full" }>;
   /** Recreation options are accepted only on a fresh broker before space services start. */
   initializeStreams(server: string, space: string, setup: { mintProvisioner(): Promise<string> } | undefined, seedFile: ChannelRegistryFile | undefined, recreateIssuedStores?: string, recreateMembershipStore?: boolean): Promise<void>;
   /** On a broker the stack reuses, create the space's streams again when every one of them is gone,
    *  as after `cotal space delete`, and say whether it did. */
   recreateDeletedStreams(opts: { root: string; space: string; server: string; mode: StackMode; readSeed: () => ChannelRegistryFile | undefined }): Promise<boolean>;
-  recordMesh(entry: { space: string; server: string; root: string; mode: StackMode; tlsRequired: boolean; storeDir: string; userAuth?: UserAuthInfo; maxSessions?: number; attachHost?: string; maxFileStore?: number }): void;
-  /** Register each asked-for endpoint from the root's signer and have the running delivery member bind it. */
-  bootstrapServedEndpoints(target: { root: string; space: string; server: string; serve: readonly string[]; tls: boolean }): Promise<void>;
+  recordMesh(entry: { space: string; server: string; root: string; mode: StackMode; tlsRequired: boolean; storeDir: string; userAuth?: UserAuthInfo; maxSessions?: number; attachHost?: string; maxFileStore?: number; serve?: string[] }): void;
+  /** Register each asked-for endpoint from the root's signer and have the running delivery member bind it. With `ran`, the
+   *  broker and that member ran before this start, and an endpoint it already serves is left alone. */
+  bootstrapServedEndpoints(target: { root: string; space: string; server: string; serve: readonly string[]; tls: boolean; ran: boolean }): Promise<void>;
   /** Record the transport, and the auth callout timeout, payload limit and account resolver the
    *  prepared configuration rendered. */
   commitTransport(root: string, transport: BrokerTransport, limits?: { authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full" }): void;
@@ -378,9 +381,9 @@ export function controllerStackApplies(root: string, space: string, values: Pars
 }
 
 /** The endpoints the delivery member serves. Its saved definition keeps them, as the manager's keeps
- *  its session ceiling: a bare up, and every controller restart of the member, starts it with the set
- *  an earlier `up --serve` chose. A running daemon cannot add or drop one, so a different explicit set
- *  refuses while it runs. */
+ *  its session ceiling: every controller restart of the member starts it with the set of an earlier start,
+ *  which nobody may have chosen. A start of the broker reads the choice instead. A running daemon cannot add or drop one,
+ *  so a different explicit set refuses while it runs. */
 function controllerServe(root: string, space: string, requested: string[] | undefined): string[] | undefined {
   const saved = serviceDefinitionStore(space).read(STACK_DEFINITION.delivery)?.record.value.launch;
   const savedServe = saved?.type === "adapter" && saved.options.root === root && Array.isArray(saved.options.serve) ? saved.options.serve as string[] : undefined;
@@ -388,9 +391,9 @@ function controllerServe(root: string, space: string, requested: string[] | unde
     && serviceInstances(space, STACK_DEFINITION.delivery).some((row) => observeServiceProcess(row.record.value) === "running"))
     throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the running delivery daemon serves ${savedServe?.join(", ") || "no endpoint"} and cannot change that at runtime; nothing was started or written`, {
       target: { root, space, serve: savedServe ?? [], requestedServe: requested },
-      remedy: `stop the stack with \`cotal down --yes\`, then run \`cotal up --serve ${requested.join(",")}\``,
+      remedy: `stop the stack with \`cotal down --yes\`, then run \`cotal up --serve ${requested.join(",") || "none"}\``,
     });
-  return requested ?? savedServe;
+  return requested ?? savedServe ?? findMesh(space)?.serve ?? readServeChoice({ root, space });
 }
 
 export function refuseForegroundStackHolder(root: string, space: string, holderPid: number, noManager: boolean, maxPayload?: number, maxFileStore?: number, maxSessions?: number): never {
@@ -717,25 +720,6 @@ export async function stackStartAddressProblem(root: string, space: string, serv
   }
 }
 
-/** The broker's store over its recorded cap, read over an observer credential after a member failed
- *  to start. Every write is refused until there is room, a delivery daemon's lease included.
- *  Undefined while the store is under its cap, with no cap recorded, or when it cannot be read. */
-async function storeFullAfterStart(root: string, space: string): Promise<ReturnType<typeof storeFull>> {
-  let used: number | undefined;
-  try { used = await readStoredBytes(resolveMeshTarget(root, { space, readOnly: true }), "up-diagnosis"); } catch { used = undefined; }
-  return used === undefined ? undefined : storeFull(root, space, used);
-}
-
-/** The way out of a full store for an up whose member could not start: a larger cap, which keeps the
- *  store's history but needs the broker restarted, so the manager's own process is ended first where
- *  it runs, as a full store refuses its stop. It names no history purge: a purge frees only the
- *  channel history's bytes, which may leave the store over its cap, as on a new space whose cap is
- *  below the stack's own first writes. */
-function fullStoreUpRemedy(root: string, space: string): string {
-  const pid = serviceInstances(space, STACK_DEFINITION.manager).map((row) => row.record.value).find((value) => observeServiceProcess(value) === "running")?.process?.pid;
-  return `from ${root}, ${pid !== undefined ? `end the manager on this host with kill -TERM ${pid}, which stops its agents by its default policy, then ` : ""}run \`cotal down --yes\` and \`cotal up --max-file-store <bytes>\` with a larger cap; the store keeps its history`;
-}
-
 /** The running broker of an unregistered space: what an up stopped before registration leaves. */
 function strandedBroker(space: string): ServiceInstance | undefined {
   if (findMesh(space)) return undefined;
@@ -864,6 +848,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
   const unwritable = serviceRecordsWriteProblem(space, ["definitions", "instances"]);
   if (unwritable) throw new CommandFailure("refused", "PERMISSION_DENIED", `this account cannot write ${unwritable}, where up records the stack's services; nothing was started or written`, { target: { root, space, path: unwritable }, remedy: `make it writable with chmod u+wx ${shellWord(unwritable)}, then run \`cotal up\` again` });
   const recorded = readStackJournal(root);
+  const loggedBefore = brokerStoreWrite(root, space);
   if (request.expectPriorDown && (!recorded || recorded.sha256 !== request.expectPriorDown.journalSha256 || recorded.journal.operation.id !== request.expectPriorDown.operationId))
     throw new CommandFailure("refused", "CONFLICT", "the stopped stack changed after the team boot checked it; nothing was started", { target: { root, space, expected: request.expectPriorDown.operationId } });
   // A stack none of whose members ever launched, such as one whose first up was refused at a busy
@@ -966,7 +951,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
         });
     }
   }
-  const serve = controllerServe(root, space, request.serve);
+  let serve = controllerServe(root, space, request.serve), servesByDefault = (request.serve ?? findMesh(space)?.serve ?? readServeChoice({ root, space })) === undefined;
   // The mode is pinned by the first whole-stack up. A conflicting explicit request refuses here,
   // before any preflight write, preparation or launch.
   if (previous && request.mode !== undefined && request.mode !== previous.journal.mode)
@@ -1210,7 +1195,8 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
         failedRole = undefined;
       }
       const requestedWsPort = pinnedWsPort ?? recordedWsPort;
-      prepared = await native.prepareBroker({ transport: request.transport, server, space, open: mode === "open", ...(mode === "user" ? { userAuth: request.idp !== undefined ? { idpUrl: request.idp } : {} } : {}), ...(brokerHost ? { host: brokerHost } : {}), ...(requestedWsPort !== undefined ? { wsPort: requestedWsPort } : {}), ...(brokerStore ? { storeDir: brokerStore } : {}), ...(storePin ? { existingStore: storePin } : {}), ...(brokerCap !== undefined ? { maxFileStore: brokerCap } : {}), ...(brokerLogFile !== undefined ? { logFile: brokerLogFile } : {}), ...(brokerLogfileSizeLimit !== undefined ? { logfileSizeLimit: brokerLogfileSizeLimit } : {}), ...(brokerLogfileMaxNum !== undefined ? { logfileMaxNum: brokerLogfileMaxNum } : {}), ...(request.authTimeout !== undefined ? { authTimeout: request.authTimeout } : {}), ...(request.maxPayload !== undefined ? { maxPayload: request.maxPayload } : {}), ...(request.accountResolver !== undefined ? { accountResolver: request.accountResolver } : {}), ...(request.noManager ? { noManager: true } : {}), ...(serve?.length ? { serve } : {}) });
+      prepared = await native.prepareBroker({ transport: request.transport, server, space, open: mode === "open", ...(mode === "user" ? { userAuth: request.idp !== undefined ? { idpUrl: request.idp } : {} } : {}), ...(brokerHost ? { host: brokerHost } : {}), ...(requestedWsPort !== undefined ? { wsPort: requestedWsPort } : {}), ...(brokerStore ? { storeDir: brokerStore } : {}), ...(storePin ? { existingStore: storePin } : {}), ...(brokerCap !== undefined ? { maxFileStore: brokerCap } : {}), ...(brokerLogFile !== undefined ? { logFile: brokerLogFile } : {}), ...(brokerLogfileSizeLimit !== undefined ? { logfileSizeLimit: brokerLogfileSizeLimit } : {}), ...(brokerLogfileMaxNum !== undefined ? { logfileMaxNum: brokerLogfileMaxNum } : {}), ...(request.authTimeout !== undefined ? { authTimeout: request.authTimeout } : {}), ...(request.maxPayload !== undefined ? { maxPayload: request.maxPayload } : {}), ...(request.accountResolver !== undefined ? { accountResolver: request.accountResolver } : {}), ...(request.noManager ? { noManager: true } : {}), ...(request.serve ? { serve: request.serve } : {}) });
+      if (prepared.setup) { serve = prepared.setup.serve; servesByDefault = prepared.setup.servesByDefault === true; }
       if (canonicalRoot(prepared.root) !== root || prepared.space !== space || prepared.server !== server || (prepared.setup === undefined) !== (mode === "open") || (prepared.user === undefined) !== (mode !== "user")) throw new CommandFailure("refused", "CONFLICT", "the prepared broker configuration names another root, space, address or auth mode; the stack did not continue");
       if (mode === "user") assertUserStackTransport(server, prepared.transport.kind === "tls-required");
       // The validated transport decision is recorded before the broker child starts, so its
@@ -1264,7 +1250,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
       // A user registration is recorded here, before its auth service exists, because the native
       // auth-service child resolves a registered user target. It carries only the prepared trust
       // pins and stays incomplete until that child's own readiness is confirmed below.
-      native.recordMesh({ space, server, root, mode, tlsRequired: prepared.transport.kind === "tls-required", storeDir: prepared.storeDir, ...(prepared.user ? { userAuth: provisionalUserAuth(prepared.user) } : {}), ...(maxSessions !== undefined ? { maxSessions } : {}), ...(brokerHost ? { attachHost: brokerHost } : {}), ...(brokerCap !== undefined ? { maxFileStore: brokerCap } : {}) });
+      native.recordMesh({ space, server, root, mode, tlsRequired: prepared.transport.kind === "tls-required", storeDir: prepared.storeDir, ...(prepared.user ? { userAuth: provisionalUserAuth(prepared.user) } : {}), ...(maxSessions !== undefined ? { maxSessions } : {}), ...(brokerHost ? { attachHost: brokerHost } : {}), ...(brokerCap !== undefined ? { maxFileStore: brokerCap } : {}), ...(serve ? { serve } : {}) });
       failedStage = undefined;
       failedRole = undefined;
     } else {
@@ -1301,10 +1287,12 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
         await store.put(credsKey, creds);
       }
       const delivery = ensureDefinition(space, "delivery", adapterDefinition(space, STACK_ADAPTER.delivery, { root, creds: credsPath, server, ...(serve?.length ? { serve } : {}) }, 40000), root, replace("delivery"));
+      if (request.serve) recordServeChoice({ root, space }, request.serve);
       await start("delivery", delivery);
       // The asked-for endpoints, registered from this root's signer and bound before up goes on; a
       // failure fails the delivery member, never a served-looking stack.
-      if (serve?.length) { failedRole = "delivery"; await native.bootstrapServedEndpoints({ root, space, server, serve, tls: resolveNativeServiceTarget(root, space, server).tlsRequired }); failedRole = undefined; }
+      const served = serve?.length ? { root, space, server, serve, tls: resolveNativeServiceTarget(root, space, server).tlsRequired, ran: !prepared && runningDelivery !== undefined } : undefined;
+      if (served) { failedRole = "delivery"; if (!await servedOrWithout(space, servesByDefault, () => native.bootstrapServedEndpoints(served))) serve = undefined; failedRole = undefined; }
     }
     if (mode === "user") {
       // The callout's deadline is the timeout this broker configuration rendered, never a second setting.
@@ -1314,7 +1302,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
       if (prepared?.user) {
         failedRole = "auth";
         const confirmed = await confirmUserAuthEndpoints(prepared.user, space, instance);
-        native.recordMesh({ space, server, root, mode, tlsRequired: prepared.transport.kind === "tls-required", storeDir: prepared.storeDir, userAuth: confirmed, ...(maxSessions !== undefined ? { maxSessions } : {}), ...(brokerHost ? { attachHost: brokerHost } : {}), ...(brokerCap !== undefined ? { maxFileStore: brokerCap } : {}) });
+        native.recordMesh({ space, server, root, mode, tlsRequired: prepared.transport.kind === "tls-required", storeDir: prepared.storeDir, userAuth: confirmed, ...(maxSessions !== undefined ? { maxSessions } : {}), ...(brokerHost ? { attachHost: brokerHost } : {}), ...(brokerCap !== undefined ? { maxFileStore: brokerCap } : {}), ...(serve ? { serve } : {}) });
         failedRole = undefined;
       }
     }
@@ -1407,13 +1395,13 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
     // A member that could not connect to a broker which ran out of open files names only that; the
     // broker's log names the cause, and a running broker keeps the limit it started with.
     const starved = pending && failure && pending.role !== "broker" ? brokerOutOfFilesLog(space) : undefined;
-    // A member that writes to the store, as delivery writes its lease, cannot start while the store
-    // is over its cap: the broker refuses that write as every other until there is room.
-    const full = pending && failure && pending.role !== "broker" && starved === undefined ? await storeFullAfterStart(root, space) : undefined;
-    const cause = pending && failure ? ` (${pending.role}: ${failure.message}${starved !== undefined ? `; the broker's log${starved ? ` at ${starved}` : ""} records that it ran out of open files` : full ? `; the broker's JetStream store ${full.path} is full at its --max-file-store cap of ${full.cap} bytes, so it refuses every write` : ""})` : "";
+    // A member that writes to the store, as delivery writes its lease and the manager its contracts, cannot
+    // start while the broker refuses that write.
+    const refused = pending && failure && pending.role !== "broker" && starved === undefined ? await storeRefusalAfterStart(root, space, loggedBefore) : undefined;
+    const cause = pending && failure ? ` (${pending.role}: ${failure.message}${starved !== undefined ? `; the broker's log${starved ? ` at ${starved}` : ""} records that it ran out of open files` : refused ? `; ${refused.says}` : ""})` : "";
     // A refusal or failure with no member started or reused leaves nothing of the stack running.
     const none = !uncertain && !journal.members.some((row) => row.state === "started" || row.state === "reused");
-    throw new CommandFailure(outcome, uncertain ? "OPERATION_UNKNOWN" : changed.length ? "OPERATION_PARTIAL" : failure!.code, none ? `the controller stack started no member${cause}; ${brokerRelaunches ? `the broker was launched again on ${brokerRelaunches} other websocket port${brokerRelaunches === 1 ? "" : "s"} and nothing else was retried` : "nothing was retried"}` : `the controller stack did not start every planned member${cause}; started members were kept and nothing was retried`, { target: { root, space, operation: journal.operation.id, members: journal.members, ...(failedStage ? { stage: failedStage } : {}) }, changed, ...(nativeCause ? { native: nativeCause } : {}), remedy: starved !== undefined ? `stop the stack with \`cotal down --yes\` from ${root}, raise the open-file limit (ulimit -n) of the shell that runs \`cotal up\`, then run \`cotal up\` there again` : full ? fullStoreUpRemedy(root, space) : !uncertain && failure?.remedy ? failure.remedy : `inspect the stack's members with ${codeSpan(`cotal service --space ${shellWord(space)}`)} before another \`cotal up\`; a later bare \`cotal down\` stops only the recorded members` });
+    throw new CommandFailure(outcome, uncertain ? "OPERATION_UNKNOWN" : changed.length ? "OPERATION_PARTIAL" : failure!.code, none ? `the controller stack started no member${cause}; ${brokerRelaunches ? `the broker was launched again on ${brokerRelaunches} other websocket port${brokerRelaunches === 1 ? "" : "s"} and nothing else was retried` : "nothing was retried"}` : `the controller stack did not start every planned member${cause}; started members were kept and nothing was retried`, { target: { root, space, operation: journal.operation.id, members: journal.members, ...(failedStage ? { stage: failedStage } : {}) }, changed, ...(nativeCause ? { native: nativeCause } : {}), remedy: starved !== undefined ? `stop the stack with \`cotal down --yes\` from ${root}, raise the open-file limit (ulimit -n) of the shell that runs \`cotal up\`, then run \`cotal up\` there again` : refused ? refused.remedy : !uncertain && failure?.remedy ? failure.remedy : `inspect the stack's members with ${codeSpan(`cotal service --space ${shellWord(space)}`)} before another \`cotal up\`; a later bare \`cotal down\` stops only the recorded members` });
   }
   if (loginBlock) {
     mark("manager", { state: "not-attempted", code: "AUTH_REQUIRED" });

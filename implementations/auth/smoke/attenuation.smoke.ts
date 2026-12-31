@@ -119,6 +119,14 @@ async function checkRoutedIntentAdmission() {
   check("routed delegated admission accepts the explicit plugin grant without writing a managed row",
     admitted.state === "admitted" && admitted.parent === `${OWNER}.${routedSpawner}` && aliasReads === 2 &&
     findManagedActor(dir, OWNER, actor) === undefined);
+
+  const eventActor = "intent_event_child", event = eventChannel({ owner: OTHER, actor: "speaker" });
+  grantRoutedSpawner(["events.>"]);
+  const intent = { operation: "launch" as const, target: { actor: eventActor, subscribe: [event], allowPublish: [] } };
+  const eventAdmission = await authorizeDelegatedUserIntentAdmission({ ...args, request: { ...args.request, requestId: mintLifecycleUid(), intent } });
+  check("a launch intent with a foreign event read records its caller as starter and writes no managed grant",
+    eventAdmission.state === "admitted" && eventAdmission.parent === `${OWNER}.${routedSpawner}` &&
+    findManagedActor(dir, OWNER, eventActor) === undefined);
 }
 
 try {

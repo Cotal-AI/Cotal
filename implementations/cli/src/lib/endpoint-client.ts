@@ -1,10 +1,11 @@
-import { dialerFor, issuedUserCaller, standaloneConnectOpts, type ResolvedCommand } from "@cotal-ai/core";
-import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
+import { dialerFor, issuedUserCaller, standaloneConnectOpts, unansweredDial, type ResolvedCommand } from "@cotal-ai/core";
+import type { NatsConnection } from "@nats-io/transport-node";
 import {
   CommandFailure, isWorkspaceTargetError, readStandaloneEndpointCaller, resolveControlTarget,
   resolveMeshTarget, resolveNativeServiceTarget, targetErrorCode, type ControlAuth,
 } from "@cotal-ai/workspace";
 import { recordTelemetryError } from "../telemetry.js";
+import { dialEnded } from "./dial-ended.js";
 
 type StandaloneCaller = Awaited<ReturnType<typeof readStandaloneEndpointCaller>>;
 export interface EndpointConnection {
@@ -23,15 +24,17 @@ export function pairedCallerCommand(command: Pick<ResolvedCommand, "class" | "ta
   return command.class === "ephemeral" && !command.targeted && command.action !== true;
 }
 
-/** A timed-out dial cannot have sent a native endpoint request. Errors after admission stay separate. */
+/** A dial the broker never answered ends before the endpoint request is published, so that request is
+ *  `not-executed`. Errors after admission stay separate. */
 async function dialEndpointCaller(server: string, opts: ReturnType<typeof standaloneConnectOpts>, inboxPrefix?: string): Promise<NatsConnection> {
   try { return await dialerFor(server)({ servers: server, ...opts, ...(inboxPrefix === undefined ? {} : { inboxPrefix }), maxReconnectAttempts: 0 }); }
   catch (error) {
-    if (!(error instanceof TimeoutError)) throw error;
-    const message = "the endpoint caller's broker connection timed out";
+    const ended = dialEnded(error);
+    if (!ended) throw error;
+    const message = `the endpoint caller's broker connection ${ended}`;
     recordTelemetryError(message);
     throw new CommandFailure("refused", "TARGET_UNAVAILABLE", message, {
-      cause: error, native: { code: "connect-timeout", outcome: "not-executed" }, remedy: "Check the broker connection, then retry.",
+      cause: error, native: { code: unansweredDial(error) === "timeout" ? "connect-timeout" : "connect-closed", outcome: "not-executed" }, remedy: "Check the broker connection, then retry.",
     });
   }
 }

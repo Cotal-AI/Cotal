@@ -533,6 +533,12 @@ try {
   const offlineRoot = join(scratch, "offline-project");
   const prepared = native(["space", "create", "offline-audit", "--root", offlineRoot, "--plain"], CWD);
   check("a separate project is prepared without starting a broker", prepared.status === 0, prepared.stdout + prepared.stderr);
+  for (const flags of [["--plain"], []]) {
+    const show = native(["persona", "show", "default", "--space", "offline-audit", ...flags], offlineRoot);
+    check("persona show says both channel lists come from the starter", show.status === 0
+      && /Read:?\s+from the starter/.test(show.stdout) && /Post:?\s+from the starter/.test(show.stdout)
+      && !show.stdout.includes("no channels"), show.stdout + show.stderr);
+  }
   const help = [native(["persona", "--help"]), native(["persona", "create", "--help"])];
   const emptyExample = /persona create <name> --prompt "<text>" (--subscribe=) +save a persona from a prompt, reading no channels/;
   const makeEmpty = ["persona", "create", "empty-read-set", "--prompt", "Review the patch."];
@@ -554,6 +560,18 @@ try {
   check("a planned server still lists the named prepared project's local catalog",
     offline.status === 0 && plannedServer.status === 0 && /offline-audit .* local persona files/.test(plannedServer.stdout) &&
     /\bdefault\b/.test(plannedServer.stdout), plannedServer.stdout + plannedServer.stderr);
+  const tagged = agentFilePath(realpathSync(offlineRoot), "tagged");
+  writeFileSync(tagged, "\uFEFF---\r\nname: checker\r\nmodel: !typo example/model\r\n---\r\nCheck the release.\r\n");
+  try {
+    for (const command of [args, ["persona", "show", "--space", "offline-audit", "--plain", "tagged"]]) {
+      const result = native(command, CWD);
+      check(`${command[1]} preserves the model and reports the unresolved tag at its file position`,
+        result.status === 0 && result.stdout.includes("example/model") &&
+        result.stderr.includes(`${JSON.stringify(tagged)}:3:8: unresolved YAML tag "!typo" in "model"`) &&
+        result.stderr.includes("Remove the tag if the value is meant to be a plain string.") &&
+        !/example\/model|TAG_RESOLVE_FAILED|trace-warnings/.test(result.stderr), result.stdout + result.stderr);
+    }
+  } finally { unlinkSync(tagged); }
   if (process.platform !== "win32") {
     const link = agentFilePath(realpathSync(offlineRoot), "shared");
     symlinkSync("../../shared.md", link);
@@ -1122,7 +1140,7 @@ try {
     writeFileSync(path, `---\nname: blank-agent\nagent: ${JSON.stringify(pin)}\n---\nBody.\n`);
     const show = native(["persona", "show", "blank-agent", "--plain"]);
     check(`persona show treats ${JSON.stringify(pin)} as no application pin`,
-      show.status === 0 && show.stdout.includes("Application: user default"), show.stdout + show.stderr);
+      show.status === 0 && /^\s*Application:\s+user default$/m.test(show.stdout), show.stdout + show.stderr);
     for (const [want, flags] of [["claude", []], ["jcode", ["--harness", "jcode"]]] as const) {
       const spawn = native(["spawn", "blank-agent", "--foreground", "--dry-run", "--json", ...flags],
         MESH, { ...childEnv, COTAL_DEFAULT_AGENT: "claude" });

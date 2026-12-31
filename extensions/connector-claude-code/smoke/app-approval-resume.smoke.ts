@@ -3,11 +3,11 @@
  * then tells only the bound native session what they decided. These cells drive the shipped host
  * with a scripted CLI; the authority transport itself is proven in the CLI's own suites. */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CONVERSATION_BASELINE, conversationSelection } from "@cotal-ai/core";
-import { ApprovalRequired } from "@cotal-ai/connector-core";
+import { ApprovalRequired, MeshAgent } from "@cotal-ai/connector-core";
 import { createAppHost, type ApprovalNotice } from "../src/app-host.js";
 
 type Reply = Record<string, unknown>;
@@ -58,11 +58,12 @@ if (!reply.ok) process.exitCode = 1;
   const calls = (): string[][] => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]) : [];
   const provisions = () => calls().filter((c) => c[1] === "provision");
   const retirements = () => calls().filter((c) => c[1] === "retire");
-  const bind = () => host.nativeEvent({ session_id: SESSION, hook_event_name: "SessionStart", transcript_path: join(root, `${SESSION}.jsonl`) });
+  const transcript = join(root, `${SESSION}.jsonl`);
+  const bind = () => host.nativeEvent({ session_id: SESSION, hook_event_name: "SessionStart", transcript_path: transcript });
   const end = () => host.nativeEvent({ session_id: SESSION, hook_event_name: "SessionEnd" });
   const expectPending = () => assert.rejects(host.open("local", "approval_probe", SESSION), (error: unknown) => error instanceof ApprovalRequired);
   const close = async () => { await host.closeAll().catch(() => {}); rmSync(root, { recursive: true, force: true }); };
-  return { host, notices, calls, provisions, retirements, bind, end, expectPending, close };
+  return { host, notices, calls, provisions, retirements, transcript, bind, end, expectPending, close };
 }
 
 const failures: string[] = [];
@@ -314,5 +315,43 @@ await cell("an empty capabilities request on a conversation among several bound 
   } finally { await s.close(); }
 });
 
-assert.deepEqual(failures, [], `AGENT-305 approval resume cells red=${failures.length}/18:\n${failures.join("\n")}`);
-console.log("APP APPROVAL RESUME TESTS PASSED (18/18)");
+// The connection has joined when a later step of its set-up fails: the conversation's permission socket finds no
+// room under a long temp folder. Joining itself needs a broker, so the agent's own calls are stood in for.
+await cell("a connection whose set-up fails after it joined leaves the conversation free to connect again", async () => {
+  const s = scenario([issued]);
+  const agent = MeshAgent.prototype, { start, stop, waitUntilConnected } = agent;
+  const temp = process.env.TMPDIR, long = join(mkdtempSync(join(tmpdir(), "cotal-long-")), "t".repeat(90));
+  mkdirSync(long);
+  let stops = 0, joined = (): void => {}, release = (): void => {}, closing: Promise<void> | undefined, closed = false;
+  const slow = new Promise<void>((resolve) => { release = resolve; });
+  Object.assign(agent, { start: async () => {}, waitUntilConnected: async () => { joined(); }, stop: async () => { if (++stops === 3) await slow; } });
+  try {
+    writeFileSync(s.transcript, "");
+    await s.bind();
+    process.env.TMPDIR = long;
+    for (let n = 1; n <= 2; n++) {
+      await assert.rejects(s.host.open("local", "approval_probe", SESSION), /sun_path limit/);
+      assert.equal(s.retirements().length, n, "the refused connection's identity is retired");
+      assert.equal(stops, n, "...and its agent is stopped");
+    }
+    // A close of that connection may be under way when the set-up fails. Two turns after the join it is held, and
+    // its set-up has not failed yet.
+    joined = () => queueMicrotask(() => queueMicrotask(() => { closing = s.host.closeAll().then(() => { closed = true; }); }));
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION), /sun_path limit/);
+    joined = () => {};
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION), /sun_path limit/);
+    assert.ok(closing && !closed && stops === 5, "the next call was not refused, although the close is still waiting for the agent");
+    release();
+    await closing;
+  } finally {
+    release();
+    await closing?.catch(() => {});
+    if (temp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = temp;
+    Object.assign(agent, { start, stop, waitUntilConnected });
+    rmSync(dirname(long), { recursive: true, force: true });
+    await s.close();
+  }
+});
+
+assert.deepEqual(failures, [], `AGENT-305 approval resume cells red=${failures.length}/19:\n${failures.join("\n")}`);
+console.log("APP APPROVAL RESUME TESTS PASSED (19/19)");

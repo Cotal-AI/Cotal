@@ -1,5 +1,5 @@
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
-import { recordsBucket } from "@cotal-ai/core";
+import { recordsBucket, unansweredDial } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { ClosedConnectionError, ConnectionError, NoRespondersError, RequestError, TimeoutError } from "@nats-io/transport-node";
 import { openAuthorityClient } from "./authority-client.js";
@@ -15,17 +15,21 @@ type RoutingObservation = SpawnBroker & { space: string; dataAccount: ServiceKey
 const workerName = "local-spawn-routing-observation";
 
 function spawnBrokerDidNotAnswer(error: unknown): boolean {
-  if (error instanceof TimeoutError || error instanceof ClosedConnectionError || error instanceof NoRespondersError) return true;
+  if (unansweredDial(error) || error instanceof ClosedConnectionError || error instanceof NoRespondersError) return true;
   if (error instanceof RequestError) return error.isNoResponders() || error.cause instanceof TimeoutError || error.cause instanceof ClosedConnectionError;
   const transport = error instanceof ConnectionError ? error.cause : error;
   const code = (transport as NodeJS.ErrnoException | undefined)?.code;
   return code !== undefined && SPAWN_BROKER_UNAVAILABLE_CODES.has(code);
 }
 
+export function spawnRoutingObservationGrants(space: string, connId: string) {
+  return { publish: [`$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`], subscribe: [`_INBOX_${connId}.>`] };
+}
+
 export async function readLocalSpawnRouting({ space, ...authority }: RoutingObservation): Promise<boolean> {
   const client = await openAuthorityClient({
     ...authority, space, label: "cotal:spawn-routing", noReconnect: true, log: () => {},
-    grants: connId => ({ publish: [`$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`], subscribe: [`_INBOX_${connId}.>`] }),
+    grants: connId => spawnRoutingObservationGrants(space, connId),
   });
   try {
     const read = pluginChannelStateResolver(await jetstreamManager(client.nc, { checkAPI: false }), space);

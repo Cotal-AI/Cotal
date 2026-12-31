@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import {
-  DEV_OWNER, EpEnvelopeError, invokeCommand, lifecycleBlocked, mintLifecycleUid, newIdentity,
+  DEV_OWNER, EP_LAUNCH_DEPENDENCY, EpEnvelopeError, invokeCommand, lifecycleBlocked, mintLifecycleUid, newIdentity,
   registry, renderLifecycleBlocked, resolveService, type Connector, type ControlReply, type EpErrorCode, type RuntimeProvider,
   isReachable, type RuntimeReference,
 } from "@cotal-ai/core";
@@ -45,6 +45,28 @@ registry.register({
   kind: "connector", name: "refusal-code", requires: ["node"],
   buildLaunch() { throw new Error("a refused reservation must not build a launch"); },
 } as Connector);
+
+// A harness that needs Full access without a terminal, as Claude Code does on Windows: where its seat
+// mode says so, and by default in a managed folder. And a runtime that starts its seats on another computer.
+registry.register({
+  kind: "connector", name: "refusal-full", requires: ["node"],
+  seatModes: () => [{ id: "structured", label: "Structured" }, { id: "interactive", label: "Interactive" }],
+  needsFullAccess: (opts) => opts.launchOptions?.["seat-mode"] === "structured" || (opts.launchOptions?.["seat-mode"] === undefined && opts.cwd !== undefined),
+  buildLaunch() { throw new Error("a refused start must not build a launch"); },
+} as Connector);
+// A computer where no command of the agent could run.
+const unable = new EpEnvelopeError("unavailable", "this computer can't run the agent's commands", [{ kind: EP_LAUNCH_DEPENDENCY }], "not-executed");
+let looks = 0;
+registry.register({
+  kind: "connector", name: "refusal-preflight", requires: ["node"],
+  async preflightLaunch(opts, cwd) { looks++; assert.deepEqual([opts.name, opts.workspaceRoot, cwd], ["worker", workspaceRoot, workspaceRoot]); throw unable; },
+  buildLaunch() { throw new Error("a refused start must not build a launch"); },
+} as Connector);
+const elsewhere = (): never => { launches++; throw new Error("a refused enrollment must not launch"); };
+registry.register({
+  kind: "runtime", name: "refusal-elsewhere", available: () => true,
+  create: () => ({ kind: "refusal-elsewhere", streamsTerminal: false, spawn: elsewhere, spawnDelegated: elsewhere }),
+} as RuntimeProvider);
 
 const port = await freePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -114,6 +136,15 @@ try {
     }
   }
 
+  await cell("a computer that can't run the agent refuses it before anything is reserved or accepted", async () => {
+    const before = [reservations, looks], options = { name: "worker", agent: "refusal-preflight", events: false };
+    const reply = await manager.startAgent(options);
+    assert.deepEqual([reply.ok, reply.code, reply.error, reply.outcome, reply.details], [false, "unavailable", unable.message, "not-executed", unable.details]);
+    const spawned = await wire("spawn", options);
+    assert.deepEqual([spawned.ok, spawned.error?.code, spawned.error?.message, spawned.error?.outcome, spawned.error?.details], [false, "unavailable", unable.message, "not-executed", unable.details]);
+    assert.deepEqual([reservations, looks], [before[0], before[1]! + 2]);
+  });
+
   // Exercise the actual enrollment/staged-secret cleanup path without rebuilding a hosted
   // authority stack. This fixture switches only the mode and host callbacks on the already
   // started open manager, then restores them before shutdown. It is not hosted-auth admission
@@ -121,7 +152,8 @@ try {
   await import("@cotal-ai/auth"); // register the real provider used by enrollUserAgent
   const hostState = manager as unknown as {
     userMode: boolean;
-    config: { remoteAuthority: { owner: string; authorizeAdmin(): Promise<boolean>; enrollManagedAgent(): Promise<never> } | undefined };
+    config: { remoteAuthority: { owner: string; authorizeAdmin(): Promise<boolean>; enrollManagedAgent(request: { target: { allowSubscribe?: string[]; capabilities?: string[]; tokenHash: string }; requestId?: string }): Promise<never> } | undefined };
+    userProvision: { delegatedMeshRecord(): unknown };
   };
   const savedMode = hostState.userMode;
   const savedAuthority = hostState.config.remoteAuthority;
@@ -189,6 +221,70 @@ try {
         });
       }
     }
+
+    await cell("a file permission lost after an unanswered enrollment: the kept enrollment stays as it was sent, and nothing says that nothing was done", async () => {
+      const name = freshEnrollmentPersona(), seen: { capabilities: string[] | undefined; tokenHash: string; requestId?: string }[] = [];
+      const host = hostState.config.remoteAuthority, answers = [new Error("no answer"), new EpEnvelopeError("permission-denied", "scope [artifacts] beyond [spawn]", undefined, "not-executed")];
+      hostState.config.remoteAuthority = { owner, authorizeAdmin: async () => true, enrollManagedAgent: async (request: { target: { capabilities?: string[]; tokenHash: string }; requestId?: string }) => {
+        seen.push({ capabilities: request.target.capabilities, tokenHash: request.target.tokenHash, requestId: request.requestId });
+        throw answers[Math.min(seen.length, answers.length) - 1]!;
+      } };
+      try {
+        const asks = (callerCapabilities?: string[]) => manager.startAgent({ name, agent: "refusal-code", events: false, ...(callerCapabilities ? { callerCapabilities } : {}) });
+        const unanswered = await asks(["artifacts"]), refused = await asks(["artifacts"]);
+        const less = [await asks(["artifacts-read"]), await asks()];
+        for (const reply of [unanswered, refused, ...less]) assert.deepEqual([reply.ok, reply.code, reply.outcome], [false, undefined, undefined]);
+        assert.match(refused.error ?? "", /is held by this manager's earlier enrollment/);
+        for (const reply of less) assert.match(reply.error ?? "", /earlier enrollment with different launch authority/);
+        assert.deepEqual(seen.map((s) => s.capabilities), [["artifacts"], ["artifacts"]]);
+        assert.equal(new Set(seen.map((s) => `${s.tokenHash} ${s.requestId}`)).size, 1);
+      } finally { hostState.config.remoteAuthority = host; }
+    });
+
+    await cell("files: false names a list to the host, which would fill in its own defaults for a missing one", async () => {
+      const seen: (string[] | undefined)[] = [], host = hostState.config.remoteAuthority;
+      hostState.config.remoteAuthority = { owner, authorizeAdmin: async () => true, enrollManagedAgent: async (request: { target: { capabilities?: string[] } }) => {
+        seen.push(request.target.capabilities);
+        throw new EpEnvelopeError("permission-denied", "refused by the stand-in host", undefined, "not-executed");
+      } };
+      try {
+        for (const files of [undefined, false]) await manager.startAgent({ name: freshEnrollmentPersona(), agent: "refusal-code", events: false, ...(files === false ? { files } : {}) });
+        assert.deepEqual(seen, [undefined, []]);
+      } finally { hostState.config.remoteAuthority = host; }
+    });
+
+    await cell("control: the channels that a helper takes from its starter hold the name in the same way", async () => {
+      const name = freshEnrollmentPersona(), seen: string[] = [];
+      const host = hostState.config.remoteAuthority, answers = [new Error("no answer"), new EpEnvelopeError("permission-denied", "allowSubscribe [b] beyond [a]", undefined, "not-executed")];
+      hostState.config.remoteAuthority = { owner, authorizeAdmin: async () => true, enrollManagedAgent: async (request: { target: { allowSubscribe?: string[] } }) => {
+        seen.push((request.target.allowSubscribe ?? []).join());
+        throw answers[Math.min(seen.length, answers.length) - 1]!;
+      } };
+      try {
+        const asks = (allowSubscribe: string[]) => manager.startAgent({ name, agent: "refusal-code", events: false, callerAcl: { allowSubscribe, allowPublish: [] } });
+        const replies = [await asks(["a", "b"]), await asks(["a", "b"]), await asks(["a"])];
+        for (const reply of replies) assert.deepEqual([reply.ok, reply.code, reply.outcome], [false, undefined, undefined]);
+        assert.match(replies[1]!.error ?? "", /is held by this manager's earlier enrollment/);
+        assert.match(replies[2]!.error ?? "", /earlier enrollment with different launch authority/);
+        assert.deepEqual(seen, ["a,b", "a,b"]);
+      } finally { hostState.config.remoteAuthority = host; }
+    });
+
+    // On another computer the seat starts through `cotal spawn`, which names no managed folder and asks
+    // nobody about Full access. So one without a terminal can't start there, and one that opens in a
+    // terminal needs nobody's yes. Nobody has decided here.
+    refusal = new EpEnvelopeError("permission-denied", "enrollment retired", enrollmentDetails, "not-executed");
+    hostState.userProvision.delegatedMeshRecord = () => ({});
+    for (const [runtime, mode, what, reaches, says] of [
+      ["refusal-elsewhere", "structured", "without a terminal on another computer is refused before enrollment, with the reason", 0, /runtime "refusal-elsewhere" starts agents on another computer, where an agent with Full access needs a terminal/],
+      ["refusal-elsewhere", undefined, "that opens in a terminal there goes on to enrollment", 1, /enrollment retired/],
+      ["refusal-code", undefined, "here is refused by this computer's choice before enrollment", 0, /Nobody has allowed Full access/],
+    ] as const) await cell(`a Full access seat ${what}`, async () => {
+      const name = freshEnrollmentPersona(), before = enrollments;
+      const reply = await manager.startAgent({ name, agent: "refusal-full", runtime, events: false, ...(mode && { launchOptions: { "seat-mode": mode } }) });
+      assert.deepEqual([reply.ok, enrollments - before], [false, reaches], reply.error);
+      assert.match(reply.error ?? "", says);
+    });
   } finally {
     hostState.userMode = savedMode;
     // Restores the config of the manager built without a hosting authority.

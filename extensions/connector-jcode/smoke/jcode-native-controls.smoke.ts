@@ -86,7 +86,7 @@ const client = {
   compact: async (id: string) => { calls.push(["compact", id]); return "compaction scheduled"; },
   rewind: async (id: string, n: number) => { calls.push(["rewind", id, n]); },
 };
-type Host = Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "historyPoints" | "jcodeHome" | "cotalMcpTools">;
+type Host = Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "isQuiesced" | "reconnecting" | "historyPoints" | "jcodeHome" | "cotalMcpTools">;
 const host = { client, sessionId: "session_mine", turnActive: false, driving: false, reconnecting: false } as unknown as Host;
 let idles = 0;
 const dispatcher = jcodeCommands(host as never, async () => { throw new Error("no turn in this smoke"); }, () => { idles++; }, CWD);
@@ -301,6 +301,11 @@ const run = async (): Promise<void> => {
   const during = await act(rev, mine, "During a turn");
   host.turnActive = false;
   check("rename during a turn is refused before Jcode is asked", state(during) === "refused/failed-precondition" && !calls.some((x) => x[0] === "renameSession"), during);
+  host.isQuiesced = () => true;
+  const asleep = await act(rev, mine, "While asleep");
+  delete host.isQuiesced;
+  check("a quiesced host refuses rename without calling Jcode", state(asleep) === "refused/failed-precondition" &&
+    !calls.some((x) => x[0] === "renameSession"), asleep);
   idles = 0;
   let drivingWhileRenaming = false;
   renameAnswer = async (id, title) => { drivingWhileRenaming = host.driving; const x = sessions.find((y) => y.session_id === id); if (x) x.title = title; };

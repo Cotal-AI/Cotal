@@ -50,8 +50,10 @@ import {
   stackJournalPath,
   readRenewalRecord,
   recordOperationSpace,
+  recordOperationWarning,
   resolveMeshTarget,
   writeResult,
+  windowsHomeWriteProblem,
   preferencesPath,
   preferencesFolderWarning,
   cotalDirLink,
@@ -65,6 +67,9 @@ import { localProcessSurface } from "../ext-loader.js";
 import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { cliVersion, cliProvenance, readExtensionVersions } from "../lib/version.js";
 import { agentSkillsSkew } from "../lib/agent-skills.js";
+import { cliPackageRoot } from "../seed/paths.js";
+import { automaticUpdateNotes } from "./update-fallback-notice.js";
+import { readRestRecord, restingLines } from "./update-rest.js";
 import { managerHasDeliveryMarker } from "../lib/manager-proc.js";
 import { signedInSpace } from "../lib/conversation-identity.js";
 import { clientStatusRows, connectorHarnesses, connectorStatusRows, machineStatus, recordedWebUrl, webInstalled, type HarnessStatus } from "../lib/status.js";
@@ -209,6 +214,8 @@ function readFailedSeed(gaps: Gaps): ReturnType<typeof readCursor> {
 export async function status(args: ParsedArgs): Promise<void> {
   validateStatusArguments(args);
   if (args.positionals.length) return agentStatus(args);
+  const homeProblem = windowsHomeWriteProblem(homeCotalDir());
+  if (homeProblem) recordOperationWarning(homeProblem, { echo: !args.values.json });
   const values = args.values as FlagValues<typeof statusFlags>;
   const presentation = presentationOf(values);
   const cwd = process.cwd();
@@ -230,7 +237,7 @@ export async function status(args: ParsedArgs): Promise<void> {
   if (preferencesFolder) hints.push(`protect the preferences folder: ${preferencesFolder.remedy}`);
   const machineHints = retainedConnectorNotes();
   const machine = await readMachine(selected, gaps, machineHints);
-  hints.push(...machineHints);
+  hints.push(...machineHints, ...automaticUpdateNotes(machine.version, existsSync(join(cliPackageRoot(), "desktop-runtime.json")), process.env));
   const installationChanging = gaps.warnings.some((warning) => warning.code === "INSTALLATION_CHANGING");
   const extensions = readExtensions(gaps);
   const seed = readFailedSeed(gaps);
@@ -287,6 +294,7 @@ export async function status(args: ParsedArgs): Promise<void> {
   if (recovery) hints.unshift(recovery);
   const recoveringOtherSpace = sourceMissing && maintenance !== null && (target.space !== maintenance.space || target.root !== undefined && !sameDir(target.root, maintenance.root));
   if (!recovery || recoveringOtherSpace) hints.push(...selectedHints);
+  if (selected.ok) readRestingAgents(selected.target, gaps, hints);
   if (sourceMissing && maintenance?.space) withdrawOperationNote("FOLDER_SPACE_NOT_RUNNING", maintenance.space);
   if (!blocked) readStackStoreWarnings(root, gaps, hints);
   if (selected.ok && selected.target.origin === "up" && !sameDir(root, selected.target.root))
@@ -373,6 +381,15 @@ function folderReadProblem(root: string): string | undefined {
 function unreadFolder(root: string, code: string): StatusResult["folder"] {
   const error = `${root} cannot be read by this account (${code})`;
   return { root, auth: { state: "unreadable", spaces: [], userAuth: false, error }, personas: { root: personaDir(root), default: "unreadable", demo: null, error }, launches: null, processes: null, processSpace: null, storedState: false, controllerStack: false, stackJournal: "unreadable", noManager: false, stackBlock: null };
+}
+
+/** Name the agents an update left asleep and what it waits for. */
+function readRestingAgents(target: { root: string; space: string }, gaps: Gaps, hints: string[]): void {
+  try {
+    hints.push(...restingLines(readRestRecord(target), target.root).map((line) => line.trim()));
+  } catch (error) {
+    gaps.add("UPDATE_RECORD_UNREADABLE", (error as Error).message, target);
+  }
 }
 
 /** The folder's maintenance journal, read only. An unreadable one is reported, never taken for none. */
@@ -528,7 +545,7 @@ async function readMachine(selected: Selected, gaps: Gaps, hints: string[]): Pro
     natsProblem: m.natsProblem,
     integrations,
     defaults,
-    connectors: connectors?.map((h) => ({ name: h.name, requires: [...h.requires], missing: h.missing })) ?? null,
+    connectors: connectors?.map((h) => ({ name: h.name, requires: [...h.requires], missing: h.missing, ...(Object.keys(h.desktop).length ? { desktop: h.desktop } : {}), ...(h.unread.length ? { unread: h.unread } : {}) })) ?? null,
     skills: readSkills(gaps),
     web: { installed, installedError, url, urlError },
   };

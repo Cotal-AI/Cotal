@@ -9,6 +9,7 @@ import {
   readCheckpointSettle,
   readCheckpointSpec,
   readCheckpointStatus,
+  readCheckpointStatusLeader,
   reconcileCheckpointSchedule,
   resumeCheckpoint,
   type CheckpointAnswerValue,
@@ -21,6 +22,8 @@ export interface RunPauseHost {
   arm(token: string, deadline: number): Promise<void>;
   heartbeat(token: string, deadline: number): Promise<void>;
   readSettle(token: string): Promise<CheckpointSettleFact | undefined>;
+  /** The deadline this pause's record names now. */
+  readDeadline(token: string): Promise<number | undefined>;
   pollSettle(token: string): Promise<CheckpointSettleFact | undefined>;
   readAnswer(token: string): Promise<CheckpointAnswerValue | undefined>;
   takeFire(token: string): Promise<boolean>;
@@ -80,13 +83,25 @@ export function createRunPauseHost(
     },
     async heartbeat(token: string, deadline: number): Promise<void> {
       await authority.pause(token, "heartbeat");
-      await heartbeatCheckpoint(kv, js, jsm, space, {
-        ref: ref(token), instanceId: pinned.instanceId, epoch: pinned.epoch, deadline, now: clock(),
-      });
+      const coordinates = { ref: ref(token), instanceId: pinned.instanceId, epoch: pinned.epoch };
+      try {
+        await heartbeatCheckpoint(kv, js, jsm, space, { ...coordinates, deadline, now: clock() });
+      } catch (error) {
+        if (!(error instanceof EpEnvelopeError && error.code === "conflict")) throw error;
+        // A write that was made again after an outage loses to itself. Its deadline is recorded, and only the
+        // schedule for it is still missing.
+        const status = await readCheckpointStatusLeader(jsm, space, coordinates.ref);
+        if (status?.value.state !== "waiting" || status.value.deadline !== deadline) throw error;
+        await reconcileCheckpointSchedule(kv, js, jsm, space, coordinates);
+      }
     },
     async readSettle(token: string): Promise<CheckpointSettleFact | undefined> {
       await authority.pause(token, "read");
       return readCheckpointSettle(jsm, space, ref(token));
+    },
+    async readDeadline(token: string): Promise<number | undefined> {
+      await authority.pause(token, "read");
+      return (await readCheckpointStatusLeader(jsm, space, ref(token)))?.value.deadline;
     },
     async pollSettle(token: string): Promise<CheckpointSettleFact | undefined> {
       // The wait checks its token before it starts. Empty polls expose no settlement.

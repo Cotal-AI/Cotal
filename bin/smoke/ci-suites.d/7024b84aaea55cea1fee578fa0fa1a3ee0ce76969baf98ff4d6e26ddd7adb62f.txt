@@ -1,0 +1,2 @@
+# A Manager is killed in the middle of a stop. The next one proves that the agent's program ended, or ends it, and frees the name.
+smoke:manager-ended-early:live

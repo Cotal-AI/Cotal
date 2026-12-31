@@ -45,6 +45,11 @@ async function reclaimPreviousStages(prefix: string, entry: string, version: str
     writeFileSync(join(path, "package.json"), "{}");
     plantStages(root);
   }
+  // A plain update removes an older set once it has shown that no process uses it, so this one gets a holder.
+  const olderSet = dirname(previous);
+  mkdirSync(join(olderSet, "holders"), { mode: 0o700 });
+  writeFileSync(join(olderSet, "holders-v1.json"), '{"v":1}\n', { mode: 0o600 });
+  writeFileSync(join(olderSet, "holders/seat.json"), JSON.stringify({ v: 1, manager: "local", agent: "seat" }), { mode: 0o600 });
   const collectPaths = (dir: string): string[] => [dir, ...readdirSync(dir).sort().flatMap(name => {
     const child = join(dir, name);
     return lstatSync(child).isDirectory() ? collectPaths(child) : [child];
@@ -246,7 +251,7 @@ console.log('LEGACY_READS=' + legacyReads);
       assert.match(up.stdout, /Controller stack started/);
       const before = cli("update");
       assert.equal(before.status, 0, before.stdout + before.stderr);
-      assert.match(before.stdout, /Standalone Manager .* keeps its loaded execution generation/);
+      assert.doesNotMatch(before.stdout, /Manager .* (?:keeps|comes after)/, "a Manager that has the installed version is not named");
       const initial = cli("ps", "--json");
       assert.equal(initial.status, 0, initial.stdout + initial.stderr);
       const managerBefore = cli("manager", "status", "--json");
@@ -267,7 +272,7 @@ console.log('LEGACY_READS=' + legacyReads);
       assert.deepEqual(JSON.parse(status.stdout).result.managers ?? [], [], "daemon hosts no Managers");
       const after = cli("update");
       assert.equal(after.status, 0, after.stdout + after.stderr);
-      assert.match(after.stdout, /Standalone Manager .* keeps its loaded execution generation/);
+      assert.doesNotMatch(after.stdout, /Manager .* (?:keeps|comes after)/, "a Manager that has the installed version is not named");
       assert.match(after.stdout, /connectors reconciled/);
       assert.doesNotMatch(after.stdout + after.stderr, /legacy manager custody|Cannot determine this Manager/);
       const final = cli("ps", "--json");

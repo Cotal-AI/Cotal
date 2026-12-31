@@ -20,7 +20,8 @@ const baseCandidate = process.env.COTAL_SETUP_CANDIDATE;
 // after prepare: drain must leave it alone and refuse with code 24, the one way that code is reached.
 // drain-reopen opens the app again while setup waits, which setup ends and completes (main completes it too).
 // copy-exe-held and copy-held hold a file open across the copy: the app executable (B1, no dialog may
-// appear) and a runtime file (code 25 is reached, the service stays off, and the app opens to say so).
+// appear) and the Node beside it (code 25 is reached, the service stays off, and the app opens to say so).
+// Both stay in place until the copy writes them. Drain sets the runtime folder aside, so none of its files does.
 const holdCells = ['copy-exe-held', 'copy-held', 'copy-reopen', 'recover-drain-unrelated'];
 // copy-reopen is copy-held with the app opened again during the copy's retries, as the Start menu would:
 // each pass ends that window first, so setup still stops with code 25 and opens exactly one app, visibly.
@@ -28,9 +29,9 @@ const holdCells = ['copy-exe-held', 'copy-held', 'copy-reopen', 'recover-drain-u
 // setup never recorded runs from the installation: setup's recovery of the open handover refuses with code 21
 // without restarting the previous service on the partly replaced files, and leaves the handover open (B5).
 const updateMode = ['app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells].includes(cell);
-const nextHop = ['installed-candidate-to-next', 'app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells].includes(cell);
+const nextHop = ['installed-candidate-to-next', 'agent-private-node', 'app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells].includes(cell);
 const appInstalled = ['app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells, 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
-const candidateNextChecks = ['installed-candidate-to-next', 'app-installed', 'app-update-mode', 'app-update-bridge', 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
+const candidateNextChecks = ['installed-candidate-to-next', 'agent-private-node', 'app-installed', 'app-update-mode', 'app-update-bridge', 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
 let unrelated, reopened, holder, bridgeTimer;
 const expectedVersion = nextHop ? nextVersion : candidateVersion;
 const candidate = nextHop ? process.env.COTAL_SETUP_NEXT : baseCandidate;
@@ -726,7 +727,7 @@ try {
         report.lockerShortProcessObservation = JSON.parse(shortObs.stdout);
       }
     }
-    if (cell === 'occupied' || cell === 'occupied-ui') {
+    if (['occupied', 'occupied-ui', 'agent-private-node'].includes(cell)) {
       // Task Scheduler's own log is off by default on the runner; turn it on so the service task's starts and
       // stops are recorded. The runner account is an administrator.
       report.taskSchedulerLog = await run(join(process.env.SystemRoot, 'System32', 'wevtutil.exe'), ['sl', 'Microsoft-Windows-TaskScheduler/Operational', '/e:true'], 30_000);
@@ -734,12 +735,16 @@ try {
       const { createFixtureSpace } = await import('../../bin/smoke/_fixture-space.mjs');
       const { installFixtureSeat } = await import('../../bin/smoke/_fixture-seat.mjs');
       fixture = await createFixtureSpace({ root: join(process.env.RUNNER_TEMP, 'seat-fixture'), machineHome: root, runtime, node, env });
-      seat = await installFixtureSeat({ root: join(process.env.RUNNER_TEMP, 'seat-fixture'), runtime, node, env, cwd: fixture.participant, space: fixture.space });
+      seat = await installFixtureSeat({ root: join(process.env.RUNNER_TEMP, 'seat-fixture'), runtime, node, env, cwd: fixture.participant, space: fixture.space, bareNode: cell === 'agent-private-node' });
       const manager = await fixture.startManager();
       report.manager = manager;
       report.seat = await seat.spawn(manager.instanceId);
       const birth = await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${report.seat.pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`]);
       report.seat.birth = birth.stdout.trim();
+      if (cell === 'agent-private-node') {
+        const prefix = join(root, 'daemon', 'mr').toLowerCase() + '\\', used = report.seat.execPath?.toLowerCase() ?? '';
+        check('Bare Node in the agent runs from the copy of its Manager before setup', used.startsWith(prefix) && /^[0-9a-f]{24}\\node\.exe$/.test(used.slice(prefix.length)));
+      }
       const status = JSON.parse((await daemon('status')).stdout).result;
       report.activeAgents = status.agents.filter(row => row.state === 'read').reduce((sum, row) => sum + row.agents.filter(agent => agent.state === 'running').length, 0);
       check('Real hosted Manager inventory contains the live fixture', status.agents.some(row => row.state === 'read' && row.agents.some(agent => agent.name === 'upgrade_fixture' && agent.state === 'running')));
@@ -798,14 +803,16 @@ try {
         // Open the file with no sharing once drain is done (the copy is next), and keep it open until this
         // proof releases it after setup has returned, so every pass of the copy meets it however long setup
         // takes. A bound of 10 minutes keeps a lost holder from outliving the job. Logged for the report.
-        const target = cell === 'copy-exe-held' ? join(root, 'cotal-desktop.exe') : join(runtime, 'package.json');
-        const script = `$f=[IO.File]::Open('${target.replaceAll("'", "''")}','Open','Read','None'); Start-Sleep -Seconds 600; $f.Close()`;
+        const target = join(root, cell === 'copy-exe-held' ? 'cotal-desktop.exe' : 'node.exe');
+        const script = `$ErrorActionPreference='Stop'; $f=[IO.File]::Open('${target.replaceAll("'", "''")}','Open','Read','None'); [Console]::Out.WriteLine('held'); Start-Sleep -Seconds 600; $f.Close()`;
         const started = Date.now();
         void (async () => {
           while (Date.now() - started < 120_000 && !holder) {
             if (existsSync(join(setupHome, 'helper.log')) && readText(join(setupHome, 'helper.log')).includes('"mode":"drain","code":0')) {
-              holder = spawn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { env, windowsHide: true, stdio: 'ignore' });
+              holder = spawn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
               report.holder = { file: target, pid: holder.pid, startedAt: new Date().toISOString() };
+              // It says so only once it has the file: a running holder that found no file holds nothing.
+              holder.stdout.once('data', () => { report.holder.heldAt = new Date().toISOString(); save(); });
               save();
               return;
             }
@@ -887,7 +894,7 @@ try {
       check('Setup ended the reopened app window and completed', report.reopened?.exitedAt !== undefined && result.code === 0 && diagnostic?.code === 0);
     }
     if (holdCells.includes(cell)) {
-      check('A file was held open across the copy', report.holder?.pid !== undefined);
+      check('A file was held open across the copy', report.holder?.heldAt !== undefined);
       // runUpdateModeSetup fails at its 360 s bound if setup waits on a box, so reaching here is the proof;
       // this also records that no setup window is left open.
       const windows = await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `@(Get-Process | Where-Object { $_.MainWindowTitle -like '*Setup*' } | ForEach-Object { $_.MainWindowTitle }) | ConvertTo-Json -Compress`]);
@@ -1000,6 +1007,12 @@ try {
     } else {
       check('Setup confirms success', result.code === 0);
       check('New files are installed', JSON.parse(readText(join(runtime, 'package.json'))).version === expectedVersion);
+      if (cell === 'agent-private-node') {
+        const birth = await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${report.seat.pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`]);
+        check('The agent on the Manager\'s Node stayed running across setup', birth.stdout.trim() === report.seat.birth);
+        report.nodeAfterUpdate = await seat.checkNode();
+        check('The same agent can start a fresh bare Node after setup', report.nodeAfterUpdate.pid === report.seat.pid && !report.nodeAfterUpdate.error && report.nodeAfterUpdate.execPath.toLowerCase() === report.seat.execPath.toLowerCase());
+      }
       if (cell === 'foreign') {
         const status = JSON.parse((await required(process.execPath, [report.foreignCli, 'daemon', 'status', '--json'])).stdout).result;
         check('Foreign CLI service keeps its old PID and version', status.pid === report.before.pid && status.version === report.before.version);

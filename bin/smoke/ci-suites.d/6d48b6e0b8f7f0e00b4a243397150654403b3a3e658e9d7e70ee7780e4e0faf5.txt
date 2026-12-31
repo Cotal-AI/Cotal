@@ -1,0 +1,2 @@
+# Which conversation an agent holds, and who may ask, over the real Manager and real control sockets.
+smoke:agent-session

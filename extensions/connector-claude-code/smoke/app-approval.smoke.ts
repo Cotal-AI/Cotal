@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ApprovalRequired } from "@cotal-ai/connector-core";
+import { ApprovalRequired, inProcessGatewayTools, MeshAgent } from "@cotal-ai/connector-core";
 import { createAppHost } from "../src/app-host.js";
 
 const root = mkdtempSync(join(tmpdir(), "cotal-app-approval-"));
@@ -84,6 +84,45 @@ process.exitCode = 1;
     assert.equal(following.awaiting(pending.approval.id), undefined);
     console.log("  ✓ a bound session's pending request is reported as followed once, by its approval, until the person's decision ends it");
   } finally { await following.closeAll(); }
+  // The person interrupts `cotal_connect`: Claude Code drops its answer, and the connection exists all the same.
+  // Joining needs a broker, so the agent's own calls are stood in for.
+  const issuedCli = join(root, "issued-fixture.cjs");
+  writeFileSync(issuedCli, `console.log(JSON.stringify({ok:true,env:{COTAL_NAME:"interrupted_probe",COTAL_SPACE:"demo"},retire:{dir:"/identities/interrupted_probe"}}));`);
+  const interrupted = createAppHost({ cotal: () => [process.execPath, issuedCli], cwd: root, env: {} });
+  const agent = MeshAgent.prototype, { start, stop, waitUntilConnected } = agent;
+  Object.assign(agent, { start: async () => {}, waitUntilConnected: async () => {}, stop: async () => {} });
+  try {
+    const session = "native-interrupted-session", transcript = join(root, `${session}.jsonl`), gone = new AbortController();
+    writeFileSync(transcript, "");
+    await interrupted.nativeEvent({ session_id: session, hook_event_name: "SessionStart", transcript_path: transcript });
+    const tools = new Map(inProcessGatewayTools(interrupted, "claude").map((tool) => [tool.name, tool]));
+    const connecting = tools.get("cotal_connect")!.call({ name: "interrupted_probe" }, {}, gone.signal);
+    gone.abort();
+    await connecting; // nobody reads this answer
+    const again = await tools.get("cotal_connect")!.call({ name: "interrupted_probe" }, {});
+    assert.ok(again.isError && again.text.includes('already has a connection as "interrupted_probe" in space "demo"'), again.text);
+    const id = /connection_id ([0-9a-f-]{36})/.exec(again.text)?.[1];
+    assert.equal(interrupted.sessionFor(id ?? ""), session, "the refusal names this conversation's own connection");
+    // A person renames the agent: the refusal says the name others see now.
+    const { agent: connected } = (await interrupted.find("local", id!))!;
+    await (connected as unknown as { ep: { setCardName(name: string): Promise<void> } }).ep.setCardName("reviewer");
+    const renamed = await tools.get("cotal_connect")!.call({ name: "interrupted_probe" }, {});
+    assert.ok(renamed.isError && renamed.text.includes('already has a connection as "reviewer" in space "demo"'), renamed.text);
+    console.log("  ✓ after a rename the refusal says the agent's current name");
+    // With a second conversation bound, `context` is only what the caller says.
+    const other = "native-second-session", otherTranscript = join(root, `${other}.jsonl`);
+    writeFileSync(otherTranscript, "");
+    await interrupted.nativeEvent({ session_id: other, hook_event_name: "SessionStart", transcript_path: otherTranscript });
+    await assert.rejects(interrupted.open("local", "second_probe", session),
+      { message: "this native conversation already has a connection; disconnect it before connecting again" });
+    console.log("  ✓ with two conversations bound the refusal names no connection");
+    const left = await tools.get("cotal_disconnect")!.call({ connection_id: id }, {});
+    assert.ok(!left.isError && left.text.includes(`Disconnected ${id}`), left.text);
+    console.log("  ✓ after an interrupted cotal_connect the next call names the connection, and the conversation can disconnect it");
+  } finally {
+    await interrupted.closeAll().catch(() => {});
+    Object.assign(agent, { start, stop, waitUntilConnected });
+  }
   const oldCli = join(root, "old-identity-fixture.cjs");
   writeFileSync(oldCli, `process.stderr.write("Unknown option '--require-approval'\\n"); process.exitCode = 1;`);
   const oldHost = createAppHost({ cotal: () => [process.execPath, oldCli], cwd: root, env: {} });

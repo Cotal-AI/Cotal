@@ -33,8 +33,8 @@
     {
       "name": "F3 SessionEnd leaves a claimed task awaiting its verdict",
       "file": "extensions/connector-claude-code/src/hooks.ts",
-      "find": "        case \"SessionEnd\":\n          sealAwaiting();\n",
-      "replace": "        case \"SessionEnd\":\n",
+      "find": "        case \"SessionEnd\":\n          closeTurn(agent, false);\n",
+      "replace": "        case \"SessionEnd\":\n          turnOpen = promptOpen = false;\n",
       "expectRed": "SessionEnd before the verdict seals the claimed task; the late receipt leaves it sealed, reported once"
     },
     {

@@ -100,7 +100,8 @@ for (const denied of [false, true]) {
 // An automatic update waits for agents only when agents hold it back. Any other stop names its step and code, and never the error's text.
 const attemptFile = join(process.env.COTAL_HOME!, "update-attempt.json");
 const agentsRunning = new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the daemon refused managers-prepare-restart: hosted Manager for team holds 1 active seat(s)", { native: { code: "SEATS_ACTIVE" } });
-const agentsNotStopped = new CommandFailure("refused", "LIFECYCLE_BLOCKED", "cannot preserve running agents on this computer during update (team: 1 agent); restarting would end them");
+const agentsNotStopped = new CommandFailure("refused", "LIFECYCLE_BLOCKED", "cannot preserve running agents on this computer during update (team: 1 agent); restarting would end them", { native: { code: "SEATS_ACTIVE" } });
+const unclassified = new CommandFailure("refused", "LIFECYCLE_BLOCKED", "continuity could not be established");
 const unprivate = new Error("connector retention path is not private: /srv/shared/cotal is owned by another account");
 const unreachable = new CommandFailure("refused", "TARGET_UNAVAILABLE", "Cannot reach nats://someone:secret@127.0.0.1:4222");
 const busy = new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the daemon refused managers-prepare-restart: another restart is being prepared", { native: { code: "MANAGER_UNAVAILABLE" } });
@@ -125,6 +126,7 @@ try {
     for (const [error, reason] of [
       [agentsRunning, "waiting for agents to stop"],
       [agentsNotStopped, "waiting for agents to stop"],
+      [unclassified, "waiting for agents to stop"],
       [unprivate, `${step} stopped the update; see update-attempt.log`],
       [unreachable, `${step} stopped the update (TARGET_UNAVAILABLE); see update-attempt.log`],
       [busy, `${step} stopped the update (MANAGER_UNAVAILABLE); see update-attempt.log`],
@@ -133,6 +135,7 @@ try {
       await stop(stopWith(error), error);
       const record = JSON.parse(readFileSync(attemptFile, "utf8")) as { deferred?: string; result?: string; failures?: number };
       assert.deepEqual([record.deferred, record.result, record.failures], [reason, reason, 0], `${site}: ${error.message}`);
+      if (error === unclassified) assert.match(readFileSync(attemptFile, "utf8"), /stopped the update \(LIFECYCLE_BLOCKED\)/, "the notice records the actual check without altering the legacy result");
     }
   }
   for (const [site, , stop] of sites.slice(0, 2)) {

@@ -123,6 +123,7 @@ function runSetupCase(root: string, platform: keyof typeof desktopPaths | "path"
     const plugin = join(cotalHome, "codex-plugin/plugins/cotal");
     const mcp = JSON.parse(readFileSync(join(plugin, ".mcp.json"), "utf8"));
     assert.equal(mcp.mcpServers.cotal.command, alias);
+    assert.equal(mcp.mcpServers.cotal.supports_parallel_tool_calls, true);
     const cliRecord = JSON.parse(readFileSync(join(plugin, "dist/cli.json"), "utf8"));
     assert.equal(cliRecord.argv[0], alias);
     if (platform !== "path") {
@@ -429,6 +430,23 @@ try {
     assert.equal(await refresh(), "Codex not installed; cached plugin left unchanged");
     assert.equal(existsSync(join(cache(f.codex), "0.1.0")), true);
     assert.equal(existsSync(join(process.env.COTAL_HOME!, "codex-plugin", "plugins")), false);
+  });
+  await check("a copy from another release is behind, and no copy or a current one is not", async () => {
+    const f = fixture("behind");
+    const owed = () => codexSetupProvider.refreshOwed!({ version: "0.2.0", skillsRemedy: "cotal setup --skills" });
+    const copy = (name: string) => { mkdirSync(join(cache(f.codex), name, ".codex-plugin"), { recursive: true }); return join(cache(f.codex), name, ".codex-plugin", "plugin.json"); };
+    assert.equal(owed(), false, "nothing installed");
+    mkdirSync(cache(f.codex), { recursive: true });
+    assert.equal(owed(), false, "an empty cache");
+    writeFileSync(copy("0.1.0+aaaaaaaaaaaa"), "{}");
+    assert.equal(owed(), true, "the release before");
+    const current = copy("0.2.0+bbbbbbbbbbbb");
+    assert.equal(owed(), true, "a current folder without its files");
+    writeFileSync(current, "{}");
+    assert.equal(owed(), false, "this release");
+    rmSync(cache(f.codex), { recursive: true });
+    writeFileSync(cache(f.codex), "not a directory");
+    assert.equal(owed(), undefined, "a cache that cannot be read");
   });
   await check("a removed host leaves its disabled cached plugin dormant", async () => {
     const f = fixture("disabled");

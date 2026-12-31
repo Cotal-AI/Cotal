@@ -11,15 +11,3 @@ export class LateReplies {
     return true;
   }
 }
-
-export function restoreWidening(
-  widening: Map<string, Record<string, unknown>>,
-  choices: readonly { id: string; fields: Record<string, unknown> }[],
-  prior: readonly (readonly [string, Record<string, unknown> | undefined])[],
-): void {
-  for (const [i, choice] of choices.entries()) {
-    if (widening.get(choice.id) !== choice.fields) continue;
-    const value = prior[i]![1];
-    value === undefined ? widening.delete(choice.id) : widening.set(choice.id, value);
-  }
-}

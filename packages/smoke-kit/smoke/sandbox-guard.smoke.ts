@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import ts from "typescript";
@@ -52,6 +53,34 @@ try {
     }
     for (const [label, path] of [["root .cotal", join(privateRoot, ".cotal")], ["Cotal home", privateHome], ["XDG config", privateConfig]])
       permits(`${label} is created private under umask 002`, () => assert.equal(statSync(path).mode & 0o777, 0o700));
+  }
+  if (process.platform === "linux") {
+    // Node closes the pipe to the watchdog while it still shuts down. These two suites close it themselves, so what follows has a known length.
+    const suite = (name: string, rest: string) => {
+      const at = (folder: string) => JSON.stringify(join(base, name, folder));
+      const ended = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", `
+        const { default: processes } = await import("node:child_process");
+        const { syncBuiltinESMExports } = await import("node:module");
+        const { spawn } = processes;
+        let watchdog;
+        processes.spawn = (...args) => (watchdog = spawn(...args));
+        syncBuiltinESMExports();
+        const { recordSmokeSandbox } = await import(${JSON.stringify(import.meta.resolve("@cotal-ai/smoke-kit"))});
+        recordSmokeSandbox({ root: ${at("root")}, cotalHome: ${at("home")}, xdgConfigHome: ${at("config")} });
+        process.chdir(${at("root")});
+        const left = spawn("sleep", ["120"], { detached: true, stdio: "ignore" });
+        left.unref();
+        console.log(left.pid);
+        watchdog.stdin.end();
+        ${rest}`], { cwd: repo, encoding: "utf8", timeout: 60_000, windowsHide: true });
+      const left = join("/proc", ended.stdout.trim(), "cwd");
+      for (const end = Date.now() + 20_000; existsSync(left) && Date.now() < end;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      return { pid: /^\d+\n$/.test(ended.stdout), status: ended.status, signal: ended.signal, left: existsSync(left) };
+    };
+    permits("a suite that works inside its own root ends by itself, and what it left there is killed", () =>
+      assert.deepEqual(suite("ends", "setTimeout(() => {}, 2000);"), { pid: true, status: 0, signal: null, left: false }));
+    permits("a suite that hangs there is killed too, after the wait", () =>
+      assert.deepEqual(suite("hangs", "setInterval(() => {}, 1000);"), { pid: true, status: null, signal: "SIGKILL", left: false }));
   }
   assert.doesNotThrow(() => assertSmokeSandboxDown(anchor, ["down"], { cwd: root, env }));
   permits(

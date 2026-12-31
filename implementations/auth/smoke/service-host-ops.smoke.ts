@@ -33,6 +33,8 @@ import {
 } from "../src/service-host-ops.js";
 import { S2A_INVOCATION_MS, serviceHostOperationId } from "../src/service-host-kernel.js";
 import { S1_REQUEST_TIMEOUT_MS } from "../src/service-write.js";
+import { serviceNameKey, serviceNameScopeKey } from "../src/native-service-name.js";
+import { serviceNameReleaseRequestKey, type ServiceNameReleaseAuthority } from "../src/service-host-name-release.js";
 import { CLOCK_TOLERANCE_SEC } from "../src/token.js";
 import { bytesOf, checks, openFixture, type Fixture, type WriteCall } from "./_service-custody-fixture.js";
 
@@ -82,6 +84,96 @@ const asg = (f: Fixture, instanceId: string) => `svcasg.${f.endpoint.replaceAll(
 /** decide has two `refused` arms: the decision's own completion and a bound operation's refusal. */
 const refusal = (r: { state: string }) => (r.state === "refused" && "reason" in r ? (r as { reason: string }).reason : undefined);
 const opRecord = (f: Fixture, requestId: string) => f.value(f.auth, `svcop.${serviceHostOperationId(f.space, requestId)}`);
+
+async function nameReleaseCases(): Promise<void> {
+  const f = await fixture("s2a-name-release");
+  const next = `u_${"e".repeat(26)}`;
+  const dir = ledger(f.owner, other, next);
+  const nameKey = serviceNameKey(f.endpoint), scopeKey = serviceNameScopeKey(f.endpoint);
+  const before = (await f.auth.get(nameKey))!;
+  const bound = await f.value(f.auth, nameKey);
+  if (!bound || typeof bound.requestId !== "string" || typeof bound.claimReference !== "string") throw new Error("fixture name binding missing");
+  const binding = { revision: before.revision, requestId: bound.requestId };
+  const request = (operation: string, input: object, granter: object, requestId = rid()) => ({ v: 1, kind: "service-endpoint-host", operation, input, granter, requestId });
+  const release = (requester: string) => request("name-release", { accountPublicKey: f.accountPublicKey, space: f.space, endpoint: f.endpoint, owner: f.owner }, { kind: "owner", owner: requester });
+  const claim = request("name-claim-scope", { endpoint: f.endpoint, binding, claimReference: bound.claimReference, scope: "space" }, operator);
+  let closed = false, boundOwnerActive = false, continuationLeft = false;
+  const audits = new Map<string, Parameters<ServiceNameReleaseAuthority["appendAudit"]>[0]>();
+  const authority: ServiceNameReleaseAuthority = {
+    compatibleHosts: async () => true,
+    verifyNameClaim: async () => true,
+    membership: async (person) => person === f.owner ? (boundOwnerActive ? { state: "active", spaceOwner: false } : { state: "ended", revision: 17 })
+      : person === next && continuationLeft ? { state: "ended", revision: 19 } : { state: "active", spaceOwner: true },
+    appendAudit: async (entry) => { audits.set(`${entry.endpoint}/${entry.binding.revision}/${entry.state}/${entry.requestId}`, entry); },
+    retireAndClose: async () => ({ credentialsRetired: true, allBrokersClosed: closed, requestsTerminalAndFenced: closed }),
+  };
+  const nameRelease = { releaseSupported: true as const, authority };
+  const first = release(other), resumed = release(next);
+  try {
+    const disabled = await engine(f, dir);
+    const off = await disabled.handle(first);
+    c.check("name release is unsupported by default", disabled.releaseSupported === false && off.state === "denied" && off.reason === "unsupported", off);
+    const e = await engine(f, dir, { nameRelease });
+    const newEndpoint = "org.example.bind-first";
+    const registration = reg(f, f.owner, { endpoint: newEndpoint });
+    const initial = await lastSeqs(f);
+    const unbound = await e.register(registration);
+    // Both stream sequences unchanged proves no operation, proposal or capacity write landed.
+    const zeroWrites = await writesSince(f, initial) === 0;
+    const newBinding = await e.handle(request("name-bind", { endpoint: newEndpoint, owner: f.owner,
+      expectedRevision: 0, claimReference: "fixture-space-claim" }, operator));
+    if (newBinding.state !== "bound") throw new Error(`fixture name bind failed: ${JSON.stringify(newBinding)}`);
+    const proposed = await e.register(registration);
+    if (proposed.state !== "registered") throw new Error(`fixture proposal failed: ${JSON.stringify(proposed)}`);
+    const approved = await e.handle(decide(proposed.proposalId, proposed.revision, newBinding.binding.revision, "approve", ownerOf(f)));
+    c.check("release-enabled registration writes nothing before binding, then the bound owner registers and is approved",
+      unbound.state === "denied" && unbound.reason === "name-claim-required" && zeroWrites && approved.state === "approved", { unbound, zeroWrites, approved });
+    const missing = await e.handle(first);
+    c.check("missing scope refuses without a name write", missing.state === "denied" && missing.reason === "name-claim-required" && (await f.auth.get(nameKey))?.revision === before.revision, missing);
+    const stale = await e.handle({ ...claim, input: { ...claim.input, binding: { ...binding, requestId: "f".repeat(32) } } });
+    c.check("a stale scope assertion writes nothing", stale.state === "denied" && await f.auth.get(scopeKey) === null, stale);
+    const asserted = await e.handle(claim);
+    c.check("scope assertion writes only its own row and grants no right", asserted.state === "recorded" && (await f.auth.get(nameKey))?.revision === before.revision &&
+      (await e.register(reg(f, other))).state === "denied", asserted);
+    const held = await e.handle(first);
+    c.check("unknown closure stays releasing and refuses a new proposal", held.state === "held" && (await f.value(f.auth, nameKey))?.state === "releasing" &&
+      (await e.register(reg(f))).state === "denied", held);
+    await e.close();
+    closed = true; boundOwnerActive = true;
+    const recover = await engine(f, dir, { nameRelease });
+    const released = await recover.handle(resumed);
+    parsesClosed("name release once recovered", released);
+    c.check("another active owner continues without rechecking the departed owner's membership", released.state === "released" && audits.size === 3 &&
+      (await f.value(f.auth, serviceNameReleaseRequestKey(serviceHostOperationId(f.space, resumed.requestId))))?.terminal === true, released);
+    if (released.state !== "released") throw new Error("fixture release did not complete");
+    const receiptKey = serviceNameReleaseRequestKey(serviceHostOperationId(f.space, resumed.requestId));
+    const receipt = await f.value(f.auth, receiptKey);
+    const receiptEntry = await f.auth.get(receiptKey);
+    if (!receipt || !receiptEntry || receipt.terminal !== true) throw new Error("fixture release receipt missing");
+    // Simulate the durable cut after the released name CAS but before receipt terminalization.
+    const receiptBinding = receipt.binding as { revision: number; requestId: string };
+    const wrong = await f.auth.update(receiptKey, bytesOf({ ...receipt, terminal: false, binding: { ...receiptBinding, revision: receiptBinding.revision + 1 } }), receiptEntry.revision);
+    continuationLeft = true;
+    const sameRequest = await recover.handle(resumed);
+    const rebindRequest = request("name-bind", { endpoint: f.endpoint, owner: f.owner, expectedRevision: released.revision, claimReference: "new-verified-claim" }, operator);
+    const mismatched = await recover.handle(rebindRequest);
+    c.check("rebind refuses a released receipt with a mismatched binding", mismatched.state === "held" &&
+      (await f.auth.get(nameKey))?.revision === released.revision && (await f.value(f.auth, receiptKey))?.terminal === false, mismatched);
+    await f.auth.update(receiptKey, bytesOf({ ...receipt, terminal: false }), wrong);
+    const rebound = await recover.handle(rebindRequest);
+    c.check("rebind finishes the matching receipt after the release requester departs", sameRequest.state === "denied" &&
+      sameRequest.reason === "permission-denied" && rebound.state === "bound" && (await f.value(f.auth, receiptKey))?.terminal === true,
+      { sameRequest, rebound });
+    continuationLeft = false;
+    const staleRelease = await recover.handle(resumed);
+    c.check("a new same-owner binding fences release replay", rebound.state === "bound" && staleRelease.state === "denied" && staleRelease.reason === "conflict", { rebound, staleRelease });
+    const seen = await engine(f, dir, { startup: { kind: "restore", restoreId: rid() }, nameRelease: { ...nameRelease,
+      restoredNames: async () => ({ ownerActive: true, released: true, endedMembership: 17 }) } });
+    const invisible = await seen.handle(request("name-read", { endpoint: f.endpoint }, ownerOf(f)));
+    c.check("a restored binding with release audit is unbound even for a returned member", invisible.state === "absent", invisible);
+    await seen.close(); await recover.close(); await disabled.close();
+  } finally { await f.close(); }
+}
 
 /** A registered proposal plus its live revision. */
 async function registered(f: Fixture, e: ServiceHostOperations, instanceId = rid()) {
@@ -1878,12 +1970,13 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
         engineRequestId: engineId(operation, requestId), witness, ...extra });
     // The proposal phase and the registration share one public request, as the door sends them.
     const registerId = rid(), registerDigest = D(`serve register ${registerId}`);
-    const proposal = L(await e.register(serviceRegisterHostRequest({ ...sel, engineRequestId: engineId("register", registerId), requestId: registerId, requestDigest: registerDigest, ...compiled })));
+    const registerRequest = serviceRegisterHostRequest({ ...sel, engineRequestId: engineId("register", registerId), requestId: registerId, requestDigest: registerDigest, ...compiled });
+    const proposal = L(await e.register(registerRequest));
     const approval = L(await e.handle(approveReq(f, { proposalId: proposal.proposalId!, revision: proposal.revision! })));
     if (proposal.state !== "registered" || approval.state !== "approved") throw new Error(`fixture approval failed: ${JSON.stringify({ proposal, approval })}`);
-    const registered = await serve("register", registerId, null, { register: { ...compiled, artifacts: [manifest, document] } });
-    const w = registered.state === "registered" ? registered.witness : undefined;
-    c.check("W0 the approved register replayed through serve registers natively and answers the witness", w !== undefined && w.registrationRequestId === registerId, registered);
+    const registration = await serve("register", registerId, null, { register: { ...compiled, artifacts: [manifest, document] } });
+    const w = registration.state === "registered" ? registration.witness : undefined;
+    c.check("W0 the approved register replayed through serve registers natively and answers the witness", w !== undefined && w.registrationRequestId === registerId, registration);
     if (w === undefined) throw new Error("fixture registration failed");
     const activateId = rid(), activated = await serve("activate", activateId, w);
     c.check("W0 activate lands the activation CAS and answers current with the root and approval bounds",
@@ -1928,9 +2021,45 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
       c.check("W2 a listed request still replays from its intent record at the bound", current(listed) && current(reused) && (await indexOf()).length === S3_MAX_INTENTS_PER_INSTANCE,
         { listed: listed.state, reused: reused.state });
     });
+    const legacyProposal = await f.value(f.auth, `svcprop.${proposal.proposalId}`);
+    const unapproved = await registered(f, e);
+    c.check("legacy fixtures have no proposal binding field", legacyProposal?.kind === "service-proposal-terminal" &&
+      !Object.hasOwn(legacyProposal, "nameBinding") && !Object.hasOwn((await f.value(f.auth, `svcprop.${unapproved.proposalId}`)) ?? {}, "nameBinding"));
+    await e.close();
+    const enabled = await engine(f, dir, { serving: { readContractArtifact }, nameRelease: { releaseSupported: true,
+      authority: { compatibleHosts: async () => true, verifyNameClaim: async () => false, membership: async () => undefined,
+        appendAudit: async () => { throw new Error("fixture does not release names"); },
+        retireAndClose: async () => { throw new Error("fixture does not release names"); } } } });
+    try {
+      const read = await enabled.handle({ v: 1, kind: "service-endpoint-host", operation: "instance-read", requestId: rid(), granter: ownerOf(f),
+        input: { endpoint: f.endpoint, instanceId } });
+      const state = await enabled.serveStatus({ ...sel, reader: { kind: "owner" }, target: { kind: "instance" } });
+      const served = await enabled.serve({ operation: "activate", caller: "owner", ...sel, requestId: activateId,
+        requestDigest: D(`serve activate ${activateId}`), engineRequestId: engineId("activate", activateId), witness: w });
+      const refused = await enabled.handle(approveReq(f, unapproved));
+      c.check("enablement preserves a legacy approved instance's owner read, serving status and current witness", read.state === "present" &&
+        state.kind === "status" && state.status.state === "ready" && current(served), { read, state, served });
+      c.check("an unapproved legacy proposal still needs a new registration", refused.state === "denied" && refused.reason === "conflict", refused);
+      const readLegacy = (operation: "proposal-read" | "operation-read", input: { proposalId: string } | { operationId: string }) =>
+        enabled.handle({ v: 1, kind: "service-endpoint-host", operation, requestId: rid(), granter: ownerOf(f), input });
+      const observe = async () => ({ replay: await enabled.register(registerRequest),
+        operation: await readLegacy("operation-read", { operationId: proposal.operationId! }),
+        proposal: await readLegacy("proposal-read", { proposalId: proposal.proposalId! }) });
+      const before = await observe();
+      c.check("legacy approved owner can replay registration and read its operation and proposal", before.replay.state === "registered" &&
+        before.replay.outcome === "recorded" && before.operation.state === "present" && before.proposal.state === "present", before);
+      // Simulated same-owner rebind; the old approval, proposal and operation are left in place.
+      const key = serviceNameKey(f.endpoint), entry = await f.auth.get(key), row = await f.value(f.auth, key);
+      if (!entry || !row) throw new Error("fixture name binding missing");
+      await f.auth.update(key, bytesOf({ ...row, requestId: rid(), requestDigest: D("next W binding") }), entry.revision);
+      const after = await observe();
+      c.check("legacy approved owner cannot replay registration or read its operation or proposal after rebind", after.replay.state === "denied" &&
+        after.replay.reason === "conflict" && after.operation.state === "absent" && after.proposal.state === "absent", after);
+    } finally { await enabled.close(); }
   } finally { await f.close(); }
 }
 
+await nameReleaseCases();
 c.check("S (broker grants) no effect or discovery connection of this suite was refused a publish", fixtures.every((f) => f.violations.length === 0),
   fixtures.flatMap((f) => f.violations));
 for (const d of ledgers) rmSync(d, { recursive: true, force: true });

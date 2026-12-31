@@ -33,13 +33,13 @@ import {
   type AguiFrame,
   type CotalMeta,
 } from "./agui.js";
-import type { DurableSource, SourceGap, SourceRead } from "./durable-source.js";
+import type { DurableSource, SourceGap, SourceRead, SourceRecord } from "./durable-source.js";
 import { WalCorruptError, type EventWal } from "./event-wal.js";
 import { eventChannelForSession } from "./launch.js";
 import { isCotalPayloadExcludedTool, isCotalRunTool } from "./event-payload-policy.js";
 import { runStartedIn } from "./run-started.js";
 import { FileSubjectFrontier, type SubjectFrontier } from "./subject-frontier.js";
-import { haltCause } from "./agui-halt-cause.js";
+import { haltRefusal, refusedRecord } from "./agui-halt-cause.js";
 import type { EmitterEndpoint } from "./emitter-endpoint.js";
 
 export type { EmitterEndpoint } from "./emitter-endpoint.js";
@@ -62,6 +62,8 @@ export interface EmitUnit {
   /** The open `cotal_run` calls after this unit, persisted with it like {@link payloadCalls}. */
   runCalls?: string[];
   cursor: string;
+  /** The record that supplied these events, even when other records fold into the commit cursor. */
+  recordCursor?: string;
   /** The turns the source began at or just before this unit, and by the dropped records whose
    *  cursor folded onto it after, in source order: the run each one opened, or `null` for a turn
    *  that opened none. Committed as the last turn begun when the frame carrying the unit is frozen,
@@ -231,6 +233,14 @@ export function packUnits(opts: {
   let batchCursor: string | undefined;
   let batchFrom = 0;
 
+  const measureUnit = (position: string, runId: string, events: AguiEvent[]): number => {
+    try {
+      return measure(aguiFrame({ threadId, runId, epoch, seq, events }));
+    } catch (error) {
+      throw refusedRecord(error, position, "The events for a record could not be encoded as a frame.");
+    }
+  };
+
   const flush = (): void => {
     if (batch.length === 0) return;
     out.push({ frame: aguiFrame({ threadId, runId: batchRun as string, epoch, seq, events: batch }), cursor: batchCursor as string, unitFrom: batchFrom });
@@ -249,8 +259,8 @@ export function packUnits(opts: {
     if (batchRun !== undefined && unit.runId !== batchRun) flush();
 
     const candidate = [...batch, ...unit.events];
-    const fits =
-      measure(aguiFrame({ threadId, runId: batchRun ?? unit.runId, epoch, seq, events: candidate })) <= limit;
+    const position = unit.recordCursor ?? unit.cursor;
+    const fits = measureUnit(position, batchRun ?? unit.runId, candidate) <= limit;
     if (fits) {
       if (batch.length === 0) batchFrom = index;
       batch = candidate;
@@ -263,15 +273,14 @@ export function packUnits(opts: {
     // the unit itself: an ordinary unit that happens to arrive behind a nearly-full frame is not an
     // oversized unit, and treating it as one would halt the emitter on a packing accident.
     flush();
-    const alone = aguiFrame({ threadId, runId: unit.runId, epoch, seq, events: unit.events });
-    const aloneBytes = measure(alone);
+    const aloneBytes = measureUnit(position, unit.runId, unit.events);
     if (aloneBytes > limit)
-      throw new AguiVocabularyError(
+      throw refusedRecord(new AguiVocabularyError(
         `a single unit does not fit in one frame (${aloneBytes} > ${limit} bytes, ` +
           `${unit.events.length} event(s), run ${unit.runId}). One unit is one frame, ` +
           `and that rule requires this to fail loud rather ` +
           `than be truncated at a frame boundary.`,
-      );
+      ), position, "The events for one record exceed the frame size limit.", "oversized unit");
     batch = [...unit.events];
     batchRun = unit.runId;
     batchCursor = unit.cursor;
@@ -550,7 +559,7 @@ export class AguiEmitter<T> {
     // Every record is mapped before any is packed, so a terminal reported among them can be placed
     // on the turn the source had begun by then (see {@link queueTerminal}) before the record that
     // synthesizes that turn's finish is turned into a unit.
-    const mapped = read.records.map((rec) => this.map(rec.value));
+    const mapped = read.records.map((rec) => this.mapRecord(rec));
     const begun = new Map<number, string | null>();
     mapped.forEach((m, i) => {
       if (m === null) return;
@@ -603,18 +612,19 @@ export class AguiEmitter<T> {
       // record again, which the mapper rebuilt from the log does without the finish, the run being
       // closed by then.
       const owedUnit = this.takeOwedTerminal(m.events, units[units.length - 1]?.cursor ?? this.wal.frontier.sourceCursor);
-      if (owedUnit) units.push(owedUnit.unit);
+      if (owedUnit) units.push({ ...owedUnit.unit, recordCursor: rec.cursor });
       // WRITE-PATH POLICY, before packing and therefore before beginSend. Disk and wire then agree.
       // A record that mapped only to forbidden kinds becomes a drop: its cursor folds forward like
       // any other drop, and packUnits never sees an empty unit.
-      const { raw, payloadEvents } = this.classifyToolEvents(owedUnit ? owedUnit.rest : m.events, payloadCalls, runCalls);
+      const { raw, payloadEvents } = this.classifyRecord(rec.cursor, owedUnit ? owedUnit.rest : m.events, payloadCalls, runCalls);
       const events = applyAguiEgressPolicy(raw);
       for (const e of m.events) if (e.type === AGUI_EVENT_TYPE.RUN_STARTED) turns.push(e.runId);
       if (events.length === 0) {
         if (payloadEvents.length) {
           const previous = units[units.length - 1];
           if (!previous || previous.runId !== m.runId)
-            throw new Error("a payload-only source observation requires a preceding public unit of the same run");
+            throw refusedRecord(new Error("a payload-only source observation requires a preceding public unit of the same run"),
+              rec.cursor, "A tool payload record had no preceding public event in its run.");
           (previous.payloadEvents ??= []).push(...payloadEvents);
           previous.payloadCalls = { ...payloadCalls };
           previous.runCalls = [...runCalls];
@@ -622,7 +632,11 @@ export class AguiEmitter<T> {
         fold(rec);
         continue;
       }
-      units.push({ runId: m.runId, events, payloadCalls: { ...payloadCalls }, runCalls: [...runCalls], ...(payloadEvents.length ? { payloadEvents } : {}), cursor: rec.cursor, ...(turns.length > 0 ? { turns } : {}) });
+      units.push({
+        runId: m.runId, events, cursor: rec.cursor, recordCursor: rec.cursor,
+        payloadCalls: { ...payloadCalls }, runCalls: [...runCalls],
+        ...(payloadEvents.length ? { payloadEvents } : {}), ...(turns.length > 0 ? { turns } : {}),
+      });
       turns = [];
     }
 
@@ -650,15 +664,7 @@ export class AguiEmitter<T> {
     // Validated on a CLONE, so the machine that is in step with the disk does not advance for a
     // batch that may never be sent. The clone starts from the folded state, so it sees exactly what
     // the real machine will see, in the same order.
-    const probe = this.brackets.clone();
-    for (const u of units)
-      for (const e of u.events) {
-        try {
-          probe.accept(e);
-        } catch (err) {
-          throw this.diagnoseBracket(err as Error);
-        }
-      }
+    this.validateUnits(units);
     // Set only after the WHOLE batch validated. Setting it per event would make a batch that failed
     // on its FIRST event count as "this process has fed something", which is the precise input that
     // turns the restart diagnosis off.
@@ -687,6 +693,31 @@ export class AguiEmitter<T> {
     this.committed([], turns);
 
     return { frames: frames.length, events };
+  }
+
+  private mapRecord(record: SourceRecord<T>): ReturnType<RecordMapper<T>> {
+    try {
+      return this.map(record.value);
+    } catch (error) {
+      throw refusedRecord(error, record.cursor, "A conversation record could not be converted to events.");
+    }
+  }
+
+  private validateUnits(units: readonly EmitUnit[]): void {
+    const probe = this.brackets.clone();
+    for (const unit of units) {
+      for (const event of unit.events) {
+        try {
+          probe.accept(event);
+        } catch (error) {
+          const diagnosed = this.diagnoseBracket(error as Error);
+          const reason = diagnosed instanceof AguiBracketStateLost ? "The open run state was lost before restart."
+            : (error instanceof AguiVocabularyError ? error.bracketReason : undefined) ?? "An event violated the run or message sequence.";
+          // A fresh mapping can mint different run IDs for the very same refusal.
+          throw refusedRecord(diagnosed, unit.recordCursor ?? unit.cursor, reason, JSON.stringify([reason, event.type]));
+        }
+      }
+    }
   }
 
   /**
@@ -880,22 +911,18 @@ export class AguiEmitter<T> {
     // Validated on a clone first, exactly as a mapped batch is. The refusal that matters here is a
     // message or tool call still open under this run: either terminal while something it opened is
     // unclosed is a protocol violation, and it must surface as one rather than be published.
-    // `before` is what the holder's `endOpen` hook answers: the compaction markers that end open attempts. The
-    // terminal is built here and is already what the policy would leave, so only `before` passes it.
+    // The holder's `endOpen` hook supplies the events that end open parts and compaction attempts.
+    // The terminal already passes the egress policy, so only `before` needs filtering.
     const events = [...applyAguiEgressPolicy(o.before ?? []), event];
-    const probe = this.brackets.clone();
-    try {
-      for (const e of events) probe.accept(e);
-    } catch (err) {
-      throw this.diagnoseBracket(err as Error);
-    }
+    const unit = { runId, events, cursor };
+    this.validateUnits([unit]);
     this.fedAnyEvent = true;
 
     const frames = packUnits({
       threadId: this.threadId,
       epoch: this.wal.epoch,
       firstSeq: this.wal.frontier.seq + 1,
-      units: [{ runId, events, cursor }],
+      units: [unit],
       measure: (f) => this.measure(f),
       limit: this.ep.maxPayload,
     });
@@ -1108,7 +1135,7 @@ export class AguiEmitter<T> {
    * known by its tool identity, and the run id is the only thing read from the result, which the
    * egress policy then drops as for any tool.
    */
-  private classifyToolEvents(events: readonly AguiEvent[], payloadCalls: Record<string, boolean>, runCalls: Set<string>): { raw: AguiEvent[]; payloadEvents: AguiEvent[] } {
+  private classifyRecord(cursor: string, events: readonly AguiEvent[], payloadCalls: Record<string, boolean>, runCalls: Set<string>): { raw: AguiEvent[]; payloadEvents: AguiEvent[] } {
     const raw: AguiEvent[] = [];
     const payloadEvents: AguiEvent[] = [];
     for (const event of events) {
@@ -1118,7 +1145,9 @@ export class AguiEmitter<T> {
         if (isCotalRunTool(event.toolCallName)) runCalls.add(event.toolCallId);
       }
       if (event.type !== AGUI_EVENT_TYPE.TOOL_CALL_ARGS && event.type !== AGUI_EVENT_TYPE.TOOL_CALL_RESULT) continue;
-      if (payloadCalls[event.toolCallId] === undefined) throw new Error(`tool payload ${event.toolCallId} has no persisted start classification`);
+      if (payloadCalls[event.toolCallId] === undefined)
+        throw refusedRecord(new Error(`tool payload ${event.toolCallId} has no persisted start classification`),
+          cursor, "A tool payload arrived without a classified tool call.", "unclassified tool call");
       if (payloadCalls[event.toolCallId] && this.payloadFrontier) payloadEvents.push(payloadToolView(event));
       if (event.type !== AGUI_EVENT_TYPE.TOOL_CALL_RESULT) continue;
       delete payloadCalls[event.toolCallId];
@@ -1423,9 +1452,10 @@ export class AguiEmitter<T> {
     );
   }
 
-  private halt(reason: AguiEmitterHalted["reason"], message: string, cause?: string): AguiEmitterHalted {
+  private halt(reason: AguiEmitterHalted["reason"], message: string, cause: string): AguiEmitterHalted {
     this.halted = new AguiEmitterHalted(reason, message);
-    if (cause !== undefined) haltCause.set(this.halted, cause);
+    const pending = this.wal.pending;
+    if (pending) haltRefusal.set(this.halted, { position: pending.sourceCursor, cause });
     return this.halted;
   }
 }

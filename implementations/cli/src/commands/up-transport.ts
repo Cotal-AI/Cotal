@@ -1,7 +1,7 @@
 import { createConnection } from "node:net";
 import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { CONTRACT_ARTIFACT_MAX_BYTES, MANAGER_START_PAYLOAD_FLOOR, isReachable, DEFAULT_SERVER, validateTlsMaterial, type BrokerTransport } from "@cotal-ai/core";
+import { CONTRACT_ARTIFACT_MAX_BYTES, MANAGER_START_PAYLOAD_FLOOR, isReachable, DEFAULT_SERVER, slowConnectWithin, validateTlsMaterial, type BrokerTransport } from "@cotal-ai/core";
 import {
   CommandFailure,
   brokerAddressForDisplay,
@@ -223,7 +223,7 @@ export async function liveListenerRequiresTls(server: string, timeoutMs = 2000):
     return undefined;
   }
   return await new Promise((res) => {
-    const sock = createConnection({ host, port });
+    const sock = createConnection({ host, port, ...slowConnectWithin(timeoutMs) });
     let buf = "";
     const done = (v: boolean | undefined) => {
       try { sock.destroy(); } catch { /* */ }

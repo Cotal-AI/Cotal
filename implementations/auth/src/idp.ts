@@ -29,7 +29,7 @@ import type { CryptoKey, JWTPayload, JWTVerifyGetKey } from "jose";
 import { assertValidOwnerToken, type UserAuthGrant } from "@cotal-ai/core";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import type { UserTokenIssuer } from "./issuer.js";
-import { CLOCK_TOLERANCE_SEC, USER_TOKEN_VIEWS, VIEW_REQUIRED_SCOPE, viewTtlCapSec, type UserTokenSession, type UserTokenTransferWriter, type UserTokenView } from "./token.js";
+import { CLOCK_TOLERANCE_SEC, USER_TOKEN_VIEWS, VIEW_REQUIRED_SCOPE, assertViewServesScope, viewTtlCapSec, type UserTokenSession, type UserTokenTransferWriter, type UserTokenView } from "./token.js";
 import { grantCommandLine } from "./grant-command.js";
 import type { ConnectLimiter } from "./connect-limit.js";
 
@@ -314,9 +314,11 @@ export function createIdpBridge(opts: CreateIdpBridgeOpts): IdpBridge {
       // shared with the operator grant command — the ledger's grant-time owner and the exchange-time
       // owner must be the same bytes or every grant silently misses.
       const owner = deriveOwnerForIdpSubject(opts.spaceSecret, opts.idp.issuer, sub);
+      opts.connectLimiter?.checkFence({ owner, actor: req.actor });
       const grant = await opts.authorizeActor(owner, req.actor);
       if (grant === null || typeof grant !== "object" || Array.isArray(grant))
         throw new Error("idp bridge: authorizeActor must return a grant object - anything else is a deny");
+      assertViewServesScope(req.view, grant.scope);
       opts.connectLimiter?.check({ owner, actor: req.actor });
       if (req.view === "manager-service")
         throw new Error('view "manager-service" is not a bearer profile; use the typed manager-service authority exchange');
@@ -373,6 +375,9 @@ export function createIdpBridge(opts: CreateIdpBridgeOpts): IdpBridge {
       // root check, so changing the proof classes that renew is one decision here.
       const credentialId = await opts.mintConnectCredential({
         owner, actor: req.actor, lifecycleUid: grant.lifecycleUid, interactive: true, renewal: dmProof === undefined,
+      }).catch(error => {
+        opts.connectLimiter?.rememberFence({ owner, actor: req.actor }, error);
+        throw error;
       });
       const token = await opts.issuer.issue({
         owner,

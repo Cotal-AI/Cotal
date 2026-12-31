@@ -135,6 +135,25 @@ function askRead(s: Space, uid: string, name: string, reason: AccessReason): voi
   want(s, asAgent(uid), "read", channel(name), reason);
 }
 
+function personaTagIsContent(): number {
+  const s = space();
+  const alice = member(s);
+  const uid = agent(s, alice);
+  const name = "team:persona";
+  rule(s, { who: { kind: "agent", tags: [name] }, action: "read", which: { kind: "channel", id: "persona.room" },
+    effect: "may", author: asPerson(alice), authorOwner: alice });
+  const query: AccessQuery = { subject: asAgent(uid), action: "read", object: channel("persona.room") };
+  const input = { ...inputOf(s), queries: [query] };
+  inner("without an access assignment the rule grants nothing", () => assert.equal(evaluateAccess(input)[0]?.reason, "ungranted"));
+  const agents = input.agents.map(record => loose(record, { tags: [name] }));
+  inner("a record carrying a persona tag is refused before it can match", () =>
+    assert.throws(() => evaluateAccess({ ...input, agents }), /expected the fields agentUid, owner, active and optionally startChain/));
+  tag(s, agentObject(uid), name, alice);
+  inner("with an access assignment of the same words the rule grants a read", () =>
+    assert.equal(evaluateAccess({ ...input, assignments: s.assignments })[0]?.reason, "granted"));
+  return 3;
+}
+
 function inputOf(s: Space): AccessInput {
   return loose({
     rules: s.rules, assignments: s.assignments, people: s.people, agents: [], grants: s.grants, queries: s.checks.map(c => c.query),
@@ -1059,10 +1078,18 @@ function reachFaults({ alice, ag1, good }: E10Base): Fault[] {
   const elsewhere = { people: [recorded(other)], agents: [theirs] };
   const aboutPerson = { ...copy, who: { kind: "person", id: alice } };
   const aboutTheirs: AccessRule = { ...copy, who: { kind: "agent", id: theirs.agentUid }, effect: "may" };
+  const personQuery: AccessQuery = { subject: asPerson(alice), action: "read", object: channel("k.secret") };
+  const theirsQuery: AccessQuery = { subject: asAgent(theirs.agentUid), action: "read", object: channel("k.secret") };
+  const heldSecret: AccessBaseGrant[] = [alice, other].map(principal => ({ source: "standing", principal: asPerson(principal), action: "read", which: { kind: "channel", id: "k.secret" } }));
+  const agentAuthored: AccessRule = { ...copy, which: { kind: "channel", id: "k.agent-author" }, author: asAgent(ag1) };
+  const agentQuery: AccessQuery = { subject: asAgent(ag1), action: "read", object: channel("k.agent-author") };
   return [
-    fault("rule: an owner-reach exact who naming a person", RULE, { rules: [aboutPerson] }, { rules: [{ ...aboutPerson, reach: "space" }] }),
-    fault("rule: an owner-reach exact who grant naming another owner's agent", RULE, { ...elsewhere, rules: [aboutTheirs] }, { ...elsewhere, rules: [{ ...aboutTheirs, reach: "space" }] }),
-    fault("rule: an agent author with space reach", RULE, { rules: [{ ...copy, author: asAgent(ag1), reach: "space" }] }, { rules: [{ ...copy, author: asAgent(ag1) }] }),
+    fault("rule: an owner-reach exact who naming a person", RULE, { rules: [aboutPerson], queries: [personQuery] }, { rules: [{ ...aboutPerson, reach: "space" }], queries: [personQuery] }, ["forbidden"]),
+    fault("rule: an owner-reach exact who grant naming another owner's agent", RULE,
+      { ...elsewhere, rules: [aboutTheirs], grants: heldSecret, queries: [theirsQuery] },
+      { ...elsewhere, rules: [{ ...aboutTheirs, reach: "space" }], grants: heldSecret, queries: [theirsQuery] }, ["granted"]),
+    fault("rule: an agent author with space reach", RULE, { rules: [{ ...agentAuthored, reach: "space" }], queries: [agentQuery] },
+      { rules: [agentAuthored], queries: [agentQuery] }, ["forbidden"]),
   ];
 }
 
@@ -1826,6 +1853,7 @@ pair("E5c", "a forbid that shares its value on both sides applies", () => nearMi
 cell("E6 a tag-selected grant skips a subject over which its author is forbidden access", () => settle(e6Skip(), 7));
 pair("E6", "the same grants without the forbidden access over their subjects apply", () => nearMiss(e6Skip(), e6Skip(false), 7, [1, 2, 6]));
 cell("E7 a tag is read only from the rule's authorOwner, or a current space owner when spaceOwnerTags is true", () => settle(e7Trust(), 12));
+cell("persona-tags A persona tag cannot satisfy an access rule's tag selector", personaTagIsContent);
 pair("E7a", "a subject tag written by the rule's authorOwner is read", () => nearMiss(e7Trust(), e7Trust("writer"), 12, [1]));
 pair("E7b", "without spaceOwnerTags the space owners' tags are not read", () => nearMiss(e7Trust(), e7Trust("flag"), 12, [4, 7]));
 pair("E7c", "a tag from a space owner who is still a member is read", () => nearMiss(e7Trust(), e7Trust("current"), 12, [6]));
@@ -2232,7 +2260,7 @@ cell("E39 a space owner's call forbid may carry spaceOwnerTags and reads a co-ow
 cell("E40 a call query names one command: a list is refused, and each command decides on its own", e40Cell);
 cell("E41 one contract for each endpoint instance, and a call grant names the endpoint it calls", e41Cell);
 
-const CELLS = 134;
+const CELLS = 135;
 const PER_LINE = 4;
 const MAX_LINE = 300;
 

@@ -76,6 +76,7 @@ export async function readSubmissionRecord(jsm: JetStreamManager, space: string,
   if (m.header?.get("KV-Operation")) return refuse("submission authority carries a deletion marker");
   return { value: JSON.parse(dec.decode(m.data)), revision: m.seq };
 }
+/** Reads a binding of this instance for the same caller generation, also one that an earlier process epoch accepted. */
 export async function readRunSubmission(args: {
   jsm: JetStreamManager; space: string; endpoint: string; caller: EpCaller; submissionId: string;
   instanceId: string; processEpoch: number;
@@ -85,7 +86,7 @@ export async function readRunSubmission(args: {
   if (!entry) return { ...base, state: "unbound", reason: "observation-time absence only; retain the original submission" };
   const b = runSubmissionSnapshot(entry.value);
   if (b.space !== args.space || b.endpoint !== args.endpoint || b.submissionId !== args.submissionId
-    || canonicalJson(b.caller) !== canonicalJson(args.caller) || b.instanceId !== args.instanceId || b.processEpoch !== args.processEpoch)
+    || canonicalJson(b.caller) !== canonicalJson(args.caller) || b.instanceId !== args.instanceId || b.processEpoch > args.processEpoch)
     return refuse("run submission belongs to another caller generation or manager incarnation");
   const bound = { ...base, runId: b.runId, fingerprint: b.fingerprint, callbackDeadline: b.callbackDeadline };
   let admitted;
@@ -93,7 +94,8 @@ export async function readRunSubmission(args: {
   catch { return { ...bound, state: "indeterminate", reason: "the original admission could not be read" }; }
   if (!admitted) return { ...bound, state: "binding-only", reason: "reconcile-held; no later callback may repair; admission absence is observation-time only" };
   if (contractDigest(admissionSnapshot(admitted.value)) !== b.admissionDigest) return refuse("run submission admission diverges from its immutable snapshot");
-  return { ...bound, state: "admitted" };
+  if (b.processEpoch === args.processEpoch) return { ...bound, state: "admitted" };
+  return { ...bound, state: "admitted", reason: "an earlier epoch of this manager accepted the submission; it is not known whether its run started or can still start" };
 }
 
 /** A keyed request's two windows, each read on its own clock in the process that binds.
@@ -151,7 +153,10 @@ export async function bindAndAdmitRunSubmission(args: {
     const prior = runSubmissionSnapshot(found.value);
     if (prior.fingerprint !== binding.fingerprint) throw new EpEnvelopeError("conflict", "submission id is already bound to another semantic fingerprint");
     // Even exact bytes after a lost binding-create reply do not prove THIS callback won.
-    return { winner: false, view: await beforeDeadline(deadline, read) };
+    const view = await beforeDeadline(deadline, read);
+    if (prior.processEpoch !== binding.processEpoch)
+      return refuse("an earlier epoch of this manager accepted this submission, and it is not started again; run-submission-status reads it");
+    return { winner: false, view };
   }
   for (let attempt = 0; attempt < 3; attempt++) {
     if (args.assertCurrent) await beforeDeadline(deadline, args.assertCurrent);

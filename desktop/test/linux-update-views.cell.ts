@@ -1,14 +1,13 @@
-// The Linux update views the Rust readers made, read by the window's own parser and renderer. CI runs this file right after
+// The Linux update views the Rust readers made, read by the window's own parser and said on its update row. CI runs this file right after
 // the cargo test linux_update_view_cases::views_for_the_window has written COTAL_LINUX_VIEWS_OUT in the same job; it is not
 // part of `pnpm test`, because it needs that file.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
-import { linuxResolveAction, parseAppUpdate, renderAppUpdate, type AppUpdate } from "../src/app-update";
-const { JSDOM } = createRequire(import.meta.url)("jsdom");
+import { parseAppUpdate, type AppUpdate } from "../src/app-update";
+import { updateView, type UpdateView } from "../src/updates-view";
 
-interface ViewCase { case: string; expect: "rejected" | { phase: string; reason: string | null; unresolved?: true }; action: boolean; view: unknown }
+interface ViewCase { case: string; expect: "rejected" | { phase: string; reason: string | null; installPause?: AppUpdate["installPause"]; action?: string; text?: string }; action: boolean; view: unknown }
 interface Contract { sentences: Record<string, string>; failureSentences: Record<string, string | null>; unsupportedSentences: Record<string, string>; pausedSentences: Record<string, string> }
 
 const out = process.env.COTAL_LINUX_VIEWS_OUT;
@@ -32,13 +31,12 @@ function expectedSentence(phase: string, reason: string | null, paused: string |
   return fixed(contract.sentences[phase], `sentences.${phase}`);
 }
 
-function rendered(state: AppUpdate): string {
-  const dom = new JSDOM('<p aria-live="polite"></p>');
-  try {
-    const node = dom.window.document.querySelector("p")!;
-    renderAppUpdate(node, state, true, false, "linux");
-    return node.textContent ?? "";
-  } finally { dom.window.close(); }
+/** The whole update row for this view, as the window works it out. */
+function row(app: AppUpdate): UpdateView {
+  return updateView({
+    updates: { app, auto: true, policy: app.policy, checking: false, finished: false, noService: false, slow: false }, facts: { platform: "linux", arch: "x64", version: "0.200.0", hidden: false },
+    service: { phase: "ready", reading: 1, overdue: false }, busy: false,
+  });
 }
 
 const accepted = doc.cases.filter(entry => entry.expect !== "rejected").length;
@@ -54,6 +52,7 @@ test("the views file holds every case the Rust side made", () => {
   assert.equal(doc.kind, "cotal-linux-update-views");
   assert.ok(doc.count > 0);
   assert.equal(doc.cases.length, doc.count);
+  assert.equal(doc.cases.filter(entry => entry.case.startsWith("administrator action:")).length, 8);
 });
 
 for (const { case: name, expect, action, view } of doc.cases) {
@@ -66,9 +65,15 @@ for (const { case: name, expect, action, view } of doc.cases) {
     assert.ok(parsed, `the window accepts ${JSON.stringify(view)}`);
     assert.equal(parsed.phase, expect.phase);
     assert.equal(parsed.reason, expect.reason ?? undefined);
-    assert.equal(parsed.unresolved, expect.unresolved);
-    compare(rendered(parsed), expectedSentence(expect.phase, expect.reason, expect.unresolved === true ? parsed.policy ?? "unknown" : undefined));
-    assert.equal(linuxResolveAction(parsed) !== undefined, action, action ? "the window offers the administrator install" : "the window offers no administrator install");
+    const shown = row(parsed);
+    assert.equal(shown.state, expect.phase, "the row shows the phase it was given");
+    assert.equal(parsed.installPause, expect.installPause);
+    const paused = expect.installPause === "paused";
+    const phase = expect.installPause === "running" && expect.phase !== "installing" ? "unconfirmed" : expect.phase;
+    const expectedText = expect.text ?? expectedSentence(phase, expect.reason, paused ? parsed.policy ?? "unknown" : undefined);
+    compare(shown.summary, expect.installPause === "unknown" ? `${expectedText} Cotal couldn’t read whether installs are paused.` : expectedText);
+    assert.equal(shown.action?.step === "resolve", action, action ? "the window offers the administrator install" : "the window offers no administrator install");
+    if (expect.action) assert.equal(shown.action?.step, expect.action);
   });
 }
 

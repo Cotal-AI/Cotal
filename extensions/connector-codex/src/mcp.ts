@@ -31,14 +31,13 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest, type ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
-import { cotalToolSpecs, DOCS_VERSION, type CotalToolInput, type MeshAgent, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
+import { currentToolConfig, cotalToolSpecs, DOCS_VERSION, type CotalToolInput, type MeshAgent, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
+import { MCP_SERVER_NAME } from "./mcp-config.js";
 
 type RegisteredToolHandle = ReturnType<McpServer["registerTool"]>;
 
-/** The env var the codex child reads the bearer token from (`mcp_servers.cotal.bearer_token_env_var`). */
-export const MCP_TOKEN_ENV = "COTAL_MCP_TOKEN";
-/** The MCP server name, and therefore the `mcp_servers.<name>` config prefix. */
-export const MCP_SERVER_NAME = "cotal";
+export { MCP_TOKEN_ENV, MCP_SERVER_NAME } from "./mcp-config.js";
+
 /** The path the endpoint answers on. */
 const MCP_PATH = "/mcp";
 /** Concurrent MCP sessions to keep. One live app-server needs exactly one; the cap only bounds
@@ -67,7 +66,9 @@ export interface DelegatedToolSpec {
 export interface McpToolDelegate {
   version: string;
   tools: readonly DelegatedToolSpec[];
-  run(name: string, args: Record<string, unknown>): Promise<ToolResult>;
+  watchTools?(onChange: () => void): () => void;
+  /** `signal` aborts when the caller cancels. */
+  run(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult>;
 }
 
 export interface DelegatedCotalMcpEndpoint extends CotalMcpEndpoint {
@@ -79,10 +80,12 @@ export interface DelegatedCotalMcpEndpoint extends CotalMcpEndpoint {
 }
 
 const CODEX_INBOX_DESCRIPTION =
-  "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic " +
-  "stays queued; in focus mode, normal channel recall is also shown read-only. With peek, " +
-  "also shows the queued automatic messages without clearing anything; they still arrive " +
-  "at the end of your turn.";
+  "Pull and clear quiet-channel ambient waiting for you. In a turn that a person started, this also " +
+  "returns the queued automatic messages and clears the ones it returned; in any other turn, " +
+  "connector-managed automatic traffic stays queued. In focus mode, normal channel recall is also " +
+  "shown read-only. With peek, also shows the queued automatic messages without clearing anything; " +
+  "they still arrive at the end of your turn, except one you answer with cotal_dm and its message_id " +
+  "as replyTo.";
 
 function toMcpContent(r: ToolResult) {
   const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text" as const, text: r.text }];
@@ -101,23 +104,32 @@ function unboundThreadResult(thread: string | undefined): ToolResult {
   };
 }
 
-/** Build a delegating tool surface backed by a single {@link MeshAgent}. */
-export function buildCodexMcpDelegate(agent: MeshAgent, config: AgentConfig): McpToolDelegate {
-  const specs = cotalToolSpecs(config, "codex");
-  const byName = new Map(specs.map((spec) => [spec.name, spec]));
-  const tools: DelegatedToolSpec[] = specs.map((spec) =>
+/** Build a delegating tool surface backed by a single {@link MeshAgent}. While a turn runs that the connector did
+ *  not start, `personsTurn` returns the signal that aborts when it ends. */
+export function buildCodexMcpDelegate(agent: MeshAgent, config: AgentConfig, personsTurn = (): AbortSignal | undefined => undefined): McpToolDelegate {
+  const visible = () => cotalToolSpecs(currentToolConfig(agent, config), "codex");
+  const byName = new Map(cotalToolSpecs({ ...config, liveRightsAsk: true }, "codex", undefined, undefined, undefined, undefined, true).map((spec) => [spec.name, spec]));
+  const tools = () => visible().map((spec): DelegatedToolSpec =>
     spec.name === "cotal_inbox"
       ? { name: spec.name, title: spec.title, description: CODEX_INBOX_DESCRIPTION, schema: spec.schema }
       : { name: spec.name, title: spec.title, description: spec.description, schema: spec.schema, annotations: spec.annotations },
   );
   return {
     version: DOCS_VERSION,
-    tools,
-    async run(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+    get tools() { return tools(); },
+    watchTools(onChange) {
+      agent.on("capabilities-changed", onChange);
+      return () => agent.off("capabilities-changed", onChange);
+    },
+    async run(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult> {
       const spec = byName.get(name);
       if (!spec) return { isError: true, text: `unknown Cotal tool: ${name}` };
-      const input = name === "cotal_inbox" ? { peek: (args as { peek?: boolean }).peek, scope: "pull-only" } : args;
-      return await spec.run(agent, config, input);
+      if (name !== "cotal_inbox") return await spec.run(agent, config, args, { signal });
+      // The connector hands nothing into a person's turn, so there the agent takes what waits by reading it. A read
+      // that outlives the turn clears nothing, because its reply reaches nobody and the next turn brings what waits.
+      const turn = personsTurn();
+      const ends = [signal, turn].filter((s) => s !== undefined);
+      return await spec.run(agent, config, { ...args, scope: turn ? undefined : "pull-only" }, { signal: AbortSignal.any(ends) });
     },
   };
 }
@@ -147,6 +159,21 @@ type LiveMcpSession = {
   server: McpServer;
   tools: Map<string, RegisteredToolHandle>;
 };
+
+function reconcileTools(sessions: Iterable<LiveMcpSession>, specs: readonly DelegatedToolSpec[], register: (server: McpServer, spec: DelegatedToolSpec) => RegisteredToolHandle): void {
+  const nextNames = new Set(specs.map((spec) => spec.name));
+  for (const session of sessions) {
+    for (const [name, handle] of session.tools) {
+      if (!nextNames.has(name)) {
+        handle.remove();
+        session.tools.delete(name);
+      }
+    }
+    for (const spec of specs) {
+      if (!session.tools.has(spec.name)) session.tools.set(spec.name, register(session.server, spec));
+    }
+  }
+}
 
 async function readJsonBody(req: IncomingMessage, res: ServerResponse): Promise<{ ok: true; body: unknown } | { ok: false }> {
   if (req.method !== "POST") return { ok: true, body: undefined };
@@ -195,13 +222,13 @@ export async function startDelegatedCotalMcp(
     for (const wake of waiters) wake();
   };
 
-  const invoke = async (name: string, args: Record<string, unknown>, meta: Record<string, unknown> | undefined) => {
+  const invoke = async (name: string, args: Record<string, unknown>, meta: Record<string, unknown> | undefined, signal: AbortSignal) => {
     while (gate) await gate;
     const thread = boundThread();
     if (!thread || meta?.threadId !== thread) return toMcpContent(unboundThreadResult(thread));
     inFlight++;
     try {
-      return toMcpContent(await delegate.run(name, args));
+      return toMcpContent(await delegate.run(name, args, signal));
     } finally {
       inFlight--;
       notifyDrain();
@@ -212,7 +239,7 @@ export async function startDelegatedCotalMcp(
     server.registerTool(
       spec.name,
       { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
-      async (args: Record<string, unknown>, extra) => invoke(spec.name, args, extra._meta),
+      async (args: Record<string, unknown>, extra) => invoke(spec.name, args, extra._meta, extra.signal),
     );
 
   const buildSession = (): { server: McpServer; tools: Map<string, RegisteredToolHandle> } => {
@@ -223,6 +250,8 @@ export async function startDelegatedCotalMcp(
   };
 
   const sessions = new Map<string, LiveMcpSession>();
+  const refresh = () => reconcileTools(sessions.values(), delegate.tools, registerSpec);
+  let stopWatching = delegate.watchTools?.(refresh);
   const drop = (id: string): void => {
     const s = sessions.get(id);
     if (!s) return;
@@ -300,23 +329,13 @@ export async function startDelegatedCotalMcp(
       };
     },
     setDelegate(next: McpToolDelegate): void {
+      stopWatching?.();
       delegate = next;
-      const nextNames = new Set(next.tools.map((spec) => spec.name));
-      for (const session of sessions.values()) {
-        for (const [name, handle] of [...session.tools.entries()]) {
-          if (!nextNames.has(name)) {
-            handle.remove();
-            session.tools.delete(name);
-          }
-        }
-        for (const spec of next.tools) {
-          if (!session.tools.has(spec.name)) {
-            session.tools.set(spec.name, registerSpec(session.server, spec));
-          }
-        }
-      }
+      stopWatching = delegate.watchTools?.(refresh);
+      refresh();
     },
     async close(): Promise<void> {
+      stopWatching?.();
       for (const id of [...sessions.keys()]) drop(id);
       await new Promise<void>((res) => http.close(() => res()));
     },

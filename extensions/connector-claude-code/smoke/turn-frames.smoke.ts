@@ -4,13 +4,14 @@
  * The MeshAgent buffers pulled turns (graded in connector-core's `turn-intake` smoke); what THIS
  * suite grades is the claude-code adapter's delivery discipline around them:
  *
- *   1. An injectable frame (`UserPromptSubmit`, `SessionStart`) carries the pending turn as
+ *   1. An injectable frame (`UserPromptSubmit`, `SessionStart` in an open turn) carries the pending turn as
  *      context, and the surface COMMITS ONLY ON THE FRAME'S DELIVERY VERDICT — the same
  *      format-then-verdict rail peer messages ride. An undelivered reply re-surfaces the turn on
  *      the next frame instead of arming a `done` for work the model never saw.
  *   2. Once delivered, the coming `Stop` auto-yields `done` through the presence funnel.
  *   3. `PreToolUse`, `Notification` and `Stop` never surface an ordinary run turn.
- *   4. A turn that ends on `StopFailure` yields `blocked` with claude's error as the note, never `done`.
+ *   4. A turn that ends on `StopFailure` yields `blocked`, never `done`. The note and the presence condition name
+ *      claude's kind of error and hold none of its text.
  *
  * No broker and no relay process: the shipped handle + onReply are driven directly with
  * synthesized frames over a scripted endpoint. Run: pnpm smoke:claude-turn-frames
@@ -37,11 +38,12 @@ const cfg: AgentConfig = {
 
 const yields: Record<string, unknown>[] = [];
 const conditions: unknown[] = [];
+const statuses: { status: string; activity?: string }[] = [];
 let pending = [{ goalId: "g1", payload: JSON.stringify({ run: "r1", step: "/turn#0", context: "fix the flaky test", noticeIds: [] }), acceptedAt: Date.now(), deadlineAt: Date.now() + 300_000 }];
 const agent = new MeshAgent(cfg);
 (agent as unknown as { ep: unknown }).ep = {
   principal: { owner: "local", actor: "seat" },
-  setStatus: async () => {},
+  setStatus: async (status: string, activity?: string) => { statuses.push({ status, activity }); },
   noteActivity() {},
   setActivity: async () => {},
   setAttention: async () => {},
@@ -97,29 +99,56 @@ console.log("3 — tool and notification frames leave ordinary run turns pending
   check("PreToolUse and Notification return no turn context",
     contextOf(pre) === "" && contextOf(note) === "", { pre, note });
   check("the turn is still waiting for an injectable frame", agent.peekPendingTurns()?.goalIds[0] === "g2");
+  check("a waiting seat's activity is the pending tool's name", statuses.at(-1)?.status === "waiting" && statuses.at(-1)?.activity === "Bash", statuses.at(-1));
+  const kinds: [string, string][] = [["permission_prompt", "permission"], ["agent_needs_input", "input"], ["elicitation_dialog", "input"]];
+  for (const [type, kind] of kinds) {
+    const fresh = createClaudeHandle();
+    await fresh.handle(agent, { hook_event_name: "Notification", notification_type: type, message: "private-canary touch /private-canary/key" });
+    check(`with no pending tool, ${type} reads ${kind} and carries none of the notification's text`,
+      statuses.at(-1)?.status === "waiting" && statuses.at(-1)?.activity === kind, statuses.at(-1));
+  }
+  check("a permission prompt and a wait for input publish a condition each, with none of the notification's text",
+    JSON.stringify(conditions.filter((c) => c !== null).map((c) => (c as { code?: string }).code)) === '["approval","input"]' && !JSON.stringify(conditions).includes("private-canary"), conditions);
   const boot = frame("SessionStart");
   const r = await claude.handle(agent, boot);
   claude.onReply(boot, true);
-  check("SessionStart is an injectable frame too", contextOf(r).includes("next task") && agent.peekPendingTurns() === undefined, contextOf(r).slice(0, 120));
+  check("SessionStart in an open turn is an injectable frame too", contextOf(r).includes("next task") && agent.peekPendingTurns() === undefined, contextOf(r).slice(0, 120));
 }
 
-console.log("4 — a turn that ends on StopFailure yields blocked with claude's error, never done");
+console.log("4 — a turn that ends on StopFailure yields blocked with claude's kind of error, never done");
 {
   pending = [{ goalId: "g3", payload: JSON.stringify({ run: "r1", step: "/turn#2", context: "carry out this task with gpt sol 6.1", noticeIds: [] }), acceptedAt: Date.now(), deadlineAt: Date.now() + 300_000 }];
   await (agent as unknown as { pollTurns(): Promise<void> }).pollTurns();
+  // A session that only starts has no turn that could end, so the run's turn waits for its first prompt.
+  const started = createClaudeHandle(), start = frame("SessionStart");
+  const shown = contextOf(await started.handle(agent, start));
+  started.onReply(start, true);
+  check("SessionStart outside a turn leaves the run's turn for the first prompt", !shown.includes("carry out this task") && agent.peekPendingTurns()?.goalIds[0] === "g3", shown.slice(0, 120));
   const ev = frame("UserPromptSubmit");
   await claude.handle(agent, ev);
   claude.onReply(ev, true);
-  // What claude 2.1.340 sends for a model its API does not serve: the error text rides
-  // `last_assistant_message`, and the payload carries no `error_details`.
-  const text = "There's an issue with the selected model (gpt sol 6.1). It may not exist or you may not have access to it. Run --model to pick a different model.";
-  await claude.handle(agent, { hook_event_name: "StopFailure", transcript_path: "/tmp/none.jsonl", error: "model_not_found", last_assistant_message: text });
+  // Claude 2.1.358 repeats the provider's whole answer in `last_assistant_message`.
+  const text = 'API Error: 401 {"error":"key sk-made-up-4f1c of ada@example.com refused at gateway.example.internal:8443","prompt":"tell nobody about the merger"}';
+  await claude.handle(agent, { hook_event_name: "StopFailure", transcript_path: "/tmp/none.jsonl", error: "authentication_failed", error_details: text, last_assistant_message: text });
   await tick();
   const failed = yields.find((y) => y.goalId === "g3");
   check("StopFailure yields blocked for the surfaced turn, not done", failed?.status === "blocked", JSON.stringify(yields));
-  check("...with claude's error code and text as its note", typeof failed?.note === "string" && failed.note.includes("model_not_found") && failed.note.includes(text), failed);
+  check("...with claude's error code and our sentence as its note", failed?.note === "authentication_failed: The model provider refused the sign-in (401).", failed);
   const condition = conditions.at(-1) as { code?: string; source?: string; message?: string } | undefined;
-  check("...and presence carries the same text in a model condition", condition?.code === "model" && condition.source === "model_not_found" && condition.message === text, conditions);
+  check("...and presence carries the same in an auth condition", condition?.code === "auth" && condition.source === "authentication_failed" && condition.message === "The model provider refused the sign-in (401).", conditions);
+  const published = JSON.stringify({ yields, conditions, statuses });
+  check("...and neither holds a word of the provider's answer", ["sk-made-up", "ada@example.com", "gateway.example", "8443", "merger"].every((word) => !published.includes(word)), published);
+  // Claude 2.1.358 names a refusal with 402 `unknown` and gives the status only in its sentence.
+  const shownFor = async (sentence: string): Promise<string> => {
+    await claude.handle(agent, frame("UserPromptSubmit"));
+    await claude.handle(agent, { hook_event_name: "StopFailure", transcript_path: "/tmp/none.jsonl", error: "unknown", last_assistant_message: sentence });
+    const { code, message } = conditions.at(-1) as { code?: string; message?: string };
+    return `${code}: ${message}`;
+  };
+  const unpaid = await shownFor("API Error: 402 account 4711 of ada@example.com has no credit");
+  check("a refusal Claude calls unknown is named by the HTTP status in its sentence", unpaid === "billing: The quota is used up or a payment is due (402).", unpaid);
+  const unnamed = await shownFor("The gateway said 402");
+  check("...and a sentence without that status stays a plain failure", unnamed === "failed: The turn failed.", unnamed);
 }
 
 // A turn end settled after its hook was answered, as a linked conversation's is. A fault while it
@@ -159,7 +188,7 @@ console.log("4 — a turn that ends on StopFailure yields blocked with claude's 
   rmSync(dir, { recursive: true, force: true });
 }
 
-const EXPECTED_CELLS = 14;
+const EXPECTED_CELLS = 23;
 const ran = pass + fail;
 console.log(`\nturn-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

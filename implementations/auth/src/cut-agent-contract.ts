@@ -94,7 +94,7 @@ export type CutPendingDetail = {
   readonly kind: typeof CUT_DETAIL_KINDS.cutPending;
   readonly ruleId: string;
   readonly revision: string;
-  readonly waiting: readonly ("eviction" | "consumer" | "purge" | "earlier-narrowing")[];
+  readonly waiting: readonly ("eviction" | "consumer" | "purge" | "decision" | "earlier-narrowing")[];
   readonly targetMissed: boolean;
 };
 

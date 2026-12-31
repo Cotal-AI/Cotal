@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][ValidateSet('inspect','disable','enable','start','census','end','held','recover')][string]$Action)
+param([Parameter(Mandatory=$true)][ValidateSet('inspect','disable','enable','start','census','end','held','watch','recover')][string]$Action)
 function Write-SetupStep([string]$Step) {
   try {
     $elapsed=[long]([DateTime]::UtcNow-[Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()).TotalMilliseconds
@@ -16,7 +16,9 @@ Write-SetupStep 'start'
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $root = [IO.Path]::GetFullPath($env:COTAL_SETUP_ROOT).TrimEnd('\')
-$statePath = Join-Path $env:LOCALAPPDATA 'CotalSetup\service-update.json'
+# No command may run before its module is loaded below. PowerShell looks for it in every module of the computer first, which took 15 to
+# 23 seconds on computers with many modules when the app started this.
+$statePath = [IO.Path]::Combine($env:LOCALAPPDATA,'CotalSetup\service-update.json')
 Write-SetupStep 'identity-read'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $name = "cotal-daemon-$sid"
@@ -26,6 +28,20 @@ function File-Digest([string]$Path) {
   $algorithm=[Security.Cryptography.SHA256]::Create()
   try { return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
   finally { $algorithm.Dispose(); $stream.Dispose() }
+}
+function Get-TaskUser($task) {
+  Write-SetupStep 'principal-read'
+  $user = $task.Definition.Principal.UserId
+  if ($user -match '^S-1-') { return $user }
+  return ([Security.Principal.NTAccount]::new($user)).Translate([Security.Principal.SecurityIdentifier]).Value
+}
+# This installation's own service whose record is gone, for example because Cotal's data folder was deleted. Setup pauses it for
+# the copy like a recorded one, and the app gives it its record back.
+function Get-UnrecordedTask($task) {
+  $actions = $task.Definition.Actions
+  $principal = $task.Definition.Principal
+  if ($actions.Count -ne 1 -or $actions.Item(1).Arguments -cne '--daemon' -or (Get-TaskUser $task) -cne $sid -or $principal.LogonType -ne 3 -or $principal.RunLevel -ne 0) { throw 'A scheduled task with the name of the Cotal service does something else. Remove it in Task Scheduler, then run setup again.' }
+  return @{ task=$task; receipt=$null; receiptDigest='unrecorded' }
 }
 function Get-OwnedTask {
   $receiptPath = Join-Path $env:LOCALAPPDATA 'Cotal\daemon\service-unit.json'
@@ -54,24 +70,22 @@ function Get-OwnedTask {
       return @{foreign=$true;task=$tasks[0]}
     }
   }
-  if (!(Test-Path -LiteralPath $receiptPath)) {
-    if ($tasks.Count -ne 0) { throw 'An application task exists without its installation receipt.' }
-    return $null
-  }
+  $recorded = Test-Path -LiteralPath $receiptPath
+  if (!$recorded -and $tasks.Count -eq 0) { return $null }
+  if (!$recorded) { return Get-UnrecordedTask $tasks[0] }
   Write-SetupStep 'receipt-read'
   $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
   $source = Join-Path $env:LOCALAPPDATA 'Cotal\daemon\service-task.xml'
   if ($receipt.v -ne 1 -or $receipt.mechanism -cne 'scheduled-task' -or $receipt.unit -cne $name -or $receipt.unitPath -cne $source -or $receipt.daemonHome) { throw 'The service receipt does not name this user and default daemon.' }
   if ((File-Digest $source) -cne $receipt.unitSha256) { throw 'The recorded task source changed.' }
-  if ($tasks.Count -ne 1) { throw 'The recorded scheduled task is missing or ambiguous.' }
+  # Someone deleted the task and its record stayed. There is no service to pause, and the app's Start adds the task back.
+  if ($tasks.Count -eq 0) { return $null }
   Write-SetupStep 'source-read'
   [xml]$xml = Get-Content -Raw -LiteralPath $source
   $task = $tasks[0]
   $actions = $task.Definition.Actions
   $principal = $task.Definition.Principal
-  $user = $principal.UserId
-  Write-SetupStep 'principal-read'
-  if ($user -notmatch '^S-1-') { $user = ([Security.Principal.NTAccount]::new($user)).Translate([Security.Principal.SecurityIdentifier]).Value }
+  $user = Get-TaskUser $task
   if ($actions.Count -ne 1 -or $actions.Item(1).Path -cne [string]$xml.Task.Actions.Exec.Command -or $actions.Item(1).Arguments -cne [string]$xml.Task.Actions.Exec.Arguments -or $actions.Item(1).WorkingDirectory -cne [string]$xml.Task.Actions.Exec.WorkingDirectory -or $user -cne $sid -or $principal.LogonType -ne 3 -or $principal.RunLevel -ne 0) { throw 'The registered task no longer matches the owned definition.' }
   if (![string]::Equals($actions.Item(1).Path,(Join-Path $root 'cotal-desktop.exe'),[StringComparison]::OrdinalIgnoreCase) -or $actions.Item(1).Arguments -cne '--daemon') { throw 'The service belongs to another installation.' }
   return @{ task=$task; receipt=$receipt; receiptDigest=(File-Digest $receiptPath) }
@@ -443,13 +457,37 @@ public static class HeldFiles {
     '{"installed":false}'; Write-SetupStep 'return'; exit 0
   }
   $task = $owned.task
+  # What the service's launcher and everything it started have used so far. While nobody answers yet, setup compares two looks: a service
+  # that starts slowly uses the processor or the disk, and one that ended has no launcher any more.
+  if ($Action -eq 'watch') {
+    $desktop=Join-Path $root 'cotal-desktop.exe'
+    $rows=@(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate,KernelModeTime,UserModeTime,ReadTransferCount,WriteTransferCount)
+    $launcher=@($rows | Where-Object { $_.ExecutablePath -and [string]::Equals($_.ExecutablePath,$desktop,[StringComparison]::OrdinalIgnoreCase) -and [string]$_.CommandLine -match '(^|\s)--daemon(\s|$)' } | Sort-Object CreationDate -Descending | Select-Object -First 1)
+    $run=$null; $cpu=[long]0; $bytes=[long]0
+    if ($launcher.Count -eq 1) {
+      $run="$($launcher[0].ProcessId)-$($launcher[0].CreationDate.ToUniversalTime().ToString('o'))"
+      $tree=[Collections.Generic.HashSet[int]]::new()
+      $null=$tree.Add([int]$launcher[0].ProcessId)
+      do {
+        $changed=$false
+        foreach($row in $rows) { if ($tree.Contains([int]$row.ParentProcessId) -and $tree.Add([int]$row.ProcessId)) { $changed=$true } }
+      } while($changed)
+      foreach($row in $rows) { if ($tree.Contains([int]$row.ProcessId)) { $cpu+=[long](($row.KernelModeTime+$row.UserModeTime)/10000); $bytes+=[long]($row.ReadTransferCount+$row.WriteTransferCount) } }
+    }
+    ConvertTo-Json -InputObject @{ instances=[int]$task.GetInstances(0).Count; run=$run; cpuMs=$cpu; bytes=$bytes } -Compress
+    Write-SetupStep 'return'; exit 0
+  }
   Write-SetupStep 'task-action'
   switch ($Action) {
     'disable' { $task.Enabled = $false; if ($task.Enabled) { throw 'The owned task did not become disabled.' } }
     'enable' { $task.Enabled = $true; if (!$task.Enabled) { throw 'The owned task did not become enabled.' } }
     'start' { if (!$task.Enabled) { throw 'The owned task is disabled.' }; if ($task.GetInstances(0).Count -eq 0) { $null = $task.Run($null) } }
   }
-  ConvertTo-Json -InputObject @{ installed=$true; enabled=[bool]$task.Enabled; instances=[int]$task.GetInstances(0).Count; receiptDigest=$owned.receiptDigest; unit=$name } -Compress
+  # Task Scheduler gives the service what is saved for this account, and this person's own value goes before the computer's. Empty where
+  # neither names a folder, and null where that can't be read.
+  $settings=$null
+  try { $settings=[string]@('User','Machine' | ForEach-Object { [Environment]::GetEnvironmentVariable('XDG_CONFIG_HOME',$_) } | Where-Object { $_ })[0] } catch { }
+  ConvertTo-Json -InputObject @{ installed=$true; enabled=[bool]$task.Enabled; instances=[int]$task.GetInstances(0).Count; receiptDigest=$owned.receiptDigest; unit=$name; settings=$settings } -Compress
 } catch {
   Write-SetupStep 'error'
   $message=$_.Exception.Message -replace '[\r\n\x00-\x1f]',' '

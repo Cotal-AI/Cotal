@@ -31,9 +31,10 @@ function pinClosure(repo: string): Map<string, Pinned> {
         if (name.startsWith("@cotal-ai/") || platformPackage.test(name)) continue;
         const found = locate(dir, name);
         if (!found) { if (field === "dependencies") missing.push(`${name} (needed by ${String(manifest.name)})`); continue; }
-        const version = (JSON.parse(readFileSync(join(found, "package.json"), "utf8")) as { version: string }).version;
-        if (pinned.has(`${name}@${version}`)) continue;
-        pinned.set(`${name}@${version}`, { version, dir: found, manifest: {} });
+        // An aliased dependency (`npm:<package>@<version>`) is requested under the package's own name.
+        const { name: served, version } = JSON.parse(readFileSync(join(found, "package.json"), "utf8")) as { name: string; version: string };
+        if (pinned.has(`${served}@${version}`)) continue;
+        pinned.set(`${served}@${version}`, { version, dir: found, manifest: {} });
         visit(found);
       }
     }

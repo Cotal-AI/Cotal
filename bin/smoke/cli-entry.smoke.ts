@@ -511,6 +511,22 @@ const envelopes = (r: Run) => {
     refusedJson(`cotal ${argv.join(" ")} --json is refused`, r, /^Unknown option '--(yes|bogus)'$/);
     check(`  as one USAGE_INVALID envelope`, envelopes(r).length === 1 && envelopes(r)[0]?.error?.code === "USAGE_INVALID", shown(r));
   }
+  // A refusal carries the command that was typed.
+  for (const [command, ...argv] of [["doctor", "doctor", "--fix"], ["doctor", "doctor", "\u2013fix"], ["doctor", "doctor", "\u2013fix=false"], ["doctor auth", "doctor", "\u2013fix", "auth"], ["doctor", "doctor", "bogus"], ["doctor", "doctor", "bogus", "--bogus"], ["doctor", "--no-color", "doctor", "bogus"],
+    ["doctor auth", "doctor", "auth", "extra"], ["doctor auth", "doctor", "auth", "--bogus"], ["doctor auth", "doctor", "auth", "\u2013fix"]]) {
+    const r = cotal([...argv, "--json"], undefined, noSeed);
+    check(`cotal ${argv.join(" ")} --json is one USAGE_INVALID envelope of ${command}`, r.status === 1 && envelopes(r).length === 1 && envelopes(r)[0]?.error?.code === "USAGE_INVALID" && envelopes(r)[0]?.command === command, shown(r));
+  }
+  // Both forms run the same check, so they give the same report, under one name.
+  const checks = [["doctor"], ["doctor", "auth"]].map((argv) => cotal([...argv, "--json"], undefined, noSeed));
+  check("`cotal doctor` and `cotal doctor auth` without a local space give the same report",
+    checks.every((r) => {
+      const [report] = envelopes(r);
+      return r.status === 4 && r.stderr === "" && envelopes(r).length === 1 && report?.command === "doctor auth" && report.outcome === "partial" && report.completeness === "not-checked" && report.error?.code === "OPERATION_PARTIAL"
+        && report.result?.credentialScope === "not-established" && report.result.space === null && report.result.repair?.requested === false && / in a space's root folder; /.test(report.error.remedy ?? "");
+    }) && new Set(checks.map((r) => r.stdout.replaceAll(String(envelopes(r)[0]?.result?.root), "<root>"))).size === 1, checks.map(shown));
+  const unknown = cotal(["doctor", "--space", "no-such-space", "--json"], undefined, noSeed);
+  check("a check that refuses carries the command that was typed too", unknown.status === 2 && envelopes(unknown).length === 1 && envelopes(unknown)[0]?.error?.code === "AUTH_REQUIRED" && envelopes(unknown)[0]?.command === "doctor", shown(unknown));
   const extra = cotal(["version", "-j", "extra"]);
   refusedJson("an unexpected argument under -j is refused", extra, /Unexpected argument 'extra'/);
   check("an unexpected argument under -j is a USAGE_INVALID envelope", envelopes(extra)[0]?.error?.code === "USAGE_INVALID", shown(extra));
@@ -1262,6 +1278,12 @@ require('node:module').syncBuiltinESMExports();`);
   refused("an en-dash flag is refused naming the dash and the flag", cotal(["down", "\u2013yes"]), /\u2013yes starts with a typographic dash, so it is not an option\n\s+type the option with hyphens: --yes/);
   refused("an em-dash flag after an argument is refused the same way", cotal(["history", "general", "\u2014limit", "1"]), /\u2014limit starts with a typographic dash[^]*hyphens: --limit/);
   refused("a minus-sign short flag names the short flag", cotal(["history", "general", "\u2212j"]), /\u2212j starts with a typographic dash[^]*hyphens: -j$/m);
+  // `doctor --fix` is refused, so the correction has to name the command that repairs.
+  refused("`doctor` with a typographic --fix names the command that takes it", cotal(["doctor", "\u2013fix"]), /\u2013fix starts with a typographic dash[^]*run `cotal doctor auth --fix` with any other option you gave/);
+  const valued = cotal(["doctor", "\u2013fix=false"]);
+  refused("`doctor` with a typographic --fix=false says that it takes no value", valued, /--fix takes no value; leave it out to run the check/);
+  check("its next step is not the repair", !/run `cotal doctor auth/.test(valued.stderr), shown(valued));
+  refused("`doctor auth` with a typographic --fix is corrected in place", cotal(["doctor", "auth", "\u2013fix"]), /\u2013fix starts with a typographic dash[^]*hyphens: --fix/);
   refused("a command's own flags are what it names, wherever the word stands", cotal(["send", "-c", "general", "hallo", "\u2013json"]), /\u2013json starts with a typographic dash[^]*hyphens: --json/);
   const noFlag = cotal(["history", "\u2013nichts"], undefined, noSeed);
   check("a dash word that names no flag is still the argument it reads as", !/typographic dash/.test(noFlag.stderr) && /"\u2013nichts"/.test(noFlag.stderr), shown(noFlag));

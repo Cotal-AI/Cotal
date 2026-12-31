@@ -245,6 +245,8 @@ export class JournalAppendRejected extends Error {
     readonly stepKey: string,
     readonly state: EntryState,
     readonly reason: Error,
+    /** What a `settled` row said, where the journal that refused it knows. */
+    readonly status?: JournalEntry["status"],
   ) {
     const indeterminate = (reason as Partial<IndeterminateAppend> | null | undefined)?.indeterminate === true;
     super(
@@ -556,7 +558,7 @@ export class Journal {
     try {
       await this.store.append(entry);
     } catch (e) {
-      throw new JournalAppendRejected(k, entry.state, e as Error);
+      throw new JournalAppendRejected(k, entry.state, e as Error, entry.status);
     }
   }
 

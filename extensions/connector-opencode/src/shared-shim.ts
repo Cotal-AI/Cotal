@@ -1,5 +1,5 @@
 import { readFileSync, realpathSync, unlinkSync } from 'node:fs';
-import { qualifiedOpenCode2Version } from './opencode-line.js';
+import { qualifiedSharedOpenCode2Version } from './opencode-line.js';
 
 async function main() {
   const file = process.env.COTAL_SHARED_HOST_FILE;
@@ -8,7 +8,7 @@ async function main() {
   const host = JSON.parse(readFileSync(file, 'utf8'));
   unlinkSync(file);
   const bin = process.env.COTAL_OPENCODE_BIN || process.env.COTAL_OPENCODE_RESOLVED_BIN;
-  if (!bin || realpathSync(bin) !== realpathSync(host.bin) || !qualifiedOpenCode2Version(host.version) ||
+  if (!bin || realpathSync(bin) !== realpathSync(host.bin) || !qualifiedSharedOpenCode2Version(host.version) ||
       host.uid !== process.env.COTAL_LIFECYCLE_UID || host.cwd !== process.cwd() || !/^http:\/\/127\.0\.0\.1:\d+$/.test(host.url))
     throw Error('shared OpenCode host mismatch');
   const credentials = Buffer.from(host.auth.slice(6),'base64').toString('utf8');

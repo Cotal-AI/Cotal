@@ -1,0 +1,3 @@
+# An embedder's own tools on the remote gateway, over the shipped HTTP handler with no broker: the
+# unchanged list beside them, the connection they need, their blocks, and silence about what they threw.
+smoke:gateway-host-tools

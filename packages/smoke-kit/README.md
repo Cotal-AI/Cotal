@@ -58,8 +58,9 @@ broker, manager and delivery daemon that `cotal up --detach` starts detached. A 
 already stopped leaves nothing to kill. A hook inside the suite cannot do this: tsx turns a signal
 the suite does not acknowledge within a few tens of milliseconds into SIGKILL, and a suite waiting
 in `spawnSync` cannot acknowledge one. The watchdog finds processes through Linux procfs, so
-nothing is watched on other platforms. It reads one root per line, so on Linux a root whose path
-contains a newline is refused.
+nothing is watched on other platforms. It first waits up to ten seconds for the suite itself to end,
+which may still be shutting down inside its own root. It reads one root per line, so on Linux a root
+whose path contains a newline is refused.
 
 `assertSmokeSandboxDown` checks a `cotal down` call before the suite spawns it. It parses the call
 with every flag the CLI's `down` declares, such as `--yes`, `--json`, `--plain` and `-s`, after

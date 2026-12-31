@@ -3,8 +3,9 @@
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm, type KV } from "@nats-io/kv";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { credRowKey, epAuthBucket, isPermissionDenied, lifecycleHeadKey, mintLifecycleUid, recordsBucket,
-  retirementFrontierStreams, sessionsBucket, spaceQuiescenceReaderGrants } from "@cotal-ai/core";
+import { ARTIFACTS_ENDPOINT, credRowKey, DEV_OWNER, epAuthBucket, epcredRowKey, isPermissionDenied, lifecycleHeadKey, mintLifecycleUid,
+  principalKey, provisionEndpointGateOpen, recordsBucket, removeExpiredArtifactsRows, retirementFrontierStreams, serveIssuanceGateKv,
+  sessionsBucket, spaceQuiescenceReaderGrants } from "@cotal-ai/core";
 import { activateLifecycle, beginHeadRetirementWithinBarrier, completeHeadRetirementWithinBarrier,
   freezeGate, observeGate, retireGate } from "../src/lifecycle-registry.js";
 import { finalizeAgentMint, stageAgentMint, stageIntentKey } from "../src/credential-ledger.js";
@@ -68,6 +69,25 @@ try {
   await invalid("a malformed credential expiry", fx.auth, credRowKey(uid, "root1"), row => ({ ...row, exp: "expired" }));
   await invalid("an unknown operation kind", fx.auth, stageIntentKey(opId), row => ({ ...row, kind: "unsupported" }));
 
+  // The removal a mint makes: a row whose credential expired 25 hours ago goes by the shipped function.
+  const files = { endpoint: ARTIFACTS_ENDPOINT, instanceId: mintLifecycleUid() }, holderPrincipal = principalKey(DEV_OWNER, "holder").key;
+  await provisionEndpointGateOpen(fx.auth, { ...files, principal: holderPrincipal });
+  await serveIssuanceGateKv(fx.auth, fx.space, files).stage({ credentialId: "due", credentialKey: "", holderPrincipal, endpoint: files.endpoint,
+    lifecycleUid: files.instanceId, sourceChain: ["root"], state: "active", exp: Math.floor(Date.now() / 1000) - 25 * 3600,
+    generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0 });
+  const removed = await removeExpiredArtifactsRows(fx.auth, files.instanceId, async () => true);
+  const marker = await fx.auth.get(epcredRowKey(files.endpoint, files.instanceId, "due"));
+  check("a credential row of the artifacts endpoint that a mint removed a day after its expiry is no corruption",
+    removed === 1 && marker?.operation === "PURGE" && await clear(), { removed, operation: marker?.operation });
+  await fx.auth.purge("epcred.artifacts.no-row-key", { ttl: "1s" });
+  check("a purge marker in that family whose key names no row is unknown", (await observe()).unknown);
+  for (let i = 0; i < 50 && !(await clear()); i++) await new Promise((r) => setTimeout(r, 200));
+  check("that answer ends with the marker", await clear());
+  const root = await fx.auth.get(credRowKey(uid, "root1"));
+  await fx.auth.purge(credRowKey(uid, "root1"));
+  check("a removed credential row of an agent is unknown", (await observe()).unknown);
+  await fx.auth.put(credRowKey(uid, "root1"), root!.value);
+
   const reservation = fx.reservation();
   const bootstrapped = await fx.bootstrap(reservation);
   const service = await observe();
@@ -89,7 +109,7 @@ try {
 } finally {
   await readerConnection?.close();
   await fx.close();
-  if (passed() + failed() !== 22) check(`cell count: ran ${passed() + failed()}, expected 22`, false);
+  if (passed() + failed() !== 26) check(`cell count: ran ${passed() + failed()}, expected 26`, false);
   finish();
 }
 process.exit(process.exitCode ?? 0);

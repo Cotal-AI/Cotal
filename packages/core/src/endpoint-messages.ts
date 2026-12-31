@@ -38,7 +38,9 @@ export function kindFromParsed(kind: ParsedSubject["kind"]): MessageMeta["kind"]
  *  an old-shape alias. Check stored-message headers separately before trusting the sender. Refusals
  *  and additional checks, such as a usable ID or echo suppression, belong to the caller. */
 export function isFromSubjectSender(msg: unknown, parsed: ParsedSubject): boolean {
-  return isRecord(msg) && isRecord(msg.from) && msg.from.id === parsed.sender && isPrincipalOwnerToken(parsed.owner);
+  if (!isRecord(msg) || !isRecord(msg.from) || msg.from.id !== parsed.sender || !isPrincipalOwnerToken(parsed.owner)) return false;
+  if (!Object.hasOwn(msg, "mediatedPost")) return parsed.mediated !== true;
+  return parsed.mediated === true && msg.mediatedPost === true;
 }
 
 /** Routing fields in the envelope are advisory. The broker forge-locks sender (and for DMs,

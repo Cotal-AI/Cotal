@@ -29,7 +29,7 @@ table.
 | snapshot, unsupported no-systemd | unsupported, no-systemd | Cotal needs systemd and its systemctl tool to update itself, but couldn’t find both on this computer. To update, install the newest Cotal package. (`unsupportedSentences["no-systemd"]`) | no |
 | snapshot, unsupported no-polkit | unsupported, no-polkit | Cotal needs polkit to update itself, and didn’t find it on this computer. An administrator can install it. (`unsupportedSentences["no-polkit"]`) | no |
 | snapshot, unsupported no-apt | unsupported, no-apt | Cotal needs APT to update itself, and didn’t find it on this computer. An administrator can install it. (`unsupportedSentences["no-apt"]`) | no |
-| snapshot, unsupported no-dnf | unsupported, no-dnf | Cotal needs DNF to update itself, and didn’t find it on this computer. An administrator can install it. (`unsupportedSentences["no-dnf"]`) | no |
+| snapshot, unsupported no-dnf | unsupported, no-dnf | Cotal needs DNF 4.20 or newer to update itself, and this computer doesn’t have it. To update, install the newest Cotal package. (`unsupportedSentences["no-dnf"]`) | no |
 | snapshot, unsupported unknown-format | unsupported, unknown-format | Cotal couldn’t tell how it was installed, so it can’t update itself. Install the newest Cotal package for this system. (`unsupportedSentences["unknown-format"]`) | no |
 | snapshot, state folder missing | setup-incomplete | Cotal’s updater isn’t set up. (`sentences["setup-incomplete"]`) | no |
 | snapshot, state folder missing and no systemd | unsupported, no-systemd | Cotal needs systemd and its systemctl tool to update itself, but couldn’t find both on this computer. To update, install the newest Cotal package. (`unsupportedSentences["no-systemd"]`) | no |

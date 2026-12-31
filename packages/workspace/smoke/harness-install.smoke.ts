@@ -3,7 +3,7 @@
  *  official connectors' real declarations. */
 import assert from "node:assert/strict";
 import { registry, type Connector } from "@cotal-ai/core";
-import { cacheConnector, checkedHarnessInstall } from "../src/index.js";
+import { cacheConnector, checkedHarnessInstall, unmanagedLimit } from "../src/index.js";
 
 let checks = 0;
 const valid = {
@@ -55,10 +55,44 @@ assert.throws(() => cacheConnector({ ...base, install: { ...valid, title: "" } }
 // The six official connectors declare installs the check accepts.
 await Promise.all(["connector-claude-code", "connector-codex", "connector-opencode", "pi", "connector-hermes", "connector-jcode"].map(pkg => import(`../../../extensions/${pkg}/dist/index.js`)));
 const official = registry.all<Connector>("connector").filter(connector => connector.install);
+// The folder around Claude Code's versions can hold somebody's own files, so only the versions are named.
+assert.deepEqual(official.find(connector => connector.name === "claude")?.install?.remove, {
+  darwin: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude/versions"] },
+  linux: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude/versions"] },
+  win32: { kind: "paths", paths: ["%USERPROFILE%\\.local\\bin\\claude.exe", "%USERPROFILE%\\.local\\share\\claude\\versions"] },
+}); checks++;
+// The folder around pi's program holds the person's sign-in, settings and sessions, and so does the one around Jcode's builds.
+const piRemoval = { kind: "paths", paths: ["~/.pi/agent/bin/pi", "~/.pi/agent/install"] };
+assert.deepEqual(official.find(connector => connector.name === "pi")?.install?.remove, { darwin: piRemoval, linux: piRemoval, win32: { kind: "paths", paths: [
+  "%USERPROFILE%\\.pi\\agent\\bin\\pi", "%USERPROFILE%\\.pi\\agent\\bin\\pi.cmd", "%USERPROFILE%\\.pi\\agent\\bin\\pi.ps1", "%USERPROFILE%\\.pi\\agent\\bin\\pi-launcher.js", "%USERPROFILE%\\.pi\\agent\\install",
+] } }); checks++;
+assert.deepEqual(official.find(connector => connector.name === "jcode")?.install?.remove, { linux: { kind: "paths", paths: ["~/.local/bin/jcode", "~/.jcode/builds"] } }); checks++;
 assert.deepEqual(official.map(connector => connector.name).sort(), ["claude", "codex", "hermes", "jcode", "opencode", "pi"]); checks++;
 for (const connector of official) {
   const cached = cacheConnector(connector).install!;
   assert.ok(cached.installers.darwin && cached.installers.linux, `${connector.name} installs on macOS and Linux`); checks++;
-  assert.equal(Boolean(cached.installers.win32), connector.name !== "opencode", `${connector.name}: only OpenCode has no Windows installer`); checks++;
+  assert.equal(Boolean(cached.installers.win32), !["opencode", "jcode"].includes(connector.name), `${connector.name}: only OpenCode and Jcode have no Windows installer`); checks++;
+  if (["claude", "codex"].includes(connector.name)) {
+    for (const os of ["darwin", "linux", "win32"] as const) assert.equal(cached.remove?.[os]?.kind, "paths");
+    checks++;
+  } else if (connector.name === "hermes") {
+    assert.equal(cached.remove, undefined); checks++;
+  }
+}
+
+// Where no Manager can start an agent of a type, the connector says so, the cache carries it, and the launch refuses by itself.
+const limits = Object.fromEntries(official.map(connector => [connector.name, cacheConnector(connector).unmanagedOn]));
+assert.deepEqual(limits, { claude: undefined, codex: undefined, hermes: { win32: "terminal" }, jcode: { win32: "never" }, opencode: undefined, pi: undefined }); checks++;
+assert.equal("unmanagedOn" in cacheConnector(base), false); checks++;
+const named = { linux: "never", freebsd: "never" } as Connector["unmanagedOn"];
+assert.deepEqual(["linux", "freebsd", "win32"].map(system => unmanagedLimit({ unmanagedOn: named }, system)), ["never", undefined, undefined], "a system Cotal doesn't name has no limit"); checks++;
+const { platform } = process;
+for (const connector of official) {
+  if (!connector.unmanagedOn) continue;
+  for (const system of ["linux", "win32"] as const) {
+    Object.defineProperty(process, "platform", { value: system });
+    try { assert.equal(connector.launchUnavailable?.({ cwd: "/" }) !== undefined, system in connector.unmanagedOn, `${connector.name} on ${system}`); checks++; }
+    finally { Object.defineProperty(process, "platform", { value: platform }); }
+  }
 }
 console.log(`harness-install: ${checks} checks passed`);

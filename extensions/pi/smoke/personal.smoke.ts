@@ -147,6 +147,7 @@ async function checkUnsupportedPlatform(native: Native): Promise<void> {
 
 const calls = (): Array<{ args: string[]; cwd: string }> => existsSync(log)
   ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+const shown = async () => (await observer.readPresence()).find(({ card }) => card.name === peer);
 const online = async () => (await observer.readPresence()).some(({ card, status }) => card.name === peer && status !== "offline");
 const text = () => frames.flatMap((f) => f.events).flatMap((e) => e.type === "TEXT_MESSAGE_CONTENT" ? [e.delta] : []).join("");
 const eventState = join(state, ".cotal");
@@ -177,6 +178,7 @@ async function approvalFlow(a: Awaited<ReturnType<typeof open>>, b: Awaited<Retu
   assert.match(await ask(b.session, "cotal_inbox", { connection_id: connection }, "foreign-read"), /cotal_connect/);
   assert.match(await ask(a.session, "cotal_connection_status", { connection_id: connection }, "owner-read"), /ready/i);
   assert.equal(await online(), true);
+  await turnsInTheRoster(a.session);
   const activePath = a.session.sessionManager.getSessionFile()!;
   await a.newSession();
   assert.ok(calls().some(({ args }) => args[1] === "retire"), "native replacement retired the leaving connection");
@@ -188,6 +190,32 @@ async function approvalFlow(a: Awaited<ReturnType<typeof open>>, b: Awaited<Retu
   await a.switchSession(activePath);
   assert.match(await ask(a.session, "cotal_connect", { name: peer, space, approval_id: id }, "old-approval"), /approval_id/);
   assert.doesNotMatch(text(), /foreign-|replacement-read/);
+}
+
+/** A connected chat's turns in the roster: working while one runs, then idle, and a failed one names
+ *  its failure until the next starts. */
+async function turnsInTheRoster(native: Native): Promise<void> {
+  assert.equal((await shown())?.status, "idle", "the turn that connected the chat has ended");
+  let during: string | undefined;
+  const reply = (message: ReturnType<typeof fauxAssistantMessage>) => async () => {
+    during = undefined;
+    await waitFor(async () => (during = (await shown())?.status) === "working", "a running Pi turn shows as working").catch(() => {});
+    return message;
+  };
+  provider.setResponses([reply(fauxAssistantMessage("a plain reply"))]);
+  await native.prompt("Answer without a tool.");
+  assert.equal(during, "working", "a running Pi turn shows as working");
+  await waitFor(async () => (await shown())?.status === "idle", "a finished Pi turn shows as idle");
+  assert.equal((await shown())?.condition, undefined, "a finished Pi turn has no failure");
+  provider.setResponses([reply(fauxAssistantMessage("", { stopReason: "error", errorMessage: "PROVIDER_ERROR_TEXT" }))]);
+  await native.prompt("Fail.");
+  await waitFor(async () => (await shown())?.status === "idle", "a failed Pi turn ends as idle");
+  assert.equal((await shown())?.condition?.code, "failed", "a failed Pi turn says so");
+  assert.doesNotMatch(JSON.stringify(await shown()), /PROVIDER_ERROR_TEXT/, "the provider's text is not in presence");
+  provider.setResponses([reply(fauxAssistantMessage("", { stopReason: "aborted" }))]);
+  await native.prompt("Stop.");
+  await waitFor(async () => (await shown())?.status === "idle", "a stopped Pi turn ends as idle");
+  assert.equal((await shown())?.condition, undefined, "the next turn cleared the failure, and a stopped turn is none");
 }
 
 async function savedChat(make: () => ReturnType<typeof open>): Promise<void> {

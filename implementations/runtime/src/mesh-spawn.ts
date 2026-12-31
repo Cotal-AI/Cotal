@@ -3,13 +3,20 @@
  *  submission and its terminal await, plus the module helpers only spawn uses. The mesh handler
  *  composes it; every handler input is read through the handler at its use. */
 import { isAbsolute } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
+  ARTIFACTS_READ_CAPABILITY,
   IncompleteKvScan,
   invokeCommand,
+  lifecycleBlockedFrom,
   readGoalStatus,
+  replyRefusedBeforeEffect,
+  refusesFilePermission,
+  resolveService,
   unansweredRequest,
   EpEnvelopeError,
   type EpAttributedReply,
+  type EpError,
   type GoalRef,
   type GoalResultFact,
   type Presence,
@@ -26,8 +33,10 @@ import {
   journalEntryKeyString,
 } from "@cotal-ai/lang";
 import { delay } from "./delay.js";
+import { type ServedStep, StepDue, whenServed } from "./when-served.js";
 import {
   type CwdResolution,
+  DESCRIBE_DEADLINE_MS,
   parseAgentHandle,
   readPermits,
   readSupervise,
@@ -40,6 +49,30 @@ import type { MeshHandler } from "./mesh-handler.js";
 
 /** How many incomplete presence scans the worktree guard tolerates before it fails loudly. */
 const WORKTREE_SCAN_ATTEMPTS = 5;
+
+/** Time to submit another spawn after the Manager reports a name held by retirement. */
+const RETIREMENT_WAIT_MS = 30_000;
+const RETIREMENT_INITIAL_PAUSE_MS = 500;
+const RETIREMENT_MAX_PAUSE_MS = 4_000;
+
+/** Activation and retirement barriers can also report retirement/retry; those name a head or gate. */
+function nameHeldByRetirement(error: EpError): boolean {
+  const blocked = lifecycleBlockedFrom(error);
+  return error.code === "failed-precondition" && error.outcome === "not-executed"
+    && blocked?.blockedOp === "retirement" && blocked.remedy === "retry" && blocked.opId !== undefined
+    && blocked.gateState === undefined && blocked.headState === undefined;
+}
+
+type SpawnRefusal = EpAttributedReply & { reply: { ok: false; error: EpError } };
+
+interface RetirementWait {
+  first: SpawnRefusal;
+  started: number;
+  pauseMs: number;
+  service: ResolvedService;
+  describe: boolean;
+}
+
 /** The single named refusal every phase-A failure direction produces: the target does not serve
  *  `resolve-cwd`, refuses the path, or answers with something that is not an absolute directory.
  *  `L4000` is the host declining the request, and it is raised before any submission, so nothing is
@@ -48,6 +81,17 @@ const WORKTREE_SCAN_ATTEMPTS = 5;
 function cwdResolutionRefusal(persona: string, instanceId: string, cwd: string, cause: string): EffectError {
   return new EffectError("L4000", "spawn",
     `spawn(${persona}) cwd ${JSON.stringify(cwd)} was not resolved by manager instance ${instanceId}: ${cause}; refusing rather than dispatching a path this host never canonicalized`);
+}
+
+/** What this run asks for a helper's file permission after its host refused more, and why, for the run's record. */
+interface LessFiles { callerCapabilities: string[]; notice: string }
+
+/** The recorded {@link LessFiles}, read back on resume. A garbled entry is treated as absent: the first request goes
+ *  again, and a host that refused it before starts nothing now either. */
+function readLessFiles(value: unknown): LessFiles | undefined {
+  const less = value as Partial<LessFiles> | undefined;
+  return Array.isArray(less?.callerCapabilities) && less.callerCapabilities.every((token) => typeof token === "string") && typeof less.notice === "string"
+    ? { callerCapabilities: less.callerCapabilities, notice: less.notice } : undefined;
 }
 
 /** A journalled phase-A resolution, read back on resume. A garbled entry is treated as absent and
@@ -151,12 +195,15 @@ export interface MeshSpawnDeps {
   now: (...args: Parameters<MeshHandler["now"]>) => ReturnType<MeshHandler["now"]>;
   presenceRows: (...args: Parameters<MeshHandler["presenceRows"]>) => ReturnType<MeshHandler["presenceRows"]>;
   roster: () => MeshHandler["roster"];
+  participantBound(name: string): boolean;
   worktreeHolders: () => MeshHandler["worktreeHolders"];
 }
 
 /** The spawn members of a mesh handler, over the handler's own inputs. */
 export class MeshSpawn {
   constructor(private readonly deps: MeshSpawnDeps) {}
+
+  private retirementNow(): number { return performance.now(); }
 
   // The MeshHandler members these bodies read, under their handler names. Each reads through its dep at
   // use, so a field the handler assigns later is current and a method a suite replaces on the handler
@@ -191,10 +238,10 @@ export class MeshSpawn {
     for (let attempt = 1; ; attempt += 1) {
       if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
       try {
-        reply = await invokeCommand(this.nc, this.binding.space, service, "resolve-cwd", { cwd }, {
+        reply = await whenServed(() => invokeCommand(this.nc, this.binding.space, service, "resolve-cwd", { cwd }, {
           deadlineMs: SPAWN_ACCEPT_DEADLINE_MS,
           signal: request.signal,
-        });
+        }), { nc: this.nc, own: this.binding.instanceId, host: instanceId, accepted: async () => undefined, signal, now: () => this.now() });
       } catch (err) {
         if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
         // Repeat only a lookup that reached its deadline without a reply for this request.
@@ -409,12 +456,14 @@ export class MeshSpawn {
         // resolve recorded and cannot drift under a re-resolve. A spawn naming no cwd has nothing
         // to resolve and skips both the invoke and the bind, so its behaviour is unchanged.
         let resolution = readCwdResolution(recorded?.resolution);
+        let less = readLessFiles(recorded?.files);
+        const served = { nc: this.nc, own: this.binding.instanceId, host: req.placement?.instanceId, accepted: async () => readGoalStatus(await this.actionCtx(), ref), signal: ctx.signal, now: () => this.now() };
         // PERSIST BEFORE SUBMITTING, as the resolution below is: the definition a resume submits is
         // the one this bind recorded.
         if (inline !== undefined && recordedInline === undefined) await ctx.bind({ inline });
         try {
           const command = req.cwd !== undefined && resolution === undefined ? "resolve-cwd" : "spawn";
-          const service = await this.manager(command, req.placement?.instanceId);
+          const service = await whenServed((limitMs) => this.manager(command, req.placement?.instanceId, limitMs), served);
           if (req.cwd !== undefined && resolution === undefined) {
             // `req.placement` is guaranteed here: a cwd without one refused at the affinity gate above.
             resolution = await this.resolveCwd(req, service, req.cwd, req.placement?.instanceId ?? "", ctx.signal);
@@ -423,16 +472,16 @@ export class MeshSpawn {
             // a launched seat whose directory no record names.
             await ctx.bind({ ...(inline !== undefined ? { inline } : {}), resolution });
           }
-          const spawnService = service.commands.has("spawn") ? service : await this.manager("spawn", req.placement?.instanceId);
+          const spawnService = service.commands.has("spawn") ? service : await whenServed((limitMs) => this.manager("spawn", req.placement?.instanceId, limitMs), served);
           if (command === "resolve-cwd" && ctx.signal.cancelled)
             throw new Cancelled(ctx.signal.reason ?? "cancelled");
-          reply = await this.invokeManager(spawnService, "spawn",
-            // The run id lets a static manager that does not host this run, placed or reached through
-            // the class queue, read the run's admission and bound the helper by it (SPEC 14.8).
-            { ...spawnArgs({ ...req, ...(inline !== undefined ? { inline: inline.definition } : {}), ...(resolution !== undefined ? { cwd: resolution.cwd } : {}) }), runId: this.binding.runId }, {
-              id: goalId,
-              deadlineMs: SPAWN_ACCEPT_DEADLINE_MS,
-            });
+          // The run id lets a static manager that does not host this run, placed or reached through
+          // the class queue, read the run's admission and bound the helper by it (SPEC 14.8).
+          const args = { ...spawnArgs({ ...req, ...(inline !== undefined ? { inline: inline.definition } : {}), ...(resolution !== undefined ? { cwd: resolution.cwd } : {}) }), runId: this.binding.runId };
+          reply = await this.submitSpawn(spawnService, args, goalId, served, less, async (next) => {
+            less = next;
+            await ctx.bind({ ...(inline !== undefined ? { inline } : {}), ...(resolution !== undefined ? { resolution } : {}), files: next });
+          });
         } catch (err) {
           // A refusal this handler RAISED is never a lost reply: it was decided here, before
           // anything was submitted, so it is re-thrown rather than weighed against a goal record.
@@ -468,6 +517,7 @@ export class MeshSpawn {
           // acceptance bind would erase it and a resume would re-resolve against a moved target.
           ...(resolution !== undefined ? { resolution } : {}),
           ...(inline !== undefined ? { inline } : {}),
+          ...(less !== undefined ? { files: less } : {}),
           ...(req.worktree !== undefined ? { worktree: req.worktree } : {}),
           ...(req.onFork !== undefined ? { onFork: req.onFork } : {}),
           ...(req.permits !== undefined ? { permits: req.permits } : {}),
@@ -484,9 +534,12 @@ export class MeshSpawn {
       // Register the run-roster entry `turn` addresses and a handoff resolves to, by the same
       // identity the discharge despawns (see spawnDespawnTarget).
       const address = spawnDespawnTarget(ext, fact);
-      this.roster.set(parseAgentHandle(handle.agent).name, {
+      const { name, uid } = parseAgentHandle(handle.agent);
+      if (this.deps.participantBound(name))
+        throw new EffectError("L4000", "spawn", `spawn(${req.persona}) cannot replace participant roster name ${name}`);
+      this.roster.set(name, {
         handle,
-        uid: parseAgentHandle(handle.agent).uid,
+        uid,
         goalId: ref.goalId,
         ...(address !== undefined ? { owner: address.owner, actor: address.actor } : {}),
         ...(permits !== undefined ? { permits } : {}),
@@ -494,13 +547,126 @@ export class MeshSpawn {
         ...(typeof ext.host === "string" ? { host: ext.host } : {}),
       });
       if (typeof handle.worktree === "string")
-        this.worktreeHolders.set(handle.worktree, { name: parseAgentHandle(handle.agent).name, uid: parseAgentHandle(handle.agent).uid });
+        this.worktreeHolders.set(handle.worktree, { name, uid });
       return handle;
     } catch (e) {
       const tree = typeof ext?.worktree === "string" ? ext.worktree : req.worktree;
       if (tree !== undefined) this.releaseWorktree(tree, ref.goalId, ext, e instanceof Cancelled);
       throw e;
     }
+  }
+
+  /** Submit under one goal id. A refusal of the starter's file grant can narrow the request; record
+   *  that change before dispatch so a resume knows which request may have landed. */
+  private async submitSpawn(service: ResolvedService, args: Record<string, unknown>, goalId: string, served: ServedStep, recorded: LessFiles | undefined,
+    record: (less: LessFiles) => Promise<void>): Promise<EpAttributedReply> {
+    let retirement: RetirementWait | undefined;
+    const options = { id: goalId, deadlineMs: SPAWN_ACCEPT_DEADLINE_MS };
+    for (let less = recorded; ;) {
+      const request = { ...args, ...(less !== undefined ? { callerCapabilities: less.callerCapabilities } : {}) };
+      let reply = retirement === undefined
+        ? await whenServed(() => this.invokeManager(service, "spawn", request, options), served)
+        : await this.retryRetiringSpawn(retirement, request, goalId, served);
+      if (retirement === undefined && !reply.reply.ok && nameHeldByRetirement(reply.reply.error)) {
+        retirement = { first: { ...reply, reply: reply.reply }, started: this.retirementNow(), pauseMs: RETIREMENT_INITIAL_PAUSE_MS,
+          service: { ...service, responder: reply.responder }, describe: false };
+        reply = await this.retryRetiringSpawn(retirement, request, goalId, served);
+      }
+      if (reply.reply.ok) return reply;
+      const refused = reply.reply.error;
+      if (refused.code !== "permission-denied" || refused.outcome !== "not-executed"
+        || !refusesFilePermission(refused.message) || less?.callerCapabilities.length === 0) return reply;
+      less = less === undefined
+        ? { callerCapabilities: [ARTIFACTS_READ_CAPABILITY], notice: `The starter's permission to send files was not handed on: ${refused.message}. Unless its persona lists capabilities, the helper can only open files.` }
+        : { callerCapabilities: [], notice: `The starter's file permission was not handed on: ${refused.message}. The helper can send or open files only if its persona lists that.` };
+      await record(less);
+      if (retirement !== undefined) {
+        retirement.first = { ...reply, reply: reply.reply };
+        retirement.started = this.retirementNow();
+        retirement.pauseMs = RETIREMENT_INITIAL_PAUSE_MS;
+        // The file refusal came from this bind; only a serving failure calls for another Describe.
+        retirement.describe = false;
+      }
+    }
+  }
+
+  private async retryRetiringSpawn(wait: RetirementWait, request: Record<string, unknown>, goalId: string, served: ServedStep): Promise<EpAttributedReply> {
+    const elapsed = () => this.retirementNow() - wait.started;
+    const remaining = () => RETIREMENT_WAIT_MS - elapsed();
+    const waiting = new AbortController();
+    const { signal } = served;
+    signal?.onCancel((reason) => waiting.abort(new Cancelled(reason)));
+    if (signal?.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
+    const instanceId = wait.first.responder.instanceId;
+    const budget = { ...served, host: instanceId, own: instanceId, until: wait.started + RETIREMENT_WAIT_MS,
+      stopOnAccepted: true, now: () => this.retirementNow() };
+    for (;;) {
+      if (remaining() > 0) {
+        try {
+          await sleep(Math.min(wait.pauseMs, remaining()), undefined, { ref: false, signal: waiting.signal });
+        } catch (error) {
+          waiting.signal.throwIfAborted();
+          throw error;
+        }
+      }
+      waiting.signal.throwIfAborted();
+      if (remaining() <= 0) break;
+      wait.pauseMs = Math.min(wait.pauseMs * 2, RETIREMENT_MAX_PAUSE_MS);
+      let possiblySubmitted = false;
+      let unknownSubmission: unknown;
+      const next = await whenServed(async (limitMs) => {
+        waiting.signal.throwIfAborted();
+        if (remaining() <= 0) throw new StepDue();
+        if (wait.describe) {
+          wait.service = await resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, {
+            ...(wait.service.pinnedInstanceId !== undefined ? { instanceId } : { classInstanceId: instanceId }),
+            commands: ["spawn"], signal: waiting.signal,
+            deadlineMs: Math.max(1, Math.floor(Math.min(DESCRIBE_DEADLINE_MS, limitMs ?? Infinity, remaining()))),
+          });
+        }
+        waiting.signal.throwIfAborted();
+        if (remaining() <= 0) throw new StepDue();
+        // A recovery pass must re-describe. The in-flight call itself retains the ordinary
+        // goal reconciliation path if its answer is lost.
+        wait.describe = true;
+        try {
+          const result = await invokeCommand(this.nc, this.binding.space, wait.service, "spawn", request, {
+            id: goalId, deadlineMs: SPAWN_ACCEPT_DEADLINE_MS, noInstanceRepair: true, acceptEpochBindRefusal: true,
+          });
+          possiblySubmitted = !result.reply.ok && result.reply.error.outcome !== "not-executed";
+          return result;
+        } catch (error) {
+          if (!(error instanceof EpEnvelopeError && error.outcome === "not-executed")) {
+            possiblySubmitted = true;
+            unknownSubmission ??= error;
+          }
+          throw error;
+        }
+      }, budget).catch((error: unknown) => {
+        if (!possiblySubmitted && error instanceof EpEnvelopeError && error.outcome === "not-executed") waiting.signal.throwIfAborted();
+        if (!(error instanceof StepDue)) throw error;
+        if (possiblySubmitted) throw unknownSubmission ?? new EpEnvelopeError("deadline-exceeded", "the retirement retry window ended before the spawn submission was confirmed", undefined, "unknown");
+        return undefined;
+      });
+      if (next === undefined) break;
+      if (next.reply.ok) return next;
+      if (!possiblySubmitted && next.reply.error.outcome === "not-executed") waiting.signal.throwIfAborted();
+      if (nameHeldByRetirement(next.reply.error)) {
+        if (!nameHeldByRetirement(wait.first.reply.error)) wait.first = { ...next, reply: next.reply };
+        wait.describe = false;
+        continue;
+      }
+      if (!replyRefusedBeforeEffect(next.reply.error)) return next;
+      // A sibling refused this bind without dispatching. Only an epoch change at our target
+      // requires a new Describe; a sibling must never become the new target.
+      wait.describe = next.responder.instanceId === instanceId;
+    }
+    const { first } = wait;
+    if (!nameHeldByRetirement(first.reply.error))
+      throw new EpEnvelopeError("deadline-exceeded", `Waited ${Math.round(elapsed())} ms for the Manager to serve the narrower request. ${first.reply.error.message}`, undefined, "not-executed");
+    return { ...first, reply: { ...first.reply, error: { ...first.reply.error,
+      message: `${first.reply.error.message} Waited ${Math.round(elapsed())} ms for the name to become free.`,
+    } } };
   }
 
   /**

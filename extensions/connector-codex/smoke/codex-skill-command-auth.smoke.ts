@@ -133,6 +133,7 @@ const modelTurns: string[] = [];
 let usersSeen = 0;
 interface FakeEntry {
   ev: string;
+  pid?: number;
   method?: string;
   params?: Record<string, unknown>;
   input?: { type: string; name?: string; path?: string; text?: string }[];
@@ -648,8 +649,27 @@ try {
     const latePermissionElapsed = Date.now() - latePermissionAt;
     check("a native permissions command gives up after 10 seconds instead of holding the command lane for 60",
       latePermission === "unknown/internal" && latePermissionElapsed >= 9_000 && latePermissionElapsed < 20_000, { latePermission, elapsed: latePermissionElapsed });
+    const permissionWriteCount = updates().length;
+    const blockedSetOption = await call("set-option", { id: "approval-policy", value: "on-request" });
+    const blockedSetOptionError = blockedSetOption.ok && !blockedSetOption.value.ok ? blockedSetOption.value.error : undefined;
+    const whileApprovalHeld = await run({ target: "command", name: "permissions", args: "sandbox workspace-write" });
+    check("an unanswered permissions write is unsettled, blocks set-option on the same setting with its detail, and leaves sandbox free",
+      opt(await optionsNow(), "approval-policy")?.unsettled === "never"
+      && blockedSetOptionError?.code === "failed-precondition" && blockedSetOptionError.outcome === "not-executed"
+      && same(blockedSetOptionError.details, [{ kind: "ai.cotal.agent.option-unsettled", id: "approval-policy", value: "never" }])
+      && whileApprovalHeld.label === "started"
+      && same(updates().slice(permissionWriteCount), [{ threadId: "t_skills", sandboxPolicy: { type: "workspaceWrite" } }]),
+      [blockedSetOptionError, whileApprovalHeld, updates().slice(permissionWriteCount)]);
+    const restoreSandboxAt = updates().length;
+    const restoreSandbox = await run({ target: "command", name: "permissions", args: "sandbox read-only" });
+    check("the unrelated-setting control restores the sandbox state it found",
+      restoreSandbox.label === "started"
+      && same(updates().slice(restoreSandboxAt), [{ threadId: "t_skills", sandboxPolicy: { type: "readOnly" } }]),
+      [restoreSandbox, updates().slice(restoreSandboxAt)]);
     await sleep(1_000);
-    await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    const afterLateSuccess = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    check("a permissions write's own late success releases its setting", afterLateSuccess.label === "started", afterLateSuccess);
+
     const permissionsOptions = await optionsNow();
     check("Codex's settings event proves the permissions command changed approvals and sandbox",
       opt(permissionsOptions, "approval-policy")?.value === "on-request" && opt(permissionsOptions, "sandbox")?.value === "read-only", permissionsOptions);
@@ -664,41 +684,276 @@ try {
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
     const permissionsRestartAt = fakeEntries().length;
     writeFileSync(`${fakeLog}.crash`, "");
-    await until(() => fakeEntries().slice(permissionsRestartAt).filter((e) => e.method === "thread/settings/update").length >= 3, 30_000);
+    const permissionsReapplied = await until(() => {
+      const tail = fakeEntries().slice(permissionsRestartAt);
+      const resumed = tail.findIndex((entry) => entry.method === "thread/resume");
+      return resumed >= 0
+        && tail.some((entry, index) => index > resumed && entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "on-request")
+        && tail.some((entry, index) => index > resumed && entry.method === "thread/settings/update" && same(entry.params?.sandboxPolicy, { type: "readOnly" }));
+    }, 30_000);
     const permissionsRestart = fakeEntries().slice(permissionsRestartAt);
     const permissionsResume = permissionsRestart.findIndex((e) => e.method === "thread/resume");
     const permissionsWrites = permissionsRestart
       .map((e, i) => ({ e, i }))
       .filter(({ e, i }) => i > permissionsResume && e.method === "thread/settings/update");
-    const permissionsFirstTurn = permissionsRestart.findIndex((e, i) => i > permissionsResume && e.method === "turn/start");
     const modeAgain = permissionsWrites.find(({ e }) => e.params?.collaborationMode !== undefined);
-    check("after a restart, the host sends the plan mode to the resumed thread before any turn/start",
-      permissionsResume >= 0 && modeAgain !== undefined && (permissionsFirstTurn < 0 || modeAgain.i < permissionsFirstTurn),
-      permissionsRestart.map((e) => ({ method: e.method, params: e.params })));
-    check("after a restart, the host reapplies both permissions settings before any turn starts",
-      permissionsResume >= 0 && permissionsWrites.some(({ e }) => e.params?.approvalPolicy === "on-request")
-      && permissionsWrites.some(({ e }) => same(e.params?.sandboxPolicy, { type: "readOnly" }))
-      && (permissionsFirstTurn < 0 || permissionsWrites.every(({ i }) => i < permissionsFirstTurn)),
-      permissionsRestart.map((e) => ({ method: e.method, params: e.params })));
-    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
     const reborn2 = await optionsNow();
+    const resumedTurn = await ownerTurn("AFTER-PERMISSIONS-RESTART");
+    const permissionsAfterTurn = fakeEntries().slice(permissionsRestartAt);
+    const firstResumedTurn = permissionsAfterTurn.findIndex((e, i) => i > permissionsResume && e.method === "turn/start");
+    check("after a restart, the host sends the plan mode to the resumed thread before any turn/start",
+      permissionsResume >= 0 && modeAgain !== undefined && firstResumedTurn >= 0 && modeAgain.i < firstResumedTurn,
+      permissionsAfterTurn.map((e) => ({ method: e.method, params: e.params })));
+    check("after a restart, the host reapplies both permissions settings before any turn starts",
+      permissionsReapplied && permissionsResume >= 0 && permissionsWrites.some(({ e }) => e.params?.approvalPolicy === "on-request")
+      && permissionsWrites.some(({ e }) => same(e.params?.sandboxPolicy, { type: "readOnly" }))
+      && firstResumedTurn >= 0 && permissionsWrites.every(({ i }) => i < firstResumedTurn)
+      && opt(reborn2, "approval-policy")?.value === "on-request" && opt(reborn2, "sandbox")?.value === "read-only"
+      && resumedTurn?.permissions?.approval === "on-request" && resumedTurn.permissions.sandbox === "readOnly",
+      [permissionsAfterTurn.map((e) => ({ method: e.method, params: e.params })), reborn2, resumedTurn]);
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
     check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
+    const ordinaryRestartPermissionWindow = async () => {
+      const currentRow = (row: Presence) => row.card.id === `${A}.cody` && row.lifecycleUid === relaunchedUid
+        && row.runtime?.id === cody?.runtimeId;
+      const beforeRow = webEp.getRoster().find(currentRow);
+      const approvalBefore = opt(await optionsNow(), "approval-policy")?.value;
+      const hostAt = hostOut.join("").length;
+      writeFileSync(`${fakeLog}.hold-mcp-ready`, "");
+      writeFileSync(`${fakeLog}.hold-permission-write`, "");
+      const releaseReady = setTimeout(() => rmSync(`${fakeLog}.hold-mcp-ready`, { force: true }), 12_000);
+      releaseReady.unref();
+      const at = fakeEntries().length;
+      writeFileSync(`${fakeLog}.crash`, "");
+      const resumed = await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/resume"), 12_000);
+      let optionsDuring: Awaited<ReturnType<typeof call>> | undefined;
+      let writeDuring: Promise<Awaited<ReturnType<typeof call>>> | undefined;
+      let writeSent = false;
+      let concurrentOptions: Awaited<ReturnType<typeof call>> | undefined;
+      let otherWrite: Promise<Awaited<ReturnType<typeof call>>> | undefined;
+      if (resumed) {
+        optionsDuring = await call("options");
+        writeDuring = call("set-option", { id: "approval-policy", value: "never" });
+        writeSent = await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "never"), 5_000);
+        concurrentOptions = await call("options");
+        otherWrite = call("set-option", { id: "sandbox", value: "workspace-write" });
+        await until(() => fakeEntries().slice(at).some((entry) => entry.method === "thread/settings/update" && same(entry.params?.sandboxPolicy, { type: "workspaceWrite" })), 5_000);
+      }
+      const heldReason = (answer: Awaited<ReturnType<typeof call>> | undefined) => answer?.ok === true && !answer.value.ok
+        && answer.value.error.message.includes("this Codex runtime is held because a permission write has no definitive answer");
+      const optionsHeld = heldReason(concurrentOptions);
+      const traceBeforeLift = fakeEntries().slice(at).filter((entry) => entry.method !== undefined).map((entry) => ({ method: entry.method,
+        ...(entry.params?.approvalPolicy !== undefined ? { approval: String(entry.params.approvalPolicy) } : {}),
+        ...(entry.params?.sandboxPolicy !== undefined ? { sandbox: String((entry.params.sandboxPolicy as { type?: unknown }).type ?? "none") } : {}) }));
+      clearTimeout(releaseReady);
+      rmSync(`${fakeLog}.hold-mcp-ready`, { force: true });
+      const replacementLive = resumed && await until(() => {
+        const tail = fakeEntries().slice(at);
+        const resumed = tail.findIndex((entry) => entry.method === "thread/resume");
+        return resumed >= 0
+          && tail.some((entry, index) => index > resumed && entry.method === "thread/settings/update" && entry.params?.approvalPolicy === "on-request")
+          && tail.some((entry, index) => index > resumed && entry.method === "thread/settings/update" && same(entry.params?.sandboxPolicy, { type: "readOnly" }));
+      }, 20_000);
+      const during = webEp.getRoster().find(currentRow);
+      rmSync(`${fakeLog}.hold-permission-write`, { force: true });
+      const writeAnswer = writeDuring ? await writeDuring : undefined;
+      const otherWriteAnswer = otherWrite ? await otherWrite : undefined;
+      const otherWriteHeld = heldReason(otherWriteAnswer);
+      const writeDuringUnknown = writeAnswer !== undefined && verdict(writeAnswer) === "internal/unknown";
+      const restartLine = await until(() => hostOut.join("").slice(hostAt).includes("app-server restarted — thread"), 20_000);
+      const completed = restartLine && await until(() => webEp.getRoster().some((row) => currentRow(row) && row.status === "idle"), 20_000);
+      const after = webEp.getRoster().find(currentRow);
+      const sameRow = beforeRow !== undefined && after?.card.id === beforeRow.card.id && after.lifecycleUid === beforeRow.lifecycleUid;
+      const settingsAfter = completed && sameRow ? await call("options") : undefined;
+      const freshMarker = `permission-restart-fresh-${randomUUID().slice(0, 8)}`;
+      const freshTurnAnswer = settingsAfter && verdict(settingsAfter) === "ok" ? await call("turn", { text: freshMarker }) : undefined;
+      const freshTurnStarted = freshTurnAnswer !== undefined && await until(() => fakeTurns().some((turn) => JSON.stringify(turn.input).includes(freshMarker)), 10_000);
+      const traceFinal = fakeEntries().slice(at).filter((entry) => entry.method !== undefined).map((entry) => ({ method: entry.method,
+        ...(entry.params?.approvalPolicy !== undefined ? { approval: String(entry.params.approvalPolicy) } : {}),
+        ...(entry.params?.sandboxPolicy !== undefined ? { sandbox: String((entry.params.sandboxPolicy as { type?: unknown }).type ?? "none") } : {}) }));
+      const approvalWrites = fakeEntries().slice(at).filter((entry) => entry.method === "thread/settings/update" && entry.params?.approvalPolicy !== undefined);
+      check("an ordinary restart serves permission operations while one write is in flight and republishes capabilities after recovery",
+        approvalBefore === "on-request" && resumed && replacementLive && writeSent
+        && approvalWrites.filter((entry) => entry.params?.approvalPolicy === "never").length === 1
+        && optionsDuring !== undefined && verdict(optionsDuring) === "ok" && !optionsHeld
+        && concurrentOptions !== undefined && verdict(concurrentOptions) === "ok"
+        && otherWriteAnswer !== undefined && verdict(otherWriteAnswer) === "ok" && !otherWriteHeld
+        && writeDuringUnknown && during !== undefined && during.condition === undefined && restartLine && completed && sameRow && after?.status === "idle"
+        && after.agentEndpoint?.options === true && after.agentEndpoint?.setOption === true
+        && after.agentEndpoint?.turn === true && after.agentEndpoint?.interrupt === true
+        && after.options !== undefined && settingsAfter !== undefined && verdict(settingsAfter) === "ok"
+        && freshTurnAnswer !== undefined && verdict(freshTurnAnswer) === "ok" && freshTurnStarted,
+        { approvalBefore, approvalWrites: approvalWrites.length, resumed, replacementLive, writeSent,
+          traceBeforeLift, traceFinal, optionsDuring: optionsDuring ? verdict(optionsDuring) : "not-called",
+          writeDuring: writeAnswer ? verdict(writeAnswer) : "not-called", writeDuringUnknown,
+          optionsHeld, otherWriteHeld, restartLine, completed, sameRow,
+          settingsAfter: settingsAfter ? verdict(settingsAfter) : "not-called", freshTurnStarted,
+          condition: during?.condition, endpoint: after?.agentEndpoint, presenceOptions: after?.options !== undefined });
+    };
     const badPermissionsAt = updates().length;
     const badPermissions = await run({ target: "command", name: "permissions", args: "anything everywhere" });
     check("the permissions command refuses an unlisted profile before Codex is asked",
       badPermissions.label === "refused/failed-precondition" && updates().length === badPermissionsAt, [badPermissions, updates().slice(badPermissionsAt)]);
-
     await webEp.unicast(`${A}.cody`, "HOLD-OPEN permissions command");
     await until(() => fakeTurns().some((t) => JSON.stringify(t.input).includes("HOLD-OPEN permissions command")));
+    const queuedPermissionAt = updates().length;
     const queuedPermissions = await queue({ target: "command", name: "permissions", args: "approval-policy never" });
     await sleep(300);
     check("a permissions command sent while a turn runs stays queued and sends no native update",
-      await readState(queuedPermissions.id) === "queued" && updates().length === badPermissionsAt,
-      [await readState(queuedPermissions.id), updates().slice(badPermissionsAt)]);
+      await readState(queuedPermissions.id) === "queued" && updates().length === queuedPermissionAt,
+      [await readState(queuedPermissions.id), updates().slice(queuedPermissionAt)]);
     await call("interrupt");
     check("after the turn ends, the queued permissions command sends its native update and reads started",
       await settle(queuedPermissions.id) === "started" && same(updates().at(-1), { threadId: "t_skills", approvalPolicy: "never" }),
       updates().at(-1));
+    const holdRuntimeWrites = updates().length;
+    const holdRuntimeTurns = fakeTurns().length;
+    const holdRuntimeChildren = fakeEntries().filter((entry) => entry.ev === "child-start").length;
+    writeFileSync(`${fakeLog}.die-permission-after-bound`, "");
+    const heldRuntime = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    const heldObserved = await until(() => {
+      const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
+      return row?.status === "waiting" && row.condition?.source === "permission-write-unresolved";
+    }, 20_000);
+    const heldPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.status === "waiting" && p.condition?.source === "permission-write-unresolved");
+    await sleep(11_000);
+    const heldAfterTimeout = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
+    const heldOptions = await call("options");
+    const heldCommand = await call("command", { target: "command", name: "permissions", args: "approval-policy never" });
+    await webEp.reconnect();
+    const heldReconnected = await until(() => {
+      const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
+      return row?.condition?.source === "permission-write-unresolved";
+    }, 10_000);
+    const heldAfterReconnect = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.condition?.source === "permission-write-unresolved");
+    check("a real host holds this runtime after an unanswered permission write kills the app-server",
+      heldRuntime.label === "unknown/internal" && heldObserved && heldPresence !== undefined
+      && heldAfterTimeout?.condition?.code === "failed" && heldReconnected && heldAfterReconnect !== undefined
+      && heldPresence.options === undefined && heldAfterReconnect.runtime?.id === cody!.runtimeId
+      && verdict(heldOptions) === "unimplemented/not-executed" && verdict(heldCommand) === "unimplemented/not-executed"
+      && updates().length === holdRuntimeWrites + 1 && fakeTurns().length === holdRuntimeTurns
+      && holdRuntimeChildren > 0 && fakeEntries().filter((entry) => entry.ev === "child-start").length === holdRuntimeChildren,
+      [heldRuntime, heldPresence, heldAfterTimeout, verdict(heldOptions), verdict(heldCommand), updates().slice(holdRuntimeWrites)]);
+    check("the post-timeout child loss also holds before any replacement child, turn or replay",
+      fakeEntries().some((entry) => entry.ev === "diedPermissionAfterBound")
+      && holdRuntimeChildren > 0 && fakeEntries().filter((entry) => entry.ev === "child-start").length === holdRuntimeChildren
+      && fakeTurns().length === holdRuntimeTurns && updates().length === holdRuntimeWrites + 1,
+      fakeEntries().slice(-8));
+    check("the recovery-required presence discloses no permission value",
+      !JSON.stringify(heldPresence?.condition).includes("never") && !JSON.stringify(heldPresence?.condition).includes("on-request"), heldPresence?.condition);
+    const heldUid = cody!.uid;
+    const child = host!;
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    child.kill("SIGTERM");
+    await Promise.race([exited, sleep(5_000)]);
+    if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; }
+    check("the deliberate stop of the held host was accepted",
+      child.exitCode !== null || child.signalCode !== null,
+      { stopped: child.exitCode !== null || child.signalCode !== null });
+    const relaunchedUid = mintLifecycleUid();
+    const relaunchedWho = { ...W.cody, uid: relaunchedUid };
+    ledger.set(relaunchedUid, relaunchedWho);
+    await provisionAgentDurables(provisioner, { owner: A, actor: "cody", lifecycleUid: relaunchedUid }, { durableMembership: false });
+    writeFileSync(bearerFile, await bearer(relaunchedWho), { mode: 0o600 });
+    const relaunchedEnv = hostEnv(bearerFile, sentinelFile);
+    const relaunchedMaterial = writeLaunchMaterial({
+      servers, userAuth: { owner: A, actor: "cody", sentinelCredsPath: sentinelFile,
+        bearerCmd: [process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile] },
+      fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] },
+    });
+    Object.assign(relaunchedEnv, { COTAL_LAUNCH_MATERIAL: relaunchedMaterial, COTAL_LIFECYCLE_UID: relaunchedUid });
+    const relaunchedChildrenAt = fakeEntries().filter((entry) => entry.ev === "child-start").length;
+    host = spawn(tsx, [join(repo, "extensions/connector-codex/src/host-main.ts")], { cwd: work, env: relaunchedEnv, stdio: ["ignore", "pipe", "pipe"] });
+    host.stdout?.on("data", (c) => hostOut.push(String(c)));
+    host.stderr?.on("data", (c) => hostOut.push(String(c)));
+    cody = undefined;
+    const relaunchObserved = await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody`
+      && p.lifecycleUid === relaunchedUid && p.status === "idle"), 20_000);
+    const relaunched = webEp.getRoster().find((p) => p.card.id === `${A}.cody`
+      && p.lifecycleUid === relaunchedUid && p.status === "idle");
+    if (relaunched?.runtime) cody = { owner: A, actor: "cody", uid: relaunchedUid, runtimeId: relaunched.runtime.id };
+    let relaunchedOptions: Awaited<ReturnType<typeof call>> | undefined;
+    if (cody) for (const end = Date.now() + 20_000; Date.now() < end; await sleep(50)) {
+      relaunchedOptions = await call("options");
+      if (verdict(relaunchedOptions) === "ok") break;
+      if (verdict(relaunchedOptions) !== "unavailable/not-executed") break;
+    }
+    const relaunchedPid = fakeEntries().filter((entry) => entry.ev === "child-start").slice(relaunchedChildrenAt).at(-1)?.pid;
+    const relaunchedMethods = fakeEntries().filter((entry) => entry.pid === relaunchedPid).map((entry) => entry.method);
+    const heldRuntimeId = heldPresence?.runtime?.id;
+    const relaunchedRuntimeId = relaunched?.runtime?.id;
+    check("the deliberate relaunch came up on a fresh runtime",
+      relaunchObserved && heldUid !== relaunchedUid && cody !== undefined
+      && heldRuntimeId !== undefined && relaunchedRuntimeId !== undefined && relaunchedRuntimeId !== heldRuntimeId,
+      { relaunchObserved, heldRuntimeDefined: heldRuntimeId !== undefined, relaunchedRuntimeDefined: relaunchedRuntimeId !== undefined,
+        runtimeChanged: heldRuntimeId !== undefined && relaunchedRuntimeId !== undefined && relaunchedRuntimeId !== heldRuntimeId });
+    check("the fresh runtime serves options after deliberate relaunch",
+      relaunchedOptions !== undefined && verdict(relaunchedOptions) === "ok",
+      { prompts: relaunched?.prompts !== undefined, threadStart: relaunchedMethods.includes("thread/start"),
+        threadResume: relaunchedMethods.includes("thread/resume"), options: relaunchedOptions === undefined ? "not-reached" : verdict(relaunchedOptions) });
+    check("the manually relaunched fresh runtime does not inherit the held condition",
+      relaunched !== undefined && heldUid !== relaunchedUid && relaunched.condition?.source !== "permission-write-unresolved", relaunched);
+    const restartApproval = await call("set-option", { id: "approval-policy", value: "on-request" });
+    const restartSandbox = await call("set-option", { id: "sandbox", value: "read-only" });
+    check("the fresh runtime prepares the permission choices the ordinary restart must replay",
+      verdict(restartApproval) === "ok" && verdict(restartSandbox) === "ok",
+      { approval: verdict(restartApproval), sandbox: verdict(restartSandbox) });
+    const preparedOptions = await optionsNow();
+    check("the prepared fresh runtime reads the permission choices before its ordinary restart",
+      typeof preparedOptions !== "string"
+      && opt(preparedOptions, "approval-policy")?.value === "on-request"
+      && opt(preparedOptions, "sandbox")?.value === "read-only", preparedOptions);
+    await ordinaryRestartPermissionWindow();
+    const isolatedUid = mintLifecycleUid();
+    const isolatedWho = { ...W.cody, uid: isolatedUid };
+    ledger.set(isolatedUid, isolatedWho);
+    const currentHost = host!;
+    const currentExited = new Promise<void>((resolve) => currentHost.once("exit", () => resolve()));
+    currentHost.kill("SIGTERM");
+    await Promise.race([currentExited, sleep(5_000)]);
+    if (currentHost.exitCode === null && currentHost.signalCode === null) { currentHost.kill("SIGKILL"); await currentExited; }
+    await provisionAgentDurables(provisioner, { owner: A, actor: "cody", lifecycleUid: isolatedUid }, { durableMembership: false });
+    writeFileSync(bearerFile, await bearer(isolatedWho), { mode: 0o600 });
+    const isolatedEnv = hostEnv(bearerFile, sentinelFile);
+    const isolatedMaterial = writeLaunchMaterial({
+      servers, userAuth: { owner: A, actor: "cody", sentinelCredsPath: sentinelFile,
+        bearerCmd: [process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile] },
+      fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] },
+    });
+    Object.assign(isolatedEnv, { COTAL_LAUNCH_MATERIAL: isolatedMaterial, COTAL_LIFECYCLE_UID: isolatedUid });
+    host = spawn(tsx, [join(repo, "extensions/connector-codex/src/host-main.ts")], { cwd: work, env: isolatedEnv, stdio: ["ignore", "pipe", "pipe"] });
+    host.stdout?.on("data", (c) => hostOut.push(String(c)));
+    host.stderr?.on("data", (c) => hostOut.push(String(c)));
+    cody = undefined;
+    const isolatedReady = await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.lifecycleUid === isolatedUid && p.status === "idle" && p.runtime !== undefined), 20_000);
+    const isolatedPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === isolatedUid && p.status === "idle");
+    if (isolatedReady && isolatedPresence?.runtime) cody = { owner: A, actor: "cody", uid: isolatedUid, runtimeId: isolatedPresence.runtime.id };
+    let earlyOptions: Awaited<ReturnType<typeof optionsNow>> = "unavailable/not-executed";
+    if (cody) for (const end = Date.now() + 20_000; Date.now() < end; await sleep(50)) {
+      earlyOptions = await optionsNow();
+      if (typeof earlyOptions !== "string" || earlyOptions !== "unavailable/not-executed") break;
+    }
+    const earlyPending = typeof earlyOptions === "string" ? -1 : earlyOptions.options.filter((option) => option.unsettled !== undefined).length;
+    check("the isolated pre-timeout loss starts on a fresh runtime with no pending permission write",
+      isolatedReady && earlyPending === 0, { isolatedReady, pending: earlyPending });
+    const earlyWrites = updates().length;
+    const earlyTurns = fakeTurns().length;
+    const earlyChildren = fakeEntries().filter((entry) => entry.ev === "child-start").length;
+    writeFileSync(`${fakeLog}.die-permission`, "");
+    const earlyHeld = await run({ target: "command", name: "permissions", args: "approval-policy on-request" });
+    check("the pre-timeout permission command was acknowledged as unknown",
+      earlyHeld.label === "unknown/internal", { code: earlyHeld.label });
+    const earlyObserved = await until(() => {
+       const row = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === isolatedUid);
+      return row?.condition?.source === "permission-write-unresolved";
+    }, 20_000);
+    const earlyPresence = webEp.getRoster().find((p) => p.card.id === `${A}.cody` && p.lifecycleUid === isolatedUid && p.condition?.source === "permission-write-unresolved");
+    check("a real host also holds before the write timeout without a replacement child, turn or replay",
+      earlyObserved && earlyPresence !== undefined
+      && updates().length === earlyWrites + 1 && fakeTurns().length === earlyTurns
+      && earlyChildren > 0 && fakeEntries().filter((entry) => entry.ev === "child-start").length === earlyChildren,
+      { held: earlyObserved && earlyPresence !== undefined, permissionUpdates: updates().length - earlyWrites,
+        turns: fakeTurns().length - earlyTurns, childStarts: fakeEntries().filter((entry) => entry.ev === "child-start").length - earlyChildren });
     // A write Codex never answers (unknown, unsettled) is the option lane's, covered with a fake
     // dispatcher in smoke:option-lane.
 

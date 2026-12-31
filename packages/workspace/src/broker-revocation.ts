@@ -29,6 +29,7 @@ import {
   observeAccountLivenessWithCreds, pushAccountClaim, standaloneConnectOpts, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import { assertSingleSpaceBroker, authDir, getSpaceAuth, replaceSpaceAccountAuth, spaceSegment, stackJournalPath } from "./auth-paths.js";
+import { recordSupersededAccount } from "./account-history.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 import { decodeLocalJson } from "./protected-records.js";
 import { brokerUrlKey, canonicalRoot, findMesh } from "./mesh-registry.js";
@@ -237,7 +238,7 @@ const onDisk = (t: BrokerRevocationTarget): boolean => t.store.identity?.kind ==
 
 /** How a workstation root retains a system-account seed: a rotation, which `cotal up --rotate-sys` runs only on
  *  a root with one space. On any other root, that refusal itself. */
-function rotationAdvice(root: string): string {
+export function rotationAdvice(root: string): string {
   try {
     assertSingleSpaceBroker(authDir(root), "`cotal up --rotate-sys`");
     return "retain one by rotating the system account: `cotal down`, then `cotal up --rotate-sys`";
@@ -340,6 +341,21 @@ export async function recordSingleUseKey(store: SecretStore, space: string, key:
   await store.put(singleUseKeyKey(space, key), JSON.stringify({ v: 1, exp }));
 }
 
+/** What a host asks for a key before it removes the key's ledger row, the only index to the key's record (SPEC 13.1). It
+ *  drops the record and says `true`, or says `false` while the newest saved claim still revokes the key and the record is
+ *  there to prune that entry. Refuses where no claim of the space can be read. */
+export async function singleUseKeyRelease(t: Pick<BrokerRevocationTarget, "space" | "store" | "auth">): Promise<(key: string) => Promise<boolean>> {
+  const jwt = (t.store.identity?.kind === "fs" ? await getSpaceAuth(t.store, t.space) : t.auth)?.account.jwt;
+  if (!jwt) throw new Error(`the account claim of space "${t.space}" is not readable here`);
+  const revoked = accountRevocations(jwt);
+  return async (key) => {
+    if (!isUserNkey(key)) throw new Error("singleUseKeyRelease: a user key is required");
+    if (revoked[key] !== undefined && await t.store.get(singleUseKeyKey(t.space, key)) !== undefined) return false;
+    await t.store.delete(singleUseKeyKey(t.space, key));
+    return true;
+  };
+}
+
 /** A recorded single-use key's expiry, or `undefined` when none is recorded. A record that does not read refuses. */
 async function singleUseKeyExpiry(store: SecretStore, space: string, key: string): Promise<number | undefined> {
   const raw = await store.get(singleUseKeyKey(space, key));
@@ -373,6 +389,7 @@ async function spentKeys(t: BrokerRevocationTarget, keys: Iterable<string>, serv
  *  when the broker's clock cannot be read. */
 export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: readonly { key: string; at: number; raise?: true }[]): Promise<void> {
   let pruned = 0;
+  let historyRecorded = true;
   const serverId = await updateAccountClaims(t, async (current, serverNow) => {
     // Every key is checked before any is set aside as spent, so a spent key cannot carry a malformed entry through.
     if (keys.some((k) => !isUserNkey(k.key) || !Number.isSafeInteger(k.at) || k.at <= 0) || new Set(keys.map((k) => k.key)).size !== keys.length)
@@ -381,8 +398,14 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     const spent = await spentKeys(t, new Set([...Object.keys(revoked), ...keys.map((k) => k.key)]), serverNow);
     const prune = Object.entries(revoked).filter(([key]) => spent.has(key)).map(([key, at]) => ({ key, at }));
     pruned = prune.length;
-    return { jwt: await addAccountRevocations(current.operator.seed, current.account.jwt, keys.filter((k) => !spent.has(k.key)), prune) };
+    const jwt = await addAccountRevocations(current.operator.seed, current.account.jwt, keys.filter((k) => !spent.has(k.key)), prune);
+    if (t.store.identity?.kind === "fs") {
+      const next: SpaceAuth = { ...current, account: { ...current.account, jwt } };
+      historyRecorded = recordSupersededAccount(t.store.identity.root, current, next);
+    }
+    return { jwt };
   });
+  if (!historyRecorded) t.log(`broker-revocation: could not record account history for ${t.space}; full backups taken before this revocation will not restore`);
   if (pruned > 0) t.log(`broker-revocation: ${pruned} spent entr${pruned === 1 ? "y" : "ies"} pruned from ${t.space}'s account claim`);
   t.log(`broker-revocation: ${keys.length} key(s) revoked in ${t.space}'s account; server ${serverId} applied it`);
 }

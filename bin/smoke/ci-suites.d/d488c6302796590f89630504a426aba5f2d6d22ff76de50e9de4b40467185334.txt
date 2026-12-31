@@ -1,0 +1,3 @@
+# A real user-auth connector's first presence write loses its broker reply after admission.
+# The connector's own retry must join with a listing for ordinary, tags and mediated-ingress agents.
+smoke:first-bind-retry:auth

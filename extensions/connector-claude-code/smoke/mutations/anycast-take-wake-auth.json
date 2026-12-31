@@ -66,9 +66,9 @@
       "find": "    const held = this.mayAskTakes() ? this.gated.filter((p) =>\n      (p.taking === undefined || p.takingDrops !== this.transportDrops) && !skip?.(p.item)).length : 0;",
       "replace": "    const held = this.gated.filter((p) => !skip?.(p.item)).length;",
       "afterRestore": "pnpm --filter @cotal-ai/connector-core build",
-      "expectRed": "6b the Stop after it pushes no notice, so no new turn starts",
+      "expectRed": "7b the Stop after it pushes no notice, so no new turn starts",
       "note": "Stop counts the held request as waiting and pushes a notice, the notice starts a turn whose frame can take nothing, and the next Stop pushes again.",
-      "cell": "6b the Stop after it pushes no notice, so no new turn starts"
+      "cell": "7b the Stop after it pushes no notice, so no new turn starts"
     }
   ]
 }

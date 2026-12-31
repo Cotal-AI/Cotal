@@ -19,13 +19,14 @@
  *
  * Run: pnpm smoke:claude-launch-env
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { claudeConnector, CLAUDE_PROVIDER_KEYS } from "../src/extension.js";
-import { claudeSeatModes, STRUCTURED_PLAN_ENV, structuredChildEnv } from "../src/structured-launch.js";
-import { STRUCTURED_FLOOR, structuredHandshakeRefusal, structuredInitFrameRefusal } from "../src/structured-transport.js";
+import { ownRecordArgs } from "../src/own-records.js";
+import { readRules, skillPluginArgs } from "../src/skill-plugins.js";
+import { UNASKED_TOOLS } from "../src/unasked-tools.js";
 
 // Each launch makes its private directories under the temp dir, and nothing here starts a child to
 // remove them, so they go in a scratch temp dir this suite removes.
@@ -188,6 +189,10 @@ check(
   opted.CLAUDE_CODE_OAUTH_TOKEN === "smoke-CLAUDE_CODE_OAUTH_TOKEN",
 );
 
+// The cells below are about Claude's terminal, which a managed seat on Windows has only when its launch asks for it.
+// Its headless seats are structured-launch.smoke.ts's.
+const windows = process.platform === "win32";
+const terminal = windows ? { "seat-mode": "interactive" } : {};
 // A managed launch (cwd set) must work without accepting Full access. Foreground keeps Claude's own mode.
 const permissionModes = (args: string[]): string[] =>
   args.flatMap((a, i) => (a === "--permission-mode" ? [args[i + 1] ?? ""] : []));
@@ -201,10 +206,10 @@ const bareCwd = join(managedRoot, "bare"); mkdirSync(bareCwd);
 const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
 process.env.CLAUDE_CONFIG_DIR = emptyProfile;
 let refusal = "";
-try { claudeConnector.buildLaunch({ space: "smoke", name: "claude-7", events: false, cwd: bareCwd } as never); } catch (e) { refusal = (e as Error).message; }
+try { claudeConnector.buildLaunch({ space: "smoke", name: "claude-7", events: false, cwd: bareCwd, launchOptions: terminal } as never); } catch (e) { refusal = (e as Error).message; }
 if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
 check("a managed launch with no declared cotal server refuses and names the remedy", /server:cotal/.test(refusal) && /cotal setup/.test(refusal), refusal);
-const managed = claudeConnector.buildLaunch({ space: "smoke", name: "claude-3", events: false, cwd: managedCwd } as never), defaultArgs = managed.args;
+const managed = claudeConnector.buildLaunch({ space: "smoke", name: "claude-3", events: false, cwd: managedCwd, launchOptions: terminal } as never), defaultArgs = managed.args;
 check(
   "a managed launch defaults to Auto without requesting bypass",
   JSON.stringify(permissionModes(defaultArgs)) === JSON.stringify(["auto"]) && !defaultArgs.includes("--dangerously-skip-permissions"),
@@ -220,7 +225,7 @@ check(
 );
 for (const mode of ["default", "acceptEdits", "auto", "plan", "dontAsk", "bypassPermissions"]) {
   const launch = claudeConnector.buildLaunch({
-    space: "smoke", name: "claude-4", events: false, cwd: managedCwd, launchOptions: { "permission-mode": mode },
+    space: "smoke", name: "claude-4", events: false, cwd: managedCwd, launchOptions: { ...terminal, "permission-mode": mode },
   } as never);
   try {
     check(`an explicit ${mode} replaces the managed default exactly once`,
@@ -232,7 +237,7 @@ const skippedArgs = claudeConnector.buildLaunch({
   name: "claude-5",
   events: false,
   cwd: managedCwd,
-  launchOptions: { "dangerously-skip-permissions": "" },
+  launchOptions: { ...terminal, "dangerously-skip-permissions": "" },
 } as never).args;
 check(
   "an operator skip-permissions option keeps the launch to that one flag",
@@ -245,7 +250,7 @@ check(
 // reach the launch material, and a launch without them carries neither.
 {
   const launch = (extra: Record<string, unknown>) =>
-    claudeConnector.buildLaunch({ space: "smoke", name: "claude-8", events: false, cwd: managedCwd, ...extra } as never);
+    claudeConnector.buildLaunch({ space: "smoke", name: "claude-8", events: false, cwd: managedCwd, launchOptions: terminal, ...extra } as never);
   const refusalOf = (extra: Record<string, unknown>): string => {
     try {
       discardLaunchArtifacts(launch(extra).artifacts ?? []);
@@ -255,20 +260,26 @@ check(
     }
   };
   const material = (spec: { env?: Record<string, string> }) => readLaunchMaterial(spec.env![LAUNCH_MATERIAL_ENV]!);
-  const asking = launch({ askPermissions: true, reasoningEvents: true });
+  // Claude's terminal on Windows can't send its permission requests to Cotal, so there it refuses askPermissions.
+  const asks = windows ? {} : { askPermissions: true };
+  const asking = launch({ ...asks, reasoningEvents: true });
   const plain = launch({});
-  const foreground = claudeConnector.buildLaunch({ space: "smoke", name: "claude-9", events: false, askPermissions: true } as never);
+  const foreground = claudeConnector.buildLaunch({ space: "smoke", name: "claude-9", events: false, ...asks } as never);
   const settings = (args: string[]): string[] => args.flatMap((a, i) => (a === "--settings" ? [args[i + 1] ?? ""] : []));
-  check("askPermissions launches a managed seat in Claude's default mode, not bypass", JSON.stringify(permissionModes(asking.args)) === JSON.stringify(["default"]), permissionModes(asking.args));
-  check("askPermissions launches a foreground seat in the default mode too", JSON.stringify(permissionModes(foreground.args)) === JSON.stringify(["default"]), permissionModes(foreground.args));
-  for (const option of [{ "permission-mode": "plan" }, { "dangerously-skip-permissions": "" }]) {
+  if (windows) {
+    const said = refusalOf({ askPermissions: true });
+    check("a terminal seat on Windows refuses askPermissions and says how to be asked", /cannot send its permission requests to Cotal/.test(said) && /without seat-mode=interactive/.test(said), said);
+  }
+  if (!windows) check("askPermissions launches a managed seat in Claude's default mode, not bypass", JSON.stringify(permissionModes(asking.args)) === JSON.stringify(["default"]), permissionModes(asking.args));
+  if (!windows) check("askPermissions launches a foreground seat in the default mode too", JSON.stringify(permissionModes(foreground.args)) === JSON.stringify(["default"]), permissionModes(foreground.args));
+  if (!windows) for (const option of [{ "permission-mode": "plan" }, { "dangerously-skip-permissions": "" }]) {
     const why = refusalOf({ askPermissions: true, launchOptions: option });
     check(`askPermissions with the launch option ${Object.keys(option)[0]} refuses the launch`, /askPermissions/.test(why) && why.includes(Object.keys(option)[0]!), why);
   }
   check("reasoningEvents turns on Claude's thinking summaries", JSON.stringify(settings(asking.args)) === JSON.stringify(['{"showThinkingSummaries":true}']), settings(asking.args));
-  const why = refusalOf({ reasoningEvents: true, launchOptions: { settings: "{}" } });
+  const why = refusalOf({ reasoningEvents: true, launchOptions: { ...terminal, settings: "{}" } });
   check("reasoningEvents with a settings launch option refuses the launch", /reasoningEvents/.test(why), why);
-  check("both fields reach the launch material", material(asking).askPermissions === true && material(asking).reasoningEvents === true, material(asking));
+  check(windows ? "reasoningEvents reaches the launch material" : "both fields reach the launch material", (windows || material(asking).askPermissions === true) && material(asking).reasoningEvents === true, material(asking));
   check(
     "a launch without the fields uses Auto, passes no --settings and carries neither field",
     JSON.stringify(permissionModes(plain.args)) === JSON.stringify(["auto"]) && settings(plain.args).length === 0 &&
@@ -277,7 +288,7 @@ check(
   );
   check(
     "the connector declares askPermissions where it serves prompts, and reasoningEvents",
-    claudeConnector.supportsAskPermissions === (process.platform !== "win32") && claudeConnector.prompts === claudeConnector.supportsAskPermissions && claudeConnector.supportsReasoningEvents === true,
+    claudeConnector.supportsAskPermissions === true && claudeConnector.prompts === true && claudeConnector.supportsReasoningEvents === true,
   );
   // The command mod serves agent commands and set-model, and these turn mods off.
   const modsOff = (args: string[]) => args.includes("--bare") || args.includes("--safe-mode") || settings(args).some((v) => v.includes("disableAllHooks"));
@@ -298,6 +309,66 @@ if (process.platform !== "win32") {
   check("the model may read that folder without asking", rules.includes(`Read(/${dir}/**)`), rules);
   discardLaunchArtifacts(spec.artifacts ?? []);
   check("discarding the launch's artifacts removes the folder", !existsSync(dir));
+}
+
+// A managed agent in a mode that asks still answers whoever wrote to it. What reaches beyond the agent keeps asking.
+{
+  const rules = (args: readonly string[]) => args.flatMap((a, i) => (a === "--allowedTools" ? (args[i + 1] ?? "").split(",") : [])).filter((rule) => rule.startsWith("mcp__"));
+  const base = { space: "smoke", name: "claude-11", events: false }, wanted = [...UNASKED_TOOLS].map((tool) => `mcp__cotal__${tool}`);
+  const managed = claudeConnector.buildLaunch({ ...base, cwd: managedCwd, launchOptions: { "permission-mode": "default" } } as never), foreground = claudeConnector.buildLaunch(base as never);
+  check("a managed agent may answer, read and listen without a question", ["cotal_dm", "cotal_send", "cotal_yield", "cotal_inbox"].every((tool) => UNASKED_TOOLS.has(tool)) && JSON.stringify(rules(managed.args)) === JSON.stringify(wanted), rules(managed.args));
+  check("each rule names one tool, so none allows a tool that is added later", rules(managed.args).every((rule) => /^mcp__cotal__cotal_[a-z_]+$/.test(rule)), rules(managed.args));
+  check("starting and ending agents, personas, runs, services and files ask", ["spawn", "despawn", "persona", "run", "invoke", "artifact_send", "artifact_fetch", "artifact_unshare"].every((tool) => !rules(managed.args).includes(`mcp__cotal__cotal_${tool}`)), rules(managed.args));
+  check("an agent in the person's own terminal gets no such rule", rules(foreground.args).length === 0, rules(foreground.args));
+  for (const spec of [managed, foreground]) discardLaunchArtifacts(spec.artifacts ?? []);
+}
+
+// Claude Code doesn't guard Cotal's own records in a project, so each launch denies its file tools there.
+{
+  const denied = (args: readonly string[]) => args.flatMap((a, i) => (a === "--disallowedTools" ? [args[i + 1] ?? ""] : [])).join(",");
+  const wanted = ["run", "claude-sessions", "opencode-sessions", "pi-sessions", "seat-records", "seat-stores", "stopped-agents", "continuity", "host-restart-drops",
+    "manifests", "team-summaries", "nats", "auth", "account-jwts", "maintenance", "space.*"].map((folder) => `${folder}/**`)
+    .concat("stack-*.json", "team-*.json", "update-*.json", "maintenance-journal.json", "broker-policy.json", "*.pid", "*.conf", "*.creds");
+  const rules = (path: string) => wanted.map((name) => `Edit(/${path}/.cotal/${name})`).join(",");
+  const base = { space: "smoke", name: "claude-12", events: false, workspaceRoot: managedRoot };
+  const managed = claudeConnector.buildLaunch({ ...base, cwd: managedCwd } as never), foreground = claudeConnector.buildLaunch(base as never), none = claudeConnector.buildLaunch({ ...base, workspaceRoot: undefined } as never);
+  check("a managed launch denies edits of what Cotal alone writes", denied(managed.args) === ownRecordArgs(managedRoot)[1] && wanted.every((name) => denied(managed.args).includes(`/.cotal/${name})`)), denied(managed.args));
+  check("so does a launch in the person's own terminal", denied(foreground.args) === denied(managed.args), denied(foreground.args));
+  check("a person may still ask for an agent file, a saved attachment or a setting", ["agents", "attachments", "config.json", "channels.json", "telemetry.json"].every((name) => !denied(managed.args).includes(`/.cotal/${name}`)));
+  check("a launch that names no workspace denies nothing", denied(none.args) === "", denied(none.args));
+  for (const spec of [managed, foreground, none]) discardLaunchArtifacts(spec.artifacts ?? []);
+
+  const said = (root: string, platform: NodeJS.Platform = "linux") => ownRecordArgs(root, platform)[1];
+  // Tried with Claude Code 2.1.358: with this folder's name it refused Write, Edit, rm, sed, cp and mv on a record.
+  check("a folder with spaces, a comma, a pair of parentheses and brackets is named as it is", said("/home/a (1), [x] y") === rules("/home/a (1), \\[x\\] y"), said("/home/a (1), [x] y"));
+  check("a Windows folder is named by its drive letter and forward slashes", said("C:\\Users\\Alice Smith\\work", "win32") === rules("/c/Users/Alice Smith/work"), said("C:\\Users\\Alice Smith\\work", "win32"));
+  check("a folder whose name could end its rule and begin another gets none", ["/home/x) Bash Edit(y", "/home/x)", "/home/a*", "/home/a\nb"].every((root) => said(root) === undefined));
+}
+
+// The rule that lets Claude Code read a chosen skill's folder names that folder and no other.
+{
+  const said = (folder: string, platform: NodeJS.Platform = "linux") => readRules([folder], platform);
+  check("a folder is named by its absolute path, spaces included", said("/home/a b/Finance 2024")[0] === "Read(//home/a b/Finance 2024/**)", said("/home/a b/Finance 2024"));
+  check("a bracket in a folder's name is a bracket and not a pattern", said("/home/x[1]")[0] === "Read(//home/x\\[1\\]/**)", said("/home/x[1]"));
+  check("a folder whose name can only be written as a pattern gets no rule", ["/home/a*", "/home/a?", "/home/a\\b"].every((folder) => said(folder).length === 0));
+  // Claude Code 2.1.358 ran a command without asking with the rule `Read(//…/x) Bash Read(y/**)`.
+  check("a folder whose name could end its rule and begin another gets none", ["/home/x) Bash Read(y", "/home/x),Bash,Read(y", "/home/x (1)", "/home/a, b", "/home/a\nb"].every((folder) => said(folder).length === 0));
+  check("a Windows folder is named by its drive letter and forward slashes", said("C:\\Users\\Alice Smith\\.cotal", "win32")[0] === "Read(//c/Users/Alice Smith/.cotal/**)", said("C:\\Users\\Alice Smith\\.cotal", "win32"));
+
+  const open = [["", "linux"], ["/", "linux"], ["//", "linux"], ["/home/..", "linux"], ["relative/dir", "linux"], ["C:\\", "win32"], ["C:relative", "win32"], ["\\dir", "win32"], ["\\\\server\\share\\dir", "win32"], ["", "win32"]] as const;
+  check("only a folder below the root or below a Windows drive gets a rule", open.every(([folder, platform]) => said(folder, platform).length === 0), open.map(([folder, platform]) => said(folder, platform)));
+
+  const base = mkdtempSync(join(managedRoot, "skills-"));
+  const [store, dir, elsewhere] = ["store", "seat", "elsewhere"].map((name) => join(base, name)) as [string, string, string];
+  for (const folder of [join(store, "inside"), dir, elsewhere]) mkdirSync(folder, { recursive: true });
+  symlinkSync(elsewhere, join(store, "leaves"), "junction");
+  const skills = ["inside", "leaves"].map((name) => ({ package: "probe", version: "1.0.0", name, path: join(store, name) }));
+  const args = skillPluginArgs({ dir, view: { store, skills } } as never).filter((arg) => arg.startsWith("Read("));
+  check("a skill folder that leads out of the store gets no rule", args.length === 2 && JSON.stringify(args) === JSON.stringify(readRules([join(dir, "plugins"), realpathSync(join(store, "inside"))])), args);
+  const before = readdirSync(join(dir, "plugins")), gone = [{ ...skills[0]!, package: "other", path: join(store, "gone") }];
+  let refused = false;
+  try { skillPluginArgs({ dir, view: { store, skills: gone } } as never); } catch { refused = true; }
+  check("a launch whose skill folder is gone leaves the agent's folder of plugins as it was", refused && before.length === 1 && JSON.stringify(readdirSync(join(dir, "plugins"))) === JSON.stringify(before), { refused, before, after: readdirSync(join(dir, "plugins")) });
 }
 
 // A step after the mint that throws (here the carried transcript is gone when it is placed) leaves
@@ -333,83 +404,6 @@ if (process.platform !== "win32") {
     { thrown, left },
   );
   for (const n of left) rmSync(join(tmpdir(), n), { recursive: true, force: true });
-}
-
-if (process.platform === "linux") {
-  const cwd = mkdtempSync(join(managedRoot, "structured-"));
-  const claude = join(cwd, "claude");
-  const previous = process.env.CLAUDE_CONFIG_DIR;
-  process.env.CLAUDE_CONFIG_DIR = cwd;
-  writeFileSync(claude, "#!/bin/sh\necho '2.1.332 (Claude Code)'\n", { mode: 0o755 });
-  const resolvedBinaries = { claude };
-  const structured = { name: "structured", space: "smoke", cwd, resolvedBinaries, events: false, launchOptions: { "seat-mode": "structured" } };
-  try {
-    check("qualified Claude exposes interactive and structured choices", claudeSeatModes({ resolvedBinaries }).map((s) => s.id).join(",") === "interactive,structured");
-    const refusal = (extra: object): string => {
-      try { claudeConnector.buildLaunch({ ...structured, ...extra, validateOnly: true }); return ""; }
-      catch (e) { return (e as Error).message; }
-    };
-    check("structured seat refuses an untrusted directory", /Trust this working directory/.test(refusal({})));
-    writeFileSync(join(cwd, ".claude.json"), JSON.stringify({ projects: { [cwd]: { hasTrustDialogAccepted: true } } }));
-    check("structured seat refuses kickoff prompts", /does not start with a prompt/.test(refusal({ prompt: "kickoff" })));
-    check("structured seat refuses terminal permission bypass", /default or plan/.test(refusal({ launchOptions: { "seat-mode": "structured", "permission-mode": "bypassPermissions" } })));
-    check("structured seat refuses attempts to replace its protocol flags", /only seat-mode and permission-mode/.test(refusal({ launchOptions: { "seat-mode": "structured", "output-format": "text" } })));
-    check("structured seat refuses an unknown mode", /must be interactive or structured/.test(refusal({ launchOptions: { "seat-mode": "unexpected" } })));
-    const launch = claudeConnector.buildLaunch(structured);
-    try {
-      const plan = JSON.parse(readFileSync(launch.env![STRUCTURED_PLAN_ENV]!, "utf8")) as { args: string[] };
-      check("structured launch is headless and starts the controller", launch.headless === true && launch.command === process.execPath && launch.args[0]?.endsWith("structured-host.cjs") && launch.confirm === undefined);
-      check("native Claude uses only stream JSON and no interactive loader", plan.args.includes("stdio") && plan.args.filter((a) => a === "stream-json").length === 2 && !plan.args.includes("--plugin-dir"));
-      const native = structuredChildEnv({ childEnvAllow: [], sharedServers: {} }, { ANTHROPIC_AUTH_TOKEN: "test-only", COTAL_LAUNCH_MATERIAL: "test-only" });
-      check("Claude receives the provider route but not mesh launch material", native.ANTHROPIC_AUTH_TOKEN === "test-only" && native.COTAL_LAUNCH_MATERIAL === undefined);
-    } finally { discardLaunchArtifacts(launch.artifacts); }
-    // A structured seat proves its session the way an interactive one does: the launch pins the id
-    // and names it in the session-state file before the host starts.
-    const proved = claudeConnector.buildLaunch({ ...structured, workspaceRoot: cwd, lifecycleUid: "b".repeat(32) });
-    try {
-      check("a structured launch names the folder its seat starts in", proved.env?.COTAL_SEAT_CWD === cwd, proved.env?.COTAL_SEAT_CWD);
-      const plan = JSON.parse(readFileSync(proved.env![STRUCTURED_PLAN_ENV]!, "utf8")) as { args: string[] };
-      const id = plan.args[plan.args.indexOf("--session-id") + 1];
-      const statePath = proved.env?.COTAL_CLAUDE_SESSION_STATE;
-      const state = statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { sessionId?: string; status?: string } : undefined;
-      check("a structured launch pins its session id and names it in the session-state file before the host starts",
-        plan.args.includes("--session-id") && state?.sessionId === id && state?.status === "running", { args: plan.args, state });
-    } finally { discardLaunchArtifacts(proved.artifacts); }
-    const modes = (): string => claudeSeatModes({ resolvedBinaries }).map((s) => s.id).join(",");
-    for (const version of [STRUCTURED_FLOOR, "2.1.346", "2.1.348", "2.1.1000"]) {
-      writeFileSync(claude, `#!/bin/sh\necho '${version} (Claude Code)'\n`);
-      check(`Claude Code ${version} exposes structured mode`, modes() === "interactive,structured" && refusal({}) === "");
-    }
-    for (const version of ["2.1.331", "2.1.0", "2.0.999", "2.2.0", "3.0.0", "2.1.348-beta", "2.1.0348"]) {
-      writeFileSync(claude, `#!/bin/sh\necho '${version} (Claude Code)'\n`);
-      check(`Claude Code ${version} is refused with the reason, not started in the terminal`,
-        modes() === "interactive" && refusal({}).includes(`requires Claude Code ${STRUCTURED_FLOOR} or later`) && /below 2\.1\.332|did not report a 2\.1\.x version/.test(refusal({})), refusal({}));
-    }
-    writeFileSync(claude, "#!/bin/sh\necho '2.1.331 (Claude Code)'\n");
-    check("a version below the floor names the version and the floor", refusal({}).includes("Claude Code 2.1.331 is below 2.1.332"), refusal({}));
-    writeFileSync(claude, "#!/bin/sh\necho 'not a version'\nexit 0\n");
-    check("a binary that reports no version is refused", modes() === "interactive" && /did not report a 2\.1\.x version/.test(refusal({})), refusal({}));
-    writeFileSync(claude, "#!/bin/sh\necho '2.1.348 (Claude Code)'\nexit 1\n");
-    check("a binary whose --version fails is refused", modes() === "interactive" && /did not report its version/.test(refusal({})), refusal({}));
-
-    const reply = { claude_code_version: "2.1.348", current_permission_mode: "default", account: { tokenSource: "claude.ai" } };
-    check("a handshake at the floor and on 2.1.348 passes every check",
-      structuredHandshakeRefusal(reply, "default") === undefined && structuredHandshakeRefusal({ ...reply, claude_code_version: STRUCTURED_FLOOR }, "default") === undefined);
-    const failed = (patch: object, mode = "default"): string => structuredHandshakeRefusal({ ...reply, ...patch }, mode) ?? "";
-    check("a handshake from a version below the floor is refused naming the version check", /version check: Claude Code 2\.1\.331 is below/.test(failed({ claude_code_version: "2.1.331" })));
-    check("a handshake with no version is refused naming the version check", /version check/.test(failed({ claude_code_version: undefined })));
-    check("a handshake that does not confirm the starting permission mode is refused naming that check", /permission-mode check/.test(failed({ current_permission_mode: "acceptEdits" })) && /permission-mode check/.test(failed({}, "plan")));
-    check("a handshake with no provider credential is refused naming the credential check", /credential check/.test(failed({ account: { tokenSource: "none", apiKeySource: "none" } })));
-    const init = { type: "system", subtype: "init", session_id: "s", cwd: "/w", claude_code_version: "2.1.348" };
-    const session = { threadId: "s", cwd: "/w" };
-    check("an init frame of this session on 2.1.348 passes", structuredInitFrameRefusal(init, session) === undefined);
-    check("an init frame is refused for a version below the floor, another session, a subagent and another directory",
-      structuredInitFrameRefusal({ ...init, claude_code_version: "2.1.331" }, session) === "version" && structuredInitFrameRefusal({ ...init, session_id: "o" }, session) === "session id" &&
-      structuredInitFrameRefusal({ ...init, parent_tool_use_id: "t" }, session) === "parent tool use" && structuredInitFrameRefusal({ ...init, cwd: "/x" }, session) === "working directory");
-  } finally {
-    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-    else process.env.CLAUDE_CONFIG_DIR = previous;
-  }
 }
 
 rmSync(managedRoot, { recursive: true, force: true });

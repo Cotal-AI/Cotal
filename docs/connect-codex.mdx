@@ -9,9 +9,13 @@ Start a Codex agent on your computer, connect it to a Cotal space, and choose wh
 
 ## Prepare the computer
 
-Install the [Codex CLI](https://developers.openai.com/codex/cli) on the computer that will run the agent. Use macOS or Linux for a managed launch. The connector needs `codex` on `PATH` and version `0.145.0` or later. Run `codex --version` to check.
+Install the [Codex CLI](https://developers.openai.com/codex/cli) on the computer that will run the agent. The connector needs `codex` on `PATH` and version `0.145.0` or later. Run `codex --version` to check.
+
+If you have the ChatGPT desktop app on macOS or Linux, installed for all users, you don't need to install Codex. Agents run the one inside the app. If **Agent apps** in the Cotal desktop app says that Codex isn't signed in, choose **Sign in** there. An installed `codex` command always comes first. [More about the app's Codex](codex-connector-reference.mdx#chatgpt-app).
 
 Run `codex login` on that computer with [file-based sign-in storage](https://developers.openai.com/codex/auth/). To use an API key, save it with `printenv OPENAI_API_KEY | codex login --with-api-key`. Codex doesn't read `OPENAI_API_KEY` from the environment, so setting the variable alone doesn't sign it in. Cotal can't use credentials stored only in the system keychain.
+
+A managed agent gets your saved Codex sign-in through a symbolic link. Windows must allow the launch process to create symbolic links. For most accounts that requires [Developer Mode](https://learn.microsoft.com/windows/apps/get-started/enable-your-device-for-development). That setting applies to the whole computer, allows more than this link, and takes an administrator to change. When Windows doesn't allow the link, the agent doesn't start, and Cotal says why. The [Codex plugin](#personal) for your own conversations needs no link.
 
 A newer Codex release can still need a connector update.
 The Cotal CLI seeds `@cotal-ai/connector-codex` automatically.
@@ -94,7 +98,7 @@ The sandbox limits what commands can do without extra approval. Approval setting
 | Cloud **Ask**, when offered | Starts read-only. Codex asks before file edits and commands it doesn't recognize as safe. |
 | Cloud **Full access** or CLI defaults | Uses `approval_policy=never` and `workspace-write` with network access on. Codex runs without asking, but can't write outside the workspace. Codex refuses an MCP tool call that needs approval instead of asking, so launch with **Ask** or `--opt approval_policy=on-request` to approve MCP tool calls. |
 | `--opt sandbox_mode=read-only` | Blocks local writes in the sandbox. Doesn't turn on approval prompts. |
-| `--opt 'sandbox_workspace_write={network_access=false}'` | Keeps workspace writes but disables network access for commands inside that sandbox. |
+| `--opt 'sandbox_workspace_write={network_access=false}'` | Requests no command network access in workspace-write mode. The Windows `unelevated` backend does not enforce this limit. |
 | `--opt approval_policy=on-request` | Lets Codex ask when it needs approval. Doesn't change which sandbox you chose. |
 | `--opt sandbox_mode=danger-full-access` | Removes the sandbox. Reserve it for an environment you isolate separately, not your workstation. |
 
@@ -106,6 +110,23 @@ cotal spawn --harness codex --opt sandbox_mode=read-only --opt approval_policy=o
 
 If a request appears both in Cotal and in the attached Codex terminal, the first answer wins. Keep the terminal available for requests Cotal can't display in full.
 
+On Windows, an agent that runs without approvals uses Codex's `unelevated` sandbox, or the one your own Codex configuration names. Its commands can write in the working folder, except in `.git`, `.codex` and `.agents` there, and in the agent's private temporary folder. `sandbox_workspace_write` then takes only `network_access`. In your home folder or a drive root the launch is refused. Choose the sandbox yourself with `--opt windows.sandbox=<mode>` to start there or to set anything else. Cotal takes only the sandbox's name there and refuses other `windows` settings. `unelevated` does not restrict network access. A sandbox policy set by an organization has not been tested on Windows.
+
+For `unelevated`, Codex adds access entries to each of those folders, and they stay after the agent has ended. The temporary folder is `tmp` in the agent's own folder under `.cotal\codex` in the workspace. Delete it after the agent has ended, and its entry is gone too. In the working folder and the three folders in it, `icacls "<folder>"` lists the entries under a number that starts with `S-1-5-21-` and has no name. `icacls` can't remove them. To do that, put the working folder and the number into these lines and run them in PowerShell:
+
+```powershell
+$folder = "<folder>"
+$id = [Security.Principal.SecurityIdentifier]"<number>"
+foreach ($path in $folder, "$folder\.git", "$folder\.codex", "$folder\.agents") {
+  if (-not (Test-Path -LiteralPath $path)) { continue }
+  $list = Get-Acl -LiteralPath $path
+  $list.PurgeAccessRules($id)
+  Set-Acl -LiteralPath $path -AclObject $list
+}
+```
+
+On Linux, Codex's sandbox needs user namespaces. Before Cotal starts, resumes or wakes an agent that runs without approvals, it asks Codex to run one harmless command in that sandbox. If this computer doesn't allow the namespaces, the launch is refused with that reason. See [Allow Codex's sandbox on Ubuntu 24.04](#linux-sandbox). After any other result, or none within 10 seconds, the launch goes on. Cotal doesn't make this test for an agent that asks for approvals, or for one whose sandbox is `danger-full-access` or `external-sandbox`, because Codex's own sandbox isn't what limits that agent.
+
 Codex's approval requests, its `request_user_input` questions and the forms an MCP server asks for
 open as prompts on the agent's `agent` endpoint, where an ACP client or another authorized caller
 answers them.
@@ -115,6 +136,36 @@ requires approval: Codex asks before any command it does not know to be safe and
 change, in a read-only sandbox.
 See [Answering approvals](codex-connector-reference.mdx#answering-approvals).
 See [Answering approvals](codex-connector-reference.mdx#answering-approvals) and [Sandbox options](codex-connector-reference.mdx#sandbox-options).
+
+### Allow Codex's sandbox on Ubuntu 24.04 [#linux-sandbox]
+
+Ubuntu 24.04 blocks user namespaces for every program without an AppArmor profile that allows them, and it has none for Codex.
+
+The Cotal app shows the command that allows them on the Codex row of **Agent apps**, before you start an agent. A refused start only says where to find it. The command adds a profile for your account's Codex only, named by the folder it is installed in. If that folder belongs to your account, as with OpenAI's own installer, another program that runs as you could put a file there and use the same permission. An administrator runs it once, in a terminal. This lets Codex and the commands it starts create user namespaces, which Ubuntu blocks by default. The sandbox keeps its own limits on what an agent's commands can write.
+
+For the Codex that OpenAI's own installer puts on the computer, it does the same as:
+
+```bash
+name="cotal-codex-$(id -u)"
+codex="$HOME/.codex/packages/standalone/releases/*/bin/codex"
+printf '%s\n' 'abi <abi/4.0>,' "profile $name \"$codex\" flags=(unconfined) {" '  userns,' '}' |
+  sudo dd of="/etc/apparmor.d/$name" conv=excl status=none &&
+  sudo apparmor_parser -r "/etc/apparmor.d/$name"
+```
+
+An update of Codex needs no new profile.
+
+To take it back, run:
+
+```bash
+name="cotal-codex-$(id -u)"
+sudo apparmor_parser -R "/etc/apparmor.d/$name"
+sudo rm "/etc/apparmor.d/$name"
+```
+
+The command never writes over a profile that is already there. If you moved Codex, or installed it another way, take the old profile back first. Cotal then shows the command for the new place.
+
+Cotal shows no command when it can't tell which file runs as Codex, for example behind a script of your own, or when the path has a space or another special character. Two profiles that you may find elsewhere work differently. Ubuntu's `bwrap-userns-restrict` lets Codex work, but Claude Code's own sandbox then fails. The `bwrap` profile in Claude Code's documentation lets both work, but it opens user namespaces to every program started through `bwrap`.
 
 ## Inspect the integration [#how-it-binds]
 
@@ -154,7 +205,7 @@ Running conversation servers keep the plugin version they started with and can s
 If you move the Cotal home, move its `codex-plugin` directory with it. When the registered directory is gone and the replacement is complete, `cotal update` repoints only the `cotal-mesh` marketplace before refreshing the plugin. If Cotal cannot safely repoint a missing registration, it leaves the plugin cache unchanged, tells you how to restore the marketplace, and continues the update.
 If Cotal needs to move the marketplace registration and `config.toml` is read-only, the update leaves the file and its permissions unchanged. It names the registration it could not change and refreshes the cache only if Codex can still list the installed plugin. Make the file writable and run `cotal update` to finish. A computer without the plugin needs no Codex executable.
 If Codex has been uninstalled, upgrades leave its cached plugin unchanged and report that Codex is not installed.
-The retained cache is not verified as current. Reinstall Codex and run `cotal update` to refresh it.
+The retained cache is not verified as current. The background service looks for Codex again about a minute after it starts and once a day, also in the folders that your login shell adds to `PATH`, and then refreshes the plugin. Without that service, reinstall Codex and run `cotal update`.
 If the local `codex-plugin` marketplace directory or the Cotal plugin cache is read-only, or if `codex-plugin` is a broken symbolic link, the CLI update finishes without modifying Codex's configuration and reports the retained plugin version when Codex can still list it. Repair the named path and run `cotal update` to refresh the plugin. An explicit `cotal setup` fails when `codex-plugin` is read-only or a broken symbolic link and names the same path and remedy. An unreadable cache still prevents Cotal from verifying the integration.
 If a file occupies `codex-plugin`, the update leaves the file and installed plugin untouched and defers the refresh.
 `cotal status` marks the plugin stale and names the file to move aside before you retry.
@@ -197,9 +248,11 @@ Ending or restarting the plugin process keeps an approved signed-in identity and
 Reconnecting without a new approval requires a saved resume proof. If a conversation without a proof is gone for good, revoke its identity at the space to free its name.
 When Codex exits, it ends the plugin's server without letting it retire, so the next connection on this computer retires what that server held on an open or static mesh.
 The conversation's own activity is published from the moment it connects; nothing recorded before then is published.
+With it, the roster shows the conversation as `working` during a turn and `idle` afterwards. A turn that Codex reports as failed adds the kind of failure, such as `billing` for a used-up quota, until the next turn starts.
 
 A connected conversation's owner can read its native controls: the conversation's own session and the saved and archived sessions of its folder, a listed session's history, the account, rate limits and settings.
 The plugin's server reaches Codex through a second `codex app-server` on your Codex home, which reads Codex's store but has not loaded the conversation.
+Cotal starts that server with Codex plugins off. A Codex that starts with plugins on updates them, and removes the version your open conversation has loaded.
 So MCP servers, background tasks and hooks are not shown, because Codex serves them only to the process running the conversation.
 Plugins and skills are not shown either, because Codex's plugin list starts a plugin sync that writes into your Codex home.
 The owner can archive another saved session of the folder and unarchive an archived one. Codex refuses a session another Codex process has open, and a session Codex reports running offers archive locked.
@@ -214,9 +267,9 @@ Waking a conversation is supported on Linux, macOS and Windows.
 On Windows the plugin asks PowerShell once, when the conversation first connects, which Codex program started it.
 A Cotal installed inside WSL does not reach the ChatGPT app or Codex running on Windows: install Cotal on Windows for those.
 
-In Codex's default `auto` mode, Codex asks before calls that send or consume messages, leave a channel, change attention, disconnect, or start agents, unless you have already allowed the tool.
-Read-only tools and `cotal_connect`, `cotal_join`, and `cotal_reconnect` run without a Codex prompt in this mode.
-Connecting to a signed-in space still requires your approval in Cotal.
+In Codex's default `auto` mode, Codex asks before calls that connect, send or consume messages, leave a channel, change attention, disconnect, or start agents, unless you have already allowed the tool.
+Read-only tools, `cotal_join` and `cotal_reconnect` run without a Codex prompt in this mode.
+Connecting to a signed-in space also requires your approval in Cotal.
 See the [MCP tool catalog](mcp-tools.mdx) for the full list of tool annotations.
 
 ### ChatGPT desktop app [#chatgpt-desktop-app]
@@ -230,7 +283,7 @@ The app and the Codex CLI both read `~/.codex` by default, so one install serves
 - Extra MCP servers through `connectors.codex.mcpServers` are unsupported. The `mcp_servers` launch option is reserved.
 - The app-server and tool endpoints use loopback addresses and authentication tokens. Agents running as the same OS user can access each other's credentials.
 - The native TUI's app-server connection is local. Use `cotal attach` to view a manager-supervised agent on another host.
-- The private home requires a symbolic link to the operator's authentication file. Managed Codex agents are supported on POSIX systems.
+- An agent's private home has a symbolic link to your authentication file. On Windows, that needs [permission to make links](#prepare-the-computer).
 
 See [Compatibility and trust](codex-connector-reference.mdx#trust-boundaries) for the full boundaries.
 
@@ -240,15 +293,11 @@ Only the thread driven by the host can use its Cotal tools. Codex native request
 `/new` opens another thread without migrating the managed conversation. Tool calls there are refused with the managed thread ID.
 Return to that thread or launch another Cotal seat. Native filesystem tools are not serialized across threads by Cotal.
 
-## Skill stacks [#skill-stacks]
+## Change an agent's skills [#skill-stacks]
 
-A persona with `stacks: [coding]` launches with Cotal's coding skill stack. The connector links the
-stack's 17 skills into the private Codex home it owns for that agent, so Codex lists them and reads
-a body only when the agent uses that skill. Codex lists each one behind the bundle's name, for
-example `cstack:cstack-fix-bug`. Your own `~/.codex` is untouched, an agent whose persona names no
-stack gets none, and a relaunch after an upgrade re-points what it wrote before. If the persona
-later drops the stack, the agent's next launch removes the links. See
-[Skill stacks](agent-files.mdx#skill-stacks).
+From version 0.179.0, Codex can add, replace, and switch off a skill between turns. A change made during a turn waits for the turn to finish. Earlier versions ask for a restart of the agent.
+
+A personal skill with the same name can still appear after you switch off the selected copy. The report shows its source as `other`.
 
 ## Good to know
 

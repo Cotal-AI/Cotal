@@ -11,6 +11,7 @@ import { openVerified, recoverServiceLifetime } from "./client.js";
 import { processBirth } from "./lifetime.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
+import { programState } from "./program-state.js";
 import { matchingLinuxServiceNode } from "./service-node.js";
 import { nativeRun } from "./install-native-run.js";
 import { readReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
@@ -63,21 +64,23 @@ export function unitValue(value: string, exec = false): string {
   return `"${exec ? escaped.replaceAll("$", "$$") : escaped}"`;
 }
 
-/** Only a missing runtime or CLI entry makes the recorded program a repair candidate. */
-export function missingSystemdProgram(source: string): boolean {
+/** The runtime and the CLI entry a recorded unit starts. */
+export function systemdProgramFiles(source: string): readonly [string, string] {
   const argv = recordedSystemdArgv(source);
   const daemon = argv.length - (argv.at(-2) === "--daemon-home" ? 4 : 2);
   if (daemon < 2 || argv[daemon] !== "daemon" || argv[daemon + 1] !== "serve" || !isAbsolute(argv[0]!) || !isAbsolute(argv[daemon - 1]!)) {
     throw new CommandFailure("refused", "CONFLICT", "the recorded daemon unit has no readable executable and entry");
   }
+  return [argv[0]!, argv[daemon - 1]!];
+}
+
+/** Only a missing runtime or CLI entry makes the recorded program a repair candidate. */
+export function missingSystemdProgram(source: string): boolean {
   let missing = false;
-  for (const path of [argv[0]!, argv[daemon - 1]!]) {
-    try {
-      if (!statSync(path).isFile()) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon program is not a file; nothing was changed");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      missing = true;
-    }
+  for (const path of systemdProgramFiles(source)) {
+    const state = programState(path, true);
+    if (state === "unread") throw new CommandFailure("refused", "CONFLICT", "the recorded daemon program is not a file; nothing was changed");
+    if (state === "gone") missing = true;
   }
   return missing;
 }
@@ -278,6 +281,20 @@ function readSystemdPolicyUnitState(run: NativeRun, unit: string, unitPath: stri
   } catch { return { loaded: false }; }
 }
 
+/** Why a daemon-reload could apply more than a new source of this unit, or nothing when it can't. */
+function reloadObstacle(state: SystemdPolicyUnitState, unit: string, env: NodeJS.ProcessEnv): string | undefined {
+  if (!state.loaded) return "the systemd user manager did not verify the loaded unit";
+  if (state.dropInPaths !== "" || state.dropInOnDisk) return "drop-ins are present";
+  if (state.needsReload) return "the unit already has a pending reload";
+  const otherUnits = observeOtherUnitsNeedDaemonReload(nativeRun, unit, env);
+  if (otherUnits !== "none") return otherUnits === "other-pending" ? "another user unit has a pending reload" : "loaded user units could not be verified";
+  return undefined;
+}
+
+export function reloadObstacleFor(receipt: UnitReceipt, env: NodeJS.ProcessEnv): string | undefined {
+  return reloadObstacle(readSystemdPolicyUnitState(nativeRun, receipt.unit, receipt.unitPath, env), receipt.unit, env);
+}
+
 export function reloadRecoveredSystemdSource(receipt: UnitReceipt): void {
   const env = daemonUserServiceEnv();
   const state = readSystemdPolicyUnitState(nativeRun, receipt.unit, receipt.unitPath, env);
@@ -473,13 +490,8 @@ export function reconcileInstalledSystemdOomPolicy(paths: Pick<DaemonPaths, "sta
       if (!state.needsReload && state.dropInPaths !== "") return false;
       return reloadUpgradedPolicyIfSafe(paths, receipt, env, report, state);
     }
-    if (!state.loaded) return skip(receipt.unit, "the systemd user manager did not verify the loaded unit");
-    if (state.dropInPaths !== "" || state.dropInOnDisk) return skip(receipt.unit, "drop-ins are present");
-    if (state.needsReload) return skip(receipt.unit, "the unit already has a pending reload");
-    const otherUnits = observeOtherUnitsNeedDaemonReload(nativeRun, receipt.unit, env);
-    if (otherUnits !== "none") {
-      return skip(receipt.unit, otherUnits === "other-pending" ? "another user unit has a pending reload" : "loaded user units could not be verified");
-    }
+    const obstacle = reloadObstacle(state, receipt.unit, env);
+    if (obstacle) return skip(receipt.unit, obstacle);
     const entry = argv[argv.lastIndexOf("daemon") - 1]!;
     const version = (JSON.parse(readFileSync(join(dirname(dirname(entry)), "package.json"), "utf8")) as { version?: string }).version ?? "";
     if (!version) return skip(receipt.unit, "the CLI package version could not be read");

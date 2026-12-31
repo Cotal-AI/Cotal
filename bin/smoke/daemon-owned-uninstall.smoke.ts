@@ -45,7 +45,9 @@
  * The recording supervisor stops the exact fixture daemon and observes the unit and receipt at each native stop or disable.
  * The race hook creates the home immediately before uninstall's exclusive mkdir. The foreign lock is held by the live smoke
  * process, so both commands refuse it as an unfinished repair; neither command can use that lock as recovery evidence.
- * Check total: 32 (23 existing checks and 9 lost-home rows).
+ * In closed-commit, the supervisor's stop has closed the connection when uninstall commits the shutdown, and the
+ * process ends 300 ms later. The commit fails with ENOTCONN, as macOS reports it.
+ * Check total: 33 (24 existing checks and 9 lost-home rows).
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -70,7 +72,7 @@ import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
 if (process.platform !== "linux") skipSuite("owned uninstall: recording Linux supervisor required");
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const entry = join(repo, "bin/dist/cotal.js");
-const EXPECTED_CHECKS = 32;
+const EXPECTED_CHECKS = 33;
 let checks = 0;
 function pass(line: string): void { checks++; console.log(line); }
 
@@ -692,8 +694,8 @@ async function checkRepairLock(paths: DaemonPaths, pid: number, env: NodeJS.Proc
   }
 }
 
-type Mode = "owned" | "native-stop" | "stopped" | "foreground" | "changed-source" | "foreign-receipt" | "native-refusal" | "busy-endpoint" | "busy-once";
-for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-source", "foreign-receipt", "native-refusal", "busy-endpoint", "busy-once"] as const satisfies readonly Mode[]) {
+type Mode = "owned" | "native-stop" | "stopped" | "foreground" | "changed-source" | "foreign-receipt" | "native-refusal" | "busy-endpoint" | "busy-once" | "closed-commit";
+for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-source", "foreign-receipt", "native-refusal", "busy-endpoint", "busy-once", "closed-commit"] as const satisfies readonly Mode[]) {
   const root = mkdtempSync(join(tmpdir(), "dou-"));
   const home = join(root, "home"), config = join(root, "config"), rt = join(root, "rt"), native = join(root, "native");
   for (const path of [home, config, rt, native]) mkdirSync(path, { mode: 0o700 });
@@ -718,7 +720,7 @@ for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-so
     let pid: number | undefined;
     for (let i = 0; ; i++) {
       try { const reply = await queryDaemon({ paths }); if (reply.ok) { pid = reply.result.pid; break; } } catch { /* wait for actual endpoint */ }
-      assert.ok(i < 200, "shipped daemon ready");
+      assert.ok(i < 1200 && daemon.exitCode === null, "shipped daemon ready");
       await delay(25);
     }
     assert.equal(pid, daemon.pid, "the actual launched process owns the endpoint");
@@ -761,6 +763,18 @@ net.connect = (address, ...args) => {
 syncBuiltinESMExports();\n`);
       nodeArgs.push("--import", preload);
     }
+    if (mode === "closed-commit") {
+      const preload = join(root, "closed-commit.mjs");
+      writeFileSync(preload, `import net from 'node:net';
+const write = net.Socket.prototype.write;
+net.Socket.prototype.write = function (data, ...rest) {
+  if (!String(data).includes('"commit":true')) return write.call(this, data, ...rest);
+  setTimeout(() => process.kill(${pid}, 'SIGTERM'), 300);
+  this.destroy(Object.assign(new Error('write ENOTCONN'), { code: 'ENOTCONN', syscall: 'write' }));
+  return false;
+};\n`);
+      nodeArgs.push("--import", preload);
+    }
     const command = spawn(process.execPath, [...nodeArgs, entry, "daemon", "uninstall", "--yes", "--json"], { env: smokeTelemetryEnv(env), cwd: root, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
     command.stdout.on("data", b => output += b);
@@ -772,7 +786,7 @@ syncBuiltinESMExports();\n`);
       assert.equal(code, 0, "uninstall retries a single busy connection before sending shutdown");
       assert.equal(readFileSync(effects, "utf8").split("\n").filter(line => /\bstop\b/.test(line)).length, 1, "uninstall does not replay the native stop");
     }
-    if (mode === "owned" || mode === "native-stop" || mode === "stopped" || mode === "busy-once") {
+    if (mode === "owned" || mode === "native-stop" || mode === "stopped" || mode === "busy-once" || mode === "closed-commit") {
       assert.equal(code, 0, output);
       if (mode === "owned") assert.match(readFileSync(daemonLog, "utf8"), /native ownership owned: verified/, "uninstall verifies ownership while holding the repair lock");
       let answering = false;
@@ -781,7 +795,7 @@ syncBuiltinESMExports();\n`);
       assert.equal(answering, false, "owned uninstall must not report removed while the original shipped daemon still answers");
       assert.ok(daemon.exitCode !== null || daemon.signalCode !== null, "the exact owned process exited before removed was reported");
       assert.ok(!existsSync(unitPath) && !existsSync(receiptFile), "source and receipt removed after shutdown");
-      pass(mode === "stopped" ? "PASS installed stopped daemon uninstalls under lifetime exclusion" : "PASS shipped native-entry uninstall confirms endpoint and exact process absence despite supervisor child-lifetime gap");
+      pass(mode === "stopped" ? "PASS installed stopped daemon uninstalls under lifetime exclusion" : mode === "closed-commit" ? "PASS a connection the service closed before the commit does not make the removal unknown" : "PASS shipped native-entry uninstall confirms endpoint and exact process absence despite supervisor child-lifetime gap");
     } else {
       assert.notEqual(code, 0, output);
       assert.ok(existsSync(unitPath) && existsSync(receiptFile), `${mode}: uncertain or unowned removal retains source and receipt`);

@@ -2,9 +2,11 @@
  * The whole path of a preserved resume's seat admission, with a recorded claim: `admitAndRestoreSeatCheckpoints` (implementations/cli/src/lib/seat-resume.ts) over a scratch workspace root,
  * reading the seat's writer generation with `loadSeatWriterGeneration` before and after. No stack, no broker and no Manager.
  *
- * One question, with controls so that "nothing was claimed" cannot come from a harness that never could claim:
+ * Two questions, with controls so that "nothing was claimed" cannot come from a harness that never could claim:
  *  A retained entry with no lifecycle uid beside a checkpoint that carries one. The match at seat-resume.ts:120-121 passes when the entry has none (`?? ""`, then `if (expected && ...)`).
  *  The cell asks whether anything is admitted, restored or claimed. The Manager's half is `parseResumeControlArgs` on the same document: the parse only, not the launch check, which needs a live Manager and broker.
+ *
+ *  A persona file that a link replaced after the cut. The Manager refuses it, so the admission must refuse it before the folder is restored and the generation claimed.
  *
  * Nothing printed names a path, a seat or an identity: closed words and counts only. The progress line of the admission is discarded, because it names a path.
  *
@@ -15,7 +17,8 @@
  * Run: pnpm smoke:admission-whole-path
  */
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { mintLifecycleUid } from "@cotal-ai/core";
@@ -89,13 +92,13 @@ function entryAtV01860(name: string, cwd: string, lifecycleUid: string): Record<
 interface Case { readonly root: string; readonly cwd: string; readonly name: string; readonly inventory: unknown }
 
 /** A workspace root of its own holding one sealed repository checkpoint, and an inventory whose entry carries the uid, or none. */
-function repositoryCase(label: string, entryHasUid: boolean, entryOf: (name: string, cwd: string, uid: string) => Record<string, unknown> = managerEntry): Case {
+function repositoryCase(label: string, entryHasUid: boolean, entryOf: (name: string, cwd: string, uid: string) => Record<string, unknown> = managerEntry, configSha256 = "a".repeat(64)): Case {
   const base = join(scratch, label);
   const root = join(base, "root"), cwd = join(base, "folder");
   mkdirSync(root, { recursive: true });
   makeRepository(cwd);
   const uid = mintLifecycleUid();
-  captureSeatCheckpoint(join(seatCheckpointDir(root, ATTEMPT), REPOSITORY_SEAT), {}, { cwd, space: SPACE, name: REPOSITORY_SEAT, lifecycleUid: uid, generation: 0, profile: { configSha256: "a".repeat(64) }, connector: undefined });
+  captureSeatCheckpoint(join(seatCheckpointDir(root, ATTEMPT), REPOSITORY_SEAT), {}, { cwd, space: SPACE, name: REPOSITORY_SEAT, lifecycleUid: uid, generation: 0, profile: { configSha256 }, connector: undefined });
   const entry = entryHasUid ? entryOf(REPOSITORY_SEAT, cwd, uid) : managerEntry(REPOSITORY_SEAT, cwd, undefined);
   return { root, cwd, name: REPOSITORY_SEAT, inventory: inventoryOf([entry]) };
 }
@@ -155,6 +158,23 @@ try {
     const ran = admit(older, `shape-${release}`);
     check(ACCEPT, parsed === "accepted" && ran.outcome === "resolved" && ran.claimed === 1 && ran.siblings === 1,
       { parsed, outcome: ran.outcome, claimed: ran.claimed, siblings: ran.siblings });
+  }
+
+  // The seat's persona file as the resume finds it. Each has the recorded bytes, so only what stands at the path differs.
+  const text = "---\nname: repo-seat\n---\nA seat.\n", digest = createHash("sha256").update(text).digest("hex");
+  const personaCase = (label: string, put: (path: string) => void) => repositoryCase(label, true, (name, cwd, uid) => {
+    const entry = entryAtV02052(name, cwd, uid), configPath = join(scratch, label, "persona.md");
+    put(configPath);
+    return { ...entry, launch: { ...(entry.launch as object), source: { kind: "persona", ref: "seat-ref", configPath, configSha256: digest } }, dependencies: [configPath] };
+  }, digest);
+  const filed = admit(personaCase("persona-file", (path) => writeFileSync(path, text)), "persona-file");
+  const filedOk = filed.outcome === "resolved" && filed.claimed === 1 && filed.siblings === 1;
+  check("a seat whose persona file still holds the recorded bytes is admitted, restored and claimed", filedOk, filed);
+  const LINKED = "a seat whose persona file is now a link to the same bytes is refused before anything is restored or claimed";
+  if (!filedOk) unreached(LINKED, "the-control-did-not-pass");
+  else {
+    const linked = admit(personaCase("persona-link", (path) => { writeFileSync(`${path}.target`, text); symlinkSync(`${path}.target`, path); }), "persona-link");
+    check(LINKED, linked.outcome !== "resolved" && linked.claimed === -1 && linked.siblings === 0, linked);
   }
 
   console.log(`COUNT not-reached=${notReached}`);

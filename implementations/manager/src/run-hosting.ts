@@ -42,18 +42,19 @@ import { drainAndClose } from "@cotal-ai/core";
  */
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { describeOutcome, stopRunScanOnAbort, withoutFrame } from "./run-hosting-support.js";
+import { describeOutcome, journalDamaged, stopRunScanOnAbort, waitForActivationStatus, withoutFrame } from "./run-hosting-support.js";
 import { WorkflowHandoverGate, type WorkflowReleaseOutcome } from "./run-hosting-gate.js";
 import { readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery, type InterruptedRunRecovery, type InterruptedRunRecoveryRead } from "./interrupted-run-recovery.js";
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
 import type { HostedRun } from "./hosted-run.js";
 import { mintRunMediatorCreds } from "./plugin-channel-mode.js";
 import { startedBy } from "./run-resume-caller.js";
+import { liveManagerEffectCheck } from "./live-ingress.js";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
-  COTAL_LANG_RUN_HOST, DEFAULT_SERVER, EpEnvelopeError, LANG_PROBLEM_DETAIL_KIND, RUN_ACTIVATION_WAIT_MS, RUN_HOST_KIND,
+  COTAL_LANG_RUN_HOST, DEFAULT_SERVER, EpEnvelopeError, LANG_PROBLEM_DETAIL_KIND, RUN_HOST_KIND,
   dialerFor, inspectCredHealth, mintCreds, newIdentity, newTakeoverId, admissionBucket, createRunAdmission, issuedSpawnerStanding,
   bindAndAdmitRunSubmission, readRunSubmission, submissionFingerprint, newSubmissionRunId, KEYED_SUBMISSION_MAX_DEADLINE_MS,
   canonicalJson,
@@ -132,7 +133,7 @@ export interface RunHostingContext {
     driver: Identity; mediator: Identity;
   }) => Promise<{ driver: string; mediator: string }>;
   /** Signerless host: the closed first-run admission (`admitRemoteRun` on the issuing host). The
-   *  manager forwards only the served v1 request subject it rebuilt from the parsed context and the
+   *  manager forwards only the served v1 request subject and the
    *  run id it minted; the host resolves the issued caller and writes the admission. Separate from
    *  `renewRun`. Delegation to this registered host, not a proof of an arbitrary message. */
   readonly admitRun?: (args: { runId: string; subject: string }) => Promise<RunAdmission>;
@@ -147,6 +148,7 @@ export interface RunHostingContext {
   /** Issuing-host revoke under the authenticated holder, never the local by argument. */
   readonly revokeRun?: (args: { runId: string; reason: string }) => Promise<RunRevocation>;
   readonly cancelRun?: (args: { stage: "inspect" | "commit"; subject: string; cancel: import("@cotal-ai/core").RunCancelInput }) => Promise<import("@cotal-ai/core").RemoteRunCancelResult>;
+  readonly managedParticipant?: (admission: RunAdmission) => import("@cotal-ai/core").RunHostDriveRequest["managedParticipant"];
   /** Signerless host: one served read or answer's `run-operator` creds for a caller-held nkey (the
    *  callback combines the host JWT with the local seed, as `renewRun` does). */
   readonly issueOperator?: (args: { identity: Identity; takeoverId: string; runId?: string; answers?: { runId: string; stepKey: string; amend?: true };
@@ -170,9 +172,9 @@ const INTERRUPTED_RUN_RETRY_WINDOW_MS = 30 * 60 * 1000;
  *  the wait's length. */
 const MAX_LAUNCHING = 8;
 
-/** The request subject this host served, rebuilt from the parsed context: what a signerless host
- *  forwards to the issuing host, which re-parses it. */
+/** The actual request subject the issuing host must have observed, including any dedicated prefix. */
 export function servedRequestSubject(space: string, ctx: EpServeContext): string {
+  if (liveManagerEffectCheck(ctx)) return ctx.requestSubject!;
   const p = ctx.subject;
   return epRequestSubject(space, {
     route: p.route === "inst" ? { mode: "inst", instanceId: p.instanceId! } : { mode: p.route },
@@ -249,6 +251,8 @@ export class RunHosting {
     const runId = `run-${randomBytes(16).toString("hex")}`;
     // The launch slot is taken before the admission is written, so a start refused at the limit
     // writes nothing.
+    const check = liveManagerEffectCheck(ctx);
+    if (check) await check();
     const release = this.reserveLaunch(runId);
     try {
       const admission = await this.admit(ctx, runId);
@@ -379,7 +383,9 @@ export class RunHosting {
     if (view.state !== "admitted" || !view.runId) return view;
     try {
       const record = await this.withOperator({ runId: view.runId }, (_planes, kv) => readRunRecord(kv, this.ctx.endpoint, view.runId!));
-      return record?.status ? { ...view, state: "activated" } : view;
+      if (!record?.status) return view;
+      const { reason, ...bound } = view;
+      return { ...bound, state: "activated" };
     } catch { return { ...view, state: "indeterminate", reason: "bound admission exists; activation observation unavailable" }; }
   }
 
@@ -397,11 +403,17 @@ export class RunHosting {
         `run-start binds a run to the caller's issued authority, and this request rode the legacy rail with none; re-mint the credential as an issuance and call on the versioned rail (SPEC 13.15, 14.8)`,
         [{ kind: EP_UNBOUND_CALLER_AUTHORITY, owner: caller.owner, actor: caller.actor, uid: caller.uid }],
       );
-    if (this.remote) return { admission: await this.admitRemote(this.ctx.admitRun!, ctx, runId), revoked: undefined };
+    const check = liveManagerEffectCheck(ctx);
+    if (this.remote) {
+      if (check) await check();
+      return { admission: await this.admitRemote(this.ctx.admitRun!, ctx, runId), revoked: undefined };
+    }
     if (auth === undefined) throw new EpEnvelopeError("unimplemented", "an open mesh admits no hosted run (SPEC 14.8)");
     const ref = { space: this.ctx.space, owner: caller.owner, actor: caller.actor, uid: caller.uid, generation: caller.generation };
     const resolved = await withIssuerSession({ servers: this.ctx.servers ?? DEFAULT_SERVER, space: this.ctx.space, auth, tls: false }, (s) =>
       s.store.resolve(ref, s.sourceIsLive));
+    if (check && !importedIssuedPermitsSubject(resolved.evidence.permissions.publish, this.servedSubject(ctx)))
+      throw new EpEnvelopeError("permission-denied", "the caller's issuance has no dedicated request row", undefined, "not-executed");
     const admission: RunAdmission = {
       version: 1,
       space: this.ctx.space,
@@ -414,9 +426,12 @@ export class RunHosting {
       admittedAt: Date.now(),
       // Whether the starter's own spawns are bounded, decided now: an instrument's evidence expires
       // minutes after issue, and the run's spawns may come hours later.
-      ...(issuedSpawnerStanding(resolved.evidence) !== "bounded" ? { spawnExempt: true as const } : {}),
+      ...(!check && issuedSpawnerStanding(resolved.evidence) !== "bounded" ? { spawnExempt: true as const } : {}),
     };
-    await this.withAdmitter(runId, (kv) => createRunAdmission(kv, admission));
+    await this.withAdmitter(runId, async (kv) => {
+      if (check) await check();
+      return createRunAdmission(kv, admission);
+    });
     return { admission, revoked: undefined };
   }
 
@@ -429,7 +444,8 @@ export class RunHosting {
     const c = admission.caller;
     if (admission.runId !== runId || admission.endpoint !== this.ctx.endpoint || admission.space !== this.ctx.space ||
         admission.instanceId !== this.ctx.instanceId || !isIssuedCaller(c) || !isIssuedCaller(p.caller) ||
-        c.owner !== p.caller.owner || c.actor !== p.caller.actor || c.uid !== p.caller.uid || c.generation !== p.caller.generation)
+        c.owner !== p.caller.owner || c.actor !== p.caller.actor || c.uid !== p.caller.uid || c.generation !== p.caller.generation ||
+        (liveManagerEffectCheck(ctx) && admission.spawnExempt))
       throw new EpEnvelopeError("internal", `run ${runId}: the issuing host answered an admission for other coordinates; refused`);
     return admission;
   }
@@ -474,18 +490,29 @@ export class RunHosting {
     }
   }
 
-  /** The admission a resume, takeover or reconcile continues under: the ORIGINAL record, with
-   *  its current revocation state. A new requester cannot widen it; a run with none was admitted
-   *  before SPEC 14.8 or by a host that never admitted it, and is not resumed here. */
-  private async admitted(runId: string): Promise<RunAdmissionView> {
+  /** Read the original admission and current revocation before each spawn, even from a run hosted elsewhere. */
+  async admission(runId: string): Promise<RunAdmissionView> {
     return await this.withOperator({ runId }, (planes) => readRunAdmission(planes.jsm, this.ctx.space, this.ctx.endpoint, runId));
   }
 
-  /** A run's admission and revocation marker, read leader-served as {@link admitted} reads them,
-   *  whether or not this manager hosts the run. The manager reads them before each of the run's
-   *  spawns, a spawn the run placed on this manager included (SPEC 14.8). */
-  async admission(runId: string): Promise<RunAdmissionView> {
-    return await this.admitted(runId);
+  async participantAdmission(runId: string, driver: EpCaller, target: EpCaller): Promise<RunAdmission | undefined> {
+    if (this.cancelPending(runId)) return undefined;
+    let view: RunAdmissionView;
+    try {
+      const read = (jsm: RunHostPlanes["jsm"]) => readCancellationAdmission(jsm, this.ctx.space, this.ctx.endpoint, runId);
+      const mediator = this.runs.get(runId)?.mediatorNc;
+      view = mediator === undefined ? await this.withOperator({ runId }, (planes) => read(planes.jsm)) : await read(await jetstreamManager(mediator));
+    } catch (error) {
+      if (error instanceof EpEnvelopeError && error.code === "permission-denied") return undefined;
+      throw new EpEnvelopeError("unavailable", "the run's current admission could not be read", undefined, "not-executed");
+    }
+    const { admission, revoked } = view;
+    if (this.cancelPending(runId) || revoked || admission.provenance.kind !== "issued" || admission.instanceId !== this.ctx.instanceId) return undefined;
+    const original = admission.caller;
+    const derived = runDriverCaller(runId, original.owner);
+    if (derived.owner !== driver.owner || derived.actor !== driver.actor || derived.uid !== driver.uid ||
+        original.owner !== target.owner || original.actor !== target.actor || original.uid !== target.uid) return undefined;
+    return admission;
   }
 
   /** Input precedes serving/reconciliation for cancellation, unlike the keyed commands. */
@@ -951,8 +978,16 @@ export class RunHosting {
           // Every manager of the space records its runs on this endpoint. The issuing host gives a signerless manager authority only over
           // runs admitted on its own instance, so asking for another manager's run would refuse and end the scan before this one's runs.
           if (this.remote && admission.admission.instanceId !== this.ctx.instanceId) { elsewhere++; continue; }
-          const activation = await this.withOperator({ runId }, async (reader, _kv, takeoverId) =>
-            lastActivation((await replayRunJournal(reader.js, reader.jsm, this.ctx.space, runId, takeoverId)).records), this.stopSignal);
+          // A damaged journal keeps its own run parked and no other. The run stays recorded running, so the next boot tries it again.
+          let activation: RunJournalActivation | undefined;
+          try {
+            activation = await this.withOperator({ runId }, async (reader, _kv, takeoverId) =>
+              lastActivation((await replayRunJournal(reader.js, reader.jsm, this.ctx.space, runId, takeoverId)).records), this.stopSignal);
+          } catch (e) {
+            if (!journalDamaged(e)) throw e;
+            this.ctx.log(`! run ${runId} stays parked, its journal cannot be read: ${rejectionText(e)}`);
+            continue;
+          }
           out.push({ runId, revision: note.revision, epoch: Math.max(status.epoch, activation?.epoch ?? 0) + 1, fencingToken: Math.max(status.fencingToken, activation?.fencingToken ?? 0) + 1, source: program.source, ...(program.file !== undefined ? { file: program.file } : {}), admission });
         }
         return out;
@@ -1093,26 +1128,21 @@ export class RunHosting {
     }));
   }
 
-  /** The admitted caller of the run this manager drives under `caller`, the run's own derived
-   *  caller (SPEC 14.8); `undefined` for any other caller. */
-  admittedCaller(caller: EpCaller): EpCaller | undefined {
+  private driverSlot(caller: EpCaller): HostedRun | undefined {
     for (const run of this.runs.values()) {
       if (run.caller === undefined) continue;
       const derived = runDriverCaller(run.runId, run.caller.owner);
-      if (derived.owner === caller.owner && derived.actor === caller.actor && derived.uid === caller.uid) return run.caller;
+      if (derived.owner === caller.owner && derived.actor === caller.actor && derived.uid === caller.uid) return run;
     }
     return undefined;
   }
 
-  /** The admission of the run this manager drives under `caller`, the run's own derived caller;
-   *  `undefined` for any other caller. A run's spawns are bounded by it (SPEC 14.8). */
-  runAdmission(caller: EpCaller): RunAdmission | undefined {
-    for (const run of this.runs.values()) {
-      if (run.admission === undefined) continue;
-      const derived = runDriverCaller(run.runId, run.admission.caller.owner);
-      if (derived.owner === caller.owner && derived.actor === caller.actor && derived.uid === caller.uid) return run.admission;
-    }
-    return undefined;
+  admittedCaller(caller: EpCaller): EpCaller | undefined { return this.driverSlot(caller)?.caller; }
+  runAdmission(caller: EpCaller): RunAdmission | undefined { return this.driverSlot(caller)?.admission; }
+
+  selfParticipantRun(caller: EpCaller, target: EpCaller): string | undefined {
+    const run = this.driverSlot(caller), original = run?.admission?.caller;
+    return original?.owner === target.owner && original.actor === target.actor && original.uid === target.uid ? run?.runId : undefined;
   }
 
   get liveRunId(): string | undefined { return this.runs.keys().next().value ?? this.recovering.values().next().value ?? [...this.launching.values()].find(id => id !== undefined); }
@@ -1222,25 +1252,26 @@ export class RunHosting {
     const holder: HostedRun = Object.assign(slot, { epoch: req.epoch, fencingToken: req.fencingToken, caller: req.admission.admission.caller, admission: req.admission.admission, ...(creds !== undefined ? { creds, mediatorCreds } : {}) });
     const enc = new TextEncoder();
     // A STANDING connection: the drive may park for hours inside a pause, so it reconnects without
-    // bound and presents whatever credential the renewal loop last minted.
-    const nc = await dialerFor(this.ctx.servers ?? DEFAULT_SERVER)({
-      servers: this.ctx.servers ?? DEFAULT_SERVER,
+    // bound and presents whatever credential the renewal loop last minted. That holds for a refused
+    // sign-in too: the client gives a connection up after two in a row unless told otherwise, and
+    // nothing dials this one again.
+    const standing = { servers: this.ctx.servers ?? DEFAULT_SERVER, maxReconnectAttempts: -1, ignoreAuthErrorAbort: true };
+    const nc = await dialerFor(standing.servers)({
+      ...standing,
       ...(creds !== undefined
         ? { authenticator: (nonce?: string) => credsAuthenticator(enc.encode(holder.creds!))(nonce), inboxPrefix: `_INBOX_${identity.id}` }
         : {}),
-      maxReconnectAttempts: -1,
     });
     let planes: RunHostPlanes;
     let mediator: RunHostPlanes;
     let mediatorNc: NatsConnection | undefined;
     try {
       planes = { nc, js: jetstream(nc), jsm: await jetstreamManager(nc), kv: await openRecordsBucket(nc, this.ctx.space), space: this.ctx.space };
-      mediatorNc = await dialerFor(this.ctx.servers ?? DEFAULT_SERVER)({
-        servers: this.ctx.servers ?? DEFAULT_SERVER,
+      mediatorNc = await dialerFor(standing.servers)({
+        ...standing,
         ...(mediatorCreds !== undefined
           ? { authenticator: (nonce?: string) => credsAuthenticator(enc.encode(holder.mediatorCreds!))(nonce), inboxPrefix: `_INBOX_${mediatorIdentity.id}` }
           : {}),
-        maxReconnectAttempts: -1,
       });
       mediator = { nc: mediatorNc, js: jetstream(mediatorNc), jsm: await jetstreamManager(mediatorNc), kv: await openRecordsBucket(mediatorNc, this.ctx.space), space: this.ctx.space };
       // Checked AFTER the last await before the drive starts: a stop that landed during the
@@ -1255,8 +1286,12 @@ export class RunHosting {
     const max = nc.info?.max_payload;
     // The holder this attempt activates as: this process AND this attempt (see the header).
     const attemptHolder = { id: `${this.ctx.holder.id}.${takeoverId}`, lifecycleUid: this.ctx.holder.lifecycleUid };
+    let journalActivated = false;
+    const resumeActivated = () => req.mode === "existing" && journalActivated;
+    const restorationClose = new AbortController();
     let drive: RunHostDrive;
     try {
+      const managedParticipant = this.ctx.managedParticipant?.(req.admission.admission);
       drive = host.drive(planes, {
         mode: req.mode,
         endpoint: this.ctx.endpoint,
@@ -1269,6 +1304,9 @@ export class RunHosting {
         epoch: req.epoch,
         defaultCheckpointTimeout: req.timeout,
         admission: req.admission,
+        ...(managedParticipant !== undefined ? { managedParticipant } : {}),
+        onJournalActivated: () => { journalActivated = true; },
+        restorationCloseSignal: restorationClose.signal,
         cancellationObserved: () => this.runs.get(req.runId) === holder
           ? [...this.cancellations.values()].find(entry => entry.runId === req.runId && entry.observed)?.reason
           : undefined,
@@ -1286,7 +1324,8 @@ export class RunHosting {
     holder.mediatorNc = mediatorNc;
     holder.drive = drive;
     holder.activated = false;
-    const activation = this.activated(mediator.kv, req, drive).then(() => { holder.activated = true; });
+    const activation = waitForActivationStatus(mediator.kv, this.ctx.endpoint, req.runId, req.epoch, drive, resumeActivated)
+      .then(() => { holder.activated = true; });
     void drive.done.then(async ({ brokerInterrupted, ...out }) => {
       holder.outcome = out;
       this.ctx.log(`run ${req.runId}: ${describeOutcome(out)}`);
@@ -1305,42 +1344,16 @@ export class RunHosting {
     try {
       await activation;
     } catch (e) {
-      // An attempt that never activated in time is not left holding a slot and a connection with
-      // nobody's word on it: it is released, and a drive that reaches no boundary within a
-      // moment has its connection closed under it, the same way a stop treats a parked drive.
-      // Its own end then frees the slot.
-      drive.release(`the hosting manager gave up waiting for its activation: ${rejectionText(e)}`);
+      drive.release(`the hosting manager gave up waiting for its ${resumeActivated() ? "status" : "activation"}: ${rejectionText(e)}`);
       const reached = await Promise.race([drive.done.then(() => true), new Promise<false>((r) => setTimeout(() => r(false), 2_000))]);
       if (!reached) {
+        if (req.mode === "existing") restorationClose.abort();
         await nc.close();
         await mediatorNc?.close();
       }
       throw e;
     }
     this.ctx.log(`run ${req.runId}: ${req.mode === "new" ? "started" : "resumed"} on endpoint ${this.ctx.endpoint} (epoch ${req.epoch}, takeover ${takeoverId})`);
-  }
-
-  /** Answer only once this attempt's status is recorded, or the drive has said why it never was:
-   *  a caller handed an id for a run whose activation then failed would find nothing under it. A
-   *  run that completes inside the wait has its record and is answered like any other. */
-  private async activated(kv: KV, req: { runId: string; epoch: number }, drive: RunHostDrive): Promise<void> {
-    const recorded = async (): Promise<boolean> =>
-      (await readRunRecord(kv, this.ctx.endpoint, req.runId))?.status?.value.epoch === req.epoch;
-    const settled = drive.done.then((out) => ({ out }));
-    const deadline = Date.now() + RUN_ACTIVATION_WAIT_MS;
-    for (;;) {
-      if (await recorded()) return;
-      const early = await Promise.race([settled, new Promise<undefined>((r) => setTimeout(() => r(undefined), 50))]);
-      if (early !== undefined) {
-        if (await recorded()) return;
-        throw new EpEnvelopeError(
-          early.out.status === "failed" ? "internal" : "failed-precondition",
-          `run ${req.runId} did not start: ${describeOutcome(early.out)}`,
-        );
-      }
-      if (Date.now() > deadline)
-        throw new EpEnvelopeError("unavailable", `run ${req.runId}: its drive has not activated after ${RUN_ACTIVATION_WAIT_MS / 1000}s and was released; \`cotal run\` shows what it recorded, and a \`cotal run resume ${req.runId}\` tries again`);
-    }
   }
 
   /** Sleep up to `ms`. `stop` ends it early. A rate-limit wait also ends early on an observed cancel. */
@@ -1419,7 +1432,12 @@ export class RunHosting {
     if (dir === undefined) return [];
     const now = Date.now();
     const live = (read: InterruptedRunRecoveryRead) => read.notes.filter((row) => row.until > now);
-    const first = readInterruptedRunRecovery(dir);
+    let first: InterruptedRunRecoveryRead;
+    try { first = readInterruptedRunRecovery(dir); }
+    catch (error) {
+      this.ctx.log(`! automatic recovery could not read its note of released runs and left the file as it is: ${rejectionText(error)}. Resume a run that is still released with \`cotal run resume <runId>\``);
+      return [];
+    }
     const read = !first.corrupt && first.dropped === 0 && live(first).length === first.notes.length
       ? first
       : await updateInterruptedRunRecovery(dir, (current) => live(current)).catch((error: unknown) => {

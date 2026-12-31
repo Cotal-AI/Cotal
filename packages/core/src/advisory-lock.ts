@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { createPrivateRecord } from "./secret-fs.js";
 import { WaitBudget } from "./wait-budget.js";
+import { processStatFields } from "./proc-stat.js";
 
 /**
  * A machine-local, crash-safe advisory file lock, shared by every serialized workstation mutation
@@ -95,20 +96,6 @@ export class LockReclaimError extends Error {
   constructor(message: string, path: string) {
     super(message);
     Object.defineProperties(this, { path: { value: path } });
-  }
-}
-
-/** Read one Linux process snapshot. The remainder starts at field 3 (state). */
-function processStatFields(pid: number): string[] | undefined {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    // comm can contain spaces and parentheses, so only its final terminator is structural.
-    const after = stat.lastIndexOf(") ");
-    if (after < 0 || stat.slice(0, stat.indexOf(" ")) !== String(pid)) return undefined;
-    return stat.slice(after + 2).trim().split(/\s+/);
-  } catch {
-    // An absent or unreadable identity is not evidence of death.
-    return undefined;
   }
 }
 
@@ -392,6 +379,19 @@ function lockTimeoutError(path: string, opts: AcquireOptions, { kind, owner }: {
  * budget of paused time for the whole wait, whichever of the two is in the way.
  */
 export async function acquireLockAsync(path: string, opts: AcquireOptions = {}): Promise<HeldLock> {
+  return acquireAndUseLockAsync(path, opts, held => held);
+}
+
+/** Wait asynchronously, then run and release in the acquisition turn so synchronous users of
+ * the same lock in this process cannot block the callback from running. */
+export function withSynchronousLockAsync<T>(path: string, opts: AcquireOptions, body: () => T): Promise<T> {
+  return acquireAndUseLockAsync(path, opts, held => {
+    try { return body(); }
+    finally { held.release(); }
+  });
+}
+
+async function acquireAndUseLockAsync<T>(path: string, opts: AcquireOptions, use: (held: HeldLock) => T): Promise<T> {
   const waitMs = opts.waitMs ?? 300000;
   const pollMs = opts.pollMs ?? 200;
   const attempt = newAttempt(path, opts);
@@ -400,7 +400,7 @@ export async function acquireLockAsync(path: string, opts: AcquireOptions = {}):
 
   for (;;) {
     const result = tryAcquireOnce(attempt);
-    if (result.kind === "acquired") return result.held;
+    if (result.kind === "acquired") return use(result.held);
     if (result.kind === "retry") continue;
     const left = Math.min(...budgets.map((b) => b.remaining()));
     if (left <= 0) throw lockTimeoutError(path, opts, result, waitMs);

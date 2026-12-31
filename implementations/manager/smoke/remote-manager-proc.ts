@@ -233,8 +233,8 @@ process.stdin.on("data", (chunk: string) => {
     stdinBuf = stdinBuf.slice(i + 1);
     const m = line.match(/^PROBE (\S+)$/);
     if (m) void probe(m[1]!);
-    const rw = line.match(/^(RETAIN|DIAL_WITNESS|PAUSE_RENEWALS|RESUME_RENEWALS|PREPARE_RECOVERY) (\S+)$/);
-    if (rw) void witness(rw[1] as "RETAIN" | "DIAL_WITNESS" | "PAUSE_RENEWALS" | "RESUME_RENEWALS" | "PREPARE_RECOVERY", rw[2]!);
+    const rw = line.match(/^(RETAIN|DIAL_WITNESS|PAUSE_RENEWALS|RESUME_RENEWALS|PREPARE_RECOVERY|RELEASE) (\S+)$/);
+    if (rw) void witness(rw[1] as "RETAIN" | "DIAL_WITNESS" | "PAUSE_RENEWALS" | "RESUME_RENEWALS" | "PREPARE_RECOVERY" | "RELEASE", rw[2]!);
     const ep = line.match(/^ENROLL_PROBE(?: (stock|host|host-forged|host-intruder))?$/);
     if (ep) void enrollProbe((ep[1] ?? "stock") as "stock" | "host" | "host-forged" | "host-intruder");
   }
@@ -287,7 +287,7 @@ async function probe(runId: string) {
 // presents that same credential to the broker and reports only metadata and the broker's verdict,
 // so refusal after expiry is observable even once the manager has correctly released the slot.
 const witnesses = new Map<string, string>();
-async function witness(op: "RETAIN" | "DIAL_WITNESS" | "PAUSE_RENEWALS" | "RESUME_RENEWALS" | "PREPARE_RECOVERY", runId: string) {
+async function witness(op: "RETAIN" | "DIAL_WITNESS" | "PAUSE_RENEWALS" | "RESUME_RENEWALS" | "PREPARE_RECOVERY" | "RELEASE", runId: string) {
   if (op === "PAUSE_RENEWALS" || op === "RESUME_RENEWALS" || op === "PREPARE_RECOVERY") {
     // A recovery call holds only the standing family, whose reconnect would cut the call's serve
     // connection. Holding the run-driver too let a resumed drive's 10s driver expire during the
@@ -324,6 +324,15 @@ async function witness(op: "RETAIN" | "DIAL_WITNESS" | "PAUSE_RENEWALS" | "RESUM
     return;
   }
   const meta = (creds: string) => { const c = credsClaims(creds); return { sub: c.sub, exp: c.exp, account: c.nats?.issuer_account }; };
+  if (op === "RELEASE") {
+    // What the Manager does with each of its runs when it stops: a run parked in a pause ends with its connections.
+    const run = (manager as any).runHosting?.runs?.get(runId);
+    run?.drive?.release("the fixture lets go of the run");
+    await run?.nc?.close();
+    await run?.mediatorNc?.close();
+    console.log(`WITNESS_RESULT:${JSON.stringify({ op, runId, released: run?.drive !== undefined })}`);
+    return;
+  }
   if (op === "RETAIN") {
     const creds = (manager as any).runHosting?.runs?.get(runId)?.creds;
     const retainedAt = Math.floor(Date.now() / 1000);

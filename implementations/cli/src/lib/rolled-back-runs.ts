@@ -11,6 +11,7 @@ import type { BackupStreamRecord } from "./backup-artifact.js";
 import { attemptProcessesGone, connectIsolatedBroker, createAttemptClone, ensurePrivateAttemptsDir, startIsolatedBroker, type IsolatedBroker } from "./isolated-broker.js";
 import { restoredPluginState } from "./restore-streams.js";
 import { assertNoLostLabels, hasDisplayLabelFiles } from "./display-label-store.js";
+import { readReplacedGateEvidence, reportUnreadableSourceEpochs } from "./restore-gates.js";
 
 /** The most runs a restore's launch lists; it counts the rest. */
 const MAX_LISTED_RUNS = 50;
@@ -201,15 +202,17 @@ export async function inspectPreviousStore(options: {
   restoredDefault: string | undefined;
   recordedStreams: readonly BackupStreamRecord[];
   compareNewer?: boolean;
+  gateIdentities?: Parameters<typeof readReplacedGateEvidence>[2];
   deadline: Date;
   record: (input: { owners?: readonly ProcessOwner[]; ownedPaths?: readonly AttemptOwnedPath[] }) => void;
-}): Promise<{ noUniqueState: boolean; runs: Map<string, RunJournalView>; labelsEmpty?: boolean }> {
+}): Promise<{ noUniqueState: boolean; runs: Map<string, RunJournalView>; labelsEmpty?: boolean; gateEvidence?: Awaited<ReturnType<typeof readReplacedGateEvidence>> }> {
   const clonePath = join(ensurePrivateAttemptsDir(options.root).path, `${options.attemptId}-clone`);
   options.record({ ownedPaths: [{ label: "clone", path: clonePath }] });
   let clone;
   try { clone = createAttemptClone(options.root, options.previousStore, options.attemptId); }
   catch (error) {
     if (lstatSync(clonePath, { throwIfNoEntry: false })) throw error;
+    if (options.gateIdentities) reportUnreadableSourceEpochs();
     return { noUniqueState: false, runs: new Map() };
   }
   options.record({ ownedPaths: [{ label: "clone", path: clone.path, dev: clone.identity.dev.toString(), ino: clone.identity.ino.toString() }] });
@@ -230,15 +233,17 @@ export async function inspectPreviousStore(options: {
       attemptId: options.attemptId,
     }); } catch (error) {
       if (!attemptProcessesGone(options.root)) throw error;
+      if (options.gateIdentities) reportUnreadableSourceEpochs();
       return { noUniqueState: false, runs: new Map() };
     }
     options.record({ owners: [broker.brokerOwner, broker.watchdogOwner], ownedPaths: broker.runFiles.map((file) => ({ label: "config" as const, ...file })) });
     const labelsEmpty = labelFiles === undefined ? undefined : await previousLabelsEmpty(broker, options.space, labelFiles);
     // A registry-only restore still replaces the destination's routing state.
     if (options.mode !== "open") await restoredPluginState(broker, options.space, "preserved");
-    if (!options.compareNewer) return { noUniqueState: false, runs: new Map(), labelsEmpty };
+    const gateEvidence = options.gateIdentities && await readReplacedGateEvidence(broker, options.space, options.gateIdentities);
+    if (!options.compareNewer) return { noUniqueState: false, runs: new Map(), labelsEmpty, gateEvidence };
     const runs = await readRunJournals(broker, options.space);
-    return { noUniqueState: labelsEmpty !== undefined && runs.size === 0 && await previousStoreHasNoUniqueState(broker, options.space, options.restoredDefault, options.recordedStreams), runs, labelsEmpty };
+    return { noUniqueState: labelsEmpty !== undefined && runs.size === 0 && await previousStoreHasNoUniqueState(broker, options.space, options.restoredDefault, options.recordedStreams), runs, labelsEmpty, gateEvidence };
   } finally {
     if (broker) await broker.stop();
     clone.cleanup();

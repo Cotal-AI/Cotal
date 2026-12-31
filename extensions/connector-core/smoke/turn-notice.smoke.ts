@@ -10,7 +10,8 @@
  *   1. Idle seats pull nothing, including when they reconnect.
  *   2. An accepted turn surfaces within 2 s, at the addressed seat only.
  *   3. Queued turns surface one at a time as each yield settles, with no wait.
- *   4. A turn its deadline ends leaves the seat it was shown to.
+ *   4. A turn its deadline ends, or its run withdraws, leaves the seat it was shown to, and a late
+ *      result is refused with the ending.
  *   5. A turn accepted while the seat is offline surfaces after it reconnects.
  *   6. The broker keeps each seat to its own notices: another seat may neither read nor forge them.
  *   7. Rebinding recovers a deferred pull even if its turn never surfaced.
@@ -29,7 +30,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { connect } from "@nats-io/transport-node";
 import {
   createSpaceAuth, mintCreds, newIdentity, mintLifecycleUid, standaloneConnectOpts, setupSpaceStreams,
-  DEV_OWNER, epCall, readGoalResult, registry, turnNoticeFilter, turnNoticeSubject,
+  DEV_OWNER, epCall, newTakeoverId, readGoalResult, registry, principalKey, runDriverCaller, turnNoticeFilter, turnNoticeSubject,
   type Connector, type EpCaller, type IssuedCaller, type LaunchOpts, type LaunchSpec,
 } from "@cotal-ai/core";
 import { authDir, saveSpaceAuth, agentLifecycleSecretFilePaths, workspaceSecretStore } from "../../../packages/workspace/src/index.js";
@@ -106,7 +107,11 @@ writeFileSync(seatScript, [
   "    retryArmed = false;",
   "    if (!agent.connected && agent.activeTurns.size === 0) out({ retrySpentOffline: true });",
   "  }",
-  "  for (const id of held) if (!agent.activeTurns.has(id)) { held.delete(id); out({ gone: id }); }",
+  // A worker that reports its result after the run ended the turn it was shown.
+  "  for (const id of held) if (!agent.activeTurns.has(id)) {",
+  "    held.delete(id); out({ gone: id });",
+  "    agent.yieldTurn('done', { turn: id, note: 'late' }).then((r) => out({ late: id, ok: r.ok, error: r.error }));",
+  "  }",
   "  const p = agent.peekPendingTurns();",
   "  if (!p) return;",
   "  agent.commitSurfacedTurns(p.goalIds);",
@@ -118,7 +123,7 @@ writeFileSync(seatScript, [
   "}, 20);",
 ].join("\n"));
 
-type SeatEvent = { at: number; armed?: boolean; surfaced?: string; hold?: boolean; yielded?: string; ok?: boolean; gone?: string; bound?: boolean; retrySpentOffline?: boolean };
+type SeatEvent = { at: number; armed?: boolean; surfaced?: string; hold?: boolean; yielded?: string; ok?: boolean; error?: string; gone?: string; late?: string; bound?: boolean; retrySpentOffline?: boolean };
 const events = new Map<string, SeatEvent[]>();
 const procs = new Map<string, ChildProcess>();
 const seatCon: Connector = {
@@ -204,7 +209,7 @@ try {
   await manager.start();
   const M = manager as unknown as {
     managerInstanceId: string;
-    agents: Map<string, { id: string; lifecycleUid: string; issued?: { generation: string; acceptedToken: string } }>;
+    agents: Map<string, { id: string; lifecycleUid: string; spawner: string; issued?: { generation: string; acceptedToken: string } }>;
     turnPendingFor(c: { owner: string; actor: string; uid: string }): unknown;
   };
   // Count the seats' pulls where they land: the manager's own turn-pending answer.
@@ -219,13 +224,15 @@ try {
     ...standaloneConnectOpts({ creds: await mintCreds(auth, runnerId, "control-caller-admin", { lifecycleUid: runner.uid }), tls: false }),
     maxReconnectAttempts: 0,
   });
-  const call = (command: string, args: Record<string, unknown> | undefined, opts: { id?: string; target?: { actor: string; lifecycleUid: string } } = {}) =>
-    epCall(runnerNc!, space, { mode: "one" }, {
-      endpoint: MANAGER_ENDPOINT, command, contract: MANAGER_CONTRACTS[command], caller: runner,
+  type CallOpts = { id?: string; target?: { actor: string; lifecycleUid: string } };
+  const callAs = (nc: typeof runnerNc, caller: EpCaller, command: string, args: Record<string, unknown> | undefined, opts: CallOpts = {}) =>
+    epCall(nc!, space, { mode: "one" }, {
+      endpoint: MANAGER_ENDPOINT, command, contract: MANAGER_CONTRACTS[command], caller,
       ...(opts.id !== undefined ? { id: opts.id } : {}),
       ...(args !== undefined ? { args } : {}),
       ...(opts.target ? { target: { mode: "owner" as const, owner: DEV_OWNER, actor: opts.target.actor, lifecycleUid: opts.target.lifecycleUid } } : {}),
     }, { deadlineMs: 15_000, currentEpoch: async () => 0 }).then((r) => r.reply, asValue);
+  const call = (command: string, args: Record<string, unknown> | undefined, opts: CallOpts = {}) => callAs(runnerNc, runner, command, args, opts);
   const actx = (manager as unknown as { goalWriterComponent: { goalWriter: { ctx: Parameters<typeof readGoalResult>[0] }; } }).goalWriterComponent.goalWriter.ctx;
   const resultOf = async (goalId: string, ms: number) => {
     const end = Date.now() + ms;
@@ -313,6 +320,31 @@ try {
   console.log(`    dropped ${(eventOf("seata", "gone", g4)?.at ?? Infinity) - deniedAt} ms after the deadline terminal was read`);
   check("the held turn surfaced, the manager denied it at its deadline, and the seat dropped it",
     shown4 && r4?.state === "failed" && (r4.data as { reason?: string } | undefined)?.reason === "turn-deadline" && gone4, { r4 });
+  await until(() => eventOf("seata", "late", g4) !== undefined, 5_000);
+  const late4 = eventOf("seata", "late", g4);
+  check("its late result is refused with the ending the manager recorded",
+    late4?.ok === false && late4.error?.startsWith(`turn "${g4}" was already settled by the run as failed (deadline `) === true, late4);
+  // Only the credential a run's host holds may withdraw a turn, and only one its own caller sent. The seat counts as
+  // spawned by that run for this turn, as an agent that a workflow started does.
+  const g4b = "n4b".padEnd(43, "d");
+  const runId = `run-${"4".repeat(32)}`;
+  const host = runDriverCaller(runId);
+  const hostCreds = await mintCreds(auth, newIdentity(), "run-mediator", { runMediator: { endpoint: MANAGER_ENDPOINT, runId, takeoverId: newTakeoverId(), instanceId: M.managerInstanceId, epoch: 1 } });
+  const hostNc = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: hostCreds, tls: false }), maxReconnectAttempts: 0 });
+  probes.push(hostNc);
+  const spawner = seatA.spawner;
+  seatA.spawner = principalKey(host.owner, host.actor).key;
+  const accepted4b = await callAs(hostNc, host, "turn", { payload: JSON.stringify({ run: runId, step: "/turn:held#0", context: "HOLD until the run withdraws it" }), deadlineMs: 120_000 },
+    { id: g4b, target: { actor: seatA.id, lifecycleUid: seatA.lifecycleUid } });
+  seatA.spawner = spawner;
+  await until(() => eventOf("seata", "surfaced", g4b) !== undefined, 2_000);
+  const withdrawal = await callAs(hostNc, host, "cancel", { goalId: g4b });
+  await until(() => eventOf("seata", "late", g4b) !== undefined, 8_000);
+  const late4b = eventOf("seata", "late", g4b);
+  check("a turn its run withdraws leaves the seat, and a late result is refused with that reason",
+    (withdrawal as { ok?: boolean }).ok === true && eventOf("seata", "gone", g4b) !== undefined && late4b?.ok === false
+      && late4b.error?.startsWith(`turn "${g4b}" was withdrawn by the run (deadline `) === true, { accepted4b, withdrawal, late4b });
+  await wait(1_000);
   const afterExpiry = noticesSeen.a;
   await wait(11_000);
   check("after the deadline's own notice, an expired turn is noticed no more", noticesSeen.a === afterExpiry, { afterExpiry, now: noticesSeen.a });
@@ -396,7 +428,7 @@ try {
   await broker.stop().catch(() => {});
 }
 
-const EXPECTED_CELLS = 20;
+const EXPECTED_CELLS = 22;
 console.log(`\n${fail === 0 && pass === EXPECTED_CELLS ? "TURN NOTICE SMOKE OK ✅" : "TURN NOTICE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

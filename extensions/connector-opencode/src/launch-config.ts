@@ -3,10 +3,11 @@
  * model, the variant, and the mode agents. Kept beside `buildLaunch` so that function stays a
  * sequence of refusals and assignments rather than the config's own assembly.
  */
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { LaunchOpts } from "@cotal-ai/core";
-import { connectorLaunchOptions, stackSkillsDirs } from "@cotal-ai/connector-core";
+import { connectorLaunchOptions, launchSkillLinks } from "@cotal-ai/connector-core";
 import { MODE_AGENTS, planAgentConfig } from "./options2.js";
+import { RULES_END } from "./permission-rules.js";
 import { RECONNECT_COMMAND } from "./reconnect-command.js";
 import { SEAT_CONFIG_ENV } from "./seat-own-env.js";
 
@@ -25,30 +26,58 @@ export const ASKING_PERMISSION = {
   "cotal_*": "allow",
 };
 
-/** The permission rules a launch runs under. An `askPermissions` launch may not also set `permission`. */
+const EDIT_TOOLS = new Set(["write", "edit", "patch", "multiedit"]);
+
+/** Convert OpenCode's `tools` booleans to rules. File-changing tools share the `edit` rule. */
+function toolRules(tools: unknown): Record<string, unknown> {
+  if (typeof tools !== "object" || tools === null || Array.isArray(tools)) return {};
+  return Object.fromEntries(Object.entries(tools).map(([tool, on]) => [EDIT_TOOLS.has(tool) ? "edit" : tool, on ? "allow" : "deny"]));
+}
+
+/** Helpers read the shared rules and their own agent's rules. The marker lets the plugin answer
+ *  earlier asks without changing the launch's rules. Only an explicit launch rule overrides an
+ *  earlier denial. */
 export function launchPermission(opts: LaunchOpts): unknown {
-  if (!opts.askPermissions) return "allow";
-  if (connectorLaunchOptions("opencode", opts.launchOptions).some(([k]) => k === "permission"))
-    throw new Error("opencode connector: askPermissions sets the permission rules, so the launch options may not set `permission` too");
-  return ASKING_PERMISSION;
+  const options = new Map(connectorLaunchOptions("opencode", opts.launchOptions));
+  if (opts.askPermissions) {
+    if (options.has("permission"))
+      throw new Error("opencode connector: askPermissions sets the permission rules, so the launch options may not set `permission` too");
+    return ASKING_PERMISSION;
+  }
+  const own = options.get("permission");
+  if (typeof own === "string") return { [RULES_END]: "allow", "*": own };
+  if (own !== undefined && (typeof own !== "object" || own === null || Array.isArray(own))) return own;
+  const rules = toolRules(options.get("tools"));
+  // An explicit permission keeps its position relative to the other permissions, including `*`.
+  for (const tool of Object.keys(own ?? {})) delete rules[tool];
+  return { [RULES_END]: "allow", ...rules, ...own };
+}
+
+/** The asking rules of an agent with a folder of skill links. OpenCode asks before a tool uses a file
+ *  outside the project, and the links lie outside it. That folder holds nothing else, so it is opened. A
+ *  rule's path is a pattern, and one whose own `*` or `?` would match other folders is left out. */
+function askingWithSkills(skills: string): object {
+  return /[*?]/.test(skills) ? ASKING_PERMISSION : { ...ASKING_PERMISSION, external_directory: { "*": "ask", [join(skills, "*")]: "allow" } };
 }
 
 /** Write the inline OpenCode config and the model env onto `env`. Returns nothing. The plugin
  *  reads the config from the env, and the attached TUI inherits the same model. */
 export function applyOpenCodeConfig(env: Record<string, string>, opts: LaunchOpts, pluginDir: string): void {
+  const permission = launchPermission(opts);
+  const skills = launchSkillLinks("opencode", opts.skills);
   const config: Record<string, unknown> = {
     $schema: "https://opencode.ai/config.json",
-    permission: launchPermission(opts),
+    permission: opts.askPermissions && skills !== undefined ? askingWithSkills(skills) : permission,
     plugin: [pluginDir],
     command: { [RECONNECT_COMMAND.name]: { description: RECONNECT_COMMAND.description, template: RECONNECT_COMMAND.template } },
   };
   if (opts.configPath) env.COTAL_AGENT_FILE = resolve(opts.configPath);
-  // The persona's skill stacks, as the 2.x line reads them: a list of folders OpenCode lists by
+  // The chosen skills, as the 2.x line reads them: a list of folders OpenCode lists by
   // name and description and loads a body from only when the session uses one. The launcher
   // converts this to the 1.x shape when the binary it resolves is on that line
-  // (`seatSkillsForLine`), because the line is not known until `opencode --version` runs. A name
-  // this build does not ship refuses here, before any launch file exists.
-  if (opts.stacks?.length) config.skills = stackSkillsDirs(opts.stacks);
+  // (`seatSkillsForLine`), because the line is not known until `opencode --version` runs. The one
+  // folder is the agent's own and is named even when it is empty, so skills can be added later.
+  if (skills !== undefined) config.skills = [skills];
   const { model, variant } = opts;
   const cotalAgent: Record<string, unknown> = { mode: "primary" };
   if (model) {

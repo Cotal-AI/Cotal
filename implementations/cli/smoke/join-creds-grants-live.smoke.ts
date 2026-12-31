@@ -231,6 +231,15 @@ try {
   await daemon.markDeliveryLeaseReady(0, lease);
   check("delivery responder has bound and marked its lease ready", true);
 
+  for (const creds of [["--creds", ""], ["--creds="]]) {
+    const blank = cli("join", "--space", space, "--name", "blankpath", ...creds);
+    await until(() => blank.proc.exitCode !== null || blank.output().includes("holding presence"));
+    const report = blank.output().replace(/\s+/g, " ");
+    check("an explicitly empty credential path refuses before joining", blank.proc.exitCode === 1 &&
+      await blank.exited === 1 && report.includes("requires a nonempty credential path") &&
+      report.includes("omit --creds") && !report.includes("holding presence"), report);
+  }
+
   // The actual command writes its output before a close that exceeds the five-second observation
   // bound. Its ordinary off-space cell below is the returned-close control.
   {

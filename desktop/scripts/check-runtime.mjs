@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { seatCrashFrame, seatFrameFiles } from '../../scripts/linux-package-update-grade.mjs';
 const root = fileURLToPath(new URL('../src-tauri/', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'cd-check-'));
 const staged = join(root, 'runtime'), relocated = join(scratch, 'runtime');
@@ -100,6 +101,120 @@ function checkExtensionInstall() {
   console.log('PASS cotal ext add installs an inert local package offline through the bundled npm, with no npm on PATH');
 }
 
+// The update proof names what crashed by its module. A packed file has that name only in the line above the module.
+function checkCrashNames() {
+  for (const [pkg, folder] of [['core', '@cotal-ai/core/dist'], ['nats-core', '@nats-io/nats-core/lib/esm'], ['jetstream', '@nats-io/jetstream/lib/esm']]) {
+    const root = join(relocated, 'node_modules', folder), named = new Set();
+    for (const name of readdirSync(root).filter((name) => name.endsWith('.js'))) for (const [i, text] of readFileSync(join(root, name), 'utf8').split('\n').entries()) {
+      if (!/^\/\/ \S*\.js$/.test(text)) continue;
+      const frame = seatCrashFrame(`Error\n    at ${join(root, name)}:${i + 2}:1`);
+      assert.ok(frame?.pkg === pkg && frame.packed && seatFrameFiles[pkg].has(frame.file), `${name}:${i + 1} says ${text}, and a crash below it is named ${JSON.stringify(frame)}`);
+      named.add(frame.file);
+    }
+    assert.ok(named.size > seatFrameFiles[pkg].size / 2, `only ${named.size} modules of ${pkg} would be named in a crash`);
+    console.log(`PASS a crash in ${pkg} names its module, ${named.size} of ${seatFrameFiles[pkg].size}`);
+  }
+}
+
+// The Windows setup loads modules of the installed app by their names, before and after an update.
+function checkSetupModules() {
+  const helper = readFileSync(join(root, 'installers/service-update.mjs'), 'utf8');
+  const names = [...new Set([...helper.matchAll(/'([\w-]+\.js)'/g)].map(([, name]) => name))].filter((name) => name !== 'cotal.js');
+  const used = names.map((name) => [...new Set([...helper.matchAll(new RegExp(`\\b${name.slice(0, -3)}\\.(?!js\\b)(\\w+)`, 'g'))].map(([, item]) => item))]);
+  assert.ok(names.length >= 3 && used.every((items) => items.length), `the setup names ${JSON.stringify(names)} and uses ${JSON.stringify(used)}`);
+  const script = `const all = [];
+    for (const file of process.argv.slice(1)) all.push(Object.entries(await import(file)).filter(([, value]) => typeof value === 'function').map(([name]) => name));
+    console.log(JSON.stringify(all));`;
+  const loaded = spawnSync(node, ['--input-type=module', '--eval', script, ...names.map((name) => pathToFileURL(join(relocated, 'dist/daemon', name)).href)], { cwd: scratch, env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(loaded.status, 0, loaded.stderr);
+  for (const [i, there] of JSON.parse(loaded.stdout).entries()) for (const item of used[i]) assert.ok(there.includes(item), `${names[i]} has no ${item}, which the setup calls`);
+  console.log(`PASS the modules that the Windows setup loads are there: ${names.map((name, i) => `${name} with ${used[i].join(', ')}`).join('; ')}`);
+}
+
+// A start in a terminal app goes through a script that Cotal writes. It holds the agent's environment and removes its own folder.
+function checkWrittenLauncher() {
+  const folder = join(scratch, 'launcher'), written = join(folder, 'start.mjs'); mkdirSync(folder);
+  const core = pathToFileURL(join(relocated, 'node_modules/@cotal-ai/core/dist/index.js')).href;
+  const write = `import { writeFileSync } from 'node:fs'; import { launcherSource } from ${JSON.stringify(core)};
+    writeFileSync(${JSON.stringify(written)}, launcherSource('check:', { cwd: ${JSON.stringify(scratch)}, command: process.execPath, args: ['--version'], env: {} }));`;
+  const wrote = spawnSync(node, ['--input-type=module', '--eval', write], { cwd: scratch, env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(wrote.status, 0, wrote.stderr);
+  const ran = spawnSync(node, [written], { cwd: scratch, env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^v\d+\./);
+  assert.equal(existsSync(folder), false, 'the launcher script left its folder behind');
+  console.log('PASS the launcher script that Cotal writes starts its program and removes its folder');
+}
+
+// Of these packages the runtime has one form only. Whoever asks for one of them finds the file.
+function checkAskedForms() {
+  const script = String.raw`import { existsSync, readFileSync, readdirSync } from 'node:fs'; import { createRequire } from 'node:module'; import { join } from 'node:path'; import { fileURLToPath, pathToFileURL } from 'node:url';
+    const asks = /(?:\brequire\(|\bfrom|\bimport\(?)\s*["']((?:zod|hono|@hono\/node-server|yaml|zod-to-json-schema|es-toolkit)(?:\/[^"']+)?)["']/g, missing = []; let found = 0;
+    for (const entry of readdirSync(process.argv[1], { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile() || !/\.[cm]?js$/.test(entry.name)) continue;
+      const path = join(entry.parentPath, entry.name);
+      for (const [text, name] of readFileSync(path, 'utf8').replace(/^\s*(?:\/\/|\*|\/\*).*$/gm, '').matchAll(asks)) {
+        let file; try { file = text.startsWith('require') ? createRequire(path).resolve(name) : fileURLToPath(import.meta.resolve(name, pathToFileURL(path).href)); } catch { /* It is named below. */ }
+        if (file && existsSync(file)) found++; else missing.push(path + ' asks for ' + name);
+      }
+    }
+    console.log(JSON.stringify({ found, missing }));`;
+  const looked = spawnSync(node, ['--experimental-import-meta-resolve', '--input-type=module', '--eval', script, relocated], { cwd: scratch, env, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(looked.status, 0, looked.stderr);
+  const { found, missing } = JSON.parse(looked.stdout);
+  assert.deepEqual(missing, []);
+  assert.ok(found > 20, `only ${found} places ask for one of them`);
+  console.log(`PASS all ${found} places that ask for a package with one form find its file`);
+}
+
+// While Cotal updates itself, a helper ends a program that hangs. It gets the function for that as text.
+function checkEndedByHelper() {
+  if (process.platform !== 'win32') return;
+  const workspace = pathToFileURL(join(relocated, 'node_modules/@cotal-ai/workspace/dist/index.js')).href;
+  const script = `import { spawn } from 'node:child_process'; import { once } from 'node:events'; import { endWindowsProcessTree, withWindowsUpdateIdentity } from ${JSON.stringify(workspace)};
+    const child = spawn(process.execPath, ['--eval', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true }); await once(child, 'spawn');
+    const ended = withWindowsUpdateIdentity(() => endWindowsProcessTree(child)); if (!ended) child.kill(); console.log(ended);`;
+  const ran = spawnSync(node, ['--input-type=module', '--eval', script], { cwd: scratch, env, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(ran.stdout.trim(), 'true', ran.stderr);
+  console.log('PASS the helper of a running update ends a program that hangs');
+}
+
+// Every request of the app's window starts Node, and most of that time went into reading one file for each module.
+function checkLoadedFiles(cli) {
+  const counter = join(scratch, 'count-files.mjs'), list = join(scratch, 'loaded-files.txt');
+  writeFileSync(counter, `import { registerHooks } from 'node:module';
+    import { appendFileSync } from 'node:fs';
+    registerHooks({ load(url, context, next) { appendFileSync(${JSON.stringify(list)}, url + '\\n'); return next(url, context); } });`);
+  const about = spawnSync(node, ['--import', pathToFileURL(counter).href, cli, 'daemon', 'desktop'], { cwd: scratch, env, input: '{"op":"about"}\n', encoding: 'utf8', timeout: 30_000 });
+  assert.equal(about.status, 0, about.stderr);
+  const loaded = readFileSync(list, 'utf8').split('\n').filter((url) => url.startsWith('file:')).length;
+  assert.ok(loaded > 0 && loaded < 400, `a request of the window loads ${loaded} files`);
+  console.log(`PASS a request of the window loads ${loaded} files`);
+}
+
+// Every folder that `cotal library` looks in holds what the source holds, and the library reads each package in it.
+function checkSkillPackages(run) {
+  const source = join(root, '../../packages/workspace'), packed = join(relocated, 'node_modules/@cotal-ai/workspace');
+  const contents = (dir) => Object.fromEntries(readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name))
+    .map((path) => [relative(dir, path).split(sep).join('/'), createHash('sha256').update(readFileSync(path)).digest('hex')]).sort());
+  const names = [];
+  for (const folder of ['skill-packages', 'stacks']) {
+    const files = contents(join(source, folder)), there = contents(join(packed, folder)), found = readdirSync(join(source, folder));
+    assert.ok(found.length > 0, `the source has no package in ${folder}`);
+    const wrong = Object.keys({ ...files, ...there }).filter((path) => files[path] !== there[path]);
+    assert.equal(wrong.length, 0, `${wrong.length} files of ${folder} are missing or changed in the runtime: ${wrong.join(', ')}`);
+    // A package has one checksum on every system, and line endings are part of it.
+    for (const path of Object.keys(files)) assert.equal(readFileSync(join(packed, folder, path)).includes('\r'), false, `${folder}/${path} has Windows line endings`);
+    names.push(...found.map((name) => JSON.parse(readFileSync(join(source, folder, name, 'plugin.json'), 'utf8')).name));
+    console.log(`PASS the runtime holds all ${Object.keys(files).length} files of ${folder} unchanged, for ${found.length} packages`);
+  }
+  const library = run(['library', '--json']);
+  assert.equal(library.status, 0, library.stderr || library.stdout);
+  const { packages } = JSON.parse(library.stdout).result;
+  assert.deepEqual(packages.map((entry) => entry.package.name).sort(), names.sort());
+  console.log(`PASS cotal library reads all ${packages.length} packages: ${packages.map((entry) => `${entry.package.name} ${entry.package.version}`).join(', ')}`);
+}
+
 function filesUnder(dir) {
   let count = 0, bytes = 0;
   if (!existsSync(dir)) return { count, bytes };
@@ -139,6 +254,13 @@ try {
   console.log('PASS relocated stock CLI reports its pinned version');
   const about = run(['daemon', 'desktop'], '{"op":"about"}\n'); assert.equal(about.status, 0); assert.equal(JSON.parse(about.stdout).result.version, manifest.version);
   console.log('PASS relocated desktop bridge runs with bundled Node');
+  checkLoadedFiles(cli);
+  checkCrashNames();
+  checkAskedForms();
+  checkSetupModules();
+  checkWrittenLauncher();
+  checkEndedByHelper();
+  checkSkillPackages(run);
   if (process.platform === 'win32') {
     // The app passes Tauri's resource path, which carries the extended-length prefix.
     const extended = spawnSync(node, [`\\\\?\\${realpathSync.native(cli)}`, 'daemon', 'desktop'], { cwd: scratch, env, input: '{"op":"about"}\n', encoding: 'utf8', timeout: 30000 });
@@ -150,8 +272,8 @@ try {
   console.log('PASS missing daemon remains unavailable; no service started');
   const daemonStatus = run(['daemon', 'status']); assert.notEqual(daemonStatus.status, 0); assert.match(daemonStatus.stdout + daemonStatus.stderr, /Native code:\s+NOT_RUNNING/);
   console.log('PASS relocated CLI daemon status reports missing endpoint cleanly');
-  const update = run(['update', '--self']); assert.equal(update.status, 2);
-  const updateText = update.stdout + update.stderr;
+  const update = run(['update', '--self']), updateText = update.stdout + update.stderr;
+  assert.equal(update.status, 2, updateText);
   if (process.platform === 'linux') { assert.match(updateText, /Code:\s+UNSUPPORTED/); assert.match(updateText, /Linux app package, which has no updater/); }
   else { assert.match(updateText, /Code:\s+DEPENDENCY_UNAVAILABLE/); assert.match(updateText, /the Cotal app program was not found/); }
   console.log('PASS relocated runtime with no app beside it refuses self-update and starts no npm update');
@@ -214,6 +336,9 @@ try {
     'seeded-connectors/opencode/dist/serve.js',
     'seeded-connectors/opencode/dist/launch.js',
     'seeded-connectors/pi/dist/standalone.js',
+    'seeded-connectors/pi/dist/spawn-entry.js',
+    'seeded-connectors/pi/dist/entry.js',
+    'seeded-connectors/pi/dist/personal-entry.js',
     'seeded-connectors/web/dist/web/index.html',
     'seeded-connectors/web/dist/web/theme-boot.js',
     'seeded-connectors/web/dist/web/bundle-licenses.json',

@@ -1,0 +1,2 @@
+# Linux agent work closure and the unscoped launch path.
+smoke:work-scope

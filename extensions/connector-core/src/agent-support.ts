@@ -1,3 +1,4 @@
+import type { EventEmitter } from "node:events";
 import { hostname } from "node:os";
 import {
   AGENT_LABEL_META_KEY, AGENT_NAMING_META_KEY, BASELINE_LIFECYCLE_ENDPOINT, type CotalEndpoint, type DmDurableMissingError, type McpConsent, type Presence,
@@ -8,6 +9,13 @@ import type { CommandDispatcher } from "./agent-commands.js";
 import type { AgentNaming } from "./agent-naming.js";
 import type { PromptAnswerers } from "./prompt-desk.js";
 
+/** A settled once turn or a local shutdown cannot be woken by a Manager hint. */
+export function wakesAfterManagerRecovery(agent: { config: AgentConfig; stopping: boolean; quiesced: boolean }, settledTurns: Iterable<{ once?: true }>): boolean {
+  if (!agent.config.managerInstanceId || agent.stopping || agent.quiesced) return false;
+  for (const turn of settledTurns) if (turn.once) return false;
+  return true;
+}
+
 /** Grace for a mesh op issued while the link is still coming up. `start()` deliberately returns
  *  immediately so the connector's MCP surface boots while the broker is absent — which means a
  *  host that auto-submits a prompt (`cotal spawn --prompt`) can call a mesh tool a second or two
@@ -16,6 +24,22 @@ import type { PromptAnswerers } from "./prompt-desk.js";
  *  repeats it to the user as fact. Waiting the window out is the honest answer; the bound is what
  *  keeps a genuinely dead broker from becoming a hang instead of an error. */
 export const CONNECT_GRACE_MS = 10_000;
+
+/** True once `reached` holds, read now and with every `event` of `source`; false when the window closes
+ *  first. It listens before it reads, so an edge between a caller's own check and this wait is not missed. */
+export function awaitEdge(source: EventEmitter, event: string, reached: (edge?: { connected: boolean }) => boolean, timeoutMs: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const finish = (ok: boolean): void => {
+      clearTimeout(timer);
+      source.off(event, onEdge);
+      resolve(ok);
+    };
+    const onEdge = (edge?: { connected: boolean }): void => { if (reached(edge)) finish(true); };
+    const timer = setTimeout(() => finish(false), Math.max(1, timeoutMs));
+    source.on(event, onEdge);
+    onEdge();
+  });
+}
 
 /** The card key that says whether this session arms its event plane. Namespaced, because SPEC §11
  *  reserves bare meta keys to the spec. */
@@ -57,6 +81,10 @@ export function buildMeta(config: AgentConfig, processCwd: boolean, eventsArmed?
 
 /** Connector-owned construction options, never read from an agent file. */
 export interface MeshAgentOptions {
+  /** The host admitted this session with Delivery-mediated channel permissions. */
+  mediatedChannels?: true;
+  /** The host admitted this session with dedicated file operations. */
+  mediatedArtifacts?: true;
   /** Trusted issuer lookup, never supplied by the tool caller. Return only an active approved
    * binding whose retirement advances the indicated broker marker before releasing the name. */
   ownDmAddress?: (query: { space: string; owner: string; name: string }) => Promise<{

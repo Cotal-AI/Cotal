@@ -1,7 +1,7 @@
 import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { agentFilePath, oneLine, personaDir, personaLinkTarget } from "@cotal-ai/core";
-import { cachedPreferences, canonicalRoot, codeSpan, CommandFailure, describeLayer, isWorkspaceTargetError, loadLaunchPersonaFile, OFFICIAL_CONNECTORS, preparedNeverStarted, pruneStaleMeshes, resolveMeshTarget, resolveOnPath, resolvePreference, resolveReadsLiveness, shellPath, type MeshTarget, type PreferenceContext, type Presentation } from "@cotal-ai/workspace";
+import { agentFilePath, oneLine, personaDir, personaLinkTarget, type Connector } from "@cotal-ai/core";
+import { cachedPreferences, canonicalRoot, codeSpan, CommandFailure, describeLayer, desktopAppPrograms, isWorkspaceTargetError, loadLaunchPersonaFile, OFFICIAL_CONNECTORS, preparedNeverStarted, pruneStaleMeshes, resolveMeshTarget, resolveOnPath, resolvePreference, resolveReadsLiveness, shellPath, type MeshTarget, type PreferenceContext, type Presentation } from "@cotal-ai/workspace";
 import { preferredWindowsCodex } from "@cotal-ai/workspace";
 import { localDiagnostic } from "../telemetry.js";
 import { defaultPersonaFix } from "./default-persona.js";
@@ -58,9 +58,13 @@ export function defaultPersonaPin(path: string, implicit: boolean): string | und
   }
 }
 
-export function missingHarnessExecutables(requires: readonly string[]): string[] {
+/** The programs that a launch of this connector from this terminal needs. An installed command always comes first. Where there is
+ *  none, it is the one inside its maker's desktop app, as for an agent that a Manager starts. Only Cotal's own connector may run that
+ *  one, so `pkg` is the package this very connector was loaded from. The app replaces its program when it updates, so `binaries` holds
+ *  for this launch only. `missing` are the commands that nothing is there for. */
+export function harnessPrograms({ name, requires = [] }: Pick<Connector, "name" | "requires">, pkg: string | undefined): ReturnType<typeof desktopAppPrograms> {
   const pins: Record<string, string | undefined> = { opencode: process.env.COTAL_OPENCODE_BIN, codex: requires.includes("codex") ? preferredWindowsCodex() ?? process.env.COTAL_CODEX_BIN : undefined };
-  return requires.filter((bin) => !resolveOnPath(pins[bin]?.trim() || bin));
+  return desktopAppPrograms({ name, pkg }, requires.filter((bin) => !resolveOnPath(pins[bin]?.trim() || bin)));
 }
 
 /** The harness a launch falls back to when neither `--agent` nor the persona names one, as this

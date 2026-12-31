@@ -22,7 +22,7 @@ type Refusal = "unsupported-target" | "invalid-channel" | "invalid-label" | "cat
   "authentication-required" | "tags-required" | "channel-read-required" | "invalid-label-record" |
   "foreign-record-kind" | "label-count-limit" | "label-byte-limit" | "label-version-limit" | "label-read-failed" | "restored-read-only";
 type DisplayLabelResult = { kind: "refused"; reason: Refusal } | { kind: "unknown" | "conflict" } |
-  { kind: "stored" | "unchanged"; version: number; labels: string[] };
+  { kind: "stored" | "unchanged"; version: number; labels: string[] } | { kind: "taken"; version: number; held: string[] };
 
 const refused = (reason: Refusal): DisplayLabelResult => ({ kind: "refused", reason });
 const MAX_ATTEMPTS = 3;
@@ -64,9 +64,9 @@ export async function openDisplayLabels(nc: NatsConnection, space: string, defau
       const channel = displayLabelChannel(target);
       if (channel === undefined) return refused("invalid-channel");
       const { kind, tag } = operation;
-      if (kind !== "add" && kind !== "remove" && kind !== "set") return refused("invalid-operation");
+      if (kind !== "add" && kind !== "remove" && kind !== "set" && kind !== "claim") return refused("invalid-operation");
       if (!validDisplayLabel(tag)) return refused("invalid-label");
-      if (kind === "set" && !tag.includes(":")) return refused("category-value-required");
+      if ((kind === "set" || kind === "claim") && !tag.includes(":")) return refused("category-value-required");
       let principal;
       try { principal = displayLabelCaller(caller); } catch { return refused("authentication-required"); }
       const { kind: _, ...verified } = principal;
@@ -95,6 +95,11 @@ export async function openDisplayLabels(nc: NatsConnection, space: string, defau
         if (restore) return release(refused("restored-read-only"));
         if (typeof row === "string") return release(refused(row));
         generation ??= row.generation;
+        if (kind === "claim" && !row.labels.includes(tag)) {
+          const replaced = nextLabels(row.labels, { kind: "set", tag });
+          const held = row.labels.filter(label => !replaced.includes(label));
+          if (held.length) return release({ kind: "taken", version: row.version, held });
+        }
         const labels = nextLabels(row.labels, { kind, tag });
         if (labels.length === row.labels.length && labels.every((label, i) => label === row.labels[i]))
           return release({ kind: "unchanged", version: row.version, labels });
@@ -106,7 +111,7 @@ export async function openDisplayLabels(nc: NatsConnection, space: string, defau
           if (!store) return "label-read-failed";
           return writeDisplayLabels(store, { kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, labels,
             ...(generation ? { generation } : {}),
-            audit: { operation: kind, tag, principal: principalKind ? { ...principal, kind: principalKind } : principal } }, row.revision);
+            audit: { operation: kind === "claim" ? "add" : kind, tag, principal: principalKind ? { ...principal, kind: principalKind } : principal } }, row.revision);
         }, denied);
         if (typeof outcome !== "string") return refused(outcome.refused);
         if (outcome === "conflict") continue;

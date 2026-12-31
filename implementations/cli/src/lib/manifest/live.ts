@@ -60,6 +60,8 @@ export async function connectProbe(conn: MeshConn): Promise<CotalEndpoint> {
  *  control plane inline — the manager validates it as untrusted input and persists it under its own
  *  run tree before launching. */
 export async function launchAgent(ep: CotalEndpoint, runId: string, name: string, spec?: MeshLaunchSpec): Promise<ControlReply> {
+  if (spec?.agents.some((agent) => agent.skills !== undefined || agent.operatingModel !== undefined))
+    return { ok: false, error: "the remote launch contract does not carry skills or operatingModel; use a local launch file" };
   // #159 B1: `launch` funnels into the same startAgent readiness wait as `start` — the manager
   // replies only on a real outcome (join / exit / ~30s backstop), so the request must outlive it.
   try {

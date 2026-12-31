@@ -3,13 +3,14 @@
 import { readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { installedExtensionVersion } from "@cotal-ai/workspace";
+import { installedExtensionVersion, isReleaseExtension, loadExtensionsManifest } from "@cotal-ai/workspace";
 
 const FILTERED: ReadonlyMap<string, string> = new Map([["claude auth status", "@cotal-ai/connector-claude-code"]]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** The names for `pkg` from the data text, or a refusal. An installed connector of another version than the data's is refused; none installed is not. */
+/** The names for `pkg` from the data text, or a refusal. `installed` is the version a person added by themselves: another one than the data's
+ *  is refused; none is not. */
 export function keysFrom(text: string | undefined, pkg: string, installed: string | undefined): readonly string[] {
   const refuse = () => new Error("provider keys unavailable");
   if (text === undefined) throw refuse();
@@ -31,8 +32,15 @@ function builtData(): string | undefined {
   try { return readFileSync(join(binRoot, "dist", "daemon", "provider-keys.json"), "utf8"); } catch { return undefined; }
 }
 
+/** The version of a connector the person added in a version of their own. A launch refuses one that Cotal ships itself in any version but the
+ *  running one (materialize.ts), so an older copy that is still on the computer says nothing about how Claude Code is started. */
+function addedVersion(pkg: string): string | undefined {
+  const entry = loadExtensionsManifest().extensions.find(item => item.pkg === pkg);
+  return entry === undefined || isReleaseExtension(entry) ? undefined : installedExtensionVersion(pkg);
+}
+
 /** The names to remove from the environment of the declared status command: none for a connector with no entry, otherwise its list, or a refusal. */
 export function providerKeysFor(declared: readonly string[]): readonly string[] {
   const pkg = FILTERED.get(declared.join(" "));
-  return pkg === undefined ? [] : keysFrom(builtData(), pkg, installedExtensionVersion(pkg));
+  return pkg === undefined ? [] : keysFrom(builtData(), pkg, addedVersion(pkg));
 }

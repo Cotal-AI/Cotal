@@ -36,6 +36,7 @@
  * space, so a composition mixup cannot read an accepted spec from space A and project through
  * space B. Clocks are inputs everywhere (`now`, `acceptedAt`): the owner's clock decides.
  */
+import { randomUUID } from "node:crypto";
 import type { KV } from "@nats-io/kv";
 import { jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
 import { headers as natsHeaders, type NatsConnection } from "@nats-io/transport-node";
@@ -234,7 +235,7 @@ export async function bindGoal(
     throw new EpEnvelopeError("failed-precondition", "a goal bind needs a non-empty fingerprint (SPEC 13.4)");
   const subject = epfGoalBindSubject(ctx.space, snap, goalId);
   const fact: GoalBindFact = { v: 1, goalId: assertIdToken(goalId, "goalId"), fingerprint };
-  const res = await publishCreateOnly(ctx.js, subject, new TextEncoder().encode(JSON.stringify(fact)));
+  const res = await publishCreateOnly(ctx, subject, new TextEncoder().encode(JSON.stringify(fact)));
   if (res.won) return { bound: true };
   const raw = await readLastFact(ctx.jsm, epfStreamName(ctx.space), subject);
   if (raw === undefined)
@@ -242,15 +243,27 @@ export async function bindGoal(
   return { bound: false, existing: parseBind(raw, subject, goalId) };
 }
 
-async function publishCreateOnly(js: JetStreamClient, subject: string, bytes: Uint8Array): Promise<{ won: boolean }> {
+/** Names the publish that wrote a fact. It says nothing about the fact, and no reader needs it. */
+const PUBLISH_HEADER = "Cotal-Publish";
+
+/** Publish the first fact on a subject. A connection that outlasts its broker ({@link outlastOutages}) sends a publish
+ *  again whose answer was lost, and the stream refuses it when the first one landed. The stored fact then names this
+ *  publish, which has won. */
+async function publishCreateOnly(ctx: ActionContext, subject: string, bytes: Uint8Array): Promise<{ won: boolean }> {
   const h = natsHeaders();
+  const publish = randomUUID();
   h.set("Nats-Expected-Last-Subject-Sequence", "0");
+  h.set(PUBLISH_HEADER, publish);
   try {
-    await js.publish(subject, bytes, { headers: h });
+    await ctx.js.publish(subject, bytes, { headers: h });
     return { won: true };
   } catch (e) {
-    if (isCasLoss(e)) return { won: false };
-    throw e;
+    if (!isCasLoss(e)) throw e;
+    const stored = await ctx.jsm.streams.getMessage(epfStreamName(ctx.space), { last_by_subj: subject }).catch((error: unknown) => {
+      if ((error as { code?: unknown }).code === 10037) return null; // no message found on the subject
+      throw error;
+    });
+    return { won: stored?.header?.get(PUBLISH_HEADER) === publish };
   }
 }
 
@@ -631,6 +644,9 @@ export async function transitionGoal(
     const current = await readGoalStatusLeader(ctx, snap);
     if (current === undefined)
       throw new EpEnvelopeError("failed-precondition", `goal "${snap.goalId}" is unknown; a transition projects only an accepted goal (SPEC 13.6)`);
+    // A write that landed while its answer was lost is refused the second time, and another withdrawal may win the race.
+    // Either way the goal is where this one takes it, and the first terminal fact decides what it comes to.
+    if (pass > 0 && to === "cancelling" && current.value.state === to) return current.value;
     if (!isLegalGoalTransition(current.value.state, to))
       throw new EpEnvelopeError("failed-precondition", `goal "${snap.goalId}" cannot transition ${current.value.state} -> ${to} (SPEC 13.6: accepted -> running <-> waiting -> terminal, cancelling between a cancel and its terminal; terminals are immutable)`);
     // The currency check is PAIRED 1:1 with its CAS attempt, immediately before it: a lost CAS
@@ -811,7 +827,7 @@ async function commitTerminalFact(
   // committer loses the create-only CAS and reads the winner, rather than winning a private
   // per-epoch subject of its own that hides the real outcome from everyone else.
   const subject = goalResultSubject(ctx.space, snap);
-  const res = await publishCreateOnly(ctx.js, subject, new TextEncoder().encode(JSON.stringify(fact)));
+  const res = await publishCreateOnly(ctx, subject, new TextEncoder().encode(JSON.stringify(fact)));
   let winner: GoalResultFact | undefined;
   if (res.won) winner = fact;
   else {

@@ -63,7 +63,7 @@ import { authDir, clearCurrent, recordMesh, removeMesh, saveSpaceAuth, setCurren
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { execWords } from "../src/lib/exec-words.js";
-import { clean, nodePty } from "./_console-pty.js";
+import { clean, nodePty, screen } from "./_console-pty.js";
 import { credentialEnded } from "../src/lib/connect.js";
 import { MAX_BUFFER } from "@cotal-ai/workspace/chat";
 
@@ -107,7 +107,8 @@ writeFileSync(openConfig, openServerConfig({ transport: { kind: "plaintext" }, p
 const openBroker = spawn("nats-server", ["-c", openConfig], { stdio: "ignore" });
 const releaseOpenBroker = teardownOnSignal(openBroker, openStore);
 
-const home = mkdtempSync(join(tmpdir(), "cotal-history-home-"));
+// The physical path: macOS reaches its temp folder through /var, a link, and cotal refuses a root it reads through one.
+const home = mkdtempSync(join(realpathSync.native(tmpdir()), "cotal-history-home-"));
 const releaseHome = teardownPathOnSignal(home);
 mkdirSync(join(home, ".cotal"), { recursive: true, mode: 0o700 });
 const xdg = join(home, "xdg");
@@ -122,7 +123,8 @@ mkdirSync(join(shell, ".cotal"), { recursive: true });
 const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_") || key === "FORCE_COLOR" || key === "NO_COLOR") delete cleanEnv[key];
 // Usage telemetry is off: in a fresh home on a terminal it would also print its one-time notice.
-const isolatedEnv: NodeJS.ProcessEnv = { ...cleanEnv, HOME: home, USERPROFILE: home, TMPDIR: home, COTAL_HOME: join(home, ".cotal"), XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off" };
+// The checks that turn it on write its settings to the user's folder, which Windows finds through LOCALAPPDATA.
+const isolatedEnv: NodeJS.ProcessEnv = { ...cleanEnv, HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, "AppData", "Local"), TMPDIR: home, COTAL_HOME: join(home, ".cotal"), XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off" };
 
 const run = (args: string[], cwd = shell, extra: NodeJS.ProcessEnv = {}, timeout = 120_000): Promise<{ status: number; stdout: string; stderr: string; envelope?: Envelope }> =>
   new Promise((resolve) => {
@@ -156,6 +158,7 @@ async function checkHistoryReaderDial(): Promise<void> {
   let connections = 0;
   let forwarded = Infinity;
   let holdRead = false;
+  let closeAtSignIn = false;
   let heldRead = 0;
   const readSubject = `$JS.API.CONSUMER.CREATE.${chatStream(openSpace)}`;
   const peers = new Set<Socket>();
@@ -164,7 +167,13 @@ async function checkHistoryReaderDial(): Promise<void> {
     peers.add(socket);
     socket.on("error", () => {});
     socket.once("close", () => peers.delete(socket));
-    if (forwarded-- <= 0) { socket.resume(); return; }
+    if (forwarded-- <= 0) {
+      if (closeAtSignIn) {
+        socket.write('INFO {"server_id":"closing","version":"2.14.0","proto":1,"headers":true,"max_payload":1048576}\r\n');
+        socket.once("data", () => socket.end());
+      } else socket.resume();
+      return;
+    }
     const upstream = connectTcp(openPort, "127.0.0.1");
     upstream.on("error", () => socket.destroy());
     upstream.once("close", () => socket.destroy());
@@ -237,6 +246,23 @@ async function checkHistoryReaderDial(): Promise<void> {
         (fixture.message === undefined || records[0]?.data.message === fixture.message) && records[1]?.data.reason === fixture.reason,
         { connections, ...shown(followed) });
     }
+    // The reader's broker greets it and then closes the connection without admitting or refusing it.
+    closeAtSignIn = true;
+    for (const [label, words, reader] of [
+      ["history reader", ["history", "general"], "the history reader's"],
+      ["membership reader", ["channel", "members", "general"], "the membership reader's"],
+      ["watch", ["watch"], "the observer's"],
+    ] as const) {
+      connections = 0;
+      forwarded = 2;
+      const closed = await run([...words, "--json", ...target], shell, {}, 45_000);
+      const error = label === "watch"
+        ? (JSON.parse(closed.stdout.split("\n")[0] || "{}") as { data?: { code?: string; message?: string } }).data : closed.envelope?.error;
+      check(`a ${label} connection closed before it was admitted returns unavailable`,
+        connections === 3 && closed.status === 2 && error?.code === "TARGET_UNAVAILABLE" &&
+        error.message === `${reader} broker connection closed before it was admitted`, { connections, ...shown(closed) });
+    }
+    closeAtSignIn = false;
     connections = 0;
     forwarded = 2;
     const plain = await run(["watch", "--plain", ...target], shell, {}, 45_000);
@@ -583,6 +609,40 @@ async function checkWatchHistoryHint(watchedSpace: string): Promise<void> {
   const history = await run(execWords(hint.replace(/^(?:pnpm )?cotal /, "")));
   check("the printed history command returns the full post from the watched space",
     history.status === 0 && targetSpace(history) === watchedSpace && texts(history).includes(text), shown(history));
+}
+
+async function checkReplyHistory() {
+  const target = ["--space", openSpace];
+  const channel = "reply-linkage";
+  const args = ["history", channel, "--json", "--grep", "reply linkage", ...target];
+  const send = async (text: string, parent?: string) => {
+    const sent = await run(["send", "-c", channel, text, "--json", ...target, ...(parent ? ["--reply-to", parent] : [])]);
+    const id = (sent.envelope?.result as { messageId?: string } | undefined)?.messageId;
+    if (sent.status !== 0 || !id) throw new Error(`reply-history fixture could not send: ${sent.stderr}`);
+    return id;
+  };
+  const parent = await send("reply linkage original");
+  const reply = await send("reply linkage retained", parent);
+  const pageMatches = (items: Array<Item & { replyTo?: string }>) =>
+    items.some(item => item.id === parent && !("replyTo" in item)) &&
+    items.some(item => item.id === reply && item.replyTo === parent);
+  const finite = await run(args);
+  check("finite history preserves the reply parent and omits it on the original",
+    finite.status === 0 && pageMatches(finite.envelope?.result?.items ?? []), shown(finite));
+  const live = follow([...args, "--follow"]);
+  const parse = (line: string) => JSON.parse(line) as { type: string; data: Item & { items?: Item[]; replyTo?: string } };
+  try {
+    const ready = await live.until(line => parse(line).type === "snapshot");
+    const snapshot = live.lines.map(parse).find(record => record.type === "snapshot");
+    check("the follow snapshot preserves the reply parent and omits it on the original",
+      ready && pageMatches(snapshot?.data.items ?? []), snapshot);
+    const id = await send("reply linkage live", parent);
+    const seen = await live.until(line => parse(line).type === "event" && parse(line).data.id === id);
+    const event = live.lines.map(parse).find(record => record.type === "event" && record.data.id === id);
+    check("the follow event preserves the reply parent", seen && event?.data.replyTo === parent, event);
+  } finally {
+    await killAndAwaitExit(live.child, "SIGINT");
+  }
 }
 
 async function checkFollowResume(alice: CotalEndpoint, bob: CotalEndpoint, timestamp: string) {
@@ -970,6 +1030,12 @@ try {
   const observer = join(home, "observer.creds");
   writeFileSync(observer, await mintCreds(auth, newIdentity(), "observer"), { mode: 0o600 });
   const asObserver = ["--creds", observer, "--space", space, "--server", servers, "--json"];
+  const restrictedDms = await run(["history", "--dms", ...asObserver]);
+  check("history --dms keeps readable chat and reports a refused DM read as partial",
+    restrictedDms.status === 4 && restrictedDms.envelope?.completeness === "partial" &&
+    restrictedDms.envelope.warnings.filter((w) => w.code === "DM_STREAM_UNREAD").length === 1 &&
+    restrictedDms.envelope.warnings.some((w) => w.code === "DM_STREAM_UNREAD" && /^direct-message history could not be read:.*permissions? violation/i.test(w.message)) &&
+    texts(restrictedDms).includes("deploy started") && !texts(restrictedDms).includes("a private note"), shown(restrictedDms));
   const deniedWrites: [string, string[], RegExp][] = [
     ["channel set", ["channel", "set", "general", "--desc", "x"], /^this observer credential may not write channel metadata in \S+, so nothing was saved: Permissions Violation/],
     ["channel remove", ["channel", "remove", "general", "--yes"], /^this observer credential may not remove channel metadata in \S+, so nothing was removed: Permissions Violation/],
@@ -1009,9 +1075,11 @@ try {
   const live = records().find((r) => r.type === "event");
   check("a sequence cutoff applies only to the snapshot, whose items carry their sequence",
     records()[0]?.data.items?.every((item) => typeof item.seq === "number") === true && live !== undefined && !("seq" in live.data), { snapshot: records()[0]?.data.items?.map((item) => item.seq), event: live?.data });
+  // Windows ends a process outright instead of delivering a signal, so no exit report is written there.
+  const signals = process.platform !== "win32";
   f.child.kill("SIGINT");
   const code = await f.exited;
-  check("an interrupted follow ends with an end record and exit 130", code === 130 && records().at(-1)?.type === "end" && records().at(-1)?.data.reason === "interrupted", { code, last: f.lines.at(-1), stderr: f.stderr() });
+  if (signals) check("an interrupted follow ends with an end record and exit 130", code === 130 && records().at(-1)?.type === "end" && records().at(-1)?.data.reason === "interrupted", { code, last: f.lines.at(-1), stderr: f.stderr() });
   check("every follow line is one parseable stream record", f.lines.every((l) => { try { const r = JSON.parse(l); return r.schemaVersion === 1 && r.stream === "history"; } catch { return false; } }), f.lines);
 
   const timed = follow(["history", "general", "--since", midpoint, "--follow", "--json"]);
@@ -1032,6 +1100,7 @@ try {
   check("a live follow excludes an event at the time cutoff and emits a later event",
     timedSnap && timedEvent && timedEvents.map((r) => r.data.text).join() === "after the cutoff", timed.lines);
   await checkFollowResume(alice, bob, midpoint);
+  await checkReplyHistory();
 
   const fp = follow(["history", "--follow", "--plain", "--grep", "plain"], measured);
   await fp.until((l) => /replay to new members/.test(l));
@@ -1040,7 +1109,7 @@ try {
   const shownLine = await fp.until((l) => l.includes("a plain line"));
   fp.child.kill("SIGTERM");
   const plainExit = await fp.exited;
-  for (const [signal, status, expected] of [["SIGINT", code, 130], ["SIGTERM", plainExit, 143]] as const) {
+  if (signals) for (const [signal, status, expected] of [["SIGINT", code, 130], ["SIGTERM", plainExit, 143]] as const) {
     await signalIntake.waitForCommand(0, row => row.command === "history" && row.exitCode === expected);
     const event = signalIntake.received.find(row => row.event === "command" && row.command === "history" && row.exitCode === expected);
     check(`history follow records its handled ${signal} without a stack`, status === expected && event?.outcome === "error" && event.errorCode === null &&
@@ -1068,7 +1137,7 @@ try {
     for (const [i, f] of [scopedAll, scopedNamed].entries()) {
       const records = f.lines.map((line) => JSON.parse(line) as { type: string; data: { text?: string; reason?: string } });
       check(`a scoped credential follows ${i === 0 ? "all granted channels" : "a named channel"} without subscription errors or out-of-scope events`,
-        snapshots[i] && codes[i] === 143 && records.map((r) => r.type).join() === "snapshot,event,end" && records[1]?.data.text === "inside scoped follow" && records[2]?.data.reason === "terminated", f.lines);
+        snapshots[i] && records.map((r) => r.type).join() === (signals ? "snapshot,event,end" : "snapshot,event") && records[1]?.data.text === "inside scoped follow" && (!signals || codes[i] === 143 && records[2]?.data.reason === "terminated"), f.lines);
     }
   } finally {
     await Promise.all([scopedAll, scopedNamed].map((f) => killAndAwaitExit(f.child, "SIGTERM")));
@@ -1159,7 +1228,7 @@ try {
   await bob.multicast(`wrapped ${words}`, { channel: "ops" });
   for (const t0 = Date.now(); Date.now() - t0 < 30_000 && !clean(ttyOut).includes("papa"); ) await wait(100);
   tty.kill();
-  const ttyLines = clean(ttyOut).split(/\r?\n/);
+  const ttyLines = (await screen(ttyOut, 60, 30)).split("\n");
   check("a followed line wraps at word boundaries in a 60-column terminal", clean(ttyOut).includes("papa") && ttyLines.every((l) => l.length <= 60) && words.split(" ").every((w) => ttyLines.some((l) => new RegExp(`\\b${w}\\b`).test(l))), ttyLines.slice(-6));
 
   // `--limit` bounds messages, and one message can be close to a megabyte, so a row shows the first
@@ -1650,7 +1719,7 @@ try {
       await wait(300);
       check("duplicate nonempty ID is not surfaced", !historyFeed.lines.some((line) => line.includes("duplicate-nonempty")) && !consoleFeed.lines.some((line) => line.includes("duplicate-nonempty")), { history: historyFeed.lines, console: consoleFeed.lines });
       await killAndAwaitExit(consoleFeed.child, "SIGINT");
-      check("stopping the open mesh console exits 130 without reporting a broker outage",
+      if (signals) check("stopping the open mesh console exits 130 without reporting a broker outage",
         await consoleFeed.exited === 130 && !/was lost|re-establishing/.test(consoleFeed.stderr()), consoleFeed.stderr());
       const limits = await run(["history", "limit", "--plain", "--space", openSpace]);
       check("the open broker still answers after the console stops", limits.status === 0 && limits.stdout.includes("History limits"), shown(limits));

@@ -4,12 +4,13 @@ import { writeLaunchArtifact, type Connector, type LaunchOpts } from '@cotal-ai/
 import { readFileSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { createPrivateRecord, mkSecretDir } from '@cotal-ai/core/secret-fs';
+import { createPrivateRecord, mkSecretDir, writeSecretFileAtomic } from '@cotal-ai/core/secret-fs';
 import { seatStoreDir } from '@cotal-ai/core/seat-store';
 import { mintSessionStatePath } from './session-continuation.js';
 import { sharedDirectory, sharedSeatMarker } from './shared-store.js';
 import { routePath } from './shared-route-path.js';
 import type { ServeRead } from './private-serve.js';
+import { SHARED_SKILLS_UNAVAILABLE } from './skills.js';
 
 /** The Manager attests the account. Neither a persona nor a caller may select it. */
 export function hostPrincipal(opts: LaunchOpts, owner?: string): string | undefined {
@@ -57,14 +58,25 @@ export function sharedLaunch(build: Connector['buildLaunch'], host: ServeRead & 
         throw Error('OpenCode requires the stopped original seat');
       if (!prior) return build(opts);
     }
+    if (opts.capabilities?.length)
+      throw Error(`a shared OpenCode host gives its agents no extra capabilities, and ${opts.name} has ${opts.capabilities.join(', ')}. Take them away from ${opts.name}, or give the work to an agent on a private host.`);
     if (host.signal.aborted || opts.resume || opts.variant || opts.model !== host.model ||
-        opts.events !== false || opts.askPermissions || opts.capabilities?.length || opts.launchOptions && Object.keys(opts.launchOptions).length)
+        opts.events !== false || opts.askPermissions || opts.launchOptions && Object.keys(opts.launchOptions).length)
       throw Error('incompatible shared OpenCode launch');
-    const binding = createHash('sha256').update(JSON.stringify([directory, uid, id, opts.name, opts.cwd, opts.model,
-      opts.role, opts.subscribe, opts.allowSubscribe, opts.allowPublish, opts.capabilities])).digest('hex');
+    if (opts.skills?.view.skills.length) throw Error(SHARED_SKILLS_UNAVAILABLE);
+    // Which seat this is. Its rights are not part of it: they come from its present grant, which can
+    // change while the seat is stopped.
+    const hash = (...parts: unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+    const seat = [directory, uid, id, opts.name, opts.cwd, opts.model, opts.role || undefined];
+    const binding = hash(...seat);
     if (prior) {
-      if (!target || !prior.isFile() || prior.nlink !== 1 || readFileSync(marker,'utf8') !== binding)
+      const marked = prior.isFile() && prior.nlink === 1 ? readFileSync(marker,'utf8') : '';
+      // 0.242.0 and older also hashed the rights of the first start. A seat they marked proves itself
+      // once with those rights.
+      const older = marked === hash(...seat, opts.subscribe, opts.allowSubscribe, opts.allowPublish, opts.capabilities);
+      if (!target || (marked !== binding && !older))
         throw Error('shared OpenCode requires the stopped original seat');
+      if (older) writeSecretFileAtomic(marker, binding);
     } else {
       if (db) throw Error('existing private seat cannot change hosts');
       build({...opts,validateOnly:true});

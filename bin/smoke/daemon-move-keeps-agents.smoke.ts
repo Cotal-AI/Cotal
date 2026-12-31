@@ -22,7 +22,7 @@ const unused = spawnSync("/usr/bin/systemctl", ["--user", "show", "-p", "LoadSta
 if (existsSync(`${runtime}/cotal/daemon.sock`) || unused.stdout?.trim() !== "not-found")
   throw new Error("Use a disposable systemd user with no default Cotal service or endpoint.");
 const fixture = process.env.COTAL_DAEMON_UPGRADE_FIXTURE;
-const arms = ["control", "normal", "equal", "restore", "busy", "cut", "killed", "before-unit", "between-files", "manager-gone"];
+const arms = ["control", "normal", "equal", "restore", "busy", "cut", "killed", "line-changed", "before-unit", "between-files", "manager-gone"];
 const selected = process.argv.find(arg => arg.startsWith("--arm="))?.slice(6);
 if (selected && !arms.includes(selected)) throw new Error(`Unknown move arm: ${selected}`);
 for (const arm of selected ? [selected] : arms) {

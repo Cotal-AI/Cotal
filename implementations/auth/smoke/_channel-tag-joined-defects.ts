@@ -5,15 +5,12 @@ import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import { proposeTagSave } from "../src/channel-tag-save-records.js";
 import { recoverChannelTagEntries, type RegistrationSnapshot } from "../src/channel-tag-store.js";
 import type { StoredTagTerminal } from "../src/channel-tag-terminal.js";
-import { decide, fixture, fixtureAudit, memberKey, operationId, person, pin, policyModule, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, fixtureAudit, memberKey, nextRevision, operationId, person, pin, policyModule, previousRevision, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { eventHeader, retained } from "./_channel-tag-saved-request.js";
-
-const previousRevision = "9007199254740992";
-const nextRevision = "9007199254740994";
 
 async function landedSaveStaysSilent(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const variant of ["visible", "hidden", "left"] as const) {

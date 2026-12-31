@@ -1,8 +1,10 @@
 import { resolve } from "node:path";
+import { skillPluginArgs } from "./skill-plugins.js";
+import { ownRecordArgs } from "./own-records.js";
 import { seatMcpLaunch } from "./seat-mcp-launch.js";
 import { fileURLToPath } from "node:url";
-import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec, type McpServerSpec } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, stackPluginDirs } from "@cotal-ai/connector-core";
+import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type AgentDef, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec, type McpServerSpec } from "@cotal-ai/core";
+import { aclEnv, claudeLaunchInstructions, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, seatGuidance, skillsEnv } from "@cotal-ai/connector-core";
 import { carriedForkRecord, claudeResumeTranscript, placeCarried, refuseCarriedLaunch } from "./carried.js";
 import { CLAUDE_READY_TEXTS, CLAUDE_STARTUP_BLOCKERS, CLAUDE_WORKSPACE_TRUST_REPLIES } from "./trust.js";
 import { assertChannelServerDeclared, claudeUserMcpEnvKeys } from "./user-mcp.js";
@@ -11,16 +13,20 @@ import { HOOK_CONTEXT_CHARS } from "./hooks.js";
 import { launchFieldArgs } from "./launch-fields.js";
 import { CLAUDE_EFFORT_LEVELS, listClaudeModels, resolveClaudeModel } from "./models.js";
 import { imageFolder } from "./turn-images.js";
+import { COTAL_TOOL, UNASKED_TOOLS } from "./unasked-tools.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { claudeNamingLaunchEnv } from "./naming.js";
 import { claudeCommandCatalog } from "./command-catalog.js";
-import { assertClaudeSavedSessionFork, captureClaudeSavedSessionFork } from "./saved-session-fork.js";
-import { reopenClaudePickerFork, retainClaudePickerFork } from "./retained-picker-fork.js";
-import { readClaudeSavedSessionProfile } from "./saved-session-profile.js";
+import { assertClaudeSavedSessionFork, captureClaudeSavedSessionFork, isReceivedClaudeSession } from "./saved-session-fork.js";
+import { reopenClaudePickerFork, retainClaudeLocalForkInChild, retainClaudePickerFork } from "./retained-picker-fork.js";
+import { exportClaudeSession, readReceivedClaudeSession } from "./session-transfer.js";
+import { assertForkPackage } from "./session-package.js";
+import { readClaudeSavedSessionProfile, stoppedClaudeRevision } from "./saved-session-profile.js";
 import { hasClaudeProjectOverride } from "./saved-session-record.js";
-import { buildStructuredLaunch, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
+import { buildStructuredLaunch, claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, firstRunStructured, PERMISSION_MODE_ID } from "./structured-launch.js";
 import { applyPin } from "./session-state.js";
-import { reopenArgs } from "./session-reopen.js";
+import { launchedMode, withKeptPermission } from "./kept-permission.js";
+import { managedReopenArgs, reopenArgs } from "./session-reopen.js";
 
 export { CLAUDE_PROVIDER_KEYS };
 
@@ -130,6 +136,14 @@ function pushMcpConfigArgs(
   args.push("--mcp-config", mcpConfig);
 }
 
+/** What a launch adds to Claude's system prompt: the persona, then what the tool server's instructions
+ *  have no room for, with the rules of the agent's Operating Model last. */
+function launchSystemText(opts: LaunchOpts, def: AgentDef | undefined, env: NodeJS.ProcessEnv): string {
+  const rest = claudeLaunchInstructions({ name: opts.name, space: opts.space, creds: opts.creds, userAuth: opts.userAuth, feedbackKey: env.COTAL_FEEDBACK_KEY?.trim() || undefined,
+    capabilities: opts.capabilities?.length ? opts.capabilities : def?.capabilities, guidance: seatGuidance(env) });
+  return def?.persona ? `${def.persona}\n\n${rest}` : rest;
+}
+
 /**
  * The Claude Code connector: launches the real `claude` with the Cotal identity in
  * the environment and the mesh channel enabled, so the session joins the mesh and
@@ -146,10 +160,11 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   // here would be a second place the subject is decided, and the two would drift the first time
   // either changed.
   eventChannel,
-  // A launched session serves Claude's tool permissions on the agent endpoint (prompts.ts), except on
-  // Windows, where the hook answers each one itself until serving there is built (hook.ts).
-  // askPermissions launches in the mode that asks, so it is declared only where the prompts are served.
-  ...(process.platform === "win32" ? {} : { prompts: true as const, supportsAskPermissions: true }),
+  // A launched session serves Claude's tool permissions on the agent endpoint: a structured seat, which
+  // is what Windows starts unless a launch asks for the terminal, in structured-prompts.ts, and a
+  // terminal seat in prompts.ts. A terminal seat on Windows does not (hook.ts), so it refuses askPermissions.
+  prompts: true as const,
+  supportsAskPermissions: true,
   supportsReasoningEvents: true, // thinking summaries on, and the mapper's reasoning option
   // The seat's command mod runs every listed entry as a `command` (commands.ts). Windows seats run
   // none yet (command-feed.ts).
@@ -173,8 +188,10 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       win32: { kind: "command", argv: ["claude", "update"] },
     },
     remove: {
-      darwin: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude"] },
-      linux: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude"] },
+      // Only what the installer itself keeps there. The folder around it can be somebody's CLAUDE_CONFIG_DIR.
+      darwin: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude/versions"] },
+      linux: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude/versions"] },
+      win32: { kind: "paths", paths: ["%USERPROFILE%\\.local\\bin\\claude.exe", "%USERPROFILE%\\.local\\share\\claude\\versions"] },
     },
   },
   listModels: listClaudeModels,
@@ -183,19 +200,25 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsModes: true, // fast and ultracode, rendered as claude's `--settings`
   supportsResume: true, // renders `--resume <id> --fork-session` (fork-from, never hijack) — see buildLaunch
   // A seat's launch pins its session id and records it; sleep and a crash relaunch reopen that same
-  // conversation by its transcript (session-reopen.ts), and refuse when it is missing.
+  // conversation by its transcript (session-reopen.ts), and refuse when it is missing. On Windows a
+  // transcript cannot be proven the seat's own yet, so a seat there does not sleep.
   supportsSessionContinuation: true,
   supportsSessionReopen: true,
-  supportsSleep: true,
-  sessions: { list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER) },
+  supportsSleep: process.platform !== "win32",
+  confirmsSession: true,
+  sessions: {
+    list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER),
+    stoppedRevision: opts => stoppedClaudeRevision(opts, ISOLATED_SESSION_HELPER),
+    ...(process.platform === "linux" && { exportFile: (opts) => exportClaudeSession(opts), readReceived: readReceivedClaudeSession }),
+  },
   // A live seat can be forked into a new one through the Manager (fork-source.ts).
-  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const, supportsFileSnapshotFork: true as const }),
   resumeTranscript: claudeResumeTranscript,
   supportsToolListAnnounce: true, // MCP McpServer.registerTool; SDK fires tools/list_changed
   supportsPrompt: true, // a leading positional is auto-submitted as the first turn — see buildLaunch
   interruptKey: "\x1b", // Escape ends the live turn ("Interrupted · What should Claude do instead?")
-  // A once task still requires confirmed channels. Standing seats can also wake through the command
-  // mod when its reader attaches; the one wake policy chooses that route over the channel.
+  // Without channels, a seat wakes through the command mod when its reader attaches, for a once task
+  // too; the one wake policy chooses that route over the channel.
   supportsTurnRelay: true,
   onceNeedsConfirmed: "its startup did not show channels on (Claude's development-channels prompt and its notice that server:cotal messages reach the session)",
   idleWakeProofRequired: "channels are off for this session, so startup needs an attached command reader to wake it while idle",
@@ -208,13 +231,30 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsLaunchValidation: true,
   seatModes: claudeSeatModes,
   fixedOptions: [PERMISSION_MODE_ID],
-  buildLaunch(opts: LaunchOpts): LaunchSpec {
+  needsFullAccess: claudeNeedsFullAccess,
+  chooseClaudeSeatMode: opts => firstRunStructured(opts) ? "first-run-structured" : undefined,
+  buildLaunch: (opts) => buildClaudeLaunch(withKeptPermission(opts), false),
+  buildManagedLaunch(opts) {
+    const saved = opts.resumeFromHandle === true && !opts.validateOnly && opts.resumeSource !== undefined &&
+      (/^[a-f0-9]{64}$/.test(opts.resumeSource.store) || isReceivedClaudeSession(opts.resumeSource));
+    const reopen = opts.reopenSession !== undefined || opts.continueSession !== undefined;
+    return saved || reopen ? buildClaudeLaunch(withKeptPermission(opts), true) : this.buildLaunch(opts);
+  },
+};
+
+function buildClaudeLaunch(opts: LaunchOpts, managed: false): LaunchSpec;
+function buildClaudeLaunch(opts: LaunchOpts, managed: true): LaunchSpec | Promise<LaunchSpec>;
+function buildClaudeLaunch(opts: LaunchOpts, managed: boolean): LaunchSpec | Promise<LaunchSpec> {
     assertClaudeSavedSessionFork(opts);
-    if (claudeSeatMode(opts.launchOptions?.["seat-mode"]) === "structured") {
+    if (claudeSeatMode(opts) === "structured") {
       if (opts.model) assertServableModel(opts.model);
-      return buildStructuredLaunch(opts, STRUCTURED_ENTRY);
+      const withMode = (spec: LaunchSpec): LaunchSpec => ({ ...spec,
+        claudeSeatMode: opts.claudeSeatMode === "first-run-structured" ? "first-run-structured" : "structured" });
+      return managed ? buildStructuredLaunch(opts, STRUCTURED_ENTRY, managedReopenArgs).then(withMode)
+        : withMode(buildStructuredLaunch(opts, STRUCTURED_ENTRY));
     }
     if (opts.fixedOptions && Object.keys(opts.fixedOptions).length) throw new Error("Claude Code permission-mode policy requires a structured seat.");
+    if (opts.askPermissions && process.platform === "win32") throw new Error("Claude Code's terminal on Windows cannot send its permission requests to Cotal. Launch without seat-mode=interactive to be asked.");
     if (opts.variant !== undefined && !CLAUDE_EFFORT_LEVELS.includes(opts.variant))
       throw new Error(`claude connector: effort level ${JSON.stringify(opts.variant)} is not one claude accepts (${CLAUDE_EFFORT_LEVELS.join(", ")})`);
     // Operator MCP servers shared with this agent: the cotal config's list (see the --mcp-config block).
@@ -246,7 +286,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       ...launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, mcpKeys: [...mcpServerEnvKeys(shared), ...nativeEnvKeys, ...CLAUDE_MCP_KEYS], envAllow: opts.envAllow }),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
-      ...nameEnv(opts),
+      ...nameEnv(opts), ...skillsEnv(opts.skills),
       // Force the connector to emit channel wake-nudges: Claude doesn't advertise the
       // `claude/channel` capability back over MCP, so auto-detection would see it "off".
       COTAL_CHANNEL: "1",
@@ -282,7 +322,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     if (hostExe !== undefined) env[HOST_EXE_ENV] = hostExe;
     const binary = hostExe ?? named;
     if (opts.carried) refuseCarriedLaunch(binary, env);
-    if (opts.role) env.COTAL_ROLE = opts.role;
+    if (opts.role !== undefined) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
     if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;
@@ -324,16 +364,15 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       ? [` ${prompt}`, "--dangerously-load-development-channels", CHANNEL_REF, "--plugin-dir", PLUGIN_ROOT]
       : ["--dangerously-load-development-channels", CHANNEL_REF, "--plugin-dir", PLUGIN_ROOT];
 
-    // One more plugin directory per skill stack the persona asked for, after the connector's own.
-    // Claude Code lists each stack skill's name and description and reads a body only when it uses
-    // one, so nothing of the bundle enters the prompt and nothing is copied into the person's own
-    // skills. A persona that named no stack adds no directory here, on this harness like any other.
-    for (const dir of stackPluginDirs(opts.stacks ?? [])) args.push("--plugin-dir", dir);
+    // Keep the parent on the command line so a reload can discover packages added after launch.
+    args.push(...skillPluginArgs(opts.skills), ...ownRecordArgs(opts.workspaceRoot));
 
     // Pre-allow fetching the public Cotal docs so a doc-grounded persona (e.g. david)
     // can look something up under `npx` (no repo on disk) without prompting the operator
     // mid-demo. Additive under the default permission mode — leaves other tools as-is.
     args.push("--allowedTools", "WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com)");
+    // Whoever wrote to a managed agent waits for its answer, and in a mode that asks nobody may sit at its terminal.
+    if (opts.cwd !== undefined) args.push("--allowedTools", [...UNASKED_TOOLS].map((tool) => COTAL_TOOL + tool).join(","));
 
     // Keep Claude's native MCP sources and policy by default. Explicit sharing selections and
     // carried private homes remain isolated. The plugin stays enabled for hooks and channel wakes.
@@ -351,11 +390,39 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     const passthrough = connectorLaunchOptions("claude", opts.launchOptions).filter(([k]) => k !== "seat-mode").map(([k, v]) => [k, String(v)] as const);
     const chosen = modelFlags(opts, passthrough);
     const fieldArgs = launchFieldArgs(opts, passthrough);
-    const approvedSnapshot = captureClaudeSavedSessionFork(opts, env);
+    const approvedSnapshot = captureClaudeSavedSessionFork(opts);
+    if (opts.resumeSource?.snapshot !== undefined) assertForkPackage(ISOLATED_SESSION_HELPER);
     const retainedPath = reopenClaudePickerFork(opts, env);
     // Checked here, before the validate-only return, so a session that cannot be continued refuses
     // its whole batch before the Manager starts any seat of it.
-    const reopen = reopenArgs(opts, env);
+    const reopen = managed && (opts.reopenSession !== undefined || opts.continueSession !== undefined)
+      ? managedReopenArgs(opts, env) : reopenArgs(opts, env);
+    const build = (reopen: string[]) => finishClaudeLaunch({ opts, managed, env, args, artifacts, chosen,
+      fieldArgs, passthrough, shared, mcpServers, exclusive, agentFile, def, binary, approvedSnapshot, retainedPath, reopen });
+    return reopen instanceof Promise ? reopen.then(build) : build(reopen);
+}
+
+function finishClaudeLaunch(state: {
+  opts: LaunchOpts;
+  managed: boolean;
+  env: Record<string, string>;
+  args: string[];
+  artifacts: string[];
+  chosen: ReturnType<typeof modelFlags>;
+  fieldArgs: string[];
+  passthrough: readonly (readonly [string, string])[];
+  shared: Record<string, McpServerSpec>;
+  mcpServers: Record<string, McpServerSpec>;
+  exclusive: boolean;
+  agentFile?: string;
+  def?: AgentDef;
+  binary: string;
+  approvedSnapshot: ReturnType<typeof captureClaudeSavedSessionFork>;
+  retainedPath?: string;
+  reopen: string[];
+}): LaunchSpec | Promise<LaunchSpec> {
+    const { opts, managed, env, args, artifacts, chosen, fieldArgs, passthrough, shared, mcpServers, exclusive,
+      agentFile, def, binary, approvedSnapshot, retainedPath, reopen } = state;
     // The private files this launch writes. The launcher that spawns the spec removes them once the
     // child has exited (core launch-artifacts).
     // Creds, broker URL and the control token ride a 0600 file; only its path is exported, so the
@@ -383,18 +450,16 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       pushMcpConfigArgs(args, artifacts, shared, mcpServers, exclusive);
 
       if (agentFile) env.COTAL_AGENT_FILE = agentFile;
-      if (def?.persona) {
-        // A persona can carry private project vocabulary or instructions. Passing its body through
-        // `--append-system-prompt` publishes it in the process argv to every same-host observer.
-        // Claude Code has a native file-shaped input, so write the text owner-only and expose only
-        // its path. No text-argv fallback: failing to create a private carrier refuses the launch.
-        // The file must outlive buildLaunch for startup and resume, so it is a launch artifact too.
-        args.push("--append-system-prompt-file", writeLaunchArtifact(artifacts, "cotal-claude-persona-", "persona.md", def.persona));
-      }
+      // A persona can carry private project vocabulary or instructions. Passing its body through
+      // `--append-system-prompt` publishes it in the process argv to every same-host observer.
+      // Claude Code has a native file-shaped input, so write the text owner-only and expose only
+      // its path. No text-argv fallback: failing to create a private carrier refuses the launch.
+      // The file must outlive buildLaunch for startup and resume, so it is a launch artifact too.
+      args.push("--append-system-prompt-file", writeLaunchArtifact(artifacts, "cotal-claude-persona-", "persona.md", launchSystemText(opts, def, env)));
       args.push(...chosen.args);
       Object.assign(env, chosen.env);
 
-      if (opts.resume && approvedSnapshot === undefined && retainedPath === undefined) args.push("--resume", opts.resume, "--fork-session");
+      if (opts.resume && opts.resumeFromHandle !== true && retainedPath === undefined) args.push("--resume", opts.resume, "--fork-session");
       args.push(...reopen);
       if (opts.carried) Object.assign(env, placeCarried(opts.carried.home, opts.carried.transcript, opts.resume, opts.carried.cwd, mcpServers[MCP_SERVER_NAME]!));
 
@@ -408,38 +473,46 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
         else args.push(`--${k}`, val);
       }
       // Publish only after launch setup has succeeded. Reopen the already-created native copy.
-      const fork = approvedSnapshot === undefined ? undefined : retainClaudePickerFork(opts, env, ISOLATED_SESSION_HELPER, approvedSnapshot);
-      const nativePath = fork?.path ?? retainedPath;
-      const pin = applyPin(opts, nativePath, env);
-      args.push(...pin.args);
+      const finish = (fork?: { path: string; ref: string }): LaunchSpec => {
+        const nativePath = fork?.path ?? retainedPath;
+        const pin = applyPin(opts, launchedMode(opts), nativePath, env);
+        args.push(...pin.args);
 
-      return {
-        command: binary,
-        args,
-        env,
-        // The dev-channels flag shows this one-time gate. Use its unique title rather than the generic
-        // "Enter to confirm" footer, which the workspace-trust dialog also renders with a different
-        // default action. The runtime presses Enter once when this connector-owned text appears.
-        // Claude skips the gate when channels are off for the session, and opens its input screen.
-        confirm: "WARNING: Loading development channels",
-        // Answering the gate is not registration: Claude then prints this line for an admitted
-        // channel server, and a policy warning in its place for a blocked one. Only a once seat waits
-        // for it, because only a once seat's spawn depends on it; a missed notice stops the seat.
-        ...(opts.once ? { confirmNotice: `messages from ${CHANNEL_REF} inject directly in this session` } : {}),
-        confirmReady: CLAUDE_READY_TEXTS,
-        confirmBlockers: CLAUDE_STARTUP_BLOCKERS,
-        ...(opts.cwd ? { confirmBefore: CLAUDE_WORKSPACE_TRUST_REPLIES } : {}),
-        control,
-        ...(pin.sessionStatePath ? { sessionStatePath: pin.sessionStatePath } : {}),
-        ...(opts.carried ? { resumeRecordPath: carriedForkRecord(opts.carried.home) } : {}),
-        ...(fork ? { resumeRecordSource: fork.ref } : {}),
-        ...(artifacts.length > 0 ? { artifacts } : {}),
+        return {
+          command: binary,
+          args,
+          env,
+          // The dev-channels flag shows this one-time gate. Use its unique title rather than the generic
+          // "Enter to confirm" footer, which the workspace-trust dialog also renders with a different
+          // default action. The runtime presses Enter once when this connector-owned text appears.
+          // Claude skips the gate when channels are off for the session, and opens its input screen.
+          confirm: "WARNING: Loading development channels",
+          // Answering the gate is not registration: Claude then prints this line for an admitted
+          // channel server, and a policy warning in its place for a blocked one. Only a once seat waits
+          // for it, because only a once seat's spawn depends on it; a missed notice stops the seat.
+          ...(opts.once ? { confirmNotice: `messages from ${CHANNEL_REF} inject directly in this session` } : {}),
+          confirmReady: CLAUDE_READY_TEXTS,
+          confirmBlockers: CLAUDE_STARTUP_BLOCKERS,
+          ...(opts.cwd ? { confirmBefore: CLAUDE_WORKSPACE_TRUST_REPLIES } : {}),
+          control,
+          ...(pin.sessionStatePath ? { sessionStatePath: pin.sessionStatePath } : {}),
+          ...(opts.carried ? { resumeRecordPath: carriedForkRecord(opts.carried.home) } : {}),
+          ...(fork ? { resumeRecordSource: fork.ref } : {}),
+          ...(artifacts.length > 0 ? { artifacts } : {}),
+        };
       };
+      if (opts.resumeFromHandle !== true) return finish();
+      const received = typeof approvedSnapshot === "object" && approvedSnapshot.recordedCwd !== undefined ? approvedSnapshot : undefined;
+      if (managed && (approvedSnapshot === undefined || received))
+        return retainClaudeLocalForkInChild(opts, env, received).then(finish).catch(cleanFailedLaunch);
+      return finish(retainClaudePickerFork(opts, env, ISOLATED_SESSION_HELPER, approvedSnapshot));
     } catch (e) {
-      discardLaunchArtifacts(artifacts);
-      throw e;
+      return cleanFailedLaunch(e);
     }
-  },
-};
+    function cleanFailedLaunch(error: unknown): never {
+      discardLaunchArtifacts(artifacts);
+      throw error;
+    }
+}
 
 registry.register(claudeConnector);

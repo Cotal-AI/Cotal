@@ -105,12 +105,13 @@ export const CREDENTIAL_LIFETIMES: Record<CredentialKind, CredentialLifetimePoli
   operator: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "send/dm/join/probe-style operator command" },
   purger: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "history purge command" },
   backup: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "offline snapshot phase; exact stream and delivery subject, memory-only" },
-  restore: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "offline restore initiation or exact-ID upload phase, memory-only" },
+  restore: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one restore phase or recovery evidence read, memory-only" },
   "space-quiescence-reader": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "host-only idle-work observation; no writes, ACKs, consumer creation or renewal" },
   probe: { class: "one-shot", defaultTtlSeconds: 60, note: "connect-only preflight" },
   "channel-writer": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "channel registry mutation command" },
   "channel-purger": { class: "mixed", note: "one-shot for CLI, standing inside web; split or renewal required before default exp" },
   "static-label-purger": { class: "mixed", note: "one-shot for CLI and workspace, standing inside web" },
+  "display-label-history-reader": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "host-only read of one space's whole label store" },
   teardown: { class: "one-shot", note: "space teardown can be long/destructive; needs TTL budget/remint guard before default exp" },
   "membership-store-recreate": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one stopped-space conversion of the derived membership stream from File to Memory; exact stream info/delete only" },
   "issued-store-recreate": { class: "one-shot", defaultTtlSeconds: 30 * 60, note: "one `up --recreate-issued-stores` step: snapshot and delete the two pre-retention issued-authority stores of one space; 30 minutes bounds a large store's snapshot" },
@@ -118,6 +119,8 @@ export const CREDENTIAL_LIFETIMES: Record<CredentialKind, CredentialLifetimePoli
   "control-caller-admin": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "stop/attach admin control call" },
   deployer: { class: "one-shot", note: "manifest deploy spans planning/launch/ledger; needs near-expiry guard or remint before default exp" },
   "agent-caller": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "the minting command", note: "the person's caller of their agents' `agent` endpoints on a static space (SPEC 13.21); the command that holds it, such as `cotal acp`, keeps it in memory and re-mints it for the SAME nkey through the endpoint's creds source" },
+  "file-sharer": { class: "standing-renewable", defaultTtlSeconds: 60 * 60, renewalOwner: "the service's host", note: "a service that stores files and shares each with one agent (SPEC 13.23); `openFileSharer` mints it and renews it for the SAME nkey and lifecycle, and refuses once `closeFileSharer` ended that lifecycle" },
+  "session-transfer": { class: "mixed", note: "one side of a saved session's transfer (SPEC 13.22): the auth callout mints it for a name the space's host gave out, bound to the bearer's expiry; renewed by re-exchange until the transfer ends, never a standing credential" },
   "endpoint-serve": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "per-instance endpoint serve credential (SPEC 13.9); the managing authority re-mints on renewal and on takeover (new epoch), and the 13.1 barrier revokes the superseded one" },
   "goal-writer": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "self-mediated goal-writer for spawn-as-action; the manager re-mints for the SAME nkey on renewal, disjoint from the serve credential" },
   "session-caller": { class: "one-shot", defaultTtlSeconds: 24 * 60 * 60, note: "per-session console/CLI caller cred: rails-only for ONE §13.6 session; TTL-BOUND to the session (the face mints with expiresAt = the session exp; the 24h default is the SESSION_GRANT_MAX_TTL ceiling, never a standing lifetime); NEVER renewed - a new session mints a new cred" },
@@ -429,6 +432,13 @@ export interface IssuedBinding {
 
 /** Options shaping a minted user's permissions. */
 export interface MintOpts {
+  /** Omit native channel access for agents served by a trusted channel mediator. */
+  mediatedChannels?: true;
+  /** Enable the reviewed post request or its delivery-only publish subject on the respective profile. */
+  mediatedChannelPost?: true;
+  /** Exact dedicated Manager asks, enabled only by a trusted hosted admission. */
+  mediatedManagerIngress?: true;
+  mediatedArtifactIngress?: true;
   /** Opt-in issuance or teardown write to one offline-address lifecycle marker. */
   dmAddressFence?: { owner: string; actor: string; lifecycleUid: string };
   /** Routing decision from trusted space state. Omission preserves legacy channel grants. */
@@ -487,6 +497,8 @@ export interface MintOpts {
    *  `agent` mint, the trusted launcher-selected instance that replaces the six baseline self
    *  lifecycle class routes with exact instance routes. Ignored by every other profile. */
   managerInstanceId?: string;
+  /** Omit these rows when a local instrument narrows a standing credential that lacks them. */
+  omitManagerSleepWake?: boolean;
   /** The caller's lifecycle UID (SPEC §13.1), minted by the managing authority BEFORE the
    *  entity is reachable. REQUIRED with `endpointCapabilities` — every endpoint-rail row
    *  forge-locks it as the third caller token. */
@@ -569,7 +581,7 @@ export interface MintOpts {
    *  (endpoint, instanceId) — none is a caller literal — so the manager drives the gate CAS + serve
    *  mint through THIS scoped executor and nothing else (the standing seed connection never writes
    *  the epgate or the epcred family). Ignored by every other profile. */
-  endpointServeExecutor?: { endpoint: string; instanceId: string };
+  endpointServeExecutor?: { endpoint: string; instanceId: string; changeArtifactsDeadline?: true };
   /** `goal-writer` profile only (spawn-as-action): the endpoint whose action goals this
    *  standing connection may bind + commit ({@link goalWriterGrants}). REQUIRED for that profile;
    *  ignored by every other. */
@@ -629,7 +641,10 @@ export interface MintOpts {
    *  for every row and gains exactly {@link listingGrantRows}. `agent` and `manager-caller` only,
    *  and never beside {@link MintOpts.issued}, whose own generation carries the listing. */
   listing?: ListingBinding;
-  /** Adds display-label callers to a generation issued by the ordinary user-auth callout. */
+  /** Private composition: mirror explicit endpoint request rows on this agent's listing rail. */
+  listingEndpointCalls?: true;
+  /** Adds display-label callers to the generation the ordinary user-auth callout issued: the listing generation, or the
+   *  credential's own when it carries the listing. */
   displayLabels?: true;
   /** Adds only the purge command to an ordinary user-auth listing generation. */
   displayLabelPurge?: true;

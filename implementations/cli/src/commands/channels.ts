@@ -159,7 +159,7 @@ export async function channels(args: ParsedArgs): Promise<void> {
   }
   const absentFromDiscovery = action === "remove" && await refuseUnknownChannel(name!, values, target,
     values.purge && user ? "purge" : "remove");
-  if (action === "remove" && !await confirmRemoval(name!, connection.space, values, presentation)) {
+  if (action === "remove" && !await confirmRemoval(name!, connection.space, values, presentation, absentFromDiscovery)) {
     writeResult(presentation, { command: "channel", target, result: { action: "cancelled", channel: name }, noOp: true }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: ["Channel removal cancelled. Nothing was deleted."] }] }] }));
     return;
   }
@@ -233,10 +233,12 @@ export async function channels(args: ParsedArgs): Promise<void> {
   const result = { action, name, space: connection.space, patch: action === "remove" ? null : patch(values), purged: purged ?? null,
     removed: action === "remove" ? removed : null, ...(action === "remove" ? { displayLabels } : {}) };
   const scope = targetWords({ ...values, space: result.space });
+  const labelStatus = displayLabels === "not-present" || displayLabels === "checked" ? "none to clear"
+    : displayLabels === "restored-empty" ? "none (restored store is read-only)" : displayLabels;
   writeResult(presentation, { command: "channel", target, result, noOp: unchanged }, (r) => ({ sections: [
     { title: action !== "remove" ? action === "defaults" ? unchanged ? "Channel defaults unchanged" : "Channel defaults saved" : unchanged ? `Channel unchanged · #${name}` : `Channel saved · #${name}` : removed ? `Channel removed · #${name}` : unchanged ? `Nothing removed · #${name}` : `Channel history purged · #${name}`, blocks: [
       { kind: "fields", rows: [["Space", r.space], ...(action === "remove" ? [["Metadata", removed ? "removed" : "no saved entry"], ["History", r.purged === null ? "kept" : `${r.purged} retained messages purged`]] as [string, string][] : Object.entries(r.patch!).map(savedRow))] },
-      ...(r.displayLabels ? [{ kind: "lines" as const, lines: [`Display labels: ${r.displayLabels === "not-present" ? "none to clear" : r.displayLabels === "restored-empty" ? "none (restored store is read-only)" : r.displayLabels}.`] }] : []),
+      ...(r.displayLabels ? [{ kind: "lines" as const, lines: [`Display labels: ${labelStatus}.`] }] : []),
       { kind: "lines", lines: [{ text: action !== "remove" ? unchanged ? `${action === "defaults" ? "The space defaults already hold" : `#${name} already holds`} every value given, so nothing was written.` : "Metadata does not grant read or post access. Replay controls backfill, not confidentiality." : unchanged ? `${connection.space} has no saved entry for #${name}, so nothing changed.` : "This does not stop members or revoke access. Future posts can create new retained history.", tone: "hint" }] },
     ] },
     { title: "Next", blocks: [{ kind: "commands", items: [{ command: `cotal ch${scope}`, description: "See saved channel metadata" }, { command: `${name ? channelHistoryCommand(name) : "cotal history <channel>"}${scope}`, description: "Read retained messages within your grant" }] }] },
@@ -256,7 +258,7 @@ function labelPurgeFailure(error: ChannelLabelPurgeError, target: { space: strin
   if (error.outcome === "unknown")
     return new CommandFailure("unknown", "OPERATION_UNKNOWN", error.message, { target, native, remedy: labelListCommand(target, server), remedyIsCommand: true });
   const unreadable = error.message.startsWith("The display label record for #");
-  const code = unreadable ? "DEPENDENCY_UNAVAILABLE" : error.code === "conflict" ? "CONFLICT" : nativeEndpointRefusal(error.code) ?? "DEPENDENCY_UNAVAILABLE";
+  const code = unreadable ? "DEPENDENCY_UNAVAILABLE" : nativeEndpointRefusal(error.code) ?? "DEPENDENCY_UNAVAILABLE";
   return new CommandFailure("refused", code, error.message, { target, native,
     ...(error.code === "unimplemented" && { remedy: "Update the auth service before purging a channel." }) });
 }
@@ -392,10 +394,14 @@ function registryView(result: { action: string; name?: string; space: string; re
   ] };
 }
 
-async function confirmRemoval(name: string, space: string, values: Values, presentation: Presentation): Promise<boolean> {
+/** `absent`: the name has no saved entry and no retained messages. The purge finds out whether it still has display labels,
+ *  and doesn't look again, so it also deletes what is added to that name while the question waits. */
+async function confirmRemoval(name: string, space: string, values: Values, presentation: Presentation, absent: boolean): Promise<boolean> {
   if (values.yes) return true;
   if (presentation === "json" || !canPrompt()) throw new ConfirmationRequired(`${yesRequired("channel removal", presentation === "json")}; --purge also deletes retained history and clears display labels for that channel`, { remedy: `confirm with ${codeSpan(`cotal channel remove ${shellWord(name.startsWith("-") ? `#${name}` : name)}${targetWords(values)}${values.purge ? " --purge" : ""} --yes${presentation === "rich" ? "" : ` --${presentation}`}`)}` });
-  const question = `Remove #${name} from ${space}? ${values.purge ? "Its retained history will be deleted and its display labels cleared." : "Its retained history and display labels will be kept."} Access grants and members are unchanged.`;
+  const act = absent ? `#${name} has no saved entry and no retained messages in ${space}. Purge it anyway? This clears any display labels the name still has, and deletes any message or saved entry added in the meantime.`
+    : `Remove #${name} from ${space}? ${values.purge ? "Its retained history will be deleted and its display labels cleared." : "Its retained history and display labels will be kept."}`;
+  const question = `${act} Access grants and members are unchanged.`;
   if (presentation === "plain") return (await prompts.askLine(`${question}\n1) Cancel\n2) Remove\nChoice [1]: `))?.trim() === "2";
   const answer = await prompts.confirm({ message: question, initialValue: false });
   return !prompts.isCancel(answer) && answer;

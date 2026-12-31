@@ -55,6 +55,12 @@
  *      the refusal's own sentence, no npm, no update record;
  *  D2  a plain install whose start fails otherwise (exit 1) and leaves no run, with the unit not running after: not started
  *      (exit 2), naming that no update was started and why one may need an administrator, no npm, no update record;
+ *  T1  at a terminal, an install the system refuses goes on as the administrator install, which may ask there, and its run is reported;
+ *  T2  at a terminal, when that one is not approved either: refused (exit 2), naming the command an administrator can run;
+ *  T3  at a terminal, a refused check starts once more and may ask there, and its run is reported;
+ *  T4  at a terminal with --json, nothing asks: one start, refused (exit 2);
+ *  T5  at a terminal as root, nothing would ask: one start, refused (exit 2), naming the unit to look at;
+ *  T6  at a terminal, a unit that did run and failed without a run file: one start, refused (exit 2), naming the unit to look at;
  *  D3  a plain install whose start is killed by a signal, so no exit status, and leaves no run: unknown (exit 3), as before;
  *  E1-E3  a start that leaves one run file the worker ended on its own before stage install, and exits 1: a plain install whose
  *      file reads failed lock-wait at the lock says the update didn't start because the updater's lock stayed held (exit 5); one
@@ -71,8 +77,8 @@
  *  N4  an activating check whose invocation names a running install file says unconfirmed (exit 3); with no matching file,
  *      it says Cotal couldn't check for updates (exit 3).
  * Over every run:
- *  A1, A2  the only units started are the install and check instances with `--system --no-ask-password` and the administrator
- *      instance with `--system`; the unit's definition was read before every start. NOT REACHED while no run made a start;
+ *  A1, A2  the only units started are the install and check instances with `--system --no-ask-password`, the administrator
+ *      instance with `--system`, and at a terminal the check instance with `--system`; the unit's definition was read before every start. NOT REACHED while no run made a start;
  *  R8  no run calls a package manager (dpkg, apt, apt-get, rpm, dnf);
  *  R9  no run says the start half's placeholder ("its result was not read").
  *
@@ -93,7 +99,7 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 58;
+const EXPECTED_CELLS = 64;
 const PACKAGE_MANAGERS = ["dpkg", "apt", "apt-get", "rpm", "dnf"];
 const PLACEHOLDER = "its result was not read";
 const INSTALLING = "A Cotal update is installing.";
@@ -114,6 +120,9 @@ const REGISTRY_CHECK = "Registry latest";
 const START_INSTALL = "--system --no-ask-password start cotal-package-update@install.service";
 const START_CHECK = "--system --no-ask-password start cotal-package-update@check.service";
 const START_ADMIN = "--system start cotal-package-update@admin-install.service";
+const START_ASKING_CHECK = "--system start cotal-package-update@check.service";
+const LOOK_AT_UNIT = "systemctl status cotal-package-update@install.service";
+const ADMINISTRATOR_COMMAND = "sudo systemctl start cotal-package-update@admin-install.service";
 /** The two reads of the install unit a joined run makes, as the stand-in logs them (update-linux-package.ts readUnit). */
 const READ_INSTALL_DEFINITION = "--system --no-pager show --property=ExecStart --value cotal-package-update@install.service";
 const READ_INSTALL_STATE = "--system --no-pager show --property=ActiveState --property=InvocationID cotal-package-update@install.service";
@@ -150,6 +159,7 @@ writeFileSync(join(tools, "systemctl"), [
   "printf '%s\\n' \"$*\" >> \"$STAND_IN_LOG\"",
   "case \"$*\" in",
   "  *\" start \"*) ls -A \"$COTAL_HOME\" > \"$STAND_IN_HOME_AT_START\" 2>&1",
+  "    case \"$*\" in *--no-ask-password*) [ -z \"$STAND_IN_QUIET_EXIT\" ] || exit \"$STAND_IN_QUIET_EXIT\" ;; esac",
   "    [ -z \"$STAND_IN_RUN_SOURCE\" ] || cp \"$STAND_IN_RUN_SOURCE\" \"$STAND_IN_RUN_TARGET\"",
   "    [ -z \"$STAND_IN_START_SIGNAL\" ] || kill -\"$STAND_IN_START_SIGNAL\" $$",
   "    exit \"${STAND_IN_START_EXIT:-0}\" ;;",
@@ -158,6 +168,7 @@ writeFileSync(join(tools, "systemctl"), [
   "    [ \"${STAND_IN_STATE_STUCK:-0}\" = 0 ] || exec sleep 60",
   "    [ \"${STAND_IN_STATE_EXIT:-0}\" = 0 ] || exit \"$STAND_IN_STATE_EXIT\"",
   "    if [ \"${STAND_IN_ACTIVE:-0}\" = 1 ] || { [ -n \"$STAND_IN_ACTIVE_INSTANCE\" ] && [ \"${*##* }\" = \"cotal-package-update@$STAND_IN_ACTIVE_INSTANCE.service\" ]; }; then echo ActiveState=activating; elif [ -n \"$STAND_IN_UNIT_STATE\" ]; then echo \"ActiveState=$STAND_IN_UNIT_STATE\"; else echo ActiveState=inactive; fi",
+  "    if [ -n \"$STAND_IN_INVOCATION_AFTER\" ] && grep -q ' start ' \"$STAND_IN_LOG\"; then STAND_IN_INVOCATION=$STAND_IN_INVOCATION_AFTER; fi",
   "    printf 'InvocationID=%s\\n' \"$STAND_IN_INVOCATION\"; exit 0 ;;",
   "  *\"show --property=ActiveState\"*) echo inactive; exit 0 ;;",
   "esac",
@@ -190,6 +201,14 @@ interface Extra {
   readonly activeInstance?: "install" | "check";
   readonly runFile?: { readonly name: string; readonly text: string };
   readonly pause?: string;
+  /** Run the command in a terminal of its own. */
+  readonly terminal?: boolean;
+  /** How a start that may not ask for a password ends, with nothing run. */
+  readonly quietExit?: number;
+  /** What the unit's invocation reads as once a start was asked for. */
+  readonly invocationAfter?: string;
+  /** Run the command as if by root. */
+  readonly root?: boolean;
 }
 function run(entry: string, args: readonly string[], startExit: number, npm = false, show: Show = "valid", extra: Extra = {}): Run {
   const dir = join(root, `run${++runs}`);
@@ -208,13 +227,16 @@ function run(entry: string, args: readonly string[], startExit: number, npm = fa
     PATH: `${tools}:${process.env.PATH ?? ""}`, STAND_IN_LOG: log, STAND_IN_HOME_AT_START: atStartFile, STAND_IN_START_EXIT: String(startExit),
     STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_UNIT_STATE: extra.unitState ?? "", STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0", STAND_IN_START_SIGNAL: extra.startSignal ?? "",
     STAND_IN_NPM_LOG: npmLog, STAND_IN_INVOCATION: extra.invocation ?? "", STAND_IN_STATE_EXIT: String(extra.stateExit ?? 0), STAND_IN_ACTIVE_INSTANCE: extra.activeInstance ?? "",
-    STAND_IN_PAUSE: extra.pause ?? "clear", STAND_IN_PAUSE_LOG: pauseLog,
+    STAND_IN_PAUSE: extra.pause ?? "clear", STAND_IN_PAUSE_LOG: pauseLog, STAND_IN_QUIET_EXIT: extra.quietExit === undefined ? "" : String(extra.quietExit),
+    STAND_IN_INVOCATION_AFTER: extra.invocationAfter ?? "", ...(extra.root ? { NODE_OPTIONS: "--import=data:text/javascript,process.getuid=()=>0" } : {}),
     STAND_IN_RUN_SOURCE: runSource, STAND_IN_RUN_TARGET: extra.runFile ? own(join(RUNS_DIRECTORY, extra.runFile.name)) : "",
     ...(existsSync(worker) ? { STAND_IN_EXECSTART: execStart(show).text, STAND_IN_SHOW_EXIT: String(execStart(show).exit) } : { STAND_IN_EXECSTART: "", STAND_IN_SHOW_EXIT: "0" }),
     npm_config_registry: "http://127.0.0.1:1", npm_config_fetch_retries: "0", npm_config_fetch_timeout: "1000",
     ...(npm ? { npm_config_prefix: npmPrefix } : {}),
   };
-  const result = spawnSync(process.execPath, [entry, ...args], { cwd: dir, env, encoding: "utf8", timeout: RUN_MS });
+  const quoted = [process.execPath, entry, ...args].map(part => `'${part.replaceAll("'", "'\\''")}'`).join(" ");
+  const [file, argv] = extra.terminal ? ["script", ["-qec", quoted, "/dev/null"]] : [process.execPath, [entry, ...args]];
+  const result = spawnSync(file, argv, { cwd: dir, env, encoding: "utf8", timeout: RUN_MS });
   const finished = Date.now();
   const calls = readFileSync(log, "utf8").split("\n").filter(line => line !== "");
   const atStart = existsSync(atStartFile) ? readFileSync(atStartFile, "utf8").split("\n").filter(line => line !== "") : undefined;
@@ -262,6 +284,12 @@ const names = {
   c4: "a check start that leaves no new run ends unknown",
   d1: "a plain install whose start exits 4 and leaves no run is refused as an administrator's refusal, exit 2",
   d2: "a plain install whose start fails otherwise and leaves no run, the unit not running, says no update was started, exit 2",
+  t1: "at a terminal, an install the system refuses goes on as the administrator install, and its run is reported",
+  t2: "at a terminal, an install that is not approved there either is refused and names the administrator's command, exit 2",
+  t3: "at a terminal, a refused check starts once more where the system can ask, and its run is reported",
+  t4: "at a terminal with --json, a refused install asks nothing and is refused, exit 2",
+  t5: "at a terminal as root, a refused install is started once and names the unit to look at, exit 2",
+  t6: "at a terminal, an install unit that ran and failed without a run is started once and names the unit to look at, exit 2",
   d3: "a plain install whose start ends with no exit status and leaves no run stays unknown, exit 3",
   e1: "a plain install whose run ended failed lock-wait at the lock says the update didn't start, exit 5",
   e2: "a plain install whose run ended failed stopped at download says the update stopped before installing, exit 5",
@@ -274,7 +302,7 @@ const names = {
   n2: "an activating check with no matching run says it could not check, while the install twin stays unconfirmed",
   n3: "a check reads its own result while an install is activating",
   n4: "an activating check with an install-mode file uses the file's mode; without a file it uses the check instance",
-  a1: "the only units started are the install and check instances with --no-ask-password and the administrator instance, in every run",
+  a1: "the only units started are the install and check instances and the administrator instance, and only a terminal's second check may ask",
   a2: "in every run that started the system updater, the unit's definition was read before the start",
   r8: "no run calls a package manager",
   r9: "no run says the start half's placeholder",
@@ -520,8 +548,30 @@ esac
     if (failedStart.status === null) { notReached(name, "the run did not end"); continue; }
     const quiet = starts(failedStart) === 1 && failedStart.recordsAfter === 0 && stayedInPackage(failedStart);
     if (expect === "administrator") cell(name, quiet && failedStart.status === 2 && failedStart.output.includes(ADMINISTRATOR_REFUSED) && failedStart.output.includes(ADMINISTRATOR_REMEDY));
-    else if (expect === "not-started") cell(name, quiet && failedStart.status === 2 && failedStart.output.includes(NOT_STARTED) && failedStart.output.includes(NO_UPDATE_STARTED));
+    else if (expect === "not-started") cell(name, quiet && failedStart.status === 2 && failedStart.output.includes(NOT_STARTED) && failedStart.output.includes(NO_UPDATE_STARTED)
+      && failedStart.output.replace(/\s+/g, " ").includes(ADMINISTRATOR_COMMAND));
     else cell(name, quiet && failedStart.status === 3 && failedStart.output.includes(UNCONFIRMED));
+  }
+  // The system wants a password and a person is at a terminal: the second start may ask there.
+  for (const [key, args, quietExit, askedExit, extra, order, holds] of [
+    ["t1", ["--self"], 1, 0, { runFile: { name: `${"7".repeat(32)}.json`, text: JSON.stringify({ ...JSON.parse(installRun("7".repeat(32))), mode: "admin-install" }) } },
+      [START_INSTALL, START_ADMIN], (r: Run) => r.status === 0 && r.output.includes(READY)],
+    ["t2", ["--self"], 1, 4, {}, [START_INSTALL, START_ADMIN], (r: Run) => r.status === 2 && r.output.includes(ADMINISTRATOR_REFUSED) && r.output.replace(/\s+/g, " ").includes(ADMINISTRATOR_COMMAND)],
+    ["t3", ["--check"], 1, 0, { runFile: { name: `${"8".repeat(32)}.json`, text: checkRun("8".repeat(32), "newer-available") } },
+      [START_CHECK, START_ASKING_CHECK], (r: Run) => r.status === 0 && r.output.includes("Cotal 0.207.0 is available.")],
+    ["t4", ["--self", "--json"], 1, 0, {}, [START_INSTALL], (r: Run) => r.status === 2 && r.output.includes("DEPENDENCY_UNAVAILABLE")],
+    ["t5", ["--self"], 1, 0, { root: true }, [START_INSTALL], (r: Run) => r.status === 2 && r.output.replace(/\s+/g, " ").includes(LOOK_AT_UNIT)],
+    ["t6", ["--self"], 1, 0, { unitState: "failed", invocationAfter: "6".repeat(32) }, [START_INSTALL], (r: Run) => r.status === 2 && r.output.replace(/\s+/g, " ").includes(LOOK_AT_UNIT)],
+  ] as const) {
+    const name = names[key];
+    if (!needState(name)) continue;
+    setState(false);
+    if (key === "t1") writeFileSync(own(POINTER_FILE), pointerOf("7".repeat(32)), { flag: "wx" });
+    const terminal = run(bundleEntry, ["update", ...args], askedExit, false, "valid", { ...extra, terminal: true, quietExit });
+    allRuns.push(terminal);
+    line(`terminal_${key}`, terminal);
+    if (terminal.status === null) { notReached(name, "the run did not end"); continue; }
+    cell(name, JSON.stringify(startCalls(terminal)) === JSON.stringify(order) && holds(terminal) && terminal.recordsAfter === 0 && stayedInPackage(terminal));
   }
   // A start that leaves a run the worker ended on its own before stage install reads as that record, and one that never ended
   // stays unknown, whatever the unit says: the unit reads failed throughout.
@@ -687,7 +737,7 @@ esac
   if (started.length === 0) { notReached(names.a1, "no run started the system updater, so there is no start to read"); notReached(names.a2, "no run started the system updater, so there is no start to read"); }
   else {
     const everyStart = started.flatMap(r => startCalls(r));
-    const allowed = [START_INSTALL, START_CHECK, START_ADMIN];
+    const allowed = [START_INSTALL, START_CHECK, START_ADMIN, START_ASKING_CHECK];
     console.log(`  COUNT starts_over_all_runs runs_with_a_start=${started.length} starts=${everyStart.length} install_starts=${everyStart.filter(call => call === START_INSTALL).length} check_starts=${everyStart.filter(call => call === START_CHECK).length} admin_starts=${everyStart.filter(call => call === START_ADMIN).length} other_starts=${everyStart.filter(call => !allowed.includes(call)).length} runs_with_a_start_before_the_unit_was_read=${started.filter(r => !unitReadFirst(r)).length}`);
     cell(names.a1, everyStart.every(call => allowed.includes(call)));
     cell(names.a2, started.every(r => unitReadFirst(r)));

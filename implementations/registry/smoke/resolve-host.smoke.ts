@@ -10,6 +10,21 @@ const throughCurrent = [...throughBinding, "see", "current"];
 const v2Status = { ...status, effect: "read" as const };
 const log = { ...status, name: "log" };
 
+test("release hides a name; a later binding does not disclose an old grant to a hidden caller", async () => {
+  const f = fixture();
+  f.config.binding = null;
+  assert.deepEqual(await refusal(f.ask()), fixed);
+  f.config.binding = { revision: 3, requestId: "a".repeat(32) };
+  f.config.rebound = true;
+  assert.deepEqual(await refusal(f.ask()), fixed);
+  f.config.see = true;
+  assert.equal((await refusal(f.ask())).message, "name-rebound");
+  f.config.rebound = false;
+  f.gates.set(i1, { storedAtCeilSeconds: 1, row: { state: "open", generation: 1, processEpoch: 1,
+    registrationRevision: 10, nameAuthorityRevision: 2, principal: `${owner}.svc` } });
+  assert.deepEqual((await f.ask()).rows[0].instances, []);
+});
+
 async function refusal(ask: Promise<unknown>) {
   try {
     await ask;

@@ -69,6 +69,7 @@ function memKv(): KV & {
       json: () => JSON.parse(dec.decode(m.value)),
     }),
     jsm: {
+      getConnection: () => ({ isClosed: () => false, isDraining: () => false }),
       consumers: {
         delete: async () => true,
       },

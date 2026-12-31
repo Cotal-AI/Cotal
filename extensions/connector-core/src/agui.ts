@@ -264,7 +264,7 @@ export interface AguiFrame {
 
 /** Raised when a frame or an event sequence violates a structural rule of the vocabulary. */
 export class AguiVocabularyError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly bracketReason?: string) {
     super(message);
     this.name = "AguiVocabularyError";
   }
@@ -362,16 +362,16 @@ export class AguiBrackets {
     const t = e.type;
 
     if (t === AGUI_EVENT_TYPE.RUN_STARTED) {
-      if (this.run !== undefined)
-        throw new AguiVocabularyError(
-          `RUN_STARTED for "${String(e.runId)}" while run "${this.run}" is still open`,
-        );
+      if (this.run !== undefined) throw new AguiVocabularyError(
+        `RUN_STARTED for "${String(e.runId)}" while run "${this.run}" is still open`,
+        "A run started before the previous run ended.",
+      );
       this.run = String(e.runId);
       return;
     }
 
     if (this.run === undefined)
-      throw new AguiVocabularyError(`${t} emitted outside an open run`);
+      throw new AguiVocabularyError(`${t} emitted outside an open run`, "An event was emitted outside an open run.");
 
     if (t === AGUI_EVENT_TYPE.RUN_FINISHED || t === AGUI_EVENT_TYPE.RUN_ERROR) {
       // RUN_ERROR carries no runId of its own (its schema has `message` and `code`), so only
@@ -380,12 +380,13 @@ export class AguiBrackets {
       if (t === AGUI_EVENT_TYPE.RUN_FINISHED && String(e.runId) !== this.run)
         throw new AguiVocabularyError(
           `RUN_FINISHED for "${String(e.runId)}" but the open run is "${this.run}"`,
+          "A run ended with the wrong run ID.",
         );
       const dangling = [...this.text, ...this.reasoning, ...this.tools];
-      if (dangling.length > 0)
-        throw new AguiVocabularyError(
-          `${t} while still open: ${dangling.join(", ")}`,
-        );
+      if (dangling.length > 0) throw new AguiVocabularyError(
+        `${t} while still open: ${dangling.join(", ")}`,
+        "A run ended with a message part or tool call still open.",
+      );
       this.run = undefined;
       return;
     }
@@ -418,6 +419,7 @@ export class AguiBrackets {
         if (this.tools.has(String(e.toolCallId)))
           throw new AguiVocabularyError(
             `TOOL_CALL_RESULT for "${String(e.toolCallId)}" while its call is still open`,
+            "A tool result arrived before its call ended.",
           );
         return;
 
@@ -425,6 +427,7 @@ export class AguiBrackets {
         if (!COTAL_CUSTOM_EVENTS.includes(String(e.name)))
           throw new AguiVocabularyError(
             `CUSTOM "${String(e.name)}" is not declared in COTAL_CUSTOM_EVENTS, the reviewed table of cotal.* names`,
+            "An event used an unknown custom type.",
           );
         // The result marker stands in for TOOL_CALL_RESULT, so it holds the same rule: it follows
         // its call's END, and a marker for a call still open is refused. Its whole shape is checked
@@ -432,28 +435,28 @@ export class AguiBrackets {
         // would halt on must be refused as a vocabulary error, not frozen and republished forever.
         if (e.name === TOOL_RESULT_EVENT) {
           const defect = toolResultMarkerDefect(e as { value?: unknown; rawEvent?: unknown });
-          if (defect !== undefined) throw new AguiVocabularyError(`${TOOL_RESULT_EVENT} ${defect}`);
+          if (defect !== undefined) throw new AguiVocabularyError(`${TOOL_RESULT_EVENT} ${defect}`, "A tool result marker was invalid.");
           const id = (e.value as { toolCallId: string }).toolCallId;
           if (this.tools.has(id))
-            throw new AguiVocabularyError(`${TOOL_RESULT_EVENT} for "${id}" while its call is still open`);
+            throw new AguiVocabularyError(`${TOOL_RESULT_EVENT} for "${id}" while its call is still open`, "A tool result arrived before its call ended.");
         }
         // The run reference stands beside the marker, so it holds the marker's rules: closed shape,
         // and never for a call still open.
         if (e.name === RUN_STARTED_EVENT) {
           const defect = runStartedEventDefect(e as { value?: unknown; rawEvent?: unknown });
-          if (defect !== undefined) throw new AguiVocabularyError(`${RUN_STARTED_EVENT} ${defect}`);
+          if (defect !== undefined) throw new AguiVocabularyError(`${RUN_STARTED_EVENT} ${defect}`, "A run reference was invalid.");
           const id = (e.value as { toolCallId: string }).toolCallId;
           if (this.tools.has(id))
-            throw new AguiVocabularyError(`${RUN_STARTED_EVENT} for "${id}" while its call is still open`);
+            throw new AguiVocabularyError(`${RUN_STARTED_EVENT} for "${id}" while its call is still open`, "A run reference arrived before its call ended.");
         }
         if (e.name === COMPACTION_EVENT) {
           const defect = compactionMarkerDefect(e as { value?: unknown; rawEvent?: unknown });
-          if (defect !== undefined) throw new AguiVocabularyError(`${COMPACTION_EVENT} ${defect}`);
+          if (defect !== undefined) throw new AguiVocabularyError(`${COMPACTION_EVENT} ${defect}`, "A compaction marker was invalid.");
         }
         return;
 
       default:
-        throw new AguiVocabularyError(`${t} is not in the mapped subset this plane emits`);
+        throw new AguiVocabularyError(`${t} is not in the mapped subset this plane emits`, "An event used an unsupported type.");
     }
   }
 
@@ -469,16 +472,16 @@ export class AguiBrackets {
   }
 
   private openId(set: Set<string>, id: string, t: string): void {
-    if (set.has(id)) throw new AguiVocabularyError(`${t} re-opened "${id}" while already open`);
+    if (set.has(id)) throw new AguiVocabularyError(`${t} re-opened "${id}" while already open`, "An event reopened a message part or tool call.");
     set.add(id);
   }
 
   private requireOpen(set: Set<string>, id: string, t: string): void {
-    if (!set.has(id)) throw new AguiVocabularyError(`${t} for "${id}" which is not open`);
+    if (!set.has(id)) throw new AguiVocabularyError(`${t} for "${id}" which is not open`, "An event referred to a message part or tool call that was not open.");
   }
 
   private closeId(set: Set<string>, id: string, t: string): void {
-    if (!set.delete(id)) throw new AguiVocabularyError(`${t} for "${id}" which is not open`);
+    if (!set.delete(id)) throw new AguiVocabularyError(`${t} for "${id}" which is not open`, "An event tried to close a message part or tool call that was not open.");
   }
 }
 

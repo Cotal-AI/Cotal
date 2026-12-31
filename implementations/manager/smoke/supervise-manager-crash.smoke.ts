@@ -23,7 +23,7 @@ import {
   principalKey, readAcceptedRow, resolveService, serverConfig, setupSpaceStreams, standaloneConnectOpts,
   type EpCaller, type IssuedCaller,
 } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, authDir, changeSeatSkills, saveSpaceAuth, seatSkillsDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, emitSentinel, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { MANAGER_CONTRACTS, MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { readSeatRecord } from "../src/resume.js";
@@ -37,13 +37,14 @@ const CELLS = [
   "a turn is accepted against the supervised seat",
   "the successor is the same logical manager instance",
   "the successor restarts the supervised seat as one restart of its policy",
+  "the successor starts without the package switched off while the manager was stopped",
   "the restarted ptys have two replacement processes and no surviving predecessor",
   "the restarted seat heartbeats under the same principal and lifecycle uid after the crash",
   "the restarted incarnation pulls the turn the dead manager accepted",
   "the restarted incarnation yields that turn",
   "the record counts the manager crash against the policy",
   "a crash past the budget retires the seat instead of restarting it",
-  "the spent record is removed",
+  "the spent record and skill store are removed",
   "both payload choices are recorded before the crash",
   "both payload choices survive the manager restart and reach the connector",
   "askPermissions is recorded only for the seat that asked",
@@ -79,9 +80,10 @@ const seatPids = () => {
   return result.stdout.split("\n").map(Number).filter((pid) => pid > 0);
 };
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN)); const root = join(dir, "ws");
+const skillHome = join(dir, "cotal-home");
 mkdirSync(join(root, ".cotal", "agents"), { recursive: true }); saveSpaceAuth(authDir(root), auth);
 // No role: the suite's spawner holds no issued evidence, so it hands on no role (SPEC 13.15).
-writeFileSync(join(root, ".cotal", "agents", "worker.md"), "---\nname: worker\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\n");
+writeFileSync(join(root, ".cotal", "agents", "worker.md"), "---\nname: worker\nskills: [general-skills]\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 writeFileSync(join(root, ".cotal", "agents", "withheld.md"), "---\nname: withheld\nsubscribe: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port, storeDir: join(dir, "js") }));
 const broker = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" }); const releaseBroker = teardownOnSignal(broker, dir);
@@ -94,7 +96,7 @@ type Host = { child: ChildProcess; manager: { managerPid: number; managerInstanc
 async function startHost(): Promise<Host> {
   const deadline = Date.now() + 120_000;
   for (;;) {
-    const child = spawn(tsx, [host], { cwd: repo, env: { ...ambientEnv, REPRO_ROOT: root, REPRO_SPACE: space, REPRO_SERVERS: servers, REPRO_OBSERVER_CREDS: observerCreds, REPRO_EVICTOR_CREDS: evictorCreds, REPRO_ACCOUNT_ID: auth.account.pub, COTAL_SERVER: "", COTAL_SERVERS: "", COTAL_CREDS: "", NATS_URL: "" }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(tsx, [host], { cwd: repo, env: { ...ambientEnv, COTAL_HOME: skillHome, REPRO_ROOT: root, REPRO_SPACE: space, REPRO_SERVERS: servers, REPRO_OBSERVER_CREDS: observerCreds, REPRO_EVICTOR_CREDS: evictorCreds, REPRO_ACCOUNT_ID: auth.account.pub, COTAL_SERVER: "", COTAL_SERVERS: "", COTAL_CREDS: "", NATS_URL: "" }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     managers.push(child);
     let out = "", err = "";
     child.stdout?.on("data", (b) => out += String(b)); child.stderr?.on("data", (b) => err += String(b));
@@ -161,6 +163,15 @@ try {
 
   const crashedAt = Date.now();
   await crash(first);
+  const skillDir = seatSkillsDir(root, uid);
+  const initialHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = skillHome;
+  let removedSkills;
+  try { removedSkills = changeSeatSkills(skillDir, undefined, { remove: [{ package: "general-skills" }] }); }
+  finally {
+    if (initialHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = initialHome;
+  }
   const successor = await startHost();
   check("the successor is the same logical manager instance", successor.manager.managerInstanceId === first.manager.managerInstanceId, { first: first.manager, successor: successor.manager });
   const restarted = await until(() => successor.stderr().includes("worker: restarted under the same lifecycle after its manager stopped (1/1)"), 90_000);
@@ -174,7 +185,9 @@ try {
 
   await until(() => successor.stderr().includes("withheld: restarted under the same lifecycle after its manager stopped (1/1)"), 90_000);
   const withheldAfter = readSeatRecord(root, space, "withheld");
-  const launches = readFileSync(join(root, "payload-launches.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { name: string; eventPayloads?: boolean; askPermissions?: boolean });
+  const launches = readFileSync(join(root, "payload-launches.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { name: string; eventPayloads?: boolean; askPermissions?: boolean; skills?: string[] });
+  const workerLaunches = launches.filter((row) => row.name === "worker");
+  check("the successor starts without the package switched off while the manager was stopped", removedSkills.ok && !!workerLaunches[0]?.skills?.length && workerLaunches[1]?.skills?.length === 0, workerLaunches);
   check("both payload choices survive the manager restart and reach the connector",
     readSeatRecord(root, space, "worker")?.agent.launch.eventPayloads === true && withheldAfter?.agent.launch.eventPayloads === false &&
     withheldAfter.agent.identity.lifecycleUid === withheldBefore?.agent.identity.lifecycleUid &&
@@ -226,8 +239,8 @@ try {
   const third = await startHost();
   const retired = await until(() => /worker: the supervised seat its previous manager left was not restarted \(its supervise restart budget is spent/.test(third.stderr()), 90_000);
   check("a crash past the budget retires the seat instead of restarting it", retired, third.stderr().slice(-3000));
-  const removed = await until(() => !existsSync(join(root, ".cotal", "seat-records", space, "worker.json")), 30_000);
-  check("the spent record is removed", removed);
+  const removed = await until(() => !existsSync(join(root, ".cotal", "seat-records", space, "worker.json")) && !existsSync(skillDir), 30_000);
+  check("the spent record and skill store are removed", removed);
   const withheldRetired = await until(() => /withheld: the supervised seat its previous manager left was not restarted \(its supervise restart budget is spent/.test(third.stderr()) && !existsSync(join(root, ".cotal", "seat-records", space, "withheld.json")), 90_000);
   check("the withheld seat also retires after its restart budget is spent", withheldRetired, third.stderr().slice(-3000));
 

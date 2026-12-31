@@ -38,7 +38,9 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
+import { brokerJetStreamBlock } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { resolveNatsServer } from "../src/lib/nats-bin.js";
 import { makeScratch, assertScratchHeld } from "../../../bin/smoke/_scratch.js";
 
 const scratch = makeScratch("cotal-up-adopt-lock-");
@@ -56,8 +58,10 @@ const openConfPath = join(root, ".cotal", "server-open.conf");
 // Roomy enough for the fixture's real writes. What is under test is that the cap is rendered and
 // resumed, not where it sits.
 const CAP = 17179869184;
-// The broker runs from the root, so a store inside it is named relative to it.
-const cappedBlock = `jetstream { store_dir: ${JSON.stringify(join(".cotal", "nats"))}, max_file_store: ${CAP} }`;
+// The broker runs from the root, so a store inside it is named relative to it. Its version decides which limits
+// stand beside the cap.
+const cappedBlock = brokerJetStreamBlock(join(".cotal", "nats"), CAP, (await resolveNatsServer()).version ?? undefined);
+if (!cappedBlock.includes(`max_file_store: ${CAP}`)) throw new Error(`rig: the expected block has no cap: ${cappedBlock}`);
 const openConfJetStream = (): string =>
   existsSync(openConfPath) ? readFileSync(openConfPath, "utf8").split("\n").filter((l) => l.startsWith("jetstream")).join("\n") : "";
 const recorded = (space: string): { attachHost?: unknown; maxSessions?: unknown; maxFileStore?: unknown } | undefined => {

@@ -46,7 +46,7 @@ export const AGENT_MCP_VALUE_MAX_BYTES = 4096;
 export type McpTransport = "stdio" | "http" | "sse";
 export type McpPersistence = "session" | "saved";
 export type McpChangeOp = "enable" | "disable" | "remove";
-/** Whether the computer's user allows MCP servers from Cloud for this launch (`cotal host mcp allow`). */
+/** Whether this computer allows MCP servers from Cloud for this launch (`cotal host mcp`). */
 export type McpConsent = "allowed" | "off";
 export interface McpPersistenceOffer { value: McpPersistence; effect: "now" | "next-start" }
 export type McpAvailability = "enabled" | { locked: string };

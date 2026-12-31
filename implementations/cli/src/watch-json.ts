@@ -1,5 +1,5 @@
 import type { CotalEndpoint, Presence } from "@cotal-ai/core";
-import { TimeoutError } from "@nats-io/transport-node";
+import { dialEnded } from "./lib/dial-ended.js";
 import { oneLine, renderReport, streamRecord, writeStreamRecord, type StreamRecord } from "@cotal-ai/workspace";
 import { feedLine, isFeedView, matchesWatchFilter, observedText, watchReport, type WatchFilter } from "./watch-data.js";
 import { MeshView, type FeedEntry, type MeshSnapshot } from "@cotal-ai/workspace/view";
@@ -50,7 +50,7 @@ export async function runWatchStream(
       } else if (type === "end") console.error(oneLine(`[${space}] Observer ended. No agent stop request was sent.`));
     } catch (error) { outputFailed(error as NodeJS.ErrnoException); outputClosed(); }
   };
-  const presence = (rows: readonly Presence[]) => rows.map((row) => ({ id: row.card.id, name: row.card.name, role: row.card.role ?? null, kind: row.card.kind, reportedStatus: row.status, activity: row.activity ?? null, heartbeatAt: row.ts }));
+  const presence = (rows: readonly Presence[]) => rows.map((row) => ({ id: row.card.id, name: row.card.name, role: row.card.role ?? null, kind: row.card.kind, reportedStatus: row.status, condition: row.condition ?? null, activity: row.activity ?? null, heartbeatAt: row.ts }));
   const changed = (snapshot: MeshSnapshot) => {
     if (stopped) return;
     currentSnapshot = snapshot;
@@ -97,15 +97,15 @@ export async function runWatchStream(
     await ended;
   } catch (error) {
     reason = "observer-failed";
-    const dialTimedOut = !readerOpened() && currentSnapshot === undefined && error instanceof TimeoutError;
-    const message = dialTimedOut ? "the observer's broker connection timed out"
+    const ended = !readerOpened() && currentSnapshot === undefined ? dialEnded(error) : undefined;
+    const message = ended ? `the observer's broker connection ${ended}`
       : "Observer setup or observation failed. No complete snapshot or history is implied.";
-    process.exitCode = dialTimedOut ? 2 : 4;
+    process.exitCode = ended ? 2 : 4;
     if (presentation === "json" && !closed && !wroteRecord) terminalRecords = [];
     plainSetupFailed = presentation === "plain" && !closed && currentSnapshot === undefined;
-    if (dialTimedOut) recordTelemetryFailure("refused", "TARGET_UNAVAILABLE", message);
+    if (ended) recordTelemetryFailure("refused", "TARGET_UNAVAILABLE", message);
     else recordTelemetryError(message);
-    emit("error", { code: dialTimedOut ? "TARGET_UNAVAILABLE" : "OPERATION_PARTIAL", message });
+    emit("error", { code: ended ? "TARGET_UNAVAILABLE" : "OPERATION_PARTIAL", message });
   } finally {
     stopped = true;
     view.off("change", changed);

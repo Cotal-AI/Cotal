@@ -1,6 +1,7 @@
 /** The desktop bridge's Set up chats through the built CLI, with a fake installed connector whose setup provider records its calls.
  *  `agent-app-setup` runs that provider's `connector` action once, with the inputs `cotal setup` hands it and no machineHost.
  *  Listing the apps and reading their status read the provider's marked rows and never run it. An unknown supplied space is refused.
+ *  The list also holds a Cotal connector as a version from before it recorded installers wrote it: the app still offers its installer.
  *  Run: tsx bin/smoke/daemon-desktop-agent-app-setup.smoke.ts */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -49,12 +50,12 @@ import { registry } from "@cotal-ai/core";
 const ref = { kind: "connector-setup", name: "fakechat" };
 const offRef = { kind: "connector-setup", name: "offchat" };
 registry.register(
-  { kind: "connector", name: "offchat", requires: ["fakechat-bin"], setup: offRef, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
+  { kind: "connector", name: "offchat", requires: ["fakechat-bin"], setup: offRef, launchObstacle() { throw Error("no answer"); }, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
   { kind: "connector-setup", name: "offchat", requires: ["fakechat-bin"], available: () => false,
     connector: { name: "chats", title: "Set up chats", explain: "Not offered here.", run() { appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ offchat: true }) + "\\n"); return "ran"; } },
     status: () => [{ action: "connector", label: "Chats", state: "off", text: "not supported on this platform" }] });
 registry.register(
-  { kind: "connector", name: "fakechat", requires: ["fakechat-bin"], setup: ref, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
+  { kind: "connector", name: "fakechat", requires: ["fakechat-bin"], setup: ref, launchObstacle: async found => (process.env.CHAT_OBSTACLE_FOUND ? { reason: JSON.stringify(found) } : JSON.parse(process.env.CHAT_OBSTACLE ?? "null") ?? undefined), buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
   { kind: "connector-setup", name: "fakechat", requires: ["fakechat-bin"],
     // The window between the handler's one resolution and building the run's input: the daemon asks available() there, so removing the
     // space's record here is what a second lookup would see. Only the fixture's own variable and an existing file trigger it.
@@ -75,6 +76,9 @@ writeFileSync(join(manifest, "extensions.json"), JSON.stringify({ extensions: [{
     { name: "fakechat", requires: ["fakechat-bin"], eventPlane: false, setup: { kind: "connector-setup", name: "fakechat" } },
     { name: "offchat", requires: ["fakechat-bin"], eventPlane: false, setup: { kind: "connector-setup", name: "offchat" } },
   ],
+}, {
+  pkg: "@cotal-ai/connector-codex", version: "0.182.0", source: "seeded", provides: [{ kind: "connector", name: "codex" }], commands: [],
+  connectors: [{ name: "codex", requires: ["codex"], eventPlane: false }],
 }] }));
 
 const baseEnv: NodeJS.ProcessEnv = {
@@ -102,22 +106,39 @@ const last = (frames: Frame[]) => frames.at(-1)!;
 const ran = () => (existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean) : []);
 
 try {
-  // No user-service fixture: on Linux the refusal is the product's, and the provider never runs. Other platforms have no user-service
+  // No user-service fixture: on Linux no service can be asked, so the app runs the provider itself. Other platforms have no user-service
   // stand-in, and the routing's answer there depends on the host's own service manager, so this one cell is skipped there.
   if (process.platform === "linux") {
-    const blocked = last(await request({ op: "agent-app-setup", name: "fakechat" }));
-    check(!blocked.ok && blocked.error?.code === "LIFECYCLE_BLOCKED" && JSON.stringify(blocked).includes("APP_NO_USER_SERVICES"), `with no user services the request is refused, LIFECYCLE_BLOCKED / APP_NO_USER_SERVICES: ${JSON.stringify(blocked)}`);
-    check(ran().length === 0, "a refused request never runs the provider");
+    const alone = last(await request({ op: "agent-app-setup", name: "fakechat" }));
+    check(alone.ok, `with no user services the app sets up the chats itself: ${JSON.stringify(alone)}`);
+    check(ran().length === 1, `the provider ran once: ${ran().length}`);
+    for (const file of [calls, done]) rmSync(file);
     runtimeDir = userServiceFixture(native, config);
     env = baseEnvWithService();
-  } else console.log(`daemon-desktop-agent-app-setup: skipped the no-user-services refusal on ${process.platform}: it is Linux's own refusal, and the routing has no user-service stand-in here`);
+  } else console.log(`daemon-desktop-agent-app-setup: skipped the no-user-services cell on ${process.platform}: the routing has no user-service stand-in here`);
   const listed = last(await request({ op: "agent-apps" }));
   const app = (listed.result?.apps as Array<{ name: string; chats?: { rows?: unknown[] } }> | undefined)?.find(item => item.name === "fakechat");
   check(listed.ok && app, `the list carries the app: ${JSON.stringify(listed)}`);
   check(JSON.stringify(app?.chats?.rows) === JSON.stringify([{ action: "connector", label: "Chats", state: "off", text: "not set up" }, { label: "Skills", state: "off", text: "not installed" }]), `the list carries the provider's status rows, marked as the provider marks them: ${JSON.stringify(app)}`);
   check(ran().length === 0, "listing the apps never runs the provider");
+  const rows = listed.result?.apps as Array<{ name: string; title: string; maker?: string; state: string; install?: { source: string } }>;
+  const older = rows.find(item => item.name === "codex");
+  check(older?.title === "Codex" && older.maker === "OpenAI" && older.state === "missing" && older.install?.source === "chatgpt.com", `a Cotal connector recorded without its installer still offers it: ${JSON.stringify(older)}`);
+  check(rows.find(item => item.name === "fakechat")?.install === undefined, "another connector recorded without an installer offers none");
   await request({ op: "agent-apps", refresh: true });
   check(ran().length === 0, "a refreshed list never runs the provider");
+  // What the connector says is in the way of its agents here. Only a setting that the app knows makes it certain.
+  const said = "A setting is in the way.", standsIn = (apps: unknown) => Object.fromEntries((apps as Array<{ name: string; obstacle?: unknown }>).map(({ name, obstacle }) => [name, obstacle]));
+  check(standsIn(rows).fakechat === undefined && standsIn(rows).offchat === undefined, `an app whose connector knows of nothing, or can't say, lists nothing: ${JSON.stringify(standsIn(rows))}`);
+  for (const [given, shown] of [[{ reason: said, setting: "windows-developer-mode" }, { reason: said, setting: "windows-developer-mode" }], [{ reason: said }, { reason: said }], [{ reason: said, setting: "another", url: "https://x.example" }, { reason: said }], [{ reason: said, command: { run: "sudo true", effect: "It allows it.", undo: "sudo false" } }, { reason: said }], [{ setting: "windows-developer-mode" }, undefined], [{ reason: " ", setting: "windows-developer-mode" }, undefined]]) {
+    env = { ...baseEnvWithService(), CHAT_OBSTACLE: JSON.stringify(given) };
+    const obstacle = standsIn(last(await request({ op: "agent-apps" })).result?.apps).fakechat;
+    check(JSON.stringify(obstacle) === JSON.stringify(shown), `the list carries what the connector says is in the way (${Object.keys(given!).join(", ")}): ${JSON.stringify(obstacle)}`);
+  }
+  env = { ...baseEnvWithService(), CHAT_OBSTACLE_FOUND: "1" };
+  const found = JSON.parse((standsIn(last(await request({ op: "agent-apps" })).result?.apps).fakechat as { reason: string }).reason) as { resolvedBinaries: Record<string, string>; resolvedPath: string };
+  check(JSON.stringify(found.resolvedBinaries) === JSON.stringify({ "fakechat-bin": join(appBin, "fakechat-bin") }) && found.resolvedPath.split(":").includes(appBin), `the connector hears which programs were found: ${JSON.stringify(found)}`);
+  env = baseEnvWithService();
 
   const setup = last(await request({ op: "agent-app-setup", name: "fakechat" }));
   check(setup.ok, `agent-app-setup answers ok: ${JSON.stringify(setup)}`);
@@ -172,6 +193,24 @@ try {
   const refused = last(await request({ op: "agent-app-setup", name: "no-such-app" }));
   check(!refused.ok && refused.error?.code === "TARGET_NOT_FOUND", `an unknown app is refused: ${JSON.stringify(refused)}`);
   check(ran().length === 2, "an unknown app is refused and added no run: two runs in total");
+
+  // A command that an administrator is asked to run comes only from Cotal's own connector.
+  const official = join(manifest, "node_modules", "@cotal-ai", "connector-codex"), command = { run: "sudo true", effect: "It allows it.", undo: "sudo false" };
+  mkdirSync(join(official, "node_modules", "@cotal-ai"), { recursive: true, mode: 0o700 });
+  symlinkSync(dirname(fileURLToPath(import.meta.resolve("@cotal-ai/core"))), join(official, "node_modules", "@cotal-ai", "core"));
+  writeFileSync(join(official, "package.json"), JSON.stringify({ name: "@cotal-ai/connector-codex", version: "0.0.0", type: "module" }));
+  writeFileSync(join(official, "index.js"), `import { registry } from "@cotal-ai/core";
+const ref = { kind: "connector-setup", name: "codex" };
+registry.register({ kind: "connector", name: "codex", requires: ["codex"], setup: ref, launchObstacle: async () => (${JSON.stringify({ reason: said, command })}), buildLaunch: () => ({ command: "codex", args: [] }) },
+  { ...ref, requires: ["codex"], connector: { name: "chats", title: "Set up chats", explain: "Not run here.", run: () => "ran" } });
+`);
+  writeFileSync(join(appBin, "codex"), "#!/bin/sh\necho 0.180.0\n", { mode: 0o755 });
+  const saved = JSON.parse(readFileSync(join(manifest, "extensions.json"), "utf8")) as { extensions: { pkg: string }[] };
+  writeFileSync(join(manifest, "extensions.json"), JSON.stringify({ extensions: [saved.extensions.find(item => item.pkg === "@fixture/chat"), {
+    pkg: "@cotal-ai/connector-codex", version: "0.0.0", spec: "@cotal-ai/connector-codex@0.0.0", provides: [{ kind: "connector", name: "codex" }, { kind: "connector-setup", name: "codex" }], commands: [],
+    connectors: [{ name: "codex", requires: ["codex"], eventPlane: false, setup: { kind: "connector-setup", name: "codex" } }] }] }));
+  const ours = standsIn(last(await request({ op: "agent-apps" })).result?.apps).codex;
+  check(JSON.stringify(ours) === JSON.stringify({ reason: said, command }), `the list carries the command that Cotal's own connector gives: ${JSON.stringify(ours)}`);
   console.log(`daemon-desktop-agent-app-setup: ${checks} checks passed`);
 } catch (error) {
   console.log(`FAILED: ${String(error instanceof Error ? error.message : error).split("\n")[0]}`);

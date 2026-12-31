@@ -48,7 +48,7 @@ interface Custody { lifecycleUid: string; key: string; digest: string; holder: s
 interface SeedOptions { reservation: boolean; mirrorDigest?: string; marked?: boolean; credentialId?: string }
 
 /** A service UID reservation and its native root row, written as the custody writer writes them. */
-async function seedCustody(reg: LifecycleRegistry, options: SeedOptions): Promise<Custody> {
+export async function seedCustody(reg: LifecycleRegistry, options: SeedOptions): Promise<Custody> {
   const { authKv, recordsKv, space } = registryStores(reg);
   const lifecycleUid = mintLifecycleUid(), instanceId = mintLifecycleUid(), endpoint = "org.example.scan";
   const accountPublicKey = createAccount().getPublicKey();

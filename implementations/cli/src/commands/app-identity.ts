@@ -108,7 +108,7 @@ interface IdentityRecord {
  *  other error leaves the request saved for the next replay. `retryable: false` stops automatic
  *  polling without asserting that the identity was never issued. */
 export type AppIdentityReply =
-  | { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant }
+  | { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; accessChanged?: true }
   | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; taken: true }
   | { ok: false; error: string; refused?: ConversationRefusal["decision"]; retryable?: boolean };
@@ -162,6 +162,7 @@ async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<A
   const requested: unknown = values.selection === undefined ? undefined : JSON.parse(values.selection);
   const baseline = isConversationBaseline(requested);
   const selection = requested === undefined || baseline ? undefined : checkConversationSelection(requested);
+  if (selection && selection.v !== 1) return { ok: false, error: "--selection must be version 1; version 2 is used only where the mesh takes it, and nothing was requested" };
   let t: MeshTarget;
   try { t = await target(values.space); }
   catch (error) {
@@ -204,8 +205,9 @@ function missingPersonaNext(persona: string, t: MeshTarget): string {
  *  only narrows, and an item the persona does not hold refuses the whole request. */
 function localGrant(def: AgentDef, selection?: ConversationSelection, pluginChannelsEnabled = false): { subscribe: string[]; grant: ConversationGrant } {
   const subscribe = def.subscribe ?? [];
-  const allowSubscribe = resolveReadAcl(subscribe, def.allowSubscribe, pluginChannelsEnabled);
-  const allowPublish = def.allowPublish ?? [];
+  const operatorDefault = def.channelAccess === "starter" ? [">"] : undefined;
+  const allowSubscribe = resolveReadAcl(subscribe, def.allowSubscribe ?? operatorDefault, pluginChannelsEnabled);
+  const allowPublish = def.allowPublish ?? operatorDefault ?? [];
   const role = def.role ?? null;
   const scope = def.capabilities ?? [];
   if (!selection) return { subscribe, grant: { scope, role, allowSubscribe, allowPublish, subscribe: [] } };

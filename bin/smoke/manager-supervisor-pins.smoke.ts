@@ -8,11 +8,21 @@
  * starts (the unit then refuses every state-changing frame).
  *
  * Drives `supervisorLaunchPins` over synthetic service reads, and `launchPinned`, the daemon's launch
- * order: the pin read is awaited before the launch admission is taken. No systemd, no process is started.
+ * order: the pin read is awaited before the launch admission is taken. The admission itself is driven over
+ * its real lock files: starts share it, and a change of the service excludes them. No systemd, no process
+ * is started.
  *
  * Run: pnpm smoke:manager-supervisor-pins
  */
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { acquireLock } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { tryServiceAdmission } from "../daemon/agent-app-admission.js";
+import { daemonPathsFor } from "../daemon/endpoint.js";
+import { launchPinned as launchWith } from "../daemon/manager-supervisor.js";
+import { acquireManagerAdmission, managerAdmissionFree } from "../daemon/manager-admission.js";
 
 const { check: cell, finish } = createSuite();
 
@@ -127,6 +137,49 @@ const unpinned = (r: PinResult | undefined, pattern: RegExp) => r !== undefined 
     cell("L1 a slow pin read for one space does not hold the launch admission another space needs, and each launch gets its own pins",
       b === "b" && ra === "a" && events.join(",") === "b:acquired,b:launch 2,b:released,a:acquired,a:launch 0,a:released", events);
   }
+}
+
+// The admission over its real lock files. `change` is what a change of the service asks for.
+{
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "cotal-admission-")), paths = daemonPathsFor(home);
+  const change = () => { const release = tryServiceAdmission(paths); release?.(); return release !== undefined; };
+  const admit = () => acquireManagerAdmission(home, home);
+  try {
+    const free = change(), going: { name: string; end: () => void }[] = [];
+    const start = (name: string) => launchWith(Promise.resolve([]), admit, () => new Promise<string>(resolve => { going.push({ name, end: () => resolve(name) }); }));
+    const starts = ["a", "b", "c", "d"].map(start);
+    await new Promise(resolve => setImmediate(resolve));
+    const together = going.map(({ name }) => name), beside = change();
+    for (const { end } of going.slice(0, 3)) end();
+    await Promise.all(starts.slice(0, 3));
+    const oneLeft = change();
+    going[3]?.end();
+    const ended = await Promise.all(starts), after = change();
+    cell("L2 four starts at the same moment all launch, and a change of the service gets the admission after the last one",
+      free && together.join() === "a,b,c,d" && !beside && !oneLeft && ended.join() === "a,b,c,d" && after, { free, together, beside, oneLeft, ended, after });
+
+    const changing = tryServiceAdmission(paths);
+    let launched = 0;
+    const during = await launchWith(Promise.resolve([]), admit, async () => ++launched);
+    changing?.();
+    const then = await launchWith(Promise.resolve([]), admit, async () => ++launched);
+    cell("L3 no start launches while a change of the service has the admission, and one does afterwards", changing !== undefined && during === undefined && then === 1 && change(), { during, then });
+
+    const one = admit(), other = admit();
+    one?.(); one?.();
+    const kept = !change() && managerAdmissionFree(home, home);
+    other?.();
+    cell("L4 a start that says twice that it is over leaves the admission to the one beside it", one !== undefined && other !== undefined && kept && change(), { kept });
+
+    if (process.platform === "linux") {
+      const first = admit(), restart = acquireLock(join(paths.state, "service-repair.lock"), { label: "service-restart" }), joined = admit();
+      restart.release();
+      const later = admit();
+      first?.();
+      later?.();
+      cell("L5 a restart of the service keeps out a start that would join one that still runs", first !== undefined && joined === undefined && later !== undefined && change(), { joined, later });
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
 }
 
 finish();

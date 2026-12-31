@@ -33,7 +33,8 @@ import {
   type ControlEndpoint,
 } from "@cotal-ai/core";
 import { controlTranscriptMac, createSuite } from "@cotal-ai/smoke-kit";
-import { startControlServer, type ControlServerOpts } from "../src/control.js";
+import { askBackgroundWork, backgroundWorkRefusal } from "../src/background-work.js";
+import { startControlServer, type ControlServerOpts, type SleepCheckReply } from "../src/control.js";
 import { controlEndpoint } from "../src/runtime.js";
 import { materialEnv } from "../src/launch.js";
 import { controlFromEnv } from "../src/session-env.js";
@@ -65,9 +66,9 @@ const closed = (server: Server): Promise<void> => new Promise((resolve) => serve
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A real control server whose handler records what reached it. */
-async function realServer(ep: ControlEndpoint, opts: ControlServerOpts = {}) {
+async function realServer(ep: ControlEndpoint, opts: ControlServerOpts = {}, agent = {} as MeshAgent) {
   const seen: unknown[] = [];
-  const server = startControlServer({} as MeshAgent, ep, async (_agent, ev) => (seen.push(ev), { systemMessage: "real server" }), opts);
+  const server = startControlServer(agent, ep, async (_agent, ev) => (seen.push(ev), { systemMessage: "real server" }), opts);
   await listening(server);
   return { server, seen };
 }
@@ -186,9 +187,45 @@ try {
     const session = await controlCall(ep, { op: "session" }, { timeoutMs: 2000, maxReplyBytes: 16 * 1024 }).catch((e: Error) => e.message);
     check("the Manager's call path round-trips a proven op", session === JSON.stringify({ ok: false, error: "session not ready" }), session);
     const version = await controlCall(ep, { op: "version" }, { timeoutMs: 2000, maxReplyBytes: 16 * 1024 }).catch((e: Error) => e.message);
-    check("a proven version op answers the connector version", version === JSON.stringify({ ok: true, version: DOCS_VERSION }), version);
+    check("a connector without the retry method reports its version and no support",
+      version === JSON.stringify({ ok: true, version: DOCS_VERSION, retryAfterManagerRecovery: false }), version);
     check("the version op is a control op and never reaches the hook handler", seen.length === 1, seen);
     await closed(server);
+  }
+
+  {
+    const ep = controlEndpoint("ctlx", "retry-version", artifacts);
+    const agent = { retryAfterManagerRecovery: () => true } as MeshAgent;
+    const { server } = await realServer(ep, {}, agent);
+    const version = await controlCall(ep, { op: "version" }, { timeoutMs: 2000, maxReplyBytes: 16 * 1024 });
+    check("a connector with the retry method reports its version and support",
+      version === JSON.stringify({ ok: true, version: DOCS_VERSION, retryAfterManagerRecovery: true }), version);
+    await closed(server);
+  }
+
+  // ---- the sleep check beside the session --------------------------------------------------------
+  {
+    const ep = controlEndpoint("ctlx", "sleep-check", artifacts);
+    const asks: boolean[] = [];
+    let answer: () => SleepCheckReply | undefined | Promise<SleepCheckReply | undefined> = () => undefined;
+    const { server } = await realServer(ep, { onSession: () => "held", onSleepCheck: (asked) => { asks.push(asked); return answer(); } });
+    const session = async (frame: object) => JSON.parse(await controlCall(ep, { op: "session", ...frame }, { timeoutMs: 2000, maxReplyBytes: 16 * 1024 })) as Record<string, unknown>;
+    const plain = await session({});
+    answer = async () => { await sleep(50); return { ok: true, sessionId: "held", background: "none" }; };
+    const full = await session({ sleep: true });
+    check("a connector learns whether the caller asked about sleep, and its later answer goes into the reply",
+      asks.join() === "false,true" && !("sleep" in plain) && (full.sleep as SleepCheckReply | undefined)?.ok === true && full.sessionId === "held", { asks, plain, full });
+    const failed: unknown[] = [];
+    for (const bad of [() => { throw new Error("no harness"); }, () => Promise.reject(new Error("no harness"))]) { answer = bad; failed.push(await session({ sleep: true })); }
+    check("a sleep check that fails still leaves the session in the reply", failed.every((reply) => JSON.stringify(reply) === JSON.stringify({ ok: true, sessionId: "held" })), failed);
+    await closed(server);
+  }
+  {
+    const began = Date.now();
+    const said = await Promise.all([askBackgroundWork(async () => "command"), askBackgroundWork(() => Promise.reject(new Error("no harness"))), askBackgroundWork(() => new Promise(() => {}))]);
+    check("a harness that fails or does not answer in time leaves its background work unknown", said.join() === "command,unknown,unknown" && Date.now() - began < 4_000, { said, ms: Date.now() - began });
+    check("only work that is known to run refuses a sleep", backgroundWorkRefusal("command") === "a background command is running" &&
+      backgroundWorkRefusal("task") === "a background task is running" && backgroundWorkRefusal("none") === undefined && backgroundWorkRefusal("unknown") === undefined);
   }
 
   // ---- the documented transcript bytes ---------------------------------------------------------

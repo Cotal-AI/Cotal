@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 
 const WT = join(import.meta.dirname, "..", "..");
@@ -108,7 +108,8 @@ const adapter: LocalProcess = {
     optionsSchema: { type: "object", additionalProperties: false, required: ["root", "token"], properties: {
       root: { type: "string", description: "the root" },
       token: { type: "string", description: "a required option with no default" },
-      count: { type: "integer", description: "a number with a default" },
+      count: { type: "integer", minimum: 1, maximum: 9, description: "a number with a default" },
+      ratio: { type: "number", exclusiveMinimum: 0, maximum: 1, description: "a number above zero" },
       server: { type: "string", description: "the broker" },
       creds: { type: "string", description: "a file the space keeps" },
       logFile: { type: "string", description: "a camelCase option, taken as --log-file" },
@@ -120,6 +121,7 @@ registry.register(adapter, preset);
 const flags = servicePresetFlags(preset);
 const flag = (name: string) => flags.find((row) => row.name === name)?.description ?? "";
 check("help shows each defaulted option's default", flag("root").includes("(default: this space's root)") && flag("count").includes("(default: 3)") && flag("creds").includes("(default: this space's fixture.creds)"), flags);
+check("help shows the range a numeric option takes, before its default", flag("count") === "a number with a default (1 to 9) (default: 3)" && flag("ratio") === "a number above zero (more than 0, at most 1)", flags);
 check("  and no default for an option that has none", !flag("token").includes("(default:"), flag("token"));
 check("a camelCase option takes its dashed flag, as `cotal up --log-file` spells it", flags.some((row) => row.name === "log-file") && !flags.some((row) => row.name === "logFile"), flags.map((row) => row.name));
 
@@ -198,6 +200,8 @@ check("supervise is hidden", command("supervise")?.hidden === true);
 const env: NodeJS.ProcessEnv = { ...process.env };
 for (const key of Object.keys(env)) if (key.startsWith("COTAL_") || key === "INVOCATION_ID") delete env[key];
 Object.assign(env, { HOME: home, USERPROFILE: home, COTAL_HOME: join(home, ".cotal"), XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1", COLUMNS: "200" });
+// `cotal service add` refuses a bare program name behind a relative PATH entry, and `pnpm exec` puts one first.
+env.PATH = (process.env.PATH ?? "").split(delimiter).filter((entry) => isAbsolute(entry)).join(delimiter);
 const cotal = (args: string[], commandEnv = env) => spawnSync(process.execPath, ["--import", TSX_LOADER, BIN, ...args], { cwd: root, env: commandEnv, encoding: "utf8", timeout: 120_000 });
 const out = (run: ReturnType<typeof cotal>) => `${run.stdout ?? ""}${run.stderr ?? ""}`;
 const definitions = () => {
@@ -230,6 +234,9 @@ try {
   check("both manager preset help forms keep --runtime and omit the web-only option",
     managerPresetHelp.status === 0 && managerHelpCommand.status === 0 && managerPresetHelp.stdout === managerHelpCommand.stdout
     && /^  --runtime <string>/m.test(managerPresetHelp.stdout) && !noOpenOption.test(managerPresetHelp.stdout), out(managerPresetHelp));
+  check("  and say which numbers each numeric option takes",
+    /^  --console-port <integer> .*\(0 to 65535\)$/m.test(managerPresetHelp.stdout) && /^  --ws-port <integer> .*\(1 to 65535\)$/m.test(managerPresetHelp.stdout)
+    && /^  --max-sessions <integer> .*\(at least 1\)$/m.test(managerPresetHelp.stdout), out(managerPresetHelp));
   check("the manager preset refuses --no-open without listing it in the usage help",
     managerStartRefusal.status === 1 && managerStartRefusal.stdout === "" && managerStartRefusal.stderr.includes("--no-open belongs to service start web")
     && managerStartRefusal.stderr.endsWith(managerPresetHelp.stdout) && !noOpenOption.test(managerStartRefusal.stderr), out(managerStartRefusal));

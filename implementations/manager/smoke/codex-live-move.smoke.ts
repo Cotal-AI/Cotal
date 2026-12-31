@@ -69,7 +69,20 @@ const log = join(seatDir, "fake.log.jsonl");
 const endMark = join(seatDir, "end");
 const settingsHold = join(seatDir, "settings-hold");
 const settingsApplied = join(seatDir, "settings-applied");
+const startupHold = join(seatDir, "startup-hold");
+const crashNow = join(seatDir, "crash-now");
+const closeSocket = join(seatDir, "close-socket");
+const handoffEntered = join(seatDir, "handoff-entered");
+const handoffRelease = join(seatDir, "handoff-release");
+const socketCloseObserved = join(seatDir, "socket-close-observed");
+const socketCloseRelease = join(seatDir, "socket-close-release");
+const childFinalizeObserved = join(seatDir, "child-finalize-observed");
+const childFinalizeRelease = join(seatDir, "child-finalize-release");
 const ENTRY_ID = "smoke-live-move";
+const olderHostRoot = process.env.COTAL_SMOKE_CODEX_OLDER_HOST;
+const observeOlderHost = process.env.COTAL_OBSERVE_OLDER_HOST === "1";
+const observePermissionGap = process.env.COTAL_OBSERVE_CODEX_PERMISSION_GAP;
+if (observeOlderHost && !olderHostRoot) throw new Error("COTAL_OBSERVE_OLDER_HOST requires COTAL_SMOKE_CODEX_OLDER_HOST");
 
 for (const dir of [
   home,
@@ -93,21 +106,26 @@ const WRAPPER = join(repo, "bin", "smoke", "fixtures", "legacy-rig-codex.mjs");
 const CANDIDATE_HOST = join(repo, "implementations", "manager", "smoke", "_codex-live-move-candidate.mjs");
 writeFileSync(join(seatDir, "fake"), FAKE);
 writeFileSync(join(seatDir, "log"), log);
-writeFileSync(join(bin, "codex"), `#!/bin/sh\nexport FAKE_CODEX_ROLLOUT=1\nexport FAKE_CODEX_SETTINGS_HOLD="${settingsHold}"\nexport FAKE_CODEX_SETTINGS_APPLIED="${settingsApplied}"\nexec "${process.execPath}" "${WRAPPER}" "${seatDir}" "$@"\n`);
+writeFileSync(join(bin, "codex"), `#!/bin/sh\nexport FAKE_CODEX_ROLLOUT=1\nexport FAKE_CODEX_SETTINGS_HOLD="${settingsHold}"\nexport FAKE_CODEX_SETTINGS_APPLIED="${settingsApplied}"\nexport FAKE_CODEX_STARTUP_HOLD="${startupHold}"\nexport FAKE_CODEX_CRASH_NOW="${crashNow}"\nexport FAKE_CODEX_CLOSE_SOCKET="${closeSocket}"\nexec "${process.execPath}" "${WRAPPER}" "${seatDir}" "$@"\n`);
 chmodSync(join(bin, "codex"), 0o700);
 
 const CURRENT_VERSION = (JSON.parse(readFileSync(join(repo, "extensions", "connector-codex", "package.json"), "utf8")) as { version: string }).version;
+const olderHostVersion = olderHostRoot
+  ? (JSON.parse(readFileSync(join(olderHostRoot, "package.json"), "utf8")) as { version: string }).version
+  : undefined;
 const bumpPatch = (base: string, delta: number): string => {
   const parts = base.split(".").map(Number);
   return `${parts[0]}.${parts[1]}.${(parts[2] ?? 0) + delta}`;
 };
-const V1 = CURRENT_VERSION;
+const V1 = olderHostVersion ?? CURRENT_VERSION;
 const V2 = bumpPatch(V1, 1);
 const V3 = bumpPatch(V1, 2);
 const V4 = bumpPatch(V1, 3);
 const V5 = bumpPatch(V1, 4);
 const V6 = bumpPatch(V1, 5);
 const V7 = bumpPatch(V1, 6);
+const V8 = bumpPatch(V1, 7);
+const V9 = bumpPatch(V1, 8);
 
 const codexDistSrc = join(repo, "extensions", "connector-codex", "dist");
 const codexRequire = createRequire(join(repo, "extensions", "connector-codex", "package.json"));
@@ -115,7 +133,7 @@ const esbuild = codexRequire("esbuild") as {
   build(options: Record<string, unknown>): Promise<unknown>;
 };
 
-async function bundleCodexWorkerForVersion(version: string, outfile: string): Promise<void> {
+async function bundleCodexWorkerForVersion(version: string, outfile: string, pauseHandoff: false | "entry" | "endpoint" = false): Promise<void> {
   await esbuild.build({
     entryPoints: [join(repo, "extensions", "connector-codex", "src", "host-worker.ts")],
     bundle: true,
@@ -137,7 +155,90 @@ async function bundleCodexWorkerForVersion(version: string, outfile: string): Pr
           }));
         },
       },
+      ...(pauseHandoff ? [{
+        name: "pause-handoff-observation",
+        setup(build: { onLoad(opts: { filter: RegExp }, cb: (args: { path: string }) => { contents: string; loader: string }): void }) {
+          build.onLoad({ filter: /host-worker\.ts$/ }, (args) => {
+            const source = readFileSync(args.path, "utf8");
+            const anchor = pauseHandoff === "entry" ? "async startFromHandoff(): Promise<void> {" : "      await agent.waitUntilAgentEndpoint(MESH_READY_TIMEOUT_MS);";
+            const matches = source.split(anchor).length - 1;
+            if (matches !== 1) throw new Error(`pause-handoff anchor ${JSON.stringify(anchor)} matched ${matches} times for mode ${pauseHandoff}`);
+            return {
+              contents: source.replace(
+                anchor,
+                pauseHandoff === "entry" ? `async startFromHandoff(): Promise<void> {
+      const entered = ${JSON.stringify(handoffEntered)}, release = ${JSON.stringify(handoffRelease)};
+      if (entered && release) { const fs = await import("node:fs"); fs.writeFileSync(entered, ""); while (!fs.existsSync(release)) await new Promise(done => setTimeout(done, 25)); }`
+                  : `      await agent.waitUntilAgentEndpoint(MESH_READY_TIMEOUT_MS);
+      { const entered = ${JSON.stringify(handoffEntered)}, release = ${JSON.stringify(handoffRelease)}; const fs = await import("node:fs"); fs.writeFileSync(entered, ""); while (!fs.existsSync(release)) await new Promise(done => setTimeout(done, 25)); }`,
+              ),
+              loader: "ts",
+            };
+          });
+        },
+      }] : []),
     ],
+  });
+  chmodSync(outfile, 0o600);
+}
+
+async function bundleSocketPauseHost(outfile: string): Promise<void> {
+  await esbuild.build({
+    entryPoints: [join(repo, "extensions", "connector-codex", "src", "host-main.ts")],
+    bundle: true,
+    minifyWhitespace: true,
+    platform: "node",
+    format: "esm",
+    target: "node20",
+    outfile,
+    banner: {
+      js: "import { createRequire as __cotalCreateRequire } from 'node:module'; const require = __cotalCreateRequire(import.meta.url);",
+    },
+    plugins: [{
+      name: "pause-observed-socket-close",
+      setup(build: { onLoad(opts: { filter: RegExp }, cb: (args: { path: string }) => { contents: string; loader: string }): void }) {
+        build.onLoad({ filter: /app-server\.ts$/ }, (args) => ({
+          contents: readFileSync(args.path, "utf8").replace("      ws.on(\"close\", () => {", `      ws.on("close", async () => {
+        { const fs = await import("node:fs"); fs.appendFileSync(${JSON.stringify(socketCloseObserved)}, "1\\n"); while (!fs.existsSync(${JSON.stringify(socketCloseRelease)})) await new Promise(done => setTimeout(done, 25)); }`),
+          loader: "ts",
+        }));
+      },
+    }],
+  });
+  chmodSync(outfile, 0o600);
+}
+
+async function bundleFinalizePauseHost(outfile: string): Promise<void> {
+  await esbuild.build({
+    entryPoints: [join(repo, "extensions", "connector-codex", "src", "host-main.ts")],
+    bundle: true,
+    minifyWhitespace: true,
+    platform: "node",
+    format: "esm",
+    target: "node20",
+    outfile,
+    banner: {
+      js: "import { createRequire as __cotalCreateRequire } from 'node:module'; const require = __cotalCreateRequire(import.meta.url);",
+    },
+    plugins: [{
+      name: "pause-child-finalization",
+      setup(build: { onLoad(opts: { filter: RegExp }, cb: (args: { path: string }) => { contents: string; loader: string }): void }) {
+        build.onLoad({ filter: /app-server\.ts$/ }, (args) => ({
+          contents: readFileSync(args.path, "utf8")
+            .replace("      ws.on(\"close\", () => {", `      ws.on("close", () => {
+        require("node:fs").appendFileSync(${JSON.stringify(socketCloseObserved)}, "1\\n");`)
+            .replace(
+            `    child.on("exit", (code, signal) => this.finalizeChild(code ?? (signal ? 1 : 0), child));
+    child.on("close", (code, signal) => this.finalizeChild(code ?? (signal ? 1 : 0), child));`,
+            `    let smokeFinalizeGate: Promise<void> | undefined;
+    const smokeWaitToFinalize = () => smokeFinalizeGate ??= (async () => { const fs = await import("node:fs"); fs.appendFileSync(${JSON.stringify(childFinalizeObserved)}, "1\\n"); while (!fs.existsSync(${JSON.stringify(childFinalizeRelease)})) await new Promise(done => setTimeout(done, 25)); })();
+    child.on("exit", (code, signal) => void smokeWaitToFinalize().then(() => this.finalizeChild(code ?? (signal ? 1 : 0), child)));
+    child.on("close", (code, signal) => void smokeWaitToFinalize().then(() => this.finalizeChild(code ?? (signal ? 1 : 0), child)));`,
+            ),
+          loader: "ts",
+        }));
+      },
+    }],
   });
   chmodSync(outfile, 0o600);
 }
@@ -156,6 +257,7 @@ async function stageSeededSet(
     workerMode: "bundle" | "failing" | "symlink";
     source?: "seeded" | undefined;
     linkCore?: boolean;
+    pauseHandoff?: false | "entry" | "endpoint";
   },
 ): Promise<StagedSet> {
   const verDir = join(setsDir, version);
@@ -180,7 +282,7 @@ async function stageSeededSet(
 
   const workerPath = join(distDir, "host-worker.js");
   if (opts.workerMode === "bundle") {
-    await bundleCodexWorkerForVersion(version, workerPath);
+    await bundleCodexWorkerForVersion(version, workerPath, opts.pauseHandoff ?? false);
   } else if (opts.workerMode === "failing") {
     const body = [
       "export const WORKER_API_VERSION = 1;",
@@ -230,6 +332,32 @@ async function stageSeededSet(
   return { verDir, setRoot, pkgDir, workerPath, workerSha256 };
 }
 
+/** A published host and first worker, with only its launch descriptor bound to current core; not a fully stock installation. */
+function stagePublishedSet(packageRoot: string, version: string): StagedSet {
+  const sourceDist = join(packageRoot, "dist");
+  for (const required of ["host.js", "host-worker.js", "index.js"]) {
+    if (!existsSync(join(sourceDist, required))) throw new Error(`published Codex connector is missing dist/${required}`);
+  }
+  const verDir = join(setsDir, version);
+  const setRoot = join(verDir, "cotal");
+  const extDir = join(setRoot, "extensions");
+  const scopeDir = join(extDir, "node_modules", "@cotal-ai");
+  const pkgDir = join(scopeDir, "connector-codex");
+  mkdirSync(pkgDir, { recursive: true, mode: 0o700 });
+  cpSync(sourceDist, join(pkgDir, "dist"), { recursive: true });
+  copyFileSync(join(packageRoot, "package.json"), join(pkgDir, "package.json"));
+  // Only index.js externalizes core; bind its descriptor registration into the Manager's current registry.
+  symlinkSync(join(repo, "packages", "core"), join(scopeDir, "core"));
+  writeFileSync(join(extDir, "extensions.json"), JSON.stringify({ extensions: [{
+    pkg: "@cotal-ai/connector-codex", version, source: "seeded", commands: [],
+    provides: [{ kind: "connector", name: "codex" }],
+  }] }), { mode: 0o600 });
+  writeFileSync(join(verDir, "selection.json"), JSON.stringify({ version, entry: ENTRY_ID }), { mode: 0o600 });
+  const workerPath = join(pkgDir, "dist", "host-worker.js");
+  const workerSha256 = createHash("sha256").update(readFileSync(workerPath)).digest("hex");
+  return { verDir, setRoot, pkgDir, workerPath, workerSha256 };
+}
+
 function stageCandidateManager(version: string): string {
   const dir = join(root, "candidate-manager");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -240,13 +368,33 @@ function stageCandidateManager(version: string): string {
   return join(dir, "dist", "index.js");
 }
 
-const setV1 = await stageSeededSet(V1, { workerMode: "bundle", linkCore: true });
+const setV1 = olderHostRoot
+  ? stagePublishedSet(olderHostRoot, V1)
+  : await stageSeededSet(V1, { workerMode: "bundle", linkCore: true });
+if (observePermissionGap === "6") {
+  if (olderHostRoot) throw new Error("permission gap 6 needs the current staged host");
+  await bundleSocketPauseHost(join(setV1.pkgDir, "dist", "host.js"));
+}
+if (observePermissionGap === "7") {
+  if (olderHostRoot) throw new Error("permission gap 7 needs the current staged host");
+  await bundleFinalizePauseHost(join(setV1.pkgDir, "dist", "host.js"));
+}
 const setV2 = await stageSeededSet(V2, { workerMode: "bundle" });
 const setV3 = await stageSeededSet(V3, { workerMode: "bundle" });
 const setV4 = await stageSeededSet(V4, { workerMode: "bundle" });
 const setV5Fail = await stageSeededSet(V5, { workerMode: "failing" });
 const setV6Symlink = await stageSeededSet(V6, { workerMode: "symlink" });
 const setV7Unseeded = await stageSeededSet(V7, { workerMode: "bundle", source: undefined });
+const setV8 = await stageSeededSet(V8, { workerMode: "bundle" });
+const setV9Fail = await stageSeededSet(V9, { workerMode: "failing" });
+const V10 = bumpPatch(V1, 9);
+const V11 = bumpPatch(V1, 10);
+const V12 = bumpPatch(V1, 11);
+const V13 = bumpPatch(V1, 12);
+const setV10 = await stageSeededSet(V10, { workerMode: "bundle" });
+const setV11Paused = await stageSeededSet(V11, { workerMode: "bundle", pauseHandoff: "entry" });
+const setV12 = await stageSeededSet(V12, { workerMode: "bundle" });
+const setV13EndpointPaused = await stageSeededSet(V13, { workerMode: "bundle", pauseHandoff: "endpoint" });
 const candidateManagerEntry = stageCandidateManager(V2);
 
 // Register the Codex connector from the real V1 seeded set so `standin` launches with a real seeded trust anchor.
@@ -264,6 +412,10 @@ Object.assign(process.env, {
   FAKE_CODEX_ROLLOUT: "1",
   FAKE_CODEX_SETTINGS_HOLD: settingsHold,
   FAKE_CODEX_SETTINGS_APPLIED: settingsApplied,
+  FAKE_CODEX_STARTUP_HOLD: startupHold,
+  FAKE_CODEX_CRASH_NOW: crashNow,
+  COTAL_SMOKE_HANDOFF_ENTERED: handoffEntered,
+  COTAL_SMOKE_HANDOFF_RELEASE: handoffRelease,
   PATH: [bin, process.env.PATH ?? ""].join(delimiter),
 });
 
@@ -298,6 +450,8 @@ type JournalRow = {
   thread?: string;
   cotalLeak?: string[];
   params?: { threadId?: string; input?: Array<{ text?: string }> };
+  startupHold?: boolean;
+  crashNow?: boolean;
 };
 const journal = (): JournalRow[] =>
   existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as JournalRow) : [];
@@ -360,6 +514,65 @@ async function commandState(mesh: Mesh, row: Presence, id: string | undefined): 
     const read = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "command-state", authority: "owner", args: { id }, deadlineMs: 15_000 });
     return read.ok ? commandLabel((read.data as { state: CommandState }).state) : `${read.error.code}/${read.error.outcome ?? "-"}`;
   } catch (error) { return `threw:${(error as Error).message}`; }
+}
+
+async function finalCommandState(mesh: Mesh, row: Presence, id: string | undefined, ms = 15_000): Promise<string> {
+  let state = await commandState(mesh, row, id);
+  for (const end = Date.now() + ms; (state === "queued" || state === "taken") && Date.now() < end; state = await commandState(mesh, row, id)) await wait(50);
+  return state;
+}
+
+async function setOption(mesh: Mesh, row: Presence, id: string, value: string): Promise<string> {
+  const principal = commandPrincipal(row);
+  if (!principal) return "unaddressable";
+  try {
+    const reply = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "set-option", authority: "owner",
+      args: { id, value }, deadlineMs: 15_000 });
+    return reply.ok ? "ok" : `${reply.error.code}/${reply.error.outcome ?? "-"}`;
+  } catch (error) { return `threw:${(error as Error).message}`; }
+}
+
+async function queueTurn(mesh: Mesh, row: Presence, text: string): Promise<string> {
+  const principal = commandPrincipal(row);
+  if (!principal) return "unaddressable";
+  try {
+    const reply = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "turn", authority: "owner",
+      args: { text }, deadlineMs: 15_000 });
+    return reply.ok ? "queued" : `${reply.error.code}/${reply.error.outcome ?? "-"}`;
+  } catch (error) { return `threw:${(error as Error).message}`; }
+}
+
+async function setOptionDetail(mesh: Mesh, row: Presence, id: string, value: string): Promise<{ verdict: string; message?: string; elapsedMs: number }> {
+  const principal = commandPrincipal(row);
+  if (!principal) return { verdict: "unaddressable", elapsedMs: 0 };
+  const started = Date.now();
+  try {
+    const reply = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "set-option", authority: "owner",
+      args: { id, value }, deadlineMs: 15_000 });
+    return reply.ok ? { verdict: "ok", elapsedMs: Date.now() - started }
+      : { verdict: `${reply.error.code}/${reply.error.outcome ?? "-"}`, message: reply.error.message, elapsedMs: Date.now() - started };
+  } catch (error) { return { verdict: `threw:${(error as Error).message}`, elapsedMs: Date.now() - started }; }
+}
+
+async function readOptionIds(mesh: Mesh, row: Presence): Promise<{ verdict: string; ids: string[] }> {
+  const principal = commandPrincipal(row);
+  if (!principal) return { verdict: "unaddressable", ids: [] };
+  try {
+    const reply = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "options", authority: "owner", args: {}, deadlineMs: 15_000 });
+    if (!reply.ok) return { verdict: `${reply.error.code}/${reply.error.outcome ?? "-"}`, ids: [] };
+    return { verdict: "ok", ids: ((reply.data as { options?: Array<{ id: string }> }).options ?? []).map((entry) => entry.id) };
+  } catch (error) { return { verdict: `threw:${(error as Error).message}`, ids: [] }; }
+}
+
+async function readOption(mesh: Mesh, row: Presence, id: string): Promise<{ verdict: string; present?: boolean; value?: string | boolean; unsettled?: string | boolean }> {
+  const principal = commandPrincipal(row);
+  if (!principal) return { verdict: "unaddressable" };
+  try {
+    const reply = await mesh.caller.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command: "options", authority: "owner", args: {}, deadlineMs: 15_000 });
+    if (!reply.ok) return { verdict: `${reply.error.code}/${reply.error.outcome ?? "-"}` };
+    const option = (reply.data as { options?: Array<{ id: string; value: string | boolean; unsettled?: string | boolean }> }).options?.find((entry) => entry.id === id);
+    return { verdict: "ok", present: option !== undefined, ...(option ? { value: option.value, ...(option.unsettled !== undefined ? { unsettled: option.unsettled } : {}) } : {}) };
+  } catch (error) { return { verdict: `threw:${(error as Error).message}` }; }
 }
 
 type ToolAnswer = { tool?: string; http?: number; text?: string };
@@ -489,6 +702,8 @@ type CandidateChild = {
   adopted: boolean;
   adoptedControl?: ControlEndpoint;
   getStatus(): Promise<ManagerStatus>;
+  getScreen(): Promise<string>;
+  getSeatFacts(): Promise<{ hostPid?: number; lifecycleUid?: string }>;
   stopWithAgents(): Promise<void>;
   forceKill(): void;
 };
@@ -547,6 +762,16 @@ async function startCandidateManagerProcess(opts: {
       const p = waitMsg<{ kind: "status"; status: ManagerStatus }>("status", 15_000);
       proc.send!({ kind: "status" });
       return (await p).status;
+    },
+    async getScreen(): Promise<string> {
+      const p = waitMsg<{ kind: "screen"; text: string }>("screen", 15_000);
+      proc.send!({ kind: "screen" });
+      return (await p).text;
+    },
+    async getSeatFacts(): Promise<{ hostPid?: number; lifecycleUid?: string }> {
+      const p = waitMsg<{ kind: "seat-facts"; hostPid?: number; lifecycleUid?: string }>("seat-facts", 15_000);
+      proc.send!({ kind: "seat-facts" });
+      return p;
     },
     async stopWithAgents(): Promise<void> {
       if (proc.exitCode !== null || proc.signalCode !== null) return;
@@ -611,17 +836,110 @@ try {
   }
   check("control: initial-message-taken", countDelivered(warmupMarker) === 1, `delivered=${countDelivered(warmupMarker)}`);
 
-  // Release custody from V1 Manager and start the real V2 CandidateManager in its own Node process.
-  await first.stop();
-  first = undefined;
-  second = await startCandidateManagerProcess({
-    entry: candidateManagerEntry,
-    space: mesh.space,
-    servers: mesh.servers,
-    workspaceRoot: root,
-    seat,
-    xdgConfigHome: setV2.verDir,
-  });
+  if (olderHostRoot) {
+    const beforeVersion = beforeControlVer;
+    const sourceHostSha256 = createHash("sha256").update(readFileSync(join(olderHostRoot, "dist", "host.js"))).digest("hex");
+    const sourceWorkerSha256 = createHash("sha256").update(readFileSync(join(olderHostRoot, "dist", "host-worker.js"))).digest("hex");
+    const launchedHostSha256 = createHash("sha256").update(readFileSync(join(setV1.pkgDir, "dist", "host.js"))).digest("hex");
+    const launchedWorkerSha256 = createHash("sha256").update(readFileSync(setV1.workerPath)).digest("hex");
+    let afterVersion: Record<string, unknown> | undefined;
+    const swap = originalControl
+      ? await sendControl(originalControl, { op: "upgrade-connector", targetVersion: V2, workerSha256: setV2.workerSha256 }, 25_000)
+      : undefined;
+    const marker = `older-host-after-swap-${randomUUID().slice(0, 8)}`;
+    const afterSwapRow = rosterRow(mesh, seat);
+    if (afterSwapRow) await mesh.peer.unicastAttributed(afterSwapRow.card.id, marker);
+    const turnStarted = await until(() => countDelivered(marker) === 1 && rosterRow(mesh, seat)?.status === "idle", 15_000);
+    await until(async () => {
+      afterVersion = originalControl ? await sendControl(originalControl, { op: "version" }) : undefined;
+      return afterVersion?.version === V2 && rosterRow(mesh, seat)?.status === "idle";
+    }, 20_000);
+    const permissionRow = rosterRow(mesh, seat);
+    const beforeFirstSetting = permissionRow ? await readOptionIds(mesh, permissionRow) : { verdict: "unaddressable", ids: [] };
+    const settingJournalAt = journal().length;
+    const firstSettingAnswer = permissionRow ? await setOptionDetail(mesh, permissionRow, "sandbox", "read-only") : { verdict: "unaddressable", elapsedMs: 0 };
+    const afterFirstSetting = permissionRow ? await readOptionIds(mesh, permissionRow) : { verdict: "unaddressable", ids: [] };
+    const firstSettingOrder = journal().slice(settingJournalAt).filter((entry) => entry.ev === "settingsReply" || entry.ev === "settingsNotify").map((entry) => entry.ev);
+    const firstSetting = firstSettingAnswer.verdict;
+    const secondSetting = permissionRow ? await setOption(mesh, permissionRow, "sandbox", "workspace-write") : "unaddressable";
+    const settingsRead = permissionRow ? await readOption(mesh, permissionRow, "sandbox") : { verdict: "unaddressable" };
+    const firstPermission = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
+    const firstPermissionState = permissionRow ? await finalCommandState(mesh, permissionRow, firstPermission.id) : "unaddressable";
+    const secondPermission = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy never") : { label: "unaddressable" };
+    const secondPermissionState = permissionRow ? await finalCommandState(mesh, permissionRow, secondPermission.id) : "unaddressable";
+    const permissionRead = permissionRow ? await readOption(mesh, permissionRow, "approval-policy") : { verdict: "unaddressable" };
+    writeFileSync(settingsHold, "hold");
+    rmSync(settingsApplied, { force: true });
+    const ambiguousSettingPromise = permissionRow ? setOption(mesh, permissionRow, "sandbox", "read-only") : Promise.resolve("unaddressable");
+    const ambiguousSettingApplied = await until(() => existsSync(settingsApplied), 5_000);
+    const ambiguousSetting = await ambiguousSettingPromise;
+    const ambiguousSettingRead = permissionRow ? await readOption(mesh, permissionRow, "sandbox") : { verdict: "unaddressable" };
+    rmSync(settingsHold, { force: true });
+    let ambiguousSettingAfterAnswer = { verdict: "unaddressable" } as Awaited<ReturnType<typeof readOption>>;
+    const ambiguousSettingAnswered = permissionRow !== undefined && await until(async () => {
+      ambiguousSettingAfterAnswer = await readOption(mesh, permissionRow, "sandbox");
+      return ambiguousSettingAfterAnswer.value === "read-only" && ambiguousSettingAfterAnswer.unsettled === "read-only";
+    }, 5_000);
+    const ambiguousSettingSecond = permissionRow ? await setOption(mesh, permissionRow, "sandbox", "workspace-write") : "unaddressable";
+    writeFileSync(settingsHold, "hold");
+    rmSync(settingsApplied, { force: true });
+    const ambiguousPermission = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
+    const ambiguousPermissionApplied = await until(() => existsSync(settingsApplied), 5_000);
+    const ambiguousPermissionState = permissionRow ? await finalCommandState(mesh, permissionRow, ambiguousPermission.id) : "unaddressable";
+    const ambiguousPermissionRead = permissionRow ? await readOption(mesh, permissionRow, "approval-policy") : { verdict: "unaddressable" };
+    rmSync(settingsHold, { force: true });
+    let ambiguousPermissionAfterAnswer = { verdict: "unaddressable" } as Awaited<ReturnType<typeof readOption>>;
+    const ambiguousPermissionAnswered = permissionRow !== undefined && await until(async () => {
+      ambiguousPermissionAfterAnswer = await readOption(mesh, permissionRow, "approval-policy");
+      return ambiguousPermissionAfterAnswer.value === "on-request" && ambiguousPermissionAfterAnswer.unsettled === "on-request";
+    }, 5_000);
+    const ambiguousPermissionSecond = permissionRow ? await queueCommand(mesh, permissionRow, "permissions", "approval-policy never") : { label: "unaddressable" };
+    const ambiguousPermissionSecondState = permissionRow ? await finalCommandState(mesh, permissionRow, ambiguousPermissionSecond.id) : "unaddressable";
+    const afterAmbiguous = rosterRow(mesh, seat);
+    const afterMarker = `older-host-after-ambiguous-${randomUUID().slice(0, 8)}`;
+    if (afterAmbiguous) await mesh.peer.unicastAttributed(afterAmbiguous.card.id, afterMarker);
+    const afterTurnStarted = await until(() => countDelivered(afterMarker) === 1, 15_000);
+    const facts = { swap, beforeVersion, afterVersion, status: rosterRow(mesh, seat)?.status ?? "none",
+      descriptorCore: "current (not a fully stock installation)", sourceHostSha256, launchedHostSha256, sourceWorkerSha256, launchedWorkerSha256, marker, turnStarted,
+      beforeFirstSetting, firstSettingAnswer, afterFirstSetting, firstSettingOrder, firstSetting, secondSetting, settingsRead, firstPermission: firstPermission.label, firstPermissionState,
+      secondPermission: secondPermission.label, secondPermissionState, permissionRead,
+      ambiguousSettingApplied, ambiguousSetting, ambiguousSettingRead, ambiguousSettingAnswered, ambiguousSettingAfterAnswer, ambiguousSettingSecond,
+      ambiguousPermission: ambiguousPermission.label, ambiguousPermissionApplied, ambiguousPermissionState,
+      ambiguousPermissionRead, ambiguousPermissionAnswered, ambiguousPermissionAfterAnswer,
+      ambiguousPermissionSecond: ambiguousPermissionSecond.label, ambiguousPermissionSecondState,
+      noHoldCondition: afterAmbiguous?.condition?.source !== "permission-write-unresolved", afterMarker, afterTurnStarted };
+    if (observeOlderHost) console.log(`OBS G1 ${JSON.stringify(facts)}`);
+    else check("published-older-host-upgrades-to-current-worker",
+      swap?.ok === true && swap.version === V2 && beforeVersion?.version === V1
+      && afterVersion?.version === V2 && facts.status === "idle"
+      && sourceHostSha256 === launchedHostSha256 && sourceWorkerSha256 === launchedWorkerSha256
+      && turnStarted && firstSetting === "ok" && secondSetting === "ok"
+      && settingsRead.verdict === "ok" && settingsRead.value === "workspace-write" && settingsRead.unsettled === undefined
+      && firstPermission.label === "queued" && firstPermissionState === "started"
+      && secondPermission.label === "queued" && secondPermissionState === "started"
+      && permissionRead.verdict === "ok" && permissionRead.value === "never" && permissionRead.unsettled === undefined
+      && ambiguousSettingApplied && ambiguousSetting === "internal/unknown"
+      && ambiguousSettingRead.verdict === "ok" && ambiguousSettingRead.unsettled === "read-only"
+      && ambiguousSettingAnswered && ambiguousSettingAfterAnswer.value === "read-only" && ambiguousSettingAfterAnswer.unsettled === "read-only"
+      && ambiguousSettingSecond === "failed-precondition/not-executed"
+      && ambiguousPermission.label === "queued" && ambiguousPermissionApplied && ambiguousPermissionState === "unknown/internal"
+      && ambiguousPermissionRead.verdict === "ok" && ambiguousPermissionRead.unsettled === "on-request"
+      && ambiguousPermissionAnswered && ambiguousPermissionAfterAnswer.value === "on-request" && ambiguousPermissionAfterAnswer.unsettled === "on-request"
+      && ambiguousPermissionSecond.label === "queued" && ambiguousPermissionSecondState === "refused/failed-precondition"
+      && facts.noHoldCondition && afterTurnStarted, JSON.stringify(facts));
+    console.log("OLDER HOST MODE: cells 1-8 NOT RUN");
+  } else {
+    // Release custody from V1 Manager and start the real V2 CandidateManager in its own Node process.
+    await first.stop();
+    first = undefined;
+    second = await startCandidateManagerProcess({
+      entry: candidateManagerEntry,
+      space: mesh.space,
+      servers: mesh.servers,
+      workspaceRoot: root,
+      seat,
+      xdgConfigHome: setV2.verDir,
+    });
   const afterAdoptProc = appServerInfo();
   const afterAdoptRow = rosterRow(mesh, seat);
   const samePid = beforeProc !== undefined && afterAdoptProc?.pid === beforeProc.pid;
@@ -643,6 +961,7 @@ try {
       "in-flight-native-command-latches-swap-until-settled",
       "integrity-refuses-tampered-toctou-or-redirected-target",
       "rollback-and-event-driven-retry-no-new-status-fields",
+      "permission-held-runtime-defers-upgrade-and-keeps-condition-during-sample",
     ]) {
       notReached(label, "setup or adoption control did not hold");
     }
@@ -691,6 +1010,367 @@ try {
     );
 
     const activeControl = adoptedControl ?? originalControl;
+
+    if (observePermissionGap === "2" && activeControl) {
+      const row = rosterRow(mesh, seat);
+      const beforeSetFacts = await second.getSeatFacts();
+      writeFileSync(settingsHold, "hold");
+      rmSync(settingsApplied, { force: true });
+      const settingsAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+      const setUnknown = row ? setOption(mesh, row, "sandbox", "read-only") : Promise.resolve("unaddressable");
+      const setSent = await until(() => existsSync(settingsApplied), 5_000);
+      const setFirst = await setUnknown;
+      const setUpgrade = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
+      const setHeldVersion = await sendControl(activeControl, { op: "version" });
+      const setHeldRead = row ? await readOption(mesh, row, "sandbox") : { verdict: "unaddressable" };
+      const setHeldRetry = row ? await setOption(mesh, row, "sandbox", "workspace-write") : "unaddressable";
+      const setHeldWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(settingsAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.sandboxPolicy !== undefined);
+      rmSync(settingsHold, { force: true });
+      const setAdvanced = await until(async () => (await sendControl(activeControl, { op: "version" }))?.version === V8, 20_000);
+      const afterSetUpgrade = rosterRow(mesh, seat);
+      const afterSetFacts = await second.getSeatFacts();
+      const setWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(settingsAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.sandboxPolicy !== undefined);
+      check("permission set-option late settlement automatically completes its latched upgrade without a duplicate write",
+        setSent && setFirst === "internal/unknown" && setUpgrade?.latched === true && setHeldVersion?.version === V2
+        && setHeldRead.verdict === "ok" && setHeldRead.unsettled === "read-only"
+        && setHeldRetry === "failed-precondition/not-executed" && setHeldWrites.length === 1
+        && setAdvanced && setWrites.length === 1,
+        `sent=${setSent} first=${setFirst} latched=${String(setUpgrade?.latched)} held=${String(setHeldVersion?.version)} read=${JSON.stringify(setHeldRead)} retry=${setHeldRetry} heldWrites=${setHeldWrites.length} advanced=${setAdvanced} writes=${setWrites.length}`);
+
+      const beforeRollback = rosterRow(mesh, seat);
+      const beforeRollbackFacts = await second.getSeatFacts();
+      const rollback = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V9, workerSha256: setV9Fail.workerSha256 }, 25_000);
+      const afterRollback = rosterRow(mesh, seat);
+      const afterRollbackFacts = await second.getSeatFacts();
+      const rollbackVersion = await sendControl(activeControl, { op: "version" });
+      const rollbackRead = afterRollback ? await readOption(mesh, afterRollback, "sandbox") : { verdict: "unaddressable" };
+      const rollbackMarker = `permission-rollback-${randomUUID().slice(0, 8)}`;
+      if (afterRollback) await mesh.peer.unicastAttributed(afterRollback.card.id, rollbackMarker);
+      const rollbackServed = await until(() => countDelivered(rollbackMarker) === 1 && rosterRow(mesh, seat)?.status === "idle", 15_000);
+      const rollbackError = typeof rollback?.error === "string" ? rollback.error : "";
+      const rolledBack = rollback?.ok === false && rollbackError.includes("live connector swap rolled back:")
+        && rollbackError.includes("simulated transient start failure");
+      check("the failed candidate rolls back to V8 and freshly serves settings and a turn",
+        rolledBack && rollbackVersion?.version === V8 && rollbackRead.verdict === "ok" && rollbackServed,
+        `rolledBack=${rolledBack} version=${String(rollbackVersion?.version)} options=${rollbackRead.verdict} turn=${rollbackServed}`);
+      console.log(`OBS F2-runtime-continuity ${JSON.stringify({
+        commit: {
+          beforeIdDefined: row?.runtime?.id !== undefined, afterIdDefined: afterSetUpgrade?.runtime?.id !== undefined,
+          idsEqual: row?.runtime?.id === afterSetUpgrade?.runtime?.id,
+          beforeStartDefined: row?.runtime?.startedAt !== undefined, afterStartDefined: afterSetUpgrade?.runtime?.startedAt !== undefined,
+          startsEqual: row?.runtime?.startedAt !== undefined && afterSetUpgrade?.runtime?.startedAt !== undefined
+            && row.runtime.startedAt === afterSetUpgrade.runtime.startedAt,
+          beforeHostPidDefined: beforeSetFacts.hostPid !== undefined, afterHostPidDefined: afterSetFacts.hostPid !== undefined,
+          hostPidsEqual: beforeSetFacts.hostPid === afterSetFacts.hostPid,
+          beforeLifecycleDefined: row?.lifecycleUid !== undefined, afterLifecycleDefined: afterSetUpgrade?.lifecycleUid !== undefined,
+          lifecyclesEqual: row?.lifecycleUid !== undefined && afterSetUpgrade?.lifecycleUid !== undefined
+            && beforeSetFacts.lifecycleUid !== undefined && afterSetFacts.lifecycleUid !== undefined
+            && row.lifecycleUid === afterSetUpgrade.lifecycleUid && beforeSetFacts.lifecycleUid === afterSetFacts.lifecycleUid,
+        },
+        rollback: {
+          rolledBack,
+          oldVersionVisible: rollbackVersion?.version === V8,
+          freshOptionsServed: rollbackRead.verdict === "ok",
+          freshTurnServed: rollbackServed,
+          beforeIdDefined: beforeRollback?.runtime?.id !== undefined, afterIdDefined: afterRollback?.runtime?.id !== undefined,
+          idsEqual: beforeRollback?.runtime?.id === afterRollback?.runtime?.id,
+          beforeStartDefined: beforeRollback?.runtime?.startedAt !== undefined, afterStartDefined: afterRollback?.runtime?.startedAt !== undefined,
+          startsEqual: beforeRollback?.runtime?.startedAt !== undefined && afterRollback?.runtime?.startedAt !== undefined
+            && beforeRollback.runtime.startedAt === afterRollback.runtime.startedAt,
+          beforeHostPidDefined: beforeRollbackFacts.hostPid !== undefined, afterHostPidDefined: afterRollbackFacts.hostPid !== undefined,
+          hostPidsEqual: beforeRollbackFacts.hostPid === afterRollbackFacts.hostPid,
+          beforeLifecycleDefined: beforeRollback?.lifecycleUid !== undefined, afterLifecycleDefined: afterRollback?.lifecycleUid !== undefined,
+          lifecyclesEqual: beforeRollback?.lifecycleUid !== undefined && afterRollback?.lifecycleUid !== undefined
+            && beforeRollbackFacts.lifecycleUid !== undefined && afterRollbackFacts.lifecycleUid !== undefined
+            && beforeRollback.lifecycleUid === afterRollback.lifecycleUid
+            && beforeRollbackFacts.lifecycleUid === afterRollbackFacts.lifecycleUid,
+        },
+      })}`);
+
+      writeFileSync(settingsHold, "hold");
+      rmSync(settingsApplied, { force: true });
+      const commandRow = rosterRow(mesh, seat);
+      const commandSettingsAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+      const commandUnknown = commandRow ? await queueCommand(mesh, commandRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
+      const commandSent = await until(() => existsSync(settingsApplied), 5_000);
+      const commandFirst = commandRow ? await finalCommandState(mesh, commandRow, commandUnknown.id) : "unaddressable";
+      const commandUpgrade = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V10, workerSha256: setV10.workerSha256 }, 25_000);
+      const commandHeldVersion = await sendControl(activeControl, { op: "version" });
+      const commandHeldRead = commandRow ? await readOption(mesh, commandRow, "approval-policy") : { verdict: "unaddressable" };
+      const commandHeldRetry = commandRow ? await queueCommand(mesh, commandRow, "permissions", "approval-policy never") : { label: "unaddressable" };
+      const commandHeldRetryState = commandRow ? await finalCommandState(mesh, commandRow, commandHeldRetry.id) : "unaddressable";
+      const commandHeldWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(commandSettingsAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined);
+      rmSync(settingsHold, { force: true });
+      const commandAdvanced = await until(async () => (await sendControl(activeControl, { op: "version" }))?.version === V10, 20_000);
+      const commandWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(commandSettingsAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined);
+      check("permission command late settlement automatically completes its latched upgrade without a duplicate write",
+        commandSent && commandUnknown.label === "queued" && commandFirst === "unknown/internal"
+        && commandUpgrade?.latched === true && commandHeldVersion?.version === V8
+        && commandHeldRead.verdict === "ok" && commandHeldRead.unsettled === "on-request"
+        && commandHeldRetry.label === "queued" && commandHeldRetryState === "refused/failed-precondition"
+        && commandHeldWrites.length === 1 && commandAdvanced && commandWrites.length === 1,
+        `sent=${commandSent} command=${commandUnknown.label} first=${commandFirst} latched=${String(commandUpgrade?.latched)} held=${String(commandHeldVersion?.version)} read=${JSON.stringify(commandHeldRead)} retry=${commandHeldRetry.label}/${commandHeldRetryState} heldWrites=${commandHeldWrites.length} advanced=${commandAdvanced} writes=${commandWrites.length}`);
+
+      writeFileSync(settingsHold, "hold");
+      rmSync(settingsApplied, { force: true });
+      const neverRow = rosterRow(mesh, seat);
+      const neverSettingsAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+      const neverWrite = neverRow ? setOption(mesh, neverRow, "sandbox", "workspace-write") : Promise.resolve("unaddressable");
+      const neverSent = await until(() => existsSync(settingsApplied), 5_000);
+      const neverFirst = await neverWrite;
+      const neverUpgrade = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V12, workerSha256: setV12.workerSha256 }, 25_000);
+      await wait(500);
+      const neverHeldVersion = await sendControl(activeControl, { op: "version" });
+      const neverWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(neverSettingsAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.sandboxPolicy !== undefined);
+      check("during a 500 ms sample, a never-answered permission write defers the connector upgrade and is not sent twice",
+        neverSent && neverFirst === "internal/unknown" && neverUpgrade?.latched === true
+        && neverHeldVersion?.version === V10 && neverWrites.length === 1,
+        `sent=${neverSent} first=${neverFirst} latched=${String(neverUpgrade?.latched)} held=${String(neverHeldVersion?.version)} writes=${neverWrites.length}`);
+      rmSync(settingsHold, { force: true });
+    } else if (observePermissionGap === "1" && activeControl) {
+      const switches = journal().findLast((entry) => entry.ev === "observationSwitches");
+      const observeClosed = async (route: "set-option" | "permissions") => {
+        const beforeCrash = rosterRow(mesh, seat);
+        const crashes = journal().filter((entry) => entry.ev === "crashNow").length;
+        rmSync(`${startupHold}.entered`, { force: true });
+        writeFileSync(startupHold, "");
+        writeFileSync(crashNow, "");
+        const crashSeen = await until(() => journal().filter((entry) => entry.ev === "crashNow").length === crashes + 1, 5_000);
+        const restartBlocked = await until(() => existsSync(`${startupHold}.entered`), 5_000);
+        const down = crashSeen && restartBlocked;
+        const hostState = await sendControl(activeControl, { op: "session" });
+        const row = rosterRow(mesh, seat) ?? beforeCrash;
+        let result: Record<string, unknown>;
+        if (route === "set-option") {
+          const answer = down && row ? await setOption(mesh, row, "sandbox", "read-only") : "not-sent";
+          const read = down && row ? await readOption(mesh, row, "sandbox") : { verdict: "not-sent" };
+          result = { route, crashSeen, down, restartBlocked, hostState, answer, read };
+        } else {
+          const command = down && row ? await queueCommand(mesh, row, "permissions", "approval-policy on-request") : { label: "not-sent" };
+          const state = down && row ? await finalCommandState(mesh, row, command.id) : "not-sent";
+          const read = down && row ? await readOption(mesh, row, "approval-policy") : { verdict: "not-sent" };
+          result = { route, crashSeen, down, restartBlocked, hostState, command: command.label, state, read };
+        }
+        rmSync(startupHold, { force: true });
+        return result;
+      };
+      const setOptionResult = await observeClosed("set-option");
+      await until(() => rosterRow(mesh, seat)?.status === "idle", 20_000);
+      const permissionsResult = await observeClosed("permissions");
+      console.log(`OBS F1-bundled-closed-socket ${JSON.stringify({ consumerSwitches: {
+        startupHold: switches?.startupHold === true, crashNow: switches?.crashNow === true,
+      }, setOptionResult, permissionsResult })}`);
+    } else if (observePermissionGap === "3" && activeControl) {
+      const switches = journal().findLast((entry) => entry.ev === "observationSwitches");
+      const observedAt = Date.now();
+      const step = (ok: boolean) => ({ ok, atMs: Date.now() - observedAt });
+      const row = rosterRow(mesh, seat);
+      writeFileSync(settingsHold, "hold");
+      rmSync(settingsApplied, { force: true });
+      const write = row ? setOption(mesh, row, "approval-policy", "on-request") : Promise.resolve("unaddressable");
+      const applied = step(await until(() => existsSync(settingsApplied), 5_000));
+      const writeResult = await write;
+      const unknown = step(writeResult === "internal/unknown");
+      rmSync(handoffEntered, { force: true }); rmSync(handoffRelease, { force: true });
+      const upgrade = sendControl(activeControl, { op: "upgrade-connector", targetVersion: V11, workerSha256: setV11Paused.workerSha256 }, 25_000);
+      const entered = step(await until(() => existsSync(handoffEntered), 10_000));
+      const crashes = journal().filter((entry) => entry.ev === "crashNow").length;
+      if (entered.ok) writeFileSync(crashNow, "");
+      const crashed = step(entered.ok && await until(() => journal().filter((entry) => entry.ev === "crashNow").length === crashes + 1, 5_000));
+      const recoveryHeld = step(crashed.ok && await until(() => {
+        const held = rosterRow(mesh, seat);
+        return held?.status === "waiting" && held.condition?.source === "permission-write-unresolved";
+      }, 10_000));
+      const hostClose = await second.getScreen();
+      const hostRecoveryDecision = hostClose.includes("with an unanswered permission write")
+        && hostClose.includes("requires a deliberate stop and relaunch");
+      const hostOrdinaryRestart = hostClose.includes("restarting it (");
+      if (entered.ok) writeFileSync(handoffRelease, "");
+      const released = step(entered.ok);
+      const upgradeReply = await upgrade;
+      const after = rosterRow(mesh, seat);
+      const options = after ? await readOption(mesh, after, "approval-policy") : { verdict: "unaddressable" };
+      const optionWrite = after ? await setOption(mesh, after, "sandbox", "read-only") : "unaddressable";
+      const command = after ? await queueCommand(mesh, after, "permissions", "sandbox read-only") : { label: "unaddressable" };
+      const commandStateAfter = after ? await finalCommandState(mesh, after, command.id) : "unaddressable";
+      const turnMarker = `handoff-crash-${randomUUID().slice(0, 8)}`;
+      if (after) await mesh.peer.unicastAttributed(after.card.id, turnMarker);
+      await wait(500);
+      console.log(`OBS F3-crash-during-handoff ${JSON.stringify({ consumerSwitches: {
+        startupHold: switches?.startupHold === true, crashNow: switches?.crashNow === true,
+      }, applied, unknown, entered, crashed, recoveryHeld, released,
+        writeResult, upgradeReply, hostRecoveryDecision, hostOrdinaryRestart,
+        status: after?.status, activity: after?.activity, condition: after?.condition,
+        endpoint: after?.agentEndpoint, presenceOptions: after?.options !== undefined,
+        options, optionWrite, command: command.label, commandState: commandStateAfter,
+        turnStarted: countDelivered(turnMarker) > 0 })}`);
+    } else if (observePermissionGap === "4" && activeControl) {
+      rmSync(handoffEntered, { force: true }); rmSync(handoffRelease, { force: true });
+      rmSync(settingsApplied, { force: true });
+      const providerAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+      const upgrade = sendControl(activeControl, { op: "upgrade-connector", targetVersion: V13, workerSha256: setV13EndpointPaused.workerSha256 }, 25_000);
+      const entered = await until(() => existsSync(handoffEntered), 10_000);
+      const candidate = rosterRow(mesh, seat);
+      writeFileSync(settingsHold, "hold");
+      const admittedWrite = candidate ? setOption(mesh, candidate, "approval-policy", "on-request") : Promise.resolve("unaddressable");
+      const providerReceived = await until(() => existsSync(settingsApplied), 5_000);
+      const firstAnswer = await admittedWrite;
+      const admitted = providerReceived && firstAnswer === "internal/unknown";
+      const crashes = journal().filter((entry) => entry.ev === "crashNow").length;
+      if (admitted) writeFileSync(crashNow, "");
+      const crashed = admitted && await until(() => journal().filter((entry) => entry.ev === "crashNow").length === crashes + 1, 5_000);
+      const hostHeld = crashed && await until(async () => (await second!.getScreen()).includes("with an unanswered permission write"), 10_000);
+      const fresh = rosterRow(mesh, seat);
+      const furtherCommand = fresh ? await queueCommand(mesh, fresh, "model", "fake-model medium") : { label: "unreadable" };
+      const turnMarker = `candidate-held-${randomUUID().slice(0, 8)}`;
+      const turnAnswer = fresh ? await queueTurn(mesh, fresh, turnMarker) : "unreadable";
+      await wait(300);
+      const freshPresence = rosterRow(mesh, seat);
+      const freshOptions = fresh ? await readOption(mesh, fresh, "approval-policy") : { verdict: "unreadable" };
+      const turnProviderStartedBeforeRelease = countDelivered(turnMarker) > 0;
+      const providerWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined).length;
+      const providerWritesBeforeRelease = providerWrites;
+      const visibleVersion = await sendControl(activeControl, { op: "version" });
+      writeFileSync(handoffRelease, "");
+      const upgradeReply = await upgrade;
+      const upgradeCompleted = upgradeReply?.version === V13;
+      const committed = upgradeCompleted ? rosterRow(mesh, seat) : undefined;
+      const readinessAfterCommit = upgradeCompleted && committed ? await readOption(mesh, committed, "approval-policy") : { verdict: "not-committed" };
+      const providerWritesAfterRelease = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined).length;
+      rmSync(settingsHold, { force: true });
+      console.log(`OBS F3-candidate-admission ${JSON.stringify({ entered, candidateReadable: candidate !== undefined,
+        admitted, firstAnswer, providerReceived, crashed, hostHeld,
+        furtherCommandBeforeRelease: furtherCommand.label, turnAnswerBeforeRelease: turnAnswer,
+        turnProviderStartedBeforeRelease,
+        presenceReadable: freshPresence !== undefined, advertisesReady: freshPresence?.status === "idle",
+        statusWaiting: freshPresence?.status === "waiting", conditionFailed: freshPresence?.condition?.code === "failed",
+        conditionPermissionUnresolved: freshPresence?.condition?.source === "permission-write-unresolved",
+        advertisesOptions: freshPresence?.agentEndpoint?.options === true && freshPresence.options !== undefined,
+        optionsReadable: freshOptions.verdict === "ok", optionsUnsettled: freshOptions.unsettled !== undefined,
+        oldVersionVisible: visibleVersion?.version === V2, providerWritesBeforeRelease,
+        upgradeCompleted,
+        presenceReadableAfterCommit: committed !== undefined, advertisesReadyAfterCommit: committed?.status === "idle",
+        statusWaitingAfterCommit: committed?.status === "waiting", conditionFailedAfterCommit: committed?.condition?.code === "failed",
+        conditionPermissionUnresolvedAfterCommit: committed?.condition?.source === "permission-write-unresolved",
+        advertisesOptionsAfterCommit: committed?.agentEndpoint?.options === true && committed.options !== undefined,
+        readinessReadableAfterCommit: readinessAfterCommit.verdict === "ok",
+        providerWritesAfterRelease })}`);
+    } else if (observePermissionGap === "5" && activeControl) {
+      const observeNoSend = async (route: "set-option" | "permissions") => {
+        const row = rosterRow(mesh, seat);
+        const providerAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+        const closes = journal().filter((entry) => entry.ev === "socketClosed").length;
+        writeFileSync(startupHold, "");
+        writeFileSync(closeSocket, "");
+        const socketClosed = await until(() => journal().filter((entry) => entry.ev === "socketClosed").length === closes + 1, 5_000);
+        const hostObservedClose = socketClosed && await until(async () => (await second!.getScreen()).includes("app-server websocket closed unexpectedly"), 5_000);
+        const threadPresent = (await sendControl(activeControl, { op: "session" }))?.ok === true;
+        let answer: string;
+        let read: Awaited<ReturnType<typeof readOption>>;
+        if (route === "set-option") {
+          answer = row ? await setOption(mesh, row, "sandbox", "read-only") : "unreadable";
+          read = row ? await readOption(mesh, row, "sandbox") : { verdict: "unreadable" };
+        } else {
+          const command = row ? await queueCommand(mesh, row, "permissions", "approval-policy on-request") : { label: "unreadable" };
+          answer = row ? `${command.label}/${await finalCommandState(mesh, row, command.id)}` : command.label;
+          read = row ? await readOption(mesh, row, "approval-policy") : { verdict: "unreadable" };
+        }
+        const providerWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
+        rmSync(startupHold, { force: true });
+        await until(() => rosterRow(mesh, seat)?.status === "idle", 20_000);
+        return { route, socketClosed, hostObservedClose, threadPresent, answer,
+          readVerdict: read.verdict, settingPresent: read.present === true, unsettled: read.unsettled !== undefined, providerWrites };
+      };
+      const setOptionResult = await observeNoSend("set-option");
+      const permissionsResult = await observeNoSend("permissions");
+      console.log(`OBS F1-bundled-present-thread-no-send ${JSON.stringify({ setOptionResult, permissionsResult })}`);
+    } else if (observePermissionGap === "6" && activeControl) {
+      const observedCount = (): number => existsSync(socketCloseObserved)
+        ? readFileSync(socketCloseObserved, "utf8").split("\n").filter(Boolean).length : 0;
+      const observeNoSend = async (route: "set-option" | "permissions") => {
+        const row = rosterRow(mesh, seat);
+        const providerAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+        const beforeCloseCount = observedCount();
+        rmSync(socketCloseRelease, { force: true });
+        writeFileSync(closeSocket, "");
+        const hostCloseObserved = await until(() => observedCount() === beforeCloseCount + 1, 5_000);
+        const hostCloseCount = observedCount() - beforeCloseCount;
+        const threadPresent = (await sendControl(activeControl, { op: "session" }))?.ok === true;
+        let answer: string;
+        let read: Awaited<ReturnType<typeof readOption>>;
+        if (route === "set-option") {
+          answer = row ? await setOption(mesh, row, "sandbox", "read-only") : "unreadable";
+          read = row ? await readOption(mesh, row, "sandbox") : { verdict: "unreadable" };
+        } else {
+          const command = row ? await queueCommand(mesh, row, "permissions", "approval-policy on-request") : { label: "unreadable" };
+          answer = row ? `${command.label}/${await finalCommandState(mesh, row, command.id)}` : command.label;
+          read = row ? await readOption(mesh, row, "approval-policy") : { verdict: "unreadable" };
+        }
+        const providerWritesBefore = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
+        writeFileSync(socketCloseRelease, "");
+        await until(() => rosterRow(mesh, seat)?.status === "idle", 20_000);
+        const providerWritesAfter = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
+        return { route, hostCloseObserved, hostCloseCount, threadPresent, answer,
+          readVerdict: read.verdict, settingPresent: read.present === true, unsettled: read.unsettled !== undefined,
+          providerWritesBefore, providerWritesAfter };
+      };
+      const setOptionResult = await observeNoSend("set-option");
+      const permissionsResult = await observeNoSend("permissions");
+      console.log(`OBS F1-bundled-paused-close-no-send ${JSON.stringify({ setOptionResult, permissionsResult })}`);
+    } else if (observePermissionGap === "7" && activeControl) {
+      const observedCount = (): number => existsSync(childFinalizeObserved)
+        ? readFileSync(childFinalizeObserved, "utf8").split("\n").filter(Boolean).length : 0;
+      const socketObservedCount = (): number => existsSync(socketCloseObserved)
+        ? readFileSync(socketCloseObserved, "utf8").split("\n").filter(Boolean).length : 0;
+      const observeNoSend = async (route: "set-option" | "permissions") => {
+        const row = rosterRow(mesh, seat);
+        const providerAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+        const beforeCloseCount = observedCount();
+        const beforeSocketCount = socketObservedCount();
+        rmSync(childFinalizeRelease, { force: true });
+        writeFileSync(closeSocket, "");
+        const hostSocketClosed = await until(() => socketObservedCount() === beforeSocketCount + 1, 5_000);
+        const hostSocketCloseCount = socketObservedCount() - beforeSocketCount;
+        const finalizationDeferred = await until(() => observedCount() === beforeCloseCount + 1, 5_000);
+        const hostFinalizeCount = observedCount() - beforeCloseCount;
+        const threadPresent = (await sendControl(activeControl, { op: "session" }))?.ok === true;
+        let answer: string;
+        let read: Awaited<ReturnType<typeof readOption>>;
+        if (route === "set-option") {
+          answer = row ? await setOption(mesh, row, "sandbox", "read-only") : "unreadable";
+          read = row ? await readOption(mesh, row, "sandbox") : { verdict: "unreadable" };
+        } else {
+          const command = row ? await queueCommand(mesh, row, "permissions", "approval-policy on-request") : { label: "unreadable" };
+          answer = row ? `${command.label}/${await finalCommandState(mesh, row, command.id)}` : command.label;
+          read = row ? await readOption(mesh, row, "approval-policy") : { verdict: "unreadable" };
+        }
+        const providerWritesBefore = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
+        const restartAt = journal().length;
+        writeFileSync(childFinalizeRelease, "");
+        const providerReady = await until(() => {
+          const tail = journal().slice(restartAt);
+          return rosterRow(mesh, seat)?.status === "idle"
+            && tail.some((entry) => entry.ev === "connected")
+            && tail.some((entry) => entry.ev === "recv" && (entry.method === "thread/start" || entry.method === "thread/resume"));
+        }, 20_000);
+        const providerWritesAfter = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(providerAt).length;
+        return { route, hostSocketClosed, hostSocketCloseCount, finalizationDeferred, hostFinalizeCount, threadPresent, answer,
+          readVerdict: read.verdict, settingPresent: read.present === true, unsettled: read.unsettled !== undefined,
+          providerWritesBefore, providerReady, providerWritesAfter };
+      };
+      const setOptionResult = await observeNoSend("set-option");
+      const permissionsResult = setOptionResult.providerReady
+        ? await observeNoSend("permissions")
+        : { route: "permissions", reached: false };
+      console.log(`OBS F1-bundled-deferred-finalization-no-send ${JSON.stringify({ setOptionResult, permissionsResult })}`);
+    } else {
 
     // Cell 3: mid-turn swap (V2 -> V3) during held WAITEND turn completes same turn and acks once.
     if (!activeControl) {
@@ -872,10 +1552,89 @@ try {
       );
     }
 
+    // Cell 8: unresolved permission writes defer cutover; a recovery hold keeps the old worker visible.
+    if (activeControl) {
+      const setRow = rosterRow(mesh, seat);
+      const setAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+      writeFileSync(settingsHold, "hold");
+      rmSync(settingsApplied, { force: true });
+      const pendingSet = setRow ? setOption(mesh, setRow, "sandbox", "read-only") : Promise.resolve("unaddressable");
+      const setSent = await until(() => existsSync(settingsApplied), 5_000);
+      const setFirst = await pendingSet;
+      const setSwap = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V8, workerSha256: setV8.workerSha256 }, 25_000);
+      const setHeldVersion = await sendControl(activeControl, { op: "version" });
+      const setRead = setRow ? await readOption(mesh, setRow, "sandbox") : { verdict: "unaddressable" };
+      const setRetry = setRow ? await setOption(mesh, setRow, "sandbox", "workspace-write") : "unaddressable";
+      const setWritesHeld = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(setAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.sandboxPolicy !== undefined).length;
+      rmSync(settingsHold, { force: true });
+      const setAdvanced = await until(async () => (await sendControl(activeControl, { op: "version" }))?.version === V8, 20_000);
+      check("set-option unsettled write defers upgrade, refuses a duplicate, then late settlement advances it",
+        setSent && setFirst === "internal/unknown" && setSwap?.latched === true && setHeldVersion?.version === V4
+        && setRead.verdict === "ok" && setRead.unsettled === "read-only"
+        && setRetry === "failed-precondition/not-executed" && setWritesHeld === 1 && setAdvanced,
+        `sent=${setSent} first=${setFirst} latched=${String(setSwap?.latched)} held=${String(setHeldVersion?.version)} read=${JSON.stringify(setRead)} retry=${setRetry} writes=${setWritesHeld} advanced=${setAdvanced}`);
+
+      const commandRow = rosterRow(mesh, seat);
+      const commandAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+      writeFileSync(settingsHold, "hold");
+      rmSync(settingsApplied, { force: true });
+      const pendingCommand = commandRow ? await queueCommand(mesh, commandRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
+      const commandSent = await until(() => existsSync(settingsApplied), 5_000);
+      const commandFirst = commandRow ? await finalCommandState(mesh, commandRow, pendingCommand.id) : "unaddressable";
+      const commandSwap = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V10, workerSha256: setV10.workerSha256 }, 25_000);
+      const commandHeldVersion = await sendControl(activeControl, { op: "version" });
+      const commandRead = commandRow ? await readOption(mesh, commandRow, "approval-policy") : { verdict: "unaddressable" };
+      const commandRetry = commandRow ? await queueCommand(mesh, commandRow, "permissions", "approval-policy never") : { label: "unaddressable" };
+      const commandRetryState = commandRow ? await finalCommandState(mesh, commandRow, commandRetry.id) : "unaddressable";
+      const commandWritesHeld = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(commandAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined).length;
+      rmSync(settingsHold, { force: true });
+      const commandAdvanced = await until(async () => (await sendControl(activeControl, { op: "version" }))?.version === V10, 20_000);
+      check("permissions unsettled write defers upgrade, refuses a duplicate, then late settlement advances it",
+        commandSent && pendingCommand.label === "queued" && commandFirst === "unknown/internal"
+        && commandSwap?.latched === true && commandHeldVersion?.version === V8
+        && commandRead.verdict === "ok" && commandRead.unsettled === "on-request"
+        && commandRetry.label === "queued" && commandRetryState === "refused/failed-precondition"
+        && commandWritesHeld === 1 && commandAdvanced,
+        `sent=${commandSent} first=${pendingCommand.label}/${commandFirst} latched=${String(commandSwap?.latched)} held=${String(commandHeldVersion?.version)} read=${JSON.stringify(commandRead)} retry=${commandRetry.label}/${commandRetryState} writes=${commandWritesHeld} advanced=${commandAdvanced}`);
+
+      const heldWritesAt = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").length;
+      writeFileSync(`${log}.die-permission`, "");
+      const liveRow = rosterRow(mesh, seat);
+      const command = liveRow ? await queueCommand(mesh, liveRow, "permissions", "approval-policy on-request") : { label: "unaddressable" };
+      const held = await until(() => rosterRow(mesh, seat)?.condition?.source === "permission-write-unresolved", 20_000);
+      const before = rosterRow(mesh, seat);
+      const beforeVersionReply = await sendControl(activeControl, { op: "version" });
+      const beforeVersion = typeof beforeVersionReply?.version === "string" ? beforeVersionReply.version : undefined;
+      const swap = await sendControl(activeControl, { op: "upgrade-connector", targetVersion: V12, workerSha256: setV12.workerSha256 }, 25_000);
+      await wait(500);
+      const sample500 = rosterRow(mesh, seat);
+      const afterVersionReply = await sendControl(activeControl, { op: "version" });
+      const afterVersion = typeof afterVersionReply?.version === "string" ? afterVersionReply.version : undefined;
+      const heldRetry = sample500 ? await queueCommand(mesh, sample500, "permissions", "approval-policy never") : { label: "unaddressable" };
+      const heldWrites = journal().filter((entry) => entry.ev === "recv" && entry.method === "thread/settings/update").slice(heldWritesAt)
+        .filter((entry) => (entry.params as Record<string, unknown> | undefined)?.approvalPolicy !== undefined).length;
+      const sampleFinal = rosterRow(mesh, seat);
+      check("permission-held-runtime-defers-upgrade-and-keeps-condition-during-sample",
+        command.label === "queued" && held && swap?.ok === true && swap.latched === true
+        && beforeVersion === V10 && swap.version === V10 && afterVersion === V10
+        && before?.status === "waiting" && before.activity === "permission recovery required"
+        && before.condition?.code === "failed" && before.condition.source === "permission-write-unresolved"
+        && sample500?.status === "waiting" && sample500.activity === "permission recovery required"
+        && sample500.condition?.code === "failed" && sample500.condition.source === "permission-write-unresolved"
+        && heldRetry.label === "unimplemented/not-executed" && heldWrites === 1
+        && sampleFinal?.status === "waiting" && sampleFinal.activity === "permission recovery required"
+        && sampleFinal.condition?.code === "failed" && sampleFinal.condition.source === "permission-write-unresolved",
+        `held=${held} swapOk=${swap?.ok === true} latched=${swap?.latched === true} beforeVer=${beforeVersion ?? "none"} swapVer=${String(swap?.version ?? "none")} afterVer=${afterVersion ?? "none"} before=${before?.status ?? "none"}/${before?.condition?.source ?? "none"} sample500=${sample500?.status ?? "none"}/${sample500?.condition?.source ?? "none"} retry=${heldRetry.label} writes=${heldWrites} final=${sampleFinal?.status ?? "none"}/${sampleFinal?.condition?.source ?? "none"}`);
+    }
+    }
+
     await second.stopWithAgents();
     second = undefined;
     custodyRef = undefined;
     if (existsSync(secretFile)) check("retired-control-secret-removed", false);
+  }
   }
 } catch (error) {
   check("unexpected-error", false, error instanceof Error ? error.message : String(error));

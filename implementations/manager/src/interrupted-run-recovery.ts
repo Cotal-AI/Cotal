@@ -5,7 +5,7 @@
  */
 import { createPrivateRecord, inspectLock, mkSecretDir, processStartToken, WaitBudget } from "@cotal-ai/core";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, existsSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { spaceSegment } from "@cotal-ai/workspace";
@@ -23,7 +23,7 @@ export interface InterruptedRunRecovery {
 export interface InterruptedRunRecoveryRead {
   readonly notes: InterruptedRunRecovery[];
   readonly dropped: number;
-  /** The file existed and could not be read as a note list. */
+  /** The file was read and is not a note list. */
   readonly corrupt: boolean;
 }
 
@@ -36,23 +36,26 @@ function interruptedRunRecoveryPath(dir: string): string {
   return join(dir, "interrupted-run-recovery.json");
 }
 
+/** Throws when the file exists and cannot be read. Its notes may still be good, so nothing may be
+ *  written over it. */
 export function readInterruptedRunRecovery(dir: string): InterruptedRunRecoveryRead {
-  const path = interruptedRunRecoveryPath(dir);
-  if (!existsSync(path)) return { notes: [], dropped: 0, corrupt: false };
-  try {
-    const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
-    if (!Array.isArray(raw)) return { notes: [], dropped: 0, corrupt: true };
-    const notes: InterruptedRunRecovery[] = [];
-    let dropped = 0;
-    for (const row of raw) {
-      const note = interruptedRunRecoveryRow(row);
-      if (note === undefined) dropped += 1;
-      else notes.push(note);
-    }
-    return { notes, dropped, corrupt: false };
-  } catch {
-    return { notes: [], dropped: 0, corrupt: true };
+  let text: string;
+  try { text = readFileSync(interruptedRunRecoveryPath(dir), "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { notes: [], dropped: 0, corrupt: false };
+    throw error;
   }
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { /* not JSON, so not a note list either */ }
+  if (!Array.isArray(raw)) return { notes: [], dropped: 0, corrupt: true };
+  const notes: InterruptedRunRecovery[] = [];
+  let dropped = 0;
+  for (const row of raw) {
+    const note = interruptedRunRecoveryRow(row);
+    if (note === undefined) dropped += 1;
+    else notes.push(note);
+  }
+  return { notes, dropped, corrupt: false };
 }
 
 function interruptedRunRecoveryRow(row: unknown): InterruptedRunRecovery | undefined {

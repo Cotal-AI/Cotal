@@ -29,8 +29,8 @@
     {
       "name": "terminal confirmation does not record the predecessor coordinate",
       "file": "implementations/manager/src/retirement.ts",
-      "find": "        this.confirmedRetiredPredecessors.set(a.name, { principal: a.id, lifecycleUid: a.lifecycleUid });",
-      "replace": "        this.confirmedRetiredPredecessors.delete(a.name);",
+      "find": "      this.confirmedRetiredPredecessors.set(a.name, { principal: a.id, lifecycleUid: a.lifecycleUid });",
+      "replace": "      this.confirmedRetiredPredecessors.delete(a.name);",
       "expectRed": "resume ignores only a terminal-confirmed exact predecessor row for a fresh lifecycle",
       "cell": "resume ignores only a terminal-confirmed exact predecessor row for a fresh lifecycle"
     },

@@ -148,6 +148,13 @@ async function served(feed: CommandFeed, path: string): Promise<void> {
   check("with its reader gone the feed names the missing mod again", /^the command mod is not running/.test(feed.unsupported() ?? ""), feed.unsupported());
 }
 
+/** Ends a replaced reader. A reader dials its socket again every second, so one left running would replace the current one. */
+async function retire(reader: ReturnType<typeof startReader>): Promise<void> {
+  const ended = new Promise<void>((resolve) => reader.child.once("exit", () => resolve()));
+  reader.child.kill("SIGTERM");
+  await ended;
+}
+
 /** The stream request, and the reply text answered under it. */
 async function streaming(feed: CommandFeed, path: string): Promise<void> {
   const got: unknown[] = [];
@@ -165,6 +172,7 @@ async function streaming(feed: CommandFeed, path: string): Promise<void> {
     (await answer(path, { id: ask?.id, op: "deltas", deltas: [delta] })) === 0 && JSON.stringify(got) === JSON.stringify([delta]), got);
   const second = startReader("2.1.330");
   const again = await second.next();
+  await retire(first);
   check("a reader that replaces it is asked under a new id", again?.op === "stream" && again.id !== ask?.id, again);
   check("reply text under the replaced reader's id is refused, and the sink gets nothing more",
     (await answer(path, { id: ask?.id, op: "deltas", deltas: [delta] })) === 1 && got.length === 1, got);
@@ -172,6 +180,7 @@ async function streaming(feed: CommandFeed, path: string): Promise<void> {
   feed.stream((deltas) => got.push(...deltas), (edge) => edges.push(edge));
   const third = startReader("2.1.330");
   const current = await third.next();
+  await retire(second);
   const edge = { attemptId: "compact-1", phase: "started", reason: "auto" };
   check("a compaction edge under the current stream id reaches the compaction sink, and the helper exits 0",
     (await answer(path, { id: current?.id, op: "compaction", ...edge })) === 0 && JSON.stringify(edges) === JSON.stringify([edge]), edges);
@@ -183,15 +192,13 @@ async function streaming(feed: CommandFeed, path: string): Promise<void> {
   feed.stream((deltas) => got.push(...deltas), (e) => edges.push(e), () => { lostCalls += 1; });
   const fourth = startReader("2.1.330");
   const live = await fourth.next();
+  await retire(third);
   // Replacing the third reader told the seat once, as the feed does itself; the notices are counted from here.
   const before = lostCalls;
   check("a lost-feed notice under a stream id the seat did not ask for is refused and tells the seat nothing",
     (await answer(path, { id: again?.id, op: "lost" })) === 1 && lostCalls === before, { before, lostCalls });
   check("a lost-feed notice under the current stream id reaches the seat once, and the helper exits 0",
     (await answer(path, { id: live?.id, op: "lost" })) === 0 && lostCalls === before + 1, { before, lostCalls });
-  first.child.kill("SIGTERM");
-  second.child.kill("SIGTERM");
-  third.child.kill("SIGTERM");
   fourth.child.kill("SIGTERM");
   await until(() => feed.unsupported() !== undefined);
 }

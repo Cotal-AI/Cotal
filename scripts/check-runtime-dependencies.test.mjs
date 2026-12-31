@@ -36,6 +36,16 @@ test('source-launch loader classification matches only its published Jcode file 
   ]) assert.equal(runtimeDependencyExemption(name, file, specifier), undefined);
 });
 
+test('only the two readers of the Claude connector may load its optional package', () => {
+  const sdk = 'claude-agent-sdk-files', connector = '@cotal-ai/connector-claude-code';
+  for (const file of ['dist/saved-session-reader.mjs', 'dist/structured-session-reader.mjs']) assert.match(runtimeDependencyExemption(connector, file, sdk), /optional package/);
+  for (const [name, file, specifier] of [
+    [connector, 'dist/index.js', sdk],
+    [connector, 'dist/saved-session-reader.mjs', '@anthropic-ai/claude-agent-sdk'],
+    ['@cotal-ai/connector-codex', 'dist/saved-session-reader.mjs', sdk],
+  ]) assert.equal(runtimeDependencyExemption(name, file, specifier), undefined);
+});
+
 test('built-ins, file URLs, relative paths and self imports are not npm dependencies', () => {
   for (const specifier of ['node:fs', 'fs/promises', './local.js', '../local.js', '/absolute/file.js', 'file:///module.js', '#local']) assert.equal(packageName(specifier), undefined);
   assert.equal(packageName('@scope/name/entry'), '@scope/name');
@@ -79,8 +89,9 @@ test('connector file loads are classified only in their own bundle', () => {
     ['@cotal-ai/connector-codex', 'host.js', 'pathToFileURL(privateCopy).href', 'pathToFileURL(otherCopy).href'],
     ['@cotal-ai/connector-codex', 'host.js', 'devUrl', 'otherUrl'],
     ['@cotal-ai/connector-opencode', 'personal/index.js', 'pathToFileURL(join(dir,"current","plugin.js")).href', 'pathToFileURL(join(dir,"next","plugin.js")).href'],
-    ['@cotal-ai/connector-opencode', 'plugin/shared-seat.mjs', 'new URL("./index.js", import.meta.url).href', 'new URL("../plugin/index.js", import.meta.url).href'],
-    ['@cotal-ai/connector-opencode', 'shared/index.js', 'new URL("../plugin/index.js", import.meta.url).href', 'new URL("./index.js", import.meta.url).href'],
+    ['@cotal-ai/connector-opencode', 'plugin/shared-seat.mjs', 'new URL("./index.js",import.meta.url).href', 'new URL("../plugin/index.js",import.meta.url).href'],
+    ['@cotal-ai/connector-opencode', 'shared/index.js', 'new URL("../plugin/index.js",import.meta.url).href', 'new URL("./index.js",import.meta.url).href'],
+    ['@cotal-ai/pi', 'spawn-discovery.js', 'api.href', 'other.href'],
   ]) {
     const root = mkdtempSync(join(tmpdir(), 'runtime-deps-'));
     try {

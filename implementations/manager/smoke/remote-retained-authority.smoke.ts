@@ -1,6 +1,7 @@
 /** Participant-side construction and result-binding cells for remote retained validation. */
 import assert from "node:assert/strict";
-import { mintLifecycleUid, newIdentity, type RemoteRetainedAgentRefusalResult, type RemoteRetainedAgentValidationResult } from "@cotal-ai/core";
+import { EpEnvelopeError, mintLifecycleUid, newIdentity, type RemoteRetainedAgentRefusalResult, type RemoteRetainedAgentValidationResult } from "@cotal-ai/core";
+import { retainedRetry } from "../src/released-adoption-retry.js";
 import {
   currentRegistrationProof,
   remoteRetainedAgentValidationRequest,
@@ -87,13 +88,16 @@ await cell("request carries exact manager, epoch, target, and existing secret ma
 });
 await cell("omitted root expiry stays omitted in the retained authority", () =>
   assert.deepEqual(retainedAgentAuthority(result, request), authority));
+const expiryRequest = { ...request, includeRootExpiresAt: true };
 await cell("a valid root expiry is preserved in the retained authority", () => {
   const withExpiry = { ...authority, rootExpiresAt: 1_700_000_000_000 };
-  assert.deepEqual(retainedAgentAuthority({ ...result, authority: withExpiry }, request), withExpiry);
+  assert.deepEqual(retainedAgentAuthority({ ...result, authority: withExpiry }, expiryRequest), withExpiry);
 });
+await rejects("an unsolicited expiry is refused", () =>
+  retainedAgentAuthority({ ...result, authority: { ...authority, rootExpiresAt: 1_700_000_000_000 } }, request), /not requested/);
 for (const rootExpiresAt of [null, "1700000000000", 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
   await rejects(`retained authority refuses root expiry ${JSON.stringify(rootExpiresAt)}`, () =>
-    retainedAgentAuthority({ ...result, authority: { ...authority, rootExpiresAt } } as never, request), /positive safe integer/);
+    retainedAgentAuthority({ ...result, authority: { ...authority, rootExpiresAt } } as never, expiryRequest), /positive safe integer/);
 }
 await rejects("a different request id is refused", () => retainedAgentAuthority({ ...result, requestId: `req${mintLifecycleUid()}` }, request), /different lifecycle or target/);
 await rejects("a stale serve epoch is refused", () => retainedAgentAuthority({ ...result, serveEpoch: 8 }, request), /different lifecycle or target/);
@@ -136,7 +140,14 @@ await rejects("typed refusal rejects a different request id", () => retainedAgen
 await rejects("typed refusal rejects a foreign owner", () => retainedAgentValidationAnswer({ ...refusalBase, owner: `u_${"b".repeat(26)}` }, request), /different lifecycle or target/);
 await rejects("typed refusal rejects unknown fields", () => retainedAgentValidationAnswer({ ...refusalBase, actorToken: "leak" } as never, request), /non-closed result/);
 
-const expected = 29;
+await cell("confirmed expiry uses the refusal retry schedule", () => {
+  for (const [outcome, answer] of [["not-executed", "refused"], ["unknown", "retry"]] as const) {
+    const cause = new EpEnvelopeError("expired", "the retained grant expired", undefined, outcome);
+    assert.equal(retainedRetry(new Error("retained validation failed", { cause }), state.space), answer);
+  }
+});
+
+const expected = 31;
 if (pass !== expected || fail !== 0) {
   console.error(`remote retained authority smoke failed: ${pass}/${expected} passed, ${fail} failed`);
   process.exit(1);

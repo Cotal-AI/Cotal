@@ -292,6 +292,14 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
     "$JS.API.STREAM.INFO.KV_cotal_sessions_d32m",
     "$JS.API.STREAM.MSG.GET.KV_cotal_sessions_d32m",
     "$KV.cotal_sessions_d32m.session.>",
+    // A managed agent's permanent ID, drawn at its sign-in. The switch `agentlink.enable` is no row of this writer.
+    "$KV.cotal_auth_d32m.agentid.*",
+    "$KV.cotal_auth_d32m.agentchain.*",
+    "$KV.cotal_auth_d32m.agentlinkproof.*",
+    "$KV.cotal_auth_d32m.agentlinkreserve.*",
+    "$KV.cotal_auth_d32m.agentlinkjournal.*.*",
+    "$KV.cotal_auth_d32m.agentlinkbinding.*",
+    "$KV.cotal_auth_d32m.agentlinkwinner.*",
     // Chat admission and sweep: holder index, owner quota, sweep cursor (exact arity, no `.>`).
     "$KV.cotal_auth_d32m.chatholder.*.*",
     "$KV.cotal_auth_d32m.chatowner.*",
@@ -377,12 +385,18 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
     "$KV.cotal_records_d32m.uid.>",
     "$KV.cotal_auth_d32m.epgate.manager.>",
     "$KV.cotal_auth_d32m.epcred.manager.>",
+    // One row per user key signed for a Manager instance, and the time since when they are written.
+    "$KV.cotal_auth_d32m.epkey.manager.*.*",
+    "$KV.cotal_auth_d32m.epkey.since",
     // #12490: the hand-off rows the issuer writes for one hosted child (prepared, admitted,
     // released, consumed). Each key is one digest token, so the wildcard is a single token.
     "$KV.cotal_auth_d32m.agentlinkchildprepared.*",
     "$KV.cotal_auth_d32m.agentlinkchildadmitted.*",
     "$KV.cotal_auth_d32m.agentlinkchildreleased.*",
     "$KV.cotal_auth_d32m.agentlinkchildconsumed.*",
+    // The one-time marks of live requests: the issuer's claim per caller lifecycle and the receiver's per target lifecycle.
+    "$KV.cotal_auth_d32m.liveclaim.*.*",
+    "$KV.cotal_auth_d32m.liverecv.*.*",
     "$JS.API.DIRECT.GET.EPC_d32m.cotal.d32m.epc.>",
     "$JS.API.DIRECT.GET.EPC_d32m",
     "$JS.API.STREAM.INFO.KV_cotal_admission_d32m",
@@ -416,6 +430,15 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
     "cotal.d32m.ep.v1.one.manager.spawn.>",
     "cotal.d32m.ep.inst.manager.*.spawn.>",
     "cotal.d32m.ep.one.manager.spawn.>",
+    // Read-only witness of a saved session's transfer requests (SPEC 13.22), on both rails: the issuer sees that the caller asked.
+    "cotal.d32m.ep.v1.inst.manager.*.chat-receive.>",
+    "cotal.d32m.ep.v1.one.manager.chat-receive.>",
+    "cotal.d32m.ep.inst.manager.*.chat-receive.>",
+    "cotal.d32m.ep.one.manager.chat-receive.>",
+    "cotal.d32m.ep.v1.inst.manager.*.chat-send.>",
+    "cotal.d32m.ep.v1.one.manager.chat-send.>",
+    "cotal.d32m.ep.inst.manager.*.chat-send.>",
+    "cotal.d32m.ep.one.manager.chat-send.>",
   ] },
   "auth-barrier": { publish: [
     "$JS.API.INFO",
@@ -625,6 +648,12 @@ c("connection record writes belong to the auth mint writer and callout replica, 
   gen["callout-replica"]!.publish.includes(`$KV.cotal_auth_${S}.conn.>`) &&
   !gen["environment-admission-writer"]!.publish.some((row) => row.includes(".conn.")) &&
   !gen["remote-manager-issuer"]!.publish.some((row) => row.includes(".conn.")));
+const linkFamily = /\.agent(id|chain|link(proof|reserve|journal|binding|winner))\./;
+c("a permanent agent ID is written by the auth mint writer alone, and nobody here can write its switch or a restore's adoption",
+  gen["auth-writer"]!.publish.filter((row) => linkFamily.test(row)).length === 7 &&
+  Object.entries(gen).every(([name, row]) => name === "auth-writer" || !row!.publish.some((subject) => linkFamily.test(subject))) &&
+  !Object.values(gen).some((row) => row.publish.some((subject) =>
+    subjectsOverlap(subject, `$KV.cotal_auth_${S}.agentlink.enable`) || subjectsOverlap(subject, `$KV.cotal_auth_${S}.agentlinkadopted.run`))));
 c("the service callout writer's connection record row is exactly the four-token `conn.*.*.*.*`, never `conn.>`",
   JSON.stringify(gen["service-callout-writer"]!.publish.filter((row) => row.includes(".conn."))) === JSON.stringify([`$KV.cotal_auth_${S}.conn.*.*.*.*`]),
   gen["service-callout-writer"]!.publish.filter((row) => row.includes(".conn.")));
@@ -937,7 +966,7 @@ console.log("4. the auth endpoint rail profiles (piece 3)");
         `cotal.${S}.ep.v1.one.auth.retire-lifecycle.> auth`,
         `cotal.${S}.ep.v1.all.auth.retire-lifecycle.>`,
         `cotal.${S}.ep.v1.inst.auth.${RESP.instanceId}.retire-lifecycle.>`,
-        ...["label-add", "label-remove", "label-set", "label-list", "label-list-many", "label-purge"].flatMap(command => [
+        ...["label-add", "label-remove", "label-set", "label-claim", "label-list", "label-list-many", "label-purge"].flatMap(command => [
           `cotal.${S}.ep.one.auth.${command}.> auth`,
           `cotal.${S}.ep.all.auth.${command}.>`,
           `cotal.${S}.ep.inst.auth.${RESP.instanceId}.${command}.>`,

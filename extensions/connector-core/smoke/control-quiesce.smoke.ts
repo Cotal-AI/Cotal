@@ -11,7 +11,9 @@
  *  - an idle answer `{ ok: true, sessionId, sessionFile? }` sets the gate (idempotently), suppressing
  *    presence writes, hook-driven turns, and incoming message surfacing while leaving JetStream
  *    deliveries unacked, including across a broker/endpoint reconnect;
- *  - `unquiesce` lifts the gate, restores presence writes, and surfaces waiting messages.
+ *  - `unquiesce` lifts the gate, restores presence writes, and surfaces waiting messages;
+ *  - an owner's change that has not settled refuses `quiesce`, and once the gate is up a new change,
+ *    command or turn from the owner is refused `unavailable`, not executed, before the harness sees it.
  */
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
@@ -22,13 +24,16 @@ import { join } from "node:path";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import {
+  AGENT_ENDPOINT,
   CotalEndpoint,
+  DEV_OWNER,
   clientExchange,
   dmDurable,
   dmStream,
   isReachable,
   mintLifecycleUid,
   presenceBucket,
+  processRuntime,
   type ControlEndpoint,
 } from "@cotal-ai/core";
 import {
@@ -121,7 +126,36 @@ const receiverConfig: AgentConfig = {
   tls: false,
   lifecycleUid,
 };
-const receiver = new MeshAgent(receiverConfig);
+// What the harness was asked to do for the owner, and a model switch that waits while `switchHeld` is set.
+const asked: string[] = [];
+let switchHeld: Promise<void> | undefined;
+// A setting the harness holds, and a read of it that waits while `readHeld` is set.
+let autoCompact: unknown = true;
+let readHeld: Promise<void> | undefined;
+let reads = 0;
+const receiver = new MeshAgent(receiverConfig, undefined, {
+  commands: {
+    targets: new Set(["command"] as const),
+    list: async () => [],
+    dispatch: async ({ name }) => { asked.push(`command ${name}`); },
+    turn: async ({ text }) => { asked.push(`turn ${text}`); },
+    interrupt: async () => "idle",
+    setModel: async (model) => {
+      asked.push(`model ${model}`);
+      await switchHeld;
+      return { model: model! };
+    },
+    options: {
+      options: async () => {
+        reads++;
+        await readHeld;
+        return { supported: true, options: [{ id: "auto-compact", name: "Auto compact", type: "boolean", applies: "now", value: autoCompact as boolean }] };
+      },
+      setOption: async (id, value) => { asked.push(`option ${id} ${value}`); autoCompact = value; },
+      watchOptions: () => {},
+    },
+  },
+});
 receiver.on("error", () => {});
 const incoming: InboxItem[] = [];
 let wakes = 0;
@@ -136,6 +170,20 @@ const sender = new CotalEndpoint({
   lifecycleUid: mintLifecycleUid(),
 });
 sender.on("error", () => {});
+/** Call the receiver as its owner. */
+const callAsOwner = (command: string, args: Record<string, unknown> = {}) => {
+  const principal = { owner: DEV_OWNER, actor: receiverConfig.id!, uid: lifecycleUid, runtimeId: processRuntime(lifecycleUid).id };
+  return sender.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, command, authority: "owner", args, deadlineMs: 15_000 });
+};
+/** The same call as `ok`, or as the refusal's code and outcome. */
+const asOwner = async (command: string, args: Record<string, unknown> = {}): Promise<string> => {
+  const reply = await callAsOwner(command, args);
+  return reply.ok ? "ok" : `${reply.error.code}/${reply.error.outcome}`;
+};
+const CHANGES: [string, Record<string, unknown>][] = [
+  ["set-model", { model: "late" }], ["set-name", { name: "Late" }], ["set-label", { label: "Late" }],
+  ["set-option", { id: "auto-compact", value: false }], ["command", { target: "command", name: "late" }], ["turn", { text: "late" }],
+];
 
 let observer: NatsConnection | undefined;
 let unconfiguredServer: ReturnType<typeof startControlServer> | undefined;
@@ -325,6 +373,43 @@ try {
   );
   pullBusyAgent.turnPollBusy = false;
 
+  // 2d. An owner's change that the harness still holds refuses quiesce: after it, the change would be
+  //     answered with success and lost at the next start.
+  driverBusy = false;
+  let release!: () => void;
+  switchHeld = new Promise<void>((resolve) => { release = resolve; });
+  const switching = asOwner("set-model", { model: "held" });
+  for (let i = 0; i < 100 && asked.length === 0; i++) await sleep(50);
+  const midSwitch = await sendControl(ep, { op: "quiesce" });
+  check(
+    "quiesce while an owner's model switch is with the harness returns { ok: false } without latching",
+    asked.length === 1 && midSwitch.ok === false && /owner's change/.test(String(midSwitch.reason)) && receiver.quiesced === false,
+    { asked, midSwitch, quiesced: receiver.quiesced },
+  );
+  release();
+  switchHeld = undefined;
+  const switched = await switching;
+  check("the switch then answers ok", switched === "ok", switched);
+
+  // 2e. A setting is written and its answer still waits for the read that follows: the owner would not
+  //     get that answer from a process that ends now.
+  readHeld = new Promise<void>((resolve) => { release = resolve; });
+  reads = 0;
+  const writing = callAsOwner("set-option", { id: "auto-compact", value: false });
+  for (let i = 0; i < 100 && reads === 0; i++) await sleep(50);
+  const midRead = await sendControl(ep, { op: "quiesce" });
+  release();
+  readHeld = undefined;
+  const written = await writing;
+  const answered = written.ok ? (written.data as { options?: { id: string; value: unknown }[] }).options?.find((o) => o.id === "auto-compact")?.value : written.error;
+  check(
+    "quiesce while a written setting has not answered returns { ok: false }, and the owner then gets the new value",
+    reads > 0 && autoCompact === false && midRead.ok === false && /owner's change/.test(String(midRead.reason)) && receiver.quiesced === false && answered === false,
+    { reads, midRead, answered },
+  );
+  await asOwner("set-option", { id: "auto-compact", value: true });
+  asked.length = 0;
+
   // 3. Idle quiesce succeeds (and is idempotent), suppresses presence writes, hook frames, and
   //    message surfacing while keeping JetStream deliveries unacked, including across reconnect.
   await receiver.setStatus("idle");
@@ -361,6 +446,17 @@ try {
     hookCalls === 0 && Object.keys(hookWhileQuiesced).length === 0,
     { hookCalls, hookWhileQuiesced },
   );
+
+  asked.length = 0;
+  const late: string[] = [];
+  for (const [command, args] of CHANGES) late.push(`${command} ${await asOwner(command, args)}`);
+  check(
+    "once the gate is up, a new model, name, label, setting, command and turn from the owner are refused unavailable, not executed, and the harness sees none",
+    late.length === CHANGES.length && late.every((l) => l.endsWith(" unavailable/not-executed")) && asked.length === 0 && autoCompact === true && receiver.queuedCommands === 0,
+    { late, asked, autoCompact },
+  );
+  const stopWhileQuiesced = await asOwner("interrupt");
+  check("a stop from the owner is still answered while the gate is up", stopWhileQuiesced === "ok", stopWhileQuiesced);
 
   await receiver.setStatus("working", "hidden-during-quiesce");
   await sender.unicast(receiver.id, "dm-before-reconnect");
@@ -434,6 +530,16 @@ try {
     "unquiesce immediately restores presence writes on the broker",
     afterUnquiesce.seq > atQuiesce.seq && afterUnquiesce.status === "idle",
     { atQuiesce, afterUnquiesce },
+  );
+
+  const again: string[] = [];
+  for (const [command, args] of CHANGES) again.push(`${command} ${await asOwner(command, args)}`);
+  const settings = await callAsOwner("options");
+  const shown = settings.ok ? (settings.data as { options?: { id: string; value: unknown }[] }).options?.find((o) => o.id === "auto-compact")?.value : settings.error;
+  check(
+    "after unquiesce the same six are accepted, and the owner reads the setting back as it was written",
+    again.every((l) => l.endsWith(" ok")) && asked.includes("model late") && asked.includes("option auto-compact false") && shown === false && receiver.queuedCommands === 2,
+    { again, asked, shown, queued: receiver.queuedCommands },
   );
 
   const surfacedTexts = receiver.peekInbox().map((m) => m.text);

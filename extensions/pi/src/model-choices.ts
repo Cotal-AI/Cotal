@@ -2,6 +2,7 @@ import { AGENT_CONTRACTS, AGENT_MODEL_CHOICE_VARIANTS_MAX, type ModelChoice } fr
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { piSwitchesModels } from "./commands.js";
+import { piPackages } from "./pi-packages.js";
 
 const MAX_INVENTORY = 4096;
 
@@ -33,7 +34,7 @@ export async function listPiModelChoices(
   if (!sessionId || !cwd || !matchesSession(ctx, custody, sessionId, cwd))
     throw new Error("the Pi session does not match the active runtime");
   // The host's extension loader supplies Pi's copy, not Cotal's build-time dependency.
-  const { getSupportedThinkingLevels } = await import("@earendil-works/pi-ai");
+  const { getSupportedThinkingLevels } = await piPackages().ai();
   signal.throwIfAborted();
   if (session() !== ctx || !matchesSession(ctx, custody, sessionId, cwd))
     throw new Error("the Pi session changed while loading model choices");
