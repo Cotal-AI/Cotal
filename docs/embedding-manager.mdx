@@ -323,11 +323,15 @@ returns a closed `manager-retained-agent-refusal` answer with the echoed coordin
 set to `revoked`, `superseded`, `retired`, or `unknown-lifecycle`. Token mismatches at the target lifecycle,
 contradictions between the ledger and the registry, active or retiring heads with no ledger row,
 and registry read faults stay untyped refusals so a damaged local token or a registry fault never
-stops a live seat. A host whose stores were restored from a backup withholds the closed answer until they
-are reconciled, because the manager stops the seat on it. If the entire actor ledger directory is lost, a seat that never activated has no
-lifecycle head and no tombstone, so retained validation reports `unknown-lifecycle` and stops the
-seat; a seat whose lifecycle head is still `active` or `retiring` stays untyped. The manager binds
-every result coordinate back to its inventory before it acts on the answer. Do not copy the provider's `issuer.json` or `callout.json` into the participant
+stops a live seat. The manager stops a seat that an earlier manager left running when the reason is `revoked`,
+`superseded` or `retired`. A host whose stores were restored from a backup withholds these three until they
+are reconciled. `unknown-lifecycle` stops nothing: such a host has no record of a seat that is younger than
+the backup. The manager leaves that seat and its files as they are, says so in its log and asks again
+later. The manager binds every result coordinate back to its inventory before it acts on the answer.
+
+When an agent that the manager runs has been off the mesh for two minutes and its own sign-in renewal
+fails, the manager sends the same request, at most once in ten minutes for each agent. It shows the
+answer in the agent's row and stops nothing. Do not copy the provider's `issuer.json` or `callout.json` into the participant
 store. Both contain private signing or exchange authority.
 
 The Manager sends `includeRootExpiresAt: true` when it prepares to sleep an agent, keeps one that

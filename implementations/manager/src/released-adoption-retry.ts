@@ -2,8 +2,9 @@ export const RELEASED_RETRY_STEPS_MS = [1_000, 2_000, 5_000, 15_000, 30_000, 60_
 export const RELEASED_REFUSAL_STEPS_MS = [300_000, 900_000, 1_800_000, 3_600_000] as const;
 export const RELEASED_LIMIT_STEPS_MS = [60_000, 120_000, 240_000, 300_000] as const;
 
-/** What one try came to. `limitedMs` is the wait a rate limit asked for, or 0 when it named none. */
-export type ReleasedAdoptionOutcome = "done" | "retry" | "refused" | { limitedMs: number };
+/** What one try came to. `unknown` means that the service has no record of the agent, and is tried again as a refusal is.
+ *  `limitedMs` is the wait a rate limit asked for, or 0 when it named none. */
+export type ReleasedAdoptionOutcome = "done" | "retry" | "refused" | "unknown" | { limitedMs: number };
 
 export function retryDelay(steps: readonly number[], failures: number): number {
   return steps[Math.min(failures, steps.length - 1)]!;

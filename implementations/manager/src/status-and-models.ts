@@ -10,6 +10,7 @@ import { observeSeat } from "./runtime/seat-observation.js";
 import { HostedPtyRuntime } from "./runtime/hosted-pty.js";
 import type { ManagerStatus, ManagerStopImpact } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
+import type { EndedAccess } from "./ended-access.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -58,6 +59,7 @@ const bootRefusal = (): EpEnvelopeError =>
 /** What {@link StatusAndModels} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface StatusAndModelsDeps {
+  accessReason: (...args: Parameters<EndedAccess["reason"]>) => ReturnType<EndedAccess["reason"]>;
   agents: () => Manager["agents"];
   asleepRows: (ownerFilter?: string) => AsleepPsRow[];
   recoveryFor: (uid: string) => RecoveryResult | { state: "waiting" } | undefined;
@@ -85,6 +87,7 @@ export interface StatusAndModelsDeps {
  *  field the Manager assigns later is current and a member a test replaces on the instance is the one that runs. */
 export function statusAndModelsDeps(m: Manager): StatusAndModelsDeps {
   return {
+    accessReason: (...args) => m["endedAccess"].reason(...args),
     agents: () => m["agents"],
     asleepRows: (ownerFilter) => m["sleepComponent"].listRows(ownerFilter),
     recoveryFor: uid => m["sleepComponent"]["recoveryResults"].get(uid),
@@ -479,7 +482,7 @@ export class StatusAndModels {
         // #1500: the session a `--resume` seat forked, with its title and transcript hash once the
         // seat has recorded them.
         ...(a.launch.forkSource ? { resume: this.forkProvenance(a) ?? { source: a.launch.forkSource } } : {}),
-        ...(health && health.state !== "ok" ? { authHealth: health.state, authReason: health.reason } : {}),
+        ...(health && health.state !== "ok" ? { authHealth: health.state, authReason: this.deps.accessReason(a, health.reason) } : {}),
       };
     });
     type Detail = { boot: string } & (RecoveryResult | { state: "waiting" });

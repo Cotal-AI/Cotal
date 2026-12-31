@@ -421,12 +421,14 @@ visible managed principals and lifecycle IDs, their runtime modes and the seat a
 stop or `--with-agents` would request. In-process PTYs without a release hook stop by default;
 releasable seats lose manager custody. A released seat that is still running keeps running and is
 recorded; the next manager started on that workspace adopts it, or retires it once its runtime
-proves the seat gone. It doesn't adopt a seat whose retirement is already pending. When the service answers that the agent's lifecycle is revoked, retired, superseded or unknown, the
-Manager stops the seat. When the stop fails or the exit is not proved in time, the seat's record stays and the
+proves the seat gone. It doesn't adopt a seat whose retirement is already pending. When the service answers that the agent's lifecycle is revoked, retired or superseded, the
+Manager stops the seat. An agent that the service has no record of keeps running, for example one that is
+younger than the backup the service was restored from. The Manager log names it, `cotal spawn` starts it
+again, and `cotal manager seats --stop-held <seat-id>` ends the earlier process. When the stop fails or the exit is not proved in time, the seat's record stays and the
 Manager tries again. Once the exit is proved, it removes the record and asks the service to retire the agent, once, or for a revoked
 lifecycle until the service confirms it.
-While the service answers that check with an HTTP refusal such as 403, the Manager leaves the
-process and record in place and checks again at longer intervals, eventually once an hour. A rate limit
+While the service has no record of the agent, or answers that check with an HTTP refusal such as 403, the
+Manager leaves the process and record in place and checks again at longer intervals, eventually once an hour. A rate limit
 pauses checks for all released seats. Preservation or pending resume uses the native retained-state
 policy instead. None of these labels confirms seat exit, authority retirement or cleanup. From
 manager cluster revision 33, a manager that is not `active` and holds a preservation inventory also
