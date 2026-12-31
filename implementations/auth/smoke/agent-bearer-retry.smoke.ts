@@ -17,6 +17,8 @@
  *       about 1 s. On Linux one more cell meets an exchange that answers no connection for the 10 s
  *       that Node gives one, which takes about 12 s. The other cells wait for nothing.
  *
+ *   R3  the options of the command that an agent keeps from its start: a later release still takes them.
+ *
  * The bearer here is a fixed fake. Cells report lengths and booleans, never the token or the secret.
  *
  * Run: pnpm smoke:agent-bearer-retry:auth  (needs a build: pnpm build)
@@ -29,6 +31,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
+import { agentBearerCommand } from "../src/agent-bearer.js";
 
 type RetryModule = typeof import("../src/exchange-retry.js");
 
@@ -264,6 +267,13 @@ await internal("R1 a refused connection, a reset and a non-timeout abort are eac
     };
   } finally { await new Promise<void>((done) => reset.close(() => done())); }
 });
+
+// ── R3 ── an agent keeps the command it was started with, and runs the version that is installed by then ──
+{
+  const taken = new Set((agentBearerCommand.flags ?? []).map((flag) => flag.name));
+  const gone = ["dir", "exchange-url", "space", "owner", "actor", "token-file", "health-file", "manager-call", "manager-instance"].filter((name) => !taken.has(name));
+  check("R3 every option that an agent of an earlier release can hold is still taken", taken.size >= 9 && gone.length === 0, gone);
+}
 
 // ── R2 ── the real command against the same fake ─────────────────────────────────────────────────
 interface Run { code: number | null; out: string; err: string; ms: number }
