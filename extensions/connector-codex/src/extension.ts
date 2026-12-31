@@ -200,7 +200,8 @@ export const codexConnector: Connector = {
       win32: { script: "https://chatgpt.com/codex/install.ps1", env: { CODEX_NON_INTERACTIVE: "1" }, binDir: "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin" },
     },
     signIn: { status: ["codex", "login", "status"], login: ["codex", "login"],
-      elsewhere: { kind: "device-code", argv: ["codex", "app-server", "--listen", "stdio://"] } },
+      elsewhere: { kind: "device-code", argv: ["codex", "app-server", "--listen", "stdio://"] },
+      key: { kind: "stdin", argv: ["codex", "login", "--with-api-key"] } },
     update: {
       darwin: { kind: "installer" }, linux: { kind: "installer" }, win32: { kind: "installer" },
     },

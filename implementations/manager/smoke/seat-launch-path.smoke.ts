@@ -15,7 +15,8 @@
  *      and gets its PATH, one of an app that is found waits only before the shell's first answer, and a stop ends the wait;
  *  L2  what a slow shell says counts without anybody asking again, and a slow shell that fails gives the launch's own PATH;
  *  A7  a spawn request whose fields, launch options and persona name another PATH and other binaries
- *      launches with the Manager's own: the host fields are the inventory's, never the request's.
+ *      launches with the Manager's own: the host fields are the inventory's, never the request's;
+ *  H1  while an app is being signed out, no launch route starts an agent of it, and one of another app starts.
  *
  * Run: pnpm smoke:manager-seat-launch-path
  */
@@ -23,7 +24,7 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { DEV_OWNER, principalKey, registry, type AgentHandle, type Connector, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
-import { resolveOnPath, trustProject, windowsAgentPath } from "@cotal-ai/workspace";
+import { holdAppStarts, resolveOnPath, trustProject, windowsAgentPath } from "@cotal-ai/workspace";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { Manager } from "../src/manager.js";
 import type { ApplicationPathRead, ConnectorInventory } from "../src/connector-inventory.js";
@@ -108,6 +109,16 @@ try {
     await route(manager, runtime)(manager, spec({ PATH: service, HOME: join(root, "home") }));
     check(`${label === "a fresh launch" ? "R1" : "R2"}: ${label} after the application PATH was read gets the service entries, then the account's`,
       JSON.stringify(pathOf(spawned[0])) === JSON.stringify([service, account]), { path: pathOf(spawned[0]) });
+  }
+
+  for (const [label, route] of routes) {
+    const { manager, runtime, spawned } = await managerReading(undefined), launch = () => route(manager, runtime)(manager, spec({ PATH: service })).then(() => "started", (error: Error) => error.message);
+    const other = holdAppStarts("another-app"), beside = await launch();
+    other();
+    const release = holdAppStarts("proof"), refused = await launch();
+    release();
+    check(`H1: ${label} of an app that is being signed out is refused, before and after it another starts`,
+      beside === "started" && /^proof is being signed out on this computer/.test(refused) && await launch() === "started" && spawned.length === 2, { beside, refused, spawned: spawned.length });
   }
 
   for (const key of ["Path", "PATH"]) {
@@ -303,7 +314,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 26;
+const EXPECTED_CHECKS = 29;
 if (passed() + failed() !== EXPECTED_CHECKS) check(`ran ${passed() + failed()} of ${EXPECTED_CHECKS} checks`, false);
 console.log(`seat-launch-path.smoke: ${passed()} passed, ${failed()} failed`);
 finish();

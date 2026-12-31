@@ -1,9 +1,9 @@
 /** Hosted Managers share the machine's sign-in and have a private local control channel. */
 import { registry, resolveAuthProvider, type Command } from "@cotal-ai/core";
 import { loadIdpSession, IdpSessionRejectedError, IdpUnreachableError, ManagerAuthorityTransportError, withIdpSessionDir } from "@cotal-ai/auth";
-import { runMachineManager } from "@cotal-ai/manager";
+import { runMachineManager, type ManageAgentApp } from "@cotal-ai/manager";
 import { findMesh, bindHostedConnectorVersion, CommandFailure } from "@cotal-ai/workspace";
-import { agentAppVersionsViaDaemon } from "./client.js";
+import { agentAppAccountViaDaemon, agentAppVersionsViaDaemon, manageAgentAppViaDaemon } from "./client.js";
 import { checkDir, daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { accountApplicationPath } from "./desktop-path.js";
 import { bindManagerCleanup, readManagerCleanup, STALE_MANAGER_CLEANUP } from "./manager-cleanup.js";
@@ -13,6 +13,8 @@ import { managerStartupCode } from "./manager-start-failure.js";
 import { serveManagerUnit } from "./manager-unit.js";
 import type { SupervisorPins } from "./manager-supervisor.js";
 import { managerLogin, withdrawalFor } from "./manager-withdrawal.js";
+import type { AppAccountRequest } from "./remote-agent-app-account-contract.js";
+import type { AppManagementRequest } from "./remote-agent-app-contract.js";
 
 // Reports are observational. Teardown still obtains authority directly after its parent leaves.
 function report(frame: object): void {
@@ -82,7 +84,10 @@ const command: Command = {
     const control = { ...channel, ...(typeof space === "string" ? managerRenewal(home, space) : {}),
       ownsLocalStop: (owner: string, instanceId: string) => !!bound && bound.owner === owner &&
         bound.instanceId === instanceId && login(false)?.owner === bound.account,
+      runsFor: () => bound && login(false)?.owner === bound.account ? { account: bound.account, owner: bound.owner } : undefined,
       readAgentApps: (space: string, instance: string) => agentAppVersionsViaDaemon(paths, space, instance),
+      manageAgentApp: ((kind, caller, request, mayStill) => kind === "manage" ? manageAgentAppViaDaemon(paths, caller, request as AppManagementRequest, mayStill)
+        : agentAppAccountViaDaemon(paths, caller, request as AppAccountRequest, mayStill)) satisfies ManageAgentApp,
       beforeIdentityCreate: () => {
         if (typeof space !== "string" || !readManagerCleanup(home, space)?.instanceId) return;
         channel.send({ kind: "manager-refusal", reason: STALE_MANAGER_CLEANUP, terminal: true, code: "manager-cleanup-repair-required" });

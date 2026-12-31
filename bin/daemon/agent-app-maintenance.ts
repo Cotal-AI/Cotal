@@ -1,5 +1,6 @@
 /** Declared agent-app updates and removals. Requests name only an installed connector; every child
  * command and removable path comes from its checked install declaration. */
+import { createHash } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, sep, win32 } from "node:path";
@@ -36,6 +37,9 @@ interface InstallReceipt {
   readonly version: string;
   readonly installedAt: string;
 }
+
+/** The native code of a removal that did nothing, because a program still runs from the app's files. */
+export const APP_OPEN = "APP_OPEN";
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const VERSION = /^[0-9][0-9A-Za-z.+-]{0,79}$/;
@@ -201,7 +205,14 @@ async function runDeclared(app: MaintainedApp, operation: "update" | "remove", d
 
 function notRemoved(app: MaintainedApp, why: "open" | "refused"): CommandFailure {
   const title = app.install?.title ?? app.name;
-  return new CommandFailure("failed", "OPERATION_FAILED", why === "open" ? `${title} is still open. Close it, then try again. Nothing was removed.` : `Cotal couldn't remove ${title}. Nothing was removed.`);
+  return why === "open" ? new CommandFailure("failed", "OPERATION_FAILED", `${title} is still open. Close it, then try again. Nothing was removed.`, { native: { code: APP_OPEN } })
+    : new CommandFailure("failed", "OPERATION_FAILED", `Cotal couldn't remove ${title}. Nothing was removed.`);
+}
+
+/** One copy of an app as it is now: its file, the version that was read, and the record of Cotal's own installation of it. */
+export function appCopyIdentity(paths: DaemonPaths, app: string, program: string, version: string | undefined): string {
+  const file = realpathSync.native(program), { dev, ino, size, mtimeNs } = lstatSync(file, { bigint: true });
+  return createHash("sha256").update(JSON.stringify([program, file, String(dev), String(ino), String(size), String(mtimeNs), version ?? null, readReceipt(paths, app) ?? null])).digest("hex");
 }
 
 /** Windows lets a running program be renamed and refuses only its deletion, so look for one before the first change. Opening writes nothing. */

@@ -35,16 +35,20 @@ function matchesApp(application: string, app: string): boolean {
   return application === app || (app === "claude" && application === "claude-code");
 }
 
-function running(rows: readonly HostedAgents[] | undefined, app: string): AppSignOutTarget[] | undefined {
+/** The running agents that use an app, or nothing where one of them can't be told. */
+export function runningAppAgents(rows: readonly HostedAgents[] | undefined, app: string): (AppSignOutTarget & { readonly id?: string })[] | undefined {
   if (!rows || rows.some(row => row.state !== "read" || !Array.isArray(row.agents))) return undefined;
-  const found: AppSignOutTarget[] = [];
+  const found: (AppSignOutTarget & { readonly id?: string })[] = [];
   for (const row of rows) if (row.state === "read") for (const agent of row.agents) {
     if (!matchesApp(agent.application, app) || agent.state !== "running") continue;
     if (!agent.lifecycleUid) return undefined;
-    found.push({ space: row.space, lifecycleUid: agent.lifecycleUid });
+    found.push({ space: row.space, lifecycleUid: agent.lifecycleUid, ...(agent.id ? { id: agent.id } : {}) });
   }
   return found;
 }
+
+const running = (rows: readonly HostedAgents[] | undefined, app: string): AppSignOutTarget[] | undefined =>
+  runningAppAgents(rows, app)?.map(({ space, lifecycleUid }) => ({ space, lifecycleUid }));
 
 type SignOutInventory = { readonly rows?: readonly HostedAgents[]; readonly notice?: string };
 
@@ -94,6 +98,17 @@ export async function stopReviewedAppAgents(req: AppSignOutRequest & { stop: rea
 
 const UNREAD_SPACES = "Codex agent profiles in spaces Cotal couldn't read";
 const UNREAD_PROFILES = "Codex agent profiles Cotal couldn't read";
+const UNCHECKED_PROFILES = "additional Codex agent profiles Cotal couldn't check";
+const UNKNOWN_PROFILE = "an agent whose profile Cotal couldn't identify";
+const TERMINAL_SIGN_IN = "your terminal sign-in";
+const ENVIRONMENT_SIGN_IN = "Claude Code sign-in from the environment, which Cotal can't remove";
+
+/** What a sign-out left behind, without a name of an agent or a folder. The app's own sign-in is not among them. */
+export type AppSignOutGap = "environment-sign-in" | "agent-profile-copy" | "state-unreadable";
+export function appSignOutGaps(remaining: readonly string[]): AppSignOutGap[] {
+  const unread = [UNREAD_SPACES, UNREAD_PROFILES, UNCHECKED_PROFILES, UNKNOWN_PROFILE];
+  return [...new Set(remaining.filter(left => left !== TERMINAL_SIGN_IN).map(left => left === ENVIRONMENT_SIGN_IN ? "environment-sign-in" : unread.includes(left) ? "state-unreadable" : "agent-profile-copy"))];
+}
 
 /** What a sign-out state is read from. `signal` ends a look between two reads. */
 export type AppSignOutLook = {
@@ -126,7 +141,7 @@ async function codexCopies({ rows, home, signedOut, signal }: AppSignOutLook): P
         if (!item.isDirectory() && !item.isSymbolicLink()) continue;
         const actual = item.isDirectory() ? await realpath(join(folder, item.name)).catch(() => undefined) : undefined;
         // A link isn't followed, so nobody knows whose profile it is.
-        const label = actual && (known.get(actual) ?? (allRead ? "a Codex agent profile that no running Codex agent uses" : undefined)) || "an agent whose profile Cotal couldn't identify";
+        const label = actual && (known.get(actual) ?? (allRead ? "a Codex agent profile that no running Codex agent uses" : undefined)) || UNKNOWN_PROFILE;
         if (actual) checks.push({ home: actual, label });
         else remaining.add(label);
       }
@@ -135,7 +150,7 @@ async function codexCopies({ rows, home, signedOut, signal }: AppSignOutLook): P
     }
   }
   // Keep the maker probes bounded in parallel. Profiles beyond the operation budget are unconfirmed.
-  if (checks.length > 256) remaining.add("additional Codex agent profiles Cotal couldn't check");
+  if (checks.length > 256) remaining.add(UNCHECKED_PROFILES);
   for (let at = 0; at < Math.min(checks.length, 256); at += 8) {
     stopIfCancelled(signal);
     const chunk = checks.slice(at, at + 8);
@@ -146,8 +161,8 @@ async function codexCopies({ rows, home, signedOut, signal }: AppSignOutLook): P
 }
 
 export async function appSignOutState(app: "claude" | "codex", look: AppSignOutLook): Promise<AppSignOutResult> {
-  const remaining = await look.signedOut() ? [] : ["your terminal sign-in"];
-  if (app === "claude" && look.envSignIn) remaining.push("Claude Code sign-in from the environment, which Cotal can't remove");
+  const remaining = await look.signedOut() ? [] : [TERMINAL_SIGN_IN];
+  if (app === "claude" && look.envSignIn) remaining.push(ENVIRONMENT_SIGN_IN);
   if (app === "codex") remaining.push(...await codexCopies(look));
   stopIfCancelled(look.signal);
   return { remaining, ...appSignOutRunning(app, look.rows) };

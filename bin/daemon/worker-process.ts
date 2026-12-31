@@ -80,6 +80,7 @@ export function dispatchRequest(worker: Pick<Worker, "handle">, message: Request
   worker.handle(request, {
     write,
     disconnect: disconnects?.open(message),
+    peerLifetime: message.peerLifetime,
     replyTask: task => { work.push(task); },
     loginStarted: attempt => { login = true; send({ kind: "login-started", version, id, attempt }); },
     loginFinished: attempt => { login = false; send({ kind: "login-finished", version, id, attempt }); },

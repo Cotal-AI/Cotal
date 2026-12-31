@@ -1,16 +1,15 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { EpEnvelopeError, isIssuedCaller, principalKey, type EpEffectOutcome, type EpErrorCode, type EpServeContext } from "@cotal-ai/core";
+import { EpEnvelopeError, principalKey, type EpEffectOutcome, type EpErrorCode, type EpServeContext } from "@cotal-ai/core";
 import { onlyTakesAway, type SelectionChange, type SelectionRefusal } from "@cotal-ai/core/agent-selection";
 import { changeSeatSkillsGuarded, isCommandFailure, ownedSeatSkillsDir, readLibrary, readRemoteSelection, SkillPackageError, skillsConsent, type RefusedPackage } from "@cotal-ai/workspace";
 import type { ManagerConfig } from "./manager-config.js";
 import { MAX_SKILL_REQUEST_BYTES, SKILLS_REFUSED_KIND } from "./manager-skills-contract.js";
 import { skillSelectionReply } from "./manager-skill-report.js";
 import { packageRefusal, SkillUploads, type SkillUploadPart } from "./manager-skill-upload.js";
+import { ownerRequests, type OwnerRequests } from "./owner-request.js";
 import type { ManagedAgent } from "./seat-types.js";
 
 const denied = "Only this computer's owner with the skills scope can make this request.";
-const unchecked = "This computer could not check with the sign-in service whether you may make this request. Try again.";
-const signedOut = "This computer is no longer signed in to Cotal, so it could not check whether you may make this request. Sign in again there, in the Cotal app or with `cotal login`.";
 const expired = "This agent lifecycle is no longer held by this computer.";
 const unavailable = "This Manager does not serve skills for an owned computer.";
 const refuse = (code: EpErrorCode, message: string, details?: Record<string, unknown>[], outcome: EpEffectOutcome = "not-executed"): never => {
@@ -31,10 +30,13 @@ export class ManagerSkills {
   private readonly uploads = new SkillUploads();
   private readonly cursorKey = randomBytes(32);
   private refusedSaid = "";
+  private readonly requests: OwnerRequests;
 
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly localExecution: () => boolean,
+  constructor(private readonly config: Readonly<ManagerConfig>, localExecution: () => boolean,
     private readonly findTarget: (target: NonNullable<EpServeContext["request"]["target"]>) => ManagedAgent | undefined,
-    private readonly isRetired: (id: string, lifecycleUid: string) => boolean) {}
+    private readonly isRetired: (id: string, lifecycleUid: string) => boolean) {
+    this.requests = ownerRequests(config, localExecution, { denied, unavailable });
+  }
 
   async packages(ctx: EpServeContext) {
     const caller = await this.authorize(ctx);
@@ -106,24 +108,9 @@ export class ManagerSkills {
   }
 
   private async authorize(ctx: EpServeContext): Promise<string> {
-    const { subject, requestSubject, identity } = ctx;
-    const remote = this.config.remoteAuthority;
-    if (this.config.pooled || !remote?.authorizeSkills || !this.localExecution()) return refuse("unimplemented", unavailable);
-    const { caller } = subject;
-    if (subject.route !== "inst" || subject.instanceId !== identity.instanceId || subject.instanceId !== remote.instanceId ||
-        identity.epoch !== remote.serveGrant.epoch || caller.owner !== remote.owner || !isIssuedCaller(caller) || !requestSubject)
-      return refuse("permission-denied", denied);
-    let allowed;
-    try { allowed = await remote.authorizeSkills(requestSubject); }
-    catch (error) {
-      console.error("The computer could not confirm skills authority:", error);
-      // Only the host's own refusal says something about the caller. An outage or a late answer says nothing.
-      const code = (error as { code?: unknown } | null)?.code;
-      if (!(error instanceof EpEnvelopeError && code === "permission-denied"))
-        return refuse("unavailable", code === "signed-out" || code === "session-rejected" ? signedOut : unchecked);
-    }
-    if (!allowed) return refuse("permission-denied", denied);
-    return `${caller.owner}.${caller.actor}.${caller.uid}`;
+    await this.requests.authorize(ctx);
+    const { owner, actor, uid } = ctx.subject.caller;
+    return `${owner}.${actor}.${uid}`;
   }
 
   private target(ctx: EpServeContext): { dir: string; app: string } {
@@ -143,22 +130,7 @@ export class ManagerSkills {
   }
 
   private beforeReply(ctx: EpServeContext, outcome: EpEffectOutcome = "not-executed", dir?: string): void {
-    if (ctx.request.replyExpected && !ctx.beforeReply) refuse("internal", "The computer could not confirm the reply.", undefined, outcome);
-    ctx.beforeReply?.(async () => {
-      try { await this.authorize(ctx); }
-      catch (error) {
-        if (error instanceof EpEnvelopeError) return refuse(error.code, error.message, undefined, outcome);
-        return refuse("internal", "The computer could not confirm the reply.", undefined, outcome);
-      }
-      return () => {
-        if (!dir) return;
-        try { this.checkTarget(ctx, dir); }
-        catch (error) {
-          if (error instanceof EpEnvelopeError) refuse(error.code, error.message, undefined, outcome);
-          throw error;
-        }
-      };
-    });
+    this.requests.beforeReply(ctx, outcome, dir ? () => this.checkTarget(ctx, dir) : undefined);
   }
 
   /** The answer has no field for a package that cannot be used, so the log names it, once for the same problems. */

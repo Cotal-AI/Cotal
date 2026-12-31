@@ -39,6 +39,7 @@ export interface ManagerConfig {
   readonly expectedConnectorGeneration: string;
   readonly machineSetupCommand?: string;
   readonly readAgentApps?: ManagerOptions["readAgentApps"];
+  readonly manageAgentApp?: ManagerOptions["manageAgentApp"];
   readonly execution: "runtime" | "none";
   /** Hosted pooled control, recorded so a later seat cannot add a custodial runtime the constructor
    *  already refused for the manager's own. */

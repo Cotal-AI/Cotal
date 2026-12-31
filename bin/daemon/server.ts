@@ -455,7 +455,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       if (!handed) return;
       // The worker answers `status` from its own snapshot; what this process says of itself is the server's to add.
       const reply = req.op === "status" ? (frame: DaemonResponse) => handed(frame.ok && "result" in frame ? { ...frame, result: own(frame.result as DaemonStatus) } : frame) : handed;
-      worker.handle(req, { write: reply, replyTask, restartOwner, disconnect,
+      worker.handle(req, { write: reply, replyTask, restartOwner, disconnect, peerLifetime,
         loginStarted: attempt => {
           if (sock.destroyed) void worker.cancelLogin(attempt).catch(() => {});
           else owned.add(attempt);
@@ -510,7 +510,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       serveConnection(sock, (connection) => {
         if (!Number.isSafeInteger(peer.pid) || peer.pid <= 0 || !peer.birth) throw new Error("restart owner process identity is unavailable");
         return JSON.stringify(["peer", peer.user, peer.pid, peer.birth, ...(connection ? [connection] : [])]);
-      }, undefined, peer.user);
+      }, peer.birth && Number.isSafeInteger(peer.pid) && peer.pid > 0 ? { pid: peer.pid, birth: peer.birth } : undefined, peer.user);
     });
   } else {
     const peerUid = opts.peerUid ?? defaultPeerUid;

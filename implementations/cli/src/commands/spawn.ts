@@ -79,7 +79,7 @@ import {
   retireTerminalSeat,
   seatExpiryAt,
 } from "@cotal-ai/workspace";
-import { installedProviderPackage, resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
+import { appStartRefusal, installedProviderPackage, resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
 import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { checkStarterReadOverride, parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
@@ -751,6 +751,9 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     // Keep the foreground directory on the child spawn. Connector cwd marks a supervised seat.
     workspaceRoot: target.root,
   };
+  // A start in this terminal has no Manager, so it looks for itself whether the app is being signed out: now, and right before it runs.
+  const checkSignOut = () => { const refusal = appStartRefusal(connector.name); if (refusal) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", refusal, { target: { space, path } }); };
+  checkSignOut();
   await checkLaunch(connector, launchOpts, handoffText !== undefined, { space, path });
   // A REMOTE user mesh (registered with `meshes add --from`) that advertises a provisioning
   // endpoint: the mesh grants the row and pre-creates the durables inside the owner's envelope,
@@ -1017,6 +1020,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     const childArgs = process.platform === "win32" && agentType === "hermes"
       ? ["--import", new URL(import.meta.url.endsWith(".ts") ? "../../dist/lib/hermes-windows-preload.js" : "../lib/hermes-windows-preload.js", import.meta.url).href, ...launched.args]
       : launched.args;
+    checkSignOut();
     child = spawnProcess(launched.command, childArgs, {
       stdio: "inherit",
       // P3: only the connector-declared env (OS allow-list + identity + named model key) — never

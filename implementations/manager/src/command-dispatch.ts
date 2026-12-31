@@ -17,6 +17,7 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { authorizeManagerLimitChange, setManagerLimits } from "./manager-limits.js";
+import { ManagerAgentApps } from "./manager-agent-apps.js";
 import { ManagerSkills } from "./manager-skills.js";
 import { sleepResult, wireRefusal } from "./sleep-dispatch.js";
 import { launchCredentialRefusal } from "./starter-channel-access.js";
@@ -183,9 +184,11 @@ function spawnArgs(ctx: EpServeContext): Record<string, unknown> {
 /** The typed manager command table, the control admission both doors share, and the admin reach it reads. */
 export class CommandDispatch {
   private readonly skills: ManagerSkills;
+  private readonly agentApps: ManagerAgentApps;
 
   constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {
     this.skills = new ManagerSkills(config, deps.localSkillExecution, deps.findManagedByTarget, (id, uid) => deps.lifecycleMembershipRefusal(id, uid) !== undefined);
+    this.agentApps = new ManagerAgentApps(config, deps.localSkillExecution);
   }
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
@@ -433,6 +436,8 @@ export class CommandDispatch {
     };
     return managerCommandDefs({
       agentApps: (ctx) => this.serveGated(ctx, () => this.serveAgentApps(ctx)),
+      agentAppManage: (ctx) => this.serveGated(ctx, () => this.agentApps.serve("manage", ctx)),
+      agentAppAccount: (ctx) => this.serveGated(ctx, () => this.agentApps.serve("account", ctx)),
       ...this.skillHandlers(),
       vitals: (ctx) => this.serveGated(ctx, () => measureManagerVitals()),
       setLimits: (ctx) => this.serveSetLimits(ctx, args(ctx).maxAgents),

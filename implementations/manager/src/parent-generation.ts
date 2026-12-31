@@ -31,8 +31,12 @@ type GenerationManager = Pick<
 
 const GENERATION_OPS = ["inspect", "hold-workflows", "arm-workflow-gate", "hold-service", "release-custody", "prepare", "abort"] as const;
 
+/** The account that a hosted Manager was registered with, by this computer's own key for it, and what the Manager's space calls that person.
+ *  A person has another name in every space, so nobody but the Manager there can tell which one it is. */
+export interface ManagerPerson { readonly account: string; readonly owner: string }
+
 /** Answer only on the owning daemon's private parent channel. */
-export function parentGenerationHandler(mgr: GenerationManager, send: (frame: object) => void) {
+export function parentGenerationHandler(mgr: GenerationManager, send: (frame: object) => void, runsFor?: () => ManagerPerson | undefined) {
   let pending = Promise.resolve();
   let workflowHold: string | undefined, preservation: string | undefined, serviceHold: string | undefined;
   let custodyReleased: string | undefined, workflowGate: string | undefined;
@@ -66,8 +70,8 @@ export function parentGenerationHandler(mgr: GenerationManager, send: (frame: ob
     return pending = pending.then(async () => {
       try {
         if (frame.op === "inspect") {
-          const runId = mgr.hostedRunId();
-          reply(!runId, mgr.hostedSeatCount(), runId, { effectInFlight: mgr.hostedWorkflowEffectInFlight() });
+          const runId = mgr.hostedRunId(), person = runsFor?.();
+          reply(!runId, mgr.hostedSeatCount(), runId, { effectInFlight: mgr.hostedWorkflowEffectInFlight(), appStartHold: true, ...(person ? { person } : {}) });
           return;
         }
         if ([workflowHold, preservation, serviceHold, custodyReleased, workflowGate].some(held => held && held !== attemptId)) {

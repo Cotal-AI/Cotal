@@ -6,7 +6,7 @@ import type { UpdateRuntime } from "./update.js";
 export const HELPER_FILES_NOTICE = "A helper that an agent starts now gets that agent's permission to send and open files. To start one without it, write `capabilities: []` in its persona. Do that again in a persona you saved with an empty list before this update, because the list was not kept in its file.";
 
 /** Each notice with the last release that did not have what it tells. */
-const NOTICES = [[FROM_CLOUD_NOTICE, "0.244.0"], [HELPER_FILES_NOTICE, "0.241.0"]] as const;
+const NOTICES = [[FROM_CLOUD_NOTICE, "0.253.0"], [HELPER_FILES_NOTICE, "0.241.0"]] as const;
 
 /** Say each once an update that crossed its version ended well. The update's own exit code is passed through. */
 export function reportUpdateNotices(rt: Pick<UpdateRuntime, "env" | "out">, current: string, code: number): number {

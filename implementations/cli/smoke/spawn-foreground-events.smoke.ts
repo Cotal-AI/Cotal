@@ -463,6 +463,30 @@ try {
       { checked: checked && [checked.name, checked.id, checked.lifecycleUid] });
   }
 
+  {
+    const { holdAppStarts } = await import("@cotal-ai/workspace");
+    // The hold lies in the user's own Cotal folder, so these cells have one of their own.
+    const own = ["HOME", "USERPROFILE", "LOCALAPPDATA"] as const, before = own.map(key => process.env[key]);
+    for (const key of own) process.env[key] = home;
+    try {
+      const release = holdAppStarts("fg-probe-live");
+      const [held, beside] = [await openRun(["--agent", "fg-probe-live"]), await openRun(["--agent", "fg-probe-emitter"])];
+      release();
+      const after = await openRun(["--agent", "fg-probe-live"]);
+      check("a foreground start of an app that is being signed out is refused before anything is set up, one of another app and a later one are not",
+        held.opts === undefined && held.exited === 2 && beside.opts !== undefined && after.opts !== undefined,
+        { held: { reached: held.opts !== undefined, exited: held.exited, stderr: held.stderr.slice(0, 400) }, beside: beside.opts !== undefined, after: { reached: after.opts !== undefined, stderr: after.stderr.slice(0, 400) } });
+      if (process.platform !== "win32") {
+        // A refusal is written straight to the process's own stderr, which the runs above don't see. So the command itself is asked.
+        const entry = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url)), connector = new URL("../../../extensions/connector-codex/dist/index.js", import.meta.url).href;
+        const free = holdAppStarts("codex");
+        const told = await foregroundCliProbe(entry, connector, caller, { ...process.env, NO_COLOR: "1", COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_CODEX_BIN: process.execPath, COTAL_TELEMETRY: "off" },
+          ["spawn", "--foreground", "--agent", "codex", "--file", persona, "--server", server, "--space", "fgevents"]).finally(free);
+        check("the person whose foreground start is held back reads why", told.code === 2 && told.err.replace(/\s+/g, " ").includes("codex is being signed out on this computer"), told);
+      }
+    } finally { own.forEach((key, at) => { if (before[at] === undefined) delete process.env[key]; else process.env[key] = before[at]; }); }
+  }
+
   for (const field of ["role: two words", "launchOptions: null"]) {
     const invalid = join(root, ".cotal", "agents", "invalid.md");
     writeFileSync(invalid, `---\nname: invalid\n${field}\n---\nbody\n`);
@@ -616,7 +640,7 @@ try {
   rmSync(store, { recursive: true, force: true });
 }
 
-const EXPECTED = process.platform === "win32" ? 45 : process.platform === "linux" ? 57 : 55;
+const EXPECTED = process.platform === "win32" ? 46 : process.platform === "linux" ? 59 : 57;
 check(`every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 console.log(`SUITE COMPLETE: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

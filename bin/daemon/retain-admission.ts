@@ -59,7 +59,7 @@ export async function holdRetainStopDomains(deps: {
 
 const activities: Record<ParsedDaemonRequest["op"], string | null> = {
   status: null, "status-watch": null, ack: null, "daemon-handoff": null, "daemon-retain-stop": null,
-  "agent-app-versions": null, "agent-apps": null, "connect-check": null, "logout-review": null, spaces: null,
+  "agent-app-manage": null, "agent-app-account": null, "agent-app-versions": null, "agent-apps": null, "connect-check": null, "logout-review": null, spaces: null,
   "service-status": null, "service-disconnect-review": null,
   "daemon-stop": "stopping the background service", "restore-lifetime": "restoring the service record",
   "service-hold-admission": "preparing a service change",
@@ -83,6 +83,8 @@ export function retainedStopActivity(request: ParsedDaemonRequest): string | nul
   if (request.op === "spaces" && request.refresh) return "refreshing the account's spaces";
   if (request.op === "agent-apps" && request.refresh) return "refreshing agent apps";
   if (request.op === "agent-app-sign-out" && "check" in request) return null;
+  if (request.op === "agent-app-manage" && request.request.op !== "read") return "changing an agent app for Cotal Cloud";
+  if (request.op === "agent-app-account" && request.request.op !== "read") return "signing an agent app in or out for Cotal Cloud";
   if (request.op === "name" && request.name === undefined) return null;
   return activities[request.op];
 }

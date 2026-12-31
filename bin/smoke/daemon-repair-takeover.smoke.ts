@@ -388,6 +388,7 @@ process.exit(0)
         [join(paths.state, "mcp-from-cloud.json"), '{"v":1,"allow":false}\n'],
         [join(paths.state, "skills-from-cloud.json"), '{"v":1,"allow":false}\n'],
         [join(home, "update-settings.json"), '{\n  "v": 1,\n  "auto": false,\n  "notify": false\n}\n'],
+        [join(paths.state, "agent-apps-from-cloud.json"), '{"v":1,"allow":false}\n'],
       ];
       for (const [file, text] of choices) writeFileSync(file, text, { mode: 0o600 });
       if (mode === "ejected") {
@@ -412,7 +413,8 @@ process.exit(0)
       assert.equal(readFileSync(choices[0]![0], "utf8"), choices[0]![1], "a deny for MCP servers from Cloud reads the same after the move");
       assert.equal(readFileSync(choices[1]![0], "utf8"), choices[1]![1], "a deny for skills from Cloud reads the same after the move");
       assert.equal(readFileSync(choices[2]![0], "utf8"), choices[2]![1], "the automatic update choice reads the same after the move");
-      console.log("PASS the choices about MCP servers, skills and updates are byte for byte the same after a move");
+      assert.equal(readFileSync(choices[3]![0], "utf8"), choices[3]![1], "a deny for agent apps from Cloud reads the same after the move");
+      console.log("PASS the choices about MCP servers, skills, agent apps and updates are byte for byte the same after a move");
       console.log("PASS a service whose copy was ejected moves to this app, answers at this version, and keeps 7/7 records");
       continue;
     }

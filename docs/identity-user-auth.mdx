@@ -47,6 +47,15 @@ Hermes uses `uv` to prepare its environment at launch, so the service leaves the
 unreported. The read does not sign in, open chats or install anything. `--full` alone does not
 include this scope.
 
+With the separate `agent-apps-manage` scope, the same owner can
+[install, update and remove agent apps](computers.mdx#agent-apps-from-cotal-cloud) on that computer. It works
+only on a person's own signed-in `manager-caller` view for the computer's Manager. No other scope includes
+it, and no agent can hold it. `--full` does not include it either.
+
+The `agent-apps-account` scope is separate again. With it the same owner can
+[sign agent apps in and out, and give Codex an API key](computers.mdx#sign-in-from-cloud), on that computer and
+under the same rules.
+
 Grant `agent-skills` explicitly to a signed-in client that needs to read and change skills for its
 owner's agents. The grant works on a `manager-caller` view pinned to the owner's computer. A grant
 whose whole scope is `agent-skills` signs in only that way and reaches only the skill commands: no

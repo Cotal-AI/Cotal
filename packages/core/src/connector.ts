@@ -644,6 +644,8 @@ export interface HarnessInstall {
     readonly status: readonly string[];
     readonly login: readonly string[];
     readonly elsewhere?: { readonly kind: "device-code"; readonly argv: readonly string[] };
+    /** The command that takes an API key on its standard input and keeps it as the harness's sign-in. */
+    readonly key?: { readonly kind: "stdin"; readonly argv: readonly string[] };
   };
   /** The maker's documented update for each operating system. */
   readonly update?: Readonly<Partial<Record<"darwin" | "linux" | "win32", HarnessUpdate>>>;

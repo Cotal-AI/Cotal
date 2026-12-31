@@ -4,6 +4,7 @@ import { cmdSpawnSpec, CommandFailure, resolveOnPath } from "@cotal-ai/workspace
 import { installedVersion } from "./agent-app-status.js";
 import type { SignInAttempt } from "./agent-app-sign-in-attempts.js";
 import type { AgentAppApproval } from "./protocol.js";
+import type { ChangeWork } from "./remote-agent-app-work.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "./worker-protocol.js";
 
 const DEVICE_URL = "https://auth.openai.com/codex/device";
@@ -12,7 +13,11 @@ const MAX_RPC_LINE = 64 * 1024;
 const OLD_CODEX = "Sign-in on another device requires Codex 0.118.0 or later. Update Codex and try again.";
 const FAILED = "Codex could not finish signing in on another device.";
 
-export class ElsewhereSignInFailure extends CommandFailure {}
+/** What kept the sign-in from finishing, for a caller with its own words for it. */
+export type ElsewhereSignInProblem = "old-app" | "disabled" | "bad-approval" | "timed-out" | "failed";
+export class ElsewhereSignInFailure extends CommandFailure {
+  constructor(outcome: "refused" | "failed", code: "UNSUPPORTED" | "DEPENDENCY_UNAVAILABLE" | "OPERATION_FAILED", message: string, readonly problem: ElsewhereSignInProblem = "failed") { super(outcome, code, message); }
+}
 
 export function isCodexDeviceApproval(value: unknown): value is AgentAppApproval {
   if (!value || typeof value !== "object") return false;
@@ -148,7 +153,7 @@ function handleDeviceLogin(child: ReturnType<typeof spawnPrivate>, signal: Abort
   });
 }
 
-function spawnPrivate(executable: string, argv: readonly string[], path: string) {
+function spawnPrivate(executable: string, argv: readonly string[], path: string, work?: ChangeWork) {
   // Use only stdio, even on releases that remember a remote-control preference.
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) {
@@ -156,24 +161,27 @@ function spawnPrivate(executable: string, argv: readonly string[], path: string)
   }
   Object.assign(env, { PATH: path, RUST_LOG: "off", CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED: "1" });
   const spec = cmdSpawnSpec(executable, argv, env);
-  return spawn(spec.file, spec.args, { env, stdio: ["pipe", "pipe", "ignore"], detached: process.platform !== "win32",
+  work?.starting();
+  const child = spawn(spec.file, spec.args, { env, stdio: ["pipe", "pipe", "ignore"], detached: process.platform !== "win32",
     windowsHide: true, windowsVerbatimArguments: spec.windowsVerbatimArguments });
+  if (child.pid !== undefined) work?.started(child.pid);
+  return child;
 }
 
 export async function signInCodexElsewhere(executable: string, argv: readonly string[], path: string, attempt: SignInAttempt,
-  approval: (value: AgentAppApproval) => void): Promise<boolean> {
+  approval: (value: AgentAppApproval) => void, work?: ChangeWork): Promise<boolean> {
   const resolved = resolveOnPath(executable, { ...process.env, PATH: path });
   const version = !resolved || attempt.signal.aborted ? undefined : await installedVersion("codex", resolved, path);
   if (attempt.signal.aborted) return false;
-  if (!resolved || !hasDeviceLogin(version)) throw new ElsewhereSignInFailure("refused", "UNSUPPORTED", OLD_CODEX);
-  const result = await handleDeviceLogin(spawnPrivate(resolved, argv, path), attempt.signal, approval);
+  if (!resolved || !hasDeviceLogin(version)) throw new ElsewhereSignInFailure("refused", "UNSUPPORTED", OLD_CODEX, "old-app");
+  const result = await handleDeviceLogin(spawnPrivate(resolved, argv, path, work), attempt.signal, approval);
   switch (result) {
     case "signed-in": return true;
     case "cancelled": return false;
-    case "unsupported": throw new ElsewhereSignInFailure("refused", "UNSUPPORTED", OLD_CODEX);
-    case "disabled": throw new ElsewhereSignInFailure("refused", "UNSUPPORTED", "Allow device sign-in in your ChatGPT security settings, then try again.");
-    case "timed-out": throw new ElsewhereSignInFailure("failed", "OPERATION_FAILED", "Sign-in did not finish within 10 minutes and was stopped.");
-    case "bad-approval": throw new ElsewhereSignInFailure("failed", "OPERATION_FAILED", "Codex returned an invalid sign-in link or code.");
+    case "unsupported": throw new ElsewhereSignInFailure("refused", "UNSUPPORTED", OLD_CODEX, "old-app");
+    case "disabled": throw new ElsewhereSignInFailure("refused", "UNSUPPORTED", "Allow device sign-in in your ChatGPT security settings, then try again.", "disabled");
+    case "timed-out": throw new ElsewhereSignInFailure("failed", "OPERATION_FAILED", "Sign-in did not finish within 10 minutes and was stopped.", "timed-out");
+    case "bad-approval": throw new ElsewhereSignInFailure("failed", "OPERATION_FAILED", "Codex returned an invalid sign-in link or code.", "bad-approval");
     case "failed": throw new ElsewhereSignInFailure("failed", "OPERATION_FAILED", FAILED);
   }
 }

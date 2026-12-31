@@ -13,6 +13,8 @@ export interface FixtureSpace {
    *  the signed-in fixture person's derived owner. */
   readonly servers: string;
   readonly publicUrl: string;
+  /** The address that the fixture person is signed in at on this computer. */
+  readonly idpUrl: string;
   readonly sentinelCreds: string;
   readonly owner: string;
   readonly member: string;

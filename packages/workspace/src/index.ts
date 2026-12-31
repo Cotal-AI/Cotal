@@ -73,6 +73,8 @@ export * from "./computer-record.js";
 export * from "./from-cloud-notice.js";
 export * from "./mcp-consent.js";
 export * from "./skills-consent.js";
+export * from "./agent-app-start-hold.js";
+export * from "./agent-apps-from-cloud.js";
 export * from "./full-access.js";
 export * from "./prepared-spaces.js";
 export * from "./trusted-projects.js";

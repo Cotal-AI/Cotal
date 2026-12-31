@@ -47,7 +47,7 @@ import { appendManagerLog, managerExitReason, managerLogLines, managerStartupLin
 import { nextExitRun, type ExitRun } from "./manager-exits.js";
 import { authorityRefusalNext, connectorRefusal, isManagerStartFailureCode, isManagerStatusScopeRefused, ManagerStartupError, managerStartupCode, managerStatusScopeRefusal, repairConnectorGeneration, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import {
-  observeGenerationWork,
+  appSignOutManagers, observeGenerationWork,
   holdGenerationWorkflows,
   assertNoHostedWorkflows,
   holdHostedServiceAdmission,
@@ -1293,7 +1293,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     agentsLeft: (space: string) => agentsLeftIn(home, space),
     agents: (cachedOnly = false) => hostedAgentInventory(home, cachedOnly, attachingUnits, live, blockedUnits),
     preparedGenerationEvidence: () => preparedEvidence(() => generationPrepared, live, generationCall, generationAttempts),
-    generationSeats: () => generationSeats(live, generationCall),
+    generationSeats: () => generationSeats(live, generationCall), appSignOutManagers: () => appSignOutManagers(live.values(), generationCall),
     holdServiceAdmission(owner: string): Promise<void> {
       generationPending = true;
       generationAcquisitions++;
