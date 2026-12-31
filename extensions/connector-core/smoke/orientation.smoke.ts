@@ -340,6 +340,21 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   assert.ok(o.tools.core.every((t) => ["cotal_inbox", "cotal_send", "cotal_dm", "cotal_anycast", "cotal_roster", "cotal_status"].includes(t.name)));
 }
 
+// A launched agent without a capability reads which one it lacks and who can add it.
+{
+  const line = async (over: Partial<AgentConfig>, offered?: ReadonlySet<string>) => {
+    const c = cfg({ creds: "CREDS", ...over });
+    const card = await cotalToolSpecs(c, undefined, undefined, offered)[0]!.run(agentStub({}, c), c, {});
+    return card.text.split("\n").find((l) => l.includes("not granted"));
+  };
+  assert.equal(await line({ capabilities: [] }), "  • not granted: spawn (cotal_spawn), run (cotal_run) · whoever runs this agent can add them to its persona's capabilities and start it again");
+  assert.equal(await line({ capabilities: ["spawn"] }), "  • not granted: run (cotal_run) · whoever runs this agent can add it to its persona's capabilities and start it again");
+  assert.equal(await line({ capabilities: ["spawn", "run"] }), undefined, "nothing is missing");
+  assert.equal(await line({ creds: undefined, capabilities: [] }), undefined, "open mode offers both tools");
+  assert.equal(await line({ capabilities: [] }, new Set(["cotal_orientation", "cotal_send"])), undefined, "a conversation's rights come from its approval");
+  assert.equal(await line({ capabilities: [], turnRelay: false }), undefined, "the same for a conversation that is offered every tool");
+}
+
 // 4 — live context: peers exclude self, unread = inboxCount.
 {
   const roster = [
