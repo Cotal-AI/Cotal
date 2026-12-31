@@ -808,7 +808,8 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       loopback.once("error", reject);
       loopback.listen(port, "127.0.0.1", () => resolvePort());
     });
-    loopback.once("close", openRemovedAgents(dir, o.removedAgentAnswers === true, log));
+    const stopRemovedAgents = openRemovedAgents(dir, o.removedAgentAnswers === true, log);
+    loopback.once("close", stopRemovedAgents);
     const addr = loopback.address();
     const boundPort = typeof addr === "object" && addr ? addr.port : port;
     const url = `http://127.0.0.1:${boundPort}`;
